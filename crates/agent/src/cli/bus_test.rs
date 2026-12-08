@@ -2,7 +2,6 @@
 //! bus ran in-process; this one runs agent-busd).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
 use crate::cli::friction_links::friction_links_test::NoTerm;
@@ -38,13 +37,13 @@ fn bus_answers_only_once_bus_run_serves_its_status() {
     assert!(bus_answers(&env.ctx, &me));
 }
 
-/// Sets its flag when dropped, so a bus thread told to stop by it stops when
+/// Triggers stop when dropped, so a bus thread told to stop by it stops when
 /// the test panics too, and the test fails instead of waiting on it forever.
-struct StopOnDrop<'a>(&'a AtomicBool);
+struct StopOnDrop<'a>(&'a BusStop);
 
 impl Drop for StopOnDrop<'_> {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.stop();
     }
 }
 
@@ -195,11 +194,11 @@ fn bus_run_serves_until_stopped() {
         saved: false,
         args: Vec::new(),
     };
-    let stop = AtomicBool::new(false);
+    let stop = BusStop::new().unwrap();
     let locator = agent_bus::zconfig::local_locator(std::path::Path::new(&cfg.bus_dir()));
     std::thread::scope(|s| {
         let ctx = &env.ctx;
-        let run = s.spawn(|| serve_bus(ctx, &args, Some(busd), &|| stop.load(Ordering::SeqCst)));
+        let run = s.spawn(|| serve_bus(ctx, &args, Some(busd), &stop));
         let _stop_on_panic = StopOnDrop(&stop);
         let deadline = Instant::now() + Duration::from_secs(10);
         let info = loop {
@@ -242,7 +241,7 @@ fn bus_run_serves_until_stopped() {
         );
         // Re-emit text status so the assertions below keep checking the original lines too.
         ctx.write_out(&text_before_json).unwrap();
-        stop.store(true, Ordering::SeqCst);
+        stop.stop();
         run.join().unwrap().expect("bus run");
         assert!(
             !expected_mux.exists(),
@@ -1005,12 +1004,11 @@ fn serve_bus_task_store_role_defaults_and_overrides() {
             saved: false,
             args: Vec::new(),
         };
-        let stop = AtomicBool::new(false);
+        let stop = BusStop::new().unwrap();
         std::thread::scope(|s| {
             let ctx = &env.ctx;
             let busd = busd.clone();
-            let run =
-                s.spawn(|| serve_bus(ctx, &args, Some(busd), &|| stop.load(Ordering::SeqCst)));
+            let run = s.spawn(|| serve_bus(ctx, &args, Some(busd), &stop));
             let _stop_on_panic = StopOnDrop(&stop);
 
             let mut info = None;
@@ -1098,7 +1096,7 @@ fn serve_bus_task_store_role_defaults_and_overrides() {
                 );
             }
 
-            stop.store(true, Ordering::SeqCst);
+            stop.stop();
             run.join().unwrap().expect("serve_bus");
         });
 
@@ -1247,15 +1245,11 @@ fn bus_status_shows_real_port_when_saved_listen_is_port_zero() {
     serve_ctx.set_termd(Arc::new(NoTerm));
     serve_ctx.set_caller_chain(|| Ok(Vec::new()));
 
-    let stop = AtomicBool::new(false);
+    let stop = BusStop::new().unwrap();
     std::thread::scope(|s| {
         let stop_ref = &stop;
         let args_ref = &args;
-        let run = s.spawn(move || {
-            serve_bus(&serve_ctx, args_ref, Some(busd), &|| {
-                stop_ref.load(Ordering::SeqCst)
-            })
-        });
+        let run = s.spawn(move || serve_bus(&serve_ctx, args_ref, Some(busd), stop_ref));
         let _stop_on_panic = StopOnDrop(&stop);
 
         let deadline = Instant::now() + BUS_READY_TIMEOUT;
@@ -1310,7 +1304,7 @@ fn bus_status_shows_real_port_when_saved_listen_is_port_zero() {
         let json: serde_json::Value = serde_json::from_str(&env.take_out()).unwrap();
         assert_eq!(json["hub_addr"], serde_json::json!(info.leaf_addr));
 
-        stop.store(true, Ordering::SeqCst);
+        stop.stop();
         run.join().unwrap().expect("serve_bus");
     });
 }
@@ -1360,12 +1354,11 @@ fn serve_bus_non_agent_namespaces_default_and_off() {
             saved: false,
             args: Vec::new(),
         };
-        let stop = AtomicBool::new(false);
+        let stop = BusStop::new().unwrap();
         std::thread::scope(|s| {
             let ctx = &env.ctx;
             let busd = busd.clone();
-            let run =
-                s.spawn(|| serve_bus(ctx, &args, Some(busd), &|| stop.load(Ordering::SeqCst)));
+            let run = s.spawn(|| serve_bus(ctx, &args, Some(busd), &stop));
             let _stop_on_panic = StopOnDrop(&stop);
 
             let mut info = None;
@@ -1396,8 +1389,85 @@ fn serve_bus_non_agent_namespaces_default_and_off() {
                 "{flag:?}: {json_out}"
             );
 
-            stop.store(true, Ordering::SeqCst);
+            stop.stop();
             run.join().unwrap().expect("serve_bus");
         });
     }
+}
+
+// Unexpected death of the child agent-busd wakes serve_bus immediately on the
+// exit socket (without polling) and reports an error.
+#[test]
+fn bus_run_exits_when_busd_dies_unexpectedly() {
+    let Some(busd) = busd_binary() else {
+        eprintln!(
+            "skipping: no agent-busd binary (run `cargo build -p agent-busd` or `make test`)"
+        );
+        return;
+    };
+    let env = TestEnv::new();
+    let cfg = env.ctx.cfg().clone();
+    agent_bus::init_identity(cfg.bus_dir(), "local").unwrap();
+
+    struct ReadyWriter(Option<std::sync::mpsc::SyncSender<()>>);
+    impl std::io::Write for ReadyWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.try_send(());
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let mut serve_ctx = Ctx::new(
+        Box::new(ReadyWriter(Some(ready_tx))),
+        Box::new(std::io::sink()),
+    );
+    serve_ctx.base_cfg = Some(cfg.clone());
+    serve_ctx.set_cfg(cfg.clone());
+    serve_ctx.set_termd(Arc::new(NoTerm));
+    serve_ctx.set_caller_chain(|| Ok(Vec::new()));
+
+    let args = BusRunArgs {
+        listen: String::new(),
+        remote_ops: vec!["list".into(), "status".into()],
+        task_store: String::new(),
+        non_agent_namespaces: String::new(),
+        saved: false,
+        args: Vec::new(),
+    };
+    let stop = BusStop::new().unwrap();
+    std::thread::scope(|s| {
+        let stop_ref = &stop;
+        let args_ref = &args;
+        let run = s.spawn(move || serve_bus(&serve_ctx, args_ref, Some(busd), stop_ref));
+        let _stop_on_panic = StopOnDrop(&stop);
+
+        ready_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("serve_bus never became ready");
+        let ready_bytes =
+            std::fs::read(std::path::Path::new(&cfg.bus_dir()).join(agent_bus::BUSD_READY_FILE))
+                .expect("reading busd.ready");
+        let ready: serde_json::Value = serde_json::from_slice(&ready_bytes).unwrap();
+        let pid = ready["pid"].as_i64().expect("busd pid") as i32;
+        assert!(pid > 0);
+        // SAFETY: sending SIGKILL to our scratch test agent-busd child.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+
+        let err = run
+            .join()
+            .unwrap()
+            .expect_err("serve_bus should report agent-busd death");
+        assert!(
+            format!("{err:#}").contains("agent-busd stopped"),
+            "unexpected error: {err:#}"
+        );
+    });
 }

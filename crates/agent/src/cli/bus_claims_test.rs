@@ -5,7 +5,6 @@
 //! events) or the watcher's condition-variable counters.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,7 +27,7 @@ use agent_store::{Agent, Time as StoreTime};
 use agent_termd::{Ops, Session};
 
 use super::{ClaimWatcher, WATCHER_CALLER, is_local_agent_not_found, is_remote_agent_not_found};
-use crate::cli::bus::{BusRunArgs, query_bus, serve_bus};
+use crate::cli::bus::{BusRunArgs, BusStop, query_bus, serve_bus};
 use crate::cli::testenv::{TestBus, TestEnv, TestNet, busd_binary, wait_reachable};
 
 /// In-memory terminal ops so `AgentService::spawn`, `cleanup`, `resume`, and
@@ -1275,11 +1274,11 @@ fn reconcile_on_start_alive_up_reconnected_and_dropped() {
     drop_watcher.stop();
 }
 
-/// Sets its flag on drop so a `serve_bus` thread stops even if a test panics.
-struct StopOnDrop<'a>(&'a AtomicBool);
+/// Triggers stop on drop so a `serve_bus` thread stops even if a test panics.
+struct StopOnDrop<'a>(&'a BusStop);
 impl Drop for StopOnDrop<'_> {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.stop();
     }
 }
 
@@ -1374,12 +1373,11 @@ fn serve_bus_starts_claim_watcher_only_with_task_store_role() {
             saved: false,
             args: Vec::new(),
         };
-        let stop = AtomicBool::new(false);
+        let stop = BusStop::new().unwrap();
         std::thread::scope(|s| {
             let ctx = &env.ctx;
             let busd = busd.clone();
-            let run =
-                s.spawn(|| serve_bus(ctx, &args, Some(busd), &|| stop.load(Ordering::SeqCst)));
+            let run = s.spawn(|| serve_bus(ctx, &args, Some(busd), &stop));
             let _stop_on_panic = StopOnDrop(&stop);
 
             let mut info = None;
@@ -1485,7 +1483,7 @@ fn serve_bus_starts_claim_watcher_only_with_task_store_role() {
                 query_bus(ctx, Duration::from_secs(2)).unwrap();
             }
 
-            stop.store(true, Ordering::SeqCst);
+            stop.stop();
             run.join().unwrap().expect("serve_bus");
         });
 

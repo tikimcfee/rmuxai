@@ -79,9 +79,12 @@ struct LinksReply {
     linked: usize,
 }
 
+type ExitCallback = Box<dyn FnOnce() + Send + 'static>;
+
 struct MonitorState {
     pid: i32,
     exited: Option<String>,
+    on_exit: Vec<ExitCallback>,
 }
 
 struct StderrState {
@@ -100,7 +103,11 @@ impl ProcMonitor {
     fn from_std_child(mut child: Child, stderr_pipe: Option<ChildStderr>) -> Self {
         let pid = child.id() as i32;
         let proc = Arc::new((
-            Mutex::new(MonitorState { pid, exited: None }),
+            Mutex::new(MonitorState {
+                pid,
+                exited: None,
+                on_exit: Vec::new(),
+            }),
             Condvar::new(),
         ));
         let stderr = spawn_stderr_collector(stderr_pipe);
@@ -111,11 +118,17 @@ impl ProcMonitor {
                 Ok(st) => format_std_exit(&st),
                 Err(e) => format!("waiting for the bus: {e}"),
             };
-            let (lock, cvar) = &*proc_bg;
-            let mut st = lock.lock().unwrap();
-            st.pid = -1;
-            st.exited = Some(desc);
-            cvar.notify_all();
+            let callbacks = {
+                let (lock, cvar) = &*proc_bg;
+                let mut st = lock.lock().unwrap();
+                st.pid = -1;
+                st.exited = Some(desc);
+                cvar.notify_all();
+                std::mem::take(&mut st.on_exit)
+            };
+            for cb in callbacks {
+                cb();
+            }
         });
 
         Self { proc, stderr }
@@ -123,7 +136,11 @@ impl ProcMonitor {
 
     fn from_raw_pid(pid: i32) -> Self {
         let proc = Arc::new((
-            Mutex::new(MonitorState { pid, exited: None }),
+            Mutex::new(MonitorState {
+                pid,
+                exited: None,
+                on_exit: Vec::new(),
+            }),
             Condvar::new(),
         ));
         let stderr = spawn_stderr_collector(None);
@@ -131,14 +148,30 @@ impl ProcMonitor {
         let proc_bg = Arc::clone(&proc);
         std::thread::spawn(move || {
             let desc = wait_raw_pid_blocking(pid);
-            let (lock, cvar) = &*proc_bg;
-            let mut st = lock.lock().unwrap();
-            st.pid = -1;
-            st.exited = Some(desc);
-            cvar.notify_all();
+            let callbacks = {
+                let (lock, cvar) = &*proc_bg;
+                let mut st = lock.lock().unwrap();
+                st.pid = -1;
+                st.exited = Some(desc);
+                cvar.notify_all();
+                std::mem::take(&mut st.on_exit)
+            };
+            for cb in callbacks {
+                cb();
+            }
         });
 
         Self { proc, stderr }
+    }
+
+    fn on_exit(&self, cb: ExitCallback) {
+        let mut st = self.proc.0.lock().unwrap();
+        if st.exited.is_some() {
+            drop(st);
+            cb();
+            return;
+        }
+        st.on_exit.push(cb);
     }
 
     fn pid(&self) -> Option<i32> {
@@ -889,6 +922,14 @@ impl Daemon {
         self.monitor.wait_exited(timeout).is_some()
     }
 
+    /// Registers a non-blocking one-shot callback invoked when `agent-busd`
+    /// exits (or immediately on the caller thread if it has already exited).
+    /// Runs on the monitor's child-reaper thread; keep it non-blocking (wake
+    /// only, e.g. dropping a wake socket or notifying a condvar).
+    pub fn on_exit(&self, f: impl FnOnce() + Send + 'static) {
+        self.monitor.on_exit(Box::new(f));
+    }
+
     /// Returns `Ok(())` while `agent-busd` is running, or an error describing
     /// its exit status and captured stderr output once it has died.
     pub fn check_alive(&self) -> anyhow::Result<()> {
@@ -1043,5 +1084,38 @@ mod runtime_owner_tests {
         std::fs::remove_file(dir.join(BUSD_READY_FILE)).unwrap();
         remove_owned_runtime_files(dir, &old);
         assert_eq!(left(dir), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn proc_monitor_on_exit_fires_live_and_after_exit() {
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn cat");
+        let stdin = child.stdin.take().unwrap();
+        let mon = ProcMonitor::from_std_child(child, None);
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        mon.on_exit(Box::new(move || {
+            let _ = tx.send(());
+        }));
+        assert!(rx.try_recv().is_err(), "fired while child still alive");
+
+        drop(stdin);
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("on_exit did not fire on child exit");
+        assert!(!mon.is_alive());
+
+        // Registering after exit must invoke immediately.
+        let (tx2, rx2) = std::sync::mpsc::sync_channel::<()>(1);
+        mon.on_exit(Box::new(move || {
+            let _ = tx2.send(());
+        }));
+        assert!(
+            rx2.try_recv().is_ok(),
+            "already-exited on_exit did not fire immediately"
+        );
     }
 }
