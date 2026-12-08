@@ -1422,6 +1422,11 @@ pub struct InputTake {
     pub if_vacant: bool,
     pub transient: bool,
     pub lease: Option<String>,
+    /// When true (1.9 feature `lease_recall`), re-grant only a matching
+    /// same-generation `last_lease` and otherwise refuse with `no_lease`
+    /// without resizing or changing ownership. Requires `transient: true`
+    /// and `lease`.
+    pub recall: bool,
 }
 
 /// Asks for an `input` action. `open` names exclusively either legacy `agent`
@@ -1431,8 +1436,8 @@ pub struct InputTake {
 /// every other action names the `session` `open` returned. `send` carries
 /// `seq` (applied once per session) and `items`; `take` the size to set
 /// (`cols`, `rows`; 0 keeps a side), `force` (legacy), and 1.9 `if_vacant`,
-/// `transient`, and `lease`; `resize` and `viewport` carry `cols` and `rows`;
-/// `release` carries optional `restore`.
+/// `transient`, `lease`, and `recall`; `resize` and `viewport` carry `cols`
+/// and `rows`; `release` carries optional `restore`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct InputRequest {
     #[serde(default, deserialize_with = "null_default")]
@@ -1502,6 +1507,12 @@ pub struct InputRequest {
         skip_serializing_if = "String::is_empty"
     )]
     pub lease: String,
+    /// 1.9 `take` (feature `lease_recall`): re-grant only a matching
+    /// same-generation `last_lease` and otherwise refuse with `no_lease`
+    /// without touching PTY size, ownership, or events. Requires
+    /// `transient: true` and `lease`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recall: bool,
     /// 1.9 `open`: initial advisory viewport dimensions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewport: Option<InputDims>,

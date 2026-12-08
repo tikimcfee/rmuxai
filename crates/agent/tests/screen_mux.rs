@@ -799,6 +799,7 @@ fn multi_host_mux_protocol_and_liveness() {
             "take_if_vacant",
             "release",
             "transient_take",
+            "lease_recall",
             "viewport",
             "owner_meta",
             "writer_meta"
@@ -4286,6 +4287,10 @@ fn review_recall_after_other_viewer_took_and_left() {
     }));
     let rep_tk = c.expect_reply(req);
     assert_eq!(rep_tk["ok"], true, "{rep_tk}");
+    let stale_lease = rep_tk["lease"]
+        .as_str()
+        .expect("transient take returns lease")
+        .to_string();
 
     r.alive_a = None;
     r.rpc_a = None;
@@ -4328,6 +4333,29 @@ fn review_recall_after_other_viewer_took_and_left() {
         })
     });
 
+    // Watch the terminal directly from termd across the reconnect so we prove
+    // `recall: true` refuses `no_lease` touching NOTHING (zero size or owner
+    // events — not even a brief flicker).
+    let mut obs = dial_termd(ns);
+    let _: serde_json::Value = obs
+        .request(g3d_wire::Op::Subscribe(g3d_wire::Subscribe {
+            id: "t1".into(),
+            mode: g3d_wire::Mode::Raw,
+            role: g3d_wire::Role::Watch,
+            history_rows: Some(0),
+            flow: Some(g3d_wire::Flow::Lossy),
+            cols: None,
+            rows: None,
+            if_vacant: None,
+            transient: None,
+            lease: None,
+            viewport: None,
+        }))
+        .unwrap();
+    // Flush initial REPAINT and initial state events ahead of the reconnect.
+    let _: g3d_wire::Empty = obs.request(g3d_wire::Op::Ping).unwrap();
+    let _ = obs.take_backlog();
+
     let handler_a2 = Arc::new(new_rpc_handler_with(
         Arc::clone(&r.svc_a),
         RpcExtras {
@@ -4350,9 +4378,99 @@ fn review_recall_after_other_viewer_took_and_left() {
         (110, 35, 0),
         "mux must not re-take with a stale lease when terminal is vacant"
     );
+    // Flush any events termd emitted during the reconnect and verify ZERO
+    // `size` or `owner` events occurred (recall-only touched nothing).
+    let _: g3d_wire::Empty = obs.request(g3d_wire::Op::Ping).unwrap();
+    for f in obs.take_backlog() {
+        if f.ty == ty::EVENT
+            && let Ok(v) = serde_json::from_slice::<Value>(&f.payload)
+        {
+            assert!(
+                !matches!(v["ev"].as_str(), Some("size" | "owner")),
+                "recall-only take must not touch size or ownership, got event: {v}"
+            );
+        }
+    }
+    drop(obs);
+
     let req = c.send_req(json!({"op": "resize", "handle": h, "cols": 80, "rows": 24}));
     let rep = c.expect_reply(req);
     assert_eq!(rep["error"]["code"], "not_owner", "{rep}");
+
+    // Explicit `recall: true` over the mux refuses `no_lease` without touching size,
+    // while explicit `take { transient: true, lease }` (without `recall`) keeps
+    // termd's normal rules and acquires a fresh transient lease.
+    let req = c.send_req(json!({
+        "op": "take", "handle": h, "cols": 95, "rows": 25,
+        "if_vacant": true, "transient": true, "lease": stale_lease, "recall": true
+    }));
+    let rep_no = c.expect_reply(req);
+    assert_eq!(rep_no["ok"], false, "{rep_no}");
+    assert_eq!(rep_no["error"]["code"], "no_lease", "{rep_no}");
+    assert_eq!(term_dims(ns, "t1"), (110, 35, 0));
+
+    c.buffered.clear();
+    let req_fresh = c.send_req(json!({
+        "op": "take", "handle": h, "cols": 96, "rows": 26,
+        "if_vacant": true, "transient": true, "lease": stale_lease
+    }));
+    // Collect both the `take` reply and termd 6427c3e's real `EVENT owner`
+    // in one loop (the two come from separate termd connections so either can
+    // arrive first).
+    let mut rep_fresh: Option<Value> = None;
+    let mut saw_owner = false;
+    while rep_fresh.is_none() || !saw_owner {
+        let f = c.next_frame();
+        if f.ty == ty::REPLY
+            && let Ok(v) = serde_json::from_slice::<Value>(&f.payload)
+            && v["req"].as_u64() == Some(req_fresh)
+        {
+            rep_fresh = Some(v);
+        } else if f.ty == ty::EVENT
+            && f.stream == h
+            && let Ok(v) = serde_json::from_slice::<Value>(&f.payload)
+            && v["ev"] == "owner"
+            && v["owner"].is_object()
+        {
+            assert_eq!(v["owner"]["transient"], true, "{v}");
+            assert!(
+                v["owner"]["client"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("rmuxai-input/")),
+                "{v}"
+            );
+            saw_owner = true;
+        }
+    }
+    let rep_fresh = rep_fresh.unwrap();
+    assert_eq!(rep_fresh["ok"], true, "{rep_fresh}");
+    let fresh_lease = rep_fresh["lease"].as_str().unwrap_or("");
+    assert!(
+        !fresh_lease.is_empty() && fresh_lease != stale_lease,
+        "{rep_fresh}"
+    );
+    assert_eq!(term_dims(ns, "t1"), (96, 26, 1));
+
+    // Real `EVENT writer` from g3d-termd 6427c3e flows cleanly through the mux
+    // with the sanitized client name.
+    c.send(ty::INPUT, h, b"x");
+    loop {
+        let f = c.next_frame();
+        if f.ty == ty::EVENT
+            && f.stream == h
+            && let Ok(v) = serde_json::from_slice::<Value>(&f.payload)
+            && v["ev"] == "writer"
+            && v["writer"].is_object()
+        {
+            assert!(
+                v["writer"]["client"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("rmuxai-input/")),
+                "{v}"
+            );
+            break;
+        }
+    }
 
     drop(c);
     drop(sf);

@@ -1005,11 +1005,15 @@ fn check_input_request(req: &InputRequest) -> anyhow::Result<()> {
                 anyhow::bail!("input take request's lease isn't a valid recall token");
             }
         }
+        if req.recall && (req.transient != Some(true) || req.lease.is_empty()) {
+            anyhow::bail!("input take request's recall requires transient: true and lease");
+        }
     } else {
         if req.force {
             anyhow::bail!("input {action} request says force");
         }
-        if req.if_vacant.is_some() || req.transient.is_some() || !req.lease.is_empty() {
+        if req.if_vacant.is_some() || req.transient.is_some() || !req.lease.is_empty() || req.recall
+        {
             anyhow::bail!("input {action} request sets take options");
         }
     }

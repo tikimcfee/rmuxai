@@ -2406,6 +2406,7 @@ fn serve_mux_conn(
             "take_if_vacant".into(),
             "release".into(),
             "transient_take".into(),
+            "lease_recall".into(),
             "viewport".into(),
             "owner_meta".into(),
             "writer_meta".into(),
@@ -2763,7 +2764,7 @@ fn handle_request(
                 // Mux follows PROTOCOL.md strictly: omitted `if_vacant` and
                 // `transient` both default to `false`; omitted `cols`/`rows`
                 // take at the current PTY size.
-                "take" => match parse_take_args(body, false, false) {
+                "take" => match parse_take_args(body, false, false, true) {
                     Ok(opts) => {
                         input.push(w, MuxQueued::Take { req: req_id, opts });
                         Ok(())
@@ -4851,6 +4852,7 @@ impl HandleActor {
                                     if_vacant: true,
                                     transient: true,
                                     lease: Some(sl.lease.clone()),
+                                    recall: true,
                                 },
                             );
                             self.shared.set_active_cancel(None);
@@ -4979,7 +4981,9 @@ impl HandleActor {
                             let mut r = self.shared.role.lock().unwrap();
                             r.owner = false;
                             r.transient = false;
-                            r.generation = opened.generation;
+                            if opened.generation > r.generation {
+                                r.generation = opened.generation;
+                            }
                             r.saved_lease = None;
                             reopen_role = Some(("attach", reason));
                         }
@@ -4987,10 +4991,15 @@ impl HandleActor {
                         let mut r = self.shared.role.lock().unwrap();
                         r.owner = false;
                         r.transient = false;
-                        r.generation = opened.generation;
+                        if opened.generation > r.generation {
+                            r.generation = opened.generation;
+                        }
                         reopen_role = Some(("attach", None));
                     } else if opened.generation > 0 {
-                        self.shared.role.lock().unwrap().generation = opened.generation;
+                        let mut r = self.shared.role.lock().unwrap();
+                        if opened.generation > r.generation {
+                            r.generation = opened.generation;
+                        }
                     }
 
                     match MuxInput::start(
@@ -5980,9 +5989,59 @@ impl MuxInputPump {
     }
 
     fn do_release(&mut self, req: u64, restore: Option<InputDims>) {
-        let res = self.with_session(|bus, ctx, host, sid| {
-            bus.client.input_release_with(ctx, host, sid, restore)
-        });
+        // The wall explicitly asked to release, so drop `saved_lease` up front
+        // and never recall it (neither during an in-flight reopen nor after a
+        // failed reply).
+        let was_owner = {
+            let mut r = self.role.lock().unwrap();
+            r.saved_lease = None;
+            r.owner
+        };
+        if self.ctx.is_done() {
+            let mut r = self.role.lock().unwrap();
+            r.owner = false;
+            r.transient = false;
+            drop(r);
+            let _ = self.w.write_json(
+                ty::REPLY,
+                &json!({"req": req, "ok": true, "role": "attach"}),
+            );
+            return;
+        }
+        let res = match self.bus.client.input_release_with(
+            &self.ctx,
+            &self.target.link.host,
+            &self.session,
+            restore,
+        ) {
+            Err(e) if !self.ctx.is_done() && format!("{e:#}").contains("no input session") => {
+                // Reopen the attach session (with `saved_lease` already cleared
+                // so it never recalls). If we owned the terminal, termd already
+                // restored/released it when the old input session ended.
+                let reopened = self.reopen();
+                if was_owner {
+                    let mut r = self.role.lock().unwrap();
+                    r.owner = false;
+                    r.transient = false;
+                    drop(r);
+                    let _ = self.w.write_json(
+                        ty::REPLY,
+                        &json!({"req": req, "ok": true, "role": "attach"}),
+                    );
+                    return;
+                }
+                match reopened {
+                    Ok(()) => self.bus.client.input_release_with(
+                        &self.ctx,
+                        &self.target.link.host,
+                        &self.session,
+                        restore,
+                    ),
+                    Err(e) => Err(e),
+                }
+            }
+            r => r,
+        };
         match res {
             Ok(sz) => {
                 {
@@ -6019,8 +6078,6 @@ impl MuxInputPump {
                     return;
                 }
                 let code = input_err_code(&e);
-                // The wall explicitly asked to release, so drop `saved_lease`
-                // even when the reply failed and never recall it later.
                 {
                     let mut r = self.role.lock().unwrap();
                     r.saved_lease = None;
@@ -6134,13 +6191,21 @@ impl MuxInputPump {
                         if_vacant: true,
                         transient: true,
                         lease: Some(sl.lease.clone()),
+                        recall: true,
                     },
                 ) {
                     Ok(sz) if sz.owned.is_none() => {
                         let exact_lease = !sz.lease.is_empty()
                             && sz.lease == sl.lease
                             && (sz.generation == 0 || sz.generation == sl.generation);
-                        if exact_lease {
+                        let still_wanted = self
+                            .role
+                            .lock()
+                            .unwrap()
+                            .saved_lease
+                            .as_ref()
+                            .is_some_and(|cur| cur.lease == sl.lease);
+                        if exact_lease && still_wanted {
                             let mut r = self.role.lock().unwrap();
                             r.owner = true;
                             r.transient = sz.transient.unwrap_or(true);
@@ -6163,7 +6228,8 @@ impl MuxInputPump {
                             }
                         } else {
                             // Defensive check: returned lease doesn't match
-                            // stored lease; release immediately and demote.
+                            // stored lease (or was released mid-flight);
+                            // release immediately and demote.
                             let _ = self.bus.client.input_release_with(
                                 &self.ctx,
                                 &self.target.link.host,
@@ -6180,22 +6246,32 @@ impl MuxInputPump {
                             if sz.generation > r.generation {
                                 r.generation = sz.generation;
                             }
-                            if was_owner {
+                            if was_owner && still_wanted {
                                 let reason = (sz.generation > 0 && sz.generation != sl.generation)
                                     .then_some("upgrade");
                                 emit_role = Some(("attach", reason));
                             }
                         }
                     }
+                    Err(e)
+                        if self.ctx.is_done()
+                            || agent_bus::is_canceled(&e)
+                            || agent_bus::is_no_bus(&e)
+                            || agent_bus::is_unanswered(&e) =>
+                    {
+                        // Keep `saved_lease` intact across transient bus/host flaps.
+                        return Err(e);
+                    }
                     Ok(_) | Err(_) => {
                         let mut r = self.role.lock().unwrap();
+                        let still_wanted = r.saved_lease.is_some() || r.owner;
                         r.owner = false;
                         r.transient = false;
                         r.saved_lease = None;
-                        if opened.generation > 0 {
+                        if opened.generation > r.generation {
                             r.generation = opened.generation;
                         }
-                        if was_owner {
+                        if was_owner && still_wanted {
                             emit_role = Some(("attach", None));
                         }
                     }
@@ -6209,7 +6285,7 @@ impl MuxInputPump {
                 r.owner = false;
                 r.transient = false;
                 r.saved_lease = None;
-                if opened.generation > 0 {
+                if opened.generation > r.generation {
                     r.generation = opened.generation;
                 }
                 if was_owner {
@@ -6220,7 +6296,7 @@ impl MuxInputPump {
             let mut r = self.role.lock().unwrap();
             r.owner = false;
             r.transient = false;
-            if opened.generation > 0 {
+            if opened.generation > r.generation {
                 r.generation = opened.generation;
             }
             emit_role = Some(("attach", None));

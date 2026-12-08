@@ -868,6 +868,7 @@ fn test_rpc_input_requests_checked() {
                 if_vacant: false,
                 transient: false,
                 lease: Some("bad-durable-lease".into()),
+                recall: false,
             },
         )
         .unwrap_err();
@@ -886,11 +887,51 @@ fn test_rpc_input_requests_checked() {
                 if_vacant: true,
                 transient: true,
                 lease: Some("bad\x1btoken".into()),
+                recall: false,
             },
         )
         .unwrap_err();
     assert!(
         err.to_string().contains("isn't a valid recall token"),
+        "{err}"
+    );
+    let err = client
+        .input_take_with(
+            &ctx,
+            "h1",
+            "i1",
+            agent_bus::InputTake {
+                cols: Some(80),
+                rows: Some(24),
+                if_vacant: true,
+                transient: true,
+                lease: None,
+                recall: true,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("recall requires transient: true and lease"),
+        "{err}"
+    );
+    let err = client
+        .input_take_with(
+            &ctx,
+            "h1",
+            "i1",
+            agent_bus::InputTake {
+                cols: Some(80),
+                rows: Some(24),
+                if_vacant: true,
+                transient: false,
+                lease: Some("tok-1".into()),
+                recall: true,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("lease requires transient: true"),
         "{err}"
     );
     let err = client
@@ -952,6 +993,7 @@ fn test_rpc_input_1_9_round_trip_and_sanitization() {
                 if_vacant: true,
                 transient: true,
                 lease: None,
+                recall: false,
             },
         )
         .unwrap();
@@ -974,6 +1016,7 @@ fn test_rpc_input_1_9_round_trip_and_sanitization() {
                 if_vacant: false,
                 transient: true,
                 lease: None,
+                recall: false,
             },
         )
         .unwrap();

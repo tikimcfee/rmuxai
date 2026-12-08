@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use agent_termd::input::{
-    Item, Label, Limits, OWNED, Relay, Size, TakeOptions, TakeOutcome, UNSUPPORTED,
+    Item, Label, Limits, NO_LEASE, OWNED, Relay, Size, TakeOptions, TakeOutcome, UNSUPPORTED,
 };
 use agent_termd::testing::{TestClient, new_test_client, require};
 
@@ -606,6 +606,7 @@ fn protocol_1_9_take_release_viewport_recall_and_client_names() {
                 if_vacant: true,
                 transient: false,
                 lease: None,
+                recall: false,
             },
         )
         .unwrap()
@@ -630,6 +631,7 @@ fn protocol_1_9_take_release_viewport_recall_and_client_names() {
                 if_vacant: true,
                 transient: true,
                 lease: None,
+                recall: false,
             },
         )
         .unwrap()
@@ -660,6 +662,7 @@ fn protocol_1_9_take_release_viewport_recall_and_client_names() {
                 if_vacant: false,
                 transient: true,
                 lease: None,
+                recall: false,
             },
         )
         .unwrap()
@@ -688,8 +691,8 @@ fn protocol_1_9_take_release_viewport_recall_and_client_names() {
         // `a` can resize immediately!
         assert!(relay.owns(&a.session).unwrap());
 
-        // New session `b2` recalls `b`'s transient lease with `if_vacant: true`
-        // EVEN THOUGH `a` (the prior_owner) currently owns it!
+        // New session `b2` recalls `b`'s transient lease with `recall: true`
+        // + `if_vacant: true` EVEN THOUGH `a` (the prior_owner) currently owns it!
         let b2 = relay
             .open_with_options("in-19", "t1", label(), "laptop-2", None, true)
             .unwrap();
@@ -702,6 +705,7 @@ fn protocol_1_9_take_release_viewport_recall_and_client_names() {
                     if_vacant: true,
                     transient: true,
                     lease: Some(lease_token.clone()),
+                    recall: true,
                 },
             )
             .unwrap()
@@ -747,8 +751,56 @@ fn protocol_1_9_take_release_viewport_recall_and_client_names() {
                 rows: 35
             }
         );
+
+        // Recall-only take with the invalidated lease token on a now-vacant
+        // terminal refuses `no_lease` without resizing or taking ownership.
+        let b3 = relay
+            .open_with_options("in-19", "t1", label(), "laptop-2", None, true)
+            .unwrap();
+        let err = relay
+            .take_with(
+                &b3.session,
+                TakeOptions {
+                    cols: Some(90),
+                    rows: Some(26),
+                    if_vacant: true,
+                    transient: true,
+                    lease: Some(lease_token),
+                    recall: true,
+                },
+            )
+            .unwrap_err();
+        assert!(format!("{err:#}").contains(NO_LEASE), "{err:#}");
+        assert_eq!(
+            size_of("in-19", "t1"),
+            Size {
+                cols: 112,
+                rows: 35
+            },
+            "refused recall-only take must not resize PTY"
+        );
+        assert!(!relay.owns(&b3.session).unwrap());
+        let bad_recall = relay
+            .take_with(
+                &b3.session,
+                TakeOptions {
+                    cols: None,
+                    rows: None,
+                    if_vacant: true,
+                    transient: true,
+                    lease: None,
+                    recall: true,
+                },
+            )
+            .unwrap_err();
+        assert!(
+            format!("{bad_recall:#}").contains("recall requires transient: true and lease"),
+            "{bad_recall:#}"
+        );
+        relay.close(&b3.session);
     } else {
-        // On 1.8, release restores pre-take size cleanly.
+        // On 1.8, release restores pre-take size cleanly, and recall-only take
+        // refuses `unsupported` without touching size or ownership.
         let rel = relay
             .release_with(
                 &b.session,
@@ -759,6 +811,28 @@ fn protocol_1_9_take_release_viewport_recall_and_client_names() {
             )
             .unwrap();
         assert_eq!((rel.cols, rel.rows), (104, 32));
+        let err = relay
+            .take_with(
+                &b.session,
+                TakeOptions {
+                    cols: Some(77),
+                    rows: Some(19),
+                    if_vacant: true,
+                    transient: true,
+                    lease: Some("stale-tok".into()),
+                    recall: true,
+                },
+            )
+            .unwrap_err();
+        assert!(format!("{err:#}").contains(UNSUPPORTED), "{err:#}");
+        assert_eq!(
+            size_of("in-19", "t1"),
+            Size {
+                cols: 104,
+                rows: 32
+            }
+        );
+        assert!(!relay.owns(&b.session).unwrap());
         relay.close(&b.session);
         relay.close(&a.session);
         let _ = before;

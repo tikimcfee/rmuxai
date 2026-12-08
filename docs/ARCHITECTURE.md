@@ -2762,7 +2762,7 @@ a `close` each), and removes the socket file if it is still the one it
 bound (its device and inode), so a second instance on the same path keeps
 its own. It speaks just enough of termd's protocol (g3d-wire's
 codec): `HELLO` → `WELCOME` with `features: ["raw", "link_state", "owner_meta", "writer_meta"]` when views can't type
-(no `key`, so a view sends none), `["raw", "key", "paste", "link_state", "take_if_vacant", "release", "transient_take", "viewport", "owner_meta", "writer_meta"]` when they can;
+(no `key`, so a view sends none), `["raw", "key", "paste", "link_state", "take_if_vacant", "release", "transient_take", "lease_recall", "viewport", "owner_meta", "writer_meta"]` when they can;
 one `subscribe` (`raw`; `watch`, or `attach`/`own` when views can type, with optional advisory `viewport` and, for `own`, `cols`/`rows`/`if_vacant`/`transient`/`lease`) →
 `open`, and the `REPLY` carries termd's handle, size, seq, and (when present)
 the namespace's `instance`, `generation`, `transient`, and `lease` with the role
@@ -2853,7 +2853,7 @@ entry point over the same `serve_mux_with` server function.
   the background closer off the reopen path so host flaps never leak sessions or
   delay `link live`.
 - *Handshake (g3d-termd PROTOCOL.md 1.9):* `HELLO` →
-  `WELCOME {proto: [1,9], daemon: "agent-screen-mux/<version>", instance: <32-hex random for the bridge's life>, generation: 1, features: ["raw","key","paste","mouse","view","link_state","mux","take_if_vacant","release","transient_take","viewport","owner_meta","writer_meta"], max_frame}`
+  `WELCOME {proto: [1,9], daemon: "agent-screen-mux/<version>", instance: <32-hex random for the bridge's life>, generation: 1, features: ["raw","key","paste","mouse","view","link_state","mux","take_if_vacant","release","transient_take","lease_recall","viewport","owner_meta","writer_meta"], max_frame}`
   (with `--read-only`: `["raw","view","link_state","mux","owner_meta","writer_meta"]`).
   There is no `ns` field. Clients check for `"mux"` and `"link_state"` before
   using the extensions below.
@@ -3000,14 +3000,18 @@ entry point over the same `serve_mux_with` server function.
   - `take`: `cols` and `rows` are both optional (both omitted takes at the
     current PTY size; both present must be `1..=4096`; one without the other is
     `bad_request`), `if_vacant` defaults to `false`, `transient` defaults to
-    `false`, and optional `lease` requires `transient: true` (matching
-    `PROTOCOL.md`). A stale `lease` gets no special error and follows termd's
-    normal rules (`owned` under `if_vacant: true` if owned; else a fresh
-    transient lease with a new token). On success, the reply always carries
-    `role: "own"`, `cols`, `rows`, `transient` (on 1.9), `generation`, and (when
-    transient) `lease` (a new token means no recall). When `if_vacant: true` is
-    refused, the reply carries `error: {code: "owned", message, owner?: {conn,
-    client, transient}}` (with `owner.client` sanitized).
+    `false`, optional `lease` requires `transient: true`, and optional
+    `recall: true` (feature `lease_recall`) requires both `transient: true` and
+    `lease` (matching `PROTOCOL.md`). Without `recall: true`, a stale `lease`
+    gets no special error and follows termd's normal rules (`owned` under
+    `if_vacant: true` if owned; else a fresh transient lease with a new token).
+    With `recall: true`, a stale or non-matching `lease` refuses with
+    `no_lease` without touching PTY size, ownership, or events. On success, the
+    reply always carries `role: "own"`, `cols`, `rows`, `transient` (on 1.9),
+    `generation`, and (when transient) `lease` (a new token means no recall).
+    When `if_vacant: true` is refused, the reply carries `error: {code:
+    "owned", message, owner?: {conn, client, transient}}` (with `owner.client`
+    sanitized).
   - `release`: optional `restore: {cols, rows}` (`1..=4096`); replies
     `{ok: true, role: "attach", cols, rows}` (or `not_owner`). On a non-live
     (reconnecting) `attach` handle, termd already restored the lease at EOF, so
@@ -3029,18 +3033,22 @@ entry point over the same `serve_mux_with` server function.
      latest transient `lease` token, `generation`, and size (updated on
      `resize`). When the handle reopens on the same brain `generation`, the mux
      synchronously flushes any pending close of its previous input session and
-     calls `take {if_vacant: true, transient: true, lease}` itself before going
-     live. On success, it emits `EVENT link live` followed atomically by
-     `EVENT role {role: "own"}` (then `REPAINT`); if refused (`owned` or other
+     calls `take {if_vacant: true, transient: true, lease, recall: true}` itself
+     before going live. On success — and after a defensive check that the
+     returned `lease` still equals the stored token and no `release` arrived
+     mid-flight (otherwise releasing at once and demoting) — it emits `EVENT
+     link live` followed atomically by `EVENT role {role: "own"}` (then
+     `REPAINT`); if refused (`no_lease`, `owned`, `unsupported`, or other
      non-flap error) or if `generation` changed, it drops the token and emits
      `EVENT role {role: "attach"}` (with `reason: "upgrade"` when `generation`
-     changed). A transient host flap mid-recall keeps the token for the next
-     reopen.
+     changed), leaving the terminal's size and owner untouched. A transient host
+     flap mid-recall keeps the token for the next reopen.
   2. *Across mux connections* (for example, an `agent bus run` restart drops
      the wall's socket connection): the `take` reply gives `lease` and
      `generation` to the wall, so after redialing `mux.sock` and resubscribing
      the wall passes that `lease` in its own `take {transient: true,
-     if_vacant: true, lease}` when the reopened generation matches.
+     if_vacant: true, lease}` (keeping termd's normal rules) when the reopened
+     generation matches.
 - *Remote metadata events:* `EVENT owner`, `EVENT writer`, and `EVENT role`
   (including additive `reason` such as `"upgrade"`, `"take"`, or `"release"`)
   pass through `check_event` / `rewrite_mux_frames` with schema validation and
@@ -3183,12 +3191,16 @@ as that `INPUT`'s bytes and type them; and a reply (or a late `error` event)
 that comes after its wait would be read as the next request's.
 
 **Take, release, viewport, and 1.8 fallback.** On `g3d-termd` 1.9 (detected from
-`WELCOME.features`: `take_if_vacant`, `transient_take`, `release`, `viewport`,
-`sync`):
+`WELCOME.features`: `take_if_vacant`, `transient_take`, `lease_recall`,
+`release`, `viewport`, `sync`):
 - `take` sends a single atomic `Op::Take {cols, rows, if_vacant, transient,
-  lease}` — retiring the racy 1.8 `list` + `take` check — and returns either
-  `Taken {cols, rows, transient, generation, lease}` or structured `Owned
-  {message, owner}` without touching the PTY size.
+  lease, recall}` — retiring the racy 1.8 `list` + `take` check — and returns
+  `Taken {cols, rows, transient, generation, lease}`, structured `Owned
+  {message, owner}`, or (when `recall: true` and no matching same-generation
+  `last_lease` exists) `no_lease` without touching PTY size, ownership, or
+  events. When `recall: true` is asked against a daemon lacking feature
+  `lease_recall`, the relay refuses with `unsupported` without sending a fresh
+  take.
 - `release` sends `Op::Release {restore}` in place (keeping the subscription
   open, restoring `pre_lease_size` or `restore`, and reinstating `prior_owner`),
   retiring 1.8's `vacate()` unsubscribe+resubscribe dance.

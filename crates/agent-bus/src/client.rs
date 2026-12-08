@@ -1717,9 +1717,10 @@ impl RpcClient {
         Ok(sz)
     }
 
-    /// 1.9 `input` `take` with explicit `if_vacant`, `transient`, and optional
-    /// same-generation `lease` recall token. Also sets legacy `force = !if_vacant`
-    /// so older serving hosts obey the displacement intent.
+    /// 1.9 `input` `take` with explicit `if_vacant`, `transient`, optional
+    /// same-generation `lease` recall token, and optional recall-only `recall`.
+    /// Also sets legacy `force = !if_vacant` so older serving hosts obey the
+    /// displacement intent.
     pub fn input_take_with(
         &self,
         ctx: &Context,
@@ -1736,6 +1737,7 @@ impl RpcClient {
             if_vacant: Some(opts.if_vacant),
             transient: Some(opts.transient),
             lease: opts.lease.unwrap_or_default(),
+            recall: opts.recall,
             ..Default::default()
         };
         let mut sz: InputSize = self.call(ctx, host, OP_INPUT, &req)?;

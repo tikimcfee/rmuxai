@@ -72,11 +72,11 @@ run" serves at <data dir>/bus/mux.sock. It shares one bus connection across
 many subscriptions on one socket (both agents and plain remote shells,
 addressed as <host>/<ns>/<terminal> or <name>@<host>), with a viewer liveliness
 token per client connection. It announces features "mux", "link_state",
-"take_if_vacant", "release", "transient_take", "viewport", "owner_meta" and
-"writer_meta", assigns unique bridge handles rewritten into frame headers,
-handles stream-0 "probe" and "list" plus per-handle INPUT, "key", "paste",
-"mouse", "take", "release", "resize", "viewport", "view" and "unsubscribe",
-recalls transient leases across same-generation reconnects, and drives
+"take_if_vacant", "release", "transient_take", "lease_recall", "viewport",
+"owner_meta" and "writer_meta", assigns unique bridge handles rewritten into
+frame headers, handles stream-0 "probe" and "list" plus per-handle INPUT, "key",
+"paste", "mouse", "take", "release", "resize", "viewport", "view" and
+"unsubscribe", recalls transient leases across same-generation reconnects, and
 connection state purely from bus Alive events and probes (emitting EVENT link
 live/reconnecting/lost/ended with no timers or retry pauses). It exits cleanly
 on SIGINT/SIGTERM/SIGHUP, removing its socket.
@@ -951,6 +951,7 @@ fn serve_view(sock: UnixStream, w: Writer, source: Arc<dyn Source>, typing: Opti
                 "take_if_vacant".into(),
                 "release".into(),
                 "transient_take".into(),
+                "lease_recall".into(),
                 "viewport".into(),
                 "owner_meta".into(),
                 "writer_meta".into(),
@@ -1053,7 +1054,7 @@ fn serve_view(sock: UnixStream, w: Writer, source: Arc<dyn Source>, typing: Opti
                         .get("if_vacant")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    match parse_take_args(&req, !t.force_take, true) {
+                    match parse_take_args(&req, !t.force_take, true, false) {
                         Ok(opts) => Some((opts, explicit_if_vacant)),
                         Err(e) => {
                             if reply_err(&w, id, "bad_request", &format!("subscribe: {e}")).is_err()
@@ -2689,6 +2690,7 @@ mod screen_test {
                 "take_if_vacant",
                 "release",
                 "transient_take",
+                "lease_recall",
                 "viewport",
                 "owner_meta",
                 "writer_meta"
@@ -2838,6 +2840,7 @@ mod screen_test {
                 "take_if_vacant",
                 "release",
                 "transient_take",
+                "lease_recall",
                 "viewport",
                 "owner_meta",
                 "writer_meta"

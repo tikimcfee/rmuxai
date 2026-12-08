@@ -30,7 +30,9 @@ use agent_bus::{
     RpcClient,
 };
 use agent_service::AgentService;
-use agent_termd::input::{NOT_OWNER, OWNED, Relay, Size, TakeOptions, TakeOutcome, UNSUPPORTED};
+use agent_termd::input::{
+    NO_LEASE, NOT_OWNER, OWNED, Relay, Size, TakeOptions, TakeOutcome, UNSUPPORTED,
+};
 use g3d_wire::frame::{self, ty};
 use serde_json::{Value, json};
 
@@ -297,6 +299,7 @@ impl InputSession for LocalSession {
                 if_vacant: opts.if_vacant,
                 transient: opts.transient,
                 lease: opts.lease,
+                recall: opts.recall,
             },
         )?;
         Ok(match outcome {
@@ -721,7 +724,7 @@ impl ViewInput {
             // Single-view defaults omitted `if_vacant` to `!force_take` and
             // omitted `transient` to `true` so legacy TermdView keeps
             // restore-on-close semantics.
-            "take" => match parse_take_args(body, !self.force_take, true) {
+            "take" => match parse_take_args(body, !self.force_take, true, true) {
                 Ok(opts) => self.push(w, Queued::Take { req, opts }),
                 Err(e) => bad(&format!("take: {e}")),
             },
@@ -1215,11 +1218,13 @@ pub(crate) fn parse_opt_dims_field(body: &Value, field: &str) -> Result<Option<I
 }
 
 /// Parses `take` (or `subscribe { role: "own" }`) options using caller-specific
-/// defaults for omitted `if_vacant` and `transient`.
+/// defaults for omitted `if_vacant` and `transient`. `allow_recall` enables
+/// 1.9's recall-only `recall: true` (valid on `take`, not `subscribe`).
 pub(crate) fn parse_take_args(
     body: &Value,
     default_if_vacant: bool,
     default_transient: bool,
+    allow_recall: bool,
 ) -> Result<InputTake, String> {
     let (cols, rows) = parse_opt_size(body)?;
     let if_vacant = match body.get("if_vacant").filter(|v| !v.is_null()) {
@@ -1252,12 +1257,26 @@ pub(crate) fn parse_take_args(
             Some(s.to_string())
         }
     };
+    let recall = if allow_recall {
+        match body.get("recall").filter(|v| !v.is_null()) {
+            None => false,
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| "recall must be a boolean".to_string())?,
+        }
+    } else {
+        false
+    };
+    if recall && (!transient || lease.is_none()) {
+        return Err("recall requires transient: true and lease".to_string());
+    }
     Ok(InputTake {
         cols,
         rows,
         if_vacant,
         transient,
         lease,
+        recall,
     })
 }
 
@@ -1324,6 +1343,8 @@ pub(crate) fn input_err_code(e: &anyhow::Error) -> &'static str {
         "owned"
     } else if msg.contains(NOT_OWNER) {
         "not_owner"
+    } else if msg.contains(NO_LEASE) {
+        "no_lease"
     } else if msg.contains(UNSUPPORTED) || msg.contains("unknown input action") {
         "unsupported"
     } else if msg.contains("too_large") {

@@ -171,6 +171,11 @@ pub struct TakeOptions {
     pub transient: bool,
     /// Same-generation recall token returned by an earlier transient lease.
     pub lease: Option<String>,
+    /// When true (1.9 feature `lease_recall`), re-grant only a matching
+    /// same-generation `last_lease` and otherwise refuse with [`NO_LEASE`]
+    /// without touching PTY size, ownership, or events. Requires
+    /// `transient: true` and `lease: Some(...)`.
+    pub recall: bool,
 }
 
 /// Result of a successful [`Relay::take_with`].
@@ -235,6 +240,10 @@ pub const NOT_OWNER: &str = "isn't the owner";
 
 /// What an op refused because the daemon lacks the required 1.9 feature says.
 pub const UNSUPPORTED: &str = "unsupported";
+
+/// What a recall-only `take` (`recall: true`) refused because no matching
+/// same-generation `last_lease` exists says (`g3d_wire::code::NO_LEASE`).
+pub const NO_LEASE: &str = code::NO_LEASE;
 
 /// How long termd may take to answer one of a session's requests.
 const REPLY_WAIT: Duration = Duration::from_secs(5);
@@ -505,6 +514,7 @@ impl Relay {
                 if_vacant: !force,
                 transient: true,
                 lease: None,
+                recall: false,
             },
         )? {
             TakeOutcome::Taken(t) => Ok(Size {
@@ -688,6 +698,7 @@ struct Features {
     take_if_vacant: bool,
     release: bool,
     transient_take: bool,
+    lease_recall: bool,
     viewport: bool,
     sync: bool,
 }
@@ -699,6 +710,7 @@ impl Features {
             take_if_vacant: has("take_if_vacant"),
             release: has("release"),
             transient_take: has("transient_take"),
+            lease_recall: has("lease_recall"),
             viewport: has("viewport"),
             sync: has("sync"),
         }
@@ -1413,7 +1425,13 @@ impl Session {
         if !opts.transient && opts.lease.is_some() {
             bail!("bad_request: lease requires transient: true");
         }
+        if opts.recall && (!opts.transient || opts.lease.is_none()) {
+            bail!("bad_request: recall requires transient: true and lease");
+        }
         self.live()?;
+        if opts.recall && !self.features.lease_recall {
+            bail!("{UNSUPPORTED}: termd daemon lacks feature \"lease_recall\"");
+        }
         // Resolve one-sided legacy sizes against current PTY size so termd 1.9
         // always receives either both sides or neither (take at current size).
         let (cols, rows) = match (opts.cols, opts.rows) {
@@ -1431,7 +1449,7 @@ impl Session {
                 if_vacant: opts.if_vacant.then_some(true),
                 transient: opts.transient.then_some(true),
                 lease: opts.lease,
-                recall: None,
+                recall: opts.recall.then_some(true),
             });
             return match self.request::<g3d_wire::TakeReply>(op) {
                 Ok(reply) => {
@@ -1825,6 +1843,7 @@ mod tests {
                 take_if_vacant: true,
                 release: true,
                 transient_take: true,
+                lease_recall: true,
                 viewport: true,
                 sync: true,
             },

@@ -939,6 +939,7 @@ impl Handler for RpcHandler {
             if_vacant,
             transient,
             lease,
+            recall: req.recall,
         };
         match self.inputs().take_with(&req.session, opts)? {
             agent_termd::input::TakeOutcome::Taken(t) => Ok(InputSize {
