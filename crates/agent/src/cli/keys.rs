@@ -146,7 +146,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     }
     check_session(ctx, session)?;
 
-    let termd = ctx.termd()?;
+    let termd = agent_termd::ops_as(ctx.termd()?, "rmuxai-auto/keys");
     termd.send_keys(session, &text)?;
     if !args.no_enter {
         termd.send_special_key(session, "Enter")?;
@@ -278,6 +278,7 @@ fn local_terminal_keys(
         agent_termd::Options {
             daemon_bin: cfg.termd_binary.clone(),
             attach_bin: cfg.g3d_binary.clone(),
+            client: "rmuxai-auto/keys".into(),
             ..Default::default()
         },
     )?;

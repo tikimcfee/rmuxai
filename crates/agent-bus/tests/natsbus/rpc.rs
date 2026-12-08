@@ -727,7 +727,8 @@ fn test_rpc_input_actions() {
         client.input_take(&ctx, "h1", "i1", 100, 30, true).unwrap(),
         InputSize {
             cols: 100,
-            rows: 30
+            rows: 30,
+            ..Default::default()
         }
     );
     assert_eq!(
@@ -741,7 +742,11 @@ fn test_rpc_input_actions() {
     );
     assert_eq!(
         client.input_resize(&ctx, "h1", "i1", 90, 20).unwrap(),
-        InputSize { cols: 90, rows: 20 }
+        InputSize {
+            cols: 90,
+            rows: 20,
+            ..Default::default()
+        }
     );
     assert_eq!(
         fake.last(),
@@ -753,7 +758,11 @@ fn test_rpc_input_actions() {
     );
     assert_eq!(
         client.input_release(&ctx, "h1", "i1").unwrap(),
-        InputSize { cols: 80, rows: 24 }
+        InputSize {
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        }
     );
     assert_eq!(
         fake.last(),
@@ -834,7 +843,166 @@ fn test_rpc_input_requests_checked() {
     assert!(err.to_string().contains("isn't a session id"), "{err}");
     let err = client.input_open(&ctx, &worker(), "lead").unwrap_err();
     assert!(err.to_string().contains("names no host"), "{err}");
+    // 1.9 request validation checks.
+    let err = client
+        .input_open_agent_with(
+            &ctx,
+            &worker(),
+            "",
+            "",
+            Some(agent_bus::InputDims { cols: 0, rows: 24 }),
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("viewport needs cols and rows"),
+        "{err}"
+    );
+    let err = client
+        .input_take_with(
+            &ctx,
+            "h1",
+            "i1",
+            agent_bus::InputTake {
+                cols: Some(80),
+                rows: Some(24),
+                if_vacant: false,
+                transient: false,
+                lease: Some("bad-durable-lease".into()),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("lease requires transient: true"),
+        "{err}"
+    );
+    let err = client
+        .input_take_with(
+            &ctx,
+            "h1",
+            "i1",
+            agent_bus::InputTake {
+                cols: Some(80),
+                rows: Some(24),
+                if_vacant: true,
+                transient: true,
+                lease: Some("bad\x1btoken".into()),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("isn't a valid recall token"),
+        "{err}"
+    );
+    let err = client
+        .input_release_with(
+            &ctx,
+            "h1",
+            "i1",
+            Some(agent_bus::InputDims {
+                cols: 5000,
+                rows: 24,
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("restore needs cols and rows"),
+        "{err}"
+    );
+    let err = client.input_viewport(&ctx, "h1", "i1", 0, 24).unwrap_err();
+    assert!(err.to_string().contains("needs cols and rows"), "{err}");
     assert_eq!(fake.last(), None);
+}
+
+// 1.9 additive input fields round-trip over the bus and sanitize hostile
+// strings on receipt (lease token, owned message, owner client).
+#[test]
+fn test_rpc_input_1_9_round_trip_and_sanitization() {
+    let Some((_bus, fake, client, _srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
+        return;
+    };
+    let ctx = Context::background();
+
+    let vp = Some(agent_bus::InputDims {
+        cols: 120,
+        rows: 36,
+    });
+    let _ = client
+        .input_open_agent_with(&ctx, &worker(), "lead@h2", "", vp)
+        .unwrap();
+    assert_eq!(
+        fake.last(),
+        Some(RecordedReq::Input(InputRequest {
+            action: INPUT_OPEN.into(),
+            agent: "worker".into(),
+            from: "lead@test".into(),
+            viewport: vp,
+            ..Default::default()
+        }))
+    );
+
+    // Structured `owned` refusal sanitizes `message` and `owner.client`.
+    let refused = client
+        .input_take_with(
+            &ctx,
+            "h1",
+            "i1",
+            agent_bus::InputTake {
+                cols: Some(100),
+                rows: Some(30),
+                if_vacant: true,
+                transient: true,
+                lease: None,
+            },
+        )
+        .unwrap();
+    let owned = refused.owned.expect("expected structured owned refusal");
+    assert!(!owned.message.contains('\x1b') && !owned.message.contains('\x07'));
+    let owner = owned.owner.expect("expected InputOwner");
+    assert_eq!(owner.conn, 9);
+    assert_eq!(owner.client, "rmuxai-input/laptop-2[31m");
+    assert!(owner.transient);
+
+    // Displacing transient take returns sanitized `lease`, `transient`, and `generation`.
+    let taken = client
+        .input_take_with(
+            &ctx,
+            "h1",
+            "i1",
+            agent_bus::InputTake {
+                cols: Some(100),
+                rows: Some(30),
+                if_vacant: false,
+                transient: true,
+                lease: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(taken.transient, Some(true));
+    assert_eq!(taken.generation, 3);
+    assert_eq!(taken.lease, "tok-1");
+    assert!(taken.owned.is_none());
+
+    // `release` with explicit `restore` and `viewport` round-trip.
+    let restore = Some(agent_bus::InputDims { cols: 88, rows: 28 });
+    let _ = client
+        .input_release_with(&ctx, "h1", "i1", restore)
+        .unwrap();
+    assert_eq!(
+        fake.last(),
+        Some(RecordedReq::Input(InputRequest {
+            restore,
+            ..input_req(INPUT_RELEASE)
+        }))
+    );
+    client.input_viewport(&ctx, "h1", "i1", 132, 42).unwrap();
+    assert_eq!(
+        fake.last(),
+        Some(RecordedReq::Input(InputRequest {
+            cols: 132,
+            rows: 42,
+            ..input_req(agent_bus::INPUT_VIEWPORT)
+        }))
+    );
 }
 
 // input has an in-flight budget of its own: screen nexts waiting don't keep

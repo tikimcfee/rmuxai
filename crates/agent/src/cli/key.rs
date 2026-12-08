@@ -41,6 +41,6 @@ pub fn def() -> Def {
 pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let (session, key) = (&args.args[0], &args.args[1]);
     check_session(ctx, session)?;
-    ctx.termd()?.send_special_key(session, key)?;
+    agent_termd::ops_as(ctx.termd()?, "rmuxai-auto/keys").send_special_key(session, key)?;
     ctx.write_out(&format!("Pressed {key} in session {session}.\n"))
 }

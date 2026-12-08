@@ -16,23 +16,27 @@ development and testing entry point over the same mux server that "agent bus
 run" serves at <data dir>/bus/mux.sock. It shares one bus connection across
 many subscriptions on one socket (both agents and plain remote shells,
 addressed as <host>/<ns>/<terminal> or <name>@<host>), with a viewer liveliness
-token per client connection. It announces features "mux" and "link_state",
-assigns unique bridge handles rewritten into frame headers, handles stream-0
-"probe" and "list" plus per-handle INPUT, "key", "paste", "mouse", "view" and
-"unsubscribe", and drives connection state purely from bus Alive events and
-probes (emitting EVENT link live/reconnecting/lost/ended with no timers or
-retry pauses). It exits cleanly on SIGINT/SIGTERM/SIGHUP, removing its socket.
+token per client connection. It announces features "mux", "link_state",
+"take_if_vacant", "release", "transient_take", "viewport", "owner_meta" and
+"writer_meta", assigns unique bridge handles rewritten into frame headers,
+handles stream-0 "probe" and "list" plus per-handle INPUT, "key", "paste",
+"mouse", "take", "release", "resize", "viewport", "view" and "unsubscribe",
+recalls transient leases across same-generation reconnects, and drives
+connection state purely from bus Alive events and probes (emitting EVENT link
+live/reconnecting/lost/ended with no timers or retry pauses). It exits cleanly
+on SIGINT/SIGTERM/SIGHUP, removing its socket.
 
 In single-view mode, a view that subscribes as "attach" types into the agent's
 terminal: its typed bytes (INPUT), and its "key" and "paste" requests go there
 in order through an input session of its own. A view's "take" (or subscribe as
 "own") makes it the terminal's owner so its "resize" sets the size (refused
-while someone else owns it unless --force-take); the previous size returns when
-the view closes or after 15 minutes idle. Typing needs that host to serve
-"input" (its --remote-ops); without it, or with --read-only, the view is
-read-only. Permission prompts are answered with "agent approve" and "agent
-deny"; a message goes with "agent send". It never writes the terminal to this
-stdout: use "agent capture" or "agent attach" here.
+while someone else owns it unless --force-take or explicit if_vacant: false);
+"release" lets go in place, and a transient lease restores the previous size
+when the view releases or closes. Typing needs that host to serve "input" (its
+--remote-ops); without it, or with --read-only, the view is read-only.
+Permission prompts are answered with "agent approve" and "agent deny"; a
+message goes with "agent send". It never writes the terminal to this stdout:
+use "agent capture" or "agent attach" here.
 
 The socket's directory must be yours and closed to group and others (mode
 0700), and only your own processes may connect, at most 32 connections at once.

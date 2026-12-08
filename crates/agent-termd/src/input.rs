@@ -39,11 +39,14 @@ use std::time::{Duration, Instant, SystemTime};
 
 use agent_base::gostd::strconv::quote;
 use anyhow::{Result, anyhow, bail};
+pub use g3d_wire::OwnerInfo;
 use g3d_wire::frame::{Frame, ty};
 use g3d_wire::{Event, Op, Role, code};
 
 use crate::screen::{may_pass, random_id};
-use crate::wire::{dial_namespace_for, is_not_running, is_wire_code};
+use crate::wire::{
+    dial_namespace_as, format_client, is_not_running, is_wire_code, sanitize_client,
+};
 
 /// A relay's bounds. The bus's are `agent_bus`'s `MAX_INPUT_SESSIONS`,
 /// `INPUT_IDLE` and `MAX_INPUT_BATCH`, which [`Limits::default`] matches.
@@ -118,6 +121,10 @@ pub struct Opened {
 /// so nothing was this time (for the last `seq`, the answer is that batch's).
 /// `owner`: whether the session owns the terminal after it (someone else's
 /// take ends that; a take whose answer was lost may have begun it).
+/// `generation`: termd's brain generation after the batch (0 if absent).
+/// `role_reason`: additive `reason` from the most recent `EVENT role`
+/// transition seen on this session (`"upgrade"`, `"take"`, `"release"`, etc.),
+/// sanitized.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Sent {
     pub seq: u64,
@@ -125,6 +132,8 @@ pub struct Sent {
     pub duplicate: bool,
     pub failed: Option<Failed>,
     pub owner: bool,
+    pub generation: u64,
+    pub role_reason: Option<String>,
 }
 
 /// The item of a batch that wasn't applied: its index, and termd's error
@@ -142,6 +151,52 @@ pub struct Failed {
 pub struct Size {
     pub cols: u16,
     pub rows: u16,
+}
+
+/// Parameters for [`Relay::take_with`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TakeOptions {
+    pub cols: Option<u16>,
+    pub rows: Option<u16>,
+    /// When true, refuse with [`TakeOutcome::Owned`] without resizing if
+    /// another connection owns the terminal.
+    pub if_vacant: bool,
+    /// When true, take a timerless transient lease instead of durable ownership.
+    pub transient: bool,
+    /// Same-generation recall token returned by an earlier transient lease.
+    pub lease: Option<String>,
+}
+
+/// Result of a successful [`Relay::take_with`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Taken {
+    pub cols: u16,
+    pub rows: u16,
+    /// Whether ownership is a transient lease (`Some(...)` on 1.9; `None` on 1.8).
+    pub transient: Option<bool>,
+    /// Brain generation from termd's reply or `WELCOME` (0 if absent).
+    pub generation: u64,
+    /// Recall token returned by termd when `transient` is true.
+    pub lease: Option<String>,
+}
+
+/// Outcome of [`Relay::take_with`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TakeOutcome {
+    Taken(Taken),
+    /// Refused because `if_vacant` was true and another connection owns the terminal.
+    Owned {
+        message: String,
+        owner: Option<OwnerInfo>,
+    },
+}
+
+/// Result of [`Relay::resize_with`] or [`Relay::release_with`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sized {
+    pub cols: u16,
+    pub rows: u16,
+    pub generation: u64,
 }
 
 /// Who opened a session, for whom: what the relay's hook is told when it
@@ -169,8 +224,11 @@ pub type CloseHook = Box<dyn Fn(&Closed<'_>) + Send + Sync>;
 /// elsewhere can tell it from other failures.
 pub const OWNED: &str = "already has an owner";
 
-/// What a resize refused because the session doesn't own the terminal says.
+/// What a resize or release refused because the session doesn't own the terminal says.
 pub const NOT_OWNER: &str = "isn't the owner";
+
+/// What an op refused because the daemon lacks the required 1.9 feature says.
+pub const UNSUPPORTED: &str = "unsupported";
 
 /// How long termd may take to answer one of a session's requests.
 const REPLY_WAIT: Duration = Duration::from_secs(5);
@@ -279,21 +337,57 @@ impl Relay {
     /// connection of its own, subscribed `attach`, `mode: "none"`. Subject to
     /// the idle reaper (for callers without a viewer liveliness token).
     pub fn open(&self, ns: &str, id: &str, label: Label) -> Result<Opened> {
-        self.open_with_idle(ns, id, label, true)
+        self.open_for(ns, id, label, "")
+    }
+
+    /// [`Relay::open`] identifying the viewer's device in `HELLO.client` as
+    /// `rmuxai-input/<device>`.
+    pub fn open_for(&self, ns: &str, id: &str, label: Label, device: &str) -> Result<Opened> {
+        self.open_with_options(ns, id, label, device, None, true)
     }
 
     /// Starts a session as [`Relay::open`] does, but exempt from the idle
     /// reaper because the caller's liveliness token controls its lifetime.
     pub fn open_watched(&self, ns: &str, id: &str, label: Label) -> Result<Opened> {
-        self.open_with_idle(ns, id, label, false)
+        self.open_watched_for(ns, id, label, "")
     }
 
-    fn open_with_idle(&self, ns: &str, id: &str, label: Label, idle_reap: bool) -> Result<Opened> {
+    /// [`Relay::open_watched`] identifying the viewer's device in
+    /// `HELLO.client` as `rmuxai-input/<device>`.
+    pub fn open_watched_for(
+        &self,
+        ns: &str,
+        id: &str,
+        label: Label,
+        device: &str,
+    ) -> Result<Opened> {
+        self.open_with_options(ns, id, label, device, None, false)
+    }
+
+    /// Starts a session with explicit device, optional initial advisory
+    /// viewport (sent on 1.9 `subscribe` when supported), and idle-reap flag.
+    pub fn open_with_options(
+        &self,
+        ns: &str,
+        id: &str,
+        label: Label,
+        device: &str,
+        viewport: Option<Size>,
+        idle_reap: bool,
+    ) -> Result<Opened> {
         if self.len() >= self.inner.limits.max_sessions {
             return Err(self.full());
         }
         let sid = random_id()?;
-        let sess = Session::open(ns, id, &sid, Arc::clone(&self.inner.owners))?;
+        let client = format_client("rmuxai-input", device);
+        let sess = Session::open(
+            ns,
+            id,
+            &sid,
+            client,
+            viewport,
+            Arc::clone(&self.inner.owners),
+        )?;
         let opened = Opened {
             session: sid,
             handle: sess.handle,
@@ -388,8 +482,8 @@ impl Relay {
     }
 
     /// Makes the session the terminal's owner, resized to `cols`x`rows` if
-    /// given. Refused when another subscriber owns it, unless `force`. The
-    /// size before is put back when the session lets go.
+    /// given. Refused when another subscriber owns it, unless `force`. Legacy
+    /// transient helper; new callers should use [`Relay::take_with`].
     pub fn take(
         &self,
         session: &str,
@@ -397,18 +491,71 @@ impl Relay {
         rows: Option<u16>,
         force: bool,
     ) -> Result<Size> {
-        self.with(session, |s| s.take(cols, rows, force))
+        match self.take_with(
+            session,
+            TakeOptions {
+                cols,
+                rows,
+                if_vacant: !force,
+                transient: true,
+                lease: None,
+            },
+        )? {
+            TakeOutcome::Taken(t) => Ok(Size {
+                cols: t.cols,
+                rows: t.rows,
+            }),
+            TakeOutcome::Owned { message, .. } => {
+                if message.contains(OWNED) {
+                    bail!("{message}");
+                }
+                bail!("{OWNED}: {message}");
+            }
+        }
+    }
+
+    /// Takes ownership (durable or transient lease, optionally `if_vacant` or
+    /// with a same-generation `lease` recall token). Uses 1.9 `take` directly
+    /// when termd advertises `take_if_vacant` + `transient_take`, falling back
+    /// to 1.8 `list` + `take` otherwise.
+    pub fn take_with(&self, session: &str, opts: TakeOptions) -> Result<TakeOutcome> {
+        self.with(session, |s| s.take(opts))
     }
 
     /// Resizes the terminal: only for a session that owns it.
     pub fn resize(&self, session: &str, cols: u16, rows: u16) -> Result<Size> {
+        let r = self.resize_with(session, cols, rows)?;
+        Ok(Size {
+            cols: r.cols,
+            rows: r.rows,
+        })
+    }
+
+    /// Resizes the terminal, returning its size and brain generation.
+    pub fn resize_with(&self, session: &str, cols: u16, rows: u16) -> Result<Sized> {
         self.with(session, |s| s.resize(cols, rows))
     }
 
-    /// Lets go of the terminal: puts its size back and leaves it without an
-    /// owner, if the session still owns it. Returns the size after.
+    /// Lets go of the terminal: puts its size back (for a transient lease) and
+    /// leaves it without an owner (or reinstates `prior_owner` on 1.9).
     pub fn release(&self, session: &str) -> Result<Size> {
-        self.with(session, |s| s.release())
+        let r = self.release_with(session, None)?;
+        Ok(Size {
+            cols: r.cols,
+            rows: r.rows,
+        })
+    }
+
+    /// Releases ownership in place (1.9 `release` op, or 1.8 resize + vacate),
+    /// with an optional explicit `restore` size.
+    pub fn release_with(&self, session: &str, restore: Option<Size>) -> Result<Sized> {
+        self.with(session, |s| s.release(restore))
+    }
+
+    /// Records the viewer's advisory viewport dimensions on 1.9 (refused with
+    /// [`UNSUPPORTED`] on 1.8 daemons lacking feature `viewport`).
+    pub fn viewport(&self, session: &str, cols: u16, rows: u16) -> Result<()> {
+        self.with(session, |s| s.viewport(cols, rows))
     }
 
     /// Whether the session owns its terminal.
@@ -529,14 +676,60 @@ fn reap(weak: Weak<Inner>, stop: Arc<(Mutex<bool>, Condvar)>, every: Duration) {
     }
 }
 
+/// Protocol 1.9 features advertised in termd's `WELCOME.features`.
+#[derive(Clone, Copy, Debug, Default)]
+struct Features {
+    take_if_vacant: bool,
+    release: bool,
+    transient_take: bool,
+    viewport: bool,
+    sync: bool,
+}
+
+impl Features {
+    fn from_welcome(w: &g3d_wire::Welcome) -> Self {
+        let has = |name: &str| w.features.iter().any(|f| f == name);
+        Self {
+            take_if_vacant: has("take_if_vacant"),
+            release: has("release"),
+            transient_take: has("transient_take"),
+            viewport: has("viewport"),
+            sync: has("sync"),
+        }
+    }
+
+    fn has_1_9_take(self) -> bool {
+        self.take_if_vacant && self.transient_take
+    }
+}
+
+/// How this session owns its terminal, when it does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ownership {
+    /// 1.9 durable ownership (termd keeps size on disconnect; never restore on close).
+    Durable,
+    /// 1.9 timerless transient lease (termd restores `pre_lease_size` and
+    /// reinstates `prior_owner` on `release`, `unsubscribe`, EOF, or upgrade cut).
+    Transient,
+    /// 1.8 emulated ownership (the relay tracks `before` and restores on
+    /// release/close when `restore_on_close` is true).
+    Legacy {
+        before: Size,
+        restore_on_close: bool,
+    },
+}
+
 /// One session's subscription.
 struct Session {
     ns: String,
     id: String,
+    /// `HELLO.client` name (`rmuxai-input/<device>`), reused across reconnects.
+    client: String,
     /// The session's own id, as the relay's owners know it.
     sid: String,
     owners: Owners,
     conn: Option<g3d::Client>,
+    features: Features,
     /// The namespace's identity when the session opened (PROTOCOL.md
     /// "Restarts": the same instance means the same terminals).
     instance: Option<String>,
@@ -545,10 +738,21 @@ struct Session {
     handle: u32,
     /// The terminal's size as last heard.
     size: Size,
+    /// Last advisory viewport set on this session, re-sent on reconnect if supported.
+    viewport: Option<Size>,
     last_seq: Option<u64>,
     last_sent: Option<Sent>,
-    /// While the session owns the terminal: the size to put back.
-    owned: Option<Size>,
+    /// Current ownership state.
+    owned: Option<Ownership>,
+    /// True after a 1.9 durable owner was demoted (it may be reinstated when a
+    /// transient lessee releases or disconnects, so `settle` flushes role events).
+    may_be_reinstated: bool,
+    /// Additive `reason` from the latest `EVENT role` transition (sanitized).
+    role_reason: Option<String>,
+    /// Generation at which an active 1.9 transient lease was acquired (0 if none),
+    /// so an upgrade cut on daemons predating `EVENT role.reason` still reports
+    /// `reason: "upgrade"` when `resubscribe` observes the generation bump.
+    transient_gen: u64,
     /// Why the connection went, when it went: the next use subscribes again.
     lost: Option<String>,
     /// Why the session can't go on (its terminal closed): it closes.
@@ -574,6 +778,11 @@ struct Written {
 enum Fail {
     /// The connection is gone (or termd restarts): subscribe again later.
     Lost(String),
+    /// 1.9 `take` with `if_vacant: true` refused because another connection owns it.
+    Owned {
+        message: String,
+        owner: Option<OwnerInfo>,
+    },
     /// termd refused: its code and message.
     Refused(String, String),
     /// No reply in time, or a write that didn't finish in time. Either way
@@ -600,19 +809,33 @@ fn classify(e: g3d::ClientError) -> Fail {
         {
             Fail::Lost(format!("termd: {we}"))
         }
+        g3d::ClientError::Wire(we) if we.code == code::OWNED => Fail::Owned {
+            message: we.message,
+            owner: we.owner,
+        },
         g3d::ClientError::Wire(we) => Fail::Refused(we.code, we.message),
         g3d::ClientError::Protocol(m) => Fail::Lost(format!("termd: protocol: {m}")),
     }
 }
 
 impl Session {
-    fn open(ns: &str, id: &str, sid: &str, owners: Owners) -> Result<Session> {
-        let (conn, reply) = attach(ns, id, REPLY_WAIT)?;
+    fn open(
+        ns: &str,
+        id: &str,
+        sid: &str,
+        client: String,
+        viewport: Option<Size>,
+        owners: Owners,
+    ) -> Result<Session> {
+        let (conn, reply) = attach(ns, id, &client, viewport, REPLY_WAIT)?;
+        let features = Features::from_welcome(&conn.welcome);
         Ok(Session {
             ns: ns.to_owned(),
             id: id.to_owned(),
+            client,
             sid: sid.to_owned(),
             owners,
+            features,
             instance: conn.welcome.instance.clone(),
             generation: conn.welcome.generation.unwrap_or(0),
             conn: Some(conn),
@@ -621,17 +844,22 @@ impl Session {
                 cols: reply.cols,
                 rows: reply.rows,
             },
+            viewport,
             last_seq: None,
             last_sent: None,
             owned: None,
+            may_be_reinstated: false,
+            role_reason: None,
+            transient_gen: 0,
             lost: None,
             gone: None,
         })
     }
 
-    /// Reads what termd sent meanwhile (events: a role taken away, a size,
-    /// the terminal closing), without waiting; a connection found gone is
-    /// noted, for [`Session::live`] to subscribe again.
+    /// Reads what termd sent meanwhile (events: a role taken away or
+    /// reinstated, a size, the terminal closing), without waiting; a
+    /// connection found gone is noted, for [`Session::live`] to subscribe
+    /// again.
     fn drain(&mut self) {
         let Some(conn) = self.conn.as_mut() else {
             return;
@@ -651,6 +879,9 @@ impl Session {
                     match classify(e) {
                         Fail::Timeout => {}
                         Fail::Lost(why) => lost = Some(why),
+                        Fail::Owned { message, .. } => {
+                            lost = Some(format!("termd: owned: {message}"))
+                        }
                         Fail::Refused(c, m) => lost = Some(format!("termd: {c}: {m}")),
                     }
                     break;
@@ -666,30 +897,57 @@ impl Session {
     }
 
     /// [`Session::drain`], after a round trip when the session owns the
-    /// terminal, so what it says about owning orders after anything its
-    /// caller saw before asking. termd tells a displaced owner with a `role`
-    /// event, queued on the owner's connection before termd answers the take
-    /// (or own subscribe) on the taker's: the taker can have its answer while
-    /// the event isn't in this socket yet, and a drain alone would miss it.
-    /// termd writes a connection's frames in the order it queued them, so a
-    /// `ping`'s reply comes after the event. A failed ping drops the
-    /// connection, as any request's failure does (the next use subscribes
-    /// again).
+    /// terminal (or was a durable owner that may have been reinstated), so
+    /// what it says about owning orders after anything its caller saw before
+    /// asking. termd writes a connection's frames in the order it queued them,
+    /// so a `ping`'s reply comes after any queued `role` event.
     fn settle(&mut self) {
         self.drain();
-        if self.owned.is_some() && self.conn.is_some() {
+        if (self.owned.is_some() || self.may_be_reinstated) && self.conn.is_some() {
             let _ = self.request::<g3d_wire::Empty>(Op::Ping);
             self.drain();
         }
     }
 
-    /// Follows an event: a role taken away, a new size, the terminal gone.
+    /// Follows an event: a role taken away or reinstated, a new size, the
+    /// terminal gone.
     fn note(&mut self, f: &Frame) {
         if f.ty != ty::EVENT || f.stream != self.handle {
             return;
         }
+        // Parse `role` from JSON directly so the additive `reason` field
+        // (e.g. `"upgrade"`, `"take"`, `"release"`) is preserved regardless of
+        // whether the pinned `g3d-wire::Event::Role` carries it yet.
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&f.payload)
+            && v.get("ev").and_then(|e| e.as_str()) == Some("role")
+            && let Some(role) = v.get("role").and_then(|r| r.as_str())
+        {
+            let reason = v
+                .get("reason")
+                .and_then(|r| r.as_str())
+                .map(sanitize_client)
+                .filter(|s| !s.is_empty());
+            if role == "own" {
+                self.may_be_reinstated = false;
+                if self.owned.is_none() {
+                    self.owned = Some(Ownership::Durable);
+                }
+                self.role_reason = reason;
+            } else {
+                // `role: "attach"` with `reason: "upgrade"` marks a transient
+                // lease ending at an engine restart: same path as a generation
+                // change (disown outright, never reinstate or reuse the lease).
+                let is_upgrade = reason.as_deref() == Some("upgrade");
+                let was_durable = matches!(self.owned, Some(Ownership::Durable));
+                self.disown();
+                if was_durable && !is_upgrade {
+                    self.may_be_reinstated = true;
+                }
+                self.role_reason = reason;
+            }
+            return;
+        }
         match serde_json::from_slice::<Event>(&f.payload) {
-            Ok(Event::Role { role }) if role != Role::Own => self.disown(),
             Ok(Event::Size { cols, rows, .. }) => self.size = Size { cols, rows },
             Ok(Event::Closed) => {
                 self.gone = Some(format!("terminal {} closed", quote(&self.id)));
@@ -712,7 +970,7 @@ impl Session {
                 "termd didn't answer in {}s, so the connection was dropped",
                 REPLY_WAIT.as_secs()
             )),
-            Fail::Refused(..) => {}
+            Fail::Owned { .. } | Fail::Refused(..) => {}
         }
         f
     }
@@ -721,24 +979,37 @@ impl Session {
         (self.ns.clone(), self.id.clone())
     }
 
-    /// The session owns the terminal now, and puts `before` back when it
-    /// lets go.
-    fn own(&mut self, before: Size) {
-        self.owned = Some(before);
-        self.owners
-            .lock()
-            .unwrap()
-            .insert(self.key(), (self.sid.clone(), before));
+    /// 1.8 legacy ownership tracking: records `before` in `self.owners` when
+    /// `restore_on_close` is true so chained forced takes restore the first size.
+    fn own_legacy(&mut self, before: Size, restore_on_close: bool) {
+        self.may_be_reinstated = false;
+        self.owned = Some(Ownership::Legacy {
+            before,
+            restore_on_close,
+        });
+        if restore_on_close {
+            self.owners
+                .lock()
+                .unwrap()
+                .insert(self.key(), (self.sid.clone(), before));
+        } else {
+            self.remove_owner_entry();
+        }
     }
 
-    /// The session no longer owns the terminal.
-    fn disown(&mut self) {
-        self.owned = None;
+    fn remove_owner_entry(&self) {
         let mut owners = self.owners.lock().unwrap();
         let key = self.key();
         if owners.get(&key).is_some_and(|(sid, _)| *sid == self.sid) {
             owners.remove(&key);
         }
+    }
+
+    /// The session no longer owns the terminal.
+    fn disown(&mut self) {
+        self.owned = None;
+        self.may_be_reinstated = false;
+        self.remove_owner_entry();
     }
 
     /// Makes sure the session has a live subscription: what termd sent is
@@ -760,9 +1031,11 @@ impl Session {
 
     /// Subscribes again after termd dropped the connection, as PROTOCOL.md
     /// "Restarts" says: by id, in the same namespace instance, for the same
-    /// handle. A take in force when it dropped is taken again only if the
-    /// terminal is still as the session left it (no owner, its size): else
-    /// someone else has it, and the session doesn't own it any more.
+    /// handle. On 1.9, ownership (durable or transient) is cleared rather than
+    /// guessed with `retake()` — a transient lease from before an engine
+    /// restart was already restored and dropped at the cut, and the relay
+    /// never caches or reuses lease tokens. On 1.8, keeps the legacy
+    /// `retake()` heuristic.
     fn resubscribe(&mut self) -> Result<()> {
         let why = self
             .lost
@@ -771,7 +1044,7 @@ impl Session {
         let until = Instant::now() + RESUBSCRIBE_WINDOW;
         let mut delay = Duration::from_millis(50);
         loop {
-            let err = match attach(&self.ns, &self.id, REPLY_WAIT) {
+            let err = match attach(&self.ns, &self.id, &self.client, self.viewport, REPLY_WAIT) {
                 Ok((conn, reply)) => {
                     if self.instance.is_some() && conn.welcome.instance != self.instance {
                         self.gone = Some(format!(
@@ -790,15 +1063,35 @@ impl Session {
                         ));
                         bail!("{}", self.gone.as_deref().unwrap_or_default());
                     }
+                    self.features = Features::from_welcome(&conn.welcome);
+                    let prev_gen = self.generation;
                     self.generation = conn.welcome.generation.unwrap_or(self.generation);
+                    let gen_changed =
+                        prev_gen > 0 && self.generation > 0 && self.generation != prev_gen;
                     self.conn = Some(conn);
                     let was = self.size;
                     self.size = Size {
                         cols: reply.cols,
                         rows: reply.rows,
                     };
-                    if self.owned.is_some() {
-                        self.retake(was);
+                    if self.features.has_1_9_take() {
+                        // 1.9 retires the `retake()` heuristic: transient leases
+                        // are restored and dropped at the upgrade cut (or EOF),
+                        // and durable ownership is vacant until explicitly
+                        // taken again. Never reuse an old lease token.
+                        if gen_changed
+                            && (matches!(self.owned, Some(Ownership::Transient))
+                                || (self.transient_gen > 0 && self.transient_gen == prev_gen))
+                            && self.role_reason.is_none()
+                        {
+                            self.role_reason = Some("upgrade".to_string());
+                        }
+                        self.transient_gen = 0;
+                        self.disown();
+                    } else if matches!(self.owned, Some(Ownership::Legacy { .. })) {
+                        self.retake_18(was);
+                    } else {
+                        self.disown();
                     }
                     return Ok(());
                 }
@@ -830,14 +1123,15 @@ impl Session {
         }
     }
 
-    /// After a new subscription: takes the terminal back if nobody owns it
-    /// and its size is the one the session left (`was`); else lets the take
-    /// go, without putting a size back (it isn't the session's any more).
-    /// When the take back fails, one take at the size from before the
-    /// session's take puts that back, and the terminal is left without an
-    /// owner.
-    fn retake(&mut self, was: Size) {
-        let Some(before) = self.owned else {
+    /// 1.8 fallback only: after a new subscription, takes the terminal back if
+    /// nobody owns it and its size is the one the session left (`was`); else
+    /// lets the take go, without putting a size back.
+    fn retake_18(&mut self, was: Size) {
+        let Some(Ownership::Legacy {
+            before,
+            restore_on_close,
+        }) = self.owned
+        else {
             return;
         };
         let ours = self.info().is_ok_and(|t| {
@@ -851,15 +1145,19 @@ impl Session {
             self.disown();
             return;
         }
-        let back = Op::Take(take_op(self.handle, None, None));
+        let back = Op::Take(take_op_18(self.handle, None, None));
         if self.request::<serde_json::Value>(back).is_ok() {
             return;
         }
         self.disown();
-        if self.conn.is_none() {
+        if !restore_on_close || self.conn.is_none() {
             return;
         }
-        let restore = Op::Take(take_op(self.handle, Some(before.cols), Some(before.rows)));
+        let restore = Op::Take(take_op_18(
+            self.handle,
+            Some(before.cols),
+            Some(before.rows),
+        ));
         if self.request::<serde_json::Value>(restore).is_ok() {
             self.size = before;
             let _ = self.vacate();
@@ -878,7 +1176,7 @@ impl Session {
         res.map_err(|e| self.failed(classify(e)))
     }
 
-    /// The terminal as termd's `list` shows it.
+    /// The terminal as termd's `list` shows it (1.8 fallback).
     fn info(&mut self) -> Result<g3d_wire::TermInfo> {
         let list: g3d_wire::ListReply = self.request(Op::List).map_err(|f| fail_err("list", f))?;
         list.terminals
@@ -893,12 +1191,14 @@ impl Session {
         {
             self.settle();
             let owner = self.owned.is_some();
+            let generation = self.generation;
             if seq == last
                 && let Some(s) = &self.last_sent
             {
                 return Ok(Sent {
                     duplicate: true,
                     owner,
+                    generation,
                     ..s.clone()
                 });
             }
@@ -906,6 +1206,7 @@ impl Session {
                 seq,
                 duplicate: true,
                 owner,
+                generation,
                 ..Default::default()
             });
         }
@@ -927,9 +1228,14 @@ impl Session {
                 }
             }
         }
-        // What termd said meanwhile: a take that ended, say.
+        // What termd said meanwhile: a take that ended or was reinstated, say.
         self.drain();
         sent.owner = self.owned.is_some();
+        if !sent.owner {
+            self.transient_gen = 0;
+        }
+        sent.generation = self.generation;
+        sent.role_reason = self.role_reason.take();
         self.last_seq = Some(seq);
         self.last_sent = Some(sent.clone());
         Ok(sent)
@@ -946,6 +1252,7 @@ impl Session {
                     "termd dropped the input connection ({why}): this may not have reached the program, and isn't sent again"
                 ),
             ),
+            Fail::Owned { message, .. } => (code::OWNED.to_string(), message),
             Fail::Refused(c, m) => (c, m),
             Fail::Timeout => (
                 "timeout".to_string(),
@@ -987,28 +1294,33 @@ impl Session {
         }
     }
 
-    /// Writes `bytes` as `INPUT`, then waits on a barrier request for what
-    /// termd made of them: an `error` event for the handle before the
-    /// barrier's reply is the `INPUT`'s refusal.
+    /// Writes `bytes` as `INPUT`, then waits on a barrier request (`Op::Sync`
+    /// on 1.9; `Op::Repaint` fallback on 1.8) for what termd made of them: an
+    /// `error` event for the handle before the barrier's reply is the
+    /// `INPUT`'s refusal.
     fn input(&mut self, bytes: &[u8]) -> Result<u64, Fail> {
         if bytes.is_empty() {
             return Ok(0);
         }
         let handle = self.handle;
+        let use_sync = self.features.sync;
         let Some(conn) = self.conn.as_mut() else {
             return Err(Fail::Lost(
                 self.lost.clone().unwrap_or_else(|| "no connection".into()),
             ));
         };
+        let barrier_op = if use_sync {
+            Op::Sync(g3d_wire::HandleOnly { handle })
+        } else {
+            Op::Repaint(g3d_wire::RepaintOp {
+                handle,
+                history_rows: None,
+            })
+        };
         let barrier = conn
             .input(handle, bytes)
             .map_err(g3d::ClientError::Io)
-            .and_then(|()| {
-                conn.send_request(Op::Repaint(g3d_wire::RepaintOp {
-                    handle,
-                    history_rows: None,
-                }))
-            });
+            .and_then(|()| conn.send_request(barrier_op));
         let req = match barrier {
             Ok(r) => r,
             Err(e) => return Err(self.failed(classify(e))),
@@ -1033,15 +1345,28 @@ impl Session {
                     if reply["req"].as_u64() != Some(req) {
                         continue;
                     }
-                    let code = reply["error"]["code"].as_str().unwrap_or_default();
-                    // The barrier itself is refused (an input-only
-                    // subscription has no screen to repaint); what matters is
-                    // that the subscription is still there.
-                    if refused.is_none()
-                        && [code::NO_TERMINAL, code::NOT_SUBSCRIBED].contains(&code)
+                    let ok = reply["ok"].as_bool().unwrap_or(false);
+                    let err_code = reply["error"]["code"].as_str().unwrap_or_default();
+                    if use_sync {
+                        if !ok && refused.is_none() {
+                            let message = reply["error"]["message"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_string();
+                            let c = if err_code.is_empty() {
+                                "bad_request".to_string()
+                            } else {
+                                err_code.to_string()
+                            };
+                            refused = Some((c, message));
+                        }
+                    } else if refused.is_none()
+                        && [code::NO_TERMINAL, code::NOT_SUBSCRIBED].contains(&err_code)
                     {
+                        // 1.8 Repaint barrier is refused harmlessly on mode:"none";
+                        // only NO_TERMINAL / NOT_SUBSCRIBED means the sub is gone.
                         let message = reply["error"]["message"].as_str().unwrap_or_default();
-                        refused = Some((code.to_string(), message.to_string()));
+                        refused = Some((err_code.to_string(), message.to_string()));
                     }
                     break Ok(());
                 }
@@ -1073,31 +1398,95 @@ impl Session {
         }
     }
 
-    fn take(&mut self, cols: Option<u16>, rows: Option<u16>, force: bool) -> Result<Size> {
+    fn take(&mut self, opts: TakeOptions) -> Result<TakeOutcome> {
+        if !opts.transient && opts.lease.is_some() {
+            bail!("bad_request: lease requires transient: true");
+        }
         self.live()?;
-        if self.owned.is_some() {
-            // Already the owner: a take with a size resizes.
-            if cols.is_some() || rows.is_some() {
-                let size = Size {
-                    cols: cols.unwrap_or(self.size.cols),
-                    rows: rows.unwrap_or(self.size.rows),
-                };
-                return self.resize(size.cols, size.rows);
+        // Resolve one-sided legacy sizes against current PTY size so termd 1.9
+        // always receives either both sides or neither (take at current size).
+        let (cols, rows) = match (opts.cols, opts.rows) {
+            (Some(c), Some(r)) => (Some(c), Some(r)),
+            (None, None) => (None, None),
+            (Some(c), None) => (Some(c), Some(self.size.rows)),
+            (None, Some(r)) => (Some(self.size.cols), Some(r)),
+        };
+
+        if self.features.has_1_9_take() {
+            let op = Op::Take(g3d_wire::Take {
+                handle: self.handle,
+                cols,
+                rows,
+                if_vacant: opts.if_vacant.then_some(true),
+                transient: opts.transient.then_some(true),
+                lease: opts.lease,
+            });
+            return match self.request::<g3d_wire::TakeReply>(op) {
+                Ok(reply) => {
+                    self.size = Size {
+                        cols: reply.cols.or(cols).unwrap_or(self.size.cols),
+                        rows: reply.rows.or(rows).unwrap_or(self.size.rows),
+                    };
+                    let is_transient = reply.transient.unwrap_or(opts.transient);
+                    self.may_be_reinstated = false;
+                    self.role_reason = None;
+                    self.owned = Some(if is_transient {
+                        Ownership::Transient
+                    } else {
+                        Ownership::Durable
+                    });
+                    self.remove_owner_entry();
+                    if let Some(g) = reply.generation {
+                        self.generation = g;
+                    }
+                    self.transient_gen = if is_transient { self.generation } else { 0 };
+                    Ok(TakeOutcome::Taken(Taken {
+                        cols: self.size.cols,
+                        rows: self.size.rows,
+                        transient: reply.transient,
+                        generation: reply.generation.unwrap_or(self.generation),
+                        lease: reply.lease,
+                    }))
+                }
+                Err(Fail::Owned { message, owner }) => Ok(TakeOutcome::Owned { message, owner }),
+                Err(f) => Err(fail_err("take", f)),
+            };
+        }
+
+        // 1.8 fallback: list + take (with relay-side chain preservation).
+        if let Some(Ownership::Legacy {
+            before,
+            restore_on_close,
+        }) = self.owned
+        {
+            if !restore_on_close && opts.transient {
+                bail!("bad_request: already durable owner; release first");
             }
-            return Ok(self.size);
+            if let (Some(c), Some(r)) = (cols, rows) {
+                self.resize(c, r)?;
+            }
+            if restore_on_close && !opts.transient {
+                self.own_legacy(before, false);
+            }
+            return Ok(TakeOutcome::Taken(Taken {
+                cols: self.size.cols,
+                rows: self.size.rows,
+                transient: None,
+                generation: self.generation,
+                lease: None,
+            }));
         }
-        // termd has no take-if-vacant: an owner that subscribes between this
-        // list and the take below is displaced as if forced (a window of one
-        // round trip).
+
         let t = self.info()?;
-        if t.subscribers.own > 0 && !force {
-            bail!(
-                "terminal {} {OWNED}: take it with force to take it from them",
-                quote(&self.id)
-            );
+        if t.subscribers.own > 0 && opts.if_vacant {
+            return Ok(TakeOutcome::Owned {
+                message: format!(
+                    "terminal {} {OWNED}: take it with force to take it from them",
+                    quote(&self.id)
+                ),
+                owner: None,
+            });
         }
-        // Displacing another of this relay's sessions: the size to put back
-        // is the one from before that session's take.
         let sibling = if t.subscribers.own > 0 {
             self.owners
                 .lock()
@@ -1112,54 +1501,144 @@ impl Session {
             cols: t.cols,
             rows: t.rows,
         });
-        self.request::<serde_json::Value>(Op::Take(take_op(self.handle, cols, rows)))
+        self.request::<serde_json::Value>(Op::Take(take_op_18(self.handle, cols, rows)))
             .map_err(|f| fail_err("take", f))?;
-        self.own(before);
+        self.own_legacy(before, opts.transient);
         self.size = Size {
             cols: cols.unwrap_or(t.cols),
             rows: rows.unwrap_or(t.rows),
         };
-        Ok(self.size)
+        Ok(TakeOutcome::Taken(Taken {
+            cols: self.size.cols,
+            rows: self.size.rows,
+            transient: None,
+            generation: self.generation,
+            lease: None,
+        }))
     }
 
-    fn resize(&mut self, cols: u16, rows: u16) -> Result<Size> {
+    fn resize(&mut self, cols: u16, rows: u16) -> Result<Sized> {
         self.live()?;
-        if self.owned.is_none() {
+        if !self.features.has_1_9_take() && self.owned.is_none() {
             bail!(
                 "this session {NOT_OWNER} of terminal {}: take it first",
                 quote(&self.id)
             );
         }
-        self.request::<serde_json::Value>(Op::Resize(g3d_wire::Resize {
+        match self.request::<serde_json::Value>(Op::Resize(g3d_wire::Resize {
+            handle: self.handle,
+            cols,
+            rows,
+        })) {
+            Ok(_) => {
+                self.size = Size { cols, rows };
+                self.may_be_reinstated = false;
+                if self.owned.is_none() {
+                    // Succeeded after 1.9 reinstated this durable owner before
+                    // its `EVENT role own` was drained.
+                    self.owned = Some(Ownership::Durable);
+                }
+                Ok(Sized {
+                    cols,
+                    rows,
+                    generation: self.generation,
+                })
+            }
+            Err(Fail::Refused(c, m)) if c == code::NOT_OWNER => {
+                self.disown();
+                bail!(
+                    "this session {NOT_OWNER} of terminal {}: take it first ({m})",
+                    quote(&self.id)
+                );
+            }
+            Err(f) => Err(fail_err("resize", f)),
+        }
+    }
+
+    /// Releases ownership in place: uses 1.9 `Op::Release` when advertised,
+    /// else 1.8 resize (to `restore` or transient `before`) + `vacate()`.
+    fn release(&mut self, restore: Option<Size>) -> Result<Sized> {
+        self.live()?;
+        if self.features.release {
+            let op = Op::Release(g3d_wire::Release {
+                handle: self.handle,
+                restore: restore.map(|s| g3d_wire::Size {
+                    cols: s.cols,
+                    rows: s.rows,
+                }),
+            });
+            return match self.request::<g3d_wire::ReleaseReply>(op) {
+                Ok(reply) => {
+                    self.disown();
+                    self.role_reason = None;
+                    self.transient_gen = 0;
+                    self.size = Size {
+                        cols: reply.cols,
+                        rows: reply.rows,
+                    };
+                    Ok(Sized {
+                        cols: reply.cols,
+                        rows: reply.rows,
+                        generation: self.generation,
+                    })
+                }
+                Err(Fail::Refused(c, m)) if c == code::NOT_OWNER => {
+                    self.disown();
+                    bail!(
+                        "this session {NOT_OWNER} of terminal {}: {m}",
+                        quote(&self.id)
+                    );
+                }
+                Err(f) => Err(fail_err("release", f)),
+            };
+        }
+
+        // 1.8 fallback: resize if restoring, then unsubscribe + resubscribe.
+        let Some(ownership) = self.owned else {
+            bail!(
+                "this session {NOT_OWNER} of terminal {}: only the owner can release ownership",
+                quote(&self.id)
+            );
+        };
+        let target = restore.or(match ownership {
+            Ownership::Legacy {
+                before,
+                restore_on_close: true,
+            } => Some(before),
+            _ => None,
+        });
+        if let Some(sz) = target {
+            self.resize(sz.cols, sz.rows).map_err(|e| {
+                e.context(
+                    "putting back the size from before the take: the session still owns the terminal, and tries again when it closes",
+                )
+            })?;
+        }
+        self.vacate()?;
+        Ok(Sized {
+            cols: self.size.cols,
+            rows: self.size.rows,
+            generation: self.generation,
+        })
+    }
+
+    fn viewport(&mut self, cols: u16, rows: u16) -> Result<()> {
+        self.live()?;
+        if !self.features.viewport {
+            bail!("{UNSUPPORTED}: termd daemon lacks feature \"viewport\"");
+        }
+        self.request::<serde_json::Value>(Op::Viewport(g3d_wire::Viewport {
             handle: self.handle,
             cols,
             rows,
         }))
-        .map_err(|f| fail_err("resize", f))?;
-        self.size = Size { cols, rows };
-        Ok(self.size)
+        .map_err(|f| fail_err("viewport", f))?;
+        self.viewport = Some(Size { cols, rows });
+        Ok(())
     }
 
-    /// Puts the size from before the take back, if the session still owns
-    /// the terminal, and leaves it without an owner (unsubscribing, then
-    /// subscribing again as `attach`). A resize refused leaves the session
-    /// the owner, saying so: closing it (or its idling out) tries again.
-    fn release(&mut self) -> Result<Size> {
-        self.live()?;
-        let Some(before) = self.owned else {
-            return Ok(self.size);
-        };
-        self.resize(before.cols, before.rows).map_err(|e| {
-            e.context(
-                "putting back the size from before the take: the session still owns the terminal, and tries again when it closes",
-            )
-        })?;
-        self.vacate()?;
-        Ok(self.size)
-    }
-
-    /// Leaves the terminal without an owner: unsubscribes, then subscribes
-    /// again as `attach`. Failing, the session can't go on, and closes.
+    /// 1.8 fallback only: leaves the terminal without an owner by unsubscribing
+    /// and subscribing again as `attach`.
     fn vacate(&mut self) -> Result<()> {
         self.disown();
         let res = self
@@ -1168,7 +1647,7 @@ impl Session {
             }))
             .map_err(|f| fail_err("unsubscribe", f))
             .and_then(|_| {
-                self.request::<SubReply>(subscribe_op(&self.id))
+                self.request::<SubReply>(subscribe_op(&self.id, None))
                     .map_err(|f| fail_err("subscribe", f))
             });
         match res {
@@ -1189,16 +1668,28 @@ impl Session {
         }
     }
 
-    /// Ends the session: the take let go of (the size put back: a dropped
-    /// connection is dialed again once, for at most RESUBSCRIBE_WINDOW), the
-    /// connection closed. Returns why a size it should have put back wasn't.
+    /// Ends the session:
+    /// - 1.9 durable: unsubscribe without restoring size.
+    /// - 1.9 transient: `Op::Unsubscribe` (NOT `Op::Release` and NOT manual
+    ///   `resize`) so termd atomically restores `pre_lease_size`, reinstates
+    ///   `prior_owner`, AND keeps the inert `last_lease` recall record for
+    ///   same-generation reconnects.
+    /// - 1.8 transient (`Legacy { restore_on_close: true }`): redial once if
+    ///   dropped and resize back to `before`, then unsubscribe.
     fn shutdown(&mut self) -> Option<String> {
         let mut note = None;
-        if self.owned.is_some() && self.gone.is_none() {
+        if let Some(Ownership::Legacy {
+            restore_on_close: true,
+            ..
+        }) = self.owned
+            && self.gone.is_none()
+        {
             let res = self.live().and_then(|()| match self.owned {
-                Some(before) => self.resize(before.cols, before.rows).map(|_| ()),
-                // Retaking it failed: someone else has it.
-                None => Ok(()),
+                Some(Ownership::Legacy {
+                    before,
+                    restore_on_close: true,
+                }) => self.resize(before.cols, before.rows).map(|_| ()),
+                _ => Ok(()),
             });
             if let Err(e) = res {
                 note = Some(format!(
@@ -1208,9 +1699,8 @@ impl Session {
         }
         self.disown();
         // Unsubscribed before the connection closes, so the subscription (an
-        // owner's role with it) is gone from termd when the session is: termd
-        // answers an unsubscribe once it has dropped it, but drops the
-        // subscriptions of a closed connection only when it gets to them.
+        // owner's role with it, and on 1.9 any transient lease restore +
+        // reinstatement) has completed before `close` returns.
         if self.gone.is_none() && self.conn.is_some() {
             let _ = self.request::<g3d_wire::Empty>(Op::Unsubscribe(g3d_wire::HandleOnly {
                 handle: self.handle,
@@ -1224,7 +1714,7 @@ impl Session {
     }
 }
 
-fn take_op(handle: u32, cols: Option<u16>, rows: Option<u16>) -> g3d_wire::Take {
+fn take_op_18(handle: u32, cols: Option<u16>, rows: Option<u16>) -> g3d_wire::Take {
     g3d_wire::Take {
         handle,
         cols,
@@ -1235,7 +1725,7 @@ fn take_op(handle: u32, cols: Option<u16>, rows: Option<u16>) -> g3d_wire::Take 
     }
 }
 
-fn subscribe_op(id: &str) -> Op {
+fn subscribe_op(id: &str, viewport: Option<Size>) -> Op {
     Op::Subscribe(g3d_wire::Subscribe {
         id: id.to_owned(),
         mode: g3d_wire::Mode::None,
@@ -1247,13 +1737,17 @@ fn subscribe_op(id: &str) -> Op {
         if_vacant: None,
         transient: None,
         lease: None,
-        viewport: None,
+        viewport: viewport.map(|s| g3d_wire::Size {
+            cols: s.cols,
+            rows: s.rows,
+        }),
     })
 }
 
 fn fail_err(op: &str, f: Fail) -> anyhow::Error {
     match f {
         Fail::Lost(why) => anyhow!("termd dropped the input connection during {op} ({why})"),
+        Fail::Owned { message, .. } => anyhow!("termd refused {op}: {}: {message}", code::OWNED),
         Fail::Refused(c, m) => anyhow!("termd refused {op}: {c}: {m}"),
         Fail::Timeout => anyhow!("termd didn't answer {op} in {}s", REPLY_WAIT.as_secs()),
     }
@@ -1261,8 +1755,14 @@ fn fail_err(op: &str, f: Fail) -> anyhow::Error {
 
 /// Dials `ns` and subscribes to terminal `id` for input only, waiting up to
 /// `wait` for termd's reply.
-fn attach(ns: &str, id: &str, wait: Duration) -> Result<(g3d::Client, SubReply)> {
-    let mut conn = match dial_namespace_for(ns, true) {
+fn attach(
+    ns: &str,
+    id: &str,
+    client: &str,
+    viewport: Option<Size>,
+    wait: Duration,
+) -> Result<(g3d::Client, SubReply)> {
+    let mut conn = match dial_namespace_as(ns, true, client) {
         Ok(c) => c,
         Err(e) if is_not_running(&e) => {
             return Err(e.context(format!(
@@ -1276,7 +1776,8 @@ fn attach(ns: &str, id: &str, wait: Duration) -> Result<(g3d::Client, SubReply)>
     conn.set_read_timeout(Some(wait))
         .and_then(|()| conn.stream().set_write_timeout(Some(wait)))
         .map_err(|e| anyhow!("termd connection: {e}"))?;
-    let reply: SubReply = match crate::wire::request(&mut conn, subscribe_op(id)) {
+    let sub_vp = viewport.filter(|_| conn.welcome.features.iter().any(|f| f == "viewport"));
+    let reply: SubReply = match crate::wire::request(&mut conn, subscribe_op(id, sub_vp)) {
         Ok(r) => r,
         Err(e) if is_wire_code(&e, code::NO_TERMINAL) => {
             return Err(e.context(format!("terminal {} not found", quote(id))));
@@ -1284,4 +1785,92 @@ fn attach(ns: &str, id: &str, wait: Duration) -> Result<(g3d::Client, SubReply)>
         Err(e) => return Err(e.context(format!("subscribing to terminal {}", quote(id)))),
     };
     Ok((conn, reply))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_session(owned: Option<Ownership>) -> Session {
+        Session {
+            ns: "ns".into(),
+            id: "t1".into(),
+            client: "rmuxai-input/laptop-2".into(),
+            sid: "s1".into(),
+            owners: Arc::new(Mutex::new(HashMap::new())),
+            features: Features {
+                take_if_vacant: true,
+                release: true,
+                transient_take: true,
+                viewport: true,
+                sync: true,
+            },
+            instance: Some("inst-1".into()),
+            generation: 1,
+            conn: None,
+            handle: 7,
+            size: Size { cols: 80, rows: 24 },
+            viewport: None,
+            last_seq: None,
+            last_sent: None,
+            owned,
+            may_be_reinstated: false,
+            role_reason: None,
+            transient_gen: 0,
+            lost: None,
+            gone: None,
+        }
+    }
+
+    fn role_frame(handle: u32, payload: &str) -> Frame {
+        Frame {
+            ty: ty::EVENT,
+            flags: 0,
+            stream: handle,
+            payload: payload.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn note_handles_role_upgrade_as_lease_end_without_reinstatement() {
+        let mut s = dummy_session(Some(Ownership::Transient));
+        s.note(&role_frame(
+            7,
+            r#"{"ev":"role","role":"attach","reason":"upgrade"}"#,
+        ));
+        assert!(s.owned.is_none());
+        assert!(!s.may_be_reinstated);
+        assert_eq!(s.role_reason.as_deref(), Some("upgrade"));
+
+        // Even if durable, an explicit `upgrade` reason clears ownership outright
+        // without marking `may_be_reinstated`.
+        let mut d = dummy_session(Some(Ownership::Durable));
+        d.note(&role_frame(
+            7,
+            r#"{"ev":"role","role":"attach","reason":"upgrade"}"#,
+        ));
+        assert!(d.owned.is_none());
+        assert!(!d.may_be_reinstated);
+        assert_eq!(d.role_reason.as_deref(), Some("upgrade"));
+    }
+
+    #[test]
+    fn note_preserves_reinstatement_and_sanitizes_role_reason() {
+        let mut d = dummy_session(Some(Ownership::Durable));
+        d.note(&role_frame(
+            7,
+            r#"{"ev":"role","role":"attach","reason":"take"}"#,
+        ));
+        assert!(d.owned.is_none());
+        assert!(d.may_be_reinstated);
+        assert_eq!(d.role_reason.as_deref(), Some("take"));
+
+        d.note(&role_frame(
+            7,
+            r#"{"ev":"role","role":"own","reason":"release\u001b\u202e"}"#,
+        ));
+        assert!(matches!(d.owned, Some(Ownership::Durable)));
+        assert!(!d.may_be_reinstated);
+        assert_eq!(d.role_reason.as_deref(), Some("release"));
+    }
 }

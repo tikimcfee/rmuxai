@@ -152,21 +152,22 @@ impl AgentService {
     /// handed over by the agent's hook, when its hook reaches the CLI
     /// (type_handover, see handover.rs), naming stored message `of` (0 for
     /// none) as the one it carries.
-    pub(crate) fn type_message(
+    pub(crate) fn type_message_as(
         &self,
         ctx: &Ctx,
         agent: &Agent,
         text: &str,
         of: i64,
         dialogs: bool,
+        client: &str,
     ) -> Result<String> {
         if let Some(p) = self.prompt_handover(agent)
             && p.as_prompt_handover()
                 .is_some_and(|ph| ph.typed_as_paste(text))
         {
-            return self.type_handover(ctx, agent, text, of, dialogs);
+            return self.type_handover_as(ctx, agent, text, of, dialogs, client);
         }
-        self.type_text(ctx, agent, text, dialogs)
+        self.type_text_as(ctx, agent, text, dialogs, client)
     }
 
     /// typeText types text into the agent and presses Enter, making sure
@@ -182,8 +183,19 @@ impl AgentService {
         text: &str,
         dialogs: bool,
     ) -> Result<String> {
+        self.type_text_as(ctx, agent, text, dialogs, "rmuxai-auto/send")
+    }
+
+    pub(crate) fn type_text_as(
+        &self,
+        ctx: &Ctx,
+        agent: &Agent,
+        text: &str,
+        dialogs: bool,
+        client: &str,
+    ) -> Result<String> {
         let Some(sc) = self.submit_checker(agent) else {
-            self.paste_line(&agent.session_name, text)?;
+            self.paste_line_as(&agent.session_name, text, client)?;
             return Ok(String::new());
         };
         let ir = sc.ir();
@@ -192,11 +204,12 @@ impl AgentService {
             (before, why) = self.await_input_box(ctx, agent, ir, dialogs)?;
         }
         if !why.is_empty() {
-            self.paste_line(&agent.session_name, text)?;
+            self.paste_line_as(&agent.session_name, text, client)?;
             let _ = self.set_state(&agent.name, STATE_KEY_UNCHECKED, &why);
             return Ok(why);
         }
-        self.tmux.paste_text(&agent.session_name, text)?;
+        let ops = agent_termd::ops_as(&self.tmux, client);
+        ops.paste_text(&agent.session_name, text)?;
         let (mut typed, mut seen) = self.settled_input(ctx, agent, ir, &before)?;
         if !seen {
             // The box didn't take the text: a dialog that came up since the
@@ -211,7 +224,7 @@ impl AgentService {
         }
         let mut enters = 1;
         loop {
-            self.tmux.send_special_key(&agent.session_name, "Enter")?;
+            ops.send_special_key(&agent.session_name, "Enter")?;
             let sits;
             (typed, seen, sits) = self.await_submit(ctx, agent, ir, &before, typed, seen)?;
             if !sits {

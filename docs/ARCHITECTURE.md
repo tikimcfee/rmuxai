@@ -2761,13 +2761,16 @@ every view's socket, gives them 1s to close their streams (on another host,
 a `close` each), and removes the socket file if it is still the one it
 bound (its device and inode), so a second instance on the same path keeps
 its own. It speaks just enough of termd's protocol (g3d-wire's
-codec): `HELLO` → `WELCOME` with `features: ["raw", "link_state"]` when views can't type
-(no `key`, so a view sends none), `["raw", "key", "paste", "link_state"]` when they can;
-one `subscribe` (`raw`; `watch`, or `attach`/`own` when views can type) →
+codec): `HELLO` → `WELCOME` with `features: ["raw", "link_state", "owner_meta", "writer_meta"]` when views can't type
+(no `key`, so a view sends none), `["raw", "key", "paste", "link_state", "take_if_vacant", "release", "transient_take", "viewport", "owner_meta", "writer_meta"]` when they can;
+one `subscribe` (`raw`; `watch`, or `attach`/`own` when views can type, with optional advisory `viewport` and, for `own`, `cols`/`rows`/`if_vacant`/`transient`/`lease`) →
 `open`, and the `REPLY` carries termd's handle, size, seq, and (when present)
-the namespace's `instance` and `generation` with the role
+the namespace's `instance`, `generation`, `transient`, and `lease` with the role
 the view got (`watch`, or `attach`/`own` once its input session opened and,
-for `own`, its take went through). Before the first `REPAINT`, it emits
+for `own`, its take went through; single-view defaults omitted `transient` to
+`true` and omitted `if_vacant` to `!force_take` so legacy `TermdView` keeps
+restore-on-close, while an explicit `if_vacant: true` refused `owned` returns a
+structured `owned` error without subscribing). Before the first `REPAINT`, it emits
 `EVENT link {state:"live", host, ns, terminal, ...}` on the handle. Remote
 single-view streams declare a viewer liveliness token (`ViewerToken`) for
 both `screen` and `input` (suppressing the legacy 20 s input `KEEPALIVE`
@@ -2778,13 +2781,15 @@ they are whole `OUTPUT`, `REPAINT` and `EVENT` frames for that handle (frames
 another host sent: nothing else reaches the view). The handle must not be 0
 and every size a view is given (the `REPLY`'s, a `REPAINT`'s head, a `size`
 event's) must be 1 to 1000 a side; an event is at most 64 KiB, read as a
-JSON object without building more than its `ev` and size. A pull that brings
+JSON object, and `owner`, `writer`, and `role` (`reason`) events are validated
+and defensively sanitized (stripping control/format/bidi characters and clamping
+to 128 UTF-8 bytes) before forwarding. A pull that brings
 nothing within 1s is followed by a pause to 1s, so a host answering empty at
 once can't spin the viewer. Messages from the far side are cut to 1 KiB
 before they go into an `ERROR` or `REPLY`. A view that can't type gets
 `REPLY ok:false` for other requests (`read_only` for `key`, `paste`, `mouse`,
-`resize`, `take`; `unsupported` otherwise) and its `INPUT` is dropped; one
-that can has its `key`, `paste`, `take`, `resize` and `INPUT` go to its input
+`resize`, `take`, `release`; `unsupported` otherwise) and its `INPUT` is dropped; one
+that can has its `key`, `paste`, `take`, `release`, `resize`, `viewport` and `INPUT` go to its input
 session, and `mouse` is `unsupported`. A malformed frame ends the
 view with `ERROR bad_frame`. A failed `next` (the bus, or the relay lost the
 stream) emits an `EVENT link` (`reconnecting`, `lost`, or `ended`) on the
@@ -2847,14 +2852,14 @@ entry point over the same `serve_mux_with` server function.
   probe-down), that host's token is rotated and pending closes are enqueued onto
   the background closer off the reopen path so host flaps never leak sessions or
   delay `link live`.
-- *Handshake (g3d-termd PROTOCOL.md 1.8):* `HELLO` →
-  `WELCOME {proto: [1,8], daemon: "agent-screen-mux/<version>", instance: <32-hex random for the bridge's life>, generation: 1, features: ["raw","key","paste","mouse","view","link_state","mux"], max_frame}`
-  (with `--read-only`: `["raw","view","link_state","mux"]`). There is no `ns`
-  field. Clients check for `"mux"` and `"link_state"` before using the
-  extensions below.
+- *Handshake (g3d-termd PROTOCOL.md 1.9):* `HELLO` →
+  `WELCOME {proto: [1,9], daemon: "agent-screen-mux/<version>", instance: <32-hex random for the bridge's life>, generation: 1, features: ["raw","key","paste","mouse","view","link_state","mux","take_if_vacant","release","transient_take","viewport","owner_meta","writer_meta"], max_frame}`
+  (with `--read-only`: `["raw","view","link_state","mux","owner_meta","writer_meta"]`).
+  There is no `ns` field. Clients check for `"mux"` and `"link_state"` before
+  using the extensions below.
 - *Subscribing:*
   ```json
-  {"req":4,"op":"subscribe","id":"workstation/rs-wall/t1","mode":"raw","role":"attach","flow":"lossy","history_rows":0}
+  {"req":4,"op":"subscribe","id":"workstation/rs-wall/t1","mode":"raw","role":"attach","flow":"lossy","history_rows":0,"viewport":{"cols":120,"rows":36}}
   ```
   - `id` is `<host>/<ns>/<terminal>` (`ns` and `terminal` each matching
     `[A-Za-z0-9._-]{1,64}`), or `<name>@<host>` agent shorthand. Explicit
@@ -2863,8 +2868,9 @@ entry point over the same `serve_mux_with` server function.
     `input_open_agent` so the serving host resolves `screen_target` (covering
     adopted sessions and non-default agents namespaces, matching single-view).
     This host's own name also works.
-  - `role` is `watch` or `attach` (which opens a remote input session); `own`
-    and `take` answer `unsupported` (Phase 2). `flow` is always `lossy`.
+  - `role` is `watch` or `attach` (which opens a remote input session, carrying
+    optional advisory `viewport`); `own` and `take` at subscribe time still
+    answer `unsupported` (use `attach` followed by `take`). `flow` is always `lossy`.
   - Handles are bridge-assigned `u32 >= 1` (`AtomicU64` CAS stopping at
     `u32::MAX`, never wrapping to 1; exhaustion refuses new subscribes with
     `too_many`), and stable across every reconnect. The bridge validates every
@@ -2977,17 +2983,65 @@ entry point over the same `serve_mux_with` server function.
     `generation` in its `ScreenAttachment`, and the bridge sends `EVENT link
     {state:"live", instance, generation}` on the handle right before them (they
     start with the new `REPAINT`); no `reconnecting` comes first, since the link
-    never went down. Single-view `agent screen` does the same. A host too old to
-    report a generation announces nothing. The input session rides the restart
-    too, taking ownership back only if the terminal is as it left it.
+    never went down. When the handle held ownership before the generation change,
+    the bridge also drops any saved transient lease token and immediately emits
+    `EVENT role {role:"attach", reason?:"upgrade"}` right after `EVENT link live`
+    and before `REPAINT`, even while the viewer is idle. Single-view `agent
+    screen` does the same. A host too old to report a generation announces
+    nothing. On 1.9, the input session never runs the 1.8 `retake()` heuristic
+    or reuses an old lease token across a restart; on 1.8 it keeps `retake()`.
   - Watched `input` sessions (`watched: true`) never send keepalives;
     `UNWATCHED_KEEPALIVE` (20 s) is retained strictly as the backward-compatibility
     path for older serving hosts answering `watched: false` on `input` `open`.
 - *Per-handle requests:* `unsubscribe`, `INPUT` frames, `key`, `paste`, `mouse`
-  (via `InputItem::mouse`), and `view` (per-stream scrollback via
-  `screen_view`). `resize`, `take`, `own` and `release` answer `unsupported`.
-  Any request on a non-live handle answers `REPLY ok:false` `unavailable`, and
-  `INPUT` is dropped with `EVENT error {code:"unavailable"}`.
+  (via `InputItem::mouse`), `view` (per-stream scrollback via `screen_view`),
+  plus 1.9 ownership and viewport ops on `attach` handles (queued in strict FIFO
+  order on the handle's `MuxInput` pump):
+  - `take`: `cols` and `rows` are both optional (both omitted takes at the
+    current PTY size; both present must be `1..=4096`; one without the other is
+    `bad_request`), `if_vacant` defaults to `false`, `transient` defaults to
+    `false`, and optional `lease` requires `transient: true` (matching
+    `PROTOCOL.md`). A stale `lease` gets no special error and follows termd's
+    normal rules (`owned` under `if_vacant: true` if owned; else a fresh
+    transient lease with a new token). On success, the reply always carries
+    `role: "own"`, `cols`, `rows`, `transient` (on 1.9), `generation`, and (when
+    transient) `lease` (a new token means no recall). When `if_vacant: true` is
+    refused, the reply carries `error: {code: "owned", message, owner?: {conn,
+    client, transient}}` (with `owner.client` sanitized).
+  - `release`: optional `restore: {cols, rows}` (`1..=4096`); replies
+    `{ok: true, role: "attach", cols, rows}` (or `not_owner`).
+  - `resize`: required `cols` and `rows` (`1..=4096`); replies `{ok: true}` (or
+    `not_owner`).
+  - `viewport`: required advisory `cols` and `rows` (`1..=4096`); replies
+    `{ok: true}` on 1.9, or `unsupported` on 1.8 / older serving hosts.
+  - On `watch` handles: `take` answers `read_only`, `resize` and `release`
+    answer `not_owner`, and `viewport` answers `unsupported`. `own` answers
+    `unsupported` (use `subscribe {role:"attach"}` + `take`).
+  - Any request on a non-live handle answers `REPLY ok:false` `unavailable`, and
+    `INPUT` is dropped with `EVENT error {code:"unavailable"}`.
+- *Transient lease recall (two layers):*
+  1. *Across a link reconnect on the same mux handle* (`host_offline`,
+     `bus_down`, `probe`, or stream-local error): the mux holds the handle's
+     latest transient `lease` token, `generation`, and size (updated on
+     `resize`). When the handle reopens on the same brain `generation`, the mux
+     synchronously flushes any pending close of its previous input session and
+     calls `take {if_vacant: true, transient: true, lease}` itself before going
+     live. On success, it emits `EVENT link live` followed atomically by
+     `EVENT role {role: "own"}` (then `REPAINT`); if refused (`owned` or other
+     non-flap error) or if `generation` changed, it drops the token and emits
+     `EVENT role {role: "attach"}` (with `reason: "upgrade"` when `generation`
+     changed). A transient host flap mid-recall keeps the token for the next
+     reopen.
+  2. *Across mux connections* (for example, an `agent bus run` restart drops
+     the wall's socket connection): the `take` reply gives `lease` and
+     `generation` to the wall, so after redialing `mux.sock` and resubscribing
+     the wall passes that `lease` in its own `take {transient: true,
+     if_vacant: true, lease}` when the reopened generation matches.
+- *Remote metadata events:* `EVENT owner`, `EVENT writer`, and `EVENT role`
+  (including additive `reason` such as `"upgrade"`, `"take"`, or `"release"`)
+  pass through `check_event` / `rewrite_mux_frames` with schema validation and
+  defensive sanitization (C0/DEL/C1/format/bidi characters stripped, strings
+  clamped to 128 UTF-8 bytes) before reaching the wall.
 - *Stream-0 requests:*
   - `{"req":N,"op":"probe","reason"?: "wake"|"network"|"manual"}`: replies
     `{ok:true}` at once and schedules the serialized probe worker, which calls
@@ -3071,17 +3125,22 @@ agent with `agent send`: the input session is a keyboard, not a channel.
 **The relay** (`agent_termd::input::Relay`, on the serving host; the bus's is
 made at the first `open`, with a hook writing each close to the command log;
 `agent screen NAME` runs one in-process for this host's agent) holds one termd
-connection per session, its own, subscribed to the terminal (by legacy `agent`
-or generic `ns` + `terminal`) as `role: "attach"`, `mode: "none"`: termd's
-input-only subscription, which may send `INPUT`, `key`, `paste`, and `mouse`
-and gets no output, only events (which the session reads before each use, for a
-`role` taken away, a `size`, `closed`). `InputOpened` also forwards termd's
-`instance`, `generation`, and `watched`. At most `MAX_INPUT_SESSIONS` (48);
-watched sessions (`viewer` token present) skip the 60s idle reaper and reap
-immediately (restoring any owned terminal's size) when
-`rmux/<caller>/view/<id>` or `rmux/<caller>/alive` drops, while legacy callers
-without `viewer` still close after `INPUT_IDLE` (60s unused; a `send`, `take`
-or `resize` uses it).
+connection per session, its own, dialed with an explicit `HELLO.client` name
+(`rmuxai-input/<device>`, where `<device>` is the bus-verified caller host for
+remote ops or this host locally; screen relays dial as `rmuxai-screen/<device>`
+and automated writers explicitly pass `rmuxai-auto/{send,deliver,keys,approve,stage}`
+through `_as` dial variants, `Options.client`, and `Ops::with_client`, never a
+thread-local). Each input session subscribes to the terminal (by legacy `agent`
+or generic `ns` + `terminal`) as `role: "attach"`, `mode: "none"` (carrying
+optional 1.9 advisory `viewport`): termd's input-only subscription, which may
+send `INPUT`, `key`, `paste`, and `mouse` and gets no output, only events (which
+the session reads before each use, for a `role` taken away or reinstated, a
+`size`, `closed`). `InputOpened` also forwards termd's `instance`, `generation`,
+and `watched`. At most `MAX_INPUT_SESSIONS` (48); watched sessions (`viewer`
+token present) skip the 60s idle reaper and reap immediately (restoring any
+transient lease's size) when `rmux/<caller>/view/<id>` or `rmux/<caller>/alive`
+drops, while legacy callers without `viewer` still close after `INPUT_IDLE`
+(60s unused; a `send`, `take`, `resize`, `release`, or `viewport` uses it).
 
 **Ordering and dedupe.** A `send` carries `seq` (from 1) and up to
 `MAX_INPUT_ITEMS` (4096) items of at most `MAX_INPUT_BATCH` (64 KiB) together,
@@ -3092,11 +3151,11 @@ connection: `bytes` as `INPUT`, `key` as termd's `key` (`InputKey` is termd's
 Kitty flags, modifyOtherKeys and the rest), `paste` as termd's `paste` (with
 `allow_unsafe` as given), `mouse` as termd's `mouse` (`InputMouse` carries
 `action`, `button`, finite `col`/`row`, and `mods`, without the handle). termd
-answers `key`, `paste` and `mouse` but not `INPUT`, whose
-refusal (`input_full`, say) comes back as an `error` event; so after each
-`INPUT` the session sends a `repaint` as a barrier (refused for an input-only
-subscription, harmlessly): termd's terminal thread takes a connection's input
-and that request in order, so the `INPUT`'s `error` event arrives before the
+answers `key`, `paste` and `mouse` but not `INPUT`, whose refusal (`input_full`,
+say) comes back as an `error` event; so after each `INPUT` the session sends
+termd 1.9's `sync` op as a barrier (falling back to `repaint` on 1.8 daemons
+lacking feature `sync`): termd's terminal thread takes a connection's input and
+that request in order, so the `INPUT`'s `error` event arrives before the
 barrier's reply. The first item termd refuses ends the batch: the reply's
 `failed` names it (`item`, termd's `code` and `message`), `written` has one
 entry per item applied before it, and the items after it aren't sent. The
@@ -3116,78 +3175,77 @@ leaves part of a frame, so termd would read the next frame's header and JSON
 as that `INPUT`'s bytes and type them; and a reply (or a late `error` event)
 that comes after its wait would be read as the next request's.
 
-**Take and restore.** `take` (`cols`, `rows`: 0 keeps a side) reads termd's
-`list`: a terminal another subscriber owns (`subscribers.own` > 0) is refused
-(`already has an owner`) unless `force`. termd has no take-if-vacant, so an
-owner that subscribes between that `list` and the `take` (one round trip) is
-displaced as if forced. It records the size before, then takes with termd's
-`take` (resizing in the same step); a forced take that displaces another
-session of the same relay records that session's size from before instead
-(the relay keeps which of its sessions owns which terminal), so a chain of
-takes still ends at the first size. `resize` is for the owner only (`isn't
-the owner` otherwise). On `release`, `close`, or the idle expiry, a session
-that still owns the terminal resizes it back to the recorded size and leaves
-it without an owner (`release` unsubscribes and subscribes again as
-`attach`, and a session whose subscribe again fails closes; `close`
-unsubscribes, then drops the connection: termd answers an unsubscribe once
-the subscription is gone, but drops a closed connection's only when it gets
-to them, so when `close` returns the terminal has no owner of the session's).
-A `release` whose resize is refused keeps the session the owner
-and says so; closing it tries again. Closing redials a dropped connection
-once (for at most 5s) to put the size back, and a size it couldn't put back
-is said in the command log's close row. A session someone else took the
-terminal from (termd's `role` event) owns nothing, and puts no size back.
-Each `send` reply says whether the session owns the terminal (`owner`). termd
-queues that `role` event on the session's connection before it answers the
-take on the taker's, so the taker can hear its answer before the event is in
-the session's socket: a session that owns the terminal therefore makes a round
-trip (`ping`) on its connection before each use and before saying whether it
-owns it, and reads the event that comes ahead of the ping's reply (termd writes
-a connection's frames in the order it queued them).
+**Take, release, viewport, and 1.8 fallback.** On `g3d-termd` 1.9 (detected from
+`WELCOME.features`: `take_if_vacant`, `transient_take`, `release`, `viewport`,
+`sync`):
+- `take` sends a single atomic `Op::Take {cols, rows, if_vacant, transient,
+  lease}` — retiring the racy 1.8 `list` + `take` check — and returns either
+  `Taken {cols, rows, transient, generation, lease}` or structured `Owned
+  {message, owner}` without touching the PTY size.
+- `release` sends `Op::Release {restore}` in place (keeping the subscription
+  open, restoring `pre_lease_size` or `restore`, and reinstating `prior_owner`),
+  retiring 1.8's `vacate()` unsubscribe+resubscribe dance.
+- `close` sends `Op::Unsubscribe` (leaving termd to atomically restore
+  `pre_lease_size`, reinstate `prior_owner`, and stash the inert `last_lease`
+  recall token on transient leases; durable takes leave the PTY size alone).
+- `resize` delegates ownership checks to termd so a durable owner reinstated
+  after a transient lessee leaves can resize immediately without a local
+  pre-check race.
+- `viewport` sends `Op::Viewport {cols, rows}` (saved and re-sent on
+  `Subscribe.viewport` after reconnect); on 1.8 daemons lacking `viewport` it
+  honestly returns `unsupported`.
+- On 1.8 daemons, the relay retains the full legacy fallback (`list` + `take`,
+  relay-side sibling chain `before` tracking, `vacate()`, and redial+resize on
+  close for transient takes).
+- Each `send` reply reports `owner`, `generation`, and any sanitized
+  `role_reason` from `EVENT role`. `EVENT role {role: "attach", reason:
+  "upgrade"}` is treated identically to a generation change (immediate disown,
+  no reinstatement, no lease reuse). When the session owns the terminal or was a
+  durable owner that may be reinstated, `settle()` issues a `ping` round trip so
+  queued `role` events arrive ahead of ownership queries.
 
 **Restarts.** As the screen relay: a connection termd dropped is dialed again
-and subscribed by id, the same `instance` and handle or the session ends. A
-take in force when it dropped is taken again only if the terminal is as the
-session left it (no owner, its size); else the session owns nothing. If that
-take fails, one take at the size from before puts it back, and the terminal
-is left without an owner.
+and subscribed by id, the same `instance` and handle or the session ends. On
+1.9, the legacy `retake()` heuristic is retired: transient leases were already
+restored and dropped at the upgrade cut (with no lease token ever cached or
+reused in the relay), and durable ownership stays vacant until explicitly taken
+again. On 1.8, `retake_18()` preserves the legacy heuristic (taking back only if
+vacant and at the size left).
 
 **The proxy** (`crates/agent/src/cli/screen_input.rs`). A view's `INPUT`
 frames (split at 64 KiB) and its `key` and `paste` requests go in one queue,
-in arrival order, with its `take` and `resize`, at most 1 MiB and 8192 items
-not yet sent (past that, `input_full`: a reply, or an `error` event for
-`INPUT`). One thread per view sends it on: one batch in flight at a time,
-everything queued meanwhile (up to a send's caps) in the next, a `take` or
-`resize` alone, in its place. A batch the bus didn't answer is sent again
-with its `seq`, twice at most; the host's answer, once one comes, is the
-batch's. Each `key` and `paste` request is answered once its batch is
-applied: `{ok: true, written}`, termd's error for the refused item,
-`not_sent` for the ones after it; a refused `INPUT` is an `error` event on
-the handle, as termd sends it. A batch that fails, or whose fate is unknown
-(a try went unanswered and no answer came, or a later try failed: the host's
-bus may have restarted after typing it), ends the queue behind it: each
-queued request is answered `not_sent`, dropped `INPUT` gets one `error`
-event, and the failed batch's own answer says it may have been typed. So the
-rest of a command is never typed after a gap (half of it, then its Enter).
-Only a first try answered "no input session" opens a new session and sends
-the batch there; after an unanswered try it never is. `take` answers `role:
-"own"` (or `owned`, `not_owner`, `too_large`, `unavailable`); a subscribe as
-`own` takes before its `REPLY`, which says `own` and the size after the
-take, or, refused, `attach`. Nothing is resized unless a view asks;
-`--force-take` lets a view's take take the terminal from another owner. While
-the view is connected the proxy keeps its session in use (an empty `send`
-every 20s); a take with nothing from the view (no key, paste, `INPUT`, take
-or resize) for `TAKE_IDLE` (15 min) is released, the size put back, and the
-view sent a `role` event, `attach`. A `send` reply's `owner` that differs
-from what the view was told sends a `role` event too (someone else took the
-terminal; or a take whose answer was lost went through). A session the host
-no longer has is opened again (a take it held is gone: `role`, `attach`).
-Closing the view sends what is still queued, for up to 1s, then closes its
-session, which restores the size. For an agent on this host the relay runs
-in `agent screen` itself: only an `agent screen` that exits (Ctrl-C,
-SIGTERM, its terminal closing) puts the size back, and one killed outright
-leaves the size its take set (on another host, that host's relay puts it back
-60s after the proxy goes).
+in arrival order, with its `take`, `release`, `resize`, and `viewport`, at most
+1 MiB and 8192 items not yet sent (past that, `input_full`: a reply, or an
+`error` event for `INPUT`). One thread per view sends it on: one batch in flight
+at a time, everything queued meanwhile (up to a send's caps) in the next, and
+each control op (`take`, `release`, `resize`, `viewport`) alone, in its place. A
+batch the bus didn't answer is sent again with its `seq`, twice at most; the
+host's answer, once one comes, is the batch's. Each `key` and `paste` request is
+answered once its batch is applied: `{ok: true, written}`, termd's error for the
+refused item, `not_sent` for the ones after it; a refused `INPUT` is an `error`
+event on the handle, as termd sends it. A batch that fails, or whose fate is
+unknown (a try went unanswered and no answer came, or a later try failed: the
+host's bus may have restarted after typing it), ends the queue behind it: each
+queued request is answered `not_sent`, dropped `INPUT` gets one `error` event,
+and the failed batch's own answer says it may have been typed. So the rest of a
+command is never typed after a gap (half of it, then its Enter). Only a first
+try answered "no input session" opens a new session and sends the batch there;
+after an unanswered try it never is. `take` answers `role: "own"` with size,
+`transient`, `generation`, and `lease` when present (or structured `owned` with
+`owner`, `not_owner`, `too_large`, `unavailable`); a subscribe as `own` takes
+before its `REPLY`, which carries the same fields, or (for legacy callers
+omitting `if_vacant`) downgrades to `attach`. Nothing is resized unless a view
+asks; `--force-take` defaults an omitted `if_vacant` to `false`. There is no
+idle ownership release timer (`TAKE_IDLE` was removed in favor of timerless 1.9
+transient leases). Unwatched legacy sessions still send an empty `send`
+keepalive every 20s; watched sessions send none. A `send` reply's `owner` (or a
+screen-stream `generation` change while idle) emits `EVENT role` (carrying
+sanitized `reason` when present). A session the host no longer has is opened
+again (a take it held is gone: `role`, `attach`). Closing the view sends what is
+still queued, for up to 1s, then closes its session, which restores a transient
+lease's size. For an agent on this host the relay runs in `agent screen` itself;
+over the bus, viewer liveliness tokens reap sessions immediately on disconnect
+(or after 60s for legacy unwatched callers).
 
 Tests: `crates/agent-termd/tests/input.rs` against a scratch termd (ArrowUp
 as `ESC O A` with DECCKM on and `ESC [ A` off, read back by a shell loop

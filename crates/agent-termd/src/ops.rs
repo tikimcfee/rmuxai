@@ -134,6 +134,18 @@ pub trait Ops: Send + Sync {
     fn env_dir_without_daemon(&self) -> Option<String> {
         None
     }
+
+    /// Returns a cloned `Ops` handle whose `HELLO.client` is set to `client`,
+    /// or `None` for fakes/mocks that do not dial `g3d-termd`.
+    fn with_client(&self, _client: &str) -> Option<Arc<dyn Ops>> {
+        None
+    }
+}
+
+/// Returns `ops` tagged with `HELLO.client = client` when supported, else a
+/// clone of `ops`.
+pub fn ops_as(ops: &Arc<dyn Ops>, client: &str) -> Arc<dyn Ops> {
+    ops.with_client(client).unwrap_or_else(|| Arc::clone(ops))
 }
 
 impl<T: Ops + ?Sized> Ops for &T {
@@ -224,6 +236,10 @@ impl<T: Ops + ?Sized> Ops for &T {
 
     fn env_dir_without_daemon(&self) -> Option<String> {
         (**self).env_dir_without_daemon()
+    }
+
+    fn with_client(&self, client: &str) -> Option<Arc<dyn Ops>> {
+        (**self).with_client(client)
     }
 }
 
@@ -316,6 +332,10 @@ impl<T: Ops + ?Sized> Ops for Box<T> {
     fn env_dir_without_daemon(&self) -> Option<String> {
         (**self).env_dir_without_daemon()
     }
+
+    fn with_client(&self, client: &str) -> Option<Arc<dyn Ops>> {
+        (**self).with_client(client)
+    }
 }
 
 impl<T: Ops + ?Sized> Ops for Arc<T> {
@@ -406,5 +426,9 @@ impl<T: Ops + ?Sized> Ops for Arc<T> {
 
     fn env_dir_without_daemon(&self) -> Option<String> {
         (**self).env_dir_without_daemon()
+    }
+
+    fn with_client(&self, client: &str) -> Option<Arc<dyn Ops>> {
+        (**self).with_client(client)
     }
 }

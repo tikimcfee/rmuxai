@@ -20,18 +20,19 @@ use crate::contract::{
     CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse, DeliverResponse,
     FRICTION_ACTIONS, FRICTION_GET, FRICTION_RESOLVE, FleetHost, FleetRequest, FrictionRequest,
     FrictionResponse, INPUT_ACTIONS, INPUT_CLOSE, INPUT_OPEN, INPUT_RELEASE, INPUT_RESIZE,
-    INPUT_SEND, INPUT_TAKE, InputOpened, InputRequest, InputSent, InputSize, KeysRequest,
-    KeysResponse, ListRequest, ListResponse, LogsRequest, LogsResponse, MAX_INPUT_BATCH,
-    MAX_INPUT_ITEMS, OP_CAPTURE, OP_CLEANUP, OP_FLEET, OP_FRICTION, OP_INDEX, OP_INPUT, OP_KEYS,
-    OP_LIST, OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SCREEN, OP_SEND, OP_SPAWN,
-    OP_STAGE, OP_STATE, OP_STATUS, OP_TASKS, OP_TEMPLATE, RESPONSE_DELIVER, RPCResponse,
-    RespondRequest, ResumeRequest, ResumeResponse, SCREEN_ACTIONS, SCREEN_CLOSE, SCREEN_LIST,
-    SCREEN_NEXT, SCREEN_OPEN, SCREEN_VIEW, STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE,
-    ScreenAttachment, ScreenFrames, ScreenList, ScreenOpened, ScreenRequest, ScreenView,
-    SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageRequest, StageResponse,
-    StateRequest, StateResponse, StatusRequest, StatusResponse, TEMPLATE_ACTIONS, TEMPLATE_LIST,
-    TaskReply, TaskRequest, TemplateRequest, TemplateResponse, parse_agent_ref, subject_rpc,
-    validate_agent, validate_host, validate_viewer_id,
+    INPUT_SEND, INPUT_TAKE, INPUT_VIEWPORT, InputOpened, InputRequest, InputSent, InputSize,
+    KeysRequest, KeysResponse, ListRequest, ListResponse, LogsRequest, LogsResponse,
+    MAX_INPUT_BATCH, MAX_INPUT_DIM, MAX_INPUT_ITEMS, MAX_INPUT_LEASE_BYTES, OP_CAPTURE, OP_CLEANUP,
+    OP_FLEET, OP_FRICTION, OP_INDEX, OP_INPUT, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_RESPOND,
+    OP_RESUME, OP_ROSTER, OP_SCREEN, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_TASKS,
+    OP_TEMPLATE, RESPONSE_DELIVER, RPCResponse, RespondRequest, ResumeRequest, ResumeResponse,
+    SCREEN_ACTIONS, SCREEN_CLOSE, SCREEN_LIST, SCREEN_NEXT, SCREEN_OPEN, SCREEN_VIEW,
+    STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, ScreenAttachment, ScreenFrames,
+    ScreenList, ScreenOpened, ScreenRequest, ScreenView, SendRequest, SendResponse, SpawnRequest,
+    SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest,
+    StatusResponse, TEMPLATE_ACTIONS, TEMPLATE_LIST, TaskReply, TaskRequest, TemplateRequest,
+    TemplateResponse, parse_agent_ref, subject_rpc, validate_agent, validate_host,
+    validate_viewer_id,
 };
 use crate::runtime::{CancelFn, Context};
 
@@ -151,6 +152,10 @@ pub trait Handler: Send + Sync + 'static {
     }
     /// Lets go of the terminal, its size put back (`input` `release`).
     fn input_release(&self, _ctx: &Context, _req: InputRequest) -> anyhow::Result<InputSize> {
+        anyhow::bail!("this host's bus doesn't serve {OP_INPUT}")
+    }
+    /// Records the viewer's advisory viewport dimensions (`input` `viewport`).
+    fn input_viewport(&self, _ctx: &Context, _req: InputRequest) -> anyhow::Result<()> {
         anyhow::bail!("this host's bus doesn't serve {OP_INPUT}")
     }
     /// Closes a session, as release does first; one already gone is no error.
@@ -879,6 +884,10 @@ fn run_input(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Opti
         INPUT_TAKE => encode_opt(OP_INPUT, h.input_take(ctx, req)?),
         INPUT_RESIZE => encode_opt(OP_INPUT, h.input_resize(ctx, req)?),
         INPUT_RELEASE => encode_opt(OP_INPUT, h.input_release(ctx, req)?),
+        INPUT_VIEWPORT => {
+            h.input_viewport(ctx, req)?;
+            Ok(None)
+        }
         INPUT_CLOSE => {
             h.input_close(ctx, req)?;
             Ok(None)
@@ -959,14 +968,72 @@ fn check_input_request(req: &InputRequest) -> anyhow::Result<()> {
     } else if !req.items.is_empty() || req.seq != 0 {
         anyhow::bail!("input {action} request carries items");
     }
-    if action == INPUT_RESIZE && (req.cols == 0 || req.rows == 0) {
-        anyhow::bail!("input resize request needs cols and rows");
+    if action == INPUT_RESIZE
+        && (req.cols == 0 || req.rows == 0 || req.cols > MAX_INPUT_DIM || req.rows > MAX_INPUT_DIM)
+    {
+        anyhow::bail!("input resize request needs cols and rows (1 to {MAX_INPUT_DIM})");
     }
-    if action != INPUT_TAKE && action != INPUT_RESIZE && (req.cols != 0 || req.rows != 0) {
+    if action == INPUT_VIEWPORT
+        && (req.cols == 0 || req.rows == 0 || req.cols > MAX_INPUT_DIM || req.rows > MAX_INPUT_DIM)
+    {
+        anyhow::bail!("input viewport request needs cols and rows (1 to {MAX_INPUT_DIM})");
+    }
+    if action == INPUT_TAKE && (req.cols > MAX_INPUT_DIM || req.rows > MAX_INPUT_DIM) {
+        anyhow::bail!("input take request's cols and rows must be at most {MAX_INPUT_DIM}");
+    }
+    if action != INPUT_TAKE
+        && action != INPUT_RESIZE
+        && action != INPUT_VIEWPORT
+        && (req.cols != 0 || req.rows != 0)
+    {
         anyhow::bail!("input {action} request names a size");
     }
-    if action != INPUT_TAKE && req.force {
-        anyhow::bail!("input {action} request says force");
+    if action == INPUT_TAKE {
+        if req.force && req.if_vacant == Some(true) {
+            anyhow::bail!("input take request sets both force and if_vacant: true");
+        }
+        if !req.lease.is_empty() {
+            if req.transient != Some(true) {
+                anyhow::bail!("input take request's lease requires transient: true");
+            }
+            if req.lease.len() > MAX_INPUT_LEASE_BYTES
+                || req
+                    .lease
+                    .chars()
+                    .any(agent_base::util::is_disallowed_identity_char)
+            {
+                anyhow::bail!("input take request's lease isn't a valid recall token");
+            }
+        }
+    } else {
+        if req.force {
+            anyhow::bail!("input {action} request says force");
+        }
+        if req.if_vacant.is_some() || req.transient.is_some() || !req.lease.is_empty() {
+            anyhow::bail!("input {action} request sets take options");
+        }
+    }
+    if action == INPUT_OPEN {
+        if let Some(v) = req.viewport
+            && (v.cols == 0 || v.rows == 0 || v.cols > MAX_INPUT_DIM || v.rows > MAX_INPUT_DIM)
+        {
+            anyhow::bail!(
+                "input open request's viewport needs cols and rows (1 to {MAX_INPUT_DIM})"
+            );
+        }
+    } else if req.viewport.is_some() {
+        anyhow::bail!("input {action} request sets viewport");
+    }
+    if action == INPUT_RELEASE {
+        if let Some(r) = req.restore
+            && (r.cols == 0 || r.rows == 0 || r.cols > MAX_INPUT_DIM || r.rows > MAX_INPUT_DIM)
+        {
+            anyhow::bail!(
+                "input release request's restore needs cols and rows (1 to {MAX_INPUT_DIM})"
+            );
+        }
+    } else if req.restore.is_some() {
+        anyhow::bail!("input {action} request sets restore");
     }
     Ok(())
 }

@@ -1442,7 +1442,8 @@ impl AgentService {
                 );
             }
         }
-        self.tmux.send_special_key(&agent.session_name, &key)?;
+        agent_termd::ops_as(&self.tmux, "rmuxai-auto/approve")
+            .send_special_key(&agent.session_name, &key)?;
 
         // Record the expected outcome now: a denied prompt fires no hook, and an
         // approved one only reports once the tool finishes.

@@ -29,7 +29,9 @@ use anyhow::{Result, anyhow, bail};
 use g3d_wire::frame::{self, Frame, ty};
 
 use crate::paths::{check_test_server, socket_dir};
-use crate::wire::{check_socket_dir, dial_namespace_for, is_not_running, is_wire_code, request};
+use crate::wire::{
+    check_socket_dir, dial_namespace_as, format_client, is_not_running, is_wire_code, request,
+};
 
 /// A relay's bounds. The bus's are `agent_bus`'s `MAX_SCREEN_STREAMS`,
 /// `SCREEN_IDLE`, `SCREEN_POLL` and `MAX_SCREEN_BYTES`, which
@@ -364,13 +366,31 @@ impl Relay {
     /// The frames wait for the first [`Relay::next`]. Subject to the idle
     /// reaper (for callers without a viewer liveliness token).
     pub fn open(&self, ns: &str, id: &str, history_rows: u32) -> Result<Opened> {
-        self.open_with_idle(ns, id, history_rows, true)
+        self.open_for(ns, id, history_rows, "")
+    }
+
+    /// [`Relay::open`] identifying the viewer's device in `HELLO.client` as
+    /// `rmuxai-screen/<device>`.
+    pub fn open_for(&self, ns: &str, id: &str, history_rows: u32, device: &str) -> Result<Opened> {
+        self.open_with_idle(ns, id, history_rows, device, true)
     }
 
     /// Starts a stream as [`Relay::open`] does, but exempt from the idle
     /// reaper because the caller's liveliness token controls its lifetime.
     pub fn open_watched(&self, ns: &str, id: &str, history_rows: u32) -> Result<Opened> {
-        self.open_with_idle(ns, id, history_rows, false)
+        self.open_watched_for(ns, id, history_rows, "")
+    }
+
+    /// [`Relay::open_watched`] identifying the viewer's device in
+    /// `HELLO.client` as `rmuxai-screen/<device>`.
+    pub fn open_watched_for(
+        &self,
+        ns: &str,
+        id: &str,
+        history_rows: u32,
+        device: &str,
+    ) -> Result<Opened> {
+        self.open_with_idle(ns, id, history_rows, device, false)
     }
 
     fn open_with_idle(
@@ -378,11 +398,13 @@ impl Relay {
         ns: &str,
         id: &str,
         history_rows: u32,
+        device: &str,
         idle_reap: bool,
     ) -> Result<Opened> {
         self.check_room()?;
         let wake = Wake::new().map_err(|e| anyhow!("creating screen wakeup socket: {e}"))?;
-        let sub = Sub::subscribe(ns, id, history_rows.min(MAX_HISTORY_ROWS))?;
+        let client = format_client("rmuxai-screen", device);
+        let sub = Sub::subscribe(ns, id, history_rows.min(MAX_HISTORY_ROWS), client)?;
         let opened = Opened {
             stream: random_id()?,
             handle: sub.handle,
@@ -686,6 +708,8 @@ fn reap(weak: Weak<Inner>, stop: Arc<(Mutex<bool>, Condvar)>, every: Duration) {
 struct Sub {
     ns: String,
     id: String,
+    /// `HELLO.client` name (`rmuxai-screen/<device>`), reused across reconnects.
+    client: String,
     conn: Option<g3d::Client>,
     /// The namespace's identity when the stream opened (PROTOCOL.md
     /// "Restarts": the same instance means the same terminals).
@@ -714,11 +738,13 @@ struct Sub {
 }
 
 impl Sub {
-    fn subscribe(ns: &str, id: &str, history_rows: u32) -> Result<Sub> {
-        let (conn, reply, backlog) = subscribe(ns, id, history_rows, SUBSCRIBE_REPLY_WAIT)?;
+    fn subscribe(ns: &str, id: &str, history_rows: u32, client: String) -> Result<Sub> {
+        let (conn, reply, backlog) =
+            subscribe(ns, id, history_rows, SUBSCRIBE_REPLY_WAIT, &client)?;
         Ok(Sub {
             ns: ns.to_owned(),
             id: id.to_owned(),
+            client,
             instance: conn.welcome.instance.clone(),
             generation: conn.welcome.generation.unwrap_or(0),
             next_generation: None,
@@ -946,7 +972,7 @@ impl Sub {
             let wait = until
                 .saturating_duration_since(Instant::now())
                 .clamp(Duration::from_millis(100), SUBSCRIBE_REPLY_WAIT);
-            let err = match subscribe(&self.ns, &self.id, 0, wait) {
+            let err = match subscribe(&self.ns, &self.id, 0, wait, &self.client) {
                 Ok((conn, reply, backlog)) => {
                     if self.instance.is_some() && conn.welcome.instance != self.instance {
                         bail!(
@@ -1039,8 +1065,9 @@ fn subscribe(
     id: &str,
     history_rows: u32,
     reply_wait: Duration,
+    client: &str,
 ) -> Result<(g3d::Client, SubReply, Vec<Frame>)> {
-    let mut conn = match dial_namespace_for(ns, true) {
+    let mut conn = match dial_namespace_as(ns, true, client) {
         Ok(c) => c,
         Err(e) if is_not_running(&e) => {
             return Err(e.context(format!(
@@ -1246,7 +1273,7 @@ pub fn list_terminals(
 }
 
 fn list_one_namespace(ns: &str, skip_broken: bool) -> Result<Vec<TerminalInfo>> {
-    let mut conn = match dial_namespace_for(ns, true) {
+    let mut conn = match dial_namespace_as(ns, true, "rmuxai-screen") {
         Ok(c) => c,
         Err(e) if is_not_running(&e) => return Ok(Vec::new()),
         Err(e)

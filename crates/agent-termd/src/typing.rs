@@ -6,7 +6,7 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use crate::client::{Client, Options};
-use crate::ops::Ops;
+use crate::ops::{Ops, ops_as};
 use crate::paths::validate_terminal_id;
 use crate::wire::is_wire_code;
 
@@ -75,7 +75,11 @@ fn refusal_of(ops: &dyn Ops, terminal: &str, err: anyhow::Error) -> Result<Optio
 /// ([`Client::for_input`]); the client is for [`type_into`] only.
 pub fn for_namespace(own: &Arc<dyn Ops>, ns: &str, opts: Options) -> Result<Arc<dyn Ops>> {
     if ns.is_empty() || ns == own.namespace() {
-        return Ok(Arc::clone(own));
+        return Ok(if opts.client.is_empty() {
+            Arc::clone(own)
+        } else {
+            ops_as(own, &opts.client)
+        });
     }
     let client = Client::for_input(Options {
         namespace: ns.to_owned(),

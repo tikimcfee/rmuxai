@@ -5,7 +5,9 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use agent_termd::input::{Item, Label, Limits, OWNED, Relay, Size};
+use agent_termd::input::{
+    Item, Label, Limits, OWNED, Relay, Size, TakeOptions, TakeOutcome, UNSUPPORTED,
+};
 use agent_termd::testing::{TestClient, new_test_client, require};
 
 fn label() -> Label {
@@ -466,14 +468,30 @@ fn the_hook_hears_each_close() {
     assert_eq!(heard[1], (label(), "idle".to_string()));
 }
 
+/// Whether the scratch termd in `ns` advertises 1.9 ownership features.
+fn daemon_has_1_9(ns: &str) -> bool {
+    let conn = g3d::Client::connect(&agent_termd::socket_path(ns), "probe-1-9").unwrap();
+    conn.welcome.features.iter().any(|f| f == "transient_take")
+}
+
+/// Fetches termd's `status` JSON document for `ns`.
+fn daemon_status(ns: &str) -> serde_json::Value {
+    let mut conn = g3d::Client::connect(&agent_termd::socket_path(ns), "status-check").unwrap();
+    conn.request(g3d_wire::Op::Status).unwrap()
+}
+
 // termd's engine restarting drops the session's connection; the next use
-// subscribes again, and typing goes on.
+// subscribes again, and typing goes on. On 1.9, a transient lease ends and
+// restores at the upgrade cut (and `generation` increments); on 1.8 the legacy
+// retake heuristic keeps ownership when nothing else changed.
 #[test]
 fn rides_a_termd_restart() {
     let _g = require();
     let c = new_test_client("in-up");
     c.create_session("t1", &HashMap::new()).unwrap();
     ready(&c, "t1");
+    let before = size_of("in-up", "t1");
+    let is_1_9 = daemon_has_1_9("in-up");
     let relay = Relay::default();
     let o = relay.open("in-up", "t1", label()).unwrap();
     relay.take(&o.session, Some(95), Some(25), false).unwrap();
@@ -493,8 +511,258 @@ fn rides_a_termd_restart() {
         .unwrap();
     assert_eq!(s.failed, None, "{s:?}");
     screen_until(&c, "t1", |s| s.contains("\nafter-4"));
-    // Still the owner: nobody took it, and its size is the one it left.
-    assert!(relay.owns(&o.session).unwrap());
+    if is_1_9 {
+        // 1.9: transient lease was restored and dropped at the upgrade cut;
+        // `generation` bumped and no old lease token is reused.
+        assert!(
+            !s.owner,
+            "expected transient lease ended on 1.9 upgrade: {s:?}"
+        );
+        assert!(!relay.owns(&o.session).unwrap());
+        assert!(
+            s.generation > o.generation,
+            "expected generation bump: before={} after={}",
+            o.generation,
+            s.generation
+        );
+        assert_eq!(s.role_reason.as_deref(), Some("upgrade"));
+        assert_eq!(size_of("in-up", "t1"), before);
+    } else {
+        // 1.8: legacy retake heuristic keeps ownership when nobody took it.
+        assert!(relay.owns(&o.session).unwrap());
+    }
+}
+
+// Covers 1.9 protocol features (and 1.8 fallback):
+// - `HELLO.client` names (`rmuxai-input/<device>`, `rmuxai-screen/<device>`)
+// - atomic `take { if_vacant, transient, lease }` returning `OwnerInfo` without resize
+// - durable owner displaced by transient lease, reinstated on `release` (and able to `resize`)
+// - `release { restore }` explicit restore dimensions
+// - transient close stashes `last_lease`, recalled on a new session with the same token
+// - `viewport` recorded in `status` on 1.9, refused `unsupported` on 1.8
+#[test]
+fn protocol_1_9_take_release_viewport_recall_and_client_names() {
+    let _g = require();
+    let c = new_test_client("in-19");
+    c.create_session("t1", &HashMap::new()).unwrap();
+    let before = size_of("in-19", "t1");
+    let is_1_9 = daemon_has_1_9("in-19");
+
+    let relay = Relay::default();
+    let a = relay
+        .open_with_options(
+            "in-19",
+            "t1",
+            label(),
+            "workstation",
+            Some(Size {
+                cols: 120,
+                rows: 36,
+            }),
+            true,
+        )
+        .unwrap();
+    let b = relay
+        .open_with_options("in-19", "t1", label(), "laptop-2", None, true)
+        .unwrap();
+    let screen_relay = agent_termd::screen::Relay::default();
+    let sc = screen_relay.open_for("in-19", "t1", 0, "laptop-2").unwrap();
+
+    // Verify parameterized `HELLO.client` names in termd's `status` output.
+    let st = daemon_status("in-19");
+    let st_text = st.to_string();
+    assert!(
+        st_text.contains("rmuxai-input/workstation"),
+        "missing rmuxai-input/workstation in status: {st_text}"
+    );
+    assert!(
+        st_text.contains("rmuxai-input/laptop-2"),
+        "missing rmuxai-input/laptop-2 in status: {st_text}"
+    );
+    assert!(
+        st_text.contains("rmuxai-screen/laptop-2"),
+        "missing rmuxai-screen/laptop-2 in status: {st_text}"
+    );
+    screen_relay.close(&sc.stream);
+
+    // Viewport: succeeds on 1.9, returns `unsupported` on 1.8.
+    let vp_res = relay.viewport(&b.session, 132, 40);
+    if is_1_9 {
+        vp_res.expect("viewport on 1.9");
+        let st_vp = daemon_status("in-19").to_string();
+        assert!(st_vp.contains("132") && st_vp.contains("40"), "{st_vp}");
+    } else {
+        let err = vp_res.unwrap_err();
+        assert!(format!("{err:#}").contains(UNSUPPORTED), "{err:#}");
+    }
+
+    // Durable take by `a` at 104x32.
+    let TakeOutcome::Taken(ta) = relay
+        .take_with(
+            &a.session,
+            TakeOptions {
+                cols: Some(104),
+                rows: Some(32),
+                if_vacant: true,
+                transient: false,
+                lease: None,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected a to take durably");
+    };
+    assert_eq!((ta.cols, ta.rows), (104, 32));
+    if is_1_9 {
+        assert_eq!(ta.transient, Some(false));
+        assert!(ta.generation >= 1);
+        assert_eq!(ta.lease, None);
+    }
+
+    // `b` asks `if_vacant: true`: refused with `Owned` (and structured `OwnerInfo` on 1.9)
+    // WITHOUT resizing the PTY!
+    let TakeOutcome::Owned { owner, .. } = relay
+        .take_with(
+            &b.session,
+            TakeOptions {
+                cols: Some(77),
+                rows: Some(19),
+                if_vacant: true,
+                transient: true,
+                lease: None,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected Owned refusal");
+    };
+    assert_eq!(
+        size_of("in-19", "t1"),
+        Size {
+            cols: 104,
+            rows: 32
+        },
+        "refused if_vacant take must not resize PTY"
+    );
+    if is_1_9 {
+        let info = owner.expect("1.9 owned error carries OwnerInfo");
+        assert_eq!(info.client, "rmuxai-input/workstation");
+        assert!(!info.transient);
+    }
+
+    // `b` takes a transient lease displacing `a` (`if_vacant: false, transient: true`).
+    let TakeOutcome::Taken(tb) = relay
+        .take_with(
+            &b.session,
+            TakeOptions {
+                cols: Some(90),
+                rows: Some(26),
+                if_vacant: false,
+                transient: true,
+                lease: None,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected transient take to succeed");
+    };
+    assert_eq!((tb.cols, tb.rows), (90, 26));
+    assert_eq!(size_of("in-19", "t1"), Size { cols: 90, rows: 26 });
+
+    if is_1_9 {
+        let lease_token = tb.lease.clone().expect("1.9 transient take returns lease");
+        assert_eq!(tb.transient, Some(true));
+        assert!(tb.generation >= 1);
+
+        // `b` closes without explicit release -> termd restores `pre_lease_size` (104x32),
+        // reinstates `prior_owner` (`a`), and stashes `last_lease` for recall!
+        relay.close(&b.session);
+        assert_eq!(
+            size_of("in-19", "t1"),
+            Size {
+                cols: 104,
+                rows: 32
+            }
+        );
+        // `a` was reinstated: `owns` sees `Event::Role { Own }` via `settle`, and
+        // `a` can resize immediately!
+        assert!(relay.owns(&a.session).unwrap());
+
+        // New session `b2` recalls `b`'s transient lease with `if_vacant: true`
+        // EVEN THOUGH `a` (the prior_owner) currently owns it!
+        let b2 = relay
+            .open_with_options("in-19", "t1", label(), "laptop-2", None, true)
+            .unwrap();
+        let TakeOutcome::Taken(tb2) = relay
+            .take_with(
+                &b2.session,
+                TakeOptions {
+                    cols: Some(90),
+                    rows: Some(26),
+                    if_vacant: true,
+                    transient: true,
+                    lease: Some(lease_token.clone()),
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected same-generation lease recall to succeed over prior_owner");
+        };
+        assert_eq!(
+            tb2.lease.as_deref(),
+            Some(lease_token.as_str()),
+            "recall keeps the exact lease token"
+        );
+        assert_eq!(size_of("in-19", "t1"), Size { cols: 90, rows: 26 });
+
+        // `b2` releases with explicit `restore` (110x34), reinstating `a`!
+        let rel = relay
+            .release_with(
+                &b2.session,
+                Some(Size {
+                    cols: 110,
+                    rows: 34,
+                }),
+            )
+            .unwrap();
+        assert_eq!((rel.cols, rel.rows), (110, 34));
+        assert_eq!(
+            size_of("in-19", "t1"),
+            Size {
+                cols: 110,
+                rows: 34
+            }
+        );
+        assert!(relay.owns(&a.session).unwrap());
+        let resized = relay.resize_with(&a.session, 112, 35).unwrap();
+        assert_eq!((resized.cols, resized.rows), (112, 35));
+        relay.close(&b2.session);
+
+        // Durable owner `a` closing does NOT restore `before` size!
+        relay.close(&a.session);
+        assert_eq!(
+            size_of("in-19", "t1"),
+            Size {
+                cols: 112,
+                rows: 35
+            }
+        );
+    } else {
+        // On 1.8, release restores pre-take size cleanly.
+        let rel = relay
+            .release_with(
+                &b.session,
+                Some(Size {
+                    cols: 104,
+                    rows: 32,
+                }),
+            )
+            .unwrap();
+        assert_eq!((rel.cols, rel.rows), (104, 32));
+        relay.close(&b.session);
+        relay.close(&a.session);
+        let _ = before;
+    }
 }
 
 // Mouse items reach the program encoded in SGR mouse format when the program

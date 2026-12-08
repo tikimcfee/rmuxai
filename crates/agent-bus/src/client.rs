@@ -29,18 +29,18 @@ use crate::contract::{
     AgentInfo, AgentRef, CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse,
     DeliverResponse, ErrNoBus, FleetAgent, FleetFriction, FleetHost, FleetReport, FleetRequest,
     FocusEvent, FrictionRequest, FrictionResponse, INPUT_CLOSE, INPUT_OPEN, INPUT_RELEASE,
-    INPUT_RESIZE, INPUT_SEND, INPUT_TAKE, InputItem, InputOpened, InputRequest, InputSent,
-    InputSize, KeysRequest, KeysResponse, LOCAL_PROBE, ListRequest, ListResponse, LogsRequest,
-    LogsResponse, OP_CAPTURE, OP_CLEANUP, OP_FLEET, OP_FRICTION, OP_INDEX, OP_INPUT, OP_KEYS,
-    OP_LIST, OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SCREEN, OP_SEND, OP_SPAWN,
-    OP_STAGE, OP_STATE, OP_STATUS, OP_TEMPLATE, ProbeRequest, ProbeResponse, RESPONSE_DELIVER,
-    RPCResponse, RespondRequest, ResumeRequest, ResumeResponse, SCREEN_CLOSE, SCREEN_LIST,
-    SCREEN_NEXT, SCREEN_OPEN, SCREEN_POLL, SCREEN_VIEW, STAGE_STAGE, SUBJECT_ROOT,
-    ScreenAttachment, ScreenFrames, ScreenList, ScreenOpened, ScreenRequest, ScreenView,
-    SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageRequest, StageResponse,
-    StateRequest, StateResponse, StatusRequest, StatusResponse, TEMPLATE_RESUME, TEMPLATE_START,
-    TemplateRequest, TemplateResponse, subject_local, subject_rpc, subject_rpc_from, subject_view,
-    validate_host,
+    INPUT_RESIZE, INPUT_SEND, INPUT_TAKE, INPUT_VIEWPORT, InputDims, InputItem, InputOpened,
+    InputRequest, InputSent, InputSize, InputTake, KeysRequest, KeysResponse, LOCAL_PROBE,
+    ListRequest, ListResponse, LogsRequest, LogsResponse, MAX_INPUT_LEASE_BYTES, OP_CAPTURE,
+    OP_CLEANUP, OP_FLEET, OP_FRICTION, OP_INDEX, OP_INPUT, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE,
+    OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SCREEN, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS,
+    OP_TEMPLATE, ProbeRequest, ProbeResponse, RESPONSE_DELIVER, RPCResponse, RespondRequest,
+    ResumeRequest, ResumeResponse, SCREEN_CLOSE, SCREEN_LIST, SCREEN_NEXT, SCREEN_OPEN,
+    SCREEN_POLL, SCREEN_VIEW, STAGE_STAGE, SUBJECT_ROOT, ScreenAttachment, ScreenFrames,
+    ScreenList, ScreenOpened, ScreenRequest, ScreenView, SendRequest, SendResponse, SpawnRequest,
+    SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest,
+    StatusResponse, TEMPLATE_RESUME, TEMPLATE_START, TemplateRequest, TemplateResponse,
+    subject_local, subject_rpc, subject_rpc_from, subject_view, validate_host,
 };
 use crate::daemon::BUS_URL_FILE;
 use crate::runtime::{Context, ContextError, block_on};
@@ -1596,11 +1596,24 @@ impl RpcClient {
         from: &str,
         viewer: &str,
     ) -> anyhow::Result<InputOpened> {
+        self.input_open_agent_with(ctx, ref_, from, viewer, None)
+    }
+
+    /// [`RpcClient::input_open_agent`] with optional 1.9 advisory `viewport`.
+    pub fn input_open_agent_with(
+        &self,
+        ctx: &Context,
+        ref_: &AgentRef,
+        from: &str,
+        viewer: &str,
+        viewport: Option<InputDims>,
+    ) -> anyhow::Result<InputOpened> {
         let req = InputRequest {
             action: INPUT_OPEN.to_string(),
             agent: ref_.name.clone(),
             viewer: viewer.to_string(),
             from: from.to_string(),
+            viewport,
             ..Default::default()
         };
         let mut opened: InputOpened = self.call_agent(ctx, ref_, OP_INPUT, &req)?;
@@ -1621,12 +1634,28 @@ impl RpcClient {
         from: &str,
         viewer: &str,
     ) -> anyhow::Result<InputOpened> {
+        self.input_open_terminal_with(ctx, host, ns, terminal, from, viewer, None)
+    }
+
+    /// [`RpcClient::input_open_terminal`] with optional 1.9 advisory `viewport`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn input_open_terminal_with(
+        &self,
+        ctx: &Context,
+        host: &str,
+        ns: &str,
+        terminal: &str,
+        from: &str,
+        viewer: &str,
+        viewport: Option<InputDims>,
+    ) -> anyhow::Result<InputOpened> {
         let req = InputRequest {
             action: INPUT_OPEN.to_string(),
             ns: ns.to_string(),
             terminal: terminal.to_string(),
             viewer: viewer.to_string(),
             from: from.to_string(),
+            viewport,
             ..Default::default()
         };
         let mut opened: InputOpened = self.call(ctx, host, OP_INPUT, &req)?;
@@ -1658,6 +1687,9 @@ impl RpcClient {
             f.code = clean(&f.code);
             f.message = clean(&f.message);
         }
+        if !sent.role_reason.is_empty() {
+            sent.role_reason = clean_single_line(&sent.role_reason);
+        }
         Ok(sent)
     }
 
@@ -1680,7 +1712,35 @@ impl RpcClient {
             force,
             ..Default::default()
         };
-        self.call(ctx, host, OP_INPUT, &req)
+        let mut sz: InputSize = self.call(ctx, host, OP_INPUT, &req)?;
+        sanitize_input_size(&mut sz);
+        Ok(sz)
+    }
+
+    /// 1.9 `input` `take` with explicit `if_vacant`, `transient`, and optional
+    /// same-generation `lease` recall token. Also sets legacy `force = !if_vacant`
+    /// so older serving hosts obey the displacement intent.
+    pub fn input_take_with(
+        &self,
+        ctx: &Context,
+        host: &str,
+        session: &str,
+        opts: InputTake,
+    ) -> anyhow::Result<InputSize> {
+        let req = InputRequest {
+            action: INPUT_TAKE.to_string(),
+            session: session.to_string(),
+            cols: opts.cols.unwrap_or(0),
+            rows: opts.rows.unwrap_or(0),
+            force: !opts.if_vacant,
+            if_vacant: Some(opts.if_vacant),
+            transient: Some(opts.transient),
+            lease: opts.lease.unwrap_or_default(),
+            ..Default::default()
+        };
+        let mut sz: InputSize = self.call(ctx, host, OP_INPUT, &req)?;
+        sanitize_input_size(&mut sz);
+        Ok(sz)
     }
 
     /// Resizes the terminal `session` owns on `host` (`input` `resize`).
@@ -1699,7 +1759,9 @@ impl RpcClient {
             rows,
             ..Default::default()
         };
-        self.call(ctx, host, OP_INPUT, &req)
+        let mut sz: InputSize = self.call(ctx, host, OP_INPUT, &req)?;
+        sanitize_input_size(&mut sz);
+        Ok(sz)
     }
 
     /// Lets go of the terminal `session` owns on `host`, its size put back
@@ -1710,12 +1772,46 @@ impl RpcClient {
         host: &str,
         session: &str,
     ) -> anyhow::Result<InputSize> {
+        self.input_release_with(ctx, host, session, None)
+    }
+
+    /// Lets go of the terminal `session` owns on `host` (`input` `release`),
+    /// with optional 1.9 explicit `restore` dimensions.
+    pub fn input_release_with(
+        &self,
+        ctx: &Context,
+        host: &str,
+        session: &str,
+        restore: Option<InputDims>,
+    ) -> anyhow::Result<InputSize> {
         let req = InputRequest {
             action: INPUT_RELEASE.to_string(),
             session: session.to_string(),
+            restore,
             ..Default::default()
         };
-        self.call(ctx, host, OP_INPUT, &req)
+        let mut sz: InputSize = self.call(ctx, host, OP_INPUT, &req)?;
+        sanitize_input_size(&mut sz);
+        Ok(sz)
+    }
+
+    /// Records the viewer's advisory viewport dimensions (`input` `viewport`).
+    pub fn input_viewport(
+        &self,
+        ctx: &Context,
+        host: &str,
+        session: &str,
+        cols: u16,
+        rows: u16,
+    ) -> anyhow::Result<()> {
+        let req = InputRequest {
+            action: INPUT_VIEWPORT.to_string(),
+            session: session.to_string(),
+            cols,
+            rows,
+            ..Default::default()
+        };
+        self.call_unit(ctx, host, OP_INPUT, &req)
     }
 
     /// Closes `session` on `host` (`input` `close`).
@@ -2034,6 +2130,32 @@ impl RpcClient {
 
 fn clean(s: &str) -> String {
     sanitize_terminal(s)
+}
+
+fn clean_single_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().min(MAX_INPUT_LEASE_BYTES));
+    for c in s.chars() {
+        if agent_base::util::is_disallowed_identity_char(c) {
+            continue;
+        }
+        if out.len() + c.len_utf8() > MAX_INPUT_LEASE_BYTES {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn sanitize_input_size(sz: &mut InputSize) {
+    if !sz.lease.is_empty() {
+        sz.lease = clean_single_line(&sz.lease);
+    }
+    if let Some(owned) = &mut sz.owned {
+        owned.message = clean(&owned.message);
+        if let Some(owner) = &mut owned.owner {
+            owner.client = clean_single_line(&owner.client);
+        }
+    }
 }
 
 /// Sanitizes every string in a JSON document, keys included.

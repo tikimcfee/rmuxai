@@ -189,6 +189,18 @@ impl AgentService {
         of: i64,
         dialogs: bool,
     ) -> Result<String> {
+        self.type_handover_as(ctx, agent, text, of, dialogs, "rmuxai-auto/send")
+    }
+
+    pub(crate) fn type_handover_as(
+        &self,
+        ctx: &Ctx,
+        agent: &Agent,
+        text: &str,
+        of: i64,
+        dialogs: bool,
+        client: &str,
+    ) -> Result<String> {
         let mut msg = Message {
             sender_id: HANDOVER_SENDER.into(),
             receiver_id: agent.name.clone(),
@@ -202,7 +214,7 @@ impl AgentService {
             .create_message(&mut msg)
             .context("storing the message for its hook")?;
         let line = handover_line(msg.handover_of, msg.id, text);
-        match self.type_text(ctx, agent, &line, dialogs) {
+        match self.type_text_as(ctx, agent, &line, dialogs, client) {
             // the line sits in its input box: whoever submits it gets the message
             Err(err) if err.downcast_ref::<UnsubmittedError>().is_some() => return Err(err),
             Err(err) => {

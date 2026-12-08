@@ -236,7 +236,8 @@ impl AgentService {
                 agent.name
             );
         }
-        self.tmux.send_special_key(&agent.session_name, &key)?;
+        agent_termd::ops_as(&self.tmux, "rmuxai-auto/approve")
+            .send_special_key(&agent.session_name, &key)?;
         if self.held_count(&agent.name) > 0 {
             let _ = self.start_deliverer(&agent.name); // one already waiting keeps its lock
         }

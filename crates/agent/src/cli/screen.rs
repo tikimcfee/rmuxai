@@ -29,7 +29,10 @@ use serde_json::{Value, json};
 use super::command::{ArgRule, Cmd, Def, Doc};
 use super::remote::{call_remote, parse_target};
 use super::root::{BusConnector, Ctx};
-use super::screen_input::{Input, LocalInput, RemoteInput, TAKE_IDLE, Typing, ViewInput};
+use super::screen_input::{
+    Input, LocalInput, RemoteInput, StartOwn, Typing, ViewInput, ViewRole, encode_role_event,
+    owned_reply_json, parse_opt_dims_field, parse_take_args,
+};
 use super::watch::Interrupts;
 
 fn screen_args(_cmd: &Cmd, m: &clap::ArgMatches, args: &[String]) -> anyhow::Result<()> {
@@ -68,23 +71,27 @@ development and testing entry point over the same mux server that "agent bus
 run" serves at <data dir>/bus/mux.sock. It shares one bus connection across
 many subscriptions on one socket (both agents and plain remote shells,
 addressed as <host>/<ns>/<terminal> or <name>@<host>), with a viewer liveliness
-token per client connection. It announces features "mux" and "link_state",
-assigns unique bridge handles rewritten into frame headers, handles stream-0
-"probe" and "list" plus per-handle INPUT, "key", "paste", "mouse", "view" and
-"unsubscribe", and drives connection state purely from bus Alive events and
-probes (emitting EVENT link live/reconnecting/lost/ended with no timers or
-retry pauses). It exits cleanly on SIGINT/SIGTERM/SIGHUP, removing its socket.
+token per client connection. It announces features "mux", "link_state",
+"take_if_vacant", "release", "transient_take", "viewport", "owner_meta" and
+"writer_meta", assigns unique bridge handles rewritten into frame headers,
+handles stream-0 "probe" and "list" plus per-handle INPUT, "key", "paste",
+"mouse", "take", "release", "resize", "viewport", "view" and "unsubscribe",
+recalls transient leases across same-generation reconnects, and drives
+connection state purely from bus Alive events and probes (emitting EVENT link
+live/reconnecting/lost/ended with no timers or retry pauses). It exits cleanly
+on SIGINT/SIGTERM/SIGHUP, removing its socket.
 
 In single-view mode, a view that subscribes as "attach" types into the agent's
 terminal: its typed bytes (INPUT), and its "key" and "paste" requests go there
 in order through an input session of its own. A view's "take" (or subscribe as
 "own") makes it the terminal's owner so its "resize" sets the size (refused
-while someone else owns it unless --force-take); the previous size returns when
-the view closes or after 15 minutes idle. Typing needs that host to serve
-"input" (its --remote-ops); without it, or with --read-only, the view is
-read-only. Permission prompts are answered with "agent approve" and "agent
-deny"; a message goes with "agent send". It never writes the terminal to this
-stdout: use "agent capture" or "agent attach" here.
+while someone else owns it unless --force-take or explicit if_vacant: false);
+"release" lets go in place, and a transient lease restores the previous size
+when the view releases or closes. Typing needs that host to serve "input" (its
+--remote-ops); without it, or with --read-only, the view is read-only.
+Permission prompts are answered with "agent approve" and "agent deny"; a
+message goes with "agent send". It never writes the terminal to this stdout:
+use "agent capture" or "agent attach" here.
 
 The socket's directory must be yours and closed to group and others (mode
 0700), and only your own processes may connect, at most 32 connections at once.
@@ -203,7 +210,6 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         Arc::new(Typing {
             input,
             force_take: args.force_take,
-            take_idle: TAKE_IDLE,
         })
     });
 
@@ -582,7 +588,7 @@ impl Source for LocalSource {
 
     fn open(&self, history_rows: u32) -> anyhow::Result<Box<dyn Stream>> {
         let (ns, id) = self.svc.screen_target(&self.name)?;
-        let o = self.relay.open(&ns, &id, history_rows)?;
+        let o = self.relay.open_for(&ns, &id, history_rows, &self.host)?;
         Ok(Box::new(LocalStream {
             relay: self.relay.clone(),
             stop: Arc::new(AtomicBool::new(false)),
@@ -942,9 +948,20 @@ fn serve_view(sock: UnixStream, w: Writer, source: Arc<dyn Source>, typing: Opti
                 "key".into(),
                 "paste".into(),
                 "link_state".into(),
+                "take_if_vacant".into(),
+                "release".into(),
+                "transient_take".into(),
+                "viewport".into(),
+                "owner_meta".into(),
+                "writer_meta".into(),
             ]
         } else {
-            vec!["raw".into(), "link_state".into()]
+            vec![
+                "raw".into(),
+                "link_state".into(),
+                "owner_meta".into(),
+                "writer_meta".into(),
+            ]
         },
         max_frame: frame::DEFAULT_MAX_FRAME as u64,
         instance: None,
@@ -1020,6 +1037,35 @@ fn serve_view(sock: UnixStream, w: Writer, source: Arc<dyn Source>, typing: Opti
                         continue;
                     }
                 };
+                let viewport = match parse_opt_dims_field(&req, "viewport") {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if reply_err(&w, id, "bad_request", &format!("subscribe: {e}")).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                let own_spec = if role == "own"
+                    && let Some(t) = &typing
+                {
+                    let explicit_if_vacant = req
+                        .get("if_vacant")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    match parse_take_args(&req, !t.force_take, true) {
+                        Ok(opts) => Some((opts, explicit_if_vacant)),
+                        Err(e) => {
+                            if reply_err(&w, id, "bad_request", &format!("subscribe: {e}")).is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
                 let history = req
                     .get("history_rows")
                     .and_then(Value::as_u64)
@@ -1044,38 +1090,51 @@ fn serve_view(sock: UnixStream, w: Writer, source: Arc<dyn Source>, typing: Opti
                     break;
                 }
                 // Typing: an input session of the view's own (a take first,
-                // for an owner). One that can't open leaves the view a
-                // watcher, as the reply's role says.
+                // for an owner). Explicit `if_vacant: true` refused `owned`
+                // returns a structured refusal without subscribing; otherwise
+                // a failed take leaves the view as `attach`, or `watch` when
+                // input couldn't open.
                 let mut role = role;
                 let (mut cols, mut rows) = (o.cols, o.rows);
+                let mut reply_transient: Option<bool> = None;
+                let mut reply_gen: u64 = o.generation;
+                let mut reply_lease = String::new();
                 if role != "watch"
                     && let Some(t) = &typing
                 {
-                    let own = (role == "own").then(|| {
-                        let side = |k: &str| {
-                            req.get(k)
-                                .and_then(Value::as_u64)
-                                .map_or(0, |n| u16::try_from(n).unwrap_or(u16::MAX))
-                        };
-                        (side("cols"), side("rows"))
-                    });
-                    role = match ViewInput::start(t, &w, o.handle, own) {
-                        Ok((i, taken)) => {
+                    match ViewInput::start(t, &w, o.handle, viewport, own_spec) {
+                        Ok((None, Some(StartOwn::Owned(owned)))) => {
+                            drop(stream);
+                            if write_json(
+                                &w,
+                                ty::REPLY,
+                                &owned_reply_json(id, &owned.message, owned.owner.as_ref()),
+                            )
+                            .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        Ok((Some(i), start_own)) => {
                             input = Some(i);
-                            match taken {
-                                Some(s) => {
-                                    // The size after the take, as termd's
-                                    // own subscribe would say.
+                            role = match start_own {
+                                Some(StartOwn::Taken(s)) => {
                                     if check_geometry(o.handle, s.cols, s.rows).is_ok() {
                                         (cols, rows) = (s.cols, s.rows);
                                     }
+                                    reply_transient = s.transient;
+                                    if s.generation > 0 {
+                                        reply_gen = s.generation;
+                                    }
+                                    reply_lease = s.lease;
                                     "own"
                                 }
-                                None => "attach",
-                            }
+                                _ => "attach",
+                            };
                         }
-                        Err(_) => "watch",
-                    };
+                        Ok((None, _)) | Err(_) => role = "watch",
+                    }
                 }
                 let mut ok = serde_json::Map::new();
                 ok.insert("req".into(), json!(id));
@@ -1088,8 +1147,14 @@ fn serve_view(sock: UnixStream, w: Writer, source: Arc<dyn Source>, typing: Opti
                 if !o.instance.is_empty() {
                     ok.insert("instance".into(), json!(o.instance));
                 }
-                if o.generation > 0 {
-                    ok.insert("generation".into(), json!(o.generation));
+                if reply_gen > 0 {
+                    ok.insert("generation".into(), json!(reply_gen));
+                }
+                if let Some(tr) = reply_transient {
+                    ok.insert("transient".into(), json!(tr));
+                }
+                if !reply_lease.is_empty() {
+                    ok.insert("lease".into(), json!(reply_lease));
                 }
                 if write_json(&w, ty::REPLY, &Value::Object(ok)).is_err() {
                     break;
@@ -1105,9 +1170,10 @@ fn serve_view(sock: UnixStream, w: Writer, source: Arc<dyn Source>, typing: Opti
                 }
                 cancel = Some(stream.canceller());
                 let (w_cl, gone_cl) = (Arc::clone(&w), Arc::clone(&gone));
+                let role_cl = input.as_ref().map(ViewInput::role_state);
                 match std::thread::Builder::new()
                     .name("screen-forward".into())
-                    .spawn(move || forward(stream, &link_target, &w_cl, &gone_cl))
+                    .spawn(move || forward(stream, &link_target, &w_cl, &gone_cl, role_cl))
                 {
                     Ok(h) => forwarder = Some(h),
                     Err(e) => {
@@ -1152,7 +1218,7 @@ fn serve_view(sock: UnixStream, w: Writer, source: Arc<dyn Source>, typing: Opti
 /// the rest.
 fn refusal(op: &str, types: bool) -> (&'static str, String) {
     match op {
-        "key" | "paste" | "mouse" | "resize" | "take" if !types => (
+        "key" | "paste" | "mouse" | "resize" | "take" | "release" if !types => (
             "read_only",
             format!("{op}: this is a read-only view of an agent's screen (agent screen)"),
         ),
@@ -1165,7 +1231,11 @@ fn refusal(op: &str, types: bool) -> (&'static str, String) {
             format!(
                 "{}: agent screen serves only subscribe{}",
                 if op.is_empty() { "a request" } else { op },
-                if types { ", key, paste, take and resize" } else { "" }
+                if types {
+                    ", key, paste, take, release, resize and viewport"
+                } else {
+                    ""
+                }
             ),
         ),
     }
@@ -1191,8 +1261,14 @@ fn check_subscribe(req: &Value, types: bool) -> Result<&'static str, String> {
 
 /// Writes a stream's frames to the view until the stream ends, fails, or
 /// the view goes; then closes the view's connection.
-fn forward(stream: Box<dyn Stream>, target: &LinkTarget, w: &Writer, gone: &AtomicBool) {
-    forward_frames(stream, target, w, gone);
+fn forward(
+    stream: Box<dyn Stream>,
+    target: &LinkTarget,
+    w: &Writer,
+    gone: &AtomicBool,
+    role: Option<Arc<Mutex<ViewRole>>>,
+) {
+    forward_frames(stream, target, w, gone, role);
     let _ = w.lock().unwrap().shutdown(std::net::Shutdown::Both);
 }
 
@@ -1205,6 +1281,7 @@ fn forward_frames(
     target: &LinkTarget,
     w: &Writer,
     gone: &AtomicBool,
+    role: Option<Arc<Mutex<ViewRole>>>,
 ) {
     let handle = stream.opened().handle;
     let instance = stream.opened().instance.clone();
@@ -1259,9 +1336,16 @@ fn forward_frames(
         }
         if let Some(ev) =
             generation_changed(handle, target, &instance, &mut generation, got.generation)
-            && write_frame(w, &ev).is_err()
         {
-            return;
+            if write_frame(w, &ev).is_err() {
+                return;
+            }
+            if let Some(role_lock) = &role
+                && let Some(reason) = role_lock.lock().unwrap().on_generation_change(generation)
+                && write_frame(w, &encode_role_event(handle, "attach", reason)).is_err()
+            {
+                return;
+            }
         }
         if !got.frames.is_empty() {
             let out = inject_single_view_ended(
@@ -1301,7 +1385,7 @@ fn inject_single_view_ended(
     dec.feed(frames);
     let mut out = Vec::with_capacity(frames.len() + 160);
     while let Ok(Some(f)) = dec.next_frame() {
-        if f.ty == ty::EVENT {
+        let payload = if f.ty == ty::EVENT {
             if let Some(ex) = parse_exit_event(&f.payload) {
                 *last_exit = Some(ex);
             } else if !*sent_ended
@@ -1319,8 +1403,14 @@ fn inject_single_view_ended(
                     last_exit.as_ref(),
                 ));
             }
-        }
-        let mut raw = frame::encode(f.ty, f.stream, &f.payload);
+            match check_event(&f.payload, handle) {
+                Ok(p) => p,
+                Err(_) => std::borrow::Cow::Borrowed(f.payload.as_slice()),
+            }
+        } else {
+            std::borrow::Cow::Borrowed(f.payload.as_slice())
+        };
+        let mut raw = frame::encode(f.ty, f.stream, &payload);
         raw[5] = f.flags;
         out.extend_from_slice(&raw);
     }
@@ -1389,23 +1479,107 @@ impl<'de> serde::Deserialize<'de> for EventHead {
 }
 
 /// Checks an event's payload: at most [`MAX_EVENT`] bytes, a JSON object
-/// naming its `ev`, and a `size` event's size in range.
-pub(crate) fn check_event(payload: &[u8], handle: u32) -> anyhow::Result<()> {
+/// naming its `ev`, a `size` event's size in range, and defensive sanitization
+/// of `owner`, `writer`, and `role` (`reason`) metadata strings from remote
+/// hosts. Returns the payload to forward (borrowed when untouched, re-encoded
+/// when sanitized).
+pub(crate) fn check_event(
+    payload: &[u8],
+    handle: u32,
+) -> anyhow::Result<std::borrow::Cow<'_, [u8]>> {
     if payload.len() > MAX_EVENT {
         anyhow::bail!("an event of {} bytes (most {MAX_EVENT})", payload.len());
     }
     let head: EventHead =
         serde_json::from_slice(payload).map_err(|e| anyhow::anyhow!("an event: {e}"))?;
-    if head.ev == "size" {
-        let side = |v: &Option<Value>| {
-            v.as_ref()
-                .and_then(Value::as_u64)
-                .and_then(|n| u16::try_from(n).ok())
-                .unwrap_or(0)
-        };
-        check_geometry(handle, side(&head.cols), side(&head.rows))?;
+    match head.ev.as_str() {
+        "size" => {
+            let side = |v: &Option<Value>| {
+                v.as_ref()
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u16::try_from(n).ok())
+                    .unwrap_or(0)
+            };
+            check_geometry(handle, side(&head.cols), side(&head.rows))?;
+            Ok(std::borrow::Cow::Borrowed(payload))
+        }
+        "owner" => {
+            let v: Value = serde_json::from_slice(payload)
+                .map_err(|e| anyhow::anyhow!("an owner event: {e}"))?;
+            let sanitized = match v.get("owner") {
+                None | Some(Value::Null) => Value::Null,
+                Some(Value::Object(o)) => {
+                    let Some(conn) = o.get("conn").and_then(Value::as_u64) else {
+                        anyhow::bail!("owner event's conn must be an integer");
+                    };
+                    let Some(client) = o.get("client").and_then(Value::as_str) else {
+                        anyhow::bail!("owner event's client must be a string");
+                    };
+                    let Some(transient) = o.get("transient").and_then(Value::as_bool) else {
+                        anyhow::bail!("owner event's transient must be a boolean");
+                    };
+                    json!({
+                        "conn": conn,
+                        "client": agent_termd::sanitize_client(client),
+                        "transient": transient,
+                    })
+                }
+                Some(_) => anyhow::bail!("owner event's owner must be an object or null"),
+            };
+            let out = serde_json::to_vec(&json!({"ev": "owner", "owner": sanitized}))
+                .map_err(|e| anyhow::anyhow!("encoding owner event: {e}"))?;
+            Ok(std::borrow::Cow::Owned(out))
+        }
+        "writer" => {
+            let v: Value = serde_json::from_slice(payload)
+                .map_err(|e| anyhow::anyhow!("a writer event: {e}"))?;
+            let sanitized = match v.get("writer") {
+                None | Some(Value::Null) => Value::Null,
+                Some(Value::Object(o)) => {
+                    let Some(conn) = o.get("conn").and_then(Value::as_u64) else {
+                        anyhow::bail!("writer event's conn must be an integer");
+                    };
+                    let Some(client) = o.get("client").and_then(Value::as_str) else {
+                        anyhow::bail!("writer event's client must be a string");
+                    };
+                    json!({
+                        "conn": conn,
+                        "client": agent_termd::sanitize_client(client),
+                    })
+                }
+                Some(_) => anyhow::bail!("writer event's writer must be an object or null"),
+            };
+            let out = serde_json::to_vec(&json!({"ev": "writer", "writer": sanitized}))
+                .map_err(|e| anyhow::anyhow!("encoding writer event: {e}"))?;
+            Ok(std::borrow::Cow::Owned(out))
+        }
+        "role" => {
+            let v: Value = serde_json::from_slice(payload)
+                .map_err(|e| anyhow::anyhow!("a role event: {e}"))?;
+            let Some(role) = v.get("role").and_then(Value::as_str) else {
+                anyhow::bail!("role event's role must be a string");
+            };
+            if !matches!(role, "own" | "attach" | "watch") {
+                anyhow::bail!("role event's role must be own, attach or watch");
+            }
+            let clean_reason = match v.get("reason") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let c = agent_termd::sanitize_client(s);
+                    (!c.is_empty()).then_some(c)
+                }
+                Some(_) => anyhow::bail!("role event's reason must be a string or null"),
+            };
+            let obj = match clean_reason {
+                Some(r) => json!({"ev": "role", "role": role, "reason": r}),
+                None => json!({"ev": "role", "role": role}),
+            };
+            let out = serde_json::to_vec(&obj)
+                .map_err(|e| anyhow::anyhow!("encoding role event: {e}"))?;
+            Ok(std::borrow::Cow::Owned(out))
+        }
+        _ => Ok(std::borrow::Cow::Borrowed(payload)),
     }
-    Ok(())
 }
 
 /// Checks `frames` is whole termd frames a view may get from a watcher's
@@ -1425,7 +1599,9 @@ pub(crate) fn check_frames(frames: &[u8], handle: u32) -> anyhow::Result<()> {
                 check_geometry(handle, head.cols, head.rows)
                     .map_err(|e| anyhow::anyhow!("a repaint: {e}"))?;
             }
-            ty::EVENT => check_event(&f.payload, handle)?,
+            ty::EVENT => {
+                check_event(&f.payload, handle)?;
+            }
             t => anyhow::bail!("a frame of type {t:#04x} isn't output, a repaint or an event"),
         }
         if f.stream != handle {
@@ -1655,7 +1831,7 @@ mod screen_test {
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        assert_eq!(features, ["raw", "link_state"]);
+        assert_eq!(features, ["raw", "link_state", "owner_meta", "writer_meta"]);
         assert!(welcome["max_frame"].as_u64().unwrap() > 0);
 
         let refused = v.subscribe(1, "own");
@@ -2141,9 +2317,8 @@ mod screen_test {
         got
     }
 
-    /// Typing into this env's agent "worker", in this process, a take
-    /// lasting `take_idle` with nothing from the view.
-    fn local_typing(env: &TestEnv, take_idle: Duration) -> Arc<Typing> {
+    /// Typing into this env's agent "worker", in this process.
+    fn local_typing(env: &TestEnv) -> Arc<Typing> {
         let svc = Arc::clone(env.service());
         Arc::new(Typing {
             input: Arc::new(LocalInput {
@@ -2153,7 +2328,6 @@ mod screen_test {
                 relay: agent_service::input_relay(&svc),
             }),
             force_take: false,
-            take_idle,
         })
     }
 
@@ -2193,7 +2367,10 @@ mod screen_test {
     struct FakeSession(Arc<FakeHost>);
 
     impl Input for FakeInput {
-        fn open(&self) -> anyhow::Result<Box<dyn super::super::screen_input::InputSession>> {
+        fn open(
+            &self,
+            _viewport: Option<agent_bus::InputDims>,
+        ) -> anyhow::Result<Box<dyn super::super::screen_input::InputSession>> {
             self.0.opens.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(FakeSession(Arc::clone(&self.0))))
         }
@@ -2249,14 +2426,33 @@ mod screen_test {
                 }),
             }
         }
-        fn take(&mut self, cols: u16, rows: u16, _: bool) -> anyhow::Result<agent_bus::InputSize> {
-            Ok(agent_bus::InputSize { cols, rows })
+        fn take(&mut self, opts: agent_bus::InputTake) -> anyhow::Result<agent_bus::InputSize> {
+            Ok(agent_bus::InputSize {
+                cols: opts.cols.unwrap_or(80),
+                rows: opts.rows.unwrap_or(24),
+                ..Default::default()
+            })
         }
         fn resize(&mut self, cols: u16, rows: u16) -> anyhow::Result<agent_bus::InputSize> {
-            Ok(agent_bus::InputSize { cols, rows })
+            Ok(agent_bus::InputSize {
+                cols,
+                rows,
+                ..Default::default()
+            })
         }
-        fn release(&mut self) -> anyhow::Result<agent_bus::InputSize> {
-            Ok(agent_bus::InputSize { cols: 80, rows: 24 })
+        fn release(
+            &mut self,
+            restore: Option<agent_bus::InputDims>,
+        ) -> anyhow::Result<agent_bus::InputSize> {
+            let d = restore.unwrap_or(agent_bus::InputDims { cols: 80, rows: 24 });
+            Ok(agent_bus::InputSize {
+                cols: d.cols,
+                rows: d.rows,
+                ..Default::default()
+            })
+        }
+        fn viewport(&mut self, _cols: u16, _rows: u16) -> anyhow::Result<()> {
+            Ok(())
         }
     }
 
@@ -2274,7 +2470,6 @@ mod screen_test {
         let typing = Arc::new(Typing {
             input: Arc::new(FakeInput(Arc::clone(host))),
             force_take: false,
-            take_idle: TAKE_IDLE,
         });
         let (stop, h) = serve_typing(&dir, source, Some(typing));
         let mut v = View::connect(&dir.sock());
@@ -2376,9 +2571,9 @@ mod screen_test {
         let typing = Typing {
             input: Arc::new(FakeInput(Arc::clone(&host))),
             force_take: false,
-            take_idle: TAKE_IDLE,
         };
-        let (vi, _) = ViewInput::start(&typing, &w, 7, None).unwrap();
+        let (vi, _) = ViewInput::start(&typing, &w, 7, None, None).unwrap();
+        let vi = vi.unwrap();
 
         // Send the bad key and wait until the pump holds it at FakeHost's gate,
         // then queue a second key behind it while the bad batch is in flight.
@@ -2467,46 +2662,6 @@ mod screen_test {
 
     const MAX_INPUT_BATCH_FOR_TEST: usize = agent_bus::MAX_INPUT_BATCH;
 
-    // A take with nothing from the view for take_idle is released: the size
-    // from before comes back, and the view is told it is attach again. A
-    // subscribe as own answers the size after its take.
-    #[test]
-    fn an_unused_take_is_released() {
-        let env = TestEnv::setup_cli();
-        let dir = SockDir::new();
-        let source = local_source(&env);
-        let typing = local_typing(&env, Duration::from_millis(500));
-        let (stop, h) = serve_typing(&dir, source, Some(typing));
-        let before = term(&env);
-        let mut v = View::connect(&dir.sock());
-        v.hello();
-        v.send_json(
-            ty::REQUEST,
-            json!({"req": 1, "op": "subscribe", "id": "agent", "mode": "raw",
-                "role": "own", "cols": 97, "rows": 27}),
-        );
-        let reply = v.read_json(ty::REPLY);
-        assert_eq!(
-            (reply["role"].as_str(), reply["cols"].as_u64(), reply["rows"].as_u64()),
-            (Some("own"), Some(97), Some(27)),
-            "{reply}"
-        );
-        let got = v.read_until(|f| {
-            f.ty == ty::EVENT
-                && serde_json::from_slice::<Value>(&f.payload)
-                    .is_ok_and(|e| e["ev"] == "role" && e["role"] == "attach")
-        });
-        assert!(!got.is_empty());
-        let t = term(&env);
-        assert_eq!(
-            (t.cols, t.rows, t.subscribers.own),
-            (before.cols, before.rows, 0)
-        );
-        drop(v);
-        stop.store(true, Ordering::SeqCst);
-        h.join().unwrap().unwrap();
-    }
-
     // A view that subscribes as attach types into the agent's terminal: its
     // bytes, key events and pastes arrive in the order sent, each key and
     // paste answered with what termd wrote. A refused key is told with
@@ -2518,13 +2673,27 @@ mod screen_test {
         let env = TestEnv::setup_cli();
         let dir = SockDir::new();
         let source = local_source(&env);
-        let typing = local_typing(&env, TAKE_IDLE);
+        let typing = local_typing(&env);
         let (stop, h) = serve_typing(&dir, source, Some(typing));
         let before = term(&env);
 
         let mut v = View::connect(&dir.sock());
         let welcome = v.hello();
-        assert_eq!(welcome["features"], json!(["raw", "key", "paste", "link_state"]));
+        assert_eq!(
+            welcome["features"],
+            json!([
+                "raw",
+                "key",
+                "paste",
+                "link_state",
+                "take_if_vacant",
+                "release",
+                "transient_take",
+                "viewport",
+                "owner_meta",
+                "writer_meta"
+            ])
+        );
         let reply = v.subscribe(1, "attach");
         assert_eq!((reply["ok"].as_bool(), reply["role"].as_str()), (Some(true), Some("attach")), "{reply}");
         let handle = reply["handle"].as_u64().unwrap() as u32;
@@ -2618,7 +2787,10 @@ mod screen_test {
         assert!(said.contains("(read-only; Ctrl-C stops)"), "{said}");
 
         let mut v = View::connect(&sock);
-        assert_eq!(v.hello()["features"], json!(["raw", "link_state"]));
+        assert_eq!(
+            v.hello()["features"],
+            json!(["raw", "link_state", "owner_meta", "writer_meta"])
+        );
         let refused = v.subscribe(1, "attach");
         assert_eq!(refused["error"]["code"], "read_only", "{refused}");
         let reply = v.subscribe(2, "watch");
@@ -2656,7 +2828,21 @@ mod screen_test {
         let (h, out, _err) = run_screen(&env, &["screen", "worker@h1", "--socket", &path]);
 
         let mut v = View::connect(&sock);
-        assert_eq!(v.hello()["features"], json!(["raw", "key", "paste", "link_state"]));
+        assert_eq!(
+            v.hello()["features"],
+            json!([
+                "raw",
+                "key",
+                "paste",
+                "link_state",
+                "take_if_vacant",
+                "release",
+                "transient_take",
+                "viewport",
+                "owner_meta",
+                "writer_meta"
+            ])
+        );
         // As own, with a size: a take, at once.
         v.send_json(
             ty::REQUEST,
@@ -2681,5 +2867,171 @@ mod screen_test {
         interrupt_until(|| h.is_finished());
         h.join().unwrap().expect("screen's result");
         assert_eq!(out.contents(), "");
+    }
+
+    // Defensive sanitization of remote `owner`, `writer`, and `role` (`reason`)
+    // events in `check_event`: strips C0/DEL/C1/format/bidi, clips client names
+    // to 128 UTF-8 bytes, preserves clean fields unchanged, rejects bad shapes.
+    #[test]
+    fn check_event_sanitizes_owner_writer_and_role_events() {
+        let long_client = format!("rmuxai-input/\x1b]52;c;evil\x07\u{202e}{}", "a".repeat(200));
+        let owner_raw = json!({
+            "ev": "owner",
+            "owner": {"conn": 4, "client": long_client, "transient": true, "extra": "drop"}
+        })
+        .to_string();
+        let owner_clean = check_event(owner_raw.as_bytes(), 7).unwrap();
+        let owner_v: Value = serde_json::from_slice(&owner_clean).unwrap();
+        assert_eq!(owner_v["ev"], "owner");
+        assert_eq!(owner_v["owner"]["conn"], 4);
+        assert_eq!(owner_v["owner"]["transient"], true);
+        assert!(owner_v["owner"].get("extra").is_none());
+        let client = owner_v["owner"]["client"].as_str().unwrap();
+        assert!(client.len() <= agent_termd::MAX_CLIENT_BYTES, "len={}", client.len());
+        assert!(!client.contains('\x1b') && !client.contains('\x07') && !client.contains('\u{202e}'));
+
+        let owner_null = check_event(br#"{"ev":"owner","owner":null}"#, 7).unwrap();
+        let v: Value = serde_json::from_slice(&owner_null).unwrap();
+        assert_eq!(v, json!({"ev": "owner", "owner": null}));
+
+        let writer_raw = json!({
+            "ev": "writer",
+            "writer": {"conn": 9, "client": "rmuxai-auto/send\n\r\u{0085}\u{2066}"}
+        })
+        .to_string();
+        let writer_clean = check_event(writer_raw.as_bytes(), 7).unwrap();
+        let writer_v: Value = serde_json::from_slice(&writer_clean).unwrap();
+        assert_eq!(
+            writer_v,
+            json!({"ev": "writer", "writer": {"conn": 9, "client": "rmuxai-auto/send"}})
+        );
+
+        let role_upgrade =
+            check_event(br#"{"ev":"role","role":"attach","reason":"upgrade"}"#, 7).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&role_upgrade).unwrap(),
+            json!({"ev": "role", "role": "attach", "reason": "upgrade"})
+        );
+        let role_hostile_raw =
+            json!({"ev": "role", "role": "attach", "reason": "take\x1b\u{202e}"}).to_string();
+        let role_hostile = check_event(role_hostile_raw.as_bytes(), 7).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&role_hostile).unwrap(),
+            json!({"ev": "role", "role": "attach", "reason": "take"})
+        );
+        let role_plain = check_event(br#"{"ev":"role","role":"own"}"#, 7).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&role_plain).unwrap(),
+            json!({"ev": "role", "role": "own"})
+        );
+
+        // Malformed shapes are rejected.
+        for bad in [
+            r#"{"ev":"owner","owner":42}"#,
+            r#"{"ev":"owner","owner":{"conn":"bad","client":"x","transient":true}}"#,
+            r#"{"ev":"owner","owner":{"conn":1,"client":"x","transient":"yes"}}"#,
+            r#"{"ev":"writer","writer":{"conn":1,"client":123}}"#,
+            r#"{"ev":"role","role":"bogus"}"#,
+            r#"{"ev":"role","role":"attach","reason":99}"#,
+        ] {
+            assert!(
+                check_event(bad.as_bytes(), 7).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+    }
+
+    // Single-view mode keeps legacy defaults on omitted `transient` (`true`)
+    // and omitted `if_vacant` (`!force_take`), exposes `release` and `viewport`,
+    // and returns structured `owned` with `owner` on explicit `if_vacant: true`.
+    #[test]
+    fn single_view_1_9_defaults_release_and_viewport() {
+        let env = TestEnv::setup_cli();
+        let dir = SockDir::new();
+        let source = local_source(&env);
+        let typing = local_typing(&env);
+        let (stop, h) = serve_typing(&dir, source, Some(typing));
+        let before = term(&env);
+        let is_1_9 = {
+            let (ns, _) = env.service().screen_target("worker").unwrap();
+            let conn = g3d::Client::connect(&agent_termd::socket_path(&ns), "probe-sv").unwrap();
+            conn.welcome.features.iter().any(|f| f == "transient_take")
+        };
+
+        let mut v1 = View::connect(&dir.sock());
+        v1.hello();
+        let rep1 = v1.subscribe(1, "attach");
+        let handle = rep1["handle"].as_u64().unwrap() as u32;
+        assert_eq!(v1.read().unwrap().ty, ty::EVENT);
+        assert_eq!(v1.read().unwrap().ty, ty::REPAINT);
+
+        // Omitted `transient` defaults to true in single-view!
+        v1.send_json(
+            ty::REQUEST,
+            json!({"req": 2, "op": "take", "handle": handle, "cols": 96, "rows": 26}),
+        );
+        let got = v1.read_until(|f| f.ty == ty::REPLY && reply_to(std::slice::from_ref(f), 2).is_some());
+        let r2 = reply_to(&got, 2).unwrap();
+        assert_eq!((r2["ok"].as_bool(), r2["role"].as_str()), (Some(true), Some("own")), "{r2}");
+        if is_1_9 {
+            assert_eq!(r2["transient"], true, "{r2}");
+            assert!(!r2["lease"].as_str().unwrap_or("").is_empty(), "{r2}");
+        }
+
+        // Second view calling `subscribe { role: "own", if_vacant: true }` gets
+        // structured `owned` refusal (not silent downgrade).
+        let mut v2 = View::connect(&dir.sock());
+        v2.hello();
+        v2.send_json(
+            ty::REQUEST,
+            json!({"req": 1, "op": "subscribe", "id": "agent", "mode": "raw",
+                "role": "own", "if_vacant": true, "cols": 70, "rows": 20}),
+        );
+        let r_owned = v2.read_json(ty::REPLY);
+        assert_eq!(r_owned["ok"], false, "{r_owned}");
+        assert_eq!(r_owned["error"]["code"], "owned", "{r_owned}");
+        if is_1_9 {
+            assert_eq!(r_owned["error"]["owner"]["transient"], true, "{r_owned}");
+            assert!(
+                r_owned["error"]["owner"]["client"]
+                    .as_str()
+                    .unwrap_or("")
+                    .starts_with("rmuxai-input/"),
+                "{r_owned}"
+            );
+        }
+        assert_eq!((term(&env).cols, term(&env).rows), (96, 26));
+        drop(v2);
+
+        // `viewport`: ok on 1.9, unsupported on 1.8.
+        v1.send_json(
+            ty::REQUEST,
+            json!({"req": 3, "op": "viewport", "handle": handle, "cols": 120, "rows": 36}),
+        );
+        let got = v1.read_until(|f| f.ty == ty::REPLY && reply_to(std::slice::from_ref(f), 3).is_some());
+        let r3 = reply_to(&got, 3).unwrap();
+        if is_1_9 {
+            assert_eq!(r3["ok"], true, "{r3}");
+        } else {
+            assert_eq!(r3["error"]["code"], "unsupported", "{r3}");
+        }
+
+        // `release` puts the previous size back in place.
+        v1.send_json(
+            ty::REQUEST,
+            json!({"req": 4, "op": "release", "handle": handle}),
+        );
+        let got = v1.read_until(|f| f.ty == ty::REPLY && reply_to(std::slice::from_ref(f), 4).is_some());
+        let r4 = reply_to(&got, 4).unwrap();
+        assert_eq!(
+            (r4["ok"].as_bool(), r4["role"].as_str(), r4["cols"].as_u64(), r4["rows"].as_u64()),
+            (Some(true), Some("attach"), Some(u64::from(before.cols)), Some(u64::from(before.rows))),
+            "{r4}"
+        );
+        assert_eq!((term(&env).cols, term(&env).rows, term(&env).subscribers.own), (before.cols, before.rows, 0));
+
+        drop(v1);
+        stop.store(true, Ordering::SeqCst);
+        h.join().unwrap().unwrap();
     }
 }

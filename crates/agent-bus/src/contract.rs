@@ -1348,12 +1348,14 @@ pub struct ScreenFrames {
 }
 
 /// `input` actions: open a session, send a batch of input, take the terminal
-/// (become its owner), resize it, release it, close the session.
+/// (become its owner), resize it, release it, record advisory viewport, close
+/// the session.
 pub const INPUT_OPEN: &str = "open";
 pub const INPUT_SEND: &str = "send";
 pub const INPUT_TAKE: &str = "take";
 pub const INPUT_RESIZE: &str = "resize";
 pub const INPUT_RELEASE: &str = "release";
+pub const INPUT_VIEWPORT: &str = "viewport";
 pub const INPUT_CLOSE: &str = "close";
 pub const INPUT_ACTIONS: &[&str] = &[
     INPUT_OPEN,
@@ -1361,8 +1363,14 @@ pub const INPUT_ACTIONS: &[&str] = &[
     INPUT_TAKE,
     INPUT_RESIZE,
     INPUT_RELEASE,
+    INPUT_VIEWPORT,
     INPUT_CLOSE,
 ];
+
+/// Maximum UTF-8 byte length of a `lease` recall token or owner `client` name.
+pub const MAX_INPUT_LEASE_BYTES: usize = 128;
+/// Maximum valid terminal dimension (`cols` or `rows`) on `input` ops.
+pub const MAX_INPUT_DIM: u16 = 4096;
 
 /// The most `input` sessions a host serves at once; it refuses one more.
 pub const MAX_INPUT_SESSIONS: usize = 48;
@@ -1374,13 +1382,57 @@ pub const INPUT_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 /// text, and mouse events together.
 pub const MAX_INPUT_BATCH: usize = 64 << 10;
 
+/// Explicit terminal dimensions (`cols` x `rows`, each `1..=4096`) for
+/// `input` `open`'s advisory `viewport` and `release`'s `restore`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputDims {
+    #[serde(default)]
+    pub cols: u16,
+    #[serde(default)]
+    pub rows: u16,
+}
+
+/// Who currently owns a terminal when a vacant-only `input` `take` is refused
+/// (`owned`). Mirrors `g3d_wire::OwnerInfo`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputOwner {
+    #[serde(default)]
+    pub conn: u64,
+    #[serde(default, deserialize_with = "null_default")]
+    pub client: String,
+    #[serde(default)]
+    pub transient: bool,
+}
+
+/// Structured `owned` refusal carried on [`InputSize::owned`] when a caller
+/// passes `if_vacant` explicitly on `input` `take`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputOwned {
+    #[serde(default, deserialize_with = "null_default")]
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<InputOwner>,
+}
+
+/// Parameters for [`crate::RpcClient::input_take_with`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InputTake {
+    pub cols: Option<u16>,
+    pub rows: Option<u16>,
+    pub if_vacant: bool,
+    pub transient: bool,
+    pub lease: Option<String>,
+}
+
 /// Asks for an `input` action. `open` names exclusively either legacy `agent`
 /// OR generic `ns` + `terminal`, plus `from` (`name@host`, `user@host` for a
-/// person; recorded in the host's command log) and optional `viewer` (token
-/// `<id>` under `rmux/<caller>/view/<id>`); every other action names the
-/// `session` `open` returned. `send` carries `seq` (applied once per session)
-/// and `items`; `take` the size to set (`cols`, `rows`; 0 keeps a side) and
-/// `force` (take it from another owner); `resize` the size.
+/// person; recorded in the host's command log), optional `viewer` (token
+/// `<id>` under `rmux/<caller>/view/<id>`), and optional advisory `viewport`;
+/// every other action names the `session` `open` returned. `send` carries
+/// `seq` (applied once per session) and `items`; `take` the size to set
+/// (`cols`, `rows`; 0 keeps a side), `force` (legacy), and 1.9 `if_vacant`,
+/// `transient`, and `lease`; `resize` and `viewport` carry `cols` and `rows`;
+/// `release` carries optional `restore`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct InputRequest {
     #[serde(default, deserialize_with = "null_default")]
@@ -1435,6 +1487,27 @@ pub struct InputRequest {
     pub rows: u16,
     #[serde(default, skip_serializing_if = "is_false")]
     pub force: bool,
+    /// 1.9 `take`: refuse with `owned` without resizing when another
+    /// connection owns the terminal. When omitted, falls back to `!force`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_vacant: Option<bool>,
+    /// 1.9 `take`: take a timerless transient lease (`true`) or durable
+    /// ownership (`false`). When omitted, defaults to `true` for legacy callers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transient: Option<bool>,
+    /// 1.9 `take`: same-generation recall token (requires `transient: true`).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub lease: String,
+    /// 1.9 `open`: initial advisory viewport dimensions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport: Option<InputDims>,
+    /// 1.9 `release`: explicit restore dimensions instead of `pre_lease_size`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<InputDims>,
 }
 
 /// One item of a `send`: exactly one of `bytes` (base64, standard alphabet
@@ -1663,6 +1736,17 @@ pub struct InputSent {
     pub failed: Option<InputFailed>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<bool>,
+    /// Termd's brain generation after the batch (0 when absent / older host).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub generation: u64,
+    /// Additive `reason` from the latest `EVENT role` transition seen on this
+    /// session (`"upgrade"`, `"take"`, `"release"`, etc.).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub role_reason: String,
 }
 
 /// The item of a `send` that wasn't applied: its index in `items`, and
@@ -1678,13 +1762,27 @@ pub struct InputFailed {
     pub message: String,
 }
 
-/// An `input` `take`, `resize` or `release` reply: the terminal's size after.
+/// An `input` `take`, `resize` or `release` reply: the terminal's size after,
+/// plus optional 1.9 lease metadata (`transient`, `generation`, `lease`) and
+/// structured `owned` refusal when `if_vacant` was requested explicitly.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputSize {
     #[serde(default)]
     pub cols: u16,
     #[serde(default)]
     pub rows: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transient: Option<bool>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub generation: u64,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub lease: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owned: Option<InputOwned>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

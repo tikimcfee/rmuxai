@@ -950,12 +950,37 @@ impl Handler for FakeRpc {
 
     fn input_take(&self, _ctx: &Context, req: InputRequest) -> anyhow::Result<InputSize> {
         self.record(RecordedReq::Input(req.clone()));
-        if !req.force {
+        if req.if_vacant == Some(true) && req.lease.is_empty() {
+            return Ok(InputSize {
+                owned: Some(agent_bus::InputOwned {
+                    message: "owned by peer\x1b]52;c;evil\x07".into(),
+                    owner: Some(agent_bus::InputOwner {
+                        conn: 9,
+                        client: "rmuxai-input/laptop-2\x1b[31m\u{202e}".into(),
+                        transient: true,
+                    }),
+                }),
+                ..Default::default()
+            });
+        }
+        if !req.force && req.if_vacant.is_none() {
             anyhow::bail!("terminal \"t\" already has an owner: take it with force");
         }
         Ok(InputSize {
             cols: req.cols,
             rows: req.rows,
+            transient: req.transient,
+            generation: if req.if_vacant.is_some() { 3 } else { 0 },
+            lease: if req.transient == Some(true) {
+                if req.lease.is_empty() {
+                    "tok-1\x1b".into()
+                } else {
+                    req.lease
+                }
+            } else {
+                String::new()
+            },
+            owned: None,
         })
     }
 
@@ -964,12 +989,22 @@ impl Handler for FakeRpc {
         Ok(InputSize {
             cols: req.cols,
             rows: req.rows,
+            ..Default::default()
         })
     }
 
     fn input_release(&self, _ctx: &Context, req: InputRequest) -> anyhow::Result<InputSize> {
         self.record(RecordedReq::Input(req));
-        Ok(InputSize { cols: 80, rows: 24 })
+        Ok(InputSize {
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        })
+    }
+
+    fn input_viewport(&self, _ctx: &Context, req: InputRequest) -> anyhow::Result<()> {
+        self.record(RecordedReq::Input(req));
+        Ok(())
     }
 
     fn input_close(&self, _ctx: &Context, req: InputRequest) -> anyhow::Result<()> {

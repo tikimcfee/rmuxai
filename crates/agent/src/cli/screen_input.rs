@@ -10,9 +10,9 @@
 //! batch has its own `seq`, so a batch sent again after the bus lost the
 //! answer types nothing twice. A key or paste request is answered once its
 //! batch is applied, with what termd made of it; a refused `INPUT` is told as
-//! termd tells it, an `error` event. Its `take` and `resize` go in the same
-//! order, each alone. The view's screen is a separate `watch` stream: typing
-//! never touches it.
+//! termd tells it, an `error` event. Its `take`, `resize`, `release` and
+//! `viewport` go in the same order, each alone. The view's screen is a
+//! separate `watch` stream: typing never touches it.
 //!
 //! A batch that fails, or whose fate is unknown (the bus never answered, so it
 //! may have been typed), ends what is queued behind it: those items are
@@ -25,35 +25,30 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use agent_bus::{
-    AgentRef, Context, InputItem, InputKey, InputSent, InputSize, MAX_INPUT_BATCH, MAX_INPUT_ITEMS,
+    AgentRef, Context, InputDims, InputItem, InputKey, InputOwned, InputOwner, InputSent,
+    InputSize, InputTake, MAX_INPUT_BATCH, MAX_INPUT_DIM, MAX_INPUT_ITEMS, MAX_INPUT_LEASE_BYTES,
     RpcClient,
 };
 use agent_service::AgentService;
-use agent_termd::input::{NOT_OWNER, OWNED, Relay};
+use agent_termd::input::{NOT_OWNER, OWNED, Relay, Size, TakeOptions, TakeOutcome, UNSUPPORTED};
 use g3d_wire::frame::{self, ty};
 use serde_json::{Value, json};
 
 use super::root::BusConnector;
 use super::screen::{Writer, clip, reply_err, write_frame, write_json};
 
-/// How long a view's take lasts with nothing from the view (no key, paste,
-/// `INPUT`, take or resize): then it is released, the size put back, and the
-/// view told its role is `attach` again.
-pub(crate) const TAKE_IDLE: Duration = Duration::from_secs(15 * 60);
-
-/// How a view types: where its input goes, whether its take may take the
-/// terminal from another owner (`--force-take`), and how long a take lasts
-/// with nothing from the view ([`TAKE_IDLE`]).
+/// How a view types: where its input goes, and whether an omitted `if_vacant`
+/// on `take` / `subscribe { role: "own" }` may displace another owner
+/// (`--force-take`).
 pub(crate) struct Typing {
     pub input: Arc<dyn Input>,
     pub force_take: bool,
-    pub take_idle: Duration,
 }
 
 /// Where a view's input sessions are opened: the agent's host over the bus,
 /// or this process's relay.
 pub(crate) trait Input: Send + Sync {
-    fn open(&self) -> anyhow::Result<Box<dyn InputSession>>;
+    fn open(&self, viewport: Option<InputDims>) -> anyhow::Result<Box<dyn InputSession>>;
 }
 
 /// One input session: closed when dropped.
@@ -65,12 +60,17 @@ pub(crate) trait InputSession: Send {
     fn watched(&self) -> bool {
         false
     }
+    /// Brain generation reported when the session opened (0 if unknown).
+    fn generation(&self) -> u64 {
+        0
+    }
     /// Sends a batch. An error whose cause is [`Ambiguous`] means the batch
     /// may have been typed.
     fn send(&mut self, seq: u64, items: Vec<InputItem>) -> anyhow::Result<InputSent>;
-    fn take(&mut self, cols: u16, rows: u16, force: bool) -> anyhow::Result<InputSize>;
+    fn take(&mut self, opts: InputTake) -> anyhow::Result<InputSize>;
     fn resize(&mut self, cols: u16, rows: u16) -> anyhow::Result<InputSize>;
-    fn release(&mut self) -> anyhow::Result<InputSize>;
+    fn release(&mut self, restore: Option<InputDims>) -> anyhow::Result<InputSize>;
+    fn viewport(&mut self, cols: u16, rows: u16) -> anyhow::Result<()>;
 }
 
 /// A batch whose fate is unknown: the bus didn't answer at least one try, so
@@ -99,16 +99,17 @@ pub(crate) struct RemoteInput {
 }
 
 impl Input for RemoteInput {
-    fn open(&self) -> anyhow::Result<Box<dyn InputSession>> {
+    fn open(&self, viewport: Option<InputDims>) -> anyhow::Result<Box<dyn InputSession>> {
         let nc = (self.connect)()?;
         let client = RpcClient::new(nc.clone(), Duration::ZERO);
         let viewer = nc.declare_viewer().ok();
         let viewer_id = viewer.as_ref().map_or("", agent_bus::ViewerToken::id);
-        let opened = match client.input_open_agent(
+        let opened = match client.input_open_agent_with(
             &Context::background(),
             &self.agent,
             &self.from,
             viewer_id,
+            viewport,
         ) {
             Ok(o) => o,
             Err(e) => {
@@ -125,6 +126,7 @@ impl Input for RemoteInput {
             session: opened.session,
             handle: opened.handle,
             watched: opened.watched,
+            generation: opened.generation,
         }))
     }
 }
@@ -137,6 +139,7 @@ struct RemoteSession {
     session: String,
     handle: u32,
     watched: bool,
+    generation: u64,
 }
 
 /// How many times a batch the bus didn't answer is sent again (same `seq`:
@@ -150,6 +153,10 @@ impl InputSession for RemoteSession {
 
     fn watched(&self) -> bool {
         self.watched
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Tries again with the same `seq` while the bus doesn't answer: the
@@ -179,15 +186,9 @@ impl InputSession for RemoteSession {
         Err(anyhow::Error::new(Ambiguous(format!("{e:#}"))))
     }
 
-    fn take(&mut self, cols: u16, rows: u16, force: bool) -> anyhow::Result<InputSize> {
-        self.client.input_take(
-            &Context::background(),
-            &self.host,
-            &self.session,
-            cols,
-            rows,
-            force,
-        )
+    fn take(&mut self, opts: InputTake) -> anyhow::Result<InputSize> {
+        self.client
+            .input_take_with(&Context::background(), &self.host, &self.session, opts)
     }
 
     fn resize(&mut self, cols: u16, rows: u16) -> anyhow::Result<InputSize> {
@@ -200,9 +201,19 @@ impl InputSession for RemoteSession {
         )
     }
 
-    fn release(&mut self) -> anyhow::Result<InputSize> {
+    fn release(&mut self, restore: Option<InputDims>) -> anyhow::Result<InputSize> {
         self.client
-            .input_release(&Context::background(), &self.host, &self.session)
+            .input_release_with(&Context::background(), &self.host, &self.session, restore)
+    }
+
+    fn viewport(&mut self, cols: u16, rows: u16) -> anyhow::Result<()> {
+        self.client.input_viewport(
+            &Context::background(),
+            &self.host,
+            &self.session,
+            cols,
+            rows,
+        )
     }
 }
 
@@ -225,12 +236,23 @@ pub(crate) struct LocalInput {
 }
 
 impl Input for LocalInput {
-    fn open(&self) -> anyhow::Result<Box<dyn InputSession>> {
-        let o = agent_service::open_input(&self.svc, &self.relay, &self.name, &self.from)?;
+    fn open(&self, viewport: Option<InputDims>) -> anyhow::Result<Box<dyn InputSession>> {
+        let vp = viewport.map(|v| Size {
+            cols: v.cols,
+            rows: v.rows,
+        });
+        let o = agent_service::open_input_with_viewport(
+            &self.svc,
+            &self.relay,
+            &self.name,
+            &self.from,
+            vp,
+        )?;
         Ok(Box::new(LocalSession {
             relay: self.relay.clone(),
             session: o.session,
             handle: o.handle,
+            generation: o.generation,
         }))
     }
 }
@@ -239,12 +261,15 @@ struct LocalSession {
     relay: Relay,
     session: String,
     handle: u32,
+    generation: u64,
 }
 
-fn size(s: agent_termd::input::Size) -> InputSize {
+fn sized(s: agent_termd::input::Sized) -> InputSize {
     InputSize {
         cols: s.cols,
         rows: s.rows,
+        generation: s.generation,
+        ..Default::default()
     }
 }
 
@@ -253,25 +278,64 @@ impl InputSession for LocalSession {
         self.handle
     }
 
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
     fn send(&mut self, seq: u64, items: Vec<InputItem>) -> anyhow::Result<InputSent> {
         let items = agent_service::input_items(&items)?;
         let s = self.relay.send(&self.session, seq, items)?;
         Ok(agent_service::input_sent(s))
     }
 
-    fn take(&mut self, cols: u16, rows: u16, force: bool) -> anyhow::Result<InputSize> {
-        let side = |n: u16| (n > 0).then_some(n);
-        self.relay
-            .take(&self.session, side(cols), side(rows), force)
-            .map(size)
+    fn take(&mut self, opts: InputTake) -> anyhow::Result<InputSize> {
+        let outcome = self.relay.take_with(
+            &self.session,
+            TakeOptions {
+                cols: opts.cols,
+                rows: opts.rows,
+                if_vacant: opts.if_vacant,
+                transient: opts.transient,
+                lease: opts.lease,
+            },
+        )?;
+        Ok(match outcome {
+            TakeOutcome::Taken(t) => InputSize {
+                cols: t.cols,
+                rows: t.rows,
+                transient: t.transient,
+                generation: t.generation,
+                lease: t.lease.unwrap_or_default(),
+                owned: None,
+            },
+            TakeOutcome::Owned { message, owner } => InputSize {
+                owned: Some(InputOwned {
+                    message,
+                    owner: owner.map(|o| InputOwner {
+                        conn: o.conn,
+                        client: o.client,
+                        transient: o.transient,
+                    }),
+                }),
+                ..Default::default()
+            },
+        })
     }
 
     fn resize(&mut self, cols: u16, rows: u16) -> anyhow::Result<InputSize> {
-        self.relay.resize(&self.session, cols, rows).map(size)
+        self.relay.resize_with(&self.session, cols, rows).map(sized)
     }
 
-    fn release(&mut self) -> anyhow::Result<InputSize> {
-        self.relay.release(&self.session).map(size)
+    fn release(&mut self, restore: Option<InputDims>) -> anyhow::Result<InputSize> {
+        let r = restore.map(|d| Size {
+            cols: d.cols,
+            rows: d.rows,
+        });
+        self.relay.release_with(&self.session, r).map(sized)
+    }
+
+    fn viewport(&mut self, cols: u16, rows: u16) -> anyhow::Result<()> {
+        self.relay.viewport(&self.session, cols, rows)
     }
 }
 
@@ -295,10 +359,18 @@ enum Queued {
     },
     Take {
         req: u64,
+        opts: InputTake,
+    },
+    Resize {
+        req: u64,
         cols: u16,
         rows: u16,
     },
-    Resize {
+    Release {
+        req: u64,
+        restore: Option<InputDims>,
+    },
+    Viewport {
         req: u64,
         cols: u16,
         rows: u16,
@@ -319,7 +391,9 @@ impl Queued {
             Queued::Key { req, .. }
             | Queued::Paste { req, .. }
             | Queued::Take { req, .. }
-            | Queued::Resize { req, .. } => Some(*req),
+            | Queued::Resize { req, .. }
+            | Queued::Release { req, .. }
+            | Queued::Viewport { req, .. } => Some(*req),
         }
     }
 
@@ -361,29 +435,17 @@ impl Queued {
 pub(crate) const MAX_QUEUE_BYTES: usize = 1 << 20;
 pub(crate) const MAX_QUEUE_ITEMS: usize = 8192;
 
+#[derive(Default)]
 struct Queue {
     items: VecDeque<Queued>,
     /// What `items` count against [`MAX_QUEUE_BYTES`].
     bytes: usize,
     closed: bool,
-    /// When the view last sent something to type, take or resize.
-    last_view: Instant,
-}
-
-impl Default for Queue {
-    fn default() -> Self {
-        Self {
-            items: VecDeque::new(),
-            bytes: 0,
-            closed: false,
-            last_view: Instant::now(),
-        }
-    }
 }
 
 impl Queue {
     /// The next thing to do: a batch of items (up to a send's caps), or one
-    /// take or resize.
+    /// control op (`take`, `resize`, `release`, `viewport`).
     fn next(&mut self) -> (Vec<Queued>, Option<Queued>) {
         if self.items.front().is_some_and(|f| !f.is_item()) {
             return (Vec::new(), self.items.pop_front());
@@ -407,47 +469,126 @@ impl Queue {
 
 type Shared = Arc<(Mutex<Queue>, Condvar)>;
 
+/// Ownership state shared between the input pump and the screen forwarder so a
+/// brain generation change immediately informs even an idle owner without
+/// duplicate `EVENT role` frames.
+#[derive(Default)]
+pub(crate) struct ViewRole {
+    owner: bool,
+    transient: bool,
+    generation: u64,
+}
+
+impl ViewRole {
+    /// Records a brain generation change observed on the screen stream; returns
+    /// `Some(reason)` when ownership ended because of the change so the caller
+    /// writes `EVENT role { role: "attach", reason? }` before `REPAINT`.
+    pub(crate) fn on_generation_change(&mut self, new_gen: u64) -> Option<Option<&'static str>> {
+        if new_gen == 0 {
+            return None;
+        }
+        let changed = self.generation == 0 || new_gen != self.generation;
+        self.generation = new_gen;
+        if self.owner && changed {
+            let reason = self.transient.then_some("upgrade");
+            self.owner = false;
+            self.transient = false;
+            return Some(reason);
+        }
+        None
+    }
+}
+
 /// How often a view with nothing to send tells the host its session is in
-/// use, so it doesn't idle out while the view is there.
+/// use, so it doesn't idle out while the view is there (unwatched sessions
+/// only).
 const KEEPALIVE: Duration = Duration::from_secs(20);
 
 /// How long a closing view's queued input still gets to go out.
 const CLOSE_DRAIN: Duration = Duration::from_secs(1);
 
-/// A view's typing: its queue, and the thread sending it on.
+/// Result of attempting an initial `take` during `subscribe { role: "own" }`.
+pub(crate) enum StartOwn {
+    Taken(InputSize),
+    Owned(InputOwned),
+}
+
+/// A view's typing: its queue, shared role state, and the thread sending it on.
 pub(crate) struct ViewInput {
     handle: u32,
+    force_take: bool,
     queue: Shared,
+    role: Arc<Mutex<ViewRole>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl ViewInput {
     /// Opens an input session for a view of terminal `handle` and starts
-    /// sending what it types. With `own`, it takes the terminal first, at
-    /// that size (0 keeps a side). Returns the view's typing, and the size
-    /// after the take when it owns the terminal.
+    /// sending what it types. With `own`, takes the terminal first using `opts`.
+    /// When `explicit_if_vacant` is true and the take is refused with `owned`,
+    /// returns `Ok((None, Some(StartOwn::Owned(_))))` without starting a pump
+    /// so the caller can return a structured `owned` error on `subscribe`.
     pub(crate) fn start(
         typing: &Typing,
         w: &Writer,
         handle: u32,
-        own: Option<(u16, u16)>,
-    ) -> anyhow::Result<(ViewInput, Option<InputSize>)> {
-        let mut session = typing.input.open()?;
+        viewport: Option<InputDims>,
+        own: Option<(InputTake, bool)>,
+    ) -> anyhow::Result<(Option<ViewInput>, Option<StartOwn>)> {
+        let mut session = typing.input.open(viewport)?;
         if session.handle() != handle {
             anyhow::bail!(
                 "the input session is for handle {}, the screen for {handle}",
                 session.handle()
             );
         }
-        let taken = own.and_then(|(cols, rows)| session.take(cols, rows, typing.force_take).ok());
+        let open_gen = session.generation();
+        let mut role_state = ViewRole {
+            owner: false,
+            transient: false,
+            generation: open_gen,
+        };
+        let mut start_own = None;
+        if let Some((opts, explicit_if_vacant)) = own {
+            let want_transient = opts.transient;
+            match session.take(opts) {
+                Ok(sz) if sz.owned.is_some() => {
+                    let owned = sz.owned.unwrap();
+                    if explicit_if_vacant {
+                        return Ok((None, Some(StartOwn::Owned(owned))));
+                    }
+                    // Legacy caller omitted `if_vacant`: downgrade to attach.
+                }
+                Ok(sz) => {
+                    role_state.owner = true;
+                    role_state.transient = sz.transient.unwrap_or(want_transient);
+                    if sz.generation > 0 {
+                        role_state.generation = sz.generation;
+                    }
+                    start_own = Some(StartOwn::Taken(sz));
+                }
+                Err(e) => {
+                    if explicit_if_vacant && input_err_code(&e) == "owned" {
+                        return Ok((
+                            None,
+                            Some(StartOwn::Owned(InputOwned {
+                                message: format!("{e:#}"),
+                                owner: None,
+                            })),
+                        ));
+                    }
+                    // Legacy fallback: downgrade to attach.
+                }
+            }
+        }
         let queue: Shared = Arc::default();
+        let role = Arc::new(Mutex::new(role_state));
         let mut pump = Pump {
             input: Arc::clone(&typing.input),
-            force_take: typing.force_take,
-            take_idle: typing.take_idle,
             session,
+            viewport,
             seq: 0,
-            owner: taken.is_some(),
+            role: Arc::clone(&role),
             handle,
             w: Arc::clone(w),
             queue: Arc::clone(&queue),
@@ -457,13 +598,19 @@ impl ViewInput {
             .spawn(move || pump.run())
             .map_err(|e| anyhow::anyhow!("no thread for the view's input: {e}"))?;
         Ok((
-            ViewInput {
+            Some(ViewInput {
                 handle,
+                force_take: typing.force_take,
                 queue,
+                role,
                 thread: Some(thread),
-            },
-            taken,
+            }),
+            start_own,
         ))
+    }
+
+    pub(crate) fn role_state(&self) -> Arc<Mutex<ViewRole>> {
+        Arc::clone(&self.role)
     }
 
     /// Whether the pending queue has been emptied (for tests observing drain ordering).
@@ -488,7 +635,6 @@ impl ViewInput {
             return;
         }
         queue.bytes += q.size();
-        queue.last_view = Instant::now();
         queue.items.push_back(q);
         cv.notify_one();
     }
@@ -510,12 +656,15 @@ impl ViewInput {
         }
     }
 
-    /// Handles a view's `key`, `paste`, `take` or `resize` request (`op`,
-    /// numbered `req`); returns false for any other op, which isn't typing.
+    /// Handles a view's `key`, `paste`, `take`, `resize`, `release` or
+    /// `viewport` request (`op`, numbered `req`); returns false for any other
+    /// op, which isn't typing.
     pub(crate) fn request(&self, w: &Writer, req: u64, op: &str, body: &Value) -> bool {
         let handle = body.get("handle").and_then(Value::as_u64);
-        if matches!(op, "key" | "paste" | "take" | "resize")
-            && handle != Some(u64::from(self.handle))
+        if matches!(
+            op,
+            "key" | "paste" | "take" | "resize" | "release" | "viewport"
+        ) && handle != Some(u64::from(self.handle))
         {
             let _ = reply_err(
                 w,
@@ -525,13 +674,8 @@ impl ViewInput {
             );
             return true;
         }
-        let bad = |e: serde_json::Error| {
-            let _ = reply_err(w, req, "bad_request", &format!("{op}: {e}"));
-        };
-        let side = |k: &str| {
-            body.get(k)
-                .and_then(Value::as_u64)
-                .map_or(0, |n| u16::try_from(n).unwrap_or(u16::MAX))
+        let bad = |msg: &str| {
+            let _ = reply_err(w, req, "bad_request", msg);
         };
         match op {
             "key" => match serde_json::from_value::<g3d_wire::Key>(body.clone()) {
@@ -542,7 +686,7 @@ impl ViewInput {
                         key: InputKey::from_wire(&k),
                     },
                 ),
-                Err(e) => bad(e),
+                Err(e) => bad(&format!("key: {e}")),
             },
             "paste" => match serde_json::from_value::<g3d_wire::Paste>(body.clone()) {
                 Ok(p) if p.more == Some(true) => {
@@ -572,24 +716,27 @@ impl ViewInput {
                         allow_unsafe: p.allow_unsafe == Some(true),
                     },
                 ),
-                Err(e) => bad(e),
+                Err(e) => bad(&format!("paste: {e}")),
             },
-            "take" => self.push(
-                w,
-                Queued::Take {
-                    req,
-                    cols: side("cols"),
-                    rows: side("rows"),
-                },
-            ),
-            "resize" => {
-                let (cols, rows) = (side("cols"), side("rows"));
-                if cols == 0 || rows == 0 {
-                    let _ = reply_err(w, req, "bad_request", "resize needs cols and rows");
-                } else {
-                    self.push(w, Queued::Resize { req, cols, rows });
-                }
-            }
+            // Single-view defaults omitted `if_vacant` to `!force_take` and
+            // omitted `transient` to `true` so legacy TermdView keeps
+            // restore-on-close semantics.
+            "take" => match parse_take_args(body, !self.force_take, true) {
+                Ok(opts) => self.push(w, Queued::Take { req, opts }),
+                Err(e) => bad(&format!("take: {e}")),
+            },
+            "resize" => match parse_req_size(body) {
+                Ok((cols, rows)) => self.push(w, Queued::Resize { req, cols, rows }),
+                Err(e) => bad(&format!("resize: {e}")),
+            },
+            "release" => match parse_opt_dims_field(body, "restore") {
+                Ok(restore) => self.push(w, Queued::Release { req, restore }),
+                Err(e) => bad(&format!("release: {e}")),
+            },
+            "viewport" => match parse_req_size(body) {
+                Ok((cols, rows)) => self.push(w, Queued::Viewport { req, cols, rows }),
+                Err(e) => bad(&format!("viewport: {e}")),
+            },
             _ => return false,
         }
         true
@@ -612,11 +759,10 @@ impl Drop for ViewInput {
 /// Sends a view's queue on, a batch at a time.
 struct Pump {
     input: Arc<dyn Input>,
-    force_take: bool,
-    take_idle: Duration,
     session: Box<dyn InputSession>,
+    viewport: Option<InputDims>,
     seq: u64,
-    owner: bool,
+    role: Arc<Mutex<ViewRole>>,
     handle: u32,
     w: Writer,
     queue: Shared,
@@ -635,59 +781,37 @@ impl Pump {
         let mut last = Instant::now();
         loop {
             let mut q = lock.lock().unwrap();
-            let mut take_idle = false;
             while q.items.is_empty() && !q.closed {
-                let mut wait_for: Option<Duration> = if self.session.watched() {
-                    None
+                if self.session.watched() {
+                    q = cv.wait(q).unwrap();
                 } else {
-                    Some(KEEPALIVE.saturating_sub(last.elapsed()))
-                };
-                if self.owner {
-                    let idle = self.take_idle.saturating_sub(q.last_view.elapsed());
-                    if idle.is_zero() {
-                        take_idle = true;
+                    let left = KEEPALIVE.saturating_sub(last.elapsed());
+                    if left.is_zero() {
                         break;
                     }
-                    wait_for = Some(match wait_for {
-                        Some(left) => left.min(idle),
-                        None => idle,
-                    });
-                }
-                match wait_for {
-                    Some(left) if left.is_zero() => break,
-                    Some(left) => {
-                        q = cv.wait_timeout(q, left).unwrap().0;
-                    }
-                    None => {
-                        q = cv.wait(q).unwrap();
-                    }
+                    q = cv.wait_timeout(q, left).unwrap().0;
                 }
             }
             if q.closed {
                 drop(q);
                 return self.drain_on_close();
             }
-            if take_idle {
-                // Retried after another idle spell if the release fails.
-                q.last_view = Instant::now();
-                drop(q);
-                self.release_idle();
-                continue;
-            }
             let (batch, one) = q.next();
             drop(q);
             last = Instant::now();
             match one {
-                Some(Queued::Take { req, cols, rows }) => self.take(req, cols, rows),
+                Some(Queued::Take { req, opts }) => self.take(req, opts),
                 Some(Queued::Resize { req, cols, rows }) => self.resize(req, cols, rows),
-                // An empty batch, when nothing came: the keepalive.
+                Some(Queued::Release { req, restore }) => self.release(req, restore),
+                Some(Queued::Viewport { req, cols, rows }) => self.viewport(req, cols, rows),
+                // An empty batch, when nothing came on an unwatched session: keepalive.
                 _ => self.send(&batch),
             }
         }
     }
 
     /// The view closed: what it queued still goes, for up to
-    /// [`CLOSE_DRAIN`]; a take or resize no longer matters.
+    /// [`CLOSE_DRAIN`]; control ops no longer matter.
     fn drain_on_close(&mut self) {
         let deadline = Instant::now() + CLOSE_DRAIN;
         while Instant::now() < deadline {
@@ -702,23 +826,38 @@ impl Pump {
         }
     }
 
-    /// The view's take went unused for [`TAKE_IDLE`]: released, the size put
-    /// back, and the view told.
-    fn release_idle(&mut self) {
-        if self.with_session(|s, _| s.release()).is_ok() {
-            self.set_owner(false);
-        }
-    }
-
     /// Follows the host's word on whether the session owns the terminal,
     /// telling the view when that changed.
-    fn set_owner(&mut self, owner: bool) {
-        if owner == self.owner {
-            return;
+    fn set_owner(&mut self, owner: bool, generation: u64, role_reason: &str) {
+        let emit = {
+            let mut r = self.role.lock().unwrap();
+            let gen_changed = generation > 0 && r.generation > 0 && generation != r.generation;
+            if generation > 0 {
+                r.generation = generation;
+            }
+            if owner == r.owner {
+                None
+            } else {
+                let reason = if !role_reason.is_empty() {
+                    Some(role_reason.to_string())
+                } else if !owner && r.transient && gen_changed {
+                    Some("upgrade".to_string())
+                } else {
+                    None
+                };
+                r.owner = owner;
+                if !owner {
+                    r.transient = false;
+                }
+                Some((if owner { "own" } else { "attach" }, reason))
+            }
+        };
+        if let Some((role, reason)) = emit {
+            let _ = write_frame(
+                &self.w,
+                &encode_role_event(self.handle, role, reason.as_deref()),
+            );
         }
-        self.owner = owner;
-        let ev = json!({"ev": "role", "role": if owner { "own" } else { "attach" }});
-        let _ = write_frame(&self.w, &frame::encode_json(ty::EVENT, self.handle, &ev));
     }
 
     /// Sends `batch` as the next seq. A session the host said (at the first
@@ -744,7 +883,7 @@ impl Pump {
         if let Ok(s) = &res
             && let Some(owner) = s.owner
         {
-            self.set_owner(owner);
+            self.set_owner(owner, s.generation, &s.role_reason);
         }
         let why = match &res {
             Ok(s) => s
@@ -799,13 +938,14 @@ impl Pump {
     }
 
     fn reopen(&mut self) -> anyhow::Result<()> {
-        let session = self.input.open()?;
+        let session = self.input.open(self.viewport)?;
         if session.handle() != self.handle {
             anyhow::bail!("the agent's terminal came back as another handle");
         }
+        let generation = session.generation();
         self.session = session;
         self.seq = 0;
-        self.set_owner(false);
+        self.set_owner(false, generation, "");
         Ok(())
     }
 
@@ -869,30 +1009,113 @@ impl Pump {
         }
     }
 
-    fn take(&mut self, req: u64, cols: u16, rows: u16) {
-        let res = self.with_session(|s, force| s.take(cols, rows, force));
+    fn take(&mut self, req: u64, opts: InputTake) {
+        let want_transient = opts.transient;
+        let res = self.with_session(|s| s.take(opts.clone()));
         match res {
-            Ok(_) => {
-                self.owner = true;
+            Ok(sz) if sz.owned.is_some() => {
+                let owned = sz.owned.unwrap();
                 let _ = write_json(
                     &self.w,
                     ty::REPLY,
-                    &json!({"req": req, "ok": true, "role": "own"}),
+                    &owned_reply_json(req, &owned.message, owned.owner.as_ref()),
                 );
             }
+            Ok(sz) => {
+                {
+                    let mut r = self.role.lock().unwrap();
+                    r.owner = true;
+                    r.transient = sz.transient.unwrap_or(want_transient);
+                    if sz.generation > 0 {
+                        r.generation = sz.generation;
+                    }
+                }
+                let _ = write_json(&self.w, ty::REPLY, &take_reply_json(req, &sz));
+            }
             Err(e) => {
-                let _ = reply_err(&self.w, req, code_of(&e), &format!("{e:#}"));
+                let code = input_err_code(&e);
+                if code == "owned" {
+                    let _ = write_json(
+                        &self.w,
+                        ty::REPLY,
+                        &owned_reply_json(req, &format!("{e:#}"), None),
+                    );
+                } else {
+                    let _ = reply_err(&self.w, req, code, &format!("{e:#}"));
+                }
             }
         }
     }
 
     fn resize(&mut self, req: u64, cols: u16, rows: u16) {
-        match self.with_session(|s, _| s.resize(cols, rows)) {
-            Ok(_) => {
+        match self.with_session(|s| s.resize(cols, rows)) {
+            Ok(sz) => {
+                {
+                    let mut r = self.role.lock().unwrap();
+                    if !r.owner {
+                        r.owner = true;
+                    }
+                    if sz.generation > 0 {
+                        r.generation = sz.generation;
+                    }
+                }
                 let _ = write_json(&self.w, ty::REPLY, &json!({"req": req, "ok": true}));
             }
             Err(e) => {
-                let _ = reply_err(&self.w, req, code_of(&e), &format!("{e:#}"));
+                let code = input_err_code(&e);
+                if code == "not_owner" {
+                    let mut r = self.role.lock().unwrap();
+                    r.owner = false;
+                    r.transient = false;
+                }
+                let _ = reply_err(&self.w, req, code, &format!("{e:#}"));
+            }
+        }
+    }
+
+    fn release(&mut self, req: u64, restore: Option<InputDims>) {
+        match self.with_session(|s| s.release(restore)) {
+            Ok(sz) => {
+                {
+                    let mut r = self.role.lock().unwrap();
+                    r.owner = false;
+                    r.transient = false;
+                    if sz.generation > 0 {
+                        r.generation = sz.generation;
+                    }
+                }
+                let _ = write_json(
+                    &self.w,
+                    ty::REPLY,
+                    &json!({
+                        "req": req,
+                        "ok": true,
+                        "role": "attach",
+                        "cols": sz.cols,
+                        "rows": sz.rows,
+                    }),
+                );
+            }
+            Err(e) => {
+                let code = input_err_code(&e);
+                if code == "not_owner" {
+                    let mut r = self.role.lock().unwrap();
+                    r.owner = false;
+                    r.transient = false;
+                }
+                let _ = reply_err(&self.w, req, code, &format!("{e:#}"));
+            }
+        }
+    }
+
+    fn viewport(&mut self, req: u64, cols: u16, rows: u16) {
+        self.viewport = Some(InputDims { cols, rows });
+        match self.with_session(|s| s.viewport(cols, rows)) {
+            Ok(()) => {
+                let _ = write_json(&self.w, ty::REPLY, &json!({"req": req, "ok": true}));
+            }
+            Err(e) => {
+                let _ = reply_err(&self.w, req, input_err_code(&e), &format!("{e:#}"));
             }
         }
     }
@@ -901,27 +1124,194 @@ impl Pump {
     /// has this one.
     fn with_session<T>(
         &mut self,
-        f: impl Fn(&mut dyn InputSession, bool) -> anyhow::Result<T>,
+        f: impl Fn(&mut dyn InputSession) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        match f(&mut *self.session, self.force_take) {
+        match f(&mut *self.session) {
             Err(e) if session_gone(&e) => {
                 self.reopen()?;
-                f(&mut *self.session, self.force_take)
+                f(&mut *self.session)
             }
             r => r,
         }
     }
 }
 
-/// The termd error code a view is given for a failed take or resize.
-fn code_of(e: &anyhow::Error) -> &'static str {
+/// Parses a single `1..=4096` integer dimension from JSON `v`.
+fn parse_dim(v: &Value) -> Option<u16> {
+    let n = v.as_u64()?;
+    let n = u16::try_from(n).ok()?;
+    (1..=MAX_INPUT_DIM).contains(&n).then_some(n)
+}
+
+/// Parses required `cols` and `rows` (each `1..=4096`) from a request body.
+pub(crate) fn parse_req_size(body: &Value) -> Result<(u16, u16), String> {
+    let Some(cols) = body.get("cols").and_then(parse_dim) else {
+        return Err(format!("cols and rows must be 1 to {MAX_INPUT_DIM}"));
+    };
+    let Some(rows) = body.get("rows").and_then(parse_dim) else {
+        return Err(format!("cols and rows must be 1 to {MAX_INPUT_DIM}"));
+    };
+    Ok((cols, rows))
+}
+
+/// Parses optional `cols` and `rows`: either both absent/null, or both
+/// integers in `1..=4096`.
+pub(crate) fn parse_opt_size(body: &Value) -> Result<(Option<u16>, Option<u16>), String> {
+    let raw_c = body.get("cols").filter(|v| !v.is_null());
+    let raw_r = body.get("rows").filter(|v| !v.is_null());
+    match (raw_c, raw_r) {
+        (None, None) => Ok((None, None)),
+        (Some(vc), Some(vr)) => {
+            let (Some(c), Some(r)) = (parse_dim(vc), parse_dim(vr)) else {
+                return Err(format!(
+                    "cols and rows must both be 1 to {MAX_INPUT_DIM}, or both absent"
+                ));
+            };
+            Ok((Some(c), Some(r)))
+        }
+        _ => Err(format!(
+            "cols and rows must both be 1 to {MAX_INPUT_DIM}, or both absent"
+        )),
+    }
+}
+
+/// Parses an optional `{cols, rows}` object field (`viewport`, `restore`).
+pub(crate) fn parse_opt_dims_field(body: &Value, field: &str) -> Result<Option<InputDims>, String> {
+    let Some(v) = body.get(field).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(obj) = v.as_object() else {
+        return Err(format!(
+            "{field} must be an object with cols and rows (1 to {MAX_INPUT_DIM})"
+        ));
+    };
+    let (Some(cols), Some(rows)) = (
+        obj.get("cols").and_then(parse_dim),
+        obj.get("rows").and_then(parse_dim),
+    ) else {
+        return Err(format!(
+            "{field} cols and rows must be 1 to {MAX_INPUT_DIM}"
+        ));
+    };
+    Ok(Some(InputDims { cols, rows }))
+}
+
+/// Parses `take` (or `subscribe { role: "own" }`) options using caller-specific
+/// defaults for omitted `if_vacant` and `transient`.
+pub(crate) fn parse_take_args(
+    body: &Value,
+    default_if_vacant: bool,
+    default_transient: bool,
+) -> Result<InputTake, String> {
+    let (cols, rows) = parse_opt_size(body)?;
+    let if_vacant = match body.get("if_vacant").filter(|v| !v.is_null()) {
+        None => default_if_vacant,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| "if_vacant must be a boolean".to_string())?,
+    };
+    let transient = match body.get("transient").filter(|v| !v.is_null()) {
+        None => default_transient,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| "transient must be a boolean".to_string())?,
+    };
+    let lease = match body.get("lease").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| "lease must be a string".to_string())?;
+            if s.is_empty()
+                || s.len() > MAX_INPUT_LEASE_BYTES
+                || s.chars().any(agent_base::util::is_disallowed_identity_char)
+            {
+                return Err("lease must be a non-empty recall token".to_string());
+            }
+            if !transient {
+                return Err("lease requires transient: true".to_string());
+            }
+            Some(s.to_string())
+        }
+    };
+    Ok(InputTake {
+        cols,
+        rows,
+        if_vacant,
+        transient,
+        lease,
+    })
+}
+
+/// Formats a successful `take` reply carrying size, `transient`, `generation`,
+/// and `lease` whenever present.
+pub(crate) fn take_reply_json(req: u64, sz: &InputSize) -> Value {
+    let mut rep = serde_json::Map::new();
+    rep.insert("req".into(), json!(req));
+    rep.insert("ok".into(), json!(true));
+    rep.insert("role".into(), json!("own"));
+    if sz.cols > 0 {
+        rep.insert("cols".into(), json!(sz.cols));
+    }
+    if sz.rows > 0 {
+        rep.insert("rows".into(), json!(sz.rows));
+    }
+    if let Some(tr) = sz.transient {
+        rep.insert("transient".into(), json!(tr));
+    }
+    if sz.generation > 0 {
+        rep.insert("generation".into(), json!(sz.generation));
+    }
+    if !sz.lease.is_empty() {
+        rep.insert("lease".into(), json!(sz.lease));
+    }
+    Value::Object(rep)
+}
+
+/// Formats a structured `owned` refusal reply, sanitizing `owner.client`.
+pub(crate) fn owned_reply_json(req: u64, message: &str, owner: Option<&InputOwner>) -> Value {
+    let mut err = serde_json::Map::new();
+    err.insert("code".into(), json!("owned"));
+    err.insert("message".into(), json!(clip(message)));
+    if let Some(o) = owner {
+        err.insert(
+            "owner".into(),
+            json!({
+                "conn": o.conn,
+                "client": agent_termd::sanitize_client(&o.client),
+                "transient": o.transient,
+            }),
+        );
+    }
+    json!({"req": req, "ok": false, "error": Value::Object(err)})
+}
+
+/// Encodes an `EVENT role` frame with optional sanitized `reason`.
+pub(crate) fn encode_role_event(handle: u32, role: &str, reason: Option<&str>) -> Vec<u8> {
+    let clean_reason = reason
+        .map(agent_termd::sanitize_client)
+        .filter(|s| !s.is_empty());
+    let ev = match clean_reason {
+        Some(r) => json!({"ev": "role", "role": role, "reason": r}),
+        None => json!({"ev": "role", "role": role}),
+    };
+    frame::encode_json(ty::EVENT, handle, &ev)
+}
+
+/// The termd error code a view is given for a failed take, resize, release or
+/// viewport request.
+pub(crate) fn input_err_code(e: &anyhow::Error) -> &'static str {
     let msg = format!("{e:#}");
     if msg.contains(OWNED) {
         "owned"
     } else if msg.contains(NOT_OWNER) {
         "not_owner"
+    } else if msg.contains(UNSUPPORTED) || msg.contains("unknown input action") {
+        "unsupported"
     } else if msg.contains("too_large") {
         "too_large"
+    } else if msg.contains("busy") {
+        "busy"
     } else if agent_bus::is_unanswered(e) {
         "unavailable"
     } else {

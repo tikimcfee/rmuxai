@@ -503,6 +503,16 @@ impl MuxClient {
         serde_json::from_slice(&f.payload).unwrap()
     }
 
+    fn expect_role(&mut self, handle: u32, want_role: &str) -> Value {
+        let f = self.expect_frame(&format!("EVENT role={want_role} on handle={handle}"), |f| {
+            f.ty == ty::EVENT
+                && f.stream == handle
+                && serde_json::from_slice::<Value>(&f.payload)
+                    .is_ok_and(|v| v["ev"] == "role" && v["role"] == want_role)
+        });
+        serde_json::from_slice(&f.payload).unwrap()
+    }
+
     fn expect_repaint(&mut self, handle: u32) -> Frame {
         self.expect_frame(&format!("REPAINT on handle={handle}"), |f| {
             f.ty == ty::REPAINT && f.stream == handle
@@ -759,7 +769,7 @@ fn multi_host_mux_protocol_and_liveness() {
     // A. Handshake (WELCOME contract)
     // -------------------------------------------------------------------------
     let welcome = c.hello();
-    assert_eq!(welcome["proto"], json!([1, 8]), "{welcome}");
+    assert_eq!(welcome["proto"], json!([1, 9]), "{welcome}");
     assert!(
         welcome["daemon"]
             .as_str()
@@ -778,7 +788,21 @@ fn multi_host_mux_protocol_and_liveness() {
     assert_eq!(welcome["generation"], 1, "{welcome}");
     assert_eq!(
         welcome["features"],
-        json!(["raw", "key", "paste", "mouse", "view", "link_state", "mux"]),
+        json!([
+            "raw",
+            "key",
+            "paste",
+            "mouse",
+            "view",
+            "link_state",
+            "mux",
+            "take_if_vacant",
+            "release",
+            "transient_take",
+            "viewport",
+            "owner_meta",
+            "writer_meta"
+        ]),
         "{welcome}"
     );
 
@@ -983,14 +1007,10 @@ fn multi_host_mux_protocol_and_liveness() {
         ),
         (
             json!({"op": "resize", "handle": h_a1, "cols": 100, "rows": 30}),
-            "unsupported",
-        ),
-        (
-            json!({"op": "take", "handle": h_a1, "cols": 100, "rows": 30}),
-            "unsupported",
+            "not_owner",
         ),
         (json!({"op": "own", "handle": h_a1}), "unsupported"),
-        (json!({"op": "release", "handle": h_a1}), "unsupported"),
+        (json!({"op": "release", "handle": h_a1}), "not_owner"),
         (
             json!({"op": "key", "handle": 99999, "key": "a"}),
             "not_subscribed",
@@ -3399,6 +3419,825 @@ fn mux_shutdown_closes_unwatched_sessions() {
         cv.notify_all();
     }
     drop(c);
+    drop(rpc);
+    r.alive_a = None;
+    r.handler_a.stop();
+    r.conn_v.close();
+    r.conn_a.close();
+}
+
+/// Helper: reads `(cols, rows, own_count)` of terminal `id` in namespace `ns`.
+fn term_dims(ns: &str, id: &str) -> (u16, u16, u32) {
+    let mut conn = dial_termd(ns);
+    let list: g3d_wire::ListReply = conn.request(g3d_wire::Op::List).unwrap();
+    let t = list.terminals.into_iter().find(|t| t.id == id).unwrap();
+    (t.cols, t.rows, t.subscribers.own)
+}
+
+/// Helper: checks whether the scratch termd in `ns` advertises 1.9 features.
+fn termd_has_1_9(ns: &str) -> bool {
+    let conn = dial_termd(ns);
+    conn.welcome.features.iter().any(|f| f == "transient_take")
+}
+
+/// End-to-end mux 1.9 ops (and 1.8 fallback):
+/// - `take` with omitted `cols`/`rows` (takes at current PTY size) and explicit `cols`/`rows`
+/// - `take` validation (`cols` without `rows`, `lease` without `transient: true`)
+/// - `if_vacant: true` refused with `owned` (+ structured `owner` on 1.9) without resizing
+/// - `resize`, `release` (and `release { restore }`), `prior_owner` reinstatement on 1.9
+/// - stale `lease` follows termd's normal rules (`owned` under `if_vacant` when owned;
+///   fresh transient lease with a new token when vacant; reply carries `generation` and `lease`)
+/// - `viewport` (`ok: true` on 1.9; `unsupported` on 1.8)
+/// - `watch` handle refusals (`take` -> `read_only`, `resize`/`release` -> `not_owner`,
+///   `viewport` -> `unsupported`)
+#[test]
+fn mux_take_release_resize_viewport_and_stale_lease() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(busd) = installed_busd() else {
+        eprintln!("skipping: no agent-busd binary (run `cargo build -p agent-busd`)");
+        return;
+    };
+    let _g = testing::require();
+    let mut r = single_host_rig(&busd, "m19-agents");
+    let ns = "m19-wall";
+    let t = testing::new_test_client(ns);
+    t.create_session("t1", &HashMap::new()).unwrap();
+    let (init_cols, init_rows, _) = term_dims(ns, "t1");
+    let is_1_9 = termd_has_1_9(ns);
+
+    let cfg = write_viewer_config(r.dir_v.path(), "viewer", "m19-agents");
+    let sock = r.dir_v.path().join("m19.sock");
+    let mut mux = MuxChild::spawn(&cfg, &sock);
+
+    let mut c1 = MuxClient::connect(&sock);
+    c1.hello();
+    let mut c2 = MuxClient::connect(&sock);
+    c2.hello();
+
+    let (h1, _, _) = c1.subscribe_live(&format!("host-a/{ns}/t1"), "attach");
+    let (h2, _, _) = c2.subscribe_live(&format!("host-a/{ns}/t1"), "attach");
+    let (hw, _, _) = c2.subscribe_live(&format!("host-a/{ns}/t1"), "watch");
+
+    // 1. Watch handle refusals.
+    for (body, want) in [
+        (json!({"op": "take", "handle": hw}), "read_only"),
+        (
+            json!({"op": "resize", "handle": hw, "cols": 90, "rows": 25}),
+            "not_owner",
+        ),
+        (json!({"op": "release", "handle": hw}), "not_owner"),
+        (
+            json!({"op": "viewport", "handle": hw, "cols": 90, "rows": 25}),
+            "unsupported",
+        ),
+    ] {
+        let req = c2.send_req(body.clone());
+        let rep = c2.expect_reply(req);
+        assert_eq!(rep["ok"], false, "{body} -> {rep}");
+        assert_eq!(rep["error"]["code"], want, "{body} -> {rep}");
+    }
+
+    // 2. Request validation errors on `take`.
+    for body in [
+        json!({"op": "take", "handle": h1, "cols": 100}),
+        json!({"op": "take", "handle": h1, "rows": 30}),
+        json!({"op": "take", "handle": h1, "transient": false, "lease": "tok"}),
+    ] {
+        let req = c1.send_req(body.clone());
+        let rep = c1.expect_reply(req);
+        assert_eq!(rep["error"]["code"], "bad_request", "{body} -> {rep}");
+    }
+
+    // 3. `take` with omitted `cols`/`rows`: takes durably at current PTY size.
+    let req = c1.send_req(json!({"op": "take", "handle": h1}));
+    let rep = c1.expect_reply(req);
+    assert_eq!(
+        (
+            rep["ok"].as_bool(),
+            rep["role"].as_str(),
+            rep["cols"].as_u64(),
+            rep["rows"].as_u64()
+        ),
+        (
+            Some(true),
+            Some("own"),
+            Some(u64::from(init_cols)),
+            Some(u64::from(init_rows))
+        ),
+        "{rep}"
+    );
+    assert_eq!(term_dims(ns, "t1"), (init_cols, init_rows, 1));
+    if is_1_9 {
+        assert_eq!(rep["transient"], false, "{rep}");
+        assert!(rep["generation"].as_u64().unwrap_or(0) >= 1, "{rep}");
+        assert!(rep.get("lease").is_none(), "{rep}");
+    }
+
+    // Resize while durable owner.
+    let req = c1.send_req(json!({"op": "resize", "handle": h1, "cols": 106, "rows": 32}));
+    assert_eq!(c1.expect_reply(req)["ok"], true);
+    assert_eq!(term_dims(ns, "t1"), (106, 32, 1));
+
+    // 4. `c2` calls `take { if_vacant: true }` -> refused `owned` without resizing!
+    let req = c2.send_req(json!({
+        "op": "take", "handle": h2, "cols": 77, "rows": 19,
+        "if_vacant": true, "transient": true
+    }));
+    let rep_owned = c2.expect_reply(req);
+    assert_eq!(rep_owned["ok"], false, "{rep_owned}");
+    assert_eq!(rep_owned["error"]["code"], "owned", "{rep_owned}");
+    assert_eq!(term_dims(ns, "t1"), (106, 32, 1));
+    if is_1_9 {
+        assert_eq!(
+            rep_owned["error"]["owner"]["client"], "rmuxai-input/viewer",
+            "{rep_owned}"
+        );
+        assert_eq!(
+            rep_owned["error"]["owner"]["transient"], false,
+            "{rep_owned}"
+        );
+    }
+
+    // 5. Stale lease while owned + `if_vacant: true` -> normal `owned` refusal (no special error).
+    let req = c2.send_req(json!({
+        "op": "take", "handle": h2, "cols": 88, "rows": 22,
+        "if_vacant": true, "transient": true, "lease": "stale-token-xyz"
+    }));
+    let rep_stale_owned = c2.expect_reply(req);
+    assert_eq!(
+        rep_stale_owned["error"]["code"], "owned",
+        "{rep_stale_owned}"
+    );
+
+    // 6. `c2` displaces `c1` with a transient lease (`if_vacant: false, transient: true`).
+    let req = c2.send_req(json!({
+        "op": "take", "handle": h2, "cols": 92, "rows": 26,
+        "if_vacant": false, "transient": true
+    }));
+    let rep_tr = c2.expect_reply(req);
+    assert_eq!(
+        (
+            rep_tr["ok"].as_bool(),
+            rep_tr["role"].as_str(),
+            rep_tr["cols"].as_u64(),
+            rep_tr["rows"].as_u64()
+        ),
+        (Some(true), Some("own"), Some(92), Some(26)),
+        "{rep_tr}"
+    );
+    assert_eq!(term_dims(ns, "t1"), (92, 26, 1));
+    if is_1_9 {
+        assert_eq!(rep_tr["transient"], true, "{rep_tr}");
+        assert!(rep_tr["generation"].as_u64().unwrap_or(0) >= 1, "{rep_tr}");
+        assert!(
+            !rep_tr["lease"].as_str().unwrap_or("").is_empty(),
+            "{rep_tr}"
+        );
+    }
+
+    // `viewport`: ok on 1.9, unsupported on 1.8.
+    let req = c2.send_req(json!({"op": "viewport", "handle": h2, "cols": 130, "rows": 40}));
+    let rep_vp = c2.expect_reply(req);
+    if is_1_9 {
+        assert_eq!(rep_vp["ok"], true, "{rep_vp}");
+    } else {
+        assert_eq!(rep_vp["error"]["code"], "unsupported", "{rep_vp}");
+    }
+
+    // 7. `c2` releases -> restores 106x32 and (on 1.9) reinstates durable owner `c1`!
+    let req = c2.send_req(json!({"op": "release", "handle": h2}));
+    let rep_rel = c2.expect_reply(req);
+    assert_eq!(
+        (
+            rep_rel["ok"].as_bool(),
+            rep_rel["role"].as_str(),
+            rep_rel["cols"].as_u64(),
+            rep_rel["rows"].as_u64()
+        ),
+        (Some(true), Some("attach"), Some(106), Some(32)),
+        "{rep_rel}"
+    );
+    if is_1_9 {
+        assert_eq!(term_dims(ns, "t1"), (106, 32, 1));
+        // Reinstated `c1` can resize immediately!
+        let req = c1.send_req(json!({"op": "resize", "handle": h1, "cols": 108, "rows": 33}));
+        assert_eq!(c1.expect_reply(req)["ok"], true);
+        assert_eq!(term_dims(ns, "t1"), (108, 33, 1));
+        // `c1` releases so terminal is vacant.
+        let req = c1.send_req(json!({"op": "release", "handle": h1}));
+        assert_eq!(c1.expect_reply(req)["ok"], true);
+        assert_eq!(term_dims(ns, "t1"), (108, 33, 0));
+
+        // 8. Stale `lease` when terminal is vacant -> succeeds as a fresh transient lease
+        //    with a NEW lease token and valid `generation`!
+        let req = c2.send_req(json!({
+            "op": "take", "handle": h2, "if_vacant": true, "transient": true,
+            "lease": "stale-token-xyz"
+        }));
+        let rep_fresh = c2.expect_reply(req);
+        assert_eq!(rep_fresh["ok"], true, "{rep_fresh}");
+        assert_eq!(rep_fresh["transient"], true, "{rep_fresh}");
+        assert!(
+            rep_fresh["generation"].as_u64().unwrap_or(0) >= 1,
+            "{rep_fresh}"
+        );
+        let new_lease = rep_fresh["lease"].as_str().unwrap_or("");
+        assert!(
+            !new_lease.is_empty() && new_lease != "stale-token-xyz",
+            "{rep_fresh}"
+        );
+        assert_eq!(
+            (rep_fresh["cols"].as_u64(), rep_fresh["rows"].as_u64()),
+            (Some(108), Some(33)),
+            "omitted cols/rows took at current PTY size: {rep_fresh}"
+        );
+
+        // `release` with explicit `restore` size.
+        let req = c2.send_req(json!({
+            "op": "release", "handle": h2, "restore": {"cols": 99, "rows": 29}
+        }));
+        let rep_r = c2.expect_reply(req);
+        assert_eq!(
+            (
+                rep_r["ok"].as_bool(),
+                rep_r["cols"].as_u64(),
+                rep_r["rows"].as_u64()
+            ),
+            (Some(true), Some(99), Some(29)),
+            "{rep_r}"
+        );
+        assert_eq!(term_dims(ns, "t1"), (99, 29, 0));
+    }
+
+    drop(c1);
+    drop(c2);
+    assert!(mux.stop().success());
+    r.rpc_a = None;
+    r.alive_a = None;
+    r.handler_a.stop();
+    r.conn_v.close();
+    r.conn_a.close();
+}
+
+/// Tests BOTH transient lease recall paths on 1.9:
+/// (A) Same mux handle across `host_offline` reconnect (same generation):
+///     mux recalls with its saved lease -> wall gets `EVENT link live` then `EVENT role own`,
+///     size restored to lessee's size, resize works.
+/// (B) Same mux handle across `host_offline` when another owner took while offline:
+///     recall refused -> wall gets `EVENT link live` then `EVENT role attach`, token dropped.
+/// (C) Across mux connections (mux restart drops wall socket):
+///     wall passes `take` reply's `lease` on a new mux connection -> exact lease recalled!
+#[test]
+fn mux_lease_recall_across_reconnect_and_mux_restart() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(busd) = installed_busd() else {
+        eprintln!("skipping: no agent-busd binary (run `cargo build -p agent-busd`)");
+        return;
+    };
+    let _g = testing::require();
+    let mut r = single_host_rig(&busd, "mrec-agents");
+    let ns = "mrec-wall";
+    let t = testing::new_test_client(ns);
+    t.create_session("t1", &HashMap::new()).unwrap();
+    if !termd_has_1_9(ns) {
+        eprintln!("skipping 1.9 recall test against 1.8 g3d-termd");
+        r.rpc_a = None;
+        r.alive_a = None;
+        r.handler_a.stop();
+        r.conn_v.close();
+        r.conn_a.close();
+        return;
+    }
+    let (init_cols, init_rows, _) = term_dims(ns, "t1");
+    let mut sf = status_follow(ns);
+
+    let cfg = write_viewer_config(r.dir_v.path(), "viewer", "mrec-agents");
+    let sock = r.dir_v.path().join("mrec.sock");
+    let mut mux = MuxChild::spawn(&cfg, &sock);
+
+    let mut c = MuxClient::connect(&sock);
+    c.hello();
+    let (h, rep_sub, _) = c.subscribe_live(&format!("host-a/{ns}/t1"), "attach");
+    let gen1 = rep_sub["generation"].as_u64().unwrap();
+    assert!(gen1 >= 1);
+
+    // Take transient lease 95x25.
+    let req = c.send_req(json!({
+        "op": "take", "handle": h, "cols": 95, "rows": 25,
+        "if_vacant": true, "transient": true
+    }));
+    let rep_tk = c.expect_reply(req);
+    assert_eq!(rep_tk["ok"], true, "{rep_tk}");
+    assert_eq!(rep_tk["transient"], true, "{rep_tk}");
+    assert_eq!(rep_tk["generation"], gen1, "{rep_tk}");
+    assert!(
+        !rep_tk["lease"].as_str().unwrap_or("").is_empty(),
+        "{rep_tk}"
+    );
+    assert_eq!(term_dims(ns, "t1"), (95, 25, 1));
+
+    // --- Case A: host_offline -> host back up on same generation -> mux recalls lease! ---
+    r.alive_a = None;
+    r.rpc_a = None;
+    r.handler_a.stop();
+    wait_alive(&mut r.alive_sub, &subject_alive("host-a"), true);
+    let rec = c.expect_link(h, "reconnecting");
+    assert_eq!(rec["reason"], "host_offline", "{rec}");
+
+    // Termd saw input session close -> restored `pre_lease_size` and stashed `last_lease`.
+    wait_status(&mut sf, |st| {
+        st.terminals.iter().any(|t| {
+            t.id == "t1"
+                && t.cols == init_cols
+                && t.rows == init_rows
+                && t.subscribers.iter().all(|s| s.role != g3d_wire::Role::Own)
+        })
+    });
+
+    // Bring host-a back up (same termd, same generation).
+    let handler_a2 = Arc::new(new_rpc_handler_with(
+        Arc::clone(&r.svc_a),
+        RpcExtras {
+            non_agent_namespaces: Some(true),
+            ..Default::default()
+        },
+    ));
+    handler_a2.watch_bus(r.conn_a.clone()).unwrap();
+    let rpc_a2 = serve_rpc(&r.conn_a, "host-a", Arc::clone(&handler_a2) as _, ALL_OPS).unwrap();
+    r.conn_a.flush().unwrap();
+    let alive_a2 = r.conn_a.declare_alive(&subject_alive("host-a")).unwrap();
+    wait_alive(&mut r.alive_sub, &subject_alive("host-a"), false);
+
+    // Wall gets `EVENT link live` followed by `EVENT role own`!
+    let live2 = c.expect_link(h, "live");
+    assert_eq!(live2["generation"], gen1, "{live2}");
+    let role_own = c.expect_role(h, "own");
+    assert_eq!(role_own["role"], "own", "{role_own}");
+    assert_eq!(term_dims(ns, "t1"), (95, 25, 1));
+
+    // Wall can resize immediately (updates saved_lease size to 92x22).
+    let req = c.send_req(json!({"op": "resize", "handle": h, "cols": 92, "rows": 22}));
+    assert_eq!(c.expect_reply(req)["ok"], true);
+    assert_eq!(term_dims(ns, "t1"), (92, 22, 1));
+
+    // --- Case B: host_offline -> another owner takes while offline -> recall refused! ---
+    drop(alive_a2);
+    drop(rpc_a2);
+    handler_a2.stop();
+    wait_alive(&mut r.alive_sub, &subject_alive("host-a"), true);
+    let rec2 = c.expect_link(h, "reconnecting");
+    assert_eq!(rec2["reason"], "host_offline", "{rec2}");
+    wait_status(&mut sf, |st| {
+        st.terminals.iter().any(|t| {
+            t.id == "t1"
+                && t.cols == init_cols
+                && t.rows == init_rows
+                && t.subscribers.iter().all(|s| s.role != g3d_wire::Role::Own)
+        })
+    });
+
+    // Direct owner takes durable ownership at 110x35 while host-a is offline.
+    let mut direct_owner = dial_termd(ns);
+    let _: serde_json::Value = direct_owner
+        .request(g3d_wire::Op::Subscribe(g3d_wire::Subscribe {
+            id: "t1".into(),
+            mode: g3d_wire::Mode::None,
+            role: g3d_wire::Role::Own,
+            history_rows: None,
+            flow: Some(g3d_wire::Flow::Lossy),
+            cols: Some(110),
+            rows: Some(35),
+            if_vacant: None,
+            transient: None,
+            lease: None,
+            viewport: None,
+        }))
+        .unwrap();
+    assert_eq!(term_dims(ns, "t1"), (110, 35, 1));
+
+    // Bring host-a back up.
+    let handler_a3 = Arc::new(new_rpc_handler_with(
+        Arc::clone(&r.svc_a),
+        RpcExtras {
+            non_agent_namespaces: Some(true),
+            ..Default::default()
+        },
+    ));
+    handler_a3.watch_bus(r.conn_a.clone()).unwrap();
+    let rpc_a3 = serve_rpc(&r.conn_a, "host-a", Arc::clone(&handler_a3) as _, ALL_OPS).unwrap();
+    r.conn_a.flush().unwrap();
+    let alive_a3 = r.conn_a.declare_alive(&subject_alive("host-a")).unwrap();
+    wait_alive(&mut r.alive_sub, &subject_alive("host-a"), false);
+
+    // Recall was refused -> wall gets `EVENT link live` then `EVENT role attach`!
+    let _ = c.expect_link(h, "live");
+    let role_att = c.expect_role(h, "attach");
+    assert_eq!(role_att["role"], "attach", "{role_att}");
+    assert_eq!(term_dims(ns, "t1"), (110, 35, 1));
+    let req = c.send_req(json!({"op": "resize", "handle": h, "cols": 80, "rows": 24}));
+    assert_eq!(c.expect_reply(req)["error"]["code"], "not_owner");
+
+    // --- Case C: Across mux connections (mux restart): wall recalls with `lease` token! ---
+    // Keep `direct_owner` as durable `prior_owner` so recall proves it even works
+    // over `prior_owner`! Take transient lease over `direct_owner`.
+    let req = c.send_req(json!({
+        "op": "take", "handle": h, "cols": 98, "rows": 28,
+        "if_vacant": false, "transient": true
+    }));
+    let rep_c = c.expect_reply(req);
+    assert_eq!(rep_c["ok"], true, "{rep_c}");
+    let wall_lease = rep_c["lease"].as_str().unwrap().to_string();
+    let wall_gen = rep_c["generation"].as_u64().unwrap();
+    assert!(!wall_lease.is_empty() && wall_gen == gen1);
+    assert_eq!(term_dims(ns, "t1"), (98, 28, 1));
+
+    // Restart mux (simulating `agent bus run` restart dropping the wall's connection).
+    drop(c);
+    assert!(mux.stop().success());
+    wait_status(&mut sf, |st| {
+        st.terminals.iter().any(|t| {
+            t.id == "t1"
+                && t.cols == 110
+                && t.rows == 35
+                && t.subscribers
+                    .iter()
+                    .filter(|s| s.role == g3d_wire::Role::Own)
+                    .count()
+                    == 1
+        })
+    });
+
+    let sock2 = r.dir_v.path().join("mrec2.sock");
+    let mut mux2 = MuxChild::spawn(&cfg, &sock2);
+    let mut c2 = MuxClient::connect(&sock2);
+    c2.hello();
+    let (h2, rep_sub2, _) = c2.subscribe_live(&format!("host-a/{ns}/t1"), "attach");
+    assert_eq!(rep_sub2["generation"].as_u64(), Some(wall_gen));
+
+    // Wall passes its saved `lease` on the new mux connection with `if_vacant: true`!
+    let req = c2.send_req(json!({
+        "op": "take", "handle": h2, "cols": 98, "rows": 28,
+        "if_vacant": true, "transient": true, "lease": wall_lease
+    }));
+    let rep_recalled = c2.expect_reply(req);
+    assert_eq!(rep_recalled["ok"], true, "{rep_recalled}");
+    assert_eq!(rep_recalled["role"], "own", "{rep_recalled}");
+    assert_eq!(
+        rep_recalled["lease"], wall_lease,
+        "expected exact lease recall: {rep_recalled}"
+    );
+    assert_eq!(rep_recalled["generation"], wall_gen, "{rep_recalled}");
+    assert_eq!(term_dims(ns, "t1"), (98, 28, 1));
+
+    drop(c2);
+    drop(direct_owner);
+    drop(sf);
+    assert!(mux2.stop().success());
+    drop(alive_a3);
+    drop(rpc_a3);
+    handler_a3.stop();
+    r.conn_v.close();
+    r.conn_a.close();
+}
+
+/// On 1.9, a `g3d-termd` engine upgrade (`Op::Upgrade`) while a transient lessee
+/// is completely idle ends and restores the transient lease at the cut; the wall
+/// receives `EVENT link {state:"live", generation: G+1}` and `EVENT role {role:"attach",
+/// reason:"upgrade"}` BEFORE the new `REPAINT`, typing keeps working, and the old
+/// lease token is never reused.
+#[test]
+fn mux_upgrade_ends_transient_lease_while_idle() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(busd) = installed_busd() else {
+        eprintln!("skipping: no agent-busd binary (run `cargo build -p agent-busd`)");
+        return;
+    };
+    let _g = testing::require();
+    let mut r = single_host_rig(&busd, "mup-agents");
+    let ns = "mup-wall";
+    let t = testing::new_test_client(ns);
+    t.create_session("t1", &HashMap::new()).unwrap();
+    if !termd_has_1_9(ns) {
+        eprintln!("skipping 1.9 upgrade test against 1.8 g3d-termd");
+        r.rpc_a = None;
+        r.alive_a = None;
+        r.handler_a.stop();
+        r.conn_v.close();
+        r.conn_a.close();
+        return;
+    }
+    let (init_cols, init_rows, _) = term_dims(ns, "t1");
+
+    let cfg = write_viewer_config(r.dir_v.path(), "viewer", "mup-agents");
+    let sock = r.dir_v.path().join("mup.sock");
+    let mut mux = MuxChild::spawn(&cfg, &sock);
+    let mut c = MuxClient::connect(&sock);
+    c.hello();
+
+    let (h, rep_sub, _) = c.subscribe_live(&format!("host-a/{ns}/t1"), "attach");
+    let gen1 = rep_sub["generation"].as_u64().unwrap();
+
+    // Take transient lease shrinking the terminal to 95x25.
+    let req = c.send_req(json!({
+        "op": "take", "handle": h, "cols": 95, "rows": 25,
+        "if_vacant": true, "transient": true
+    }));
+    let rep_tk = c.expect_reply(req);
+    assert_eq!(rep_tk["ok"], true, "{rep_tk}");
+    assert_eq!(term_dims(ns, "t1"), (95, 25, 1));
+
+    // Trigger `Op::Upgrade` on termd while the wall is completely idle!
+    let mut up = dial_termd(ns);
+    let _: serde_json::Value = up
+        .request(g3d_wire::Op::Upgrade(g3d_wire::Upgrade {
+            binary: None,
+            holder: None,
+        }))
+        .unwrap();
+    drop(up);
+
+    // Strict order on upgrade: `EVENT link live (gen+1)` -> `EVENT role attach (upgrade)`
+    // -> `REPAINT` (at the restored pre-lease size)!
+    let mut saw_live = false;
+    let mut saw_role = false;
+    let deadline = Instant::now() + TEST_WAIT;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for upgrade frames"
+        );
+        let f = c.next_frame();
+        if f.stream != h {
+            continue;
+        }
+        if f.ty == ty::EVENT {
+            let v: Value = serde_json::from_slice(&f.payload).unwrap();
+            if v["ev"] == "link"
+                && v["state"] == "live"
+                && v["generation"].as_u64().unwrap_or(0) > gen1
+            {
+                assert!(!saw_role, "link live must precede role attach");
+                saw_live = true;
+            } else if v["ev"] == "role" && v["role"] == "attach" {
+                assert!(saw_live, "role attach must follow link live");
+                assert_eq!(v["reason"], "upgrade", "{v}");
+                saw_role = true;
+            }
+        } else if f.ty == ty::REPAINT && saw_live {
+            assert!(
+                saw_role,
+                "EVENT role attach must arrive BEFORE REPAINT on upgrade"
+            );
+            let (head, _) = frame::parse_repaint(&f.payload).unwrap();
+            assert_eq!((head.cols, head.rows), (init_cols, init_rows));
+            break;
+        }
+    }
+
+    assert_eq!(term_dims(ns, "t1"), (init_cols, init_rows, 0));
+
+    // Typing still works after upgrade and `resize` is refused (`not_owner`).
+    c.send(ty::INPUT, h, b"printf 'up-%s\\n' ok\r");
+    c.expect_output_contains(h, "up-ok");
+    let req = c.send_req(json!({"op": "resize", "handle": h, "cols": 90, "rows": 24}));
+    assert_eq!(c.expect_reply(req)["error"]["code"], "not_owner");
+
+    drop(c);
+    assert!(mux.stop().success());
+    r.rpc_a = None;
+    r.alive_a = None;
+    r.handler_a.stop();
+    r.conn_v.close();
+    r.conn_a.close();
+}
+
+/// Mock handler emitting hostile `EVENT owner`, `EVENT writer`, and `EVENT role`
+/// frames so mux sanitization and passthrough of `reason` are verified end-to-end
+/// even before `g3d-termd` emits `owner`/`writer` itself.
+struct MetaEventsHandler {
+    sent: AtomicBool,
+    closed: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl agent_bus::Handler for MetaEventsHandler {
+    fn list(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::ListRequest,
+    ) -> anyhow::Result<agent_bus::ListResponse> {
+        anyhow::bail!("unused")
+    }
+    fn status(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::StatusRequest,
+    ) -> anyhow::Result<agent_bus::StatusResponse> {
+        anyhow::bail!("unused")
+    }
+    fn capture(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::CaptureRequest,
+    ) -> anyhow::Result<agent_bus::CaptureResponse> {
+        anyhow::bail!("unused")
+    }
+    fn send(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::SendRequest,
+    ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+        anyhow::bail!("unused")
+    }
+    fn respond(&self, _: &agent_bus::Context, _: agent_bus::RespondRequest) -> anyhow::Result<()> {
+        anyhow::bail!("unused")
+    }
+    fn deliver(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::RespondRequest,
+    ) -> anyhow::Result<agent_bus::DeliverResponse> {
+        anyhow::bail!("unused")
+    }
+    fn keys(&self, _: &agent_bus::Context, _: agent_bus::KeysRequest) -> anyhow::Result<()> {
+        anyhow::bail!("unused")
+    }
+    fn spawn(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::SpawnRequest,
+    ) -> anyhow::Result<agent_bus::SpawnResponse> {
+        anyhow::bail!("unused")
+    }
+    fn logs(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::LogsRequest,
+    ) -> anyhow::Result<agent_bus::LogsResponse> {
+        anyhow::bail!("unused")
+    }
+    fn resume(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::ResumeRequest,
+    ) -> anyhow::Result<agent_bus::ResumeResponse> {
+        anyhow::bail!("unused")
+    }
+    fn friction(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::FrictionRequest,
+    ) -> anyhow::Result<agent_bus::FrictionResponse> {
+        anyhow::bail!("unused")
+    }
+    fn screen_open(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::ScreenRequest,
+    ) -> anyhow::Result<agent_bus::ScreenOpened> {
+        Ok(agent_bus::ScreenOpened {
+            stream: "meta-s1".into(),
+            handle: 3,
+            cols: 80,
+            rows: 24,
+            seq: 1,
+            instance: "inst-meta".into(),
+            generation: 1,
+            watched: true,
+        })
+    }
+    fn screen_next(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::ScreenRequest,
+    ) -> anyhow::Result<agent_bus::ScreenFrames> {
+        if !self.sent.swap(true, Ordering::SeqCst) {
+            let mut frames = frame::encode_repaint(
+                3,
+                frame::RepaintHead {
+                    seq: 1,
+                    cols: 80,
+                    rows: 24,
+                    flags: 0,
+                },
+                b"\x1b[H",
+            );
+            let long_owner = format!("rmuxai-input/\x1b]52;c;evil\x07\u{202e}{}", "x".repeat(200));
+            frames.extend_from_slice(&frame::encode_json(
+                ty::EVENT,
+                3,
+                &json!({"ev": "owner", "owner": {"conn": 5, "client": long_owner, "transient": true}}),
+            ));
+            frames.extend_from_slice(&frame::encode_json(
+                ty::EVENT,
+                3,
+                &json!({"ev": "writer", "writer": {"conn": 6, "client": "rmuxai-auto/send\r\n\u{2066}"}}),
+            ));
+            frames.extend_from_slice(&frame::encode_json(
+                ty::EVENT,
+                3,
+                &json!({"ev": "role", "role": "attach", "reason": "upgrade\x1b"}),
+            ));
+            return Ok(agent_bus::ScreenFrames {
+                frames,
+                seq: 2,
+                lagged: false,
+                closed: false,
+                generation: 1,
+            });
+        }
+        let (lock, cv) = &*self.closed;
+        let guard = lock.lock().unwrap();
+        let _ = cv.wait_timeout_while(guard, TEST_WAIT, |done| !*done);
+        Ok(agent_bus::ScreenFrames {
+            frames: Vec::new(),
+            seq: 2,
+            lagged: false,
+            closed: true,
+            generation: 1,
+        })
+    }
+    fn screen_close(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::ScreenRequest,
+    ) -> anyhow::Result<()> {
+        let (lock, cv) = &*self.closed;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+        Ok(())
+    }
+}
+
+#[test]
+fn mux_forwards_and_sanitizes_owner_writer_and_role_reason() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(busd) = installed_busd() else {
+        eprintln!("skipping: no agent-busd binary (run `cargo build -p agent-busd`)");
+        return;
+    };
+    let _g = testing::require();
+    let mut r = single_host_rig(&busd, "meta-agents");
+    r.rpc_a = None;
+
+    let closed = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let handler = Arc::new(MetaEventsHandler {
+        sent: AtomicBool::new(false),
+        closed: Arc::clone(&closed),
+    });
+    let rpc = serve_rpc(&r.conn_a, "host-a", handler as _, ALL_OPS).unwrap();
+    r.conn_a.flush().unwrap();
+
+    let cfg = write_viewer_config(r.dir_v.path(), "viewer", "meta-agents");
+    let sock = r.dir_v.path().join("meta.sock");
+    let mut mux = MuxChild::spawn(&cfg, &sock);
+    let mut c = MuxClient::connect(&sock);
+    c.hello();
+
+    let (h, _, _) = c.subscribe_live("host-a/meta/t1", "watch");
+
+    let ev_owner: Value = serde_json::from_slice(
+        &c.expect_frame("EVENT owner", |f| {
+            f.ty == ty::EVENT
+                && f.stream == h
+                && serde_json::from_slice::<Value>(&f.payload).is_ok_and(|v| v["ev"] == "owner")
+        })
+        .payload,
+    )
+    .unwrap();
+    assert_eq!(ev_owner["owner"]["conn"], 5);
+    assert_eq!(ev_owner["owner"]["transient"], true);
+    let oc = ev_owner["owner"]["client"].as_str().unwrap();
+    assert!(
+        oc.len() <= agent_termd::MAX_CLIENT_BYTES,
+        "len={}",
+        oc.len()
+    );
+    assert!(!oc.contains('\x1b') && !oc.contains('\x07') && !oc.contains('\u{202e}'));
+
+    let ev_writer: Value = serde_json::from_slice(
+        &c.expect_frame("EVENT writer", |f| {
+            f.ty == ty::EVENT
+                && f.stream == h
+                && serde_json::from_slice::<Value>(&f.payload).is_ok_and(|v| v["ev"] == "writer")
+        })
+        .payload,
+    )
+    .unwrap();
+    assert_eq!(
+        ev_writer,
+        json!({"ev": "writer", "writer": {"conn": 6, "client": "rmuxai-auto/send"}})
+    );
+
+    let ev_role = c.expect_role(h, "attach");
+    assert_eq!(ev_role["reason"], "upgrade", "{ev_role}");
+
+    {
+        let (lock, cv) = &*closed;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    drop(c);
+    assert!(mux.stop().success());
     drop(rpc);
     r.alive_a = None;
     r.handler_a.stop();

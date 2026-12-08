@@ -297,28 +297,35 @@ receives EOF and the wall redials when `mux.sock` reappears.
 `agent screen --mux --socket PATH` remains as a thin development and testing
 entry point over the same server (exiting on SIGINT/SIGTERM/SIGHUP).
 
-The mux bridge announces `"mux"` and `"link_state"`, holds a dedicated viewer
-liveliness token per wall connection (so closing a wall connection or a wall
-crash immediately reaps its remote streams and input sessions while the bus
-process stays up), accepts many subscriptions per connection addressed as
-`<host>/<ns>/<terminal>` (including this host's own name) or `<name>@<host>`
-(resolved via the host's `screen_target`, covering adopted sessions and custom
-agents namespaces), rewrites each remote handle into a unique bridge-owned
-handle, and handles per-handle `INPUT`, `key`, `paste`, `mouse`, `view` and
+The mux bridge announces `"mux"`, `"link_state"`, `"take_if_vacant"`,
+`"release"`, `"transient_take"`, `"viewport"`, `"owner_meta"`, and
+`"writer_meta"`, holds a dedicated viewer liveliness token per wall connection
+(so closing a wall connection or a wall crash immediately reaps its remote
+streams and input sessions while the bus process stays up), accepts many
+subscriptions per connection addressed as `<host>/<ns>/<terminal>` (including
+this host's own name) or `<name>@<host>` (resolved via the host's
+`screen_target`, covering adopted sessions and custom agents namespaces),
+rewrites each remote handle into a unique bridge-owned handle, and handles
+per-handle `INPUT`, `key`, `paste`, `mouse`, `take` (durable or transient
+lease, optional `cols`/`rows`, `if_vacant`, `lease`), `release` (with optional
+`restore`), `resize`, `viewport` (`unsupported` on 1.8), `view` and
 `unsubscribe` plus stream-0 `probe` (`reason`: `"wake"` | `"network"`,
-optional) and `list` (`host`, `ns` or `"*"`). Connection state is driven purely
-by bus `Alive` events and probes (no timers or retry pauses): when one host
-drops, only its handles emit `EVENT link {state:"reconnecting"}` while other
-hosts keep streaming; subscribing while a host is down succeeds with an offline
-`REPLY` (no size/seq) followed by `reconnecting`; when the host returns,
-surviving terminals reopen (`link live` then fresh `REPAINT`), exited terminals
-report `link ended` (using the host's recorded end time for agents), and
-restarted namespaces report `link lost {reason:"namespace_reset"}`. Hitting a
-host's 48-input-session cap refuses `attach` with `REPLY {ok:false,
-error:{code:"too_many", message:"<host> already serves 48 input sessions"}}`
-(no handle and no quiet downgrade to `watch`; `watch` is unaffected). Any
-socket write error or 30 s write timeout shuts that connection down whole so
-the stream is never corrupted.
+optional) and `list` (`host`, `ns` or `"*"`). On reconnects with an unchanged
+termd brain generation, the mux automatically recalls per-handle transient
+leases (`EVENT role own`, or `EVENT role attach` if refused or generation
+changed); across mux restarts, the wall passes the `take` reply's `lease` back
+in its own `take`. Connection state is driven purely by bus `Alive` events and
+probes (no timers or retry pauses): when one host drops, only its handles emit
+`EVENT link {state:"reconnecting"}` while other hosts keep streaming;
+subscribing while a host is down succeeds with an offline `REPLY` (no size/seq)
+followed by `reconnecting`; when the host returns, surviving terminals reopen
+(`link live` then fresh `REPAINT`), exited terminals report `link ended` (using
+the host's recorded end time for agents), and restarted namespaces report `link
+lost {reason:"namespace_reset"}`. Hitting a host's 48-input-session cap refuses
+`attach` with `REPLY {ok:false, error:{code:"too_many", message:"<host> already
+serves 48 input sessions"}}` (no handle and no quiet downgrade to `watch`;
+`watch` is unaffected). Any socket write error or 30 s write timeout shuts that
+connection down whole so the stream is never corrupted.
 
 In single-view mode, a view that subscribes as `attach` types into the agent's terminal, as the
 phone's terminal types into a local one: its typed bytes (`INPUT`) and its
@@ -333,13 +340,14 @@ termd refuses ends its batch. A batch that fails, or may have been typed
 behind it (`not_sent`), so the rest of a command isn't typed after a gap;
 past 1 MiB queued, more is refused (`input_full`). A view's `take` (or a
 subscribe as `own`) makes it the terminal's owner, so its `resize` sets the
-size; a take is refused while someone else owns the terminal, unless
-`--force-take`, and the size from before comes back when the view closes, or
-after 15 minutes with nothing typed, taken or resized (the view gets a
-`role` event, `attach`). If `agent screen` goes away, another host puts the
-size back 60s later; for an agent on this host only an `agent screen` that
-exits does (one killed outright leaves the size). Nothing is resized unless
-a view asks. With `--read-only`, or a host
+size; a take is refused while someone else owns the terminal unless
+`--force-take` (or explicit `if_vacant: false`). `release` lets go in place,
+and a transient lease restores the previous size when the view releases or
+closes (with no idle release timer). If `agent screen` goes away, another host
+reaps a watched session immediately on disconnect (or 60s later for legacy
+unwatched sessions); for an agent on this host only an `agent screen` that
+exits restores a 1.8 lease (on 1.9 termd restores transient leases on socket EOF
+too). Nothing is resized unless a view asks. With `--read-only`, or a host
 whose `--remote-ops` leaves `input` out (`screen` says so at start), the
 view's keys are refused and its typed input dropped, and a `watch`
 subscription is always read-only. Permission prompts are still answered

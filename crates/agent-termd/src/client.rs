@@ -2,8 +2,8 @@ use crate::chord::{caller_env, caller_env_os, parse_special_key, sanitize_reques
 use crate::ops::{Ops, PaneInfo, Session};
 use crate::paths::{attach_binary, check_test_server, validate_namespace, validate_terminal_id};
 use crate::wire::{
-    WireError, dial_namespace, dial_namespace_for, ensure_daemon, is_not_running, is_wire_code,
-    request, request_raw, with_read_conn, with_read_conn_for, wrap_err,
+    WireError, dial_namespace_as, ensure_daemon_as, is_not_running, is_wire_code, request,
+    request_raw, sanitize_client, with_read_conn_as, wrap_err,
 };
 use agent_base::gostd::strconv::quote;
 use anyhow::{Result, bail};
@@ -31,6 +31,8 @@ pub struct Options {
     pub attach_bin: String,
     pub initial_cols: u16,
     pub initial_rows: u16,
+    /// Explicit `HELLO.client` name sent to `g3d-termd` (empty uses `"rmuxai"`).
+    pub client: String,
 }
 
 /// The daemon's status document (op `"status"`).
@@ -128,6 +130,8 @@ pub struct Client {
     /// Made by [`Client::for_input`]: its namespace may be a reserved one,
     /// which only its status and writers dial; everything else refuses it.
     input_only: bool,
+    /// Explicit `HELLO.client` name (empty uses `"rmuxai"`).
+    client: String,
 }
 
 /// Constructs a termd [`Client`] after validating its namespace.
@@ -359,7 +363,16 @@ impl Client {
             cols,
             rows,
             input_only: !reserve,
+            client: sanitize_client(&opts.client),
         })
+    }
+
+    /// Returns a clone of this client that identifies itself as `client` in
+    /// `HELLO.client` (sanitized; empty uses `"rmuxai"`).
+    pub fn with_client(&self, client: &str) -> Self {
+        let mut copy = self.clone();
+        copy.client = sanitize_client(client);
+        copy
     }
 
     /// Returns the daemon namespace this client manages.
@@ -371,7 +384,7 @@ impl Client {
     /// the namespace, it returns an empty [`StatusDoc`] (`0` live terminals).
     pub fn status(&self) -> Result<StatusDoc> {
         let ns = &self.ns;
-        let res = with_read_conn_for(ns, self.input_only, |c| status_on(c, ns));
+        let res = with_read_conn_as(ns, self.input_only, &self.client, |c| status_on(c, ns));
         match res {
             Ok(doc) => Ok(doc),
             Err(err) if is_not_running(&err) => Ok(StatusDoc::default()),
@@ -393,7 +406,7 @@ impl Client {
 
     /// Stops the namespace's daemon and kills every terminal in it.
     pub fn stop_daemon(&self) -> Result<()> {
-        let mut c = match dial_namespace(&self.ns) {
+        let mut c = match dial_namespace_as(&self.ns, false, &self.client) {
             Ok(c) => c,
             Err(err) if is_not_running(&err) => return Ok(()),
             Err(err) => return Err(err),
@@ -450,7 +463,7 @@ impl Client {
                 .ok()
                 .map(|d| d.to_string_lossy().into_owned())
         };
-        let mut c = ensure_daemon(&self.ns, &self.daemon_bin)?;
+        let mut c = ensure_daemon_as(&self.ns, &self.daemon_bin, false, &self.client)?;
         let create = g3d_wire::Create {
             id: name.to_owned(),
             cols: self.cols,
@@ -472,7 +485,7 @@ impl Client {
 
     /// Terminates a terminal and its entire process tree.
     pub fn kill_session(&self, name: &str) -> Result<()> {
-        let mut c = match dial_namespace(&self.ns) {
+        let mut c = match dial_namespace_as(&self.ns, false, &self.client) {
             Ok(c) => c,
             Err(err) if is_not_running(&err) => bail!("session {} not found", quote(name)),
             Err(err) => return Err(err),
@@ -521,7 +534,7 @@ impl Client {
         }
 
         let mut supported = false;
-        let entries = with_read_conn(&self.ns, |c| {
+        let entries = with_read_conn_as(&self.ns, false, &self.client, |c| {
             if !c.welcome.features.iter().any(|f| f == "env") {
                 return Ok(Vec::new());
             }
@@ -620,7 +633,7 @@ impl Client {
         feature: &str,
         f: impl FnOnce(&mut g3d::Client, u32) -> Result<()>,
     ) -> Result<()> {
-        let mut c = match dial_namespace_for(&self.ns, self.input_only) {
+        let mut c = match dial_namespace_as(&self.ns, self.input_only, &self.client) {
             Ok(c) => c,
             Err(err) if is_not_running(&err) => bail!("session {} not found", quote(session)),
             Err(err) => return Err(err),
@@ -795,7 +808,7 @@ impl Client {
         session: &str,
         lines: i32,
     ) -> Result<Option<g3d_wire::CaptureGridReply>> {
-        let res = with_read_conn(&self.ns, |c| {
+        let res = with_read_conn_as(&self.ns, false, &self.client, |c| {
             if !c.welcome.features.iter().any(|f| f == "capture_grid") {
                 return Ok(None);
             }
@@ -831,7 +844,7 @@ impl Client {
             text: String,
         }
 
-        let res = with_read_conn(&self.ns, |c| {
+        let res = with_read_conn_as(&self.ns, false, &self.client, |c| {
             let reply: CaptureBody = request(
                 c,
                 g3d_wire::Op::Capture(g3d_wire::Capture {
@@ -988,6 +1001,10 @@ impl Ops for Client {
 
     fn env_dir_without_daemon(&self) -> Option<String> {
         Client::env_dir_without_daemon(self)
+    }
+
+    fn with_client(&self, client: &str) -> Option<std::sync::Arc<dyn Ops>> {
+        Some(std::sync::Arc::new(Client::with_client(self, client)))
     }
 }
 

@@ -27,14 +27,14 @@ pub use follow::{
     FEATURE_TERMINALS_FOLLOW, FollowStart, FollowStopper, SetChange, TerminalsFollow,
     follow_terminals, follow_terminals_with, is_follow_restart,
 };
-pub use ops::{Ops, PaneInfo, Session};
+pub use ops::{Ops, PaneInfo, Session, ops_as};
 pub use paths::{
     attach_binary, check_test_server, daemon_binary, is_cargo_test_exe, is_test_binary, log_path,
     socket_dir, socket_path, validate_namespace, validate_terminal_id,
 };
 pub use typing::{Refusal, for_namespace, type_into};
 pub use wire::{
-    NotRunningError, UnsafeSocketError, WireError, check_socket_dir, daemon_env, is_not_running,
-    is_unsafe_socket, is_wire_code, read_owned_regular_file, stop_socket, verify_peer_creds,
-    verify_peer_creds_for_uid,
+    MAX_CLIENT_BYTES, NotRunningError, UnsafeSocketError, WireError, check_socket_dir, daemon_env,
+    format_client, is_not_running, is_unsafe_socket, is_wire_code, read_owned_regular_file,
+    sanitize_client, stop_socket, verify_peer_creds, verify_peer_creds_for_uid,
 };

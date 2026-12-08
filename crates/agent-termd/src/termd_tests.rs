@@ -1529,3 +1529,83 @@ fn test_env_dir_without_daemon() {
     let hint = env_dir_hint(ns, &odd, own.path()).expect("a hint");
     assert!(!hint.contains('\n'), "{hint:?}");
 }
+
+/// Explicit `HELLO.client` names (`Options.client`, `ops_as`, `dial_namespace_as`)
+/// arrive on the wire as given and are sanitized (no controls/bidi, <= 128 B).
+#[test]
+fn test_explicit_hello_client_names_on_wire() {
+    let mut env = EnvGuard::lock();
+    let dir = ShortDir::new("gmxt-cli-");
+    let ns = "hcli";
+    let ln = UnixListener::bind(dir.path().join(format!("termd-{ns}.sock"))).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let srv = std::thread::spawn(move || {
+        for _ in 0..6 {
+            let Ok((mut conn, _)) = ln.accept() else {
+                break;
+            };
+            let Some(hello) = read_one_frame(&mut conn) else {
+                break;
+            };
+            let h: serde_json::Value = serde_json::from_slice(&hello.payload).unwrap();
+            let _ = tx.send(h["client"].as_str().unwrap_or("").to_string());
+            let welcome = json!({
+                "proto": [1, 9],
+                "daemon": "g3d-termd/mock",
+                "engine": "mock",
+                "features": [],
+                "max_frame": frame::DEFAULT_MAX_FRAME
+            });
+            let _ = conn.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome));
+            if let Some(req) = read_one_frame(&mut conn) {
+                let v: serde_json::Value = serde_json::from_slice(&req.payload).unwrap_or_default();
+                let rid = v["req"].as_u64().unwrap_or(1);
+                let _ = conn.write_all(&frame::encode_json(
+                    ty::REPLY,
+                    0,
+                    &json!({"req": rid, "ok": true, "terminals": []}),
+                ));
+            }
+        }
+    });
+    use_private_dir(&mut env, dir.path());
+
+    let base: std::sync::Arc<dyn crate::Ops> = std::sync::Arc::new(
+        Client::new(Options {
+            namespace: ns.to_owned(),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    for want in [
+        "rmuxai-auto/send",
+        "rmuxai-auto/deliver",
+        "rmuxai-auto/keys",
+        "rmuxai-auto/approve",
+    ] {
+        let _ = crate::ops_as(&base, want).list_sessions();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), want);
+    }
+
+    let c_opt = Client::new(Options {
+        namespace: ns.to_owned(),
+        client: "rmuxai-auto/stage".to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+    let _ = c_opt.list_sessions();
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "rmuxai-auto/stage"
+    );
+
+    // Hostile characters are stripped and >128B names clipped on a UTF-8 boundary.
+    let hostile = format!("rmuxai-input/\x1b\u{202e}{}", "z".repeat(200));
+    let _ = crate::wire::dial_namespace_as(ns, true, &hostile).unwrap();
+    let got = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(got.len(), crate::MAX_CLIENT_BYTES);
+    assert!(got.starts_with("rmuxai-input/zzz"));
+    assert!(!got.contains('\x1b') && !got.contains('\u{202e}'));
+
+    srv.join().unwrap();
+}

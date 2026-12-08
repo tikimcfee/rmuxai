@@ -475,6 +475,15 @@ fn test_rpc_streams_and_sessions_belong_to_their_opener() {
             )
             .unwrap()
             .session;
+        h.input_take(
+            &same,
+            InputRequest {
+                action: agent_bus::INPUT_TAKE.into(),
+                session: session.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let follow = |s: &str| InputRequest {
             action: INPUT_RELEASE.into(),
             session: s.into(),

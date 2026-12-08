@@ -54,14 +54,37 @@ pub(crate) fn input_relay_with_close(
 /// Opens a session typing into agent `name`'s terminal for `from`
 /// (`name@host`, `user@host`), logging it.
 pub fn open_input(svc: &AgentService, relay: &Relay, name: &str, from: &str) -> Result<Opened> {
+    open_input_with_viewport(svc, relay, name, from, None)
+}
+
+/// [`open_input`] with an optional 1.9 advisory `viewport`.
+pub fn open_input_with_viewport(
+    svc: &AgentService,
+    relay: &Relay,
+    name: &str,
+    from: &str,
+    viewport: Option<agent_termd::input::Size>,
+) -> Result<Opened> {
     let (ns, id) = svc.screen_target(name)?;
-    open_input_target(svc, relay, &ns, &id, name, from, false)
+    open_input_target(
+        svc,
+        relay,
+        &ns,
+        &id,
+        name,
+        from,
+        &svc.cfg.host,
+        viewport,
+        false,
+    )
 }
 
 /// Opens a session typing into terminal `(ns, id)` for `from`, logging it
-/// under `target_label` (an agent name, or `"<ns>/<terminal>"`). When
-/// `watched` is true, the session is exempt from the 60s idle reaper because
-/// a viewer liveliness token controls its lifetime.
+/// under `target_label` (an agent name, or `"<ns>/<terminal>"`). `device` is
+/// the host the viewer is on (used in `HELLO.client` as `rmuxai-input/<device>`).
+/// When `watched` is true, the session is exempt from the 60s idle reaper
+/// because a viewer liveliness token controls its lifetime.
+#[allow(clippy::too_many_arguments)]
 pub fn open_input_target(
     svc: &AgentService,
     relay: &Relay,
@@ -69,6 +92,8 @@ pub fn open_input_target(
     id: &str,
     target_label: &str,
     from: &str,
+    device: &str,
+    viewport: Option<agent_termd::input::Size>,
     watched: bool,
 ) -> Result<Opened> {
     let from = if from.is_empty() { "remote" } else { from };
@@ -76,11 +101,7 @@ pub fn open_input_target(
         agent: target_label.to_owned(),
         from: from.to_owned(),
     };
-    let o = if watched {
-        relay.open_watched(ns, id, label)?
-    } else {
-        relay.open(ns, id, label)?
-    };
+    let o = relay.open_with_options(ns, id, label, device, viewport, !watched)?;
     let args = vec![
         "input".into(),
         "open".into(),
@@ -110,6 +131,8 @@ pub fn input_sent(s: Sent) -> InputSent {
             message: f.message,
         }),
         owner: Some(s.owner),
+        generation: s.generation,
+        role_reason: s.role_reason.unwrap_or_default(),
     }
 }
 

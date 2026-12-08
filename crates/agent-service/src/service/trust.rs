@@ -241,8 +241,9 @@ impl AgentService {
                 agent.session_name
             );
         };
+        let ops = agent_termd::ops_as(&self.tmux, "rmuxai-auto/approve");
         for key in &keys {
-            self.tmux.send_special_key(&agent.session_name, key)?;
+            ops.send_special_key(&agent.session_name, key)?;
         }
         // The prompt fired no hook, and the CLI won't report until it has
         // started (or, declined, at all): record what was answered.

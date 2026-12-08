@@ -15,17 +15,17 @@ use agent_base::types::resumable;
 use agent_bus::{
     AgentInfo, CancelFn, CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse, Conn,
     Context, DEFAULT_RPC_TIMEOUT, DeliverResponse, FleetHost, FleetRequest, FrictionRequest,
-    FrictionResponse, Handler, InputOpened, InputRequest, InputSent, InputSize, KeysRequest,
-    KeysResponse, ListRequest, ListResponse, LogsRequest, LogsResponse, MAX_SCREEN_BYTES,
-    MAX_SCREEN_STREAMS, MAX_STATE_REPLY, MESSAGE_LINES_KEPT, OP_CLEANUP, OP_FLEET, OP_LOGS,
-    OP_RESUME, OP_TEMPLATE, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS, RESPONSE_DENY,
-    RespondRequest, ResumeRequest, ResumeResponse, SCREEN_IDLE, SCREEN_POLL, STAGE_CLOSE,
-    STAGE_LIST, STAGE_STAGE, ScreenFrames, ScreenList, ScreenOpened, ScreenRequest, ScreenTerminal,
-    ScreenView, SendRequest, SendResponse, SpawnRequest, SpawnResponse, SpawnTaskStatus,
-    StageDisplay, StageRequest, StageResponse, StagedInfo, StagedTerminalInfo, StateEntryInfo,
-    StateRequest, StateResponse, StatusRequest, StatusResponse, SubscribeKey, TaskArtifactKind,
-    TaskReply, TaskRequest, TemplateRequest, TemplateResponse, host_of_key, parse_agent_ref,
-    subject_alive, subject_view, validate_task_id, view_key_parts,
+    FrictionResponse, Handler, InputOpened, InputOwned, InputOwner, InputRequest, InputSent,
+    InputSize, KeysRequest, KeysResponse, ListRequest, ListResponse, LogsRequest, LogsResponse,
+    MAX_SCREEN_BYTES, MAX_SCREEN_STREAMS, MAX_STATE_REPLY, MESSAGE_LINES_KEPT, OP_CLEANUP,
+    OP_FLEET, OP_LOGS, OP_RESUME, OP_TEMPLATE, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS,
+    RESPONSE_DENY, RespondRequest, ResumeRequest, ResumeResponse, SCREEN_IDLE, SCREEN_POLL,
+    STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, ScreenFrames, ScreenList, ScreenOpened, ScreenRequest,
+    ScreenTerminal, ScreenView, SendRequest, SendResponse, SpawnRequest, SpawnResponse,
+    SpawnTaskStatus, StageDisplay, StageRequest, StageResponse, StagedInfo, StagedTerminalInfo,
+    StateEntryInfo, StateRequest, StateResponse, StatusRequest, StatusResponse, SubscribeKey,
+    TaskArtifactKind, TaskReply, TaskRequest, TemplateRequest, TemplateResponse, host_of_key,
+    parse_agent_ref, subject_alive, subject_view, validate_task_id, view_key_parts,
 };
 use agent_store::Agent;
 
@@ -589,11 +589,32 @@ impl RpcHandler {
     }
 }
 
-fn input_size(s: agent_termd::input::Size) -> InputSize {
+fn input_sized(s: agent_termd::input::Sized) -> InputSize {
     InputSize {
         cols: s.cols,
         rows: s.rows,
+        generation: s.generation,
+        ..Default::default()
     }
+}
+
+/// The viewer device name for `HELLO.client` (`rmuxai-screen/<device>`,
+/// `rmuxai-input/<device>`): the bus-verified caller host when available, else
+/// the host part of `from`, else this host.
+fn caller_device(ctx: &Context, from: &str, local_host: &str) -> String {
+    if let Some(host) = ctx
+        .caller()
+        .and_then(|c| c.host.as_deref())
+        .filter(|h| !h.is_empty())
+    {
+        return host.to_owned();
+    }
+    if let Some((_, host)) = from.rsplit_once('@')
+        && !host.is_empty()
+    {
+        return host.to_owned();
+    }
+    local_host.to_owned()
 }
 
 /// A side of a take's size: 0 keeps it.
@@ -710,11 +731,14 @@ impl Handler for RpcHandler {
             self.check_namespace_allowed(&req.ns)?;
             (req.ns.clone(), req.terminal.clone())
         };
+        let device = caller_device(ctx, "", &self.s.cfg.host);
         let watch = self.prepare_viewer_watch(ctx, &req.viewer);
         let o = if watch.is_some() {
-            self.screens().open_watched(&ns, &id, req.history_rows)?
+            self.screens()
+                .open_watched_for(&ns, &id, req.history_rows, &device)?
         } else {
-            self.screens().open(&ns, &id, req.history_rows)?
+            self.screens()
+                .open_for(&ns, &id, req.history_rows, &device)?
         };
         let watched = if let Some((caller, watcher)) = watch {
             let ok = watcher.register_and_verify(
@@ -857,7 +881,12 @@ impl Handler for RpcHandler {
                 format!("{}/{}", req.ns, req.terminal),
             )
         };
+        let device = caller_device(ctx, &from, &self.s.cfg.host);
         let watch = self.prepare_viewer_watch(ctx, &req.viewer);
+        let viewport = req.viewport.map(|v| agent_termd::input::Size {
+            cols: v.cols,
+            rows: v.rows,
+        });
         let o = super::input::open_input_target(
             &self.s,
             self.inputs(),
@@ -865,6 +894,8 @@ impl Handler for RpcHandler {
             &id,
             &label,
             &from,
+            &device,
+            viewport,
             watch.is_some(),
         )
         .map_err(remote_err)?;
@@ -907,21 +938,68 @@ impl Handler for RpcHandler {
 
     fn input_take(&self, ctx: &Context, req: InputRequest) -> Result<InputSize> {
         self.check_opener(ctx, &format!("input:{}", req.session))?;
-        self.inputs()
-            .take(&req.session, side(req.cols), side(req.rows), req.force)
-            .map(input_size)
+        let if_vacant = req.if_vacant.unwrap_or(!req.force);
+        let transient = req.transient.unwrap_or(true);
+        let lease = (!req.lease.is_empty()).then_some(req.lease);
+        let opts = agent_termd::input::TakeOptions {
+            cols: side(req.cols),
+            rows: side(req.rows),
+            if_vacant,
+            transient,
+            lease,
+        };
+        match self.inputs().take_with(&req.session, opts)? {
+            agent_termd::input::TakeOutcome::Taken(t) => Ok(InputSize {
+                cols: t.cols,
+                rows: t.rows,
+                transient: t.transient,
+                generation: t.generation,
+                lease: t.lease.unwrap_or_default(),
+                owned: None,
+            }),
+            agent_termd::input::TakeOutcome::Owned { message, owner } => {
+                if req.if_vacant.is_some() {
+                    Ok(InputSize {
+                        owned: Some(InputOwned {
+                            message,
+                            owner: owner.map(|o| InputOwner {
+                                conn: o.conn,
+                                client: o.client,
+                                transient: o.transient,
+                            }),
+                        }),
+                        ..Default::default()
+                    })
+                } else if message.contains(agent_termd::input::OWNED) {
+                    bail!("{message}")
+                } else {
+                    bail!("{}: {message}", agent_termd::input::OWNED)
+                }
+            }
+        }
     }
 
     fn input_resize(&self, ctx: &Context, req: InputRequest) -> Result<InputSize> {
         self.check_opener(ctx, &format!("input:{}", req.session))?;
         self.inputs()
-            .resize(&req.session, req.cols, req.rows)
-            .map(input_size)
+            .resize_with(&req.session, req.cols, req.rows)
+            .map(input_sized)
     }
 
     fn input_release(&self, ctx: &Context, req: InputRequest) -> Result<InputSize> {
         self.check_opener(ctx, &format!("input:{}", req.session))?;
-        self.inputs().release(&req.session).map(input_size)
+        let restore = req.restore.map(|r| agent_termd::input::Size {
+            cols: r.cols,
+            rows: r.rows,
+        });
+        self.inputs()
+            .release_with(&req.session, restore)
+            .map(input_sized)
+    }
+
+    fn input_viewport(&self, ctx: &Context, req: InputRequest) -> Result<()> {
+        self.check_opener(ctx, &format!("input:{}", req.session))?;
+        self.inputs().viewport(&req.session, req.cols, req.rows)
     }
 
     fn input_close(&self, ctx: &Context, req: InputRequest) -> Result<()> {
@@ -1360,11 +1438,12 @@ impl AgentService {
     /// empty. Unlike `agent keys <session>`, it only reaches managed agents.
     pub fn keys(&self, name: &str, text: &str, key: &str) -> Result<()> {
         let agent = self.get_agent(name)?;
+        let ops = agent_termd::ops_as(&self.tmux, "rmuxai-auto/keys");
         if !text.is_empty() {
-            self.tmux.send_keys(&agent.session_name, text)?;
+            ops.send_keys(&agent.session_name, text)?;
         }
         if !key.is_empty() {
-            self.tmux.send_special_key(&agent.session_name, key)?;
+            ops.send_special_key(&agent.session_name, key)?;
         }
         Ok(())
     }
@@ -1387,6 +1466,7 @@ impl AgentService {
             agent_termd::Options {
                 daemon_bin: self.cfg.termd_binary.clone(),
                 attach_bin: self.cfg.g3d_binary.clone(),
+                client: "rmuxai-auto/keys".into(),
                 ..Default::default()
             },
         )?;

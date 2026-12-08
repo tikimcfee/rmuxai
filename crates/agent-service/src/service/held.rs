@@ -586,7 +586,7 @@ impl AgentService {
             res.already_delivered_via = prev.delivery_via;
         }
 
-        let (n, unchecked, err) = self.type_held(ctx, agent, "", msg_id);
+        let (n, unchecked, err) = self.type_held_as(ctx, agent, "", msg_id, "rmuxai-auto/send");
         if let Err(err) = err {
             if let Some(blocked) = err.downcast_ref::<InputBlockedError>() {
                 // A person may be typing: `msg_id` is already pending in SQLite
@@ -649,7 +649,7 @@ impl AgentService {
         if let Ok(reported) = self.reported_status(&agent.name)
             && turn_over(reported.as_ref())
         {
-            match self.type_held(ctx, agent, "", msg_id) {
+            match self.type_held_as(ctx, agent, "", msg_id, "rmuxai-auto/send") {
                 (n, unchecked, Ok(())) if n > 0 => {
                     res.typed = n;
                     res.unchecked = unchecked;
@@ -814,6 +814,17 @@ impl AgentService {
         extra: &str,
         own: i64,
     ) -> (usize, String, Result<()>) {
+        self.type_held_as(ctx, agent, extra, own, "rmuxai-auto/deliver")
+    }
+
+    pub(crate) fn type_held_as(
+        &self,
+        ctx: &Ctx,
+        agent: &Agent,
+        extra: &str,
+        own: i64,
+        client: &str,
+    ) -> (usize, String, Result<()>) {
         if let Err(e) = self.check_screen(agent) {
             return (0, String::new(), Err(e));
         }
@@ -866,7 +877,14 @@ impl AgentService {
         let batch = to_coalesced(&claimed, &now);
         let text = format_coalesced_batch(&batch, false);
         let own = [own, extra_row.as_ref().map_or(0, |m| m.id)];
-        match self.send_message_carrying(ctx, &agent.name, &text, carried(&claimed), true) {
+        match self.send_message_carrying_as(
+            ctx,
+            &agent.name,
+            &text,
+            carried(&claimed),
+            true,
+            client,
+        ) {
             Ok(unchecked) => {
                 self.record_typed(&claimed, &own, None);
                 (active_count, unchecked, Ok(()))

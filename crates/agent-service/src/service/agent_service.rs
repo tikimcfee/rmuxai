@@ -905,9 +905,9 @@ impl AgentService {
                     if !ours {
                         return Ok(());
                     }
+                    let ops = agent_termd::ops_as(&self.tmux, "rmuxai-auto/approve");
                     for key in &keys {
-                        self.tmux
-                            .send_special_key(session_name, key)
+                        ops.send_special_key(session_name, key)
                             .context("confirming workspace trust")?;
                     }
                     answered.push(folder);
@@ -943,8 +943,13 @@ impl AgentService {
     /// pasteLine types a message into a session as a paste (see
     /// Client::paste_text), so a long one arrives whole, and presses Enter.
     pub(crate) fn paste_line(&self, session_name: &str, text: &str) -> Result<()> {
-        self.tmux.paste_text(session_name, text)?;
-        self.tmux.send_special_key(session_name, "Enter")
+        self.paste_line_as(session_name, text, "rmuxai-auto/send")
+    }
+
+    pub(crate) fn paste_line_as(&self, session_name: &str, text: &str, client: &str) -> Result<()> {
+        let ops = agent_termd::ops_as(&self.tmux, client);
+        ops.paste_text(session_name, text)?;
+        ops.send_special_key(session_name, "Enter")
     }
 
     /// Send delivers a message to an agent. An agent that holds messages
@@ -1140,6 +1145,18 @@ impl AgentService {
         of: i64,
         dialogs: bool,
     ) -> Result<String> {
+        self.send_message_carrying_as(ctx, name, message, of, dialogs, "rmuxai-auto/send")
+    }
+
+    pub(crate) fn send_message_carrying_as(
+        &self,
+        ctx: &Ctx,
+        name: &str,
+        message: &str,
+        of: i64,
+        dialogs: bool,
+        client: &str,
+    ) -> Result<String> {
         let agent = self.get_agent(name)?;
 
         // Check session exists
@@ -1152,7 +1169,7 @@ impl AgentService {
         }
 
         self.mark_sent(name);
-        self.type_message(ctx, &agent, message, of, dialogs)
+        self.type_message_as(ctx, &agent, message, of, dialogs, client)
     }
 
     /// markSent records that a message is about to be typed into the agent
