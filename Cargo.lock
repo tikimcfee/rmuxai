@@ -2212,6 +2212,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
+name = "load-multiview"
+version = "0.2.0"
+dependencies = [
+ "agent-base",
+ "agent-bus",
+ "agent-store",
+ "agent-termd",
+ "anyhow",
+ "chrono",
+ "clap",
+ "g3d",
+ "g3d-wire",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,0 +1,199 @@
+//! Multi-viewer, multi-host load test and simulated-wake reconnect storm harness
+//! (`P2-load-1`, task `t133`). Runs strictly on scratch `g3d-termd` daemons and
+//! scratch `agent bus run` / `agent-busd` routers.
+
+mod metrics;
+mod proxy;
+mod pty_worker;
+mod report;
+mod runner;
+mod topology;
+mod viewer;
+mod vt;
+mod wall_viewer;
+
+use std::path::PathBuf;
+
+use clap::Parser;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "load-multiview",
+    about = "Scratch multi-viewer, multi-host load test and wake-reconnect storm (P2-load-1)"
+)]
+struct Cli {
+    /// Preset topology: `small` (1 hub + 2 leaves, 8 terminals) or `spec` (1 hub + 3 leaves, 64 terminals, 48 streams/host).
+    #[arg(long, default_value = "small")]
+    preset: String,
+
+    /// Override number of leaf hosts (default: 2 for small, 3 for spec).
+    #[arg(long)]
+    leaves: Option<usize>,
+
+    /// Override terminals per serving host (default: 4 for small, 16 for spec).
+    #[arg(long)]
+    terminals_per_host: Option<usize>,
+
+    /// Override concurrent viewer connections subscribing to each serving host (default: 2 for small, 3 for spec).
+    #[arg(long)]
+    viewers_per_host: Option<usize>,
+
+    /// Make all remote subscriptions `attach` (pushing 48/48 input sessions on spec).
+    #[arg(long)]
+    all_attach: bool,
+
+    /// Storm link-sever mechanism: `proxy` (per-leaf BounceProxy RST + half-open) or `sigstop` (sleeping-laptop SIGSTOP/SIGCONT).
+    #[arg(long, default_value = "proxy")]
+    storm_mode: String,
+
+    /// Steady-output PTY worker cadence in milliseconds.
+    #[arg(long, default_value_t = 120)]
+    worker_interval_ms: u64,
+
+    /// Idle CPU measurement window in seconds (telemetry window only; 0 skips).
+    #[arg(long, default_value_t = 5)]
+    idle_window_secs: u64,
+
+    /// Short scratch root directory under /tmp (must keep bus.sock/mux.sock under 103 bytes).
+    #[arg(long)]
+    scratch_root: Option<PathBuf>,
+
+    /// Path to workspace-built `agent` binary.
+    #[arg(long)]
+    agent_bin: Option<PathBuf>,
+
+    /// Path to workspace-built `agent-busd` binary.
+    #[arg(long)]
+    busd_bin: Option<PathBuf>,
+
+    /// Path to `g3d` 1.9 CLI binary.
+    #[arg(long)]
+    g3d_bin: Option<PathBuf>,
+
+    /// Path to `g3d-termd` 1.9 daemon binary (env: G3D_TERMD_BIN).
+    #[arg(long, env = "G3D_TERMD_BIN")]
+    g3d_termd_bin: Option<PathBuf>,
+
+    /// Optional external wall-viewer binary speaking the JSONL v1 seam (for glyph3d-rs t132).
+    #[arg(long)]
+    wall_viewer_cmd: Option<PathBuf>,
+
+    /// Exercise the JSONL v1 wall-viewer seam using the built-in mock wall-viewer subprocess.
+    #[arg(long)]
+    exercise_wall_seam: bool,
+
+    /// Write Markdown report to this path.
+    #[arg(long)]
+    report: Option<PathBuf>,
+
+    /// Write machine-readable JSON report to this path.
+    #[arg(long)]
+    json_report: Option<PathBuf>,
+
+    /// Original driver command line to record verbatim in the report header.
+    #[arg(long)]
+    recorded_cmd: Option<String>,
+
+    // --- Internal multi-call modes ---
+    #[arg(long, hide = true)]
+    pty_worker: bool,
+    #[arg(long, hide = true, default_value = "steady")]
+    worker_mode: String,
+    #[arg(long, hide = true, default_value_t = 0)]
+    worker_term_idx: usize,
+    #[arg(long, hide = true)]
+    worker_log: Option<PathBuf>,
+
+    #[arg(long, hide = true)]
+    mock_wall_viewer: bool,
+    #[arg(long, hide = true)]
+    mux_socket: Option<PathBuf>,
+    #[arg(long, hide = true)]
+    termd_dir: Option<PathBuf>,
+    #[arg(long, hide = true, default_value = "mock-wall")]
+    viewer_id: String,
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let code = match dispatch(cli) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("load-multiview error: {e:#}");
+            1
+        }
+    };
+    std::process::exit(code);
+}
+
+fn dispatch(cli: Cli) -> anyhow::Result<i32> {
+    if cli.pty_worker {
+        let log = cli
+            .worker_log
+            .ok_or_else(|| anyhow::anyhow!("--pty-worker requires --worker-log"))?;
+        return pty_worker::run(
+            &cli.worker_mode,
+            cli.worker_term_idx,
+            &log,
+            cli.worker_interval_ms,
+        );
+    }
+    if cli.mock_wall_viewer {
+        let sock = cli
+            .mux_socket
+            .ok_or_else(|| anyhow::anyhow!("--mock-wall-viewer requires --mux-socket"))?;
+        return wall_viewer::run_mock(&cli.viewer_id, &sock);
+    }
+
+    let (default_leaves, hub_serves, default_terms, default_viewers) = match cli.preset.as_str() {
+        "small" => (2usize, false, 4usize, 2usize),
+        "spec" => (3usize, true, 16usize, 3usize),
+        other => anyhow::bail!("unknown --preset {other:?} (expected `small` or `spec`)"),
+    };
+    if !matches!(cli.storm_mode.as_str(), "proxy" | "sigstop") {
+        anyhow::bail!(
+            "unknown --storm-mode {:?} (expected `proxy` or `sigstop`)",
+            cli.storm_mode
+        );
+    }
+
+    let self_exe = std::env::current_exe().ok();
+    let agent_bin = runner::resolve_binary(cli.agent_bin.as_deref(), "agent", self_exe.as_deref())?;
+    let busd_bin =
+        runner::resolve_binary(cli.busd_bin.as_deref(), "agent-busd", self_exe.as_deref())?;
+    let g3d_bin = runner::resolve_binary(cli.g3d_bin.as_deref(), "g3d", None)?;
+    let g3d_termd_bin = runner::resolve_binary(cli.g3d_termd_bin.as_deref(), "g3d-termd", None)?;
+
+    let scratch_root = cli
+        .scratch_root
+        .unwrap_or_else(|| PathBuf::from(format!("/tmp/rmxl-{}", std::process::id())));
+    let command_line = cli
+        .recorded_cmd
+        .unwrap_or_else(|| std::env::args().collect::<Vec<_>>().join(" "));
+
+    let cfg = runner::RunConfig {
+        preset: cli.preset,
+        command_line,
+        leaves: cli.leaves.unwrap_or(default_leaves),
+        hub_serves,
+        terminals_per_serving_host: cli.terminals_per_host.unwrap_or(default_terms),
+        viewers_per_serving_host: cli.viewers_per_host.unwrap_or(default_viewers),
+        all_attach: cli.all_attach,
+        storm_mode: cli.storm_mode,
+        worker_interval_ms: cli.worker_interval_ms,
+        idle_window_secs: cli.idle_window_secs,
+        scratch_root,
+        agent_bin,
+        busd_bin,
+        g3d_bin,
+        g3d_termd_bin,
+        wall_viewer_cmd: cli.wall_viewer_cmd,
+        use_mock_wall_viewer: cli.exercise_wall_seam,
+        report_path: cli.report,
+        json_report_path: cli.json_report,
+    };
+
+    let rep = runner::run(cfg)?;
+    println!("{}", rep.render_markdown());
+    Ok(if rep.passed { 0 } else { 1 })
+}

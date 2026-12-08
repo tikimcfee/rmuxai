@@ -1,0 +1,447 @@
+//! Structured Markdown (and optional JSON) report writer for `load-multiview`.
+
+use std::fmt::Write as _;
+use std::path::Path;
+
+use anyhow::Context as _;
+use serde::Serialize;
+
+use crate::metrics::{ClusterSnapshot, IdleWindowReport, LatencyStats, ProcRole};
+
+/// Full structured results of a `load-multiview` run.
+#[derive(Clone, Debug, Serialize)]
+pub struct LoadReport {
+    pub timestamp_utc: String,
+    pub command: String,
+    pub git_sha: String,
+    pub git_branch: String,
+    pub git_dirty: bool,
+    pub os_info: String,
+    pub cpu_count: usize,
+    pub nofile_soft: u64,
+    pub nofile_hard: u64,
+    pub agent_bin: String,
+    pub busd_bin: String,
+    pub g3d_bin: String,
+    pub g3d_termd_bin: String,
+    pub preset: String,
+    pub leaves: usize,
+    pub total_hosts: usize,
+    pub total_terminals: usize,
+    pub streams_per_serving_host: usize,
+    pub storm_mode: String,
+    pub wall_viewer_mode: String,
+
+    pub passed: bool,
+    pub failures: Vec<String>,
+
+    // Reconnect storm latencies
+    pub reconnect_alive_to_live: LatencyStats,
+    pub reconnect_alive_to_repaint: LatencyStats,
+    pub reconnect_restore_to_repaint: LatencyStats,
+    pub reconnect_alive_to_ended_exact: LatencyStats,
+    pub reconnect_alive_to_ended_approx: LatencyStats,
+    pub reconnect_restore_to_ended: LatencyStats,
+    pub single_host_isolation_interruptions: u64,
+    pub half_open_wake_probe_ms: Option<f64>,
+
+    // Generation-change latencies (live-host `g3d upgrade`)
+    pub upgrade_brain_ready_ms: Option<f64>,
+    pub upgrade_to_live_gen: LatencyStats,
+    pub upgrade_to_repaint: LatencyStats,
+    pub upgrade_intervening_reconnecting: u64,
+    pub upgrade_lease_invalidated: bool,
+    pub offline_upgrade_lease_not_recalled: bool,
+    pub same_gen_storm_lease_recalled: bool,
+
+    // Zero-defect invariants + operation totals
+    pub frames_checked: u64,
+    pub repaints_checked: u64,
+    pub markers_checked: u64,
+    pub torn_frames: u64,
+    pub events_checked: u64,
+    pub order_violations: u64,
+    pub owner_before_size_checked: u64,
+    pub owner_before_size_violations: u64,
+    pub direct_syncs_checked: u64,
+    pub direct_sync_misordered: u64,
+    pub input_batches_received: u64,
+    pub duplicate_input_batches: u64,
+    pub out_of_order_input_batches: u64,
+    pub bus_dedupe_verified: bool,
+    pub transient_sigkill_cycles: u64,
+    pub leaked_transient_sizes: u64,
+    pub mouse_presses: u64,
+    pub mouse_releases: u64,
+    pub stuck_mouse_grabs: u64,
+    pub leaked_remote_subscribers: usize,
+    pub cap_reprobe_slots_verified: usize,
+    pub cap_reprobe_ok: bool,
+
+    // Resources
+    pub snap_before: ClusterSnapshot,
+    pub snap_loaded: ClusterSnapshot,
+    pub snap_during_storm: ClusterSnapshot,
+    pub snap_peak: ClusterSnapshot,
+    pub snap_after_storm: ClusterSnapshot,
+    pub snap_after_close: ClusterSnapshot,
+    pub idle_connected: IdleWindowReport,
+    pub idle_after_close: IdleWindowReport,
+}
+
+impl LoadReport {
+    pub fn render_markdown(&self) -> String {
+        let mut s = String::with_capacity(8192);
+        let verdict = if self.passed { "PASS" } else { "FAIL" };
+        let _ = writeln!(
+            s,
+            "# P2-load-1 Report (`{}`) — **{verdict}**\n",
+            self.preset
+        );
+
+        let _ = writeln!(s, "## Run Metadata\n");
+        let _ = writeln!(s, "- **Timestamp (UTC):** {}", self.timestamp_utc);
+        let _ = writeln!(s, "- **Command:** `{}`", self.command);
+        let _ = writeln!(
+            s,
+            "- **Revision:** `{}` on `{}`{}",
+            self.git_sha,
+            self.git_branch,
+            if self.git_dirty { " (dirty)" } else { "" }
+        );
+        let _ = writeln!(
+            s,
+            "- **Host:** {} | CPUs: {} | `RLIMIT_NOFILE`: soft={}, hard={}",
+            self.os_info, self.cpu_count, self.nofile_soft, self.nofile_hard
+        );
+        let _ = writeln!(
+            s,
+            "- **Binaries:** `agent={}` | `agent-busd={}` | `g3d={}` | `g3d-termd={}`",
+            self.agent_bin, self.busd_bin, self.g3d_bin, self.g3d_termd_bin
+        );
+        let _ = writeln!(
+            s,
+            "- **Topology:** {} hosts (1 hub + {} leaves), {} terminals, {} concurrent `bus/mux.sock` streams/serving-host, storm=`{}`, wall_viewer=`{}`\n",
+            self.total_hosts,
+            self.leaves,
+            self.total_terminals,
+            self.streams_per_serving_host,
+            self.storm_mode,
+            self.wall_viewer_mode
+        );
+
+        let _ = writeln!(s, "## Reconnect-Storm Latency (ms)\n");
+        let _ = writeln!(s, "| Metric | n | p50 | p95 | p99 | max |");
+        let _ = writeln!(s, "|---|---:|---:|---:|---:|---:|");
+        write_lat_row(
+            &mut s,
+            "Surviving: `Alive(up:true)` -> `EVENT link live`",
+            &self.reconnect_alive_to_live,
+        );
+        write_lat_row(
+            &mut s,
+            "Surviving: `Alive(up:true)` -> `REPAINT` applied",
+            &self.reconnect_alive_to_repaint,
+        );
+        write_lat_row(
+            &mut s,
+            "Surviving: restore + wake `probe` -> `REPAINT` applied",
+            &self.reconnect_restore_to_repaint,
+        );
+        write_lat_row(
+            &mut s,
+            "Ended (`ld-ag`, exact): `Alive(up:true)` -> `EVENT link ended`",
+            &self.reconnect_alive_to_ended_exact,
+        );
+        write_lat_row(
+            &mut s,
+            "Ended (`ld-wall`, approx): `Alive(up:true)` -> `EVENT link ended`",
+            &self.reconnect_alive_to_ended_approx,
+        );
+        write_lat_row(
+            &mut s,
+            "Ended (all): restore + wake `probe` -> `EVENT link ended`",
+            &self.reconnect_restore_to_ended,
+        );
+        let _ = writeln!(s);
+        let _ = writeln!(
+            s,
+            "- Single-host isolation bounce: unaffected handles interrupted = **{}**",
+            self.single_host_isolation_interruptions
+        );
+        if let Some(ms) = self.half_open_wake_probe_ms {
+            let _ = writeln!(
+                s,
+                "- Half-open proxy + stream-0 `probe(wake)` -> `link reconnecting(waking)`: **{ms:.2} ms**"
+            );
+        }
+        let _ = writeln!(
+            s,
+            "- Same-generation transient lease auto-recalled across storm: **{}**",
+            yes_no(self.same_gen_storm_lease_recalled)
+        );
+        let _ = writeln!(
+            s,
+            "- Offline-upgraded (`G -> G+1`) lease NOT recalled across storm: **{}**\n",
+            yes_no(self.offline_upgrade_lease_not_recalled)
+        );
+
+        let _ = writeln!(
+            s,
+            "## Generation-Change Latency (Live-Host `g3d upgrade`, ms)\n"
+        );
+        let _ = writeln!(s, "| Metric | n | p50 | p95 | p99 | max |");
+        let _ = writeln!(s, "|---|---:|---:|---:|---:|---:|");
+        write_lat_row(
+            &mut s,
+            "`Op::Upgrade` -> viewer `EVENT link live (G+1)`",
+            &self.upgrade_to_live_gen,
+        );
+        write_lat_row(
+            &mut s,
+            "`Op::Upgrade` -> viewer `REPAINT` applied",
+            &self.upgrade_to_repaint,
+        );
+        let _ = writeln!(s);
+        if let Some(ms) = self.upgrade_brain_ready_ms {
+            let _ = writeln!(s, "- Local `g3d-termd` brain `G+1` ready: **{ms:.2} ms**");
+        }
+        let _ = writeln!(
+            s,
+            "- Intervening `EVENT link reconnecting` during live upgrade: **{}**",
+            self.upgrade_intervening_reconnecting
+        );
+        let _ = writeln!(
+            s,
+            "- Prior-generation `lease` invalidated (`recall: true` -> `no_lease`): **{}**\n",
+            yes_no(self.upgrade_lease_invalidated)
+        );
+
+        let _ = writeln!(s, "## Zero-Defect Invariants\n");
+        let _ = writeln!(s, "| Invariant | Defects | Checked / Details | Status |");
+        let _ = writeln!(s, "|---|---:|---|---|");
+        write_inv_row(
+            &mut s,
+            "Torn / corrupted VT frames",
+            self.torn_frames,
+            &format!(
+                "{} frames, {} repaints, {} CRC markers",
+                self.frames_checked, self.repaints_checked, self.markers_checked
+            ),
+        );
+        write_inv_row(
+            &mut s,
+            "Misordered `EVENT link`/`REPAINT`/`role` frames",
+            self.order_violations,
+            &format!("{} control events", self.events_checked),
+        );
+        write_inv_row(
+            &mut s,
+            "Misordered `EVENT owner` before `EVENT size`",
+            self.owner_before_size_violations,
+            &format!("{} ownership resizes", self.owner_before_size_checked),
+        );
+        write_inv_row(
+            &mut s,
+            "Misordered `Op::Sync` barriers (incl. streaming paste)",
+            self.direct_sync_misordered,
+            &format!(
+                "{} direct `Op::Sync` + mux `INPUT` barriers",
+                self.direct_syncs_checked
+            ),
+        );
+        write_inv_row(
+            &mut s,
+            "Duplicate / out-of-order `input` batches",
+            self.duplicate_input_batches + self.out_of_order_input_batches,
+            &format!(
+                "{} PTY batches (dup={}, ooo={}, bus-dedupe={})",
+                self.input_batches_received,
+                self.duplicate_input_batches,
+                self.out_of_order_input_batches,
+                yes_no(self.bus_dedupe_verified)
+            ),
+        );
+        write_inv_row(
+            &mut s,
+            "Leaked transient PTY sizes after `SIGKILL`/EOF",
+            self.leaked_transient_sizes,
+            &format!("{} CLI + remote EOF cycles", self.transient_sigkill_cycles),
+        );
+        write_inv_row(
+            &mut s,
+            "Stuck `mouse_grab`s",
+            self.stuck_mouse_grabs,
+            &format!(
+                "{} presses / {} releases across release, cross-press, EOF, upgrade",
+                self.mouse_presses, self.mouse_releases
+            ),
+        );
+        write_inv_row(
+            &mut s,
+            "Leaked remote streams / input sessions after close",
+            self.leaked_remote_subscribers as u64 + u64::from(!self.cap_reprobe_ok),
+            &format!(
+                "termd rem={}, cap re-probe ({} slots)={}",
+                self.leaked_remote_subscribers,
+                self.cap_reprobe_slots_verified,
+                yes_no(self.cap_reprobe_ok)
+            ),
+        );
+        let _ = writeln!(s);
+
+        let _ = writeln!(s, "## Resource Footprint (RSS & Open FDs)\n");
+        if !self.snap_before.supported {
+            let _ = writeln!(
+                s,
+                "_Linux `/proc` measurements are `n/a` on this platform (`{}`)._\n",
+                self.os_info
+            );
+        } else {
+            let _ = writeln!(
+                s,
+                "| Process Role | Procs | RSS Before (MiB, max/proc) | RSS Loaded (MiB) | Peak HWM (MiB) | RSS After Close (MiB) | FDs Before (max) | FDs Peak (max) | FDs After Close (max) | FD Delta (total) |"
+            );
+            let _ = writeln!(s, "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
+            for role in [
+                ProcRole::TermdHolder,
+                ProcRole::TermdBrain,
+                ProcRole::AgentBusd,
+                ProcRole::AgentBusRun,
+                ProcRole::WallViewer,
+            ] {
+                let b = self.snap_before.roles.get(&role);
+                let l = self.snap_loaded.roles.get(&role);
+                let pk = self.snap_peak.roles.get(&role);
+                let ac = self.snap_after_close.roles.get(&role);
+                if b.is_none() && l.is_none() && pk.is_none() && ac.is_none() {
+                    continue;
+                }
+                let procs = pk.or(l).or(b).or(ac).map_or(0, |r| r.procs);
+                let fds_before_total = b.map_or(0, |r| r.total_fds) as i64;
+                let fds_after_total = ac.map_or(0, |r| r.total_fds) as i64;
+                let fd_delta = fds_after_total - fds_before_total;
+                let _ = writeln!(
+                    s,
+                    "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {:+} |",
+                    role.label(),
+                    procs,
+                    fmt_mib_opt(b.map(|r| r.max_rss_bytes)),
+                    fmt_mib_opt(l.map(|r| r.max_rss_bytes)),
+                    fmt_mib_opt(pk.map(|r| r.max_hwm_bytes)),
+                    fmt_mib_opt(ac.map(|r| r.max_rss_bytes)),
+                    fmt_usize_opt(b.map(|r| r.max_fds)),
+                    fmt_usize_opt(pk.map(|r| r.max_fds)),
+                    fmt_usize_opt(ac.map(|r| r.max_fds)),
+                    fd_delta
+                );
+            }
+            let _ = writeln!(s);
+        }
+
+        let _ = writeln!(s, "## Post-Settle Idle CPU & Wake-ups\n");
+        write_idle_table(&mut s, &self.idle_connected);
+        write_idle_table(&mut s, &self.idle_after_close);
+
+        if !self.failures.is_empty() {
+            let _ = writeln!(s, "## Failures\n");
+            for f in &self.failures {
+                let _ = writeln!(s, "- {f}");
+            }
+            let _ = writeln!(s);
+        }
+
+        let _ = writeln!(
+            s,
+            "---\n_Notes: `Op::Sync` is exercised both indirectly through `bus/mux.sock` `INPUT` (`agent-termd/src/input.rs:1349`) and directly via `DirectSyncClient` on scratch `g3d-termd`. TODO(t137): once role-push lands on `main`, add the idle foreign take/release `EVENT role` push invariant._"
+        );
+        s
+    }
+
+    pub fn write_markdown(&self, path: &Path) -> anyhow::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("md.tmp");
+        std::fs::write(&tmp, self.render_markdown())
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn write_json(&self, path: &Path) -> anyhow::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        let bytes = serde_json::to_vec_pretty(self)?;
+        std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
+        std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))?;
+        Ok(())
+    }
+}
+
+fn write_lat_row(s: &mut String, label: &str, st: &LatencyStats) {
+    if st.n == 0 {
+        let _ = writeln!(s, "| {label} | 0 | n/a | n/a | n/a | n/a |");
+    } else {
+        let _ = writeln!(
+            s,
+            "| {label} | {} | {:.2} | {:.2} | {:.2} | {:.2} |",
+            st.n, st.p50_ms, st.p95_ms, st.p99_ms, st.max_ms
+        );
+    }
+}
+
+fn write_inv_row(s: &mut String, label: &str, defects: u64, details: &str) {
+    let status = if defects == 0 { "PASS" } else { "FAIL" };
+    let _ = writeln!(s, "| {label} | {defects} | {details} | **{status}** |");
+}
+
+fn write_idle_table(s: &mut String, w: &IdleWindowReport) {
+    let _ = writeln!(s, "### {} ({:.1} s window)\n", w.label, w.window_secs);
+    if !w.supported {
+        let _ = writeln!(s, "_`n/a` on this platform._\n");
+        return;
+    }
+    if w.roles.is_empty() {
+        let _ = writeln!(s, "_Skipped or no sampled processes._\n");
+        return;
+    }
+    let _ = writeln!(
+        s,
+        "| Process Role | Procs | Mean CPU % | Max CPU % | Vol ctxt/s | Nonvol ctxt/s |"
+    );
+    let _ = writeln!(s, "|---|---:|---:|---:|---:|---:|");
+    for (role, st) in &w.roles {
+        let _ = writeln!(
+            s,
+            "| {} | {} | {:.3}% | {:.3}% | {:.1} | {:.1} |",
+            role.label(),
+            st.procs,
+            st.mean_cpu_pct,
+            st.max_cpu_pct,
+            st.vol_ctxt_per_sec,
+            st.nonvol_ctxt_per_sec
+        );
+    }
+    let _ = writeln!(s);
+}
+
+fn fmt_mib_opt(bytes: Option<u64>) -> String {
+    match bytes {
+        Some(b) => format!("{:.1}", (b as f64) / (1024.0 * 1024.0)),
+        None => "n/a".into(),
+    }
+}
+
+fn fmt_usize_opt(v: Option<usize>) -> String {
+    match v {
+        Some(n) => n.to_string(),
+        None => "n/a".into(),
+    }
+}
+
+fn yes_no(b: bool) -> &'static str {
+    if b { "yes" } else { "no" }
+}

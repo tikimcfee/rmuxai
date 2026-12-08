@@ -1,7 +1,7 @@
 # The Rust `agent`. One workspace; the binary is crates/agent. The crates mirror the Go
 # packages they were ported from (docs/RUST-PORT.md has the map and the porting rules).
 [workspace]
-members = ["crates/*"]
+members = ["crates/*", "tools/load-multiview"]
 # vendor/ holds patched upstream crates (vendor/README.md): not ours to lint or test.
 exclude = ["vendor"]
 resolver = "3"
