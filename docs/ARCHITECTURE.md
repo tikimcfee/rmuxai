@@ -3335,8 +3335,13 @@ over the dialed Unix socket.
   - `{"op":"watch_links"}\n` → NDJSON stream of `{"ev":"bus","up":bool}` and
     `{"ev":"link","host":"<H>","up":bool,"reason"?:...,"ver":u64}` events driven strictly
     by liveliness subscriptions (`rmux/*/alive` and `rmux/*/serves/stream`, zero
-    `alive_now` queries), with monotonic per-host `ver`. A host reports `up: true` only
-    when both `alive` and `serves/stream` are live.
+    `alive_now` queries), with monotonic per-host `ver`. The bus's own host is never
+    reported in `watch_links`; a remote host reports `up: true` only when both `alive`
+    and `serves/stream` are live. Dropping `serves/stream` while `alive` is still held
+    reports `reason: "not_ready"`, while `probe("wake" | "network")` arms a per-host
+    down reason (`"waking"` / `"network_changed"`) consumed by that host's next DELETE
+    or cleared on its next `up`. If a liveliness subscription drops events, active
+    streams abort fail-closed and `watch_links` re-subscribes to resnapshot.
   - `{"op":"probe","reason":"wake|network|manual"}\n` → forwards to local
     `rmux/<own_host>/local/probe` (`LOCAL_PROBE`) and answers `{"ok":true}\n`.
 - **Subjects, verified caller ACLs, and readiness (B1 / B5 / B6):**
@@ -3357,43 +3362,61 @@ over the dialed Unix socket.
 - **Strict open ordering (B2):**
   1. Caller reserves a unique stream ID, declares `rmux/<caller>/stream/<id>`,
      subscribes to `s2c`, declares its `c2s` publisher, and sends the open query.
-  2. Target verifies the slot cap, resolves and connects the local service socket,
-     subscribes to `c2s`, declares its `s2c` publisher, checks the caller's stream
-     token (using its liveliness subscription and a 256-entry recently-deleted ring
-     to catch an early `DELETE` that raced the open query), waits for `s2c` publisher
-     matching status (bounded by the open timeout) so the caller's `s2c` subscriber is
-     live across multi-hop hubs, and only then replies `{"ok":true}` and spawns its pump.
+  2. Target verifies the slot cap, checks per-caller recently-deleted token rings
+     (bounded per verified caller so unrelated mesh churn cannot evict an early
+     `DELETE` that raced the open query), resolves and connects the local service
+     socket, subscribes to `c2s`, declares its `s2c` publisher, waits for `s2c`
+     publisher matching status (bounded by the open timeout) so the caller's `s2c`
+     subscriber is live across multi-hop hubs, and only then replies `{"ok":true}`
+     and spawns its pump.
   3. Caller waits for its `c2s` publisher matching status (bounded by the open timeout),
      writes `{"ok":true}\n` on `stream.sock`, and spawns its pump.
   Neither side can publish before the peer's subscriber is matched across direct or
   two-hop (`leaf -> hub -> leaf`) links, eliminating lost first frames (`HELLO`).
 - **Framing, flow control, priority, and backpressure:**
   - Binary frames on `c2s` / `s2c`:
-    - `0x01 DATA`: `[tag:1][seq:8 BE][payload:1..=65536]` (`STREAM_CHUNK_MAX` = 64 KiB)
-    - `0x02 WIN`: `[tag:1][add_bytes:4 BE]`
-    - `0x03 FIN`: `[tag:1][seq:8 BE]`
+    - `0x01 DATA`: `[tag:1][seq:8 BE][payload:1..=32768]` (`STREAM_CHUNK_MAX` = 32 KiB,
+      so each frame fits inside a single 64 KiB Zenoh transport batch)
+    - `0x02 WIN`: `[tag:1][acked_total:8 BE]` (cumulative bytes drained to the local
+      socket, `acked_total >= 1`; lost `WIN` frames heal on the next `WIN`, duplicates
+      are harmless, and credit is `acked_total + window - sent_total`)
+    - `0x03 FIN`: `[tag:1]` (clean directional EOF)
+    - `0x04 RST`: `[tag:1]` (abortive fail-closed teardown, best-effort; peer exits
+      immediately with local EOF without promising drain)
   - Per-stream initial credit window is `STREAM_WINDOW` (256 KiB); a receiver sends
-    `WIN` once at least `STREAM_WIN_THRESHOLD` (128 KiB) has been drained to its local
-    Unix socket. `seq` starts at 0 and increments by 1 per `DATA`/`FIN`; any `seq` gap,
-    duplicate, malformed frame, or window overflow fails closed with EOF (covering
-    in-flight mid-stream Zenoh reroutes, B4).
-  - All stream frames (`DATA`, `WIN`, `FIN`) are published at Zenoh `Priority::DataLow`
-    (`STREAM_PRIORITY`), strictly below the default `Priority::Data` used by `alive`,
-    RPCs, and pub/sub events, so a saturating stream flood never delays liveliness or
-    control RPCs on the same link.
+    cumulative `WIN` once at least `STREAM_WIN_THRESHOLD` (`STREAM_WINDOW / 4`, 64 KiB)
+    additional bytes have been drained to its local Unix socket (so with 32 KiB chunks,
+    at least two more `WIN` frames still fire inside the same 256 KiB window even after
+    chunk-boundary overshoot, guaranteeing recovery from a lost `WIN`). `seq` starts at 1 and increments by 1 per
+    `DATA` frame; any `seq` gap, duplicate, malformed frame, `DATA` after `FIN`, or
+    window/credit overflow fails closed immediately and sends best-effort `RST` so the
+    far end sees immediate local EOF rather than hanging (covering in-flight mid-stream
+    Zenoh reroutes, B4).
+  - All stream frames (`DATA`, `WIN`, `FIN`, `RST`) are published at Zenoh
+    `Priority::DataLow` (`STREAM_PRIORITY`), strictly below the default `Priority::Data`
+    used by `alive`, RPCs, and pub/sub events. `DataLow` orders egress queues behind
+    control traffic; however, a router blocked forwarding to a congested link can still
+    delay that link's other traffic up to Zenoh's `wait_before_close` (5 s default).
   - Publications use `CongestionControl::Block` so frames are never silently dropped on
-    transient congestion. On a stalled transport where `put()` blocks inside Zenoh's
-    outbound queue, an abort (`DELETE`, local close, or shutdown) cancels the pump's
-    `tokio::select!` immediately; if a single in-flight `put()` is already parked inside
-    Zenoh transport I/O, teardown is bounded at worst by the Zenoh transport lease
-    (~8–10 s).
+    transient congestion. Zenoh's `put()` executes synchronously and cannot be aborted
+    mid-call; on a congested or very slow link (where a 32 KiB batch cannot drain within
+    `wait_before_close`, 5 s default), a blocked `put()` is bounded by `wait_before_close`.
+    Shutdown aborts all active pumps concurrently, so total stop wait is bounded by one
+    `wait_before_close`.
 - **Exact EOF semantics (B3):**
-  - Clean local close flushes all queued bytes, sends `FIN(next_seq)`, and undeclares
-    the stream token so the peer drains the final bytes and closes its Unix socket
-    (emitting `ERROR restart` or EOF as appropriate to the application).
-  - Sudden local process crash (`SIGKILL`) triggers immediate `POLLHUP` on the local
-    socket (even when send credit is 0 and unread bytes are queued), undeclaring
-    `rmux/<caller>/stream/<id>` so the remote side closes the service socket at once.
+  - Clean directional half-close (`shutdown(SHUT_WR)`) drains all queued bytes, sends
+    `FIN`, and keeps the reverse direction open so the remote reply still arrives.
+  - **Abortive viewer full close:** a caller/viewer closing `stream.sock` completely
+    (or dying via `SIGKILL`) is abortive — the pump exits immediately (even at zero
+    credit), sends best-effort `RST` if `FIN` was not already sent, and undeclares
+    `rmux/<caller>/stream/<id>` so the remote side closes its service socket at once.
+    A viewer's final bytes before full `close()` are NOT guaranteed to be delivered;
+    any client needing guaranteed delivery of its last bytes before exit MUST half-close
+    with `shutdown(SHUT_WR)` first and read until EOF.
+  - On the target side, when the local service closes with buffered bytes remaining
+    while backpressured at zero credit, the target pump stops polling the local socket
+    (avoiding `POLLHUP` spin) until `WIN` arrives (delivering the remaining bytes and
+    `FIN`) or the caller aborts.
   - Peer crash or clean bus exit fires `rmux/<host>/alive` `DELETE` and aborts every
     stream for that host immediately.
   - Silent network drop (blackholed link with no TCP FIN/RST) is bounded by the Zenoh

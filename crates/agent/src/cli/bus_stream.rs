@@ -164,7 +164,7 @@ pub(crate) struct StreamServer {
     status: StreamStatusHandle,
     stop: Arc<AtomicBool>,
     stop_cancel: CancelFn,
-    accept_wake_wr: OwnedFd,
+    accept_wake_wr: Arc<OwnedFd>,
     session_wake_wr: OwnedFd,
     thread: Option<JoinHandle<()>>,
 }
@@ -188,6 +188,7 @@ impl StreamServer {
         })?;
 
         let (accept_wake_rd, accept_wake_wr) = nonblocking_pipe()?;
+        let accept_wake_wr = Arc::new(accept_wake_wr);
         let (session_wake_rd, session_wake_wr) = nonblocking_pipe()?;
         let stop = Arc::new(AtomicBool::new(false));
         let (stop_ctx, stop_cancel) = Context::with_cancel(&Context::background());
@@ -237,6 +238,7 @@ impl StreamServer {
                 let serving_cl = Arc::clone(&serving);
                 let tracker_cl = Arc::clone(&tracker);
                 let target_cl = Arc::clone(&active_target);
+                let accept_wake_wr_cl = Arc::clone(&accept_wake_wr);
                 let stop_ctx_cl = stop_ctx.clone();
                 let thread = std::thread::Builder::new()
                     .name("bus-stream-srv".into())
@@ -249,6 +251,7 @@ impl StreamServer {
                             tracker_cl,
                             target_cl,
                             accept_wake_rd,
+                            accept_wake_wr_cl,
                             session_wake_rd,
                             stop_cl,
                             stop_ctx_cl,
@@ -294,6 +297,7 @@ impl StreamServer {
                 let tracker_cl = Arc::clone(&tracker);
                 let target_cl = Arc::clone(&active_target);
                 let sock_owned = sock_path.to_path_buf();
+                let accept_wake_wr_cl = Arc::clone(&accept_wake_wr);
                 let acquired_slot: Arc<Mutex<(bool, Option<std::fs::File>)>> =
                     Arc::new(Mutex::new((false, None)));
                 let slot_waiter = Arc::clone(&acquired_slot);
@@ -391,6 +395,7 @@ impl StreamServer {
                             tracker_cl,
                             target_cl,
                             accept_wake_rd,
+                            accept_wake_wr_cl,
                             session_wake_rd,
                             stop_main,
                             stop_ctx,
@@ -497,6 +502,7 @@ fn run_stream_server(
     tracker: Arc<LinkTracker>,
     active_target: Arc<ActiveTarget>,
     accept_wake_rd: OwnedFd,
+    accept_wake_wr: Arc<OwnedFd>,
     session_wake_rd: OwnedFd,
     stop: Arc<AtomicBool>,
     stop_ctx: Context,
@@ -561,6 +567,8 @@ fn run_stream_server(
 
     // 2. Accept loop on `stream.sock` (event-driven poll(2), zero timers).
     let conn_state = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let mut accept_paused = false;
+    let mut logged_emfile = false;
     let mut fds = [
         libc::pollfd {
             fd: listener.as_raw_fd(),
@@ -576,7 +584,7 @@ fn run_stream_server(
     while !stop.load(Ordering::SeqCst) {
         fds[0].revents = 0;
         fds[1].revents = 0;
-        // SAFETY: valid 2-element pollfd array on owned open fds.
+        // SAFETY: valid 2-element pollfd array on owned open fds (or -1 while paused).
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
         if rc < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
@@ -589,11 +597,16 @@ fn run_stream_server(
             if stop.load(Ordering::SeqCst) {
                 break;
             }
+            if accept_paused {
+                accept_paused = false;
+                fds[0].fd = listener.as_raw_fd();
+            }
         }
         if fds[0].revents != 0 {
             loop {
                 match listener.accept() {
                     Ok((sock, _)) => {
+                        logged_emfile = false;
                         if agent_termd::verify_peer_creds(&sock).is_err() {
                             continue;
                         }
@@ -603,10 +616,24 @@ fn run_stream_server(
                             Arc::clone(&stop),
                             stop_ctx.clone(),
                             Arc::clone(&conn_state),
+                            Arc::clone(&accept_wake_wr),
                         );
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
+                        // Stop polling the listener until an active stream or
+                        // watcher closes and writes to `accept_wake_wr`.
+                        if !logged_emfile {
+                            logged_emfile = true;
+                            eprintln!(
+                                "agent bus: stream.sock accept paused ({e}); waiting for an active stream or watcher to close"
+                            );
+                        }
+                        accept_paused = true;
+                        fds[0].fd = -1;
+                        break;
+                    }
                     Err(_) => break,
                 }
             }
@@ -636,16 +663,18 @@ fn spawn_conn_handler(
     stop: Arc<AtomicBool>,
     stop_ctx: Context,
     conn_state: Arc<(Mutex<usize>, Condvar)>,
+    accept_wake_wr: Arc<OwnedFd>,
 ) {
     {
         let mut n = conn_state.0.lock().unwrap();
         *n += 1;
     }
     let state_cl = Arc::clone(&conn_state);
+    let wake_cl = Arc::clone(&accept_wake_wr);
     if std::thread::Builder::new()
         .name("bus-stream-conn".into())
         .spawn(move || {
-            struct ConnGuard(Arc<(Mutex<usize>, Condvar)>);
+            struct ConnGuard(Arc<(Mutex<usize>, Condvar)>, Arc<OwnedFd>);
             impl Drop for ConnGuard {
                 fn drop(&mut self) {
                     let mut n = self.0.0.lock().unwrap();
@@ -653,9 +682,14 @@ fn spawn_conn_handler(
                     if *n == 0 {
                         self.0.1.notify_all();
                     }
+                    drop(n);
+                    let b = [1u8];
+                    // SAFETY: non-blocking 1-byte write to owned wake pipe so
+                    // an EMFILE/ENFILE-paused accept loop resumes on close.
+                    let _ = unsafe { libc::write(self.1.as_raw_fd(), b.as_ptr().cast(), 1) };
                 }
             }
-            let _guard = ConnGuard(state_cl);
+            let _guard = ConnGuard(state_cl, wake_cl);
             handle_stream_conn(sock, &tracker, &stop, &stop_ctx);
         })
         .is_err()
@@ -665,6 +699,10 @@ fn spawn_conn_handler(
         if *n == 0 {
             conn_state.1.notify_all();
         }
+        drop(n);
+        let b = [1u8];
+        // SAFETY: non-blocking 1-byte write to owned wake pipe.
+        let _ = unsafe { libc::write(accept_wake_wr.as_raw_fd(), b.as_ptr().cast(), 1) };
     }
 }
 
@@ -996,6 +1034,10 @@ fn serve_watch_links(
         if sub_closed && out_buf.is_empty() {
             return;
         }
+        // Re-check pending wake before parking so no event can be missed (M1).
+        if sub.is_wake_pending() {
+            continue;
+        }
 
         let mut sock_events = libc::POLLIN;
         if !out_buf.is_empty() {
@@ -1157,9 +1199,15 @@ impl ServiceResolver for TermdServiceResolver {
                 ));
             }
             Err(err) => {
+                // Keep detailed local filesystem error on this host's stderr;
+                // never leak local socket paths to the remote caller.
+                eprintln!("agent bus: refusing termd namespace {ns:?} from {caller}: {err:#}");
                 return Err(StreamDialError::new(
                     StreamErrorCode::Refused,
-                    format!("refusing termd namespace {ns:?}: {err:#}"),
+                    format!(
+                        "termd namespace {ns:?} refused on {} (unsafe socket directory or peer credential mismatch)",
+                        self.own_host
+                    ),
                 ));
             }
         };
@@ -1491,14 +1539,15 @@ mod tests {
             assert_eq!(rest, b"second\n");
         }
 
-        // Stop hub_srv -> watch_links reports hub down!
+        // Stop hub_srv while hub's `alive` token is still held -> watch_links
+        // reports hub down with reason `not_ready` (not `host_offline`).
         hub_srv.stop();
         let down_ev = wait_watch_event(
             &mut watch_r,
             |v| v["ev"] == "link" && v["host"] == "hub" && v["up"] == false,
             "hub link down",
         );
-        assert_eq!(down_ev["reason"], "host_offline");
+        assert_eq!(down_ev["reason"], "not_ready");
         assert!(down_ev["ver"].as_u64().unwrap() > up_ev["ver"].as_u64().unwrap());
 
         drop(watch_r);
@@ -1810,7 +1859,8 @@ mod tests {
             "unstarted agents namespace must return not_found, got {err}"
         );
 
-        // Unsafe socket directory (mode 0755) must be refused.
+        // Unsafe socket directory (mode 0755) must be refused without leaking
+        // local socket paths to the remote caller.
         std::fs::set_permissions(guard.dir(), std::fs::Permissions::from_mode(0o755)).unwrap();
         let err = resolver_on.connect("leaf", "termd/agents").err().unwrap();
         std::fs::set_permissions(guard.dir(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1818,6 +1868,11 @@ mod tests {
             err.code,
             StreamErrorCode::Refused,
             "0755 socket dir must be refused, got {err}"
+        );
+        let dir_str = guard.dir().to_string_lossy();
+        assert!(
+            !err.message.contains(dir_str.as_ref()) && !err.message.contains("termd.sock"),
+            "resolver error must not leak local socket path: {err}"
         );
     }
 
