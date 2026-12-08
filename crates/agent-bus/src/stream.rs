@@ -44,8 +44,13 @@
 //!
 //! Zenoh's `Publisher::put` executes synchronously when polled, so an abort
 //! cannot interrupt a single in-flight `put()` once it is blocked on a full
-//! transport queue; `stop()` aborts all active pumps concurrently so total
-//! shutdown wait is bounded by one `wait_before_close` (5 s default).
+//! transport queue; `stop()` aborts all active pumps concurrently. Because a
+//! pump whose in-flight `put()` drains just before congestion may attempt one
+//! epilogue `RST` `put()` (skipped when the prior `put()` already failed),
+//! shutdown wait is bounded at worst by 2x `wait_before_close` (5 s default
+//! per period). In Zenoh 1.10.2, a `CongestionControl::Block` `put()` that
+//! times out closes the entire transport to that peer, dropping every stream,
+//! RPC, and liveliness token on that link.
 //!
 //! # Full Close vs Half-Close
 //!
@@ -53,6 +58,11 @@
 //! in-flight bytes from the caller may not be delivered (`RST` + stream token
 //! undeclare). A client that needs guaranteed delivery of its final bytes must
 //! half-close (`shutdown(SHUT_WR)`) first and read until EOF.
+//!
+//! *Known limit:* once the pump has shut the local viewer's write side
+//! (`shutdown(SHUT_WR)` after receiving remote `FIN`), a subsequent full close
+//! by the viewer while backpressured at zero credit is not detected until a
+//! `WIN` arrives (only hangs if the remote service has also stopped reading).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -82,11 +92,11 @@ use crate::contract::{
     PROBE_REASON_NETWORK, PROBE_REASON_WAKE, ProbeRequest, STREAM_CHUNK_MAX, STREAM_DIR_C2S,
     STREAM_DIR_S2C, STREAM_ERR_BAD_REQUEST, STREAM_ERR_BUS_DOWN, STREAM_ERR_HOST_OFFLINE,
     STREAM_ERR_LOCAL, STREAM_ERR_NO_HOST, STREAM_ERR_NOT_FOUND, STREAM_ERR_NOT_READY,
-    STREAM_ERR_REFUSED, STREAM_ERR_TIMEOUT, STREAM_ERR_TOO_MANY, STREAM_WINDOW, StreamCounts,
-    StreamOpenReply, StreamOpenRequest, host_of_key, stream_open_caller_of, stream_token_parts,
-    subject_alive, subject_serves, subject_stream_data, subject_stream_open,
-    subject_stream_open_any_caller, subject_stream_token, validate_host, validate_stream_id,
-    validate_stream_service,
+    STREAM_ERR_REFUSED, STREAM_ERR_TIMEOUT, STREAM_ERR_TOO_MANY, STREAM_WIN_THRESHOLD,
+    STREAM_WINDOW, StreamCounts, StreamOpenReply, StreamOpenRequest, host_of_key,
+    stream_open_caller_of, stream_token_parts, subject_alive, subject_local, subject_serves,
+    subject_stream_data, subject_stream_open, subject_stream_open_any_caller, subject_stream_token,
+    validate_host, validate_stream_id, validate_stream_service,
 };
 use crate::identity::{canonical_host, load_peers};
 use crate::runtime::{CancelFn, Context, ContextError, block_on};
@@ -124,6 +134,12 @@ const OPEN_GET_TIMEOUT_MARGIN: Duration = Duration::from_secs(1);
 /// Max `DATA` chunks read per pump loop iteration before re-checking inbound
 /// writes and `WIN` credits, keeping bidirectional traffic responsive under flood.
 const MAX_READ_CHUNKS_PER_TURN: usize = 4;
+
+/// Bounded drain grace after the peer's inbound subscriber disappears without
+/// `FIN` (e.g. `StreamTarget::stop()` with a lost `RST`), allowing any already
+/// enqueued `DataLow` `DATA` + `FIN` frames that trailed a higher-priority
+/// `UndeclareSubscriber` across multi-hop routers to arrive before failing closed.
+const PEER_GONE_DRAIN_GRACE: Duration = Duration::from_millis(200);
 
 /// One binary frame carried on `rmux/<target>/s/<caller>/<id>/{c2s,s2c}`.
 ///
@@ -427,7 +443,12 @@ fn drain_pipe(fd: libc::c_int) {
     }
 }
 
-fn configure_local_socket(sock: &UnixStream) -> io::Result<()> {
+/// Configures `sock` non-blocking and installs `SO_NOSIGPIPE` on macOS.
+/// Returns `Ok(true)` if macOS reports the peer already closed (`EINVAL` /
+/// `ENOTCONN` / `EPIPE` on `setsockopt(SO_NOSIGPIPE)`), so the pump latches
+/// `local_wr_shutdown` and `local_peer_closed` (avoiding `send()`/`SIGPIPE`)
+/// while still draining any unread final bytes to EOF + `FIN`.
+fn configure_local_socket(sock: &UnixStream) -> io::Result<bool> {
     sock.set_nonblocking(true)?;
     #[cfg(target_os = "macos")]
     {
@@ -443,10 +464,17 @@ fn configure_local_socket(sock: &UnixStream) -> io::Result<()> {
             )
         };
         if rc != 0 {
-            return Err(io::Error::last_os_error());
+            let err = io::Error::last_os_error();
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOTCONN | libc::EPIPE)
+            ) {
+                return Ok(true);
+            }
+            return Err(err);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Non-blocking write on a `UnixStream` without ever triggering `SIGPIPE`.
@@ -793,22 +821,25 @@ impl PubMatch {
 /// `CongestionControl::Block`). Zenoh's put future runs synchronously when
 /// waited on, so an abort checks before/after `wait()`; a `put` blocked on a
 /// full transport queue is bounded by Zenoh's `wait_before_close` (5 s default).
+/// Returns `Err((reason, put_failed))` where `put_failed` is `true` iff the
+/// underlying Zenoh `put()` returned an error (so the epilogue skips a second
+/// `RST` `put()`).
 fn publish_frame(
     tx_pub: &Publisher<'static>,
     bytes: Vec<u8>,
     abort: &StreamAbort,
     abort_ctx: &Context,
-) -> Result<(), &'static str> {
+) -> Result<(), (&'static str, bool)> {
     if abort.is_aborted() || abort_ctx.is_done() {
-        return Err(abort.reason());
+        return Err((abort.reason(), false));
     }
     match tx_pub.put(bytes).wait() {
         Ok(()) => Ok(()),
         Err(_) => {
             if abort.is_aborted() || abort_ctx.is_done() {
-                Err(abort.reason())
+                Err((abort.reason(), true))
             } else {
-                Err("publish_error")
+                Err(("publish_error", true))
             }
         }
     }
@@ -832,7 +863,7 @@ struct LocalWaiter {
 
 #[cfg(not(target_os = "macos"))]
 impl LocalWaiter {
-    fn open(_local_fd: RawFd, _wake_fd: RawFd) -> io::Result<Self> {
+    fn open(_local_fd: RawFd, _wake_fd: RawFd, _peer_already_closed: bool) -> io::Result<Self> {
         Ok(Self {
             muted_hup_after_wr_shutdown: false,
         })
@@ -842,6 +873,7 @@ impl LocalWaiter {
         is_local_peer_write_closed(local_sock)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn wait(
         &mut self,
         local_sock: &UnixStream,
@@ -850,6 +882,7 @@ impl LocalWaiter {
         need_write: bool,
         local_wr_shutdown: bool,
         local_peer_closed: &mut bool,
+        timeout: Option<Duration>,
     ) -> LocalWakeEvent {
         // M4: once full peer close is latched (or both directions are shut down
         // at zero credit after our own SHUT_WR), pass `fd: -1` so `poll(2)` does
@@ -879,8 +912,11 @@ impl LocalWaiter {
                 revents: 0,
             },
         ];
+        let timeout_ms: libc::c_int = timeout
+            .map(|d| d.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int)
+            .unwrap_or(-1);
         // SAFETY: valid 2-element pollfd array pointing at owned open fds (or -1).
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
         if rc < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 return LocalWakeEvent::Wake;
@@ -910,7 +946,7 @@ struct LocalWaiter {
 
 #[cfg(target_os = "macos")]
 impl LocalWaiter {
-    fn open(local_fd: RawFd, wake_fd: RawFd) -> io::Result<Self> {
+    fn open(local_fd: RawFd, wake_fd: RawFd, peer_already_closed: bool) -> io::Result<Self> {
         // SAFETY: creating a kqueue fd and setting FD_CLOEXEC.
         let kq_raw = unsafe { libc::kqueue() };
         if kq_raw < 0 {
@@ -924,8 +960,8 @@ impl LocalWaiter {
                 let _ = libc::fcntl(kq.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC);
             }
         }
-        // Register `wake_rd` (level-triggered) and `local_sock` `EVFILT_READ` +
-        // `EVFILT_WRITE` with `EV_CLEAR` (edge-triggered):
+        // Register `wake_rd` (level-triggered) and, when the peer is still open,
+        // `local_sock` `EVFILT_READ` + `EVFILT_WRITE` with `EV_CLEAR`:
         // - Unreadable bytes at zero credit never spin while peer `close()`
         //   still fires `EV_EOF` immediately.
         // - `EVFILT_WRITE | EV_CLEAR` fires `EV_EOF` strictly on full peer
@@ -957,12 +993,17 @@ impl LocalWaiter {
                 udata: std::ptr::null_mut(),
             },
         ];
-        // SAFETY: valid 3-element kevent changelist on owned kqueue fd.
+        let nchanges = if peer_already_closed {
+            1
+        } else {
+            changes.len()
+        };
+        // SAFETY: valid kevent changelist slice on owned kqueue fd.
         let rc = unsafe {
             libc::kevent(
                 kq.as_raw_fd(),
                 changes.as_ptr(),
-                changes.len() as libc::c_int,
+                nchanges as libc::c_int,
                 std::ptr::null_mut(),
                 0,
                 std::ptr::null(),
@@ -974,8 +1015,8 @@ impl LocalWaiter {
         Ok(Self {
             kq,
             local_fd,
-            read_enabled: true,
-            write_enabled: true,
+            read_enabled: !peer_already_closed,
+            write_enabled: !peer_already_closed,
         })
     }
 
@@ -1017,6 +1058,7 @@ impl LocalWaiter {
         rc > 0 && (out.flags & libc::EV_EOF) != 0
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn wait(
         &mut self,
         local_sock: &UnixStream,
@@ -1025,6 +1067,7 @@ impl LocalWaiter {
         _need_write: bool,
         local_wr_shutdown: bool,
         local_peer_closed: &mut bool,
+        timeout: Option<Duration>,
     ) -> LocalWakeEvent {
         let mut changes = [libc::kevent {
             ident: 0,
@@ -1079,7 +1122,12 @@ impl LocalWaiter {
             data: 0,
             udata: std::ptr::null_mut(),
         }; 4];
-        // SAFETY: valid kevent changelist/eventlist on owned kqueue fd.
+        let ts = timeout.map(|d| libc::timespec {
+            tv_sec: d.as_secs() as libc::time_t,
+            tv_nsec: d.subsec_nanos() as libc::c_long,
+        });
+        let ts_ptr = ts.as_ref().map_or(std::ptr::null(), |t| t as *const _);
+        // SAFETY: valid kevent changelist/eventlist/timespec on owned kqueue fd.
         let rc = unsafe {
             libc::kevent(
                 self.kq.as_raw_fd(),
@@ -1091,7 +1139,7 @@ impl LocalWaiter {
                 nchanges as libc::c_int,
                 events.as_mut_ptr(),
                 events.len() as libc::c_int,
-                std::ptr::null(),
+                ts_ptr,
             )
         };
         if rc < 0 {
@@ -1172,6 +1220,8 @@ struct PumpParts {
     rx_window_limit: u32,
     #[cfg(test)]
     loop_iters: Option<Arc<AtomicU64>>,
+    #[cfg(any(test, feature = "test-seams"))]
+    suppress_rst: Option<Arc<AtomicBool>>,
 }
 
 fn run_stream_pump(
@@ -1179,14 +1229,21 @@ fn run_stream_pump(
     local_sock: UnixStream,
     initial_rx_from_local: Vec<u8>,
 ) -> &'static str {
-    if configure_local_socket(&local_sock).is_err() {
-        let _ = parts.tx_pub.put(StreamFrame::encode_rst()).wait();
-        if let Some(mut tok) = parts.stream_token.take() {
-            let _ = tok.undeclare();
+    let peer_already_closed = match configure_local_socket(&local_sock) {
+        Ok(closed) => closed,
+        Err(_) => {
+            let _ = parts.tx_pub.put(StreamFrame::encode_rst()).wait();
+            if let Some(mut tok) = parts.stream_token.take() {
+                let _ = tok.undeclare();
+            }
+            return "local_socket_error";
         }
-        return "local_socket_error";
-    }
-    let mut waiter = match LocalWaiter::open(local_sock.as_raw_fd(), parts.wake_rd.as_raw_fd()) {
+    };
+    let mut waiter = match LocalWaiter::open(
+        local_sock.as_raw_fd(),
+        parts.wake_rd.as_raw_fd(),
+        peer_already_closed,
+    ) {
         Ok(w) => w,
         Err(_) => {
             let _ = parts.tx_pub.put(StreamFrame::encode_rst()).wait();
@@ -1203,14 +1260,16 @@ fn run_stream_pump(
     let mut tx_seq: u64 = 0;
     let mut local_rd_eof = false;
     let mut checked_eof_close = false;
-    let mut local_peer_closed = false;
+    let mut local_peer_closed = peer_already_closed;
     let mut sent_fin = false;
     let mut remote_fin = false;
-    let mut local_wr_shutdown = false;
+    let mut local_wr_shutdown = peer_already_closed;
+    let mut peer_gone_deadline: Option<Instant> = None;
+    let mut put_failed = false;
     let mut write_buf: VecDeque<(Vec<u8>, usize)> = VecDeque::new();
     let mut rx_written_total: u64 = 0;
     let mut rx_acked_total: u64 = 0;
-    let win_threshold: u64 = (parts.rx_window_limit / 4).max(1) as u64;
+    let win_threshold: u64 = (parts.rx_window_limit / 4).clamp(1, STREAM_WIN_THRESHOLD) as u64;
 
     let mut initial_tx = initial_rx_from_local;
     let mut initial_tx_off: usize = 0;
@@ -1260,12 +1319,28 @@ fn run_stream_pump(
         }
 
         // 2. Non-blocking write of buffered inbound bytes to local UnixStream (B5).
+        if local_wr_shutdown && !write_buf.is_empty() {
+            let mut dropped = 0usize;
+            while let Some((c, o)) = write_buf.pop_front() {
+                dropped += c.len().saturating_sub(o);
+            }
+            if dropped > 0 {
+                parts.rx_state.note_written(dropped);
+            }
+        }
         while let Some((chunk, off)) = write_buf.front_mut() {
             if local_wr_shutdown {
                 break;
             }
             match send_nonblocking_nosigpipe(&local_sock, &chunk[*off..]) {
                 Ok(0) => {
+                    let mut dropped = 0usize;
+                    while let Some((c, o)) = write_buf.pop_front() {
+                        dropped += c.len().saturating_sub(o);
+                    }
+                    if dropped > 0 {
+                        parts.rx_state.note_written(dropped);
+                    }
                     local_wr_shutdown = true;
                     local_peer_closed = true;
                     break;
@@ -1280,18 +1355,27 @@ fn run_stream_pump(
                     if rx_written_total.saturating_sub(rx_acked_total) >= win_threshold {
                         rx_acked_total = rx_written_total;
                         if let Ok(frame) = StreamFrame::encode_win(rx_acked_total)
-                            && let Err(e) =
+                            && let Err((e, pf)) =
                                 publish_frame(&parts.tx_pub, frame, &parts.abort, &parts.abort_ctx)
                         {
+                            put_failed = pf;
                             break 'pump e;
                         }
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => {
-                    // Local peer closed its read side (EPIPE / ECONNRESET): drop
-                    // buffered inbound bytes and exit abortively (epilogue sends RST).
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    // Local peer closed its read side (e.g. target service wrote
+                    // `ERROR restart` and closed while c2s bytes arrived): drop
+                    // write_buf with `note_written` accounting and break out of
+                    // the write loop only so Step 5 still drains unread service
+                    // bytes to EOF + FIN without sending RST.
                     let mut dropped = 0usize;
                     while let Some((c, o)) = write_buf.pop_front() {
                         dropped += c.len().saturating_sub(o);
@@ -1299,8 +1383,36 @@ fn run_stream_pump(
                     if dropped > 0 {
                         parts.rx_state.note_written(dropped);
                     }
-                    break 'pump "local_write_closed";
+                    local_wr_shutdown = true;
+                    local_peer_closed = true;
+                    break;
                 }
+                Err(_) => {
+                    let mut dropped = 0usize;
+                    while let Some((c, o)) = write_buf.pop_front() {
+                        dropped += c.len().saturating_sub(o);
+                    }
+                    if dropped > 0 {
+                        parts.rx_state.note_written(dropped);
+                    }
+                    break 'pump "local_write_error";
+                }
+            }
+        }
+        // Replenish on drain-to-empty with unacked bytes so every lost `WIN`
+        // except the very last one before a stall recovers on the burst tail.
+        if write_buf.is_empty()
+            && !local_wr_shutdown
+            && !remote_fin
+            && rx_written_total > rx_acked_total
+        {
+            rx_acked_total = rx_written_total;
+            if let Ok(frame) = StreamFrame::encode_win(rx_acked_total)
+                && let Err((e, pf)) =
+                    publish_frame(&parts.tx_pub, frame, &parts.abort, &parts.abort_ctx)
+            {
+                put_failed = pf;
+                break 'pump e;
             }
         }
 
@@ -1328,7 +1440,10 @@ fn run_stream_pump(
                 Ok(f) => f,
                 Err(_) => break 'pump "encode_error",
             };
-            if let Err(e) = publish_frame(&parts.tx_pub, frame, &parts.abort, &parts.abort_ctx) {
+            if let Err((e, pf)) =
+                publish_frame(&parts.tx_pub, frame, &parts.abort, &parts.abort_ctx)
+            {
+                put_failed = pf;
                 break 'pump e;
             }
             tx_sent_total = tx_sent_total.saturating_add(take as u64);
@@ -1353,12 +1468,13 @@ fn run_stream_pump(
                     local_rd_eof = true;
                     if !sent_fin {
                         sent_fin = true;
-                        if let Err(e) = publish_frame(
+                        if let Err((e, pf)) = publish_frame(
                             &parts.tx_pub,
                             StreamFrame::encode_fin(),
                             &parts.abort,
                             &parts.abort_ctx,
                         ) {
+                            put_failed = pf;
                             break 'pump e;
                         }
                     }
@@ -1370,9 +1486,10 @@ fn run_stream_pump(
                         Ok(f) => f,
                         Err(_) => break 'pump "encode_error",
                     };
-                    if let Err(e) =
+                    if let Err((e, pf)) =
                         publish_frame(&parts.tx_pub, frame, &parts.abort, &parts.abort_ctx)
                     {
+                        put_failed = pf;
                         break 'pump e;
                     }
                     tx_sent_total = tx_sent_total.saturating_add(n as u64);
@@ -1381,6 +1498,30 @@ fn run_stream_pump(
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
+                    // When a local peer closes its Unix socket with unread bytes
+                    // still in its receive buffer (e.g. a target service writes
+                    // `ERROR restart` and closes while the caller is still
+                    // streaming c2s bytes), Linux/BSD delivers all readable bytes
+                    // first and then reports `ECONNRESET` instead of `Ok(0)`.
+                    local_peer_closed = true;
+                    if parts.role == PumpRole::Target {
+                        local_rd_eof = true;
+                        if !sent_fin {
+                            sent_fin = true;
+                            if let Err((e, pf)) = publish_frame(
+                                &parts.tx_pub,
+                                StreamFrame::encode_fin(),
+                                &parts.abort,
+                                &parts.abort_ctx,
+                            ) {
+                                put_failed = pf;
+                                break 'pump e;
+                            }
+                        }
+                    }
+                    break;
+                }
                 Err(_) => {
                     break 'pump "local_read_error";
                 }
@@ -1401,11 +1542,26 @@ fn run_stream_pump(
         if local_rd_eof && remote_fin && write_buf.is_empty() {
             break 'pump "eof";
         }
-        if remote_fin && write_buf.is_empty() && parts.pub_match.is_peer_gone() {
-            // Peer finished sending (FIN) AND dropped its inbound subscriber
-            // (full close rather than half-close), and we already flushed every
-            // pre-FIN byte and called shutdown(SHUT_WR) on our local socket.
-            break 'pump "remote_eof";
+        let mut wait_timeout: Option<Duration> = None;
+        if parts.pub_match.is_peer_gone() {
+            if remote_fin && write_buf.is_empty() {
+                // Peer finished sending (FIN) AND dropped its inbound subscriber
+                // (full close rather than half-close), and we already flushed every
+                // pre-FIN byte and called shutdown(SHUT_WR) on our local socket.
+                break 'pump "remote_eof";
+            }
+            // Peer's inbound subscriber disappeared without `FIN` (e.g. target
+            // stopped with a lost `RST`, or `UndeclareSubscriber` overtook
+            // in-flight `DataLow` `DATA` + `FIN` across a hub). Allow a brief
+            // drain grace so trailing `DATA` + `FIN` arrive, then fail closed
+            // so a lost `RST` can never hang the stream.
+            let deadline =
+                *peer_gone_deadline.get_or_insert_with(|| Instant::now() + PEER_GONE_DRAIN_GRACE);
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break 'pump "peer_gone";
+            }
+            wait_timeout = Some(rem);
         }
         if local_peer_closed {
             match parts.role {
@@ -1438,7 +1594,7 @@ fn run_stream_pump(
             continue;
         }
 
-        // 7. Park event-driven in `LocalWaiter` (zero timers, zero spin).
+        // 7. Park event-driven in `LocalWaiter` (zero steady-state timers, zero spin).
         let need_read = !local_rd_eof && initial_tx.is_empty() && send_credit > 0;
         let need_write = !write_buf.is_empty() && !local_wr_shutdown;
         if let LocalWakeEvent::Error = waiter.wait(
@@ -1448,22 +1604,55 @@ fn run_stream_pump(
             need_write,
             local_wr_shutdown,
             &mut local_peer_closed,
+            wait_timeout,
         ) {
             break 'pump "poll_error";
         }
     };
 
-    // M2: notify peer with best-effort `0x04 RST` on every fail-closed, error,
-    // shutdown, or abortive close exit not already triggered by peer DELETE/RST.
-    let send_rst = !matches!(
-        close_reason,
-        "eof" | "remote_eof" | "token_delete" | "alive_delete" | "remote_rst" | "bus_down"
-    ) && !(close_reason == "local_close" && sent_fin);
+    // M2 + D: notify peer with best-effort `0x04 RST` on every fail-closed, error,
+    // shutdown, or abortive close exit not already triggered by peer DELETE/RST,
+    // peer subscriber departure, or a prior failed `put()`.
+    #[cfg(any(test, feature = "test-seams"))]
+    let rst_suppressed = parts
+        .suppress_rst
+        .as_ref()
+        .is_some_and(|f| f.load(Ordering::SeqCst));
+    #[cfg(not(any(test, feature = "test-seams")))]
+    let rst_suppressed = false;
+    let send_rst = !put_failed
+        && !rst_suppressed
+        && !matches!(
+            close_reason,
+            "eof"
+                | "remote_eof"
+                | "peer_gone"
+                | "token_delete"
+                | "alive_delete"
+                | "remote_rst"
+                | "bus_down"
+                | "publish_error"
+        )
+        && !(close_reason == "local_close" && sent_fin);
     if send_rst {
         let _ = parts.tx_pub.put(StreamFrame::encode_rst()).wait();
     }
 
-    // Epilogue: close kqueue waiter (macOS) before local socket, then undeclare
+    // Epilogue: on clean remote EOF (`remote_eof` / `eof`), shut down read+write
+    // and drain any unread local-writer bytes before closing `local_sock` so the
+    // OS kernel does not convert the local reader's trailing EOF into `ECONNRESET`
+    // when a viewer was still writing keystrokes as the remote service closed.
+    if matches!(close_reason, "remote_eof" | "eof") {
+        let _ = local_sock.shutdown(Shutdown::Both);
+        let mut scratch = [0u8; 4096];
+        while let Ok(n) = recv_nonblocking(&local_sock, &mut scratch) {
+            if n == 0 {
+                break;
+            }
+        }
+    }
+
+    // Close kqueue waiter (macOS) before local socket, then undeclare
     // subscriber & stream token.
     #[allow(clippy::drop_non_drop)]
     drop(waiter);
@@ -1582,6 +1771,8 @@ struct TargetShared {
     stop_ctx: Context,
     reg: Mutex<TargetRegistry>,
     workers_cv: Condvar,
+    #[cfg(feature = "test-seams")]
+    suppress_rst: Arc<AtomicBool>,
 }
 
 struct TargetSlotGuard {
@@ -1661,6 +1852,8 @@ impl StreamTarget {
             stop_ctx: stop_ctx.clone(),
             reg: Mutex::new(TargetRegistry::new()),
             workers_cv: Condvar::new(),
+            #[cfg(feature = "test-seams")]
+            suppress_rst: Arc::new(AtomicBool::new(false)),
         });
 
         // 1. Subscribe to both host `alive` and per-stream `stream/<id>` liveliness
@@ -1806,6 +1999,14 @@ impl StreamTarget {
     pub fn counts(&self) -> (usize, BTreeMap<String, usize>) {
         let reg = self.shared.reg.lock().unwrap_or_else(|e| e.into_inner());
         (reg.total, reg.by_caller.clone())
+    }
+
+    /// Suppresses epilogue `0x04 RST` frames on target stream exits (`test-seams`
+    /// hook verifying caller fail-closed EOF when target subscriber drops without RST).
+    #[cfg(feature = "test-seams")]
+    #[doc(hidden)]
+    pub fn set_suppress_rst(&self, suppress: bool) {
+        self.shared.suppress_rst.store(suppress, Ordering::SeqCst);
     }
 
     /// Current userspace buffered bytes on a specific target stream (`test-seams`).
@@ -2180,6 +2381,10 @@ fn run_target_stream(
             rx_window_limit: shared.cfg.window,
             #[cfg(test)]
             loop_iters: None,
+            #[cfg(feature = "test-seams")]
+            suppress_rst: Some(Arc::clone(&shared.suppress_rst)),
+            #[cfg(all(test, not(feature = "test-seams")))]
+            suppress_rst: None,
         },
         local_sock,
         Vec::new(),
@@ -2226,10 +2431,14 @@ struct LinkState {
     ready_hosts: HashSet<String>,
     link_ver: HashMap<String, u64>,
     down_reasons: HashMap<String, &'static str>,
-    /// Per-host down reason armed before `probe("wake" | "network")` (L8):
-    /// consumed by that host's next liveliness DELETE and cleared on its next
-    /// `up` so concurrent probes never clear each other's reasons.
-    pending_probe_down_reason: HashMap<String, &'static str>,
+    /// Per-host down reason armed before `probe("wake" | "network")` tagged with
+    /// the probe's generation (L8 + Round 2 E): consumed by that host's next
+    /// liveliness DELETE, cleared on its next `up`, or cleared by the session
+    /// thread when that probe generation's FIFO barrier arrives.
+    pending_probe_down_reason: HashMap<String, (u64, &'static str)>,
+    /// Probe generations whose FIFO barrier has been processed by the session
+    /// thread and not yet collected by the waiting `probe()` caller.
+    cleared_probe_gens: HashSet<u64>,
     next_watcher_id: u64,
     watchers: HashMap<u64, WatcherSlot>,
     outgoing: HashMap<String, HashMap<String, StreamAbort>>,
@@ -2253,6 +2462,7 @@ impl LinkState {
             link_ver: HashMap::new(),
             down_reasons: HashMap::new(),
             pending_probe_down_reason: HashMap::new(),
+            cleared_probe_gens: HashSet::new(),
             next_watcher_id: 1,
             watchers: HashMap::new(),
             outgoing: HashMap::new(),
@@ -2303,9 +2513,18 @@ impl LinkState {
             None => self
                 .pending_probe_down_reason
                 .remove(host)
+                .map(|(_, r)| r)
                 .unwrap_or("host_offline"),
         };
-        if self.ready_hosts.remove(host) {
+        let was_ready = self.ready_hosts.remove(host);
+        // If `serves/stream` DELETE arrived before `alive` DELETE and reported
+        // `not_ready`, emit an updated `down` event (`host_offline` or probe
+        // reason) with a bumped `ver` when `alive` DELETE follows.
+        let upgrading_not_ready = !was_ready
+            && explicit_reason.is_none()
+            && self.down_reasons.get(host) == Some(&"not_ready")
+            && reason != "not_ready";
+        if was_ready || upgrading_not_ready {
             self.down_reasons.insert(host.to_string(), reason);
             let ver = self.bump_ver(host);
             self.broadcast(LinkFeedEvent::Link {
@@ -2470,6 +2689,7 @@ pub struct LinkTracker {
     stop_ctx: Context,
     stop_cancel: CancelFn,
     next_session_id: AtomicU64,
+    next_probe_gen: AtomicU64,
     state: Mutex<LinkState>,
     state_cv: Condvar,
     pumps_cv: Condvar,
@@ -2497,6 +2717,7 @@ impl LinkTracker {
             stop_ctx,
             stop_cancel,
             next_session_id: AtomicU64::new(1),
+            next_probe_gen: AtomicU64::new(1),
             state: Mutex::new(LinkState::new()),
             state_cv: Condvar::new(),
             pumps_cv: Condvar::new(),
@@ -2586,9 +2807,11 @@ impl LinkTracker {
             .wait()
             .map_err(|e| anyhow::anyhow!("declaring local flush matching listener: {e}"))?;
 
+        let probe_barrier_key = subject_local(&self.own_host, "probe_barrier");
         let mut sub = alive_conn.subscribe_keys(&[
             SubscribeKey::Alive(subject_alive("*")),
             SubscribeKey::Alive(subject_serves("*", OP_STREAM)),
+            SubscribeKey::Put(probe_barrier_key.clone()),
         ])?;
         alive_conn.flush_timeout(self.open_timeout)?;
         op_conn.flush_timeout(self.open_timeout)?;
@@ -2612,6 +2835,7 @@ impl LinkTracker {
             st.serves_stream_hosts.clear();
             st.ready_hosts.clear();
             st.pending_probe_down_reason.clear();
+            st.cleared_probe_gens.clear();
             st.broadcast(LinkFeedEvent::Bus { up: true });
             self.state_cv.notify_all();
         }
@@ -2635,6 +2859,7 @@ impl LinkTracker {
                     st.serves_stream_hosts.clear();
                     st.ready_hosts.clear();
                     st.pending_probe_down_reason.clear();
+                    st.cleared_probe_gens.clear();
                     self.state_cv.notify_all();
                     st.outgoing
                         .values()
@@ -2648,6 +2873,7 @@ impl LinkTracker {
                 match alive_conn.subscribe_keys(&[
                     SubscribeKey::Alive(subject_alive("*")),
                     SubscribeKey::Alive(subject_serves("*", OP_STREAM)),
+                    SubscribeKey::Put(probe_barrier_key.clone()),
                 ]) {
                     Ok(new_sub) => {
                         sub = new_sub;
@@ -2658,6 +2884,24 @@ impl LinkTracker {
                     }
                     Err(_) => break,
                 }
+            }
+
+            // Round 2 E: FIFO probe barrier processed strictly AFTER every
+            // liveliness DELETE caused by that probe generation.
+            if msg.subject == probe_barrier_key {
+                if msg.data.len() == 16 {
+                    let sid = u64::from_be_bytes(msg.data[0..8].try_into().unwrap());
+                    let pgen = u64::from_be_bytes(msg.data[8..16].try_into().unwrap());
+                    if sid == session_id {
+                        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.session_id == session_id {
+                            st.pending_probe_down_reason.retain(|_, (g, _)| *g != pgen);
+                            st.cleared_probe_gens.insert(pgen);
+                            self.state_cv.notify_all();
+                        }
+                    }
+                }
+                continue;
             }
 
             let deleted = msg.is_delete();
@@ -2717,6 +2961,7 @@ impl LinkTracker {
                         Some(
                             st.pending_probe_down_reason
                                 .remove(serves_host)
+                                .map(|(_, r)| r)
                                 .unwrap_or("not_ready"),
                         )
                     } else {
@@ -2744,6 +2989,7 @@ impl LinkTracker {
             st.serves_stream_hosts.clear();
             st.ready_hosts.clear();
             st.pending_probe_down_reason.clear();
+            st.cleared_probe_gens.clear();
             st.broadcast(LinkFeedEvent::Bus { up: false });
             self.state_cv.notify_all();
             st.outgoing
@@ -2836,10 +3082,13 @@ impl LinkTracker {
             }
         };
 
-        // L8: arm a per-host pending down reason before running the probe.
-        // Never cleared on probe return so concurrent probes never clear each
-        // other's reasons; consumed by that host's next DELETE or cleared on up.
-        let (conn, alive_conn) = {
+        // L8 + Round 2 E: arm a per-host pending down reason tagged with this
+        // probe's unique generation. Once `probe_ctx` and `alive_conn` flush
+        // complete, a FIFO barrier through the session thread clears only this
+        // generation's unconsumed entries (so concurrent probes never clear
+        // each other's reasons and reasons never outlive the probe).
+        let probe_gen = down_reason.map(|_| self.next_probe_gen.fetch_add(1, Ordering::Relaxed));
+        let (conn, alive_conn, session_id, ready_hosts) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(conn) = st.conn.clone() else {
                 return Err(StreamDialError::new(
@@ -2847,25 +3096,104 @@ impl LinkTracker {
                     "local bus is not connected",
                 ));
             };
-            if let Some(dr) = down_reason {
-                let hosts: Vec<String> = st
-                    .ready_hosts
-                    .iter()
-                    .chain(st.alive_hosts.iter())
-                    .cloned()
-                    .collect();
+            let ready: Vec<String> = st.ready_hosts.iter().cloned().collect();
+            if let (Some(pgen), Some(dr)) = (probe_gen, down_reason) {
+                let hosts: Vec<String> =
+                    ready.iter().chain(st.alive_hosts.iter()).cloned().collect();
                 for h in hosts {
-                    st.pending_probe_down_reason.insert(h, dr);
+                    st.pending_probe_down_reason.insert(h, (pgen, dr));
                 }
             }
-            (conn, st.alive_conn.clone())
+            (conn, st.alive_conn.clone(), st.session_id, ready)
         };
 
         let req = ProbeRequest {
             reason: reason.to_string(),
             gone_addrs: Vec::new(),
         };
-        if let Err(e) = conn.probe_ctx(&self.stop_ctx, &req, self.open_timeout) {
+        let probe_res = conn.probe_ctx(&self.stop_ctx, &req, self.open_timeout);
+
+        // `LOCAL_PROBE` transmits a Zenoh frame onto live peer links and returns
+        // without waiting for a half-open peer's TCP RST to come back. For
+        // wake/network probes while `pgen` is armed, run one lightweight
+        // round-trip query in parallel to each ready host so any half-open link
+        // that RSTs delivers its `alive` DELETE *before* our FIFO barrier clears
+        // `pgen` (zero `alive_now` queries, zero sleeps, zero target side effects).
+        if probe_res.is_ok() && probe_gen.is_some() && !ready_hosts.is_empty() {
+            let caller = conn.caller().to_string();
+            let rtt_bound = self.open_timeout.min(Duration::from_secs(3));
+            std::thread::scope(|scope| {
+                for host in &ready_hosts {
+                    let c = conn.clone();
+                    let stop_ctx = self.stop_ctx.clone();
+                    let open_key = subject_stream_open(host, &caller);
+                    scope.spawn(move || {
+                        let Ok(replies) = c
+                            .session()
+                            .get(&open_key)
+                            .payload(Vec::new())
+                            .consolidation(ConsolidationMode::None)
+                            .timeout(rtt_bound.saturating_add(OPEN_GET_TIMEOUT_MARGIN))
+                            .wait()
+                        else {
+                            return;
+                        };
+                        let (rtt_ctx, rtt_cancel) = Context::with_timeout(&stop_ctx, rtt_bound);
+                        block_on(async {
+                            tokio::select! {
+                                biased;
+                                _ = rtt_ctx.done() => {}
+                                _ = replies.recv_async() => {}
+                            }
+                        });
+                        rtt_cancel.cancel();
+                    });
+                }
+            });
+        }
+
+        if let Some(ac) = &alive_conn {
+            let _ = ac.flush_timeout(self.open_timeout);
+        }
+
+        if let Some(pgen) = probe_gen {
+            let barrier_sent = if let Some(ac) = &alive_conn {
+                let mut payload = [0u8; 16];
+                payload[0..8].copy_from_slice(&session_id.to_be_bytes());
+                payload[8..16].copy_from_slice(&pgen.to_be_bytes());
+                ac.publish(&subject_local(&self.own_host, "probe_barrier"), payload)
+                    .is_ok()
+            } else {
+                false
+            };
+
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if barrier_sent {
+                let deadline = Instant::now() + self.open_timeout;
+                while !st.cleared_probe_gens.remove(&pgen)
+                    && st.bus_up
+                    && st.session_id == session_id
+                    && !self.stop_ctx.is_done()
+                {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (guard, res) = self
+                        .state_cv
+                        .wait_timeout(st, rem)
+                        .unwrap_or_else(|e| e.into_inner());
+                    st = guard;
+                    if res.timed_out() {
+                        break;
+                    }
+                }
+            }
+            // Defensive cleanup in case the session disconnected or barrier timed out.
+            st.pending_probe_down_reason.retain(|_, (g, _)| *g != pgen);
+        }
+
+        if let Err(e) = probe_res {
             if self.stop_ctx.is_done() {
                 return Err(StreamDialError::new(
                     StreamErrorCode::BusDown,
@@ -2876,9 +3204,6 @@ impl LinkTracker {
                 StreamErrorCode::BusDown,
                 format!("bus probe failed: {e:#}"),
             ));
-        }
-        if let Some(ac) = alive_conn {
-            let _ = ac.flush_timeout(self.open_timeout);
         }
         Ok(())
     }
@@ -3218,6 +3543,8 @@ impl LinkTracker {
                 rx_window_limit: self.window,
                 #[cfg(test)]
                 loop_iters: None,
+                #[cfg(any(test, feature = "test-seams"))]
+                suppress_rst: None,
             },
             _guard: guard,
         })
@@ -3395,14 +3722,16 @@ mod wire_tests {
 
     const UNIT_TIMEOUT: Duration = Duration::from_secs(10);
 
-    /// Opens an isolated in-process Zenoh session (scouting disabled, no
-    /// network, no external `agent-busd` binary) for portable pump unit tests.
+    /// Opens an isolated in-process Zenoh session (scouting and listeners
+    /// disabled, no network, no firewall prompt on macOS, no external
+    /// `agent-busd` binary) for portable pump unit tests.
     fn in_process_zenoh_session() -> zenoh::Session {
         let mut cfg = zenoh::Config::default();
         cfg.insert_json5("scouting/multicast/enabled", "false")
             .unwrap();
         cfg.insert_json5("scouting/gossip/enabled", "false")
             .unwrap();
+        cfg.insert_json5("listen/endpoints", "[]").unwrap();
         zenoh::open(cfg).wait().unwrap()
     }
 
@@ -3443,6 +3772,7 @@ mod wire_tests {
             peer_init_window: window,
             rx_window_limit: window,
             loop_iters,
+            suppress_rst: None,
         };
         (parts, rx_state, abort)
     }
@@ -4022,5 +4352,144 @@ mod wire_tests {
         );
         assert_eq!(c_th.join().unwrap(), "eof");
         assert_eq!(t_th.join().unwrap(), "eof");
+    }
+
+    /// Round 2 A: when the target service writes its final bytes (`ERROR restart\n`)
+    /// and closes while the caller streams c2s continuously, EPIPE/ECONNRESET on
+    /// target's write step must NOT send RST or drop the service's final bytes;
+    /// target drains to EOF + FIN and caller receives every final byte + clean EOF.
+    #[test]
+    fn target_write_epipe_drains_final_bytes_and_fin_no_rst() {
+        let session = in_process_zenoh_session();
+        let c2s = "rmux/unit/s/r2a/c2s";
+        let s2c = "rmux/unit/s/r2a/s2c";
+
+        let (c_parts, _, _) =
+            make_pump_parts(&session, PumpRole::Caller, c2s, s2c, STREAM_WINDOW, None);
+        let (t_parts, _, _) =
+            make_pump_parts(&session, PumpRole::Target, s2c, c2s, STREAM_WINDOW, None);
+
+        let (mut client_rd, c_bus) = UnixStream::pair().unwrap();
+        let mut client_wr = client_rd.try_clone().unwrap();
+        let (t_bus, mut svc_sock) = UnixStream::pair().unwrap();
+
+        let c_th = std::thread::spawn(move || run_stream_pump(c_parts, c_bus, Vec::new()));
+        let t_th = std::thread::spawn(move || run_stream_pump(t_parts, t_bus, Vec::new()));
+
+        let mut expected = vec![b'R'; 4000];
+        expected.extend_from_slice(b"ERROR restart\n");
+        let expected_svc = expected.clone();
+
+        // Caller continuously blasts c2s bytes while reading s2c to EOF.
+        let stop_wr = Arc::new(AtomicBool::new(false));
+        let stop_wr_bg = Arc::clone(&stop_wr);
+        let wr_th = std::thread::spawn(move || {
+            let chunk = [b'k'; 4096];
+            while !stop_wr_bg.load(Ordering::Acquire) {
+                if client_wr.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Service waits for live c2s traffic so writes are actively hitting
+        // `t_bus`, then writes its final bytes and closes immediately.
+        let svc_th = std::thread::spawn(move || {
+            let mut one = [0u8; 1];
+            svc_sock.read_exact(&mut one).unwrap();
+            assert_eq!(one[0], b'k');
+            svc_sock.write_all(&expected_svc).unwrap();
+            drop(svc_sock);
+        });
+
+        let mut got = Vec::new();
+        client_rd.read_to_end(&mut got).unwrap();
+        stop_wr.store(true, Ordering::Release);
+        drop(client_rd);
+
+        svc_th.join().unwrap();
+        wr_th.join().unwrap();
+        let c_why = c_th.join().unwrap();
+        let t_why = t_th.join().unwrap();
+
+        assert_eq!(got, expected, "caller lost service final bytes");
+        assert_ne!(
+            c_why, "remote_rst",
+            "target must drain and send FIN instead of RST on service close"
+        );
+        assert_eq!(t_why, "local_close");
+    }
+
+    /// Mac Round 2 A: when the target service writes its final bytes and closes
+    /// BEFORE `run_stream_pump` starts (so macOS `setsockopt(SO_NOSIGPIPE)` sees
+    /// `EINVAL` on the disconnected socket), target must still drain all unread
+    /// bytes to EOF + `FIN` without sending `RST`.
+    #[test]
+    fn target_peer_closed_before_pump_start_delivers_final_bytes() {
+        let session = in_process_zenoh_session();
+        let c2s = "rmux/unit/s/mac2a/c2s";
+        let s2c = "rmux/unit/s/mac2a/s2c";
+
+        let (c_parts, _, _) =
+            make_pump_parts(&session, PumpRole::Caller, c2s, s2c, STREAM_WINDOW, None);
+        let (t_parts, _, _) =
+            make_pump_parts(&session, PumpRole::Target, s2c, c2s, STREAM_WINDOW, None);
+
+        let (mut client_sock, c_bus) = UnixStream::pair().unwrap();
+        let (t_bus, mut svc_sock) = UnixStream::pair().unwrap();
+
+        // Write and close `svc_sock` strictly BEFORE starting the target pump.
+        svc_sock.write_all(b"ERROR restart\n").unwrap();
+        drop(svc_sock);
+
+        let c_th = std::thread::spawn(move || run_stream_pump(c_parts, c_bus, Vec::new()));
+        let t_th = std::thread::spawn(move || run_stream_pump(t_parts, t_bus, Vec::new()));
+
+        let mut got = Vec::new();
+        client_sock.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"ERROR restart\n");
+        let c_why = c_th.join().unwrap();
+        assert_eq!(c_why, "remote_eof");
+        drop(client_sock);
+        assert_eq!(t_th.join().unwrap(), "local_close");
+    }
+
+    /// Round 2 C: if the target pump exits and its `0x04 RST` is suppressed/lost,
+    /// the caller must still receive fail-closed EOF when the target's `c2s`
+    /// subscriber disappears (`pub_match.is_peer_gone()`).
+    #[test]
+    fn caller_gets_eof_when_target_sub_drops_without_rst() {
+        let session = in_process_zenoh_session();
+        let c2s = "rmux/unit/s/r2c/c2s";
+        let s2c = "rmux/unit/s/r2c/s2c";
+
+        let (c_parts, _, _) =
+            make_pump_parts(&session, PumpRole::Caller, c2s, s2c, STREAM_WINDOW, None);
+        let (mut t_parts, _, t_abort) =
+            make_pump_parts(&session, PumpRole::Target, s2c, c2s, STREAM_WINDOW, None);
+        t_parts.suppress_rst = Some(Arc::new(AtomicBool::new(true)));
+
+        let (mut client_sock, c_bus) = UnixStream::pair().unwrap();
+        let (t_bus, mut svc_sock) = UnixStream::pair().unwrap();
+
+        let c_th = std::thread::spawn(move || run_stream_pump(c_parts, c_bus, Vec::new()));
+        let t_th = std::thread::spawn(move || run_stream_pump(t_parts, t_bus, Vec::new()));
+
+        // Confirm live stream before aborting target without RST.
+        client_sock.write_all(b"ok").unwrap();
+        let mut two = [0u8; 2];
+        svc_sock.read_exact(&mut two).unwrap();
+        assert_eq!(&two, b"ok");
+
+        t_abort.trigger("shutdown");
+        assert_eq!(t_th.join().unwrap(), "shutdown");
+
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            client_sock.read(&mut buf).unwrap(),
+            0,
+            "caller must receive fail-closed EOF even when target RST is lost"
+        );
+        assert_eq!(c_th.join().unwrap(), "peer_gone");
     }
 }

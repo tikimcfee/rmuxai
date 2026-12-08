@@ -8,9 +8,11 @@
 //! All tests are deterministic (zero sleeps), hermetic (scratch `agent-busd`
 //! routers only), and use short temp dirs respecting macOS's 103-byte sun_path.
 
-use std::io::{Read, Write};
-use std::net::Shutdown;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -285,9 +287,24 @@ fn test_serves_stream_gating_and_watch_links_versions() {
         StreamErrorCode::NotReady
     );
 
-    // Dropping `alive` -> event-driven wait, then dial returns `host_offline`.
+    // Dropping `alive` after `serves/stream` already dropped -> Nit 1: emits
+    // updated `down` event (`host_offline`, `ver: 3`), and dial returns `host_offline`.
     hub_alive.undeclare().unwrap();
     pair.hub_conn.flush().unwrap();
+    let ev = wait_link_event(
+        &links,
+        |e| matches!(e, LinkFeedEvent::Link { host, up: false, .. } if host == "hub"),
+        "hub link down reason upgraded to host_offline after alive DELETE",
+    );
+    assert_eq!(
+        ev,
+        LinkFeedEvent::Link {
+            host: "hub".to_string(),
+            up: false,
+            reason: Some("host_offline".to_string()),
+            ver: 3,
+        }
+    );
     assert!(
         dialer.tracker().wait_host_alive("hub", false, TIMEOUT),
         "timed out waiting for LinkTracker to observe hub alive DELETE"
@@ -746,12 +763,26 @@ fn test_seq_gap_and_window_overflow_fail_closed() {
             "post-gap bytes must never be delivered, got {rest:?}"
         );
         assert_eq!(close_rx.recv_timeout(TIMEOUT).unwrap(), "seq_gap");
-        // M2: target fail-closed exit must emit `0x04 RST` on s2c.
-        let rst_msg = s2c_sub.next_msg(TIMEOUT).unwrap();
-        assert_eq!(
-            StreamFrame::decode(&rst_msg.data).unwrap(),
-            StreamFrame::Rst
-        );
+        // Round 2 B + M2: draining `b"good"` emits a drain-to-empty `WIN(4)`,
+        // followed by `0x04 RST` on target fail-closed exit.
+        let mut saw_rst = false;
+        let mut saw_win4 = false;
+        for _ in 0..4 {
+            let msg = s2c_sub.next_msg(TIMEOUT).unwrap();
+            match StreamFrame::decode(&msg.data).unwrap() {
+                StreamFrame::Win { acked_total } => {
+                    assert_eq!(acked_total, 4);
+                    saw_win4 = true;
+                }
+                StreamFrame::Rst => {
+                    saw_rst = true;
+                    break;
+                }
+                other => panic!("unexpected s2c frame on seq_gap: {other:?}"),
+            }
+        }
+        assert!(saw_win4, "expected drain-to-empty WIN(4) after seq=1");
+        assert!(saw_rst, "expected 0x04 RST after seq_gap");
         raw_leaf.close();
     }
 
@@ -1208,6 +1239,10 @@ fn test_target_fail_closed_sends_rst_and_closes_caller_socket() {
     svc_sock.read_exact(&mut two).unwrap();
     assert_eq!(&two, b"hi");
 
+    // Set read timeout BEFORE injecting the corrupt frame (on macOS,
+    // `set_read_timeout` returns EINVAL once the peer has closed the socket).
+    client_end.set_read_timeout(Some(TIMEOUT)).unwrap();
+
     // Inject a malformed c2s frame on the open stream's c2s subject.
     let injector = pair.leaf.connect();
     let c2s_key = subject_stream_data("hub", "leaf", &sid, STREAM_DIR_C2S);
@@ -1217,7 +1252,6 @@ fn test_target_fail_closed_sends_rst_and_closes_caller_socket() {
 
     // Caller's local socket MUST get immediate EOF (not hang), and both sides
     // report the exact reasons (`remote_rst` on caller, `malformed_frame` on target).
-    client_end.set_read_timeout(Some(TIMEOUT)).unwrap();
     let mut buf = [0u8; 16];
     assert_eq!(
         client_end.read(&mut buf).unwrap(),
@@ -1353,29 +1387,46 @@ fn test_early_token_delete_rejected_despite_mesh_churn() {
     target.stop();
 }
 
-/// L8: `probe("wake")` and `probe("network")` arm per-host down reasons
-/// (`"waking"` / `"network_changed"`) consumed by that host's next DELETE,
-/// never cleared by concurrent probes, and cleared on that host's next `up`.
+/// Round 2 A (full 2-bus E2E): service writes its final bytes (`ERROR restart\n`)
+/// and closes while the caller streams c2s continuously. Target must treat write
+/// EPIPE/ECONNRESET as service close, drain unread bytes to EOF + FIN without
+/// sending RST, and caller receives the exact final bytes + EOF (not `remote_rst`).
 #[test]
-fn test_probe_wake_and_network_down_reasons() {
+fn test_target_write_epipe_drains_final_bytes_over_bus() {
     let Some(pair) = linked_pair(None, None) else {
         return;
     };
 
-    let mut cfg = StreamTargetConfig::new("hub");
-    cfg.declare_serves = false;
+    let mut expected = vec![b'R'; 4000];
+    expected.extend_from_slice(b"ERROR restart\n");
+    let expected_svc = Arc::new(expected.clone());
+    let (close_tx, close_rx) = mpsc::channel::<String>();
+    let close_tx = Arc::new(Mutex::new(close_tx));
+
     let target = StreamTarget::start(
         pair.hub.connect(),
-        cfg,
-        FnResolver::new(|_, _| {
+        StreamTargetConfig::new("hub"),
+        FnResolver::new(move |_caller, _svc| {
+            let (bus_end, mut svc_end) = UnixStream::pair().unwrap();
+            let payload = Arc::clone(&expected_svc);
+            thread::spawn(move || {
+                let mut one = [0u8; 1];
+                if svc_end.read_exact(&mut one).is_ok() {
+                    let _ = svc_end.write_all(&payload);
+                }
+                drop(svc_end);
+            });
+            let ctx = close_tx.lock().unwrap().clone();
             Ok(ResolvedService {
-                stream: spawn_echo_pair(),
-                on_close: None,
+                stream: bus_end,
+                on_close: Some(Box::new(move |why, _| {
+                    let _ = ctx.send(why.to_string());
+                })),
             })
         }),
     )
     .unwrap();
-    let mut hub_alive = pair.hub_conn.declare_alive(&subject_alive("hub")).unwrap();
+    let _hub_alive = pair.hub_conn.declare_alive(&subject_alive("hub")).unwrap();
     pair.hub_conn.flush().unwrap();
 
     let dialer = StreamDialer::start(
@@ -1386,47 +1437,409 @@ fn test_probe_wake_and_network_down_reasons() {
     )
     .unwrap();
     let links = dialer.subscribe_links();
+    wait_link_event(
+        &links,
+        |e| matches!(e, LinkFeedEvent::Link { host, up: true, .. } if host == "hub"),
+        "hub ready",
+    );
+
+    let opened = dialer.open("hub", "restart-while-typing").unwrap();
+    let (mut client_rd, bus_end) = UnixStream::pair().unwrap();
+    client_rd.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut client_wr = client_rd.try_clone().unwrap();
+    let pump = thread::spawn(move || opened.run_pump(bus_end, Vec::new()));
+
+    let stop_wr = Arc::new(AtomicBool::new(false));
+    let stop_wr_bg = Arc::clone(&stop_wr);
+    let wr_th = thread::spawn(move || {
+        let chunk = [b'k'; 4096];
+        while !stop_wr_bg.load(Ordering::Acquire) {
+            if client_wr.write_all(&chunk).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut got = Vec::new();
+    client_rd.read_to_end(&mut got).unwrap();
+    stop_wr.store(true, Ordering::Release);
+    drop(client_rd);
+
+    wr_th.join().unwrap();
+    let c_why = pump.join().unwrap();
+    let t_why = close_rx.recv_timeout(TIMEOUT).unwrap();
+
+    assert_eq!(got, expected, "caller lost service final bytes over bus");
+    assert_ne!(c_why, "remote_rst");
+    assert_eq!(t_why, "local_close");
+
+    dialer.stop();
+    target.stop();
+}
+
+/// Round 2 C (full 2-bus E2E): `StreamTarget::stop()` while `alive` stays held
+/// with `0x04 RST` suppressed must still give the caller fail-closed EOF via
+/// `pub_match.is_peer_gone()`.
+#[cfg(feature = "test-seams")]
+#[test]
+fn test_target_stop_without_rst_gives_caller_eof() {
+    let Some(pair) = linked_pair(None, None) else {
+        return;
+    };
+
+    let (svc_tx, svc_rx) = mpsc::channel::<UnixStream>();
+    let svc_tx = Arc::new(Mutex::new(svc_tx));
+    let target = StreamTarget::start(
+        pair.hub.connect(),
+        StreamTargetConfig::new("hub"),
+        FnResolver::new(move |_caller, _svc| {
+            let (bus_end, svc_end) = UnixStream::pair().unwrap();
+            svc_tx.lock().unwrap().send(svc_end).unwrap();
+            Ok(ResolvedService {
+                stream: bus_end,
+                on_close: None,
+            })
+        }),
+    )
+    .unwrap();
+    let _hub_alive = pair.hub_conn.declare_alive(&subject_alive("hub")).unwrap();
+    pair.hub_conn.flush().unwrap();
+
+    let dialer = StreamDialer::start(
+        "leaf",
+        Some(pair.leaf.dir().to_path_buf()),
+        pair.leaf.connect(),
+        pair.leaf.connect(),
+    )
+    .unwrap();
+    let links = dialer.subscribe_links();
+    wait_link_event(
+        &links,
+        |e| matches!(e, LinkFeedEvent::Link { host, up: true, .. } if host == "hub"),
+        "hub ready",
+    );
+
+    let opened = dialer.open("hub", "hold").unwrap();
+    let (mut client_end, bus_end) = UnixStream::pair().unwrap();
+    client_end.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let pump = thread::spawn(move || opened.run_pump(bus_end, Vec::new()));
+    let mut svc_sock = svc_rx.recv_timeout(TIMEOUT).unwrap();
+
+    client_end.write_all(b"hi").unwrap();
+    let mut two = [0u8; 2];
+    svc_sock.read_exact(&mut two).unwrap();
+    assert_eq!(&two, b"hi");
+
+    // Suppress target RST and stop target while `_hub_alive` remains live.
+    target.set_suppress_rst(true);
+    target.stop();
+
+    let mut buf = [0u8; 16];
     assert_eq!(
-        links.recv_timeout(TIMEOUT).unwrap(),
-        LinkFeedEvent::Bus { up: true }
+        client_end.read(&mut buf).unwrap(),
+        0,
+        "caller must get fail-closed EOF when target stops without RST"
+    );
+    assert_eq!(pump.join().unwrap(), "peer_gone");
+    dialer.stop();
+}
+
+type SharedTcpWriter = Arc<Mutex<Option<TcpStream>>>;
+type SharedTcpWriters = Arc<Mutex<Vec<SharedTcpWriter>>>;
+
+fn rst_close_tcp(sock: TcpStream) {
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    // SAFETY: valid SO_LINGER struct on an open socket fd.
+    unsafe {
+        libc::setsockopt(
+            std::os::fd::AsRawFd::as_raw_fd(&sock),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            (&raw const linger).cast(),
+            std::mem::size_of::<libc::linger>() as libc::socklen_t,
+        );
+    }
+    drop(sock);
+}
+
+struct HalfOpenProxy {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    half_open: Arc<AtomicBool>,
+    peer_sockets: Arc<Mutex<Vec<TcpStream>>>,
+    client_writers: SharedTcpWriters,
+    threads: Vec<thread::JoinHandle<()>>,
+}
+
+impl HalfOpenProxy {
+    fn start(target: SocketAddr) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let half_open = Arc::new(AtomicBool::new(false));
+        let peer_sockets: Arc<Mutex<Vec<TcpStream>>> = Arc::default();
+        let client_writers: SharedTcpWriters = Arc::default();
+
+        let stop_cl = Arc::clone(&stop);
+        let ho_cl = Arc::clone(&half_open);
+        let ps_cl = Arc::clone(&peer_sockets);
+        let cw_cl = Arc::clone(&client_writers);
+        let accept_t = thread::spawn(move || {
+            let mut inner = Vec::new();
+            while !stop_cl.load(Ordering::SeqCst) {
+                let mut pfd = libc::pollfd {
+                    fd: std::os::fd::AsRawFd::as_raw_fd(&listener),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: valid pollfd on open listener socket.
+                let rc = unsafe { libc::poll(&mut pfd, 1, 25) };
+                if rc <= 0 {
+                    continue;
+                }
+                let Ok((client, _)) = listener.accept() else {
+                    continue;
+                };
+                if ho_cl.load(Ordering::SeqCst) {
+                    drop(client);
+                    continue;
+                }
+                let Ok(server) = TcpStream::connect(target) else {
+                    continue;
+                };
+                let _ = client.set_nodelay(true);
+                let _ = server.set_nodelay(true);
+                if let Ok(s_clone) = server.try_clone() {
+                    ps_cl.lock().unwrap().push(s_clone);
+                }
+                let (mut c_rd, c_wr_raw) = (client.try_clone().unwrap(), client);
+                let c_wr = Arc::new(Mutex::new(Some(c_wr_raw)));
+                cw_cl.lock().unwrap().push(Arc::clone(&c_wr));
+                let (mut s_rd, mut s_wr) = (server.try_clone().unwrap(), server);
+                let ho1 = Arc::clone(&ho_cl);
+                let ho2 = Arc::clone(&ho_cl);
+                let c_wr_rd = Arc::clone(&c_wr);
+                inner.push(thread::spawn(move || {
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match c_rd.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if ho1.load(Ordering::SeqCst) {
+                                    c_wr_rd.lock().unwrap().take();
+                                    rst_close_tcp(c_rd);
+                                    break;
+                                }
+                                if s_wr.write_all(&buf[..n]).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let _ = s_wr.shutdown(Shutdown::Both);
+                }));
+                inner.push(thread::spawn(move || {
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        match s_rd.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if ho2.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                let mut guard = c_wr.lock().unwrap();
+                                let Some(ref mut wr) = *guard else { break };
+                                if wr.write_all(&buf[..n]).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !ho2.load(Ordering::SeqCst)
+                        && let Some(ref wr) = *c_wr.lock().unwrap()
+                    {
+                        let _ = wr.shutdown(Shutdown::Both);
+                    }
+                }));
+            }
+            for t in inner {
+                let _ = t.join();
+            }
+        });
+        Self {
+            addr,
+            stop,
+            half_open,
+            peer_sockets,
+            client_writers,
+            threads: vec![accept_t],
+        }
+    }
+
+    fn sever_half_open(&self) {
+        self.half_open.store(true, Ordering::SeqCst);
+        for cw in self.client_writers.lock().unwrap().iter() {
+            cw.lock().unwrap().take();
+        }
+        let peers = std::mem::take(&mut *self.peer_sockets.lock().unwrap());
+        for s in peers {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn restore(&self) {
+        self.half_open.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Drop for HalfOpenProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.sever_half_open();
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+struct LongLeaseBusd {
+    child: Option<Child>,
+    _stdin: Option<ChildStdin>,
+    leaf_addr: String,
+}
+
+impl LongLeaseBusd {
+    fn start(busd: &Path, dir: &Path, host: &str, listen: &str) -> Self {
+        let mut cmd = Command::new(busd);
+        cmd.arg("--dir")
+            .arg(dir)
+            .arg("--host")
+            .arg(host)
+            .arg("--lease-ms")
+            .arg("3600000")
+            .arg("--keep-alive")
+            .arg("1");
+        if !listen.is_empty() {
+            cmd.arg("--listen").arg(listen);
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawning long-lease agent-busd");
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        let mut line = String::new();
+        BufReader::new(stdout).read_line(&mut line).unwrap();
+        let ready: serde_json::Value = serde_json::from_str(&line).unwrap();
+        Self {
+            child: Some(child),
+            _stdin: stdin,
+            leaf_addr: ready["leaf_addr"].as_str().unwrap_or("").to_string(),
+        }
+    }
+}
+
+impl Drop for LongLeaseBusd {
+    fn drop(&mut self) {
+        self._stdin.take();
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+/// L8 + Round 2 E: `probe("wake")` and `probe("network")` tag armed per-host
+/// down reasons with a probe generation cleared via a FIFO session-thread
+/// barrier once the probe and flush complete, so:
+/// 1. A DELETE *after* a healthy probe returns must report `"host_offline"`
+///    (probe reasons never outlive their probe).
+/// 2. A DELETE *caused by* `probe("wake")` on a half-open link reports
+///    `"waking"` (even with a concurrent `probe("manual")`).
+/// 3. A DELETE *caused by* `probe("network")` on a half-open link reports
+///    `"network_changed"`.
+#[test]
+fn test_probe_wake_and_network_down_reasons() {
+    let Some(busd) = require_busd() else {
+        return;
+    };
+
+    let hub = BusHost::new("hub");
+    let leaf = BusHost::new("leaf");
+    hub.trust(leaf.id.public_bundle(""));
+    let _hub_d = LongLeaseBusd::start(&busd, hub.dir(), "hub", "127.0.0.1:0");
+    let hub_addr: SocketAddr = _hub_d.leaf_addr.parse().unwrap();
+    let proxy = HalfOpenProxy::start(hub_addr);
+    leaf.trust(hub.id.public_bundle(&format!("tls://{}", proxy.addr)));
+    let _leaf_d = LongLeaseBusd::start(&busd, leaf.dir(), "leaf", "");
+
+    let hub_conn = hub.connect();
+    let target = StreamTarget::start(
+        hub.connect(),
+        StreamTargetConfig::new("hub"),
+        FnResolver::new(|_, _| {
+            Ok(ResolvedService {
+                stream: spawn_echo_pair(),
+                on_close: None,
+            })
+        }),
+    )
+    .unwrap();
+    let mut hub_alive = hub_conn.declare_alive(&subject_alive("hub")).unwrap();
+    hub_conn.flush().unwrap();
+
+    let dialer = StreamDialer::start(
+        "leaf",
+        Some(leaf.dir().to_path_buf()),
+        leaf.connect(),
+        leaf.connect(),
+    )
+    .unwrap();
+    let links = dialer.subscribe_links();
+    wait_link_event(
+        &links,
+        |e| matches!(e, LinkFeedEvent::Link { host, up: true, .. } if host == "hub"),
+        "hub initially up through HalfOpenProxy",
     );
 
     // Invalid probe reason returns `bad_request`.
     let bad = dialer.tracker().probe("bogus").err().unwrap();
     assert_eq!(bad.code, StreamErrorCode::BadRequest);
 
-    // 1. Pending probe reason armed while host is `alive`-only must be CLEARED
-    //    when host transitions to `up` (`serves/stream`), so a subsequent
-    //    non-probe DELETE reports `"host_offline"` (not `"waking"`).
-    assert!(dialer.tracker().wait_host_alive("hub", true, TIMEOUT));
+    // 1. Healthy `probe("wake")` returns and its FIFO barrier clears the
+    //    generation: a subsequent unrelated `alive` DELETE must report
+    //    `"host_offline"` (never a stale `"waking"`).
     dialer.tracker().probe("wake").unwrap();
-    target.declare_serves_stream().unwrap();
-    wait_link_event(
-        &links,
-        |e| matches!(e, LinkFeedEvent::Link { host, up: true, .. } if host == "hub"),
-        "hub up clears prior pending probe reason",
-    );
     hub_alive.undeclare().unwrap();
-    pair.hub_conn.flush().unwrap();
+    hub_conn.flush().unwrap();
     let ev = wait_link_event(
         &links,
         |e| matches!(e, LinkFeedEvent::Link { host, up: false, .. } if host == "hub"),
-        "hub down after cleared probe reason",
+        "hub down after healthy probe returned must be host_offline",
     );
     assert!(
         matches!(&ev, LinkFeedEvent::Link { reason: Some(r), .. } if r == "host_offline"),
-        "expected host_offline after up cleared pending probe reason, got {ev:?}"
+        "probe reason must not outlive probe; got {ev:?}"
     );
 
-    // 2. `probe("wake")` + concurrent `probe("manual")`: manual probe must NOT
-    //    clear `"waking"`, and hub's next DELETE reports `"waking"`.
-    let mut hub_alive = pair.hub_conn.declare_alive(&subject_alive("hub")).unwrap();
-    pair.hub_conn.flush().unwrap();
+    // Bring hub back up before severing the proxy half-open.
+    let _hub_alive = hub_conn.declare_alive(&subject_alive("hub")).unwrap();
+    hub_conn.flush().unwrap();
     wait_link_event(
         &links,
         |e| matches!(e, LinkFeedEvent::Link { host, up: true, .. } if host == "hub"),
-        "hub back up before wake probe",
+        "hub back up before wake half-open test",
     );
+
+    // 2. Sever proxy half-open; `probe("wake")` (with concurrent `probe("manual")`)
+    //    causes the link drop and DELETE -> must report `"waking"`.
+    proxy.sever_half_open();
     let t_wake = Arc::clone(dialer.tracker());
     let t_manual = Arc::clone(dialer.tracker());
     let h_wake = thread::spawn(move || t_wake.probe("wake").unwrap());
@@ -1434,59 +1847,40 @@ fn test_probe_wake_and_network_down_reasons() {
     h_wake.join().unwrap();
     h_manual.join().unwrap();
 
-    hub_alive.undeclare().unwrap();
-    pair.hub_conn.flush().unwrap();
     let ev = wait_link_event(
         &links,
         |e| matches!(e, LinkFeedEvent::Link { host, up: false, .. } if host == "hub"),
-        "hub down with waking reason",
+        "hub down caused by wake probe on half-open link",
     );
     assert!(
         matches!(&ev, LinkFeedEvent::Link { reason: Some(r), .. } if r == "waking"),
-        "expected waking down reason, got {ev:?}"
+        "expected waking down reason on probe-caused DELETE, got {ev:?}"
     );
 
-    // 3. `probe("network")` -> hub's next DELETE reports `"network_changed"`.
-    let mut hub_alive = pair.hub_conn.declare_alive(&subject_alive("hub")).unwrap();
-    pair.hub_conn.flush().unwrap();
+    // 3. Restore proxy, wake connect-retry backoff via manual probe so link
+    //    recovers, sever half-open again, and run `probe("network")` -> must
+    //    report `"network_changed"`.
+    proxy.restore();
+    dialer.tracker().probe("manual").unwrap();
     wait_link_event(
         &links,
         |e| matches!(e, LinkFeedEvent::Link { host, up: true, .. } if host == "hub"),
-        "hub back up before network probe",
+        "hub recovered after proxy restore",
     );
+
+    proxy.sever_half_open();
     dialer.tracker().probe("network").unwrap();
-    hub_alive.undeclare().unwrap();
-    pair.hub_conn.flush().unwrap();
     let ev = wait_link_event(
         &links,
         |e| matches!(e, LinkFeedEvent::Link { host, up: false, .. } if host == "hub"),
-        "hub down with network_changed reason",
+        "hub down caused by network probe on half-open link",
     );
     assert!(
         matches!(&ev, LinkFeedEvent::Link { reason: Some(r), .. } if r == "network_changed"),
-        "expected network_changed down reason, got {ev:?}"
-    );
-
-    // 4. Subsequent up + non-probe DELETE must report `"host_offline"` (consumed).
-    let mut hub_alive = pair.hub_conn.declare_alive(&subject_alive("hub")).unwrap();
-    pair.hub_conn.flush().unwrap();
-    wait_link_event(
-        &links,
-        |e| matches!(e, LinkFeedEvent::Link { host, up: true, .. } if host == "hub"),
-        "hub up after network_changed",
-    );
-    hub_alive.undeclare().unwrap();
-    pair.hub_conn.flush().unwrap();
-    let ev = wait_link_event(
-        &links,
-        |e| matches!(e, LinkFeedEvent::Link { host, up: false, .. } if host == "hub"),
-        "hub down with consumed host_offline",
-    );
-    assert!(
-        matches!(&ev, LinkFeedEvent::Link { reason: Some(r), .. } if r == "host_offline"),
-        "expected host_offline after prior reason consumed, got {ev:?}"
+        "expected network_changed down reason on probe-caused DELETE, got {ev:?}"
     );
 
     dialer.stop();
     target.stop();
+    hub_conn.close();
 }

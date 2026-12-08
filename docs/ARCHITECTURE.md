@@ -3338,10 +3338,15 @@ over the dialed Unix socket.
     `alive_now` queries), with monotonic per-host `ver`. The bus's own host is never
     reported in `watch_links`; a remote host reports `up: true` only when both `alive`
     and `serves/stream` are live. Dropping `serves/stream` while `alive` is still held
-    reports `reason: "not_ready"`, while `probe("wake" | "network")` arms a per-host
-    down reason (`"waking"` / `"network_changed"`) consumed by that host's next DELETE
-    or cleared on its next `up`. If a liveliness subscription drops events, active
-    streams abort fail-closed and `watch_links` re-subscribes to resnapshot.
+    reports `reason: "not_ready"`, and when `alive` subsequently drops it emits an
+    updated `up: false` event (`reason: "host_offline"` or the active probe reason)
+    with a bumped `ver`. `probe("wake" | "network")` tags per-host armed down reasons
+    (`"waking"` / `"network_changed"`) with a probe generation and clears that
+    generation's unconsumed reasons through a FIFO barrier on the session thread once
+    `probe` + `alive` flush complete, so a probe reason never outlives its probe and
+    concurrent probes never clear each other's reasons. If a liveliness subscription
+    drops events, active streams abort fail-closed and `watch_links` re-subscribes to
+    resnapshot.
   - `{"op":"probe","reason":"wake|network|manual"}\n` → forwards to local
     `rmux/<own_host>/local/probe` (`LOCAL_PROBE`) and answers `{"ok":true}\n`.
 - **Subjects, verified caller ACLs, and readiness (B1 / B5 / B6):**
@@ -3378,20 +3383,25 @@ over the dialed Unix socket.
     - `0x01 DATA`: `[tag:1][seq:8 BE][payload:1..=32768]` (`STREAM_CHUNK_MAX` = 32 KiB,
       so each frame fits inside a single 64 KiB Zenoh transport batch)
     - `0x02 WIN`: `[tag:1][acked_total:8 BE]` (cumulative bytes drained to the local
-      socket, `acked_total >= 1`; lost `WIN` frames heal on the next `WIN`, duplicates
-      are harmless, and credit is `acked_total + window - sent_total`)
+      socket, `acked_total >= 1`; credit is `acked_total + window - sent_total`)
     - `0x03 FIN`: `[tag:1]` (clean directional EOF)
     - `0x04 RST`: `[tag:1]` (abortive fail-closed teardown, best-effort; peer exits
       immediately with local EOF without promising drain)
   - Per-stream initial credit window is `STREAM_WINDOW` (256 KiB); a receiver sends
-    cumulative `WIN` once at least `STREAM_WIN_THRESHOLD` (`STREAM_WINDOW / 4`, 64 KiB)
-    additional bytes have been drained to its local Unix socket (so with 32 KiB chunks,
-    at least two more `WIN` frames still fire inside the same 256 KiB window even after
-    chunk-boundary overshoot, guaranteeing recovery from a lost `WIN`). `seq` starts at 1 and increments by 1 per
-    `DATA` frame; any `seq` gap, duplicate, malformed frame, `DATA` after `FIN`, or
+    cumulative `WIN` whenever at least `STREAM_WIN_THRESHOLD` (`STREAM_WINDOW / 4`,
+    64 KiB) additional bytes have been drained to its local Unix socket, and also when
+    its local write buffer drains to empty with unacked bytes remaining. `WIN` is
+    cumulative: duplicates and stale values are harmless, and a lost `WIN` is recovered
+    by any later `WIN`. At the default window, one or two consecutive losses always
+    recover. Delivery relies on Zenoh reliable/`Block`, where a loss implies transport
+    teardown, which closes the stream. `seq` starts at 1 and increments by 1 per `DATA`
+    frame; any `seq` gap, duplicate, malformed frame, `DATA` after `FIN`, or
     window/credit overflow fails closed immediately and sends best-effort `RST` so the
     far end sees immediate local EOF rather than hanging (covering in-flight mid-stream
-    Zenoh reroutes, B4).
+    Zenoh reroutes, B4). If the peer's inbound subscriber disappears (`PubMatch` peer
+    gone) without `FIN` or `RST` (e.g. `StreamTarget::stop()` with a lost `RST`), the
+    pump fails closed with local EOF after a brief drain grace (`200 ms`) so a lost
+    `RST` never hangs the caller.
   - All stream frames (`DATA`, `WIN`, `FIN`, `RST`) are published at Zenoh
     `Priority::DataLow` (`STREAM_PRIORITY`), strictly below the default `Priority::Data`
     used by `alive`, RPCs, and pub/sub events. `DataLow` orders egress queues behind
@@ -3401,11 +3411,27 @@ over the dialed Unix socket.
     transient congestion. Zenoh's `put()` executes synchronously and cannot be aborted
     mid-call; on a congested or very slow link (where a 32 KiB batch cannot drain within
     `wait_before_close`, 5 s default), a blocked `put()` is bounded by `wait_before_close`.
-    Shutdown aborts all active pumps concurrently, so total stop wait is bounded by one
-    `wait_before_close`.
-- **Exact EOF semantics (B3):**
+    Shutdown aborts all active pumps concurrently; epilogue `RST` is skipped when the
+    previous `put()` failed, and if an in-flight `put()` drains just before an epilogue
+    `RST` hits congestion, total stop wait is bounded at worst by 2× `wait_before_close`.
+    In Zenoh 1.10.2, a `CongestionControl::Block` `put()` that times out closes the
+    entire transport to that peer, dropping every stream, RPC, and liveliness token on
+    that link.
+- **Exact EOF semantics and portable close inference (B3):**
   - Clean directional half-close (`shutdown(SHUT_WR)`) drains all queued bytes, sends
     `FIN`, and keeps the reverse direction open so the remote reply still arrives.
+  - **Portable close inference (Linux + macOS):** full peer close is never inferred from
+    `POLLHUP` / `EV_EOF` alone (which XNU also raises on `shutdown(SHUT_WR)`). Instead,
+    full close is inferred from a write-side-closed check (`EPIPE` / `ECONNRESET` on a
+    non-blocking 0-byte `send()` or regular write, plus a 0-timeout `EVFILT_WRITE`
+    `EV_EOF` kqueue fallback probe on macOS, guarded by `!local_wr_shutdown`). On macOS,
+    `LocalWaiter` uses `kqueue` with `EVFILT_READ | EV_CLEAR` and `EVFILT_WRITE | EV_CLEAR`
+    so full peer close is detected immediately at zero credit without spinning (disabling
+    `EVFILT_WRITE` once we call `shutdown(SHUT_WR)`, and disabling both filters once full
+    close is latched); if `setsockopt(SO_NOSIGPIPE)` returns `EINVAL` / `ENOTCONN` /
+    `EPIPE` because the local peer already closed before the pump started, the pump
+    latches `local_wr_shutdown` and `local_peer_closed` immediately and drains any unread
+    final bytes to EOF + `FIN`.
   - **Abortive viewer full close:** a caller/viewer closing `stream.sock` completely
     (or dying via `SIGKILL`) is abortive — the pump exits immediately (even at zero
     credit), sends best-effort `RST` if `FIN` was not already sent, and undeclares
@@ -3413,10 +3439,17 @@ over the dialed Unix socket.
     A viewer's final bytes before full `close()` are NOT guaranteed to be delivered;
     any client needing guaranteed delivery of its last bytes before exit MUST half-close
     with `shutdown(SHUT_WR)` first and read until EOF.
-  - On the target side, when the local service closes with buffered bytes remaining
-    while backpressured at zero credit, the target pump stops polling the local socket
-    (avoiding `POLLHUP` spin) until `WIN` arrives (delivering the remaining bytes and
-    `FIN`) or the caller aborts.
+  - *Known limit:* once the pump has shut the local viewer's write side
+    (`shutdown(SHUT_WR)` after receiving remote `FIN`), a subsequent full close by the
+    viewer while backpressured at zero credit is not detected until a `WIN` arrives (only
+    hangs if the remote service has also stopped reading).
+  - On the target side, when the local service closes (`EPIPE`/`ECONNRESET` on write or
+    peer-close probe), the pump drops any unsendable inbound bytes (preserving
+    `note_written` accounting), latches `local_wr_shutdown` and `local_peer_closed`,
+    continues draining all unread service bytes (such as `ERROR restart`) to EOF + `FIN`
+    without sending `RST`, and stops polling the local socket while backpressured at zero
+    credit (`fd: -1` on Linux `poll`, `EV_DISABLE` on macOS `kqueue`) until `WIN` arrives
+    or the caller aborts.
   - Peer crash or clean bus exit fires `rmux/<host>/alive` `DELETE` and aborts every
     stream for that host immediately.
   - Silent network drop (blackholed link with no TCP FIN/RST) is bounded by the Zenoh
