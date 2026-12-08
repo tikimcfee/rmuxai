@@ -1885,6 +1885,75 @@ fn test_rpc_falls_back_to_the_legacy_key_once() {
     assert!(start.elapsed() < Duration::from_secs(1));
 }
 
+// A host that has answered on its verified key never falls back to the legacy
+// key again, even from a new connection (a local bus reconnect): with its
+// verified queryable missing for a moment, as while a link comes back, the call
+// is unanswered rather than sent to the legacy key, where it would be served as
+// an unverified caller.
+#[test]
+fn test_rpc_verified_host_never_falls_back_to_the_legacy_key() {
+    let Some(bus) = TestBus::start() else {
+        return;
+    };
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let answer = |seen: Arc<std::sync::Mutex<Vec<String>>>| {
+        move |m: agent_bus::Msg| {
+            seen.lock().unwrap().push(m.subject.clone());
+            let data = serde_json::value::to_raw_value(&StatusResponse {
+                status: "idle".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+            let resp = RPCResponse {
+                error: String::new(),
+                data: Some(data),
+            };
+            let _ = m.respond(serde_json::to_vec(&resp).unwrap());
+        }
+    };
+    let verified = bus
+        .conn
+        .serve(
+            &subject_rpc_from("flip", "*", "*"),
+            answer(Arc::clone(&seen)),
+        )
+        .unwrap();
+    let _legacy = bus
+        .conn
+        .serve(&subject_rpc("flip", "*"), answer(Arc::clone(&seen)))
+        .unwrap();
+    bus.conn.flush().unwrap();
+
+    let client = RpcClient::new(bus.connect_another(), Duration::ZERO);
+    let ctx = Context::background();
+    let st = client.status(&ctx, &AgentRef::new("w", "flip")).unwrap();
+    assert_eq!(st.status, "idle");
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(seen[0].starts_with("rmux/flip/rpc/status/"), "{seen:?}");
+    }
+
+    // The verified queryable goes away; the legacy one still answers.
+    drop(verified);
+    bus.conn.flush().unwrap();
+    seen.lock().unwrap().clear();
+
+    let err = client
+        .status(&ctx, &AgentRef::new("w", "flip"))
+        .unwrap_err();
+    assert!(is_no_responders(&err), "{err:#}");
+    // A new connection to the same bus (a reconnect) remembers it too.
+    let again = RpcClient::new(bus.connect_another(), Duration::ZERO);
+    let err = again.status(&ctx, &AgentRef::new("w", "flip")).unwrap_err();
+    assert!(is_no_responders(&err), "{err:#}");
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "the legacy key was asked: {:?}",
+        seen.lock().unwrap()
+    );
+}
+
 // Generic (ns, terminal) screen and input open, viewer id forwarding, screen list/view,
 // InputItem.mouse wire round-trip, validation refusals, raised caps, and older-host refusal shape.
 #[test]
