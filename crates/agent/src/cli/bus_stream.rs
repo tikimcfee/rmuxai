@@ -566,7 +566,10 @@ fn run_stream_server(
         .ok();
 
     // 2. Accept loop on `stream.sock` (event-driven poll(2), zero timers).
+    // Hold one spare fd (`/dev/null`) for the EMFILE/ENFILE reserve-fd trick
+    // when no active `stream.sock` connection exists to wake a paused accept.
     let conn_state = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let mut reserve_fd = std::fs::File::open("/dev/null").ok();
     let mut accept_paused = false;
     let mut logged_emfile = false;
     let mut fds = [
@@ -607,6 +610,9 @@ fn run_stream_server(
                 match listener.accept() {
                     Ok((sock, _)) => {
                         logged_emfile = false;
+                        if reserve_fd.is_none() {
+                            reserve_fd = std::fs::File::open("/dev/null").ok();
+                        }
                         if agent_termd::verify_peer_creds(&sock).is_err() {
                             continue;
                         }
@@ -622,16 +628,35 @@ fn run_stream_server(
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
-                        // Stop polling the listener until an active stream or
-                        // watcher closes and writes to `accept_wake_wr`.
                         if !logged_emfile {
                             logged_emfile = true;
-                            eprintln!(
-                                "agent bus: stream.sock accept paused ({e}); waiting for an active stream or watcher to close"
-                            );
+                            eprintln!("agent bus: stream.sock accept hit fd limit ({e})");
                         }
-                        accept_paused = true;
-                        fds[0].fd = -1;
+                        let active = *conn_state.0.lock().unwrap();
+                        if active > 0 {
+                            // Pause accepting until an active stream or watcher
+                            // closes and writes to `accept_wake_wr`.
+                            accept_paused = true;
+                            fds[0].fd = -1;
+                        } else if let Some(spare) = reserve_fd.take() {
+                            // No active `stream.sock` connections exist to wake a
+                            // pause: drop the spare fd, accept + reject with an
+                            // error line, close, and reopen the spare fd.
+                            drop(spare);
+                            if let Ok((sock, _)) = listener.accept() {
+                                if agent_termd::verify_peer_creds(&sock).is_ok()
+                                    && configure_nosigpipe(&sock).is_ok()
+                                {
+                                    let _ = send_nosigpipe(
+                                        &sock,
+                                        br#"{"ok":false,"code":"too_many","message":"too many open files on bus stream server"}"#,
+                                    );
+                                    let _ = send_nosigpipe(&sock, b"\n");
+                                }
+                                drop(sock);
+                            }
+                            reserve_fd = std::fs::File::open("/dev/null").ok();
+                        }
                         break;
                     }
                     Err(_) => break,
@@ -640,6 +665,7 @@ fn run_stream_server(
         }
     }
 
+    drop(reserve_fd);
     drop(listener);
     drop(accept_wake_rd);
 
@@ -1681,12 +1707,15 @@ mod tests {
         assert_eq!(hub_srv.counts().incoming, 1);
         assert_eq!(leaf_srv.counts().outgoing, 1);
 
+        // Set read timeout BEFORE SIGKILL (macOS returns EINVAL on SO_RCVTIMEO
+        // once the peer has closed the Unix socket).
+        svc_sock.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+
         // SIGKILL the client process!
         child.kill().unwrap();
         let _ = child.wait();
 
         // Target service socket must receive EOF immediately!
-        svc_sock.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
         let mut eof_buf = [0u8; 16];
         assert_eq!(
             svc_sock.read(&mut eof_buf).unwrap(),

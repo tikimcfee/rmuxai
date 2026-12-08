@@ -334,9 +334,11 @@ pub const STREAM_CHUNK_MAX: usize = 32 * 1024;
 /// Credit window per direction (256 KiB, 8 max-size chunks in flight).
 pub const STREAM_WINDOW: u32 = 256 * 1024;
 /// Bytes written locally before replenishing credit with a cumulative `WIN`
-/// frame (quarter window = 64 KiB, so with 32 KiB max chunks at least two
-/// subsequent `WIN`s still fire within a 256 KiB window even after worst-case
-/// chunk-boundary overshoot, guaranteeing recovery from a lost `WIN`).
+/// frame (quarter window = 64 KiB). `WIN` is cumulative: duplicates and stale
+/// values are harmless, and a lost `WIN` is recovered by any later `WIN`. At
+/// the default window, one or two consecutive losses always recover. Delivery
+/// relies on Zenoh reliable/Block, where a loss implies transport teardown,
+/// which closes the stream.
 pub const STREAM_WIN_THRESHOLD: u32 = STREAM_WINDOW / 4;
 /// Maximum simultaneous incoming streams served by one host.
 pub const MAX_STREAMS_PER_HOST: usize = 64;
