@@ -812,6 +812,13 @@ impl Relay {
         self.inner.reap_ctrl.0.lock().unwrap().sweeps
     }
 
+    /// Wakes `screen-reaper` immediately so tests can drive a sweep after
+    /// [`Relay::backdate_last_pull`] without waiting on wall-clock timers.
+    #[cfg(feature = "testing")]
+    pub fn wake_reaper(&self) {
+        self.inner.notify_reaper();
+    }
+
     /// Installs a callback invoked immediately before `Sub::pull` enters
     /// `poll_readable`, so tests can synchronize on a pull truly waiting.
     #[cfg(feature = "testing")]

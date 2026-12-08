@@ -51,18 +51,33 @@ mod imp {
 
     impl ParentWatch {
         pub fn start(parent_pid: i32) -> io::Result<ParentWatchStart> {
+            Self::start_with(parent_pid, Self::watch_pid_raw)
+        }
+
+        pub(super) fn start_with<F>(parent_pid: i32, open: F) -> io::Result<ParentWatchStart>
+        where
+            F: FnOnce(i32) -> io::Result<Option<Self>>,
+        {
             if parent_pid <= 1 {
                 return Ok(ParentWatchStart::NotNeeded);
             }
-            let Some(watch) = Self::watch_pid_raw(parent_pid)? else {
-                return Ok(ParentWatchStart::AlreadyGone);
-            };
-            // Re-check getppid() AFTER pidfd_open so a parent that became a
-            // zombie or whose PID was recycled before pidfd_open is caught.
-            if parent_gone(parent_pid) {
-                return Ok(ParentWatchStart::AlreadyGone);
+            match open(parent_pid) {
+                Ok(Some(watch)) => {
+                    // Re-check getppid() AFTER pidfd_open so a parent that became a
+                    // zombie or whose PID was recycled before pidfd_open is caught.
+                    if parent_gone(parent_pid) {
+                        return Ok(ParentWatchStart::AlreadyGone);
+                    }
+                    Ok(ParentWatchStart::Watching(watch))
+                }
+                Ok(None) => Ok(ParentWatchStart::AlreadyGone),
+                Err(err) => {
+                    if parent_gone(parent_pid) {
+                        return Ok(ParentWatchStart::AlreadyGone);
+                    }
+                    Err(err)
+                }
             }
-            Ok(ParentWatchStart::Watching(watch))
         }
 
         pub(super) fn watch_pid_raw(pid: i32) -> io::Result<Option<Self>> {
@@ -100,10 +115,15 @@ mod imp {
                         guard.clear_ready();
                     }
                     Err(e) => {
-                        tracing::warn!(error = %e, "pidfd parent watch readiness failed");
                         if parent_gone(self.parent_pid) {
                             return;
                         }
+                        tracing::error!(
+                            parent_pid = self.parent_pid,
+                            errno = ?e.raw_os_error(),
+                            error = %e,
+                            "pidfd parent watch readiness failed; parent-exit watch lost"
+                        );
                         std::future::pending::<()>().await;
                     }
                 }
@@ -149,6 +169,7 @@ mod imp {
     const STOP_USER_IDENT: usize = 1;
 
     pub struct ParentWatch {
+        parent_pid: i32,
         kq: Arc<OwnedFd>,
         exited_rx: Option<oneshot::Receiver<()>>,
         thread: Option<JoinHandle<()>>,
@@ -156,18 +177,32 @@ mod imp {
 
     impl ParentWatch {
         pub fn start(parent_pid: i32) -> io::Result<ParentWatchStart> {
+            Self::start_with(parent_pid, open_kqueue_for_pid)
+        }
+
+        pub(super) fn start_with<F>(parent_pid: i32, open: F) -> io::Result<ParentWatchStart>
+        where
+            F: FnOnce(i32) -> io::Result<Option<OwnedFd>>,
+        {
             if parent_pid <= 1 {
                 return Ok(ParentWatchStart::NotNeeded);
             }
-            let Some(kq) = open_kqueue_for_pid(parent_pid)? else {
-                return Ok(ParentWatchStart::AlreadyGone);
+            let kq = match open(parent_pid) {
+                Ok(Some(kq)) => kq,
+                Ok(None) => return Ok(ParentWatchStart::AlreadyGone),
+                Err(err) => {
+                    if parent_gone(parent_pid) {
+                        return Ok(ParentWatchStart::AlreadyGone);
+                    }
+                    return Err(err);
+                }
             };
             // Re-check getppid() AFTER registering EVFILT_PROC so a parent that
             // became a zombie or whose PID was recycled before kevent is caught.
             if parent_gone(parent_pid) {
                 return Ok(ParentWatchStart::AlreadyGone);
             }
-            Self::spawn_waiter(kq).map(ParentWatchStart::Watching)
+            Self::spawn_waiter(parent_pid, kq).map(ParentWatchStart::Watching)
         }
 
         #[cfg(test)]
@@ -175,10 +210,10 @@ mod imp {
             let Some(kq) = open_kqueue_for_pid(pid)? else {
                 return Ok(None);
             };
-            Self::spawn_waiter(kq).map(Some)
+            Self::spawn_waiter(pid, kq).map(Some)
         }
 
-        fn spawn_waiter(kq: OwnedFd) -> io::Result<Self> {
+        fn spawn_waiter(parent_pid: i32, kq: OwnedFd) -> io::Result<Self> {
             let kq = Arc::new(kq);
             let kq_bg = Arc::clone(&kq);
             let (exited_tx, exited_rx) = oneshot::channel::<()>();
@@ -204,7 +239,12 @@ mod imp {
                             if err.raw_os_error() == Some(libc::EINTR) {
                                 continue;
                             }
-                            tracing::warn!(error = %err, "kqueue parent watch failed");
+                            tracing::error!(
+                                parent_pid,
+                                errno = ?err.raw_os_error(),
+                                error = %err,
+                                "kqueue parent watch failed; parent-exit watch lost"
+                            );
                             break;
                         }
                         if rc > 0 {
@@ -219,13 +259,14 @@ mod imp {
                     }
                 })?;
             Ok(Self {
+                parent_pid,
                 kq,
                 exited_rx: Some(exited_rx),
                 thread: Some(thread),
             })
         }
 
-        fn signal_stop(&self) {
+        fn signal_stop(&self) -> io::Result<()> {
             let trigger = libc::kevent {
                 ident: STOP_USER_IDENT,
                 filter: libc::EVFILT_USER,
@@ -238,17 +279,27 @@ mod imp {
                 tv_sec: 0,
                 tv_nsec: 0,
             };
-            // SAFETY: `self.kq` is a valid kqueue fd; kevent(2) is thread-safe for
-            // triggering a registered `EVFILT_USER` filter.
-            unsafe {
-                let _ = libc::kevent(
-                    self.kq.as_raw_fd(),
-                    &trigger,
-                    1,
-                    std::ptr::null_mut(),
-                    0,
-                    &zero,
-                );
+            loop {
+                // SAFETY: `self.kq` is a valid kqueue fd; kevent(2) is thread-safe for
+                // triggering a registered `EVFILT_USER` filter.
+                let rc = unsafe {
+                    libc::kevent(
+                        self.kq.as_raw_fd(),
+                        &trigger,
+                        1,
+                        std::ptr::null_mut(),
+                        0,
+                        &zero,
+                    )
+                };
+                if rc >= 0 {
+                    return Ok(());
+                }
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(err);
             }
         }
 
@@ -260,27 +311,54 @@ mod imp {
                 if res.is_ok() {
                     return;
                 }
+                if parent_gone(self.parent_pid) {
+                    return;
+                }
+                tracing::error!(
+                    parent_pid = self.parent_pid,
+                    "kqueue parent watch ended without exit event; parent-exit watch lost"
+                );
             }
             std::future::pending::<()>().await;
         }
 
         pub async fn stop(mut self) {
-            self.signal_stop();
-            if let Some(handle) = self.thread.take() {
-                let _ = tokio::task::spawn_blocking(move || {
-                    let _ = handle.join();
-                })
-                .await;
+            let Some(handle) = self.thread.take() else {
+                return;
+            };
+            if let Err(err) = self.signal_stop() {
+                tracing::warn!(
+                    parent_pid = self.parent_pid,
+                    errno = ?err.raw_os_error(),
+                    error = %err,
+                    "kqueue parent watch stop trigger failed; detaching watcher thread"
+                );
+                drop(handle);
+                return;
             }
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = handle.join();
+            })
+            .await;
         }
     }
 
     impl Drop for ParentWatch {
         fn drop(&mut self) {
-            self.signal_stop();
-            if let Some(handle) = self.thread.take() {
-                let _ = handle.join();
+            let Some(handle) = self.thread.take() else {
+                return;
+            };
+            if let Err(err) = self.signal_stop() {
+                tracing::warn!(
+                    parent_pid = self.parent_pid,
+                    errno = ?err.raw_os_error(),
+                    error = %err,
+                    "kqueue parent watch stop trigger failed; detaching watcher thread"
+                );
+                drop(handle);
+                return;
             }
+            let _ = handle.join();
         }
     }
 
@@ -352,11 +430,7 @@ mod imp {
             if parent_gone(parent_pid) {
                 return Ok(ParentWatchStart::AlreadyGone);
             }
-            tracing::warn!(
-                parent_pid,
-                "kernel parent-exit watch unsupported on this OS; continuing without it"
-            );
-            Ok(ParentWatchStart::NotNeeded)
+            Err(io::Error::from_raw_os_error(libc::ENOSYS))
         }
 
         pub async fn wait(&mut self) {
@@ -440,5 +514,35 @@ mod tests {
                 .expect("open reaped")
                 .is_none()
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn start_with_checks_parent_gone_on_non_esrch_error_and_surfaces_live_parent_error() {
+        // When open fails with ENOSYS on a mismatched PID (already reparented),
+        // start_with still reports AlreadyGone.
+        let self_pid = std::process::id() as i32;
+        if self_pid > 1 {
+            assert!(matches!(
+                ParentWatch::start_with(self_pid, |_| Err(std::io::Error::from_raw_os_error(
+                    libc::ENOSYS
+                )))
+                .unwrap(),
+                ParentWatchStart::AlreadyGone
+            ));
+        }
+        // When open fails with ENOSYS on our actual live parent, start_with
+        // surfaces the error so the caller can warn and fall back without
+        // aborting startup.
+        let ppid = current_ppid();
+        if ppid > 1 {
+            let err = match ParentWatch::start_with(ppid, |_| {
+                Err(std::io::Error::from_raw_os_error(libc::ENOSYS))
+            }) {
+                Ok(_) => panic!("expected ENOSYS error for live parent"),
+                Err(e) => e,
+            };
+            assert_eq!(err.raw_os_error(), Some(libc::ENOSYS));
+        }
     }
 }

@@ -249,9 +249,12 @@ impl Context {
     /// whose drop unregisters `f` so repeated calls never leak callbacks.
     ///
     /// **Callback contract:** `f` runs synchronously on whichever thread
-    /// cancels or expires the context (outside `Context`'s internal lock).
+    /// cancels or expires the context — including a thread calling [`Context::is_done`],
+    /// [`Context::err`], [`Context::wait_done`], or [`Context::on_done`] itself
+    /// once a deadline has passed (always outside `Context`'s internal lock).
     /// Keep `f` strictly non-blocking — wake only (for example, signaling a
-    /// wake socket, condvar, or atomic).
+    /// wake socket, condvar, or atomic) — and never take any lock that a caller
+    /// of `is_done()`, `err()`, or `cancel()` might hold.
     pub fn on_done(&self, f: impl FnOnce() + Send + 'static) -> Option<DoneGuard> {
         let inner = self.inner.as_ref()?;
         let mut guard = inner.state.lock().unwrap();

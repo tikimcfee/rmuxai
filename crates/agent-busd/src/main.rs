@@ -342,19 +342,61 @@ async fn serve_router(
     let session = zenoh::open(zcfg)
         .await
         .map_err(|e| anyhow::anyhow!("opening bus router: {e}"))?;
+    // Track peer router transports event-driven using Zenoh's `unstable`
+    // connectivity listeners (pinned exact at =1.10.2):
+    // - Register `transport_events_listener(history=false)` FIRST for
+    //   `TransportEvent::Delete` (unicast routers). Zenoh 1.10.2 fires `Delete`
+    //   before `del_transport_unicast` removes the transport from
+    //   `manager.transports`, so `serve_open_session` trusts `Delete` directly.
+    // - Forward `LinkEvent::Put` (unicast non-unix links) from `link_listener`
+    //   (registered with `history=true`) instead of `TransportEvent::Put`. In
+    //   Zenoh 1.10.2, `RuntimeHandler::new_unicast` fires `TransportEvent::Put`
+    //   via `ConnectivityHandler` BEFORE `compute_region_of`/`get_bound` and
+    //   `set_callback`; on rejection, `set_callback` never runs, so no `Delete`
+    //   and no `LinkEvent::Put` ever fire. `LinkEvent::Put` only runs in
+    //   `notify_new_link_unicast` AFTER `guard.insert`, `add_link`, and
+    //   `set_callback` have all succeeded, and `serve_open_session` confirms
+    //   each `LinkPut` against `session.info().transports()` + `links()`
+    //   outside the Zenoh callback before inserting.
+    let (peer_tx, peer_rx) = mpsc::unbounded_channel::<PeerEvent>();
+    let transport_tx = peer_tx.clone();
+    let transport_listener = session
+        .info()
+        .transport_events_listener()
+        .history(false)
+        .callback(move |event: zenoh::session::TransportEvent| {
+            if event.kind() != SampleKind::Delete {
+                return;
+            }
+            let t = event.transport();
+            if t.is_multicast() || t.whatami() != WhatAmI::Router {
+                return;
+            }
+            let _ = transport_tx.send(PeerEvent::RouterDelete(*t.zid()));
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("declaring transport events listener: {e}"))?;
     // Track established TLS peer links (post-Zenoh handshake) so backoff resets
-    // strictly on transport establishment and never on link age. Uses Zenoh's
-    // `unstable` `link_events_listener` API (pinned exact at =1.10.2).
+    // strictly on transport establishment and never on link age, and forward
+    // unicast peer link puts for `busd.links` accounting.
     let link_listener = session
         .info()
         .link_events_listener()
         .history(true)
-        .callback(|event: zenoh::session::LinkEvent| {
-            if event.kind() != zenoh::sample::SampleKind::Put {
+        .callback(move |event: zenoh::session::LinkEvent| {
+            if event.kind() != SampleKind::Put {
                 return;
             }
             let link = event.link();
-            if link.src().protocol().as_str() != "tls" || link.dst().protocol().as_str() != "tls" {
+            let src_proto = link.src().protocol().as_str();
+            let dst_proto = link.dst().protocol().as_str();
+            if link.group().is_none()
+                && src_proto != "unixsock-stream"
+                && dst_proto != "unixsock-stream"
+            {
+                let _ = peer_tx.send(PeerEvent::LinkPut(*link.zid()));
+            }
+            if src_proto != "tls" || dst_proto != "tls" {
                 return;
             }
             let Ok(src) = link
@@ -379,27 +421,6 @@ async fn serve_router(
         })
         .await
         .map_err(|e| anyhow::anyhow!("declaring link events listener: {e}"))?;
-    // Track peer router transports event-driven (`history(false)` registered
-    // before the initial active-link snapshot in `serve_open_session`). Uses
-    // Zenoh's `unstable` `transport_events_listener` API (pinned exact =1.10.2).
-    // Zenoh 1.10.2 fires `TransportEvent::Delete` before removing the transport
-    // from `manager.transports`, so `serve_open_session` maintains the router
-    // ZID set directly from `Put`/`Delete` events rather than re-querying
-    // `routers_zid()` after a Delete.
-    let (transport_tx, transport_rx) = mpsc::unbounded_channel::<(SampleKind, ZenohId)>();
-    let transport_listener = session
-        .info()
-        .transport_events_listener()
-        .history(false)
-        .callback(move |event: zenoh::session::TransportEvent| {
-            let t = event.transport();
-            if t.is_multicast() || t.whatami() != WhatAmI::Router {
-                return;
-            }
-            let _ = transport_tx.send((event.kind(), *t.zid()));
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("declaring transport events listener: {e}"))?;
     // The router has bound bus.sock: it, and the files written next, are
     // this busd's, and the only ones it removes on exit.
     let mut owner = RuntimeOwner::now(&cli.dir, std::process::id() as i32);
@@ -412,7 +433,7 @@ async fn serve_router(
                 &session,
                 &leaf_addr,
                 peer_names,
-                transport_rx,
+                peer_rx,
                 &mut sigint,
                 &mut sigterm,
             )
@@ -449,6 +470,49 @@ async fn serve_router(
     result
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PeerEvent {
+    LinkPut(ZenohId),
+    RouterDelete(ZenohId),
+}
+
+enum ParentWatchMode {
+    Watching(parent::ParentWatch),
+    AlreadyGone,
+    None,
+}
+
+fn resolve_parent_watch(
+    start: std::io::Result<parent::ParentWatchStart>,
+    parent_pid: i32,
+    no_stdio: bool,
+) -> ParentWatchMode {
+    match start {
+        Ok(parent::ParentWatchStart::Watching(w)) => ParentWatchMode::Watching(w),
+        Ok(parent::ParentWatchStart::NotNeeded) => ParentWatchMode::None,
+        Ok(parent::ParentWatchStart::AlreadyGone) => ParentWatchMode::AlreadyGone,
+        Err(err) => {
+            let errno = err.raw_os_error();
+            if no_stdio {
+                tracing::warn!(
+                    parent_pid,
+                    ?errno,
+                    error = %err,
+                    "parent-exit watch unavailable and --no-stdio is set (no stdin pipe); continuing without a parent watch"
+                );
+            } else {
+                tracing::warn!(
+                    parent_pid,
+                    ?errno,
+                    error = %err,
+                    "parent-exit watch unavailable; falling back to stdin EOF"
+                );
+            }
+            ParentWatchMode::None
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn serve_open_session(
     cli: &CliArgs,
@@ -456,19 +520,20 @@ async fn serve_open_session(
     session: &zenoh::Session,
     leaf_addr: &str,
     peer_names: &[&str],
-    mut transport_rx: mpsc::UnboundedReceiver<(SampleKind, ZenohId)>,
+    mut peer_rx: mpsc::UnboundedReceiver<PeerEvent>,
     sigint: &mut tokio::signal::unix::Signal,
     sigterm: &mut tokio::signal::unix::Signal,
 ) -> anyhow::Result<()> {
-    let mut parent_watch = match parent::ParentWatch::start(parent_pid) {
-        Ok(parent::ParentWatchStart::Watching(w)) => Some(w),
-        Ok(parent::ParentWatchStart::NotNeeded) => None,
-        Ok(parent::ParentWatchStart::AlreadyGone) => {
+    let mut parent_watch = match resolve_parent_watch(
+        parent::ParentWatch::start(parent_pid),
+        parent_pid,
+        cli.no_stdio,
+    ) {
+        ParentWatchMode::Watching(w) => Some(w),
+        ParentWatchMode::None => None,
+        ParentWatchMode::AlreadyGone => {
             note_parent_exited();
             return Ok(());
-        }
-        Err(e) => {
-            return Err(anyhow::anyhow!("watching parent pid {parent_pid}: {e}"));
         }
     };
 
@@ -504,8 +569,8 @@ async fn serve_open_session(
         .map_err(|e| anyhow::anyhow!("recording bus URL: {e}"))?;
 
     let mut linked_set = seed_linked_routers(session).await;
-    while let Ok((kind, zid)) = transport_rx.try_recv() {
-        apply_transport_event(&mut linked_set, kind, zid);
+    while let Ok(ev) = peer_rx.try_recv() {
+        apply_peer_event(session, &mut linked_set, ev).await;
     }
     let mut last_linked = linked_set.len();
     write_links_file(&cli.dir, last_linked)
@@ -598,7 +663,7 @@ async fn serve_open_session(
         })
     };
 
-    let mut transport_open = true;
+    let mut peer_events_open = true;
     loop {
         tokio::select! {
             _ = sigint.recv() => break,
@@ -607,39 +672,28 @@ async fn serve_open_session(
                 note_parent_exited();
                 break;
             }
-            ev = transport_rx.recv(), if transport_open => {
+            ev = peer_rx.recv(), if peer_events_open => {
                 match ev {
-                    Some((kind, zid)) => {
-                        apply_transport_event(&mut linked_set, kind, zid);
-                        while let Ok((k, z)) = transport_rx.try_recv() {
-                            apply_transport_event(&mut linked_set, k, z);
+                    Some(first) => {
+                        apply_peer_event(session, &mut linked_set, first).await;
+                        while let Ok(extra) = peer_rx.try_recv() {
+                            apply_peer_event(session, &mut linked_set, extra).await;
                         }
-                        let n = linked_set.len();
-                        if n != last_linked {
-                            match write_links_file(&cli.dir, n) {
-                                Ok(()) => last_linked = n,
-                                Err(e) => tracing::warn!(error = %e, "writing busd.links failed"),
-                            }
-                        }
+                        update_links_file(&cli.dir, linked_set.len(), &mut last_linked);
                     }
                     None => {
-                        transport_open = false;
+                        peer_events_open = false;
                     }
                 }
             }
             ev = recv_stdin(&mut stdin_rx), if stdin_rx.is_some() => {
                 match ev {
                     StdinEvent::Links => {
-                        while let Ok((k, z)) = transport_rx.try_recv() {
-                            apply_transport_event(&mut linked_set, k, z);
+                        while let Ok(extra) = peer_rx.try_recv() {
+                            apply_peer_event(session, &mut linked_set, extra).await;
                         }
                         let n = linked_set.len();
-                        if n != last_linked {
-                            match write_links_file(&cli.dir, n) {
-                                Ok(()) => last_linked = n,
-                                Err(e) => tracing::warn!(error = %e, "writing busd.links failed"),
-                            }
-                        }
+                        update_links_file(&cli.dir, n, &mut last_linked);
                         if let Ok(mut line) = serde_json::to_vec(&LinksReply { linked: n }) {
                             line.push(b'\n');
                             let _ = write_stdout_line(&line);
@@ -690,12 +744,39 @@ async fn seed_linked_routers(session: &zenoh::Session) -> HashSet<ZenohId> {
     zids
 }
 
-fn apply_transport_event(linked: &mut HashSet<ZenohId>, kind: SampleKind, zid: ZenohId) {
-    match kind {
-        SampleKind::Put => {
-            linked.insert(zid);
+fn update_links_file(dir: &Path, count: usize, last_linked: &mut usize) {
+    if count != *last_linked {
+        match write_links_file(dir, count) {
+            Ok(()) => *last_linked = count,
+            Err(e) => tracing::warn!(
+                path = %dir.join(BUSD_LINKS_FILE).display(),
+                error = %e,
+                "writing busd.links failed"
+            ),
         }
-        SampleKind::Delete => {
+    }
+}
+
+async fn confirm_active_router(session: &zenoh::Session, zid: ZenohId) -> bool {
+    for t in session.info().transports().await {
+        if t.is_multicast() || t.whatami() != WhatAmI::Router || *t.zid() != zid {
+            continue;
+        }
+        if session.info().links().transport(t).await.next().is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+async fn apply_peer_event(session: &zenoh::Session, linked: &mut HashSet<ZenohId>, ev: PeerEvent) {
+    match ev {
+        PeerEvent::LinkPut(zid) => {
+            if !linked.contains(&zid) && confirm_active_router(session, zid).await {
+                linked.insert(zid);
+            }
+        }
+        PeerEvent::RouterDelete(zid) => {
             linked.remove(&zid);
         }
     }
@@ -1325,5 +1406,129 @@ mod tests {
         assert_eq!(bound_tls_port(&[unix.clone(), tls_zero]), None);
         assert_eq!(bound_tls_port(&[unix.clone(), tls_v4]), Some(41234));
         assert_eq!(bound_tls_port(&[unix, tls_v6]), Some(42345));
+    }
+
+    #[test]
+    fn resolve_parent_watch_never_fails_startup_on_non_esrch_errors() {
+        assert!(matches!(
+            resolve_parent_watch(Ok(parent::ParentWatchStart::NotNeeded), 0, false),
+            ParentWatchMode::None
+        ));
+        assert!(matches!(
+            resolve_parent_watch(Ok(parent::ParentWatchStart::AlreadyGone), 42, true),
+            ParentWatchMode::AlreadyGone
+        ));
+        // ENOSYS / EPERM / EMFILE with piped stdin fall back to stdin EOF (None),
+        // and with --no-stdio continue without a watch (None) — never an error.
+        for errno in [libc::ENOSYS, libc::EPERM, libc::EMFILE] {
+            assert!(matches!(
+                resolve_parent_watch(Err(std::io::Error::from_raw_os_error(errno)), 42, false),
+                ParentWatchMode::None
+            ));
+            assert!(matches!(
+                resolve_parent_watch(Err(std::io::Error::from_raw_os_error(errno)), 42, true),
+                ParentWatchMode::None
+            ));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn apply_peer_event_ignores_unconfirmed_link_put_and_tracks_confirmed_router() {
+        let mk_dir = || {
+            tempfile::Builder::new()
+                .prefix("abdu-")
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .expect("tempdir")
+        };
+        let hub_dir = mk_dir();
+        let leaf_dir = mk_dir();
+        let hub_id = agent_bus::init_identity(hub_dir.path(), "hub").expect("hub identity");
+        let leaf_id = agent_bus::init_identity(leaf_dir.path(), "leaf").expect("leaf identity");
+        agent_bus::trust_peer(hub_dir.path(), leaf_id.public_bundle("")).expect("hub trusts leaf");
+
+        let hub_peers = load_peers(hub_dir.path()).expect("hub peers");
+        let hub_cfg = zconfig::router_config(&RouterSpec {
+            dir: hub_dir.path(),
+            id: &hub_id,
+            listen: Some("127.0.0.1:0"),
+            peers: &hub_peers,
+            remote_ops: None,
+        })
+        .expect("hub router_config");
+        let hub = zenoh::open(hub_cfg).await.expect("open hub router");
+        let bound_port = bound_tls_port(&hub.info().locators().await).expect("hub tls port");
+        let hub_url = format!("tls://127.0.0.1:{bound_port}");
+
+        // An unconfirmed LinkPut (e.g. a peer rejected or closed before active
+        // transport confirmation) must NOT stick in `linked`.
+        let ghost_zid = "123456789abcdef0123456789abcdef0"
+            .parse::<ZenohId>()
+            .expect("parse ghost zid");
+        let mut linked = HashSet::new();
+        apply_peer_event(&hub, &mut linked, PeerEvent::LinkPut(ghost_zid)).await;
+        assert!(
+            linked.is_empty(),
+            "unconfirmed LinkPut must not insert into linked set"
+        );
+
+        let (link_tx, mut link_rx) = mpsc::unbounded_channel::<ZenohId>();
+        let listener = hub
+            .info()
+            .link_events_listener()
+            .history(false)
+            .callback(move |ev: zenoh::session::LinkEvent| {
+                if ev.kind() == SampleKind::Put {
+                    let _ = link_tx.send(*ev.link().zid());
+                }
+            })
+            .await
+            .expect("link listener");
+
+        // A real connected peer router IS confirmed against transports()+links(),
+        // and RouterDelete removes it.
+        agent_bus::trust_peer(leaf_dir.path(), hub_id.public_bundle(&hub_url))
+            .expect("leaf trusts hub");
+        let leaf_peers = load_peers(leaf_dir.path()).expect("leaf peers");
+        let leaf_cfg = zconfig::router_config(&RouterSpec {
+            dir: leaf_dir.path(),
+            id: &leaf_id,
+            listen: None,
+            peers: &leaf_peers,
+            remote_ops: None,
+        })
+        .expect("leaf router_config");
+        let leaf = zenoh::open(leaf_cfg).await.expect("open leaf router");
+        let leaf_zid = leaf.zid();
+        let got_zid = tokio::time::timeout(Duration::from_secs(10), link_rx.recv())
+            .await
+            .expect("timed out waiting for LinkEvent::Put")
+            .expect("link_rx closed");
+        assert_eq!(got_zid, leaf_zid);
+
+        apply_peer_event(&hub, &mut linked, PeerEvent::LinkPut(leaf_zid)).await;
+        assert_eq!(linked.len(), 1);
+        assert!(linked.contains(&leaf_zid));
+
+        // Non-router (local client) connecting to hub must not be confirmed as a router.
+        let cli_cfg = zconfig::client_config(hub_dir.path()).expect("client_config");
+        let cli = zenoh::open(cli_cfg).await.expect("open local client");
+        let cli_zid = cli.zid();
+        let got_cli = tokio::time::timeout(Duration::from_secs(10), link_rx.recv())
+            .await
+            .expect("timed out waiting for client LinkEvent::Put")
+            .expect("link_rx closed");
+        assert_eq!(got_cli, cli_zid);
+        apply_peer_event(&hub, &mut linked, PeerEvent::LinkPut(cli_zid)).await;
+        assert_eq!(linked.len(), 1, "client LinkPut must not count as a router");
+
+        // RouterDelete removes the router zid.
+        apply_peer_event(&hub, &mut linked, PeerEvent::RouterDelete(leaf_zid)).await;
+        assert!(linked.is_empty());
+
+        let _ = listener.undeclare().await;
+        let _ = cli.close().await;
+        let _ = leaf.close().await;
+        let _ = hub.close().await;
     }
 }

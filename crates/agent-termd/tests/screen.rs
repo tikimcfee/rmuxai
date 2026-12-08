@@ -678,8 +678,10 @@ fn reaper_parks_without_legacy_streams_and_wakes_for_legacy() {
     let c = new_test_client("scr-reap");
     c.create_session("t1", &HashMap::new()).unwrap();
 
+    // Large idle window so setup/status waits can never race expiry; we drive
+    // busy-pull expiry deterministically via backdate_last_pull + wake_reaper.
     let relay = Arc::new(Relay::new(Limits {
-        idle: Duration::from_millis(200),
+        idle: Duration::from_secs(60),
         poll: Duration::from_secs(300),
         ..Limits::default()
     }));
@@ -691,7 +693,7 @@ fn reaper_parks_without_legacy_streams_and_wakes_for_legacy() {
 
     // Watched streams never wake the reaper. Also silence the terminal by
     // handing it to `cat` so the busy-pull check below genuinely stays blocked
-    // in `poll_readable` past `idle`.
+    // in `poll_readable`.
     let watched = relay.open_watched("scr-reap", "t1", 0).unwrap();
     let first = relay.next(&watched.stream, 0, &|| false).unwrap();
     assert_eq!(frames(&first.frames)[0].ty, ty::REPAINT);
@@ -709,10 +711,16 @@ fn reaper_parks_without_legacy_streams_and_wakes_for_legacy() {
     );
     assert!(relay.wait_reaper_parked(Duration::from_secs(5)));
 
-    // Legacy stream busy past `idle`: reaper defers and parks instead of
-    // spinning, then reaps it once the pull finishes and idles out.
-    let legacy = relay.open("scr-reap", "t1", 0).unwrap();
     let mut sf = status_follow("scr-reap");
+    let _ = wait_status(&mut sf, |st| {
+        st.terminals
+            .iter()
+            .any(|t| t.id == "t1" && t.subscribers.is_empty())
+    });
+
+    // Legacy stream busy past `idle`: reaper defers and parks instead of
+    // spinning, then re-arms once the pull finishes.
+    let legacy = relay.open("scr-reap", "t1", 0).unwrap();
     let _ = wait_status(&mut sf, |st| {
         st.terminals
             .iter()
@@ -736,6 +744,10 @@ fn reaper_parks_without_legacy_streams_and_wakes_for_legacy() {
         .expect("next never entered poll_readable");
     relay.set_on_poll_wait(None::<fn()>);
 
+    // Age past `idle` while the pull holds `active > 0`, and wake the reaper:
+    // it must defer and park rather than reap or spin.
+    relay.backdate_last_pull(&legacy.stream, Duration::from_secs(61));
+    relay.wake_reaper();
     assert!(
         relay.wait_reaper_parked(Duration::from_secs(5)),
         "reaper should defer and park while legacy pull is active"
@@ -745,34 +757,50 @@ fn reaper_parks_without_legacy_streams_and_wakes_for_legacy() {
         relay.has(&legacy.stream),
         "busy legacy stream must not be reaped"
     );
-    assert!(relay.reaper_sweeps() > sweeps_empty);
+    let sweeps_deferred = relay.reaper_sweeps();
+    assert!(sweeps_deferred > sweeps_empty);
 
+    // Stopping the pull clears `active` and triggers `reap_deferred`, waking
+    // the reaper without closing the stream.
     stop.store(true, Ordering::SeqCst);
     relay.wake(&legacy.stream);
     let pulled = h.join().unwrap().expect("stopped pull returned ok");
     assert!(pulled.frames.is_empty() && !pulled.closed);
+    assert!(relay.has(&legacy.stream));
 
+    // Explicit close of the 60 s legacy stream re-parks the reaper right away
+    // instead of waiting 60 s.
+    relay.close(&legacy.stream);
+    assert!(
+        relay.wait_reaper_parked(Duration::from_secs(5)),
+        "closing last legacy stream should re-park reaper immediately"
+    );
     let _ = wait_status(&mut sf, |st| {
         st.terminals
             .iter()
             .any(|t| t.id == "t1" && t.subscribers.is_empty())
     });
-    assert!(!relay.has(&legacy.stream), "idle legacy stream was reaped");
-    assert!(
-        relay.wait_reaper_parked(Duration::from_secs(5)),
-        "reaper should re-park after reaping last legacy stream"
-    );
 
-    // Explicit close of a long-idle legacy stream re-parks the reaper right away.
-    let long_relay = Relay::new(Limits {
-        idle: Duration::from_secs(60),
+    // Real idle-expiry path (no `next` or status wait racing the idle window):
+    // opening a legacy stream wakes a parked reaper, expires on its deadline,
+    // closes the termd subscriber, and re-parks.
+    let short_relay = Relay::new(Limits {
+        idle: Duration::from_millis(100),
         ..Limits::default()
     });
-    assert!(long_relay.wait_reaper_parked(Duration::from_secs(5)));
-    let s = long_relay.open("scr-reap", "t1", 0).unwrap();
-    long_relay.close(&s.stream);
+    assert!(short_relay.wait_reaper_parked(Duration::from_secs(5)));
+    let short_legacy = short_relay.open("scr-reap", "t1", 0).unwrap();
     assert!(
-        long_relay.wait_reaper_parked(Duration::from_secs(5)),
-        "closing last legacy stream should re-park reaper immediately"
+        short_relay.wait_reaper_parked(Duration::from_secs(5)),
+        "reaper should wake, reap on idle expiry, and re-park"
     );
+    assert!(
+        !short_relay.has(&short_legacy.stream),
+        "idle legacy stream was not reaped"
+    );
+    let _ = wait_status(&mut sf, |st| {
+        st.terminals
+            .iter()
+            .any(|t| t.id == "t1" && t.subscribers.is_empty())
+    });
 }

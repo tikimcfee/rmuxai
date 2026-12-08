@@ -1441,10 +1441,14 @@ fn bus_run_exits_when_busd_dies_unexpectedly() {
         args: Vec::new(),
     };
     let stop = BusStop::new().unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
     std::thread::scope(|s| {
         let stop_ref = &stop;
         let args_ref = &args;
-        let run = s.spawn(move || serve_bus(&serve_ctx, args_ref, Some(busd), stop_ref));
+        let run = s.spawn(move || {
+            let res = serve_bus(&serve_ctx, args_ref, Some(busd), stop_ref);
+            let _ = done_tx.send(res);
+        });
         let _stop_on_panic = StopOnDrop(&stop);
 
         ready_rx
@@ -1461,13 +1465,48 @@ fn bus_run_exits_when_busd_dies_unexpectedly() {
             libc::kill(pid, libc::SIGKILL);
         }
 
-        let err = run
-            .join()
-            .unwrap()
-            .expect_err("serve_bus should report agent-busd death");
+        let res = match done_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(res) => res,
+            Err(_) => {
+                stop.stop();
+                let _ = run.join();
+                panic!("serve_bus did not exit within 10s after agent-busd SIGKILL");
+            }
+        };
+        let _ = run.join();
+        let err = res.expect_err("serve_bus should report agent-busd death");
         assert!(
             format!("{err:#}").contains("agent-busd stopped"),
             "unexpected error: {err:#}"
         );
     });
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn stop_signal_write_preserves_errno_on_full_pipe() {
+    use std::os::fd::AsRawFd;
+
+    let (_rd, wr) = make_nonblocking_pipe().expect("pipe");
+    let chunk = [0u8; 4096];
+    loop {
+        // SAFETY: writing to our open non-blocking pipe write end until EAGAIN.
+        let rc = unsafe { libc::write(wr.as_raw_fd(), chunk.as_ptr().cast(), chunk.len()) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error().raw_os_error();
+            assert!(
+                err == Some(libc::EAGAIN) || err == Some(libc::EWOULDBLOCK),
+                "unexpected pipe fill errno: {err:?}"
+            );
+            break;
+        }
+    }
+
+    restore_errno(libc::ENOENT);
+    write_stop_signal_byte(wr.as_raw_fd());
+    assert_eq!(
+        save_errno(),
+        libc::ENOENT,
+        "signal handler self-pipe write must preserve thread errno"
+    );
 }

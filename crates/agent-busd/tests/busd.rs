@@ -936,3 +936,57 @@ fn busd_runtime_uses_fixed_two_worker_pool() {
     assert_eq!(proc.sigterm_and_wait().code(), Some(0));
     assert_runtime_files_removed(host.dir());
 }
+
+// Even with kernel parent watch disabled (`--parent-pid 0`, same runtime path
+// as an ENOSYS/EPERM fallback when piped), closing the parent's stdin pipe
+// shuts agent-busd down immediately via stdin EOF with no timer.
+#[test]
+fn stdin_eof_shuts_down_busd_without_parent_watch() {
+    use std::os::fd::AsRawFd;
+
+    let host = HostDir::new("stdineof");
+    let mut proc = RunningBusd::start(&[
+        "--dir",
+        host.dir().to_str().unwrap(),
+        "--host",
+        "stdineof",
+        "--parent-pid",
+        "0",
+    ]);
+    assert_eq!(proc.query_links(), 0);
+    drop(proc.stdin.take());
+
+    // Wait event-driven (zero sleeps) on stdout EOF, then reap the child.
+    let mut pfd = libc::pollfd {
+        fd: proc.stdout.get_ref().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !left.is_zero(),
+            "agent-busd did not exit on stdin EOF within {TIMEOUT:?}"
+        );
+        let ms = libc::c_int::try_from(left.as_millis().max(1)).unwrap_or(libc::c_int::MAX);
+        // SAFETY: `pfd.fd` is our open stdout pipe descriptor.
+        let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            panic!("poll stdout: {}", std::io::Error::last_os_error());
+        }
+        if rc > 0 {
+            let mut line = String::new();
+            let n = proc.stdout.read_line(&mut line).expect("read stdout");
+            if n == 0 {
+                break;
+            }
+        }
+    }
+    let status = proc.child.wait().expect("wait agent-busd");
+    assert_eq!(status.code(), Some(0), "stdin EOF exit: {status:?}");
+    assert_runtime_files_removed(host.dir());
+}

@@ -423,9 +423,44 @@ static STOP_SIGNALED: AtomicBool = AtomicBool::new(false);
 /// Write end of [`SIGNAL_PIPE`], published once the pipe is initialized.
 static STOP_SIGNAL_WR: AtomicI32 = AtomicI32::new(-1);
 
-extern "C" fn on_stop_signal(_sig: libc::c_int) {
-    STOP_SIGNALED.store(true, Ordering::SeqCst);
-    let fd = STOP_SIGNAL_WR.load(Ordering::Acquire);
+#[cfg(target_os = "linux")]
+unsafe fn errno_ptr() -> *mut libc::c_int {
+    // SAFETY: `__errno_location` returns the calling thread's errno slot and is
+    // async-signal-safe on Linux (glibc and musl).
+    unsafe { libc::__errno_location() }
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn errno_ptr() -> *mut libc::c_int {
+    // SAFETY: `__error` returns the calling thread's errno slot and is
+    // async-signal-safe on macOS.
+    unsafe { libc::__error() }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn save_errno() -> libc::c_int {
+    // SAFETY: reading this thread's errno is async-signal-safe.
+    unsafe { *errno_ptr() }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn restore_errno(saved: libc::c_int) {
+    // SAFETY: restoring this thread's errno is async-signal-safe.
+    unsafe {
+        *errno_ptr() = saved;
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn save_errno() -> libc::c_int {
+    0
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn restore_errno(_saved: libc::c_int) {}
+
+fn write_stop_signal_byte(fd: RawFd) {
+    let saved = save_errno();
     if fd >= 0 {
         let byte = [1u8];
         // SAFETY: `write(2)` is POSIX async-signal-safe; `fd` is non-blocking
@@ -434,6 +469,14 @@ extern "C" fn on_stop_signal(_sig: libc::c_int) {
             let _ = libc::write(fd, byte.as_ptr().cast::<libc::c_void>(), 1);
         }
     }
+    restore_errno(saved);
+}
+
+extern "C" fn on_stop_signal(_sig: libc::c_int) {
+    let saved = save_errno();
+    STOP_SIGNALED.store(true, Ordering::SeqCst);
+    write_stop_signal_byte(STOP_SIGNAL_WR.load(Ordering::Acquire));
+    restore_errno(saved);
 }
 
 /// Makes SIGINT and SIGTERM set STOP_SIGNALED and write to the self-pipe
