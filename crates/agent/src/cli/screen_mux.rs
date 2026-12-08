@@ -1073,7 +1073,31 @@ fn accept_mux_conn(
 
 struct BusSession {
     session_id: u64,
+    /// Local Zenoh client session for RPCs, viewer tokens, `probe`, and
+    /// uncached `alive_now` queries. Never registers `follow_alive`.
     conn: Conn,
+    /// Dedicated local Zenoh client session solely for `follow_alive("rmux/*/alive")`,
+    /// opened and closed together with `conn` under the same `session_id` (one
+    /// per `MuxBridge`, not per handle or connection).
+    ///
+    /// Kept separate from `conn` because in Zenoh 1.10.2:
+    /// - `Face::send_close()` (`zenoh-1.10.2/src/net/routing/dispatcher/face.rs:726-853`)
+    ///   calls `finalize_pending_queries` (L729, delivering `ResponseFinal` ->
+    ///   `NoRespondersError`) BEFORE `ctrl_lock` + `wtables` atomically remove
+    ///   queryables and tokens (L731-849), and writes `UndeclareQueryable` then
+    ///   `UndeclareToken` last (L850-852).
+    /// - A client session holding a liveliness subscriber (`follow_alive`) answers
+    ///   `liveliness().get()` immediately from its own cached `remote_tokens`
+    ///   (`zenoh-1.10.2/src/net/routing/dispatcher/interests.rs:309-324`,
+    ///   `zenoh-1.10.2/src/net/routing/hat/client/token.rs:242-252`) before
+    ///   `UndeclareToken` is read from `bus.sock`, even after `agent-busd` has
+    ///   already removed the token from its router tables.
+    ///
+    /// With `follow_alive` isolated on `alive_conn`, `conn`'s client
+    /// `remote_tokens` cache stays empty so `conn.alive_now_ctx` always queries
+    /// `agent-busd` directly under `ctrl_lock` (`face.rs:567`). Do NOT merge
+    /// these two sessions back together.
+    alive_conn: Conn,
     client: RpcClient,
     /// Cancels `follow_alive` when tearing down or replacing this session.
     sub_cancel: CancelFn,
@@ -2012,6 +2036,7 @@ impl MuxBridge {
         };
         if let Some(old) = old_bus {
             old.sub_cancel.cancel();
+            old.alive_conn.close();
             old.conn.close();
         }
         for h in all_handles {
@@ -2041,7 +2066,7 @@ impl MuxBridge {
                             if msg.is_delete() {
                                 self.on_host_down(sess_id, host);
                             } else {
-                                self.on_host_up(host);
+                                self.on_host_up(sess_id, host);
                             }
                         }
                         Err(_) => {
@@ -2078,6 +2103,13 @@ impl MuxBridge {
                 if let Ok((sess, sub, alive_now)) =
                     open_bus_session(next_id, &self.connect, &self.shutdown_ctx)
                 {
+                    if self.shutting_down.load(Ordering::SeqCst) {
+                        sess.sub_cancel.cancel();
+                        drop(sub);
+                        sess.alive_conn.close();
+                        sess.conn.close();
+                        return;
+                    }
                     let sid = sess.session_id;
                     let handles_to_wake: Vec<Arc<HandleShared>> = {
                         let mut st = self.state.lock().unwrap();
@@ -2141,9 +2173,12 @@ impl MuxBridge {
         }
     }
 
-    fn on_host_up(&self, host: &str) {
+    fn on_host_up(&self, session_id: u64, host: &str) {
         let handles = {
             let mut st = self.state.lock().unwrap();
+            if st.bus.as_ref().is_none_or(|b| b.session_id != session_id) {
+                return;
+            }
             st.record_alive(host, true);
             st.by_host.get(host).cloned().unwrap_or_default()
         };
@@ -2404,6 +2439,7 @@ impl MuxBridge {
         let old_bus = self.state.lock().unwrap().bus.take();
         if let Some(old) = old_bus {
             old.sub_cancel.cancel();
+            old.alive_conn.close();
             old.conn.close();
         }
 
@@ -2428,30 +2464,57 @@ fn alloc_handle_from(counter: &AtomicU64) -> Option<u32> {
     }
 }
 
-/// Opens a bus connection, subscribes to `rmux/*/alive`, flushes, and snapshots
-/// currently alive hosts. Viewer liveliness tokens are declared per wall
-/// connection by [`ConnViewer`].
+/// Opens a paired local bus session (`alive_conn` for `follow_alive`, `conn` for
+/// RPCs and uncached `alive_now`), flushes `follow_alive` BEFORE snapshotting
+/// `alive_now` on `conn`, and closes both sessions together if either step fails.
+///
+/// Ordering guarantee across reconnects: `alive_conn.follow_alive("rmux/*/alive")`
+/// is registered and flushed on `agent-busd` before `conn.alive_now_ctx` runs, so
+/// every up or down transition from that instant onward is queued in `sub` in
+/// causal order and cannot be missed between reconnect and `run_alive_loop`
+/// resuming. Viewer liveliness tokens are declared per wall connection by
+/// [`ConnViewer`] on `conn`.
 fn open_bus_session(
     session_id: u64,
     connect: &BusConnector,
     shutdown_ctx: &Context,
 ) -> anyhow::Result<(BusSession, (agent_bus::Subscription, Context), Vec<String>)> {
-    let conn = connect()?;
-    let sub = match conn.follow_alive(&subject_alive("*")) {
+    let alive_conn = connect()?;
+    let sub = match alive_conn.follow_alive(&subject_alive("*")) {
         Ok(s) => s,
         Err(e) => {
-            conn.close();
+            alive_conn.close();
+            return Err(e);
+        }
+    };
+    if let Err(e) = alive_conn.flush_timeout(LOCAL_OP_BOUND) {
+        drop(sub);
+        alive_conn.close();
+        return Err(e);
+    }
+    let conn = match connect() {
+        Ok(c) => c,
+        Err(e) => {
+            drop(sub);
+            alive_conn.close();
             return Err(e);
         }
     };
     if let Err(e) = conn.flush_timeout(LOCAL_OP_BOUND) {
         drop(sub);
+        alive_conn.close();
         conn.close();
         return Err(e);
     }
-    let alive_keys = conn
-        .alive_now(&subject_alive("*"), LOCAL_OP_BOUND)
-        .unwrap_or_default();
+    let alive_keys = match conn.alive_now_ctx(shutdown_ctx, &subject_alive("*"), LOCAL_OP_BOUND) {
+        Ok(k) => k,
+        Err(e) => {
+            drop(sub);
+            alive_conn.close();
+            conn.close();
+            return Err(e);
+        }
+    };
     let alive_hosts: Vec<String> = alive_keys
         .iter()
         .filter_map(|k| {
@@ -2464,6 +2527,7 @@ fn open_bus_session(
     let sess = BusSession {
         session_id,
         conn,
+        alive_conn,
         client,
         sub_cancel,
     };
@@ -4980,8 +5044,15 @@ enum ActorState {
         input: Option<Arc<MuxInput>>,
     },
     /// Immediate single reopen triggered by a non-offline stream error while
-    /// the host stays up (no `Alive` transition will arrive).
-    ReopenNow,
+    /// the host stays up (no `Alive` transition will arrive). When
+    /// `deferred_reconnecting` is true, the caller (a live pull that saw
+    /// `NoResponders` while `alive` still looked held) has not yet emitted
+    /// `EVENT link reconnecting`, so `try_reopen` emits it with the real
+    /// `down_reason` on offline/flap, emits `"termd_restart"` right before
+    /// `live` on recovery, or emits `lost`/`ended` directly on terminal errors.
+    ReopenNow {
+        deferred_reconnecting: bool,
+    },
     /// Waiting for `Alive up:true`, local bus reconnect, or `probe`.
     Reconnecting,
     Terminal,
@@ -5017,6 +5088,25 @@ struct HandleActor {
 }
 
 impl HandleActor {
+    fn enter_reconnecting(
+        &mut self,
+        link: &LinkTarget,
+        deferred_reconnecting: bool,
+        reason: Option<&'static str>,
+    ) {
+        if deferred_reconnecting
+            && !self.is_unsubscribed()
+            && !self.bridge.shutting_down.load(Ordering::SeqCst)
+        {
+            let r =
+                reason.unwrap_or_else(|| self.bridge.state.lock().unwrap().down_reason(&link.host));
+            let _ = self
+                .w
+                .write_frame(&encode_link_reconnecting(self.shared.handle, link, r));
+        }
+        self.state = ActorState::Reconnecting;
+    }
+
     fn record_pending_close(&mut self, stream_id: Option<String>, input_sid: Option<String>) {
         self.shared.record_pending_close(stream_id, input_sid);
     }
@@ -5097,8 +5187,10 @@ impl HandleActor {
                 } => {
                     self.run_live(bus, stream_id, remote_handle, input);
                 }
-                ActorState::ReopenNow => {
-                    self.try_reopen(true);
+                ActorState::ReopenNow {
+                    deferred_reconnecting,
+                } => {
+                    self.try_reopen(true, deferred_reconnecting);
                 }
                 ActorState::Reconnecting => {
                     // Wait for `Alive up:true` / `probe` (`need_reopen`) or unsubscribe.
@@ -5121,7 +5213,7 @@ impl HandleActor {
                     // External event (`Alive up:true` or `probe`) resets the
                     // single local-retry allowance.
                     self.local_retry_attempted = false;
-                    self.try_reopen(false);
+                    self.try_reopen(false, false);
                 }
                 ActorState::Terminal | ActorState::Init => {
                     // Ended or Lost: handle stays allocated, sending nothing,
@@ -5683,7 +5775,9 @@ impl HandleActor {
         }
         if reopen_now {
             self.local_retry_attempted = true;
-            self.state = ActorState::ReopenNow;
+            self.state = ActorState::ReopenNow {
+                deferred_reconnecting: false,
+            };
         } else {
             self.state = ActorState::Reconnecting;
         }
@@ -6124,7 +6218,9 @@ impl HandleActor {
                 // already has this host up: do NOT touch `ctrl` (avoid parking
                 // the handle until a probe) — reopen on the newer session once.
                 self.local_retry_attempted = true;
-                self.state = ActorState::ReopenNow;
+                self.state = ActorState::ReopenNow {
+                    deferred_reconnecting: false,
+                };
             } else {
                 self.state = ActorState::Reconnecting;
             }
@@ -6169,7 +6265,7 @@ impl HandleActor {
             self.state = ActorState::Terminal;
             return;
         }
-        if is_refused_error(&err, &raw, &bus.conn, &link.host) {
+        if is_explicit_refused_error(&err, &raw) {
             finish_live_resources(
                 &self.bridge,
                 bus,
@@ -6260,6 +6356,35 @@ impl HandleActor {
                 self.state = ActorState::Reconnecting;
                 return;
             }
+            if agent_bus::is_no_responders(&err) {
+                // During a Zenoh transport teardown, `screen_next` can receive
+                // `NoResponders` before `rmux/<host>/alive` DELETE arrives
+                // (e.g. a 2-hop UndeclareQueryable -> UndeclareToken gap). Never
+                // first-strike `lost refused` on `NoResponders`: confirm once
+                // through `ReopenNow` with `reconnecting` deferred so teardown
+                // emits the real `down_reason` and a live host that dropped
+                // `screen` emits `lost refused` on the second `NoResponders`.
+                let input_sid = input.map(|m| m.join_and_take_session()).unwrap_or_default();
+                self.record_pending_close(
+                    Some(stream_id.to_string()),
+                    (!input_sid.is_empty()).then_some(input_sid),
+                );
+                if !self.local_retry_attempted {
+                    self.local_retry_attempted = true;
+                    self.state = ActorState::ReopenNow {
+                        deferred_reconnecting: true,
+                    };
+                } else {
+                    let _ = self.w.write_frame(&encode_link_lost(
+                        self.shared.handle,
+                        &link,
+                        "refused",
+                        Some(&msg),
+                    ));
+                    self.state = ActorState::Terminal;
+                }
+                return;
+            }
             finish_live_resources(
                 &self.bridge,
                 bus,
@@ -6279,7 +6404,9 @@ impl HandleActor {
                     &link,
                     "termd_restart",
                 ));
-                self.state = ActorState::ReopenNow;
+                self.state = ActorState::ReopenNow {
+                    deferred_reconnecting: false,
+                };
             } else {
                 let _ = self.w.write_frame(&encode_link_lost(
                     self.shared.handle,
@@ -6310,10 +6437,27 @@ impl HandleActor {
         self.state = ActorState::Terminal;
     }
 
-    fn try_reopen(&mut self, immediate_retry: bool) {
+    fn try_reopen(&mut self, immediate_retry: bool, deferred_reconnecting: bool) {
         let link = self.shared.target.link.clone();
+        #[cfg(test)]
+        if deferred_reconnecting {
+            fire_reopen_after_no_responders_hook();
+        }
+        {
+            let mut ctrl = self.shared.ctrl.lock().unwrap();
+            if ctrl.unsubscribed {
+                self.state = ActorState::Terminal;
+                return;
+            }
+            if ctrl.host_down || ctrl.down_reason.is_some() {
+                let down_reason = ctrl.down_reason.take();
+                drop(ctrl);
+                self.enter_reconnecting(&link, deferred_reconnecting, down_reason);
+                return;
+            }
+        }
         let Some(bus) = self.bridge.bus_handle() else {
-            self.state = ActorState::Reconnecting;
+            self.enter_reconnecting(&link, deferred_reconnecting, Some("bus_down"));
             return;
         };
         let history = if self.ever_live {
@@ -6345,9 +6489,11 @@ impl HandleActor {
                         && !self.local_retry_attempted
                     {
                         self.local_retry_attempted = true;
-                        self.state = ActorState::ReopenNow;
+                        self.state = ActorState::ReopenNow {
+                            deferred_reconnecting,
+                        };
                     } else {
-                        self.state = ActorState::Reconnecting;
+                        self.enter_reconnecting(&link, deferred_reconnecting, Some("bus_down"));
                     }
                     return;
                 }
@@ -6388,14 +6534,15 @@ impl HandleActor {
         // A host flap during reopen (Alive down canceled `open_ctx`, then Alive
         // up may ALREADY have cleared `host_down` and set `need_reopen`) must go
         // back to `Reconnecting` and take the next up — NEVER `lost failed`.
+        let down_reason = self.shared.take_down_reason();
         let flapped = open_ctx.is_done()
             || self.shared.ctrl.lock().unwrap().host_down
-            || self.shared.take_down_reason().is_some();
+            || down_reason.is_some();
         if flapped {
             if let Ok(o) = res {
                 self.record_pending_close(Some(o.stream), None);
             }
-            self.state = ActorState::Reconnecting;
+            self.enter_reconnecting(&link, deferred_reconnecting, down_reason);
             return;
         }
 
@@ -6403,7 +6550,8 @@ impl HandleActor {
             Ok(o) => o,
             Err(e) => {
                 if agent_bus::is_canceled(&e) {
-                    self.state = ActorState::Reconnecting;
+                    let down_reason = self.shared.take_down_reason();
+                    self.enter_reconnecting(&link, deferred_reconnecting, down_reason);
                     return;
                 }
                 let raw = format!("{e:#}");
@@ -6417,9 +6565,11 @@ impl HandleActor {
                         && !self.local_retry_attempted
                     {
                         self.local_retry_attempted = true;
-                        self.state = ActorState::ReopenNow;
+                        self.state = ActorState::ReopenNow {
+                            deferred_reconnecting,
+                        };
                     } else {
-                        self.state = ActorState::Reconnecting;
+                        self.enter_reconnecting(&link, deferred_reconnecting, Some("bus_down"));
                     }
                     return;
                 }
@@ -6429,10 +6579,13 @@ impl HandleActor {
                     // goes `lost failed` (never spin).
                     self.shared.conn_viewer.drop_host(&link.host);
                     if self.host_is_offline(&bus, &link.host) {
-                        self.state = ActorState::Reconnecting;
+                        let down_reason = self.shared.take_down_reason();
+                        self.enter_reconnecting(&link, deferred_reconnecting, down_reason);
                     } else if !immediate_retry && !self.local_retry_attempted {
                         self.local_retry_attempted = true;
-                        self.state = ActorState::ReopenNow;
+                        self.state = ActorState::ReopenNow {
+                            deferred_reconnecting,
+                        };
                     } else {
                         let _ = self.w.write_frame(&encode_link_lost(
                             self.shared.handle,
@@ -6444,7 +6597,7 @@ impl HandleActor {
                     }
                     return;
                 }
-                if is_refused_error(&e, &raw, &bus.conn, &link.host) {
+                if is_explicit_refused_error(&e, &raw) {
                     let _ = self.w.write_frame(&encode_link_lost(
                         self.shared.handle,
                         &link,
@@ -6452,6 +6605,29 @@ impl HandleActor {
                         Some(&msg),
                     ));
                     self.state = ActorState::Terminal;
+                    return;
+                }
+                if agent_bus::is_no_responders(&e) {
+                    if self.host_is_offline(&bus, &link.host) {
+                        let down_reason = self.shared.take_down_reason();
+                        self.enter_reconnecting(&link, deferred_reconnecting, down_reason);
+                    } else if !immediate_retry && !self.local_retry_attempted {
+                        // First `NoResponders` while uncached `alive_now` is
+                        // still non-empty: confirm once through `ReopenNow`
+                        // before declaring `lost refused`.
+                        self.local_retry_attempted = true;
+                        self.state = ActorState::ReopenNow {
+                            deferred_reconnecting,
+                        };
+                    } else {
+                        let _ = self.w.write_frame(&encode_link_lost(
+                            self.shared.handle,
+                            &link,
+                            "refused",
+                            Some(&msg),
+                        ));
+                        self.state = ActorState::Terminal;
+                    }
                     return;
                 }
                 if is_brain_failed_error(&raw) {
@@ -6504,11 +6680,12 @@ impl HandleActor {
                         self.state = ActorState::Terminal;
                         return;
                     }
+                    let down_reason = self.shared.take_down_reason();
                     if lookup_ctx.is_done()
                         || self.shared.ctrl.lock().unwrap().host_down
-                        || self.shared.take_down_reason().is_some()
+                        || down_reason.is_some()
                     {
-                        self.state = ActorState::Reconnecting;
+                        self.enter_reconnecting(&link, deferred_reconnecting, down_reason);
                         return;
                     }
                     let _ = self.w.write_frame(&encode_link_ended(
@@ -6523,10 +6700,13 @@ impl HandleActor {
                 }
                 if agent_bus::is_unanswered(&e) {
                     if self.host_is_offline(&bus, &link.host) {
-                        self.state = ActorState::Reconnecting;
+                        let down_reason = self.shared.take_down_reason();
+                        self.enter_reconnecting(&link, deferred_reconnecting, down_reason);
                     } else if !immediate_retry && !self.local_retry_attempted {
                         self.local_retry_attempted = true;
-                        self.state = ActorState::ReopenNow;
+                        self.state = ActorState::ReopenNow {
+                            deferred_reconnecting,
+                        };
                     } else {
                         let _ = self.w.write_frame(&encode_link_lost(
                             self.shared.handle,
@@ -6541,7 +6721,9 @@ impl HandleActor {
                 if is_termd_restart_error(&raw) {
                     if !immediate_retry && !self.local_retry_attempted {
                         self.local_retry_attempted = true;
-                        self.state = ActorState::ReopenNow;
+                        self.state = ActorState::ReopenNow {
+                            deferred_reconnecting,
+                        };
                     } else {
                         let _ = self.w.write_frame(&encode_link_lost(
                             self.shared.handle,
@@ -6671,12 +6853,13 @@ impl HandleActor {
                 return;
             }
 
+            let in_down_reason = self.shared.take_down_reason();
             let in_flapped = in_ctx.is_done()
                 || self.shared.ctrl.lock().unwrap().host_down
-                || self.shared.take_down_reason().is_some();
+                || in_down_reason.is_some();
             if in_flapped {
                 self.record_pending_close(Some(opened.stream), in_res.ok().map(|inp| inp.session));
-                self.state = ActorState::Reconnecting;
+                self.enter_reconnecting(&link, deferred_reconnecting, in_down_reason);
                 return;
             }
 
@@ -6732,9 +6915,10 @@ impl HandleActor {
                                 self.state = ActorState::Terminal;
                                 return;
                             }
+                            let rc_down_reason = self.shared.take_down_reason();
                             let rc_flapped = rc_ctx.is_done()
                                 || self.shared.ctrl.lock().unwrap().host_down
-                                || self.shared.take_down_reason().is_some()
+                                || rc_down_reason.is_some()
                                 || rc_res.as_ref().is_err_and(|e| {
                                     agent_bus::is_canceled(e)
                                         || agent_bus::is_no_bus(e)
@@ -6743,12 +6927,17 @@ impl HandleActor {
                             if rc_flapped {
                                 // Keep `saved_lease` intact across transient flaps.
                                 self.record_pending_close(Some(opened.stream), Some(inp.session));
-                                if rc_res.as_ref().is_err_and(agent_bus::is_no_bus)
-                                    || self.bridge.is_local_bus_down()
-                                {
+                                let bus_down = rc_res.as_ref().is_err_and(agent_bus::is_no_bus)
+                                    || self.bridge.is_local_bus_down();
+                                if bus_down {
                                     let _ = self.bridge.mark_local_bus_down(bus.session_id);
                                 }
-                                self.state = ActorState::Reconnecting;
+                                let reason = if bus_down {
+                                    Some("bus_down")
+                                } else {
+                                    rc_down_reason
+                                };
+                                self.enter_reconnecting(&link, deferred_reconnecting, reason);
                                 return;
                             }
                             match rc_res {
@@ -7004,7 +7193,8 @@ impl HandleActor {
                     let raw = format!("{e:#}");
                     if agent_bus::is_canceled(&e) {
                         self.record_pending_close(Some(opened.stream), None);
-                        self.state = ActorState::Reconnecting;
+                        let down_reason = self.shared.take_down_reason();
+                        self.enter_reconnecting(&link, deferred_reconnecting, down_reason);
                         return;
                     }
                     if agent_bus::is_no_bus(&e) || self.bridge.is_local_bus_down() {
@@ -7017,9 +7207,11 @@ impl HandleActor {
                             && !self.local_retry_attempted
                         {
                             self.local_retry_attempted = true;
-                            self.state = ActorState::ReopenNow;
+                            self.state = ActorState::ReopenNow {
+                                deferred_reconnecting,
+                            };
                         } else {
-                            self.state = ActorState::Reconnecting;
+                            self.enter_reconnecting(&link, deferred_reconnecting, Some("bus_down"));
                         }
                         return;
                     }
@@ -7027,10 +7219,13 @@ impl HandleActor {
                         self.record_pending_close(Some(opened.stream), None);
                         self.shared.conn_viewer.drop_host(&link.host);
                         if self.host_is_offline(&bus, &link.host) {
-                            self.state = ActorState::Reconnecting;
+                            let down_reason = self.shared.take_down_reason();
+                            self.enter_reconnecting(&link, deferred_reconnecting, down_reason);
                         } else if !immediate_retry && !self.local_retry_attempted {
                             self.local_retry_attempted = true;
-                            self.state = ActorState::ReopenNow;
+                            self.state = ActorState::ReopenNow {
+                                deferred_reconnecting,
+                            };
                         } else {
                             let msg = sanitize_one_line(&raw);
                             let _ = self.w.write_frame(&encode_link_lost(
@@ -7050,10 +7245,13 @@ impl HandleActor {
                             CloseTarget::Screen(opened.stream),
                         );
                         if self.host_is_offline(&bus, &link.host) {
-                            self.state = ActorState::Reconnecting;
+                            let down_reason = self.shared.take_down_reason();
+                            self.enter_reconnecting(&link, deferred_reconnecting, down_reason);
                         } else if !immediate_retry && !self.local_retry_attempted {
                             self.local_retry_attempted = true;
-                            self.state = ActorState::ReopenNow;
+                            self.state = ActorState::ReopenNow {
+                                deferred_reconnecting,
+                            };
                         } else {
                             let msg = sanitize_one_line(&raw);
                             let _ = self.w.write_frame(&encode_link_lost(
@@ -7101,11 +7299,12 @@ impl HandleActor {
                             self.state = ActorState::Terminal;
                             return;
                         }
+                        let down_reason = self.shared.take_down_reason();
                         if lookup_ctx.is_done()
                             || self.shared.ctrl.lock().unwrap().host_down
-                            || self.shared.take_down_reason().is_some()
+                            || down_reason.is_some()
                         {
-                            self.state = ActorState::Reconnecting;
+                            self.enter_reconnecting(&link, deferred_reconnecting, down_reason);
                             return;
                         }
                         let _ = self.w.write_frame(&encode_link_ended(
@@ -7155,7 +7354,7 @@ impl HandleActor {
             let mut ctrl = self.shared.ctrl.lock().unwrap();
             if ctrl.unsubscribed || ctrl.host_down || ctrl.down_reason.is_some() {
                 let unsub = ctrl.unsubscribed;
-                ctrl.down_reason = None;
+                let down_reason = ctrl.down_reason.take();
                 drop(ctrl);
                 if unsub {
                     finish_live_resources(
@@ -7167,18 +7366,15 @@ impl HandleActor {
                         true,
                         true,
                     );
+                    self.state = ActorState::Terminal;
                 } else {
                     let input_sid = input.map(|m| m.join_and_take_session()).unwrap_or_default();
                     self.record_pending_close(
                         Some(opened.stream),
                         (!input_sid.is_empty()).then_some(input_sid),
                     );
+                    self.enter_reconnecting(&link, deferred_reconnecting, down_reason);
                 }
-                self.state = if unsub {
-                    ActorState::Terminal
-                } else {
-                    ActorState::Reconnecting
-                };
                 return;
             }
             ctrl.down_reason = None;
@@ -7368,9 +7564,10 @@ impl HandleActor {
                             self.state = ActorState::Terminal;
                             return;
                         }
+                        let fresh_down_reason = self.shared.take_down_reason();
                         let fresh_flapped = o_ctx.is_done()
                             || self.shared.ctrl.lock().unwrap().host_down
-                            || self.shared.take_down_reason().is_some();
+                            || fresh_down_reason.is_some();
                         let fresh_inp = match fresh_res {
                             Ok(f) if !fresh_flapped => f,
                             other => {
@@ -7379,10 +7576,16 @@ impl HandleActor {
                                     Some(opened.stream),
                                     other.ok().map(|f| f.session),
                                 );
-                                if is_no_bus || self.bridge.is_local_bus_down() {
+                                let bus_down = is_no_bus || self.bridge.is_local_bus_down();
+                                if bus_down {
                                     let _ = self.bridge.mark_local_bus_down(bus.session_id);
                                 }
-                                self.state = ActorState::Reconnecting;
+                                let reason = if bus_down {
+                                    Some("bus_down")
+                                } else {
+                                    fresh_down_reason
+                                };
+                                self.enter_reconnecting(&link, deferred_reconnecting, reason);
                                 return;
                             }
                         };
@@ -7481,14 +7684,25 @@ impl HandleActor {
                 wg
             };
 
-            // Strict wire order on reopen: `link live`, optional `EVENT role`,
-            // then fresh `REPAINT` from `run_live`.
-            let mut live_frames = encode_link_live(
-                self.shared.handle,
-                &link,
-                &opened.instance,
-                opened.generation,
-            );
+            // Strict wire order on reopen: optional deferred `link reconnecting`,
+            // `link live`, optional `EVENT role`, then fresh `REPAINT` from `run_live`.
+            let mut live_frames = if deferred_reconnecting {
+                let mut f = encode_link_reconnecting(self.shared.handle, &link, "termd_restart");
+                f.extend_from_slice(&encode_link_live(
+                    self.shared.handle,
+                    &link,
+                    &opened.instance,
+                    opened.generation,
+                ));
+                f
+            } else {
+                encode_link_live(
+                    self.shared.handle,
+                    &link,
+                    &opened.instance,
+                    opened.generation,
+                )
+            };
             if let Some((role, reason)) = reopen_role {
                 live_frames.extend_from_slice(&encode_role_event(self.shared.handle, role, reason));
             }
@@ -7666,11 +7880,17 @@ fn is_viewer_token_gone_error(msg: &str) -> bool {
     msg.contains("viewer token ") && msg.contains("is no longer live")
 }
 
+/// Positive refusal explicitly returned by the serving host (e.g.
+/// `--non-agent-namespaces off`), distinct from `NoRespondersError`.
+fn is_explicit_refused_error(_err: &anyhow::Error, msg: &str) -> bool {
+    msg.contains("refused:") || msg.contains("doesn't serve non-agent namespace")
+}
+
 /// Returns true when the error means the serving host refuses this namespace
 /// (`non_agent_namespaces` off) or its `--remote-ops` lacks `screen` (confirmed
 /// by checking whether `rmux/<host>/alive` is still held when `NoResponders`).
 fn is_refused_error(err: &anyhow::Error, msg: &str, conn: &Conn, host: &str) -> bool {
-    if msg.contains("refused:") || msg.contains("doesn't serve non-agent namespace") {
+    if is_explicit_refused_error(err, msg) {
         return true;
     }
     if agent_bus::is_no_responders(err) {
@@ -7855,6 +8075,17 @@ struct PendingRecall {
     inp_gen: u64,
     inp_conn: u64,
     inp_owner_seq: u64,
+}
+
+#[cfg(test)]
+static REOPEN_AFTER_NO_RESPONDERS_HOOK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+#[cfg(test)]
+fn fire_reopen_after_no_responders_hook() {
+    let hook = REOPEN_AFTER_NO_RESPONDERS_HOOK.lock().unwrap().take();
+    if let Some(f) = hook {
+        f();
+    }
 }
 
 #[cfg(test)]
@@ -10292,8 +10523,9 @@ mod tests {
         }
     }
 
-    /// Guards process-wide test hooks (`REOPEN_PUBLISH_HOOK`, `PUMP_TAKE_OK_HOOK`,
-    /// `LIVE_INVALIDATED_HOOK`, `PUMP_REOPEN_ADOPTED_HOOK`, `LOST_PENDING_CLOSE_HOOK`).
+    /// Guards process-wide test hooks (`REOPEN_AFTER_NO_RESPONDERS_HOOK`,
+    /// `REOPEN_PUBLISH_HOOK`, `PUMP_TAKE_OK_HOOK`, `LIVE_INVALIDATED_HOOK`,
+    /// `PUMP_REOPEN_ADOPTED_HOOK`, `LOST_PENDING_CLOSE_HOOK`).
     /// Tests that arm any hook take `.write()`; every other lib test that runs
     /// `HandleActor`, `MuxInputPump`, or `HandleShared::invalidate_live` takes
     /// `.read()` so parallel `cargo test --lib` runs never collide on static hooks.
@@ -16456,6 +16688,241 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "pending_host_closes must drain once flushed"
+        );
+
+        drop(c);
+        handler.close();
+        server.stop();
+        drop(alive);
+        drop(rpc);
+        let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    /// #110 deterministic teardown ordering test: when an in-flight live
+    /// `screen_next` receives `NoRespondersError` (from Zenoh's `Face::send_close`
+    /// -> `finalize_pending_queries`) BEFORE `rmux/<host>/alive` DELETE arrives,
+    /// the handle must NOT terminate as `lost (refused)`. Instead it defers
+    /// `reconnecting`, checks once via `ReopenNow`, emits `EVENT link reconnecting`
+    /// with the real `down_reason` once `alive` drops, and recovers cleanly when
+    /// the host returns.
+    #[test]
+    fn live_no_responders_before_alive_delete_emits_reconnecting_and_recovers() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                *REOPEN_AFTER_NO_RESPONDERS_HOOK.lock().unwrap() = None;
+            }
+        }
+        let _clear = ClearHook;
+
+        let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
+            eprintln!("skipping: no agent-busd binary");
+            return;
+        };
+        let serve_conn1 = agent_bus::connect_local(bus.dir.path(), &bus.host).unwrap();
+        let handler1 = BusyTestScreenHandler::new();
+        let rpc1 = agent_bus::serve_rpc(
+            &serve_conn1,
+            "host-a",
+            Arc::clone(&handler1) as _,
+            &[agent_bus::OP_SCREEN],
+        )
+        .unwrap();
+        let _close_h1 = CloseBusyHandler(Arc::clone(&handler1));
+        let alive1 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+
+        let sock_dir = tmp_socket_dir("nr-td");
+        let sock = mux_socket_path(&sock_dir);
+        let bus_dir = bus.dir.path().to_path_buf();
+        let host = bus.host.clone();
+        let mut server = MuxServer::start(
+            &sock,
+            MuxConfig {
+                own_host: host.clone(),
+                bus_dir: bus_dir.clone(),
+                connect: Arc::new(move || agent_bus::connect_local(&bus_dir, &host)),
+                from: "wall@host-a".into(),
+                read_only: false,
+                write_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        let bridge = Arc::clone(server.bridge.as_ref().expect("test bridge"));
+
+        let mut c = MiniMuxClient::connect(&sock);
+        c.hello();
+        let r1 = c.send_req(json!({
+            "op": "subscribe", "id": "host-a/rs-wall/t1",
+            "mode": "raw", "role": "watch", "flow": "lossy", "history_rows": 0
+        }));
+        let h1 = c.expect_reply(r1)["handle"].as_u64().unwrap() as u32;
+        let _ = c.expect_link(h1, "live");
+        c.expect_repaint(h1);
+        handler1.wait_in_next("s-1", Duration::from_secs(10));
+
+        // Arm the seam at the deferred-reconnecting `ReopenNow` boundary so we
+        // control the exact teardown order: `NoResponders` arrives while `alive`
+        // is still held, and `alive` drops right before the single reopen check.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        *REOPEN_AFTER_NO_RESPONDERS_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        }));
+
+        // Close ONLY the serving RPC session while `alive1` stays held on
+        // `bus.conn`: Zenoh runs `Face::send_close()` -> `finalize_pending_queries`
+        // -> `screen_next` receives `NoRespondersError` while `rmux/host-a/alive`
+        // is still live on the router.
+        serve_conn1.close();
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("handle must enter deferred ReopenNow instead of first-strike lost refused");
+
+        // Now complete the teardown: set active wake probe reason and drop `alive1`
+        // (simulating `UndeclareToken` arriving behind `ResponseFinal`), then release.
+        bridge.state.lock().unwrap().active_probe_down_reason = Some("waking");
+        drop(alive1);
+        bus.conn.flush().unwrap();
+        let _ = release_tx.send(());
+
+        let re_ev = c.expect_link(h1, "reconnecting");
+        assert_eq!(
+            re_ev["reason"], "waking",
+            "expected real down_reason (waking), not termd_restart or lost refused: {re_ev}"
+        );
+        assert!(
+            !c.buf.iter().any(|f| {
+                f.stream == h1
+                    && f.ty == ty::EVENT
+                    && serde_json::from_slice::<Value>(&f.payload)
+                        .is_ok_and(|v| v["ev"] == "link" && v["state"] == "lost")
+            }),
+            "handle must never emit link lost during teardown race"
+        );
+
+        // Host comes back with a fresh serving session and `alive` token:
+        // the handle must recover cleanly to `live` + `REPAINT`.
+        bridge.state.lock().unwrap().active_probe_down_reason = None;
+        let serve_conn2 = agent_bus::connect_local(bus.dir.path(), &bus.host).unwrap();
+        let handler2 = BusyTestScreenHandler::new();
+        let rpc2 = agent_bus::serve_rpc(
+            &serve_conn2,
+            "host-a",
+            Arc::clone(&handler2) as _,
+            &[agent_bus::OP_SCREEN],
+        )
+        .unwrap();
+        let _close_h2 = CloseBusyHandler(Arc::clone(&handler2));
+        let alive2 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+
+        let _ = c.expect_link(h1, "live");
+        c.expect_repaint(h1);
+
+        drop(c);
+        handler1.close();
+        handler2.close();
+        server.stop();
+        drop(alive2);
+        drop(rpc2);
+        drop(rpc1);
+        serve_conn2.close();
+        let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    /// #110 bounded-retry refusal test: if a serving host genuinely stops
+    /// serving `screen` while keeping `rmux/<host>/alive` held, a live handle
+    /// performs strictly one `ReopenNow` confirmation attempt and then emits
+    /// `EVENT link lost {reason:"refused"}` with no spurious `reconnecting`.
+    #[test]
+    fn live_no_responders_while_alive_stays_held_retries_once_then_lost_refused() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                *REOPEN_AFTER_NO_RESPONDERS_HOOK.lock().unwrap() = None;
+            }
+        }
+        let _clear = ClearHook;
+
+        let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
+            eprintln!("skipping: no agent-busd binary");
+            return;
+        };
+        let serve_conn = agent_bus::connect_local(bus.dir.path(), &bus.host).unwrap();
+        let handler = BusyTestScreenHandler::new();
+        let rpc = agent_bus::serve_rpc(
+            &serve_conn,
+            "host-a",
+            Arc::clone(&handler) as _,
+            &[agent_bus::OP_SCREEN],
+        )
+        .unwrap();
+        let _close_h = CloseBusyHandler(Arc::clone(&handler));
+        let alive = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+
+        let sock_dir = tmp_socket_dir("nr-ref");
+        let sock = mux_socket_path(&sock_dir);
+        let bus_dir = bus.dir.path().to_path_buf();
+        let host = bus.host.clone();
+        let mut server = MuxServer::start(
+            &sock,
+            MuxConfig {
+                own_host: host.clone(),
+                bus_dir: bus_dir.clone(),
+                connect: Arc::new(move || agent_bus::connect_local(&bus_dir, &host)),
+                from: "wall@host-a".into(),
+                read_only: false,
+                write_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+
+        let mut c = MiniMuxClient::connect(&sock);
+        c.hello();
+        let r1 = c.send_req(json!({
+            "op": "subscribe", "id": "host-a/rs-wall/t1",
+            "mode": "raw", "role": "watch", "flow": "lossy", "history_rows": 0
+        }));
+        let h1 = c.expect_reply(r1)["handle"].as_u64().unwrap() as u32;
+        let _ = c.expect_link(h1, "live");
+        c.expect_repaint(h1);
+        handler.wait_in_next("s-1", Duration::from_secs(10));
+
+        let hook_hits = Arc::new(AtomicU64::new(0));
+        let hits_cb = Arc::clone(&hook_hits);
+        *REOPEN_AFTER_NO_RESPONDERS_HOOK.lock().unwrap() = Some(Box::new(move || {
+            hits_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        // Drop `screen` queryables while keeping `rmux/host-a/alive` held.
+        serve_conn.close();
+
+        let lost = c.expect_link(h1, "lost");
+        assert_eq!(lost["reason"], "refused", "{lost}");
+        assert_eq!(
+            hook_hits.load(Ordering::SeqCst),
+            1,
+            "expected strictly one ReopenNow confirmation attempt before lost refused"
+        );
+        assert!(
+            !c.buf.iter().any(|f| {
+                f.stream == h1
+                    && f.ty == ty::EVENT
+                    && serde_json::from_slice::<Value>(&f.payload)
+                        .is_ok_and(|v| v["ev"] == "link" && v["state"] == "reconnecting")
+            }),
+            "must not emit a spurious reconnecting frame before lost refused: {:?}",
+            c.buf
         );
 
         drop(c);

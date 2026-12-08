@@ -2933,7 +2933,13 @@ entry point over the same `serve_mux_with` server function.
     (reopen found a different namespace `instance`, including when the restarted
     namespace has no terminal of that id — detected via `agent-termd`'s
     `(namespace instance <id>)` tag on `NO_TERMINAL` with a `screen_list`
-    fallback), `refused` (host stopped serving that namespace), `failed`
+    fallback), `refused` (host stopped serving that namespace or lacks `screen`
+    in `--remote-ops`: emitted immediately on a structured refusal reply such as
+    `--non-agent-namespaces off`, or after two consecutive `NoResponders` with
+    `rmux/<host>/alive` still held; a single `NoResponders` during Zenoh
+    transport teardown confirms once via `ReopenNow` with `reconnecting`
+    deferred and transitions to `reconnecting` with the real `down_reason` once
+    `alive` drops), `failed`
     (anything else, with `message`). `message` is at most 1 KiB on a UTF-8
     boundary, single-line, with control and bidi characters stripped.
   - `ended`: while live, termd's `EVENT exit` passes through verbatim and the
@@ -2961,11 +2967,15 @@ entry point over the same `serve_mux_with` server function.
   on one handle holds up other handles on that connection until `WRITE_TIMEOUT`
   (acceptable while one connection is one wall).
 - *Event-driven liveness (zero timers):*
-  - Down: `Alive {host, up:false}` (via `follow_alive("rmux/*/alive")`), a
+  - Down: `Alive {host, up:false}` (via a dedicated `follow_alive("rmux/*/alive")`
+    local session paired with the RPC/query `Conn` under the same bus
+    `session_id` so `alive_now` queries on the RPC `Conn` always hit `agent-busd`
+    directly instead of reading Zenoh's client-side `remote_tokens` cache), a
     dropped local bus session (checked against the current bus session id so a
     stale session error never tears down a newer session or parks handles in
-    `host_down`), or a failed `next` cancels waiting `next` calls for that host's
-    handles immediately (`Context` cancellation) and emits `link reconnecting`.
+    `host_down`, tearing down and reconnecting both sessions together), or a
+    failed `next` cancels waiting `next` calls for that host's handles
+    immediately (`Context` cancellation) and emits `link reconnecting`.
     The `Alive` watcher thread only signals handles and never blocks on socket
     writes or input-pump joins (each handle's own actor joins its `MuxInput`).
     When the local bus drops (`bus_down`), the alive loop waits on filesystem
