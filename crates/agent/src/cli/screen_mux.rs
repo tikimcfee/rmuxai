@@ -1221,12 +1221,18 @@ struct BridgeState {
     /// link died reports this reason, so every path agrees even after the
     /// probe that found it has finished.
     host_down_reasons: HashMap<String, &'static str>,
+    /// Per-host `alive_seq` advanced only after `signal_down` / `signal_up` has
+    /// finished delivering to every handle, so `wait_alive_seq` cannot observe
+    /// a bump before `ctrl.host_down` / `ctrl.down_reason` is set.
+    #[cfg(test)]
+    delivered_alive_seq: HashMap<String, u64>,
 }
 
 impl BridgeState {
-    fn record_alive(&mut self, host: &str, up: bool) {
+    fn record_alive(&mut self, host: &str, up: bool) -> u64 {
         self.next_alive_seq += 1;
-        self.alive_seq.insert(host.to_string(), self.next_alive_seq);
+        let seq = self.next_alive_seq;
+        self.alive_seq.insert(host.to_string(), seq);
         if up {
             self.alive_hosts.insert(host.to_string());
             self.seen_hosts.insert(host.to_string());
@@ -1234,6 +1240,16 @@ impl BridgeState {
         } else {
             self.alive_hosts.remove(host);
         }
+        seq
+    }
+
+    #[cfg(test)]
+    fn mark_alive_delivered(&mut self, host: &str, seq: u64) {
+        let entry = self
+            .delivered_alive_seq
+            .entry(host.to_string())
+            .or_insert(0);
+        *entry = (*entry).max(seq);
     }
 
     /// The `reconnecting` reason for `host` being down: the one recorded
@@ -1885,11 +1901,17 @@ impl MuxBridge {
             by_host: HashMap::new(),
             active_probe_down_reason: None,
             host_down_reasons: HashMap::new(),
+            #[cfg(test)]
+            delivered_alive_seq: HashMap::new(),
         };
         let initial_sub = match initial {
             Ok((sess, sub, alive_now)) => {
                 for h in alive_now {
-                    init_state.record_alive(&h, true);
+                    let seq = init_state.record_alive(&h, true);
+                    #[cfg(test)]
+                    init_state.mark_alive_delivered(&h, seq);
+                    #[cfg(not(test))]
+                    let _ = seq;
                 }
                 let sid = sess.session_id;
                 init_state.bus = Some(sess);
@@ -2028,7 +2050,7 @@ impl MuxBridge {
         let deadline = Instant::now() + timeout;
         let mut st = self.state.lock().unwrap();
         loop {
-            let cur = st.alive_seq.get(host).copied().unwrap_or(0);
+            let cur = st.delivered_alive_seq.get(host).copied().unwrap_or(0);
             if cur >= min_seq {
                 return cur;
             }
@@ -2040,7 +2062,7 @@ impl MuxBridge {
             let (next, res) = self.alive_seq_cv.wait_timeout(st, rem).unwrap();
             st = next;
             if res.timed_out() {
-                let cur = st.alive_seq.get(host).copied().unwrap_or(0);
+                let cur = st.delivered_alive_seq.get(host).copied().unwrap_or(0);
                 assert!(
                     cur >= min_seq,
                     "timed out waiting for alive_seq[{host:?}] >= {min_seq} (got {cur})"
@@ -2203,6 +2225,8 @@ impl MuxBridge {
     /// session. Returns `true` if the session was torn down, `false` if the
     /// failure came from an already-replaced stale session.
     fn mark_local_bus_down(&self, failed_session_id: u64) -> bool {
+        #[cfg(test)]
+        let mut downed_seqs: Vec<(String, u64)> = Vec::new();
         let (old_bus, all_handles) = {
             let mut st = self.state.lock().unwrap();
             let Some(cur) = st.bus.as_ref() else {
@@ -2215,7 +2239,11 @@ impl MuxBridge {
             let old_bus = st.bus.take();
             let hosts: Vec<String> = st.alive_hosts.iter().cloned().collect();
             for h in hosts {
-                st.record_alive(&h, false);
+                let seq = st.record_alive(&h, false);
+                #[cfg(test)]
+                downed_seqs.push((h, seq));
+                #[cfg(not(test))]
+                let _ = seq;
             }
             st.alive_hosts.clear();
             let handles: Vec<Arc<HandleShared>> = st.by_host.values().flatten().cloned().collect();
@@ -2228,6 +2256,14 @@ impl MuxBridge {
         }
         for h in all_handles {
             h.signal_down("bus_down");
+        }
+        #[cfg(test)]
+        {
+            let mut st = self.state.lock().unwrap();
+            for (h, seq) in downed_seqs {
+                st.mark_alive_delivered(&h, seq);
+            }
+            self.alive_seq_cv.notify_all();
         }
         self.wake_bus_watcher();
         true
@@ -2300,12 +2336,18 @@ impl MuxBridge {
                         return;
                     }
                     let sid = sess.session_id;
+                    #[cfg(test)]
+                    let mut up_seqs: Vec<(String, u64)> = Vec::with_capacity(alive_now.len());
                     let handles_to_wake: Vec<Arc<HandleShared>> = {
                         let mut st = self.state.lock().unwrap();
                         st.bus = Some(sess);
                         st.alive_hosts.clear();
                         for h in &alive_now {
-                            st.record_alive(h, true);
+                            let seq = st.record_alive(h, true);
+                            #[cfg(test)]
+                            up_seqs.push((h.clone(), seq));
+                            #[cfg(not(test))]
+                            let _ = seq;
                         }
                         let mut wake = Vec::new();
                         for h in &alive_now {
@@ -2317,6 +2359,14 @@ impl MuxBridge {
                     };
                     for h in handles_to_wake {
                         h.signal_up();
+                    }
+                    #[cfg(test)]
+                    {
+                        let mut st = self.state.lock().unwrap();
+                        for (h, seq) in up_seqs {
+                            st.mark_alive_delivered(&h, seq);
+                        }
+                        self.alive_seq_cv.notify_all();
                     }
                     current_sub = Some((sid, sub));
                     break;
@@ -2343,17 +2393,19 @@ impl MuxBridge {
             self.mark_local_bus_down(session_id);
             return;
         }
-        let (reason, handles) = {
+        let (seq, reason, handles) = {
             let mut st = self.state.lock().unwrap();
             if st.bus.as_ref().is_none_or(|b| b.session_id != session_id) {
                 return;
             }
-            st.record_alive(host, false);
+            let seq = st.record_alive(host, false);
             let reason = st.active_probe_down_reason.unwrap_or("host_offline");
             st.host_down_reasons.insert(host.to_string(), reason);
             let handles = st.by_host.get(host).cloned().unwrap_or_default();
-            (reason, handles)
+            (seq, reason, handles)
         };
+        #[cfg(not(test))]
+        let _ = seq;
         for h in &handles {
             h.conn_viewer.drop_host(host);
         }
@@ -2362,26 +2414,29 @@ impl MuxBridge {
         }
         #[cfg(test)]
         {
-            let _g = self.state.lock().unwrap();
+            self.state.lock().unwrap().mark_alive_delivered(host, seq);
             self.alive_seq_cv.notify_all();
         }
     }
 
     fn on_host_up(&self, session_id: u64, host: &str) {
-        let handles = {
+        let (seq, handles) = {
             let mut st = self.state.lock().unwrap();
             if st.bus.as_ref().is_none_or(|b| b.session_id != session_id) {
                 return;
             }
-            st.record_alive(host, true);
-            st.by_host.get(host).cloned().unwrap_or_default()
+            let seq = st.record_alive(host, true);
+            let handles = st.by_host.get(host).cloned().unwrap_or_default();
+            (seq, handles)
         };
+        #[cfg(not(test))]
+        let _ = seq;
         for h in handles {
             h.signal_up();
         }
         #[cfg(test)]
         {
-            let _g = self.state.lock().unwrap();
+            self.state.lock().unwrap().mark_alive_delivered(host, seq);
             self.alive_seq_cv.notify_all();
         }
     }
@@ -6683,8 +6738,6 @@ impl HandleActor {
 
         // Clear any stale `need_reopen` from before going live, unless the host
         // already dropped while opening.
-        #[cfg(test)]
-        fire_reopen_before_ctrl_check_hook();
         {
             let mut ctrl = self.shared.ctrl.lock().unwrap();
             if ctrl.unsubscribed {
@@ -7539,8 +7592,6 @@ impl HandleActor {
         if deferred_reconnecting || self.refused_strikes.any() {
             fire_reopen_after_no_responders_hook();
         }
-        #[cfg(test)]
-        fire_reopen_before_ctrl_check_hook();
         {
             let mut ctrl = self.shared.ctrl.lock().unwrap();
             if ctrl.unsubscribed {
@@ -8577,7 +8628,7 @@ impl HandleActor {
         }
 
         #[cfg(test)]
-        fire_reopen_before_ctrl_check_hook();
+        fire_reopen_pre_publish_ctrl_hook();
         {
             let mut ctrl = self.shared.ctrl.lock().unwrap();
             if ctrl.unsubscribed || ctrl.host_down || ctrl.down_reason.is_some() {
@@ -9333,12 +9384,15 @@ fn fire_reopen_publish_hook() {
     }
 }
 
+/// Fires in `HandleActor::try_reopen` right before the pre-publish `ctrl` check
+/// (after `screen_open`, `open_input`, and any `!same_gen` or input-refusal
+/// role state updates, before `live` is installed or `EVENT link live` is written).
 #[cfg(test)]
-static REOPEN_BEFORE_CTRL_CHECK_HOOK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+static REOPEN_PRE_PUBLISH_CTRL_HOOK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
 
 #[cfg(test)]
-fn fire_reopen_before_ctrl_check_hook() {
-    let hook = REOPEN_BEFORE_CTRL_CHECK_HOOK.lock().unwrap().take();
+fn fire_reopen_pre_publish_ctrl_hook() {
+    let hook = REOPEN_PRE_PUBLISH_CTRL_HOOK.lock().unwrap().take();
     if let Some(f) = hook {
         f();
     }
@@ -11812,7 +11866,9 @@ mod tests {
     }
 
     /// Guards process-wide test hooks (`REOPEN_AFTER_NO_RESPONDERS_HOOK`,
-    /// `REOPEN_PUBLISH_HOOK`, `PUMP_TAKE_OK_HOOK`, `LIVE_INVALIDATED_HOOK`,
+    /// `ALIVE_DOWN_HOLD_HOOK`, `REOPEN_PUBLISH_HOOK`,
+    /// `REOPEN_PRE_PUBLISH_CTRL_HOOK`, `REOPEN_BEFORE_LIVE_WRITE_HOOK`,
+    /// `WATCH_REPLY_WAIT_HOOK`, `PUMP_TAKE_OK_HOOK`, `LIVE_INVALIDATED_HOOK`,
     /// `PUMP_REOPEN_ADOPTED_HOOK`, `LOST_PENDING_CLOSE_HOOK`).
     /// Tests that arm any hook take `.write()`; every other lib test that runs
     /// `HandleActor`, `MuxInputPump`, or `HandleShared::invalidate_live` takes
@@ -21516,7 +21572,7 @@ mod tests {
         struct ClearHooks;
         impl Drop for ClearHooks {
             fn drop(&mut self) {
-                *REOPEN_BEFORE_CTRL_CHECK_HOOK.lock().unwrap() = None;
+                *REOPEN_PRE_PUBLISH_CTRL_HOOK.lock().unwrap() = None;
             }
         }
         let _clear = ClearHooks;
@@ -21637,11 +21693,11 @@ mod tests {
 
         // Reconnect #1 on generation 2: `try_reopen` sees `!same_gen` (2 != 1),
         // drops `saved_lease`, sets `pending_demote_reason = Some("upgrade")`,
-        // and pauses at `REOPEN_BEFORE_CTRL_CHECK_HOOK`; we flap `alive2` so it
+        // and pauses at `REOPEN_PRE_PUBLISH_CTRL_HOOK`; we flap `alive2` so it
         // returns to `Reconnecting` without emitting `link live` or `EVENT role`.
         let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        *REOPEN_BEFORE_CTRL_CHECK_HOOK.lock().unwrap() = Some(Box::new(move || {
+        *REOPEN_PRE_PUBLISH_CTRL_HOOK.lock().unwrap() = Some(Box::new(move || {
             let _ = entered_tx.send(());
             let _ = release_rx.recv();
         }));
@@ -21698,6 +21754,16 @@ mod tests {
         entered_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("reconnect #1 must pause after !same_gen and before publish");
+        assert_eq!(
+            screen2.next_stream.load(Ordering::SeqCst),
+            1,
+            "reconnect #1 must have completed screen_open before pausing at pre-publish ctrl check"
+        );
+        assert_eq!(
+            in_gen2_n.load(Ordering::SeqCst),
+            1,
+            "reconnect #1 must have completed open_input (and !same_gen) before pausing"
+        );
 
         // Flap `alive2` BEFORE releasing the hook.
         drop(alive2);
@@ -21740,6 +21806,16 @@ mod tests {
             v_role,
             json!({"ev": "role", "role": "attach", "reason": "upgrade"}),
             "upgrade reason must survive a flap before link live: {v_role}"
+        );
+        assert_eq!(
+            screen2.next_stream.load(Ordering::SeqCst),
+            2,
+            "reconnect #2 must be a second screen_open after the pre-publish flap"
+        );
+        assert_eq!(
+            in_gen2_n.load(Ordering::SeqCst),
+            2,
+            "reconnect #2 must be a second open_input carrying pending_demote_reason across the flap"
         );
         c.expect_repaint(h);
 
@@ -21936,7 +22012,7 @@ mod tests {
         struct ClearHooks;
         impl Drop for ClearHooks {
             fn drop(&mut self) {
-                *REOPEN_BEFORE_CTRL_CHECK_HOOK.lock().unwrap() = None;
+                *REOPEN_PRE_PUBLISH_CTRL_HOOK.lock().unwrap() = None;
                 *REOPEN_BEFORE_LIVE_WRITE_HOOK.lock().unwrap() = None;
                 *WATCH_REPLY_WAIT_HOOK.lock().unwrap() = None;
             }
@@ -21961,10 +22037,15 @@ mod tests {
                 &[agent_bus::OP_SCREEN],
             )
             .unwrap();
+            let input_opens = Arc::new(AtomicU64::new(0));
+            let input_opens_cb = Arc::clone(&input_opens);
             let in_sub = conn
                 .serve(&input_key, move |msg| {
                     let req: agent_bus::InputRequest =
                         serde_json::from_slice(&msg.data).expect("decode InputRequest");
+                    if req.action == agent_bus::INPUT_OPEN {
+                        input_opens_cb.fetch_add(1, Ordering::SeqCst);
+                    }
                     let resp = if refuse_input && req.action == agent_bus::INPUT_OPEN {
                         json!({"error": "refused: input disabled"})
                     } else {
@@ -21999,10 +22080,10 @@ mod tests {
                 })
                 .unwrap();
             conn.flush().unwrap();
-            (conn, handler, rpc, in_sub)
+            (conn, handler, rpc, in_sub, input_opens)
         };
 
-        let (conn1, h1_srv, rpc1, in1) = start_host(false);
+        let (conn1, h1_srv, rpc1, in1, _in1_opens) = start_host(false);
         let _close_1 = CloseBusyHandler(Arc::clone(&h1_srv));
         let alive1 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
         bus.conn.flush().unwrap();
@@ -22056,12 +22137,12 @@ mod tests {
 
         let (entered_a_tx, entered_a_rx) = std::sync::mpsc::channel::<()>();
         let (release_a_tx, release_a_rx) = std::sync::mpsc::channel::<()>();
-        *REOPEN_BEFORE_CTRL_CHECK_HOOK.lock().unwrap() = Some(Box::new(move || {
+        *REOPEN_PRE_PUBLISH_CTRL_HOOK.lock().unwrap() = Some(Box::new(move || {
             let _ = entered_a_tx.send(());
             let _ = release_a_rx.recv();
         }));
 
-        let (conn2, h2_srv, rpc2, in2) = start_host(true);
+        let (conn2, h2_srv, rpc2, in2, in2_opens) = start_host(true);
         let _close_2 = CloseBusyHandler(Arc::clone(&h2_srv));
         let alive2 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
         bus.conn.flush().unwrap();
@@ -22070,6 +22151,16 @@ mod tests {
         entered_a_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("Ordering A: try_reopen must pause after input refusal before publish");
+        assert_eq!(
+            h2_srv.next_stream.load(Ordering::SeqCst),
+            1,
+            "Ordering A: try_reopen must have completed screen_open before pausing"
+        );
+        assert_eq!(
+            in2_opens.load(Ordering::SeqCst),
+            1,
+            "Ordering A: try_reopen must have received structured input refusal before pausing"
+        );
 
         // Non-live `release` wins before publish -> replies `ok role: attach`.
         let r_rel_a = c.send_req(json!({"op": "release", "handle": h}));
@@ -22106,7 +22197,7 @@ mod tests {
         drop(rpc2);
         conn2.close();
 
-        let (conn3, h3_srv, rpc3, in3) = start_host(false);
+        let (conn3, h3_srv, rpc3, in3, _in3_opens) = start_host(false);
         let _close_3 = CloseBusyHandler(Arc::clone(&h3_srv));
         let alive3 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
         bus.conn.flush().unwrap();
@@ -22138,7 +22229,7 @@ mod tests {
             let _ = rel_b_rx.recv();
         }));
 
-        let (conn4, h4_srv, rpc4, in4) = start_host(true);
+        let (conn4, h4_srv, rpc4, in4, _in4_opens) = start_host(true);
         let _close_4 = CloseBusyHandler(Arc::clone(&h4_srv));
         let alive4 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
         bus.conn.flush().unwrap();
