@@ -495,13 +495,21 @@ pub(crate) fn dial_socket(path: &Path) -> Result<g3d::Client> {
     dial_socket_as(path, CLIENT_NAME)
 }
 
-pub(crate) fn dial_socket_as(path: &Path, client_name: &str) -> Result<g3d::Client> {
+/// Connects to a `g3d-termd` Unix socket at `path` and returns the raw
+/// `UnixStream` without performing a `g3d` `HELLO`/`WELCOME` handshake.
+///
+/// Enforces the same security invariants as [`dial_socket_as`]:
+/// - test-binary isolation (`check_test_socket`),
+/// - parent directory `O_NOFOLLOW`, owner UID, and mode `0700` (`check_socket_dir`),
+/// - bounded non-blocking connect (`DIAL_TIMEOUT`), and
+/// - kernel peer UID verification (`verify_peer_creds`).
+pub fn dial_raw_socket(path: &Path) -> Result<UnixStream> {
     if path.as_os_str().is_empty() || path.to_string_lossy().trim().is_empty() {
         return Err(UnsafeSocketError("empty socket path".to_owned()).into());
     }
-    // Every connection goes through here (dial_namespace, stop_socket, the
-    // daemon start's polls), so a test can't reach a socket outside its
-    // private dir whatever it calls.
+    // Every connection goes through here (dial_namespace, stop_socket,
+    // dial_raw_socket, the daemon start's polls), so a test can't reach a
+    // socket outside its private dir whatever it calls.
     check_test_socket(path)?;
     let parent = path
         .parent()
@@ -542,6 +550,12 @@ pub(crate) fn dial_socket_as(path: &Path, client_name: &str) -> Result<g3d::Clie
         drop(sock);
         return Err(wrap_err(format!("termd at {}", path.display()), err));
     }
+
+    Ok(sock)
+}
+
+pub(crate) fn dial_socket_as(path: &Path, client_name: &str) -> Result<g3d::Client> {
+    let sock = dial_raw_socket(path)?;
 
     let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = sock.set_write_timeout(Some(Duration::from_secs(5)));

@@ -22,9 +22,10 @@ use std::time::Duration;
 
 use agent_bus::{
     CancelFn, Conn, Context, DEFAULT_RPC_TIMEOUT, LinkTracker, LinkTryRecv, MAX_STREAMS_PER_CALLER,
-    MAX_STREAMS_PER_HOST, STREAM_WINDOW, ServiceResolver, StreamCounts, StreamErrorCode,
-    StreamTarget, StreamTargetConfig,
+    MAX_STREAMS_PER_HOST, ResolvedService, STREAM_WINDOW, ServiceResolver, StreamCounts,
+    StreamDialError, StreamErrorCode, StreamTarget, StreamTargetConfig,
 };
+use agent_store::{CommandRecord, Store, Time};
 use serde::{Deserialize, Serialize};
 
 use super::bus_dir_watch::{
@@ -1056,6 +1057,155 @@ fn serve_watch_links(
     }
 }
 
+/// Target service resolver mapping `termd/<ns>` to the local `g3d-termd`
+/// Unix socket for `<ns>`.
+///
+/// Security invariants:
+/// - Static allowlist: only `termd/<ns>` is served; any other service returns
+///   `not_found`.
+/// - Namespace validation: `<ns>` must pass `validate_termd_name` (1..=64 bytes
+///   of `[A-Za-z0-9._-]`) and explicitly must not be `.` or `..`; invalid names
+///   return `refused`.
+/// - `--non-agent-namespaces`: when off, only `termd/<agents_namespace>` is
+///   allowed; other valid namespaces return `refused`.
+/// - Socket security: delegates to [`agent_termd::dial_raw_socket`] (parent dir
+///   `O_NOFOLLOW` + owner UID + mode `0700`, bounded non-blocking connect, and
+///   kernel peer UID verification). Missing sockets return `not_found`; unsafe
+///   directories or peer UID mismatches return `refused`.
+/// - Audit: records stream open and close (verified caller, service, close
+///   reason, duration) in `command_log` (best effort), never stream bytes.
+pub(crate) struct TermdServiceResolver {
+    own_host: String,
+    agents_namespace: String,
+    serve_non_agent_namespaces: bool,
+    store: Arc<Store>,
+    build_id: String,
+}
+
+impl TermdServiceResolver {
+    pub(crate) fn new(
+        own_host: String,
+        agents_namespace: String,
+        serve_non_agent_namespaces: bool,
+        store: Arc<Store>,
+        build_id: String,
+    ) -> Self {
+        let agents_namespace = if agents_namespace.is_empty() {
+            agent_termd::DEFAULT_NAMESPACE.to_string()
+        } else {
+            agents_namespace
+        };
+        Self {
+            own_host,
+            agents_namespace,
+            serve_non_agent_namespaces,
+            store,
+            build_id,
+        }
+    }
+
+    fn log_command(store: &Store, host: &str, build_id: &str, args: Vec<String>, took: Duration) {
+        let mut rec = CommandRecord {
+            started_at: Time::now(),
+            duration_ms: took.as_millis() as i64,
+            host: host.to_owned(),
+            args,
+            build: build_id.to_owned(),
+            ..Default::default()
+        };
+        let _ = store.log_command(&mut rec);
+    }
+}
+
+impl ServiceResolver for TermdServiceResolver {
+    fn connect(&self, caller: &str, service: &str) -> Result<ResolvedService, StreamDialError> {
+        let Some(ns) = service.strip_prefix("termd/") else {
+            return Err(StreamDialError::new(
+                StreamErrorCode::NotFound,
+                format!("unknown stream service {service:?} (only termd/<ns> is served)"),
+            ));
+        };
+        if ns.is_empty() || ns == "." || ns == ".." {
+            return Err(StreamDialError::new(
+                StreamErrorCode::Refused,
+                format!("invalid termd namespace {ns:?}"),
+            ));
+        }
+        if let Err(e) = agent_base::config::validate_termd_name("termd namespace", ns) {
+            return Err(StreamDialError::new(
+                StreamErrorCode::Refused,
+                format!("{e:#}"),
+            ));
+        }
+        if !self.serve_non_agent_namespaces && ns != self.agents_namespace {
+            return Err(StreamDialError::new(
+                StreamErrorCode::Refused,
+                format!(
+                    "termd namespace {ns:?} is not served on {} (--non-agent-namespaces is off; run `agent bus restart --non-agent-namespaces on`)",
+                    self.own_host
+                ),
+            ));
+        }
+
+        let sock_path = agent_termd::socket_path(ns);
+        let stream = match agent_termd::dial_raw_socket(&sock_path) {
+            Ok(s) => s,
+            Err(err) if agent_termd::is_not_running(&err) => {
+                return Err(StreamDialError::new(
+                    StreamErrorCode::NotFound,
+                    format!("termd namespace {ns:?} is not running on {}", self.own_host),
+                ));
+            }
+            Err(err) => {
+                return Err(StreamDialError::new(
+                    StreamErrorCode::Refused,
+                    format!("refusing termd namespace {ns:?}: {err:#}"),
+                ));
+            }
+        };
+
+        let from = if caller.is_empty() { "remote" } else { caller };
+        Self::log_command(
+            &self.store,
+            &self.own_host,
+            &self.build_id,
+            vec![
+                "stream".into(),
+                "open".into(),
+                service.to_owned(),
+                "--from".into(),
+                from.to_owned(),
+            ],
+            Duration::ZERO,
+        );
+
+        let store = Arc::clone(&self.store);
+        let host = self.own_host.clone();
+        let build_id = self.build_id.clone();
+        let service_owned = service.to_owned();
+        let from_owned = from.to_owned();
+        let on_close = Some(Box::new(move |why: &str, took: Duration| {
+            Self::log_command(
+                &store,
+                &host,
+                &build_id,
+                vec![
+                    "stream".into(),
+                    "close".into(),
+                    service_owned.clone(),
+                    "--from".into(),
+                    from_owned.clone(),
+                    "--why".into(),
+                    why.to_owned(),
+                ],
+                took,
+            );
+        }) as agent_bus::stream::StreamCloseHook);
+
+        Ok(ResolvedService { stream, on_close })
+    }
+}
+
 /// Formats active stream counts beside `stream: serving (<sock>)` in `agent bus status`.
 pub(crate) fn format_stream_counts(counts: &StreamCounts) -> String {
     let mut parts = vec![format!(
@@ -1573,5 +1723,432 @@ mod tests {
         drop(watch_r);
         srv.stop();
         d2.shutdown();
+    }
+
+    fn dial_stream_sock(sock_path: &Path, host: &str, service: &str) -> UnixStream {
+        let mut s = UnixStream::connect(sock_path).unwrap();
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.set_write_timeout(Some(TEST_TIMEOUT)).unwrap();
+        writeln!(
+            s,
+            "{{\"op\":\"dial\",\"host\":\"{host}\",\"service\":\"{service}\"}}"
+        )
+        .unwrap();
+        let mut hdr = Vec::new();
+        let mut b = [0u8; 1];
+        loop {
+            s.read_exact(&mut b).unwrap();
+            if b[0] == b'\n' {
+                break;
+            }
+            hdr.push(b[0]);
+        }
+        let rep: serde_json::Value = serde_json::from_slice(&hdr)
+            .unwrap_or_else(|e| panic!("bad dial reply {:?}: {e}", String::from_utf8_lossy(&hdr)));
+        assert_eq!(rep["ok"], true, "dial {host}/{service} failed: {rep}");
+        s
+    }
+
+    #[test]
+    fn termd_resolver_allowlist_namespaces_unsafe_dir_and_audit() {
+        let guard = agent_termd::testing::setup();
+        let db_dir = short_tempdir();
+        let store = Arc::new(Store::open(db_dir.path().join("rmuxai.db")).unwrap());
+        let resolver_off = TermdServiceResolver::new(
+            "hub".into(),
+            "agents".into(),
+            false,
+            Arc::clone(&store),
+            "test-build".into(),
+        );
+        let resolver_on = TermdServiceResolver::new(
+            "hub".into(),
+            "agents".into(),
+            true,
+            Arc::clone(&store),
+            "test-build".into(),
+        );
+
+        // Non-termd services return not_found.
+        for bad in ["", "echo", "ssh", "termd", "../bus.sock", "TERMD/agents"] {
+            let err = resolver_on.connect("leaf", bad).err().unwrap();
+            assert_eq!(
+                err.code,
+                StreamErrorCode::NotFound,
+                "service={bad:?}: {err}"
+            );
+        }
+
+        // Invalid namespace names (including `.`, `..`, `/`, spaces, >64 chars) return refused.
+        let long_ns = format!("termd/{}", "a".repeat(65));
+        for bad in [
+            "termd/",
+            "termd/.",
+            "termd/..",
+            "termd/a/b",
+            "termd/bad name",
+            "termd/bad:ns",
+            long_ns.as_str(),
+        ] {
+            let err = resolver_on.connect("leaf", bad).err().unwrap();
+            assert_eq!(err.code, StreamErrorCode::Refused, "service={bad:?}: {err}");
+        }
+
+        // `--non-agent-namespaces off` refuses non-agent namespaces while allowing agents.
+        for ns in ["termd/rs-wall", "termd/default", "termd/wall"] {
+            let err = resolver_off.connect("leaf", ns).err().unwrap();
+            assert_eq!(err.code, StreamErrorCode::Refused, "service={ns:?}: {err}");
+            assert!(
+                err.message.contains("--non-agent-namespaces"),
+                "expected flag hint in {err}"
+            );
+        }
+        let err = resolver_off.connect("leaf", "termd/agents").err().unwrap();
+        assert_eq!(
+            err.code,
+            StreamErrorCode::NotFound,
+            "unstarted agents namespace must return not_found, got {err}"
+        );
+
+        // Unsafe socket directory (mode 0755) must be refused.
+        std::fs::set_permissions(guard.dir(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = resolver_on.connect("leaf", "termd/agents").err().unwrap();
+        std::fs::set_permissions(guard.dir(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            err.code,
+            StreamErrorCode::Refused,
+            "0755 socket dir must be refused, got {err}"
+        );
+    }
+
+    #[test]
+    fn stream_sock_e2e_real_g3d_termd_and_command_log() {
+        crate::require_termd!();
+        let Some(busd) = installed_busd() else {
+            return;
+        };
+        let env = crate::cli::testenv::TestEnv::with_termd();
+        let termd = env.termd_ops();
+        let ns = termd.namespace().to_string();
+        let session = "bs-e2e-term";
+        termd
+            .create_session(session, &std::collections::HashMap::new())
+            .unwrap();
+
+        let hub_dir = short_tempdir();
+        let leaf_dir = short_tempdir();
+        let hub_id = init_identity(hub_dir.path(), "hub").unwrap();
+        let leaf_id = init_identity(leaf_dir.path(), "leaf").unwrap();
+        trust_peer(hub_dir.path(), leaf_id.public_bundle("")).unwrap();
+        let hub_d = start_daemon(DaemonConfig {
+            dir: hub_dir.path().to_path_buf(),
+            host: "hub".into(),
+            leaf_listen: "127.0.0.1:0".into(),
+            remote_ops: None,
+            busd_path: Some(busd.clone()),
+        })
+        .unwrap();
+        trust_peer(
+            leaf_dir.path(),
+            hub_id.public_bundle(&format!("tls://{}", hub_d.leaf_addr())),
+        )
+        .unwrap();
+        let leaf_d = start_daemon(DaemonConfig {
+            dir: leaf_dir.path().to_path_buf(),
+            host: "leaf".into(),
+            leaf_listen: String::new(),
+            remote_ops: None,
+            busd_path: Some(busd),
+        })
+        .unwrap();
+
+        let store = Arc::clone(env.ctx.store().unwrap());
+        let resolver: Arc<dyn ServiceResolver> = Arc::new(TermdServiceResolver::new(
+            "hub".into(),
+            ns.clone(),
+            true,
+            Arc::clone(&store),
+            "test-build".into(),
+        ));
+        let hub_sock = stream_socket_path(hub_dir.path());
+        let leaf_sock = stream_socket_path(leaf_dir.path());
+        let mut hub_srv = StreamServer::start_with_lock(
+            &hub_sock,
+            None,
+            StreamServerConfig {
+                own_host: "hub".into(),
+                bus_dir: hub_dir.path().to_path_buf(),
+                connect: make_connector(hub_dir.path().to_path_buf(), "hub".into()),
+                serve_target: true,
+                resolver: Some(resolver),
+                open_timeout: DEFAULT_STREAM_OPEN_TIMEOUT,
+            },
+        )
+        .unwrap();
+        let hub_conn = connect_local(hub_dir.path(), "hub").unwrap();
+        let _hub_alive = hub_conn.declare_alive(&subject_alive("hub")).unwrap();
+        hub_conn.flush().unwrap();
+
+        let mut leaf_srv = StreamServer::start_with_lock(
+            &leaf_sock,
+            None,
+            StreamServerConfig {
+                own_host: "leaf".into(),
+                bus_dir: leaf_dir.path().to_path_buf(),
+                connect: make_connector(leaf_dir.path().to_path_buf(), "leaf".into()),
+                serve_target: false,
+                resolver: None,
+                open_timeout: DEFAULT_STREAM_OPEN_TIMEOUT,
+            },
+        )
+        .unwrap();
+
+        // Wait via watch_links until leaf sees hub up.
+        let mut watch_sock = UnixStream::connect(&leaf_sock).unwrap();
+        watch_sock.write_all(b"{\"op\":\"watch_links\"}\n").unwrap();
+        let mut watch_r = BufReader::new(watch_sock);
+        wait_watch_event(
+            &mut watch_r,
+            |v| v["ev"] == "link" && v["host"] == "hub" && v["up"] == true,
+            "hub link up",
+        );
+
+        let service = format!("termd/{ns}");
+        let stream_sock = dial_stream_sock(&leaf_sock, "hub", &service);
+
+        // Speak real g3d-termd wire protocol directly over stream.sock!
+        let mut client =
+            g3d::Client::handshake(stream_sock, "bus-stream-e2e").expect("g3d handshake");
+        assert!(client.welcome.proto[0] >= 1);
+
+        let hub_counts = hub_srv.counts();
+        assert_eq!(hub_counts.incoming, 1);
+        assert_eq!(hub_counts.by_caller.get("leaf").copied(), Some(1));
+        let leaf_counts = leaf_srv.counts();
+        assert_eq!(leaf_counts.outgoing, 1);
+        assert_eq!(leaf_counts.by_host.get("hub").copied(), Some(1));
+
+        let list: g3d_wire::ListReply = client.request(g3d_wire::Op::List).expect("g3d Op::List");
+        assert!(
+            list.terminals.iter().any(|t| t.id == session),
+            "expected {session} in {:?}",
+            list.terminals
+        );
+
+        let sub: g3d_wire::SubscribeReply = client
+            .request(g3d_wire::Op::Subscribe(g3d_wire::Subscribe {
+                id: session.into(),
+                mode: g3d_wire::Mode::Raw,
+                role: g3d_wire::Role::Attach,
+                cols: None,
+                rows: None,
+                if_vacant: None,
+                transient: None,
+                lease: None,
+                flow: Some(g3d_wire::Flow::Lossy),
+                history_rows: Some(100),
+                viewport: None,
+            }))
+            .expect("g3d Op::Subscribe");
+
+        let marker = "BUS_STREAM_TERMD_E2E_SECRET_42";
+        client
+            .input(sub.handle, format!("echo {marker}\n").as_bytes())
+            .expect("g3d input");
+
+        let deadline = std::time::Instant::now() + TEST_TIMEOUT;
+        let mut seen = Vec::new();
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for PTY output {marker}; got: {:?}",
+                String::from_utf8_lossy(&seen)
+            );
+            let f = client.read_frame().expect("reading g3d frame");
+            if matches!(
+                f.ty,
+                g3d_wire::frame::ty::OUTPUT | g3d_wire::frame::ty::REPAINT
+            ) && f.stream == sub.handle
+            {
+                seen.extend_from_slice(&f.payload);
+                if seen.windows(marker.len()).any(|w| w == marker.as_bytes()) {
+                    break;
+                }
+            }
+        }
+
+        drop(client);
+        // Wait for hub's close audit row to land (after pump tears down on client close).
+        agent_base::await_::until("stream close command_log row", || {
+            let rows = store
+                .list_commands(&agent_store::CommandFilter::default())
+                .unwrap_or_default();
+            let has_close = rows.iter().any(|r| {
+                r.args.len() >= 5
+                    && r.args[0] == "stream"
+                    && r.args[1] == "close"
+                    && r.args[2] == service
+                    && r.args[3] == "--from"
+                    && r.args[4] == "leaf"
+            });
+            (format!("rows={}", rows.len()), has_close)
+        });
+
+        let rows = store
+            .list_commands(&agent_store::CommandFilter::default())
+            .unwrap();
+        assert!(
+            rows.iter().any(|r| {
+                r.host == "hub"
+                    && r.build == "test-build"
+                    && r.args == ["stream", "open", service.as_str(), "--from", "leaf"]
+            }),
+            "missing stream open audit row in {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .all(|r| !r.args.iter().any(|a| a.contains(marker))),
+            "stream payload leaked into command_log: {rows:?}"
+        );
+
+        let _ = termd.kill_session(session);
+        drop(watch_r);
+        leaf_srv.stop();
+        hub_srv.stop();
+        hub_conn.close();
+        leaf_d.shutdown();
+        hub_d.shutdown();
+    }
+
+    /// Two-hop (`leaf-a -> hub -> leaf-b`) real `g3d-termd` open over
+    /// `stream.sock` repeated 20 times: as soon as `{"ok":true}\n` arrives,
+    /// `leaf-a` writes `HELLO` via `g3d::Client::handshake` and must always
+    /// receive `WELCOME` with zero lost first frame or `seq` gap.
+    #[test]
+    fn stream_sock_two_hop_real_g3d_termd_20_runs() {
+        crate::require_termd!();
+        let Some(busd) = installed_busd() else {
+            return;
+        };
+        let env = crate::cli::testenv::TestEnv::with_termd();
+        let termd = env.termd_ops();
+        let ns = termd.namespace().to_string();
+        let session = "bs-twohop-term";
+        termd
+            .create_session(session, &std::collections::HashMap::new())
+            .unwrap();
+
+        let hub_dir = short_tempdir();
+        let leaf_a_dir = short_tempdir();
+        let leaf_b_dir = short_tempdir();
+        let hub_id = init_identity(hub_dir.path(), "hub").unwrap();
+        let leaf_a_id = init_identity(leaf_a_dir.path(), "leaf-a").unwrap();
+        let leaf_b_id = init_identity(leaf_b_dir.path(), "leaf-b").unwrap();
+        trust_peer(hub_dir.path(), leaf_a_id.public_bundle("")).unwrap();
+        trust_peer(hub_dir.path(), leaf_b_id.public_bundle("")).unwrap();
+
+        let hub_d = start_daemon(DaemonConfig {
+            dir: hub_dir.path().to_path_buf(),
+            host: "hub".into(),
+            leaf_listen: "127.0.0.1:0".into(),
+            remote_ops: None,
+            busd_path: Some(busd.clone()),
+        })
+        .unwrap();
+        let hub_url = format!("tls://{}", hub_d.leaf_addr());
+        trust_peer(leaf_a_dir.path(), hub_id.public_bundle(&hub_url)).unwrap();
+        trust_peer(leaf_b_dir.path(), hub_id.public_bundle(&hub_url)).unwrap();
+
+        let leaf_a_d = start_daemon(DaemonConfig {
+            dir: leaf_a_dir.path().to_path_buf(),
+            host: "leaf-a".into(),
+            leaf_listen: String::new(),
+            remote_ops: None,
+            busd_path: Some(busd.clone()),
+        })
+        .unwrap();
+        let leaf_b_d = start_daemon(DaemonConfig {
+            dir: leaf_b_dir.path().to_path_buf(),
+            host: "leaf-b".into(),
+            leaf_listen: String::new(),
+            remote_ops: None,
+            busd_path: Some(busd),
+        })
+        .unwrap();
+
+        let store = Arc::clone(env.ctx.store().unwrap());
+        let resolver: Arc<dyn ServiceResolver> = Arc::new(TermdServiceResolver::new(
+            "leaf-b".into(),
+            ns.clone(),
+            true,
+            store,
+            "test-build".into(),
+        ));
+        let leaf_a_sock = stream_socket_path(leaf_a_dir.path());
+        let leaf_b_sock = stream_socket_path(leaf_b_dir.path());
+
+        let mut leaf_b_srv = StreamServer::start_with_lock(
+            &leaf_b_sock,
+            None,
+            StreamServerConfig {
+                own_host: "leaf-b".into(),
+                bus_dir: leaf_b_dir.path().to_path_buf(),
+                connect: make_connector(leaf_b_dir.path().to_path_buf(), "leaf-b".into()),
+                serve_target: true,
+                resolver: Some(resolver),
+                open_timeout: DEFAULT_STREAM_OPEN_TIMEOUT,
+            },
+        )
+        .unwrap();
+        let leaf_b_conn = connect_local(leaf_b_dir.path(), "leaf-b").unwrap();
+        let _leaf_b_alive = leaf_b_conn.declare_alive(&subject_alive("leaf-b")).unwrap();
+        leaf_b_conn.flush().unwrap();
+
+        let mut leaf_a_srv = StreamServer::start_with_lock(
+            &leaf_a_sock,
+            None,
+            StreamServerConfig {
+                own_host: "leaf-a".into(),
+                bus_dir: leaf_a_dir.path().to_path_buf(),
+                connect: make_connector(leaf_a_dir.path().to_path_buf(), "leaf-a".into()),
+                serve_target: false,
+                resolver: None,
+                open_timeout: DEFAULT_STREAM_OPEN_TIMEOUT,
+            },
+        )
+        .unwrap();
+
+        let mut watch_sock = UnixStream::connect(&leaf_a_sock).unwrap();
+        watch_sock.write_all(b"{\"op\":\"watch_links\"}\n").unwrap();
+        let mut watch_r = BufReader::new(watch_sock);
+        wait_watch_event(
+            &mut watch_r,
+            |v| v["ev"] == "link" && v["host"] == "leaf-b" && v["up"] == true,
+            "leaf-a sees leaf-b up via hub",
+        );
+
+        let service = format!("termd/{ns}");
+        for run in 0..20 {
+            let sock = dial_stream_sock(&leaf_a_sock, "leaf-b", &service);
+            let mut client = g3d::Client::handshake(sock, &format!("two-hop-{run}"))
+                .unwrap_or_else(|e| panic!("run {run}: HELLO -> WELCOME failed: {e}"));
+            let list: g3d_wire::ListReply = client
+                .request(g3d_wire::Op::List)
+                .unwrap_or_else(|e| panic!("run {run}: Op::List failed: {e}"));
+            assert!(
+                list.terminals.iter().any(|t| t.id == session),
+                "run {run}: missing {session}"
+            );
+            drop(client);
+        }
+
+        let _ = termd.kill_session(session);
+        drop(watch_r);
+        leaf_a_srv.stop();
+        leaf_b_srv.stop();
+        leaf_b_conn.close();
+        leaf_a_d.shutdown();
+        leaf_b_d.shutdown();
+        hub_d.shutdown();
     }
 }
