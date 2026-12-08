@@ -2462,7 +2462,7 @@ forgeries crossing when the hub's list is off too.
 
 The bus serves local clients every op (`ALL_OPS`). Peers get `--remote-ops`, default
 `DEFAULT_REMOTE_OPS`, which is `ALL_OPS` too:
-`list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state,screen,input`.
+`list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state,screen,input,index,tasks,cleanup,stream`.
 A shorter `--remote-ops` narrows what peers may call, and the access list enforces it.
 A list saved in `bus/settings.json` by an earlier `agent` stays as saved: `agent bus start`
 saves the whole list it ran with, so a new op (`state`, say) reaches peers only once that
@@ -2516,6 +2516,12 @@ host's bus restarts with it (`agent bus restart --remote-ops <its list>,state`),
   asker says it, the host the verified caller's); what was typed never does.
 - `template` is safe to serve by default: a host with no `templates.json` starts nothing,
   and any start uses only the receiving host's own template parameters.
+- `stream` opens generic, credit-windowed bidirectional byte streams across the bus
+  (`rmux/<target>/stream/open/<caller>` and `rmux/<target>/s/<caller>/<id>/{c2s,s2c}`),
+  leaving protocol parsing to the endpoints ([Generic bus byte stream](#generic-bus-byte-stream-streamsock)).
+  On the target side, `agent bus run` exposes only the static `termd/<ns>` allowlist
+  (subject to `--non-agent-namespaces on|off`) and logs every stream open and close to
+  `command_log`.
 - `friction` is on by default: what it lets a peer do (read entries, link them, resolve a
   linked one) is far less than `send` already does.
 
@@ -3287,6 +3293,125 @@ resolution, immediate reopen + second-failure `lost failed` on stream-local
 errors while the host stays up, viewer-token rotation + exact 2-open cap on
 `"viewer token ... is no longer live"`, and explicit `input_close` +
 `screen_close` on bridge shutdown for `watched: false` hosts).
+
+### Generic bus byte stream (`stream.sock`)
+
+`crates/agent-bus/src/stream.rs` and `crates/agent/src/cli/bus_stream.rs` provide a
+terminal-agnostic, credit-windowed bidirectional byte stream over the Zenoh bus,
+exposed locally on `<data dir>/bus/stream.sock` inside `agent bus run` (alongside
+`bus.sock` and `mux.sock`). The bus carries raw bytes without parsing `g3d-wire` or
+any other application protocol; viewers speak `g3d-termd`'s native protocol end-to-end
+over the dialed Unix socket.
+
+- **Local socket (`<bus_dir>/stream.sock`) and lifecycle:**
+  - `serve_bus` validates `stream.sock`'s path length against the OS `sun_path` limit
+    (107 bytes Linux, 103 bytes macOS) up front.
+  - `StreamServer::start_with_lock` guards `stream.sock` with an advisory flock on
+    `<bus_dir>/stream.lock`, binds mode `0600` inside the user-owned `0700` bus
+    directory, checks peer UID on every accepted connection (`SO_PEERCRED` /
+    `getpeereid`), and unlinks `stream.sock` before releasing `stream.lock` on stop.
+  - Local `agent-busd` disconnects are detected immediately (zero timers) via a Zenoh
+    querier `matching_listener` on `rmux/<own_host>/local/flush`; reconnection reuses
+    the shared `cli/bus_dir_watch.rs` (`BusDirWatcher`: Linux inotify / macOS kqueue,
+    extracted from `screen_mux.rs`).
+  - `agent bus status` reports `stream: serving (<path>; active: N in, M out; ...)`
+    (with per-caller and per-host counts when non-zero) or `stream: stopped (<path>)`,
+    and `--json` includes `stream_socket`, `stream`, and (while running) `stream_counts`.
+- **1-line JSON selection header (bounded at 4 KiB, preserving pipelined bytes):**
+  - `{"op":"dial","host":"<H>","service":"<S>"}\n` → `{"ok":true}\n` followed immediately
+    by raw bidirectional stream bytes (any bytes pipelined by the client after `\n` are
+    forwarded as the start of the stream), or `{"ok":false,"code":"<C>","message":"<M>"}\n`
+    followed by socket close.
+    - Error codes: `local` (refusing to dial this bus's own host: local viewers dial
+      `g3d-termd` directly, and ACLs deny self-streams), `no_bus`, `no_host`,
+      `host_offline`, `not_ready` (`alive` seen without `serves/stream`), `not_found`,
+      `refused`, `too_many`, `timeout`, `bad_request`.
+    - **Timeout semantics:** `dial` is one-shot and bounded (including internal
+      matching waits) by `DEFAULT_RPC_TIMEOUT` (10 s); it does not retry internally.
+      Because a `dial` that times out while the link stays up has no subsequent link-up
+      event, `stream.sock` returns the distinct code `timeout`. Viewers MUST display
+      `timeout` as an error with manual retry and MUST NOT auto-redial on `timeout`;
+      only `watch_links` `link` `up: true` events trigger automatic redials.
+  - `{"op":"watch_links"}\n` → NDJSON stream of `{"ev":"bus","up":bool}` and
+    `{"ev":"link","host":"<H>","up":bool,"reason"?:...,"ver":u64}` events driven strictly
+    by liveliness subscriptions (`rmux/*/alive` and `rmux/*/serves/stream`, zero
+    `alive_now` queries), with monotonic per-host `ver`. A host reports `up: true` only
+    when both `alive` and `serves/stream` are live.
+  - `{"op":"probe","reason":"wake|network|manual"}\n` → forwards to local
+    `rmux/<own_host>/local/probe` (`LOCAL_PROBE`) and answers `{"ok":true}\n`.
+- **Subjects, verified caller ACLs, and readiness (B1 / B5 / B6):**
+  - Open query: `rmux/<target>/stream/open/<caller>` (Zenoh ACLs verify `<caller>` at
+    the link boundary, allow it only when `stream` is in the target's `--remote-ops`,
+    and deny self-streams).
+  - Liveliness readiness token: `rmux/<target>/serves/stream`, declared by `StreamTarget`
+    strictly *after* `stream/open/*` is declared and flushed (B1).
+  - Per-stream liveliness token: `rmux/<caller>/stream/<id>` (undeclared on caller
+    close, crash, or disconnect).
+  - Data subjects: `rmux/<target>/s/<caller>/<id>/c2s` (caller writes, target reads)
+    and `rmux/<target>/s/<caller>/<id>/s2c` (target writes, caller reads), enforced
+    directionally by hub and leaf Zenoh ACLs.
+  - Resource caps (B6): at most `MAX_STREAMS_PER_HOST` (64) concurrent incoming
+    streams per target host and `MAX_STREAMS_PER_CALLER` (16) per verified caller host.
+    Slots are reserved atomically *before* connecting to the local service socket and
+    released on connect failure or stream teardown.
+- **Strict open ordering (B2):**
+  1. Caller reserves a unique stream ID, declares `rmux/<caller>/stream/<id>`,
+     subscribes to `s2c`, declares its `c2s` publisher, and sends the open query.
+  2. Target verifies the slot cap, resolves and connects the local service socket,
+     subscribes to `c2s`, declares its `s2c` publisher, checks the caller's stream
+     token (using its liveliness subscription and a 256-entry recently-deleted ring
+     to catch an early `DELETE` that raced the open query), waits for `s2c` publisher
+     matching status (bounded by the open timeout) so the caller's `s2c` subscriber is
+     live across multi-hop hubs, and only then replies `{"ok":true}` and spawns its pump.
+  3. Caller waits for its `c2s` publisher matching status (bounded by the open timeout),
+     writes `{"ok":true}\n` on `stream.sock`, and spawns its pump.
+  Neither side can publish before the peer's subscriber is matched across direct or
+  two-hop (`leaf -> hub -> leaf`) links, eliminating lost first frames (`HELLO`).
+- **Framing, flow control, priority, and backpressure:**
+  - Binary frames on `c2s` / `s2c`:
+    - `0x01 DATA`: `[tag:1][seq:8 BE][payload:1..=65536]` (`STREAM_CHUNK_MAX` = 64 KiB)
+    - `0x02 WIN`: `[tag:1][add_bytes:4 BE]`
+    - `0x03 FIN`: `[tag:1][seq:8 BE]`
+  - Per-stream initial credit window is `STREAM_WINDOW` (256 KiB); a receiver sends
+    `WIN` once at least `STREAM_WIN_THRESHOLD` (128 KiB) has been drained to its local
+    Unix socket. `seq` starts at 0 and increments by 1 per `DATA`/`FIN`; any `seq` gap,
+    duplicate, malformed frame, or window overflow fails closed with EOF (covering
+    in-flight mid-stream Zenoh reroutes, B4).
+  - All stream frames (`DATA`, `WIN`, `FIN`) are published at Zenoh `Priority::DataLow`
+    (`STREAM_PRIORITY`), strictly below the default `Priority::Data` used by `alive`,
+    RPCs, and pub/sub events, so a saturating stream flood never delays liveliness or
+    control RPCs on the same link.
+  - Publications use `CongestionControl::Block` so frames are never silently dropped on
+    transient congestion. On a stalled transport where `put()` blocks inside Zenoh's
+    outbound queue, an abort (`DELETE`, local close, or shutdown) cancels the pump's
+    `tokio::select!` immediately; if a single in-flight `put()` is already parked inside
+    Zenoh transport I/O, teardown is bounded at worst by the Zenoh transport lease
+    (~8–10 s).
+- **Exact EOF semantics (B3):**
+  - Clean local close flushes all queued bytes, sends `FIN(next_seq)`, and undeclares
+    the stream token so the peer drains the final bytes and closes its Unix socket
+    (emitting `ERROR restart` or EOF as appropriate to the application).
+  - Sudden local process crash (`SIGKILL`) triggers immediate `POLLHUP` on the local
+    socket (even when send credit is 0 and unread bytes are queued), undeclaring
+    `rmux/<caller>/stream/<id>` so the remote side closes the service socket at once.
+  - Peer crash or clean bus exit fires `rmux/<host>/alive` `DELETE` and aborts every
+    stream for that host immediately.
+  - Silent network drop (blackholed link with no TCP FIN/RST) is bounded by the Zenoh
+    transport lease (~8–10 s in default router config), or detected immediately when the
+    OS or viewer triggers `LOCAL_PROBE` on wake/network change.
+- **Target service allowlist (`termd/<ns>`) and known limit (B7):**
+  - `TermdServiceResolver` (`cli/bus_stream.rs`) allows only `termd/<ns>`, validates
+    `<ns>` with `validate_termd_name` plus explicit rejection of `.` and `..`, enforces
+    `--non-agent-namespaces on|off` (`agents` always allowed), dials the local socket
+    via `agent_termd::dial_raw_socket` (`0700` owner-checked directory + `O_NOFOLLOW` +
+    kernel peer UID check, never performing a `g3d` handshake), and logs every open and
+    close (`stream open|close termd/<ns> --from <caller>`) to `command_log` without
+    logging stream bytes.
+  - *Known limit (B7):* `g3d-termd` authenticates connections by local Unix UID, so a
+    proxied remote viewer appears to `g3d-termd` under the target bus's UID rather than
+    a per-caller OS credential. Authorization of remote peers happens at the bus link
+    (pinned mTLS + `stream` in `--remote-ops` + `--non-agent-namespaces`), and the
+    verified caller host is recorded in `command_log`.
 
 ### Typing (`input`)
 
