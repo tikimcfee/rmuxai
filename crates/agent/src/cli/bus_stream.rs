@@ -15,7 +15,7 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -569,103 +569,31 @@ fn run_stream_server(
     // Hold one spare fd (`/dev/null`) for the EMFILE/ENFILE reserve-fd trick
     // when no active `stream.sock` connection exists to wake a paused accept.
     let conn_state = Arc::new((Mutex::new(0usize), Condvar::new()));
-    let mut reserve_fd = std::fs::File::open("/dev/null").ok();
-    let mut accept_paused = false;
-    let mut logged_emfile = false;
-    let mut fds = [
-        libc::pollfd {
-            fd: listener.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
+    let conn_close_seq = Arc::new(AtomicU64::new(0));
+    run_accept_loop(
+        &listener,
+        &accept_wake_rd,
+        &stop,
+        &conn_state,
+        &conn_close_seq,
+        AcceptLoopHooks {
+            accept_fn: |ln: &UnixListener| ln.accept(),
+            open_reserve: || std::fs::File::open("/dev/null").ok(),
+            on_accept: |sock| {
+                spawn_conn_handler(
+                    sock,
+                    Arc::clone(&tracker),
+                    Arc::clone(&stop),
+                    stop_ctx.clone(),
+                    Arc::clone(&conn_state),
+                    Arc::clone(&conn_close_seq),
+                    Arc::clone(&accept_wake_wr),
+                );
+            },
+            on_poll: || {},
         },
-        libc::pollfd {
-            fd: accept_wake_rd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-    ];
-    while !stop.load(Ordering::SeqCst) {
-        fds[0].revents = 0;
-        fds[1].revents = 0;
-        // SAFETY: valid 2-element pollfd array on owned open fds (or -1 while paused).
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
-        if rc < 0 {
-            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            break;
-        }
-        if fds[1].revents != 0 {
-            drain_fd(accept_wake_rd.as_raw_fd());
-            if stop.load(Ordering::SeqCst) {
-                break;
-            }
-            if accept_paused {
-                accept_paused = false;
-                fds[0].fd = listener.as_raw_fd();
-            }
-        }
-        if fds[0].revents != 0 {
-            loop {
-                match listener.accept() {
-                    Ok((sock, _)) => {
-                        logged_emfile = false;
-                        if reserve_fd.is_none() {
-                            reserve_fd = std::fs::File::open("/dev/null").ok();
-                        }
-                        if agent_termd::verify_peer_creds(&sock).is_err() {
-                            continue;
-                        }
-                        spawn_conn_handler(
-                            sock,
-                            Arc::clone(&tracker),
-                            Arc::clone(&stop),
-                            stop_ctx.clone(),
-                            Arc::clone(&conn_state),
-                            Arc::clone(&accept_wake_wr),
-                        );
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
-                        if !logged_emfile {
-                            logged_emfile = true;
-                            eprintln!("agent bus: stream.sock accept hit fd limit ({e})");
-                        }
-                        let active = *conn_state.0.lock().unwrap();
-                        if active > 0 {
-                            // Pause accepting until an active stream or watcher
-                            // closes and writes to `accept_wake_wr`.
-                            accept_paused = true;
-                            fds[0].fd = -1;
-                        } else if let Some(spare) = reserve_fd.take() {
-                            // No active `stream.sock` connections exist to wake a
-                            // pause: drop the spare fd, accept + reject with an
-                            // error line, close, and reopen the spare fd.
-                            drop(spare);
-                            if let Ok((sock, _)) = listener.accept() {
-                                if agent_termd::verify_peer_creds(&sock).is_ok()
-                                    && configure_nosigpipe(&sock).is_ok()
-                                {
-                                    let _ = send_nosigpipe(
-                                        &sock,
-                                        br#"{"ok":false,"code":"too_many","message":"too many open files on bus stream server"}"#,
-                                    );
-                                    let _ = send_nosigpipe(&sock, b"\n");
-                                }
-                                drop(sock);
-                            }
-                            reserve_fd = std::fs::File::open("/dev/null").ok();
-                        }
-                        break;
-                    }
-                    Err(_) => break,
-                }
-            }
-        }
-    }
+    );
 
-    drop(reserve_fd);
     drop(listener);
     drop(accept_wake_rd);
 
@@ -683,12 +611,151 @@ fn run_stream_server(
     }
 }
 
+struct AcceptLoopHooks<A, R, H, P> {
+    accept_fn: A,
+    open_reserve: R,
+    on_accept: H,
+    on_poll: P,
+}
+
+fn run_accept_loop<A, R, H, P>(
+    listener: &UnixListener,
+    accept_wake_rd: &OwnedFd,
+    stop: &AtomicBool,
+    conn_state: &Arc<(Mutex<usize>, Condvar)>,
+    conn_close_seq: &AtomicU64,
+    mut hooks: AcceptLoopHooks<A, R, H, P>,
+) where
+    A: FnMut(&UnixListener) -> io::Result<(UnixStream, std::os::unix::net::SocketAddr)>,
+    R: FnMut() -> Option<std::fs::File>,
+    H: FnMut(UnixStream),
+    P: FnMut(),
+{
+    let mut reserve_fd = (hooks.open_reserve)();
+    let mut accept_paused = false;
+    let mut logged_emfile = false;
+    let mut last_seen_close_seq = conn_close_seq.load(Ordering::Acquire);
+    let mut fds = [
+        libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: accept_wake_rd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    while !stop.load(Ordering::SeqCst) {
+        (hooks.on_poll)();
+        fds[0].revents = 0;
+        fds[1].revents = 0;
+        // SAFETY: valid 2-element pollfd array on owned open fds (or -1 while paused).
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if fds[1].revents != 0 {
+            drain_fd(accept_wake_rd.as_raw_fd());
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            // Retry reopening the reserve fd on every accept-wake when missing,
+            // and resume a paused accept loop when either the spare reopens or
+            // an active connection has closed.
+            let reopened_spare = if reserve_fd.is_none() {
+                reserve_fd = (hooks.open_reserve)();
+                reserve_fd.is_some()
+            } else {
+                false
+            };
+            let close_seq = conn_close_seq.load(Ordering::Acquire);
+            let conn_closed = close_seq != last_seen_close_seq;
+            last_seen_close_seq = close_seq;
+            if accept_paused && (reopened_spare || conn_closed) {
+                accept_paused = false;
+                fds[0].fd = listener.as_raw_fd();
+            }
+        }
+        if fds[0].revents != 0 {
+            loop {
+                match (hooks.accept_fn)(listener) {
+                    Ok((sock, _)) => {
+                        logged_emfile = false;
+                        if reserve_fd.is_none() {
+                            reserve_fd = (hooks.open_reserve)();
+                        }
+                        if agent_termd::verify_peer_creds(&sock).is_err() {
+                            continue;
+                        }
+                        (hooks.on_accept)(sock);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
+                        if !logged_emfile {
+                            logged_emfile = true;
+                            eprintln!("agent bus: stream.sock accept hit fd limit ({e})");
+                        }
+                        let active = *conn_state.0.lock().unwrap();
+                        if active > 0 {
+                            // Pause accepting until an active stream or watcher
+                            // closes and writes to `accept_wake_wr`.
+                            accept_paused = true;
+                            fds[0].fd = -1;
+                        } else if let Some(spare) = reserve_fd.take() {
+                            // No active `stream.sock` connections exist to wake a
+                            // pause: drop the spare fd, accept + reject with an
+                            // error line, close, and try to reopen the spare fd.
+                            drop(spare);
+                            if let Ok((sock, _)) = (hooks.accept_fn)(listener) {
+                                if agent_termd::verify_peer_creds(&sock).is_ok()
+                                    && configure_nosigpipe(&sock).is_ok()
+                                {
+                                    let _ = send_nosigpipe(
+                                        &sock,
+                                        br#"{"ok":false,"code":"too_many","message":"too many open files on bus stream server"}"#,
+                                    );
+                                    let _ = send_nosigpipe(&sock, b"\n");
+                                }
+                                drop(sock);
+                            }
+                            reserve_fd = (hooks.open_reserve)();
+                            if reserve_fd.is_none() {
+                                // Spare reopen failed under fd pressure: pause
+                                // accepting until a wake reopens the spare or a
+                                // connection closes so EMFILE never busy-spins.
+                                accept_paused = true;
+                                fds[0].fd = -1;
+                            }
+                        } else {
+                            // No active connections and no spare fd: pause anyway
+                            // so poll(2) parks on accept_wake_rd instead of
+                            // busy-spinning on EMFILE.
+                            accept_paused = true;
+                            fds[0].fd = -1;
+                        }
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    drop(reserve_fd);
+}
+
 fn spawn_conn_handler(
     sock: UnixStream,
     tracker: Arc<LinkTracker>,
     stop: Arc<AtomicBool>,
     stop_ctx: Context,
     conn_state: Arc<(Mutex<usize>, Condvar)>,
+    conn_close_seq: Arc<AtomicU64>,
     accept_wake_wr: Arc<OwnedFd>,
 ) {
     {
@@ -696,11 +763,12 @@ fn spawn_conn_handler(
         *n += 1;
     }
     let state_cl = Arc::clone(&conn_state);
+    let close_seq_cl = Arc::clone(&conn_close_seq);
     let wake_cl = Arc::clone(&accept_wake_wr);
     if std::thread::Builder::new()
         .name("bus-stream-conn".into())
         .spawn(move || {
-            struct ConnGuard(Arc<(Mutex<usize>, Condvar)>, Arc<OwnedFd>);
+            struct ConnGuard(Arc<(Mutex<usize>, Condvar)>, Arc<AtomicU64>, Arc<OwnedFd>);
             impl Drop for ConnGuard {
                 fn drop(&mut self) {
                     let mut n = self.0.0.lock().unwrap();
@@ -709,13 +777,14 @@ fn spawn_conn_handler(
                         self.0.1.notify_all();
                     }
                     drop(n);
+                    self.1.fetch_add(1, Ordering::Release);
                     let b = [1u8];
                     // SAFETY: non-blocking 1-byte write to owned wake pipe so
                     // an EMFILE/ENFILE-paused accept loop resumes on close.
-                    let _ = unsafe { libc::write(self.1.as_raw_fd(), b.as_ptr().cast(), 1) };
+                    let _ = unsafe { libc::write(self.2.as_raw_fd(), b.as_ptr().cast(), 1) };
                 }
             }
-            let _guard = ConnGuard(state_cl, wake_cl);
+            let _guard = ConnGuard(state_cl, close_seq_cl, wake_cl);
             handle_stream_conn(sock, &tracker, &stop, &stop_ctx);
         })
         .is_err()
@@ -726,6 +795,7 @@ fn spawn_conn_handler(
             conn_state.1.notify_all();
         }
         drop(n);
+        conn_close_seq.fetch_add(1, Ordering::Release);
         let b = [1u8];
         // SAFETY: non-blocking 1-byte write to owned wake pipe.
         let _ = unsafe { libc::write(accept_wake_wr.as_raw_fd(), b.as_ptr().cast(), 1) };
@@ -2234,5 +2304,168 @@ mod tests {
         leaf_a_d.shutdown();
         leaf_b_d.shutdown();
         hub_d.shutdown();
+    }
+
+    /// L1: when EMFILE hits with `active == 0` and no reserve fd (either the
+    /// initial `/dev/null` open failed or the post-reject reopen failed), the
+    /// accept loop pauses (`fds[0].fd = -1`) without spinning, retries opening
+    /// the spare on each accept-wake, and resumes once the spare reopens or a
+    /// connection closes.
+    #[test]
+    fn emfile_with_no_reserve_fd_pauses_without_spinning_and_resumes_on_reopen_or_close() {
+        let dir = short_tempdir();
+        let sock_path = dir.path().join("emfile.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let (wake_rd, wake_wr) = nonblocking_pipe().unwrap();
+        let wake_wr = Arc::new(wake_wr);
+        let poke = |wr: &OwnedFd| {
+            let b = [1u8];
+            // SAFETY: non-blocking 1-byte write to owned test wake pipe.
+            let _ = unsafe { libc::write(wr.as_raw_fd(), b.as_ptr().cast(), 1) };
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let conn_state = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let conn_close_seq = Arc::new(AtomicU64::new(0));
+
+        // 0 = normal accept, 1 = always EMFILE, 2 = EMFILE once then normal (for spare-drop reject)
+        let emfile_mode = Arc::new(AtomicU64::new(1));
+        let allow_reserve = Arc::new(AtomicBool::new(false));
+        let poll_iters = Arc::new(AtomicU64::new(0));
+        let accept_calls = Arc::new(AtomicU64::new(0));
+
+        let (emfile_tx, emfile_rx) = mpsc::channel::<()>();
+        let (reserve_tx, reserve_rx) = mpsc::channel::<bool>();
+        let (accepted_tx, accepted_rx) = mpsc::channel::<UnixStream>();
+
+        let stop_bg = Arc::clone(&stop);
+        let conn_state_bg = Arc::clone(&conn_state);
+        let conn_close_seq_bg = Arc::clone(&conn_close_seq);
+        let emfile_mode_bg = Arc::clone(&emfile_mode);
+        let allow_reserve_bg = Arc::clone(&allow_reserve);
+        let poll_iters_bg = Arc::clone(&poll_iters);
+        let accept_calls_bg = Arc::clone(&accept_calls);
+
+        let handle = std::thread::spawn(move || {
+            run_accept_loop(
+                &listener,
+                &wake_rd,
+                &stop_bg,
+                &conn_state_bg,
+                &conn_close_seq_bg,
+                AcceptLoopHooks {
+                    accept_fn: move |ln: &UnixListener| {
+                        accept_calls_bg.fetch_add(1, Ordering::SeqCst);
+                        match emfile_mode_bg.load(Ordering::SeqCst) {
+                            1 => {
+                                let _ = emfile_tx.send(());
+                                Err(io::Error::from_raw_os_error(libc::EMFILE))
+                            }
+                            2 => {
+                                emfile_mode_bg.store(0, Ordering::SeqCst);
+                                let _ = emfile_tx.send(());
+                                Err(io::Error::from_raw_os_error(libc::EMFILE))
+                            }
+                            _ => ln.accept(),
+                        }
+                    },
+                    open_reserve: move || {
+                        let ok = allow_reserve_bg.load(Ordering::SeqCst);
+                        let res = if ok {
+                            std::fs::File::open("/dev/null").ok()
+                        } else {
+                            None
+                        };
+                        let _ = reserve_tx.send(res.is_some());
+                        res
+                    },
+                    on_accept: move |sock| {
+                        let _ = accepted_tx.send(sock);
+                    },
+                    on_poll: move || {
+                        poll_iters_bg.fetch_add(1, Ordering::SeqCst);
+                    },
+                },
+            );
+        });
+
+        // Initial `/dev/null` open fails (`reserve_fd = None`).
+        assert!(!reserve_rx.recv_timeout(TEST_TIMEOUT).unwrap());
+
+        // Case 1: connect client 1 while `active == 0` and no spare fd ->
+        // EMFILE pauses accept immediately without spinning.
+        let _client1 = UnixStream::connect(&sock_path).unwrap();
+        emfile_rx.recv_timeout(TEST_TIMEOUT).unwrap();
+
+        // Two wakes while spare reopen still fails: each tries `open_reserve`
+        // once, stays paused, and never calls `accept` again.
+        poke(&wake_wr);
+        assert!(!reserve_rx.recv_timeout(TEST_TIMEOUT).unwrap());
+        poke(&wake_wr);
+        assert!(!reserve_rx.recv_timeout(TEST_TIMEOUT).unwrap());
+        assert_eq!(
+            accept_calls.load(Ordering::SeqCst),
+            1,
+            "paused loop must not call accept while spare reopen keeps failing"
+        );
+        let iters_after_case1 = poll_iters.load(Ordering::SeqCst);
+        assert!(
+            iters_after_case1 <= 6,
+            "accept loop spun under EMFILE without spare fd: poll_iters={iters_after_case1}"
+        );
+
+        // Allow spare reopen + clear EMFILE -> wake reopens spare, resumes
+        // accept, and accepts the queued client 1.
+        allow_reserve.store(true, Ordering::SeqCst);
+        emfile_mode.store(0, Ordering::SeqCst);
+        poke(&wake_wr);
+        assert!(reserve_rx.recv_timeout(TEST_TIMEOUT).unwrap());
+        let accepted1 = accepted_rx.recv_timeout(TEST_TIMEOUT).unwrap();
+        drop(accepted1);
+
+        // Case 2: loop now holds a spare fd. Fail future spare reopens, inject
+        // one EMFILE, and queue client 2 + client 3. Loop drops spare, accepts
+        // & rejects client 2 with `too_many`, fails reopen, and pauses without
+        // spinning even though client 3 is still queued on the listener.
+        allow_reserve.store(false, Ordering::SeqCst);
+        emfile_mode.store(2, Ordering::SeqCst);
+        let client2 = UnixStream::connect(&sock_path).unwrap();
+        let _client3 = UnixStream::connect(&sock_path).unwrap();
+        emfile_rx.recv_timeout(TEST_TIMEOUT).unwrap();
+        assert!(!reserve_rx.recv_timeout(TEST_TIMEOUT).unwrap());
+
+        client2.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        let mut r2 = BufReader::new(client2);
+        let rej = read_json_line_desc(&mut r2, "EMFILE reserve-fd too_many reply");
+        assert_eq!(rej["ok"], false);
+        assert_eq!(rej["code"], "too_many");
+
+        let accept_calls_paused = accept_calls.load(Ordering::SeqCst);
+        let poll_iters_paused = poll_iters.load(Ordering::SeqCst);
+        poke(&wake_wr);
+        assert!(!reserve_rx.recv_timeout(TEST_TIMEOUT).unwrap());
+        assert_eq!(
+            accept_calls.load(Ordering::SeqCst),
+            accept_calls_paused,
+            "must stay paused with client 3 queued while reopen fails"
+        );
+        assert!(
+            poll_iters.load(Ordering::SeqCst) <= poll_iters_paused + 2,
+            "accept loop spun after failed spare reopen"
+        );
+
+        // Signaling a connection close wakes and resumes accept even while
+        // spare reopen still fails, accepting queued client 3.
+        conn_close_seq.fetch_add(1, Ordering::Release);
+        poke(&wake_wr);
+        assert!(!reserve_rx.recv_timeout(TEST_TIMEOUT).unwrap());
+        let accepted3 = accepted_rx.recv_timeout(TEST_TIMEOUT).unwrap();
+        drop(accepted3);
+
+        stop.store(true, Ordering::SeqCst);
+        poke(&wake_wr);
+        handle.join().unwrap();
     }
 }

@@ -1673,6 +1673,8 @@ impl HalfOpenProxy {
                 let Ok(server) = TcpStream::connect(target) else {
                     continue;
                 };
+                // On macOS/BSD, accept() inherits O_NONBLOCK from the listener.
+                let _ = client.set_nonblocking(false);
                 let _ = client.set_nodelay(true);
                 let _ = server.set_nodelay(true);
                 if let Ok(s_clone) = server.try_clone() {
