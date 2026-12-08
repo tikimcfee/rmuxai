@@ -1565,10 +1565,15 @@ mod tests {
 
     #[test]
     fn refuses_no_display_busy_terminal_and_control_chars() {
+        use std::ffi::CString;
+        use std::io::Read as _;
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        use std::os::unix::ffi::OsStrExt as _;
+
         if !testing::available() {
             return;
         }
-        let _srv = testing::setup();
+        let srv = testing::setup();
         let cfg = StageConfig::default();
 
         // No wall running and nothing attached to `default` -> `no_display`.
@@ -1583,13 +1588,47 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.reason(), REASON_NO_DISPLAY);
 
+        // Create a private FIFO inside the test dir so we wait on a kernel
+        // readiness event proving the staged foreground child itself has
+        // started and stayed alive (`exec sleep 30` keeps the child PID live
+        // continuously after writing `"ok"`), avoiding false positives from
+        // transient shell startup / preexec hook children (`processes > 1`).
+        let fifo_path = srv.dir().join("busy.fifo");
+        let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path inside our private tempdir.
+        assert_eq!(
+            unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) },
+            0,
+            "mkfifo {}: {}",
+            fifo_path.display(),
+            io::Error::last_os_error()
+        );
+        // Open O_RDWR|O_NONBLOCK|O_CLOEXEC so poll(POLLIN) blocks cleanly on
+        // both Linux and macOS with no premature POLLHUP before the writer opens.
+        // SAFETY: `c_fifo` is a valid NUL-terminated path to the FIFO we created.
+        let raw_fd = unsafe {
+            libc::open(
+                c_fifo.as_ptr(),
+                libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        assert!(
+            raw_fd >= 0,
+            "open {}: {}",
+            fifo_path.display(),
+            io::Error::last_os_error()
+        );
+        // SAFETY: `raw_fd` is a freshly opened owned file descriptor.
+        let mut fifo_file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+
         // Explicit `--ns default` stages in a detached terminal even with no viewer.
+        let cmd = format!("sh -c 'printf ok > {}; exec sleep 30'", fifo_path.display());
         let out = stage_command(
             &cfg,
             &StageOptions {
                 ns: "default".into(),
                 id: "prep".into(),
-                text: "sleep 30".into(),
+                text: cmd,
                 ..Default::default()
             },
         )
@@ -1598,26 +1637,63 @@ mod tests {
         assert_eq!(out.staged.ns, "default");
         assert!(!out.staged.active);
 
-        // Simulate the person pressing Enter so `sleep 30` runs (`processes > 1`).
+        // Must not have executed before Enter.
+        let mut probe = [0u8; 2];
+        assert_eq!(
+            fifo_file.read(&mut probe).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock,
+            "staged command executed before Enter"
+        );
+
+        // Simulate the person pressing Enter and wait event-driven (zero sleeps)
+        // on the FIFO until the foreground child itself signals it is running.
         let input = Client::for_input(Options {
             namespace: "default".into(),
             ..Default::default()
         })
         .unwrap();
         input.send_special_key("prep", "Enter").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            if input
-                .status()
-                .unwrap()
-                .terminals
-                .iter()
-                .any(|t| t.id == "prep" && t.processes > 1)
-            {
-                break;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut got = Vec::new();
+        while got.len() < 2 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !left.is_zero(),
+                "staged foreground child did not signal readiness on {}",
+                fifo_path.display()
+            );
+            let mut pfd = libc::pollfd {
+                fd: fifo_file.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ms = libc::c_int::try_from(left.as_millis().max(1)).unwrap_or(libc::c_int::MAX);
+            // SAFETY: `pfd.fd` is our open FIFO descriptor.
+            let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+            if rc < 0 {
+                if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                panic!(
+                    "poll {}: {}",
+                    fifo_path.display(),
+                    io::Error::last_os_error()
+                );
             }
-            std::thread::sleep(Duration::from_millis(40));
+            if rc > 0 {
+                let mut buf = [0u8; 16];
+                match fifo_file.read(&mut buf) {
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(e) => panic!("read {}: {e}", fifo_path.display()),
+                }
+            }
         }
+        assert_eq!(&got[..2], b"ok");
 
         let busy = stage_command(
             &cfg,
