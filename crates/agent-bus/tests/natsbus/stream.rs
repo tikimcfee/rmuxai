@@ -1,0 +1,1075 @@
+//! Integration tests for the generic credit-windowed bus byte stream
+//! (`agent_bus::stream`): B1 `serves/stream` gating, B2 strict open ordering
+//! (including 20-run 2-hop leaf-a -> hub -> leaf-b), B3 liveliness-DELETE
+//! teardown, B4 fail-closed `seq` gap & window overflow, B5 credit backpressure
+//! with stall isolation and `Priority::DataLow` RPC responsiveness, B6 per-host
+//! and per-caller caps, self-dial `local` refusal, and `timeout` code.
+//!
+//! All tests are deterministic (zero sleeps), hermetic (scratch `agent-busd`
+//! routers only), and use short temp dirs respecting macOS's 103-byte sun_path.
+
+use std::io::{Read, Write};
+use std::net::Shutdown;
+use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use agent_bus::{
+    Context, DEFAULT_RPC_TIMEOUT, LinkFeedEvent, LinkSubscription, MAX_STREAMS_PER_CALLER,
+    OP_STATUS, OP_STREAM, ResolvedService, RpcClient, STREAM_DIR_C2S, STREAM_DIR_S2C,
+    STREAM_WINDOW, ServiceResolver, StreamDialError, StreamDialer, StreamErrorCode, StreamFrame,
+    StreamOpenReply, StreamOpenRequest, StreamTarget, StreamTargetConfig, serve_rpc, subject_alive,
+    subject_serves, subject_stream_data, subject_stream_open, subject_stream_token,
+};
+
+use crate::common::{BusHost, FakeRpc, linked_pair, require_busd};
+
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+type ResolveFn = Box<dyn Fn(&str, &str) -> Result<ResolvedService, StreamDialError> + Send + Sync>;
+
+struct FnResolver {
+    f: ResolveFn,
+}
+
+impl FnResolver {
+    fn new(
+        f: impl Fn(&str, &str) -> Result<ResolvedService, StreamDialError> + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self { f: Box::new(f) })
+    }
+}
+
+impl ServiceResolver for FnResolver {
+    fn connect(&self, caller: &str, service: &str) -> Result<ResolvedService, StreamDialError> {
+        (self.f)(caller, service)
+    }
+}
+
+fn wait_link_event(
+    sub: &LinkSubscription,
+    pred: impl Fn(&LinkFeedEvent) -> bool,
+    desc: &str,
+) -> LinkFeedEvent {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for link event: {desc}");
+        let ev = sub
+            .recv_timeout(rem)
+            .unwrap_or_else(|e| panic!("waiting for {desc}: {e}"));
+        if pred(&ev) {
+            return ev;
+        }
+    }
+}
+
+/// Spawns an echo service on the peer end of a `UnixStream::pair()` and returns
+/// the socket for `StreamTarget` to bridge.
+fn spawn_echo_pair() -> UnixStream {
+    let (bus_end, mut svc_end) = UnixStream::pair().unwrap();
+    thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            match svc_end.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if svc_end.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    bus_end
+}
+
+/// Starts a 3-host hub + 2 leaves scratch cluster (`leaf-a <-> hub <-> leaf-b`).
+struct ThreeHostNet {
+    _hub_d: agent_bus::Daemon,
+    _a_d: agent_bus::Daemon,
+    _b_d: agent_bus::Daemon,
+    hub: BusHost,
+    leaf_a: BusHost,
+    leaf_b: BusHost,
+}
+
+impl ThreeHostNet {
+    fn start() -> Option<Self> {
+        let _ = require_busd()?;
+        let hub = BusHost::new("hub");
+        let leaf_a = BusHost::new("leaf-a");
+        let leaf_b = BusHost::new("leaf-b");
+        hub.trust(leaf_a.id.public_bundle(""));
+        hub.trust(leaf_b.id.public_bundle(""));
+        let hub_d = hub.start("127.0.0.1:0", None);
+        let url = format!("tls://{}", hub_d.leaf_addr());
+        leaf_a.trust(hub.id.public_bundle(&url));
+        leaf_b.trust(hub.id.public_bundle(&url));
+        let a_d = leaf_a.start("", None);
+        let b_d = leaf_b.start("", None);
+        // Wait for both leaves to link to hub via an event-driven alive check.
+        let hub_c = hub.connect();
+        let mut sub = hub_c.follow_alive(&subject_alive("*")).unwrap();
+        let a_c = leaf_a.connect();
+        let b_c = leaf_b.connect();
+        let _a_init = a_c.declare_alive(&subject_alive("leaf-a")).unwrap();
+        let _b_init = b_c.declare_alive(&subject_alive("leaf-b")).unwrap();
+        let mut seen_a = false;
+        let mut seen_b = false;
+        let deadline = Instant::now() + TIMEOUT;
+        while !(seen_a && seen_b) {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for 3-host cluster link");
+            let m = sub.next_msg(rem).unwrap();
+            if !m.is_delete() {
+                if m.subject == subject_alive("leaf-a") {
+                    seen_a = true;
+                } else if m.subject == subject_alive("leaf-b") {
+                    seen_b = true;
+                }
+            }
+        }
+        drop(_a_init);
+        drop(_b_init);
+        drop(sub);
+        hub_c.close();
+        a_c.close();
+        b_c.close();
+        Some(Self {
+            _hub_d: hub_d,
+            _a_d: a_d,
+            _b_d: b_d,
+            hub,
+            leaf_a,
+            leaf_b,
+        })
+    }
+}
+
+/// B1 `serves/stream` gating, `watch_links` version bumps, `local` refusal,
+/// `no_host`, `not_ready`, and `host_offline`.
+#[test]
+fn test_serves_stream_gating_and_watch_links_versions() {
+    let Some(pair) = linked_pair(None, None) else {
+        return;
+    };
+
+    let dialer = StreamDialer::start(
+        "leaf",
+        Some(pair.leaf.dir().to_path_buf()),
+        pair.leaf.connect(),
+        pair.leaf.connect(),
+    )
+    .unwrap();
+    let links = dialer.subscribe_links();
+    // Initial snapshot says bus is up.
+    assert_eq!(
+        links.recv_timeout(TIMEOUT).unwrap(),
+        LinkFeedEvent::Bus { up: true }
+    );
+
+    // Self-dial refused with `local`, unknown host refused with `no_host`.
+    let self_err = dialer.open("leaf", "echo").err().unwrap();
+    assert_eq!(self_err.code, StreamErrorCode::Local);
+    let ghost_err = dialer.open("ghost", "echo").err().unwrap();
+    assert_eq!(ghost_err.code, StreamErrorCode::NoHost);
+
+    // Hub is trusted (`load_peers`), but offline (`alive` absent) -> `host_offline`.
+    let off_err = dialer.open("hub", "echo").err().unwrap();
+    assert_eq!(off_err.code, StreamErrorCode::HostOffline);
+
+    // Hub starts `StreamTarget` WITHOUT declaring `serves/stream` yet, and declares `alive`.
+    let mut cfg = StreamTargetConfig::new("hub");
+    cfg.declare_serves = false;
+    let target = StreamTarget::start(
+        pair.hub.connect(),
+        cfg,
+        FnResolver::new(|_caller, svc| {
+            if svc != "echo" {
+                return Err(StreamDialError::new(
+                    StreamErrorCode::NotFound,
+                    "unknown service",
+                ));
+            }
+            Ok(ResolvedService {
+                stream: spawn_echo_pair(),
+                on_close: None,
+            })
+        }),
+    )
+    .unwrap();
+    let mut hub_alive = pair.hub_conn.declare_alive(&subject_alive("hub")).unwrap();
+    pair.hub_conn.flush().unwrap();
+
+    // Wait until leaf's LinkTracker has observed hub's `alive` (without `serves/stream`),
+    // confirmed by dial returning `not_ready` instead of `host_offline`.
+    let leaf_obs = pair.leaf.connect();
+    let mut leaf_alive_sub = leaf_obs.follow_alive(&subject_alive("hub")).unwrap();
+    let m = leaf_alive_sub.next_msg(TIMEOUT).unwrap();
+    assert!(!m.is_delete());
+    drop(leaf_alive_sub);
+    leaf_obs.close();
+    // Wait until dialer's tracker receives the same `alive` PUT (bounded loop with no sleep,
+    // driven by flushing a marker or checking `not_ready` after another local alive flush).
+    // Even simpler: declare a dummy serves/other or wait for `not_ready` on a fresh check
+    // after the tracker's subscription processes it; verify watch_links stays quiet!
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match dialer.open("hub", "echo") {
+            Err(e) if e.code == StreamErrorCode::NotReady => break,
+            Err(e) if e.code == StreamErrorCode::HostOffline && Instant::now() < deadline => {
+                thread::yield_now();
+            }
+            other => panic!(
+                "expected NotReady while serves/stream absent, got {:?}",
+                other.err()
+            ),
+        }
+    }
+    // `watch_links` must NOT have emitted `up: true` before `serves/stream`!
+    assert_eq!(links.try_recv(), None);
+
+    // Now hub declares `serves/stream` -> `watch_links` emits `up: true, ver: 1`.
+    target.declare_serves_stream().unwrap();
+    let ev = wait_link_event(
+        &links,
+        |e| matches!(e, LinkFeedEvent::Link { host, up: true, .. } if host == "hub"),
+        "hub link up after serves/stream",
+    );
+    assert_eq!(
+        ev,
+        LinkFeedEvent::Link {
+            host: "hub".to_string(),
+            up: true,
+            reason: None,
+            ver: 1,
+        }
+    );
+
+    // Dialing an unknown service returns `not_found`.
+    let nf = dialer.open("hub", "bogus").err().unwrap();
+    assert_eq!(nf.code, StreamErrorCode::NotFound);
+
+    // Dialing `echo` now succeeds and transfers bytes cleanly!
+    let opened = dialer.open("hub", "echo").unwrap();
+    let (mut client_end, bus_end) = UnixStream::pair().unwrap();
+    let pump = thread::spawn(move || opened.run_pump(bus_end, Vec::new()));
+    client_end.write_all(b"ping-b1\n").unwrap();
+    client_end.shutdown(Shutdown::Write).unwrap();
+    let mut got = Vec::new();
+    client_end.read_to_end(&mut got).unwrap();
+    assert_eq!(got, b"ping-b1\n");
+    drop(client_end);
+    pump.join().unwrap();
+
+    // Undeclaring `serves/stream` while `alive` stays up -> `watch_links` emits `up: false, ver: 2`
+    // and dial returns `not_ready`.
+    target.undeclare_serves_stream().unwrap();
+    let ev = wait_link_event(
+        &links,
+        |e| matches!(e, LinkFeedEvent::Link { host, up: false, .. } if host == "hub"),
+        "hub link down after serves/stream undeclare",
+    );
+    assert_eq!(
+        ev,
+        LinkFeedEvent::Link {
+            host: "hub".to_string(),
+            up: false,
+            reason: Some("host_offline".to_string()),
+            ver: 2,
+        }
+    );
+    assert_eq!(
+        dialer.open("hub", "echo").err().unwrap().code,
+        StreamErrorCode::NotReady
+    );
+
+    // Dropping `alive` -> dial returns `host_offline`.
+    hub_alive.undeclare().unwrap();
+    pair.hub_conn.flush().unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match dialer.open("hub", "echo") {
+            Err(e) if e.code == StreamErrorCode::HostOffline => break,
+            Err(e) if e.code == StreamErrorCode::NotReady && Instant::now() < deadline => {
+                thread::yield_now();
+            }
+            other => panic!(
+                "expected HostOffline after alive DELETE, got {:?}",
+                other.err()
+            ),
+        }
+    }
+
+    dialer.stop();
+    target.stop();
+}
+
+/// B5 credit backpressure under a 2 MiB `yes`-style flood, stall isolation of
+/// a concurrent healthy stream, bounded userspace buffering, and `Priority::DataLow`
+/// keeping RPCs responsive on the same link during the flood.
+#[test]
+fn test_credit_backpressure_yes_flood_stall_isolation_and_rpc_priority() {
+    let Some(pair) = linked_pair(None, None) else {
+        return;
+    };
+
+    // Start an RPC server on hub (`OP_STATUS`) to verify control traffic stays
+    // responsive during a stream flood (Priority::Data vs Priority::DataLow).
+    let stub = FakeRpc::new();
+    let rpc_srv = serve_rpc(&pair.hub.connect(), "hub", stub, &[OP_STATUS]).unwrap();
+
+    // Build a deterministic 2 MiB payload (8x the 256 KiB window).
+    const FLOOD_BYTES: usize = 2 * 1024 * 1024;
+    let payload = Arc::new(
+        (0..FLOOD_BYTES)
+            .map(|i| match i % 2 {
+                0 => b'y',
+                _ => b'\n',
+            })
+            .collect::<Vec<u8>>(),
+    );
+    let payload_cl = Arc::clone(&payload);
+    let (flood_started_tx, flood_started_rx) = mpsc::channel::<()>();
+    let flood_started_tx = Arc::new(Mutex::new(Some(flood_started_tx)));
+
+    let target = StreamTarget::start(
+        pair.hub.connect(),
+        StreamTargetConfig::new("hub"),
+        FnResolver::new(move |_caller, svc| match svc {
+            "flood" => {
+                let (bus_end, mut svc_end) = UnixStream::pair().unwrap();
+                let data = Arc::clone(&payload_cl);
+                let tx = flood_started_tx.lock().unwrap().take();
+                thread::spawn(move || {
+                    if let Some(tx) = tx {
+                        let _ = tx.send(());
+                    }
+                    // Blast all 2 MiB and close cleanly.
+                    let _ = svc_end.write_all(&data);
+                    let _ = svc_end.shutdown(Shutdown::Write);
+                });
+                Ok(ResolvedService {
+                    stream: bus_end,
+                    on_close: None,
+                })
+            }
+            "echo" => Ok(ResolvedService {
+                stream: spawn_echo_pair(),
+                on_close: None,
+            }),
+            _ => Err(StreamDialError::new(
+                StreamErrorCode::NotFound,
+                "unknown service",
+            )),
+        }),
+    )
+    .unwrap();
+    let _hub_alive = pair.hub_conn.declare_alive(&subject_alive("hub")).unwrap();
+    pair.hub_conn.flush().unwrap();
+
+    let dialer = StreamDialer::start(
+        "leaf",
+        Some(pair.leaf.dir().to_path_buf()),
+        pair.leaf.connect(),
+        pair.leaf.connect(),
+    )
+    .unwrap();
+    let links = dialer.subscribe_links();
+    wait_link_event(
+        &links,
+        |e| matches!(e, LinkFeedEvent::Link { host, up: true, .. } if host == "hub"),
+        "hub ready",
+    );
+
+    // 1. Open flood stream and intentionally DO NOT read from `flood_client` yet (stalled viewer!).
+    let opened_flood = dialer.open("hub", "flood").unwrap();
+    let (mut flood_client, flood_bus) = UnixStream::pair().unwrap();
+    let flood_pump = thread::spawn(move || opened_flood.run_pump(flood_bus, Vec::new()));
+    flood_started_rx.recv_timeout(TIMEOUT).unwrap();
+
+    // 2. While `flood_client` is stalled, open a sibling healthy stream and verify
+    //    it echoes immediately (B5 stall isolation!).
+    let opened_echo = dialer.open("hub", "echo").unwrap();
+    let (mut echo_client, echo_bus) = UnixStream::pair().unwrap();
+    let echo_pump = thread::spawn(move || opened_echo.run_pump(echo_bus, Vec::new()));
+    for i in 0..5 {
+        let msg = format!("healthy-{i}\n");
+        echo_client.write_all(msg.as_bytes()).unwrap();
+        let mut resp = vec![0u8; msg.len()];
+        echo_client.read_exact(&mut resp).unwrap();
+        assert_eq!(resp, msg.as_bytes());
+    }
+
+    // 3. While `flood_client` is stalled / flooding, issue RPCs over the SAME bus
+    //    link and assert they answer promptly (Priority::DataLow < Priority::Data).
+    let rpc_client = RpcClient::new(pair.leaf.connect(), DEFAULT_RPC_TIMEOUT);
+    for _ in 0..3 {
+        let t0 = Instant::now();
+        let resp = rpc_client
+            .status(
+                &Context::background(),
+                &agent_bus::AgentRef::new("worker", "hub"),
+            )
+            .unwrap();
+        assert_eq!(resp.status, "waiting");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "RPC delayed during stream flood: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    // 4. Verify bounded userspace buffering (<= STREAM_WINDOW) while stalled.
+    #[cfg(feature = "test-seams")]
+    assert!(
+        dialer.tracker().max_buffered_bytes() <= STREAM_WINDOW as usize,
+        "caller buffered {} > {STREAM_WINDOW}",
+        dialer.tracker().max_buffered_bytes()
+    );
+
+    // 5. Now unstall `flood_client` and drain all 2 MiB; verify exact bytes + EOF!
+    let mut received = Vec::with_capacity(FLOOD_BYTES);
+    flood_client.read_to_end(&mut received).unwrap();
+    assert_eq!(received.len(), payload.len());
+    assert_eq!(received, *payload);
+
+    // Cleanly close both streams and join pump threads.
+    drop(flood_client);
+    drop(echo_client);
+    flood_pump.join().unwrap();
+    echo_pump.join().unwrap();
+    dialer.stop();
+    target.stop();
+    rpc_srv.stop();
+}
+
+/// B3 EOF in both directions on:
+/// 1. remote service final bytes + close (`ERROR restart` delivered before EOF),
+/// 2. per-stream liveliness token `rmux/<caller>/stream/<id>` DELETE,
+/// 3. host `rmux/<host>/alive` DELETE.
+#[test]
+fn test_eof_on_final_flush_token_delete_and_alive_delete() {
+    let Some(pair) = linked_pair(None, None) else {
+        return;
+    };
+
+    let (close_tx, close_rx) = mpsc::channel::<String>();
+    let (svc_socks_tx, svc_socks_rx) = mpsc::channel::<UnixStream>();
+    let close_tx = Arc::new(Mutex::new(close_tx));
+    let svc_socks_tx = Arc::new(Mutex::new(svc_socks_tx));
+
+    let target = StreamTarget::start(
+        pair.hub.connect(),
+        StreamTargetConfig::new("hub"),
+        FnResolver::new(move |_caller, svc| {
+            let (bus_end, mut svc_end) = UnixStream::pair().unwrap();
+            let ctx = close_tx.lock().unwrap().clone();
+            match svc {
+                "restart" => {
+                    thread::spawn(move || {
+                        let _ = svc_end.write_all(b"ERROR restart\n");
+                        drop(svc_end);
+                    });
+                }
+                "hold" => {
+                    svc_socks_tx.lock().unwrap().send(svc_end).unwrap();
+                }
+                _ => {
+                    return Err(StreamDialError::new(StreamErrorCode::NotFound, "unknown"));
+                }
+            }
+            Ok(ResolvedService {
+                stream: bus_end,
+                on_close: Some(Box::new(move |why, _dur| {
+                    let _ = ctx.send(why.to_string());
+                })),
+            })
+        }),
+    )
+    .unwrap();
+    let mut hub_alive = pair.hub_conn.declare_alive(&subject_alive("hub")).unwrap();
+    let mut leaf_alive = pair
+        .leaf_conn
+        .declare_alive(&subject_alive("leaf"))
+        .unwrap();
+    pair.hub_conn.flush().unwrap();
+    pair.leaf_conn.flush().unwrap();
+
+    let dialer = StreamDialer::start(
+        "leaf",
+        Some(pair.leaf.dir().to_path_buf()),
+        pair.leaf.connect(),
+        pair.leaf.connect(),
+    )
+    .unwrap();
+    let links = dialer.subscribe_links();
+    wait_link_event(
+        &links,
+        |e| matches!(e, LinkFeedEvent::Link { host, up: true, .. } if host == "hub"),
+        "hub ready",
+    );
+
+    // 1. Remote sends final bytes (`ERROR restart\n`) and closes -> caller receives
+    //    exact final bytes followed by clean EOF, and pump exits cleanly even before
+    //    caller drops `client_end`!
+    {
+        let opened = dialer.open("hub", "restart").unwrap();
+        let (mut client_end, bus_end) = UnixStream::pair().unwrap();
+        let pump = thread::spawn(move || opened.run_pump(bus_end, Vec::new()));
+        let mut out = Vec::new();
+        client_end.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"ERROR restart\n");
+        let pump_why = pump.join().unwrap();
+        assert_eq!(pump_why, "remote_eof");
+        drop(client_end);
+        let _ = close_rx.recv_timeout(TIMEOUT).unwrap();
+    }
+
+    // 2. Per-stream liveliness token `rmux/leaf/stream/<id>` DELETE closes target
+    //    socket immediately (tested with a raw caller holding its own token so no
+    //    special test seam is required).
+    {
+        let raw_leaf = pair.leaf.connect();
+        let sid = "tokdeltest000001";
+        let s2c_key = subject_stream_data("hub", "leaf", sid, STREAM_DIR_S2C);
+        let _s2c_sub = raw_leaf.subscribe(&s2c_key).unwrap();
+        let mut tok = raw_leaf
+            .declare_alive(&subject_stream_token("leaf", sid))
+            .unwrap();
+        raw_leaf.flush().unwrap();
+
+        let req = serde_json::to_vec(&StreamOpenRequest {
+            service: "hold".to_string(),
+            stream_id: sid.to_string(),
+            init_window: STREAM_WINDOW,
+        })
+        .unwrap();
+        let rep_msg = raw_leaf
+            .request(&subject_stream_open("hub", "leaf"), req, TIMEOUT)
+            .unwrap();
+        let rep: StreamOpenReply = serde_json::from_slice(&rep_msg.data).unwrap();
+        assert!(rep.ok, "open failed: {rep:?}");
+
+        let mut svc_sock = svc_socks_rx.recv_timeout(TIMEOUT).unwrap();
+        // Undeclare stream token -> target closes `svc_sock` immediately!
+        tok.undeclare().unwrap();
+        raw_leaf.flush().unwrap();
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            svc_sock.read(&mut buf).unwrap(),
+            0,
+            "expected EOF on token DELETE"
+        );
+        let why = close_rx.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(why, "token_delete");
+        raw_leaf.close();
+    }
+
+    // 3. Host `alive` DELETE closes streams in BOTH directions!
+    {
+        let opened = dialer.open("hub", "hold").unwrap();
+        let (mut client_end, bus_end) = UnixStream::pair().unwrap();
+        let pump = thread::spawn(move || opened.run_pump(bus_end, Vec::new()));
+        let mut svc_sock = svc_socks_rx.recv_timeout(TIMEOUT).unwrap();
+
+        // Confirm stream is live both ways before dropping `alive`.
+        client_end.write_all(b"hi").unwrap();
+        let mut two = [0u8; 2];
+        svc_sock.read_exact(&mut two).unwrap();
+        assert_eq!(&two, b"hi");
+
+        // Undeclare BOTH hosts' `alive` tokens (hub -> closes caller; leaf -> closes target).
+        hub_alive.undeclare().unwrap();
+        leaf_alive.undeclare().unwrap();
+        pair.hub_conn.flush().unwrap();
+        pair.leaf_conn.flush().unwrap();
+
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            client_end.read(&mut buf).unwrap(),
+            0,
+            "caller expected EOF on hub alive DELETE"
+        );
+        assert_eq!(
+            svc_sock.read(&mut buf).unwrap(),
+            0,
+            "target expected EOF on leaf alive DELETE"
+        );
+        assert_eq!(pump.join().unwrap(), "alive_delete");
+        assert_eq!(close_rx.recv_timeout(TIMEOUT).unwrap(), "alive_delete");
+    }
+
+    dialer.stop();
+    target.stop();
+}
+
+/// B4 `seq` gap and window overflow trigger immediate fail-closed EOF without
+/// delivering post-gap bytes.
+#[test]
+fn test_seq_gap_and_window_overflow_fail_closed() {
+    let Some(pair) = linked_pair(None, None) else {
+        return;
+    };
+
+    let (close_tx, close_rx) = mpsc::channel::<String>();
+    let (svc_tx, svc_rx) = mpsc::channel::<UnixStream>();
+    let close_tx = Arc::new(Mutex::new(close_tx));
+    let svc_tx = Arc::new(Mutex::new(svc_tx));
+
+    let mut cfg = StreamTargetConfig::new("hub");
+    cfg.window = 4096; // Small window so overflow test is crisp.
+    let target = StreamTarget::start(
+        pair.hub.connect(),
+        cfg,
+        FnResolver::new(move |_caller, _svc| {
+            let (bus_end, svc_end) = UnixStream::pair().unwrap();
+            let ctx = close_tx.lock().unwrap().clone();
+            svc_tx.lock().unwrap().send(svc_end).unwrap();
+            Ok(ResolvedService {
+                stream: bus_end,
+                on_close: Some(Box::new(move |why, _dur| {
+                    let _ = ctx.send(why.to_string());
+                })),
+            })
+        }),
+    )
+    .unwrap();
+    let _hub_alive = pair.hub_conn.declare_alive(&subject_alive("hub")).unwrap();
+    pair.hub_conn.flush().unwrap();
+
+    // Case 1: seq gap (seq=1 delivered, seq=3 skipped seq=2 -> immediate EOF without seq=3 bytes).
+    {
+        let raw_leaf = pair.leaf.connect();
+        let sid = "seqgaptest000001";
+        let s2c_key = subject_stream_data("hub", "leaf", sid, STREAM_DIR_S2C);
+        let c2s_key = subject_stream_data("hub", "leaf", sid, STREAM_DIR_C2S);
+        let _s2c_sub = raw_leaf.subscribe(&s2c_key).unwrap();
+        let _tok = raw_leaf
+            .declare_alive(&subject_stream_token("leaf", sid))
+            .unwrap();
+        raw_leaf.flush().unwrap();
+
+        let req = serde_json::to_vec(&StreamOpenRequest {
+            service: "svc".to_string(),
+            stream_id: sid.to_string(),
+            init_window: 4096,
+        })
+        .unwrap();
+        let rep_msg = raw_leaf
+            .request(&subject_stream_open("hub", "leaf"), req, TIMEOUT)
+            .unwrap();
+        let rep: StreamOpenReply = serde_json::from_slice(&rep_msg.data).unwrap();
+        assert!(rep.ok);
+        raw_leaf.wait_matching(&c2s_key, TIMEOUT).unwrap();
+
+        let mut svc_sock = svc_rx.recv_timeout(TIMEOUT).unwrap();
+
+        // Publish seq=1 ("good"), wait for it on svc_sock, then skip seq=2 and publish seq=3 ("bad").
+        raw_leaf
+            .publish(&c2s_key, StreamFrame::encode_data(1, b"good").unwrap())
+            .unwrap();
+        let mut four = [0u8; 4];
+        svc_sock.read_exact(&mut four).unwrap();
+        assert_eq!(&four, b"good");
+
+        raw_leaf
+            .publish(&c2s_key, StreamFrame::encode_data(3, b"bad!").unwrap())
+            .unwrap();
+        raw_leaf.flush().unwrap();
+
+        let mut rest = Vec::new();
+        svc_sock.read_to_end(&mut rest).unwrap();
+        assert!(
+            rest.is_empty(),
+            "post-gap bytes must never be delivered, got {rest:?}"
+        );
+        assert_eq!(close_rx.recv_timeout(TIMEOUT).unwrap(), "seq_gap");
+        raw_leaf.close();
+    }
+
+    // Case 2: malformed frame -> immediate fail-closed EOF (`malformed_frame`).
+    {
+        let raw_leaf = pair.leaf.connect();
+        let sid = "malformed0000001";
+        let s2c_key = subject_stream_data("hub", "leaf", sid, STREAM_DIR_S2C);
+        let c2s_key = subject_stream_data("hub", "leaf", sid, STREAM_DIR_C2S);
+        let _s2c_sub = raw_leaf.subscribe(&s2c_key).unwrap();
+        let _tok = raw_leaf
+            .declare_alive(&subject_stream_token("leaf", sid))
+            .unwrap();
+        raw_leaf.flush().unwrap();
+
+        let req = serde_json::to_vec(&StreamOpenRequest {
+            service: "svc".to_string(),
+            stream_id: sid.to_string(),
+            init_window: 4096,
+        })
+        .unwrap();
+        let rep_msg = raw_leaf
+            .request(&subject_stream_open("hub", "leaf"), req, TIMEOUT)
+            .unwrap();
+        let rep: StreamOpenReply = serde_json::from_slice(&rep_msg.data).unwrap();
+        assert!(rep.ok);
+        raw_leaf.wait_matching(&c2s_key, TIMEOUT).unwrap();
+
+        let mut svc_sock = svc_rx.recv_timeout(TIMEOUT).unwrap();
+        raw_leaf.publish(&c2s_key, vec![0xff, 0x00]).unwrap();
+        raw_leaf.flush().unwrap();
+        let mut rest = Vec::new();
+        svc_sock.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(close_rx.recv_timeout(TIMEOUT).unwrap(), "malformed_frame");
+        raw_leaf.close();
+    }
+
+    // Case 3: window overflow (> 4096 bytes sent without waiting for WIN while target
+    // socket buffer is full) -> immediate fail-closed EOF (`window_overflow`).
+    {
+        let raw_leaf = pair.leaf.connect();
+        let sid = "winoverflow00001";
+        let s2c_key = subject_stream_data("hub", "leaf", sid, STREAM_DIR_S2C);
+        let c2s_key = subject_stream_data("hub", "leaf", sid, STREAM_DIR_C2S);
+        let _s2c_sub = raw_leaf.subscribe(&s2c_key).unwrap();
+        let _tok = raw_leaf
+            .declare_alive(&subject_stream_token("leaf", sid))
+            .unwrap();
+        raw_leaf.flush().unwrap();
+
+        let req = serde_json::to_vec(&StreamOpenRequest {
+            service: "svc".to_string(),
+            stream_id: sid.to_string(),
+            init_window: 4096,
+        })
+        .unwrap();
+        let rep_msg = raw_leaf
+            .request(&subject_stream_open("hub", "leaf"), req, TIMEOUT)
+            .unwrap();
+        let rep: StreamOpenReply = serde_json::from_slice(&rep_msg.data).unwrap();
+        assert!(rep.ok);
+        raw_leaf.wait_matching(&c2s_key, TIMEOUT).unwrap();
+
+        let _stalled_svc = svc_rx.recv_timeout(TIMEOUT).unwrap();
+        // Send a single 4097-byte DATA chunk (> target's 4096-byte window):
+        // triggers `window_overflow` deterministically on frame 1 regardless of kernel SO_SNDBUF!
+        raw_leaf
+            .publish(
+                &c2s_key,
+                StreamFrame::encode_data(1, &vec![b'z'; 4097]).unwrap(),
+            )
+            .unwrap();
+        raw_leaf.flush().unwrap();
+        assert_eq!(close_rx.recv_timeout(TIMEOUT).unwrap(), "window_overflow");
+        raw_leaf.close();
+    }
+
+    target.stop();
+}
+
+/// B6 per-caller (16) and per-host caps enforced atomically, and slots freed on close.
+#[test]
+fn test_caps_per_caller_and_per_host() {
+    let Some(net) = ThreeHostNet::start() else {
+        return;
+    };
+
+    // Configure host cap = 20 and default per-caller cap = 16 so 2 leaves prove BOTH:
+    // - leaf-a hits the exact default 16/caller cap on its 17th open;
+    // - leaf-b opens 4 more to reach total = 20 and hits the host cap on its 5th open.
+    let mut cfg = StreamTargetConfig::new("hub");
+    cfg.max_streams_per_caller = MAX_STREAMS_PER_CALLER; // 16
+    cfg.max_streams_per_host = MAX_STREAMS_PER_CALLER + 4; // 20
+    let (closed_tx, closed_rx) = mpsc::channel::<()>();
+    let closed_tx = Arc::new(Mutex::new(closed_tx));
+
+    let target = StreamTarget::start(
+        net.hub.connect(),
+        cfg,
+        FnResolver::new(move |_caller, _svc| {
+            let (bus_end, svc_end) = UnixStream::pair().unwrap();
+            // Keep svc_end alive in a tiny reader thread until closed.
+            thread::spawn(move || {
+                let mut s = svc_end;
+                let mut b = [0u8; 64];
+                while let Ok(n) = s.read(&mut b) {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            });
+            let tx = closed_tx.lock().unwrap().clone();
+            Ok(ResolvedService {
+                stream: bus_end,
+                on_close: Some(Box::new(move |_, _| {
+                    let _ = tx.send(());
+                })),
+            })
+        }),
+    )
+    .unwrap();
+    let hub_conn = net.hub.connect();
+    let _hub_alive = hub_conn.declare_alive(&subject_alive("hub")).unwrap();
+    hub_conn.flush().unwrap();
+
+    let dialer_a = StreamDialer::start(
+        "leaf-a",
+        Some(net.leaf_a.dir().to_path_buf()),
+        net.leaf_a.connect(),
+        net.leaf_a.connect(),
+    )
+    .unwrap();
+    let dialer_b = StreamDialer::start(
+        "leaf-b",
+        Some(net.leaf_b.dir().to_path_buf()),
+        net.leaf_b.connect(),
+        net.leaf_b.connect(),
+    )
+    .unwrap();
+    let links_a = dialer_a.subscribe_links();
+    let links_b = dialer_b.subscribe_links();
+    wait_link_event(
+        &links_a,
+        |e| matches!(e, LinkFeedEvent::Link { host, up: true, .. } if host == "hub"),
+        "leaf-a sees hub ready",
+    );
+    wait_link_event(
+        &links_b,
+        |e| matches!(e, LinkFeedEvent::Link { host, up: true, .. } if host == "hub"),
+        "leaf-b sees hub ready",
+    );
+
+    // 1. leaf-a opens 16 streams (exact MAX_STREAMS_PER_CALLER); 17th returns TooMany.
+    let mut held_a = Vec::new();
+    for _ in 0..MAX_STREAMS_PER_CALLER {
+        let opened = dialer_a.open("hub", "hold").unwrap();
+        let (client_end, bus_end) = UnixStream::pair().unwrap();
+        let t = thread::spawn(move || opened.run_pump(bus_end, Vec::new()));
+        held_a.push((client_end, t));
+    }
+    let err_caller = dialer_a.open("hub", "hold").err().unwrap();
+    assert_eq!(err_caller.code, StreamErrorCode::TooMany);
+
+    // 2. leaf-b opens 4 streams (reaching host cap = 20); 5th returns TooMany.
+    let mut held_b = Vec::new();
+    for _ in 0..4 {
+        let opened = dialer_b.open("hub", "hold").unwrap();
+        let (client_end, bus_end) = UnixStream::pair().unwrap();
+        let t = thread::spawn(move || opened.run_pump(bus_end, Vec::new()));
+        held_b.push((client_end, t));
+    }
+    let (total, by_caller) = target.counts();
+    assert_eq!(total, 20);
+    assert_eq!(by_caller.get("leaf-a"), Some(&16));
+    assert_eq!(by_caller.get("leaf-b"), Some(&4));
+
+    let err_host = dialer_b.open("hub", "hold").err().unwrap();
+    assert_eq!(err_host.code, StreamErrorCode::TooMany);
+
+    // 3. Closing one stream from leaf-a frees both a caller slot and a host slot.
+    let (sock0, pump0) = held_a.pop().unwrap();
+    drop(sock0);
+    pump0.join().unwrap();
+    closed_rx.recv_timeout(TIMEOUT).unwrap();
+
+    let extra = dialer_b.open("hub", "hold").unwrap();
+    drop(extra);
+    closed_rx.recv_timeout(TIMEOUT).unwrap();
+
+    for (s, t) in held_a.into_iter().chain(held_b) {
+        drop(s);
+        t.join().unwrap();
+    }
+    dialer_a.stop();
+    dialer_b.stop();
+    target.stop();
+}
+
+/// Two-hop open (`leaf-a -> hub -> leaf-b`) repeated 20 times: caller writes
+/// `HELLO\n` the instant `open()` returns `Ok`, and target always receives it
+/// and replies `WELCOME\n` with zero `seq` gap or lost first frame (B2 proof).
+#[test]
+fn test_two_hop_open_20_runs_no_lost_first_frame() {
+    let Some(net) = ThreeHostNet::start() else {
+        return;
+    };
+
+    let target_b = StreamTarget::start(
+        net.leaf_b.connect(),
+        StreamTargetConfig::new("leaf-b"),
+        FnResolver::new(|caller, svc| {
+            assert_eq!(caller, "leaf-a");
+            assert_eq!(svc, "proto-hello");
+            let (bus_end, mut svc_end) = UnixStream::pair().unwrap();
+            thread::spawn(move || {
+                let mut hello = [0u8; 6];
+                svc_end
+                    .read_exact(&mut hello)
+                    .expect("target must receive first HELLO frame without loss");
+                assert_eq!(&hello, b"HELLO\n");
+                svc_end.write_all(b"WELCOME\n").unwrap();
+                let _ = svc_end.shutdown(Shutdown::Write);
+            });
+            Ok(ResolvedService {
+                stream: bus_end,
+                on_close: None,
+            })
+        }),
+    )
+    .unwrap();
+    let b_conn = net.leaf_b.connect();
+    let _b_alive = b_conn.declare_alive(&subject_alive("leaf-b")).unwrap();
+    b_conn.flush().unwrap();
+
+    let dialer_a = StreamDialer::start(
+        "leaf-a",
+        Some(net.leaf_a.dir().to_path_buf()),
+        net.leaf_a.connect(),
+        net.leaf_a.connect(),
+    )
+    .unwrap();
+    let links_a = dialer_a.subscribe_links();
+    wait_link_event(
+        &links_a,
+        |e| matches!(e, LinkFeedEvent::Link { host, up: true, .. } if host == "leaf-b"),
+        "leaf-a sees leaf-b ready over hub",
+    );
+
+    for run in 0..20 {
+        let opened = dialer_a
+            .open("leaf-b", "proto-hello")
+            .unwrap_or_else(|e| panic!("2-hop run {run}: open failed: {e}"));
+        let (mut client_end, bus_end) = UnixStream::pair().unwrap();
+        // Write HELLO immediately as soon as open returns ok!
+        client_end.write_all(b"HELLO\n").unwrap();
+        let pump = thread::spawn(move || opened.run_pump(bus_end, Vec::new()));
+        let mut welcome = Vec::new();
+        client_end.read_to_end(&mut welcome).unwrap();
+        assert_eq!(
+            welcome, b"WELCOME\n",
+            "2-hop run {run}: lost or corrupted WELCOME"
+        );
+        drop(client_end);
+        let why = pump.join().unwrap();
+        assert!(
+            matches!(why, "eof" | "remote_eof" | "local_close"),
+            "2-hop run {run}: unexpected close reason {why}"
+        );
+    }
+
+    dialer_a.stop();
+    target_b.stop();
+}
+
+/// A one-shot dial that times out while the link stays up returns the distinct
+/// `timeout` code (not `host_offline` or `refused`).
+#[test]
+fn test_dial_timeout_returns_timeout_code() {
+    let Some(pair) = linked_pair(None, None) else {
+        return;
+    };
+
+    // Hold open queries without replying, while advertising both `alive` and `serves/stream`.
+    let held: Arc<Mutex<Vec<agent_bus::Msg>>> = Arc::new(Mutex::new(Vec::new()));
+    let held_cl = Arc::clone(&held);
+    let _silent_open = pair
+        .hub_conn
+        .serve(
+            &agent_bus::subject_stream_open_any_caller("hub"),
+            move |m| {
+                held_cl.lock().unwrap().push(m);
+            },
+        )
+        .unwrap();
+    let _hub_alive = pair.hub_conn.declare_alive(&subject_alive("hub")).unwrap();
+    let _hub_serves = pair
+        .hub_conn
+        .declare_alive(&subject_serves("hub", OP_STREAM))
+        .unwrap();
+    pair.hub_conn.flush().unwrap();
+
+    let dialer = StreamDialer::start_with_options(
+        "leaf",
+        Some(pair.leaf.dir().to_path_buf()),
+        STREAM_WINDOW,
+        Duration::from_millis(250),
+        pair.leaf.connect(),
+        pair.leaf.connect(),
+    )
+    .unwrap();
+    let links = dialer.subscribe_links();
+    wait_link_event(
+        &links,
+        |e| matches!(e, LinkFeedEvent::Link { host, up: true, .. } if host == "hub"),
+        "hub ready",
+    );
+
+    let err = dialer.open("hub", "silent").err().unwrap();
+    assert_eq!(err.code, StreamErrorCode::Timeout, "got {err}");
+
+    held.lock().unwrap().clear();
+    dialer.stop();
+}
+
+/// Verifies `CongestionControl::Block` pump thread exits cleanly on abort
+/// (`alive` DELETE / shutdown) even while actively flooding into a stalled peer.
+#[test]
+fn test_aborted_flood_pump_exits_cleanly() {
+    let Some(pair) = linked_pair(None, None) else {
+        return;
+    };
+
+    let (svc_tx, svc_rx) = mpsc::channel::<UnixStream>();
+    let svc_tx = Arc::new(Mutex::new(svc_tx));
+    let target = StreamTarget::start(
+        pair.hub.connect(),
+        StreamTargetConfig::new("hub"),
+        FnResolver::new(move |_caller, _svc| {
+            let (bus_end, svc_end) = UnixStream::pair().unwrap();
+            svc_tx.lock().unwrap().send(svc_end).unwrap();
+            Ok(ResolvedService {
+                stream: bus_end,
+                on_close: None,
+            })
+        }),
+    )
+    .unwrap();
+    let mut hub_alive = pair.hub_conn.declare_alive(&subject_alive("hub")).unwrap();
+    pair.hub_conn.flush().unwrap();
+
+    let dialer = StreamDialer::start(
+        "leaf",
+        Some(pair.leaf.dir().to_path_buf()),
+        pair.leaf.connect(),
+        pair.leaf.connect(),
+    )
+    .unwrap();
+    let links = dialer.subscribe_links();
+    wait_link_event(
+        &links,
+        |e| matches!(e, LinkFeedEvent::Link { host, up: true, .. } if host == "hub"),
+        "hub ready",
+    );
+
+    let opened = dialer.open("hub", "stall").unwrap();
+    let (mut client_end, bus_end) = UnixStream::pair().unwrap();
+    let pump = thread::spawn(move || opened.run_pump(bus_end, Vec::new()));
+    let _stalled_svc = svc_rx.recv_timeout(TIMEOUT).unwrap();
+
+    // Continuously push bytes from caller into a completely stalled target until write fails.
+    let writer = thread::spawn(move || {
+        let chunk = [b'x'; 32 * 1024];
+        while client_end.write_all(&chunk).is_ok() {}
+    });
+
+    // Drop hub's alive token -> caller pump must unblock and exit promptly!
+    hub_alive.undeclare().unwrap();
+    pair.hub_conn.flush().unwrap();
+
+    let why = pump.join().unwrap();
+    assert_eq!(why, "alive_delete");
+    writer.join().unwrap();
+    dialer.stop();
+    target.stop();
+}

@@ -16,6 +16,8 @@ mod kinds;
 mod public_ca;
 #[path = "natsbus/rpc.rs"]
 mod rpc;
+#[path = "natsbus/stream.rs"]
+mod stream;
 #[path = "natsbus/tasks.rs"]
 mod tasks;
 #[path = "natsbus/zclient.rs"]
