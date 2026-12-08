@@ -335,6 +335,8 @@ pub(crate) struct MuxServer {
     stop: Arc<AtomicBool>,
     wake_wr: OwnedFd,
     thread: Option<JoinHandle<()>>,
+    #[cfg(test)]
+    bridge: Option<Arc<MuxBridge>>,
 }
 
 fn open_lock_file(lock_path: &Path) -> anyhow::Result<std::fs::File> {
@@ -462,6 +464,8 @@ impl MuxServer {
                     stop,
                     wake_wr,
                     thread: Some(thread),
+                    #[cfg(test)]
+                    bridge: Some(bridge),
                 })
             }
             Some((lp, LockAttempt::Contended(lock_file))) => {
@@ -611,6 +615,8 @@ impl MuxServer {
                     stop,
                     wake_wr,
                     thread: Some(thread),
+                    #[cfg(test)]
+                    bridge: None,
                 })
             }
         }
@@ -3481,6 +3487,29 @@ impl HandleShared {
     }
 }
 
+fn close_remote_sync(bridge: &MuxBridge, client: &RpcClient, host: &str, target: CloseTarget) {
+    let (ctx, cancel) = Context::with_timeout(&bridge.close_ctx, CLOSE_RPC_BOUND);
+    let (kind, sid, res) = match target {
+        CloseTarget::Input(sid) => {
+            let res = client.input_close(&ctx, host, &sid);
+            ("input session", sid, res)
+        }
+        CloseTarget::Screen(sid) => {
+            let res = client.screen_close(&ctx, host, &sid);
+            ("screen stream", sid, res)
+        }
+    };
+    if let Err(e) = res
+        && !bridge.close_ctx.is_done()
+    {
+        eprintln!(
+            "agent bus: screen mux close of {kind} {sid} on {host} failed: {}",
+            sanitize_one_line(&format!("{e:#}"))
+        );
+    }
+    cancel.cancel();
+}
+
 /// Closes a live handle's `MuxInput` pump (joining on the caller's actor
 /// thread, never the alive thread) and releases its remote screen + input
 /// sessions when `close_remote` is true.
@@ -3601,32 +3630,33 @@ impl HandleActor {
     }
 
     /// Moves pending offline/flap closes onto the background closer so they
-    /// never block `open_screen` / `link live` on the reopen path.
-    fn enqueue_pending_closes(&mut self, bus: &BusHandle) {
+    /// never block `open_screen` / `link live` on the reopen path. Any target
+    /// the closer refuses (full/stopped) is retained in `pending_closes`.
+    fn enqueue_pending_closes(&mut self, bus: &BusHandle, sync_inputs_if_lease: bool) {
         let items = std::mem::take(&mut *self.shared.pending_closes.lock().unwrap());
         if items.is_empty() {
             return;
         }
         let host = self.shared.target.link.host.clone();
-        let sync_inputs = self.shared.role.lock().unwrap().saved_lease.is_some();
+        let sync_inputs =
+            sync_inputs_if_lease && self.shared.role.lock().unwrap().saved_lease.is_some();
+        let mut kept = Vec::new();
         for target in items {
-            if sync_inputs && let CloseTarget::Input(ref sid) = target {
+            if sync_inputs && let CloseTarget::Input(sid) = target {
                 // Ensure our previous input session releases its active lease
                 // into termd's `last_lease` before we try to recall it.
-                let (ctx, cancel) = Context::with_timeout(&self.bridge.close_ctx, CLOSE_RPC_BOUND);
-                if let Err(e) = bus.client.input_close(&ctx, &host, sid)
-                    && !self.bridge.close_ctx.is_done()
-                {
-                    eprintln!(
-                        "agent bus: screen mux close of input session {sid} on {host} failed: {}",
-                        sanitize_one_line(&format!("{e:#}"))
-                    );
-                }
-                cancel.cancel();
+                close_remote_sync(&self.bridge, &bus.client, &host, CloseTarget::Input(sid));
                 continue;
             }
-            self.bridge
-                .enqueue_close(bus.client.clone(), host.clone(), target);
+            if !self
+                .bridge
+                .enqueue_close(bus.client.clone(), host.clone(), target.clone())
+            {
+                kept.push(target);
+            }
+        }
+        if !kept.is_empty() {
+            self.shared.pending_closes.lock().unwrap().extend(kept);
         }
     }
 
@@ -3731,19 +3761,10 @@ impl HandleActor {
             && let Some(bus) = self.bridge.bus_handle()
             && self.bridge.is_host_up(&self.shared.target.link.host)
         {
-            let host = &self.shared.target.link.host;
-            let (c_ctx, c_cancel) = Context::with_timeout(&self.bridge.close_ctx, CLOSE_RPC_BOUND);
+            let host = self.shared.target.link.host.clone();
             for target in pending_exit {
-                match target {
-                    CloseTarget::Input(sid) => {
-                        let _ = bus.client.input_close(&c_ctx, host, &sid);
-                    }
-                    CloseTarget::Screen(sid) => {
-                        let _ = bus.client.screen_close(&c_ctx, host, &sid);
-                    }
-                }
+                close_remote_sync(&self.bridge, &bus.client, &host, target);
             }
-            c_cancel.cancel();
         }
         self.shared.set_active_cancel(None);
     }
@@ -3953,10 +3974,12 @@ impl HandleActor {
                     true,
                 );
                 if let Ok(inp) = in_res {
-                    let (ctx, cancel) =
-                        Context::with_timeout(&self.bridge.close_ctx, CLOSE_RPC_BOUND);
-                    let _ = bus.client.input_close(&ctx, &link.host, &inp.session);
-                    cancel.cancel();
+                    close_remote_sync(
+                        &self.bridge,
+                        &bus.client,
+                        &link.host,
+                        CloseTarget::Input(inp.session),
+                    );
                 }
                 return false;
             }
@@ -4211,6 +4234,7 @@ impl HandleActor {
             return false;
         }
 
+        self.enqueue_pending_closes(&bus, false);
         self.state = ActorState::Live {
             bus,
             stream_id: opened.stream,
@@ -4786,7 +4810,7 @@ impl HandleActor {
 
         // Move any pending closes from an earlier drop/flap onto the background
         // closer so a slow close never blocks `open_screen` / `link live`.
-        self.enqueue_pending_closes(&bus);
+        self.enqueue_pending_closes(&bus, true);
 
         let (open_ctx, open_cancel) = Context::with_cancel(&self.bridge.shutdown_ctx);
         self.shared.set_active_cancel(Some(open_cancel));
@@ -5103,10 +5127,12 @@ impl HandleActor {
                         true,
                         true,
                     );
-                    let (ctx, cancel) =
-                        Context::with_timeout(&self.bridge.close_ctx, CLOSE_RPC_BOUND);
-                    let _ = bus.client.input_close(&ctx, &link.host, &inp.session);
-                    cancel.cancel();
+                    close_remote_sync(
+                        &self.bridge,
+                        &bus.client,
+                        &link.host,
+                        CloseTarget::Input(inp.session),
+                    );
                 } else {
                     finish_live_resources(
                         &self.bridge,
@@ -5174,10 +5200,12 @@ impl HandleActor {
                                     true,
                                     true,
                                 );
-                                let (ctx, cancel) =
-                                    Context::with_timeout(&self.bridge.close_ctx, CLOSE_RPC_BOUND);
-                                let _ = bus.client.input_close(&ctx, &link.host, &inp.session);
-                                cancel.cancel();
+                                close_remote_sync(
+                                    &self.bridge,
+                                    &bus.client,
+                                    &link.host,
+                                    CloseTarget::Input(inp.session),
+                                );
                                 self.state = ActorState::Terminal;
                                 return;
                             }
@@ -5315,16 +5343,12 @@ impl HandleActor {
                                                     true,
                                                 );
                                                 if let Ok(fresh) = fresh_res {
-                                                    let (c_ctx, c_cancel) = Context::with_timeout(
-                                                        &self.bridge.close_ctx,
-                                                        CLOSE_RPC_BOUND,
-                                                    );
-                                                    let _ = bus.client.input_close(
-                                                        &c_ctx,
+                                                    close_remote_sync(
+                                                        &self.bridge,
+                                                        &bus.client,
                                                         &link.host,
-                                                        &fresh.session,
+                                                        CloseTarget::Input(fresh.session),
                                                     );
-                                                    c_cancel.cancel();
                                                 }
                                                 self.state = ActorState::Terminal;
                                                 return;
@@ -5815,10 +5839,12 @@ impl HandleActor {
                                 true,
                             );
                             if let Ok(fresh) = fresh_res {
-                                let (c_ctx, c_cancel) =
-                                    Context::with_timeout(&self.bridge.close_ctx, CLOSE_RPC_BOUND);
-                                let _ = bus.client.input_close(&c_ctx, &link.host, &fresh.session);
-                                c_cancel.cancel();
+                                close_remote_sync(
+                                    &self.bridge,
+                                    &bus.client,
+                                    &link.host,
+                                    CloseTarget::Input(fresh.session),
+                                );
                             }
                             self.state = ActorState::Terminal;
                             return;
@@ -5964,6 +5990,9 @@ impl HandleActor {
         if let Some(m) = &input {
             m.unpause();
         }
+        // Flush any pending closes recorded mid-reopen now that the handle is
+        // live (event-driven, zero timer).
+        self.enqueue_pending_closes(&bus, false);
 
         self.state = ActorState::Live {
             bus,
@@ -10213,6 +10242,220 @@ mod tests {
         server.stop();
         drop(alive);
         drop(rpc);
+        let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    /// Follow-up #3: a pending close recorded mid-reopen (e.g. when `input_close`
+    /// fails and the closer is temporarily full) must flush onto the background
+    /// closer as soon as the handle goes `Live`, without waiting for another
+    /// link flap or disconnect.
+    #[test]
+    fn t128_followup3_pending_close_flushes_when_handle_goes_live() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
+            eprintln!("skipping: no agent-busd binary");
+            return;
+        };
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                *REOPEN_PUBLISH_HOOK.lock().unwrap() = None;
+            }
+        }
+        let _clear = ClearHook;
+
+        let next_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let screen_handler = Arc::new(MockScreenHandler {
+            next_gate: Arc::clone(&next_gate),
+            sent_first: Mutex::new(HashSet::new()),
+            next_stream: AtomicU64::new(0),
+            input_state: None,
+        });
+        let rpc_screen = agent_bus::serve_rpc(
+            &bus.conn,
+            "host-a",
+            Arc::clone(&screen_handler) as _,
+            &[agent_bus::OP_SCREEN],
+        )
+        .unwrap();
+
+        let (open3_entered_tx, open3_entered_rx) = std::sync::mpsc::channel::<()>();
+        let open3_entered_tx = Mutex::new(Some(open3_entered_tx));
+        let (allow_open3_tx, allow_open3_rx) = std::sync::mpsc::channel::<()>();
+        let allow_open3_rx = Mutex::new(Some(allow_open3_rx));
+        let (flushed_in2_tx, flushed_in2_rx) = std::sync::mpsc::channel::<String>();
+
+        #[derive(Default)]
+        struct F3InputState {
+            next_sid: u64,
+            failed_in2_close_once: bool,
+        }
+        let st = Arc::new(Mutex::new(F3InputState::default()));
+        let st_cb = Arc::clone(&st);
+        let input_key = agent_bus::subject_rpc_from("host-a", agent_bus::OP_INPUT, "host-a");
+        let input_sub = bus
+            .conn
+            .serve(&input_key, move |msg| {
+                let req: agent_bus::InputRequest =
+                    serde_json::from_slice(&msg.data).expect("decode InputRequest");
+                let resp = match req.action.as_str() {
+                    agent_bus::INPUT_OPEN => {
+                        let sid_num = {
+                            let mut g = st_cb.lock().unwrap();
+                            g.next_sid += 1;
+                            g.next_sid
+                        };
+                        if sid_num == 3 {
+                            if let Some(tx) = open3_entered_tx.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = allow_open3_rx.lock().unwrap().take() {
+                                let _ = rx.recv_timeout(Duration::from_secs(10));
+                            }
+                        }
+                        json!({"data": agent_bus::InputOpened {
+                            session: format!("in-{sid_num}"),
+                            handle: 1,
+                            cols: 80,
+                            rows: 24,
+                            instance: "inst-mock".into(),
+                            generation: 2,
+                            watched: true,
+                            lease_recall: true,
+                            conn: sid_num + 10,
+                            owner_seq: 1,
+                        }})
+                    }
+                    agent_bus::INPUT_TAKE => json!({"data": agent_bus::InputSize {
+                        cols: req.cols.max(95),
+                        rows: req.rows.max(25),
+                        transient: Some(true),
+                        generation: 2,
+                        lease: "tok-f3".into(),
+                        owned: None,
+                        conn: 11,
+                        owner_seq: 2,
+                    }}),
+                    agent_bus::INPUT_RELEASE => json!({"error": "simulated release failure"}),
+                    agent_bus::INPUT_CLOSE => {
+                        let mut g = st_cb.lock().unwrap();
+                        if req.session == "in-2" && !g.failed_in2_close_once {
+                            g.failed_in2_close_once = true;
+                            drop(g);
+                            json!({"error": "simulated first close failure for in-2"})
+                        } else {
+                            let sid = req.session.clone();
+                            drop(g);
+                            if sid == "in-2" {
+                                let _ = flushed_in2_tx.send(sid);
+                            }
+                            json!({})
+                        }
+                    }
+                    other => json!({"error": format!("unexpected {other}")}),
+                };
+                let _ = msg.respond(serde_json::to_vec(&resp).unwrap());
+            })
+            .unwrap();
+        bus.conn.flush().unwrap();
+        let alive = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+
+        let sock_dir = tmp_socket_dir("f3-liveflush");
+        let sock = mux_socket_path(&sock_dir);
+        let bus_dir = bus.dir.path().to_path_buf();
+        let host = bus.host.clone();
+        let cfg = MuxConfig {
+            own_host: host.clone(),
+            bus_dir: bus_dir.clone(),
+            connect: Arc::new(move || agent_bus::connect_local(&bus_dir, &host)),
+            from: "wall@host-a".into(),
+            read_only: false,
+            write_timeout: Duration::from_secs(5),
+        };
+        let mut server = MuxServer::start(&sock, cfg).unwrap();
+
+        let mut c = MiniMuxClient::connect(&sock);
+        c.hello();
+        let req_sub = c.send_req(json!({
+            "op": "subscribe", "id": "host-a/rs-wall/t1",
+            "mode": "raw", "role": "attach", "flow": "lossy", "history_rows": 0
+        }));
+        let h = c.expect_reply(req_sub)["handle"].as_u64().unwrap() as u32;
+        let _ = c.expect_link(h, "live");
+        c.expect_repaint(h);
+
+        // Take transient lease on in-1, then drop host so actor enters try_reopen on return.
+        let req_tk = c.send_req(json!({
+            "op": "take", "handle": h, "cols": 95, "rows": 25,
+            "if_vacant": true, "transient": true
+        }));
+        assert_eq!(c.expect_reply(req_tk)["ok"], true);
+
+        drop(alive);
+        bus.conn.flush().unwrap();
+        let _ = c.expect_link(h, "reconnecting");
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        *REOPEN_PUBLISH_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = resume_rx.recv_timeout(Duration::from_secs(10));
+        }));
+
+        let alive2 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("actor reached reopen publish hook");
+
+        // Send non-live release so actor takes `!still_wanted` -> failed release ->
+        // failed close("in-2") -> closer full -> `record_pending_close(None, Some("in-2"))`.
+        let req_rel = c.send_req(json!({"op": "release", "handle": h}));
+        assert_eq!(c.expect_reply(req_rel)["role"], "attach");
+
+        // Temporarily make `bridge.close_tx` full so `enqueue_close("in-2")` returns false.
+        let bridge = server.bridge.as_ref().unwrap();
+        let (cap1_tx, _cap1_rx) = std::sync::mpsc::sync_channel::<CloseJob>(1);
+        let orig_tx = bridge.close_tx.lock().unwrap().replace(cap1_tx);
+        let filler_client = RpcClient::new(bus.conn.clone(), Duration::ZERO);
+        assert!(bridge.enqueue_close(
+            filler_client,
+            "host-a".into(),
+            CloseTarget::Input("fill-1".into()),
+        ));
+
+        resume_tx.send(()).unwrap();
+        open3_entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("actor should record pending close for in-2 before opening in-3");
+
+        // Restore the real closer before `open_input("in-3")` returns so when
+        // the handle transitions to `Live`, `enqueue_pending_closes` flushes `"in-2"`.
+        *bridge.close_tx.lock().unwrap() = orig_tx;
+        allow_open3_tx.send(()).unwrap();
+
+        let _ = c.expect_link(h, "live");
+        c.expect_repaint(h);
+
+        // Without any further flap or disconnect, `"in-2"` must be closed immediately!
+        let closed_sid = flushed_in2_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("pending close for in-2 must flush when handle goes live");
+        assert_eq!(closed_sid, "in-2");
+
+        drop(c);
+        {
+            let (lock, cv) = &*next_gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        server.stop();
+        drop(alive2);
+        drop(rpc_screen);
+        drop(input_sub);
         let _ = std::fs::remove_dir_all(&sock_dir);
     }
 }
