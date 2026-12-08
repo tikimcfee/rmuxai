@@ -3344,9 +3344,12 @@ over the dialed Unix socket.
     (`"waking"` / `"network_changed"`) with a probe generation and clears that
     generation's unconsumed reasons through a FIFO barrier on the session thread once
     `probe` + `alive` flush complete, so a probe reason never outlives its probe and
-    concurrent probes never clear each other's reasons. If a liveliness subscription
-    drops events, active streams abort fail-closed and `watch_links` re-subscribes to
-    resnapshot.
+    concurrent probes never clear each other's reasons. A probe-caused `DELETE` that
+    arrives asynchronously after the local barrier (for example, a delayed TCP RST on
+    a half-open link) is reported as `"host_offline"` rather than `"waking"` /
+    `"network_changed"`, and viewers reconnect identically on the next `up` event. If
+    a liveliness subscription drops events, active streams abort fail-closed and
+    `watch_links` re-subscribes to resnapshot.
   - `{"op":"probe","reason":"wake|network|manual"}\n` → forwards to local
     `rmux/<own_host>/local/probe` (`LOCAL_PROBE`) and answers `{"ok":true}\n`.
 - **Subjects, verified caller ACLs, and readiness (B1 / B5 / B6):**
@@ -3398,10 +3401,12 @@ over the dialed Unix socket.
     frame; any `seq` gap, duplicate, malformed frame, `DATA` after `FIN`, or
     window/credit overflow fails closed immediately and sends best-effort `RST` so the
     far end sees immediate local EOF rather than hanging (covering in-flight mid-stream
-    Zenoh reroutes, B4). If the peer's inbound subscriber disappears (`PubMatch` peer
-    gone) without `FIN` or `RST` (e.g. `StreamTarget::stop()` with a lost `RST`), the
-    pump fails closed with local EOF after a brief drain grace (`200 ms`) so a lost
-    `RST` never hangs the caller.
+    Zenoh reroutes, B4). `DATA`, `WIN`, `FIN`, and `RST` all share one `Priority::DataLow`
+    / `CongestionControl::Block` publisher per direction so `FIN` and `RST` arrive in
+    order behind `DATA`; `StreamTarget::stop()` sends `RST` before undeclaring, and
+    `PubMatch::is_peer_gone()` never closes the caller by itself without `FIN`. A lost
+    `RST` can only come from Zenoh tearing down the transport, which fires the `alive`
+    (or per-stream token) `DELETE` that closes the caller immediately.
   - All stream frames (`DATA`, `WIN`, `FIN`, `RST`) are published at Zenoh
     `Priority::DataLow` (`STREAM_PRIORITY`), strictly below the default `Priority::Data`
     used by `alive`, RPCs, and pub/sub events. `DataLow` orders egress queues behind

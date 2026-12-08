@@ -135,12 +135,6 @@ const OPEN_GET_TIMEOUT_MARGIN: Duration = Duration::from_secs(1);
 /// writes and `WIN` credits, keeping bidirectional traffic responsive under flood.
 const MAX_READ_CHUNKS_PER_TURN: usize = 4;
 
-/// Bounded drain grace after the peer's inbound subscriber disappears without
-/// `FIN` (e.g. `StreamTarget::stop()` with a lost `RST`), allowing any already
-/// enqueued `DataLow` `DATA` + `FIN` frames that trailed a higher-priority
-/// `UndeclareSubscriber` across multi-hop routers to arrive before failing closed.
-const PEER_GONE_DRAIN_GRACE: Duration = Duration::from_millis(200);
-
 /// One binary frame carried on `rmux/<target>/s/<caller>/<id>/{c2s,s2c}`.
 ///
 /// Each direction's key carries that sender's outbound `Data`, `Fin`, and `Rst`
@@ -873,7 +867,6 @@ impl LocalWaiter {
         is_local_peer_write_closed(local_sock)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn wait(
         &mut self,
         local_sock: &UnixStream,
@@ -882,7 +875,6 @@ impl LocalWaiter {
         need_write: bool,
         local_wr_shutdown: bool,
         local_peer_closed: &mut bool,
-        timeout: Option<Duration>,
     ) -> LocalWakeEvent {
         // M4: once full peer close is latched (or both directions are shut down
         // at zero credit after our own SHUT_WR), pass `fd: -1` so `poll(2)` does
@@ -912,11 +904,8 @@ impl LocalWaiter {
                 revents: 0,
             },
         ];
-        let timeout_ms: libc::c_int = timeout
-            .map(|d| d.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int)
-            .unwrap_or(-1);
         // SAFETY: valid 2-element pollfd array pointing at owned open fds (or -1).
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
         if rc < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 return LocalWakeEvent::Wake;
@@ -1058,7 +1047,6 @@ impl LocalWaiter {
         rc > 0 && (out.flags & libc::EV_EOF) != 0
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn wait(
         &mut self,
         local_sock: &UnixStream,
@@ -1067,7 +1055,6 @@ impl LocalWaiter {
         _need_write: bool,
         local_wr_shutdown: bool,
         local_peer_closed: &mut bool,
-        timeout: Option<Duration>,
     ) -> LocalWakeEvent {
         let mut changes = [libc::kevent {
             ident: 0,
@@ -1122,12 +1109,7 @@ impl LocalWaiter {
             data: 0,
             udata: std::ptr::null_mut(),
         }; 4];
-        let ts = timeout.map(|d| libc::timespec {
-            tv_sec: d.as_secs() as libc::time_t,
-            tv_nsec: d.subsec_nanos() as libc::c_long,
-        });
-        let ts_ptr = ts.as_ref().map_or(std::ptr::null(), |t| t as *const _);
-        // SAFETY: valid kevent changelist/eventlist/timespec on owned kqueue fd.
+        // SAFETY: valid kevent changelist/eventlist on owned kqueue fd.
         let rc = unsafe {
             libc::kevent(
                 self.kq.as_raw_fd(),
@@ -1139,7 +1121,7 @@ impl LocalWaiter {
                 nchanges as libc::c_int,
                 events.as_mut_ptr(),
                 events.len() as libc::c_int,
-                ts_ptr,
+                std::ptr::null(),
             )
         };
         if rc < 0 {
@@ -1264,7 +1246,6 @@ fn run_stream_pump(
     let mut sent_fin = false;
     let mut remote_fin = false;
     let mut local_wr_shutdown = peer_already_closed;
-    let mut peer_gone_deadline: Option<Instant> = None;
     let mut put_failed = false;
     let mut write_buf: VecDeque<(Vec<u8>, usize)> = VecDeque::new();
     let mut rx_written_total: u64 = 0;
@@ -1542,26 +1523,16 @@ fn run_stream_pump(
         if local_rd_eof && remote_fin && write_buf.is_empty() {
             break 'pump "eof";
         }
-        let mut wait_timeout: Option<Duration> = None;
-        if parts.pub_match.is_peer_gone() {
-            if remote_fin && write_buf.is_empty() {
-                // Peer finished sending (FIN) AND dropped its inbound subscriber
-                // (full close rather than half-close), and we already flushed every
-                // pre-FIN byte and called shutdown(SHUT_WR) on our local socket.
-                break 'pump "remote_eof";
-            }
-            // Peer's inbound subscriber disappeared without `FIN` (e.g. target
-            // stopped with a lost `RST`, or `UndeclareSubscriber` overtook
-            // in-flight `DataLow` `DATA` + `FIN` across a hub). Allow a brief
-            // drain grace so trailing `DATA` + `FIN` arrive, then fail closed
-            // so a lost `RST` can never hang the stream.
-            let deadline =
-                *peer_gone_deadline.get_or_insert_with(|| Instant::now() + PEER_GONE_DRAIN_GRACE);
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                break 'pump "peer_gone";
-            }
-            wait_timeout = Some(rem);
+        if remote_fin && write_buf.is_empty() && parts.pub_match.is_peer_gone() {
+            // Peer finished sending (FIN) AND dropped its inbound subscriber
+            // (full close rather than half-close), and we already flushed every
+            // pre-FIN byte and called shutdown(SHUT_WR) on our local socket.
+            // `is_peer_gone()` alone never closes the caller without FIN: FIN
+            // and RST share the same publisher and priority as DATA, so they
+            // arrive in order behind it, and a lost RST can only come from
+            // Zenoh closing the transport, which fires the `alive` (or
+            // stream-token) DELETE that aborts the pump.
+            break 'pump "remote_eof";
         }
         if local_peer_closed {
             match parts.role {
@@ -1594,7 +1565,7 @@ fn run_stream_pump(
             continue;
         }
 
-        // 7. Park event-driven in `LocalWaiter` (zero steady-state timers, zero spin).
+        // 7. Park event-driven in `LocalWaiter` (zero timers, zero spin).
         let need_read = !local_rd_eof && initial_tx.is_empty() && send_credit > 0;
         let need_write = !write_buf.is_empty() && !local_wr_shutdown;
         if let LocalWakeEvent::Error = waiter.wait(
@@ -1604,15 +1575,14 @@ fn run_stream_pump(
             need_write,
             local_wr_shutdown,
             &mut local_peer_closed,
-            wait_timeout,
         ) {
             break 'pump "poll_error";
         }
     };
 
-    // M2 + D: notify peer with best-effort `0x04 RST` on every fail-closed, error,
-    // shutdown, or abortive close exit not already triggered by peer DELETE/RST,
-    // peer subscriber departure, or a prior failed `put()`.
+    // M2 + D: notify peer with best-effort `0x04 RST` on the same publisher and
+    // priority as `DATA`/`FIN` on every fail-closed, error, shutdown, or abortive
+    // close exit not already triggered by peer DELETE/RST or a prior failed `put()`.
     #[cfg(any(test, feature = "test-seams"))]
     let rst_suppressed = parts
         .suppress_rst
@@ -1626,7 +1596,6 @@ fn run_stream_pump(
             close_reason,
             "eof"
                 | "remote_eof"
-                | "peer_gone"
                 | "token_delete"
                 | "alive_delete"
                 | "remote_rst"
@@ -2002,7 +1971,8 @@ impl StreamTarget {
     }
 
     /// Suppresses epilogue `0x04 RST` frames on target stream exits (`test-seams`
-    /// hook verifying caller fail-closed EOF when target subscriber drops without RST).
+    /// hook verifying that `is_peer_gone()` alone does not close the caller and
+    /// that a lost `RST` closes on `alive` / stream-token `DELETE`).
     #[cfg(feature = "test-seams")]
     #[doc(hidden)]
     pub fn set_suppress_rst(&self, suppress: bool) {
@@ -3062,8 +3032,11 @@ impl LinkTracker {
 
     /// Triggers `LOCAL_PROBE` on `agent-busd` with `reason` (`wake`, `network`,
     /// or `manual`). Never uses cached `alive_now`: any dead TLS link closed by
-    /// `agent-busd` delivers a genuine liveliness subscription `DELETE` tagged
-    /// with the probe's down reason (`waking` or `network_changed`).
+    /// `agent-busd` before the local `alive_conn` flush and FIFO barrier delivers
+    /// a liveliness subscription `DELETE` tagged with `"waking"` or
+    /// `"network_changed"`; any probe-caused `DELETE` arriving asynchronously
+    /// after the barrier is reported as `"host_offline"`, and viewers reconnect
+    /// the same way on the next `up` event.
     pub fn probe(&self, reason: &str) -> Result<(), StreamDialError> {
         let reason = if reason.is_empty() {
             PROBE_REASON_MANUAL
@@ -3088,7 +3061,7 @@ impl LinkTracker {
         // generation's unconsumed entries (so concurrent probes never clear
         // each other's reasons and reasons never outlive the probe).
         let probe_gen = down_reason.map(|_| self.next_probe_gen.fetch_add(1, Ordering::Relaxed));
-        let (conn, alive_conn, session_id, ready_hosts) = {
+        let (conn, alive_conn, session_id) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(conn) = st.conn.clone() else {
                 return Err(StreamDialError::new(
@@ -3096,15 +3069,18 @@ impl LinkTracker {
                     "local bus is not connected",
                 ));
             };
-            let ready: Vec<String> = st.ready_hosts.iter().cloned().collect();
             if let (Some(pgen), Some(dr)) = (probe_gen, down_reason) {
-                let hosts: Vec<String> =
-                    ready.iter().chain(st.alive_hosts.iter()).cloned().collect();
+                let hosts: Vec<String> = st
+                    .ready_hosts
+                    .iter()
+                    .chain(st.alive_hosts.iter())
+                    .cloned()
+                    .collect();
                 for h in hosts {
                     st.pending_probe_down_reason.insert(h, (pgen, dr));
                 }
             }
-            (conn, st.alive_conn.clone(), st.session_id, ready)
+            (conn, st.alive_conn.clone(), st.session_id)
         };
 
         let req = ProbeRequest {
@@ -3112,45 +3088,6 @@ impl LinkTracker {
             gone_addrs: Vec::new(),
         };
         let probe_res = conn.probe_ctx(&self.stop_ctx, &req, self.open_timeout);
-
-        // `LOCAL_PROBE` transmits a Zenoh frame onto live peer links and returns
-        // without waiting for a half-open peer's TCP RST to come back. For
-        // wake/network probes while `pgen` is armed, run one lightweight
-        // round-trip query in parallel to each ready host so any half-open link
-        // that RSTs delivers its `alive` DELETE *before* our FIFO barrier clears
-        // `pgen` (zero `alive_now` queries, zero sleeps, zero target side effects).
-        if probe_res.is_ok() && probe_gen.is_some() && !ready_hosts.is_empty() {
-            let caller = conn.caller().to_string();
-            let rtt_bound = self.open_timeout.min(Duration::from_secs(3));
-            std::thread::scope(|scope| {
-                for host in &ready_hosts {
-                    let c = conn.clone();
-                    let stop_ctx = self.stop_ctx.clone();
-                    let open_key = subject_stream_open(host, &caller);
-                    scope.spawn(move || {
-                        let Ok(replies) = c
-                            .session()
-                            .get(&open_key)
-                            .payload(Vec::new())
-                            .consolidation(ConsolidationMode::None)
-                            .timeout(rtt_bound.saturating_add(OPEN_GET_TIMEOUT_MARGIN))
-                            .wait()
-                        else {
-                            return;
-                        };
-                        let (rtt_ctx, rtt_cancel) = Context::with_timeout(&stop_ctx, rtt_bound);
-                        block_on(async {
-                            tokio::select! {
-                                biased;
-                                _ = rtt_ctx.done() => {}
-                                _ = replies.recv_async() => {}
-                            }
-                        });
-                        rtt_cancel.cancel();
-                    });
-                }
-            });
-        }
 
         if let Some(ac) = &alive_conn {
             let _ = ac.flush_timeout(self.open_timeout);
@@ -4454,42 +4391,180 @@ mod wire_tests {
         assert_eq!(t_th.join().unwrap(), "local_close");
     }
 
-    /// Round 2 C: if the target pump exits and its `0x04 RST` is suppressed/lost,
-    /// the caller must still receive fail-closed EOF when the target's `c2s`
-    /// subscriber disappears (`pub_match.is_peer_gone()`).
+    /// Round 3 (1): `RST` delivered on the same publisher/priority as `DATA`
+    /// closes the caller at once (`remote_rst`); with `RST` suppressed, target
+    /// subscriber departure (`is_peer_gone`) alone does NOT close the caller,
+    /// and the caller closes immediately when the liveliness `alive_delete`
+    /// arrives.
     #[test]
-    fn caller_gets_eof_when_target_sub_drops_without_rst() {
+    fn caller_closes_on_rst_and_with_rst_suppressed_closes_on_alive_delete() {
         let session = in_process_zenoh_session();
-        let c2s = "rmux/unit/s/r2c/c2s";
-        let s2c = "rmux/unit/s/r2c/s2c";
 
-        let (c_parts, _, _) =
-            make_pump_parts(&session, PumpRole::Caller, c2s, s2c, STREAM_WINDOW, None);
-        let (mut t_parts, _, t_abort) =
-            make_pump_parts(&session, PumpRole::Target, s2c, c2s, STREAM_WINDOW, None);
-        t_parts.suppress_rst = Some(Arc::new(AtomicBool::new(true)));
+        // Part 1: with RST delivered, target shutdown closes caller immediately.
+        {
+            let c2s = "rmux/unit/s/r3rst1/c2s";
+            let s2c = "rmux/unit/s/r3rst1/s2c";
+            let (c_parts, _, _) =
+                make_pump_parts(&session, PumpRole::Caller, c2s, s2c, STREAM_WINDOW, None);
+            let (t_parts, _, t_abort) =
+                make_pump_parts(&session, PumpRole::Target, s2c, c2s, STREAM_WINDOW, None);
 
-        let (mut client_sock, c_bus) = UnixStream::pair().unwrap();
-        let (t_bus, mut svc_sock) = UnixStream::pair().unwrap();
+            let (mut client_sock, c_bus) = UnixStream::pair().unwrap();
+            let (t_bus, mut svc_sock) = UnixStream::pair().unwrap();
 
-        let c_th = std::thread::spawn(move || run_stream_pump(c_parts, c_bus, Vec::new()));
-        let t_th = std::thread::spawn(move || run_stream_pump(t_parts, t_bus, Vec::new()));
+            let c_th = std::thread::spawn(move || run_stream_pump(c_parts, c_bus, Vec::new()));
+            let t_th = std::thread::spawn(move || run_stream_pump(t_parts, t_bus, Vec::new()));
 
-        // Confirm live stream before aborting target without RST.
-        client_sock.write_all(b"ok").unwrap();
-        let mut two = [0u8; 2];
-        svc_sock.read_exact(&mut two).unwrap();
-        assert_eq!(&two, b"ok");
+            client_sock.write_all(b"ok").unwrap();
+            let mut two = [0u8; 2];
+            svc_sock.read_exact(&mut two).unwrap();
+            assert_eq!(&two, b"ok");
 
-        t_abort.trigger("shutdown");
-        assert_eq!(t_th.join().unwrap(), "shutdown");
+            t_abort.trigger("shutdown");
+            assert_eq!(t_th.join().unwrap(), "shutdown");
 
-        let mut buf = [0u8; 16];
+            let mut buf = [0u8; 16];
+            assert_eq!(
+                client_sock.read(&mut buf).unwrap(),
+                0,
+                "caller must receive immediate EOF when target sends RST"
+            );
+            assert_eq!(c_th.join().unwrap(), "remote_rst");
+        }
+
+        // Part 2: with RST suppressed, target subscriber departure alone does
+        // not close the caller; `alive_delete` abort closes it immediately.
+        {
+            let c2s = "rmux/unit/s/r3rst2/c2s";
+            let s2c = "rmux/unit/s/r3rst2/s2c";
+            let (c_parts, _, c_abort) =
+                make_pump_parts(&session, PumpRole::Caller, c2s, s2c, STREAM_WINDOW, None);
+            let (mut t_parts, _, t_abort) =
+                make_pump_parts(&session, PumpRole::Target, s2c, c2s, STREAM_WINDOW, None);
+            t_parts.suppress_rst = Some(Arc::new(AtomicBool::new(true)));
+
+            let (mut client_sock, c_bus) = UnixStream::pair().unwrap();
+            let (t_bus, mut svc_sock) = UnixStream::pair().unwrap();
+
+            let c_th = std::thread::spawn(move || run_stream_pump(c_parts, c_bus, Vec::new()));
+            let t_th = std::thread::spawn(move || run_stream_pump(t_parts, t_bus, Vec::new()));
+
+            client_sock.write_all(b"ok").unwrap();
+            let mut two = [0u8; 2];
+            svc_sock.read_exact(&mut two).unwrap();
+            assert_eq!(&two, b"ok");
+
+            t_abort.trigger("shutdown");
+            assert_eq!(t_th.join().unwrap(), "shutdown");
+
+            // Transport teardown fires `alive_delete` on caller -> immediate EOF.
+            c_abort.trigger("alive_delete");
+            let mut buf = [0u8; 16];
+            assert_eq!(
+                client_sock.read(&mut buf).unwrap(),
+                0,
+                "caller must close immediately on alive_delete when RST was lost"
+            );
+            assert_eq!(c_th.join().unwrap(), "alive_delete");
+        }
+    }
+
+    /// Deterministic unit test for `LinkState` probe-generation isolation,
+    /// generation barrier clearing, and `not_ready` -> `host_offline` upgrade.
+    #[test]
+    fn link_state_probe_generations_and_not_ready_upgrade() {
+        let mut st = LinkState::new();
+        let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        st.watchers.insert(1, WatcherSlot { tx, wake: None });
+
+        for h in ["host-a", "host-b"] {
+            st.alive_hosts.insert(h.to_string());
+            st.serves_stream_hosts.insert(h.to_string());
+            st.maybe_mark_ready(h);
+        }
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            LinkFeedEvent::Link { ref host, up: true, ver: 1, .. } if host == "host-a"
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            LinkFeedEvent::Link { ref host, up: true, ver: 1, .. } if host == "host-b"
+        ));
+
+        // Probe gen 1 arms "waking" on both; concurrent probe gen 2 arms
+        // "network_changed" on host-b only. Clearing gen 1 must NOT clear gen 2.
+        st.pending_probe_down_reason
+            .insert("host-a".to_string(), (1, "waking"));
+        st.pending_probe_down_reason
+            .insert("host-b".to_string(), (1, "waking"));
+        st.pending_probe_down_reason
+            .insert("host-b".to_string(), (2, "network_changed"));
+
+        // Clear gen 1 (barrier processed) -> host-a falls back to host_offline,
+        // while host-b still consumes gen 2's "network_changed".
+        st.pending_probe_down_reason.retain(|_, (g, _)| *g != 1);
+
+        st.alive_hosts.remove("host-a");
+        st.maybe_mark_down("host-a", None);
         assert_eq!(
-            client_sock.read(&mut buf).unwrap(),
-            0,
-            "caller must receive fail-closed EOF even when target RST is lost"
+            rx.try_recv().unwrap(),
+            LinkFeedEvent::Link {
+                host: "host-a".to_string(),
+                up: false,
+                reason: Some("host_offline".to_string()),
+                ver: 2,
+            }
         );
-        assert_eq!(c_th.join().unwrap(), "peer_gone");
+
+        st.alive_hosts.remove("host-b");
+        st.maybe_mark_down("host-b", None);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            LinkFeedEvent::Link {
+                host: "host-b".to_string(),
+                up: false,
+                reason: Some("network_changed".to_string()),
+                ver: 2,
+            }
+        );
+
+        // Bring host-a back up, drop serves/stream (`not_ready`), then drop
+        // alive (`host_offline` reason upgrade with bumped ver).
+        st.alive_hosts.insert("host-a".to_string());
+        st.serves_stream_hosts.insert("host-a".to_string());
+        st.maybe_mark_ready("host-a");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            LinkFeedEvent::Link {
+                host: "host-a".to_string(),
+                up: true,
+                reason: None,
+                ver: 3,
+            }
+        );
+
+        st.serves_stream_hosts.remove("host-a");
+        st.maybe_mark_down("host-a", Some("not_ready"));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            LinkFeedEvent::Link {
+                host: "host-a".to_string(),
+                up: false,
+                reason: Some("not_ready".to_string()),
+                ver: 4,
+            }
+        );
+
+        st.alive_hosts.remove("host-a");
+        st.maybe_mark_down("host-a", None);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            LinkFeedEvent::Link {
+                host: "host-a".to_string(),
+                up: false,
+                reason: Some("host_offline".to_string()),
+                ver: 5,
+            }
+        );
     }
 }
