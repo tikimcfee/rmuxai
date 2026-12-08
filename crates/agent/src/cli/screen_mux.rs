@@ -3482,6 +3482,29 @@ enum RemoteOpKind {
     List,
     ScreenNext,
     Input,
+    /// Open, reopen, pull (`screen_next`), and session-lifecycle errors on the
+    /// remote `screen` / `input` path.
+    Pull,
+}
+
+/// Strips one Go/JSON-style double-quoted string (`"..."`, honoring `\"` and
+/// `\\` escapes) from the start of `s`, returning the remainder after the
+/// closing `"`.
+fn strip_quoted(s: &str) -> Option<&str> {
+    let rest = s.strip_prefix('"')?;
+    let mut escaped = false;
+    for (idx, ch) in rest.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '"' => return Some(&rest[idx + 1..]),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Strips a fixed `"termd refused <op>: "` (where `<op>` is `[a-z_]+`) or
@@ -3494,6 +3517,216 @@ fn strip_termd_refused_prefix(msg: &str) -> Option<&str> {
     let rest = rest.strip_prefix(' ')?;
     let (op, after) = rest.split_once(": ")?;
     (!op.is_empty() && op.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')).then_some(after)
+}
+
+/// Peels one fixed-position outer error wrapper produced by `agent-termd` or
+/// `agent-service` when wrapping an underlying `g3d_wire::WireError` on the
+/// screen/input open, subscribe, or pull path. Quoted identifiers (terminal,
+/// namespace) are skipped via `strip_quoted` so their text can never spoof a
+/// wire code.
+fn strip_pull_wrapper(msg: &str) -> Option<&str> {
+    if let Some(after) = strip_termd_refused_prefix(msg) {
+        return Some(after);
+    }
+    if let Some(after) = msg.strip_prefix("termd ended this stream's connection: ") {
+        return Some(after);
+    }
+    if let Some(rest) = msg
+        .strip_prefix("termd dropped this stream's connection (")
+        .or_else(|| msg.strip_prefix("termd dropped this session's connection ("))
+        && let Some((_, after_why)) = rest.split_once("), and subscribing to terminal ")
+        && let Some(after_id) = strip_quoted(after_why)
+    {
+        if let Some(after) = after_id.strip_prefix(" again failed: ") {
+            return Some(after);
+        }
+        if let Some(after) = after_id.strip_prefix(" again kept failing: ") {
+            return Some(after);
+        }
+    }
+    if let Some(rest) = msg.strip_prefix("subscribing to terminal ")
+        && let Some(after_id) = strip_quoted(rest)
+        && let Some(after) = after_id.strip_prefix(": ")
+    {
+        return Some(after);
+    }
+    if let Some(rest) = msg.strip_prefix("listing terminals in namespace ")
+        && let Some(after_ns) = strip_quoted(rest)
+        && let Some(after) = after_ns.strip_prefix(": ")
+    {
+        return Some(after);
+    }
+    if let Some(rest) = msg.strip_prefix("terminal ")
+        && let Some(after_id) = strip_quoted(rest)
+        && let Some(after_nf) = after_id.strip_prefix(" not found")
+    {
+        let after_inst = if let Some(inst_rest) = after_nf.strip_prefix(" (namespace instance ") {
+            inst_rest.split_once(')').map(|(_, tail)| tail)?
+        } else {
+            after_nf
+        };
+        if let Some(after) = after_inst.strip_prefix(": ") {
+            return Some(after);
+        }
+    }
+    if let Some(rest) = msg.strip_prefix("termd at ")
+        && let Some((path, after)) = rest.split_once(" refused us: ")
+        && !path.is_empty()
+        && !path.contains('\n')
+    {
+        return Some(after);
+    }
+    if let Some(rest) = msg.strip_prefix("termd restarted during ")
+        && let Some((op, after)) = rest.split_once(": ")
+        && !op.is_empty()
+        && op.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+    {
+        return Some(after);
+    }
+    None
+}
+
+/// Extracts a structured wire code token at byte 0 after peeling up to 4
+/// fixed-position `agent-termd` / `agent-service` error wrappers.
+fn extract_pull_wire_code(msg: &str) -> Option<&str> {
+    let mut cur = msg;
+    for _ in 0..4 {
+        match strip_pull_wrapper(cur) {
+            Some(next) => cur = next,
+            None => break,
+        }
+    }
+    let token = cur.split_once(':').map(|(c, _)| c).unwrap_or(cur);
+    (!token.is_empty()
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
+    .then_some(token)
+}
+
+fn is_cap_msg(msg: &str, resource: &str) -> bool {
+    let rest = if let Some(r) = msg.strip_prefix("this host already serves ") {
+        r
+    } else if let Some((host, r)) = msg.split_once(" already serves ") {
+        if host.is_empty()
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return false;
+        }
+        r
+    } else {
+        return false;
+    };
+    let Some((digits, after_digits)) = rest.split_once(' ') else {
+        return false;
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Some(tail) = after_digits.strip_prefix(resource) else {
+        return false;
+    };
+    tail.is_empty() || tail.starts_with(',') || tail.starts_with(':')
+}
+
+fn is_namespace_reset_msg(msg: &str) -> bool {
+    if let Some(rest) = msg.strip_prefix("termd's namespace ")
+        && let Some(after) = strip_quoted(rest)
+        && after.starts_with(" started over as a new one ")
+    {
+        return true;
+    }
+    if let Some(rest) = msg.strip_prefix("terminal ")
+        && let Some(after) = strip_quoted(rest)
+        && after.starts_with(" came back as handle ")
+    {
+        return true;
+    }
+    false
+}
+
+fn is_terminal_gone_msg(msg: &str) -> bool {
+    msg.strip_prefix("terminal ")
+        .and_then(strip_quoted)
+        .is_some_and(|after| after.starts_with(" is gone:"))
+}
+
+fn is_not_found_msg(msg: &str) -> bool {
+    if let Some(rest) = msg
+        .strip_prefix("terminal ")
+        .or_else(|| msg.strip_prefix("session "))
+        && let Some(after) = strip_quoted(rest)
+        && (after == " not found"
+            || after.starts_with(" not found:")
+            || after.starts_with(" not found ("))
+    {
+        return true;
+    }
+    if let Some(rest) = msg.strip_prefix("agent ") {
+        if let Some(after) = strip_quoted(rest)
+            && (after == " not found"
+                || after.starts_with(" not found ")
+                || after.starts_with(" not found:")
+                || after.starts_with(" not found;")
+                || after.starts_with(" not found("))
+        {
+            return true;
+        }
+        if let Some((name_poss, after_name)) = rest.split_once(' ')
+            && name_poss.len() > 2
+            && name_poss.ends_with("'s")
+            && let Some(after_sess_kw) = after_name.strip_prefix("session ")
+            && let Some((sess, after_sess)) = after_sess_kw.split_once(' ')
+            && !sess.is_empty()
+            && (after_sess == "is gone"
+                || after_sess.starts_with("is gone ")
+                || after_sess.starts_with("is gone:")
+                || after_sess.starts_with("is gone("))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_termd_restart_msg(msg: &str) -> bool {
+    msg.starts_with("termd dropped this stream's connection (")
+        || msg.starts_with("termd dropped this session's connection (")
+        || msg.starts_with("termd dropped connection during ")
+        || msg.starts_with("termd dropped the input connection during ")
+        || msg == "termd restarted"
+        || msg.starts_with("termd restarted:")
+        || msg.starts_with("termd restarted ")
+        || msg == "termd stream connection is reconnecting"
+}
+
+fn is_relay_stream_closed_msg(msg: &str) -> bool {
+    msg.strip_prefix("screen stream ")
+        .and_then(strip_quoted)
+        .is_some_and(|rest| rest == " closed")
+}
+
+fn is_no_resource_msg(msg: &str, prefix: &str) -> bool {
+    let Some(rest) = msg.strip_prefix(prefix) else {
+        return false;
+    };
+    if let Some(after) = strip_quoted(rest) {
+        return after.starts_with(':');
+    }
+    rest.split_once(':')
+        .is_some_and(|(id, _)| !id.is_empty() && !id.chars().any(char::is_whitespace))
+}
+
+fn is_viewer_token_gone_msg(msg: &str) -> bool {
+    let Some(rest) = msg.strip_prefix("viewer token ") else {
+        return false;
+    };
+    let Some((tok, after)) = rest.split_once(' ') else {
+        return false;
+    };
+    !tok.is_empty() && after == "is no longer live"
 }
 
 fn match_wire_code(code: &str, op: RemoteOpKind) -> Option<&'static str> {
@@ -3534,6 +3767,15 @@ fn match_wire_code(code: &str, op: RemoteOpKind) -> Option<&'static str> {
             "bad_request" => Some("bad_request"),
             _ => None,
         },
+        RemoteOpKind::Pull => match code {
+            g3d_wire::code::BRAIN_FAILED => Some("brain_failed"),
+            g3d_wire::code::NO_TERMINAL => Some("no_terminal"),
+            g3d_wire::code::EXITING => Some("exiting"),
+            g3d_wire::code::RESTART => Some("restart"),
+            g3d_wire::code::NO_DESCRIPTORS => Some("no_descriptors"),
+            "refused" => Some("refused"),
+            _ => None,
+        },
     }
 }
 
@@ -3555,6 +3797,47 @@ fn remote_msg_code(msg: &str, op: RemoteOpKind) -> Option<&'static str> {
             if msg.starts_with("unknown input action ") {
                 return Some("unsupported");
             }
+        }
+        RemoteOpKind::Pull => {
+            if msg.starts_with("this host doesn't serve non-agent namespace ") {
+                return Some("refused");
+            }
+            if is_namespace_reset_msg(msg) {
+                return Some("namespace_reset");
+            }
+            if is_viewer_token_gone_msg(msg) {
+                return Some("viewer_token_gone");
+            }
+            if is_cap_msg(msg, "screen streams") {
+                return Some("screen_cap");
+            }
+            if is_cap_msg(msg, "input sessions") {
+                return Some("input_cap");
+            }
+            if is_relay_stream_closed_msg(msg) {
+                return Some("relay_stream_closed");
+            }
+            if is_no_resource_msg(msg, "no screen stream ") {
+                return Some("no_screen_stream");
+            }
+            if is_no_resource_msg(msg, "no input session ") {
+                return Some("no_input_session");
+            }
+            if is_terminal_gone_msg(msg) {
+                return Some("terminal_gone");
+            }
+            if let Some(code) =
+                extract_pull_wire_code(msg).and_then(|c| match_wire_code(c, RemoteOpKind::Pull))
+            {
+                return Some(code);
+            }
+            if is_not_found_msg(msg) {
+                return Some("not_found");
+            }
+            if is_termd_restart_msg(msg) {
+                return Some("termd_restart");
+            }
+            return None;
         }
     }
     let head = strip_termd_refused_prefix(msg).unwrap_or(msg);
@@ -5366,7 +5649,7 @@ impl HandleActor {
                         && self.bridge.is_host_up(&link.host);
                     return self.accept_offline(req_id, "bus_down", newer_up);
                 }
-                if is_viewer_token_gone_error(&raw) {
+                if is_viewer_token_gone_error(&e) {
                     // Rotate this connection's viewer token for `host` and retry ONCE
                     // while host is up (never spin on a cached stale token).
                     self.shared.conn_viewer.drop_host(&link.host);
@@ -5375,11 +5658,11 @@ impl HandleActor {
                     }
                     return self.accept_offline(req_id, "termd_restart", true);
                 }
-                if is_refused_error(&e, &raw, &bus.conn, &link.host) {
+                if is_refused_error(&e, &bus.conn, &link.host) {
                     let _ = self.w.reply_err(req_id, "refused", &msg);
                     return false;
                 }
-                if is_screen_cap_error(&raw) {
+                if is_screen_cap_error(&e) {
                     let _ = self.w.reply_err(
                         req_id,
                         "too_many",
@@ -5397,11 +5680,11 @@ impl HandleActor {
                     // Host is still up: reopen at once, once.
                     return self.accept_offline(req_id, "termd_restart", true);
                 }
-                if is_not_found_error(&raw) {
+                if is_not_found_error(&e) {
                     let _ = self.w.reply_err(req_id, "no_terminal", &msg);
                     return false;
                 }
-                if is_brain_failed_error(&raw) {
+                if is_brain_failed_error(&e) {
                     if self
                         .w
                         .write_json(
@@ -5426,7 +5709,7 @@ impl HandleActor {
                     self.state = ActorState::Terminal;
                     return true;
                 }
-                if is_termd_restart_error(&raw) {
+                if is_termd_restart_error(&e) {
                     return self.accept_offline(req_id, "termd_restart", true);
                 }
                 let _ = self.w.reply_err(req_id, "unavailable", &msg);
@@ -5545,7 +5828,7 @@ impl HandleActor {
                             false,
                         );
                     }
-                    if is_viewer_token_gone_error(&raw) {
+                    if is_viewer_token_gone_error(&e) {
                         self.record_pending_close(Some(opened.stream), None);
                         self.shared.conn_viewer.drop_host(&link.host);
                         if self.host_is_offline(&bus, &link.host) {
@@ -5561,7 +5844,7 @@ impl HandleActor {
                             && self.bridge.is_host_up(&link.host);
                         return self.accept_offline(req_id, "bus_down", newer_up);
                     }
-                    if is_input_cap_error(&raw) {
+                    if is_input_cap_error(&e) {
                         finish_live_resources(
                             &self.bridge,
                             &bus,
@@ -5581,7 +5864,7 @@ impl HandleActor {
                         );
                         return false;
                     }
-                    if is_not_found_error(&raw) {
+                    if is_not_found_error(&e) {
                         self.bridge.enqueue_close(
                             bus.client,
                             link.host,
@@ -5603,11 +5886,11 @@ impl HandleActor {
                         }
                         return self.accept_offline(req_id, "termd_restart", true);
                     }
-                    if is_refused_error(&e, &raw, &bus.conn, &link.host) {
+                    if is_refused_error(&e, &bus.conn, &link.host) {
                         // Host serves `screen` but refuses `input` (`--remote-ops`
                         // omits `input`): downgrade to watch.
                         self.granted_role = "watch";
-                    } else if is_termd_restart_error(&raw) {
+                    } else if is_termd_restart_error(&e) {
                         self.bridge.enqueue_close(
                             bus.client,
                             link.host,
@@ -6226,7 +6509,7 @@ impl HandleActor {
             }
             return;
         }
-        if is_namespace_reset_error(&raw) {
+        if is_namespace_reset_error(&err) {
             self.shared.role.lock().unwrap().tracker.reset_instance();
             finish_live_resources(
                 &self.bridge,
@@ -6246,7 +6529,7 @@ impl HandleActor {
             self.state = ActorState::Terminal;
             return;
         }
-        if is_brain_failed_error(&raw) {
+        if is_brain_failed_error(&err) {
             finish_live_resources(
                 &self.bridge,
                 bus,
@@ -6265,7 +6548,7 @@ impl HandleActor {
             self.state = ActorState::Terminal;
             return;
         }
-        if is_explicit_refused_error(&err, &raw) {
+        if is_explicit_refused_error(&err) {
             finish_live_resources(
                 &self.bridge,
                 bus,
@@ -6284,7 +6567,7 @@ impl HandleActor {
             self.state = ActorState::Terminal;
             return;
         }
-        if is_terminal_gone_error(&raw) {
+        if is_terminal_gone_error(&err) {
             self.shared.role.lock().unwrap().tracker.reset_instance();
             finish_live_resources(&self.bridge, bus, &link.host, None, input, true, false);
             let (lookup_ctx, lookup_cancel) = Context::with_cancel(&self.bridge.shutdown_ctx);
@@ -6336,9 +6619,9 @@ impl HandleActor {
         // (termd_restart, "no screen stream", relay stream closed, or timed-out
         // `next`) while the host remains up.
         let stream_local = agent_bus::is_unanswered(&err)
-            || is_termd_restart_error(&raw)
-            || raw.contains("no screen stream")
-            || is_relay_stream_closed(&raw);
+            || is_termd_restart_error(&err)
+            || is_no_screen_stream_error(&err)
+            || is_relay_stream_closed(&err);
         if stream_local || !self.bridge.is_host_up(&link.host) {
             let host_offline = self.host_is_offline(bus, &link.host);
             if host_offline {
@@ -6573,7 +6856,7 @@ impl HandleActor {
                     }
                     return;
                 }
-                if is_viewer_token_gone_error(&raw) {
+                if is_viewer_token_gone_error(&e) {
                     // Rotate this connection's viewer token for `host`, then
                     // retry AT MOST ONCE while the host is up; a second failure
                     // goes `lost failed` (never spin).
@@ -6597,7 +6880,7 @@ impl HandleActor {
                     }
                     return;
                 }
-                if is_explicit_refused_error(&e, &raw) {
+                if is_explicit_refused_error(&e) {
                     let _ = self.w.write_frame(&encode_link_lost(
                         self.shared.handle,
                         &link,
@@ -6630,7 +6913,7 @@ impl HandleActor {
                     }
                     return;
                 }
-                if is_brain_failed_error(&raw) {
+                if is_brain_failed_error(&e) {
                     let _ = self.w.write_frame(&encode_link_lost(
                         self.shared.handle,
                         &link,
@@ -6640,7 +6923,7 @@ impl HandleActor {
                     self.state = ActorState::Terminal;
                     return;
                 }
-                if is_not_found_error(&raw) {
+                if is_not_found_error(&e) {
                     let (lookup_ctx, lookup_cancel) =
                         Context::with_cancel(&self.bridge.shutdown_ctx);
                     self.shared.set_active_cancel(Some(lookup_cancel));
@@ -6718,7 +7001,7 @@ impl HandleActor {
                     }
                     return;
                 }
-                if is_termd_restart_error(&raw) {
+                if is_termd_restart_error(&e) {
                     if !immediate_retry && !self.local_retry_attempted {
                         self.local_retry_attempted = true;
                         self.state = ActorState::ReopenNow {
@@ -7215,7 +7498,7 @@ impl HandleActor {
                         }
                         return;
                     }
-                    if is_viewer_token_gone_error(&raw) {
+                    if is_viewer_token_gone_error(&e) {
                         self.record_pending_close(Some(opened.stream), None);
                         self.shared.conn_viewer.drop_host(&link.host);
                         if self.host_is_offline(&bus, &link.host) {
@@ -7264,7 +7547,7 @@ impl HandleActor {
                         }
                         return;
                     }
-                    if is_input_cap_error(&raw) {
+                    if is_input_cap_error(&e) {
                         self.bridge.enqueue_close(
                             bus.client,
                             link.host.clone(),
@@ -7283,7 +7566,7 @@ impl HandleActor {
                         self.state = ActorState::Terminal;
                         return;
                     }
-                    if is_not_found_error(&raw) {
+                    if is_not_found_error(&e) {
                         self.bridge.enqueue_close(
                             bus.client.clone(),
                             link.host.clone(),
@@ -7317,7 +7600,7 @@ impl HandleActor {
                         self.state = ActorState::Terminal;
                         return;
                     }
-                    if is_refused_error(&e, &raw, &bus.conn, &link.host) {
+                    if is_refused_error(&e, &bus.conn, &link.host) {
                         // Host stopped serving `input`; keep watching.
                         self.granted_role = "watch";
                         let mut r = self.shared.role.lock().unwrap();
@@ -7835,62 +8118,70 @@ fn is_closed_event(payload: &[u8]) -> bool {
 // Error classification & ended-time / instance-reset helpers
 // ---------------------------------------------------------------------------
 
-fn is_not_found_error(msg: &str) -> bool {
-    msg.contains("not found")
-        || msg.contains(" is gone")
-        || msg.contains(g3d_wire::code::NO_TERMINAL)
+fn is_not_found_error(err: &anyhow::Error) -> bool {
+    matches!(
+        structured_remote_code(err, RemoteOpKind::Pull),
+        Some("no_terminal" | "not_found" | "terminal_gone")
+    )
 }
 
-fn is_input_cap_error(msg: &str) -> bool {
-    msg.contains("input sessions, its most")
-        || (msg.contains("already serves") && msg.contains("input sessions"))
+fn is_input_cap_error(err: &anyhow::Error) -> bool {
+    structured_remote_code(err, RemoteOpKind::Pull) == Some("input_cap")
 }
 
-fn is_screen_cap_error(msg: &str) -> bool {
-    msg.contains("screen streams, its most")
-        || (msg.contains("already serves") && msg.contains("screen streams"))
+fn is_screen_cap_error(err: &anyhow::Error) -> bool {
+    structured_remote_code(err, RemoteOpKind::Pull) == Some("screen_cap")
 }
 
-fn is_terminal_gone_error(msg: &str) -> bool {
-    msg.contains("is gone:")
-        || msg.contains(g3d_wire::code::NO_TERMINAL)
-        || msg.contains(g3d_wire::code::EXITING)
+fn is_terminal_gone_error(err: &anyhow::Error) -> bool {
+    matches!(
+        structured_remote_code(err, RemoteOpKind::Pull),
+        Some("no_terminal" | "exiting" | "terminal_gone")
+    )
 }
 
-fn is_namespace_reset_error(msg: &str) -> bool {
-    msg.contains("started over as a new one") || msg.contains("came back as handle")
+fn is_namespace_reset_error(err: &anyhow::Error) -> bool {
+    structured_remote_code(err, RemoteOpKind::Pull) == Some("namespace_reset")
 }
 
-fn is_brain_failed_error(msg: &str) -> bool {
-    msg.contains(g3d_wire::code::BRAIN_FAILED)
+fn is_brain_failed_error(err: &anyhow::Error) -> bool {
+    structured_remote_code(err, RemoteOpKind::Pull) == Some("brain_failed")
 }
 
-fn is_termd_restart_error(msg: &str) -> bool {
-    msg.contains("termd dropped this stream's connection")
-        || msg.contains(g3d_wire::code::RESTART)
-        || msg.contains(g3d_wire::code::NO_DESCRIPTORS)
-        || msg.contains("termd restarted")
+fn is_termd_restart_error(err: &anyhow::Error) -> bool {
+    matches!(
+        structured_remote_code(err, RemoteOpKind::Pull),
+        Some("restart" | "no_descriptors" | "termd_restart")
+    )
 }
 
-fn is_relay_stream_closed(msg: &str) -> bool {
-    msg.contains("screen stream ") && msg.contains(" closed")
+fn is_relay_stream_closed(err: &anyhow::Error) -> bool {
+    structured_remote_code(err, RemoteOpKind::Pull) == Some("relay_stream_closed")
 }
 
-fn is_viewer_token_gone_error(msg: &str) -> bool {
-    msg.contains("viewer token ") && msg.contains("is no longer live")
+fn is_no_screen_stream_error(err: &anyhow::Error) -> bool {
+    structured_remote_code(err, RemoteOpKind::Pull) == Some("no_screen_stream")
+}
+
+fn is_no_input_session_error(err: &anyhow::Error) -> bool {
+    structured_remote_code(err, RemoteOpKind::Pull) == Some("no_input_session")
+}
+
+fn is_viewer_token_gone_error(err: &anyhow::Error) -> bool {
+    structured_remote_code(err, RemoteOpKind::Pull) == Some("viewer_token_gone")
 }
 
 /// Positive refusal explicitly returned by the serving host (e.g.
 /// `--non-agent-namespaces off`), distinct from `NoRespondersError`.
-fn is_explicit_refused_error(_err: &anyhow::Error, msg: &str) -> bool {
-    msg.contains("refused:") || msg.contains("doesn't serve non-agent namespace")
+fn is_explicit_refused_error(err: &anyhow::Error) -> bool {
+    structured_remote_code(err, RemoteOpKind::Pull) == Some("refused")
 }
 
 /// Returns true when the error means the serving host refuses this namespace
 /// (`non_agent_namespaces` off) or its `--remote-ops` lacks `screen` (confirmed
 /// by checking whether `rmux/<host>/alive` is still held when `NoResponders`).
-fn is_refused_error(err: &anyhow::Error, msg: &str, conn: &Conn, host: &str) -> bool {
-    if is_explicit_refused_error(err, msg) {
+fn is_refused_error(err: &anyhow::Error, conn: &Conn, host: &str) -> bool {
+    if is_explicit_refused_error(err) {
         return true;
     }
     if agent_bus::is_no_responders(err) {
@@ -7929,12 +8220,22 @@ fn check_instance_changed(
 }
 
 fn extract_error_instance(msg: &str) -> Option<&str> {
-    let marker = "(namespace instance ";
-    let start = msg.find(marker)? + marker.len();
-    let rest = &msg[start..];
-    let end = rest.find(')')?;
-    let inst = rest[..end].trim();
-    (!inst.is_empty()).then_some(inst)
+    fn parse_not_found_instance(s: &str) -> Option<&str> {
+        let rest = s.strip_prefix("terminal ")?;
+        let rest = strip_quoted(rest)?;
+        let rest = rest.strip_prefix(" not found (namespace instance ")?;
+        let end = rest.find(')')?;
+        let inst = rest[..end].trim();
+        (!inst.is_empty()).then_some(inst)
+    }
+    if let Some(inst) = parse_not_found_instance(msg) {
+        return Some(inst);
+    }
+    let rest = msg.strip_prefix("terminal ")?;
+    let rest = strip_quoted(rest)?;
+    let rest = rest.strip_prefix(" is gone: ")?;
+    let (_, inner) = rest.split_once(" and no longer has it (")?;
+    parse_not_found_instance(inner)
 }
 
 /// Resolves `(ended_at_ms, ended_at_approx)` for a terminal discovered gone on
@@ -8473,7 +8774,7 @@ impl MuxInputPump {
             if let Err(e) = &r
                 && !self.ctx.is_done()
                 && !is_ambiguous(e)
-                && format!("{e:#}").contains("no input session")
+                && is_no_input_session_error(e)
             {
                 match self.reopen() {
                     Ok(()) => {
@@ -8902,7 +9203,7 @@ impl MuxInputPump {
                 &self.session,
                 restore,
             ) {
-                Err(e) if !self.ctx.is_done() && format!("{e:#}").contains("no input session") => {
+                Err(e) if !self.ctx.is_done() && is_no_input_session_error(&e) => {
                     // Reopen the attach session (with `saved_lease` already cleared
                     // so it never recalls). If we owned the terminal, termd already
                     // restored/released it when the old input session ended.
@@ -9174,7 +9475,7 @@ impl MuxInputPump {
             self.reopen()?;
         }
         match f(&self.bus, &self.ctx, &self.target.link.host, &self.session) {
-            Err(e) if !self.ctx.is_done() && format!("{e:#}").contains("no input session") => {
+            Err(e) if !self.ctx.is_done() && is_no_input_session_error(&e) => {
                 self.reopen()?;
                 f(&self.bus, &self.ctx, &self.target.link.host, &self.session)
             }
@@ -10121,6 +10422,26 @@ mod tests {
                 "terminal \"t1\" not found (namespace instance 8c1f99aa): no_terminal: gone"
             ),
             Some("8c1f99aa")
+        );
+        assert_eq!(
+            extract_error_instance(
+                "terminal \"t1\" is gone: termd dropped this stream's connection (EOF) and no longer has it (terminal \"t1\" not found (namespace instance 9d2e00bb): no_terminal: gone)"
+            ),
+            Some("9d2e00bb")
+        );
+        // A terminal name containing `(namespace instance fake)` must never
+        // spoof the real namespace instance tag.
+        assert_eq!(
+            extract_error_instance(
+                "terminal \"foo (namespace instance fake)\" not found (namespace instance real1234): no_terminal: gone"
+            ),
+            Some("real1234")
+        );
+        assert_eq!(
+            extract_error_instance(
+                "terminal \"foo (namespace instance fake)\" not found: no_terminal: gone"
+            ),
+            None
         );
         assert_eq!(extract_error_instance("terminal \"t1\" not found"), None);
     }
@@ -15575,6 +15896,7 @@ mod tests {
                     RemoteOpKind::List,
                     RemoteOpKind::ScreenNext,
                     RemoteOpKind::Input,
+                    RemoteOpKind::Pull,
                 ] {
                     assert_eq!(
                         structured_remote_code(err, op),
@@ -15583,6 +15905,294 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn pull_path_error_classifiers_use_structured_codes_not_substrings() {
+        let remote = |host: &str, op: &str, msg: &str| -> anyhow::Error {
+            RemoteError {
+                host: host.into(),
+                op: op.into(),
+                msg: msg.into(),
+            }
+            .into()
+        };
+
+        let assert_none = |err: &anyhow::Error, label: &str| {
+            assert!(!is_termd_restart_error(err), "termd_restart: {label}");
+            assert!(!is_terminal_gone_error(err), "terminal_gone: {label}");
+            assert!(!is_not_found_error(err), "not_found: {label}");
+            assert!(!is_brain_failed_error(err), "brain_failed: {label}");
+            assert!(!is_namespace_reset_error(err), "namespace_reset: {label}");
+            assert!(!is_relay_stream_closed(err), "relay_stream_closed: {label}");
+            assert!(!is_no_screen_stream_error(err), "no_screen_stream: {label}");
+            assert!(!is_no_input_session_error(err), "no_input_session: {label}");
+            assert!(!is_screen_cap_error(err), "screen_cap: {label}");
+            assert!(!is_input_cap_error(err), "input_cap: {label}");
+            assert!(
+                !is_viewer_token_gone_error(err),
+                "viewer_token_gone: {label}"
+            );
+            assert!(!is_explicit_refused_error(err), "explicit_refused: {label}");
+        };
+
+        // Direct WireError downcasts work without string parsing, even when
+        // wrapped in context mentioning adversarial terminal/host names.
+        let wire_restart: anyhow::Error = anyhow::Error::new(g3d_wire::WireError::new(
+            g3d_wire::code::RESTART,
+            "upgrading",
+        ))
+        .context("subscribing to terminal \"exiting\" on host \"brain_failed\"");
+        assert!(is_termd_restart_error(&wire_restart));
+        assert!(!is_terminal_gone_error(&wire_restart));
+        assert!(!is_brain_failed_error(&wire_restart));
+
+        let wire_no_fd: anyhow::Error = anyhow::Error::new(g3d_wire::WireError::new(
+            g3d_wire::code::NO_DESCRIPTORS,
+            "fd limit",
+        ));
+        assert!(is_termd_restart_error(&wire_no_fd));
+
+        let wire_exiting: anyhow::Error = anyhow::Error::new(g3d_wire::WireError::new(
+            g3d_wire::code::EXITING,
+            "shutting down",
+        ))
+        .context("subscribing to terminal \"restart\"");
+        assert!(is_terminal_gone_error(&wire_exiting));
+        assert!(!is_termd_restart_error(&wire_exiting));
+        assert!(!is_not_found_error(&wire_exiting));
+
+        let wire_no_term: anyhow::Error = anyhow::Error::new(g3d_wire::WireError::new(
+            g3d_wire::code::NO_TERMINAL,
+            "missing",
+        ));
+        assert!(is_terminal_gone_error(&wire_no_term));
+        assert!(is_not_found_error(&wire_no_term));
+        assert!(!is_termd_restart_error(&wire_no_term));
+
+        let wire_brain: anyhow::Error = anyhow::Error::new(g3d_wire::WireError::new(
+            g3d_wire::code::BRAIN_FAILED,
+            "engine died",
+        ))
+        .context("subscribing to terminal \"restart\"");
+        assert!(is_brain_failed_error(&wire_brain));
+        assert!(!is_termd_restart_error(&wire_brain));
+
+        let wire_refused: anyhow::Error =
+            anyhow::Error::new(g3d_wire::WireError::new("refused", "policy"));
+        assert!(is_explicit_refused_error(&wire_refused));
+
+        let wire_internal: anyhow::Error = anyhow::Error::new(g3d_wire::WireError::new(
+            "internal",
+            "host restart-box terminal exiting brain_failed refused:",
+        ));
+        assert_none(
+            &wire_internal,
+            "WireError internal with keywords in message",
+        );
+
+        // Positive remote shapes for every pull-path classifier.
+        assert!(is_termd_restart_error(&remote(
+            "host-a",
+            "screen",
+            "termd dropped this stream's connection (Connection reset by peer (os error 104)), and subscribing to terminal \"exiting\" again kept failing: dial unix /tmp/termd-brain_failed.sock: connect: connection refused"
+        )));
+        assert!(!is_terminal_gone_error(&remote(
+            "host-a",
+            "screen",
+            "termd dropped this stream's connection (Connection reset by peer (os error 104)), and subscribing to terminal \"exiting\" again kept failing: dial unix /tmp/termd-brain_failed.sock: connect: connection refused"
+        )));
+        assert!(!is_brain_failed_error(&remote(
+            "host-a",
+            "screen",
+            "termd dropped this stream's connection (Connection reset by peer (os error 104)), and subscribing to terminal \"exiting\" again kept failing: dial unix /tmp/termd-brain_failed.sock: connect: connection refused"
+        )));
+        assert!(is_termd_restart_error(&remote(
+            "host-a",
+            "screen",
+            "termd restarted: engine unavailable"
+        )));
+        assert!(is_termd_restart_error(&remote(
+            "host-a",
+            "screen",
+            "subscribing to terminal \"exiting\": restart: engine upgrading"
+        )));
+        assert!(is_termd_restart_error(&remote(
+            "host-a",
+            "screen",
+            "termd at /tmp/termd-exiting.sock refused us: no_descriptors: fd cap"
+        )));
+
+        // Nested wire codes inside resubscribe wrappers classify by inner wire
+        // code, not the outer `termd dropped...` wrapper.
+        let nested_brain = remote(
+            "restart-box",
+            "screen",
+            "termd dropped this stream's connection (EOF), and subscribing to terminal \"restart\" again kept failing: termd at /tmp/termd-restart.sock refused us: brain_failed: engine dead",
+        );
+        assert!(is_brain_failed_error(&nested_brain));
+        assert!(!is_termd_restart_error(&nested_brain));
+
+        let nested_exiting = remote(
+            "restart-box",
+            "screen",
+            "termd dropped this stream's connection (EOF), and subscribing to terminal \"brain_failed\" again failed: subscribing to terminal \"brain_failed\": exiting: shutting down",
+        );
+        assert!(is_terminal_gone_error(&nested_exiting));
+        assert!(!is_brain_failed_error(&nested_exiting));
+        assert!(!is_termd_restart_error(&nested_exiting));
+
+        let term_gone = remote(
+            "restart-box",
+            "screen",
+            "terminal \"restart\" is gone: termd dropped this stream's connection (termd: restart: upgrading) and no longer has it (terminal \"restart\" not found: no_terminal: missing)",
+        );
+        assert!(is_terminal_gone_error(&term_gone));
+        assert!(is_not_found_error(&term_gone));
+        assert!(!is_termd_restart_error(&term_gone));
+
+        let not_found_no_termd = remote(
+            "restart-box",
+            "screen",
+            "terminal \"exiting\" not found: no termd runs in namespace \"brain_failed\": termd is not running at /tmp/termd-brain_failed.sock",
+        );
+        assert!(is_not_found_error(&not_found_no_termd));
+        assert!(!is_terminal_gone_error(&not_found_no_termd));
+        assert!(!is_brain_failed_error(&not_found_no_termd));
+        assert!(!is_termd_restart_error(&not_found_no_termd));
+
+        assert!(is_not_found_error(&remote(
+            "restart-box",
+            "screen",
+            "agent \"exiting\" not found on host restart-box (it has no agents; agent spawn starts one)"
+        )));
+        assert!(is_not_found_error(&remote(
+            "restart-box",
+            "screen",
+            "agent restart-box's session agent-exiting is gone (its CLI exited or the session was killed)"
+        )));
+        assert!(is_not_found_error(&remote(
+            "restart-box",
+            "screen",
+            "session \"exiting\" not found"
+        )));
+
+        assert!(is_namespace_reset_error(&remote(
+            "restart-box",
+            "screen",
+            "termd's namespace \"exiting\" started over as a new one (EOF): terminal \"restart\" isn't the one this stream showed"
+        )));
+        assert!(is_namespace_reset_error(&remote(
+            "restart-box",
+            "screen",
+            "terminal \"exiting\" came back as handle 2, not 1 (EOF)"
+        )));
+
+        assert!(is_relay_stream_closed(&remote(
+            "restart-box",
+            "screen",
+            "screen stream \"exiting\" closed"
+        )));
+        assert!(is_no_screen_stream_error(&remote(
+            "restart-box",
+            "screen",
+            "no screen stream \"exiting\": it closed, or nobody pulled it for 60s"
+        )));
+        assert!(is_no_input_session_error(&remote(
+            "restart-box",
+            "input",
+            "no input session \"exiting\": it closed, or nothing used it for 60s"
+        )));
+        assert!(is_no_input_session_error(&remote(
+            "restart-box",
+            "input",
+            "no input session in-1: closed"
+        )));
+
+        assert!(is_screen_cap_error(&remote(
+            "restart-box",
+            "screen",
+            "this host already serves 64 screen streams, its most: close one, or wait for one nobody pulls to close after 60s"
+        )));
+        assert!(is_input_cap_error(&remote(
+            "restart-box",
+            "input",
+            "this host already serves 48 input sessions, its most: close one, or wait for an unused one to close after 60s"
+        )));
+        assert!(is_viewer_token_gone_error(&remote(
+            "restart-box",
+            "screen",
+            "viewer token rmux/restart-box/view/v1 is no longer live"
+        )));
+        assert!(is_explicit_refused_error(&remote(
+            "restart-box",
+            "screen",
+            "refused: this host doesn't serve non-agent namespace \"exiting\" over the bus"
+        )));
+        assert!(is_explicit_refused_error(&remote(
+            "restart-box",
+            "screen",
+            "this host doesn't serve non-agent namespace \"exiting\" over the bus"
+        )));
+
+        // Adversarial host names in non-remote errors must NEVER trigger any
+        // pull-path classifier.
+        for host in [
+            "restart-box",
+            "exiting",
+            "no_terminal",
+            "brain_failed",
+            "no_descriptors",
+            "refused",
+            "not-found",
+            "closed",
+        ] {
+            let timeout_err: anyhow::Error = agent_bus::TimeoutError {
+                host: host.into(),
+                op: "screen".into(),
+                timeout: Duration::from_secs(5),
+            }
+            .into();
+            let no_resp_err: anyhow::Error = agent_bus::NoRespondersError {
+                host: host.into(),
+                op: "screen".into(),
+            }
+            .into();
+            let local_err = anyhow::anyhow!(
+                "malformed screen reply from host \"{host}\": refused: exiting brain_failed no_terminal restart"
+            );
+            assert_none(&timeout_err, &format!("TimeoutError({host})"));
+            assert_none(&no_resp_err, &format!("NoRespondersError({host})"));
+            assert_none(&local_err, &format!("local error({host})"));
+        }
+
+        // Adversarial terminal, namespace, stream, and free-text names inside
+        // RemoteError must NEVER spoof any pull-path classifier.
+        for adversarial in [
+            "subscribing to terminal \"restart\": internal: failed",
+            "subscribing to terminal \"exiting\": internal: failed",
+            "subscribing to terminal \"no_terminal\": internal: failed",
+            "subscribing to terminal \"no_descriptors\": internal: failed",
+            "subscribing to terminal \"brain_failed\": internal: failed",
+            "subscribing to terminal \"refused:\": internal: failed",
+            "subscribing to terminal \"exiting\\\" is gone: \": internal: failed",
+            "subscribing to terminal \"not found\": internal: failed",
+            "subscribing to terminal \"started over as a new one\": internal: failed",
+            "subscribing to terminal \"came back as handle\": internal: failed",
+            "subscribing to terminal \"already serves 48 input sessions\": internal: failed",
+            "subscribing to terminal \"already serves 64 screen streams\": internal: failed",
+            "termd at /tmp/termd-restart-box.sock refused us: internal: terminal \"exiting\" failed",
+            "termd ended this stream's connection: internal: terminal \"brain_failed\" on \"restart-box\"",
+            "screen stream \"closed\" already has a pull waiting",
+            "dial unix /tmp/termd-refused.sock: connect: connection refused: ECONNREFUSED",
+            "terminal \"not found\" failed",
+            "terminal \"is gone:\" failed",
+            "agent \"not found\" failed on host restart-box",
+            "this host's bus doesn't serve input",
+            "a termd frame for terminal \"exiting\" on host \"restart-box\" was too big: viewer token foo is no longer live",
+        ] {
+            assert_none(&remote("restart-box", "screen", adversarial), adversarial);
         }
     }
 
