@@ -62,8 +62,9 @@ pub use rpc::{
 };
 pub use runtime::{CancelFn, Context, ContextError, DoneGuard, is_canceled, is_deadline_exceeded};
 pub use stream::{
-    FRAME_TAG_DATA, FRAME_TAG_FIN, FRAME_TAG_WIN, FrameError, LinkFeedEvent, LinkSubscription,
-    LinkTracker, LinkTryRecv, OpenedStream, ResolvedService, STREAM_PRIORITY, ServiceResolver,
-    StreamDialError, StreamDialer, StreamErrorCode, StreamFrame, StreamTarget, StreamTargetConfig,
+    FRAME_TAG_DATA, FRAME_TAG_FIN, FRAME_TAG_RST, FRAME_TAG_WIN, FrameError, LinkFeedEvent,
+    LinkSubscription, LinkTracker, LinkTryRecv, OpenedStream, ResolvedService, STREAM_PRIORITY,
+    ServiceResolver, StreamDialError, StreamDialer, StreamErrorCode, StreamFrame, StreamTarget,
+    StreamTargetConfig,
 };
 pub use tasks_client::task_store_hosts;

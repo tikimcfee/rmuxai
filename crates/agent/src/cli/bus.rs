@@ -854,7 +854,7 @@ pub fn serve_bus(
     let stream_resolver: Arc<dyn agent_bus::ServiceResolver> =
         Arc::new(super::bus_stream::TermdServiceResolver::new(
             host.clone(),
-            cfg.termd_namespace.clone(),
+            ctx.service()?.agent_namespace().to_string(),
             serve_non_agent_namespaces,
             Arc::clone(ctx.store()?),
             ctx.service()?.build_id().to_string(),

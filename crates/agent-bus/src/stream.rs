@@ -32,15 +32,27 @@
 //!
 //! # Priority & Congestion Control
 //!
-//! Stream `DATA`, `WIN`, and `FIN` frames are all published on
+//! Stream `DATA`, `WIN`, `FIN`, and `RST` frames are all published on
 //! [`STREAM_PRIORITY`] (`zenoh::qos::Priority::DataLow`, strictly below Zenoh's
 //! default `Priority::Data` used by `alive`, RPC, and pub/sub control traffic)
-//! with `CongestionControl::Block`. Putting `DATA`, `WIN`, and `FIN` on the
-//! same priority guarantees `FIN` never overtakes `DATA`, while bus control
-//! traffic preempts bulk stream floods. Publish calls select on the stream's
-//! abort [`Context`] so an abort (`DELETE` or shutdown) unblocks a pump thread
-//! even if `CongestionControl::Block` is parked on a stalled link (at worst
-//! bounded by Zenoh's transport lease).
+//! with `CongestionControl::Block`. Putting all stream frames on the same
+//! priority preserves per-stream ordering (`FIN` never overtakes `DATA`), while
+//! `Priority::DataLow` orders egress queues behind control traffic. Note that
+//! on a severely congested link where a router's transport blocks forwarding,
+//! other traffic sharing that link can still be delayed up to Zenoh's
+//! `wait_before_close` (5 s default).
+//!
+//! Zenoh's `Publisher::put` executes synchronously when polled, so an abort
+//! cannot interrupt a single in-flight `put()` once it is blocked on a full
+//! transport queue; `stop()` aborts all active pumps concurrently so total
+//! shutdown wait is bounded by one `wait_before_close` (5 s default).
+//!
+//! # Full Close vs Half-Close
+//!
+//! A caller's full close (`close()` / `SIGKILL`) is **abortive**: unread or
+//! in-flight bytes from the caller may not be delivered (`RST` + stream token
+//! undeclare). A client that needs guaranteed delivery of its final bytes must
+//! half-close (`shutdown(SHUT_WR)`) first and read until EOF.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -81,20 +93,25 @@ use crate::runtime::{CancelFn, Context, ContextError, block_on};
 
 /// Binary frame tag for payload chunks: `[0x01, seq: u64 BE, payload: 1..=STREAM_CHUNK_MAX]`.
 pub const FRAME_TAG_DATA: u8 = 0x01;
-/// Binary frame tag for credit replenishment: `[0x02, credit: u32 BE]`.
+/// Binary frame tag for cumulative credit ack: `[0x02, acked_total: u64 BE]`.
 pub const FRAME_TAG_WIN: u8 = 0x02;
 /// Binary frame tag for graceful directional EOF: `[0x03]`.
 pub const FRAME_TAG_FIN: u8 = 0x03;
+/// Binary frame tag for abortive fail-closed teardown: `[0x04]`.
+pub const FRAME_TAG_RST: u8 = 0x04;
 
-/// Zenoh priority for stream `DATA`, `WIN`, and `FIN` frames: strictly below
-/// Zenoh's default `Priority::Data` used by bus control traffic (`alive`, RPC,
-/// pub/sub) so a bulk stream flood never delays liveliness or RPCs.
+/// Zenoh priority for stream `DATA`, `WIN`, `FIN`, and `RST` frames: strictly
+/// below Zenoh's default `Priority::Data` used by bus control traffic (`alive`,
+/// RPC, pub/sub) so egress queues prioritize control traffic ahead of bulk floods.
 pub const STREAM_PRIORITY: Priority = Priority::DataLow;
 
-/// Maximum recently-deleted `(caller, stream_id)` tokens remembered by
-/// [`StreamTarget`] to close the window where a caller crashes and its token
-/// `DELETE` arrives before its `stream/open` query is registered.
-const RECENTLY_DELETED_CAP: usize = 256;
+/// Maximum recently-deleted stream IDs remembered per caller by [`StreamTarget`]
+/// to close the window where a caller crashes and its token `DELETE` arrives
+/// before its `stream/open` query is registered without letting unrelated mesh
+/// churn flush another caller's ring.
+const RECENTLY_DELETED_PER_CALLER: usize = 64;
+/// Maximum distinct callers tracked in [`StreamTarget`]'s deleted-token map.
+const RECENTLY_DELETED_MAX_CALLERS: usize = 256;
 
 /// Bounded event queue per `watch_links` subscriber; overflowing disconnects
 /// the slow watcher so it can never block [`LinkTracker`].
@@ -110,16 +127,20 @@ const MAX_READ_CHUNKS_PER_TURN: usize = 4;
 
 /// One binary frame carried on `rmux/<target>/s/<caller>/<id>/{c2s,s2c}`.
 ///
-/// Each direction's key carries that sender's outbound `Data` and `Fin` frames
-/// plus `Win` frames granting credit for the opposite direction's `Data`.
+/// Each direction's key carries that sender's outbound `Data`, `Fin`, and `Rst`
+/// frames plus cumulative `Win` frames acknowledging bytes drained from the
+/// opposite direction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamFrame {
     /// Opaque payload bytes with strictly consecutive `seq` (starting at 1).
     Data { seq: u64, payload: Vec<u8> },
-    /// Credit replenishment for the peer's outbound direction (`1..=STREAM_WINDOW`).
-    Win { credit: u32 },
+    /// Cumulative bytes acknowledged as written locally (`>= 1`). Duplicates
+    /// and older values are harmless; a lost `WIN` heals on the next one.
+    Win { acked_total: u64 },
     /// Graceful directional EOF: sender will send no more `Data` frames.
     Fin,
+    /// Abortive fail-closed teardown: peer closes immediately without draining.
+    Rst,
 }
 
 /// Errors decoding or encoding a [`StreamFrame`] (any wire violation triggers
@@ -138,12 +159,14 @@ pub enum FrameError {
     EmptyData,
     #[error("DATA payload {0} exceeds max chunk size {STREAM_CHUNK_MAX}")]
     OversizeData(usize),
-    #[error("invalid WIN frame length {0} (expected 5)")]
+    #[error("invalid WIN frame length {0} (expected 9)")]
     InvalidWinLen(usize),
-    #[error("invalid WIN credit {0} (must be 1..={STREAM_WINDOW})")]
-    InvalidWinCredit(u32),
+    #[error("invalid WIN acked_total {0} (must be >= 1)")]
+    InvalidWinAck(u64),
     #[error("invalid FIN frame length {0} (expected 1)")]
     InvalidFinLen(usize),
+    #[error("invalid RST frame length {0} (expected 1)")]
+    InvalidRstLen(usize),
 }
 
 impl StreamFrame {
@@ -165,14 +188,14 @@ impl StreamFrame {
         Ok(out)
     }
 
-    /// Encodes a `WIN` frame (`[0x02, credit: u32 BE]`).
-    pub fn encode_win(credit: u32) -> Result<Vec<u8>, FrameError> {
-        if credit == 0 || credit > STREAM_WINDOW {
-            return Err(FrameError::InvalidWinCredit(credit));
+    /// Encodes a cumulative `WIN` frame (`[0x02, acked_total: u64 BE]`).
+    pub fn encode_win(acked_total: u64) -> Result<Vec<u8>, FrameError> {
+        if acked_total == 0 {
+            return Err(FrameError::InvalidWinAck(acked_total));
         }
-        let mut out = Vec::with_capacity(5);
+        let mut out = Vec::with_capacity(9);
         out.push(FRAME_TAG_WIN);
-        out.extend_from_slice(&credit.to_be_bytes());
+        out.extend_from_slice(&acked_total.to_be_bytes());
         Ok(out)
     }
 
@@ -181,17 +204,23 @@ impl StreamFrame {
         vec![FRAME_TAG_FIN]
     }
 
+    /// Encodes an abortive `RST` frame (`[0x04]`).
+    pub fn encode_rst() -> Vec<u8> {
+        vec![FRAME_TAG_RST]
+    }
+
     /// Encodes this frame into its binary wire representation.
     pub fn encode(&self) -> Result<Vec<u8>, FrameError> {
         match self {
             Self::Data { seq, payload } => Self::encode_data(*seq, payload),
-            Self::Win { credit } => Self::encode_win(*credit),
+            Self::Win { acked_total } => Self::encode_win(*acked_total),
             Self::Fin => Ok(Self::encode_fin()),
+            Self::Rst => Ok(Self::encode_rst()),
         }
     }
 
     /// Decodes a binary frame payload from Zenoh, validating tag, lengths,
-    /// non-zero sequence number, and chunk/credit bounds.
+    /// non-zero sequence number, and chunk/ack bounds.
     pub fn decode(raw: &[u8]) -> Result<Self, FrameError> {
         let Some((&tag, rest)) = raw.split_first() else {
             return Err(FrameError::Empty);
@@ -218,20 +247,26 @@ impl StreamFrame {
                 })
             }
             FRAME_TAG_WIN => {
-                if rest.len() != 4 {
+                if rest.len() != 8 {
                     return Err(FrameError::InvalidWinLen(raw.len()));
                 }
-                let credit = u32::from_be_bytes(rest.try_into().unwrap());
-                if credit == 0 || credit > STREAM_WINDOW {
-                    return Err(FrameError::InvalidWinCredit(credit));
+                let acked_total = u64::from_be_bytes(rest.try_into().unwrap());
+                if acked_total == 0 {
+                    return Err(FrameError::InvalidWinAck(acked_total));
                 }
-                Ok(Self::Win { credit })
+                Ok(Self::Win { acked_total })
             }
             FRAME_TAG_FIN => {
                 if !rest.is_empty() {
                     return Err(FrameError::InvalidFinLen(raw.len()));
                 }
                 Ok(Self::Fin)
+            }
+            FRAME_TAG_RST => {
+                if !rest.is_empty() {
+                    return Err(FrameError::InvalidRstLen(raw.len()));
+                }
+                Ok(Self::Rst)
             }
             other => Err(FrameError::UnknownTag(other)),
         }
@@ -447,7 +482,20 @@ fn recv_nonblocking(sock: &UnixStream, buf: &mut [u8]) -> io::Result<usize> {
     }
 }
 
-/// Coalesced non-blocking self-pipe sender that wakes a pump's `poll(2)`.
+/// Returns `true` when the local Unix peer has closed its read side (`close()`,
+/// `SIGKILL`, or `shutdown(SHUT_RD)`), distinguishing a full peer close from a
+/// write-side half-close (`shutdown(SHUT_WR)`) on both Linux and macOS.
+fn is_local_peer_write_closed(sock: &UnixStream) -> bool {
+    match send_nonblocking_nosigpipe(sock, &[]) {
+        Ok(_) => false,
+        Err(e) => matches!(
+            e.kind(),
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+        ),
+    }
+}
+
+/// Coalesced non-blocking self-pipe sender that wakes a `poll(2)` / `kqueue(2)` loop.
 #[derive(Clone)]
 struct WakeSender {
     wr: Arc<OwnedFd>,
@@ -456,16 +504,31 @@ struct WakeSender {
 
 impl WakeSender {
     fn wake(&self) {
-        if !self.pending.swap(true, Ordering::AcqRel) {
+        if !self.pending.swap(true, Ordering::SeqCst) {
             let b = [1u8];
             // SAFETY: non-blocking 1-byte write to owned pipe write end.
             let _ = unsafe { libc::write(self.wr.as_raw_fd(), b.as_ptr().cast(), 1) };
         }
     }
 
-    fn clear_and_drain(&self, rd_fd: libc::c_int) {
-        self.pending.store(false, Ordering::Release);
+    /// Drains the wake pipe BEFORE clearing `pending` so a concurrent `wake()`
+    /// can never write a byte that gets swallowed while leaving `pending` stuck
+    /// `true` (M1). Callers MUST drain their event queue AFTER calling this and
+    /// re-check [`WakeSender::is_pending`] before blocking in `poll`/`kevent`.
+    fn drain_and_clear(&self, rd_fd: libc::c_int) {
         drain_pipe(rd_fd);
+        self.pending.store(false, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn drain_and_clear_with_hook(&self, rd_fd: libc::c_int, between: impl FnOnce()) {
+        drain_pipe(rd_fd);
+        between();
+        self.pending.store(false, Ordering::SeqCst);
+    }
+
+    fn is_pending(&self) -> bool {
+        self.pending.load(Ordering::SeqCst)
     }
 }
 
@@ -536,8 +599,9 @@ struct RxInner {
     expected_seq: u64,
     buffered_bytes: usize,
     data_queue: VecDeque<Vec<u8>>,
-    pending_credit: u32,
+    max_win_acked: u64,
     remote_fin: bool,
+    remote_rst: bool,
     protocol_err: Option<&'static str>,
 }
 
@@ -545,6 +609,10 @@ struct RxState {
     window_limit: u32,
     wake: WakeSender,
     inner: Mutex<RxInner>,
+    /// Test-only seam to drop the next `N` inbound `WIN` frames and verify
+    /// cumulative `WIN` heals on the next one (L3).
+    #[cfg(test)]
+    drop_next_wins: AtomicU64,
 }
 
 impl RxState {
@@ -556,10 +624,13 @@ impl RxState {
                 expected_seq: 1,
                 buffered_bytes: 0,
                 data_queue: VecDeque::new(),
-                pending_credit: 0,
+                max_win_acked: 0,
                 remote_fin: false,
+                remote_rst: false,
                 protocol_err: None,
             }),
+            #[cfg(test)]
+            drop_next_wins: AtomicU64::new(0),
         })
     }
 
@@ -567,7 +638,7 @@ impl RxState {
     fn on_sample(&self, sample: &Sample) {
         let raw = sample.payload().to_bytes();
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if st.protocol_err.is_some() {
+        if st.protocol_err.is_some() || st.remote_rst {
             return;
         }
         match StreamFrame::decode(&raw) {
@@ -591,12 +662,27 @@ impl RxState {
                     st.protocol_err = Some("seq_overflow");
                 }
             }
-            Ok(StreamFrame::Win { credit }) => match st.pending_credit.checked_add(credit) {
-                Some(sum) => st.pending_credit = sum,
-                None => st.protocol_err = Some("credit_overflow"),
-            },
+            Ok(StreamFrame::Win { acked_total }) => {
+                #[cfg(test)]
+                {
+                    let prev =
+                        self.drop_next_wins
+                            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                                if v > 0 { Some(v - 1) } else { None }
+                            });
+                    if prev.is_ok() {
+                        return;
+                    }
+                }
+                if acked_total > st.max_win_acked {
+                    st.max_win_acked = acked_total;
+                }
+            }
             Ok(StreamFrame::Fin) => {
                 st.remote_fin = true;
+            }
+            Ok(StreamFrame::Rst) => {
+                st.remote_rst = true;
             }
         }
         drop(st);
@@ -704,24 +790,332 @@ impl PubMatch {
 }
 
 /// Publishes one encoded frame on `tx_pub` (`Priority::DataLow`,
-/// `CongestionControl::Block`), selecting on `abort_ctx` so an abort
-/// (`DELETE` or server shutdown) can unblock a parked `put` cleanly.
+/// `CongestionControl::Block`). Zenoh's put future runs synchronously when
+/// waited on, so an abort checks before/after `wait()`; a `put` blocked on a
+/// full transport queue is bounded by Zenoh's `wait_before_close` (5 s default).
 fn publish_frame(
     tx_pub: &Publisher<'static>,
     bytes: Vec<u8>,
     abort: &StreamAbort,
     abort_ctx: &Context,
 ) -> Result<(), &'static str> {
-    if abort_ctx.is_done() {
+    if abort.is_aborted() || abort_ctx.is_done() {
         return Err(abort.reason());
     }
-    block_on(async {
-        tokio::select! {
-            biased;
-            _ = abort_ctx.done() => Err(abort.reason()),
-            res = tx_pub.put(bytes) => res.map_err(|_| "publish_error"),
+    match tx_pub.put(bytes).wait() {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            if abort.is_aborted() || abort_ctx.is_done() {
+                Err(abort.reason())
+            } else {
+                Err("publish_error")
+            }
         }
-    })
+    }
+}
+
+/// Portable event waiter over `[local_sock, wake_rd]` (M4, M5):
+/// - Never infers full close from `POLLHUP` / `EV_EOF` alone (distinguishes
+///   write-side half-close `shutdown(SHUT_WR)` from full peer `close()`/`SIGKILL`).
+/// - Detects full peer close even when `send_credit == 0` (backpressured).
+/// - Stops watching `local_sock` once full close (`local_peer_closed`) is latched
+///   so a target waiting for `WIN` to drain remaining buffered bytes never spins.
+enum LocalWakeEvent {
+    Wake,
+    Error,
+}
+
+#[cfg(not(target_os = "macos"))]
+struct LocalWaiter {
+    muted_hup_after_wr_shutdown: bool,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl LocalWaiter {
+    fn open(_local_fd: RawFd, _wake_fd: RawFd) -> io::Result<Self> {
+        Ok(Self {
+            muted_hup_after_wr_shutdown: false,
+        })
+    }
+
+    fn check_peer_write_closed(&self, local_sock: &UnixStream) -> bool {
+        is_local_peer_write_closed(local_sock)
+    }
+
+    fn wait(
+        &mut self,
+        local_sock: &UnixStream,
+        wake_fd: RawFd,
+        need_read: bool,
+        need_write: bool,
+        local_wr_shutdown: bool,
+        local_peer_closed: &mut bool,
+    ) -> LocalWakeEvent {
+        // M4: once full peer close is latched (or both directions are shut down
+        // at zero credit after our own SHUT_WR), pass `fd: -1` so `poll(2)` does
+        // not busy-spin on permanent `POLLHUP` while waiting for `WIN`.
+        let mute_local = *local_peer_closed
+            || (local_wr_shutdown && self.muted_hup_after_wr_shutdown && !need_read);
+        let mut local_events: libc::c_short = 0;
+        if need_read {
+            local_events |= libc::POLLIN;
+        }
+        if need_write {
+            local_events |= libc::POLLOUT;
+        }
+        let mut fds = [
+            libc::pollfd {
+                fd: if mute_local {
+                    -1
+                } else {
+                    local_sock.as_raw_fd()
+                },
+                events: local_events,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: valid 2-element pollfd array pointing at owned open fds (or -1).
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                return LocalWakeEvent::Wake;
+            }
+            return LocalWakeEvent::Error;
+        }
+        if (fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+            if !local_wr_shutdown {
+                if self.check_peer_write_closed(local_sock) {
+                    *local_peer_closed = true;
+                }
+            } else {
+                self.muted_hup_after_wr_shutdown = true;
+            }
+        }
+        LocalWakeEvent::Wake
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct LocalWaiter {
+    kq: OwnedFd,
+    local_fd: RawFd,
+    read_enabled: bool,
+    write_enabled: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl LocalWaiter {
+    fn open(local_fd: RawFd, wake_fd: RawFd) -> io::Result<Self> {
+        // SAFETY: creating a kqueue fd and setting FD_CLOEXEC.
+        let kq_raw = unsafe { libc::kqueue() };
+        if kq_raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: freshly created owned kqueue fd.
+        let kq = unsafe { OwnedFd::from_raw_fd(kq_raw) };
+        unsafe {
+            let flags = libc::fcntl(kq.as_raw_fd(), libc::F_GETFD);
+            if flags >= 0 {
+                let _ = libc::fcntl(kq.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+        // Register `wake_rd` (level-triggered) and `local_sock` `EVFILT_READ` +
+        // `EVFILT_WRITE` with `EV_CLEAR` (edge-triggered):
+        // - Unreadable bytes at zero credit never spin while peer `close()`
+        //   still fires `EV_EOF` immediately.
+        // - `EVFILT_WRITE | EV_CLEAR` fires `EV_EOF` strictly on full peer
+        //   close (even after an earlier `shutdown(SHUT_WR)` or at zero credit),
+        //   and is disabled once we call `shutdown(SHUT_WR)` (`local_wr_shutdown`).
+        let changes = [
+            libc::kevent {
+                ident: wake_fd as usize,
+                filter: libc::EVFILT_READ,
+                flags: libc::EV_ADD | libc::EV_ENABLE,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            },
+            libc::kevent {
+                ident: local_fd as usize,
+                filter: libc::EVFILT_READ,
+                flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            },
+            libc::kevent {
+                ident: local_fd as usize,
+                filter: libc::EVFILT_WRITE,
+                flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            },
+        ];
+        // SAFETY: valid 3-element kevent changelist on owned kqueue fd.
+        let rc = unsafe {
+            libc::kevent(
+                kq.as_raw_fd(),
+                changes.as_ptr(),
+                changes.len() as libc::c_int,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            kq,
+            local_fd,
+            read_enabled: true,
+            write_enabled: true,
+        })
+    }
+
+    fn check_peer_write_closed(&self, local_sock: &UnixStream) -> bool {
+        if is_local_peer_write_closed(local_sock) {
+            return true;
+        }
+        // Fallback probe on XNU: `EVFILT_WRITE` sets `EV_EOF` strictly when
+        // `SBS_CANTSENDMORE` is set (full peer close, never `shutdown(SHUT_WR)`).
+        // SAFETY: creating a scratch kqueue fd for a 0-timeout probe.
+        let kq_raw = unsafe { libc::kqueue() };
+        if kq_raw < 0 {
+            return false;
+        }
+        // SAFETY: freshly created owned kqueue fd.
+        let probe_kq = unsafe { OwnedFd::from_raw_fd(kq_raw) };
+        let add = libc::kevent {
+            ident: self.local_fd as usize,
+            filter: libc::EVFILT_WRITE,
+            flags: libc::EV_ADD | libc::EV_ONESHOT,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let mut out = libc::kevent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let zero = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: valid kevent structs on owned probe kqueue fd.
+        let rc = unsafe { libc::kevent(probe_kq.as_raw_fd(), &add, 1, &mut out, 1, &zero) };
+        rc > 0 && (out.flags & libc::EV_EOF) != 0
+    }
+
+    fn wait(
+        &mut self,
+        local_sock: &UnixStream,
+        _wake_fd: RawFd,
+        _need_read: bool,
+        _need_write: bool,
+        local_wr_shutdown: bool,
+        local_peer_closed: &mut bool,
+    ) -> LocalWakeEvent {
+        let mut changes = [libc::kevent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        }; 2];
+        let mut nchanges = 0usize;
+
+        let want_read = !*local_peer_closed;
+        if want_read != self.read_enabled {
+            changes[nchanges] = libc::kevent {
+                ident: self.local_fd as usize,
+                filter: libc::EVFILT_READ,
+                flags: if want_read {
+                    libc::EV_ENABLE | libc::EV_CLEAR
+                } else {
+                    libc::EV_DISABLE
+                },
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            nchanges += 1;
+            self.read_enabled = want_read;
+        }
+        let want_write = !*local_peer_closed && !local_wr_shutdown;
+        if want_write != self.write_enabled {
+            changes[nchanges] = libc::kevent {
+                ident: self.local_fd as usize,
+                filter: libc::EVFILT_WRITE,
+                flags: if want_write {
+                    libc::EV_ENABLE | libc::EV_CLEAR
+                } else {
+                    libc::EV_DISABLE
+                },
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            nchanges += 1;
+            self.write_enabled = want_write;
+        }
+
+        let mut events = [libc::kevent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        }; 4];
+        // SAFETY: valid kevent changelist/eventlist on owned kqueue fd.
+        let rc = unsafe {
+            libc::kevent(
+                self.kq.as_raw_fd(),
+                if nchanges > 0 {
+                    changes.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
+                nchanges as libc::c_int,
+                events.as_mut_ptr(),
+                events.len() as libc::c_int,
+                std::ptr::null(),
+            )
+        };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                return LocalWakeEvent::Wake;
+            }
+            return LocalWakeEvent::Error;
+        }
+        if !local_wr_shutdown {
+            for ev in &events[..rc as usize] {
+                if ev.ident == self.local_fd as usize {
+                    if ev.filter == libc::EVFILT_WRITE && (ev.flags & libc::EV_EOF) != 0 {
+                        *local_peer_closed = true;
+                    } else if ev.filter == libc::EVFILT_READ
+                        && (ev.flags & libc::EV_EOF) != 0
+                        && self.check_peer_write_closed(local_sock)
+                    {
+                        *local_peer_closed = true;
+                    }
+                }
+            }
+        }
+        LocalWakeEvent::Wake
+    }
 }
 
 fn declare_stream_publisher(conn: &Conn, key: &str) -> anyhow::Result<Publisher<'static>> {
@@ -776,6 +1170,8 @@ struct PumpParts {
     abort_ctx: Context,
     peer_init_window: u32,
     rx_window_limit: u32,
+    #[cfg(test)]
+    loop_iters: Option<Arc<AtomicU64>>,
 }
 
 fn run_stream_pump(
@@ -784,37 +1180,57 @@ fn run_stream_pump(
     initial_rx_from_local: Vec<u8>,
 ) -> &'static str {
     if configure_local_socket(&local_sock).is_err() {
+        let _ = parts.tx_pub.put(StreamFrame::encode_rst()).wait();
         if let Some(mut tok) = parts.stream_token.take() {
             let _ = tok.undeclare();
         }
         return "local_socket_error";
     }
+    let mut waiter = match LocalWaiter::open(local_sock.as_raw_fd(), parts.wake_rd.as_raw_fd()) {
+        Ok(w) => w,
+        Err(_) => {
+            let _ = parts.tx_pub.put(StreamFrame::encode_rst()).wait();
+            if let Some(mut tok) = parts.stream_token.take() {
+                let _ = tok.undeclare();
+            }
+            return "poll_error";
+        }
+    };
 
-    let mut send_credit: u32 = parts.peer_init_window;
+    let peer_window = parts.peer_init_window as u64;
+    let mut tx_sent_total: u64 = 0;
+    let mut peer_acked_total: u64 = 0;
     let mut tx_seq: u64 = 0;
     let mut local_rd_eof = false;
-    let mut local_hup = false;
+    let mut checked_eof_close = false;
+    let mut local_peer_closed = false;
     let mut sent_fin = false;
     let mut remote_fin = false;
     let mut local_wr_shutdown = false;
     let mut write_buf: VecDeque<(Vec<u8>, usize)> = VecDeque::new();
-    let mut unacked_written: u32 = 0;
-    let win_threshold: u32 = (parts.rx_window_limit / 2).max(1);
+    let mut rx_written_total: u64 = 0;
+    let mut rx_acked_total: u64 = 0;
+    let win_threshold: u64 = (parts.rx_window_limit / 4).max(1) as u64;
 
     let mut initial_tx = initial_rx_from_local;
     let mut initial_tx_off: usize = 0;
     let mut read_buf = vec![0u8; STREAM_CHUNK_MAX];
 
     let close_reason: &'static str = 'pump: loop {
+        #[cfg(test)]
+        if let Some(ref c) = parts.loop_iters {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+
         if parts.abort.is_aborted() || parts.abort_ctx.is_done() {
             break 'pump parts.abort.reason();
         }
 
-        // 1. Drain wake pipe and collect inbound Zenoh state.
+        // 1. Drain wake pipe BEFORE clearing pending (M1), then collect inbound Zenoh state.
         parts
             .rx_state
             .wake
-            .clear_and_drain(parts.wake_rd.as_raw_fd());
+            .drain_and_clear(parts.wake_rd.as_raw_fd());
         {
             let mut st = parts
                 .rx_state
@@ -825,13 +1241,15 @@ fn run_stream_pump(
                 // Fail-closed EOF immediately without writing corrupted bytes.
                 break 'pump err;
             }
-            if st.pending_credit > 0 {
-                let c = st.pending_credit;
-                st.pending_credit = 0;
-                match send_credit.checked_add(c) {
-                    Some(next) if next <= parts.peer_init_window => send_credit = next,
-                    _ => break 'pump "credit_overflow",
+            if st.remote_rst {
+                // Peer sent abortive RST: immediate fail-closed EOF, no drain promised (M2).
+                break 'pump "remote_rst";
+            }
+            if st.max_win_acked > peer_acked_total {
+                if st.max_win_acked > tx_sent_total {
+                    break 'pump "credit_overflow";
                 }
+                peer_acked_total = st.max_win_acked;
             }
             while let Some(chunk) = st.data_queue.pop_front() {
                 write_buf.push_back((chunk, 0));
@@ -849,7 +1267,7 @@ fn run_stream_pump(
             match send_nonblocking_nosigpipe(&local_sock, &chunk[*off..]) {
                 Ok(0) => {
                     local_wr_shutdown = true;
-                    local_hup = true;
+                    local_peer_closed = true;
                     break;
                 }
                 Ok(n) => {
@@ -858,11 +1276,10 @@ fn run_stream_pump(
                         write_buf.pop_front();
                     }
                     parts.rx_state.note_written(n);
-                    unacked_written = unacked_written.saturating_add(n as u32);
-                    if unacked_written >= win_threshold {
-                        let grant = unacked_written.min(parts.rx_window_limit);
-                        unacked_written -= grant;
-                        if let Ok(frame) = StreamFrame::encode_win(grant)
+                    rx_written_total = rx_written_total.saturating_add(n as u64);
+                    if rx_written_total.saturating_sub(rx_acked_total) >= win_threshold {
+                        rx_acked_total = rx_written_total;
+                        if let Ok(frame) = StreamFrame::encode_win(rx_acked_total)
                             && let Err(e) =
                                 publish_frame(&parts.tx_pub, frame, &parts.abort, &parts.abort_ctx)
                         {
@@ -873,21 +1290,14 @@ fn run_stream_pump(
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => {
-                    // Local peer closed its read side (EPIPE / ECONNRESET).
+                    // Local peer closed its read side (EPIPE / ECONNRESET): drop
+                    // buffered inbound bytes and exit abortively (epilogue sends RST).
                     let mut dropped = 0usize;
                     while let Some((c, o)) = write_buf.pop_front() {
                         dropped += c.len().saturating_sub(o);
                     }
                     if dropped > 0 {
                         parts.rx_state.note_written(dropped);
-                    }
-                    if !sent_fin {
-                        let _ = publish_frame(
-                            &parts.tx_pub,
-                            StreamFrame::encode_fin(),
-                            &parts.abort,
-                            &parts.abort_ctx,
-                        );
                     }
                     break 'pump "local_write_closed";
                 }
@@ -899,6 +1309,11 @@ fn run_stream_pump(
             let _ = local_sock.shutdown(Shutdown::Write);
             local_wr_shutdown = true;
         }
+
+        let mut send_credit = peer_acked_total
+            .saturating_add(peer_window)
+            .saturating_sub(tx_sent_total)
+            .min(peer_window) as u32;
 
         // 4. Flush any pipelined bytes that arrived right after the dial JSON line.
         while initial_tx_off < initial_tx.len() && send_credit > 0 {
@@ -916,6 +1331,7 @@ fn run_stream_pump(
             if let Err(e) = publish_frame(&parts.tx_pub, frame, &parts.abort, &parts.abort_ctx) {
                 break 'pump e;
             }
+            tx_sent_total = tx_sent_total.saturating_add(take as u64);
             send_credit -= take as u32;
             initial_tx_off += take;
             if initial_tx_off == initial_tx.len() {
@@ -959,26 +1375,29 @@ fn run_stream_pump(
                     {
                         break 'pump e;
                     }
+                    tx_sent_total = tx_sent_total.saturating_add(n as u64);
                     send_credit -= n as u32;
                     chunks_this_turn += 1;
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => {
-                    if !sent_fin {
-                        let _ = publish_frame(
-                            &parts.tx_pub,
-                            StreamFrame::encode_fin(),
-                            &parts.abort,
-                            &parts.abort_ctx,
-                        );
-                    }
                     break 'pump "local_read_error";
                 }
             }
         }
 
-        // 6. Check clean completion and full-close (POLLHUP) conditions.
+        // 6. Distinguish half-close (`shutdown(SHUT_WR)`) from full close (`close()`)
+        //    once read EOF is seen (M5), then check completion conditions.
+        if local_rd_eof && !checked_eof_close {
+            checked_eof_close = true;
+            if !local_peer_closed
+                && !local_wr_shutdown
+                && waiter.check_peer_write_closed(&local_sock)
+            {
+                local_peer_closed = true;
+            }
+        }
         if local_rd_eof && remote_fin && write_buf.is_empty() {
             break 'pump "eof";
         }
@@ -988,26 +1407,20 @@ fn run_stream_pump(
             // pre-FIN byte and called shutdown(SHUT_WR) on our local socket.
             break 'pump "remote_eof";
         }
-        if local_hup {
+        if local_peer_closed {
             match parts.role {
                 PumpRole::Caller => {
-                    // Viewer closed/SIGKILLed stream.sock completely (even if
-                    // send_credit == 0): send FIN and tear down immediately so
-                    // rmux/<caller>/stream/<id> undeclares without waiting.
-                    if !sent_fin {
-                        let _ = publish_frame(
-                            &parts.tx_pub,
-                            StreamFrame::encode_fin(),
-                            &parts.abort,
-                            &parts.abort_ctx,
-                        );
-                    }
+                    // Viewer closed/SIGKILLed stream.sock completely (abortive
+                    // full close, L4): tear down immediately (sending RST if
+                    // FIN wasn't already sent) so `rmux/<caller>/stream/<id>`
+                    // undeclares without waiting for credit.
                     break 'pump "local_close";
                 }
                 PumpRole::Target => {
-                    // On target, only exit once all readable bytes (e.g. ERROR
-                    // restart) have been drained to local_rd_eof; if backpressured
-                    // (send_credit == 0), stay parked until WIN or caller abort.
+                    // On target, exit once all readable bytes (e.g. ERROR
+                    // restart) have been drained to `local_rd_eof` (FIN sent);
+                    // if backpressured (`send_credit == 0`), park with `local_sock`
+                    // disabled (M4) until WIN or caller abort.
                     if local_rd_eof {
                         break 'pump "local_close";
                     }
@@ -1016,50 +1429,44 @@ fn run_stream_pump(
         }
 
         // If we stopped reading solely due to MAX_READ_CHUNKS_PER_TURN and still
-        // have credit or queued rx, loop immediately without parking in poll(2).
+        // have credit or queued rx, loop immediately without parking.
         if chunks_this_turn >= MAX_READ_CHUNKS_PER_TURN && !local_rd_eof && send_credit > 0 {
             continue;
         }
-        // Re-check pending wake before entering poll(2) so no event is missed.
-        if parts.rx_state.wake.pending.load(Ordering::Acquire) {
+        // Re-check pending wake before parking so no event is missed (M1).
+        if parts.rx_state.wake.is_pending() {
             continue;
         }
 
-        // 7. Park event-driven in poll(2) (zero timers).
-        let mut local_events: libc::c_short = 0;
-        if !local_rd_eof && initial_tx.is_empty() && send_credit > 0 {
-            local_events |= libc::POLLIN;
-        }
-        if !write_buf.is_empty() && !local_wr_shutdown {
-            local_events |= libc::POLLOUT;
-        }
-        let mut fds = [
-            libc::pollfd {
-                fd: local_sock.as_raw_fd(),
-                events: local_events,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: parts.wake_rd.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        // SAFETY: valid 2-element pollfd array pointing at owned open fds.
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
+        // 7. Park event-driven in `LocalWaiter` (zero timers, zero spin).
+        let need_read = !local_rd_eof && initial_tx.is_empty() && send_credit > 0;
+        let need_write = !write_buf.is_empty() && !local_wr_shutdown;
+        if let LocalWakeEvent::Error = waiter.wait(
+            &local_sock,
+            parts.wake_rd.as_raw_fd(),
+            need_read,
+            need_write,
+            local_wr_shutdown,
+            &mut local_peer_closed,
+        ) {
             break 'pump "poll_error";
-        }
-        if (fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
-            local_hup = true;
         }
     };
 
-    // Epilogue: close local socket, undeclare subscriber & stream token.
+    // M2: notify peer with best-effort `0x04 RST` on every fail-closed, error,
+    // shutdown, or abortive close exit not already triggered by peer DELETE/RST.
+    let send_rst = !matches!(
+        close_reason,
+        "eof" | "remote_eof" | "token_delete" | "alive_delete" | "remote_rst" | "bus_down"
+    ) && !(close_reason == "local_close" && sent_fin);
+    if send_rst {
+        let _ = parts.tx_pub.put(StreamFrame::encode_rst()).wait();
+    }
+
+    // Epilogue: close kqueue waiter (macOS) before local socket, then undeclare
+    // subscriber & stream token.
+    #[allow(clippy::drop_non_drop)]
+    drop(waiter);
     drop(local_sock);
     drop(parts._rx_sub);
     if let Some(mut tok) = parts.stream_token.take() {
@@ -1101,16 +1508,22 @@ impl StreamTargetConfig {
     }
 }
 
+#[derive(Default)]
+struct CallerDeletedRing {
+    order: VecDeque<String>,
+    set: HashSet<String>,
+}
+
 struct TargetRegistry {
     stopped: bool,
     total: usize,
     by_caller: BTreeMap<String, usize>,
     active: HashMap<(String, String), StreamAbort>,
     by_caller_ids: HashMap<String, HashSet<String>>,
-    /// Bounded FIFO ring of recently-deleted `(caller, stream_id)` tokens so
-    /// an open query arriving after a caller's token DELETE is rejected cleanly.
-    deleted_order: VecDeque<(String, String)>,
-    deleted_set: HashSet<(String, String)>,
+    /// Per-caller bounded FIFO rings of recently-deleted stream tokens so mesh
+    /// churn from unrelated callers cannot evict an early DELETE (L6).
+    deleted_by_caller: HashMap<String, CallerDeletedRing>,
+    deleted_callers_order: VecDeque<String>,
     active_workers: usize,
     #[cfg(feature = "test-seams")]
     rx_states: HashMap<(String, String), Arc<RxState>>,
@@ -1124,8 +1537,8 @@ impl TargetRegistry {
             by_caller: BTreeMap::new(),
             active: HashMap::new(),
             by_caller_ids: HashMap::new(),
-            deleted_order: VecDeque::new(),
-            deleted_set: HashSet::new(),
+            deleted_by_caller: HashMap::new(),
+            deleted_callers_order: VecDeque::new(),
             active_workers: 0,
             #[cfg(feature = "test-seams")]
             rx_states: HashMap::new(),
@@ -1133,15 +1546,32 @@ impl TargetRegistry {
     }
 
     fn record_deleted_token(&mut self, caller: String, id: String) {
-        let key = (caller, id);
-        if self.deleted_set.insert(key.clone()) {
-            self.deleted_order.push_back(key);
-            while self.deleted_order.len() > RECENTLY_DELETED_CAP {
-                if let Some(old) = self.deleted_order.pop_front() {
-                    self.deleted_set.remove(&old);
+        if !self.deleted_by_caller.contains_key(&caller) {
+            while self.deleted_callers_order.len() >= RECENTLY_DELETED_MAX_CALLERS {
+                if let Some(old_caller) = self.deleted_callers_order.pop_front() {
+                    self.deleted_by_caller.remove(&old_caller);
+                }
+            }
+            self.deleted_callers_order.push_back(caller.clone());
+            self.deleted_by_caller
+                .insert(caller.clone(), CallerDeletedRing::default());
+        }
+        if let Some(ring) = self.deleted_by_caller.get_mut(&caller)
+            && ring.set.insert(id.clone())
+        {
+            ring.order.push_back(id);
+            while ring.order.len() > RECENTLY_DELETED_PER_CALLER {
+                if let Some(old) = ring.order.pop_front() {
+                    ring.set.remove(&old);
                 }
             }
         }
+    }
+
+    fn is_deleted_token(&self, caller: &str, id: &str) -> bool {
+        self.deleted_by_caller
+            .get(caller)
+            .is_some_and(|ring| ring.set.contains(id))
     }
 }
 
@@ -1245,6 +1675,17 @@ impl StreamTarget {
             .name("bus-stream-target-watch".to_string())
             .spawn(move || {
                 while let Ok(msg) = watch_sub.next_msg_ctx(&watch_ctx) {
+                    // L5: if any liveliness event was dropped, abort all active
+                    // streams fail-closed so a missed DELETE can never leak one.
+                    if watch_sub.take_dropped() {
+                        let aborts: Vec<StreamAbort> = {
+                            let reg = watch_shared.reg.lock().unwrap_or_else(|e| e.into_inner());
+                            reg.active.values().cloned().collect()
+                        };
+                        for a in aborts {
+                            a.trigger("liveliness_dropped");
+                        }
+                    }
                     if !msg.is_delete() {
                         continue;
                     }
@@ -1527,83 +1968,71 @@ fn handle_target_open(shared: &Arc<TargetShared>, msg: Msg) {
     let (abort, abort_ctx) = StreamAbort::new(&shared.stop_ctx, wake_tx.clone());
     let rx_state = RxState::new(shared.cfg.window, wake_tx.clone());
 
-    let (slot_guard, worker_guard) = {
+    // L1: build any rejection reply under the registry lock, send outside it.
+    let reserved = {
         let mut reg = shared.reg.lock().unwrap_or_else(|e| e.into_inner());
-        if reg.stopped {
-            send_open_reply(
-                &msg,
-                &StreamOpenReply::err(StreamErrorCode::BusDown.as_str(), "stream target stopping"),
-            );
-            return;
-        }
         let key = (caller.clone(), req.stream_id.clone());
-        if reg.deleted_set.contains(&key) {
-            send_open_reply(
-                &msg,
-                &StreamOpenReply::err(
-                    StreamErrorCode::HostOffline.as_str(),
-                    "caller stream token already closed",
-                ),
-            );
-            return;
-        }
-        if reg.active.contains_key(&key) {
-            send_open_reply(
-                &msg,
-                &StreamOpenReply::err(
-                    StreamErrorCode::Refused.as_str(),
-                    "duplicate stream id already open",
-                ),
-            );
-            return;
-        }
-        if reg.total >= shared.cfg.max_streams_per_host {
-            send_open_reply(
-                &msg,
-                &StreamOpenReply::err(
-                    StreamErrorCode::TooMany.as_str(),
-                    format!(
-                        "host stream cap ({}) reached",
-                        shared.cfg.max_streams_per_host
-                    ),
-                ),
-            );
-            return;
-        }
         let caller_count = reg.by_caller.get(&caller).copied().unwrap_or(0);
-        if caller_count >= shared.cfg.max_streams_per_caller {
-            send_open_reply(
-                &msg,
-                &StreamOpenReply::err(
-                    StreamErrorCode::TooMany.as_str(),
-                    format!(
-                        "per-caller stream cap ({}) reached for {caller}",
-                        shared.cfg.max_streams_per_caller
-                    ),
+        if reg.stopped {
+            Err(StreamOpenReply::err(
+                StreamErrorCode::BusDown.as_str(),
+                "stream target stopping",
+            ))
+        } else if reg.is_deleted_token(&caller, &req.stream_id) {
+            Err(StreamOpenReply::err(
+                StreamErrorCode::HostOffline.as_str(),
+                "caller stream token already closed",
+            ))
+        } else if reg.active.contains_key(&key) {
+            Err(StreamOpenReply::err(
+                StreamErrorCode::Refused.as_str(),
+                "duplicate stream id already open",
+            ))
+        } else if reg.total >= shared.cfg.max_streams_per_host {
+            Err(StreamOpenReply::err(
+                StreamErrorCode::TooMany.as_str(),
+                format!(
+                    "host stream cap ({}) reached",
+                    shared.cfg.max_streams_per_host
                 ),
-            );
+            ))
+        } else if caller_count >= shared.cfg.max_streams_per_caller {
+            Err(StreamOpenReply::err(
+                StreamErrorCode::TooMany.as_str(),
+                format!(
+                    "per-caller stream cap ({}) reached for {caller}",
+                    shared.cfg.max_streams_per_caller
+                ),
+            ))
+        } else {
+            reg.total += 1;
+            *reg.by_caller.entry(caller.clone()).or_insert(0) += 1;
+            reg.active.insert(key.clone(), abort.clone());
+            #[cfg(feature = "test-seams")]
+            reg.rx_states.insert(key, Arc::clone(&rx_state));
+            reg.by_caller_ids
+                .entry(caller.clone())
+                .or_default()
+                .insert(req.stream_id.clone());
+            reg.active_workers += 1;
+            Ok((
+                TargetSlotGuard {
+                    shared: Arc::clone(shared),
+                    caller: caller.clone(),
+                    stream_id: req.stream_id.clone(),
+                },
+                WorkerCountGuard {
+                    shared: Arc::clone(shared),
+                },
+            ))
+        }
+    };
+    let (slot_guard, worker_guard) = match reserved {
+        Ok(guards) => guards,
+        Err(reply) => {
+            send_open_reply(&msg, &reply);
             return;
         }
-        reg.total += 1;
-        *reg.by_caller.entry(caller.clone()).or_insert(0) += 1;
-        reg.active.insert(key.clone(), abort.clone());
-        #[cfg(feature = "test-seams")]
-        reg.rx_states.insert(key, Arc::clone(&rx_state));
-        reg.by_caller_ids
-            .entry(caller.clone())
-            .or_default()
-            .insert(req.stream_id.clone());
-        reg.active_workers += 1;
-        (
-            TargetSlotGuard {
-                shared: Arc::clone(shared),
-                caller: caller.clone(),
-                stream_id: req.stream_id.clone(),
-            },
-            WorkerCountGuard {
-                shared: Arc::clone(shared),
-            },
-        )
     };
 
     // 4. Run B2 open handshake + StreamPump on one dedicated stream thread
@@ -1749,6 +2178,8 @@ fn run_target_stream(
             abort_ctx,
             peer_init_window: req.init_window.min(STREAM_WINDOW),
             rx_window_limit: shared.cfg.window,
+            #[cfg(test)]
+            loop_iters: None,
         },
         local_sock,
         Vec::new(),
@@ -1795,7 +2226,10 @@ struct LinkState {
     ready_hosts: HashSet<String>,
     link_ver: HashMap<String, u64>,
     down_reasons: HashMap<String, &'static str>,
-    active_probe_down_reason: Option<&'static str>,
+    /// Per-host down reason armed before `probe("wake" | "network")` (L8):
+    /// consumed by that host's next liveliness DELETE and cleared on its next
+    /// `up` so concurrent probes never clear each other's reasons.
+    pending_probe_down_reason: HashMap<String, &'static str>,
     next_watcher_id: u64,
     watchers: HashMap<u64, WatcherSlot>,
     outgoing: HashMap<String, HashMap<String, StreamAbort>>,
@@ -1818,7 +2252,7 @@ impl LinkState {
             ready_hosts: HashSet::new(),
             link_ver: HashMap::new(),
             down_reasons: HashMap::new(),
-            active_probe_down_reason: None,
+            pending_probe_down_reason: HashMap::new(),
             next_watcher_id: 1,
             watchers: HashMap::new(),
             outgoing: HashMap::new(),
@@ -1852,6 +2286,7 @@ impl LinkState {
             && self.ready_hosts.insert(host.to_string())
         {
             self.down_reasons.remove(host);
+            self.pending_probe_down_reason.remove(host);
             let ver = self.bump_ver(host);
             self.broadcast(LinkFeedEvent::Link {
                 host: host.to_string(),
@@ -1862,9 +2297,15 @@ impl LinkState {
         }
     }
 
-    fn maybe_mark_down(&mut self, host: &str) {
+    fn maybe_mark_down(&mut self, host: &str, explicit_reason: Option<&'static str>) {
+        let reason = match explicit_reason {
+            Some(r) => r,
+            None => self
+                .pending_probe_down_reason
+                .remove(host)
+                .unwrap_or("host_offline"),
+        };
         if self.ready_hosts.remove(host) {
-            let reason = self.active_probe_down_reason.unwrap_or("host_offline");
             self.down_reasons.insert(host.to_string(), reason);
             let ver = self.bump_ver(host);
             self.broadcast(LinkFeedEvent::Link {
@@ -1929,11 +2370,18 @@ impl LinkSubscription {
         self.wake_rd.as_ref().map(AsRawFd::as_raw_fd)
     }
 
-    /// Drains the wake pipe before calling [`LinkSubscription::try_recv_checked`].
+    /// Drains the wake pipe BEFORE clearing the pending flag (M1), then call
+    /// [`LinkSubscription::try_recv_checked`].
     pub fn drain_wake(&self) {
         if let (Some(rd), Some(tx)) = (&self.wake_rd, &self.wake_tx) {
-            tx.clear_and_drain(rd.as_raw_fd());
+            tx.drain_and_clear(rd.as_raw_fd());
         }
+    }
+
+    /// Returns `true` if a wakeup arrived after the last [`LinkSubscription::drain_wake`].
+    /// Call right before parking in `poll(2)` so no event can be missed (M1).
+    pub fn is_wake_pending(&self) -> bool {
+        self.wake_tx.as_ref().is_some_and(WakeSender::is_pending)
     }
 }
 
@@ -1987,8 +2435,13 @@ pub struct OpenedStream {
 }
 
 impl OpenedStream {
+    /// Random stream identifier (`rmux/<caller>/stream/<id>`).
+    pub fn stream_id(&self) -> &str {
+        &self._guard.stream_id
+    }
+
     /// Runs the non-blocking credit-windowed byte pump on the current thread
-    /// until EOF, `[FIN]`, protocol error, liveliness `DELETE`, or shutdown.
+    /// until EOF, `[FIN]`, `[RST]`, protocol error, liveliness `DELETE`, or shutdown.
     /// `initial_rx` carries any bytes already read from `local_sock` past the
     /// dial header line.
     pub fn run_pump(self, local_sock: UnixStream, initial_rx: Vec<u8>) -> &'static str {
@@ -2018,6 +2471,7 @@ pub struct LinkTracker {
     stop_cancel: CancelFn,
     next_session_id: AtomicU64,
     state: Mutex<LinkState>,
+    state_cv: Condvar,
     pumps_cv: Condvar,
 }
 
@@ -2044,8 +2498,33 @@ impl LinkTracker {
             stop_cancel,
             next_session_id: AtomicU64::new(1),
             state: Mutex::new(LinkState::new()),
+            state_cv: Condvar::new(),
             pumps_cv: Condvar::new(),
         })
+    }
+
+    /// Waits event-driven until `host` is (or is not) tracked as `alive`.
+    #[doc(hidden)]
+    pub fn wait_host_alive(&self, host: &str, expected: bool, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if st.alive_hosts.contains(host) == expected {
+                return true;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let (guard, res) = self
+                .state_cv
+                .wait_timeout(st, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+            if res.timed_out() {
+                return st.alive_hosts.contains(host) == expected;
+            }
+        }
     }
 
     /// Registers an additional known host name (for in-memory tests without a
@@ -2128,19 +2607,66 @@ impl LinkTracker {
             st.bus_up = true;
             st.session_id = session_id;
             st.conn = Some(op_conn);
-            st.alive_conn = Some(alive_conn);
+            st.alive_conn = Some(alive_conn.clone());
             st.alive_hosts.clear();
             st.serves_stream_hosts.clear();
             st.ready_hosts.clear();
+            st.pending_probe_down_reason.clear();
             st.broadcast(LinkFeedEvent::Bus { up: true });
+            self.state_cv.notify_all();
         }
         on_ready();
 
         let serves_suffix = format!("serves/{OP_STREAM}");
         while let Ok(msg) = sub.next_msg_ctx(&loop_ctx) {
+            // L5: on any dropped liveliness event, abort all active outgoing
+            // streams, mark ready hosts down, and re-subscribe to resnapshot.
+            if sub.take_dropped() {
+                let aborts: Vec<StreamAbort> = {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.session_id != session_id {
+                        break;
+                    }
+                    let ready: Vec<String> = st.ready_hosts.iter().cloned().collect();
+                    for h in ready {
+                        st.maybe_mark_down(&h, Some("liveliness_dropped"));
+                    }
+                    st.alive_hosts.clear();
+                    st.serves_stream_hosts.clear();
+                    st.ready_hosts.clear();
+                    st.pending_probe_down_reason.clear();
+                    self.state_cv.notify_all();
+                    st.outgoing
+                        .values()
+                        .flat_map(|m| m.values().cloned())
+                        .collect()
+                };
+                for a in aborts {
+                    a.trigger("liveliness_dropped");
+                }
+                drop(sub);
+                match alive_conn.subscribe_keys(&[
+                    SubscribeKey::Alive(subject_alive("*")),
+                    SubscribeKey::Alive(subject_serves("*", OP_STREAM)),
+                ]) {
+                    Ok(new_sub) => {
+                        sub = new_sub;
+                        if alive_conn.flush_timeout(self.open_timeout).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+            }
+
             let deleted = msg.is_delete();
             let alive_host = host_of_key(&msg.subject, "alive");
             if !alive_host.is_empty() {
+                // L2: never report this bus's own host in `watch_links`.
+                if alive_host.eq_ignore_ascii_case(&self.own_host) {
+                    continue;
+                }
                 let aborts = {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     if st.session_id != session_id {
@@ -2150,10 +2676,12 @@ impl LinkTracker {
                         st.alive_hosts.insert(alive_host.to_string());
                         st.seen_hosts.insert(alive_host.to_string());
                         st.maybe_mark_ready(alive_host);
+                        self.state_cv.notify_all();
                         Vec::new()
                     } else {
                         st.alive_hosts.remove(alive_host);
-                        st.maybe_mark_down(alive_host);
+                        st.maybe_mark_down(alive_host, None);
+                        self.state_cv.notify_all();
                         st.outgoing
                             .get(alive_host)
                             .map(|m| m.values().cloned().collect())
@@ -2167,6 +2695,10 @@ impl LinkTracker {
             }
             let serves_host = host_of_key(&msg.subject, &serves_suffix);
             if !serves_host.is_empty() {
+                // L2: never report this bus's own host in `watch_links`.
+                if serves_host.eq_ignore_ascii_case(&self.own_host) {
+                    continue;
+                }
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if st.session_id != session_id {
                     break;
@@ -2177,7 +2709,20 @@ impl LinkTracker {
                     st.maybe_mark_ready(serves_host);
                 } else {
                     st.serves_stream_hosts.remove(serves_host);
-                    st.maybe_mark_down(serves_host);
+                    // Nit 2 + L8: if a probe armed a down reason for this host,
+                    // consume it even if `serves/stream` DELETE arrives ahead of
+                    // `alive` DELETE; otherwise report `not_ready` while `alive`
+                    // is still held, or `host_offline` if `alive` is already gone.
+                    let explicit = if st.alive_hosts.contains(serves_host) {
+                        Some(
+                            st.pending_probe_down_reason
+                                .remove(serves_host)
+                                .unwrap_or("not_ready"),
+                        )
+                    } else {
+                        None
+                    };
+                    st.maybe_mark_down(serves_host, explicit);
                 }
             }
         }
@@ -2198,7 +2743,9 @@ impl LinkTracker {
             st.alive_hosts.clear();
             st.serves_stream_hosts.clear();
             st.ready_hosts.clear();
+            st.pending_probe_down_reason.clear();
             st.broadcast(LinkFeedEvent::Bus { up: false });
+            self.state_cv.notify_all();
             st.outgoing
                 .values()
                 .flat_map(|m| m.values().cloned())
@@ -2289,6 +2836,9 @@ impl LinkTracker {
             }
         };
 
+        // L8: arm a per-host pending down reason before running the probe.
+        // Never cleared on probe return so concurrent probes never clear each
+        // other's reasons; consumed by that host's next DELETE or cleared on up.
         let (conn, alive_conn) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(conn) = st.conn.clone() else {
@@ -2297,21 +2847,19 @@ impl LinkTracker {
                     "local bus is not connected",
                 ));
             };
-            st.active_probe_down_reason = down_reason;
+            if let Some(dr) = down_reason {
+                let hosts: Vec<String> = st
+                    .ready_hosts
+                    .iter()
+                    .chain(st.alive_hosts.iter())
+                    .cloned()
+                    .collect();
+                for h in hosts {
+                    st.pending_probe_down_reason.insert(h, dr);
+                }
+            }
             (conn, st.alive_conn.clone())
         };
-
-        struct ProbeReasonGuard<'a>(&'a LinkTracker);
-        impl Drop for ProbeReasonGuard<'_> {
-            fn drop(&mut self) {
-                self.0
-                    .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .active_probe_down_reason = None;
-            }
-        }
-        let _guard = ProbeReasonGuard(self);
 
         let req = ProbeRequest {
             reason: reason.to_string(),
@@ -2335,21 +2883,11 @@ impl LinkTracker {
         Ok(())
     }
 
-    fn is_known_host(&self, st: &LinkState, host: &str) -> bool {
-        if st.alive_hosts.contains(host)
+    fn is_known_host_in_memory(st: &LinkState, host: &str) -> bool {
+        st.alive_hosts.contains(host)
             || st.serves_stream_hosts.contains(host)
             || st.seen_hosts.contains(host)
             || st.known_hosts.contains(host)
-        {
-            return true;
-        }
-        if let Some(dir) = &self.bus_dir {
-            return load_peers(dir)
-                .unwrap_or_default()
-                .iter()
-                .any(|p| p.host == host);
-        }
-        false
     }
 
     /// Opens a remote byte stream to `(raw_host, service)` following strict
@@ -2389,7 +2927,8 @@ impl LinkTracker {
         }
 
         // B1 readiness gate: check bus_up, known host, alive, and serves/stream.
-        let conn = {
+        // Keep `load_peers` disk I/O strictly outside the `LinkState` lock (Nit 4).
+        let gate: Result<Conn, Option<StreamDialError>> = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let Some(conn) = st.conn.clone() else {
                 return Err(StreamDialError::new(
@@ -2397,25 +2936,43 @@ impl LinkTracker {
                     "local bus is not connected",
                 ));
             };
-            if !self.is_known_host(&st, &host) {
+            if !Self::is_known_host_in_memory(&st, &host) {
+                Err(None)
+            } else if !st.alive_hosts.contains(&host) {
+                Err(Some(StreamDialError::new(
+                    StreamErrorCode::HostOffline,
+                    format!("host {host} is offline"),
+                )))
+            } else if !st.serves_stream_hosts.contains(&host) {
+                Err(Some(StreamDialError::new(
+                    StreamErrorCode::NotReady,
+                    format!("host {host} is not advertising serves/stream yet"),
+                )))
+            } else {
+                Ok(conn)
+            }
+        };
+        let conn = match gate {
+            Ok(c) => c,
+            Err(Some(e)) => return Err(e),
+            Err(None) => {
+                let trusted = self.bus_dir.as_deref().is_some_and(|dir| {
+                    load_peers(dir)
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|p| p.host == host)
+                });
+                if trusted {
+                    return Err(StreamDialError::new(
+                        StreamErrorCode::HostOffline,
+                        format!("host {host} is offline"),
+                    ));
+                }
                 return Err(StreamDialError::new(
                     StreamErrorCode::NoHost,
                     format!("unknown host {host:?}"),
                 ));
             }
-            if !st.alive_hosts.contains(&host) {
-                return Err(StreamDialError::new(
-                    StreamErrorCode::HostOffline,
-                    format!("host {host} is offline"),
-                ));
-            }
-            if !st.serves_stream_hosts.contains(&host) {
-                return Err(StreamDialError::new(
-                    StreamErrorCode::NotReady,
-                    format!("host {host} is not advertising serves/stream yet"),
-                ));
-            }
-            conn
         };
 
         let caller = conn.caller().to_string();
@@ -2659,6 +3216,8 @@ impl LinkTracker {
                 abort_ctx,
                 peer_init_window: reply.init_window.min(STREAM_WINDOW),
                 rx_window_limit: self.window,
+                #[cfg(test)]
+                loop_iters: None,
             },
             _guard: guard,
         })
@@ -2824,6 +3383,9 @@ impl Drop for StreamDialer {
 
 #[cfg(test)]
 mod wire_tests {
+    use std::io::{Read, Write};
+    use std::sync::mpsc;
+
     use super::*;
     use crate::contract::{
         STREAM_DIR_C2S, STREAM_DIR_S2C, stream_open_caller_of, stream_token_parts,
@@ -2831,8 +3393,62 @@ mod wire_tests {
         subject_stream_token, validate_stream_id, validate_stream_service,
     };
 
+    const UNIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// Opens an isolated in-process Zenoh session (scouting disabled, no
+    /// network, no external `agent-busd` binary) for portable pump unit tests.
+    fn in_process_zenoh_session() -> zenoh::Session {
+        let mut cfg = zenoh::Config::default();
+        cfg.insert_json5("scouting/multicast/enabled", "false")
+            .unwrap();
+        cfg.insert_json5("scouting/gossip/enabled", "false")
+            .unwrap();
+        zenoh::open(cfg).wait().unwrap()
+    }
+
+    fn make_pump_parts(
+        session: &zenoh::Session,
+        role: PumpRole,
+        tx_key: &str,
+        rx_key: &str,
+        window: u32,
+        loop_iters: Option<Arc<AtomicU64>>,
+    ) -> (PumpParts, Arc<RxState>, StreamAbort) {
+        let (wake_rd, wake_tx) = wake_pipe().unwrap();
+        let (abort, abort_ctx) = StreamAbort::new(&Context::background(), wake_tx.clone());
+        let rx_state = RxState::new(window, wake_tx.clone());
+        let rx_cb = Arc::clone(&rx_state);
+        let rx_sub = session
+            .declare_subscriber(rx_key.to_string())
+            .callback(move |s| rx_cb.on_sample(&s))
+            .wait()
+            .unwrap();
+        let tx_pub = session
+            .declare_publisher(tx_key.to_string())
+            .congestion_control(CongestionControl::Block)
+            .priority(STREAM_PRIORITY)
+            .wait()
+            .unwrap();
+        let pub_match = PubMatch::attach(&tx_pub, wake_tx).unwrap();
+        let parts = PumpParts {
+            role,
+            tx_pub,
+            pub_match,
+            _rx_sub: rx_sub,
+            stream_token: None,
+            rx_state: Arc::clone(&rx_state),
+            wake_rd,
+            abort: abort.clone(),
+            abort_ctx,
+            peer_init_window: window,
+            rx_window_limit: window,
+            loop_iters,
+        };
+        (parts, rx_state, abort)
+    }
+
     #[test]
-    fn frame_round_trip_data_win_fin() {
+    fn frame_round_trip_data_win_fin_rst() {
         let data = StreamFrame::Data {
             seq: 42,
             payload: b"hello world".to_vec(),
@@ -2850,16 +3466,22 @@ mod wire_tests {
         assert_eq!(StreamFrame::decode(&enc_max).unwrap(), max_chunk);
 
         let win = StreamFrame::Win {
-            credit: STREAM_WINDOW,
+            acked_total: STREAM_WINDOW as u64 * 100,
         };
         let enc_win = win.encode().unwrap();
-        assert_eq!(enc_win.len(), 5);
+        assert_eq!(enc_win[0], FRAME_TAG_WIN);
+        assert_eq!(enc_win.len(), 9);
         assert_eq!(StreamFrame::decode(&enc_win).unwrap(), win);
 
         let fin = StreamFrame::Fin;
         let enc_fin = fin.encode().unwrap();
         assert_eq!(enc_fin, vec![FRAME_TAG_FIN]);
         assert_eq!(StreamFrame::decode(&enc_fin).unwrap(), fin);
+
+        let rst = StreamFrame::Rst;
+        let enc_rst = rst.encode().unwrap();
+        assert_eq!(enc_rst, vec![FRAME_TAG_RST]);
+        assert_eq!(StreamFrame::decode(&enc_rst).unwrap(), rst);
     }
 
     #[test]
@@ -2901,30 +3523,28 @@ mod wire_tests {
             StreamFrame::decode(&[FRAME_TAG_WIN, 0, 0, 1]),
             Err(FrameError::InvalidWinLen(4))
         );
+        assert_eq!(
+            StreamFrame::decode(&[FRAME_TAG_WIN, 0, 0, 0, 1]),
+            Err(FrameError::InvalidWinLen(5))
+        );
         let mut zero_win = vec![FRAME_TAG_WIN];
-        zero_win.extend_from_slice(&0u32.to_be_bytes());
+        zero_win.extend_from_slice(&0u64.to_be_bytes());
         assert_eq!(
             StreamFrame::decode(&zero_win),
-            Err(FrameError::InvalidWinCredit(0))
-        );
-        let mut over_win = vec![FRAME_TAG_WIN];
-        over_win.extend_from_slice(&(STREAM_WINDOW + 1).to_be_bytes());
-        assert_eq!(
-            StreamFrame::decode(&over_win),
-            Err(FrameError::InvalidWinCredit(STREAM_WINDOW + 1))
+            Err(FrameError::InvalidWinAck(0))
         );
         assert_eq!(
             StreamFrame::encode_win(0),
-            Err(FrameError::InvalidWinCredit(0))
-        );
-        assert_eq!(
-            StreamFrame::encode_win(STREAM_WINDOW + 1),
-            Err(FrameError::InvalidWinCredit(STREAM_WINDOW + 1))
+            Err(FrameError::InvalidWinAck(0))
         );
 
         assert_eq!(
             StreamFrame::decode(&[FRAME_TAG_FIN, 0]),
             Err(FrameError::InvalidFinLen(2))
+        );
+        assert_eq!(
+            StreamFrame::decode(&[FRAME_TAG_RST, 0]),
+            Err(FrameError::InvalidRstLen(2))
         );
     }
 
@@ -2987,5 +3607,420 @@ mod wire_tests {
         assert!(validate_stream_service("").is_err());
         assert!(validate_stream_service("termd/bad space").is_err());
         assert!(validate_stream_service("termd/bad\nline").is_err());
+    }
+
+    /// M1: forces a concurrent `wake()` into the exact window inside
+    /// `WakeSender::drain_and_clear` (after draining the pipe, before clearing
+    /// `pending`) and proves a subsequent `wake()` is never lost.
+    #[test]
+    fn wake_sender_drain_and_clear_never_loses_concurrent_wake() {
+        let (rd, tx) = wake_pipe().unwrap();
+        tx.wake();
+        assert!(tx.is_pending());
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let tx_bg = tx.clone();
+        let racer = std::thread::spawn(move || {
+            entered_rx.recv_timeout(UNIT_TIMEOUT).unwrap();
+            // Runs right after `drain_pipe` emptied the pipe and before
+            // `pending.store(false)`. With the old clear-then-drain order,
+            // this left `pending = true` with an empty pipe forever.
+            tx_bg.wake();
+            release_tx.send(()).unwrap();
+        });
+
+        tx.drain_and_clear_with_hook(rd.as_raw_fd(), || {
+            entered_tx.send(()).unwrap();
+            release_rx.recv_timeout(UNIT_TIMEOUT).unwrap();
+        });
+        racer.join().unwrap();
+
+        // `pending` is now `false`, so a subsequent `wake()` MUST write a byte
+        // to the pipe and wake `poll(2)` immediately.
+        assert!(!tx.is_pending());
+        tx.wake();
+        assert!(tx.is_pending());
+
+        let mut pfd = libc::pollfd {
+            fd: rd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: valid 1-element pollfd pointing at open pipe fd.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        assert_eq!(rc, 1, "subsequent wake must make pipe immediately readable");
+        assert_ne!(pfd.revents & libc::POLLIN, 0);
+    }
+
+    /// M4: stalled viewer with > 256 KiB written and target service closed
+    /// must NOT busy-spin the target pump at zero credit (checked via
+    /// `cfg(test)` loop-iteration counter, zero sleeps), and unstalling with
+    /// `WIN` must still deliver the remaining bytes + clean `FIN`.
+    #[test]
+    fn target_pump_zero_credit_closed_service_does_not_spin() {
+        let session = in_process_zenoh_session();
+        let c2s = "rmux/unit/s/m4/c2s";
+        let s2c = "rmux/unit/s/m4/s2c";
+
+        let iters = Arc::new(AtomicU64::new(0));
+        let (target_parts, _, _) = make_pump_parts(
+            &session,
+            PumpRole::Target,
+            s2c,
+            c2s,
+            STREAM_WINDOW,
+            Some(Arc::clone(&iters)),
+        );
+
+        // Stalled caller side: receives s2c frames directly, sends NO `WIN`
+        // until the test explicitly unstalls it.
+        let received = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let (window_full_tx, window_full_rx) = mpsc::channel();
+        let (fin_tx, fin_rx) = mpsc::channel();
+        let (rst_tx, rst_rx) = mpsc::channel();
+        let recv_cb = Arc::clone(&received);
+        let signaled_full = Arc::new(AtomicBool::new(false));
+        let full_flag = Arc::clone(&signaled_full);
+        let _s2c_sub = session
+            .declare_subscriber(s2c)
+            .callback(move |sample| {
+                let raw = sample.payload().to_bytes();
+                match StreamFrame::decode(&raw).unwrap() {
+                    StreamFrame::Data { payload, .. } => {
+                        let mut g = recv_cb.lock().unwrap();
+                        g.extend_from_slice(&payload);
+                        if g.len() >= STREAM_WINDOW as usize
+                            && !full_flag.swap(true, Ordering::SeqCst)
+                        {
+                            let _ = window_full_tx.send(());
+                        }
+                    }
+                    StreamFrame::Fin => {
+                        let _ = fin_tx.send(());
+                    }
+                    StreamFrame::Rst => {
+                        let _ = rst_tx.send(());
+                    }
+                    StreamFrame::Win { .. } => {}
+                }
+            })
+            .wait()
+            .unwrap();
+        let c2s_pub = session
+            .declare_publisher(c2s)
+            .congestion_control(CongestionControl::Block)
+            .priority(STREAM_PRIORITY)
+            .wait()
+            .unwrap();
+
+        let (target_sock, mut svc_sock) = UnixStream::pair().unwrap();
+        let pump_handle =
+            std::thread::spawn(move || run_stream_pump(target_parts, target_sock, Vec::new()));
+
+        // Service writes 256 KiB + 4 KiB (fits inside macOS's 8 KiB unix
+        // socket buffer once the target pump drains the first 256 KiB) and closes.
+        let total_len = STREAM_WINDOW as usize + 4096;
+        let expected: Vec<u8> = (0..total_len).map(|i| (i % 251) as u8).collect();
+        let expected_writer = expected.clone();
+        let (svc_closed_tx, svc_closed_rx) = mpsc::channel();
+        let svc_writer = std::thread::spawn(move || {
+            svc_sock.write_all(&expected_writer).unwrap();
+            drop(svc_sock);
+            let _ = svc_closed_tx.send(());
+        });
+
+        window_full_rx
+            .recv_timeout(UNIT_TIMEOUT)
+            .expect("target should fill the 256 KiB window");
+        svc_closed_rx
+            .recv_timeout(UNIT_TIMEOUT)
+            .expect("service should finish writing 260 KiB and close");
+        svc_writer.join().unwrap();
+
+        // Give the target pump plenty of real cross-thread scheduling work via
+        // an independent sibling pump pair (32 round-trips, zero sleeps) and
+        // verify the backpressured closed-peer target pump does not spin.
+        let (sib_c_parts, _, _) = make_pump_parts(
+            &session,
+            PumpRole::Caller,
+            "rmux/unit/s/m4sib/c2s",
+            "rmux/unit/s/m4sib/s2c",
+            STREAM_WINDOW,
+            None,
+        );
+        let (sib_t_parts, _, _) = make_pump_parts(
+            &session,
+            PumpRole::Target,
+            "rmux/unit/s/m4sib/s2c",
+            "rmux/unit/s/m4sib/c2s",
+            STREAM_WINDOW,
+            None,
+        );
+        let (mut sib_client, sib_c_bus) = UnixStream::pair().unwrap();
+        let (sib_t_bus, mut sib_svc) = UnixStream::pair().unwrap();
+        let sib_c_th =
+            std::thread::spawn(move || run_stream_pump(sib_c_parts, sib_c_bus, Vec::new()));
+        let sib_t_th =
+            std::thread::spawn(move || run_stream_pump(sib_t_parts, sib_t_bus, Vec::new()));
+        let sib_echo = std::thread::spawn(move || {
+            let mut b = [0u8; 64];
+            while let Ok(n) = sib_svc.read(&mut b) {
+                if n == 0 || sib_svc.write_all(&b[..n]).is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Do 1 warmup round-trip so the closed-peer POLLHUP/EV_EOF latch fires
+        // first, then sample iterations across 32 real round-trips.
+        let mut rbuf = [0u8; 4];
+        sib_client.write_all(b"warm").unwrap();
+        sib_client.read_exact(&mut rbuf).unwrap();
+
+        let before = iters.load(Ordering::Relaxed);
+        for _ in 0..32 {
+            sib_client.write_all(b"ping").unwrap();
+            sib_client.read_exact(&mut rbuf).unwrap();
+            assert_eq!(&rbuf, b"ping");
+        }
+        let after = iters.load(Ordering::Relaxed);
+        drop(sib_client);
+        let _ = sib_c_th.join();
+        let _ = sib_t_th.join();
+        let _ = sib_echo.join();
+
+        let delta = after.saturating_sub(before);
+        assert!(
+            delta <= 8,
+            "target pump busy-spun at zero credit with closed service: {delta} iterations across 32 sibling round-trips (before={before}, after={after})"
+        );
+
+        // Unstall with cumulative `WIN`: remaining 4 KiB + clean `FIN` arrive.
+        c2s_pub
+            .put(StreamFrame::encode_win(STREAM_WINDOW as u64).unwrap())
+            .wait()
+            .unwrap();
+        fin_rx
+            .recv_timeout(UNIT_TIMEOUT)
+            .expect("remaining bytes and FIN must arrive after WIN");
+        assert!(
+            rst_rx.try_recv().is_err(),
+            "clean drained close after FIN must not emit RST"
+        );
+        let reason = pump_handle.join().unwrap();
+        assert_eq!(reason, "local_close");
+        let got = received.lock().unwrap().clone();
+        assert_eq!(got.len(), expected.len());
+        assert_eq!(got, expected);
+    }
+
+    /// M5a: half-close (`shutdown(SHUT_WR)`) in either direction must deliver
+    /// EOF to the far side while still delivering the full reply back
+    /// (verifies `POLLHUP`/`EV_EOF` on `SHUT_WR` never tears down the stream).
+    #[test]
+    fn half_close_shut_wr_delivers_reply() {
+        let session = in_process_zenoh_session();
+
+        // Direction 1: caller half-closes (`SHUT_WR`), then reads target's reply.
+        {
+            let c2s = "rmux/unit/s/m5a1/c2s";
+            let s2c = "rmux/unit/s/m5a1/s2c";
+            let (c_parts, _, _) =
+                make_pump_parts(&session, PumpRole::Caller, c2s, s2c, STREAM_WINDOW, None);
+            let (t_parts, _, _) =
+                make_pump_parts(&session, PumpRole::Target, s2c, c2s, STREAM_WINDOW, None);
+            let (mut client_sock, c_bus) = UnixStream::pair().unwrap();
+            let (t_bus, mut svc_sock) = UnixStream::pair().unwrap();
+
+            let c_th = std::thread::spawn(move || run_stream_pump(c_parts, c_bus, Vec::new()));
+            let t_th = std::thread::spawn(move || run_stream_pump(t_parts, t_bus, Vec::new()));
+
+            let svc_th = std::thread::spawn(move || {
+                let mut req = Vec::new();
+                svc_sock.read_to_end(&mut req).unwrap();
+                assert_eq!(req, b"HALF-CLOSE-REQ");
+                svc_sock.write_all(b"HALF-CLOSE-REPLY").unwrap();
+                drop(svc_sock);
+            });
+
+            client_sock.write_all(b"HALF-CLOSE-REQ").unwrap();
+            client_sock.shutdown(Shutdown::Write).unwrap();
+
+            let mut reply = Vec::new();
+            client_sock.read_to_end(&mut reply).unwrap();
+            assert_eq!(reply, b"HALF-CLOSE-REPLY");
+
+            svc_th.join().unwrap();
+            assert_eq!(c_th.join().unwrap(), "eof");
+            assert_eq!(t_th.join().unwrap(), "eof");
+        }
+
+        // Direction 2: target service half-closes (`SHUT_WR`), then reads
+        // caller's follow-up bytes (also tests `local_wr_shutdown == true` on
+        // the caller pump while caller is still writing).
+        {
+            let c2s = "rmux/unit/s/m5a2/c2s";
+            let s2c = "rmux/unit/s/m5a2/s2c";
+            let (c_parts, _, _) =
+                make_pump_parts(&session, PumpRole::Caller, c2s, s2c, STREAM_WINDOW, None);
+            let (t_parts, _, _) =
+                make_pump_parts(&session, PumpRole::Target, s2c, c2s, STREAM_WINDOW, None);
+            let (mut client_sock, c_bus) = UnixStream::pair().unwrap();
+            let (t_bus, mut svc_sock) = UnixStream::pair().unwrap();
+
+            let c_th = std::thread::spawn(move || run_stream_pump(c_parts, c_bus, Vec::new()));
+            let t_th = std::thread::spawn(move || run_stream_pump(t_parts, t_bus, Vec::new()));
+
+            let svc_th = std::thread::spawn(move || {
+                svc_sock.write_all(b"BANNER-THEN-HALF-CLOSE").unwrap();
+                svc_sock.shutdown(Shutdown::Write).unwrap();
+                let mut tail = Vec::new();
+                svc_sock.read_to_end(&mut tail).unwrap();
+                assert_eq!(tail, b"CALLER-FOLLOWUP-AFTER-REMOTE-FIN");
+            });
+
+            let mut banner = Vec::new();
+            client_sock.read_to_end(&mut banner).unwrap();
+            assert_eq!(banner, b"BANNER-THEN-HALF-CLOSE");
+            client_sock
+                .write_all(b"CALLER-FOLLOWUP-AFTER-REMOTE-FIN")
+                .unwrap();
+            client_sock.shutdown(Shutdown::Write).unwrap();
+
+            svc_th.join().unwrap();
+            assert_eq!(c_th.join().unwrap(), "eof");
+            assert_eq!(t_th.join().unwrap(), "eof");
+        }
+    }
+
+    /// M5b: caller full `close()` while backpressured at zero credit must be
+    /// detected immediately on both Linux and macOS, tearing down the caller
+    /// pump and sending `RST` to the target without hanging.
+    #[test]
+    fn close_at_zero_credit_tears_down_immediately() {
+        let session = in_process_zenoh_session();
+        let c2s = "rmux/unit/s/m5b/c2s";
+        let s2c = "rmux/unit/s/m5b/s2c";
+
+        let (c_parts, _, _) =
+            make_pump_parts(&session, PumpRole::Caller, c2s, s2c, STREAM_WINDOW, None);
+
+        let (full_tx, full_rx) = mpsc::channel();
+        let (rst_tx, rst_rx) = mpsc::channel();
+        let rx_bytes = Arc::new(AtomicU64::new(0));
+        let full_flag = Arc::new(AtomicBool::new(false));
+        let rx_bytes_cb = Arc::clone(&rx_bytes);
+        let full_flag_cb = Arc::clone(&full_flag);
+        // Stalled target: receives `c2s`, sends NO `WIN`.
+        let _c2s_sub = session
+            .declare_subscriber(c2s)
+            .callback(move |sample| {
+                let raw = sample.payload().to_bytes();
+                match StreamFrame::decode(&raw).unwrap() {
+                    StreamFrame::Data { payload, .. } => {
+                        let total = rx_bytes_cb.fetch_add(payload.len() as u64, Ordering::SeqCst)
+                            + payload.len() as u64;
+                        if total >= STREAM_WINDOW as u64
+                            && !full_flag_cb.swap(true, Ordering::SeqCst)
+                        {
+                            let _ = full_tx.send(());
+                        }
+                    }
+                    StreamFrame::Rst => {
+                        let _ = rst_tx.send(());
+                    }
+                    StreamFrame::Win { .. } | StreamFrame::Fin => {}
+                }
+            })
+            .wait()
+            .unwrap();
+
+        let (mut client_sock, c_bus) = UnixStream::pair().unwrap();
+        let (pump_done_tx, pump_done_rx) = mpsc::channel();
+        let c_th = std::thread::spawn(move || {
+            let r = run_stream_pump(c_parts, c_bus, Vec::new());
+            let _ = pump_done_tx.send(r);
+            r
+        });
+
+        // Fill caller's 256 KiB window + 4 KiB extra (fits in macOS's 8 KiB
+        // unix socket buffer), wait until credit hits zero, then close completely.
+        let payload = vec![0x5au8; STREAM_WINDOW as usize + 4096];
+        let writer = std::thread::spawn(move || {
+            client_sock.write_all(&payload).unwrap();
+            full_rx
+                .recv_timeout(UNIT_TIMEOUT)
+                .expect("caller must reach zero credit");
+            drop(client_sock);
+        });
+
+        let reason = pump_done_rx
+            .recv_timeout(UNIT_TIMEOUT)
+            .expect("caller pump must detect full close at zero credit immediately");
+        assert_eq!(reason, "local_close");
+        rst_rx
+            .recv_timeout(UNIT_TIMEOUT)
+            .expect("abortive caller close at zero credit must send RST");
+        writer.join().unwrap();
+        c_th.join().unwrap();
+    }
+
+    /// L3: dropping the first cumulative `WIN` frame via the `cfg(test)` seam
+    /// must heal automatically on the next `WIN`, delivering 1 MiB + EOF cleanly.
+    #[test]
+    fn dropped_cumulative_win_heals_on_next_win() {
+        let session = in_process_zenoh_session();
+        let c2s = "rmux/unit/s/l3/c2s";
+        let s2c = "rmux/unit/s/l3/s2c";
+
+        let (c_parts, c_rx_state, _) =
+            make_pump_parts(&session, PumpRole::Caller, c2s, s2c, STREAM_WINDOW, None);
+        let (t_parts, _, _) =
+            make_pump_parts(&session, PumpRole::Target, s2c, c2s, STREAM_WINDOW, None);
+
+        // Drop the very first inbound `WIN` received by the caller pump.
+        c_rx_state.drop_next_wins.store(1, Ordering::SeqCst);
+
+        let (mut client_sock, c_bus) = UnixStream::pair().unwrap();
+        let (t_bus, mut svc_sock) = UnixStream::pair().unwrap();
+
+        let c_th = std::thread::spawn(move || run_stream_pump(c_parts, c_bus, Vec::new()));
+        let t_th = std::thread::spawn(move || run_stream_pump(t_parts, t_bus, Vec::new()));
+
+        let total_len = 1024 * 1024;
+        let expected: Vec<u8> = (0..total_len).map(|i| ((i * 7) % 253) as u8).collect();
+        let expected_w = expected.clone();
+        let writer = std::thread::spawn(move || {
+            // Write an unaligned prefix first so chunk boundaries overshoot
+            // `win_threshold`, proving cumulative `WIN` heals even with
+            // non-power-of-two chunk alignment.
+            let mut off = 0usize;
+            for step in [17_777usize, 29_111, 31_337] {
+                let end = (off + step).min(expected_w.len());
+                client_sock.write_all(&expected_w[off..end]).unwrap();
+                off = end;
+            }
+            client_sock.write_all(&expected_w[off..]).unwrap();
+            client_sock.shutdown(Shutdown::Write).unwrap();
+            let mut drain = Vec::new();
+            client_sock.read_to_end(&mut drain).unwrap();
+            assert!(drain.is_empty());
+        });
+
+        let mut got = Vec::with_capacity(total_len);
+        svc_sock.read_to_end(&mut got).unwrap();
+        drop(svc_sock);
+
+        writer.join().unwrap();
+        assert_eq!(got.len(), expected.len());
+        assert_eq!(got, expected);
+        assert_eq!(
+            c_rx_state.drop_next_wins.load(Ordering::SeqCst),
+            0,
+            "test seam must actually have dropped the first WIN"
+        );
+        assert_eq!(c_th.join().unwrap(), "eof");
+        assert_eq!(t_th.join().unwrap(), "eof");
     }
 }

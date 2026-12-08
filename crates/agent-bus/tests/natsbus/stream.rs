@@ -11,6 +11,7 @@
 use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -176,6 +177,18 @@ fn test_serves_stream_gating_and_watch_links_versions() {
     let ghost_err = dialer.open("ghost", "echo").err().unwrap();
     assert_eq!(ghost_err.code, StreamErrorCode::NoHost);
 
+    // L2: declaring this bus's own `alive` + `serves/stream` tokens must NEVER
+    // appear in `watch_links`.
+    let _own_alive = pair
+        .leaf_conn
+        .declare_alive(&subject_alive("leaf"))
+        .unwrap();
+    let _own_serves = pair
+        .leaf_conn
+        .declare_alive(&subject_serves("leaf", OP_STREAM))
+        .unwrap();
+    pair.leaf_conn.flush().unwrap();
+
     // Hub is trusted (`load_peers`), but offline (`alive` absent) -> `host_offline`.
     let off_err = dialer.open("hub", "echo").err().unwrap();
     assert_eq!(off_err.code, StreamErrorCode::HostOffline);
@@ -203,32 +216,18 @@ fn test_serves_stream_gating_and_watch_links_versions() {
     let mut hub_alive = pair.hub_conn.declare_alive(&subject_alive("hub")).unwrap();
     pair.hub_conn.flush().unwrap();
 
-    // Wait until leaf's LinkTracker has observed hub's `alive` (without `serves/stream`),
-    // confirmed by dial returning `not_ready` instead of `host_offline`.
-    let leaf_obs = pair.leaf.connect();
-    let mut leaf_alive_sub = leaf_obs.follow_alive(&subject_alive("hub")).unwrap();
-    let m = leaf_alive_sub.next_msg(TIMEOUT).unwrap();
-    assert!(!m.is_delete());
-    drop(leaf_alive_sub);
-    leaf_obs.close();
-    // Wait until dialer's tracker receives the same `alive` PUT (bounded loop with no sleep,
-    // driven by flushing a marker or checking `not_ready` after another local alive flush).
-    // Even simpler: declare a dummy serves/other or wait for `not_ready` on a fresh check
-    // after the tracker's subscription processes it; verify watch_links stays quiet!
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        match dialer.open("hub", "echo") {
-            Err(e) if e.code == StreamErrorCode::NotReady => break,
-            Err(e) if e.code == StreamErrorCode::HostOffline && Instant::now() < deadline => {
-                thread::yield_now();
-            }
-            other => panic!(
-                "expected NotReady while serves/stream absent, got {:?}",
-                other.err()
-            ),
-        }
-    }
-    // `watch_links` must NOT have emitted `up: true` before `serves/stream`!
+    // Wait event-driven until leaf's LinkTracker observes hub's `alive` (no yield_now),
+    // and verify dial returns `not_ready` while `serves/stream` is absent and `watch_links`
+    // stays quiet (also proving own host `leaf` was never emitted).
+    assert!(
+        dialer.tracker().wait_host_alive("hub", true, TIMEOUT),
+        "timed out waiting for LinkTracker to observe hub alive"
+    );
+    assert_eq!(
+        dialer.open("hub", "echo").err().unwrap().code,
+        StreamErrorCode::NotReady
+    );
+    // `watch_links` must NOT have emitted `up: true` for hub (or for own host `leaf`)!
     assert_eq!(links.try_recv(), None);
 
     // Now hub declares `serves/stream` -> `watch_links` emits `up: true, ver: 1`.
@@ -264,8 +263,8 @@ fn test_serves_stream_gating_and_watch_links_versions() {
     drop(client_end);
     pump.join().unwrap();
 
-    // Undeclaring `serves/stream` while `alive` stays up -> `watch_links` emits `up: false, ver: 2`
-    // and dial returns `not_ready`.
+    // Undeclaring `serves/stream` while `alive` stays up -> `watch_links` emits
+    // `up: false, reason: "not_ready", ver: 2` and dial returns `not_ready`.
     target.undeclare_serves_stream().unwrap();
     let ev = wait_link_event(
         &links,
@@ -277,7 +276,7 @@ fn test_serves_stream_gating_and_watch_links_versions() {
         LinkFeedEvent::Link {
             host: "hub".to_string(),
             up: false,
-            reason: Some("host_offline".to_string()),
+            reason: Some("not_ready".to_string()),
             ver: 2,
         }
     );
@@ -286,21 +285,23 @@ fn test_serves_stream_gating_and_watch_links_versions() {
         StreamErrorCode::NotReady
     );
 
-    // Dropping `alive` -> dial returns `host_offline`.
+    // Dropping `alive` -> event-driven wait, then dial returns `host_offline`.
     hub_alive.undeclare().unwrap();
     pair.hub_conn.flush().unwrap();
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        match dialer.open("hub", "echo") {
-            Err(e) if e.code == StreamErrorCode::HostOffline => break,
-            Err(e) if e.code == StreamErrorCode::NotReady && Instant::now() < deadline => {
-                thread::yield_now();
-            }
-            other => panic!(
-                "expected HostOffline after alive DELETE, got {:?}",
-                other.err()
-            ),
-        }
+    assert!(
+        dialer.tracker().wait_host_alive("hub", false, TIMEOUT),
+        "timed out waiting for LinkTracker to observe hub alive DELETE"
+    );
+    assert_eq!(
+        dialer.open("hub", "echo").err().unwrap().code,
+        StreamErrorCode::HostOffline
+    );
+    // Own host `leaf` must never have appeared at any point.
+    while let Some(ev) = links.try_recv() {
+        assert!(
+            !matches!(&ev, LinkFeedEvent::Link { host, .. } if host == "leaf"),
+            "own host must never appear in watch_links: {ev:?}"
+        );
     }
 
     dialer.stop();
@@ -356,6 +357,17 @@ fn test_credit_backpressure_yes_flood_stall_isolation_and_rpc_priority() {
                     on_close: None,
                 })
             }
+            "continuous-flood" => {
+                let (bus_end, mut svc_end) = UnixStream::pair().unwrap();
+                thread::spawn(move || {
+                    let chunk = [b'y'; 32 * 1024];
+                    while svc_end.write_all(&chunk).is_ok() {}
+                });
+                Ok(ResolvedService {
+                    stream: bus_end,
+                    on_close: None,
+                })
+            }
             "echo" => Ok(ResolvedService {
                 stream: spawn_echo_pair(),
                 on_close: None,
@@ -403,10 +415,63 @@ fn test_credit_backpressure_yes_flood_stall_isolation_and_rpc_priority() {
         assert_eq!(resp, msg.as_bytes());
     }
 
-    // 3. While `flood_client` is stalled / flooding, issue RPCs over the SAME bus
-    //    link and assert they answer promptly (Priority::DataLow < Priority::Data).
+    // 3. Verify bounded userspace buffering (<= STREAM_WINDOW) while stalled.
+    #[cfg(feature = "test-seams")]
+    assert!(
+        dialer.tracker().max_buffered_bytes() <= STREAM_WINDOW as usize,
+        "caller buffered {} > {STREAM_WINDOW}",
+        dialer.tracker().max_buffered_bytes()
+    );
+
+    // 4. Unstall `flood_client` and drain all 2 MiB; verify exact bytes + EOF!
+    let mut received = Vec::with_capacity(FLOOD_BYTES);
+    flood_client.read_to_end(&mut received).unwrap();
+    assert_eq!(received.len(), payload.len());
+    assert_eq!(received, *payload);
+
+    // 5. Now start a continuously drained flood (`DATA` + `WIN` actively flowing
+    //    across the link, not stopped by credit) and issue `OP_STATUS` RPCs over
+    //    the SAME bus link while bytes are actively transferring!
+    let opened_flow = dialer.open("hub", "continuous-flood").unwrap();
+    let (mut flow_client, flow_bus) = UnixStream::pair().unwrap();
+    let flow_pump = thread::spawn(move || opened_flow.run_pump(flow_bus, Vec::new()));
+    let flow_bytes = Arc::new(AtomicUsize::new(0));
+    let flow_stop = Arc::new(AtomicBool::new(false));
+    let (flowing_tx, flowing_rx) = mpsc::channel::<()>();
+    let flow_bytes_r = Arc::clone(&flow_bytes);
+    let flow_stop_r = Arc::clone(&flow_stop);
+    let flow_reader = thread::spawn(move || {
+        let mut buf = [0u8; 32 * 1024];
+        let mut signaled = false;
+        while !flow_stop_r.load(Ordering::Acquire) {
+            match flow_client.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let total = flow_bytes_r.fetch_add(n, Ordering::AcqRel) + n;
+                    if !signaled && total >= STREAM_WINDOW as usize * 2 {
+                        signaled = true;
+                        let _ = flowing_tx.send(());
+                    }
+                }
+            }
+        }
+        drop(flow_client);
+    });
+    // Wait until >= 512 KiB (2 full windows) have already flowed across the bus.
+    flowing_rx
+        .recv_timeout(TIMEOUT)
+        .expect("continuous flood should be actively flowing");
+
     let rpc_client = RpcClient::new(pair.leaf.connect(), DEFAULT_RPC_TIMEOUT);
-    for _ in 0..3 {
+    let before_flow = flow_bytes.load(Ordering::Acquire);
+    let mut rpc_count = 0usize;
+    let rpc_deadline = Instant::now() + TIMEOUT;
+    while rpc_count < 5 || flow_bytes.load(Ordering::Acquire) == before_flow {
+        assert!(
+            Instant::now() < rpc_deadline,
+            "flood stopped flowing during RPCs (rpcs={rpc_count}, bytes={})",
+            flow_bytes.load(Ordering::Acquire)
+        );
         let t0 = Instant::now();
         let resp = rpc_client
             .status(
@@ -417,24 +482,18 @@ fn test_credit_backpressure_yes_flood_stall_isolation_and_rpc_priority() {
         assert_eq!(resp.status, "waiting");
         assert!(
             t0.elapsed() < Duration::from_secs(2),
-            "RPC delayed during stream flood: {:?}",
+            "RPC delayed during active stream flood: {:?}",
             t0.elapsed()
         );
+        rpc_count += 1;
     }
-
-    // 4. Verify bounded userspace buffering (<= STREAM_WINDOW) while stalled.
-    #[cfg(feature = "test-seams")]
     assert!(
-        dialer.tracker().max_buffered_bytes() <= STREAM_WINDOW as usize,
-        "caller buffered {} > {STREAM_WINDOW}",
-        dialer.tracker().max_buffered_bytes()
+        flow_bytes.load(Ordering::Acquire) > before_flow,
+        "bytes must actively flow while RPCs are executing"
     );
-
-    // 5. Now unstall `flood_client` and drain all 2 MiB; verify exact bytes + EOF!
-    let mut received = Vec::with_capacity(FLOOD_BYTES);
-    flood_client.read_to_end(&mut received).unwrap();
-    assert_eq!(received.len(), payload.len());
-    assert_eq!(received, *payload);
+    flow_stop.store(true, Ordering::Release);
+    flow_reader.join().unwrap();
+    flow_pump.join().unwrap();
 
     // Cleanly close both streams and join pump threads.
     drop(flood_client);
@@ -646,7 +705,7 @@ fn test_seq_gap_and_window_overflow_fail_closed() {
         let sid = "seqgaptest000001";
         let s2c_key = subject_stream_data("hub", "leaf", sid, STREAM_DIR_S2C);
         let c2s_key = subject_stream_data("hub", "leaf", sid, STREAM_DIR_C2S);
-        let _s2c_sub = raw_leaf.subscribe(&s2c_key).unwrap();
+        let mut s2c_sub = raw_leaf.subscribe(&s2c_key).unwrap();
         let _tok = raw_leaf
             .declare_alive(&subject_stream_token("leaf", sid))
             .unwrap();
@@ -687,16 +746,22 @@ fn test_seq_gap_and_window_overflow_fail_closed() {
             "post-gap bytes must never be delivered, got {rest:?}"
         );
         assert_eq!(close_rx.recv_timeout(TIMEOUT).unwrap(), "seq_gap");
+        // M2: target fail-closed exit must emit `0x04 RST` on s2c.
+        let rst_msg = s2c_sub.next_msg(TIMEOUT).unwrap();
+        assert_eq!(
+            StreamFrame::decode(&rst_msg.data).unwrap(),
+            StreamFrame::Rst
+        );
         raw_leaf.close();
     }
 
-    // Case 2: malformed frame -> immediate fail-closed EOF (`malformed_frame`).
+    // Case 2: malformed frame -> immediate fail-closed EOF (`malformed_frame`) + `RST`.
     {
         let raw_leaf = pair.leaf.connect();
         let sid = "malformed0000001";
         let s2c_key = subject_stream_data("hub", "leaf", sid, STREAM_DIR_S2C);
         let c2s_key = subject_stream_data("hub", "leaf", sid, STREAM_DIR_C2S);
-        let _s2c_sub = raw_leaf.subscribe(&s2c_key).unwrap();
+        let mut s2c_sub = raw_leaf.subscribe(&s2c_key).unwrap();
         let _tok = raw_leaf
             .declare_alive(&subject_stream_token("leaf", sid))
             .unwrap();
@@ -722,17 +787,22 @@ fn test_seq_gap_and_window_overflow_fail_closed() {
         svc_sock.read_to_end(&mut rest).unwrap();
         assert!(rest.is_empty());
         assert_eq!(close_rx.recv_timeout(TIMEOUT).unwrap(), "malformed_frame");
+        let rst_msg = s2c_sub.next_msg(TIMEOUT).unwrap();
+        assert_eq!(
+            StreamFrame::decode(&rst_msg.data).unwrap(),
+            StreamFrame::Rst
+        );
         raw_leaf.close();
     }
 
     // Case 3: window overflow (> 4096 bytes sent without waiting for WIN while target
-    // socket buffer is full) -> immediate fail-closed EOF (`window_overflow`).
+    // socket buffer is full) -> immediate fail-closed EOF (`window_overflow`) + `RST`.
     {
         let raw_leaf = pair.leaf.connect();
         let sid = "winoverflow00001";
         let s2c_key = subject_stream_data("hub", "leaf", sid, STREAM_DIR_S2C);
         let c2s_key = subject_stream_data("hub", "leaf", sid, STREAM_DIR_C2S);
-        let _s2c_sub = raw_leaf.subscribe(&s2c_key).unwrap();
+        let mut s2c_sub = raw_leaf.subscribe(&s2c_key).unwrap();
         let _tok = raw_leaf
             .declare_alive(&subject_stream_token("leaf", sid))
             .unwrap();
@@ -762,6 +832,11 @@ fn test_seq_gap_and_window_overflow_fail_closed() {
             .unwrap();
         raw_leaf.flush().unwrap();
         assert_eq!(close_rx.recv_timeout(TIMEOUT).unwrap(), "window_overflow");
+        let rst_msg = s2c_sub.next_msg(TIMEOUT).unwrap();
+        assert_eq!(
+            StreamFrame::decode(&rst_msg.data).unwrap(),
+            StreamFrame::Rst
+        );
         raw_leaf.close();
     }
 
@@ -1070,6 +1145,348 @@ fn test_aborted_flood_pump_exits_cleanly() {
     let why = pump.join().unwrap();
     assert_eq!(why, "alive_delete");
     writer.join().unwrap();
+    dialer.stop();
+    target.stop();
+}
+
+/// M2: a corrupted c2s frame causing a target fail-closed exit (`malformed_frame`)
+/// must send `0x04 RST` so the real caller's local socket immediately sees EOF
+/// instead of hanging.
+#[test]
+fn test_target_fail_closed_sends_rst_and_closes_caller_socket() {
+    let Some(pair) = linked_pair(None, None) else {
+        return;
+    };
+
+    let (close_tx, close_rx) = mpsc::channel::<String>();
+    let (svc_tx, svc_rx) = mpsc::channel::<UnixStream>();
+    let close_tx = Arc::new(Mutex::new(close_tx));
+    let svc_tx = Arc::new(Mutex::new(svc_tx));
+
+    let target = StreamTarget::start(
+        pair.hub.connect(),
+        StreamTargetConfig::new("hub"),
+        FnResolver::new(move |_caller, _svc| {
+            let (bus_end, svc_end) = UnixStream::pair().unwrap();
+            let ctx = close_tx.lock().unwrap().clone();
+            svc_tx.lock().unwrap().send(svc_end).unwrap();
+            Ok(ResolvedService {
+                stream: bus_end,
+                on_close: Some(Box::new(move |why, _dur| {
+                    let _ = ctx.send(why.to_string());
+                })),
+            })
+        }),
+    )
+    .unwrap();
+    let _hub_alive = pair.hub_conn.declare_alive(&subject_alive("hub")).unwrap();
+    pair.hub_conn.flush().unwrap();
+
+    let dialer = StreamDialer::start(
+        "leaf",
+        Some(pair.leaf.dir().to_path_buf()),
+        pair.leaf.connect(),
+        pair.leaf.connect(),
+    )
+    .unwrap();
+    let links = dialer.subscribe_links();
+    wait_link_event(
+        &links,
+        |e| matches!(e, LinkFeedEvent::Link { host, up: true, .. } if host == "hub"),
+        "hub ready",
+    );
+
+    let opened = dialer.open("hub", "hold").unwrap();
+    let sid = opened.stream_id().to_string();
+    let (mut client_end, bus_end) = UnixStream::pair().unwrap();
+    let pump = thread::spawn(move || opened.run_pump(bus_end, Vec::new()));
+    let mut svc_sock = svc_rx.recv_timeout(TIMEOUT).unwrap();
+
+    // Confirm data flows before injecting a corrupted c2s frame.
+    client_end.write_all(b"hi").unwrap();
+    let mut two = [0u8; 2];
+    svc_sock.read_exact(&mut two).unwrap();
+    assert_eq!(&two, b"hi");
+
+    // Inject a malformed c2s frame on the open stream's c2s subject.
+    let injector = pair.leaf.connect();
+    let c2s_key = subject_stream_data("hub", "leaf", &sid, STREAM_DIR_C2S);
+    injector.publish(&c2s_key, vec![0xfe, 0x00]).unwrap();
+    injector.flush().unwrap();
+    injector.close();
+
+    // Caller's local socket MUST get immediate EOF (not hang), and both sides
+    // report the exact reasons (`remote_rst` on caller, `malformed_frame` on target).
+    client_end.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut buf = [0u8; 16];
+    assert_eq!(
+        client_end.read(&mut buf).unwrap(),
+        0,
+        "caller local socket must receive EOF on target fail-closed RST"
+    );
+    assert_eq!(pump.join().unwrap(), "remote_rst");
+    assert_eq!(close_rx.recv_timeout(TIMEOUT).unwrap(), "malformed_frame");
+
+    dialer.stop();
+    target.stop();
+}
+
+/// L6: an early caller stream-token DELETE before the open query arrives must
+/// reject the open query cleanly without invoking the resolver, even after
+/// heavy unrelated token churn from another caller host.
+#[test]
+fn test_early_token_delete_rejected_despite_mesh_churn() {
+    let Some(net) = ThreeHostNet::start() else {
+        return;
+    };
+
+    let resolver_calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&resolver_calls);
+    let (close_tx, close_rx) = mpsc::channel::<String>();
+    let close_tx = Arc::new(Mutex::new(close_tx));
+
+    let target = StreamTarget::start(
+        net.hub.connect(),
+        StreamTargetConfig::new("hub"),
+        FnResolver::new(move |_caller, svc| {
+            if svc == "early-check" {
+                calls_cb.fetch_add(1, Ordering::SeqCst);
+            }
+            let (bus_end, svc_end) = UnixStream::pair().unwrap();
+            thread::spawn(move || {
+                let mut s = svc_end;
+                let mut b = [0u8; 64];
+                while let Ok(n) = s.read(&mut b) {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            });
+            let ctx = close_tx.lock().unwrap().clone();
+            Ok(ResolvedService {
+                stream: bus_end,
+                on_close: Some(Box::new(move |why, _| {
+                    let _ = ctx.send(why.to_string());
+                })),
+            })
+        }),
+    )
+    .unwrap();
+
+    let raw_a = net.leaf_a.connect();
+    let raw_b = net.leaf_b.connect();
+
+    // 1. leaf-a declares and immediately undeclares its stream token BEFORE
+    //    sending the open query (simulating early DELETE racing open).
+    let early_sid = "earlydel00000001";
+    let mut early_tok = raw_a
+        .declare_alive(&subject_stream_token("leaf-a", early_sid))
+        .unwrap();
+    raw_a.flush().unwrap();
+    early_tok.undeclare().unwrap();
+    raw_a.flush().unwrap();
+
+    // 2. leaf-b churns 80 stream tokens (more than one caller's 64-entry ring)
+    //    to prove unrelated mesh churn cannot evict leaf-a's deleted token.
+    for i in 0..80 {
+        let churn_sid = format!("churn{i:06}");
+        let mut tok = raw_b
+            .declare_alive(&subject_stream_token("leaf-b", &churn_sid))
+            .unwrap();
+        raw_b.flush().unwrap();
+        tok.undeclare().unwrap();
+    }
+    raw_b.flush().unwrap();
+
+    // 3. Deterministic FIFO barriers on both leaves: open and token-DELETE one
+    //    tiny barrier stream on leaf-a and one on leaf-b so hub's watcher thread
+    //    has definitely processed both leaf-a's early DELETE and all 80 churn
+    //    DELETEs before leaf-a sends its stale open query.
+    for (host, conn, sid) in [
+        ("leaf-a", &raw_a, "barriera00000001"),
+        ("leaf-b", &raw_b, "barrierb00000001"),
+    ] {
+        let s2c_key = subject_stream_data("hub", host, sid, STREAM_DIR_S2C);
+        let _s2c_sub = conn.subscribe(&s2c_key).unwrap();
+        let mut tok = conn
+            .declare_alive(&subject_stream_token(host, sid))
+            .unwrap();
+        conn.flush().unwrap();
+        let req = serde_json::to_vec(&StreamOpenRequest {
+            service: "barrier".to_string(),
+            stream_id: sid.to_string(),
+            init_window: STREAM_WINDOW,
+        })
+        .unwrap();
+        let rep_msg = conn
+            .request(&subject_stream_open("hub", host), req, TIMEOUT)
+            .unwrap();
+        let rep: StreamOpenReply = serde_json::from_slice(&rep_msg.data).unwrap();
+        assert!(rep.ok, "barrier open failed for {host}: {rep:?}");
+        tok.undeclare().unwrap();
+        conn.flush().unwrap();
+        assert_eq!(close_rx.recv_timeout(TIMEOUT).unwrap(), "token_delete");
+    }
+
+    // 4. leaf-a now sends the stale open query for `early_sid`: target must
+    //    reject it with `host_offline` and NEVER invoke the resolver.
+    let stale_req = serde_json::to_vec(&StreamOpenRequest {
+        service: "early-check".to_string(),
+        stream_id: early_sid.to_string(),
+        init_window: STREAM_WINDOW,
+    })
+    .unwrap();
+    let rep_msg = raw_a
+        .request(&subject_stream_open("hub", "leaf-a"), stale_req, TIMEOUT)
+        .unwrap();
+    let rep: StreamOpenReply = serde_json::from_slice(&rep_msg.data).unwrap();
+    assert!(!rep.ok, "stale open after early DELETE must be rejected");
+    assert_eq!(rep.code, StreamErrorCode::HostOffline.as_str());
+    assert_eq!(
+        resolver_calls.load(Ordering::SeqCst),
+        0,
+        "resolver must not be called for an early-deleted stream token"
+    );
+
+    raw_a.close();
+    raw_b.close();
+    target.stop();
+}
+
+/// L8: `probe("wake")` and `probe("network")` arm per-host down reasons
+/// (`"waking"` / `"network_changed"`) consumed by that host's next DELETE,
+/// never cleared by concurrent probes, and cleared on that host's next `up`.
+#[test]
+fn test_probe_wake_and_network_down_reasons() {
+    let Some(pair) = linked_pair(None, None) else {
+        return;
+    };
+
+    let mut cfg = StreamTargetConfig::new("hub");
+    cfg.declare_serves = false;
+    let target = StreamTarget::start(
+        pair.hub.connect(),
+        cfg,
+        FnResolver::new(|_, _| {
+            Ok(ResolvedService {
+                stream: spawn_echo_pair(),
+                on_close: None,
+            })
+        }),
+    )
+    .unwrap();
+    let mut hub_alive = pair.hub_conn.declare_alive(&subject_alive("hub")).unwrap();
+    pair.hub_conn.flush().unwrap();
+
+    let dialer = StreamDialer::start(
+        "leaf",
+        Some(pair.leaf.dir().to_path_buf()),
+        pair.leaf.connect(),
+        pair.leaf.connect(),
+    )
+    .unwrap();
+    let links = dialer.subscribe_links();
+    assert_eq!(
+        links.recv_timeout(TIMEOUT).unwrap(),
+        LinkFeedEvent::Bus { up: true }
+    );
+
+    // Invalid probe reason returns `bad_request`.
+    let bad = dialer.tracker().probe("bogus").err().unwrap();
+    assert_eq!(bad.code, StreamErrorCode::BadRequest);
+
+    // 1. Pending probe reason armed while host is `alive`-only must be CLEARED
+    //    when host transitions to `up` (`serves/stream`), so a subsequent
+    //    non-probe DELETE reports `"host_offline"` (not `"waking"`).
+    assert!(dialer.tracker().wait_host_alive("hub", true, TIMEOUT));
+    dialer.tracker().probe("wake").unwrap();
+    target.declare_serves_stream().unwrap();
+    wait_link_event(
+        &links,
+        |e| matches!(e, LinkFeedEvent::Link { host, up: true, .. } if host == "hub"),
+        "hub up clears prior pending probe reason",
+    );
+    hub_alive.undeclare().unwrap();
+    pair.hub_conn.flush().unwrap();
+    let ev = wait_link_event(
+        &links,
+        |e| matches!(e, LinkFeedEvent::Link { host, up: false, .. } if host == "hub"),
+        "hub down after cleared probe reason",
+    );
+    assert!(
+        matches!(&ev, LinkFeedEvent::Link { reason: Some(r), .. } if r == "host_offline"),
+        "expected host_offline after up cleared pending probe reason, got {ev:?}"
+    );
+
+    // 2. `probe("wake")` + concurrent `probe("manual")`: manual probe must NOT
+    //    clear `"waking"`, and hub's next DELETE reports `"waking"`.
+    let mut hub_alive = pair.hub_conn.declare_alive(&subject_alive("hub")).unwrap();
+    pair.hub_conn.flush().unwrap();
+    wait_link_event(
+        &links,
+        |e| matches!(e, LinkFeedEvent::Link { host, up: true, .. } if host == "hub"),
+        "hub back up before wake probe",
+    );
+    let t_wake = Arc::clone(dialer.tracker());
+    let t_manual = Arc::clone(dialer.tracker());
+    let h_wake = thread::spawn(move || t_wake.probe("wake").unwrap());
+    let h_manual = thread::spawn(move || t_manual.probe("manual").unwrap());
+    h_wake.join().unwrap();
+    h_manual.join().unwrap();
+
+    hub_alive.undeclare().unwrap();
+    pair.hub_conn.flush().unwrap();
+    let ev = wait_link_event(
+        &links,
+        |e| matches!(e, LinkFeedEvent::Link { host, up: false, .. } if host == "hub"),
+        "hub down with waking reason",
+    );
+    assert!(
+        matches!(&ev, LinkFeedEvent::Link { reason: Some(r), .. } if r == "waking"),
+        "expected waking down reason, got {ev:?}"
+    );
+
+    // 3. `probe("network")` -> hub's next DELETE reports `"network_changed"`.
+    let mut hub_alive = pair.hub_conn.declare_alive(&subject_alive("hub")).unwrap();
+    pair.hub_conn.flush().unwrap();
+    wait_link_event(
+        &links,
+        |e| matches!(e, LinkFeedEvent::Link { host, up: true, .. } if host == "hub"),
+        "hub back up before network probe",
+    );
+    dialer.tracker().probe("network").unwrap();
+    hub_alive.undeclare().unwrap();
+    pair.hub_conn.flush().unwrap();
+    let ev = wait_link_event(
+        &links,
+        |e| matches!(e, LinkFeedEvent::Link { host, up: false, .. } if host == "hub"),
+        "hub down with network_changed reason",
+    );
+    assert!(
+        matches!(&ev, LinkFeedEvent::Link { reason: Some(r), .. } if r == "network_changed"),
+        "expected network_changed down reason, got {ev:?}"
+    );
+
+    // 4. Subsequent up + non-probe DELETE must report `"host_offline"` (consumed).
+    let mut hub_alive = pair.hub_conn.declare_alive(&subject_alive("hub")).unwrap();
+    pair.hub_conn.flush().unwrap();
+    wait_link_event(
+        &links,
+        |e| matches!(e, LinkFeedEvent::Link { host, up: true, .. } if host == "hub"),
+        "hub up after network_changed",
+    );
+    hub_alive.undeclare().unwrap();
+    pair.hub_conn.flush().unwrap();
+    let ev = wait_link_event(
+        &links,
+        |e| matches!(e, LinkFeedEvent::Link { host, up: false, .. } if host == "hub"),
+        "hub down with consumed host_offline",
+    );
+    assert!(
+        matches!(&ev, LinkFeedEvent::Link { reason: Some(r), .. } if r == "host_offline"),
+        "expected host_offline after prior reason consumed, got {ev:?}"
+    );
+
     dialer.stop();
     target.stop();
 }

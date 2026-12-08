@@ -328,12 +328,16 @@ pub const STREAM_DIR_C2S: &str = "c2s";
 /// Direction chunk for target-to-caller stream frames (`rmux/<target>/s/<caller>/<id>/s2c`).
 pub const STREAM_DIR_S2C: &str = "s2c";
 
-/// Largest payload bytes carried in one stream `DATA` frame (64 KiB).
-pub const STREAM_CHUNK_MAX: usize = 64 * 1024;
-/// Credit window per direction (256 KiB, 4 max-size chunks in flight).
+/// Largest payload bytes carried in one stream `DATA` frame (32 KiB, so a single
+/// frame fits inside a Zenoh 64 KiB transport batch).
+pub const STREAM_CHUNK_MAX: usize = 32 * 1024;
+/// Credit window per direction (256 KiB, 8 max-size chunks in flight).
 pub const STREAM_WINDOW: u32 = 256 * 1024;
-/// Bytes written locally before replenishing credit with a `WIN` frame (half window).
-pub const STREAM_WIN_THRESHOLD: u32 = STREAM_WINDOW / 2;
+/// Bytes written locally before replenishing credit with a cumulative `WIN`
+/// frame (quarter window = 64 KiB, so with 32 KiB max chunks at least two
+/// subsequent `WIN`s still fire within a 256 KiB window even after worst-case
+/// chunk-boundary overshoot, guaranteeing recovery from a lost `WIN`).
+pub const STREAM_WIN_THRESHOLD: u32 = STREAM_WINDOW / 4;
 /// Maximum simultaneous incoming streams served by one host.
 pub const MAX_STREAMS_PER_HOST: usize = 64;
 /// Maximum simultaneous incoming streams a single peer caller may hold on one target host.
