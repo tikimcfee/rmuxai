@@ -541,9 +541,13 @@ Subcommands:
   trust       --peer-pub <hub-x.pub.json> [--token <HEX> | --token-file <PATH>] [--scratch-root /tmp/rmxl-m]
   start       --ctrl-addr <HUB_IP:8080> [--token-file PATH] [--terminals 16] [--background] [--no-wall-adapter]
   stop        [--scratch-root /tmp/rmxl-m]
-  cleanup     [--scratch-root /tmp/rmxl-m] [--purge-builds]
+  cleanup     [--scratch-root /tmp/rmxl-m] [--purge-builds [--rmuxai-repo DIR] [--glyph3d-repo DIR]]
   verify      [--scratch-root /tmp/rmxl-m]
   pmset-sleep [--sleep-secs 25]
+
+Repo overrides (for `build` and `cleanup --purge-builds`):
+  --rmuxai-repo DIR   Local rmuxai git repo (default: $HOME/dev/rmuxai; e.g. ~/localdev/rmuxai)
+  --glyph3d-repo DIR  Local glyph3d-rs git repo (default: $HOME/dev/glyph3d-rs; e.g. ~/localdev/glyph3d-rs)
 EOF
 }
 

@@ -93,6 +93,7 @@ pub struct ProcSample {
 }
 
 /// Parsed fields from `/proc/<pid>/status`.
+#[cfg(target_os = "linux")]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParsedStatus {
     pub vm_rss_bytes: u64,
@@ -102,6 +103,7 @@ pub struct ParsedStatus {
 }
 
 /// Parses `VmRSS`, `VmHWM`, and context-switch counters from `/proc/<pid>/status`.
+#[cfg(target_os = "linux")]
 pub fn parse_proc_status(text: &str) -> ParsedStatus {
     let mut out = ParsedStatus::default();
     for line in text.lines() {
@@ -118,6 +120,7 @@ pub fn parse_proc_status(text: &str) -> ParsedStatus {
     out
 }
 
+#[cfg(target_os = "linux")]
 fn parse_kb_field(s: &str) -> u64 {
     let kb: u64 = s
         .split_whitespace()
@@ -129,6 +132,7 @@ fn parse_kb_field(s: &str) -> u64 {
 
 /// Parses `(utime + stime)` clock ticks from `/proc/<pid>/stat` (fields 14 and 15),
 /// safely skipping `comm` inside parentheses (which may contain spaces or parens).
+#[cfg(target_os = "linux")]
 pub fn parse_proc_stat_ticks(text: &str) -> Option<u64> {
     let rparen = text.rfind(')')?;
     let after = text.get(rparen + 1..)?.trim_start();
@@ -642,6 +646,7 @@ mod tests {
         assert!((st.max_ms - 100.0).abs() < 0.01);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn proc_status_and_stat_parsers_work_cross_platform() {
         let status = "\
