@@ -3755,6 +3755,13 @@ fn strip_pull_wrapper(msg: &str) -> Option<&str> {
         if let Some(after) = after_id.strip_prefix(" again kept failing: ") {
             return Some(after);
         }
+        if let Some(secs_rest) = after_id.strip_prefix(" again failed for ")
+            && let Some((digits, after)) = secs_rest.split_once("s: ")
+            && !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Some(after);
+        }
     }
     if let Some(rest) = msg.strip_prefix("subscribing to terminal ")
         && let Some(after_id) = strip_quoted(rest)
@@ -3938,7 +3945,7 @@ fn is_viewer_token_gone_msg(msg: &str) -> bool {
     let Some((tok, after)) = rest.split_once(' ') else {
         return false;
     };
-    !tok.is_empty() && after == "is no longer live"
+    !tok.is_empty() && (after == "is no longer live" || after == "is not live")
 }
 
 fn match_wire_code(code: &str, op: RemoteOpKind) -> Option<&'static str> {
@@ -4061,8 +4068,8 @@ fn remote_msg_code(msg: &str, op: RemoteOpKind) -> Option<&'static str> {
         if head == agent_termd::input::OWNED || head.starts_with("already has an owner:") {
             return Some("owned");
         }
-        if let Some(rest) = head.strip_prefix("terminal \"")
-            && let Some((_, after)) = rest.split_once('"')
+        if let Some(rest) = head.strip_prefix("terminal ")
+            && let Some(after) = strip_quoted(rest)
             && after.starts_with(" already has an owner")
         {
             return Some("owned");
@@ -16475,6 +16482,15 @@ mod tests {
         assert!(!is_brain_failed_error(&nested_exiting));
         assert!(!is_termd_restart_error(&nested_exiting));
 
+        // Pre-464346f `screen.rs` resubscribe timeout wrapper (`again failed for Ns:`).
+        let legacy_nested_brain = remote(
+            "restart-box",
+            "screen",
+            "termd dropped this stream's connection (EOF), and subscribing to terminal \"restart\" again failed for 8s: termd at /tmp/termd-restart.sock refused us: brain_failed: engine dead",
+        );
+        assert!(is_brain_failed_error(&legacy_nested_brain));
+        assert!(!is_termd_restart_error(&legacy_nested_brain));
+
         let term_gone = remote(
             "restart-box",
             "screen",
@@ -16556,6 +16572,12 @@ mod tests {
             "restart-box",
             "screen",
             "viewer token rmux/restart-box/view/v1 is no longer live"
+        )));
+        // Pre-02c94a6 `rpc.rs` viewer token wording.
+        assert!(is_viewer_token_gone_error(&remote(
+            "restart-box",
+            "screen",
+            "viewer token rmux/restart-box/view/v1 is not live"
         )));
         assert!(is_explicit_refused_error(&remote(
             "restart-box",

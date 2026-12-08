@@ -65,7 +65,7 @@ fn hub_bound_addr(hub: &Host) -> String {
 /// Links laptop to hub (each trusting the other, the hub binding `127.0.0.1:0`
 /// with no port-probe race), and waits until the hub sees the link.
 fn link(hub: &Host, laptop: &Host) {
-    let _hub_bundle = bus_init(hub, None);
+    bus_init(hub, None);
     let lap_bundle = bus_init(laptop, None);
     hub.run(&["bus", "trust", &lap_bundle]).ok("bus trust");
     bus_start(hub, &["--listen", "127.0.0.1:0"]);
@@ -483,7 +483,7 @@ fn e2e_bus_two_hosts() {
     let o = hub.run(&["bus", "status"]).ok("bus status");
     assert_eq!(o.stdout, "hub: bus not running\n");
 
-    let _hub_bundle = bus_init(&hub, None);
+    bus_init(&hub, None);
     let lap_bundle = bus_init(&laptop, None);
     let o = hub.run(&["bus", "trust", &lap_bundle]).ok("bus trust");
     assert!(
