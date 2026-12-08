@@ -240,9 +240,11 @@ impl AgentService {
             // Interactive (non-spawned) Claude sessions still enforce active
             // practice PreToolUse guardrails (e.g. stop-by-pid).
             if p.event == "PreToolUse"
-                && let Some(deny) = self.practice_guard_decision("claude", payload)
+                && let Some(out) = self
+                    .practice_guard_decision("claude", payload)
+                    .and_then(|d| d.output)
             {
-                return (Some(deny), Ok(()));
+                return (Some(out), Ok(()));
             }
             return (None, Ok(()));
         }

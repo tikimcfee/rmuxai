@@ -285,7 +285,7 @@ fn default_schema_v1() -> u32 {
 pub struct HookPolicy {
     #[serde(default)]
     pub enabled: bool,
-    /// `"deny"` or `"warn"`.
+    /// `"deny"`, `"ask"`, or `"warn"`.
     #[serde(default = "default_action_deny")]
     pub action: String,
     #[serde(default)]
@@ -505,6 +505,11 @@ impl PracticeStore {
                     ),
                 });
             }
+            let effective_plugin = if hcfg.plugin_name.is_empty() {
+                "rmuxai-practice"
+            } else {
+                hcfg.plugin_name.as_str()
+            };
             for legacy in &hcfg.replaces_plugins {
                 if !is_safe_ident(legacy) {
                     issues.push(CheckIssue {
@@ -512,6 +517,14 @@ impl PracticeStore {
                         path: "practice.toml".into(),
                         message: format!(
                             "invalid harnesses.{hname}.replaces_plugins entry {legacy:?}: expected safe identifier"
+                        ),
+                    });
+                } else if hname == "agy" && legacy.eq_ignore_ascii_case(effective_plugin) {
+                    issues.push(CheckIssue {
+                        severity: IssueSeverity::Error,
+                        path: "practice.toml".into(),
+                        message: format!(
+                            "harnesses.agy.replaces_plugins entry {legacy:?} conflicts with managed plugin_name {effective_plugin:?}"
                         ),
                     });
                 }
@@ -618,7 +631,13 @@ impl PracticeStore {
                 }
             }
         }
+        let rules_by_id: BTreeMap<&str, &RuleDoc> =
+            self.rules.iter().map(|r| (r.id.as_str(), r)).collect();
         for rule in &self.rules {
+            let rule_is_repo_only = rule
+                .scopes
+                .iter()
+                .all(|s| matches!(s, RuleScope::Repo(_) | RuleScope::Place(_)));
             for target in &rule.overrides {
                 if target == &rule.id {
                     issues.push(CheckIssue {
@@ -626,7 +645,22 @@ impl PracticeStore {
                         path: rule.rel_path.clone(),
                         message: format!("rule {:?} cannot override itself", rule.id),
                     });
-                } else if !rule_ids.contains(target) {
+                } else if let Some(target_rule) = rules_by_id.get(target.as_str()) {
+                    let target_is_global_or_host = target_rule
+                        .scopes
+                        .iter()
+                        .any(|s| matches!(s, RuleScope::Global | RuleScope::Host(_)));
+                    if rule_is_repo_only && target_is_global_or_host {
+                        issues.push(CheckIssue {
+                            severity: IssueSeverity::Warning,
+                            path: rule.rel_path.clone(),
+                            message: format!(
+                                "repo/place rule {:?} declares overrides: [{target:?}], which cannot suppress global/host rule {target:?} in global harness files",
+                                rule.id
+                            ),
+                        });
+                    }
+                } else {
                     issues.push(CheckIssue {
                         severity: IssueSeverity::Error,
                         path: rule.rel_path.clone(),
@@ -818,6 +852,9 @@ impl PracticeStore {
                     let overlay = crate::render::render_repo_overlay_for_identity(
                         self, host, harness, &fake_id, None,
                     );
+                    if overlay.byte_len == 0 {
+                        continue;
+                    }
                     let total = rendered.byte_len + overlay.byte_len;
                     if total > max_bytes {
                         issues.push(CheckIssue {
@@ -953,7 +990,12 @@ pub fn check_repo(repo_dir: &Path, max_agents_md_bytes: usize) -> Vec<CheckIssue
         }
     }
 
-    let agy_skills = skill_dir_names(&repo_dir.join(".agents/skills"));
+    let mut agy_skills = skill_dir_names(&repo_dir.join(".agents/skills"));
+    agy_skills.extend(skill_dir_names(
+        &repo_dir
+            .join(crate::materialize::AGY_REPO_PLUGIN_REL)
+            .join("skills"),
+    ));
     let claude_skills = skill_dir_names(&repo_dir.join(".claude/skills"));
     for name in agy_skills.difference(&claude_skills) {
         issues.push(CheckIssue {

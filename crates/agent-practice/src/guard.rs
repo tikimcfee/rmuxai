@@ -29,24 +29,40 @@ pub const KNOWN_POLICY_IDS: &[&str] = &["stop-by-pid", "no-bare-pip-venv"];
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuardHit {
     pub policy_id: String,
-    /// `"deny"` or `"warn"`.
+    /// `"deny"`, `"ask"`, or `"warn"`.
     pub action: String,
     pub matched: String,
     pub reason: String,
 }
 
+/// Action severity produced by [`evaluate_pre_tool_use_decision`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardAction {
+    Deny,
+    Ask,
+    Warn,
+}
+
+/// Structured PreToolUse guardrail decision.
+///
+/// Only `GuardAction::Deny` may preempt downstream confinement checks; `Warn`
+/// never emits an explicit allow permission decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardDecision {
+    pub action: GuardAction,
+    pub output: Option<Vec<u8>>,
+    pub reason: String,
+}
+
 /// Evaluates a raw `PreToolUse` stdin payload for `harness` (`"claude"` or
 /// `"agy"`) against the active practice snapshot's `hooks/policies.toml` in
-/// `data_dir`.
-///
-/// Fast-paths non-shell tools BEFORE touching disk. Returns `Some(json_bytes)`
-/// when an enabled `"deny"` policy matches, or `None` when allowed (or when no
-/// practice snapshot is active).
-pub fn evaluate_pre_tool_use_payload(
+/// `data_dir`, returning the full [`GuardDecision`] so callers can enforce
+/// confinement before any `ask`/`warn` output.
+pub fn evaluate_pre_tool_use_decision(
     data_dir: impl AsRef<Path>,
     harness: &str,
     payload: &[u8],
-) -> Option<Vec<u8>> {
+) -> Option<GuardDecision> {
     let cmd = extract_shell_command(harness, payload)?;
     let policies = match load_active_hooks(data_dir) {
         Ok(Some(p)) => p,
@@ -56,7 +72,33 @@ pub fn evaluate_pre_tool_use_payload(
             return None;
         }
     };
-    evaluate_shell_command_output(&policies, harness, &cmd)
+    evaluate_shell_command_decision(&policies, harness, &cmd)
+}
+
+/// Evaluates a raw `PreToolUse` stdin payload against an explicit [`HookPoliciesFile`].
+pub fn evaluate_pre_tool_use_decision_with_policies(
+    policies: &HookPoliciesFile,
+    harness: &str,
+    payload: &[u8],
+) -> Option<GuardDecision> {
+    let cmd = extract_shell_command(harness, payload)?;
+    evaluate_shell_command_decision(policies, harness, &cmd)
+}
+
+/// Evaluates a raw `PreToolUse` stdin payload for `harness` (`"claude"` or
+/// `"agy"`) against the active practice snapshot's `hooks/policies.toml` in
+/// `data_dir`.
+///
+/// Fast-paths non-shell tools BEFORE touching disk. Returns `Some(json_bytes)`
+/// when an enabled policy emits structured stdout JSON (`deny`, `ask`, or
+/// Claude `warn`), or `None` when allowed (or when no practice snapshot is
+/// active).
+pub fn evaluate_pre_tool_use_payload(
+    data_dir: impl AsRef<Path>,
+    harness: &str,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    evaluate_pre_tool_use_decision(data_dir, harness, payload).and_then(|d| d.output)
 }
 
 /// Evaluates a raw `PreToolUse` stdin payload against an explicit [`HookPoliciesFile`].
@@ -65,30 +107,50 @@ pub fn evaluate_pre_tool_use_with_policies(
     harness: &str,
     payload: &[u8],
 ) -> Option<Vec<u8>> {
-    let cmd = extract_shell_command(harness, payload)?;
-    evaluate_shell_command_output(policies, harness, &cmd)
+    evaluate_pre_tool_use_decision_with_policies(policies, harness, payload).and_then(|d| d.output)
 }
 
-fn evaluate_shell_command_output(
+fn evaluate_shell_command_decision(
     policies: &HookPoliciesFile,
     harness: &str,
     cmd: &str,
-) -> Option<Vec<u8>> {
+) -> Option<GuardDecision> {
     let hit = evaluate_command(policies, harness, cmd)?;
     let full_reason = format!("{} (matched: {})", hit.reason.trim(), hit.matched);
     match hit.action.as_str() {
-        "deny" => Some(match harness {
-            "agy" => agy_deny_output(&full_reason),
-            _ => claude_deny_output(&full_reason),
+        "deny" => Some(GuardDecision {
+            action: GuardAction::Deny,
+            output: Some(match harness {
+                "agy" => agy_deny_output(&full_reason),
+                _ => claude_deny_output(&full_reason),
+            }),
+            reason: full_reason,
         }),
-        "ask" => Some(match harness {
-            "agy" => agy_ask_output(&full_reason),
-            _ => claude_ask_output(&full_reason),
+        "ask" => Some(GuardDecision {
+            action: GuardAction::Ask,
+            output: Some(match harness {
+                "agy" => agy_ask_output(&full_reason),
+                _ => claude_ask_output(&full_reason),
+            }),
+            reason: full_reason,
         }),
-        "warn" => Some(match harness {
-            "agy" => agy_warn_output(&full_reason),
-            _ => claude_warn_output(&full_reason),
-        }),
+        "warn" => {
+            let output = match harness {
+                // `agy` has no non-approving PreToolUse warn JSON (every valid
+                // decision is allow/deny/ask/force_ask). Never auto-approve:
+                // emit a stderr warning and leave the tool decision untouched.
+                "agy" => {
+                    eprintln!("rmuxai-practice warning: {full_reason}");
+                    None
+                }
+                _ => Some(claude_warn_output(&full_reason)),
+            };
+            Some(GuardDecision {
+                action: GuardAction::Warn,
+                output,
+                reason: full_reason,
+            })
+        }
         _ => None,
     }
 }
@@ -226,26 +288,17 @@ pub fn agy_ask_output(reason: &str) -> Vec<u8> {
     serde_json::to_vec(&out).unwrap_or_default()
 }
 
-/// Claude Code `PreToolUse` warn JSON (allows execution while surfacing a
-/// warning to both the user and model context).
+/// Claude Code `PreToolUse` warn JSON: surfaces the warning to user and model
+/// without setting `permissionDecision`, so it never auto-approves the command
+/// or bypasses Claude's own permission prompt.
 pub fn claude_warn_output(reason: &str) -> Vec<u8> {
     let warning = format!("warning: {reason}");
     let mut inner = BTreeMap::new();
     inner.insert("hookEventName", "PreToolUse");
-    inner.insert("permissionDecision", "allow");
     inner.insert("additionalContext", warning.as_str());
     let out = json!({
         "systemMessage": warning,
         "hookSpecificOutput": inner,
-    });
-    serde_json::to_vec(&out).unwrap_or_default()
-}
-
-/// `agy` `PreToolUse` warn JSON (allows execution with a warning reason).
-pub fn agy_warn_output(reason: &str) -> Vec<u8> {
-    let out = json!({
-        "decision": "allow",
-        "reason": format!("warning: {reason}"),
     });
     serde_json::to_vec(&out).unwrap_or_default()
 }

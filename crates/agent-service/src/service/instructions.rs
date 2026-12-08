@@ -1270,7 +1270,7 @@ impl AgentService {
                 let has_practice_rules = !rendered.rule_ids.is_empty();
                 let eff_ver = resolved.effective_ver;
                 let eff_sha = &resolved.effective_sha;
-                let (banner, mut inline) = match &resolved.applied_state {
+                let (mut banner, mut inline) = match &resolved.applied_state {
                     agent_practice::materialize::HarnessAppliedState::MatchesActive => (
                         format!(
                             "Practice snapshot: {} v{} ({}).",
@@ -1342,12 +1342,15 @@ impl AgentService {
                         (banner, inline)
                     }
                 };
-                // Always deliver matching repo- and place-scoped rules for `cwd`
-                // (resolved worktree-safely via git common-dir/remote) whenever
-                // they are not already materialized on disk at the active version
-                // (e.g. fresh worktrees or repos without `apply --repo`).
+                // Always deliver matching repo- and place-scoped rules (and
+                // scoped skill pointers) for `cwd` (resolved worktree-safely
+                // via git common-dir/remote) when not materialized on disk.
+                // On `ManagedOlder`, warn in the banner rather than inlining a
+                // second conflicting copy while the harness still loads the
+                // older disk overlay.
                 if !cwd.is_empty() {
                     let cwd_path = std::path::Path::new(cwd);
+                    let repo_id = agent_practice::repo_id::resolve_repo_identity(cwd_path);
                     let overlay = agent_practice::render::render_repo_overlay(
                         &active.store,
                         &self.cfg.host,
@@ -1355,20 +1358,63 @@ impl AgentService {
                         cwd_path,
                         Some(&active.meta),
                     );
-                    if !overlay.rule_ids.is_empty()
-                        && !agent_practice::materialize::is_repo_overlay_applied_at(
+                    let repo_skills: Vec<_> = repo_id
+                        .as_ref()
+                        .map(|id| {
+                            active
+                                .store
+                                .skills
+                                .iter()
+                                .filter(|sk| {
+                                    !sk.matches_host(&self.cfg.host)
+                                        && sk.matches_repo(id, &active.store.manifest)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !overlay.rule_ids.is_empty() || !repo_skills.is_empty() {
+                        match agent_practice::materialize::inspect_repo_overlay_applied(
                             backend_name,
                             active,
                             cwd_path,
-                        )
-                    {
-                        if !inline.is_empty() && !inline.ends_with('\n') {
-                            inline.push('\n');
+                        ) {
+                            agent_practice::materialize::RepoOverlayAppliedState::MatchesActive => {
+                            }
+                            agent_practice::materialize::RepoOverlayAppliedState::ManagedOlder {
+                                practice_ver,
+                                ..
+                            } => {
+                                banner.push_str(&format!(
+                                    " Repo overlay on disk is v{practice_ver}; run `{bin} practice apply --repo {cwd} --apply`."
+                                ));
+                            }
+                            agent_practice::materialize::RepoOverlayAppliedState::NotApplied => {
+                                if !overlay.rule_ids.is_empty() {
+                                    if !inline.is_empty() && !inline.ends_with('\n') {
+                                        inline.push('\n');
+                                    }
+                                    if !inline.is_empty() {
+                                        inline.push('\n');
+                                    }
+                                    inline.push_str(&overlay.markdown);
+                                }
+                                if !repo_skills.is_empty() && backend_name != "aider" {
+                                    if !inline.is_empty() && !inline.ends_with('\n') {
+                                        inline.push('\n');
+                                    }
+                                    inline.push_str("\n## Repository Skills\n");
+                                    for sk in repo_skills {
+                                        let skill_path = active.snapshot_dir.join(&sk.rel_path);
+                                        inline.push_str(&format!(
+                                            "- `{}` ({}): {}\n",
+                                            sk.name,
+                                            skill_path.display(),
+                                            sk.description
+                                        ));
+                                    }
+                                }
+                            }
                         }
-                        if !inline.is_empty() {
-                            inline.push('\n');
-                        }
-                        inline.push_str(&overlay.markdown);
                     }
                 }
                 let role_md =

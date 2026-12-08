@@ -791,6 +791,44 @@ repos = ["alpha-core", "beta-ui"]
         String::from_utf8_lossy(&st_out.stdout)
     );
 
+    // C2: check_repo recognizes agy's repo plugin skills alongside .claude/skills (zero false warnings).
+    let repo_issues = check_repo(&wt, 20_000);
+    assert!(
+        !repo_issues
+            .iter()
+            .any(|i| i.message.contains("stack-skill")),
+        "check_repo must not warn about scoped skill materialized by apply --repo: {repo_issues:?}"
+    );
+
+    // S6: An unmanaged global skill shadowing a repo-scoped skill is blocked without --adopt-existing
+    // and backed up + removed with --adopt-existing.
+    write(
+        &home,
+        ".claude/skills/stack-skill/SKILL.md",
+        "# stale global copy\n",
+    );
+    let mut s6_opts = opts.clone();
+    s6_opts.repo_dir = None;
+    s6_opts.adopt_existing = false;
+    let s6_blocked = plan_apply(&active, &data, &s6_opts).unwrap();
+    assert!(
+        s6_blocked
+            .actions
+            .iter()
+            .any(|a| matches!(a, PlanAction::Blocked { path, reason } if path.contains("stack-skill") && reason.contains("shadows"))),
+        "expected unmanaged global shadow skill block: {:?}",
+        s6_blocked.actions
+    );
+    s6_opts.adopt_existing = true;
+    let s6_applied = execute_apply(&active, &data, &s6_opts).unwrap();
+    assert!(!home.join(".claude/skills/stack-skill").exists());
+    assert!(
+        s6_applied
+            .backups
+            .iter()
+            .any(|b| b.original.contains("stack-skill"))
+    );
+
     // Multi-scope dedup: on host `edge`, `repo-alpha` is already in always_on,
     // so `render_repo_overlay` must NOT duplicate it.
     let edge_always = render_always_on(&active.store, "edge", "claude", Some(&active.meta));
@@ -841,25 +879,38 @@ fn guard_warn_and_ask_emit_structured_outputs_and_deny_wins() {
         },
     );
 
-    // Warn on Claude emits allow + systemMessage + additionalContext.
+    // Warn on Claude emits systemMessage + additionalContext WITHOUT permissionDecision
+    // (C1: never auto-approves the command or chained commands).
     let claude_pip = br#"{"tool_name":"Bash","tool_input":{"command":"pip install requests"}}"#;
     let out = evaluate_pre_tool_use_with_policies(&policies, "claude", claude_pip).unwrap();
     let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "allow");
+    assert!(
+        v["hookSpecificOutput"].get("permissionDecision").is_none(),
+        "warn must not set permissionDecision=allow: {v}"
+    );
     assert!(
         v["systemMessage"]
             .as_str()
             .unwrap()
             .contains("Use uv instead of bare pip.")
     );
+    assert!(
+        v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("Use uv instead of bare pip.")
+    );
 
-    // Warn on agy emits decision=allow + warning reason.
+    // Warn on agy never emits an approving decision JSON (returns output=None, action=Warn).
     let agy_pip =
         br#"{"toolCall":{"name":"run_command","args":{"CommandLine":"\"pip install requests\""}}}"#;
-    let out = evaluate_pre_tool_use_with_policies(&policies, "agy", agy_pip).unwrap();
-    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(v["decision"], "allow");
-    assert!(v["reason"].as_str().unwrap().starts_with("warning:"));
+    let dec = agent_practice::guard::evaluate_pre_tool_use_decision_with_policies(
+        &policies, "agy", agy_pip,
+    )
+    .unwrap();
+    assert_eq!(dec.action, agent_practice::guard::GuardAction::Warn);
+    assert!(dec.output.is_none(), "agy warn must not emit allow JSON");
+    assert!(evaluate_pre_tool_use_with_policies(&policies, "agy", agy_pip).is_none());
 
     // Deny still beats warn when both match in the same command.
     let both =

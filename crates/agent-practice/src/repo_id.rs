@@ -1,8 +1,8 @@
 //! Worktree-safe repository identity resolution for repo- and place-scoped
 //! practice rules and skills.
 //!
-//! Resolves a checkout or linked git worktree (e.g. `rmuxai-wt-stage3` or
-//! `glyph3d-rs-t152`) back to its canonical repository name using `.git`
+//! Resolves a checkout or linked git worktree (e.g. `repo-wt-1` or
+//! `project-branch`) back to its canonical repository name using `.git`
 //! metadata directly on the filesystem (zero subprocesses):
 //! 1. `[remote "origin"]` URL slug from `<git-common-dir>/config` (if present),
 //! 2. parent directory name of `<git-common-dir>` (the main worktree folder,
@@ -87,6 +87,19 @@ pub fn resolve_repo_identity(dir: &Path) -> Option<RepoIdentity> {
         return None;
     }
     let start = if dir.is_file() { dir.parent()? } else { dir };
+    if !start.exists() {
+        let name = start.file_name()?.to_str()?.to_string();
+        if name.is_empty() {
+            return None;
+        }
+        return Some(RepoIdentity {
+            repo_root: start.to_path_buf(),
+            git_common_dir: None,
+            origin_slug: None,
+            canonical_name: name.clone(),
+            candidates: vec![name],
+        });
+    }
     let canon_start = fs::canonicalize(start).unwrap_or_else(|_| start.to_path_buf());
 
     if let Some((repo_root, common_dir)) = find_git_root_and_common_dir(&canon_start) {
@@ -146,7 +159,7 @@ fn find_git_root_and_common_dir(start: &Path) -> Option<(PathBuf, PathBuf)> {
     let mut cur = Some(start);
     while let Some(dir) = cur {
         let dot_git = dir.join(".git");
-        let Ok(meta) = fs::symlink_metadata(&dot_git) else {
+        let Ok(meta) = fs::metadata(&dot_git) else {
             cur = dir.parent();
             continue;
         };
@@ -212,23 +225,38 @@ pub fn parse_origin_url_slug(git_config: &str) -> Option<String> {
         }
         if line.starts_with('[') && line.ends_with(']') {
             let section = line[1..line.len() - 1].trim();
-            in_origin = section == r#"remote "origin""#;
+            in_origin = section.eq_ignore_ascii_case(r#"remote "origin""#);
             continue;
         }
         if in_origin
             && let Some((k, v)) = line.split_once('=')
             && k.trim().eq_ignore_ascii_case("url")
         {
-            return slug_from_remote_url(v.trim());
+            return slug_from_remote_url(clean_git_config_value(v));
         }
     }
     None
 }
 
+fn clean_git_config_value(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('"')
+        && let Some(end) = rest.find('"')
+    {
+        return &rest[..end];
+    }
+    let without_comment = trimmed.split(['#', ';']).next().unwrap_or(trimmed).trim();
+    without_comment.trim_matches('"')
+}
+
 /// Extracts the repository slug from an SSH, HTTPS, or local git remote URL.
 pub fn slug_from_remote_url(url: &str) -> Option<String> {
     let cleaned = url.trim().trim_end_matches('/');
-    let without_git = cleaned.strip_suffix(".git").unwrap_or(cleaned);
+    let without_git = cleaned
+        .strip_suffix("/.git")
+        .or_else(|| cleaned.strip_suffix(".git"))
+        .unwrap_or(cleaned)
+        .trim_end_matches('/');
     let last = without_git.rsplit(['/', ':']).next()?.trim();
     (!last.is_empty()).then(|| last.to_string())
 }

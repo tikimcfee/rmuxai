@@ -646,8 +646,13 @@ repos = ["demo-core"]
     );
     write_file(
         &src,
+        "skills/wire-check/SKILL.md",
+        "---\nname: wire-check\ndescription: Verify wire framing.\nscope: place:wire-stack\n---\n\n# Wire Check\nCheck wire framing.\n",
+    );
+    write_file(
+        &src,
         "INDEX.md",
-        "# Index\n- rules/10-core.md\n- places/wire-stack.md\n",
+        "# Index\n- rules/10-core.md\n- places/wire-stack.md\n- skills/wire-check/SKILL.md\n",
     );
     publish(&src, &data, false).unwrap();
     let active = load_active(&data).unwrap().unwrap();
@@ -727,6 +732,12 @@ repos = ["demo-core"]
         inst1.contains("WORKTREE_OVERLAY_TOKEN"),
         "expected worktree place overlay in briefing, got:\n{inst1}"
     );
+    assert!(
+        inst1.contains("## Repository Skills")
+            && inst1.contains("wire-check")
+            && inst1.contains("SKILL.md"),
+        "expected un-applied worktree briefing to advertise scoped repo skills (C4), got:\n{inst1}"
+    );
 
     // Now apply `--repo` into the linked worktree -> overlay is on disk at active ver/sha
     // for both claude and agy, so a subsequent spawn in `wt` must NOT duplicate it.
@@ -752,5 +763,195 @@ repos = ["demo-core"]
     assert!(
         !inst2.contains("WORKTREE_OVERLAY_TOKEN"),
         "overlay already applied on disk should not duplicate in briefing:\n{inst2}"
+    );
+    assert!(
+        !inst2.contains("## Repository Skills"),
+        "applied repo skills should not duplicate in briefing:\n{inst2}"
+    );
+
+    // C3: publish v2 without re-applying `--repo` -> `wt` still holds a managed v1 overlay
+    // on disk, so spawning in `wt` must emit a stale-overlay banner note instead of
+    // duplicating v2 inline alongside the loaded v1 overlay.
+    write_file(
+        &src,
+        "places/wire-stack.md",
+        "---\nid: place-wire-stack\nscope: place:wire-stack\ntrigger: always\nharnesses: [claude, agy]\npriority: 40\n---\n\n# Wire Stack\nWORKTREE_OVERLAY_V2_TOKEN\n",
+    );
+    publish(&src, &data, false).unwrap();
+    svc.spawn(
+        &Context::background(),
+        SpawnOptions {
+            name: "wt-worker-3".into(),
+            backend: "agy".into(),
+            cwd: wt.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let inst3 = fs::read_to_string(data.join("agents/wt-worker-3/instructions.md")).unwrap();
+    assert!(
+        !inst3.contains("WORKTREE_OVERLAY_V2_TOKEN"),
+        "managed older repo overlay on disk should not inline duplicate v2 overlay (C3):\n{inst3}"
+    );
+    assert!(
+        inst3.contains("Repo overlay on disk is v1") && inst3.contains("practice apply --repo"),
+        "expected stale repo overlay note in briefing (C3), got:\n{inst3}"
+    );
+}
+
+#[test]
+fn practice_warn_and_ask_guards_never_preempt_dream_confinement() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let src = tmp.path().join("store");
+    write_file(
+        &src,
+        "practice.toml",
+        "schema_version = 1\nstore_id = \"confine-guard-test\"\n",
+    );
+    write_file(
+        &src,
+        "rules/10-core.md",
+        "---\nid: 10-core\nscope: global\ntrigger: always\nharnesses: [claude, agy]\npriority: 10\n---\n\n# Core\nRule body.\n",
+    );
+    write_file(
+        &src,
+        "hooks/policies.toml",
+        r#"schema_version = 1
+
+[policies.stop-by-pid]
+action = "deny"
+enabled = true
+harnesses = ["claude", "agy"]
+reason = "Stop processes by PID only."
+
+[policies.no-bare-pip-venv]
+action = "ask"
+enabled = true
+harnesses = ["claude", "agy"]
+reason = "Confirm bare pip/venv usage."
+"#,
+    );
+    write_file(
+        &src,
+        "INDEX.md",
+        "# Index\n- rules/10-core.md\n- stop-by-pid\n- no-bare-pip-venv\n",
+    );
+    publish(&src, &data, false).unwrap();
+
+    let ops = Arc::new(FakeOps::default());
+    let (svc, store) = make_service(&data, ops, Registry::new());
+
+    // Open a dream confining an agy agent.
+    let dream = store
+        .open_dream("hub", &[], |id| format!("dream-{id}"))
+        .unwrap();
+    let dream_agent = Agent {
+        name: dream.agent.clone(),
+        session_name: format!("agent-{}", dream.agent),
+        backend: "agy".into(),
+        created_at: Time::now(),
+        ..Default::default()
+    };
+    store.create_agent(&dream_agent).unwrap();
+
+    // `ask` policy matches `pip install foo`, but dream confinement MUST win with `deny`.
+    let ask_payload =
+        br#"{"toolCall":{"name":"run_command","args":{"CommandLine":"\"pip install foo\""}}}"#;
+    let (out, res) = svc.handle_hook(&dream.agent, "", "PreToolUse", ask_payload);
+    assert!(res.is_ok());
+    let v: serde_json::Value =
+        serde_json::from_slice(&out.expect("confined deny for ask match")).unwrap();
+    assert_eq!(
+        v["decision"], "deny",
+        "ask must not preempt confinement: {v}"
+    );
+    assert!(
+        v["reason"].as_str().unwrap_or("").contains("dream"),
+        "expected dream confinement reason, got: {v}"
+    );
+
+    // `deny` policy matches `pkill -f worker` and denies first.
+    let deny_payload =
+        br#"{"toolCall":{"name":"run_command","args":{"CommandLine":"\"pkill -f worker\""}}}"#;
+    let (out, res) = svc.handle_hook(&dream.agent, "", "PreToolUse", deny_payload);
+    assert!(res.is_ok());
+    let v: serde_json::Value = serde_json::from_slice(&out.expect("stop-by-pid deny")).unwrap();
+    assert_eq!(v["decision"], "deny");
+    assert!(
+        v["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Stop processes by PID")
+    );
+
+    // Now switch `no-bare-pip-venv` to `warn` and publish v2.
+    write_file(
+        &src,
+        "hooks/policies.toml",
+        r#"schema_version = 1
+
+[policies.stop-by-pid]
+action = "deny"
+enabled = true
+harnesses = ["claude", "agy"]
+reason = "Stop processes by PID only."
+
+[policies.no-bare-pip-venv]
+action = "warn"
+enabled = true
+harnesses = ["claude", "agy"]
+reason = "Prefer uv venv over python -m venv."
+"#,
+    );
+    publish(&src, &data, false).unwrap();
+
+    // `warn` policy matches `python3 -m venv .venv`, and dream confinement MUST still deny.
+    let warn_payload =
+        br#"{"toolCall":{"name":"run_command","args":{"CommandLine":"\"python3 -m venv .venv\""}}}"#;
+    let (out, res) = svc.handle_hook(&dream.agent, "", "PreToolUse", warn_payload);
+    assert!(res.is_ok());
+    let v: serde_json::Value =
+        serde_json::from_slice(&out.expect("confined deny for warn match")).unwrap();
+    assert_eq!(
+        v["decision"], "deny",
+        "warn must not preempt confinement: {v}"
+    );
+    assert!(
+        v["reason"].as_str().unwrap_or("").contains("dream"),
+        "expected dream confinement reason, got: {v}"
+    );
+
+    // Unconfined agy agent with `warn` match returns None (never emits `"decision": "allow"`).
+    let free_agent = Agent {
+        name: "free-agy".into(),
+        session_name: "agent-free-agy".into(),
+        backend: "agy".into(),
+        created_at: Time::now(),
+        ..Default::default()
+    };
+    store.create_agent(&free_agent).unwrap();
+    let (out, res) = svc.handle_hook("free-agy", "", "PreToolUse", warn_payload);
+    assert!(res.is_ok());
+    assert!(
+        out.is_none(),
+        "agy warn must not emit explicit allow decision, got: {:?}",
+        out.map(|b| String::from_utf8_lossy(&b).into_owned())
+    );
+
+    // Interactive Claude with `warn` match emits advisory message with NO permissionDecision.
+    let claude_warn = br#"{"hook_event_name":"PreToolUse","session_id":"s-warn","tool_name":"Bash","tool_input":{"command":"python3 -m venv .venv"}}"#;
+    let (out, res) = svc.handle_claude_hook(&HookSession::default(), claude_warn, Time::now());
+    assert!(res.is_ok());
+    let v: serde_json::Value = serde_json::from_slice(&out.expect("claude advisory warn")).unwrap();
+    assert!(
+        v["hookSpecificOutput"].get("permissionDecision").is_none(),
+        "claude warn must not emit permissionDecision: {v}"
+    );
+    assert!(
+        v["systemMessage"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Prefer uv venv")
     );
 }

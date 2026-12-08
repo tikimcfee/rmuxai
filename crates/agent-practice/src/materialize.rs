@@ -24,8 +24,8 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
 use crate::render::{
-    AGY_REPO_PLUGIN_NAME, agy_plugin_name, render_agy_hooks_json, render_agy_plugin_json,
-    render_agy_repo_plugin_json, render_always_on, render_repo_overlay_for_identity,
+    agy_plugin_name, render_agy_hooks_json, render_agy_plugin_json, render_agy_repo_plugin_json,
+    render_always_on, render_repo_overlay_for_identity,
 };
 use crate::repo_id::resolve_repo_identity;
 use crate::snapshot::{ActivePractice, write_file_atomic};
@@ -325,11 +325,28 @@ pub fn is_harness_applied_at(
     )
 }
 
-/// Reports whether `harness` already has an up-to-date managed repo/place
-/// overlay file materialized inside `repo_dir` matching `active`.
-pub fn is_repo_overlay_applied_at(harness: &str, active: &ActivePractice, repo_dir: &Path) -> bool {
+/// Verified repo/place overlay materialization state on disk for `harness` in a
+/// repository or worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepoOverlayAppliedState {
+    MatchesActive,
+    ManagedOlder {
+        practice_ver: u64,
+        short_sha: String,
+    },
+    NotApplied,
+}
+
+/// Inspects `<repo>/.claude/rules/99-rmuxai-practice.md` (`claude`) or
+/// `<repo>/.agents/plugins/rmuxai-practice-repo/rules/AGENTS.md` (`agy`)
+/// against `active`.
+pub fn inspect_repo_overlay_applied(
+    harness: &str,
+    active: &ActivePractice,
+    repo_dir: &Path,
+) -> RepoOverlayAppliedState {
     let Some(repo_id) = resolve_repo_identity(repo_dir) else {
-        return false;
+        return RepoOverlayAppliedState::NotApplied;
     };
     let overlay_path = match harness {
         "claude" => repo_id.repo_root.join(CLAUDE_REPO_OVERLAY_REL),
@@ -338,20 +355,37 @@ pub fn is_repo_overlay_applied_at(harness: &str, active: &ActivePractice, repo_d
             .join(AGY_REPO_PLUGIN_REL)
             .join("rules")
             .join("AGENTS.md"),
-        _ => return false,
+        _ => return RepoOverlayAppliedState::NotApplied,
     };
     let Ok(text) = fs::read_to_string(&overlay_path) else {
-        return false;
+        return RepoOverlayAppliedState::NotApplied;
     };
     let Some(first_line) = text.lines().next() else {
-        return false;
+        return RepoOverlayAppliedState::NotApplied;
     };
     let Some((disk_store, disk_ver, disk_sha)) = parse_managed_header(first_line) else {
-        return false;
+        return RepoOverlayAppliedState::NotApplied;
     };
-    disk_store == active.meta.store_id
-        && disk_ver == active.meta.practice_ver
-        && disk_sha == active.meta.short_sha()
+    if disk_store != active.meta.store_id {
+        return RepoOverlayAppliedState::NotApplied;
+    }
+    if disk_ver == active.meta.practice_ver && disk_sha == active.meta.short_sha() {
+        RepoOverlayAppliedState::MatchesActive
+    } else {
+        RepoOverlayAppliedState::ManagedOlder {
+            practice_ver: disk_ver,
+            short_sha: disk_sha,
+        }
+    }
+}
+
+/// Reports whether `harness` already has an up-to-date managed repo/place
+/// overlay file materialized inside `repo_dir` matching `active`.
+pub fn is_repo_overlay_applied_at(harness: &str, active: &ActivePractice, repo_dir: &Path) -> bool {
+    matches!(
+        inspect_repo_overlay_applied(harness, active, repo_dir),
+        RepoOverlayAppliedState::MatchesActive
+    )
 }
 
 fn parse_managed_header(line: &str) -> Option<(String, u64, String)> {
@@ -733,22 +767,43 @@ fn plan_claude(
     );
 
     // Globally/host-scoped store skills -> symlink `<claude_dir>/skills/<name>`.
-    // Repo- and place-scoped skills are materialized via `apply --repo`.
+    // Repo- and place-scoped skills are materialized via `apply --repo`; if an
+    // unmanaged global copy with the same name exists in `<claude_dir>/skills/`,
+    // flag it (or back up and remove on `--adopt-existing`) so stale global
+    // copies never shadow or contradict repo-scoped skills.
     for skill in &active.store.skills {
-        if !skill.matches_host(&opts.host) {
-            continue;
-        }
         if !is_safe_ident(&skill.dir_name) || skill.dir_name.eq_ignore_ascii_case("agent") {
             bail!(
                 "refusing unsafe or reserved skill name {:?}",
                 skill.dir_name
             );
         }
+        let dst = claude_dir.join("skills").join(&skill.dir_name);
+        if !skill.matches_host(&opts.host) {
+            let dst_str = dst.to_string_lossy().into_owned();
+            if !prev.managed_symlinks.contains(&dst_str) && fs::symlink_metadata(&dst).is_ok() {
+                if opts.adopt_existing || opts.force {
+                    actions.push(PlanAction::RemoveDir {
+                        path: dst_str,
+                        harness: "claude".into(),
+                        backup_existing: true,
+                    });
+                } else {
+                    actions.push(PlanAction::Blocked {
+                        path: dst_str,
+                        reason: format!(
+                            "unmanaged global skill {:?} shadows repo/place-scoped store skill (pass --adopt-existing to back up and remove it)",
+                            skill.dir_name
+                        ),
+                    });
+                }
+            }
+            continue;
+        }
         let src = active
             .snapshot_dir
             .join(&active.store.manifest.defaults.skills_dir)
             .join(&skill.dir_name);
-        let dst = claude_dir.join("skills").join(&skill.dir_name);
         plan_managed_symlink(
             &src,
             &dst,
@@ -892,7 +947,7 @@ fn plan_agy(
         let managed_name = agy_plugin_name(&active.store);
         let plugins_root = opts.home.join(".gemini").join("config").join("plugins");
         for legacy in &agy_cfg.replaces_plugins {
-            if !is_safe_ident(legacy) || legacy == managed_name {
+            if !is_safe_ident(legacy) || legacy.eq_ignore_ascii_case(managed_name) {
                 continue;
             }
             let legacy_dir = plugins_root.join(legacy);
@@ -1338,7 +1393,6 @@ fn plan_repo_overlays(
         }
     }
 
-    let _ = AGY_REPO_PLUGIN_NAME;
     Ok(())
 }
 
@@ -1351,7 +1405,9 @@ fn plan_repo_skill_bridges(
     prev: &AppliedManifest,
     actions: &mut Vec<PlanAction>,
 ) -> Result<()> {
-    let canon_repo = fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
+    let canon_repo = resolve_repo_identity(repo_dir)
+        .map(|id| id.repo_root)
+        .unwrap_or_else(|| fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf()));
     let canon_repo_str = canon_repo.to_string_lossy().into_owned();
     let agy_dir = canon_repo.join(".agents/skills");
     let claude_dir = canon_repo.join(".claude/skills");
