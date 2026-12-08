@@ -3056,11 +3056,15 @@ entry point over the same `serve_mux_with` server function.
       saturated.
     - `repaint` **never replies `busy`**: the mux coalesces repaints per handle
       (at most one in flight and one pending; joiners share the pending
-      repaint's reply and take the max `history_rows`), exempts repaints from
-      `MAX_ASYNC_REQS`, and on a serving-host `busy` reply keeps the repaint
-      pending and retries on the next `OP_SCREEN` completion or frame for that
-      host (event-driven, no timers; canceled immediately with `unavailable` if
-      the handle leaves live).
+      repaint's reply and take the max `history_rows`, capped at
+      `MAX_ASYNC_REQS` joined requests per handle with `bad_request` past the
+      cap), exempts repaints from `MAX_ASYNC_REQS`, and on a serving-host `busy`
+      reply keeps the repaint pending and retries on the next `OP_SCREEN`
+      completion or frame for that host (event-driven, no timers; canceled
+      immediately with `unavailable` if the handle leaves live). A `screen_next`
+      pull that hits the serving host's `OP_SCREEN` `busy` cap similarly stays
+      live with no `EVENT link` change and re-pulls on the next completion for
+      that host.
     - Structured remote codes (`alt_screen`, `unsupported`, `bad_request`,
       `refused`, `owned`, `not_owner`, `no_lease`, `too_large`, `busy`) are
       classified by downcast (`WireError` / `RemoteError`) and fixed-position

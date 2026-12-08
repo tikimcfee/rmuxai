@@ -1178,6 +1178,11 @@ struct ServerState {
     in_flight: usize,
     /// `screen` requests in flight, which `in_flight` doesn't count.
     screen_in_flight: usize,
+    /// Configurable cap for `screen_in_flight` (defaults to [`MAX_SCREEN_IN_FLIGHT`];
+    /// lowered only by test seams).
+    screen_in_flight_cap: usize,
+    /// Count of `OP_SCREEN` requests rejected with `busy` (test seam).
+    screen_busy_rejects: usize,
     /// `input` requests in flight, which neither count.
     input_in_flight: usize,
     /// `index` searches in flight, which none of the others count.
@@ -1189,7 +1194,7 @@ impl ServerState {
     /// The count `op` is held to, and its most.
     fn budget(&mut self, op: &str) -> (&mut usize, usize) {
         match op {
-            OP_SCREEN => (&mut self.screen_in_flight, MAX_SCREEN_IN_FLIGHT),
+            OP_SCREEN => (&mut self.screen_in_flight, self.screen_in_flight_cap),
             OP_INPUT => (&mut self.input_in_flight, MAX_INPUT_IN_FLIGHT),
             OP_INDEX => (&mut self.index_in_flight, MAX_INDEX_IN_FLIGHT),
             _ => (&mut self.in_flight, MAX_IN_FLIGHT),
@@ -1278,6 +1283,34 @@ pub struct RpcServer {
 }
 
 impl RpcServer {
+    /// Overrides the `OP_SCREEN` in-flight cap (test seam for saturating a
+    /// serving host without spawning 64 streams).
+    #[doc(hidden)]
+    pub fn set_screen_in_flight_cap(&self, max: usize) {
+        let (lock, _) = &*self.state;
+        lock.lock().unwrap().screen_in_flight_cap = max;
+    }
+
+    /// Waits until at least `min_count` `OP_SCREEN` requests have been rejected
+    /// with `busy`, returning the observed count (test seam).
+    #[doc(hidden)]
+    pub fn wait_screen_busy(&self, min_count: usize, timeout: Duration) -> usize {
+        let (lock, cvar) = &*self.state;
+        let deadline = Instant::now() + timeout;
+        let mut st = lock.lock().unwrap();
+        while st.screen_busy_rejects < min_count {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next, res) = cvar.wait_timeout(st, rem).unwrap();
+            st = next;
+            if res.timed_out() {
+                break;
+            }
+        }
+        st.screen_busy_rejects
+    }
+
     pub fn stop(&self) {
         self.once.call_once(|| {
             {
@@ -1337,6 +1370,8 @@ pub fn serve_rpc<S: AsRef<str>>(
             stopped: false,
             in_flight: 0,
             screen_in_flight: 0,
+            screen_in_flight_cap: MAX_SCREEN_IN_FLIGHT,
+            screen_busy_rejects: 0,
             input_in_flight: 0,
             index_in_flight: 0,
             active_workers: 0,
@@ -1392,11 +1427,15 @@ pub fn serve_rpc<S: AsRef<str>>(
                 return;
             }
             {
-                let (lock, _) = &*state_cl;
+                let (lock, cvar) = &*state_cl;
                 let mut st = lock.lock().unwrap();
                 let stopped = st.stopped;
                 let (count, max) = st.budget(op);
                 if *count >= max {
+                    if op == OP_SCREEN {
+                        st.screen_busy_rejects += 1;
+                        cvar.notify_all();
+                    }
                     drop(st);
                     let what = match op {
                         OP_SCREEN => "screen ",

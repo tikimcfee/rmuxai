@@ -7728,3 +7728,80 @@ fn mux_repaint_during_terminal_exit_preserves_final_output_and_ended() {
     drop(_rpc);
     r.handler_a.stop();
 }
+
+/// Regression test for review finding F1: when a serving host is at its
+/// `OP_SCREEN` in-flight cap (`busy: N screen requests already in flight`),
+/// a `screen_next` pull that gets `busy` keeps the handle live (no `EVENT link`
+/// change and no `lost`) and resumes delivering frames once a host screen
+/// completion frees a slot.
+#[test]
+fn mux_pull_busy_keeps_handle_live_and_resumes_frames() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(busd) = installed_busd() else {
+        eprintln!("skipping: no agent-busd binary (run `cargo build -p agent-busd`)");
+        return;
+    };
+    let _g = testing::require();
+    let r = single_host_rig(&busd, "mpb-agents");
+    let ns = "mpb-wall";
+    let wall_ops = testing::new_test_client(ns);
+    wall_ops.create_session("t1", &HashMap::new()).unwrap();
+    wall_ops.create_session("t2", &HashMap::new()).unwrap();
+
+    let cfg = write_viewer_config(r.dir_v.path(), "viewer", "mpb-agents");
+    let sock = r.dir_v.path().join("mpb.sock");
+    let mut mux = MuxChild::spawn(&cfg, &sock);
+    let mut c = MuxClient::connect(&sock);
+    c.hello();
+
+    let (h1, _, _) = c.subscribe_live(&format!("host-a/{ns}/t1"), "attach");
+    let (h2, _, _) = c.subscribe_live(&format!("host-a/{ns}/t2"), "attach");
+
+    // Silence `h1` into `cat` before lowering the cap so a single short input
+    // produces output cleanly and triggers the next pull right into the cap.
+    c.send(ty::INPUT, h1, b"printf 'pre-%s\\n' ready && exec cat\r");
+    c.expect_output_contains(h1, "pre-ready");
+
+    // Both handles now hold parked `screen_next` pulls (`screen_in_flight == 2`).
+    // Lower the serving host's screen-op cap to 1 so `h1`'s next pull hits the
+    // real `agent-bus` `RpcServer` busy check (`1 >= 1`) while `h2` is parked.
+    let rpc_a = r
+        .rpc_a
+        .as_ref()
+        .expect("rpc_a")
+        .downcast_ref::<agent_bus::RpcServer>()
+        .expect("rpc_a is RpcServer");
+    rpc_a.set_screen_in_flight_cap(1);
+
+    // Trigger one `screen_next` return on `h1` and wait directly on `RpcServer`'s
+    // busy counter BEFORE restoring the cap (no waiting on 20s `SCREEN_POLL`).
+    c.send(ty::INPUT, h1, b"hit-busy-ok\r");
+    assert!(
+        rpc_a.wait_screen_busy(1, TEST_WAIT) >= 1,
+        "h1's re-pull must hit the serving host's OP_SCREEN busy cap"
+    );
+
+    // Restore the cap, write fresh output to `h1`, and complete host-a screen
+    // ops (`list` + a frame on `h2`) to wake `h1`'s parked busy pull without
+    // any timer.
+    rpc_a.set_screen_in_flight_cap(agent_bus::MAX_SCREEN_IN_FLIGHT);
+    c.send(ty::INPUT, h1, b"after-busy-ok\r");
+    let req_ls = c.send_req(json!({"op": "list", "host": "host-a", "ns": ns}));
+    assert_eq!(c.expect_reply(req_ls)["ok"], true);
+    c.send(ty::INPUT, h2, b"printf 'wake-h2-%s\\n' ok\r");
+    c.expect_output_contains(h2, "wake-h2-ok");
+
+    c.expect_output_contains(h1, "after-busy-ok");
+    assert!(
+        !c.buffered.iter().any(|f| {
+            (f.stream == h1 || f.stream == h2)
+                && f.ty == ty::EVENT
+                && serde_json::from_slice::<Value>(&f.payload).is_ok_and(|v| v["ev"] == "link")
+        }),
+        "busy pull must keep handle live with zero EVENT link transitions"
+    );
+
+    drop(c);
+    assert!(mux.stop().success());
+    r.handler_a.stop();
+}
