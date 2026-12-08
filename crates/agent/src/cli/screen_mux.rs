@@ -2455,6 +2455,7 @@ fn serve_mux_conn(
         instance: Some(bridge.instance.clone()),
         generation: Some(1),
         holder: None,
+        conn: None,
     };
     if w.write_frame(&frame::encode_json(ty::WELCOME, 0, &welcome))
         .is_err()

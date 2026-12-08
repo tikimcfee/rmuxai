@@ -385,7 +385,7 @@ fn e2e_attach_demotion_exits_3() {
     // Wait for the transient lease to take effect and g3d to enter raw mode (zero sleeps).
     wait_event(
         &mut watcher,
-        |ev| matches!(ev, Event::Owner { owner: Some(o) } if o.transient),
+        |ev| matches!(ev, Event::Owner { owner: Some(o), .. } if o.transient),
     );
     pty.wait_ready();
 

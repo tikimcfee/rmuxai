@@ -968,6 +968,7 @@ fn serve_view(sock: UnixStream, w: Writer, source: Arc<dyn Source>, typing: Opti
         instance: None,
         generation: None,
         holder: None,
+        conn: None,
     };
     if write_frame(&w, &frame::encode_json(ty::WELCOME, 0, &welcome)).is_err() {
         return;
