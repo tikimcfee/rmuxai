@@ -3048,17 +3048,21 @@ entry point over the same `serve_mux_with` server function.
      adopted atomically under the same `shared.live` + `shared.role` lock as
      publishing the live handle (with `MuxInput` paused until `EVENT link live`
      + `EVENT role` are written) so a racing non-live `release` either wins and
-     triggers an immediate `input_release_with` without emitting `role own` or
-     queues cleanly after `role own` — it emits `EVENT link live` followed
-     atomically by `EVENT role {role: "own"}` (then `REPAINT`); if refused
-     (`no_lease`, `owned`, `unsupported`, or other non-flap error) or if
-     `generation` changed, it drops the token and emits `EVENT role {role:
-     "attach"}` (with `reason: "upgrade"` when `generation` changed), leaving
-     the terminal's size and owner untouched. A transient host flap mid-recall
-     during `HandleActor::try_reopen` keeps the token for the next reopen; an
-     unanswered recall during a live `MuxInputPump::reopen` is treated as
-     refused (drops the token, clears `owner`, emits `EVENT role attach`) so a
-     live handle never leaves `owner = true` unconfirmed.
+     triggers an immediate `input_release_with` without emitting `role own`
+     (closing that input session and opening a fresh `attach` session if the
+     release cannot be confirmed) or queues cleanly after `role own` — it emits
+     `EVENT link live` followed atomically by `EVENT role {role: "own"}` (then
+     `REPAINT`); if refused (`no_lease`, `owned`, `unsupported`, or other
+     non-flap error) or if `generation` changed, it drops the token and emits
+     `EVENT role {role: "attach"}` (with `reason: "upgrade"` when `generation`
+     changed), leaving the terminal's size and owner untouched. A transient host
+     or bus flap mid-recall (`canceled`, `no_bus`, host offline, or local bus
+     down) in either `HandleActor::try_reopen` or `MuxInputPump::reopen` keeps
+     the token for the actor's reconnect path (clearing unconfirmed `owner`); an
+     unanswered recall during a live `MuxInputPump::reopen` while the host and
+     bus remain up drops the token, closes that session and opens a fresh
+     `attach` session so termd cannot retain a lease, and emits `EVENT role
+     attach`.
   2. *Across mux connections* (for example, an `agent bus run` restart drops
      the wall's socket connection): the `take` reply gives `lease` and
      `generation` to the wall, so after redialing `mux.sock` and resubscribing

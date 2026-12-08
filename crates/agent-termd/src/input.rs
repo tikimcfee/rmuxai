@@ -768,7 +768,8 @@ struct Session {
     owned: Option<Ownership>,
     /// Size this session promised to restore from a 1.8 transient take
     /// (`restore_on_close: true`), carried forward across a 1.8->1.9 upgrade
-    /// and any subsequent takes until release, close, or disown.
+    /// and subsequent transient takes until a durable take, release, close, or
+    /// disown.
     legacy_restore: Option<Size>,
     /// True after a 1.9 durable owner was demoted (it may be reinstated when a
     /// transient lessee releases or disconnects, so `settle` flushes role events).
@@ -1021,6 +1022,8 @@ impl Session {
                 .unwrap()
                 .insert(self.key(), (self.sid.clone(), before));
         } else {
+            // A durable take keeps the size; drop any promised legacy restore.
+            self.legacy_restore = None;
             self.remove_owner_entry();
         }
     }
@@ -1471,6 +1474,10 @@ impl Session {
                     let is_transient = reply.transient.unwrap_or(opts.transient);
                     self.may_be_reinstated = false;
                     self.role_reason = None;
+                    if !is_transient {
+                        // A durable take keeps the size; drop any promised 1.8 legacy restore.
+                        self.legacy_restore = None;
+                    }
                     self.owned = Some(if is_transient {
                         Ownership::Transient
                     } else {
@@ -1712,7 +1719,12 @@ impl Session {
     /// - 1.9 transient: `Op::Unsubscribe` (NOT `Op::Release` and NOT manual
     ///   `resize`) so termd atomically restores `pre_lease_size`, reinstates
     ///   `prior_owner`, AND keeps the inert `last_lease` recall record for
-    ///   same-generation reconnects.
+    ///   same-generation reconnects. Rollout-only exception: if this session
+    ///   still carries a promised 1.8 `legacy_restore` size from before a
+    ///   1.8->1.9 upgrade (followed only by transient takes), `shutdown` sends
+    ///   `Op::Release { restore: Some(before) }` before `Op::Unsubscribe` so
+    ///   the promised legacy restore size wins over termd's `pre_lease_size`
+    ///   (dropping `last_lease` recall for that one-time rollout path).
     /// - 1.8 transient (`Legacy { restore_on_close: true }`): redial once if
     ///   dropped and resize back to `before`, then unsubscribe.
     fn shutdown(&mut self) -> Option<String> {
@@ -1721,10 +1733,9 @@ impl Session {
             let res = self.live().and_then(|()| match self.legacy_restore {
                 Some(before) if self.owned.is_some() => {
                     if self.features.release {
-                        // Release with explicit `restore` before `unsubscribe`
-                        // so termd 1.9 puts back the promised 1.8 size (even if
-                        // a later 1.9 take turned ownership durable or replaced
-                        // termd's `pre_lease_size`).
+                        // Rollout-only exception: send `Op::Release` with the
+                        // promised 1.8 `restore` size before `unsubscribe` so
+                        // it wins over termd 1.9's `pre_lease_size`.
                         self.release(Some(before)).map(|_| ())
                     } else {
                         self.resize(before.cols, before.rows).map(|_| ())

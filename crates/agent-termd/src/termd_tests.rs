@@ -1813,8 +1813,9 @@ fn test_input_1_8_to_1_9_upgrade_preserves_legacy_restore_size() {
 }
 
 /// Review round 2 item 1: a session holding a 1.8 `Legacy` restore size across
-/// a 1.8->1.9 upgrade keeps that promised restore size across later 1.9 takes
-/// (transient or durable), restoring it on both `release` and `close`.
+/// a 1.8->1.9 upgrade keeps that promised restore size across later 1.9
+/// transient takes (cleared by any durable take), restoring it on both
+/// `release` and `close`.
 #[test]
 fn test_input_1_8_to_1_9_upgrade_preserves_legacy_restore_across_later_take() {
     for close_instead_of_release in [false, true] {
@@ -2044,5 +2045,416 @@ fn test_input_1_8_to_1_9_upgrade_preserves_legacy_restore_across_later_take() {
             "close={close_instead_of_release}: {rel_req}"
         );
         srv.join().unwrap();
+    }
+}
+
+/// Review round 3 item 1: any durable take clears `legacy_restore` — both on
+/// 1.8 (`transient take -> durable take -> close/release` keeps the size) and
+/// on 1.9 after a 1.8->1.9 upgrade (`durable take -> release/close` sends no
+/// legacy `restore` and keeps the size).
+#[test]
+fn test_durable_take_clears_legacy_restore_on_1_8_and_1_9() {
+    // Part A: mock 1.8 (transient take 80x24 -> 95x25, durable take, then close or release).
+    for close_instead_of_release in [false, true] {
+        let mut env = EnvGuard::lock();
+        let dir = ShortDir::new("gmxt-r3d18-");
+        let ns = if close_instead_of_release {
+            "r3d18c"
+        } else {
+            "r3d18r"
+        };
+        let sock_path = dir.path().join(format!("termd-{ns}.sock"));
+        let ln = UnixListener::bind(&sock_path).unwrap();
+        let (ops_tx, ops_rx) = std::sync::mpsc::channel::<(String, Value)>();
+        let srv = std::thread::spawn(move || {
+            let (mut conn, _) = ln.accept().unwrap();
+            let _ = read_one_frame(&mut conn).unwrap();
+            let welcome18 = json!({
+                "proto": [1, 8],
+                "daemon": "g3d-termd/1.8",
+                "engine": "mock",
+                "features": ["raw"],
+                "max_frame": frame::DEFAULT_MAX_FRAME,
+                "instance": "inst-d18",
+                "generation": 1
+            });
+            conn.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome18))
+                .unwrap();
+            let mut cols = 80u16;
+            let mut rows = 24u16;
+            let mut own = 0u32;
+            while let Some(f) = read_one_frame(&mut conn) {
+                let v: Value = serde_json::from_slice(&f.payload).unwrap();
+                let req = v["req"].as_u64().unwrap();
+                let op = v["op"].as_str().unwrap().to_string();
+                let _ = ops_tx.send((op.clone(), v.clone()));
+                match op.as_str() {
+                    "subscribe" => {
+                        conn.write_all(&frame::encode_json(
+                            ty::REPLY,
+                            0,
+                            &json!({"req": req, "ok": true, "handle": 1, "role": "attach", "seq": 1, "cols": cols, "rows": rows}),
+                        ))
+                        .unwrap();
+                    }
+                    "list" => {
+                        conn.write_all(&frame::encode_json(
+                            ty::REPLY,
+                            0,
+                            &json!({"req": req, "ok": true, "terminals": [{
+                                "id": "t1", "handle": 1, "pid": 1, "argv": ["/bin/sh"],
+                                "cwd": "/", "cols": cols, "rows": rows, "title": "",
+                                "alt": false, "seq": 1, "created_at": 0,
+                                "subscribers": {"own": own, "attach": 1, "watch": 0}
+                            }]}),
+                        ))
+                        .unwrap();
+                    }
+                    "take" => {
+                        if let (Some(c), Some(r)) = (v["cols"].as_u64(), v["rows"].as_u64()) {
+                            cols = c as u16;
+                            rows = r as u16;
+                        }
+                        own = 1;
+                        conn.write_all(&frame::encode_json(
+                            ty::REPLY,
+                            0,
+                            &json!({"req": req, "ok": true, "role": "own"}),
+                        ))
+                        .unwrap();
+                    }
+                    "resize" => {
+                        cols = v["cols"].as_u64().unwrap() as u16;
+                        rows = v["rows"].as_u64().unwrap() as u16;
+                        conn.write_all(&frame::encode_json(
+                            ty::REPLY,
+                            0,
+                            &json!({"req": req, "ok": true}),
+                        ))
+                        .unwrap();
+                    }
+                    "ping" => {
+                        conn.write_all(&frame::encode_json(
+                            ty::REPLY,
+                            0,
+                            &json!({"req": req, "ok": true}),
+                        ))
+                        .unwrap();
+                    }
+                    "unsubscribe" => {
+                        own = 0;
+                        conn.write_all(&frame::encode_json(
+                            ty::REPLY,
+                            0,
+                            &json!({"req": req, "ok": true}),
+                        ))
+                        .unwrap();
+                        if close_instead_of_release {
+                            break;
+                        }
+                    }
+                    other => panic!("unexpected 1.8 op: {other}"),
+                }
+            }
+            (cols, rows)
+        });
+        use_private_dir(&mut env, dir.path());
+
+        let relay = crate::input::Relay::default();
+        let opened = relay
+            .open(
+                ns,
+                "t1",
+                crate::input::Label {
+                    agent: "worker".into(),
+                    from: "lead@laptop-2".into(),
+                },
+            )
+            .unwrap();
+        // 1. Transient take 80x24 -> 95x25.
+        let taken = relay
+            .take(&opened.session, Some(95), Some(25), false)
+            .unwrap();
+        assert_eq!(taken, crate::input::Size { cols: 95, rows: 25 });
+        // 2. Durable take clears `legacy_restore` and keeps 95x25.
+        let crate::input::TakeOutcome::Taken(td) = relay
+            .take_with(
+                &opened.session,
+                crate::input::TakeOptions {
+                    cols: None,
+                    rows: None,
+                    if_vacant: true,
+                    transient: false,
+                    lease: None,
+                    recall: false,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected durable take to succeed");
+        };
+        assert_eq!((td.cols, td.rows), (95, 25));
+
+        // 3. Close or release must NOT restore 80x24.
+        if close_instead_of_release {
+            relay.close(&opened.session);
+        } else {
+            let rel = relay.release_with(&opened.session, None).unwrap();
+            assert_eq!((rel.cols, rel.rows), (95, 25));
+            relay.close(&opened.session);
+        }
+        let final_size = srv.join().unwrap();
+        assert_eq!(
+            final_size,
+            (95, 25),
+            "1.8 durable take must keep size (close={close_instead_of_release})"
+        );
+        let ops: Vec<(String, Value)> = ops_rx.try_iter().collect();
+        assert!(
+            !ops.iter().any(|(op, v)| {
+                op == "resize" && v["cols"].as_u64() == Some(80) && v["rows"].as_u64() == Some(24)
+            }),
+            "1.8 durable take must not send resize back to 80x24: {ops:?}"
+        );
+    }
+
+    // Part B: 1.8->1.9 upgrade followed by durable 1.9 take, then release or close.
+    for close_instead_of_release in [false, true] {
+        let mut env = EnvGuard::lock();
+        let dir = ShortDir::new("gmxt-r3d19-");
+        let ns = if close_instead_of_release {
+            "r3d19c"
+        } else {
+            "r3d19r"
+        };
+        let sock_path = dir.path().join(format!("termd-{ns}.sock"));
+        let ln = UnixListener::bind(&sock_path).unwrap();
+        let (ops_tx, ops_rx) = std::sync::mpsc::channel::<(String, Value)>();
+        let srv = std::thread::spawn(move || {
+            // Conn 1: 1.8 daemon (80x24 -> transient take 95x25, then drop for upgrade cut).
+            {
+                let (mut conn, _) = ln.accept().unwrap();
+                let _ = read_one_frame(&mut conn).unwrap();
+                let welcome18 = json!({
+                    "proto": [1, 8],
+                    "daemon": "g3d-termd/1.8",
+                    "engine": "mock",
+                    "features": ["raw"],
+                    "max_frame": frame::DEFAULT_MAX_FRAME,
+                    "instance": "inst-d19",
+                    "generation": 1
+                });
+                conn.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome18))
+                    .unwrap();
+                while let Some(f) = read_one_frame(&mut conn) {
+                    let v: Value = serde_json::from_slice(&f.payload).unwrap();
+                    let req = v["req"].as_u64().unwrap();
+                    match v["op"].as_str().unwrap() {
+                        "subscribe" => {
+                            conn.write_all(&frame::encode_json(
+                                ty::REPLY,
+                                0,
+                                &json!({"req": req, "ok": true, "handle": 1, "role": "attach", "seq": 1, "cols": 80, "rows": 24}),
+                            ))
+                            .unwrap();
+                        }
+                        "list" => {
+                            conn.write_all(&frame::encode_json(
+                                ty::REPLY,
+                                0,
+                                &json!({"req": req, "ok": true, "terminals": [{
+                                    "id": "t1", "handle": 1, "pid": 1, "argv": ["/bin/sh"],
+                                    "cwd": "/", "cols": 80, "rows": 24, "title": "",
+                                    "alt": false, "seq": 1, "created_at": 0,
+                                    "subscribers": {"own": 0, "attach": 1, "watch": 0}
+                                }]}),
+                            ))
+                            .unwrap();
+                        }
+                        "take" => {
+                            conn.write_all(&frame::encode_json(
+                                ty::REPLY,
+                                0,
+                                &json!({"req": req, "ok": true, "role": "own"}),
+                            ))
+                            .unwrap();
+                            break;
+                        }
+                        "ping" => {
+                            conn.write_all(&frame::encode_json(
+                                ty::REPLY,
+                                0,
+                                &json!({"req": req, "ok": true}),
+                            ))
+                            .unwrap();
+                        }
+                        other => panic!("unexpected 1.8 op: {other}"),
+                    }
+                }
+            }
+            // Conn 2: upgraded 1.9 daemon (gen 2, 95x25).
+            let (mut conn, _) = ln.accept().unwrap();
+            let _ = read_one_frame(&mut conn).unwrap();
+            let welcome19 = json!({
+                "proto": [1, 9],
+                "daemon": "g3d-termd/1.9",
+                "engine": "mock",
+                "features": ["raw", "take_if_vacant", "release", "transient_take", "lease_recall", "viewport", "sync"],
+                "max_frame": frame::DEFAULT_MAX_FRAME,
+                "instance": "inst-d19",
+                "generation": 2
+            });
+            conn.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome19))
+                .unwrap();
+            let mut cols = 95u16;
+            let mut rows = 25u16;
+            let mut own = 0u32;
+            while let Some(f) = read_one_frame(&mut conn) {
+                let v: Value = serde_json::from_slice(&f.payload).unwrap();
+                let req = v["req"].as_u64().unwrap();
+                let op = v["op"].as_str().unwrap().to_string();
+                let _ = ops_tx.send((op.clone(), v.clone()));
+                match op.as_str() {
+                    "subscribe" => {
+                        conn.write_all(&frame::encode_json(
+                            ty::REPLY,
+                            0,
+                            &json!({"req": req, "ok": true, "handle": 1, "role": "attach", "seq": 1, "cols": cols, "rows": rows}),
+                        ))
+                        .unwrap();
+                    }
+                    "list" => {
+                        conn.write_all(&frame::encode_json(
+                            ty::REPLY,
+                            0,
+                            &json!({"req": req, "ok": true, "terminals": [{
+                                "id": "t1", "handle": 1, "pid": 1, "argv": ["/bin/sh"],
+                                "cwd": "/", "cols": cols, "rows": rows, "title": "",
+                                "alt": false, "seq": 1, "created_at": 0,
+                                "subscribers": {"own": own, "attach": 1, "watch": 0}
+                            }]}),
+                        ))
+                        .unwrap();
+                    }
+                    "take" => {
+                        if let (Some(c), Some(r)) = (v["cols"].as_u64(), v["rows"].as_u64()) {
+                            cols = c as u16;
+                            rows = r as u16;
+                        }
+                        own = 1;
+                        let tr = v["transient"].as_bool().unwrap_or(false);
+                        conn.write_all(&frame::encode_json(
+                            ty::REPLY,
+                            0,
+                            &json!({
+                                "req": req, "ok": true, "role": "own",
+                                "cols": cols, "rows": rows,
+                                "transient": tr, "generation": 2
+                            }),
+                        ))
+                        .unwrap();
+                    }
+                    "ping" => {
+                        conn.write_all(&frame::encode_json(
+                            ty::REPLY,
+                            0,
+                            &json!({"req": req, "ok": true}),
+                        ))
+                        .unwrap();
+                    }
+                    "release" => {
+                        if let Some(rest) = v.get("restore") {
+                            cols = rest["cols"].as_u64().unwrap() as u16;
+                            rows = rest["rows"].as_u64().unwrap() as u16;
+                        }
+                        own = 0;
+                        conn.write_all(&frame::encode_json(
+                            ty::REPLY,
+                            0,
+                            &json!({"req": req, "ok": true, "role": "attach", "cols": cols, "rows": rows}),
+                        ))
+                        .unwrap();
+                    }
+                    "unsubscribe" => {
+                        conn.write_all(&frame::encode_json(
+                            ty::REPLY,
+                            0,
+                            &json!({"req": req, "ok": true}),
+                        ))
+                        .unwrap();
+                        break;
+                    }
+                    other => panic!("unexpected 1.9 op: {other}"),
+                }
+            }
+            (cols, rows)
+        });
+        use_private_dir(&mut env, dir.path());
+
+        let relay = crate::input::Relay::default();
+        let opened = relay
+            .open(
+                ns,
+                "t1",
+                crate::input::Label {
+                    agent: "worker".into(),
+                    from: "lead@laptop-2".into(),
+                },
+            )
+            .unwrap();
+        let taken = relay
+            .take(&opened.session, Some(95), Some(25), false)
+            .unwrap();
+        assert_eq!(taken, crate::input::Size { cols: 95, rows: 25 });
+
+        // Durable 1.9 take after upgrade at 100x30 clears `legacy_restore`.
+        let crate::input::TakeOutcome::Taken(td) = relay
+            .take_with(
+                &opened.session,
+                crate::input::TakeOptions {
+                    cols: Some(100),
+                    rows: Some(30),
+                    if_vacant: true,
+                    transient: false,
+                    lease: None,
+                    recall: false,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected 1.9 durable take to succeed");
+        };
+        assert_eq!((td.cols, td.rows), (100, 30));
+
+        if close_instead_of_release {
+            relay.close(&opened.session);
+        } else {
+            let rel = relay.release_with(&opened.session, None).unwrap();
+            assert_eq!((rel.cols, rel.rows), (100, 30));
+            relay.close(&opened.session);
+        }
+        let final_size = srv.join().unwrap();
+        assert_eq!(
+            final_size,
+            (100, 30),
+            "1.9 durable take after upgrade must keep size (close={close_instead_of_release})"
+        );
+        let ops: Vec<(String, Value)> = ops_rx.try_iter().collect();
+        if close_instead_of_release {
+            assert!(
+                !ops.iter().any(|(op, _)| op == "release" || op == "resize"),
+                "closing durable 1.9 owner must not release or resize: {ops:?}"
+            );
+        } else {
+            let rel = ops
+                .iter()
+                .find(|(op, _)| op == "release")
+                .expect("expected 1.9 release op");
+            assert!(
+                rel.1.get("restore").is_none(),
+                "durable 1.9 release must not carry legacy restore: {}",
+                rel.1
+            );
+        }
     }
 }
