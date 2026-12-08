@@ -288,6 +288,42 @@ pub(crate) fn parse_exit_event(payload: &[u8]) -> Option<LinkExit> {
         .map(LinkExit::Signal)
 }
 
+/// Parses a validated `EVENT owner` payload into a [`super::screen_input::ScreenOwnerObs`]
+/// when `owner_seq` is present (`> 0`). Returns `None` for other events or
+/// `EVENT owner` frames lacking `owner_seq` (older daemons).
+pub(crate) fn parse_owner_event(
+    payload: &[u8],
+    generation: u64,
+) -> Option<super::screen_input::ScreenOwnerObs> {
+    let v: Value = serde_json::from_slice(payload).ok()?;
+    if v.get("ev").and_then(Value::as_str) != Some("owner") {
+        return None;
+    }
+    let owner_seq = v.get("owner_seq").and_then(Value::as_u64).unwrap_or(0);
+    if owner_seq == 0 {
+        return None;
+    }
+    let (conn, transient) = match v.get("owner") {
+        Some(Value::Object(o)) => (
+            o.get("conn").and_then(Value::as_u64),
+            o.get("transient").and_then(Value::as_bool).unwrap_or(false),
+        ),
+        _ => (None, false),
+    };
+    let reason = v
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(agent_termd::sanitize_client)
+        .filter(|s| !s.is_empty());
+    Some(super::screen_input::ScreenOwnerObs {
+        generation,
+        owner_seq,
+        conn,
+        transient,
+        reason,
+    })
+}
+
 /// Current wall-clock time as Unix epoch milliseconds.
 pub(crate) fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -1528,7 +1564,31 @@ pub(crate) fn check_event(
                 }
                 Some(_) => anyhow::bail!("owner event's owner must be an object or null"),
             };
-            let out = serde_json::to_vec(&json!({"ev": "owner", "owner": sanitized}))
+            let owner_seq = match v.get("owner_seq") {
+                None | Some(Value::Null) => None,
+                Some(n) => Some(
+                    n.as_u64()
+                        .ok_or_else(|| anyhow::anyhow!("owner event's owner_seq must be an integer"))?,
+                ),
+            };
+            let clean_reason = match v.get("reason") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let c = agent_termd::sanitize_client(s);
+                    (!c.is_empty()).then_some(c)
+                }
+                Some(_) => anyhow::bail!("owner event's reason must be a string or null"),
+            };
+            let mut obj = serde_json::Map::new();
+            obj.insert("ev".into(), json!("owner"));
+            obj.insert("owner".into(), sanitized);
+            if let Some(seq) = owner_seq {
+                obj.insert("owner_seq".into(), json!(seq));
+            }
+            if let Some(r) = clean_reason {
+                obj.insert("reason".into(), json!(r));
+            }
+            let out = serde_json::to_vec(&Value::Object(obj))
                 .map_err(|e| anyhow::anyhow!("encoding owner event: {e}"))?;
             Ok(std::borrow::Cow::Owned(out))
         }
@@ -2897,6 +2957,36 @@ mod screen_test {
         let owner_null = check_event(br#"{"ev":"owner","owner":null}"#, 7).unwrap();
         let v: Value = serde_json::from_slice(&owner_null).unwrap();
         assert_eq!(v, json!({"ev": "owner", "owner": null}));
+        assert!(parse_owner_event(&owner_null, 2).is_none());
+
+        let owner_seq_raw = json!({
+            "ev": "owner",
+            "owner": {"conn": 12, "client": "rmuxai-input/laptop-2", "transient": false},
+            "owner_seq": 5,
+            "reason": "upgrade\x1b\u{202e}"
+        })
+        .to_string();
+        let owner_seq_clean = check_event(owner_seq_raw.as_bytes(), 7).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&owner_seq_clean).unwrap(),
+            json!({
+                "ev": "owner",
+                "owner": {"conn": 12, "client": "rmuxai-input/laptop-2", "transient": false},
+                "owner_seq": 5,
+                "reason": "upgrade"
+            })
+        );
+        let parsed = parse_owner_event(&owner_seq_clean, 3).unwrap();
+        assert_eq!(
+            parsed,
+            crate::cli::screen_input::ScreenOwnerObs {
+                generation: 3,
+                owner_seq: 5,
+                conn: Some(12),
+                transient: false,
+                reason: Some("upgrade".into()),
+            }
+        );
 
         let writer_raw = json!({
             "ev": "writer",
@@ -2934,6 +3024,8 @@ mod screen_test {
             r#"{"ev":"owner","owner":42}"#,
             r#"{"ev":"owner","owner":{"conn":"bad","client":"x","transient":true}}"#,
             r#"{"ev":"owner","owner":{"conn":1,"client":"x","transient":"yes"}}"#,
+            r#"{"ev":"owner","owner":null,"owner_seq":"nope"}"#,
+            r#"{"ev":"owner","owner":null,"reason":99}"#,
             r#"{"ev":"writer","writer":{"conn":1,"client":123}}"#,
             r#"{"ev":"role","role":"bogus"}"#,
             r#"{"ev":"role","role":"attach","reason":99}"#,

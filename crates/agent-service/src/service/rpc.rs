@@ -594,6 +594,8 @@ fn input_sized(s: agent_termd::input::Sized) -> InputSize {
         cols: s.cols,
         rows: s.rows,
         generation: s.generation,
+        conn: s.conn,
+        owner_seq: s.owner_seq,
         ..Default::default()
     }
 }
@@ -923,6 +925,8 @@ impl Handler for RpcHandler {
             generation: o.generation,
             watched,
             lease_recall: o.lease_recall,
+            conn: o.conn,
+            owner_seq: o.owner_seq,
         })
     }
 
@@ -954,6 +958,8 @@ impl Handler for RpcHandler {
                 generation: t.generation,
                 lease: t.lease.unwrap_or_default(),
                 owned: None,
+                conn: t.conn,
+                owner_seq: t.owner_seq,
             }),
             agent_termd::input::TakeOutcome::Owned { message, owner } => {
                 if req.if_vacant.is_some() {

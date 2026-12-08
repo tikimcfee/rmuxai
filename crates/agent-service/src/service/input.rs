@@ -133,6 +133,8 @@ pub fn input_sent(s: Sent) -> InputSent {
         owner: Some(s.owner),
         generation: s.generation,
         role_reason: s.role_reason.unwrap_or_default(),
+        conn: s.conn,
+        owner_seq: s.owner_seq,
     }
 }
 

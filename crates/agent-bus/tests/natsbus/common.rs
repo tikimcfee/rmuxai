@@ -921,6 +921,7 @@ impl Handler for FakeRpc {
             generation: 2,
             watched: !req.viewer.is_empty(),
             lease_recall: true,
+            ..Default::default()
         })
     }
 
@@ -982,6 +983,7 @@ impl Handler for FakeRpc {
                 String::new()
             },
             owned: None,
+            ..Default::default()
         })
     }
 

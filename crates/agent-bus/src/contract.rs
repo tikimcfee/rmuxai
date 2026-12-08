@@ -1743,6 +1743,14 @@ pub struct InputOpened {
     /// `lease_recall`). Older serving hosts omit this (`false`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub lease_recall: bool,
+    /// Termd connection id (`WELCOME.conn`) of this input session (`0` when
+    /// absent on 1.8 / older 1.9 daemons or older serving hosts).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub conn: u64,
+    /// Per-brain monotonic ownership sequence from termd (`SubscribeReply.owner_seq`,
+    /// `0` when absent).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub owner_seq: u64,
 }
 
 /// An `input` `send` reply: the `seq` it answers; the bytes termd wrote for
@@ -1775,6 +1783,13 @@ pub struct InputSent {
         skip_serializing_if = "String::is_empty"
     )]
     pub role_reason: String,
+    /// Termd connection id (`WELCOME.conn`) of this input session after the
+    /// batch (refreshed across silent `resubscribe()`; `0` when absent).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub conn: u64,
+    /// Highest per-brain `owner_seq` observed on this input session (`0` when absent).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub owner_seq: u64,
 }
 
 /// The item of a `send` that wasn't applied: its index in `items`, and
@@ -1811,6 +1826,13 @@ pub struct InputSize {
     pub lease: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owned: Option<InputOwned>,
+    /// Termd connection id (`WELCOME.conn`) of this input session (refreshed
+    /// across silent `resubscribe()`; `0` when absent).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub conn: u64,
+    /// Per-brain monotonic ownership sequence from termd (`0` when absent).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub owner_seq: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

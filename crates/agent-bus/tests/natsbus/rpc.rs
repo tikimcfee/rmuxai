@@ -654,6 +654,7 @@ fn test_rpc_input_actions() {
             generation: 2,
             watched: false,
             lease_recall: true,
+            ..Default::default()
         }
     );
     assert_eq!(

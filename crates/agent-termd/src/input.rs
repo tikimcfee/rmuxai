@@ -122,6 +122,10 @@ pub struct Opened {
     /// True when the termd daemon advertised `lease_recall` (so `take` with
     /// `recall: true` is supported without risking a fresh lease).
     pub lease_recall: bool,
+    /// Termd connection id (`WELCOME.conn`, `0` when absent on older daemons).
+    pub conn: u64,
+    /// Per-brain monotonic ownership sequence from `SubscribeReply.owner_seq` (`0` when absent).
+    pub owner_seq: u64,
 }
 
 /// What a batch did: the bytes termd wrote for each item applied (an
@@ -143,6 +147,8 @@ pub struct Sent {
     pub owner: bool,
     pub generation: u64,
     pub role_reason: Option<String>,
+    pub conn: u64,
+    pub owner_seq: u64,
 }
 
 /// The item of a batch that wasn't applied: its index, and termd's error
@@ -192,6 +198,10 @@ pub struct Taken {
     pub generation: u64,
     /// Recall token returned by termd when `transient` is true.
     pub lease: Option<String>,
+    /// Termd connection id (`WELCOME.conn`, `0` when absent).
+    pub conn: u64,
+    /// Per-brain monotonic ownership sequence from `TakeReply.owner_seq` (`0` when absent).
+    pub owner_seq: u64,
 }
 
 /// Outcome of [`Relay::take_with`].
@@ -211,6 +221,8 @@ pub struct Sized {
     pub cols: u16,
     pub rows: u16,
     pub generation: u64,
+    pub conn: u64,
+    pub owner_seq: u64,
 }
 
 /// Who opened a session, for whom: what the relay's hook is told when it
@@ -414,6 +426,8 @@ impl Relay {
             instance: sess.instance.clone().unwrap_or_default(),
             generation: sess.generation,
             lease_recall: sess.features.lease_recall,
+            conn: sess.conn_id,
+            owner_seq: sess.owner_seq,
         };
         let mut sessions = self.inner.sessions.lock().unwrap();
         if sessions.len() >= self.inner.limits.max_sessions {
@@ -757,6 +771,10 @@ struct Session {
     instance: Option<String>,
     /// The brain generation from termd's `WELCOME` (0 if absent).
     generation: u64,
+    /// This connection's id from termd's `WELCOME.conn` (0 if absent).
+    conn_id: u64,
+    /// Highest per-brain `owner_seq` observed on this connection (0 if absent).
+    owner_seq: u64,
     handle: u32,
     /// The terminal's size as last heard.
     size: Size,
@@ -792,6 +810,8 @@ struct SubReply {
     handle: u32,
     cols: u16,
     rows: u16,
+    #[serde(default)]
+    owner_seq: Option<u64>,
 }
 
 /// termd's `key` and `paste` replies.
@@ -865,6 +885,8 @@ impl Session {
             features,
             instance: conn.welcome.instance.clone(),
             generation: conn.welcome.generation.unwrap_or(0),
+            conn_id: conn.welcome.conn.unwrap_or(0),
+            owner_seq: reply.owner_seq.unwrap_or(0),
             conn: Some(conn),
             handle: reply.handle,
             size: Size {
@@ -943,37 +965,49 @@ impl Session {
         if f.ty != ty::EVENT || f.stream != self.handle {
             return;
         }
-        // Parse `role` from JSON directly so the additive `reason` field
-        // (e.g. `"upgrade"`, `"take"`, `"release"`) is preserved regardless of
-        // whether the pinned `g3d-wire::Event::Role` carries it yet.
-        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&f.payload)
-            && v.get("ev").and_then(|e| e.as_str()) == Some("role")
-            && let Some(role) = v.get("role").and_then(|r| r.as_str())
-        {
-            let reason = v
-                .get("reason")
-                .and_then(|r| r.as_str())
-                .map(sanitize_client)
-                .filter(|s| !s.is_empty());
-            if role == "own" {
-                self.may_be_reinstated = false;
-                if self.owned.is_none() {
-                    self.owned = Some(Ownership::Durable);
+        // Parse `role` and `owner` from JSON directly so additive 1.9 fields
+        // (`role.reason`, `owner.owner_seq`) are preserved regardless of
+        // pinned `g3d-wire` struct fields.
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&f.payload) {
+            match v.get("ev").and_then(|e| e.as_str()) {
+                Some("role") => {
+                    if let Some(role) = v.get("role").and_then(|r| r.as_str()) {
+                        let reason = v
+                            .get("reason")
+                            .and_then(|r| r.as_str())
+                            .map(sanitize_client)
+                            .filter(|s| !s.is_empty());
+                        if role == "own" {
+                            self.may_be_reinstated = false;
+                            if self.owned.is_none() {
+                                self.owned = Some(Ownership::Durable);
+                            }
+                            self.role_reason = reason;
+                        } else {
+                            // `role: "attach"` with `reason: "upgrade"` marks a transient
+                            // lease ending at an engine restart: same path as a generation
+                            // change (disown outright, never reinstate or reuse the lease).
+                            let is_upgrade = reason.as_deref() == Some("upgrade");
+                            let was_durable = matches!(self.owned, Some(Ownership::Durable));
+                            self.disown();
+                            if was_durable && !is_upgrade {
+                                self.may_be_reinstated = true;
+                            }
+                            self.role_reason = reason;
+                        }
+                        return;
+                    }
                 }
-                self.role_reason = reason;
-            } else {
-                // `role: "attach"` with `reason: "upgrade"` marks a transient
-                // lease ending at an engine restart: same path as a generation
-                // change (disown outright, never reinstate or reuse the lease).
-                let is_upgrade = reason.as_deref() == Some("upgrade");
-                let was_durable = matches!(self.owned, Some(Ownership::Durable));
-                self.disown();
-                if was_durable && !is_upgrade {
-                    self.may_be_reinstated = true;
+                Some("owner") => {
+                    if let Some(seq) = v.get("owner_seq").and_then(|n| n.as_u64())
+                        && seq > self.owner_seq
+                    {
+                        self.owner_seq = seq;
+                    }
+                    return;
                 }
-                self.role_reason = reason;
+                _ => {}
             }
-            return;
         }
         match serde_json::from_slice::<Event>(&f.payload) {
             Ok(Event::Size { cols, rows, .. }) => self.size = Size { cols, rows },
@@ -1098,6 +1132,8 @@ impl Session {
                     self.features = Features::from_welcome(&conn.welcome);
                     let prev_gen = self.generation;
                     self.generation = conn.welcome.generation.unwrap_or(self.generation);
+                    self.conn_id = conn.welcome.conn.unwrap_or(0);
+                    self.owner_seq = reply.owner_seq.unwrap_or(0);
                     let gen_changed =
                         prev_gen > 0 && self.generation > 0 && self.generation != prev_gen;
                     self.conn = Some(conn);
@@ -1229,6 +1265,8 @@ impl Session {
             self.settle();
             let owner = self.owned.is_some();
             let generation = self.generation;
+            let conn = self.conn_id;
+            let owner_seq = self.owner_seq;
             if seq == last
                 && let Some(s) = &self.last_sent
             {
@@ -1236,6 +1274,8 @@ impl Session {
                     duplicate: true,
                     owner,
                     generation,
+                    conn,
+                    owner_seq,
                     ..s.clone()
                 });
             }
@@ -1244,6 +1284,8 @@ impl Session {
                 duplicate: true,
                 owner,
                 generation,
+                conn,
+                owner_seq,
                 ..Default::default()
             });
         }
@@ -1273,6 +1315,8 @@ impl Session {
         }
         sent.generation = self.generation;
         sent.role_reason = self.role_reason.take();
+        sent.conn = self.conn_id;
+        sent.owner_seq = self.owner_seq;
         self.last_seq = Some(seq);
         self.last_sent = Some(sent.clone());
         Ok(sent)
@@ -1487,6 +1531,11 @@ impl Session {
                     if let Some(g) = reply.generation {
                         self.generation = g;
                     }
+                    if let Some(s) = reply.owner_seq
+                        && s > self.owner_seq
+                    {
+                        self.owner_seq = s;
+                    }
                     self.transient_gen = if is_transient { self.generation } else { 0 };
                     Ok(TakeOutcome::Taken(Taken {
                         cols: self.size.cols,
@@ -1494,6 +1543,8 @@ impl Session {
                         transient: reply.transient,
                         generation: reply.generation.unwrap_or(self.generation),
                         lease: reply.lease,
+                        conn: self.conn_id,
+                        owner_seq: self.owner_seq,
                     }))
                 }
                 Err(Fail::Owned { message, owner }) => Ok(TakeOutcome::Owned { message, owner }),
@@ -1522,6 +1573,8 @@ impl Session {
                 transient: None,
                 generation: self.generation,
                 lease: None,
+                conn: self.conn_id,
+                owner_seq: self.owner_seq,
             }));
         }
 
@@ -1562,6 +1615,8 @@ impl Session {
             transient: None,
             generation: self.generation,
             lease: None,
+            conn: self.conn_id,
+            owner_seq: self.owner_seq,
         }))
     }
 
@@ -1579,6 +1634,14 @@ impl Session {
             rows,
         })) {
             Ok(_) => {
+                // Drain frames queued strictly before Resize's reply (e.g. a
+                // durable reinstatement `EVENT owner`) so `self.owner_seq` is
+                // up to date without an extra syscall.
+                if let Some(conn) = self.conn.as_mut() {
+                    for f in conn.take_backlog() {
+                        self.note(&f);
+                    }
+                }
                 self.size = Size { cols, rows };
                 self.may_be_reinstated = false;
                 if self.owned.is_none() {
@@ -1590,6 +1653,8 @@ impl Session {
                     cols,
                     rows,
                     generation: self.generation,
+                    conn: self.conn_id,
+                    owner_seq: self.owner_seq,
                 })
             }
             Err(Fail::Refused(c, m)) if c == code::NOT_OWNER => {
@@ -1624,6 +1689,11 @@ impl Session {
                     self.disown();
                     self.role_reason = None;
                     self.transient_gen = 0;
+                    if let Some(s) = reply.owner_seq
+                        && s > self.owner_seq
+                    {
+                        self.owner_seq = s;
+                    }
                     self.size = Size {
                         cols: reply.cols,
                         rows: reply.rows,
@@ -1632,6 +1702,8 @@ impl Session {
                         cols: reply.cols,
                         rows: reply.rows,
                         generation: self.generation,
+                        conn: self.conn_id,
+                        owner_seq: self.owner_seq,
                     })
                 }
                 Err(Fail::Refused(c, m)) if c == code::NOT_OWNER => {
@@ -1665,6 +1737,8 @@ impl Session {
             cols: self.size.cols,
             rows: self.size.rows,
             generation: self.generation,
+            conn: self.conn_id,
+            owner_seq: self.owner_seq,
         })
     }
 
@@ -1861,6 +1935,8 @@ mod tests {
             },
             instance: Some("inst-1".into()),
             generation: 1,
+            conn_id: 0,
+            owner_seq: 0,
             conn: None,
             handle: 7,
             size: Size { cols: 80, rows: 24 },

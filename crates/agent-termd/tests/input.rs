@@ -618,6 +618,10 @@ fn protocol_1_9_take_release_viewport_recall_and_client_names() {
         assert_eq!(ta.transient, Some(false));
         assert!(ta.generation >= 1);
         assert_eq!(ta.lease, None);
+        assert!(a.conn > 0 && b.conn > 0 && a.conn != b.conn);
+        assert!(a.owner_seq >= 1);
+        assert_eq!(ta.conn, a.conn);
+        assert!(ta.owner_seq > a.owner_seq);
     }
 
     // `b` asks `if_vacant: true`: refused with `Owned` (and structured `OwnerInfo` on 1.9)
@@ -730,6 +734,8 @@ fn protocol_1_9_take_release_viewport_recall_and_client_names() {
             )
             .unwrap();
         assert_eq!((rel.cols, rel.rows), (110, 34));
+        assert_eq!(rel.conn, b2.conn);
+        assert!(rel.owner_seq > tb2.owner_seq);
         assert_eq!(
             size_of("in-19", "t1"),
             Size {
@@ -740,6 +746,11 @@ fn protocol_1_9_take_release_viewport_recall_and_client_names() {
         assert!(relay.owns(&a.session).unwrap());
         let resized = relay.resize_with(&a.session, 112, 35).unwrap();
         assert_eq!((resized.cols, resized.rows), (112, 35));
+        assert_eq!(resized.conn, a.conn);
+        assert!(resized.owner_seq >= rel.owner_seq);
+        let sent_a = relay.send(&a.session, 1, vec![]).unwrap();
+        assert_eq!(sent_a.conn, a.conn);
+        assert!(sent_a.owner_seq >= resized.owner_seq);
         relay.close(&b2.session);
 
         // Durable owner `a` closing does NOT restore `before` size!

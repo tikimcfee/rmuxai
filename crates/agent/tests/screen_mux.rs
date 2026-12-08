@@ -3350,6 +3350,7 @@ impl agent_bus::Handler for UnwatchedHandler {
             generation: 1,
             watched: false,
             lease_recall: false,
+            ..Default::default()
         })
     }
     fn input_close(
@@ -3958,10 +3959,14 @@ fn mux_upgrade_ends_transient_lease_while_idle() {
         .unwrap();
     drop(up);
 
-    // Strict order on upgrade: `EVENT link live (gen+1)` -> `EVENT role attach (upgrade)`
-    // -> `REPAINT` (at the restored pre-lease size)!
+    // On t138+ termd, `TermOp::Cut` emits `EVENT owner { reason: "upgrade" }`
+    // right before `ERROR restart`, so the mux pushes `EVENT role attach
+    // (upgrade)` immediately at the cut (before `EVENT link live (gen+1)` and
+    // strictly before `REPAINT`), matching local `g3d-termd`. Older daemons
+    // lacking `owner_seq` emit it right after `EVENT link live (gen+1)` and
+    // before `REPAINT`. Either way, it arrives exactly once before `REPAINT`.
     let mut saw_live = false;
-    let mut saw_role = false;
+    let mut role_count = 0usize;
     let deadline = Instant::now() + TEST_WAIT;
     loop {
         assert!(
@@ -3978,17 +3983,15 @@ fn mux_upgrade_ends_transient_lease_while_idle() {
                 && v["state"] == "live"
                 && v["generation"].as_u64().unwrap_or(0) > gen1
             {
-                assert!(!saw_role, "link live must precede role attach");
                 saw_live = true;
             } else if v["ev"] == "role" && v["role"] == "attach" {
-                assert!(saw_live, "role attach must follow link live");
                 assert_eq!(v["reason"], "upgrade", "{v}");
-                saw_role = true;
+                role_count += 1;
             }
         } else if f.ty == ty::REPAINT && saw_live {
-            assert!(
-                saw_role,
-                "EVENT role attach must arrive BEFORE REPAINT on upgrade"
+            assert_eq!(
+                role_count, 1,
+                "EVENT role attach (upgrade) must arrive exactly once BEFORE REPAINT on upgrade"
             );
             let (head, _) = frame::parse_repaint(&f.payload).unwrap();
             assert_eq!((head.cols, head.rows), (init_cols, init_rows));
@@ -3998,11 +4001,23 @@ fn mux_upgrade_ends_transient_lease_while_idle() {
 
     assert_eq!(term_dims(ns, "t1"), (init_cols, init_rows, 0));
 
-    // Typing still works after upgrade and `resize` is refused (`not_owner`).
+    // Typing still works after upgrade (triggering silent input resubscribe on
+    // gen+1) with NO duplicate `EVENT role`, and `resize` is refused (`not_owner`).
     c.send(ty::INPUT, h, b"printf 'up-%s\\n' ok\r");
     c.expect_output_contains(h, "up-ok");
     let req = c.send_req(json!({"op": "resize", "handle": h, "cols": 90, "rows": 24}));
     assert_eq!(c.expect_reply(req)["error"]["code"], "not_owner");
+    for f in &c.buffered {
+        if f.ty == ty::EVENT
+            && f.stream == h
+            && let Ok(v) = serde_json::from_slice::<Value>(&f.payload)
+        {
+            assert_ne!(
+                v["ev"], "role",
+                "must not emit duplicate EVENT role after upgrade: {v}"
+            );
+        }
+    }
 
     drop(c);
     assert!(mux.stop().success());
@@ -4900,4 +4915,1118 @@ fn review2_host_without_lease_recall_skips_auto_recall_and_refuses_explicit() {
     inner2.stop();
     r.conn_v.close();
     r.conn_a.close();
+}
+
+/// Opens a direct `g3d-termd` peer connection subscribed as `attach` (`mode: None`)
+/// to `id` in `ns`, returning `(client, handle, conn_id)`.
+fn dial_foreign_peer(ns: &str, id: &str) -> (g3d::Client, u32, u64) {
+    let mut peer = dial_termd(ns);
+    let conn_id = peer.welcome.conn.expect("t138 termd WELCOME.conn");
+    let sub: g3d_wire::SubscribeReply = peer
+        .request(g3d_wire::Op::Subscribe(g3d_wire::Subscribe {
+            id: id.into(),
+            mode: g3d_wire::Mode::None,
+            role: g3d_wire::Role::Attach,
+            cols: None,
+            rows: None,
+            if_vacant: None,
+            transient: None,
+            lease: None,
+            flow: Some(g3d_wire::Flow::Lossy),
+            history_rows: Some(0),
+            viewport: None,
+        }))
+        .unwrap();
+    (peer, sub.handle, conn_id)
+}
+
+/// Drains frames on `handle` until an `EVENT size` with `(want_cols, want_rows)`
+/// arrives, returning all `(ev, Value)` JSON events observed on `handle` up to
+/// and including that `EVENT size`.
+fn collect_events_until_size(
+    c: &mut MuxClient,
+    handle: u32,
+    want_cols: u16,
+    want_rows: u16,
+) -> Vec<Value> {
+    let mut events = Vec::new();
+    let mut skipped = Vec::new();
+    let deadline = Instant::now() + TEST_WAIT;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for EVENT size {want_cols}x{want_rows} on handle {handle}; saw {events:?}"
+        );
+        let f = c.next_frame();
+        if f.stream != handle {
+            skipped.push(f);
+            continue;
+        }
+        if f.ty == ty::EVENT
+            && let Ok(v) = serde_json::from_slice::<Value>(&f.payload)
+        {
+            let matched = v["ev"] == "size"
+                && v["cols"].as_u64() == Some(u64::from(want_cols))
+                && v["rows"].as_u64() == Some(u64::from(want_rows));
+            events.push(v);
+            if matched {
+                skipped.extend(std::mem::take(&mut c.buffered));
+                c.buffered = skipped;
+                return events;
+            }
+        }
+    }
+}
+
+/// End-to-end idle role push on both a remote host (`viewer` -> `host-a`) and a
+/// local host (`host-a` -> `host-a`):
+/// - Idle durable owner displaced by foreign transient peer immediately receives
+///   `[EVENT role attach, EVENT owner, EVENT size]` with zero client activity.
+/// - Foreign peer leaving immediately pushes `[EVENT role own, EVENT owner, EVENT size]`.
+/// - Subsequent `INPUT`, `take`, and `release` emit zero duplicate `EVENT role`.
+/// - A concurrent `watch` handle receives `EVENT owner`/`EVENT size` and zero `EVENT role`.
+#[test]
+fn mux_pushes_role_changes_while_idle_remote_and_local() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(busd) = installed_busd() else {
+        eprintln!("skipping: no agent-busd binary");
+        return;
+    };
+    let _g = testing::require();
+    let mut r = single_host_rig(&busd, "mrp-agents");
+    let ns = "mrp-wall";
+    let t = testing::new_test_client(ns);
+    t.create_session("t1", &HashMap::new()).unwrap();
+    let (init_cols, init_rows, _) = term_dims(ns, "t1");
+
+    // Exercise BOTH remote (`viewer` -> `host-a`) and local (`host-a` -> `host-a`)
+    // through the exact same mux path.
+    let cfg_remote = write_viewer_config(r.dir_v.path(), "viewer", "mrp-agents");
+    let sock_remote = r.dir_v.path().join("mrp-remote.sock");
+    let cfg_local = write_viewer_config(r._dir_a.path(), "host-a", "mrp-agents");
+    let sock_local = r._dir_a.path().join("mrp-local.sock");
+
+    for (label, cfg, sock) in [
+        ("remote", &cfg_remote, &sock_remote),
+        ("local", &cfg_local, &sock_local),
+    ] {
+        let mut mux = MuxChild::spawn(cfg, sock);
+        let mut c = MuxClient::connect(sock);
+        c.hello();
+
+        let (h, _, _) = c.subscribe_live(&format!("host-a/{ns}/t1"), "attach");
+        let (hw, _, _) = c.subscribe_live(&format!("host-a/{ns}/t1"), "watch");
+
+        // Take durable ownership at 95x25, then stay completely idle.
+        let req = c.send_req(json!({
+            "op": "take", "handle": h, "cols": 95, "rows": 25,
+            "if_vacant": false, "transient": false
+        }));
+        let rep = c.expect_reply(req);
+        assert_eq!(rep["ok"], true, "{label}: {rep}");
+        assert_eq!(rep["role"], "own", "{label}: {rep}");
+        let take_evs = collect_events_until_size(&mut c, h, 95, 25);
+        assert!(
+            take_evs.iter().all(|v| v["ev"] != "role"),
+            "{label}: own take must not emit duplicate EVENT role: {take_evs:?}"
+        );
+
+        // Foreign peer directly on termd takes transient ownership (100x30).
+        let (mut peer, ph, peer_conn) = dial_foreign_peer(ns, "t1");
+        let _: g3d_wire::TakeReply = peer
+            .request(g3d_wire::Op::Take(g3d_wire::Take {
+                handle: ph,
+                cols: Some(100),
+                rows: Some(30),
+                if_vacant: Some(false),
+                transient: Some(true),
+                lease: None,
+                recall: Some(false),
+            }))
+            .unwrap();
+
+        // Idle wall must immediately receive `EVENT role attach` strictly BEFORE
+        // `EVENT owner` (peer_conn) and `EVENT size` (100x30).
+        let displaced = collect_events_until_size(&mut c, h, 100, 30);
+        let role_idx = displaced
+            .iter()
+            .position(|v| v["ev"] == "role" && v["role"] == "attach")
+            .unwrap_or_else(|| panic!("{label}: missing pushed EVENT role attach: {displaced:?}"));
+        let owner_idx = displaced
+            .iter()
+            .position(|v| v["ev"] == "owner" && v["owner"]["conn"].as_u64() == Some(peer_conn))
+            .unwrap_or_else(|| panic!("{label}: missing EVENT owner(peer): {displaced:?}"));
+        assert!(
+            role_idx < owner_idx,
+            "{label}: EVENT role attach must precede EVENT owner: {displaced:?}"
+        );
+
+        // Foreign peer drops -> termd reinstates our durable input session (95x25).
+        drop(peer);
+        let reinstated = collect_events_until_size(&mut c, h, 95, 25);
+        let role_own_idx = reinstated
+            .iter()
+            .position(|v| v["ev"] == "role" && v["role"] == "own")
+            .unwrap_or_else(|| panic!("{label}: missing pushed EVENT role own: {reinstated:?}"));
+        let owner_back_idx = reinstated
+            .iter()
+            .position(|v| {
+                v["ev"] == "owner"
+                    && v["owner"].is_object()
+                    && v["owner"]["conn"].as_u64() != Some(peer_conn)
+            })
+            .unwrap_or_else(|| panic!("{label}: missing EVENT owner(us): {reinstated:?}"));
+        assert!(
+            role_own_idx < owner_back_idx,
+            "{label}: EVENT role own must precede EVENT owner: {reinstated:?}"
+        );
+
+        // Sending input now must NOT emit any duplicate `EVENT role`.
+        c.buffered.retain(|f| f.stream != h);
+        c.send(ty::INPUT, h, b"printf 'idle-%s\\n' ok\r");
+        c.expect_output_contains(h, "idle-ok");
+        for f in &c.buffered {
+            if f.stream == h
+                && f.ty == ty::EVENT
+                && let Ok(v) = serde_json::from_slice::<Value>(&f.payload)
+            {
+                assert_ne!(
+                    v["ev"], "role",
+                    "{label}: send after idle reinstatement emitted duplicate EVENT role: {v}"
+                );
+            }
+        }
+
+        // Release explicitly -> `REPLY { ok: true, role: "attach" }`, no duplicate `EVENT role`.
+        c.buffered.retain(|f| f.stream != h);
+        let req_rel = c.send_req(json!({
+            "op": "release", "handle": h,
+            "restore": {"cols": init_cols, "rows": init_rows}
+        }));
+        let rep_rel = c.expect_reply(req_rel);
+        assert_eq!(rep_rel["ok"], true, "{label}: {rep_rel}");
+        assert_eq!(rep_rel["role"], "attach", "{label}: {rep_rel}");
+        let rel_evs = collect_events_until_size(&mut c, h, init_cols, init_rows);
+        assert!(
+            rel_evs.iter().all(|v| v["ev"] != "role"),
+            "{label}: own release must not emit duplicate EVENT role: {rel_evs:?}"
+        );
+
+        // Verify the concurrent `watch` handle saw zero `EVENT role` frames across all transitions.
+        for f in &c.buffered {
+            if f.stream == hw
+                && f.ty == ty::EVENT
+                && let Ok(v) = serde_json::from_slice::<Value>(&f.payload)
+            {
+                assert_ne!(
+                    v["ev"], "role",
+                    "{label}: watch handle must never receive EVENT role: {v}"
+                );
+            }
+        }
+
+        drop(c);
+        assert!(mux.stop().success());
+    }
+
+    r.rpc_a = None;
+    r.alive_a = None;
+    r.handler_a.stop();
+    r.conn_v.close();
+    r.conn_a.close();
+}
+
+/// Across a live `Op::Upgrade` on `g3d-termd` (where `next_conn` restarts at 1
+/// and conn ids are reused), a silent `input.rs::resubscribe()` via `INPUT` on
+/// gen+1 must update `(generation, conn)` so subsequent idle foreign takes and
+/// releases on gen+1 push `EVENT role` cleanly with no spurious events.
+#[test]
+fn mux_post_upgrade_reused_conn_and_idle_push_on_new_gen() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(busd) = installed_busd() else {
+        eprintln!("skipping: no agent-busd binary");
+        return;
+    };
+    let _g = testing::require();
+    let mut r = single_host_rig(&busd, "mup2-agents");
+    let ns = "mup2-wall";
+    let t = testing::new_test_client(ns);
+    t.create_session("t1", &HashMap::new()).unwrap();
+
+    let cfg = write_viewer_config(r.dir_v.path(), "viewer", "mup2-agents");
+    let sock = r.dir_v.path().join("mup2.sock");
+    let mut mux = MuxChild::spawn(&cfg, &sock);
+    let mut c = MuxClient::connect(&sock);
+    c.hello();
+
+    let (h, _, live1) = c.subscribe_live(&format!("host-a/{ns}/t1"), "attach");
+    let gen1 = live1["generation"].as_u64().unwrap();
+    assert!(gen1 >= 1);
+
+    // Take transient ownership on gen1.
+    let req = c.send_req(json!({
+        "op": "take", "handle": h, "cols": 95, "rows": 25,
+        "if_vacant": true, "transient": true
+    }));
+    assert_eq!(c.expect_reply(req)["ok"], true);
+
+    // Live upgrade: gen1 -> gen2 (`next_conn` restarts at 1).
+    let mut up = dial_termd(ns);
+    let _: Value = up
+        .request(g3d_wire::Op::Upgrade(g3d_wire::Upgrade {
+            binary: None,
+            holder: None,
+        }))
+        .unwrap();
+    drop(up);
+
+    // Wait for gen2 `EVENT link live` + `REPAINT`.
+    let mut gen2 = 0u64;
+    let deadline = Instant::now() + TEST_WAIT;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for gen2 repaint"
+        );
+        let f = c.next_frame();
+        if f.stream != h {
+            continue;
+        }
+        if f.ty == ty::EVENT
+            && let Ok(v) = serde_json::from_slice::<Value>(&f.payload)
+            && v["ev"] == "link"
+            && v["state"] == "live"
+            && v["generation"].as_u64().unwrap_or(0) > gen1
+        {
+            gen2 = v["generation"].as_u64().unwrap();
+        } else if f.ty == ty::REPAINT && gen2 > gen1 {
+            break;
+        }
+    }
+
+    // Send INPUT on gen2 to trigger silent `input.rs::resubscribe()` on gen2.
+    c.buffered.clear();
+    c.send(ty::INPUT, h, b"printf 'gen2-%s\\n' ok\r");
+    c.expect_output_contains(h, "gen2-ok");
+    for f in &c.buffered {
+        if f.stream == h
+            && f.ty == ty::EVENT
+            && let Ok(v) = serde_json::from_slice::<Value>(&f.payload)
+        {
+            assert_ne!(
+                v["ev"], "role",
+                "silent resubscribe on gen2 must not emit spurious EVENT role: {v}"
+            );
+        }
+    }
+
+    // Take durable ownership on gen2 (96x26), then go completely idle.
+    let req2 = c.send_req(json!({
+        "op": "take", "handle": h, "cols": 96, "rows": 26,
+        "if_vacant": false, "transient": false
+    }));
+    let rep2 = c.expect_reply(req2);
+    assert_eq!(rep2["ok"], true, "{rep2}");
+    assert_eq!(rep2["generation"].as_u64(), Some(gen2), "{rep2}");
+    let _ = collect_events_until_size(&mut c, h, 96, 26);
+
+    // Foreign peer takes transient (102x31) and drops on gen2 -> idle wall gets
+    // `EVENT role attach` and then `EVENT role own`!
+    let (mut peer, ph, _) = dial_foreign_peer(ns, "t1");
+    let _: g3d_wire::TakeReply = peer
+        .request(g3d_wire::Op::Take(g3d_wire::Take {
+            handle: ph,
+            cols: Some(102),
+            rows: Some(31),
+            if_vacant: Some(false),
+            transient: Some(true),
+            lease: None,
+            recall: Some(false),
+        }))
+        .unwrap();
+    let displaced = collect_events_until_size(&mut c, h, 102, 31);
+    assert!(
+        displaced
+            .iter()
+            .any(|v| v["ev"] == "role" && v["role"] == "attach"),
+        "idle push on gen2 after upgrade must emit EVENT role attach: {displaced:?}"
+    );
+
+    drop(peer);
+    let reinstated = collect_events_until_size(&mut c, h, 96, 26);
+    assert!(
+        reinstated
+            .iter()
+            .any(|v| v["ev"] == "role" && v["role"] == "own"),
+        "idle reinstatement on gen2 after upgrade must emit EVENT role own: {reinstated:?}"
+    );
+
+    drop(c);
+    assert!(mux.stop().success());
+    r.rpc_a = None;
+    r.alive_a = None;
+    r.handler_a.stop();
+    r.conn_v.close();
+    r.conn_a.close();
+}
+
+/// Terminal recreation in the SAME brain generation: `owner_seq` is per
+/// terminal instance and starts back at `1`. Exiting a terminal after several
+/// role transitions (`owner_seq >= 4`) and creating a new terminal with the
+/// same id in the same namespace & generation must accept `owner_seq = 1` on
+/// the new subscription and push idle role changes cleanly.
+#[test]
+fn mux_recreated_terminal_same_gen_restarts_owner_seq_at_1() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(busd) = installed_busd() else {
+        eprintln!("skipping: no agent-busd binary");
+        return;
+    };
+    let _g = testing::require();
+    let mut r = single_host_rig(&busd, "mrec-agents");
+    let ns = "mrec-wall";
+    let t = testing::new_test_client(ns);
+    t.create_session("t-rec", &HashMap::new()).unwrap();
+
+    let cfg = write_viewer_config(r.dir_v.path(), "viewer", "mrec-agents");
+    let sock = r.dir_v.path().join("mrec.sock");
+    let mut mux = MuxChild::spawn(&cfg, &sock);
+    let mut c = MuxClient::connect(&sock);
+    c.hello();
+
+    // First terminal instance: advance owner_seq past 1 via take + release + take.
+    let (h1, _, live1) = c.subscribe_live(&format!("host-a/{ns}/t-rec"), "attach");
+    let gen1 = live1["generation"].as_u64().unwrap();
+    for _ in 0..2 {
+        let req_tk = c.send_req(json!({
+            "op": "take", "handle": h1, "cols": 92, "rows": 26,
+            "if_vacant": false, "transient": false
+        }));
+        assert_eq!(c.expect_reply(req_tk)["ok"], true);
+        let req_rel = c.send_req(json!({"op": "release", "handle": h1}));
+        assert_eq!(c.expect_reply(req_rel)["ok"], true);
+    }
+
+    // Kill the terminal and wait for `EVENT link ended`, then unsubscribe.
+    t.kill_session("t-rec").unwrap();
+    let _ = c.expect_link(h1, "ended");
+    let req_u = c.send_req(json!({"op": "unsubscribe", "handle": h1}));
+    assert_eq!(c.expect_reply(req_u)["ok"], true);
+
+    // Recreate `t-rec` in the SAME namespace and SAME brain generation (owner_seq starts at 1!).
+    t.create_session("t-rec", &HashMap::new()).unwrap();
+    let (h2, _, live2) = c.subscribe_live(&format!("host-a/{ns}/t-rec"), "attach");
+    assert_eq!(
+        live2["generation"].as_u64(),
+        Some(gen1),
+        "recreated terminal should be in the same generation"
+    );
+
+    let req_tk2 = c.send_req(json!({
+        "op": "take", "handle": h2, "cols": 94, "rows": 25,
+        "if_vacant": false, "transient": false
+    }));
+    assert_eq!(c.expect_reply(req_tk2)["ok"], true);
+    let _ = collect_events_until_size(&mut c, h2, 94, 25);
+
+    // Foreign peer takes and drops on the recreated terminal -> idle role push works!
+    let (mut peer, ph, _) = dial_foreign_peer(ns, "t-rec");
+    let _: g3d_wire::TakeReply = peer
+        .request(g3d_wire::Op::Take(g3d_wire::Take {
+            handle: ph,
+            cols: Some(100),
+            rows: Some(30),
+            if_vacant: Some(false),
+            transient: Some(true),
+            lease: None,
+            recall: Some(false),
+        }))
+        .unwrap();
+    let displaced = collect_events_until_size(&mut c, h2, 100, 30);
+    assert!(
+        displaced
+            .iter()
+            .any(|v| v["ev"] == "role" && v["role"] == "attach"),
+        "recreated terminal must push EVENT role attach: {displaced:?}"
+    );
+    drop(peer);
+    let reinstated = collect_events_until_size(&mut c, h2, 94, 25);
+    assert!(
+        reinstated
+            .iter()
+            .any(|v| v["ev"] == "role" && v["role"] == "own"),
+        "recreated terminal must push EVENT role own: {reinstated:?}"
+    );
+
+    drop(c);
+    assert!(mux.stop().success());
+    r.rpc_a = None;
+    r.alive_a = None;
+    r.handler_a.stop();
+    r.conn_v.close();
+    r.conn_a.close();
+}
+
+/// Upgrade ordering check end-to-end through `MuxChild`:
+/// across a live upgrade, a mux holding `(G=1, n=5)` MUST accept the new
+/// brain's `(G+1=2, 1)` (demoting the owner) and MUST reject a late `(G=1, n=4)`
+/// `InputSent` reply without reverting the client back to `own`.
+#[test]
+fn mux_upgrade_accepts_next_gen_seq_1_and_rejects_late_old_gen() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(busd) = installed_busd() else {
+        eprintln!("skipping: no agent-busd binary");
+        return;
+    };
+    let dir_a = short_tempdir("mug-a-");
+    let dir_v = short_tempdir("mug-v-");
+    let bus_a = dir_a.path().join("bus");
+    let bus_v = dir_v.path().join("bus");
+    for d in [&bus_a, &bus_v] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let id_a = init_identity(&bus_a, "host-a").unwrap();
+    let id_v = init_identity(&bus_v, "viewer").unwrap();
+    trust_peer(&bus_a, id_v.public_bundle("")).unwrap();
+    let daemon_a = start_daemon(DaemonConfig {
+        dir: bus_a.clone(),
+        host: "host-a".into(),
+        leaf_listen: "127.0.0.1:-1".into(),
+        remote_ops: None,
+        busd_path: Some(busd.clone()),
+    })
+    .unwrap();
+    let url_a = format!("tls://{}", daemon_a.leaf_addr());
+    trust_peer(&bus_v, id_a.public_bundle(&url_a)).unwrap();
+    let daemon_v = start_daemon(DaemonConfig {
+        dir: bus_v.clone(),
+        host: "viewer".into(),
+        leaf_listen: String::new(),
+        remote_ops: None,
+        busd_path: Some(busd),
+    })
+    .unwrap();
+    let conn_a = connect_local(&bus_a, "host-a").unwrap();
+    let conn_v = connect_local(&bus_v, "viewer").unwrap();
+
+    let (send_tx, send_rx) = std::sync::mpsc::channel::<(u64, Vec<u8>)>();
+    let send_rx = Mutex::new(send_rx);
+
+    struct UpgradeOrderHandler {
+        send_rx: Mutex<std::sync::mpsc::Receiver<(u64, Vec<u8>)>>,
+    }
+
+    impl agent_bus::Handler for UpgradeOrderHandler {
+        fn list(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::ListRequest,
+        ) -> anyhow::Result<agent_bus::ListResponse> {
+            anyhow::bail!("unused")
+        }
+        fn status(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::StatusRequest,
+        ) -> anyhow::Result<agent_bus::StatusResponse> {
+            anyhow::bail!("unused")
+        }
+        fn capture(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::CaptureRequest,
+        ) -> anyhow::Result<agent_bus::CaptureResponse> {
+            anyhow::bail!("unused")
+        }
+        fn send(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::SendRequest,
+        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+            anyhow::bail!("unused")
+        }
+        fn respond(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::RespondRequest,
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("unused")
+        }
+        fn deliver(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::RespondRequest,
+        ) -> anyhow::Result<agent_bus::DeliverResponse> {
+            anyhow::bail!("unused")
+        }
+        fn keys(&self, _: &agent_bus::Context, _: agent_bus::KeysRequest) -> anyhow::Result<()> {
+            anyhow::bail!("unused")
+        }
+        fn spawn(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::SpawnRequest,
+        ) -> anyhow::Result<agent_bus::SpawnResponse> {
+            anyhow::bail!("unused")
+        }
+        fn logs(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::LogsRequest,
+        ) -> anyhow::Result<agent_bus::LogsResponse> {
+            anyhow::bail!("unused")
+        }
+        fn resume(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::ResumeRequest,
+        ) -> anyhow::Result<agent_bus::ResumeResponse> {
+            anyhow::bail!("unused")
+        }
+        fn friction(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::FrictionRequest,
+        ) -> anyhow::Result<agent_bus::FrictionResponse> {
+            anyhow::bail!("unused")
+        }
+        fn screen_open(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<agent_bus::ScreenOpened> {
+            Ok(agent_bus::ScreenOpened {
+                stream: "s-1".into(),
+                handle: 1,
+                cols: 80,
+                rows: 24,
+                seq: 1,
+                instance: "inst-upg".into(),
+                generation: 1,
+                watched: true,
+            })
+        }
+        fn screen_next(
+            &self,
+            ctx: &agent_bus::Context,
+            _: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<agent_bus::ScreenFrames> {
+            loop {
+                if ctx.is_done() {
+                    anyhow::bail!("canceled");
+                }
+                match self
+                    .send_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_millis(50))
+                {
+                    Ok((generation, frames)) => {
+                        return Ok(agent_bus::ScreenFrames {
+                            frames,
+                            seq: 2,
+                            lagged: false,
+                            closed: false,
+                            generation,
+                        });
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        return Ok(agent_bus::ScreenFrames {
+                            frames: Vec::new(),
+                            seq: 2,
+                            lagged: false,
+                            closed: true,
+                            generation: 2,
+                        });
+                    }
+                }
+            }
+        }
+        fn screen_close(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn input_open(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::InputRequest,
+        ) -> anyhow::Result<agent_bus::InputOpened> {
+            Ok(agent_bus::InputOpened {
+                session: "in-1".into(),
+                handle: 1,
+                cols: 80,
+                rows: 24,
+                instance: "inst-upg".into(),
+                generation: 1,
+                watched: true,
+                lease_recall: true,
+                conn: 7,
+                owner_seq: 1,
+            })
+        }
+        fn input_take(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::InputRequest,
+        ) -> anyhow::Result<agent_bus::InputSize> {
+            // Take lands at (G=1, n=5) on conn 7.
+            Ok(agent_bus::InputSize {
+                cols: 95,
+                rows: 25,
+                transient: Some(true),
+                generation: 1,
+                lease: "tok-g1".into(),
+                owned: None,
+                conn: 7,
+                owner_seq: 5,
+            })
+        }
+        fn input_send(
+            &self,
+            _: &agent_bus::Context,
+            req: agent_bus::InputRequest,
+        ) -> anyhow::Result<agent_bus::InputSent> {
+            // Deliver a stale pre-upgrade reply from (G=1, n=4) claiming `owner: Some(true)`.
+            Ok(agent_bus::InputSent {
+                written: vec![req.items.len() as u64],
+                owner: Some(true),
+                generation: 1,
+                conn: 7,
+                owner_seq: 4,
+                ..Default::default()
+            })
+        }
+        fn input_close(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::InputRequest,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    let handler = Arc::new(UpgradeOrderHandler { send_rx });
+    let mut alive_sub = conn_v.follow_alive(&subject_alive("*")).unwrap();
+    conn_v.flush().unwrap();
+    let rpc = serve_rpc(&conn_a, "host-a", handler, ALL_OPS).unwrap();
+    conn_a.flush().unwrap();
+    let alive = conn_a.declare_alive(&subject_alive("host-a")).unwrap();
+    wait_alive(&mut alive_sub, &subject_alive("host-a"), false);
+
+    // Queue initial gen=1 REPAINT so subscribe completes.
+    let rp1 = frame::encode_repaint(
+        1,
+        frame::RepaintHead {
+            seq: 1,
+            cols: 80,
+            rows: 24,
+            flags: 0,
+        },
+        b"\x1b[H",
+    );
+    send_tx.send((1, rp1)).unwrap();
+
+    let cfg = write_viewer_config(dir_v.path(), "viewer", "mug-agents");
+    let sock = dir_v.path().join("mug.sock");
+    let mut mux = MuxChild::spawn(&cfg, &sock);
+    let mut c = MuxClient::connect(&sock);
+    c.hello();
+
+    let (h, _, _) = c.subscribe_live("host-a/rs-wall/t1", "attach");
+    // Take transient ownership -> mux holds (G=1, n=5).
+    let req_tk = c.send_req(json!({
+        "op": "take", "handle": h, "cols": 95, "rows": 25,
+        "if_vacant": true, "transient": true
+    }));
+    assert_eq!(c.expect_reply(req_tk)["ok"], true);
+
+    // Push live upgrade: gen=2 with EVENT owner (G+1=2, owner_seq=1) + REPAINT.
+    let mut g2_frames = frame::encode_json(
+        ty::EVENT,
+        1,
+        &json!({"ev": "owner", "owner": null, "owner_seq": 1}),
+    );
+    g2_frames.extend_from_slice(&frame::encode_repaint(
+        1,
+        frame::RepaintHead {
+            seq: 2,
+            cols: 80,
+            rows: 24,
+            flags: 0,
+        },
+        b"\x1b[H",
+    ));
+    send_tx.send((2, g2_frames)).unwrap();
+
+    // Mux must accept (G+1=2, 1): link live (gen=2) -> EVENT role attach (upgrade) -> REPAINT.
+    let live2 = c.expect_link(h, "live");
+    assert_eq!(live2["generation"].as_u64(), Some(2), "{live2}");
+    let role_att = c.expect_role(h, "attach");
+    assert_eq!(role_att["reason"], "upgrade", "{role_att}");
+    c.expect_repaint(h);
+
+    // Now send a late (G=1, n=4) `InputSent` (triggered by a key op) and a
+    // trailing gen=2 output marker: mux MUST reject the late (1, 4) reply and
+    // emit ZERO `EVENT role own` frames!
+    c.buffered.clear();
+    let req_k = c.send_req(json!({
+        "op": "key", "handle": h, "code": "KeyA", "key": "a", "text": "a", "mods": []
+    }));
+    let rep_k = c.expect_reply(req_k);
+    assert_eq!(rep_k["ok"], true, "{rep_k}");
+
+    // Also deliver an old-seq (2, 1) repeat + output sentinel on gen=2 so we
+    // drain the screen stream deterministically with zero sleep.
+    let mut tail = frame::encode_json(
+        ty::EVENT,
+        1,
+        &json!({"ev": "owner", "owner": {"conn": 7, "client": "reused", "transient": false}, "owner_seq": 1}),
+    );
+    tail.extend_from_slice(&frame::encode_output(1, 3, b"DONE"));
+    send_tx.send((2, tail)).unwrap();
+    c.expect_output_contains(h, "DONE");
+
+    for f in &c.buffered {
+        if f.stream == h
+            && f.ty == ty::EVENT
+            && let Ok(v) = serde_json::from_slice::<Value>(&f.payload)
+        {
+            assert_ne!(
+                v["ev"], "role",
+                "late (G=1, n=4) or reused conn on gen=2 must not emit EVENT role: {v}"
+            );
+        }
+    }
+
+    drop(send_tx);
+    drop(c);
+    assert!(mux.stop().success());
+    drop(alive);
+    drop(rpc);
+    conn_v.close();
+    conn_a.close();
+    drop(daemon_v);
+    drop(daemon_a);
+}
+
+/// Backward compatibility: a serving host omitting `conn` and `owner_seq`
+/// (pre-t138 host or 1.8 termd) forwards `EVENT owner` untouched without bogus
+/// derived `EVENT role` frames, and still falls back to `InputSent.owner`.
+#[test]
+fn mux_fallback_legacy_host_omitting_conn_and_owner_seq() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(busd) = installed_busd() else {
+        eprintln!("skipping: no agent-busd binary");
+        return;
+    };
+    let dir_a = short_tempdir("mleg-a-");
+    let dir_v = short_tempdir("mleg-v-");
+    let bus_a = dir_a.path().join("bus");
+    let bus_v = dir_v.path().join("bus");
+    for d in [&bus_a, &bus_v] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let id_a = init_identity(&bus_a, "host-a").unwrap();
+    let id_v = init_identity(&bus_v, "viewer").unwrap();
+    trust_peer(&bus_a, id_v.public_bundle("")).unwrap();
+    let daemon_a = start_daemon(DaemonConfig {
+        dir: bus_a.clone(),
+        host: "host-a".into(),
+        leaf_listen: "127.0.0.1:-1".into(),
+        remote_ops: None,
+        busd_path: Some(busd.clone()),
+    })
+    .unwrap();
+    let url_a = format!("tls://{}", daemon_a.leaf_addr());
+    trust_peer(&bus_v, id_a.public_bundle(&url_a)).unwrap();
+    let daemon_v = start_daemon(DaemonConfig {
+        dir: bus_v.clone(),
+        host: "viewer".into(),
+        leaf_listen: String::new(),
+        remote_ops: None,
+        busd_path: Some(busd),
+    })
+    .unwrap();
+    let conn_a = connect_local(&bus_a, "host-a").unwrap();
+    let conn_v = connect_local(&bus_v, "viewer").unwrap();
+
+    let (send_tx, send_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    struct LegacyHostHandler {
+        send_rx: Mutex<std::sync::mpsc::Receiver<Vec<u8>>>,
+    }
+    impl agent_bus::Handler for LegacyHostHandler {
+        fn list(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::ListRequest,
+        ) -> anyhow::Result<agent_bus::ListResponse> {
+            anyhow::bail!("unused")
+        }
+        fn status(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::StatusRequest,
+        ) -> anyhow::Result<agent_bus::StatusResponse> {
+            anyhow::bail!("unused")
+        }
+        fn capture(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::CaptureRequest,
+        ) -> anyhow::Result<agent_bus::CaptureResponse> {
+            anyhow::bail!("unused")
+        }
+        fn send(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::SendRequest,
+        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+            anyhow::bail!("unused")
+        }
+        fn respond(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::RespondRequest,
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("unused")
+        }
+        fn deliver(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::RespondRequest,
+        ) -> anyhow::Result<agent_bus::DeliverResponse> {
+            anyhow::bail!("unused")
+        }
+        fn keys(&self, _: &agent_bus::Context, _: agent_bus::KeysRequest) -> anyhow::Result<()> {
+            anyhow::bail!("unused")
+        }
+        fn spawn(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::SpawnRequest,
+        ) -> anyhow::Result<agent_bus::SpawnResponse> {
+            anyhow::bail!("unused")
+        }
+        fn logs(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::LogsRequest,
+        ) -> anyhow::Result<agent_bus::LogsResponse> {
+            anyhow::bail!("unused")
+        }
+        fn resume(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::ResumeRequest,
+        ) -> anyhow::Result<agent_bus::ResumeResponse> {
+            anyhow::bail!("unused")
+        }
+        fn friction(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::FrictionRequest,
+        ) -> anyhow::Result<agent_bus::FrictionResponse> {
+            anyhow::bail!("unused")
+        }
+        fn screen_open(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<agent_bus::ScreenOpened> {
+            Ok(agent_bus::ScreenOpened {
+                stream: "s-1".into(),
+                handle: 1,
+                cols: 80,
+                rows: 24,
+                seq: 1,
+                instance: "inst-leg".into(),
+                generation: 1,
+                watched: true,
+            })
+        }
+        fn screen_next(
+            &self,
+            ctx: &agent_bus::Context,
+            _: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<agent_bus::ScreenFrames> {
+            loop {
+                if ctx.is_done() {
+                    anyhow::bail!("canceled");
+                }
+                match self
+                    .send_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_millis(50))
+                {
+                    Ok(frames) => {
+                        return Ok(agent_bus::ScreenFrames {
+                            frames,
+                            seq: 2,
+                            lagged: false,
+                            closed: false,
+                            generation: 1,
+                        });
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        return Ok(agent_bus::ScreenFrames {
+                            frames: Vec::new(),
+                            seq: 2,
+                            lagged: false,
+                            closed: true,
+                            generation: 1,
+                        });
+                    }
+                }
+            }
+        }
+        fn screen_close(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn input_open(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::InputRequest,
+        ) -> anyhow::Result<agent_bus::InputOpened> {
+            // conn=0, owner_seq=0 (pre-t138 host).
+            Ok(agent_bus::InputOpened {
+                session: "in-1".into(),
+                handle: 1,
+                cols: 80,
+                rows: 24,
+                instance: "inst-leg".into(),
+                generation: 1,
+                watched: true,
+                lease_recall: false,
+                conn: 0,
+                owner_seq: 0,
+            })
+        }
+        fn input_take(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::InputRequest,
+        ) -> anyhow::Result<agent_bus::InputSize> {
+            Ok(agent_bus::InputSize {
+                cols: 95,
+                rows: 25,
+                transient: Some(false),
+                generation: 1,
+                conn: 0,
+                owner_seq: 0,
+                ..Default::default()
+            })
+        }
+        fn input_send(
+            &self,
+            _: &agent_bus::Context,
+            req: agent_bus::InputRequest,
+        ) -> anyhow::Result<agent_bus::InputSent> {
+            Ok(agent_bus::InputSent {
+                written: vec![req.items.len() as u64],
+                owner: Some(false),
+                generation: 1,
+                conn: 0,
+                owner_seq: 0,
+                ..Default::default()
+            })
+        }
+        fn input_close(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::InputRequest,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    let handler = Arc::new(LegacyHostHandler {
+        send_rx: Mutex::new(send_rx),
+    });
+    let mut alive_sub = conn_v.follow_alive(&subject_alive("*")).unwrap();
+    conn_v.flush().unwrap();
+    let rpc = serve_rpc(&conn_a, "host-a", handler, ALL_OPS).unwrap();
+    conn_a.flush().unwrap();
+    let alive = conn_a.declare_alive(&subject_alive("host-a")).unwrap();
+    wait_alive(&mut alive_sub, &subject_alive("host-a"), false);
+
+    send_tx
+        .send(frame::encode_repaint(
+            1,
+            frame::RepaintHead {
+                seq: 1,
+                cols: 80,
+                rows: 24,
+                flags: 0,
+            },
+            b"\x1b[H",
+        ))
+        .unwrap();
+
+    let cfg = write_viewer_config(dir_v.path(), "viewer", "mleg-agents");
+    let sock = dir_v.path().join("mleg.sock");
+    let mut mux = MuxChild::spawn(&cfg, &sock);
+    let mut c = MuxClient::connect(&sock);
+    c.hello();
+
+    let (h, _, _) = c.subscribe_live("host-a/rs-wall/t1", "attach");
+    let req_tk = c.send_req(json!({"op": "take", "handle": h, "cols": 95, "rows": 25}));
+    assert_eq!(c.expect_reply(req_tk)["ok"], true);
+
+    // Emit legacy `EVENT owner` WITHOUT `owner_seq`, followed by an output sentinel.
+    let mut leg_frames = frame::encode_json(
+        ty::EVENT,
+        1,
+        &json!({"ev": "owner", "owner": {"conn": 99, "client": "peer", "transient": false}}),
+    );
+    leg_frames.extend_from_slice(&frame::encode_output(1, 2, b"SENTINEL"));
+    send_tx.send(leg_frames).unwrap();
+    c.expect_output_contains(h, "SENTINEL");
+
+    // Must have forwarded `EVENT owner` and emitted ZERO derived `EVENT role`.
+    let mut saw_owner = false;
+    for f in &c.buffered {
+        if f.stream == h
+            && f.ty == ty::EVENT
+            && let Ok(v) = serde_json::from_slice::<Value>(&f.payload)
+        {
+            if v["ev"] == "owner" {
+                saw_owner = true;
+            }
+            assert_ne!(
+                v["ev"], "role",
+                "legacy EVENT owner without owner_seq must not emit derived EVENT role: {v}"
+            );
+        }
+    }
+    assert!(saw_owner, "legacy EVENT owner must still be forwarded");
+
+    // InputSent fallback still emits `EVENT role attach` when `owner: Some(false)`.
+    let req_k = c.send_req(json!({
+        "op": "key", "handle": h, "code": "KeyX", "key": "x", "text": "x", "mods": []
+    }));
+    let role_att = c.expect_role(h, "attach");
+    assert_eq!(role_att["role"], "attach", "{role_att}");
+    assert_eq!(c.expect_reply(req_k)["ok"], true);
+
+    drop(send_tx);
+    drop(c);
+    assert!(mux.stop().success());
+    drop(alive);
+    drop(rpc);
+    conn_v.close();
+    conn_a.close();
+    drop(daemon_v);
+    drop(daemon_a);
 }

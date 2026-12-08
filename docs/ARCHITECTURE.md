@@ -2992,13 +2992,15 @@ entry point over the same `serve_mux_with` server function.
     `generation` in its `ScreenAttachment`, and the bridge sends `EVENT link
     {state:"live", instance, generation}` on the handle right before them (they
     start with the new `REPAINT`); no `reconnecting` comes first, since the link
-    never went down. When the handle held ownership before the generation change,
-    the bridge also drops any saved transient lease token and immediately emits
-    `EVENT role {role:"attach", reason?:"upgrade"}` right after `EVENT link live`
-    and before `REPAINT`, even while the viewer is idle. Single-view `agent
-    screen` does the same. A host too old to report a generation announces
-    nothing. On 1.9, the input session never runs the 1.8 `retake()` heuristic
-    or reuses an old lease token across a restart; on 1.8 it keeps `retake()`.
+    never went down. When the handle held ownership before an upgrade,
+    `g3d-termd`'s cut-time `EVENT owner {owner: null, owner_seq, reason:
+    "upgrade"}` (or, on older daemons lacking `owner_seq`, the generation
+    change on `EVENT link live`) drops any saved transient lease token and
+    immediately emits `EVENT role {role:"attach", reason?:"upgrade"}` strictly
+    before `REPAINT`, even while the viewer is idle. Single-view `agent screen`
+    does the same. A host too old to report a generation announces nothing. On
+    1.9, the input session never runs the 1.8 `retake()` heuristic or reuses an
+    old lease token across a restart; on 1.8 it keeps `retake()`.
   - Watched `input` sessions (`watched: true`) never send keepalives;
     `UNWATCHED_KEEPALIVE` (20 s) is retained strictly as the backward-compatibility
     path for older serving hosts answering `watched: false` on `input` `open`.
@@ -3072,11 +3074,30 @@ entry point over the same `serve_mux_with` server function.
      the wall passes that `lease` in its own `take {transient: true,
      if_vacant: true, lease}` (keeping termd's normal rules) when the reopened
      generation matches.
-- *Remote metadata events:* `EVENT owner`, `EVENT writer`, and `EVENT role`
-  (including additive `reason` such as `"upgrade"`, `"take"`, or `"release"`)
-  pass through `check_event` / `rewrite_mux_frames` with schema validation and
-  defensive sanitization (C0/DEL/C1/format/bidi characters stripped, strings
-  clamped to 128 UTF-8 bytes) before reaching the wall.
+- *Remote metadata events and event-driven role push:* `EVENT owner` (including
+  optional per-terminal-instance monotonic `owner_seq` and `reason`), `EVENT
+  writer`, and `EVENT role` (including additive `reason` such as `"upgrade"`,
+  `"take"`, or `"release"`) pass through `check_event` / `rewrite_mux_frames`
+  with schema validation and defensive sanitization (C0/DEL/C1/format/bidi
+  characters stripped, strings clamped to 128 UTF-8 bytes) before reaching the
+  wall. Because `mux.sock` proxies `screen` and `input` over separate termd
+  connections, `HandleRole` runs a pure `RoleTracker` state machine pairing the
+  input session's `(generation, WELCOME.conn)` with `(generation, owner_seq)`
+  carried on `EVENT owner` and input RPC replies (`InputOpened`, `InputSize`,
+  `InputSent`): any idle foreign take, transient release / durable
+  reinstatement, or upgrade cut splices the derived `EVENT role` frame
+  immediately before its corresponding `EVENT owner` (and `EVENT size`) with
+  zero timers, zero duplicate events on client-initiated `take`/`release`/`send`,
+  and idempotent handling of lossy watch-stream gaps and resync repeats.
+  `(generation, owner_seq)` resets on every new subscription, closed/ended
+  terminal, new namespace `instance`, changed remote terminal handle, or new
+  brain `generation`, and `'owned'` refusal `OwnerInfo` never mutates role. A
+  per-handle outermost `role_write` lock (`role_write -> live -> role ->
+  MuxWriter::inner`, never held across bus RPCs or touched by `alive_thread` /
+  `probe`) serializes every `client_owner` mutation with its role-bearing
+  socket write without stalling `signal_down` / `invalidate_live`. When talking
+  to older daemons or hosts omitting `conn` / `owner_seq`, derivation stays
+  quiet and falls back cleanly to `InputSent.owner` and `generation` changes.
 - *Stream-0 requests:*
   - `{"req":N,"op":"probe","reason"?: "wake"|"network"|"manual"}`: replies
     `{ok:true}` at once and schedules the serialized probe worker, which calls
@@ -3174,7 +3195,10 @@ optional 1.9 advisory `viewport`): termd's input-only subscription, which may
 send `INPUT`, `key`, `paste`, and `mouse` and gets no output, only events (which
 the session reads before each use, for a `role` taken away or reinstated, a
 `size`, `closed`). `InputOpened` also forwards termd's `instance`, `generation`,
-and `watched`. At most `MAX_INPUT_SESSIONS` (48); watched sessions (`viewer`
+`watched`, and (when termd reports them) `WELCOME.conn` (`conn`) and
+`SubscribeReply.owner_seq` (`owner_seq`), and `InputSize` / `InputSent` carry
+`conn` and `owner_seq` so clients can order screen-stream `EVENT owner` frames
+against input RPC replies. At most `MAX_INPUT_SESSIONS` (48); watched sessions (`viewer`
 token present) skip the 60s idle reaper and reap immediately (restoring any
 transient lease's size) when `rmux/<caller>/view/<id>` or `rmux/<caller>/alive`
 drops, while legacy callers without `viewer` still close after `INPUT_IDLE`
