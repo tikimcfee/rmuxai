@@ -53,7 +53,7 @@ pub fn write_exec_script(path: &std::path::Path, body: &str, mode: u32) -> anyho
     let status = std::process::Command::new("/bin/sh")
         .args([
             "-c",
-            "printf '%s' \"$1\" > \"$2\" && chmod \"$3\" -- \"$2\"",
+            "printf '%s' \"$1\" > \"$2\" && chmod -- \"$3\" \"$2\"",
             "--",
         ])
         .arg(body)
