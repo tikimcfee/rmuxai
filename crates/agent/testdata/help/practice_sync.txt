@@ -12,9 +12,10 @@ Examples:
   agent practice sync --json
 
 Flags:
-      --from string   Practice store host to sync from (defaults to the sole host advertising serves/practice)
-  -h, --help          help for sync
-      --json          Print sync result as JSON
+      --from string    Practice store host to sync from (defaults to the sole host advertising serves/practice)
+  -h, --help           help for sync
+      --json           Print sync result as JSON
+      --switch-store   Allow replacing the local cache with a snapshot from a different store_id
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)

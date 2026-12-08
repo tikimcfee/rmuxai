@@ -190,6 +190,18 @@ pub fn load_active_hooks(data_dir: impl AsRef<Path>) -> Result<Option<HookPolici
     Ok(Some(parsed))
 }
 
+/// Maximum total raw file bytes in a single practice snapshot (matches the bus
+/// wire limit `MAX_PRACTICE_BUNDLE_BYTES` so publish fails early instead of on
+/// every leaf sync).
+pub const MAX_SNAPSHOT_BYTES: usize = 4 << 20;
+
+/// Result of [`install_bundle_with_options`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallOutcome {
+    pub snapshot_dir: PathBuf,
+    pub changed: bool,
+}
+
 /// Validates `source_dir`, computes a deterministic content hash, bumps
 /// `practice_ver` monotonically (unless unchanged and `!force`), writes an
 /// immutable snapshot under `<data_dir>/practice/snapshots/v<N>/`, and
@@ -225,6 +237,12 @@ pub fn publish(
     let files = collect_store_files(source_dir)?;
     let content_sha256 = compute_bundle_sha256(&files);
     let total_bytes: usize = files.values().map(Vec::len).sum();
+    if total_bytes > MAX_SNAPSHOT_BYTES {
+        bail!(
+            "cannot publish {}: total file bytes ({total_bytes} B) exceed {MAX_SNAPSHOT_BYTES} B fleet sync limit",
+            source_dir.display()
+        );
+    }
     let git_rev = git_head_short(source_dir).unwrap_or_default();
 
     let prev = load_active_meta(data_dir);
@@ -261,21 +279,35 @@ pub fn publish(
         meta: meta.clone(),
         files,
     };
-    let snap_dir = install_bundle_locked(data_dir, &bundle)?;
+    let installed = install_bundle_locked(data_dir, &bundle, true)?;
     Ok(PublishOutcome {
         meta,
         changed: true,
-        snapshot_dir: snap_dir.display().to_string(),
+        snapshot_dir: installed.snapshot_dir.display().to_string(),
     })
 }
 
 /// Installs an immutable snapshot bundle into `<data_dir>/practice/snapshots/`
-/// after verifying monotonic `practice_ver`, SHA-256 integrity, and store
-/// validation, then swaps the `current` symlink atomically.
+/// after verifying store identity, monotonic `practice_ver`, SHA-256 integrity,
+/// and store validation, then swaps the `current` symlink atomically.
 pub fn install_bundle(data_dir: impl AsRef<Path>, bundle: &SnapshotBundle) -> Result<PathBuf> {
+    Ok(install_bundle_with_options(data_dir, bundle, false)?.snapshot_dir)
+}
+
+/// Like [`install_bundle`], returning whether the active snapshot changed and
+/// allowing an explicit `store_id` switch only when `allow_store_switch` is
+/// `true`.
+pub fn install_bundle_with_options(
+    data_dir: impl AsRef<Path>,
+    bundle: &SnapshotBundle,
+    allow_store_switch: bool,
+) -> Result<InstallOutcome> {
+    // Run stateless preflight checks before touching `<data_dir>/practice` or
+    // acquiring `.lock`, so a rejected first sync leaves zero files behind.
+    preflight_bundle(bundle)?;
     let data_dir = data_dir.as_ref();
     let _lock = PracticeLock::acquire(data_dir)?;
-    install_bundle_locked(data_dir, bundle)
+    install_bundle_locked(data_dir, bundle, allow_store_switch)
 }
 
 fn snapshot_dir_name(practice_ver: u64, short_sha: &str) -> String {
@@ -286,7 +318,7 @@ fn snapshot_dir_name(practice_ver: u64, short_sha: &str) -> String {
     }
 }
 
-fn install_bundle_locked(data_dir: &Path, bundle: &SnapshotBundle) -> Result<PathBuf> {
+fn preflight_bundle(bundle: &SnapshotBundle) -> Result<()> {
     if bundle.meta.schema_version != SCHEMA_VERSION {
         bail!(
             "unsupported bundle schema_version {} (expected {SCHEMA_VERSION})",
@@ -299,10 +331,15 @@ fn install_bundle_locked(data_dir: &Path, bundle: &SnapshotBundle) -> Result<Pat
     if bundle.meta.practice_ver == 0 {
         bail!("bundle practice_ver must be >= 1");
     }
-    for rel in bundle.files.keys() {
+    let mut total_bytes = 0usize;
+    for (rel, bytes) in &bundle.files {
         validate_bundle_rel_path(rel)?;
         if rel == "meta.json" {
             bail!("bundle must not contain top-level meta.json");
+        }
+        total_bytes = total_bytes.saturating_add(bytes.len());
+        if total_bytes > MAX_SNAPSHOT_BYTES {
+            bail!("bundle total file bytes ({total_bytes} B) exceed {MAX_SNAPSHOT_BYTES} B limit");
         }
     }
     let got_sha = compute_bundle_sha256(&bundle.files);
@@ -312,26 +349,53 @@ fn install_bundle_locked(data_dir: &Path, bundle: &SnapshotBundle) -> Result<Pat
             bundle.meta.content_sha256
         );
     }
+    Ok(())
+}
 
-    if let Some(prev) = load_active_meta(data_dir)
-        && prev.store_id == bundle.meta.store_id
-    {
-        if bundle.meta.practice_ver < prev.practice_ver {
-            bail!(
-                "refusing non-monotonic practice downgrade: active v{}, incoming v{}",
-                prev.practice_ver,
-                bundle.meta.practice_ver
-            );
-        }
-        if bundle.meta.practice_ver == prev.practice_ver
-            && bundle.meta.content_sha256 != prev.content_sha256
-        {
-            bail!(
-                "refusing conflicting practice bundle at v{}: active sha {}, incoming sha {}",
-                prev.practice_ver,
-                prev.short_sha(),
-                bundle.meta.short_sha()
-            );
+fn install_bundle_locked(
+    data_dir: &Path,
+    bundle: &SnapshotBundle,
+    allow_store_switch: bool,
+) -> Result<InstallOutcome> {
+    preflight_bundle(bundle)?;
+
+    if let Some(prev) = load_active_meta(data_dir) {
+        if prev.store_id != bundle.meta.store_id {
+            if !allow_store_switch {
+                bail!(
+                    "refusing practice store switch from {:?} (v{}) to {:?} (v{}): pass --switch-store to switch explicitly",
+                    prev.store_id,
+                    prev.practice_ver,
+                    bundle.meta.store_id,
+                    bundle.meta.practice_ver
+                );
+            }
+        } else {
+            if bundle.meta.practice_ver < prev.practice_ver {
+                bail!(
+                    "refusing non-monotonic practice downgrade: active v{}, incoming v{}",
+                    prev.practice_ver,
+                    bundle.meta.practice_ver
+                );
+            }
+            if bundle.meta.practice_ver == prev.practice_ver {
+                if bundle.meta.content_sha256 != prev.content_sha256 {
+                    bail!(
+                        "refusing conflicting practice bundle at v{}: active sha {}, incoming sha {}",
+                        prev.practice_ver,
+                        prev.short_sha(),
+                        bundle.meta.short_sha()
+                    );
+                }
+                let active_dir = fs::canonicalize(current_link(data_dir)).unwrap_or_else(|_| {
+                    snapshots_dir(data_dir)
+                        .join(snapshot_dir_name(prev.practice_ver, prev.short_sha()))
+                });
+                return Ok(InstallOutcome {
+                    snapshot_dir: active_dir,
+                    changed: false,
+                });
+            }
         }
     }
 
@@ -367,20 +431,21 @@ fn install_bundle_locked(data_dir: &Path, bundle: &SnapshotBundle) -> Result<Pat
         if tmp_dir.exists() {
             let _ = fs::remove_dir_all(&tmp_dir);
         }
-        fs::create_dir_all(&tmp_dir)?;
-        for (rel, bytes) in &bundle.files {
-            let dst = tmp_dir.join(rel);
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)?;
+        let stage_res: Result<()> = (|| {
+            fs::create_dir_all(&tmp_dir)?;
+            for (rel, bytes) in &bundle.files {
+                let dst = tmp_dir.join(rel);
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&dst, bytes).with_context(|| format!("writing {}", dst.display()))?;
             }
-            fs::write(&dst, bytes).with_context(|| format!("writing {}", dst.display()))?;
-        }
-        let meta_bytes = serde_json::to_vec_pretty(&bundle.meta)?;
-        fs::write(tmp_dir.join("meta.json"), meta_bytes)?;
+            let meta_bytes = serde_json::to_vec_pretty(&bundle.meta)?;
+            fs::write(tmp_dir.join("meta.json"), meta_bytes)?;
 
-        // Validate the staged store before activating so malformed or unsafe
-        // remote bundles can never become active on a leaf.
-        let validation = PracticeStore::load(&tmp_dir).and_then(|st| {
+            // Validate the staged store before activating so malformed or unsafe
+            // remote bundles can never become active on a leaf.
+            let st = PracticeStore::load(&tmp_dir)?;
             let errs: Vec<_> = st
                 .validate()
                 .into_iter()
@@ -394,19 +459,22 @@ fn install_bundle_locked(data_dir: &Path, bundle: &SnapshotBundle) -> Result<Pat
                 bail!("incoming bundle failed validation: {}", detail.join("; "));
             }
             Ok(())
-        });
-        if let Err(e) = validation {
+        })();
+        if let Err(e) = stage_res {
             let _ = fs::remove_dir_all(&tmp_dir);
             return Err(e);
         }
 
-        fs::rename(&tmp_dir, &final_dir).with_context(|| {
-            format!(
-                "installing snapshot {} -> {}",
-                tmp_dir.display(),
-                final_dir.display()
-            )
-        })?;
+        if let Err(e) = fs::rename(&tmp_dir, &final_dir) {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(e).with_context(|| {
+                format!(
+                    "installing snapshot {} -> {}",
+                    tmp_dir.display(),
+                    final_dir.display()
+                )
+            });
+        }
     }
 
     // Atomic symlink swap for `current` -> `snapshots/v<N>-<short_sha>`.
@@ -419,7 +487,10 @@ fn install_bundle_locked(data_dir: &Path, bundle: &SnapshotBundle) -> Result<Pat
     fs::rename(&tmp_link, &link_dst)
         .with_context(|| format!("swapping symlink {}", link_dst.display()))?;
 
-    Ok(final_dir)
+    Ok(InstallOutcome {
+        snapshot_dir: final_dir,
+        changed: true,
+    })
 }
 
 /// Loads the complete [`SnapshotBundle`] from the active snapshot directory.

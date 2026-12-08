@@ -207,7 +207,8 @@ Follow repository conventions (v2).
         "same-version different-content bundle must fail"
     );
 
-    // M5: A bundle from a different store_id at an existing version activates the new store cleanly.
+    // M5 + Stage 3 M1: A bundle from a different store_id is refused by default,
+    // and activates cleanly only with explicit `allow_store_switch = true`.
     let other_src = tmp.path().join("other-store");
     let other_data = tmp.path().join("other-data");
     seed_store(&other_src);
@@ -223,7 +224,12 @@ Follow repository conventions (v2).
         b.meta.practice_ver = 2;
         b
     };
-    install_bundle(&leaf_data, &other_v2).unwrap();
+    let switch_err = install_bundle(&leaf_data, &other_v2).unwrap_err();
+    assert!(
+        format!("{switch_err:#}").contains("--switch-store"),
+        "expected store-switch refusal, got: {switch_err:#}"
+    );
+    agent_practice::snapshot::install_bundle_with_options(&leaf_data, &other_v2, true).unwrap();
     let switched = load_active(&leaf_data).unwrap().unwrap();
     assert_eq!(switched.meta.store_id, "other-fleet");
     assert_eq!(switched.meta.content_sha256, other_v2.meta.content_sha256);

@@ -294,6 +294,39 @@ pub fn warn_task_store_missing_op(ctx: &Ctx, s: &BusSettings) {
     }
 }
 
+/// Returns a single-line warning when this host has a configured local practice
+/// store source (`practice/config.json`) but `remote_ops` excludes `practice`,
+/// naming the `agent bus restart --remote-ops` fix. Returns `None` when no
+/// practice source is configured (preserving the unconfigured no-op).
+pub fn practice_store_missing_op_warning(
+    data_dir: &std::path::Path,
+    s: &BusSettings,
+) -> Option<String> {
+    let configured = agent_practice::snapshot::load_host_config(data_dir)
+        .ok()
+        .is_some_and(|c| !c.source.trim().is_empty());
+    if !configured || s.remote_ops.iter().any(|o| o == agent_bus::OP_PRACTICE) {
+        return None;
+    }
+    let next_ops = if s.remote_ops.is_empty() {
+        agent_bus::OP_PRACTICE.to_string()
+    } else {
+        format!("{},{}", s.remote_ops.join(","), agent_bus::OP_PRACTICE)
+    };
+    Some(format!(
+        "warning: practice store is not served to peers (practice not in --remote-ops); enable it with: agent bus restart --remote-ops {next_ops}"
+    ))
+}
+
+/// Prints [`practice_store_missing_op_warning`] as one stderr line on `ctx`, if needed.
+pub fn warn_practice_store_missing_op(ctx: &Ctx, s: &BusSettings) {
+    let data_dir =
+        std::path::PathBuf::from(agent_base::gostd::filepath::dir(&ctx.cfg().database_path));
+    if let Some(msg) = practice_store_missing_op_warning(&data_dir, s) {
+        let _ = writeln!(ctx.err(), "{msg}");
+    }
+}
+
 impl fmt::Display for BusSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if !self.listen.is_empty() {
@@ -500,6 +533,7 @@ pub fn bus_restart(
         bus_home(ctx)
     ))?;
     warn_task_store_missing_op(ctx, &s);
+    warn_practice_store_missing_op(ctx, &s);
     bus_status(ctx, false)
 }
 

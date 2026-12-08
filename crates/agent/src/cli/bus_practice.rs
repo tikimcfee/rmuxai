@@ -26,7 +26,9 @@ use agent_bus::{
     host_of_key, is_canceled, practice_store_hosts, publish_changed, subject_changed,
     subject_serves,
 };
-use agent_practice::snapshot::{SnapshotMeta, install_bundle, load_active_meta, load_host_config};
+use agent_practice::snapshot::{
+    SnapshotMeta, install_bundle_with_options, load_active_meta, load_host_config,
+};
 use agent_service::snapshot_bundle_from_wire;
 use anyhow::Context as _;
 use serde::Serialize;
@@ -76,6 +78,7 @@ pub fn sync_practice_once(
     own_host: &str,
     data_dir: &Path,
     from_host: Option<&str>,
+    allow_store_switch: bool,
     rpc_timeout: Duration,
 ) -> anyhow::Result<Option<PracticeSyncOutcome>> {
     let ctx = Context::background();
@@ -100,7 +103,11 @@ pub fn sync_practice_once(
             }
         }
     };
-    sync_from_host(&rpc, &ctx, own_host, data_dir, &target)
+    sync_from_host(&rpc, &ctx, own_host, data_dir, &target, allow_store_switch)
+}
+
+fn short_sha_str(sha: &str) -> &str {
+    &sha[..sha.len().min(12)]
 }
 
 fn sync_from_host(
@@ -109,23 +116,50 @@ fn sync_from_host(
     own_host: &str,
     data_dir: &Path,
     remote_host: &str,
+    allow_store_switch: bool,
 ) -> anyhow::Result<Option<PracticeSyncOutcome>> {
     let Some(remote_meta) = rpc.practice_meta(ctx, remote_host)? else {
         // Store host is up, but nothing has been published yet -> leave leaf untouched.
         return Ok(None);
     };
-    if let Some(local) = load_active_meta(data_dir)
-        && local.store_id == remote_meta.store_id
-        && local.practice_ver >= remote_meta.practice_ver
-    {
-        return Ok(Some(PracticeSyncOutcome {
-            from_host: remote_host.to_string(),
-            store_id: local.store_id,
-            practice_ver: local.practice_ver,
-            content_sha256: local.content_sha256,
-            changed: false,
-            snapshot_dir: String::new(),
-        }));
+    if let Some(local) = load_active_meta(data_dir) {
+        if local.store_id != remote_meta.store_id {
+            if !allow_store_switch {
+                anyhow::bail!(
+                    "refusing practice store switch from {:?} (v{}) to {:?} (v{}) from {remote_host}: pass --switch-store to switch explicitly",
+                    local.store_id,
+                    local.practice_ver,
+                    remote_meta.store_id,
+                    remote_meta.practice_ver
+                );
+            }
+        } else if remote_meta.practice_ver == local.practice_ver
+            && remote_meta.content_sha256 == local.content_sha256
+        {
+            return Ok(Some(PracticeSyncOutcome {
+                from_host: remote_host.to_string(),
+                store_id: local.store_id,
+                practice_ver: local.practice_ver,
+                content_sha256: local.content_sha256,
+                changed: false,
+                snapshot_dir: String::new(),
+            }));
+        } else if remote_meta.practice_ver < local.practice_ver {
+            anyhow::bail!(
+                "refusing non-monotonic practice downgrade from {remote_host}: local {} is v{}, remote is v{}",
+                local.store_id,
+                local.practice_ver,
+                remote_meta.practice_ver
+            );
+        } else if remote_meta.practice_ver == local.practice_ver {
+            anyhow::bail!(
+                "practice divergence with {remote_host} at {} v{}: local sha {}, remote sha {}",
+                local.store_id,
+                local.practice_ver,
+                short_sha_str(&local.content_sha256),
+                short_sha_str(&remote_meta.content_sha256)
+            );
+        }
     }
 
     let reply = rpc.practice(
@@ -142,16 +176,18 @@ fn sync_from_host(
     };
     let snap_bundle = snapshot_bundle_from_wire(&wire_bundle)?;
     let meta: SnapshotMeta = snap_bundle.meta.clone();
-    let snap_dir = install_bundle(data_dir, &snap_bundle)?;
-    publish_practice_changed(rpc.conn(), own_host, meta.practice_ver);
+    let installed = install_bundle_with_options(data_dir, &snap_bundle, allow_store_switch)?;
+    if installed.changed {
+        publish_practice_changed(rpc.conn(), own_host, meta.practice_ver);
+    }
 
     Ok(Some(PracticeSyncOutcome {
         from_host: remote_host.to_string(),
         store_id: meta.store_id,
         practice_ver: meta.practice_ver,
         content_sha256: meta.content_sha256,
-        changed: true,
-        snapshot_dir: snap_dir.display().to_string(),
+        changed: installed.changed,
+        snapshot_dir: installed.snapshot_dir.display().to_string(),
     }))
 }
 
@@ -230,6 +266,18 @@ impl PracticeWatcher {
         nc.flush_timeout(SUBSCRIBE_FLUSH_TIMEOUT)
             .context("flushing practice watcher subscriptions")?;
 
+        // Seed `serves_hosts` with all currently-live store hosts before the
+        // worker loop processes historical liveliness puts one-by-one, so two
+        // pre-existing stores never look like a single store on the first put.
+        let mut initial_serves = BTreeSet::new();
+        if let Ok(hosts) = practice_store_hosts(&nc) {
+            for h in hosts {
+                if !h.eq_ignore_ascii_case(&own_host) {
+                    initial_serves.insert(h);
+                }
+            }
+        }
+
         let (ctx, cancel) = Context::with_cancel(&Context::background());
         let (done_tx, done_rx) = mpsc::channel();
         let rpc = RpcClient::new(nc, rpc_timeout);
@@ -242,7 +290,7 @@ impl PracticeWatcher {
             state: Mutex::new(WatcherState {
                 done: Some(done_rx),
                 stopped: false,
-                serves_hosts: BTreeSet::new(),
+                serves_hosts: initial_serves,
             }),
             progress: (Mutex::new(Progress::default()), Condvar::new()),
         });
@@ -294,6 +342,11 @@ impl PracticeWatcher {
     #[cfg(test)]
     pub fn wait_sync_attempts(&self, target: usize, timeout: Duration) -> bool {
         self.wait_progress(|p| p.sync_attempts >= target, timeout)
+    }
+
+    #[cfg(test)]
+    pub fn wait_events_handled(&self, target: usize, timeout: Duration) -> bool {
+        self.wait_progress(|p| p.events_handled >= target, timeout)
     }
 
     #[cfg(test)]
@@ -388,25 +441,26 @@ impl Inner {
             if serves_host.eq_ignore_ascii_case(&self.own_host) {
                 return;
             }
-            let sole_store = {
+            let (sole_store, multi_warning) = {
                 let mut st = self.state.lock().unwrap();
                 if msg.is_delete() {
                     st.serves_hosts.remove(serves_host);
-                    None
+                    (None, None)
                 } else {
                     st.serves_hosts.insert(serves_host.to_string());
                     if st.serves_hosts.len() == 1 {
-                        Some(serves_host.to_string())
+                        (Some(serves_host.to_string()), None)
                     } else {
-                        let list: Vec<&str> = st.serves_hosts.iter().map(String::as_str).collect();
-                        (self.log)(&format!(
-                            "agent bus: multiple hosts advertise serves/{OP_PRACTICE} ({}); skipping automatic sync",
-                            list.join(", ")
-                        ));
-                        None
+                        let list: Vec<String> = st.serves_hosts.iter().cloned().collect();
+                        (None, Some(list.join(", ")))
                     }
                 }
             };
+            if let Some(list) = multi_warning {
+                (self.log)(&format!(
+                    "agent bus: multiple hosts advertise serves/{OP_PRACTICE} ({list}); skipping automatic sync"
+                ));
+            }
             if let Some(host) = sole_store {
                 self.try_sync(ctx, &host);
             }
@@ -418,11 +472,17 @@ impl Inner {
             && !ev.host.is_empty()
             && !ev.host.eq_ignore_ascii_case(&self.own_host)
         {
+            // Never hold `self.state` across the network liveliness query so
+            // `stop()` cannot stall behind `FLEET_TIMEOUT`.
+            let need_query = self.state.lock().unwrap().serves_hosts.is_empty();
+            let fetched = if need_query {
+                practice_store_hosts(self.rpc.conn()).ok()
+            } else {
+                None
+            };
             let should_sync = {
                 let mut st = self.state.lock().unwrap();
-                if st.serves_hosts.is_empty()
-                    && let Ok(hosts) = practice_store_hosts(self.rpc.conn())
-                {
+                if let Some(hosts) = fetched {
                     for h in hosts {
                         if !h.eq_ignore_ascii_case(&self.own_host) {
                             st.serves_hosts.insert(h);
@@ -439,15 +499,27 @@ impl Inner {
 
     fn try_sync(&self, ctx: &Context, remote_host: &str) {
         // Never overwrite a host that has since been configured with a local
-        // authoritative practice source.
-        if load_host_config(&self.data_dir)
-            .ok()
-            .is_some_and(|c| !c.source.trim().is_empty())
-        {
-            return;
+        // authoritative practice source, and fail closed on corrupt config.json.
+        match load_host_config(&self.data_dir) {
+            Ok(c) if !c.source.trim().is_empty() => return,
+            Ok(_) => {}
+            Err(e) => {
+                (self.log)(&format!(
+                    "agent bus: refusing practice sync (unreadable practice/config.json): {e:#}"
+                ));
+                self.bump_progress(|p| p.sync_errors += 1);
+                return;
+            }
         }
         self.bump_progress(|p| p.sync_attempts += 1);
-        match sync_from_host(&self.rpc, ctx, &self.own_host, &self.data_dir, remote_host) {
+        match sync_from_host(
+            &self.rpc,
+            ctx,
+            &self.own_host,
+            &self.data_dir,
+            remote_host,
+            false,
+        ) {
             Ok(Some(outcome)) if outcome.changed => {
                 (self.log)(&format!(
                     "agent bus: synced practice {} v{} ({}) from {remote_host}",

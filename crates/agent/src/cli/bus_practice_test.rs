@@ -489,6 +489,7 @@ fn cli_practice_sync_pulls_once_is_idempotent_and_refuses_source_host() {
         "leaf",
         &pair.leaf_data,
         None,
+        false,
         DEFAULT_RPC_TIMEOUT,
     )
     .unwrap()
@@ -503,6 +504,7 @@ fn cli_practice_sync_pulls_once_is_idempotent_and_refuses_source_host() {
         "leaf",
         &pair.leaf_data,
         None,
+        false,
         DEFAULT_RPC_TIMEOUT,
     )
     .unwrap()
@@ -575,11 +577,18 @@ fn multi_store_ambiguity_blocks_auto_sync_and_requires_from_flag() {
         stderr_log(),
     )
     .unwrap();
+    // Wait until the watcher has processed both historical liveliness tokens so
+    // we prove it did NOT race and auto-sync on the first token.
+    assert!(
+        watcher.wait_events_handled(2, WAIT_TIMEOUT),
+        "watcher did not process both serves/practice events"
+    );
     let err = sync_practice_once(
         &pair.leaf_conn,
         "leaf",
         &pair.leaf_data,
         None,
+        false,
         DEFAULT_RPC_TIMEOUT,
     )
     .unwrap_err();
@@ -598,6 +607,7 @@ fn multi_store_ambiguity_blocks_auto_sync_and_requires_from_flag() {
         "leaf",
         &pair.leaf_data,
         Some("hub"),
+        false,
         DEFAULT_RPC_TIMEOUT,
     )
     .unwrap()
@@ -684,4 +694,221 @@ fn cli_publish_emits_changed_practice_and_cli_sync_json_works() {
     assert_eq!(parsed["store_id"], "bus-test");
     assert_eq!(parsed["practice_ver"], 1);
     assert_eq!(parsed["changed"], true);
+}
+
+#[test]
+fn leaf_pins_store_id_rejects_downgrade_and_same_ver_divergence_and_allows_explicit_switch() {
+    let Some(pair) = start_linked_pair() else {
+        eprintln!("skipping: no agent-busd binary");
+        return;
+    };
+
+    // Seed leaf at store "bus-test" v2.
+    let leaf_src = pair.leaf_data.join("seed-v1v2");
+    seed_store(&leaf_src, "Rule v1.");
+    publish(&leaf_src, &pair.leaf_data, false).unwrap();
+    seed_store(&leaf_src, "Rule v2.");
+    let leaf_v2 = publish(&leaf_src, &pair.leaf_data, false).unwrap();
+    assert_eq!(leaf_v2.meta.practice_ver, 2);
+
+    // Hub serves same store "bus-test" at v1 (downgrade!).
+    let hub_src = pair.hub_data.join("hub-store");
+    seed_store(&hub_src, "Hub reset v1.");
+    publish(&hub_src, &pair.hub_data, false).unwrap();
+
+    let hub_handler = Arc::new(new_rpc_handler(Arc::clone(&pair.hub_svc)));
+    let _hub_rpc = serve_rpc(&pair.hub_conn, "hub", hub_handler, ALL_OPS).unwrap();
+
+    // Watcher catches downgrade as a sync error (NOT silent up-to-date).
+    let watcher = PracticeWatcher::start(
+        pair.leaf_conn.clone(),
+        "leaf".into(),
+        pair.leaf_data.clone(),
+        stderr_log(),
+    )
+    .unwrap();
+    let _serves = pair
+        .hub_conn
+        .declare_alive(&subject_serves("hub", OP_PRACTICE))
+        .unwrap();
+    assert!(
+        watcher.wait_sync_errors(1, WAIT_TIMEOUT),
+        "watcher must log an error on downgrade"
+    );
+    let err = sync_practice_once(
+        &pair.leaf_conn,
+        "leaf",
+        &pair.leaf_data,
+        Some("hub"),
+        false,
+        DEFAULT_RPC_TIMEOUT,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("downgrade"),
+        "expected downgrade error, got: {err:#}"
+    );
+
+    // Hub publishes v2 with DIFFERENT content -> same-version divergence must error too!
+    seed_store(&hub_src, "Hub divergent v2.");
+    let hub_v2 = publish(&hub_src, &pair.hub_data, false).unwrap();
+    assert_eq!(hub_v2.meta.practice_ver, 2);
+    assert_ne!(hub_v2.meta.content_sha256, leaf_v2.meta.content_sha256);
+    publish_practice_changed(&pair.hub_conn, "hub", 2);
+    assert!(
+        watcher.wait_sync_errors(2, WAIT_TIMEOUT),
+        "watcher must error on same-version sha divergence"
+    );
+    let div_err = sync_practice_once(
+        &pair.leaf_conn,
+        "leaf",
+        &pair.leaf_data,
+        Some("hub"),
+        false,
+        DEFAULT_RPC_TIMEOUT,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{div_err:#}").contains("divergence"),
+        "expected divergence error, got: {div_err:#}"
+    );
+
+    // Hub switches to a different store_id ("other-store" v3) -> watcher refuses store switch!
+    let other_src = pair.hub_data.join("other-store");
+    write_file(
+        &other_src,
+        "practice.toml",
+        "schema_version = 1\nstore_id = \"other-store\"\n",
+    );
+    write_file(
+        &other_src,
+        "rules/10-core.md",
+        "---\nid: 10-core\nscope: global\ntrigger: always\nharnesses: [claude, agy]\npriority: 10\n---\n# Other\nOther store.\n",
+    );
+    write_file(&other_src, "INDEX.md", "# Index\n- rules/10-core.md\n");
+    let p_other = publish(&other_src, &pair.hub_data, true).unwrap();
+    assert_eq!(p_other.meta.store_id, "other-store");
+    publish_practice_changed(&pair.hub_conn, "hub", p_other.meta.practice_ver);
+    assert!(
+        watcher.wait_sync_errors(3, WAIT_TIMEOUT),
+        "watcher must refuse cross-store switch"
+    );
+    assert_eq!(
+        load_active_meta(&pair.leaf_data).unwrap().store_id,
+        "bus-test"
+    );
+
+    // CLI without --switch-store refuses; with --switch-store succeeds!
+    let sw_err = sync_practice_once(
+        &pair.leaf_conn,
+        "leaf",
+        &pair.leaf_data,
+        Some("hub"),
+        false,
+        DEFAULT_RPC_TIMEOUT,
+    )
+    .unwrap_err();
+    assert!(format!("{sw_err:#}").contains("--switch-store"));
+    let switched = sync_practice_once(
+        &pair.leaf_conn,
+        "leaf",
+        &pair.leaf_data,
+        Some("hub"),
+        true,
+        DEFAULT_RPC_TIMEOUT,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(switched.changed);
+    assert_eq!(switched.store_id, "other-store");
+
+    watcher.stop();
+}
+
+#[test]
+fn rejected_first_sync_leaves_no_practice_dir_and_corrupt_config_fails_closed() {
+    let Some(pair) = start_linked_pair() else {
+        eprintln!("skipping: no agent-busd binary");
+        return;
+    };
+
+    // Corrupt config.json causes watcher to fail closed (errors without syncing).
+    let hub_src = pair.hub_data.join("hub-store");
+    seed_store(&hub_src, "Good v1.");
+    publish(&hub_src, &pair.hub_data, false).unwrap();
+
+    let hub_handler = Arc::new(new_rpc_handler(Arc::clone(&pair.hub_svc)));
+    let _hub_rpc = serve_rpc(&pair.hub_conn, "hub", hub_handler, ALL_OPS).unwrap();
+
+    write_file(&pair.leaf_data, "practice/config.json", "{not valid json");
+    let watcher = PracticeWatcher::start(
+        pair.leaf_conn.clone(),
+        "leaf".into(),
+        pair.leaf_data.clone(),
+        stderr_log(),
+    )
+    .unwrap();
+    let _serves = pair
+        .hub_conn
+        .declare_alive(&subject_serves("hub", OP_PRACTICE))
+        .unwrap();
+    assert!(
+        watcher.wait_sync_errors(1, WAIT_TIMEOUT),
+        "corrupt config.json must fail closed"
+    );
+    assert!(load_active_meta(&pair.leaf_data).is_none());
+    watcher.stop();
+
+    // Missing-op warning (M3): None when unconfigured; Some when configured & op omitted.
+    let scratch = TempDir::new().unwrap();
+    let old_settings = super::bus_identity::BusSettings {
+        listen: String::new(),
+        remote_ops: vec!["list".into(), "status".into()],
+        task_store: None,
+        non_agent_namespaces: None,
+    };
+    assert!(
+        super::bus_identity::practice_store_missing_op_warning(scratch.path(), &old_settings)
+            .is_none()
+    );
+    save_host_config(
+        scratch.path(),
+        &HostPracticeConfig {
+            source: "/tmp/store".into(),
+        },
+    )
+    .unwrap();
+    let warn =
+        super::bus_identity::practice_store_missing_op_warning(scratch.path(), &old_settings)
+            .expect("expected warning when source configured without practice op");
+    assert!(warn.contains("agent bus restart --remote-ops list,status,practice"));
+    let ok_settings = super::bus_identity::BusSettings {
+        remote_ops: vec!["list".into(), OP_PRACTICE.into()],
+        ..old_settings
+    };
+    assert!(
+        super::bus_identity::practice_store_missing_op_warning(scratch.path(), &ok_settings)
+            .is_none()
+    );
+
+    // Rejected first sync (bad sha) leaves no `<data_dir>/practice/` directory behind (L5).
+    let fresh = TempDir::new().unwrap();
+    let bad_bundle = agent_practice::snapshot::SnapshotBundle {
+        meta: agent_practice::snapshot::SnapshotMeta {
+            schema_version: 1,
+            store_id: "bus-test".into(),
+            practice_ver: 1,
+            content_sha256: "0".repeat(64),
+            git_rev: String::new(),
+            published_at: "2026-12-08T00:00:00Z".into(),
+            file_count: 1,
+            total_bytes: 6,
+        },
+        files: BTreeMap::from([("practice.toml".into(), b"tamper".to_vec())]),
+    };
+    assert!(agent_practice::snapshot::install_bundle(fresh.path(), &bad_bundle).is_err());
+    assert!(
+        !fresh.path().join("practice").exists(),
+        "rejected first install must not create practice/ or .lock"
+    );
 }

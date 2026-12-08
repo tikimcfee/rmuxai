@@ -411,14 +411,21 @@ fn run_publish(ctx: &Ctx, args: &PublishArgs) -> anyhow::Result<()> {
     let source = resolve_source(ctx, &args.source)?;
     let ddir = data_dir_of(ctx);
     let outcome = publish(&source, &ddir, args.force)?;
-    if outcome.changed
-        && let Ok(nc) = ctx.bus_connect()
-    {
-        super::bus_practice::publish_practice_changed(
-            &nc,
-            &ctx.cfg().host,
-            outcome.meta.practice_ver,
-        );
+    if outcome.changed {
+        match ctx.bus_connect() {
+            Ok(nc) => super::bus_practice::publish_practice_changed(
+                &nc,
+                &ctx.cfg().host,
+                outcome.meta.practice_ver,
+            ),
+            Err(_) if !args.json => {
+                let _ = writeln!(
+                    ctx.err(),
+                    "note: local bus is not running; leaves will sync when this host's bus next comes up"
+                );
+            }
+            Err(_) => {}
+        }
     }
     if args.json {
         return ctx.print_json(&outcome);
@@ -466,6 +473,11 @@ pub struct SyncArgs {
         help = "Practice store host to sync from (defaults to the sole host advertising serves/practice)"
     )]
     pub from: String,
+    #[arg(
+        long = "switch-store",
+        help = "Allow replacing the local cache with a snapshot from a different store_id"
+    )]
+    pub switch_store: bool,
     #[arg(long = "json", help = "Print sync result as JSON")]
     pub json: bool,
     #[arg(hide = true)]
@@ -492,6 +504,7 @@ fn run_sync(ctx: &Ctx, args: &SyncArgs) -> anyhow::Result<()> {
         &ctx.cfg().host,
         &ddir,
         from,
+        args.switch_store,
         agent_bus::DEFAULT_RPC_TIMEOUT,
     )?;
     match outcome {

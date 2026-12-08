@@ -22,7 +22,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use super::bus_identity::{
     BusSettings, check_bus_settings, load_bus_settings, parse_non_agent_namespaces_value,
-    parse_task_store_value, save_bus_settings, warn_task_store_missing_op,
+    parse_task_store_value, save_bus_settings, warn_practice_store_missing_op,
+    warn_task_store_missing_op,
 };
 use super::command::{ArgRule, Def, Doc};
 use super::remote::trusted_hosts;
@@ -763,9 +764,18 @@ pub fn serve_bus(
     // Single gate for the practice store role: both `OP_PRACTICE` and
     // `rmux/<host>/serves/practice` are declared together iff this host has a
     // configured local practice source and `practice` is in `--remote-ops`.
-    let practice_source_configured = agent_practice::snapshot::load_host_config(&data_dir)
-        .ok()
-        .is_some_and(|c| !c.source.trim().is_empty());
+    // Fail closed on a corrupt `practice/config.json`: neither serve nor watch.
+    let (practice_source_configured, practice_config_corrupt) =
+        match agent_practice::snapshot::load_host_config(&data_dir) {
+            Ok(c) => (!c.source.trim().is_empty(), false),
+            Err(e) => {
+                let _ = writeln!(
+                    ctx.err(),
+                    "warning: unreadable practice/config.json (disabling practice serve and watcher): {e:#}"
+                );
+                (false, true)
+            }
+        };
     let serve_practice = practice_source_configured
         && args.remote_ops.iter().any(|o| o == agent_bus::OP_PRACTICE);
     // Check the mux socket path length up front (same dir as bus.sock) so an
@@ -929,7 +939,7 @@ pub fn serve_bus(
     // local practice source configured, syncing snapshots from `serves/practice`
     // on liveliness and `CHANGED_PRACTICE` events (zero timers, zero disk writes
     // until a store host publishes a snapshot).
-    let practice_watcher = if !practice_source_configured {
+    let practice_watcher = if !practice_source_configured && !practice_config_corrupt {
         super::bus_practice::PracticeWatcher::start_or_log(
             nc.clone(),
             host.clone(),
@@ -1005,15 +1015,14 @@ pub fn serve_bus(
     }
     line += &format!("; trusted peers: {}\n", trusted.join(", "));
     ctx.write_out(&line)?;
-    warn_task_store_missing_op(
-        ctx,
-        &BusSettings {
-            listen: args.listen.clone(),
-            remote_ops: args.remote_ops.clone(),
-            task_store: task_store_setting,
-            non_agent_namespaces: non_agent_namespaces_setting,
-        },
-    );
+    let active_bus_settings = BusSettings {
+        listen: args.listen.clone(),
+        remote_ops: args.remote_ops.clone(),
+        task_store: task_store_setting,
+        non_agent_namespaces: non_agent_namespaces_setting,
+    };
+    warn_task_store_missing_op(ctx, &active_bus_settings);
+    warn_practice_store_missing_op(ctx, &active_bus_settings);
     // TODO(lead): agent_bus::daemon's start_pipeless also prints its own
     // LOCAL_NETWORK_WARNING on macOS (naming "the agent binary"), so a Mac
     // with a plist-less agent-busd gets the note twice; the CLI's (naming
@@ -1212,6 +1221,7 @@ pub fn bus_start(
             "Bus started under systemd unit {unit} ({s}{from})\n"
         ))?;
         warn_task_store_missing_op(ctx, &s);
+        warn_practice_store_missing_op(ctx, &s);
         return bus_status(ctx, false);
     }
     start_session(ctx, &s)?;
@@ -1225,6 +1235,7 @@ pub fn bus_start(
         agent_base::gostd::strconv::quote(&session)
     ))?;
     warn_task_store_missing_op(ctx, &s);
+    warn_practice_store_missing_op(ctx, &s);
     bus_status(ctx, false)
 }
 
