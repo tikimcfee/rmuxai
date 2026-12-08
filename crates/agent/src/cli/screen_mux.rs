@@ -23,9 +23,9 @@ use std::time::{Duration, Instant};
 
 use agent_bus::{
     AgentRef, CancelFn, Conn, Context, InputDims, InputItem, InputKey, InputMouse, InputOpened,
-    InputSent, InputTake, MAX_INPUT_BATCH, MAX_INPUT_ITEMS, MAX_INPUT_SESSIONS,
-    MAX_SCREEN_STREAMS, PROBE_REASON_MANUAL, PROBE_REASON_NETWORK, PROBE_REASON_WAKE, ProbeRequest,
-    RpcClient, ScreenOpened, ViewerToken, host_of_key, subject_alive,
+    InputSent, InputTake, MAX_INPUT_BATCH, MAX_INPUT_ITEMS, MAX_INPUT_SESSIONS, MAX_SCREEN_STREAMS,
+    PROBE_REASON_MANUAL, PROBE_REASON_NETWORK, PROBE_REASON_WAKE, ProbeRequest, RpcClient,
+    ScreenOpened, ViewerToken, host_of_key, subject_alive,
 };
 use g3d_wire::frame::{self, FrameDecoder, ty};
 use serde_json::{Value, json};
@@ -3312,7 +3312,10 @@ fn handle_closed_release(
         let wg = shared.role_write.lock().unwrap();
         match shared.clear_role_if_current(epoch) {
             Ok(()) => {
-                let _ = w.write_json(ty::REPLY, &json!({"req": req, "ok": true, "role": "attach"}));
+                let _ = w.write_json(
+                    ty::REPLY,
+                    &json!({"req": req, "ok": true, "role": "attach"}),
+                );
                 drop(wg);
                 None
             }
@@ -3334,7 +3337,10 @@ fn handle_closed_release(
             r.saved_lease = None;
             r.owed_attach = None;
         }
-        let _ = w.write_json(ty::REPLY, &json!({"req": req, "ok": true, "role": "attach"}));
+        let _ = w.write_json(
+            ty::REPLY,
+            &json!({"req": req, "ok": true, "role": "attach"}),
+        );
         None
     }
 }
@@ -4203,7 +4209,11 @@ impl HandleActor {
                 let mut live_guard = self.shared.live.lock().unwrap();
                 let mut r = self.shared.role.lock().unwrap();
                 if let Some((in_gen, in_conn, in_seq)) = input_opened_meta {
-                    let eff_gen = if in_gen > 0 { in_gen } else { opened.generation };
+                    let eff_gen = if in_gen > 0 {
+                        in_gen
+                    } else {
+                        opened.generation
+                    };
                     r.tracker.on_input_opened(eff_gen, in_conn, in_seq);
                 } else {
                     r.tracker.on_input_opened(opened.generation, 0, 0);
@@ -4394,11 +4404,7 @@ impl HandleActor {
                             r.saved_lease = None;
                         }
                         em.map(|e| {
-                            encode_role_event(
-                                self.shared.handle,
-                                e.role_str(),
-                                e.reason.as_deref(),
-                            )
+                            encode_role_event(self.shared.handle, e.role_str(), e.reason.as_deref())
                         })
                     };
                     if let Some(re) = role_ev {
@@ -5402,8 +5408,7 @@ impl HandleActor {
                                 && opened.generation != sl.generation)
                                 .then_some("upgrade");
                             let mut r = self.shared.role.lock().unwrap();
-                            let still_wanted =
-                                r.saved_lease.is_some() || r.tracker.client_owner;
+                            let still_wanted = r.saved_lease.is_some() || r.tracker.client_owner;
                             r.tracker.clear_for_release();
                             if opened.generation > r.tracker.generation {
                                 r.tracker.on_input_opened(opened.generation, 0, 0);
@@ -5744,12 +5749,9 @@ impl HandleActor {
                     drop(wg.take());
                     let (rel_ctx, rel_cancel) =
                         Context::with_timeout(&self.bridge.close_ctx, CLOSE_RPC_BOUND);
-                    let rel_res = bus.client.input_release_with(
-                        &rel_ctx,
-                        &link.host,
-                        &pr.session,
-                        None,
-                    );
+                    let rel_res =
+                        bus.client
+                            .input_release_with(&rel_ctx, &link.host, &pr.session, None);
                     rel_cancel.cancel();
                     if self.is_unsubscribed() {
                         finish_live_resources(
@@ -5923,7 +5925,11 @@ impl HandleActor {
                         let mut live_guard = self.shared.live.lock().unwrap();
                         let mut r = self.shared.role.lock().unwrap();
                         if let Some((in_gen, in_conn, in_seq)) = input_opened_meta {
-                            let eff_gen = if in_gen > 0 { in_gen } else { opened.generation };
+                            let eff_gen = if in_gen > 0 {
+                                in_gen
+                            } else {
+                                opened.generation
+                            };
                             r.tracker.on_input_opened(eff_gen, in_conn, in_seq);
                         } else {
                             r.tracker.on_input_opened(opened.generation, 0, 0);
@@ -5938,7 +5944,11 @@ impl HandleActor {
                     let mut live_guard = self.shared.live.lock().unwrap();
                     let mut r = self.shared.role.lock().unwrap();
                     if let Some((in_gen, in_conn, in_seq)) = input_opened_meta {
-                        let eff_gen = if in_gen > 0 { in_gen } else { opened.generation };
+                        let eff_gen = if in_gen > 0 {
+                            in_gen
+                        } else {
+                            opened.generation
+                        };
                         r.tracker.on_input_opened(eff_gen, in_conn, in_seq);
                     } else {
                         r.tracker.on_input_opened(opened.generation, 0, 0);
@@ -5963,11 +5973,7 @@ impl HandleActor {
                 opened.generation,
             );
             if let Some((role, reason)) = reopen_role {
-                live_frames.extend_from_slice(&encode_role_event(
-                    self.shared.handle,
-                    role,
-                    reason,
-                ));
+                live_frames.extend_from_slice(&encode_role_event(self.shared.handle, role, reason));
             }
             self.w.write_frame(&live_frames)
         };
@@ -6339,6 +6345,17 @@ fn fire_reopen_publish_hook() {
     }
 }
 
+#[cfg(test)]
+static PUMP_REOPEN_ADOPTED_HOOK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+#[cfg(test)]
+fn fire_pump_reopen_adopted_hook() {
+    let hook = PUMP_REOPEN_ADOPTED_HOOK.lock().unwrap().take();
+    if let Some(f) = hook {
+        f();
+    }
+}
+
 #[derive(Default)]
 struct MuxInputQueue {
     items: VecDeque<MuxQueued>,
@@ -6705,13 +6722,9 @@ impl MuxInputPump {
             if gen_changed {
                 r.saved_lease = None;
             }
-            let em = r.tracker.finish_send(
-                s.generation,
-                s.conn,
-                s.owner_seq,
-                s.owner,
-                &s.role_reason,
-            );
+            let em =
+                r.tracker
+                    .finish_send(s.generation, s.conn, s.owner_seq, s.owner, &s.role_reason);
             if em.as_ref().is_some_and(|e| !e.owner)
                 || (!r.tracker.truth_owner && s.owner == Some(false))
             {
@@ -6844,10 +6857,9 @@ impl MuxInputPump {
                 let emit = {
                     let mut r = self.role.lock().unwrap();
                     let (applied, em) =
-                        r.tracker.finish_resize(sz.generation, sz.conn, sz.owner_seq);
-                    if applied
-                        && let Some(sl) = r.saved_lease.as_mut()
-                    {
+                        r.tracker
+                            .finish_resize(sz.generation, sz.conn, sz.owner_seq);
+                    if applied && let Some(sl) = r.saved_lease.as_mut() {
                         sl.cols = Some(sz.cols);
                         sl.rows = Some(sz.rows);
                     }
@@ -6991,7 +7003,8 @@ impl MuxInputPump {
                 {
                     let mut r = self.role.lock().unwrap();
                     rpc_guard.finish(&mut r);
-                    r.tracker.finish_release(sz.generation, sz.conn, sz.owner_seq);
+                    r.tracker
+                        .finish_release(sz.generation, sz.conn, sz.owner_seq);
                     r.saved_lease = None;
                     r.owed_attach = None;
                 }
@@ -7322,7 +7335,8 @@ impl MuxInputPump {
                                 };
                                 let is_transient = sz.transient.unwrap_or(true);
                                 let (adopted, em) =
-                                    r.tracker.finish_reopen(true, g, conn, seq, is_transient, None);
+                                    r.tracker
+                                        .finish_reopen(true, g, conn, seq, is_transient, None);
                                 rpc_guard.finish(&mut r);
                                 if adopted {
                                     r.owed_attach = None;
@@ -7345,18 +7359,18 @@ impl MuxInputPump {
                                 // Keep `input_conn` cleared (`conn = 0`) until
                                 // `input_release_with` / fresh attach confirms
                                 // this session is genuinely `attach`.
-                                let (_, em) = r.tracker.finish_reopen(
-                                    false, max_gen, 0, max_seq, false, reason,
-                                );
+                                let (_, em) = r
+                                    .tracker
+                                    .finish_reopen(false, max_gen, 0, max_seq, false, reason);
                                 rpc_guard.finish(&mut r);
                                 RecallAdopt::Rejected(em)
                             }
                         };
                         match decision {
                             RecallAdopt::Adopted(em) => {
-                                if !suppress_emit
-                                    && let Some(em) = em
-                                {
+                                #[cfg(test)]
+                                fire_pump_reopen_adopted_hook();
+                                if !suppress_emit && let Some(em) = em {
                                     let _ = self.w.write_frame(&encode_role_event(
                                         self.handle,
                                         em.role_str(),
@@ -7372,9 +7386,7 @@ impl MuxInputPump {
                                 return Err(anyhow::anyhow!("terminal handle is not live"));
                             }
                             RecallAdopt::Rejected(em) => {
-                                if !suppress_emit
-                                    && let Some(em) = em
-                                {
+                                if !suppress_emit && let Some(em) = em {
                                     let _ = self.w.write_frame(&encode_role_event(
                                         self.handle,
                                         em.role_str(),
@@ -7405,11 +7417,7 @@ impl MuxInputPump {
                                             opened.conn
                                         };
                                         let s = opened.owner_seq.max(rel_sz.owner_seq);
-                                        self.role
-                                            .lock()
-                                            .unwrap()
-                                            .tracker
-                                            .on_input_opened(g, c, s);
+                                        self.role.lock().unwrap().tracker.on_input_opened(g, c, s);
                                         return Ok(());
                                     }
                                     Err(_) => {
@@ -7470,9 +7478,7 @@ impl MuxInputPump {
                                 rpc_guard.finish(&mut r);
                                 em
                             };
-                            if !suppress_emit
-                                && let Some(em) = em
-                            {
+                            if !suppress_emit && let Some(em) = em {
                                 let _ = self.w.write_frame(&encode_role_event(
                                     self.handle,
                                     em.role_str(),
@@ -7506,9 +7512,7 @@ impl MuxInputPump {
                             rpc_guard.finish(&mut r);
                             em
                         };
-                        if !suppress_emit
-                            && let Some(em) = em
-                        {
+                        if !suppress_emit && let Some(em) = em {
                             let _ = self.w.write_frame(&encode_role_event(
                                 self.handle,
                                 em.role_str(),
@@ -7538,9 +7542,7 @@ impl MuxInputPump {
                     rpc_guard.finish(&mut r);
                     em
                 };
-                if !suppress_emit
-                    && let Some(em) = em
-                {
+                if !suppress_emit && let Some(em) = em {
                     let _ = self.w.write_frame(&encode_role_event(
                         self.handle,
                         em.role_str(),
@@ -10647,7 +10649,10 @@ mod tests {
             "if_vacant": true, "transient": true
         }));
         let rep_tk2 = c.expect_reply(req_tk2);
-        assert_eq!(rep_tk2["ok"], true, "take after empty session must reopen: {rep_tk2}");
+        assert_eq!(
+            rep_tk2["ok"], true,
+            "take after empty session must reopen: {rep_tk2}"
+        );
 
         // 2. Fail `release` + succeed `close(in-2)` + fail `open_input` again
         //    -> leaves `pump.session == ""` again; next `key` (`send_batch`) must reopen `in-3`!
@@ -10660,7 +10665,10 @@ mod tests {
             "op": "key", "handle": h, "code": "KeyA", "key": "a", "text": "a", "mods": []
         }));
         let rep_key = c.expect_reply(req_key);
-        assert_eq!(rep_key["ok"], true, "key after empty session must reopen: {rep_key}");
+        assert_eq!(
+            rep_key["ok"], true,
+            "key after empty session must reopen: {rep_key}"
+        );
 
         {
             let g = st.lock().unwrap();
@@ -10680,5 +10688,232 @@ mod tests {
         drop(rpc_screen);
         drop(input_sub);
         let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    /// Follow-up #5: a closed-queue `release` racing `MuxInputPump::reopen`
+    /// right between adopting the recalled lease and writing `EVENT role own`
+    /// must serialize behind `role_write` so the client never observes
+    /// `REPLY { ok: true, role: "attach" }` followed by a stale `EVENT role own`.
+    #[test]
+    fn t128_followup5_reopen_role_own_cannot_invert_with_closed_queue_release() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
+            eprintln!("skipping: no agent-busd binary");
+            return;
+        };
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                *PUMP_REOPEN_ADOPTED_HOOK.lock().unwrap() = None;
+            }
+        }
+        let _clear = ClearHook;
+
+        let input_key = agent_bus::subject_rpc_from("host-a", agent_bus::OP_INPUT, "host-a");
+        let input_sub = bus
+            .conn
+            .serve(&input_key, move |msg| {
+                let req: agent_bus::InputRequest =
+                    serde_json::from_slice(&msg.data).expect("decode InputRequest");
+                let resp = match req.action.as_str() {
+                    agent_bus::INPUT_OPEN => json!({"data": agent_bus::InputOpened {
+                        session: "in-2".into(),
+                        handle: 1,
+                        cols: 80,
+                        rows: 24,
+                        instance: "inst-f5".into(),
+                        generation: 2,
+                        watched: true,
+                        lease_recall: true,
+                        conn: 15,
+                        owner_seq: 1,
+                    }}),
+                    agent_bus::INPUT_TAKE => json!({"data": agent_bus::InputSize {
+                        cols: 95,
+                        rows: 25,
+                        transient: Some(true),
+                        generation: 2,
+                        lease: "tok-f5".into(),
+                        owned: None,
+                        conn: 15,
+                        owner_seq: 2,
+                    }}),
+                    other => json!({"error": format!("unexpected {other}")}),
+                };
+                let _ = msg.respond(serde_json::to_vec(&resp).unwrap());
+            })
+            .unwrap();
+        bus.conn.flush().unwrap();
+
+        let dir = bus.dir.path().to_path_buf();
+        let host = bus.host.clone();
+        let bridge = MuxBridge::start(MuxConfig {
+            own_host: host.clone(),
+            bus_dir: dir.clone(),
+            connect: Arc::new(move || agent_bus::connect_local(&dir, &host)),
+            from: "wall@host-a".into(),
+            read_only: false,
+            write_timeout: Duration::from_secs(2),
+        })
+        .unwrap();
+
+        let (sock_w, mut sock_r) = UnixStream::pair().unwrap();
+        sock_r
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let w = MuxWriter::new(sock_w, Duration::from_secs(2));
+        let target = parse_mux_id("host-a/rs-wall/t1", bus.dir.path(), "host-a").unwrap();
+        let conn_viewer = ConnViewer::new();
+        let shared = Arc::new(HandleShared {
+            handle: 12,
+            target: target.clone(),
+            want_role: "attach",
+            conn_viewer: Arc::clone(&conn_viewer),
+            role_write: Arc::new(Mutex::new(())),
+            role: Arc::new(Mutex::new(HandleRole {
+                tracker: test_tracker(2, false, false),
+                saved_lease: Some(SavedLease {
+                    lease: "tok-f5".into(),
+                    generation: 2,
+                    cols: Some(95),
+                    rows: Some(25),
+                }),
+                owed_attach: None,
+                viewport: None,
+            })),
+            live: Mutex::new(None),
+            next_live_epoch: AtomicU64::new(1),
+            ctrl: Mutex::new(CtrlState::default()),
+            ctrl_cv: Condvar::new(),
+            active_cancel: Mutex::new(None),
+            pending_closes: Mutex::new(Vec::new()),
+        });
+
+        let (live_ctx, live_cancel) = Context::with_cancel(&Context::background());
+        let (_, cancel_in) = Context::with_cancel(&Context::background());
+        let closed_input = Arc::new(MuxInput {
+            handle: 12,
+            epoch: 1,
+            queue: Arc::new((
+                Mutex::new(MuxInputQueue {
+                    closed: true,
+                    ..Default::default()
+                }),
+                Condvar::new(),
+            )),
+            cancel: cancel_in,
+            session_id: Arc::new(Mutex::new("in-1".into())),
+            thread: Mutex::new(None),
+        });
+        let bus_handle = BusHandle {
+            session_id: 1,
+            conn: bus.conn.clone(),
+            client: RpcClient::new(bus.conn.clone(), Duration::ZERO),
+        };
+        *shared.live.lock().unwrap() = Some(LiveHandle {
+            epoch: 1,
+            stream_id: "s-1".into(),
+            live_ctx: live_ctx.clone(),
+            live_cancel,
+            input: Some(Arc::clone(&closed_input)),
+            bus: bus_handle.clone(),
+        });
+
+        let mut pump = MuxInputPump {
+            handle: 12,
+            epoch: 1,
+            bridge: Arc::clone(&bridge),
+            shared: Arc::downgrade(&shared),
+            target,
+            conn_viewer,
+            from: "wall@host-a".into(),
+            bus: bus_handle,
+            session: "in-1".into(),
+            session_id: Arc::new(Mutex::new("in-1".into())),
+            watched: true,
+            lease_recall: true,
+            seq: 0,
+            role_write: Arc::clone(&shared.role_write),
+            role: Arc::clone(&shared.role),
+            ctx: live_ctx,
+            w: Arc::clone(&w),
+            queue: Arc::new((Mutex::new(MuxInputQueue::default()), Condvar::new())),
+        };
+
+        let (adopted_tx, adopted_rx) = std::sync::mpsc::channel::<()>();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        *PUMP_REOPEN_ADOPTED_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let _ = adopted_tx.send(());
+            let _ = resume_rx.recv_timeout(Duration::from_secs(10));
+        }));
+
+        let reopen_thread = std::thread::spawn(move || pump.reopen());
+        adopted_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("pump should pause right after adoption under role_write");
+
+        // Race a closed-queue `release` right in the adoption-to-write window!
+        let (rel_started_tx, rel_started_rx) = std::sync::mpsc::channel::<()>();
+        let (rel_done_tx, rel_done_rx) = std::sync::mpsc::channel::<()>();
+        let shared_r = Arc::clone(&shared);
+        let w_r = Arc::clone(&w);
+        let input_r = Arc::clone(&closed_input);
+        let rel_thread = std::thread::spawn(move || {
+            let _ = rel_started_tx.send(());
+            input_r.push(
+                &shared_r,
+                &w_r,
+                MuxQueued::Release {
+                    req: 51,
+                    restore: None,
+                },
+            );
+            let _ = rel_done_tx.send(());
+        });
+        rel_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("release thread started");
+        assert!(
+            rel_done_rx.try_recv().is_err(),
+            "closed-queue release must wait behind role_write until EVENT role own is written"
+        );
+
+        resume_tx.send(()).unwrap();
+        reopen_thread.join().unwrap().unwrap();
+        rel_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("release thread should complete once role_write drops");
+        rel_thread.join().unwrap();
+
+        // Final role must be `attach` (release won last) and wire order must be
+        // strictly `[EVENT role own, REPLY { req: 51, ok: true, role: "attach" }]`!
+        assert!(!shared.role.lock().unwrap().tracker.client_owner);
+        let mut dec = FrameDecoder::default();
+        let mut buf = [0u8; 4096];
+        let mut frames = Vec::new();
+        while frames.len() < 2 {
+            while let Some(f) = dec.next_frame().unwrap() {
+                frames.push(f);
+            }
+            if frames.len() >= 2 {
+                break;
+            }
+            let n = sock_r.read(&mut buf).unwrap();
+            assert!(n > 0);
+            dec.feed(&buf[..n]);
+        }
+        assert_eq!(frames[0].ty, ty::EVENT);
+        assert_eq!(frames[0].stream, 12);
+        let v0: Value = serde_json::from_slice(&frames[0].payload).unwrap();
+        assert_eq!(v0, json!({"ev": "role", "role": "own"}));
+
+        assert_eq!(frames[1].ty, ty::REPLY);
+        let v1: Value = serde_json::from_slice(&frames[1].payload).unwrap();
+        assert_eq!(v1, json!({"req": 51, "ok": true, "role": "attach"}));
+
+        bridge.shutdown();
+        drop(input_sub);
     }
 }
