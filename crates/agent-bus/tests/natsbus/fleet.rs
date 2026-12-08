@@ -57,6 +57,7 @@ impl Handler for FleetFakeHandler {
         Ok(ListResponse {
             agents: vec![AgentInfo {
                 name: format!("agent-on-{}", self.host),
+                namespace: "agents".to_string(),
                 session: format!("sess-{}", self.host),
                 backend: "claude".to_string(),
                 status: "idle".to_string(),

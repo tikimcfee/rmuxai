@@ -235,7 +235,7 @@ fn handle_resume(
 
     let info = match service.storage().get_agent(&tmpl.name)? {
         Some(agent) => service.agent_info(&agent),
-        None => agent_info_from_resume(&resumed, &req.from),
+        None => agent_info_from_resume(&resumed, &req.from, service.agent_namespace()),
     };
     Ok(TemplateResponse {
         templates: Vec::new(),
@@ -271,10 +271,11 @@ fn on_host_suffix(cfg: &Config) -> String {
     }
 }
 
-fn agent_info_from_resume(r: &ResumeResponse, spawned_by: &str) -> AgentInfo {
+fn agent_info_from_resume(r: &ResumeResponse, spawned_by: &str, namespace: &str) -> AgentInfo {
     let ended = r.status == AGENT_STATUS_ENDED.as_str();
     AgentInfo {
         name: r.name.clone(),
+        namespace: namespace.to_string(),
         session: r.session.clone(),
         backend: r.backend.clone(),
         spawned_by: spawned_by.to_string(),

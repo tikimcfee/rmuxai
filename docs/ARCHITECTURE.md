@@ -2565,7 +2565,7 @@ read the input line's dim text (`capture_styled`).
 
 | Op | Request → reply | CLI | Remote by default |
 |---|---|---|---|
-| `list` | `ListRequest` → `ListResponse` (`agent_binary`: the serving host's agent binary, absolute; agents: `name`, `session`, `backend`, `model`, `spawned_by`, `adopted`, `created_at`, resolved `status`, `end_reason`, `detail`, `session_id`, `cwd`, `attached`, `resumable`; older hosts send no `detail` onward or `model`) | `list --host H`, `export --hosts` | yes |
+| `list` | `ListRequest` → `ListResponse` (`agent_binary`: the serving host's agent binary, absolute; agents: `name`, `namespace`, `session`, `backend`, `model`, `spawned_by`, `adopted`, `created_at`, resolved `status`, `end_reason`, `detail`, `session_id`, `cwd`, `attached`, `resumable`; older hosts omit `namespace`, `detail` onward, or `model`) | `list --host H`, `export --hosts` | yes |
 | `status` | `StatusRequest` → `StatusResponse` (mirrors `StatusInfo`) | `status`, `wait` | yes |
 | `capture` | `CaptureRequest` → `CaptureResponse` | `capture` | yes |
 | `send` | `SendRequest` (`now`) → `SendResponse` (status, held, typed); none from older hosts | `send` | yes |
@@ -3323,7 +3323,7 @@ over the dialed Unix socket.
     forwarded as the start of the stream), or `{"ok":false,"code":"<C>","message":"<M>"}\n`
     followed by socket close.
     - Error codes: `local` (refusing to dial this bus's own host: local viewers dial
-      `g3d-termd` directly, and ACLs deny self-streams), `no_bus`, `no_host`,
+      `g3d-termd` directly, and ACLs deny self-streams), `bus_down`, `no_host`,
       `host_offline`, `not_ready` (`alive` seen without `serves/stream`), `not_found`,
       `refused`, `too_many`, `timeout`, `bad_request`.
     - **Timeout semantics:** `dial` is one-shot and bounded (including internal

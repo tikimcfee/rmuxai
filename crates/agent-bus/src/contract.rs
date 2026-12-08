@@ -637,6 +637,12 @@ pub struct AgentInfo {
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
+    pub namespace: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub session: String,
     #[serde(default, deserialize_with = "null_default")]
     pub backend: String,
@@ -2289,6 +2295,20 @@ pub struct AgentChangeEvent {
         skip_serializing_if = "String::is_empty"
     )]
     pub reason: String,
+    /// Termd namespace running this agent's terminal (omitted when empty or by older hosts).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub namespace: String,
+    /// Termd terminal / session name for this agent (omitted when empty or by older hosts).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub session: String,
     #[serde(default)]
     pub at: Time,
 }

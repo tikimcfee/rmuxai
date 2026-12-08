@@ -529,6 +529,7 @@ impl AgentService {
                 if self.storage.delete_agent(&opts.name).is_ok() {
                     self.publish_agent_change_reason(
                         &opts.name,
+                        &session_name,
                         agent_bus::AGENT_CHANGE_REMOVED,
                         agent_bus::AGENT_CHANGE_REASON_FAILED_SPAWN,
                     );
@@ -971,9 +972,13 @@ impl AgentService {
             return Err(e.context("storing agent"));
         }
         if internal.replacing.is_some() {
-            self.publish_run_replaced(&opts.name);
+            self.publish_run_replaced(&opts.name, &agent.session_name);
         } else {
-            self.publish_agent_change(&opts.name, agent_bus::AGENT_CHANGE_SPAWNED);
+            self.publish_agent_change(
+                &opts.name,
+                &agent.session_name,
+                agent_bus::AGENT_CHANGE_SPAWNED,
+            );
         }
         Ok(agent)
     }
@@ -1563,6 +1568,7 @@ impl AgentService {
             .context("deleting agent record")?;
         self.publish_agent_change_reason(
             name,
+            &agent.session_name,
             agent_bus::AGENT_CHANGE_REMOVED,
             agent_bus::AGENT_CHANGE_REASON_CLEANUP,
         );
