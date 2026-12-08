@@ -3,6 +3,7 @@
 //! Per rule 4, only `agent-bus` uses Tokio, hidden behind plain blocking
 //! functions and synchronous types.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -47,8 +48,26 @@ pub fn is_canceled(err: &anyhow::Error) -> bool {
     err.downcast_ref::<ContextError>() == Some(&ContextError::Canceled)
 }
 
+type DoneCallback = Box<dyn FnOnce() + Send + 'static>;
+
+struct DoneState {
+    reason: Option<ContextError>,
+    next_id: u64,
+    callbacks: HashMap<u64, DoneCallback>,
+}
+
+impl DoneState {
+    fn new(reason: Option<ContextError>) -> Self {
+        Self {
+            reason,
+            next_id: 0,
+            callbacks: HashMap::new(),
+        }
+    }
+}
+
 struct ContextInner {
-    state: Mutex<Option<ContextError>>,
+    state: Mutex<DoneState>,
     cond: Condvar,
     notify: tokio::sync::Notify,
     deadline: Option<Instant>,
@@ -56,13 +75,31 @@ struct ContextInner {
 
 impl ContextInner {
     fn finish(&self, reason: ContextError) {
-        let mut guard = self.state.lock().unwrap();
-        if guard.is_none() {
-            *guard = Some(reason);
-            drop(guard);
-            self.cond.notify_all();
-            self.notify.notify_waiters();
+        let callbacks = {
+            let mut guard = self.state.lock().unwrap();
+            if guard.reason.is_some() {
+                return;
+            }
+            guard.reason = Some(reason);
+            std::mem::take(&mut guard.callbacks)
+        };
+        self.cond.notify_all();
+        self.notify.notify_waiters();
+        for (_, cb) in callbacks {
+            cb();
         }
+    }
+}
+
+/// Unregisters a callback installed by [`Context::on_done`] when dropped.
+pub struct DoneGuard {
+    inner: Arc<ContextInner>,
+    id: u64,
+}
+
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        self.inner.state.lock().unwrap().callbacks.remove(&self.id);
     }
 }
 
@@ -124,7 +161,7 @@ impl Context {
     pub fn with_cancel(parent: &Context) -> (Self, CancelFn) {
         let deadline = parent.deadline();
         let inner = Arc::new(ContextInner {
-            state: Mutex::new(parent.err()),
+            state: Mutex::new(DoneState::new(parent.err())),
             cond: Condvar::new(),
             notify: tokio::sync::Notify::new(),
             deadline,
@@ -165,7 +202,7 @@ impl Context {
             None
         };
         let inner = Arc::new(ContextInner {
-            state: Mutex::new(initial),
+            state: Mutex::new(DoneState::new(initial)),
             cond: Condvar::new(),
             notify: tokio::sync::Notify::new(),
             deadline: Some(deadline),
@@ -203,6 +240,43 @@ impl Context {
         )
     }
 
+    /// Registers a one-shot callback invoked when this context is canceled or
+    /// reaches its deadline.
+    ///
+    /// If the context is already done, `f` runs immediately on the caller
+    /// thread and `None` is returned. For [`Context::background`] (never done),
+    /// returns `None` without running `f`. Otherwise returns a [`DoneGuard`]
+    /// whose drop unregisters `f` so repeated calls never leak callbacks.
+    ///
+    /// **Callback contract:** `f` runs synchronously on whichever thread
+    /// cancels or expires the context (outside `Context`'s internal lock).
+    /// Keep `f` strictly non-blocking — wake only (for example, signaling a
+    /// wake socket, condvar, or atomic).
+    pub fn on_done(&self, f: impl FnOnce() + Send + 'static) -> Option<DoneGuard> {
+        let inner = self.inner.as_ref()?;
+        let mut guard = inner.state.lock().unwrap();
+        if guard.reason.is_some() {
+            drop(guard);
+            f();
+            return None;
+        }
+        if let Some(dl) = inner.deadline
+            && Instant::now() >= dl
+        {
+            drop(guard);
+            inner.finish(ContextError::DeadlineExceeded);
+            f();
+            return None;
+        }
+        let id = guard.next_id;
+        guard.next_id = guard.next_id.wrapping_add(1);
+        guard.callbacks.insert(id, Box::new(f));
+        Some(DoneGuard {
+            inner: Arc::clone(inner),
+            id,
+        })
+    }
+
     /// Reports whether the context has been canceled or timed out.
     pub fn is_done(&self) -> bool {
         self.err().is_some()
@@ -211,18 +285,18 @@ impl Context {
     /// Go's `ctx.Err()`.
     pub fn err(&self) -> Option<ContextError> {
         let inner = self.inner.as_ref()?;
-        let mut guard = inner.state.lock().unwrap();
-        if guard.is_none()
-            && let Some(dl) = inner.deadline
-            && Instant::now() >= dl
-        {
-            *guard = Some(ContextError::DeadlineExceeded);
-            drop(guard);
-            inner.cond.notify_all();
-            inner.notify.notify_waiters();
-            return Some(ContextError::DeadlineExceeded);
+        let expired = {
+            let guard = inner.state.lock().unwrap();
+            if let Some(err) = guard.reason {
+                return Some(err);
+            }
+            inner.deadline.is_some_and(|dl| Instant::now() >= dl)
+        };
+        if expired {
+            inner.finish(ContextError::DeadlineExceeded);
+            return inner.state.lock().unwrap().reason;
         }
-        *guard
+        None
     }
 
     /// Go's `ctx.Deadline()`.
@@ -239,17 +313,20 @@ impl Context {
         };
         let mut guard = inner.state.lock().unwrap();
         loop {
-            if let Some(err) = *guard {
+            if let Some(err) = guard.reason {
                 return err;
             }
             if let Some(dl) = inner.deadline {
                 let now = Instant::now();
                 if now >= dl {
-                    *guard = Some(ContextError::DeadlineExceeded);
                     drop(guard);
-                    inner.cond.notify_all();
-                    inner.notify.notify_waiters();
-                    return ContextError::DeadlineExceeded;
+                    inner.finish(ContextError::DeadlineExceeded);
+                    return inner
+                        .state
+                        .lock()
+                        .unwrap()
+                        .reason
+                        .unwrap_or(ContextError::DeadlineExceeded);
                 }
                 let (g, _) = inner.cond.wait_timeout(guard, dl - now).unwrap();
                 guard = g;
@@ -276,7 +353,7 @@ impl Context {
         };
         let mut guard = inner.state.lock().unwrap();
         loop {
-            if let Some(err) = *guard {
+            if let Some(err) = guard.reason {
                 return Some(err);
             }
             let now = Instant::now();
@@ -306,9 +383,75 @@ async fn wait_inner_async_ref(inner: &ContextInner) -> ContextError {
         let notified = inner.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if let Some(err) = *inner.state.lock().unwrap() {
+        if let Some(err) = inner.state.lock().unwrap().reason {
             return err;
         }
         notified.await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn on_done_fires_on_cancel_already_done_and_unregisters_on_guard_drop() {
+        // Background context never cancels.
+        let bg_hits = Arc::new(AtomicUsize::new(0));
+        let h = Arc::clone(&bg_hits);
+        assert!(
+            Context::background()
+                .on_done(move || {
+                    h.fetch_add(1, Ordering::SeqCst);
+                })
+                .is_none()
+        );
+        assert_eq!(bg_hits.load(Ordering::SeqCst), 0);
+
+        // Live context: guard-dropped callback does not fire; live callback fires once on cancel.
+        let (ctx, cancel) = Context::with_cancel(&Context::background());
+        let dropped_hits = Arc::new(AtomicUsize::new(0));
+        let d = Arc::clone(&dropped_hits);
+        let guard_drop = ctx.on_done(move || {
+            d.fetch_add(1, Ordering::SeqCst);
+        });
+        assert!(guard_drop.is_some());
+        drop(guard_drop);
+
+        let live_hits = Arc::new(AtomicUsize::new(0));
+        let l = Arc::clone(&live_hits);
+        let _guard_live = ctx.on_done(move || {
+            l.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(live_hits.load(Ordering::SeqCst), 0);
+
+        cancel.cancel();
+        assert_eq!(dropped_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(live_hits.load(Ordering::SeqCst), 1);
+
+        // Registering after cancel invokes immediately and returns None.
+        let late_hits = Arc::new(AtomicUsize::new(0));
+        let late = Arc::clone(&late_hits);
+        assert!(
+            ctx.on_done(move || {
+                late.fetch_add(1, Ordering::SeqCst);
+            })
+            .is_none()
+        );
+        assert_eq!(late_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn on_done_fires_on_timeout_expiry() {
+        let (ctx, _cancel) =
+            Context::with_timeout(&Context::background(), Duration::from_millis(20));
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let _guard = ctx.on_done(move || {
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("on_done did not fire when timeout context expired");
+        assert_eq!(ctx.err(), Some(ContextError::DeadlineExceeded));
     }
 }

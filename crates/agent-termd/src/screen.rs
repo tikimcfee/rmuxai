@@ -129,9 +129,6 @@ const SUBSCRIBE_REPLY_WAIT: Duration = Duration::from_secs(5);
 /// The most scrollback rows a stream's first repaint asks termd for.
 pub const MAX_HISTORY_ROWS: u32 = 10_000;
 
-/// How often a waiting pull looks up to see whether it should stop.
-const PULL_SLICE: Duration = Duration::from_millis(200);
-
 /// Relays terminals' screens, a stream per viewer. Clones share the streams.
 #[derive(Clone)]
 pub struct Relay {
@@ -145,8 +142,6 @@ struct Inner {
     limits: Limits,
     streams: Mutex<HashMap<String, Arc<Entry>>>,
     reap_stop: Arc<(Mutex<bool>, Condvar)>,
-    #[cfg(feature = "testing")]
-    poll_slice: Mutex<Duration>,
     #[cfg(feature = "testing")]
     on_poll_wait: Mutex<Option<PollWaitHook>>,
 }
@@ -348,8 +343,6 @@ impl Relay {
             streams: Mutex::new(HashMap::new()),
             reap_stop: Arc::clone(&reap_stop),
             #[cfg(feature = "testing")]
-            poll_slice: Mutex::new(PULL_SLICE),
-            #[cfg(feature = "testing")]
             on_poll_wait: Mutex::new(None),
         });
         let weak = Arc::downgrade(&inner);
@@ -479,8 +472,11 @@ impl Relay {
     /// (returning none then), then takes what else termd has ready, up to
     /// `max_bytes` (0: the relay's most, which also caps it). A frame larger
     /// than that goes alone. `stop` ends the wait early (the server is
-    /// stopping). A stream whose terminal closed, or that failed, is gone
-    /// after this pull.
+    /// stopping); callers that flip `stop()` to `true` without closing the
+    /// stream must call [`Relay::wake`] (or [`Relay::wake_all`]) to wake a
+    /// waiting pull immediately, since pulls wait on the socket and wake pipe
+    /// for the full remaining `poll` with no slicing. A stream whose terminal
+    /// closed, or that failed, is gone after this pull.
     pub fn next(&self, stream: &str, max_bytes: usize, stop: &dyn Fn() -> bool) -> Result<Pulled> {
         let limits = self.inner.limits;
         let entry = self
@@ -636,6 +632,30 @@ impl Relay {
         })
     }
 
+    /// Wakes any [`Relay::next`] pull currently waiting on `stream` (for
+    /// example when the caller's `stop` predicate becomes true). Non-blocking.
+    pub fn wake(&self, stream: &str) {
+        let entry = self.inner.streams.lock().unwrap().get(stream).cloned();
+        if let Some(e) = entry {
+            e.wake.signal();
+        }
+    }
+
+    /// Wakes every open stream's waiting [`Relay::next`] pull. Non-blocking.
+    pub fn wake_all(&self) {
+        let entries: Vec<Arc<Entry>> = self
+            .inner
+            .streams
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        for e in entries {
+            e.wake.signal();
+        }
+    }
+
     /// Closes `stream`; one already gone is no error. A pull waiting on it
     /// returns immediately and drops its termd connection.
     pub fn close(&self, stream: &str) {
@@ -675,12 +695,6 @@ impl Relay {
             let mut lp = e.last_pull.lock().unwrap();
             *lp = Instant::now().checked_sub(age).unwrap_or(*lp);
         }
-    }
-
-    /// Overrides the per-slice `poll()` timeout inside `Sub::pull` for tests.
-    #[cfg(feature = "testing")]
-    pub fn set_poll_slice(&self, slice: Duration) {
-        *self.inner.poll_slice.lock().unwrap() = slice;
     }
 
     /// Installs a callback invoked immediately before `Sub::pull` enters
@@ -917,10 +931,8 @@ impl Sub {
         let deadline = Instant::now() + poll;
         let mut out = Vec::new();
         let mut lagged = false;
-        #[cfg(feature = "testing")]
-        let slice = *inner.poll_slice.lock().unwrap();
         #[cfg(not(feature = "testing"))]
-        let (slice, _) = (PULL_SLICE, inner);
+        let _ = inner;
         while !self.closed {
             entry.drain_pending_views(self);
             if stop_or_closing() && out.is_empty() {
@@ -939,7 +951,7 @@ impl Sub {
                         let why = self.lost.take().unwrap_or_default();
                         let until = (Instant::now() + RESUBSCRIBE_WINDOW)
                             .min(deadline + RESUBSCRIBE_PAST_POLL);
-                        if !self.resubscribe(&why, &stop_or_closing, until)? {
+                        if !self.resubscribe(&why, &stop_or_closing, &entry.wake, until)? {
                             // Stopped first: the next pull tries again.
                             self.lost = Some(why);
                             break;
@@ -958,9 +970,7 @@ impl Sub {
                             if let Some(cb) = &*inner.on_poll_wait.lock().unwrap() {
                                 cb();
                             }
-                            if let Err(e) =
-                                poll_readable(conn.stream(), &entry.wake, left.min(slice))
-                            {
+                            if let Err(e) = poll_readable(conn.stream(), &entry.wake, left) {
                                 return Err(anyhow!("polling termd connection: {e}"));
                             }
                             continue;
@@ -1044,18 +1054,21 @@ impl Sub {
     /// restarting engine, a dropped or slow connection), until `until`; what
     /// means the terminal or namespace is gone, or termd can't serve this,
     /// fails at once. Returns false when `stop` came first.
-    fn resubscribe(&mut self, why: &str, stop: &dyn Fn() -> bool, until: Instant) -> Result<bool> {
+    fn resubscribe(
+        &mut self,
+        why: &str,
+        stop: &dyn Fn() -> bool,
+        wake: &Wake,
+        until: Instant,
+    ) -> Result<bool> {
         let mut delay = Duration::from_millis(50);
         loop {
-            let wake = Instant::now() + delay;
-            while Instant::now() < wake {
+            let wake_at = Instant::now() + delay;
+            while Instant::now() < wake_at {
                 if stop() {
                     return Ok(false);
                 }
-                std::thread::sleep(
-                    wake.saturating_duration_since(Instant::now())
-                        .min(Duration::from_millis(50)),
-                );
+                poll_wake(wake, wake_at.saturating_duration_since(Instant::now()));
             }
             let wait = until
                 .saturating_duration_since(Instant::now())
@@ -1287,6 +1300,36 @@ fn poll_readable(sock: &UnixStream, wake: &Wake, wait: Duration) -> io::Result<(
         wake.drain();
     }
     Ok(())
+}
+
+/// Waits up to `wait` on `wake` alone (used during bounded resubscribe backoff
+/// so close or cancellation ends the wait immediately without 50 ms slicing).
+fn poll_wake(wake: &Wake, wait: Duration) {
+    let deadline = Instant::now() + wait;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        let mut pfd = libc::pollfd {
+            fd: wake.fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = libc::c_int::try_from(left.as_millis().max(1)).unwrap_or(libc::c_int::MAX);
+        // SAFETY: `pfd` references `wake`'s open non-blocking socketpair fd.
+        let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+        if rc > 0 {
+            wake.drain();
+        }
+        return;
+    }
 }
 
 /// Lists live terminals in namespace `ns` on this host, or across every live

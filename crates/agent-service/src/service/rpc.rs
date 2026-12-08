@@ -771,6 +771,9 @@ impl Handler for RpcHandler {
     fn screen_next(&self, ctx: &Context, req: ScreenRequest) -> Result<ScreenFrames> {
         let key = format!("screen:{}", req.stream);
         self.check_opener(ctx, &key)?;
+        let screens = self.screens().clone();
+        let stream = req.stream.clone();
+        let _wake = ctx.on_done(move || screens.wake(&stream));
         let res = self
             .screens()
             .next(&req.stream, req.max_bytes, &|| ctx.is_done());

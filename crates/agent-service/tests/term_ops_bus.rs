@@ -998,12 +998,39 @@ fn generic_term_ops_reaping_isolation_policy_and_caps() {
     assert_eq!(st.daemon.connections, 1);
 
     // -------------------------------------------------------------------------
+    // 5b. RpcServer::stop() BEFORE handler.stop() cancels an in-flight 20s
+    //     screen_next immediately via Context::on_done -> Relay::wake (no
+    //     200 ms pull slicing, no 20 s stall).
+    // -------------------------------------------------------------------------
+    let stop_scr = client_a
+        .screen_open_terminal(&ctx, "hub", wall_ns, "plain1", 0, "")
+        .unwrap();
+    let _ = client_a
+        .screen_next(&ctx, "hub", &stop_scr.stream, 0)
+        .unwrap();
+    let stop_rx = start_blocked_with_overlap(&client_a, "hub", &stop_scr.stream);
+    let overlap3 = stop_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("overlapping next before srv.stop()");
+    assert!(
+        overlap3.to_string().contains("already has a pull waiting"),
+        "{overlap3:#}"
+    );
+
+    // -------------------------------------------------------------------------
     // 6. Per-host setting `non_agent_namespaces = false`:
     //    refuses non-agent namespaces on open/list, filters list "*", while
     //    always allowing the host's agents namespace (both legacy and generic).
     // -------------------------------------------------------------------------
+    let stop_started = Instant::now();
     srv.stop();
+    let stop_elapsed = stop_started.elapsed();
+    assert!(
+        stop_elapsed < Duration::from_secs(5),
+        "srv.stop() stalled waiting on blocked screen_next: {stop_elapsed:?}"
+    );
     handler.stop();
+    let _ = stop_rx.recv_timeout(Duration::from_secs(5));
 
     let (handler_off, srv_off) = cluster.serve_hub(Arc::clone(&svc), false);
     wait_rpc_ready(&client_a, &ctx, "hub", agents_ns);

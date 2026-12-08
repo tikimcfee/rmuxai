@@ -363,13 +363,12 @@ fn view_scrolls_back_and_returns_to_live_while_next_waits() {
     let _g = require();
     let c = new_test_client("scr-view");
     c.create_session("t1", &HashMap::new()).unwrap();
-    // 5-minute poll + 5-minute poll_slice: without the wake pipe, `view` while
-    // `next` waits would stall rather than completing immediately on the wake event.
+    // 5-minute poll: without the wake pipe, `view` while `next` waits would
+    // stall rather than completing immediately on the wake event.
     let relay = std::sync::Arc::new(Relay::new(Limits {
         poll: Duration::from_secs(300),
         ..Limits::default()
     }));
-    relay.set_poll_slice(Duration::from_secs(300));
     assert_eq!(Limits::default().max_streams, 48);
     let o = relay.open_watched("scr-view", "t1", 0).unwrap();
     let first = relay.next(&o.stream, 0, &|| false).unwrap();
@@ -433,13 +432,12 @@ fn repaint_delivers_fresh_repaint_when_idle_and_while_next_waits() {
     let _g = require();
     let c = new_test_client("scr-repaint");
     c.create_session("t1", &HashMap::new()).unwrap();
-    // 5-minute poll + 5-minute poll_slice: without waking the waiting pull via
-    // entry.wake, repaint while next waits would stall rather than completing.
+    // 5-minute poll: without waking the waiting pull via entry.wake, repaint
+    // while next waits would stall rather than completing.
     let relay = std::sync::Arc::new(Relay::new(Limits {
         poll: Duration::from_secs(300),
         ..Limits::default()
     }));
-    relay.set_poll_slice(Duration::from_secs(300));
     let o = relay.open_watched("scr-repaint", "t1", 0).unwrap();
     let first = relay.next(&o.stream, 0, &|| false).unwrap();
     assert_eq!(frames(&first.frames)[0].ty, ty::REPAINT);
@@ -506,7 +504,6 @@ fn watched_stream_skips_idle_reaper_and_wakes_on_close() {
         poll: Duration::from_secs(300),
         ..Limits::default()
     }));
-    relay.set_poll_slice(Duration::from_secs(300));
     let legacy = relay.open("scr-watch", "t1", 0).unwrap();
     let watched = relay.open_watched("scr-watch", "t1", 0).unwrap();
     let mut sf = status_follow("scr-watch");
@@ -608,4 +605,63 @@ fn list_terminals_single_wildcard_and_policy() {
         !restricted.iter().any(|t| t.ns == "scr-ls-wall"),
         "non-agent namespace leaked when disabled: {restricted:?}"
     );
+}
+
+// Relay::next waits on the socket + wake pipe for the full remaining poll
+// without slicing, and Relay::wake immediately wakes a stopped pull without
+// closing the stream.
+#[test]
+fn next_waits_full_poll_without_slicing_and_wakes_on_stop() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let _g = require();
+    let c = new_test_client("scr-noslice");
+    c.create_session("t1", &HashMap::new()).unwrap();
+    let relay = Arc::new(Relay::new(Limits {
+        poll: Duration::from_secs(300),
+        ..Limits::default()
+    }));
+    let o = relay.open_watched("scr-noslice", "t1", 0).unwrap();
+    let first = relay.next(&o.stream, 0, &|| false).unwrap();
+    assert_eq!(frames(&first.frames)[0].ty, ty::REPAINT);
+
+    let poll_entries = Arc::new(AtomicUsize::new(0));
+    let pe = Arc::clone(&poll_entries);
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    relay.set_on_poll_wait(Some(move || {
+        pe.fetch_add(1, Ordering::SeqCst);
+        let _ = entered_tx.try_send(());
+    }));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_pull = Arc::clone(&stop);
+    let r_pull = Arc::clone(&relay);
+    let s_pull = o.stream.clone();
+    let h = std::thread::spawn(move || {
+        r_pull.next(&s_pull, 0, &move || stop_pull.load(Ordering::SeqCst))
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("next never entered poll_readable");
+    relay.set_on_poll_wait(None::<fn()>);
+
+    // Flipping stop + calling wake ends the 300 s wait immediately without
+    // closing the stream, and poll_readable was entered only once.
+    stop.store(true, Ordering::SeqCst);
+    relay.wake(&o.stream);
+
+    let pulled = h.join().unwrap().expect("stopped pull returned ok");
+    assert!(pulled.frames.is_empty(), "expected empty frames on stop");
+    assert!(!pulled.closed);
+    assert_eq!(
+        poll_entries.load(Ordering::SeqCst),
+        1,
+        "poll_readable should not slice into multiple waits"
+    );
+    assert!(
+        relay.has(&o.stream),
+        "stop + wake should leave stream open until closed"
+    );
+    relay.close(&o.stream);
 }
