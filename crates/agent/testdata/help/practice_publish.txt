@@ -1,0 +1,23 @@
+Publish validates the practice store, computes its deterministic SHA-256,
+writes an immutable snapshot under <data dir>/practice/snapshots/vN, and
+atomically swaps the current symlink. It does not rewrite ~/.claude or
+~/.gemini files (use `agent practice apply --apply` for that).
+
+Usage:
+  agent practice publish [flags]
+
+Examples:
+  agent practice publish
+  agent practice publish --source ~/dev/agent-practice
+
+Flags:
+      --force        Publish a new revision even if content is unchanged
+  -h, --help         help for publish
+      --json         Print publish result as JSON
+      --source dir   Practice store directory (defaults to configured source)
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

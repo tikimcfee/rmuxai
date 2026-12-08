@@ -548,6 +548,22 @@ pub struct AgentInfo {
     pub attached: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumable: Option<bool>,
+    /// Practice revision the agent started on (0 if unset / pre-practice host).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub practice_ver: u64,
+    /// True when the host's active practice revision is newer than the agent's.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub practice_stale: bool,
+    /// Installed CLI version recorded when this agent started.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub cli_version: String,
+    /// True when the installed harness binary on this host differs from `cli_version`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cli_stale: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2376,6 +2392,15 @@ pub struct FleetHost {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub findings: Vec<FleetFinding>,
+    /// Active published/cached practice revision on this host (0 when none).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub practice_ver: u64,
+    /// Revision last materialized into harness files via `agent practice apply`.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub practice_applied_ver: u64,
+    /// True when `practice_ver > 0` and `practice_applied_ver != practice_ver`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub practice_drift: bool,
 }
 
 /// One open finding in a [`FleetHost`].
@@ -2492,6 +2517,22 @@ pub struct FleetAgent {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub children: Vec<FleetAgent>,
+    /// Practice revision the agent started on (0 if unset).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub practice_ver: u64,
+    /// True when the host's active practice revision is newer than the agent's.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub practice_stale: bool,
+    /// Installed CLI version recorded when the agent started.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub cli_version: String,
+    /// True when the installed harness binary differs from `cli_version`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cli_stale: bool,
 }
 
 /// A running `agent run` job in [`FleetHost`].

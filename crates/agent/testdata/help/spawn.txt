@@ -171,6 +171,7 @@ Flags:
       --model string       Model the CLI runs on, passed as its --model (claude, agy, aider); resume keeps it
       --pick string        Let the roster choose backend, model, effort and host for this task kind (edit, bugfix, feature, long-horizon, review, research, design, test, kernel, chat), as agent roster pick does
       --resume string      Continue this ended Claude or agy session as the agent (an id, the start of one, or a transcript's path)
+      --role string        Practice role overlay (roles/<name>.md) injected into the agent's briefing
       --saved string       Spawn a saved pick (agent roster pick --save): NAME[@VERSION], its newest by default
       --skip-permissions   Pass --dangerously-skip-permissions to Claude or Agy (use with caution)
       --task-id string     Link the agent to this fleet task ID (registers artifacts and includes assigned work in its briefing; distinct from --brief / legacy --task)

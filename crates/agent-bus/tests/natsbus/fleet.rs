@@ -191,6 +191,7 @@ impl Handler for FleetFakeHandler {
                 summary: "\x1b]0;evil\x07HANDOFF names gone agents".to_string(),
                 owner: "lead".to_string(),
             }],
+            ..Default::default()
         })
     }
 

@@ -71,6 +71,18 @@ struct AgentJson {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     adopted: bool,
     created_at: agent_bus::Time,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    practice_ver: u64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    practice_stale: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    cli_version: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    cli_stale: bool,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
@@ -95,6 +107,10 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
                 backend: a.backend,
                 adopted: a.adopted,
                 created_at: a.created_at,
+                practice_ver: a.practice_ver,
+                practice_stale: a.practice_stale,
+                cli_version: a.cli_version,
+                cli_stale: a.cli_stale,
             })
             .collect();
         return ctx.print_json(&out);
@@ -149,6 +165,20 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
             "{meta_indent}created: {}\n",
             agent.created_at.0.format("%Y-%m-%d %H:%M:%S")
         );
+        let mut stale = Vec::new();
+        if agent.practice_stale {
+            if agent.practice_ver == 0 {
+                stale.push("practice pre-practice".to_string());
+            } else {
+                stale.push(format!("practice v{}", agent.practice_ver));
+            }
+        }
+        if agent.cli_stale {
+            stale.push(format!("cli {}", agent.cli_version));
+        }
+        if !stale.is_empty() {
+            out += &format!("{meta_indent}stale:   {}\n", stale.join(", "));
+        }
     }
     ctx.write_out(&out)?;
     // Unknown because G3D_TERMD_DIR names a dir with no daemon: say so once.

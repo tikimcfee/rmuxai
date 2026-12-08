@@ -27,7 +27,9 @@ use super::model::{
 use super::remove_all;
 use super::slash::is_slash_command;
 use super::status::{
-    STATE_KEY_EFFORT, STATE_KEY_MODEL, STATE_KEY_SENT_AT, STATE_KEY_SESSION_ID, STATE_KEY_SPAWN_ID,
+    AgentStaleness, STATE_KEY_CLI_VERSION, STATE_KEY_EFFORT, STATE_KEY_MODEL,
+    STATE_KEY_PRACTICE_SHA, STATE_KEY_PRACTICE_VER, STATE_KEY_ROLE, STATE_KEY_SENT_AT,
+    STATE_KEY_SESSION_ID, STATE_KEY_SPAWN_ID,
 };
 use super::submit::{STARTUP_POLL, UnsubmittedError};
 use super::trust::{same_folder, trust_backend_name};
@@ -205,6 +207,9 @@ pub struct SpawnOptions {
     /// goes right after the agent's identity (built by `spawn` from the task
     /// store).
     pub assigned_work: String,
+    /// Optional practice role overlay (`roles/<name>.md`) injected at spawn
+    /// and preserved across resume.
+    pub role: String,
 }
 
 /// The Go SpawnOptions' unexported fields, which only resume and adopt set:
@@ -579,9 +584,89 @@ impl AgentService {
         true
     }
 
-    /// spawnWithBackend spawns an agent on a custom JSON backend. It only knows a
-    /// launch command, typed into the session as is: no hooks, briefing, or
-    /// launch script.
+    /// Returns the base data directory holding `rmuxai.db` and `practice/`,
+    /// or `""` if `database_path` is unset.
+    pub fn data_dir(&self) -> String {
+        if self.cfg.database_path.is_empty() {
+            String::new()
+        } else {
+            filepath::dir(&self.cfg.database_path)
+        }
+    }
+
+    /// Evaluates active practice `PreToolUse` shell guardrails (`stop-by-pid`,
+    /// etc.) for `harness` (`"claude"` or `"agy"`).
+    pub(crate) fn practice_guard_decision(&self, harness: &str, payload: &[u8]) -> Option<Vec<u8>> {
+        let dir = self.data_dir();
+        if dir.is_empty() {
+            return None;
+        }
+        agent_practice::guard::evaluate_pre_tool_use_payload(&dir, harness, payload)
+    }
+
+    /// Computes practice and CLI version staleness for `agent` from the single
+    /// authority (active host snapshot + installed harness binary).
+    pub fn agent_staleness(&self, agent: &Agent, is_ended: bool) -> AgentStaleness {
+        let dir = self.data_dir();
+        let active_meta = if dir.is_empty() {
+            None
+        } else {
+            agent_practice::snapshot::load_active_meta(&dir)
+        };
+        let active_practice_ver = active_meta.as_ref().map_or(0, |m| m.practice_ver);
+        let practice_ver = self
+            .state_value(&agent.name, STATE_KEY_PRACTICE_VER)
+            .parse::<u64>()
+            .unwrap_or(0);
+        let practice_stale = !is_ended
+            && agent.backend != "shell"
+            && active_practice_ver > 0
+            && practice_ver != active_practice_ver;
+
+        let cli_version = self.state_value(&agent.name, STATE_KEY_CLI_VERSION);
+        let installed_cli_version = if dir.is_empty() {
+            String::new()
+        } else {
+            agent_practice::cli_ver::installed_version(&agent.backend, &dir).unwrap_or_default()
+        };
+        let cli_stale = !is_ended
+            && !cli_version.is_empty()
+            && !installed_cli_version.is_empty()
+            && cli_version != installed_cli_version;
+
+        AgentStaleness {
+            practice_ver,
+            active_practice_ver,
+            practice_stale,
+            cli_version,
+            installed_cli_version,
+            cli_stale,
+        }
+    }
+
+    fn record_launch_practice_and_cli(&self, name: &str, backend: &str, role: &str) -> Result<()> {
+        let dir = self.data_dir();
+        if !dir.is_empty() {
+            if let Some(meta) = agent_practice::snapshot::load_active_meta(&dir) {
+                self.set_state(name, STATE_KEY_PRACTICE_VER, &meta.practice_ver.to_string())
+                    .with_context(|| format!("storing {STATE_KEY_PRACTICE_VER}"))?;
+                self.set_state(name, STATE_KEY_PRACTICE_SHA, meta.short_sha())
+                    .with_context(|| format!("storing {STATE_KEY_PRACTICE_SHA}"))?;
+            }
+            if let Some(ver) = agent_practice::cli_ver::installed_version(backend, &dir) {
+                self.set_state(name, STATE_KEY_CLI_VERSION, &ver)
+                    .with_context(|| format!("storing {STATE_KEY_CLI_VERSION}"))?;
+            }
+        }
+        if !role.is_empty() {
+            self.set_state(name, STATE_KEY_ROLE, role)
+                .with_context(|| format!("storing {STATE_KEY_ROLE}"))?;
+        }
+        Ok(())
+    }
+
+    /// spawnWithBackend spawns an agent on a custom JSON backend. Supports
+    /// standing practice instructions when the backend declares `instructions_flag`.
     fn spawn_with_backend(
         &self,
         ctx: &Ctx,
@@ -594,7 +679,25 @@ impl AgentService {
             Err(err)
         };
 
-        if let Err(e) = self.send_line(&session_name, &be.launch_command()) {
+        let mut launch_cmd = be.launch_command();
+        if be.instructions_command(&launch_cmd, "probe").is_some() {
+            let path = match self.write_instructions_with_role(
+                &opts.name,
+                &opts.spawned_by,
+                be.name(),
+                &opts.cwd,
+                &opts.assigned_work,
+                &opts.role,
+            ) {
+                Ok(p) => p,
+                Err(e) => return abort(e),
+            };
+            if let Some(rewritten) = be.instructions_command(&launch_cmd, &path) {
+                launch_cmd = rewritten;
+            }
+        }
+
+        if let Err(e) = self.send_line(&session_name, &launch_cmd) {
             return abort(e.context("launching backend"));
         }
         if let Err(e) = self.wait_for_startup(ctx) {
@@ -607,7 +710,9 @@ impl AgentService {
             return abort(e.context("sending init message"));
         }
 
-        self.store_agent(opts, &SpawnInternal::default(), &session_name)
+        let agent = self.store_agent(opts, &SpawnInternal::default(), &session_name)?;
+        let _ = self.record_launch_practice_and_cli(&opts.name, be.name(), &opts.role);
+        Ok(agent)
     }
 
     /// newSession creates a new agent's session, in dir ("" for this process's
@@ -696,6 +801,21 @@ impl AgentService {
                     filepath::dir(&self.cfg.agent_binary),
                     std::env::var("PATH").unwrap_or_default()
                 ),
+            );
+        }
+        let data_dir = self.data_dir();
+        if !data_dir.is_empty()
+            && let Some(meta) = agent_practice::snapshot::load_active_meta(&data_dir)
+        {
+            env.insert(
+                "RMUXAI_PRACTICE_DIR".into(),
+                agent_practice::current_link(&data_dir)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            env.insert(
+                "RMUXAI_PRACTICE_VER".into(),
+                format!("v{}", meta.practice_ver),
             );
         }
         let session_name = self.cfg.session_name(name);
@@ -837,13 +957,15 @@ impl AgentService {
                 cmd = ec.with_effort(&cmd, &opts.effort);
             }
         }
+        self.record_launch_practice_and_cli(name, provider.name(), &opts.role)?;
         if let Some(ip) = provider.as_instructions_provider() {
-            let path = self.write_instructions(
+            let path = self.write_instructions_with_role(
                 name,
                 &opts.spawned_by,
                 provider.name(),
                 &opts.cwd,
                 &opts.assigned_work,
+                &opts.role,
             )?;
             cmd = ip.with_instructions(&cmd, &path)?;
         }

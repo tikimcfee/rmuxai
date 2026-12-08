@@ -1419,6 +1419,7 @@ impl AgentService {
         };
         let session_id = self.last_session_id(&a.name);
         let model = self.agent_model_with_cfg(a, &spawn_model, &session_id, &self.cfg);
+        let staleness = self.agent_staleness(a, status == AGENT_STATUS_ENDED);
         let mut info = AgentInfo {
             name: a.name.clone(),
             session: a.session_name.clone(),
@@ -1432,6 +1433,10 @@ impl AgentService {
             detail,
             session_id: session_id.clone(),
             cwd: a.cwd.clone(),
+            practice_ver: staleness.practice_ver,
+            practice_stale: staleness.practice_stale,
+            cli_version: staleness.cli_version,
+            cli_stale: staleness.cli_stale,
             ..Default::default()
         };
         if let Ok(exists) = self.tmux.session_exists(&a.session_name) {

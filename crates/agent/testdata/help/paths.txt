@@ -236,3 +236,11 @@ index alias
 index alias add
 index lexicon
 index lexicon import
+practice
+practice status
+practice check
+practice publish
+practice apply
+practice render
+practice set-source
+practice hook

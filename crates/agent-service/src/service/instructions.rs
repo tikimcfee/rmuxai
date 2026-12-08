@@ -67,6 +67,8 @@ Don't default to your own harness and model: each one sees a problem differently
 - `agent run <script> [args...]` (`--list`, `--show ID`, `--promote FILE`): run heavy scripts in a memory-limited scope so OOM spares your terminal.
 - `agent template list|start|resume [NAME] [--host HOST]` (local `add`/`remove`): start or resume pre-approved agent templates across hosts.
 - `agent revive NAME [--handoff FILE]`: continue an ended `claude` or `agy` agent on its conversation and re-brief it from its handoff doc.
+- `agent task` / `agent decide`: fleet work queue (claim, update, registered checks) and operator decisions (`ask`, `answer`, `record`).
+- `agent practice status|check|publish|apply|render`: inspect, validate, publish, and materialize centralized rules, hooks, skills, and roles.
 
 ## When the agent tool gets in your way
 
@@ -111,23 +113,32 @@ fn agent_briefing_header(
     spawned_by: &str,
     bin: &str,
     backend_name: &str,
+    include_builtin_how: bool,
+    practice_banner: &str,
 ) -> String {
     let by = if spawned_by.is_empty() {
         "a user".to_string()
     } else {
         format!("agent {}", strconv::quote(spawned_by))
     };
+    let how_block = if include_builtin_how {
+        format!("\n{HOW_TO_WORK}\n")
+    } else {
+        "\n".to_string()
+    };
+    let practice_line = if practice_banner.is_empty() {
+        String::new()
+    } else {
+        format!("{practice_banner}\n")
+    };
     format!(
         r#"# Working with other agents (rmuxai)
 
 You are agent {qname} on host {qhost}, started by {by} through rmuxai. Run `agent` by its full path, {bin}, since your shell's PATH may not include it. Your status (idle, processing, waiting on a permission prompt, ended) is reported automatically. Name any helper you spawn {name}-<role> (for example, `agent spawn {name}-review --backend agy` and `agent cleanup {name}-review`; `agent roster pick` suggests a harness and model). Clean up the helpers you spawn when their work is done, and don't clean up other agents unless asked to.
-
-{how}
-{held}
+{practice_line}{how_block}{held}
 "#,
         qname = strconv::quote(name),
         qhost = strconv::quote(host),
-        how = HOW_TO_WORK,
         held = held_briefing(backend_name),
     )
 }
@@ -215,6 +226,10 @@ pub const AGENT_SAFE_COMMANDS: &[&str] = &[
     "decide note",
     "decide answer",
     "decide record",
+    // Practice reads only: publish, apply, and set-source mutate host state.
+    "practice status",
+    "practice check",
+    "practice render",
 ];
 
 /// DREAM_READ_COMMANDS are what a dream's agent may run of the general
@@ -1104,6 +1119,7 @@ impl AgentService {
     /// start-here notes: its own identity header, its `assigned_work` block
     /// (when it has one) right after it, then [`skill_text`]. Backends
     /// deliver it through their own mechanism (`backend::InstructionsProvider`).
+    #[cfg(test)]
     pub(crate) fn agent_instructions(
         &self,
         name: &str,
@@ -1111,16 +1127,106 @@ impl AgentService {
         backend_name: &str,
         assigned_work: &str,
     ) -> String {
+        self.agent_instructions_with_practice(name, spawned_by, backend_name, assigned_work, "", "")
+    }
+
+    fn agent_instructions_with_practice(
+        &self,
+        name: &str,
+        spawned_by: &str,
+        backend_name: &str,
+        assigned_work: &str,
+        role: &str,
+        cwd: &str,
+    ) -> String {
         let bin = if self.cfg.agent_binary.is_empty() {
             "agent"
         } else {
             self.cfg.agent_binary.as_str()
         };
-        let mut out = agent_briefing_header(name, &self.cfg.host, spawned_by, bin, backend_name);
+
+        let data_dir = self.data_dir();
+        let active_practice = if data_dir.is_empty() {
+            None
+        } else {
+            agent_practice::snapshot::load_active(&data_dir)
+                .ok()
+                .flatten()
+        };
+
+        let (include_builtin_how, practice_banner, inline_rules, role_section) =
+            if let Some(ref active) = active_practice {
+                let applied_globally = matches!(backend_name, "claude" | "agy")
+                    && agent_practice::materialize::is_harness_applied_at(
+                        &data_dir,
+                        backend_name,
+                        active.meta.practice_ver,
+                        &active.meta.content_sha256,
+                    );
+                let banner = format!(
+                    "Practice snapshot: {} v{} ({}).",
+                    active.meta.store_id,
+                    active.meta.practice_ver,
+                    active.meta.short_sha()
+                );
+                let inline = if applied_globally {
+                    String::new()
+                } else {
+                    let rendered = agent_practice::render::render_always_on(
+                        &active.store,
+                        &self.cfg.host,
+                        backend_name,
+                        Some(&active.meta),
+                    );
+                    if backend_name == "aider" && !cwd.is_empty() {
+                        agent_practice::render::render_bundle(
+                            &active.store,
+                            Some(&active.meta),
+                            &agent_practice::render::RenderOptions {
+                                host: self.cfg.host.clone(),
+                                harness: backend_name.to_string(),
+                                role: String::new(),
+                                repo_dir: Some(std::path::PathBuf::from(cwd)),
+                            },
+                        )
+                    } else {
+                        rendered.markdown
+                    }
+                };
+                let role_md =
+                    agent_practice::render::render_role(&active.store, role).unwrap_or_default();
+                (false, banner, inline, role_md)
+            } else {
+                (true, String::new(), String::new(), String::new())
+            };
+
+        let mut out = agent_briefing_header(
+            name,
+            &self.cfg.host,
+            spawned_by,
+            bin,
+            backend_name,
+            include_builtin_how,
+            &practice_banner,
+        );
         if !assigned_work.is_empty() {
             out.push('\n');
             out.push_str(assigned_work);
             if !assigned_work.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        if !role_section.is_empty() {
+            out.push('\n');
+            out.push_str(&role_section);
+            if !role_section.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        if !inline_rules.is_empty() {
+            out.push('\n');
+            out.push_str(&inline_rules);
+            if !inline_rules.ends_with('\n') {
                 out.push('\n');
             }
         }
@@ -1134,6 +1240,7 @@ impl AgentService {
     /// to use `agent`, the machine note, the project's start-here note; the
     /// notes take what is left of [`MAX_BRIEFING_BYTES`] (see [`fit_notes`]),
     /// so the work an agent was given is never what a cut loses.
+    #[cfg(test)]
     pub(crate) fn write_instructions(
         &self,
         name: &str,
@@ -1142,10 +1249,29 @@ impl AgentService {
         cwd: &str,
         assigned_work: &str,
     ) -> Result<String> {
+        self.write_instructions_with_role(name, spawned_by, backend_name, cwd, assigned_work, "")
+    }
+
+    pub(crate) fn write_instructions_with_role(
+        &self,
+        name: &str,
+        spawned_by: &str,
+        backend_name: &str,
+        cwd: &str,
+        assigned_work: &str,
+        role: &str,
+    ) -> Result<String> {
         let dir = self.cfg.agent_dir(name);
         goos::mkdir_all(&dir, 0o700).context("creating agent dir")?;
         let path = filepath::abs(&filepath::join(&[dir.as_str(), "instructions.md"]))?;
-        let mut text = self.agent_instructions(name, spawned_by, backend_name, assigned_work);
+        let mut text = self.agent_instructions_with_practice(
+            name,
+            spawned_by,
+            backend_name,
+            assigned_work,
+            role,
+            cwd,
+        );
         let mut notes: Vec<(NoteSection, String, String)> = Vec::new();
         if let Some((p, t)) = self.machine_note() {
             notes.push((agent_dream::start_here::machine_section, p, t));

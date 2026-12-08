@@ -2381,6 +2381,7 @@ fn clean_agent_info(a: &mut AgentInfo) {
     a.detail = clean(&a.detail);
     a.session_id = clean(&a.session_id);
     a.cwd = clean(&a.cwd);
+    a.cli_version = clean(&a.cli_version);
 }
 
 fn clean_focus_event(ev: &mut FocusEvent) {
@@ -2403,6 +2404,7 @@ fn clean_fleet_agent(a: &mut FleetAgent) {
     a.session_id = clean(&a.session_id);
     a.session_name = clean(&a.session_name);
     a.cwd = clean(&a.cwd);
+    a.cli_version = clean(&a.cli_version);
     for f in &mut a.flags {
         *f = clean(f);
     }

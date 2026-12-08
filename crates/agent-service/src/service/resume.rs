@@ -11,8 +11,8 @@ use super::agent_service::{
 };
 use super::ctx::Ctx;
 use super::status::{
-    STATE_KEY_EFFORT, STATE_KEY_END_REASON, STATE_KEY_MODEL, STATE_KEY_RESULT, STATE_KEY_STATUS,
-    STATE_KEY_TRANSCRIPT,
+    STATE_KEY_EFFORT, STATE_KEY_END_REASON, STATE_KEY_MODEL, STATE_KEY_RESULT, STATE_KEY_ROLE,
+    STATE_KEY_STATUS, STATE_KEY_TRANSCRIPT,
 };
 
 /// ResumeOptions holds options for resuming an ended agent.
@@ -40,6 +40,7 @@ pub(crate) const KEPT_ON_RESUME: &[&str] = &[
     STATE_KEY_TRANSCRIPT,
     STATE_KEY_MODEL,
     STATE_KEY_EFFORT,
+    STATE_KEY_ROLE,
 ];
 
 impl AgentService {
@@ -86,6 +87,7 @@ impl AgentService {
                 spawned_by: agent.spawned_by.clone(),
                 model: self.state_value(&agent.name, STATE_KEY_MODEL),
                 effort: self.state_value(&agent.name, STATE_KEY_EFFORT),
+                role: self.state_value(&agent.name, STATE_KEY_ROLE),
                 skip_permissions: opts.skip_permissions,
                 trust_workspace: opts.trust_workspace,
                 resume: opts.session_id.clone(),

@@ -252,6 +252,7 @@ fn collect_local_agents(
             None => service.cli_session_name(&a.name),
         };
 
+        let staleness = service.agent_staleness(a, status == AGENT_STATUS_ENDED.as_str());
         let mut fa = FleetAgent {
             name: a.name.clone(),
             session: a.session_name.clone(),
@@ -270,6 +271,10 @@ fn collect_local_agents(
             cwd: a.cwd.clone(),
             flags: Vec::new(),
             children: Vec::new(),
+            practice_ver: staleness.practice_ver,
+            practice_stale: staleness.practice_stale,
+            cli_version: staleness.cli_version,
+            cli_stale: staleness.cli_stale,
         };
         fa.flags = agent_flags(&fa, now);
         out.push(LocalAgent {
@@ -354,6 +359,17 @@ pub fn local(
     };
 
     let agents = build_agent_tree(flat_agents);
+    let data_dir = service.data_dir();
+    let (practice_ver, practice_applied_ver, practice_drift) = if data_dir.is_empty() {
+        (0, 0, false)
+    } else {
+        let active_ver =
+            agent_practice::snapshot::load_active_meta(&data_dir).map_or(0, |m| m.practice_ver);
+        let applied_ver = agent_practice::materialize::load_applied_manifest(&data_dir)
+            .map_or(0, |m| m.practice_ver);
+        let drift = active_ver > 0 && applied_ver != active_ver;
+        (active_ver, applied_ver, drift)
+    };
 
     Ok(FleetHost {
         host: cfg.host.clone(),
@@ -379,6 +395,9 @@ pub fn local(
                 owner: f.owner,
             })
             .collect(),
+        practice_ver,
+        practice_applied_ver,
+        practice_drift,
     })
 }
 
@@ -424,6 +443,18 @@ pub fn agent_flags(agent: &FleetAgent, now: Time) -> Vec<String> {
             "name mismatch: session is {}",
             strconv::quote(&agent.session_name)
         ));
+    }
+
+    if agent.practice_stale {
+        if agent.practice_ver == 0 {
+            flags.push("stale practice: pre-practice".to_string());
+        } else {
+            flags.push(format!("stale practice: v{}", agent.practice_ver));
+        }
+    }
+
+    if agent.cli_stale {
+        flags.push(format!("stale cli: {}", agent.cli_version));
     }
 
     flags
@@ -807,6 +838,16 @@ fn write_host_header(out: &mut String, host: &FleetHost) {
     let mut notes = Vec::new();
     if !host.build.is_empty() {
         notes.push(format!("build {}", host.build));
+    }
+    if host.practice_ver > 0 {
+        if host.practice_drift {
+            notes.push(format!(
+                "practice v{} (applied v{})",
+                host.practice_ver, host.practice_applied_ver
+            ));
+        } else {
+            notes.push(format!("practice v{}", host.practice_ver));
+        }
     }
     if notes.is_empty() {
         let _ = writeln!(out, "{name}");

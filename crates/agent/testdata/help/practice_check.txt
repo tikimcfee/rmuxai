@@ -1,0 +1,24 @@
+Check validates practice.toml, frontmatter, unique rule IDs, override
+targets, INDEX.md coverage, and per-host always-on byte budgets (<20 KB).
+With --repo, also audits a repository for AGENTS.md size, CLAUDE.md bridge,
+and cross-harness skill parity. Exits 1 if any error is found.
+
+Usage:
+  agent practice check [flags]
+
+Examples:
+  agent practice check
+  agent practice check --source ~/dev/agent-practice
+  agent practice check --repo ~/dev/rmuxai
+
+Flags:
+  -h, --help         help for check
+      --json         Print findings as JSON
+      --repo dir     Also audit this repository for AGENTS.md and skill parity
+      --source dir   Practice store directory (defaults to configured source or active snapshot)
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

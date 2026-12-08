@@ -41,6 +41,7 @@ Fleet:
   findings    What was found wrong with the system as it is now, routed to its owner
   roster      Which harness and model to spawn: this host's roster, its notes, and pick
   index       Find things across the dev tree: search, show and map its projects
+  practice    Manage centralized agent rules, hooks, skills, roles, and profiles
 
 Messages:
   send        Send a message to an agent: typed in now, or held while it's busy

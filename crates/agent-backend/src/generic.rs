@@ -12,6 +12,7 @@ pub struct GenericBackend {
     init_message_format: String,
     idle_pattern: String,
     processing_pattern: String,
+    instructions_flag: String,
 }
 
 /// Holds configuration for a generic backend.
@@ -24,6 +25,8 @@ pub struct GenericConfig {
     pub init_message_format: String,
     pub idle_pattern: String,
     pub processing_pattern: String,
+    /// Optional flag taking the path to a standing instructions file (e.g. `"--read"`).
+    pub instructions_flag: String,
 }
 
 /// Creates a new generic backend from config.
@@ -34,6 +37,7 @@ pub fn new_generic_backend(cfg: GenericConfig) -> GenericBackend {
         init_message_format: cfg.init_message_format,
         idle_pattern: cfg.idle_pattern,
         processing_pattern: cfg.processing_pattern,
+        instructions_flag: cfg.instructions_flag,
     }
 }
 
@@ -59,6 +63,17 @@ impl Backend for GenericBackend {
 
     fn processing_pattern(&self) -> &str {
         &self.processing_pattern
+    }
+
+    fn instructions_command(&self, launch_cmd: &str, instructions_path: &str) -> Option<String> {
+        let flag = self.instructions_flag.trim();
+        if flag.is_empty() || instructions_path.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{launch_cmd} {flag} {}",
+            agent_base::util::shell_quote(instructions_path)
+        ))
     }
 }
 

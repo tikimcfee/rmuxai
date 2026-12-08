@@ -1,0 +1,21 @@
+Hook reads a harness PreToolUse JSON payload from stdin and prints a
+harness-native deny payload if an enabled policy in hooks/policies.toml
+matches (such as stop-by-pid). Exits 0 on allow or error so interactive
+sessions are never broken by hook I/O.
+
+Usage:
+  agent practice hook [flags]
+
+Examples:
+  agent practice hook --harness agy --event PreToolUse < payload.json
+
+Flags:
+      --event string     Hook event name (only PreToolUse is evaluated) (default "PreToolUse")
+      --harness string   Harness payload format: agy or claude (default "agy")
+  -h, --help             help for hook
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

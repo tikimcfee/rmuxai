@@ -1,0 +1,43 @@
+Practice manages the central store of standing agent rules, declarative
+PreToolUse guardrails, shared skills, roles, and settings profiles across
+every harness (claude, agy, aider, shell).
+
+  status      show configured source, active revision, applied harness views, and stale agents
+  check       validate the store (frontmatter, INDEX.md coverage, 20 KB budgets) and optional repo
+  publish     validate the source store and publish an immutable monotonic snapshot (vN)
+  apply       plan (default) or materialize (--apply) harness rules, skills, roles, and hooks
+  render      print the deterministic rendered prompt bundle for a host, harness, role, and repo
+  set-source  configure this host's authoritative practice store directory
+  hook        evaluate PreToolUse guardrails from stdin (for interactive agy plugin hooks)
+
+Usage:
+  agent practice [flags]
+  agent practice [command]
+
+Examples:
+  agent practice status
+  agent practice set-source ~/dev/agent-practice
+  agent practice check --repo ~/dev/rmuxai
+  agent practice publish
+  agent practice apply --apply
+  agent practice render --harness claude --role reviewer
+
+Available Commands:
+  status      Show active practice revision, applied harness state, and stale agents
+  check       Validate the practice store and optionally audit a repository
+  publish     Validate and publish an immutable monotonic practice snapshot
+  apply       Plan (default) or materialize harness rules, skills, roles, and hooks
+  render      Render a deterministic prompt bundle for a host, harness, role, and repo
+  set-source  Configure this host's authoritative practice store directory
+  hook        Evaluate practice PreToolUse guardrails from stdin
+
+Flags:
+  -h, --help   help for practice
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)
+
+Use "agent practice [command] --help" for more information about a command.

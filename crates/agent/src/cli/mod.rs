@@ -106,6 +106,8 @@ mod list_test;
 #[cfg(test)]
 mod orient_test;
 #[cfg(test)]
+mod practice_test;
+#[cfg(test)]
 mod remote_ops_test;
 #[cfg(test)]
 mod remote_test;
@@ -176,7 +178,7 @@ macro_rules! commands {
 commands! {
     // revive is new in the Rust build, like run below.
     agents "Agents:" { spawn adopt resume revive attach list cleanup export sessions }
-    fleet "Fleet:" { fleet focus stage template manage dream findings roster index }
+    fleet "Fleet:" { fleet focus stage template manage dream findings roster index practice }
     messages "Messages:" { send queue deliver watch }
     status "Status and waiting:" {
         status statuses wait approve [approve::deny_def] capture screen logs transcript events

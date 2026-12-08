@@ -264,6 +264,13 @@ pub struct Args {
     )]
     pub resume: String,
     #[arg(
+        long = "role",
+        value_name = "string",
+        default_value = "",
+        help = "Practice role overlay (roles/<name>.md) injected into the agent's briefing",
+    )]
+    pub role: String,
+    #[arg(
         long = "saved",
         value_name = "string",
         default_value = "",
@@ -451,6 +458,7 @@ fn spawn_as(ctx: &Ctx, args: &Args, backend: &str) -> anyhow::Result<()> {
         model: args.model.clone(),
         effort: args.effort.clone(),
         assigned_work: task_brief.markdown,
+        role: args.role.clone(),
         ..Default::default()
     };
 

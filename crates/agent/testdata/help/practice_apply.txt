@@ -1,0 +1,31 @@
+Apply renders the active practice snapshot into each harness's discovery
+locations (Claude Code, agy plugin, aider conventions) and optionally bridges
+repo-local .agents/skills <-> .claude/skills with .git/info/exclude.
+
+Dry-run by default: prints the exact planned actions and touches nothing.
+Pass --apply to perform the mutations. Existing unmanaged files block until
+--adopt-existing is passed.
+
+Usage:
+  agent practice apply [flags]
+
+Examples:
+  agent practice apply
+  agent practice apply --apply
+  agent practice apply --harness agy --apply
+  agent practice apply --repo ~/dev/glyph3d-rs --apply
+
+Flags:
+      --adopt-existing   Allow replacing existing unmanaged regular files (e.g. initial CLAUDE.md adoption)
+      --apply            Execute the plan on disk (default is dry-run)
+      --force            Also replace conflicting foreign symlinks
+      --harness string   Materialize only this harness: claude, agy, or aider
+  -h, --help             help for apply
+      --json             Print the plan as JSON
+      --repo dir         Bridge .agents/skills <-> .claude/skills in this git repo with .git/info/exclude
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

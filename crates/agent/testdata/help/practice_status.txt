@@ -1,0 +1,20 @@
+Status reports the configured practice store source, active published or
+cached revision, materialized harness versions, and any live local agents
+running an older practice revision or CLI version.
+
+Usage:
+  agent practice status [flags]
+
+Examples:
+  agent practice status
+  agent practice status --json
+
+Flags:
+  -h, --help   help for status
+      --json   Print status as JSON
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

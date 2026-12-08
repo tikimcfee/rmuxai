@@ -1,0 +1,398 @@
+//! Integration tests for Practice Store wiring inside `agent-service`:
+//! - `PreToolUse` `stop-by-pid` guardrail for interactive Claude, spawned Claude,
+//!   and spawned `agy` sessions.
+//! - Multi-harness launch: `aider` (`--read`), `GenericBackend` (`instructions_flag`),
+//!   and `instructions.md` deduplication vs inline fallback + `--role` injection.
+//! - Single-authority `practice_ver` / `cli_version` recording & staleness detection.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use agent_allowcmd::Checker;
+use agent_backend::{GenericConfig, Registry, new_generic_backend};
+use agent_base::config::Config;
+use agent_practice::materialize::{ApplyOptions, execute_apply};
+use agent_practice::snapshot::{load_active, publish};
+use agent_service::{
+    AGENT_SAFE_COMMANDS, AgentService, Context, HookSession, STATE_KEY_PRACTICE_VER,
+    STATE_KEY_ROLE, SpawnOptions,
+};
+use agent_store::{Agent, Store, Time};
+use agent_termd::{Ops, Session};
+use tempfile::TempDir;
+
+#[derive(Default)]
+struct FakeOps {
+    created_env: Mutex<HashMap<String, HashMap<String, String>>>,
+    sent_lines: Mutex<Vec<(String, String)>>,
+    sessions: Mutex<HashMap<String, bool>>,
+}
+
+impl Ops for FakeOps {
+    fn namespace(&self) -> &str {
+        "agents"
+    }
+    fn create_session(&self, name: &str, env: &HashMap<String, String>) -> anyhow::Result<()> {
+        self.create_session_in(name, "", env)
+    }
+    fn create_session_in(
+        &self,
+        name: &str,
+        _dir: &str,
+        env: &HashMap<String, String>,
+    ) -> anyhow::Result<()> {
+        self.sessions.lock().unwrap().insert(name.to_string(), true);
+        self.created_env
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), env.clone());
+        Ok(())
+    }
+    fn kill_session(&self, name: &str) -> anyhow::Result<()> {
+        self.sessions.lock().unwrap().remove(name);
+        Ok(())
+    }
+    fn respawn_pane(&self, _session: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn session_exists(&self, name: &str) -> anyhow::Result<bool> {
+        Ok(self.sessions.lock().unwrap().contains_key(name))
+    }
+    fn list_sessions(&self) -> anyhow::Result<Vec<Session>> {
+        Ok(self
+            .sessions
+            .lock()
+            .unwrap()
+            .keys()
+            .map(|name| Session {
+                name: name.clone(),
+                ..Default::default()
+            })
+            .collect())
+    }
+    fn send_keys(&self, name: &str, keys: &str) -> anyhow::Result<()> {
+        self.sent_lines
+            .lock()
+            .unwrap()
+            .push((name.to_string(), keys.to_string()));
+        Ok(())
+    }
+    fn send_special_key(&self, _name: &str, _key: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn paste_text(&self, name: &str, text: &str) -> anyhow::Result<()> {
+        self.sent_lines
+            .lock()
+            .unwrap()
+            .push((name.to_string(), text.to_string()));
+        Ok(())
+    }
+    fn capture(&self, _session: &str, _lines: i32) -> anyhow::Result<String> {
+        Ok(String::new())
+    }
+    fn capture_styled(&self, _session: &str, _lines: i32) -> anyhow::Result<String> {
+        Ok(String::new())
+    }
+    fn pane_pids(&self) -> anyhow::Result<HashMap<i32, String>> {
+        Ok(HashMap::new())
+    }
+}
+
+fn write_file(base: &Path, rel: &str, content: &str) {
+    let p = base.join(rel);
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(&p, content).unwrap();
+}
+
+fn seed_practice_store(root: &Path, rule_line: &str) {
+    write_file(
+        root,
+        "practice.toml",
+        r#"schema_version = 1
+store_id = "svc-test"
+"#,
+    );
+    write_file(
+        root,
+        "rules/10-core.md",
+        &format!(
+            "---\nid: 10-core\nscope: global\ntrigger: always\nharnesses: [claude, agy, aider, shell]\npriority: 10\n---\n\n# Core\n{rule_line}\n"
+        ),
+    );
+    write_file(
+        root,
+        "hooks/policies.toml",
+        r#"schema_version = 1
+
+[policies.stop-by-pid]
+enabled = true
+action = "deny"
+harnesses = ["claude", "agy"]
+kind = "shell_guard"
+reason = "Stop processes by PID only."
+"#,
+    );
+    write_file(
+        root,
+        "roles/reviewer.md",
+        "---\nname: reviewer\ndescription: Independent reviewer\n---\n\nAudit state-model invariants.\n",
+    );
+    write_file(
+        root,
+        "INDEX.md",
+        "# Index\n- rules/10-core.md\n- roles/reviewer.md\n- stop-by-pid\n",
+    );
+}
+
+fn make_service(
+    data_dir: &Path,
+    ops: Arc<FakeOps>,
+    backends: Registry,
+) -> (AgentService, Arc<Store>) {
+    let p = |name: &str| data_dir.join(name).to_string_lossy().into_owned();
+    let cfg = Config {
+        database_path: p("rmuxai.db"),
+        log_dir: p("logs"),
+        state_dir: p("state"),
+        session_prefix: "agent-".into(),
+        host: "hub".into(),
+        agent_binary: "/usr/local/bin/agent".into(),
+        ..Default::default()
+    };
+    cfg.ensure_dirs().unwrap();
+    let store = Arc::new(Store::open(&cfg.database_path).unwrap());
+    let svc = AgentService::new(
+        cfg,
+        Arc::clone(&store),
+        ops,
+        Arc::new(backends),
+        "test-build",
+    );
+    (svc, store)
+}
+
+#[test]
+fn pre_tool_use_blocks_stop_by_pid_for_interactive_claude_and_spawned_agy() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let store_src = tmp.path().join("store");
+    seed_practice_store(&store_src, "Single authority always.");
+
+    let ops = Arc::new(FakeOps::default());
+    let (svc, store) = make_service(&data, Arc::clone(&ops), Registry::new());
+
+    let pkill_claude = br#"{"hook_event_name":"PreToolUse","session_id":"s1","tool_name":"Bash","tool_input":{"command":"pkill -f worker"}}"#;
+
+    // Inactive practice -> no deny.
+    let (out, res) = svc.handle_claude_hook(&HookSession::default(), pkill_claude, Time::now());
+    assert!(res.is_ok());
+    assert!(out.is_none());
+
+    // Publish practice -> interactive (unowned) Claude session is now blocked.
+    publish(&store_src, &data, false).unwrap();
+    let (out, res) = svc.handle_claude_hook(&HookSession::default(), pkill_claude, Time::now());
+    assert!(res.is_ok());
+    let out = out.expect("interactive claude deny output");
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+
+    // Spawned agy agent is also blocked by handle_hook on PreToolUse.
+    let agy_agent = Agent {
+        name: "helper".into(),
+        session_name: "agent-helper".into(),
+        backend: "agy".into(),
+        created_at: Time::now(),
+        ..Default::default()
+    };
+    store.create_agent(&agy_agent).unwrap();
+    let agy_payload = br#"{"tool_call":{"name":"run_command","args":{"CommandLine":"bash -lc 'killall worker'"}}}"#;
+    let (out, res) = svc.handle_hook("helper", "", "PreToolUse", agy_payload);
+    assert!(res.is_ok());
+    let out = out.expect("spawned agy deny output");
+    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(v["decision"], "deny");
+    assert!(v["reason"].as_str().unwrap().contains("killall"));
+}
+
+#[test]
+fn spawn_records_practice_ver_dedups_when_applied_and_detects_staleness() {
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let home = tmp.path().join("home");
+    let store_src = tmp.path().join("store");
+    seed_practice_store(&store_src, "Rule alpha v1.");
+    publish(&store_src, &data, false).unwrap();
+
+    let ops = Arc::new(FakeOps::default());
+    let reg = Registry::new();
+    reg.register(Arc::new(new_generic_backend(GenericConfig {
+        name: "custom-cli".into(),
+        launch_command: "my-custom-cli".into(),
+        instructions_flag: "--rules".into(),
+        ..Default::default()
+    })));
+    let (svc, store) = make_service(&data, Arc::clone(&ops), reg);
+
+    // Spawn aider (unapplied) -> rules inlined into instructions.md and passed via `--read`.
+    let aider = svc
+        .spawn(
+            &Context::background(),
+            SpawnOptions {
+                name: "aid".into(),
+                backend: "aider".into(),
+                role: "reviewer".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .get_state(&aider.name, STATE_KEY_PRACTICE_VER)
+            .unwrap()
+            .unwrap()
+            .value,
+        "1"
+    );
+    assert_eq!(
+        store
+            .get_state(&aider.name, STATE_KEY_ROLE)
+            .unwrap()
+            .unwrap()
+            .value,
+        "reviewer"
+    );
+
+    let launch_sh = fs::read_to_string(data.join("agents/aid/launch.sh")).unwrap();
+    assert!(
+        launch_sh.contains("--read "),
+        "aider launch should use --read: {launch_sh}"
+    );
+    let inst = fs::read_to_string(data.join("agents/aid/instructions.md")).unwrap();
+    assert!(inst.contains("Rule alpha v1."));
+    assert!(inst.contains("## Role: reviewer"));
+    assert!(inst.contains("Practice snapshot: svc-test v1"));
+
+    // Session env exposes RMUXAI_PRACTICE_DIR and RMUXAI_PRACTICE_VER (e.g. for shell).
+    let env_map = ops
+        .created_env
+        .lock()
+        .unwrap()
+        .get("agent-aid")
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        env_map.get("RMUXAI_PRACTICE_VER").map(String::as_str),
+        Some("v1")
+    );
+    assert!(env_map.contains_key("RMUXAI_PRACTICE_DIR"));
+
+    // Custom backend with instructions_flag receives instructions.md too.
+    let custom = svc
+        .spawn(
+            &Context::background(),
+            SpawnOptions {
+                name: "cust".into(),
+                backend: "custom-cli".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .get_state(&custom.name, STATE_KEY_PRACTICE_VER)
+            .unwrap()
+            .unwrap()
+            .value,
+        "1"
+    );
+    let sent = ops.sent_lines.lock().unwrap().clone();
+    assert!(
+        sent.iter()
+            .any(|(s, cmd)| s == "agent-cust" && cmd.contains("my-custom-cli --rules ")),
+        "custom backend should receive --rules: {sent:?}"
+    );
+
+    // Apply practice for agy -> spawning agy deduplicates global rules out of instructions.md.
+    let active = load_active(&data).unwrap().unwrap();
+    execute_apply(
+        &active,
+        &data,
+        &ApplyOptions {
+            host: "hub".into(),
+            home: home.clone(),
+            claude_config_dir: None,
+            agent_binary: "/usr/local/bin/agent".into(),
+            agent_skill_markdown: None,
+            harnesses: vec!["agy".into()],
+            repo_dir: None,
+            adopt_existing: true,
+            force: false,
+        },
+    )
+    .unwrap();
+    let agy_agent = svc
+        .spawn(
+            &Context::background(),
+            SpawnOptions {
+                name: "gy".into(),
+                backend: "agy".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let agy_inst = fs::read_to_string(data.join("agents/gy/instructions.md")).unwrap();
+    assert!(
+        !agy_inst.contains("Rule alpha v1."),
+        "applied agy should not duplicate global rules inline"
+    );
+    assert!(agy_inst.contains("Practice snapshot: svc-test v1"));
+
+    // Not stale yet.
+    assert!(!svc.agent_staleness(&agy_agent, false).practice_stale);
+
+    // Publish v2 -> running agents immediately report practice_stale = true!
+    seed_practice_store(&store_src, "Rule alpha v2.");
+    publish(&store_src, &data, false).unwrap();
+    let st = svc.agent_staleness(&agy_agent, false);
+    assert!(st.practice_stale);
+    assert_eq!(st.practice_ver, 1);
+    assert_eq!(st.active_practice_ver, 2);
+    // Ended agents are never flagged stale.
+    assert!(!svc.agent_staleness(&agy_agent, true).practice_stale);
+}
+
+#[test]
+fn safe_commands_allow_practice_reads_only() {
+    let mut checker = Checker::new("/usr/local/bin/agent", AGENT_SAFE_COMMANDS);
+    // Use real existing path for canonicalization check by creating a temp executable.
+    let tmp = TempDir::new().unwrap();
+    let fake_bin = tmp.path().join("agent");
+    fs::write(&fake_bin, "#!/bin/sh\n").unwrap();
+    checker.program = fake_bin.to_string_lossy().into_owned();
+    let bin = fake_bin.to_string_lossy().into_owned();
+
+    for allowed in [
+        format!("{bin} practice status"),
+        format!("{bin} practice check"),
+        format!("{bin} practice render --harness claude"),
+    ] {
+        assert!(
+            checker.check(&allowed, "/").is_ok(),
+            "should allow: {allowed}"
+        );
+    }
+    for prompted in [
+        format!("{bin} practice publish"),
+        format!("{bin} practice apply --apply"),
+        format!("{bin} practice set-source /tmp/p"),
+    ] {
+        assert!(
+            checker.check(&prompted, "/").is_err(),
+            "should prompt: {prompted}"
+        );
+    }
+}

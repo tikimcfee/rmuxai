@@ -20,4 +20,11 @@ pub trait Backend: Send + Sync {
 
     /// Returns a regex pattern that indicates the backend is processing.
     fn processing_pattern(&self) -> &str;
+
+    /// Optionally rewrites `launch_cmd` to load a standing instructions file
+    /// at `instructions_path` (e.g. custom `--backend-config` with
+    /// `"instructions_flag": "--read"`). Returns `None` when unsupported.
+    fn instructions_command(&self, _launch_cmd: &str, _instructions_path: &str) -> Option<String> {
+        None
+    }
 }

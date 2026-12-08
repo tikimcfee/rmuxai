@@ -3,7 +3,7 @@
 use agent_base::util::shell_quote;
 
 use crate::backend::Backend;
-use crate::provider::{ModelChooser, Provider};
+use crate::provider::{InstructionsProvider, ModelChooser, Provider};
 
 /// Implements [`Provider`] for Aider CLI.
 #[derive(Debug, Clone, Default)]
@@ -47,6 +47,14 @@ impl AiderBackend {
     }
 }
 
+impl InstructionsProvider for AiderBackend {
+    /// Loads the standing briefing and practice conventions as a read-only
+    /// context file (`--read <path>`).
+    fn with_instructions(&self, launch_cmd: &str, path: &str) -> anyhow::Result<String> {
+        Ok(format!("{launch_cmd} --read {}", shell_quote(path)))
+    }
+}
+
 impl ModelChooser for AiderBackend {
     /// Runs aider on `model` (--model).
     fn with_model(&self, launch_cmd: &str, model: &str) -> String {
@@ -84,6 +92,9 @@ impl Provider for AiderBackend {
     }
     fn exit_command(&self) -> String {
         AiderBackend::exit_command(self)
+    }
+    fn as_instructions_provider(&self) -> Option<&dyn InstructionsProvider> {
+        Some(self)
     }
     fn as_model_chooser(&self) -> Option<&dyn ModelChooser> {
         Some(self)

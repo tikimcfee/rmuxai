@@ -71,6 +71,25 @@ pub const STATE_KEY_EFFORT: &str = "_effort";
 /// named via `/rename <agent.name>` (or confirmed already carries that title),
 /// so an agy session is named at most once per conversation.
 pub const STATE_KEY_NAMED: &str = "_named";
+/// Practice snapshot revision (`vN` as integer string) active when this run started.
+pub const STATE_KEY_PRACTICE_VER: &str = "_practice_ver";
+/// Short SHA-256 prefix of the practice snapshot active when this run started.
+pub const STATE_KEY_PRACTICE_SHA: &str = "_practice_sha";
+/// Installed CLI binary version recorded when this run started.
+pub const STATE_KEY_CLI_VERSION: &str = "_cli_version";
+/// Optional practice role overlay (`roles/<name>.md`) passed via `spawn --role`.
+pub const STATE_KEY_ROLE: &str = "_role";
+
+/// Single-authority practice & CLI staleness snapshot for one agent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentStaleness {
+    pub practice_ver: u64,
+    pub active_practice_ver: u64,
+    pub practice_stale: bool,
+    pub cli_version: String,
+    pub installed_cli_version: String,
+    pub cli_stale: bool,
+}
 
 // Status sources, from most to least authoritative.
 /// the backend CLI's own session status
@@ -587,10 +606,17 @@ impl AgentService {
             return (None, Ok(()));
         }
         // Decided first, so a failure to record the report can't cost it.
+        // Practice PreToolUse guardrails (e.g. stop-by-pid) run before any
+        // approval so a denied command can never be auto-allowed.
+        let guard_deny = if hr.event == "PreToolUse" {
+            self.practice_guard_decision(provider.name(), payload)
+        } else {
+            None
+        };
         // A confined role's agent (an agy dream) gets an allow or a deny for
         // every tool call; others only the approvals Claude's hook gives.
-        let approval = self
-            .confined_decision(name, provider.as_ref(), &hr)
+        let approval = guard_deny
+            .or_else(|| self.confined_decision(name, provider.as_ref(), &hr))
             .or_else(|| self.hook_approval(name, provider.as_ref(), &hr));
         let is_agy_idle_stop = hr.event == "Stop"
             && hr.status == Status::Idle
