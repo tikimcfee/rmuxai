@@ -1065,6 +1065,17 @@ fn reconcile_on_start_alive_up_reconnected_and_dropped() {
         )
         .unwrap();
     leaf.svc().cleanup("leaf-cleaned").unwrap();
+    // Flush pre-watcher publishes so none arrive after the watcher subscribes.
+    hub.env
+        .ctx
+        .bus_publisher()
+        .flush(Duration::from_secs(2))
+        .unwrap();
+    leaf.env
+        .ctx
+        .bus_publisher()
+        .flush(Duration::from_secs(2))
+        .unwrap();
 
     // Hold own and leaf alive tokens before starting watcher.
     let hub_holder = net.hub.connect();
@@ -1197,6 +1208,11 @@ fn reconcile_on_start_alive_up_reconnected_and_dropped() {
     //    removed directly without a delivered lifecycle event.
     hub.add_agent("blocker");
     hub.add_agent("drop-victim");
+    hub.env
+        .ctx
+        .bus_publisher()
+        .flush(Duration::from_secs(2))
+        .unwrap();
     let t_blocker = hub.create_task("holds confirmation lock");
     let t_drop = hub.create_task("released via dropped reconcile");
     hub.claim_self(&t_blocker.id, "blocker", "hub");
@@ -1224,9 +1240,11 @@ fn reconcile_on_start_alive_up_reconnected_and_dropped() {
     hub.env.store().delete_agent("drop-victim").unwrap();
 
     let rec_before = drop_watcher.reconciles_completed();
+    let conf_before = drop_watcher.confirmations_entered();
     {
         // Pause the worker inside `confirm_owner` on `blocker`'s event, then
-        // overflow its 2-slot queue with status events so `dropped` is latched.
+        // overflow its 2-slot queue with status events and wait until `dropped`
+        // latches before releasing the confirmation lock.
         let _hold = drop_watcher.hold_confirmations();
         publish_agent_change(
             &net.hub.conn,
@@ -1239,6 +1257,10 @@ fn reconcile_on_start_alive_up_reconnected_and_dropped() {
             },
         )
         .unwrap();
+        net.hub.conn.flush().unwrap();
+        assert!(drop_watcher.wait_confirmations_entered(conf_before + 1, Duration::from_secs(5)));
+
+        let drops_before = drop_watcher.dropped_count();
         for i in 0..32 {
             publish_status(
                 &net.hub.conn,
@@ -1253,6 +1275,7 @@ fn reconcile_on_start_alive_up_reconnected_and_dropped() {
             .unwrap();
         }
         net.hub.conn.flush().unwrap();
+        assert!(drop_watcher.wait_dropped_count(drops_before + 1, Duration::from_secs(5)));
     }
 
     assert!(drop_watcher.wait_reconciles(rec_before + 1, Duration::from_secs(5)));
@@ -1566,6 +1589,7 @@ fn concurrent_move_to_review_during_confirm_never_reverts() {
             .bus_publisher()
             .flush(Duration::from_secs(2))
             .unwrap();
+        assert!(watcher.wait_confirmations_entered(1, Duration::from_secs(5)));
         let caller = TaskCaller::local("hub", "w-race", None);
         host.svc()
             .tasks(
@@ -1894,7 +1918,9 @@ fn failed_reconcile_list_retries_on_next_event_and_dropped_clears_host_up() {
             },
         )
         .unwrap();
+        net.hub.conn.flush().unwrap();
         assert!(w2.wait_confirmations_entered(1, Duration::from_secs(5)));
+        let drops_before = w2.dropped_count();
         for i in 0..32 {
             publish_status(
                 &net.hub.conn,
@@ -1909,6 +1935,7 @@ fn failed_reconcile_list_retries_on_next_event_and_dropped_clears_host_up() {
             .unwrap();
         }
         net.hub.conn.flush().unwrap();
+        assert!(w2.wait_dropped_count(drops_before + 1, Duration::from_secs(5)));
         leaf_rpc.stop();
         drop(leaf_alive);
         leaf_holder.flush().unwrap();

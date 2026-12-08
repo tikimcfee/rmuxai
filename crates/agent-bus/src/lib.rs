@@ -20,6 +20,9 @@ mod runtime;
 pub mod tasks_client;
 pub mod zconfig;
 
+#[cfg(feature = "test-seams")]
+#[doc(hidden)]
+pub use client::DroppedSignal;
 pub use client::{
     AliveToken, CallbackSubscription, Conn, DEFAULT_RPC_TIMEOUT, DELIVER_TIMEOUT, FLEET_TIMEOUT,
     LOCAL_CONNECT_TIMEOUT, LocalConnector, Msg, NoRespondersError, RPCClient, RemoteError,

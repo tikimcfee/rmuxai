@@ -83,6 +83,9 @@ struct Inner {
     progress: (Mutex<Progress>, Condvar),
     /// Held around each confirmation step (tests may lock to order events).
     confirming: Mutex<()>,
+    /// Event-driven observer for `sub` queue overflows (tests).
+    #[cfg(test)]
+    dropped_signal: agent_bus::DroppedSignal,
 }
 
 struct WatcherState {
@@ -192,6 +195,8 @@ impl ClaimWatcher {
         };
         nc.flush_timeout(SUBSCRIBE_FLUSH_TIMEOUT)
             .context("flushing claim watcher subscriptions")?;
+        #[cfg(test)]
+        let dropped_signal = sub.dropped_signal();
 
         let (ctx, cancel) = Context::with_cancel(&Context::background());
         let (done_tx, done_rx) = mpsc::channel();
@@ -211,6 +216,8 @@ impl ClaimWatcher {
             liveness: Mutex::new(LivenessState::default()),
             progress: (Mutex::new(Progress::default()), Condvar::new()),
             confirming: Mutex::new(()),
+            #[cfg(test)]
+            dropped_signal,
         });
         let me = Arc::clone(&inner);
         let thread = std::thread::Builder::new()
@@ -303,6 +310,20 @@ impl ClaimWatcher {
     #[cfg(test)]
     pub fn hold_confirmations(&self) -> std::sync::MutexGuard<'_, ()> {
         self.inner.confirming.lock().unwrap()
+    }
+
+    /// Total number of bus messages dropped by the subscription's bounded queue (tests).
+    #[cfg(test)]
+    pub fn dropped_count(&self) -> usize {
+        self.inner.dropped_signal.count()
+    }
+
+    /// Blocks on a condition variable (zero sleeps) until the subscription's
+    /// bounded queue has dropped at least `target` messages (and latched
+    /// `dropped`), or `timeout` elapses (tests).
+    #[cfg(test)]
+    pub fn wait_dropped_count(&self, target: usize, timeout: Duration) -> bool {
+        self.inner.dropped_signal.wait_count(target, timeout)
     }
 
     #[cfg(test)]

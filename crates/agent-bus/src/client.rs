@@ -13,6 +13,8 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "test-seams")]
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use agent_base::gostd::strconv::quote;
@@ -270,6 +272,46 @@ pub struct Subscription {
     rx: tokio::sync::mpsc::Receiver<Msg>,
     /// Set when a message was dropped because the queue was full.
     dropped: Arc<AtomicBool>,
+    /// Event-driven notification incremented after `dropped` is stored on queue
+    /// overflow (`test-seams` only).
+    #[cfg(feature = "test-seams")]
+    dropped_signal: Arc<(Mutex<usize>, Condvar)>,
+}
+
+/// Event-driven observer for [`Subscription`] queue overflows (`test-seams` only).
+#[cfg(feature = "test-seams")]
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct DroppedSignal {
+    signal: Arc<(Mutex<usize>, Condvar)>,
+}
+
+#[cfg(feature = "test-seams")]
+impl DroppedSignal {
+    /// Total number of messages dropped so far on this subscription.
+    pub fn count(&self) -> usize {
+        *self.signal.0.lock().unwrap()
+    }
+
+    /// Blocks on a condition variable (zero sleeps) until at least `target`
+    /// messages have been dropped (and the subscription's `dropped` flag is
+    /// latched), or `timeout` elapses.
+    pub fn wait_count(&self, target: usize, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let (lock, cvar) = &*self.signal;
+        let mut count = lock.lock().unwrap();
+        while *count < target {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (next, res) = cvar.wait_timeout(count, rem).unwrap();
+            count = next;
+            if res.timed_out() {
+                return *count >= target;
+            }
+        }
+        true
+    }
 }
 
 /// One key of [`Conn::subscribe_keys`].
@@ -390,6 +432,16 @@ impl Subscription {
     /// Whether a message was dropped (the queue was full) since the last call.
     pub fn take_dropped(&self) -> bool {
         self.dropped.swap(false, Ordering::AcqRel)
+    }
+
+    /// Returns a cloneable event-driven observer for queue overflows on this
+    /// subscription (`test-seams` only).
+    #[cfg(feature = "test-seams")]
+    #[doc(hidden)]
+    pub fn dropped_signal(&self) -> DroppedSignal {
+        DroppedSignal {
+            signal: Arc::clone(&self.dropped_signal),
+        }
     }
 
     pub fn unsubscribe(&mut self) -> anyhow::Result<()> {
@@ -768,15 +820,25 @@ impl Conn {
     ) -> anyhow::Result<Subscription> {
         let (tx, rx) = tokio::sync::mpsc::channel(capacity.max(1));
         let dropped = Arc::new(AtomicBool::new(false));
+        #[cfg(feature = "test-seams")]
+        let dropped_signal = Arc::new((Mutex::new(0usize), Condvar::new()));
         let mut subs = Vec::with_capacity(keys.len());
         for k in keys {
             let tx = tx.clone();
             let dropped = Arc::clone(&dropped);
+            #[cfg(feature = "test-seams")]
+            let dropped_signal = Arc::clone(&dropped_signal);
             let cb = move |s: Sample| {
                 if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) =
                     tx.try_send(Msg::from_sample(&s))
                 {
                     dropped.store(true, Ordering::Release);
+                    #[cfg(feature = "test-seams")]
+                    {
+                        let (lock, cvar) = &*dropped_signal;
+                        *lock.lock().unwrap() += 1;
+                        cvar.notify_all();
+                    }
                 }
             };
             let sub = match k {
@@ -801,6 +863,8 @@ impl Conn {
             subs: Some(subs),
             rx,
             dropped,
+            #[cfg(feature = "test-seams")]
+            dropped_signal,
         })
     }
 

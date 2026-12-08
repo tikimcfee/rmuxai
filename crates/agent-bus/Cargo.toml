@@ -7,8 +7,9 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-# Test-only seams (e.g. lowering RpcServer's OP_SCREEN in-flight cap and
-# observing busy rejections). Enabled only by workspace dev-dependencies.
+# Test-only seams (e.g. lowering RpcServer's OP_SCREEN in-flight cap, observing
+# busy rejections, and Subscription queue-overflow signals). Enabled only by
+# workspace dev-dependencies.
 test-seams = []
 
 [dependencies]
