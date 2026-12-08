@@ -920,6 +920,7 @@ impl Handler for FakeRpc {
             instance: "inst-1".to_string(),
             generation: 2,
             watched: !req.viewer.is_empty(),
+            lease_recall: true,
         })
     }
 

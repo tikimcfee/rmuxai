@@ -918,6 +918,7 @@ impl Handler for RpcHandler {
             instance: o.instance,
             generation: o.generation,
             watched,
+            lease_recall: o.lease_recall,
         })
     }
 

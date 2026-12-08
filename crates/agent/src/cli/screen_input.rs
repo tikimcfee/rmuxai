@@ -128,6 +128,7 @@ impl Input for RemoteInput {
             session: opened.session,
             handle: opened.handle,
             watched: opened.watched,
+            lease_recall: opened.lease_recall,
             generation: opened.generation,
         }))
     }
@@ -141,6 +142,7 @@ struct RemoteSession {
     session: String,
     handle: u32,
     watched: bool,
+    lease_recall: bool,
     generation: u64,
 }
 
@@ -189,6 +191,12 @@ impl InputSession for RemoteSession {
     }
 
     fn take(&mut self, opts: InputTake) -> anyhow::Result<InputSize> {
+        if opts.recall && !self.lease_recall {
+            anyhow::bail!(
+                "{UNSUPPORTED}: serving host {} or its termd lacks feature \"lease_recall\"",
+                self.host
+            );
+        }
         self.client
             .input_take_with(&Context::background(), &self.host, &self.session, opts)
     }

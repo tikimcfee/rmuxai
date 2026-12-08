@@ -3349,6 +3349,7 @@ impl agent_bus::Handler for UnwatchedHandler {
             instance: "inst-unw".into(),
             generation: 1,
             watched: false,
+            lease_recall: false,
         })
     }
     fn input_close(
@@ -4576,6 +4577,327 @@ fn review_release_while_reconnecting_then_recall() {
     drop(alive_a2);
     drop(rpc_a2);
     handler_a2.stop();
+    r.conn_v.close();
+    r.conn_a.close();
+}
+
+/// Review round 2 item 4: when the serving host does NOT advertise
+/// `InputOpened.lease_recall: true` (simulating an older serving `agent` that
+/// ignores unknown `recall` JSON fields), the mux must skip automatic recall
+/// completely (zero `input_take` calls, zero size/owner flicker, drops token
+/// and sends `EVENT role attach`) AND refuse explicit `take { recall: true }`
+/// with `unsupported` without forwarding `input_take`.
+#[test]
+fn review2_host_without_lease_recall_skips_auto_recall_and_refuses_explicit() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(busd) = installed_busd() else {
+        eprintln!("skipping: no agent-busd binary (run `cargo build -p agent-busd`)");
+        return;
+    };
+    let _g = testing::require();
+    let mut r = single_host_rig(&busd, "mr4-agents");
+    let ns = "mr4-wall";
+    let t = testing::new_test_client(ns);
+    t.create_session("t1", &HashMap::new()).unwrap();
+    if !termd_has_1_9(ns) {
+        eprintln!("skipping 1.9 lease_recall gating test against 1.8 g3d-termd");
+        r.rpc_a = None;
+        r.alive_a = None;
+        r.handler_a.stop();
+        r.conn_v.close();
+        r.conn_a.close();
+        return;
+    }
+    let (init_cols, init_rows, _) = term_dims(ns, "t1");
+    let mut sf = status_follow(ns);
+
+    struct NoRecallHostHandler {
+        inner: Arc<agent_service::RpcHandler>,
+        take_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl agent_bus::Handler for NoRecallHostHandler {
+        fn list(
+            &self,
+            c: &agent_bus::Context,
+            req: agent_bus::ListRequest,
+        ) -> anyhow::Result<agent_bus::ListResponse> {
+            self.inner.list(c, req)
+        }
+        fn status(
+            &self,
+            c: &agent_bus::Context,
+            req: agent_bus::StatusRequest,
+        ) -> anyhow::Result<agent_bus::StatusResponse> {
+            self.inner.status(c, req)
+        }
+        fn capture(
+            &self,
+            c: &agent_bus::Context,
+            req: agent_bus::CaptureRequest,
+        ) -> anyhow::Result<agent_bus::CaptureResponse> {
+            self.inner.capture(c, req)
+        }
+        fn logs(
+            &self,
+            c: &agent_bus::Context,
+            req: agent_bus::LogsRequest,
+        ) -> anyhow::Result<agent_bus::LogsResponse> {
+            self.inner.logs(c, req)
+        }
+        fn send(
+            &self,
+            c: &agent_bus::Context,
+            req: agent_bus::SendRequest,
+        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+            self.inner.send(c, req)
+        }
+        fn keys(&self, c: &agent_bus::Context, req: agent_bus::KeysRequest) -> anyhow::Result<()> {
+            self.inner.keys(c, req)
+        }
+        fn respond(
+            &self,
+            c: &agent_bus::Context,
+            req: agent_bus::RespondRequest,
+        ) -> anyhow::Result<()> {
+            self.inner.respond(c, req)
+        }
+        fn deliver(
+            &self,
+            c: &agent_bus::Context,
+            req: agent_bus::RespondRequest,
+        ) -> anyhow::Result<agent_bus::DeliverResponse> {
+            self.inner.deliver(c, req)
+        }
+        fn spawn(
+            &self,
+            c: &agent_bus::Context,
+            req: agent_bus::SpawnRequest,
+        ) -> anyhow::Result<agent_bus::SpawnResponse> {
+            self.inner.spawn(c, req)
+        }
+        fn cleanup(
+            &self,
+            c: &agent_bus::Context,
+            req: agent_bus::CleanupRequest,
+        ) -> anyhow::Result<agent_bus::CleanupResponse> {
+            self.inner.cleanup(c, req)
+        }
+        fn state(
+            &self,
+            c: &agent_bus::Context,
+            req: agent_bus::StateRequest,
+        ) -> anyhow::Result<agent_bus::StateResponse> {
+            self.inner.state(c, req)
+        }
+        fn stage(
+            &self,
+            c: &agent_bus::Context,
+            req: agent_bus::StageRequest,
+        ) -> anyhow::Result<agent_bus::StageResponse> {
+            self.inner.stage(c, req)
+        }
+        fn template(
+            &self,
+            c: &agent_bus::Context,
+            req: agent_bus::TemplateRequest,
+        ) -> anyhow::Result<agent_bus::TemplateResponse> {
+            self.inner.template(c, req)
+        }
+        fn fleet(
+            &self,
+            c: &agent_bus::Context,
+            req: agent_bus::FleetRequest,
+        ) -> anyhow::Result<agent_bus::FleetHost> {
+            self.inner.fleet(c, req)
+        }
+        fn friction(
+            &self,
+            c: &agent_bus::Context,
+            req: agent_bus::FrictionRequest,
+        ) -> anyhow::Result<agent_bus::FrictionResponse> {
+            self.inner.friction(c, req)
+        }
+        fn resume(
+            &self,
+            c: &agent_bus::Context,
+            req: agent_bus::ResumeRequest,
+        ) -> anyhow::Result<agent_bus::ResumeResponse> {
+            self.inner.resume(c, req)
+        }
+        fn screen_open(
+            &self,
+            c: &agent_bus::Context,
+            req: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<agent_bus::ScreenOpened> {
+            self.inner.screen_open(c, req)
+        }
+        fn screen_next(
+            &self,
+            c: &agent_bus::Context,
+            req: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<agent_bus::ScreenFrames> {
+            self.inner.screen_next(c, req)
+        }
+        fn screen_view(
+            &self,
+            c: &agent_bus::Context,
+            req: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<agent_bus::ScreenView> {
+            self.inner.screen_view(c, req)
+        }
+        fn screen_close(
+            &self,
+            c: &agent_bus::Context,
+            req: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<()> {
+            self.inner.screen_close(c, req)
+        }
+        fn screen_list(
+            &self,
+            c: &agent_bus::Context,
+            req: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<agent_bus::ScreenList> {
+            self.inner.screen_list(c, req)
+        }
+        fn input_open(
+            &self,
+            c: &agent_bus::Context,
+            req: agent_bus::InputRequest,
+        ) -> anyhow::Result<agent_bus::InputOpened> {
+            let mut opened = self.inner.input_open(c, req)?;
+            // Simulate an older serving host that does not advertise `lease_recall`.
+            opened.lease_recall = false;
+            Ok(opened)
+        }
+        fn input_send(
+            &self,
+            c: &agent_bus::Context,
+            req: agent_bus::InputRequest,
+        ) -> anyhow::Result<agent_bus::InputSent> {
+            self.inner.input_send(c, req)
+        }
+        fn input_take(
+            &self,
+            c: &agent_bus::Context,
+            req: agent_bus::InputRequest,
+        ) -> anyhow::Result<agent_bus::InputSize> {
+            self.take_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.input_take(c, req)
+        }
+        fn input_resize(
+            &self,
+            c: &agent_bus::Context,
+            req: agent_bus::InputRequest,
+        ) -> anyhow::Result<agent_bus::InputSize> {
+            self.inner.input_resize(c, req)
+        }
+        fn input_release(
+            &self,
+            c: &agent_bus::Context,
+            req: agent_bus::InputRequest,
+        ) -> anyhow::Result<agent_bus::InputSize> {
+            self.inner.input_release(c, req)
+        }
+        fn input_viewport(
+            &self,
+            c: &agent_bus::Context,
+            req: agent_bus::InputRequest,
+        ) -> anyhow::Result<()> {
+            self.inner.input_viewport(c, req)
+        }
+        fn input_close(
+            &self,
+            c: &agent_bus::Context,
+            req: agent_bus::InputRequest,
+        ) -> anyhow::Result<()> {
+            self.inner.input_close(c, req)
+        }
+    }
+
+    let cfg = write_viewer_config(r.dir_v.path(), "viewer", "mr4-agents");
+    let sock = r.dir_v.path().join("mr4.sock");
+    let mut mux = MuxChild::spawn(&cfg, &sock);
+    let mut c = MuxClient::connect(&sock);
+    c.hello();
+    let (h, _rep_sub, _) = c.subscribe_live(&format!("host-a/{ns}/t1"), "attach");
+
+    let req = c.send_req(json!({
+        "op": "take", "handle": h, "cols": 95, "rows": 25,
+        "if_vacant": true, "transient": true
+    }));
+    let rep_tk = c.expect_reply(req);
+    assert_eq!(rep_tk["ok"], true, "{rep_tk}");
+    let tok = rep_tk["lease"].as_str().unwrap().to_string();
+
+    // Host drops -> termd restores pre-lease size and saves last_lease.
+    r.alive_a = None;
+    r.rpc_a = None;
+    r.handler_a.stop();
+    wait_alive(&mut r.alive_sub, &subject_alive("host-a"), true);
+    let _ = c.expect_link(h, "reconnecting");
+    wait_status(&mut sf, |st| {
+        st.terminals.iter().any(|t| {
+            t.id == "t1"
+                && t.cols == init_cols
+                && t.rows == init_rows
+                && t.subscribers.iter().all(|s| s.role != g3d_wire::Role::Own)
+        })
+    });
+
+    // Bring host back up advertising `lease_recall: false` (mixed-fleet older host).
+    let take_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let inner2 = Arc::new(new_rpc_handler_with(
+        Arc::clone(&r.svc_a),
+        RpcExtras {
+            non_agent_namespaces: Some(true),
+            ..Default::default()
+        },
+    ));
+    inner2.watch_bus(r.conn_a.clone()).unwrap();
+    let wrapped = Arc::new(NoRecallHostHandler {
+        inner: Arc::clone(&inner2),
+        take_calls: Arc::clone(&take_calls),
+    });
+    let rpc_a2 = serve_rpc(&r.conn_a, "host-a", wrapped as _, ALL_OPS).unwrap();
+    r.conn_a.flush().unwrap();
+    let alive_a2 = r.conn_a.declare_alive(&subject_alive("host-a")).unwrap();
+    wait_alive(&mut r.alive_sub, &subject_alive("host-a"), false);
+
+    // Mux must NOT call `input_take` on reconnect; it drops the token and
+    // emits `EVENT role attach`, leaving the terminal completely untouched.
+    let _ = c.expect_link(h, "live");
+    let role_att = c.expect_role(h, "attach");
+    assert_eq!(role_att["role"], "attach", "{role_att}");
+    assert_eq!(
+        take_calls.load(Ordering::SeqCst),
+        0,
+        "mux must not call input_take on reconnect when InputOpened.lease_recall is false"
+    );
+    assert_eq!(term_dims(ns, "t1"), (init_cols, init_rows, 0));
+
+    // Explicit `take { transient: true, lease, recall: true }` against a host
+    // lacking `lease_recall` answers `unsupported` without calling `input_take`.
+    let req_ex = c.send_req(json!({
+        "op": "take", "handle": h, "cols": 95, "rows": 25,
+        "if_vacant": true, "transient": true, "lease": tok, "recall": true
+    }));
+    let rep_ex = c.expect_reply(req_ex);
+    assert_eq!(rep_ex["ok"], false, "{rep_ex}");
+    assert_eq!(rep_ex["error"]["code"], "unsupported", "{rep_ex}");
+    assert_eq!(
+        take_calls.load(Ordering::SeqCst),
+        0,
+        "explicit recall: true must not reach a host lacking lease_recall"
+    );
+    assert_eq!(term_dims(ns, "t1"), (init_cols, init_rows, 0));
+
+    drop(c);
+    drop(sf);
+    assert!(mux.stop().success());
+    drop(alive_a2);
+    drop(rpc_a2);
+    inner2.stop();
     r.conn_v.close();
     r.conn_a.close();
 }

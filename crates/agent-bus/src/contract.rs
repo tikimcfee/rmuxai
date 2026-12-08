@@ -1726,6 +1726,11 @@ pub struct InputOpened {
     pub generation: u64,
     #[serde(default, skip_serializing_if = "is_false")]
     pub watched: bool,
+    /// True when both the serving host and its termd daemon support 1.9
+    /// recall-only `take {transient: true, lease, recall: true}` (feature
+    /// `lease_recall`). Older serving hosts omit this (`false`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lease_recall: bool,
 }
 
 /// An `input` `send` reply: the `seq` it answers; the bytes termd wrote for

@@ -653,6 +653,7 @@ fn test_rpc_input_actions() {
             instance: "inst-1".into(),
             generation: 2,
             watched: false,
+            lease_recall: true,
         }
     );
     assert_eq!(

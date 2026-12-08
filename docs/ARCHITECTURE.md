@@ -2856,7 +2856,13 @@ entry point over the same `serve_mux_with` server function.
   `WELCOME {proto: [1,9], daemon: "agent-screen-mux/<version>", instance: <32-hex random for the bridge's life>, generation: 1, features: ["raw","key","paste","mouse","view","link_state","mux","take_if_vacant","release","transient_take","lease_recall","viewport","owner_meta","writer_meta"], max_frame}`
   (with `--read-only`: `["raw","view","link_state","mux","owner_meta","writer_meta"]`).
   There is no `ns` field. Clients check for `"mux"` and `"link_state"` before
-  using the extensions below.
+  using the extensions below. `"lease_recall"` in `WELCOME.features` advertises
+  the bridge's capability/intent; per-host recall-only support is gated on the
+  serving host reporting `InputOpened.lease_recall: true` (set only when both
+  the serving `agent` and its `g3d-termd` support `recall: true`), so an
+  explicit `take {recall: true}` against a host without it answers
+  `unsupported` rather than forwarding to an older host that would ignore
+  `recall`.
 - *Subscribing:*
   ```json
   {"req":4,"op":"subscribe","id":"workstation/rs-wall/t1","mode":"raw","role":"attach","flow":"lossy","history_rows":0,"viewport":{"cols":120,"rows":36}}
@@ -3031,18 +3037,28 @@ entry point over the same `serve_mux_with` server function.
   1. *Across a link reconnect on the same mux handle* (`host_offline`,
      `bus_down`, `probe`, or stream-local error): the mux holds the handle's
      latest transient `lease` token, `generation`, and size (updated on
-     `resize`). When the handle reopens on the same brain `generation`, the mux
+     `resize`). When the handle reopens on the same brain `generation` **and**
+     the serving host advertises `InputOpened.lease_recall: true`, the mux
      synchronously flushes any pending close of its previous input session and
      calls `take {if_vacant: true, transient: true, lease, recall: true}` itself
-     before going live. On success — and after a defensive check that the
-     returned `lease` still equals the stored token and no `release` arrived
-     mid-flight (otherwise releasing at once and demoting) — it emits `EVENT
-     link live` followed atomically by `EVENT role {role: "own"}` (then
-     `REPAINT`); if refused (`no_lease`, `owned`, `unsupported`, or other
-     non-flap error) or if `generation` changed, it drops the token and emits
-     `EVENT role {role: "attach"}` (with `reason: "upgrade"` when `generation`
-     changed), leaving the terminal's size and owner untouched. A transient host
-     flap mid-recall keeps the token for the next reopen.
+     before going live. If `InputOpened.lease_recall` is false (an older serving
+     host or a termd lacking `lease_recall`), the mux skips automatic recall
+     entirely (avoiding size/owner flicker on mixed fleets), drops the token,
+     and emits `EVENT role {role: "attach"}`. On recall success — checked and
+     adopted atomically under the same `shared.live` + `shared.role` lock as
+     publishing the live handle (with `MuxInput` paused until `EVENT link live`
+     + `EVENT role` are written) so a racing non-live `release` either wins and
+     triggers an immediate `input_release_with` without emitting `role own` or
+     queues cleanly after `role own` — it emits `EVENT link live` followed
+     atomically by `EVENT role {role: "own"}` (then `REPAINT`); if refused
+     (`no_lease`, `owned`, `unsupported`, or other non-flap error) or if
+     `generation` changed, it drops the token and emits `EVENT role {role:
+     "attach"}` (with `reason: "upgrade"` when `generation` changed), leaving
+     the terminal's size and owner untouched. A transient host flap mid-recall
+     during `HandleActor::try_reopen` keeps the token for the next reopen; an
+     unanswered recall during a live `MuxInputPump::reopen` is treated as
+     refused (drops the token, clears `owner`, emits `EVENT role attach`) so a
+     live handle never leaves `owner = true` unconfirmed.
   2. *Across mux connections* (for example, an `agent bus run` restart drops
      the wall's socket connection): the `take` reply gives `lease` and
      `generation` to the wall, so after redialing `mux.sock` and resubscribing

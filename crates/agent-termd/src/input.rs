@@ -119,6 +119,9 @@ pub struct Opened {
     pub rows: u16,
     pub instance: String,
     pub generation: u64,
+    /// True when the termd daemon advertised `lease_recall` (so `take` with
+    /// `recall: true` is supported without risking a fresh lease).
+    pub lease_recall: bool,
 }
 
 /// What a batch did: the bytes termd wrote for each item applied (an
@@ -410,6 +413,7 @@ impl Relay {
             rows: sess.size.rows,
             instance: sess.instance.clone().unwrap_or_default(),
             generation: sess.generation,
+            lease_recall: sess.features.lease_recall,
         };
         let mut sessions = self.inner.sessions.lock().unwrap();
         if sessions.len() >= self.inner.limits.max_sessions {
@@ -762,6 +766,10 @@ struct Session {
     last_sent: Option<Sent>,
     /// Current ownership state.
     owned: Option<Ownership>,
+    /// Size this session promised to restore from a 1.8 transient take
+    /// (`restore_on_close: true`), carried forward across a 1.8->1.9 upgrade
+    /// and any subsequent takes until release, close, or disown.
+    legacy_restore: Option<Size>,
     /// True after a 1.9 durable owner was demoted (it may be reinstated when a
     /// transient lessee releases or disconnects, so `settle` flushes role events).
     may_be_reinstated: bool,
@@ -866,6 +874,7 @@ impl Session {
             last_seq: None,
             last_sent: None,
             owned: None,
+            legacy_restore: None,
             may_be_reinstated: false,
             role_reason: None,
             transient_gen: 0,
@@ -1006,6 +1015,7 @@ impl Session {
             restore_on_close,
         });
         if restore_on_close {
+            self.legacy_restore.get_or_insert(before);
             self.owners
                 .lock()
                 .unwrap()
@@ -1026,6 +1036,7 @@ impl Session {
     /// The session no longer owns the terminal.
     fn disown(&mut self) {
         self.owned = None;
+        self.legacy_restore = None;
         self.may_be_reinstated = false;
         self.remove_owner_entry();
     }
@@ -1590,16 +1601,10 @@ impl Session {
     fn release(&mut self, restore: Option<Size>) -> Result<Sized> {
         self.live()?;
         if self.features.release {
-            // If this session rode a 1.8->1.9 upgrade with Legacy restore
-            // ownership, termd 1.9 holds it as a durable owner (not a 1.9
-            // transient lease), so pass `before` explicitly as `restore`.
-            let effective_restore = restore.or(match self.owned {
-                Some(Ownership::Legacy {
-                    before,
-                    restore_on_close: true,
-                }) => Some(before),
-                _ => None,
-            });
+            // If this session promised to restore a 1.8 pre-take size (even
+            // across a 1.8->1.9 upgrade and subsequent takes), pass that size
+            // explicitly as `restore` unless the caller supplied one.
+            let effective_restore = restore.or(self.legacy_restore);
             let op = Op::Release(g3d_wire::Release {
                 handle: self.handle,
                 restore: effective_restore.map(|s| g3d_wire::Size {
@@ -1634,19 +1639,13 @@ impl Session {
         }
 
         // 1.8 fallback: resize if restoring, then unsubscribe + resubscribe.
-        let Some(ownership) = self.owned else {
+        if self.owned.is_none() {
             bail!(
                 "this session {NOT_OWNER} of terminal {}: only the owner can release ownership",
                 quote(&self.id)
             );
-        };
-        let target = restore.or(match ownership {
-            Ownership::Legacy {
-                before,
-                restore_on_close: true,
-            } => Some(before),
-            _ => None,
-        });
+        }
+        let target = restore.or(self.legacy_restore);
         if let Some(sz) = target {
             self.resize(sz.cols, sz.rows).map_err(|e| {
                 e.context(
@@ -1718,17 +1717,19 @@ impl Session {
     ///   dropped and resize back to `before`, then unsubscribe.
     fn shutdown(&mut self) -> Option<String> {
         let mut note = None;
-        if let Some(Ownership::Legacy {
-            restore_on_close: true,
-            ..
-        }) = self.owned
-            && self.gone.is_none()
-        {
-            let res = self.live().and_then(|()| match self.owned {
-                Some(Ownership::Legacy {
-                    before,
-                    restore_on_close: true,
-                }) => self.resize(before.cols, before.rows).map(|_| ()),
+        if self.legacy_restore.is_some() && self.gone.is_none() {
+            let res = self.live().and_then(|()| match self.legacy_restore {
+                Some(before) if self.owned.is_some() => {
+                    if self.features.release {
+                        // Release with explicit `restore` before `unsubscribe`
+                        // so termd 1.9 puts back the promised 1.8 size (even if
+                        // a later 1.9 take turned ownership durable or replaced
+                        // termd's `pre_lease_size`).
+                        self.release(Some(before)).map(|_| ())
+                    } else {
+                        self.resize(before.cols, before.rows).map(|_| ())
+                    }
+                }
                 _ => Ok(()),
             });
             if let Err(e) = res {
@@ -1856,6 +1857,13 @@ mod tests {
             last_seq: None,
             last_sent: None,
             owned,
+            legacy_restore: match owned {
+                Some(Ownership::Legacy {
+                    before,
+                    restore_on_close: true,
+                }) => Some(before),
+                _ => None,
+            },
             may_be_reinstated: false,
             role_reason: None,
             transient_gen: 0,

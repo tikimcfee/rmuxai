@@ -2723,31 +2723,43 @@ fn handle_request(
                     &format!("not subscribed to handle {h}"),
                 );
             };
-            let live = shared.live.lock().unwrap().clone();
-            let Some(live) = live else {
-                if op == "release" {
-                    if shared.want_role == "watch" {
-                        return w.reply_err(
-                            req_id,
-                            "not_owner",
-                            "watch subscription cannot release ownership",
+            let live = {
+                let live_guard = shared.live.lock().unwrap();
+                if let Some(l) = live_guard.as_ref() {
+                    Some(l.clone())
+                } else {
+                    if op == "release" {
+                        if shared.want_role == "watch" {
+                            drop(live_guard);
+                            return w.reply_err(
+                                req_id,
+                                "not_owner",
+                                "watch subscription cannot release ownership",
+                            );
+                        }
+                        if let Err(e) = parse_opt_dims_field(body, "restore") {
+                            drop(live_guard);
+                            return w.reply_err(req_id, "bad_request", &format!("release: {e}"));
+                        }
+                        // termd already restored any transient lease at EOF; hold
+                        // `shared.live` across clearing `shared.role` so a
+                        // concurrent `try_reopen` cannot adopt a recalled lease
+                        // and go live without observing this release.
+                        let mut r = shared.role.lock().unwrap();
+                        r.owner = false;
+                        r.transient = false;
+                        r.saved_lease = None;
+                        drop(r);
+                        drop(live_guard);
+                        return w.write_json(
+                            ty::REPLY,
+                            &json!({"req": req_id, "ok": true, "role": "attach"}),
                         );
                     }
-                    if let Err(e) = parse_opt_dims_field(body, "restore") {
-                        return w.reply_err(req_id, "bad_request", &format!("release: {e}"));
-                    }
-                    // termd already restored any transient lease at EOF; drop
-                    // the saved recall token so reconnecting never re-takes it.
-                    let mut r = shared.role.lock().unwrap();
-                    r.owner = false;
-                    r.transient = false;
-                    r.saved_lease = None;
-                    drop(r);
-                    return w.write_json(
-                        ty::REPLY,
-                        &json!({"req": req_id, "ok": true, "role": "attach"}),
-                    );
+                    None
                 }
+            };
+            let Some(live) = live else {
                 return w.reply_err(req_id, "unavailable", "terminal handle is not live");
             };
             let Some(input) = &live.input else {
@@ -3759,6 +3771,8 @@ impl HandleActor {
                     bus.clone(),
                     inp.session.clone(),
                     inp.watched,
+                    inp.lease_recall,
+                    false,
                     Arc::clone(&self.shared.role),
                     Arc::clone(&self.w),
                 ) {
@@ -4773,6 +4787,7 @@ impl HandleActor {
 
         let mut input: Option<Arc<MuxInput>> = None;
         let mut reopen_role: Option<(&'static str, Option<&'static str>)> = None;
+        let mut pending_recall: Option<PendingRecall> = None;
         if self.granted_role == "attach" {
             let viewport = self.shared.role.lock().unwrap().viewport;
             let (in_ctx, in_cancel) = Context::with_cancel(&self.bridge.shutdown_ctx);
@@ -4838,7 +4853,7 @@ impl HandleActor {
                         let same_gen = opened.generation > 0
                             && opened.generation == sl.generation
                             && (inp.generation == 0 || inp.generation == sl.generation);
-                        if same_gen {
+                        if inp.lease_recall && same_gen {
                             let (rc_ctx, rc_cancel) =
                                 Context::with_cancel(&self.bridge.shutdown_ctx);
                             self.shared.set_active_cancel(Some(rc_cancel));
@@ -4896,39 +4911,19 @@ impl HandleActor {
                             match rc_res {
                                 Ok(sz) if sz.owned.is_none() => {
                                     // Defensive check: a recall must match the exact stored lease
-                                    // token and generation, and must not have been released while
-                                    // the recall RPC was in flight. Anything else is treated as a
-                                    // refusal: release immediately so we never adopt a fresh lease.
+                                    // token and generation. Anything else is treated as a refusal
+                                    // and released immediately. If it matches, defer adoption
+                                    // until the atomic `shared.live` + `shared.role` publish
+                                    // below so a concurrent non-live `release` cannot race it.
                                     let exact_lease = !sz.lease.is_empty()
                                         && sz.lease == sl.lease
                                         && (sz.generation == 0 || sz.generation == sl.generation);
-                                    let still_wanted = self
-                                        .shared
-                                        .role
-                                        .lock()
-                                        .unwrap()
-                                        .saved_lease
-                                        .as_ref()
-                                        .is_some_and(|cur| cur.lease == sl.lease);
-                                    if exact_lease && still_wanted {
-                                        let mut r = self.shared.role.lock().unwrap();
-                                        r.owner = true;
-                                        r.transient = sz.transient.unwrap_or(true);
-                                        let g = if sz.generation > 0 {
-                                            sz.generation
-                                        } else {
-                                            opened.generation
-                                        };
-                                        if g > r.generation {
-                                            r.generation = g;
-                                        }
-                                        r.saved_lease = Some(SavedLease {
-                                            lease: sz.lease,
-                                            generation: g,
-                                            cols: (sz.cols > 0).then_some(sz.cols).or(sl.cols),
-                                            rows: (sz.rows > 0).then_some(sz.rows).or(sl.rows),
+                                    if exact_lease {
+                                        pending_recall = Some(PendingRecall {
+                                            session: inp.session.clone(),
+                                            saved: sl,
+                                            sz,
                                         });
-                                        reopen_role = Some(("own", None));
                                     } else {
                                         let (rel_ctx, rel_cancel) = Context::with_timeout(
                                             &self.bridge.close_ctx,
@@ -4942,6 +4937,7 @@ impl HandleActor {
                                         );
                                         rel_cancel.cancel();
                                         let mut r = self.shared.role.lock().unwrap();
+                                        let still_wanted = r.saved_lease.is_some() || r.owner;
                                         r.owner = false;
                                         r.transient = false;
                                         if opened.generation > r.generation {
@@ -4979,22 +4975,28 @@ impl HandleActor {
                                 && opened.generation != sl.generation)
                                 .then_some("upgrade");
                             let mut r = self.shared.role.lock().unwrap();
+                            let still_wanted = r.saved_lease.is_some() || r.owner;
                             r.owner = false;
                             r.transient = false;
                             if opened.generation > r.generation {
                                 r.generation = opened.generation;
                             }
                             r.saved_lease = None;
-                            reopen_role = Some(("attach", reason));
+                            if still_wanted {
+                                reopen_role = Some(("attach", reason));
+                            }
                         }
                     } else if was_owner {
                         let mut r = self.shared.role.lock().unwrap();
+                        let still_wanted = r.owner;
                         r.owner = false;
                         r.transient = false;
                         if opened.generation > r.generation {
                             r.generation = opened.generation;
                         }
-                        reopen_role = Some(("attach", None));
+                        if still_wanted {
+                            reopen_role = Some(("attach", None));
+                        }
                     } else if opened.generation > 0 {
                         let mut r = self.shared.role.lock().unwrap();
                         if opened.generation > r.generation {
@@ -5002,6 +5004,9 @@ impl HandleActor {
                         }
                     }
 
+                    // Start paused until `EVENT link live` (+ optional `EVENT role`)
+                    // is written so a queued wall op (e.g. `release`) cannot overtake
+                    // them on the socket.
                     match MuxInput::start(
                         self.shared.handle,
                         self.shared.target.clone(),
@@ -5010,6 +5015,8 @@ impl HandleActor {
                         bus.clone(),
                         inp.session.clone(),
                         inp.watched,
+                        inp.lease_recall,
+                        true,
                         Arc::clone(&self.shared.role),
                         Arc::clone(&self.w),
                     ) {
@@ -5226,20 +5233,97 @@ impl HandleActor {
         }
         self.live_generation = opened.generation;
         self.live_instance = opened.instance.clone();
-        if opened.generation > 0 {
-            self.shared.role.lock().unwrap().generation = opened.generation;
-        }
         self.ever_live = true;
         self.last_exit = None;
 
         let (live_ctx, live_cancel) = Context::with_cancel(&self.bridge.shutdown_ctx);
-        *self.shared.live.lock().unwrap() = Some(LiveHandle {
+        let mut live_handle = Some(LiveHandle {
             stream_id: opened.stream.clone(),
             live_ctx,
             live_cancel,
             input: input.clone(),
             bus: bus.clone(),
         });
+
+        if let Some(pr) = pending_recall {
+            #[cfg(test)]
+            fire_reopen_publish_hook();
+            // Check `still_wanted`, adopt the recalled lease, and publish
+            // `shared.live` in one lock order (`shared.live` -> `shared.role`)
+            // so a concurrent non-live wall `release` either clears
+            // `saved_lease` before this block (we release termd immediately and
+            // omit `role own`) or observes `shared.live == Some` and queues on
+            // `MuxInput` strictly after `link live` + `role own`.
+            let adopted = {
+                let mut live_guard = self.shared.live.lock().unwrap();
+                let mut r = self.shared.role.lock().unwrap();
+                let still_wanted = r
+                    .saved_lease
+                    .as_ref()
+                    .is_some_and(|cur| cur.lease == pr.saved.lease);
+                if still_wanted {
+                    r.owner = true;
+                    r.transient = pr.sz.transient.unwrap_or(true);
+                    let g = if pr.sz.generation > 0 {
+                        pr.sz.generation
+                    } else {
+                        opened.generation
+                    };
+                    if g > r.generation {
+                        r.generation = g;
+                    }
+                    r.saved_lease = Some(SavedLease {
+                        lease: pr.sz.lease,
+                        generation: g,
+                        cols: (pr.sz.cols > 0).then_some(pr.sz.cols).or(pr.saved.cols),
+                        rows: (pr.sz.rows > 0).then_some(pr.sz.rows).or(pr.saved.rows),
+                    });
+                    *live_guard = live_handle.take();
+                    true
+                } else {
+                    r.owner = false;
+                    r.transient = false;
+                    r.saved_lease = None;
+                    if opened.generation > r.generation {
+                        r.generation = opened.generation;
+                    }
+                    false
+                }
+            };
+            if adopted {
+                reopen_role = Some(("own", None));
+            } else {
+                let (rel_ctx, rel_cancel) =
+                    Context::with_timeout(&self.bridge.close_ctx, CLOSE_RPC_BOUND);
+                let _ = bus
+                    .client
+                    .input_release_with(&rel_ctx, &link.host, &pr.session, None);
+                rel_cancel.cancel();
+                if self.is_unsubscribed() {
+                    finish_live_resources(
+                        &self.bridge,
+                        &bus,
+                        &link.host,
+                        Some(&opened.stream),
+                        input,
+                        true,
+                        true,
+                    );
+                    self.state = ActorState::Terminal;
+                    return;
+                }
+                *self.shared.live.lock().unwrap() = live_handle.take();
+            }
+        } else {
+            let mut live_guard = self.shared.live.lock().unwrap();
+            if opened.generation > 0 {
+                let mut r = self.shared.role.lock().unwrap();
+                if opened.generation > r.generation {
+                    r.generation = opened.generation;
+                }
+            }
+            *live_guard = live_handle.take();
+        }
 
         // Strict wire order on reopen: `link live`, optional `EVENT role`,
         // then fresh `REPAINT` from `run_live`.
@@ -5266,6 +5350,9 @@ impl HandleActor {
             );
             self.state = ActorState::Terminal;
             return;
+        }
+        if let Some(m) = &input {
+            m.unpause();
         }
 
         self.state = ActorState::Live {
@@ -5572,10 +5659,28 @@ impl MuxQueued {
     }
 }
 
+struct PendingRecall {
+    session: String,
+    saved: SavedLease,
+    sz: agent_bus::InputSize,
+}
+
+#[cfg(test)]
+static REOPEN_PUBLISH_HOOK: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+#[cfg(test)]
+fn fire_reopen_publish_hook() {
+    let hook = REOPEN_PUBLISH_HOOK.lock().unwrap().take();
+    if let Some(f) = hook {
+        f();
+    }
+}
+
 #[derive(Default)]
 struct MuxInputQueue {
     items: VecDeque<MuxQueued>,
     bytes: usize,
+    paused: bool,
     closed: bool,
 }
 
@@ -5620,10 +5725,18 @@ impl MuxInput {
         bus: BusHandle,
         session: String,
         watched: bool,
+        lease_recall: bool,
+        paused: bool,
         role: Arc<Mutex<HandleRole>>,
         w: ConnWriter,
     ) -> anyhow::Result<Arc<Self>> {
-        let queue = Arc::new((Mutex::new(MuxInputQueue::default()), Condvar::new()));
+        let queue = Arc::new((
+            Mutex::new(MuxInputQueue {
+                paused,
+                ..Default::default()
+            }),
+            Condvar::new(),
+        ));
         let (ctx, cancel) = Context::with_cancel(&Context::background());
         let session_id = Arc::new(Mutex::new(session.clone()));
 
@@ -5636,6 +5749,7 @@ impl MuxInput {
             session,
             session_id: Arc::clone(&session_id),
             watched,
+            lease_recall,
             seq: 0,
             role: Arc::clone(&role),
             ctx,
@@ -5655,6 +5769,15 @@ impl MuxInput {
             session_id,
             thread: Mutex::new(Some(thread)),
         }))
+    }
+
+    fn unpause(&self) {
+        let (lock, cv) = &*self.queue;
+        let mut q = lock.lock().unwrap();
+        if q.paused {
+            q.paused = false;
+            cv.notify_all();
+        }
     }
 
     fn push_bytes(&self, w: &ConnWriter, bytes: &[u8]) {
@@ -5743,6 +5866,7 @@ struct MuxInputPump {
     session: String,
     session_id: Arc<Mutex<String>>,
     watched: bool,
+    lease_recall: bool,
     seq: u64,
     role: Arc<Mutex<HandleRole>>,
     ctx: Context,
@@ -5757,10 +5881,10 @@ impl MuxInputPump {
         let mut last = Instant::now();
         loop {
             let mut q = lock.lock().unwrap();
-            while q.items.is_empty() && !q.closed {
-                if self.watched {
-                    // Watched sessions rely on the bridge's viewer liveliness
-                    // token; never send 20 s keepalive batches.
+            while !q.closed && (q.paused || q.items.is_empty()) {
+                if q.paused || self.watched {
+                    // Wait until unpaused, and for watched sessions rely on the
+                    // bridge's viewer liveliness token (never send 20 s keepalives).
                     q = cv.wait(q).unwrap();
                 } else {
                     let left = UNWATCHED_KEEPALIVE.saturating_sub(last.elapsed());
@@ -5896,6 +6020,14 @@ impl MuxInputPump {
     }
 
     fn do_take(&mut self, req: u64, opts: InputTake) {
+        if opts.recall && !self.lease_recall {
+            let _ = self.w.reply_err(
+                req,
+                "unsupported",
+                "serving host or its termd lacks feature \"lease_recall\"",
+            );
+            return;
+        }
         let want_transient = opts.transient;
         let res = self.with_session(|bus, ctx, host, sid| {
             bus.client.input_take_with(ctx, host, sid, opts.clone())
@@ -6176,11 +6308,12 @@ impl MuxInputPump {
         self.session = opened.session.clone();
         *self.session_id.lock().unwrap() = opened.session;
         self.watched = opened.watched;
+        self.lease_recall = opened.lease_recall;
         self.seq = 0;
 
         let mut emit_role: Option<(&'static str, Option<&'static str>)> = None;
         if let Some(sl) = saved_lease {
-            if opened.generation > 0 && opened.generation == sl.generation {
+            if opened.lease_recall && opened.generation > 0 && opened.generation == sl.generation {
                 match self.bus.client.input_take_with(
                     &self.ctx,
                     &self.target.link.host,
@@ -6198,31 +6331,44 @@ impl MuxInputPump {
                         let exact_lease = !sz.lease.is_empty()
                             && sz.lease == sl.lease
                             && (sz.generation == 0 || sz.generation == sl.generation);
-                        let still_wanted = self
-                            .role
-                            .lock()
-                            .unwrap()
-                            .saved_lease
-                            .as_ref()
-                            .is_some_and(|cur| cur.lease == sl.lease);
-                        if exact_lease && still_wanted {
+                        let (adopted, still_wanted) = {
                             let mut r = self.role.lock().unwrap();
-                            r.owner = true;
-                            r.transient = sz.transient.unwrap_or(true);
-                            let g = if sz.generation > 0 {
-                                sz.generation
+                            let still_wanted = r
+                                .saved_lease
+                                .as_ref()
+                                .is_some_and(|cur| cur.lease == sl.lease);
+                            if exact_lease && still_wanted {
+                                r.owner = true;
+                                r.transient = sz.transient.unwrap_or(true);
+                                let g = if sz.generation > 0 {
+                                    sz.generation
+                                } else {
+                                    opened.generation
+                                };
+                                if g > r.generation {
+                                    r.generation = g;
+                                }
+                                r.saved_lease = Some(SavedLease {
+                                    lease: sz.lease.clone(),
+                                    generation: g,
+                                    cols: (sz.cols > 0).then_some(sz.cols).or(sl.cols),
+                                    rows: (sz.rows > 0).then_some(sz.rows).or(sl.rows),
+                                });
+                                (true, true)
                             } else {
-                                opened.generation
-                            };
-                            if g > r.generation {
-                                r.generation = g;
+                                r.owner = false;
+                                r.transient = false;
+                                r.saved_lease = None;
+                                if opened.generation > r.generation {
+                                    r.generation = opened.generation;
+                                }
+                                if sz.generation > r.generation {
+                                    r.generation = sz.generation;
+                                }
+                                (false, still_wanted)
                             }
-                            r.saved_lease = Some(SavedLease {
-                                lease: sz.lease,
-                                generation: g,
-                                cols: (sz.cols > 0).then_some(sz.cols).or(sl.cols),
-                                rows: (sz.rows > 0).then_some(sz.rows).or(sl.rows),
-                            });
+                        };
+                        if adopted {
                             if !was_owner {
                                 emit_role = Some(("own", None));
                             }
@@ -6236,16 +6382,6 @@ impl MuxInputPump {
                                 &self.session,
                                 None,
                             );
-                            let mut r = self.role.lock().unwrap();
-                            r.owner = false;
-                            r.transient = false;
-                            r.saved_lease = None;
-                            if opened.generation > r.generation {
-                                r.generation = opened.generation;
-                            }
-                            if sz.generation > r.generation {
-                                r.generation = sz.generation;
-                            }
                             if was_owner && still_wanted {
                                 let reason = (sz.generation > 0 && sz.generation != sl.generation)
                                     .then_some("upgrade");
@@ -6253,16 +6389,19 @@ impl MuxInputPump {
                             }
                         }
                     }
-                    Err(e)
-                        if self.ctx.is_done()
-                            || agent_bus::is_canceled(&e)
-                            || agent_bus::is_no_bus(&e)
-                            || agent_bus::is_unanswered(&e) =>
-                    {
-                        // Keep `saved_lease` intact across transient bus/host flaps.
+                    Err(e) if self.ctx.is_done() => {
+                        // The handle actor is tearing down this live session
+                        // (e.g. host offline); clear unconfirmed `owner`, keep
+                        // `saved_lease` for the actor's reconnect path.
+                        let mut r = self.role.lock().unwrap();
+                        r.owner = false;
+                        r.transient = false;
                         return Err(e);
                     }
                     Ok(_) | Err(_) => {
+                        // Refused or unanswered while the handle stays live:
+                        // never leave `owner = true` unconfirmed on the fresh
+                        // session — drop the token and emit `EVENT role attach`.
                         let mut r = self.role.lock().unwrap();
                         let still_wanted = r.saved_lease.is_some() || r.owner;
                         r.owner = false;
@@ -6282,13 +6421,14 @@ impl MuxInputPump {
                     && opened.generation != sl.generation)
                     .then_some("upgrade");
                 let mut r = self.role.lock().unwrap();
+                let still_wanted = r.saved_lease.is_some() || r.owner;
                 r.owner = false;
                 r.transient = false;
                 r.saved_lease = None;
                 if opened.generation > r.generation {
                     r.generation = opened.generation;
                 }
-                if was_owner {
+                if was_owner && still_wanted {
                     emit_role = Some(("attach", reason));
                 }
             }
@@ -6769,5 +6909,695 @@ mod tests {
                 .map(|s| (s.lease.as_str(), s.generation)),
             Some(("gen2-token", 2))
         );
+    }
+
+    struct MiniMuxClient {
+        sock: UnixStream,
+        dec: FrameDecoder,
+        next_req: u64,
+        buf: Vec<g3d_wire::frame::Frame>,
+    }
+
+    impl MiniMuxClient {
+        fn connect(sock: &Path) -> Self {
+            let s = UnixStream::connect(sock).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            Self {
+                sock: s,
+                dec: FrameDecoder::default(),
+                next_req: 1,
+                buf: Vec::new(),
+            }
+        }
+
+        fn send_req(&mut self, mut body: Value) -> u64 {
+            use std::io::Write as _;
+            let req = self.next_req;
+            self.next_req += 1;
+            body.as_object_mut()
+                .unwrap()
+                .insert("req".into(), json!(req));
+            self.sock
+                .write_all(&frame::encode_json(ty::REQUEST, 0, &body))
+                .unwrap();
+            req
+        }
+
+        fn next_frame(&mut self) -> g3d_wire::frame::Frame {
+            if !self.buf.is_empty() {
+                return self.buf.remove(0);
+            }
+            let mut tmp = [0u8; 64 << 10];
+            loop {
+                if let Some(f) = self.dec.next_frame().unwrap() {
+                    return f;
+                }
+                let n = self.sock.read(&mut tmp).expect("read mux socket");
+                assert!(n > 0, "unexpected EOF on mux socket");
+                self.dec.feed(&tmp[..n]);
+            }
+        }
+
+        fn hello(&mut self) {
+            use std::io::Write as _;
+            self.sock
+                .write_all(&frame::encode_json(
+                    ty::HELLO,
+                    0,
+                    &json!({"proto": [1, 9], "client": "mini-mux-test/0.1"}),
+                ))
+                .unwrap();
+            assert_eq!(self.next_frame().ty, ty::WELCOME);
+        }
+
+        fn expect_reply(&mut self, req: u64) -> Value {
+            loop {
+                let f = self.next_frame();
+                if f.ty == ty::REPLY
+                    && let Ok(v) = serde_json::from_slice::<Value>(&f.payload)
+                    && v["req"].as_u64() == Some(req)
+                {
+                    return v;
+                }
+                self.buf.push(f);
+            }
+        }
+
+        fn expect_link(&mut self, handle: u32, state: &str) -> Value {
+            loop {
+                let f = self.next_frame();
+                if f.ty == ty::EVENT
+                    && f.stream == handle
+                    && let Ok(v) = serde_json::from_slice::<Value>(&f.payload)
+                    && v["ev"] == "link"
+                    && v["state"] == state
+                {
+                    return v;
+                }
+                self.buf.push(f);
+            }
+        }
+
+        fn expect_repaint(&mut self, handle: u32) {
+            loop {
+                let f = self.next_frame();
+                if f.ty == ty::REPAINT && f.stream == handle {
+                    return;
+                }
+                self.buf.push(f);
+            }
+        }
+
+        fn expect_role(&mut self, handle: u32, role: &str) -> Value {
+            loop {
+                let f = self.next_frame();
+                if f.ty == ty::EVENT
+                    && f.stream == handle
+                    && let Ok(v) = serde_json::from_slice::<Value>(&f.payload)
+                    && v["ev"] == "role"
+                    && v["role"] == role
+                {
+                    return v;
+                }
+                self.buf.push(f);
+            }
+        }
+    }
+
+    struct MockScreenHandler {
+        next_gate: Arc<(Mutex<bool>, Condvar)>,
+        sent_first: Mutex<HashSet<String>>,
+        next_stream: AtomicU64,
+        input_state: Option<Arc<Mutex<MockInputState>>>,
+    }
+
+    #[derive(Default)]
+    struct MockInputState {
+        next_sid: u64,
+        owned_session: Option<String>,
+        recalls: Vec<String>,
+        releases: Vec<String>,
+    }
+
+    impl agent_bus::Handler for MockScreenHandler {
+        fn list(
+            &self,
+            _: &Context,
+            _: agent_bus::ListRequest,
+        ) -> anyhow::Result<agent_bus::ListResponse> {
+            anyhow::bail!("unused")
+        }
+        fn status(
+            &self,
+            _: &Context,
+            _: agent_bus::StatusRequest,
+        ) -> anyhow::Result<agent_bus::StatusResponse> {
+            anyhow::bail!("unused")
+        }
+        fn capture(
+            &self,
+            _: &Context,
+            _: agent_bus::CaptureRequest,
+        ) -> anyhow::Result<agent_bus::CaptureResponse> {
+            anyhow::bail!("unused")
+        }
+        fn logs(
+            &self,
+            _: &Context,
+            _: agent_bus::LogsRequest,
+        ) -> anyhow::Result<agent_bus::LogsResponse> {
+            anyhow::bail!("unused")
+        }
+        fn send(
+            &self,
+            _: &Context,
+            _: agent_bus::SendRequest,
+        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+            anyhow::bail!("unused")
+        }
+        fn keys(&self, _: &Context, _: agent_bus::KeysRequest) -> anyhow::Result<()> {
+            anyhow::bail!("unused")
+        }
+        fn respond(&self, _: &Context, _: agent_bus::RespondRequest) -> anyhow::Result<()> {
+            anyhow::bail!("unused")
+        }
+        fn deliver(
+            &self,
+            _: &Context,
+            _: agent_bus::RespondRequest,
+        ) -> anyhow::Result<agent_bus::DeliverResponse> {
+            anyhow::bail!("unused")
+        }
+        fn spawn(
+            &self,
+            _: &Context,
+            _: agent_bus::SpawnRequest,
+        ) -> anyhow::Result<agent_bus::SpawnResponse> {
+            anyhow::bail!("unused")
+        }
+        fn cleanup(
+            &self,
+            _: &Context,
+            _: agent_bus::CleanupRequest,
+        ) -> anyhow::Result<agent_bus::CleanupResponse> {
+            anyhow::bail!("unused")
+        }
+        fn state(
+            &self,
+            _: &Context,
+            _: agent_bus::StateRequest,
+        ) -> anyhow::Result<agent_bus::StateResponse> {
+            anyhow::bail!("unused")
+        }
+        fn stage(
+            &self,
+            _: &Context,
+            _: agent_bus::StageRequest,
+        ) -> anyhow::Result<agent_bus::StageResponse> {
+            anyhow::bail!("unused")
+        }
+        fn template(
+            &self,
+            _: &Context,
+            _: agent_bus::TemplateRequest,
+        ) -> anyhow::Result<agent_bus::TemplateResponse> {
+            anyhow::bail!("unused")
+        }
+        fn fleet(
+            &self,
+            _: &Context,
+            _: agent_bus::FleetRequest,
+        ) -> anyhow::Result<agent_bus::FleetHost> {
+            anyhow::bail!("unused")
+        }
+        fn friction(
+            &self,
+            _: &Context,
+            _: agent_bus::FrictionRequest,
+        ) -> anyhow::Result<agent_bus::FrictionResponse> {
+            anyhow::bail!("unused")
+        }
+        fn resume(
+            &self,
+            _: &Context,
+            _: agent_bus::ResumeRequest,
+        ) -> anyhow::Result<agent_bus::ResumeResponse> {
+            anyhow::bail!("unused")
+        }
+        fn screen_open(
+            &self,
+            _: &Context,
+            _: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<agent_bus::ScreenOpened> {
+            let n = self.next_stream.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(agent_bus::ScreenOpened {
+                stream: format!("s-{n}"),
+                handle: 1,
+                cols: 80,
+                rows: 24,
+                seq: 1,
+                instance: "inst-mock".into(),
+                generation: 2,
+                watched: true,
+            })
+        }
+        fn screen_next(
+            &self,
+            ctx: &Context,
+            req: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<agent_bus::ScreenFrames> {
+            if self.sent_first.lock().unwrap().insert(req.stream) {
+                return Ok(agent_bus::ScreenFrames {
+                    frames: frame::encode_repaint(
+                        1,
+                        frame::RepaintHead {
+                            seq: 1,
+                            cols: 80,
+                            rows: 24,
+                            flags: 0,
+                        },
+                        b"\x1b[H",
+                    ),
+                    generation: 2,
+                    ..Default::default()
+                });
+            }
+            let (lock, cv) = &*self.next_gate;
+            let mut g = lock.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
+            let _ = ctx;
+            Ok(agent_bus::ScreenFrames {
+                generation: 2,
+                ..Default::default()
+            })
+        }
+        fn screen_close(&self, _: &Context, _: agent_bus::ScreenRequest) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn input_open(
+            &self,
+            _: &Context,
+            _: agent_bus::InputRequest,
+        ) -> anyhow::Result<agent_bus::InputOpened> {
+            let st = self.input_state.as_ref().expect("input_state");
+            let mut g = st.lock().unwrap();
+            g.next_sid += 1;
+            Ok(agent_bus::InputOpened {
+                session: format!("in-{}", g.next_sid),
+                handle: 1,
+                cols: 80,
+                rows: 24,
+                instance: "inst-mock".into(),
+                generation: 2,
+                watched: true,
+                lease_recall: true,
+            })
+        }
+        fn input_take(
+            &self,
+            _: &Context,
+            req: agent_bus::InputRequest,
+        ) -> anyhow::Result<agent_bus::InputSize> {
+            let st = self.input_state.as_ref().expect("input_state");
+            let mut g = st.lock().unwrap();
+            if req.recall {
+                g.recalls.push(req.session.clone());
+            }
+            g.owned_session = Some(req.session);
+            Ok(agent_bus::InputSize {
+                cols: req.cols.max(95),
+                rows: req.rows.max(25),
+                transient: Some(true),
+                generation: 2,
+                lease: "tok-race".into(),
+                owned: None,
+            })
+        }
+        fn input_resize(
+            &self,
+            _: &Context,
+            req: agent_bus::InputRequest,
+        ) -> anyhow::Result<agent_bus::InputSize> {
+            let st = self.input_state.as_ref().expect("input_state");
+            let g = st.lock().unwrap();
+            if g.owned_session.as_deref() == Some(req.session.as_str()) {
+                Ok(agent_bus::InputSize {
+                    cols: req.cols,
+                    rows: req.rows,
+                    generation: 2,
+                    ..Default::default()
+                })
+            } else {
+                anyhow::bail!("this session isn't the owner of terminal \"t1\": take it first")
+            }
+        }
+        fn input_release(
+            &self,
+            _: &Context,
+            req: agent_bus::InputRequest,
+        ) -> anyhow::Result<agent_bus::InputSize> {
+            let st = self.input_state.as_ref().expect("input_state");
+            let mut g = st.lock().unwrap();
+            g.releases.push(req.session.clone());
+            if g.owned_session.as_deref() == Some(req.session.as_str()) {
+                g.owned_session = None;
+            }
+            Ok(agent_bus::InputSize {
+                cols: 80,
+                rows: 24,
+                generation: 2,
+                ..Default::default()
+            })
+        }
+        fn input_close(&self, _: &Context, _: agent_bus::InputRequest) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Review round 2 item 2: a non-live wall `release` landing right before
+    /// `try_reopen` publishes `shared.live` and adopts a recalled lease must
+    /// cause the actor to release the recalled lease at once and omit
+    /// `EVENT role own`.
+    #[test]
+    fn review2_release_racing_recall_adoption_releases_and_omits_role_own() {
+        let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
+            eprintln!("skipping: no agent-busd binary");
+            return;
+        };
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                *REOPEN_PUBLISH_HOOK.lock().unwrap() = None;
+            }
+        }
+        let _clear = ClearHook;
+
+        let next_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let input_state = Arc::new(Mutex::new(MockInputState::default()));
+        let handler = Arc::new(MockScreenHandler {
+            next_gate: Arc::clone(&next_gate),
+            sent_first: Mutex::new(HashSet::new()),
+            next_stream: AtomicU64::new(0),
+            input_state: Some(Arc::clone(&input_state)),
+        });
+        let rpc = agent_bus::serve_rpc(
+            &bus.conn,
+            "host-a",
+            Arc::clone(&handler) as _,
+            &[agent_bus::OP_SCREEN, agent_bus::OP_INPUT],
+        )
+        .unwrap();
+        let alive = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+
+        let sock_dir = tmp_socket_dir("r2-race");
+        let sock = mux_socket_path(&sock_dir);
+        let bus_dir = bus.dir.path().to_path_buf();
+        let host = bus.host.clone();
+        let cfg = MuxConfig {
+            own_host: host.clone(),
+            bus_dir: bus_dir.clone(),
+            connect: Arc::new(move || agent_bus::connect_local(&bus_dir, &host)),
+            from: "wall@host-a".into(),
+            read_only: false,
+            write_timeout: Duration::from_secs(5),
+        };
+        let mut server = MuxServer::start(&sock, cfg).unwrap();
+
+        let mut c = MiniMuxClient::connect(&sock);
+        c.hello();
+        let req_sub = c.send_req(json!({
+            "op": "subscribe", "id": "host-a/rs-wall/t1",
+            "mode": "raw", "role": "attach", "flow": "lossy", "history_rows": 0
+        }));
+        let rep_sub = c.expect_reply(req_sub);
+        assert_eq!(rep_sub["ok"], true, "{rep_sub}");
+        let h = rep_sub["handle"].as_u64().unwrap() as u32;
+        let _ = c.expect_link(h, "live");
+        c.expect_repaint(h);
+
+        let req_tk = c.send_req(json!({
+            "op": "take", "handle": h, "cols": 95, "rows": 25,
+            "if_vacant": true, "transient": true
+        }));
+        let rep_tk = c.expect_reply(req_tk);
+        assert_eq!(rep_tk["ok"], true, "{rep_tk}");
+        assert_eq!(rep_tk["lease"], "tok-race");
+
+        // Drop host liveness -> handle goes reconnecting.
+        drop(alive);
+        bus.conn.flush().unwrap();
+        let _ = c.expect_link(h, "reconnecting");
+
+        // Arm the deterministic hook right before the atomic `live` + `role`
+        // publish (after `input_take` with `recall: true` has already succeeded).
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        *REOPEN_PUBLISH_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = resume_rx.recv_timeout(Duration::from_secs(10));
+        }));
+
+        // Bring host back up -> actor recalls on termd and pauses at the hook.
+        let alive2 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("actor should pause at reopen publish hook");
+        {
+            let st = input_state.lock().unwrap();
+            assert_eq!(st.recalls, vec!["in-2"]);
+            assert_eq!(st.owned_session.as_deref(), Some("in-2"));
+        }
+
+        // Wall sends `release` while the handle is still non-live in the race window!
+        c.buf.clear();
+        let req_rel = c.send_req(json!({"op": "release", "handle": h}));
+        let rep_rel = c.expect_reply(req_rel);
+        assert_eq!(rep_rel["ok"], true, "{rep_rel}");
+        assert_eq!(rep_rel["role"], "attach", "{rep_rel}");
+
+        // Resume actor: it must release the recalled lease at once and go live
+        // WITHOUT emitting `EVENT role own`.
+        resume_tx.send(()).unwrap();
+        let _ = c.expect_link(h, "live");
+        c.expect_repaint(h);
+
+        // Verify no `EVENT role own` was buffered around `link live` / `REPAINT`.
+        for f in &c.buf {
+            if f.ty == ty::EVENT
+                && f.stream == h
+                && let Ok(v) = serde_json::from_slice::<Value>(&f.payload)
+                && v["ev"] == "role"
+            {
+                assert_ne!(
+                    v["role"], "own",
+                    "must not emit EVENT role own after release won the race: {v}"
+                );
+            }
+        }
+        {
+            let st = input_state.lock().unwrap();
+            assert_eq!(
+                st.releases,
+                vec!["in-2"],
+                "actor must release the recalled lease at once"
+            );
+            assert_eq!(st.owned_session, None);
+        }
+        let req_rsz = c.send_req(json!({"op": "resize", "handle": h, "cols": 80, "rows": 24}));
+        let rep_rsz = c.expect_reply(req_rsz);
+        assert_eq!(rep_rsz["error"]["code"], "not_owner", "{rep_rsz}");
+
+        drop(c);
+        {
+            let (lock, cv) = &*next_gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        server.stop();
+        drop(alive2);
+        drop(rpc);
+        let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    /// Review round 2 item 3: an unanswered `MuxInputPump::reopen` recall on a
+    /// live handle must NOT leave `owner = true` unconfirmed — it drops the
+    /// token, clears `owner`, and emits `EVENT role attach`.
+    #[test]
+    fn review2_unanswered_pump_recall_demotes_and_emits_role_attach() {
+        let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
+            eprintln!("skipping: no agent-busd binary");
+            return;
+        };
+        let next_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let screen_handler = Arc::new(MockScreenHandler {
+            next_gate: Arc::clone(&next_gate),
+            sent_first: Mutex::new(HashSet::new()),
+            next_stream: AtomicU64::new(0),
+            input_state: None,
+        });
+        let rpc_screen = agent_bus::serve_rpc(
+            &bus.conn,
+            "host-a",
+            Arc::clone(&screen_handler) as _,
+            &[agent_bus::OP_SCREEN],
+        )
+        .unwrap();
+
+        #[derive(Default)]
+        struct PumpInputState {
+            next_sid: u64,
+            owned_session: Option<String>,
+            fail_next_resize_no_session: bool,
+            drop_next_recall: bool,
+            recall_attempts: usize,
+        }
+        let pstate = Arc::new(Mutex::new(PumpInputState::default()));
+        let pstate_cb = Arc::clone(&pstate);
+        let input_key = agent_bus::subject_rpc_from("host-a", agent_bus::OP_INPUT, "host-a");
+        let input_sub = bus
+            .conn
+            .serve(&input_key, move |msg| {
+                let req: agent_bus::InputRequest =
+                    serde_json::from_slice(&msg.data).expect("decode InputRequest");
+                let mut g = pstate_cb.lock().unwrap();
+                let resp = match req.action.as_str() {
+                    agent_bus::INPUT_OPEN => {
+                        g.next_sid += 1;
+                        let opened = agent_bus::InputOpened {
+                            session: format!("in-{}", g.next_sid),
+                            handle: 1,
+                            cols: 80,
+                            rows: 24,
+                            instance: "inst-mock".into(),
+                            generation: 2,
+                            watched: true,
+                            lease_recall: true,
+                        };
+                        json!({"data": opened})
+                    }
+                    agent_bus::INPUT_TAKE => {
+                        if req.recall {
+                            g.recall_attempts += 1;
+                            if g.drop_next_recall {
+                                g.drop_next_recall = false;
+                                // Drop `msg` without replying so Zenoh returns
+                                // `GetError::Unanswered` (`is_unanswered == true`)
+                                // immediately with zero sleeps.
+                                drop(g);
+                                drop(msg);
+                                return;
+                            }
+                        }
+                        g.owned_session = Some(req.session);
+                        let sz = agent_bus::InputSize {
+                            cols: req.cols.max(95),
+                            rows: req.rows.max(25),
+                            transient: Some(true),
+                            generation: 2,
+                            lease: "tok-pump".into(),
+                            owned: None,
+                        };
+                        json!({"data": sz})
+                    }
+                    agent_bus::INPUT_RESIZE => {
+                        if g.fail_next_resize_no_session {
+                            g.fail_next_resize_no_session = false;
+                            json!({"error": "no input session in-1: closed"})
+                        } else if g.owned_session.as_deref() == Some(req.session.as_str()) {
+                            json!({"data": agent_bus::InputSize {
+                                cols: req.cols,
+                                rows: req.rows,
+                                generation: 2,
+                                ..Default::default()
+                            }})
+                        } else {
+                            json!({"error": "this session isn't the owner of terminal \"t1\": take it first"})
+                        }
+                    }
+                    agent_bus::INPUT_CLOSE => json!({}),
+                    other => json!({"error": format!("unexpected action {other}")}),
+                };
+                drop(g);
+                let _ = msg.respond(serde_json::to_vec(&resp).unwrap());
+            })
+            .unwrap();
+        let alive = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+
+        let sock_dir = tmp_socket_dir("r2-pump");
+        let sock = mux_socket_path(&sock_dir);
+        let bus_dir = bus.dir.path().to_path_buf();
+        let host = bus.host.clone();
+        let cfg = MuxConfig {
+            own_host: host.clone(),
+            bus_dir: bus_dir.clone(),
+            connect: Arc::new(move || agent_bus::connect_local(&bus_dir, &host)),
+            from: "wall@host-a".into(),
+            read_only: false,
+            write_timeout: Duration::from_secs(5),
+        };
+        let mut server = MuxServer::start(&sock, cfg).unwrap();
+
+        let mut c = MiniMuxClient::connect(&sock);
+        c.hello();
+        let req_sub = c.send_req(json!({
+            "op": "subscribe", "id": "host-a/rs-wall/t1",
+            "mode": "raw", "role": "attach", "flow": "lossy", "history_rows": 0
+        }));
+        let rep_sub = c.expect_reply(req_sub);
+        assert_eq!(rep_sub["ok"], true, "{rep_sub}");
+        let h = rep_sub["handle"].as_u64().unwrap() as u32;
+        let _ = c.expect_link(h, "live");
+        c.expect_repaint(h);
+
+        let req_tk = c.send_req(json!({
+            "op": "take", "handle": h, "cols": 95, "rows": 25,
+            "if_vacant": true, "transient": true
+        }));
+        assert_eq!(c.expect_reply(req_tk)["ok"], true);
+
+        // Next `resize` triggers `"no input session"` -> `MuxInputPump::reopen`,
+        // whose `recall: true` RPC goes unanswered while the handle stays live.
+        {
+            let mut g = pstate.lock().unwrap();
+            g.fail_next_resize_no_session = true;
+            g.drop_next_recall = true;
+        }
+        let req_rsz = c.send_req(json!({"op": "resize", "handle": h, "cols": 90, "rows": 24}));
+        let role_att = c.expect_role(h, "attach");
+        assert_eq!(role_att["role"], "attach", "{role_att}");
+        let rep_rsz = c.expect_reply(req_rsz);
+        assert_eq!(rep_rsz["error"]["code"], "not_owner", "{rep_rsz}");
+        assert_eq!(pstate.lock().unwrap().recall_attempts, 1);
+
+        // A later host reconnect must NOT attempt to recall the dropped token.
+        drop(alive);
+        bus.conn.flush().unwrap();
+        let _ = c.expect_link(h, "reconnecting");
+        let alive2 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+        let _ = c.expect_link(h, "live");
+        c.expect_repaint(h);
+        assert_eq!(
+            pstate.lock().unwrap().recall_attempts,
+            1,
+            "dropped token must not be recalled on a later reconnect"
+        );
+
+        drop(c);
+        {
+            let (lock, cv) = &*next_gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        server.stop();
+        drop(alive2);
+        drop(input_sub);
+        drop(rpc_screen);
+        let _ = std::fs::remove_dir_all(&sock_dir);
     }
 }
