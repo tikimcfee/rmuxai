@@ -14,16 +14,19 @@
 //! dialing side never loads the WebPKI roots (vendor/README.md).
 //!
 //! Policy. The access-control list is the second layer. Default deny. Local clients may do
-//! anything but call ops as another host. Each linked host is known by its certificate's
-//! common name, and may do only what the old leafnode permissions allowed: call ops on any
-//! host (the hub's own only when listed in `remote_ops`), and only as itself (its name as the
-//! call key's last chunk, `rmux/<host>/rpc/<op>/<caller>`, which the serving host takes as
-//! the caller's verified host; or, for one release, the legacy `rmux/<host>/rpc/<op>`, which
-//! names no caller), publish events (status, lifecycle, focus, messages, sessions, store
-//! changes) under its own name only, hold only its own liveliness tokens (`rmux/<host>/alive`,
-//! `rmux/<host>/serves/*`, `rmux/<host>/view/*`),
-//! serve and answer its own ops, subscribe to every host's events and follow every host's
-//! token. `rmux/<host>/local/**` never crosses a link.
+//! anything but call ops or open streams as another host. Each linked host is known by its
+//! certificate's common name, and may do only what the old leafnode permissions allowed: call
+//! ops on any host (the hub's own only when listed in `remote_ops`), and only as itself (its
+//! name as the call key's last chunk, `rmux/<host>/rpc/<op>/<caller>`, which the serving host
+//! takes as the caller's verified host; or, for one release, the legacy `rmux/<host>/rpc/<op>`,
+//! which names no caller), open generic byte streams (`rmux/<target>/stream/open/<caller>`)
+//! only as itself when `stream` is in the target's `remote_ops`, put and subscribe only on its
+//! own stream direction keys (`rmux/<target>/s/<caller>/<id>/{c2s,s2c}`), publish events
+//! (status, lifecycle, focus, messages, sessions, store changes) under its own name only, hold
+//! only its own liveliness tokens (`rmux/<host>/alive`, `rmux/<host>/serves/*`,
+//! `rmux/<host>/view/*`, `rmux/<host>/stream/*`), serve and answer its own ops and streams,
+//! subscribe to every host's events and follow every host's token. `rmux/<host>/local/**`
+//! never crosses a link.
 
 use std::path::{Path, PathBuf};
 
@@ -31,7 +34,9 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 use x509_parser::prelude::{FromDer, X509Certificate};
 
-use crate::contract::{ALL_OPS, DEFAULT_REMOTE_OPS, SUBJECT_ROOT};
+use crate::contract::{
+    ALL_OPS, DEFAULT_REMOTE_OPS, OP_STREAM, STREAM_DIR_C2S, STREAM_DIR_S2C, SUBJECT_ROOT,
+};
 use crate::identity::{Identity, PeerBundle, spki_sha256};
 
 /// The unix socket local clients connect to, in the bus dir.
@@ -320,7 +325,11 @@ fn local_policy(self_host: &str) -> (Vec<Value>, Value, Value) {
         .filter(|m| *m != "query")
         .collect();
     let mut queries = calls_as(self_host);
-    queries.extend([key(&["*", "local", "**"]), key(&["*", "focus", "**"])]);
+    queries.extend([
+        key(&["*", "stream", "open", self_host]),
+        key(&["*", "local", "**"]),
+        key(&["*", "focus", "**"]),
+    ]);
     (
         vec![
             json!({
@@ -371,14 +380,24 @@ fn events_of(host: &str) -> Vec<String> {
 }
 
 /// The liveliness tokens a host holds (`"*"`: every host's): its `agent bus run`'s alive
-/// token, the `serves/<what>` tokens by which it advertises what it serves, and the
-/// `view/<id>` tokens its remote terminal viewers hold.
+/// token, the `serves/<what>` tokens by which it advertises what it serves, the
+/// `view/<id>` tokens its remote terminal viewers hold, and the `stream/<id>` tokens its
+/// outgoing byte streams hold.
 fn alive_of(host: &str) -> Vec<String> {
     vec![
         key(&[host, "alive"]),
         key(&[host, "serves", "*"]),
         key(&[host, "view", "*"]),
+        key(&[host, "stream", "*"]),
     ]
+}
+
+fn has_stream(ops: &[String]) -> bool {
+    ops.iter().any(|op| op == OP_STREAM)
+}
+
+fn stream_served_of(host: &str) -> String {
+    key(&[host, "stream", "open", "*"])
 }
 
 /// What a linked host may do about liveliness besides holding its own token: ask for the
@@ -401,9 +420,11 @@ fn calls_as(caller: &str) -> Vec<String> {
     vec![key(&["*", "rpc", "*", caller]), key(&["*", "rpc", "*"])]
 }
 
-/// The calls of `ops` on `host` by `caller` (`"*"`: any caller), and on their legacy keys.
+/// The calls of RPC `ops` on `host` by `caller` (`"*"`: any caller), and on their legacy keys.
+/// `OP_STREAM` is served on `rmux/<host>/stream/open/*`, not under `rpc/`, so it is skipped here.
 fn ops_of(host: &str, ops: &[String], caller: &str) -> Vec<String> {
     ops.iter()
+        .filter(|op| op.as_str() != OP_STREAM)
         .flat_map(|op| [key(&[host, "rpc", op, caller]), key(&[host, "rpc", op])])
         .collect()
 }
@@ -415,28 +436,60 @@ pub fn hub_acl(self_host: &str, peers: &[LinkPeer], remote_ops: &[String]) -> Va
     let mut subjects = vec![local_subject];
     let mut policies = vec![local_policy];
 
+    let hub_serves_stream = has_stream(remote_ops);
     for (i, p) in peers.iter().enumerate() {
         let id = format!("peer{i}");
         // Ops p may call, always as itself (its name as the call's last chunk, or the legacy
         // key): the hub's listed ones, and any op on the other linked hosts (each enforces
-        // its own list); and any host's display-client focus records.
+        // its own list); stream open queries under the same rule; and any host's display-client
+        // focus records.
         let mut callable = ops_of(self_host, remote_ops, &p.host);
+        if hub_serves_stream {
+            callable.push(key(&[self_host, "stream", "open", &p.host]));
+        }
         callable.extend(peers.iter().filter(|q| q.host != p.host).flat_map(|q| {
             [
                 key(&[&q.host, "rpc", "*", &p.host]),
                 key(&[&q.host, "rpc", "*"]),
+                key(&[&q.host, "stream", "open", &p.host]),
             ]
         }));
         callable.push(key(&["*", "focus", "*"]));
-        let own_ops = served_of(&p.host);
+        let mut own_ops = served_of(&p.host);
+        own_ops.push(stream_served_of(&p.host));
         let mut served_by_others = served_of(self_host);
-        served_by_others.extend(
-            peers
-                .iter()
-                .filter(|q| q.host != p.host)
-                .flat_map(|q| served_of(&q.host)),
-        );
-        let reply_any = served_of("*");
+        if hub_serves_stream {
+            served_by_others.push(stream_served_of(self_host));
+        }
+        served_by_others.extend(peers.iter().filter(|q| q.host != p.host).flat_map(|q| {
+            let mut ks = served_of(&q.host);
+            ks.push(stream_served_of(&q.host));
+            ks
+        }));
+        let mut reply_any = served_of("*");
+        reply_any.push(key(&["*", "stream", "open", &p.host]));
+
+        // Stream data keys: peer p may put only on its own outbound directions
+        // (target p's s2c, and caller p's c2s toward allowed targets) and subscribe
+        // only on its own inbound directions (target p's c2s, and caller p's s2c).
+        let mut stream_in_put = vec![key(&[&p.host, "s", "*", "*", STREAM_DIR_S2C])];
+        let mut stream_in_sub = vec![key(&[&p.host, "s", "*", "*", STREAM_DIR_C2S])];
+        if hub_serves_stream {
+            stream_in_put.push(key(&[self_host, "s", &p.host, "*", STREAM_DIR_C2S]));
+            stream_in_sub.push(key(&[self_host, "s", &p.host, "*", STREAM_DIR_S2C]));
+        }
+        for q in peers.iter().filter(|q| q.host != p.host) {
+            stream_in_put.push(key(&[&q.host, "s", &p.host, "*", STREAM_DIR_C2S]));
+            stream_in_sub.push(key(&[&q.host, "s", &p.host, "*", STREAM_DIR_S2C]));
+        }
+        let stream_out_put = vec![
+            key(&[&p.host, "s", "*", "*", STREAM_DIR_C2S]),
+            key(&["*", "s", &p.host, "*", STREAM_DIR_S2C]),
+        ];
+        let stream_out_sub = vec![
+            key(&[&p.host, "s", "*", "*", STREAM_DIR_S2C]),
+            key(&["*", "s", &p.host, "*", STREAM_DIR_C2S]),
+        ];
         let candidate = [
             rule(&format!("{id}-in-query"), "ingress", &["query"], callable),
             rule(
@@ -456,6 +509,18 @@ pub fn hub_acl(self_host: &str, peers: &[LinkPeer], remote_ops: &[String]) -> Va
                 "ingress",
                 &["declare_subscriber"],
                 events_all(),
+            ),
+            rule(
+                &format!("{id}-in-stream-put"),
+                "ingress",
+                &["put"],
+                stream_in_put,
+            ),
+            rule(
+                &format!("{id}-in-stream-sub"),
+                "ingress",
+                &["declare_subscriber"],
+                stream_in_sub,
             ),
             // Calls for p's ops, by any caller: the hub routes the other hosts' calls (each
             // checked on its way in) and makes its own.
@@ -477,6 +542,18 @@ pub fn hub_acl(self_host: &str, peers: &[LinkPeer], remote_ops: &[String]) -> Va
                 served_by_others,
             ),
             rule(&format!("{id}-out-reply"), "egress", &["reply"], reply_any),
+            rule(
+                &format!("{id}-out-stream-put"),
+                "egress",
+                &["put"],
+                stream_out_put,
+            ),
+            rule(
+                &format!("{id}-out-stream-sub"),
+                "egress",
+                &["declare_subscriber"],
+                stream_out_sub,
+            ),
             // Liveliness: p holds its own host's token only, and may follow every host's;
             // every token, and the follows, cross to it.
             rule(
@@ -496,6 +573,13 @@ pub fn hub_acl(self_host: &str, peers: &[LinkPeer], remote_ops: &[String]) -> Va
                 "egress",
                 &["liveliness_token", ALIVE_FOLLOW[0], ALIVE_FOLLOW[1]],
                 alive_of("*"),
+            ),
+            // Self-streams stay local to p and never traverse the hub link.
+            deny(
+                &format!("{id}-in-self-stream"),
+                "ingress",
+                &ALL_MESSAGES,
+                vec![key(&[&p.host, "s", &p.host, "*", "*"])],
             ),
         ];
         let ids: Vec<Value> = candidate
@@ -525,15 +609,39 @@ pub fn hub_acl(self_host: &str, peers: &[LinkPeer], remote_ops: &[String]) -> Va
 /// ops off the list, calls only as itself, and keeps its local subjects home.
 pub fn leaf_acl(self_host: &str, hub: &LinkPeer, remote_ops: &[String]) -> Value {
     let (local_rules, local_subject, local_policy) = local_policy(self_host);
-    let any_ops = served_of("*");
+    let leaf_serves_stream = has_stream(remote_ops);
+    let mut any_ops = served_of("*");
+    any_ops.push(stream_served_of("*"));
     // Calls for this host's listed ops by any caller: the hub checked the caller's name where
     // the call came in, so a caller reached through the hub is as verified as the hub.
     let mut callable = ops_of(self_host, remote_ops, "*");
+    if leaf_serves_stream {
+        callable.push(stream_served_of(self_host));
+    }
     callable.push(key(&[self_host, "focus", "*"]));
-    // This host's calls go out with its own name only (or on the legacy key), and its reads
-    // of any host's client focus.
+    // This host's calls go out with its own name only (or on the legacy key), its stream opens
+    // as itself, and its reads of any host's client focus.
     let mut calls = calls_as(self_host);
+    calls.push(key(&["*", "stream", "open", self_host]));
     calls.push(key(&["*", "focus", "*"]));
+    let mut self_served = served_of(self_host);
+    if leaf_serves_stream {
+        self_served.push(stream_served_of(self_host));
+    }
+    let mut self_deny_served = served_of(self_host);
+    self_deny_served.push(stream_served_of(self_host));
+
+    // Stream data keys for leaf self_host.
+    let mut stream_in_put = vec![key(&["*", "s", self_host, "*", STREAM_DIR_S2C])];
+    let mut stream_in_sub = vec![key(&["*", "s", self_host, "*", STREAM_DIR_C2S])];
+    let mut stream_out_put = vec![key(&["*", "s", self_host, "*", STREAM_DIR_C2S])];
+    let mut stream_out_sub = vec![key(&["*", "s", self_host, "*", STREAM_DIR_S2C])];
+    if leaf_serves_stream {
+        stream_in_put.push(key(&[self_host, "s", "*", "*", STREAM_DIR_C2S]));
+        stream_in_sub.push(key(&[self_host, "s", "*", "*", STREAM_DIR_S2C]));
+        stream_out_put.push(key(&[self_host, "s", "*", "*", STREAM_DIR_S2C]));
+        stream_out_sub.push(key(&[self_host, "s", "*", "*", STREAM_DIR_C2S]));
+    }
     let candidate = [
         rule("hub-in-query", "ingress", &["query"], callable),
         rule(
@@ -546,7 +654,14 @@ pub fn leaf_acl(self_host: &str, hub: &LinkPeer, remote_ops: &[String]) -> Value
             "hub-in-serve",
             "ingress",
             &["declare_queryable", "reply"],
-            any_ops.clone(),
+            any_ops,
+        ),
+        rule("hub-in-stream-put", "ingress", &["put"], stream_in_put),
+        rule(
+            "hub-in-stream-sub",
+            "ingress",
+            &["declare_subscriber"],
+            stream_in_sub,
         ),
         rule("hub-out-query", "egress", &["query"], calls),
         rule("hub-out-events", "egress", &["put"], events_of(self_host)),
@@ -562,9 +677,16 @@ pub fn leaf_acl(self_host: &str, hub: &LinkPeer, remote_ops: &[String]) -> Value
             "hub-out-serve",
             "egress",
             &["declare_queryable"],
-            served_of(self_host),
+            self_served.clone(),
         ),
-        rule("hub-out-reply", "egress", &["reply"], served_of(self_host)),
+        rule("hub-out-reply", "egress", &["reply"], self_served),
+        rule("hub-out-stream-put", "egress", &["put"], stream_out_put),
+        rule(
+            "hub-out-stream-sub",
+            "egress",
+            &["declare_subscriber"],
+            stream_out_sub,
+        ),
         // Liveliness: every host's token may come in (but this host's, refused below), and
         // only this host's goes out; follows cross both ways.
         rule(
@@ -592,7 +714,7 @@ pub fn leaf_acl(self_host: &str, hub: &LinkPeer, remote_ops: &[String]) -> Value
             "hub-in-as-self",
             "ingress",
             &["put", "declare_queryable", "reply"],
-            [events_of(self_host), served_of(self_host)].concat(),
+            [events_of(self_host), self_deny_served.clone()].concat(),
         ),
         deny(
             "hub-in-alive-as-self",
@@ -600,11 +722,18 @@ pub fn leaf_acl(self_host: &str, hub: &LinkPeer, remote_ops: &[String]) -> Value
             &["liveliness_token"],
             alive_of(self_host),
         ),
+        deny("hub-out-self-calls", "egress", &["query"], self_deny_served),
         deny(
-            "hub-out-self-calls",
+            "hub-self-stream-in",
+            "ingress",
+            &ALL_MESSAGES,
+            vec![key(&[self_host, "s", self_host, "*", "*"])],
+        ),
+        deny(
+            "hub-self-stream-out",
             "egress",
-            &["query"],
-            served_of(self_host),
+            &ALL_MESSAGES,
+            vec![key(&[self_host, "s", self_host, "*", "*"])],
         ),
         deny(
             "hub-local",

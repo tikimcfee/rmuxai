@@ -1346,3 +1346,409 @@ fn test_viewer_tokens_cross_and_cannot_be_forged() {
     }
     phone_v.undeclare().wait().unwrap();
 }
+
+/// Stream open queries (`rmux/<target>/stream/open/<caller>`) enforce verified
+/// callers across hub<->leaf and leaf<->hub<->leaf, and honor `OP_STREAM` in
+/// each target's `--remote-ops`.
+#[test]
+fn test_stream_open_acl_verified_caller_and_remote_ops() {
+    let net = Net::with(&["laptop", "phone"], Some("laptop"));
+    let hub_c = net.hub.client();
+    let mallory = net.leaves[0].client();
+    let phone_c = net.leaves[1].client();
+
+    let _hub_open = serve_echo_key(&hub_c, "rmux/hub/stream/open/*");
+    let _phone_open = serve_echo_key(&phone_c, "rmux/phone/stream/open/*");
+
+    // Legitimate opens: each host calls as itself (including 2-hop leaf->hub->leaf).
+    for (s, key) in [
+        (&mallory, "rmux/hub/stream/open/laptop"),
+        (&mallory, "rmux/phone/stream/open/laptop"),
+        (&phone_c, "rmux/hub/stream/open/phone"),
+        (&hub_c, "rmux/phone/stream/open/hub"),
+    ] {
+        assert_eq!(
+            call_until(s, key, key, LINK),
+            vec![key.to_string()],
+            "{key}"
+        );
+    }
+
+    // Compromised leaf cannot forge another caller, wildcard, wrong case, or extra chunks.
+    for key in [
+        "rmux/hub/stream/open/phone",
+        "rmux/hub/stream/open/hub",
+        "rmux/hub/stream/open/*",
+        "rmux/phone/stream/open/phone",
+        "rmux/phone/stream/open/hub",
+        "rmux/phone/stream/open/*",
+        "rmux/hub/stream/open/laptop/extra",
+        "rmux/hub/stream/open/Laptop",
+        "rmux/phone/stream/open/laptop/extra",
+        "rmux/phone/stream/open/Laptop",
+        "rmux/*/stream/open/laptop",
+        "rmux/hub/stream/**",
+        // Legacy keyless stream open does not exist and must be refused.
+        "rmux/hub/stream/open",
+        "rmux/phone/stream/open",
+    ] {
+        assert_refused(&mallory, key, "mallory");
+    }
+
+    // Local clients on honest hosts can only query stream/open as their own host.
+    for key in ["rmux/hub/stream/open/laptop", "rmux/hub/stream/open/*"] {
+        assert_refused(&phone_c, key, "phone's local client");
+    }
+    for key in ["rmux/phone/stream/open/laptop", "rmux/phone/stream/open/*"] {
+        assert_refused(&hub_c, key, "hub's local client");
+    }
+
+    // When `stream` is omitted from a host's `remote_ops`, peers cannot open streams there.
+    let no_stream_ops: Vec<String> = agent_bus::DEFAULT_REMOTE_OPS
+        .iter()
+        .filter(|op| **op != agent_bus::OP_STREAM)
+        .map(|op| op.to_string())
+        .collect();
+    let hub2 = ZHost::new("hub2");
+    let leaf_a = ZHost::new("leafa");
+    let leaf_b = ZHost::new("leafb");
+    let hub2_r = open_json(&hub2.router_json(
+        &[leaf_a.bundle(""), leaf_b.bundle("")],
+        Some("127.0.0.1:0"),
+        Some(&no_stream_ops),
+    ));
+    let url2 = tls_url(&hub2_r);
+    let mut cfg_a = leaf_a.router_json(&[hub2.bundle(&url2)], None, Some(&narrowed_ops()));
+    cfg_a["access_control"] = json!({ "enabled": false });
+    let leaf_a_r = open_json(&cfg_a);
+    let leaf_b_r =
+        open_json(&leaf_b.router_json(&[hub2.bundle(&url2)], None, Some(&no_stream_ops)));
+    assert!(wait_linked(&leaf_a_r, 1, LINK));
+    assert!(wait_linked(&leaf_b_r, 1, LINK));
+    assert!(wait_linked(&hub2_r, 2, LINK));
+
+    let hub2_c = hub2.client();
+    let leaf_a_c = leaf_a.client();
+    let leaf_b_c = leaf_b.client();
+    let _h2_open = serve_echo_key(&hub2_c, "rmux/hub2/stream/open/*");
+    let _lb_open = serve_echo_key(&leaf_b_c, "rmux/leafb/stream/open/*");
+    let _la_open = serve_echo_key(&leaf_a_c, "rmux/leafa/stream/open/*");
+
+    // Control check: leaf_a (which still has stream enabled) IS reachable from hub2 and leaf_b.
+    assert_eq!(
+        call_until(
+            &hub2_c,
+            "rmux/leafa/stream/open/hub2",
+            "rmux/leafa/stream/open/hub2",
+            LINK
+        ),
+        vec!["rmux/leafa/stream/open/hub2".to_string()]
+    );
+    assert_eq!(
+        call_until(
+            &leaf_b_c,
+            "rmux/leafa/stream/open/leafb",
+            "rmux/leafa/stream/open/leafb",
+            LINK
+        ),
+        vec!["rmux/leafa/stream/open/leafb".to_string()]
+    );
+
+    // Neither hub2 nor leaf_b allows incoming stream/open.
+    assert_refused(
+        &leaf_a_c,
+        "rmux/hub2/stream/open/leafa",
+        "leaf_a -> hub2(no stream)",
+    );
+    assert_refused(
+        &leaf_b_c,
+        "rmux/hub2/stream/open/leafb",
+        "leaf_b -> hub2(no stream)",
+    );
+    assert_refused(
+        &hub2_c,
+        "rmux/leafb/stream/open/hub2",
+        "hub2 -> leaf_b(no stream)",
+    );
+    assert_refused(
+        &leaf_a_c,
+        "rmux/leafb/stream/open/leafa",
+        "leaf_a -> leaf_b(no stream)",
+    );
+}
+
+/// Helper: waits for a publisher's matching status on `key` (event-driven, zero sleeps).
+fn wait_pub_matched(
+    s: &Session,
+    key: &str,
+    timeout: Duration,
+) -> zenoh::pubsub::Publisher<'static> {
+    let pub_ = s.declare_publisher(key.to_string()).wait().unwrap();
+    let listener = pub_.matching_listener().wait().unwrap();
+    if pub_.matching_status().wait().unwrap().matching() {
+        return pub_;
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !rem.is_zero(),
+            "timed out waiting for subscriber match on {key}"
+        );
+        let status = listener.recv_timeout(rem).unwrap().unwrap();
+        if status.matching() {
+            return pub_;
+        }
+    }
+}
+
+/// Stream data keys (`rmux/<target>/s/<caller>/<id>/{c2s,s2c}`) and stream
+/// liveliness tokens (`rmux/<caller>/stream/<id>`) isolate each peer strictly
+/// to its own direction and identity, even when a leaf's own ACL is disabled.
+#[test]
+fn test_stream_data_and_liveliness_acl_forgeries_denied() {
+    use zenoh::sample::SampleKind;
+
+    let net = Net::with(&["laptop", "phone"], Some("laptop"));
+    let hub_c = net.hub.client();
+    let mallory = net.leaves[0].client();
+    let phone_c = net.leaves[1].client();
+
+    // 1. Legitimate bidirectional data on hub<->phone, hub<->laptop, and 2-hop laptop<->phone.
+    let sub_hub_from_phone = hub_c
+        .declare_subscriber("rmux/hub/s/phone/s1/c2s")
+        .wait()
+        .unwrap();
+    let sub_phone_from_hub = phone_c
+        .declare_subscriber("rmux/hub/s/phone/s1/s2c")
+        .wait()
+        .unwrap();
+    let sub_phone_from_laptop = phone_c
+        .declare_subscriber("rmux/phone/s/laptop/s2/c2s")
+        .wait()
+        .unwrap();
+    let sub_laptop_from_phone = mallory
+        .declare_subscriber("rmux/phone/s/laptop/s2/s2c")
+        .wait()
+        .unwrap();
+    let _sub_hub_from_laptop = hub_c
+        .declare_subscriber("rmux/hub/s/laptop/s3/c2s")
+        .wait()
+        .unwrap();
+
+    // Wait for legitimate subscriber matches before publishing (zero sleeps).
+    let pub_phone_c2s = wait_pub_matched(&phone_c, "rmux/hub/s/phone/s1/c2s", LINK);
+    let pub_hub_s2c = wait_pub_matched(&hub_c, "rmux/hub/s/phone/s1/s2c", LINK);
+    let pub_laptop_c2s_phone = wait_pub_matched(&mallory, "rmux/phone/s/laptop/s2/c2s", LINK);
+    let pub_phone_s2c_laptop = wait_pub_matched(&phone_c, "rmux/phone/s/laptop/s2/s2c", LINK);
+    let pub_laptop_c2s_hub = wait_pub_matched(&mallory, "rmux/hub/s/laptop/s3/c2s", LINK);
+
+    // 2. Mallory attempts to eavesdrop on hub<->phone (both directions) and on a third
+    //    host's stream (hub->phone c2s / s2c).
+    let sub_phone_from_hub_c2s = phone_c
+        .declare_subscriber("rmux/phone/s/hub/s9/c2s")
+        .wait()
+        .unwrap();
+    let pub_hub_c2s_phone = wait_pub_matched(&hub_c, "rmux/phone/s/hub/s9/c2s", LINK);
+    let eavesdrop_phone_c2s = mallory
+        .declare_subscriber("rmux/hub/s/phone/s1/c2s")
+        .wait()
+        .unwrap();
+    let eavesdrop_phone_s2c = mallory
+        .declare_subscriber("rmux/hub/s/phone/s1/s2c")
+        .wait()
+        .unwrap();
+    let eavesdrop_hub_to_phone = mallory
+        .declare_subscriber("rmux/phone/s/hub/s9/c2s")
+        .wait()
+        .unwrap();
+
+    // Send real traffic on hub<->phone and laptop<->phone, plus a canary on laptop's own allowed s2c.
+    pub_phone_c2s.put(b"real-phone-c2s").wait().unwrap();
+    pub_hub_s2c.put(b"real-hub-s2c").wait().unwrap();
+    pub_hub_c2s_phone.put(b"real-hub-to-phone").wait().unwrap();
+    pub_laptop_c2s_phone.put(b"real-laptop-c2s").wait().unwrap();
+    pub_phone_s2c_laptop
+        .put(b"canary-to-laptop")
+        .wait()
+        .unwrap();
+
+    // All legitimate receivers get their exact messages.
+    assert_eq!(
+        sub_hub_from_phone
+            .recv_timeout(LINK)
+            .unwrap()
+            .unwrap()
+            .payload()
+            .to_bytes()
+            .as_ref(),
+        b"real-phone-c2s"
+    );
+    assert_eq!(
+        sub_phone_from_hub
+            .recv_timeout(LINK)
+            .unwrap()
+            .unwrap()
+            .payload()
+            .to_bytes()
+            .as_ref(),
+        b"real-hub-s2c"
+    );
+    assert_eq!(
+        sub_phone_from_hub_c2s
+            .recv_timeout(LINK)
+            .unwrap()
+            .unwrap()
+            .payload()
+            .to_bytes()
+            .as_ref(),
+        b"real-hub-to-phone"
+    );
+    assert_eq!(
+        sub_phone_from_laptop
+            .recv_timeout(LINK)
+            .unwrap()
+            .unwrap()
+            .payload()
+            .to_bytes()
+            .as_ref(),
+        b"real-laptop-c2s"
+    );
+    assert_eq!(
+        sub_laptop_from_phone
+            .recv_timeout(LINK)
+            .unwrap()
+            .unwrap()
+            .payload()
+            .to_bytes()
+            .as_ref(),
+        b"canary-to-laptop"
+    );
+
+    // Mallory's eavesdrop subscribers must have received NOTHING.
+    assert!(
+        eavesdrop_phone_c2s.try_recv().unwrap().is_none(),
+        "mallory eavesdropped phone c2s"
+    );
+    assert!(
+        eavesdrop_phone_s2c.try_recv().unwrap().is_none(),
+        "mallory eavesdropped phone s2c"
+    );
+    assert!(
+        eavesdrop_hub_to_phone.try_recv().unwrap().is_none(),
+        "mallory eavesdropped hub->phone c2s"
+    );
+
+    // 3. Mallory attempts forged puts on hub<->phone and wrong directions, followed by a
+    //    legitimate canary put on its own allowed keys (ordering barrier, zero sleeps).
+    let sub_hub_all_s = hub_c
+        .declare_subscriber("rmux/*/s/**".to_string())
+        .wait()
+        .unwrap();
+    let sub_phone_all_s = phone_c
+        .declare_subscriber("rmux/*/s/**".to_string())
+        .wait()
+        .unwrap();
+    let _ = wait_pub_matched(&mallory, "rmux/hub/s/laptop/s3/c2s", LINK);
+    let _ = wait_pub_matched(&mallory, "rmux/phone/s/laptop/s2/c2s", LINK);
+
+    for forged in [
+        "rmux/hub/s/phone/s1/c2s",     // spoofing caller phone toward hub
+        "rmux/hub/s/phone/s1/s2c",     // spoofing hub s2c toward phone
+        "rmux/phone/s/hub/s9/c2s",     // spoofing caller hub toward phone
+        "rmux/phone/s/hub/s9/s2c",     // spoofing target phone toward hub
+        "rmux/hub/s/laptop/s3/s2c",    // wrong direction (s2c when laptop is caller)
+        "rmux/phone/s/laptop/s2/s2c",  // wrong direction (s2c when laptop is caller)
+        "rmux/laptop/s/phone/s4/c2s",  // wrong direction (c2s when laptop is target)
+        "rmux/laptop/s/laptop/s5/c2s", // self-stream blocked at hub ingress
+    ] {
+        mallory.put(forged, b"FORGED").wait().unwrap();
+    }
+    pub_laptop_c2s_hub.put(b"canary-hub").wait().unwrap();
+    pub_laptop_c2s_phone.put(b"canary-phone").wait().unwrap();
+
+    // Drain hub and phone until their respective canaries arrive; assert ZERO forged frames.
+    let wait_canary = |sub: &zenoh::pubsub::Subscriber<
+        zenoh::handlers::FifoChannelHandler<zenoh::sample::Sample>,
+    >,
+                       want_payload: &[u8],
+                       who: &str| {
+        let deadline = std::time::Instant::now() + LINK;
+        loop {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!rem.is_zero(), "{who} never received canary");
+            let s = sub.recv_timeout(rem).unwrap().unwrap();
+            let bytes = s.payload().to_bytes();
+            assert_ne!(
+                bytes.as_ref(),
+                b"FORGED",
+                "{who} received forged stream put on {}",
+                s.key_expr()
+            );
+            if bytes.as_ref() == want_payload {
+                break;
+            }
+        }
+    };
+    wait_canary(&sub_hub_all_s, b"canary-hub", "hub");
+    wait_canary(&sub_phone_all_s, b"canary-phone", "phone");
+
+    // 4. Stream liveliness tokens (`rmux/<caller>/stream/<id>`) and `serves/stream`:
+    //    mallory can declare its own, never hub's or phone's.
+    let hub_live = hub_c
+        .liveliness()
+        .declare_subscriber("rmux/*/stream/*")
+        .history(true)
+        .wait()
+        .unwrap();
+    let phone_live = phone_c
+        .liveliness()
+        .declare_subscriber("rmux/*/stream/*")
+        .history(true)
+        .wait()
+        .unwrap();
+
+    let _forged_hub = mallory
+        .liveliness()
+        .declare_token("rmux/hub/stream/f1")
+        .wait()
+        .unwrap();
+    let _forged_phone = mallory
+        .liveliness()
+        .declare_token("rmux/phone/stream/f1")
+        .wait()
+        .unwrap();
+    let own_tok = mallory
+        .liveliness()
+        .declare_token("rmux/laptop/stream/id1")
+        .wait()
+        .unwrap();
+
+    let wait_live = |sub: &zenoh::pubsub::Subscriber<
+        zenoh::handlers::FifoChannelHandler<zenoh::sample::Sample>,
+    >,
+                     want_key: &str,
+                     want_kind: SampleKind| {
+        let deadline = std::time::Instant::now() + LINK;
+        loop {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!rem.is_zero(), "never saw {want_kind:?} for {want_key}");
+            let s = sub.recv_timeout(rem).unwrap().unwrap();
+            let k = s.key_expr().as_str();
+            assert!(
+                !k.starts_with("rmux/hub/stream/") && !k.starts_with("rmux/phone/stream/"),
+                "forged stream token crossed link: {k} ({:?})",
+                s.kind()
+            );
+            if k == want_key && s.kind() == want_kind {
+                break;
+            }
+        }
+    };
+    wait_live(&hub_live, "rmux/laptop/stream/id1", SampleKind::Put);
+    wait_live(&phone_live, "rmux/laptop/stream/id1", SampleKind::Put);
+
+    own_tok.undeclare().wait().unwrap();
+    wait_live(&hub_live, "rmux/laptop/stream/id1", SampleKind::Delete);
+    wait_live(&phone_live, "rmux/laptop/stream/id1", SampleKind::Delete);
+}
