@@ -10116,4 +10116,103 @@ mod tests {
         bridge.shutdown();
         drop(input_sub);
     }
+
+    /// Follow-up #2: when a client that is already `attach` sends `release` and
+    /// the remote `input_release` RPC fails with a non-`not_owner` error, the
+    /// mux must close+reopen the attach session and return the error reply
+    /// WITHOUT emitting a redundant `EVENT role attach`.
+    #[test]
+    fn t128_followup2_failed_release_while_already_attach_omits_role_event() {
+        let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
+            eprintln!("skipping: no agent-busd binary");
+            return;
+        };
+        let next_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let input_state = Arc::new(Mutex::new(MockInputState {
+            fail_release: true,
+            ..Default::default()
+        }));
+        let handler = Arc::new(MockScreenHandler {
+            next_gate: Arc::clone(&next_gate),
+            sent_first: Mutex::new(HashSet::new()),
+            next_stream: AtomicU64::new(0),
+            input_state: Some(Arc::clone(&input_state)),
+        });
+        let rpc = agent_bus::serve_rpc(
+            &bus.conn,
+            "host-a",
+            Arc::clone(&handler) as _,
+            &[agent_bus::OP_SCREEN, agent_bus::OP_INPUT],
+        )
+        .unwrap();
+        let alive = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+
+        let sock_dir = tmp_socket_dir("f2-attrel");
+        let sock = mux_socket_path(&sock_dir);
+        let bus_dir = bus.dir.path().to_path_buf();
+        let host = bus.host.clone();
+        let cfg = MuxConfig {
+            own_host: host.clone(),
+            bus_dir: bus_dir.clone(),
+            connect: Arc::new(move || agent_bus::connect_local(&bus_dir, &host)),
+            from: "wall@host-a".into(),
+            read_only: false,
+            write_timeout: Duration::from_secs(5),
+        };
+        let mut server = MuxServer::start(&sock, cfg).unwrap();
+
+        let mut c = MiniMuxClient::connect(&sock);
+        c.hello();
+        let req_sub = c.send_req(json!({
+            "op": "subscribe", "id": "host-a/rs-wall/t1",
+            "mode": "raw", "role": "attach", "flow": "lossy", "history_rows": 0
+        }));
+        let rep_sub = c.expect_reply(req_sub);
+        let h = rep_sub["handle"].as_u64().unwrap() as u32;
+        let _ = c.expect_link(h, "live");
+        c.expect_repaint(h);
+
+        // Client is ALREADY `attach` (never called `take`). Send `release` while
+        // remote `input_release` returns a simulated transport/generic failure.
+        c.buf.clear();
+        let req_rel = c.send_req(json!({"op": "release", "handle": h}));
+        let rep_rel = c.expect_reply(req_rel);
+        assert_eq!(rep_rel["ok"], false, "{rep_rel}");
+        assert!(
+            rep_rel["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("simulated release failure"),
+            "{rep_rel}"
+        );
+        for f in &c.buf {
+            if f.ty == ty::EVENT
+                && f.stream == h
+                && let Ok(v) = serde_json::from_slice::<Value>(&f.payload)
+            {
+                assert_ne!(
+                    v["ev"], "role",
+                    "already-attach client must not receive EVENT role attach on failed release: {v}"
+                );
+            }
+        }
+        {
+            let st = input_state.lock().unwrap();
+            assert_eq!(st.releases, vec!["in-1"]);
+            assert!(st.closes.iter().any(|s| s == "in-1"), "{:?}", st.closes);
+            assert_eq!(st.next_sid, 2, "must reopen fresh attach session in-2");
+        }
+
+        drop(c);
+        {
+            let (lock, cv) = &*next_gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        server.stop();
+        drop(alive);
+        drop(rpc);
+        let _ = std::fs::remove_dir_all(&sock_dir);
+    }
 }
