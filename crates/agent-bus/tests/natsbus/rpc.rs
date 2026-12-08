@@ -11,9 +11,9 @@ use agent_bus::{
     LogsRequest, MAX_INPUT_BATCH, OP_CAPTURE, OP_FRICTION, OP_INPUT, OP_KEYS, OP_LIST, OP_RESPOND,
     OP_SCREEN, OP_SEND, OP_SPAWN, OP_STATE, OP_STATUS, RESPONSE_DENY, RPCResponse, RemoteError,
     RespondRequest, ResumeRequest, ResumeResponse, RpcClient, RpcServer, SCREEN_CLOSE, SCREEN_LIST,
-    SCREEN_NEXT, SCREEN_OPEN, SCREEN_VIEW, ScreenOpened, ScreenRequest, ScreenView, SendRequest,
-    SpawnRequest, SpawnResponse, StateRequest, StatusRequest, StatusResponse, connect_local,
-    is_no_responders, serve_rpc, subject_rpc, subject_rpc_from,
+    SCREEN_NEXT, SCREEN_OPEN, SCREEN_REPAINT, SCREEN_VIEW, ScreenOpened, ScreenRequest, ScreenView,
+    SendRequest, SpawnRequest, SpawnResponse, StateRequest, StatusRequest, StatusResponse,
+    connect_local, is_no_responders, serve_rpc, subject_rpc, subject_rpc_from,
 };
 
 use crate::common::{self, FakeRpc, LAZY_DELAY, RecordedReq, TestBus};
@@ -1956,6 +1956,30 @@ fn test_rpc_generic_terminal_screen_input_mouse_view_list_and_compat() {
         }
     );
 
+    client
+        .screen_repaint(&ctx, "h1", &opened.stream, 0)
+        .unwrap();
+    assert_eq!(
+        fake.last(),
+        Some(RecordedReq::Screen(ScreenRequest {
+            action: SCREEN_REPAINT.into(),
+            stream: opened.stream.clone(),
+            ..Default::default()
+        }))
+    );
+    client
+        .screen_repaint(&ctx, "h1", &opened.stream, 50)
+        .unwrap();
+    assert_eq!(
+        fake.last(),
+        Some(RecordedReq::Screen(ScreenRequest {
+            action: SCREEN_REPAINT.into(),
+            stream: opened.stream.clone(),
+            history_rows: 50,
+            ..Default::default()
+        }))
+    );
+
     let listed = client.screen_list(&ctx, "h1", "rs-wall").unwrap();
     assert_eq!(listed.terminals.len(), 1);
     assert_eq!(listed.terminals[0].ns, "rs-wall");
@@ -2143,6 +2167,32 @@ fn test_rpc_generic_terminal_screen_input_mouse_view_list_and_compat() {
                 ..Default::default()
             },
             "delta or live",
+        ),
+        // screen repaint invalid combinations.
+        (
+            ScreenRequest {
+                action: SCREEN_REPAINT.into(),
+                ..Default::default()
+            },
+            "names no stream",
+        ),
+        (
+            ScreenRequest {
+                action: SCREEN_REPAINT.into(),
+                stream: "s1".into(),
+                max_bytes: 1024,
+                ..Default::default()
+            },
+            "sets max_bytes",
+        ),
+        (
+            ScreenRequest {
+                action: SCREEN_REPAINT.into(),
+                stream: "s1".into(),
+                live: Some(true),
+                ..Default::default()
+            },
+            "sets view parameters",
         ),
     ] {
         let resp = raw_screen(&req).unwrap();

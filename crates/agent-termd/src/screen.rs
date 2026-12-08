@@ -190,16 +190,23 @@ impl Wake {
     }
 }
 
-struct PendingView {
-    delta: Option<i64>,
-    live: Option<bool>,
-    reply: mpsc::SyncSender<Result<View>>,
+enum PendingControl {
+    View {
+        delta: Option<i64>,
+        live: Option<bool>,
+        reply: mpsc::SyncSender<Result<View>>,
+    },
+    Repaint {
+        history_rows: u32,
+        reply: mpsc::SyncSender<Result<()>>,
+    },
 }
 
 struct ViewState {
-    queue: VecDeque<PendingView>,
-    /// True while either `Relay::next` or a standalone `Relay::view` owns
-    /// `Entry::sub` and promises to drain `queue` before clearing this flag.
+    queue: VecDeque<PendingControl>,
+    /// True while either `Relay::next` or a standalone control op (`view` /
+    /// `repaint`) owns `Entry::sub` and promises to drain `queue` before
+    /// clearing this flag.
     owner_running: bool,
     closing: bool,
 }
@@ -252,7 +259,22 @@ impl Entry {
         *self.last_pull.lock().unwrap() = Instant::now();
     }
 
-    /// Drains any pending `Op::View` requests while keeping ownership of `sub`.
+    fn run_pending(sub: &mut Sub, req: PendingControl) {
+        match req {
+            PendingControl::View { delta, live, reply } => {
+                let _ = reply.send(sub.view(delta, live));
+            }
+            PendingControl::Repaint {
+                history_rows,
+                reply,
+            } => {
+                let _ = reply.send(sub.repaint(history_rows));
+            }
+        }
+    }
+
+    /// Drains any pending `Op::View` / `Op::Repaint` requests while keeping
+    /// ownership of `sub`.
     fn drain_pending_views(&self, sub: &mut Sub) {
         loop {
             let next = {
@@ -266,15 +288,14 @@ impl Entry {
             let Some(pv) = next else {
                 break;
             };
-            let res = sub.view(pv.delta, pv.live);
-            let _ = pv.reply.send(res);
+            Self::run_pending(sub, pv);
         }
     }
 
-    /// Drains all queued `Op::View` requests and atomically clears
-    /// `owner_running` under `self.views` once the queue is empty, so a view
-    /// pushed concurrently can never strand and never has to wait behind a
-    /// subsequent pull. Returns `true` if `closing` was set.
+    /// Drains all queued `Op::View` / `Op::Repaint` requests and atomically
+    /// clears `owner_running` under `self.views` once the queue is empty, so a
+    /// request pushed concurrently can never strand and never has to wait
+    /// behind a subsequent pull. Returns `true` if `closing` was set.
     fn drain_and_release(&self, sub: &mut Sub, guard: &mut OwnerGuard<'_>) -> bool {
         loop {
             let pv = {
@@ -296,8 +317,7 @@ impl Entry {
                     }
                 }
             };
-            let res = sub.view(pv.delta, pv.live);
-            let _ = pv.reply.send(res);
+            Self::run_pending(sub, pv);
         }
     }
 
@@ -546,12 +566,11 @@ impl Relay {
         }
     }
 
-    /// Adjusts `stream`'s per-subscriber scrollback view (`Op::View`),
-    /// returning the new `(offset, max)`. Never blocks behind a waiting
-    /// [`Relay::next`] pull: when a pull (or another view) owns the connection,
-    /// it queues the view and wakes the pull immediately; otherwise it claims
-    /// exclusive ownership under the view-state lock and runs the queue itself.
-    pub fn view(&self, stream: &str, delta: Option<i64>, live: Option<bool>) -> Result<View> {
+    fn enqueue_control<T>(
+        &self,
+        stream: &str,
+        make: impl FnOnce(mpsc::SyncSender<Result<T>>) -> PendingControl,
+    ) -> Result<T> {
         let limits = self.inner.limits;
         let entry = self
             .inner
@@ -573,11 +592,7 @@ impl Relay {
             if vs.closing {
                 bail!("screen stream {} closed", quote(stream));
             }
-            vs.queue.push_back(PendingView {
-                delta,
-                live,
-                reply: tx,
-            });
+            vs.queue.push_back(make(tx));
             if vs.owner_running {
                 false
             } else {
@@ -597,6 +612,28 @@ impl Relay {
         }
         rx.recv()
             .unwrap_or_else(|_| Err(anyhow!("screen stream {} closed", quote(stream))))
+    }
+
+    /// Adjusts `stream`'s per-subscriber scrollback view (`Op::View`),
+    /// returning the new `(offset, max)`. Never blocks behind a waiting
+    /// [`Relay::next`] pull: when a pull (or another control op) owns the
+    /// connection, it queues the view and wakes the pull immediately; otherwise
+    /// it claims exclusive ownership under the view-state lock and runs the
+    /// queue itself.
+    pub fn view(&self, stream: &str, delta: Option<i64>, live: Option<bool>) -> Result<View> {
+        self.enqueue_control(stream, |reply| PendingControl::View { delta, live, reply })
+    }
+
+    /// Requests a fresh `REPAINT` frame on `stream`'s termd subscription
+    /// (`Op::Repaint`), delivered in order on subsequent [`Relay::next`] pulls.
+    /// `history_rows` is clamped to [`MAX_HISTORY_ROWS`] (0 for none). Never
+    /// blocks behind a waiting [`Relay::next`] pull: queues and signals
+    /// `entry.wake`, mirroring [`Relay::view`].
+    pub fn repaint(&self, stream: &str, history_rows: u32) -> Result<()> {
+        self.enqueue_control(stream, |reply| PendingControl::Repaint {
+            history_rows,
+            reply,
+        })
     }
 
     /// Closes `stream`; one already gone is no error. A pull waiting on it
@@ -810,6 +847,57 @@ impl Sub {
                 self.conn = None;
                 self.lost = Some(why.clone());
                 bail!("termd view failed: {why}");
+            }
+        }
+    }
+
+    fn repaint(&mut self, history_rows: u32) -> Result<()> {
+        if self.closed {
+            bail!("terminal {} closed", quote(&self.id));
+        }
+        let Some(conn) = self.conn.as_mut() else {
+            bail!("termd stream connection is reconnecting");
+        };
+        let prev_read = conn
+            .stream()
+            .read_timeout()
+            .map_err(|e| anyhow!("termd connection: {e}"))?;
+        let prev_write = conn
+            .stream()
+            .write_timeout()
+            .map_err(|e| anyhow!("termd connection: {e}"))?;
+        conn.set_read_timeout(Some(SUBSCRIBE_REPLY_WAIT))
+            .and_then(|()| conn.stream().set_write_timeout(Some(SUBSCRIBE_REPLY_WAIT)))
+            .map_err(|e| anyhow!("termd connection: {e}"))?;
+        let history_rows = history_rows.min(MAX_HISTORY_ROWS);
+        let res = conn.request::<g3d_wire::Empty>(g3d_wire::Op::Repaint(g3d_wire::RepaintOp {
+            handle: self.handle,
+            history_rows: (history_rows > 0).then_some(history_rows),
+        }));
+        let _ = conn.set_read_timeout(prev_read);
+        let _ = conn.stream().set_write_timeout(prev_write);
+        self.queue.extend(conn.take_backlog());
+        match res {
+            Ok(_) => Ok(()),
+            Err(g3d::ClientError::Wire(we)) if we.code == g3d_wire::code::RESTART => {
+                self.conn = None;
+                self.lost = Some(format!("termd: {we}"));
+                bail!("termd restarted during repaint: {we}");
+            }
+            Err(g3d::ClientError::Wire(we)) => {
+                Err(anyhow::Error::new(we).context("termd refused repaint"))
+            }
+            Err(g3d::ClientError::Io(e)) => {
+                let why = e.to_string();
+                self.conn = None;
+                self.lost = Some(why.clone());
+                bail!("termd dropped connection during repaint ({why})");
+            }
+            Err(e) => {
+                let why = e.to_string();
+                self.conn = None;
+                self.lost = Some(why.clone());
+                bail!("termd repaint failed: {why}");
             }
         }
     }

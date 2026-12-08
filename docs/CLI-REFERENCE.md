@@ -331,8 +331,8 @@ this host's own name) or `<name>@<host>` (resolved via the host's
 rewrites each remote handle into a unique bridge-owned handle, and handles
 per-handle `INPUT`, `key`, `paste`, `mouse`, `take` (durable or transient
 lease, optional `cols`/`rows`, `if_vacant`, `lease`), `release` (with optional
-`restore`), `resize`, `viewport` (`unsupported` on 1.8), `view` and
-`unsubscribe` plus stream-0 `probe` (`reason`: `"wake"` | `"network"`,
+`restore`), `resize`, `viewport` (`unsupported` on 1.8), `view`, `repaint`
+(`unsupported` on older serving hosts), and `unsubscribe` plus stream-0 `probe` (`reason`: `"wake"` | `"network"`,
 optional) and `list` (`host`, `ns` or `"*"`). On reconnects with an unchanged
 termd brain generation, the mux automatically recalls per-handle transient
 leases (`EVENT role own`, or `EVENT role attach` if refused or generation

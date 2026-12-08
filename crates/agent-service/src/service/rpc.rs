@@ -827,6 +827,11 @@ impl Handler for RpcHandler {
         })
     }
 
+    fn screen_repaint(&self, ctx: &Context, req: ScreenRequest) -> Result<()> {
+        self.check_opener(ctx, &format!("screen:{}", req.stream))?;
+        self.screens().repaint(&req.stream, req.history_rows)
+    }
+
     fn screen_list(&self, _ctx: &Context, req: ScreenRequest) -> Result<ScreenList> {
         let items = agent_termd::screen::list_terminals(
             &req.ns,

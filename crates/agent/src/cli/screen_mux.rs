@@ -102,7 +102,7 @@ pub(crate) fn check_socket_path_len(path: &Path) -> anyhow::Result<()> {
 /// across multiple serving hosts while bounding per-connection threads).
 const MAX_HANDLES_PER_CONN: usize = 128;
 
-/// Most pending async `list`/`view` requests queued on one connection.
+/// Most pending async `list`/`view`/`repaint` requests queued on one connection.
 const MAX_ASYNC_REQS: usize = 64;
 
 /// Bounded queue for best-effort background `screen_close`/`input_close` calls.
@@ -2206,6 +2206,14 @@ enum AsyncReq {
         live_ctx: Context,
         bus: BusHandle,
     },
+    Repaint {
+        req: u64,
+        host: String,
+        stream: String,
+        history_rows: u32,
+        live_ctx: Context,
+        bus: BusHandle,
+    },
 }
 
 struct AsyncQueue {
@@ -2330,7 +2338,48 @@ fn run_async_reqs(
                     }
                 }
             }
+            AsyncReq::Repaint {
+                req,
+                host,
+                stream,
+                history_rows,
+                live_ctx,
+                bus,
+            } => {
+                if live_ctx.is_done() || conn_ctx.is_done() {
+                    let _ = w.reply_err(req, "unavailable", "terminal handle is not live");
+                    continue;
+                }
+                match bus
+                    .client
+                    .screen_repaint(&live_ctx, &host, &stream, history_rows)
+                {
+                    Ok(()) => {
+                        let _ = w.write_json(ty::REPLY, &json!({"req": req, "ok": true}));
+                    }
+                    Err(e) => {
+                        if live_ctx.is_done() || conn_ctx.is_done() {
+                            let _ = w.reply_err(req, "unavailable", "terminal handle is not live");
+                            continue;
+                        }
+                        let msg = sanitize_one_line(&format!("{e:#}"));
+                        let code = repaint_err_code(&msg);
+                        let _ = w.reply_err(req, code, &msg);
+                    }
+                }
+            }
         }
+    }
+}
+
+fn repaint_err_code(msg: &str) -> &'static str {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("unknown screen action") || lower.contains("unsupported") {
+        "unsupported"
+    } else if msg.contains("bad_request") {
+        "bad_request"
+    } else {
+        "unavailable"
     }
 }
 
@@ -3001,6 +3050,42 @@ fn handle_request(
             Ok(())
         }
 
+        "repaint" => {
+            let rp = match serde_json::from_value::<g3d_wire::RepaintOp>(body.clone()) {
+                Ok(rp) => rp,
+                Err(e) => return w.reply_err(req_id, "bad_request", &format!("repaint: {e}")),
+            };
+            let shared = handles
+                .lock()
+                .unwrap()
+                .get(&rp.handle)
+                .map(|s| Arc::clone(&s.shared));
+            let Some(shared) = shared else {
+                return w.reply_err(
+                    req_id,
+                    "not_subscribed",
+                    &format!("not subscribed to handle {}", rp.handle),
+                );
+            };
+            let live = shared.live.lock().unwrap().clone();
+            let Some(live) = live else {
+                return w.reply_err(req_id, "unavailable", "terminal handle is not live");
+            };
+            async_worker.push(
+                w,
+                req_id,
+                AsyncReq::Repaint {
+                    req: req_id,
+                    host: shared.target.link.host.clone(),
+                    stream: live.stream_id,
+                    history_rows: rp.history_rows.unwrap_or(0),
+                    live_ctx: live.live_ctx,
+                    bus: live.bus,
+                },
+            );
+            Ok(())
+        }
+
         _ => w.reply_err(
             req_id,
             "unsupported",
@@ -3508,8 +3593,8 @@ impl HandleShared {
             self.ctrl_cv.notify_all();
         }
         // Drop live view immediately so concurrent client requests get `unavailable`
-        // and any in-flight `screen_view` / `input_send` cancels right away, without
-        // joining the input pump thread on the alive thread.
+        // and any in-flight `screen_view` / `screen_repaint` / `input_send` cancels
+        // right away, without joining the input pump thread on the alive thread.
         self.invalidate_live();
         if let Some(cancel) = self.active_cancel.lock().unwrap().as_ref() {
             cancel.cancel();
@@ -13495,5 +13580,31 @@ mod tests {
         bridge.shutdown();
         drop(input_sub);
         let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    #[test]
+    fn repaint_err_code_maps_older_host_and_errors() {
+        assert_eq!(
+            repaint_err_code(
+                "host \"h1\": screen: unknown screen action \"repaint\" (want open, next, close, list, view)"
+            ),
+            "unsupported"
+        );
+        assert_eq!(
+            repaint_err_code("termd refused repaint: unsupported: repaint needs mode \"raw\""),
+            "unsupported"
+        );
+        assert_eq!(
+            repaint_err_code("host \"h1\": screen: Unsupported action"),
+            "unsupported"
+        );
+        assert_eq!(
+            repaint_err_code("termd refused repaint: bad_request: invalid"),
+            "bad_request"
+        );
+        assert_eq!(
+            repaint_err_code("no screen stream \"s1\": it closed"),
+            "unavailable"
+        );
     }
 }

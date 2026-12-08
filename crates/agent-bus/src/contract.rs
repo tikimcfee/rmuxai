@@ -1150,18 +1150,21 @@ pub struct StateResponse {
 }
 
 /// `screen` actions: open a stream, pull its next frames, adjust its
-/// scrollback view, close it, or list live terminals in a namespace.
+/// scrollback view, request a fresh repaint, close it, or list live terminals
+/// in a namespace.
 pub const SCREEN_OPEN: &str = "open";
 pub const SCREEN_NEXT: &str = "next";
 pub const SCREEN_CLOSE: &str = "close";
 pub const SCREEN_LIST: &str = "list";
 pub const SCREEN_VIEW: &str = "view";
+pub const SCREEN_REPAINT: &str = "repaint";
 pub const SCREEN_ACTIONS: &[&str] = &[
     SCREEN_OPEN,
     SCREEN_NEXT,
     SCREEN_CLOSE,
     SCREEN_LIST,
     SCREEN_VIEW,
+    SCREEN_REPAINT,
 ];
 
 /// The most a `screen` `next` reply carries, and what it carries when the
@@ -1182,6 +1185,7 @@ pub const SCREEN_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 ///   `viewer` token id under `rmux/<caller>/view/<id>`).
 /// - `next`: names `stream` and `max_bytes` (0 for [`MAX_SCREEN_BYTES`]).
 /// - `view`: names `stream`, plus `delta` and/or `live` (per-stream scrollback).
+/// - `repaint`: names `stream` (and optional `history_rows`, 0 for none).
 /// - `close`: names `stream`.
 /// - `list`: names `ns` (one namespace, or `"*"` across live termd sockets).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

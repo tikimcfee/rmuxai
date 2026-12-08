@@ -425,6 +425,73 @@ fn view_scrolls_back_and_returns_to_live_while_next_waits() {
     relay.close(&o.stream);
 }
 
+// Relay::repaint sends Op::Repaint on the stream's termd subscription, both
+// when idle and while a Relay::next pull is guaranteed waiting in
+// `poll_readable`, delivering a fresh REPAINT frame with no other input.
+#[test]
+fn repaint_delivers_fresh_repaint_when_idle_and_while_next_waits() {
+    let _g = require();
+    let c = new_test_client("scr-repaint");
+    c.create_session("t1", &HashMap::new()).unwrap();
+    // 5-minute poll + 5-minute poll_slice: without waking the waiting pull via
+    // entry.wake, repaint while next waits would stall rather than completing.
+    let relay = std::sync::Arc::new(Relay::new(Limits {
+        poll: Duration::from_secs(300),
+        ..Limits::default()
+    }));
+    relay.set_poll_slice(Duration::from_secs(300));
+    let o = relay.open_watched("scr-repaint", "t1", 0).unwrap();
+    let first = relay.next(&o.stream, 0, &|| false).unwrap();
+    assert_eq!(frames(&first.frames)[0].ty, ty::REPAINT);
+
+    c.send_keys("t1", "printf 'repaint-%s\\n' marker").unwrap();
+    c.send_special_key("t1", "Enter").unwrap();
+    pull_until(&relay, &o.stream, |fs| {
+        output_text(fs).contains("repaint-marker")
+    });
+
+    // 1. Repaint while `next` is idle.
+    relay.repaint(&o.stream, 0).unwrap();
+    let got_idle = pull_until(&relay, &o.stream, |fs| {
+        fs.iter().any(|f| f.ty == ty::REPAINT)
+    });
+    assert!(
+        got_idle
+            .iter()
+            .any(|f| f.ty == ty::REPAINT && f.stream == o.handle),
+        "expected REPAINT frame on handle {} after idle repaint",
+        o.handle
+    );
+
+    // 2. Repaint while `next` is guaranteed waiting in `poll_readable`: no
+    // other input is sent; `repaint` must wake the pull and deliver a REPAINT.
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    relay.set_on_poll_wait(Some(move || {
+        let _ = entered_tx.try_send(());
+    }));
+    let r_pull = std::sync::Arc::clone(&relay);
+    let s_pull = o.stream.clone();
+    let handle = std::thread::spawn(move || r_pull.next(&s_pull, 0, &|| false));
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("next never entered poll_readable");
+    relay.set_on_poll_wait(None::<fn()>);
+
+    relay.repaint(&o.stream, 0).unwrap();
+    let pulled = handle.join().unwrap().unwrap();
+    let fs = frames(&pulled.frames);
+    assert!(
+        fs.iter()
+            .any(|f| f.ty == ty::REPAINT && f.stream == o.handle),
+        "expected REPAINT frame after concurrent repaint, got {} frames",
+        fs.len()
+    );
+
+    relay.close(&o.stream);
+    let err = relay.repaint(&o.stream, 0).unwrap_err();
+    assert!(format!("{err:#}").contains("no screen stream"), "{err:#}");
+}
+
 // Watched streams skip the idle reaper, while legacy streams still reap on idle;
 // closing a stream wakes a blocked `next` via the wake pipe and drops its termd socket.
 #[test]

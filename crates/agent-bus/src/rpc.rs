@@ -26,12 +26,12 @@ use crate::contract::{
     OP_FLEET, OP_FRICTION, OP_INDEX, OP_INPUT, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_RESPOND,
     OP_RESUME, OP_ROSTER, OP_SCREEN, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_TASKS,
     OP_TEMPLATE, RESPONSE_DELIVER, RPCResponse, RespondRequest, ResumeRequest, ResumeResponse,
-    SCREEN_ACTIONS, SCREEN_CLOSE, SCREEN_LIST, SCREEN_NEXT, SCREEN_OPEN, SCREEN_VIEW,
-    STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, ScreenAttachment, ScreenFrames,
-    ScreenList, ScreenOpened, ScreenRequest, ScreenView, SendRequest, SendResponse, SpawnRequest,
-    SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest,
-    StatusResponse, TEMPLATE_ACTIONS, TEMPLATE_LIST, TaskReply, TaskRequest, TemplateRequest,
-    TemplateResponse, parse_agent_ref, subject_rpc, validate_agent, validate_host,
+    SCREEN_ACTIONS, SCREEN_CLOSE, SCREEN_LIST, SCREEN_NEXT, SCREEN_OPEN, SCREEN_REPAINT,
+    SCREEN_VIEW, STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, ScreenAttachment,
+    ScreenFrames, ScreenList, ScreenOpened, ScreenRequest, ScreenView, SendRequest, SendResponse,
+    SpawnRequest, SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse,
+    StatusRequest, StatusResponse, TEMPLATE_ACTIONS, TEMPLATE_LIST, TaskReply, TaskRequest,
+    TemplateRequest, TemplateResponse, parse_agent_ref, subject_rpc, validate_agent, validate_host,
     validate_viewer_id,
 };
 use crate::runtime::{CancelFn, Context};
@@ -123,6 +123,11 @@ pub trait Handler: Send + Sync + 'static {
     /// Adjusts a stream's scrollback view (`screen` `view`), returning its new
     /// offset and deepest available offset.
     fn screen_view(&self, _ctx: &Context, _req: ScreenRequest) -> anyhow::Result<ScreenView> {
+        anyhow::bail!("this host's bus doesn't serve {OP_SCREEN}")
+    }
+    /// Requests a fresh `REPAINT` frame on a stream (`screen` `repaint`),
+    /// delivered in order on subsequent `screen` `next` pulls.
+    fn screen_repaint(&self, _ctx: &Context, _req: ScreenRequest) -> anyhow::Result<()> {
         anyhow::bail!("this host's bus doesn't serve {OP_SCREEN}")
     }
     /// Lists live terminals in `req.ns` (or across every allowed live termd
@@ -727,6 +732,10 @@ fn run_screen(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Ans
             OP_SCREEN,
             h.screen_view(ctx, req)?,
         )?)),
+        SCREEN_REPAINT => {
+            h.screen_repaint(ctx, req)?;
+            Ok(Answer::Json(None))
+        }
         SCREEN_CLOSE => {
             h.screen_close(ctx, req)?;
             Ok(Answer::Json(None))
@@ -852,7 +861,7 @@ fn check_screen_request(req: &ScreenRequest) -> anyhow::Result<()> {
     if !req.viewer.is_empty() {
         anyhow::bail!("screen {} request names a viewer", req.action);
     }
-    if req.history_rows != 0 {
+    if req.action != SCREEN_REPAINT && req.history_rows != 0 {
         anyhow::bail!("screen {} request sets history_rows", req.action);
     }
     if req.action == SCREEN_VIEW {
@@ -865,8 +874,13 @@ fn check_screen_request(req: &ScreenRequest) -> anyhow::Result<()> {
         if req.delta.is_some() && req.live == Some(true) {
             anyhow::bail!("screen view request takes either delta or live: true, not both");
         }
-    } else if req.delta.is_some() || req.live.is_some() {
-        anyhow::bail!("screen {} request sets view parameters", req.action);
+    } else {
+        if req.action == SCREEN_REPAINT && req.max_bytes != 0 {
+            anyhow::bail!("screen repaint request sets max_bytes");
+        }
+        if req.delta.is_some() || req.live.is_some() {
+            anyhow::bail!("screen {} request sets view parameters", req.action);
+        }
     }
     Ok(())
 }

@@ -36,11 +36,11 @@ use crate::contract::{
     OP_RESPOND, OP_RESUME, OP_ROSTER, OP_SCREEN, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS,
     OP_TEMPLATE, ProbeRequest, ProbeResponse, RESPONSE_DELIVER, RPCResponse, RespondRequest,
     ResumeRequest, ResumeResponse, SCREEN_CLOSE, SCREEN_LIST, SCREEN_NEXT, SCREEN_OPEN,
-    SCREEN_POLL, SCREEN_VIEW, STAGE_STAGE, SUBJECT_ROOT, ScreenAttachment, ScreenFrames,
-    ScreenList, ScreenOpened, ScreenRequest, ScreenView, SendRequest, SendResponse, SpawnRequest,
-    SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest,
-    StatusResponse, TEMPLATE_RESUME, TEMPLATE_START, TemplateRequest, TemplateResponse,
-    subject_local, subject_rpc, subject_rpc_from, subject_view, validate_host,
+    SCREEN_POLL, SCREEN_REPAINT, SCREEN_VIEW, STAGE_STAGE, SUBJECT_ROOT, ScreenAttachment,
+    ScreenFrames, ScreenList, ScreenOpened, ScreenRequest, ScreenView, SendRequest, SendResponse,
+    SpawnRequest, SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse,
+    StatusRequest, StatusResponse, TEMPLATE_RESUME, TEMPLATE_START, TemplateRequest,
+    TemplateResponse, subject_local, subject_rpc, subject_rpc_from, subject_view, validate_host,
 };
 use crate::daemon::BUS_URL_FILE;
 use crate::runtime::{Context, ContextError, block_on};
@@ -1502,6 +1502,25 @@ impl RpcClient {
             ..Default::default()
         };
         self.call(ctx, host, OP_SCREEN, &req)
+    }
+
+    /// Requests a fresh `REPAINT` frame for `stream` on `host` (`screen`
+    /// `repaint`), delivered in order on subsequent `screen_next` pulls.
+    /// `history_rows` is optional scrollback rows (0 for none).
+    pub fn screen_repaint(
+        &self,
+        ctx: &Context,
+        host: &str,
+        stream: &str,
+        history_rows: u32,
+    ) -> anyhow::Result<()> {
+        let req = ScreenRequest {
+            action: SCREEN_REPAINT.to_string(),
+            stream: stream.to_string(),
+            history_rows,
+            ..Default::default()
+        };
+        self.call_unit(ctx, host, OP_SCREEN, &req)
     }
 
     /// Pulls the next frames of `stream` on `host` (`screen` `next`): termd's

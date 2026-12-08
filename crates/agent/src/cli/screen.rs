@@ -75,7 +75,7 @@ token per client connection. It announces features "mux", "link_state",
 "take_if_vacant", "release", "transient_take", "lease_recall", "viewport",
 "owner_meta" and "writer_meta", assigns unique bridge handles rewritten into
 frame headers, handles stream-0 "probe" and "list" plus per-handle INPUT, "key",
-"paste", "mouse", "take", "release", "resize", "viewport", "view" and
+"paste", "mouse", "take", "release", "resize", "viewport", "view", "repaint" and
 "unsubscribe", recalls transient leases across same-generation reconnects, and
 connection state purely from bus Alive events and probes (emitting EVENT link
 live/reconnecting/lost/ended with no timers or retry pauses). It exits cleanly

@@ -546,6 +546,22 @@ fn generic_term_ops_reaping_isolation_policy_and_caps() {
         fs.iter().any(|f| f.ty == ty::REPAINT)
     });
 
+    // Request a fresh REPAINT via `screen_repaint`, and verify another host
+    // cannot trigger repaint on leaf-a's stream.
+    client_a
+        .screen_repaint(&ctx, "hub", &scr.stream, 0)
+        .unwrap();
+    pull_until(&client_a, &ctx, "hub", &scr.stream, |fs| {
+        fs.iter().any(|f| f.ty == ty::REPAINT)
+    });
+    let wrong_host = client_b
+        .screen_repaint(&ctx, "hub", &scr.stream, 0)
+        .unwrap_err();
+    assert!(
+        format!("{wrong_host:#}").contains("belongs to the host that opened it"),
+        "{wrong_host:#}"
+    );
+
     // Legacy `agent` form still works and sets watched == false.
     let leg_scr = client_a
         .screen_open(&ctx, &AgentRef::new("worker", "hub"), 0)

@@ -2732,6 +2732,13 @@ impl agent_bus::Handler for SwappableHandler {
     ) -> anyhow::Result<agent_bus::ScreenView> {
         self.get().screen_view(c, r)
     }
+    fn screen_repaint(
+        &self,
+        c: &agent_bus::Context,
+        r: agent_bus::ScreenRequest,
+    ) -> anyhow::Result<()> {
+        self.get().screen_repaint(c, r)
+    }
     fn screen_list(
         &self,
         c: &agent_bus::Context,
@@ -4761,6 +4768,13 @@ fn review2_host_without_lease_recall_skips_auto_recall_and_refuses_explicit() {
         ) -> anyhow::Result<agent_bus::ScreenView> {
             self.inner.screen_view(c, req)
         }
+        fn screen_repaint(
+            &self,
+            c: &agent_bus::Context,
+            req: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<()> {
+            self.inner.screen_repaint(c, req)
+        }
         fn screen_close(
             &self,
             c: &agent_bus::Context,
@@ -6565,6 +6579,387 @@ fn mux_fallback_legacy_host_omitting_conn_and_owner_seq() {
     assert_eq!(role_att["role"], "attach", "{role_att}");
     assert_eq!(c.expect_reply(req_k)["ok"], true);
 
+    drop(send_tx);
+    drop(c);
+    assert!(mux.stop().success());
+    drop(alive);
+    drop(rpc);
+    conn_v.close();
+    conn_a.close();
+    drop(daemon_v);
+    drop(daemon_a);
+}
+
+/// End-to-end per-handle `repaint` through `mux.sock`, plus refusals on
+/// unsubscribed, malformed, ended, and reconnecting (non-live) handles.
+#[test]
+fn mux_repaint_end_to_end_and_non_live_refusal() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(busd) = installed_busd() else {
+        eprintln!("skipping: no agent-busd binary (run `cargo build -p agent-busd`)");
+        return;
+    };
+    let _g = testing::require();
+    let mut r = single_host_rig(&busd, "mrp-agents");
+    let ns = "mrp-wall";
+    let wall_ops = testing::new_test_client(ns);
+    wall_ops.create_session("t1", &HashMap::new()).unwrap();
+    wall_ops.create_session("t-exit", &HashMap::new()).unwrap();
+
+    let cfg = write_viewer_config(r.dir_v.path(), "viewer", "mrp-agents");
+    let sock = r.dir_v.path().join("mrp.sock");
+    let mut mux = MuxChild::spawn(&cfg, &sock);
+    let mut c = MuxClient::connect(&sock);
+    c.hello();
+
+    let (h_att, _, _) = c.subscribe_live(&format!("host-a/{ns}/t1"), "attach");
+    let (h_watch, _, _) = c.subscribe_live(&format!("host-a/{ns}/t1"), "watch");
+
+    // Produce known content and drain both handles past it so any subsequent
+    // REPAINT containing the marker is guaranteed to come from `op: "repaint"`.
+    wall_ops
+        .send_keys("t1", "printf 'mrp-%s\\n' unique42")
+        .unwrap();
+    wall_ops.send_special_key("t1", "Enter").unwrap();
+    c.expect_output_contains(h_att, "mrp-unique42");
+    c.expect_output_contains(h_watch, "mrp-unique42");
+    assert!(
+        !c.buffered
+            .iter()
+            .any(|f| f.ty == ty::REPAINT && (f.stream == h_att || f.stream == h_watch)),
+        "unexpected buffered REPAINT before requesting repaint"
+    );
+
+    // 1. Repaint on live `attach` handle with no other input -> REPLY ok, then
+    //    a fresh REPAINT frame on `h_att` carrying the current screen content.
+    let req_att = c.send_req(json!({"op": "repaint", "handle": h_att}));
+    let rep_att = c.expect_reply(req_att);
+    assert_eq!(rep_att["ok"], true, "repaint attach: {rep_att}");
+    let f_att = c.expect_repaint(h_att);
+    let (head_att, vt_att) = frame::parse_repaint(&f_att.payload).expect("valid repaint frame");
+    assert!(head_att.cols > 0 && head_att.rows > 0, "{head_att:?}");
+    assert!(
+        String::from_utf8_lossy(vt_att).contains("mrp-unique42"),
+        "repaint VT missing screen content: {:?}",
+        String::from_utf8_lossy(vt_att)
+    );
+    assert!(
+        !c.buffered
+            .iter()
+            .any(|f| f.ty == ty::REPAINT && f.stream == h_watch),
+        "repaint on h_att must not emit REPAINT on h_watch"
+    );
+
+    // 2. Repaint on live `watch` handle (with optional history_rows: 0).
+    let req_w = c.send_req(json!({"op": "repaint", "handle": h_watch, "history_rows": 0}));
+    let rep_w = c.expect_reply(req_w);
+    assert_eq!(rep_w["ok"], true, "repaint watch: {rep_w}");
+    let f_w = c.expect_repaint(h_watch);
+    let (_, vt_w) = frame::parse_repaint(&f_w.payload).expect("valid watch repaint frame");
+    assert!(
+        String::from_utf8_lossy(vt_w).contains("mrp-unique42"),
+        "watch repaint VT missing screen content: {:?}",
+        String::from_utf8_lossy(vt_w)
+    );
+
+    // 3. Unknown handle and malformed repaint requests are refused.
+    let req_unsub = c.send_req(json!({"op": "repaint", "handle": 99999}));
+    let rep_unsub = c.expect_reply(req_unsub);
+    assert_eq!(rep_unsub["ok"], false, "{rep_unsub}");
+    assert_eq!(rep_unsub["error"]["code"], "not_subscribed", "{rep_unsub}");
+
+    let req_bad = c.send_req(json!({"op": "repaint"}));
+    let rep_bad = c.expect_reply(req_bad);
+    assert_eq!(rep_bad["ok"], false, "{rep_bad}");
+    assert_eq!(rep_bad["error"]["code"], "bad_request", "{rep_bad}");
+
+    // 4. Ended handle is non-live and refuses repaint with `unavailable`.
+    let (h_exit, _, _) = c.subscribe_live(&format!("host-a/{ns}/t-exit"), "watch");
+    wall_ops.send_keys("t-exit", "exit").unwrap();
+    wall_ops.send_special_key("t-exit", "Enter").unwrap();
+    let ended = c.expect_link(h_exit, "ended");
+    assert_eq!(ended["state"], "ended", "{ended}");
+    let req_ended = c.send_req(json!({"op": "repaint", "handle": h_exit}));
+    let rep_ended = c.expect_reply(req_ended);
+    assert_eq!(rep_ended["ok"], false, "{rep_ended}");
+    assert_eq!(rep_ended["error"]["code"], "unavailable", "{rep_ended}");
+
+    // 5. Reconnecting handle (host offline) and offline-subscribed handle both
+    //    refuse repaint with `unavailable`.
+    r.alive_a = None;
+    let reconnecting = c.expect_link(h_att, "reconnecting");
+    assert_eq!(reconnecting["reason"], "host_offline", "{reconnecting}");
+    let req_down = c.send_req(json!({"op": "repaint", "handle": h_att}));
+    let rep_down = c.expect_reply(req_down);
+    assert_eq!(rep_down["ok"], false, "{rep_down}");
+    assert_eq!(rep_down["error"]["code"], "unavailable", "{rep_down}");
+
+    let req_sub_off = c.send_req(json!({
+        "op": "subscribe",
+        "id": format!("host-a/{ns}/t1"),
+        "mode": "raw",
+        "role": "watch",
+        "flow": "lossy",
+        "history_rows": 0,
+    }));
+    let rep_sub_off = c.expect_reply(req_sub_off);
+    assert_eq!(rep_sub_off["ok"], true, "{rep_sub_off}");
+    let h_off = rep_sub_off["handle"].as_u64().unwrap() as u32;
+    let _ = c.expect_link(h_off, "reconnecting");
+    let req_off = c.send_req(json!({"op": "repaint", "handle": h_off}));
+    let rep_off = c.expect_reply(req_off);
+    assert_eq!(rep_off["ok"], false, "{rep_off}");
+    assert_eq!(rep_off["error"]["code"], "unavailable", "{rep_off}");
+
+    drop(c);
+    assert!(mux.stop().success());
+    r.rpc_a = None;
+    r.handler_a.stop();
+    r.conn_v.close();
+    r.conn_a.close();
+}
+
+/// An older serving host answers `screen` `repaint` as an unknown screen action
+/// (or explicit `unsupported`). The mux maps both to `REPLY ok:false` with
+/// `error.code == "unsupported"` so the wall can fall back to resubscribing,
+/// while leaving the live handle intact.
+#[test]
+fn mux_repaint_old_host_maps_to_unsupported() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(busd) = installed_busd() else {
+        eprintln!("skipping: no agent-busd binary (run `cargo build -p agent-busd`)");
+        return;
+    };
+    let dir_a = short_tempdir("mro-a-");
+    let dir_v = short_tempdir("mro-v-");
+    let bus_a = dir_a.path().join("bus");
+    let bus_v = dir_v.path().join("bus");
+    for d in [&bus_a, &bus_v] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let id_a = init_identity(&bus_a, "host-a").unwrap();
+    let id_v = init_identity(&bus_v, "viewer").unwrap();
+    trust_peer(&bus_a, id_v.public_bundle("")).unwrap();
+    let daemon_a = start_daemon(DaemonConfig {
+        dir: bus_a.clone(),
+        host: "host-a".into(),
+        leaf_listen: "127.0.0.1:-1".into(),
+        remote_ops: None,
+        busd_path: Some(busd.clone()),
+    })
+    .unwrap();
+    let url_a = format!("tls://{}", daemon_a.leaf_addr());
+    trust_peer(&bus_v, id_a.public_bundle(&url_a)).unwrap();
+    let daemon_v = start_daemon(DaemonConfig {
+        dir: bus_v.clone(),
+        host: "viewer".into(),
+        leaf_listen: String::new(),
+        remote_ops: None,
+        busd_path: Some(busd),
+    })
+    .unwrap();
+    let conn_a = connect_local(&bus_a, "host-a").unwrap();
+    let conn_v = connect_local(&bus_v, "viewer").unwrap();
+
+    let (send_tx, send_rx) = std::sync::mpsc::channel::<Option<Vec<u8>>>();
+    let repaint_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    struct OldHostRepaintHandler {
+        send_tx: Mutex<std::sync::mpsc::Sender<Option<Vec<u8>>>>,
+        send_rx: Mutex<std::sync::mpsc::Receiver<Option<Vec<u8>>>>,
+        repaint_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl agent_bus::Handler for OldHostRepaintHandler {
+        fn list(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::ListRequest,
+        ) -> anyhow::Result<agent_bus::ListResponse> {
+            anyhow::bail!("unused")
+        }
+        fn status(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::StatusRequest,
+        ) -> anyhow::Result<agent_bus::StatusResponse> {
+            anyhow::bail!("unused")
+        }
+        fn capture(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::CaptureRequest,
+        ) -> anyhow::Result<agent_bus::CaptureResponse> {
+            anyhow::bail!("unused")
+        }
+        fn send(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::SendRequest,
+        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+            anyhow::bail!("unused")
+        }
+        fn respond(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::RespondRequest,
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("unused")
+        }
+        fn deliver(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::RespondRequest,
+        ) -> anyhow::Result<agent_bus::DeliverResponse> {
+            anyhow::bail!("unused")
+        }
+        fn keys(&self, _: &agent_bus::Context, _: agent_bus::KeysRequest) -> anyhow::Result<()> {
+            anyhow::bail!("unused")
+        }
+        fn spawn(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::SpawnRequest,
+        ) -> anyhow::Result<agent_bus::SpawnResponse> {
+            anyhow::bail!("unused")
+        }
+        fn logs(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::LogsRequest,
+        ) -> anyhow::Result<agent_bus::LogsResponse> {
+            anyhow::bail!("unused")
+        }
+        fn resume(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::ResumeRequest,
+        ) -> anyhow::Result<agent_bus::ResumeResponse> {
+            anyhow::bail!("unused")
+        }
+        fn friction(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::FrictionRequest,
+        ) -> anyhow::Result<agent_bus::FrictionResponse> {
+            anyhow::bail!("unused")
+        }
+        fn screen_open(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<agent_bus::ScreenOpened> {
+            Ok(agent_bus::ScreenOpened {
+                stream: "s-old".into(),
+                handle: 1,
+                cols: 80,
+                rows: 24,
+                seq: 1,
+                instance: "inst-old".into(),
+                generation: 1,
+                watched: true,
+            })
+        }
+        fn screen_next(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<agent_bus::ScreenFrames> {
+            match self.send_rx.lock().unwrap().recv() {
+                Ok(Some(frames)) => Ok(agent_bus::ScreenFrames {
+                    frames,
+                    seq: 2,
+                    lagged: false,
+                    closed: false,
+                    generation: 1,
+                }),
+                Ok(None) | Err(_) => Ok(agent_bus::ScreenFrames {
+                    frames: Vec::new(),
+                    seq: 2,
+                    lagged: false,
+                    closed: true,
+                    generation: 1,
+                }),
+            }
+        }
+        fn screen_repaint(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<()> {
+            let n = self.repaint_calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                // Exact error returned by an older serving host's check_screen_request.
+                anyhow::bail!(
+                    "unknown screen action \"repaint\" (want open, next, close, list, view)"
+                );
+            } else {
+                anyhow::bail!("termd refused repaint: unsupported: repaint requires raw mode");
+            }
+        }
+        fn screen_close(
+            &self,
+            _: &agent_bus::Context,
+            _: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<()> {
+            let _ = self.send_tx.lock().unwrap().send(None);
+            Ok(())
+        }
+    }
+
+    let handler = Arc::new(OldHostRepaintHandler {
+        send_tx: Mutex::new(send_tx.clone()),
+        send_rx: Mutex::new(send_rx),
+        repaint_calls: Arc::clone(&repaint_calls),
+    });
+    let mut alive_sub = conn_v.follow_alive(&subject_alive("*")).unwrap();
+    conn_v.flush().unwrap();
+    let rpc = serve_rpc(&conn_a, "host-a", handler, ALL_OPS).unwrap();
+    conn_a.flush().unwrap();
+    let alive = conn_a.declare_alive(&subject_alive("host-a")).unwrap();
+    wait_alive(&mut alive_sub, &subject_alive("host-a"), false);
+
+    send_tx
+        .send(Some(frame::encode_repaint(
+            1,
+            frame::RepaintHead {
+                seq: 1,
+                cols: 80,
+                rows: 24,
+                flags: 0,
+            },
+            b"\x1b[H",
+        )))
+        .unwrap();
+
+    let cfg = write_viewer_config(dir_v.path(), "viewer", "mro-agents");
+    let sock = dir_v.path().join("mro.sock");
+    let mut mux = MuxChild::spawn(&cfg, &sock);
+    let mut c = MuxClient::connect(&sock);
+    c.hello();
+
+    let (h, _, _) = c.subscribe_live("host-a/rs-wall/t1", "watch");
+
+    // 1. Pre-t141 serving host answering "unknown screen action" -> `unsupported`.
+    let req1 = c.send_req(json!({"op": "repaint", "handle": h}));
+    let rep1 = c.expect_reply(req1);
+    assert_eq!(rep1["ok"], false, "{rep1}");
+    assert_eq!(rep1["error"]["code"], "unsupported", "{rep1}");
+
+    // 2. Host/termd answering explicit `unsupported` -> `unsupported`.
+    let req2 = c.send_req(json!({"op": "repaint", "handle": h}));
+    let rep2 = c.expect_reply(req2);
+    assert_eq!(rep2["ok"], false, "{rep2}");
+    assert_eq!(rep2["error"]["code"], "unsupported", "{rep2}");
+
+    assert_eq!(repaint_calls.load(Ordering::SeqCst), 2);
+
+    // Handle remains live after unsupported repaint refusal.
+    send_tx
+        .send(Some(frame::encode_output(1, 2, b"still-live")))
+        .unwrap();
+    c.expect_output_contains(h, "still-live");
+
+    let _ = send_tx.send(None);
     drop(send_tx);
     drop(c);
     assert!(mux.stop().success());

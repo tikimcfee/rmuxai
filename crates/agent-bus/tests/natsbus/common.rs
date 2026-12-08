@@ -849,6 +849,11 @@ impl Handler for FakeRpc {
         Ok(agent_bus::ScreenView { offset, max: 500 })
     }
 
+    fn screen_repaint(&self, _ctx: &Context, req: ScreenRequest) -> anyhow::Result<()> {
+        self.record(RecordedReq::Screen(req));
+        Ok(())
+    }
+
     fn screen_list(
         &self,
         _ctx: &Context,

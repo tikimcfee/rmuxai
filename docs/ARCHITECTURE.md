@@ -2573,7 +2573,7 @@ read the input line's dim text (`capture_styled`).
 | `manage` | `agent_manage::Request` (`sessions`, `history`, `untracked`, `stale_days`, `usage_budget_ms`) → `agent_manage::HostView` | `manage view` | yes |
 | `template` | `TemplateRequest` (`action`: `list`/`start`/`resume`, `template`, `from`) → `TemplateResponse` (`templates`, `agent`) | `template list`/`start`/`resume` | yes |
 | `stage` | `StageRequest` (`action`: `list`/`stage`/`close`, `ns`, `id`, `text`, `cwd`, `from`) → `StageResponse` (`host`, `active_ns`, `displays`, `terminals`, `staged`, `closed`, `reason`, `error`) | `stage [--list\|--close] [--host H]` | yes |
-| `screen` | `ScreenRequest` (`action`: `open` `agent` `history_rows` → `ScreenOpened` (`stream`, `handle`, `cols`, `rows`, `seq`); `next` `stream` `max_bytes` → termd's frames as the payload, `ScreenAttachment` (`stream`, `seq`, `lagged`, `closed`, `generation`, or `error`) as the Zenoh attachment; `close` `stream` → none) | `screen name@host --socket PATH` | yes |
+| `screen` | `ScreenRequest` (`action`: `open` `agent` or `(ns, terminal)` `history_rows` → `ScreenOpened` (`stream`, `handle`, `cols`, `rows`, `seq`, `instance`, `generation`, `watched`); `next` `stream` `max_bytes` → termd's frames as the payload, `ScreenAttachment` (`stream`, `seq`, `lagged`, `closed`, `generation`, or `error`) as the Zenoh attachment; `view` `stream` `delta`/`live` → `ScreenView` (`offset`, `max`); `repaint` `stream` `history_rows` → none; `list` `ns` → `ScreenList`; `close` `stream` → none) | `screen name@host --socket PATH`, `mux.sock` | yes |
 | `input` | `InputRequest` (`action`: `open` `agent` `from` → `InputOpened` (`session`, `handle`, `cols`, `rows`); `send` `session` `seq` `items` (each one of `bytes`: base64, `key`: `InputKey` (`code`, `key`, `mods`, `text`, `action`, `option_as_alt`), `paste` with `allow_unsafe`) → `InputSent` (`seq`, `written` per item applied, `duplicate`, `failed`: `item`, `code`, `message`; `owner`: whether the session owns the terminal now, absent from a host that doesn't say); `take` `session` `cols` `rows` `force`, `resize` `session` `cols` `rows`, `release` `session` → `InputSize` (`cols`, `rows`); `close` `session` → none) | `screen name@host --socket PATH`, a view subscribed as `attach` or `own` | yes |
 | `index` | the index's own JSON, `agent_index::remote::Ask` (`query`, `queries`, `kind`, `project`, `limit`, `corpus`, `lexical`, `rerank`, `caller_project`, `who`, `host`) → `Answer` (`indexed`: false from a host with no index; `result`: the search's answer, each file hit with its `blob`; `projects`: each hit's project's `path`, `root`, `root_path`, `rel`, `branch`, `head`, `synced_at`, `synced_commit`; `left_out`, `cut`, `hint`, `miss`), cut to `MAX_INDEX_REPLY` (512 KB) by hits, never the provenance | `index search` on a host with no index, or `--host` | yes |
 
@@ -2689,7 +2689,7 @@ default, controlled per host by `BusSettings.non_agent_namespaces` /
 `--non-agent-namespaces on|off`; `agents` is always allowed). It reads that
 connection only during a `next`: the first frame waits up to `SCREEN_POLL`
 (20s, polling the termd socket alongside an internal Unix socketpair wake fd so
-`close`, liveliness reaping, and concurrent `view` calls wake immediately), then
+`close`, liveliness reaping, and concurrent `view` / `repaint` calls wake immediately), then
 it takes what is already there, without waiting, up to `max_bytes` (default and
 cap `MAX_SCREEN_BYTES`, 256 KiB; a frame larger than that goes alone; one that
 doesn't fit waits for the next pull). Frames go out whole, as termd sent them
@@ -2698,7 +2698,10 @@ for the subscription's handle. The relay reads each frame's header and, for
 events, `ev`, to report `seq` (where output continues), `lagged` and `closed`;
 it never looks inside the VT. `view` sends termd `Op::View` (`delta` or `live:
 true`) on that stream's subscription (even while a `next` pull is blocked
-waiting, preserving frame order) and returns `{offset, max}`; `list` enumerates
+waiting, preserving frame order) and returns `{offset, max}`; `repaint` sends
+termd `Op::Repaint` (optional `history_rows`, capped at `MAX_HISTORY_ROWS`) on
+that stream's subscription through the same control queue and wake path so the
+fresh `REPAINT` frame arrives in order on `next`; `list` enumerates
 terminals in one namespace or `"*"` (`list_terminals`, respecting
 `non_agent_namespaces`). At most `MAX_SCREEN_STREAMS` (48) streams at once (the
 49th open is refused, saying so); streams opened with a verified caller's
@@ -2740,17 +2743,17 @@ older hosts, and never mixed within one reply) as the
 reply's Zenoh attachment (`Msg::respond_with_attachment`; `Msg::attachment`
 on the asking side). `open` (→ `ScreenOpened`: `{stream, handle, cols, rows, seq, instance,
 generation, watched}`, forwarding termd's `WELCOME` `instance` and
-`generation`), `view` (→ `ScreenView`: `{offset, max}`), `list` (→
-`ScreenList`: `{terminals}`), and `close` answer JSON as every other op. A
+`generation`), `view` (→ `ScreenView`: `{offset, max}`), `repaint` (→ none),
+`list` (→ `ScreenList`: `{terminals}`), and `close` answer JSON as every other op. A
 failure before the op runs (busy, a malformed request, a panic) is an ordinary
 `RPCResponse` error, which `RpcClient::screen_next` reads when a reply has no
 attachment. `screen` is in `CACHE_KEEPING_OPS`, so it leaves the `manage` reply
 cache alone. Its requests count against a budget of their own
 (`MAX_SCREEN_IN_FLIGHT`, 64: a waiting `next` per stream, and room for opens,
-views, lists, and closes), not the shared 32, so screens being watched never
+views, repaints, lists, and closes), not the shared 32, so screens being watched never
 starve `status`, `send`, `fleet` or `manage`; past it they get `busy`. An older
 host that predates generic `(ns, terminal)` ignores unknown JSON fields and
-refuses an empty `agent` cleanly, and refuses unknown `list`/`view` actions.
+refuses an empty `agent` cleanly, and refuses unknown `list`/`view`/`repaint` actions.
 
 **The viewer's socket (single-view mode).** `agent screen` binds `PATH` in a directory that is
 the user's and closed to group and others (`check_socket_dir`; a stale
@@ -3006,8 +3009,13 @@ entry point over the same `serve_mux_with` server function.
     path for older serving hosts answering `watched: false` on `input` `open`.
 - *Per-handle requests:* `unsubscribe`, `INPUT` frames, `key`, `paste`, `mouse`
   (via `InputItem::mouse`), `view` (per-stream scrollback via `screen_view`),
-  plus 1.9 ownership and viewport ops on `attach` handles (queued in strict FIFO
-  order on the handle's `MuxInput` pump):
+  `repaint` (per-handle `Op::Repaint` with optional `history_rows`, forwarded
+  asynchronously via `screen_repaint` on both `watch` and `attach` live handles;
+  replies `{ok: true}` once the serving host accepts it, with the `REPAINT`
+  frame arriving in order on the pull stream; maps older serving hosts' unknown
+  screen action or explicit `unsupported` refusals to `unsupported` so walls can
+  fall back to resubscribing), plus 1.9 ownership and viewport ops on `attach`
+  handles (queued in strict FIFO order on the handle's `MuxInput` pump):
   - `take`: `cols` and `rows` are both optional (both omitted takes at the
     current PTY size; both present must be `1..=4096`; one without the other is
     `bad_request`), `if_vacant` defaults to `false`, `transient` defaults to
