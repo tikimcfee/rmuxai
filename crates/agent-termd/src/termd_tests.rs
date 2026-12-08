@@ -1438,7 +1438,9 @@ fn test_errors_quote_names_as_go_does() {
         ..Default::default()
     })
     .unwrap();
-    let err = c.attach_command("bad\x01id").unwrap_err();
+    let err = c
+        .attach_command("bad\x01id", crate::AttachMode::Durable)
+        .unwrap_err();
     assert_eq!(
         format!("{err:#}"),
         "terminal id \"bad\\x01id\" must be 1 to 64 bytes of [A-Za-z0-9._-]"
@@ -2456,5 +2458,545 @@ fn test_durable_take_clears_legacy_restore_on_1_8_and_1_9() {
                 rel.1
             );
         }
+    }
+}
+
+#[test]
+fn test_build_attach_plan_matrix() {
+    use crate::{AttachMode, AttachPlan, AttachProbe, build_attach_plan};
+    use g3d_wire::OwnerInfo;
+
+    let bin = Path::new("/usr/local/bin/g3d");
+    let full_19_vacant = AttachProbe {
+        daemon_if_vacant: true,
+        owner: None,
+        g3d_restore: true,
+        g3d_if_vacant: true,
+    };
+    let full_19_owned_durable = AttachProbe {
+        daemon_if_vacant: true,
+        owner: Some(Some(OwnerInfo {
+            conn: 7,
+            client: "wall-mac".into(),
+            transient: false,
+        })),
+        g3d_restore: true,
+        g3d_if_vacant: true,
+    };
+    let full_19_owned_transient = AttachProbe {
+        daemon_if_vacant: true,
+        owner: Some(Some(OwnerInfo {
+            conn: 9,
+            client: "phone".into(),
+            transient: true,
+        })),
+        g3d_restore: true,
+        g3d_if_vacant: true,
+    };
+    let full_19_owned_unnamed = AttachProbe {
+        daemon_if_vacant: true,
+        owner: Some(None),
+        g3d_restore: true,
+        g3d_if_vacant: true,
+    };
+    let daemon_18_g3d_19 = AttachProbe {
+        daemon_if_vacant: false,
+        owner: None,
+        g3d_restore: true,
+        g3d_if_vacant: true,
+    };
+    let g3d_partial = AttachProbe {
+        daemon_if_vacant: true,
+        owner: None,
+        g3d_restore: true,
+        g3d_if_vacant: false,
+    };
+    let g3d_old_on_19_owned = AttachProbe {
+        daemon_if_vacant: true,
+        owner: Some(Some(OwnerInfo {
+            conn: 7,
+            client: "wall-mac".into(),
+            transient: false,
+        })),
+        g3d_restore: false,
+        g3d_if_vacant: false,
+    };
+    let g3d_old_on_18 = AttachProbe {
+        daemon_if_vacant: false,
+        owner: None,
+        g3d_restore: false,
+        g3d_if_vacant: false,
+    };
+
+    let want_exec = |tail: &[&str]| {
+        let mut argv = vec!["g3d".to_owned(), "--ns".to_owned(), "agents".to_owned()];
+        argv.extend(tail.iter().map(|s| (*s).to_owned()));
+        argv
+    };
+
+    // Durable ignores probe entirely (even if owned or old g3d).
+    for probe in [&full_19_owned_durable, &g3d_old_on_18] {
+        assert_eq!(
+            build_attach_plan(bin, "agents", "agent-a", AttachMode::Durable, probe),
+            AttachPlan::Exec {
+                bin: "/usr/local/bin/g3d".into(),
+                argv: want_exec(&["attach", "--take", "agent-a"]),
+                note: None,
+            }
+        );
+    }
+
+    // NoTake and Watch ignore probe.
+    assert_eq!(
+        build_attach_plan(
+            bin,
+            "agents",
+            "agent-a",
+            AttachMode::NoTake,
+            &full_19_owned_durable
+        ),
+        AttachPlan::Exec {
+            bin: "/usr/local/bin/g3d".into(),
+            argv: want_exec(&["attach", "agent-a"]),
+            note: None,
+        }
+    );
+    assert_eq!(
+        build_attach_plan(
+            bin,
+            "agents",
+            "agent-a",
+            AttachMode::Watch,
+            &full_19_owned_durable
+        ),
+        AttachPlan::Exec {
+            bin: "/usr/local/bin/g3d".into(),
+            argv: want_exec(&["watch", "agent-a"]),
+            note: None,
+        }
+    );
+
+    // Transient default on 1.9 vacant -> --take --restore --if-vacant.
+    assert_eq!(
+        build_attach_plan(
+            bin,
+            "agents",
+            "agent-a",
+            AttachMode::Transient { force: false },
+            &full_19_vacant
+        ),
+        AttachPlan::Exec {
+            bin: "/usr/local/bin/g3d".into(),
+            argv: want_exec(&["attach", "--take", "--restore", "--if-vacant", "agent-a"]),
+            note: None,
+        }
+    );
+
+    // Transient default on 1.9 owned -> pre-check Owned refusal (durable, transient, unknown).
+    assert_eq!(
+        build_attach_plan(
+            bin,
+            "agents",
+            "agent-a",
+            AttachMode::Transient { force: false },
+            &full_19_owned_durable
+        ),
+        AttachPlan::Owned {
+            owner: Some(OwnerInfo {
+                conn: 7,
+                client: "wall-mac".into(),
+                transient: false,
+            })
+        }
+    );
+    assert_eq!(
+        build_attach_plan(
+            bin,
+            "agents",
+            "agent-a",
+            AttachMode::Transient { force: false },
+            &full_19_owned_transient
+        ),
+        AttachPlan::Owned {
+            owner: Some(OwnerInfo {
+                conn: 9,
+                client: "phone".into(),
+                transient: true,
+            })
+        }
+    );
+    assert_eq!(
+        build_attach_plan(
+            bin,
+            "agents",
+            "agent-a",
+            AttachMode::Transient { force: false },
+            &full_19_owned_unnamed
+        ),
+        AttachPlan::Owned { owner: None }
+    );
+
+    // Transient --force on 1.9 owned -> drops --if-vacant, keeps --restore.
+    assert_eq!(
+        build_attach_plan(
+            bin,
+            "agents",
+            "agent-a",
+            AttachMode::Transient { force: true },
+            &full_19_owned_durable
+        ),
+        AttachPlan::Exec {
+            bin: "/usr/local/bin/g3d".into(),
+            argv: want_exec(&["attach", "--take", "--restore", "agent-a"]),
+            note: None,
+        }
+    );
+
+    // Transient on 1.8 daemon + 1.9 g3d -> --take --restore (no --if-vacant), no note.
+    for force in [false, true] {
+        assert_eq!(
+            build_attach_plan(
+                bin,
+                "agents",
+                "agent-a",
+                AttachMode::Transient { force },
+                &daemon_18_g3d_19
+            ),
+            AttachPlan::Exec {
+                bin: "/usr/local/bin/g3d".into(),
+                argv: want_exec(&["attach", "--take", "--restore", "agent-a"]),
+                note: None,
+            }
+        );
+    }
+
+    // Partial g3d (--restore without --if-vacant) on 1.9 vacant -> --take --restore + note.
+    let AttachPlan::Exec { argv, note, .. } = build_attach_plan(
+        bin,
+        "agents",
+        "agent-a",
+        AttachMode::Transient { force: false },
+        &g3d_partial,
+    ) else {
+        panic!("expected Exec");
+    };
+    assert_eq!(
+        argv,
+        want_exec(&["attach", "--take", "--restore", "agent-a"])
+    );
+    assert!(
+        note.as_deref()
+            .is_some_and(|n| n.contains("predates --if-vacant")),
+        "note = {note:?}"
+    );
+
+    // Pre-1.9 g3d (no --restore) falls back to durable --take with a note, even on 1.9 owned.
+    for (force, probe) in [
+        (false, &g3d_old_on_19_owned),
+        (true, &g3d_old_on_19_owned),
+        (false, &g3d_old_on_18),
+        (true, &g3d_old_on_18),
+    ] {
+        let dirty_bin = Path::new("/opt/\x1bg3d");
+        let AttachPlan::Exec { argv, note, .. } = build_attach_plan(
+            dirty_bin,
+            "agents",
+            "agent-a",
+            AttachMode::Transient { force },
+            probe,
+        ) else {
+            panic!("expected Exec for pre-1.9 g3d");
+        };
+        assert_eq!(argv, want_exec(&["attach", "--take", "agent-a"]));
+        let note = note.expect("expected restore-unavailable note");
+        assert!(note.contains("predates --restore"), "note = {note:?}");
+        assert!(note.contains("will not be restored"), "note = {note:?}");
+        assert!(
+            !note.chars().any(char::is_control),
+            "control chars leaked into note: {note:?}"
+        );
+    }
+
+    // Leading-hyphen session ids get `--` separator; normal ids do not.
+    for (mode, tail) in [
+        (
+            AttachMode::Durable,
+            &["attach", "--take", "--", "-lead"][..],
+        ),
+        (AttachMode::NoTake, &["attach", "--", "-lead"][..]),
+        (AttachMode::Watch, &["watch", "--", "-lead"][..]),
+        (
+            AttachMode::Transient { force: false },
+            &[
+                "attach",
+                "--take",
+                "--restore",
+                "--if-vacant",
+                "--",
+                "-lead",
+            ][..],
+        ),
+    ] {
+        let AttachPlan::Exec { argv, .. } =
+            build_attach_plan(bin, "agents", "-lead", mode, &full_19_vacant)
+        else {
+            panic!("expected Exec for {mode:?}");
+        };
+        assert_eq!(argv, want_exec(tail), "mode={mode:?}");
+    }
+}
+
+#[test]
+fn test_probe_g3d_attach_caps_scripts_and_real_binary() {
+    use crate::probe_g3d_attach_caps;
+
+    let dir = ShortDir::new("gmxt-g3dcap-");
+    let make_script = |name: &str, body: &str| {
+        let p = dir.path().join(name);
+        agent_base::util::write_exec_script(&p, body, 0o755).unwrap();
+        p
+    };
+
+    // Pre-1.9 g3d: rejects --restore and --if-vacant with exit 2.
+    let old = make_script(
+        "g3d-old",
+        "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    --restore|--if-vacant) exit 2;;\n  esac\ndone\nexit 0\n",
+    );
+    assert_eq!(probe_g3d_attach_caps(&old, true), (false, false));
+    assert_eq!(probe_g3d_attach_caps(&old, false), (false, false));
+
+    // Partial g3d: accepts --restore, rejects --if-vacant.
+    let partial = make_script(
+        "g3d-partial",
+        "#!/bin/sh\nfor a in \"$@\"; do\n  case \"$a\" in\n    --if-vacant) exit 2;;\n  esac\ndone\nexit 0\n",
+    );
+    assert_eq!(probe_g3d_attach_caps(&partial, true), (true, false));
+    assert_eq!(probe_g3d_attach_caps(&partial, false), (true, false));
+
+    // 1.9 g3d: accepts both.
+    let new = make_script("g3d-19", "#!/bin/sh\nexit 0\n");
+    assert_eq!(probe_g3d_attach_caps(&new, true), (true, true));
+    assert_eq!(probe_g3d_attach_caps(&new, false), (true, false));
+
+    if let Ok(real) = crate::attach_binary("", "") {
+        assert_eq!(probe_g3d_attach_caps(&real, true), (true, true));
+    }
+}
+
+#[test]
+fn test_attach_command_against_mock_1_8_and_1_9_daemons() {
+    use crate::{AttachMode, AttachPlan};
+    use g3d_wire::frame::{self, ty};
+    use serde_json::{Value, json};
+    use std::io::Write;
+    use std::os::unix::net::UnixListener;
+
+    let mut env = EnvGuard::lock();
+    let dir = ShortDir::new("gmxt-att-");
+    use_private_dir(&mut env, dir.path());
+
+    let fake_g3d = dir.path().join("g3d-19");
+    agent_base::util::write_exec_script(&fake_g3d, "#!/bin/sh\nexit 0\n", 0o755).unwrap();
+    let fake_g3d_str = fake_g3d.to_string_lossy().into_owned();
+
+    // 1. No daemon answering: conservative fallback drops --if-vacant, keeps --take --restore.
+    let client_nod = Client::new(Options {
+        namespace: "nod".into(),
+        attach_bin: fake_g3d_str.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        client_nod
+            .attach_command("agent-w", AttachMode::Transient { force: false })
+            .unwrap(),
+        AttachPlan::Exec {
+            bin: fake_g3d_str.clone(),
+            argv: vec![
+                "g3d".into(),
+                "--ns".into(),
+                "nod".into(),
+                "attach".into(),
+                "--take".into(),
+                "--restore".into(),
+                "agent-w".into(),
+            ],
+            note: None,
+        }
+    );
+
+    // 2. Mock 1.8 daemon: Transient{force:false} reads WELCOME without take_if_vacant,
+    //    doesn't send Op::List, and emits --take --restore (no --if-vacant).
+    let ns18 = "att18";
+    let ln18 = UnixListener::bind(dir.path().join(format!("termd-{ns18}.sock"))).unwrap();
+    let srv18 = std::thread::spawn(move || {
+        let (mut conn, _) = ln18.accept().unwrap();
+        let _ = read_one_frame(&mut conn).unwrap();
+        let w = json!({
+            "proto": [1, 8],
+            "daemon": "g3d-termd/1.8",
+            "engine": "mock",
+            "features": ["raw", "status"],
+            "max_frame": frame::DEFAULT_MAX_FRAME,
+            "instance": "inst-18",
+            "generation": 1
+        });
+        conn.write_all(&frame::encode_json(ty::WELCOME, 0, &w))
+            .unwrap();
+        // Expect immediate close (no Op::List sent to 1.8).
+        assert!(
+            read_one_frame(&mut conn).is_none(),
+            "1.8 should not receive Op::List"
+        );
+    });
+    let client18 = Client::new(Options {
+        namespace: ns18.into(),
+        attach_bin: fake_g3d_str.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        client18
+            .attach_command("agent-w", AttachMode::Transient { force: false })
+            .unwrap(),
+        AttachPlan::Exec {
+            bin: fake_g3d_str.clone(),
+            argv: vec![
+                "g3d".into(),
+                "--ns".into(),
+                ns18.into(),
+                "attach".into(),
+                "--take".into(),
+                "--restore".into(),
+                "agent-w".into(),
+            ],
+            note: None,
+        }
+    );
+    srv18.join().unwrap();
+
+    // 3. Mock 1.9 daemon serving 3 connections:
+    //    (a) owned with owner_meta (dirty client sanitized),
+    //    (b) owned without owner_meta (subscribers.own == 1),
+    //    (c) vacant -> exec --take --restore --if-vacant.
+    let ns19 = "att19";
+    let ln19 = UnixListener::bind(dir.path().join(format!("termd-{ns19}.sock"))).unwrap();
+    let srv19 = std::thread::spawn(move || {
+        let replies = [
+            json!({
+                "id": "agent-w", "handle": 1, "pid": 1, "argv": ["/bin/sh"],
+                "cwd": "/", "cols": 120, "rows": 40, "title": "",
+                "alt": false, "seq": 1, "created_at": 0,
+                "subscribers": {"own": 1, "attach": 0, "watch": 0},
+                "owner": {"conn": 42, "client": "\x07\u{202e}rmuxai-input/laptop-2", "transient": false}
+            }),
+            json!({
+                "id": "agent-w", "handle": 1, "pid": 1, "argv": ["/bin/sh"],
+                "cwd": "/", "cols": 120, "rows": 40, "title": "",
+                "alt": false, "seq": 1, "created_at": 0,
+                "subscribers": {"own": 1, "attach": 0, "watch": 0}
+            }),
+            json!({
+                "id": "agent-w", "handle": 1, "pid": 1, "argv": ["/bin/sh"],
+                "cwd": "/", "cols": 120, "rows": 40, "title": "",
+                "alt": false, "seq": 1, "created_at": 0,
+                "subscribers": {"own": 0, "attach": 1, "watch": 0}
+            }),
+        ];
+        for term in replies {
+            let (mut conn, _) = ln19.accept().unwrap();
+            let _ = read_one_frame(&mut conn).unwrap();
+            let w = json!({
+                "proto": [1, 9],
+                "daemon": "g3d-termd/1.9",
+                "engine": "mock",
+                "features": ["raw", "take_if_vacant", "release", "transient_take", "owner_meta"],
+                "max_frame": frame::DEFAULT_MAX_FRAME,
+                "instance": "inst-19",
+                "generation": 1
+            });
+            conn.write_all(&frame::encode_json(ty::WELCOME, 0, &w))
+                .unwrap();
+            let f = read_one_frame(&mut conn).expect("expected Op::List");
+            let v: Value = serde_json::from_slice(&f.payload).unwrap();
+            assert_eq!(v["op"], "list");
+            let req = v["req"].as_u64().unwrap();
+            conn.write_all(&frame::encode_json(
+                ty::REPLY,
+                0,
+                &json!({"req": req, "ok": true, "terminals": [term]}),
+            ))
+            .unwrap();
+        }
+    });
+    let client19 = Client::new(Options {
+        namespace: ns19.into(),
+        attach_bin: fake_g3d_str.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    // (a) owned with owner_meta (bidi & C0 stripped).
+    assert_eq!(
+        client19
+            .attach_command("agent-w", AttachMode::Transient { force: false })
+            .unwrap(),
+        AttachPlan::Owned {
+            owner: Some(g3d_wire::OwnerInfo {
+                conn: 42,
+                client: "rmuxai-input/laptop-2".into(),
+                transient: false,
+            })
+        }
+    );
+    // (b) owned without owner_meta.
+    assert_eq!(
+        client19
+            .attach_command("agent-w", AttachMode::Transient { force: false })
+            .unwrap(),
+        AttachPlan::Owned { owner: None }
+    );
+    // (c) vacant -> --if-vacant.
+    assert_eq!(
+        client19
+            .attach_command("agent-w", AttachMode::Transient { force: false })
+            .unwrap(),
+        AttachPlan::Exec {
+            bin: fake_g3d_str.clone(),
+            argv: vec![
+                "g3d".into(),
+                "--ns".into(),
+                ns19.into(),
+                "attach".into(),
+                "--take".into(),
+                "--restore".into(),
+                "--if-vacant".into(),
+                "agent-w".into(),
+            ],
+            note: None,
+        }
+    );
+    // Durable, NoTake, Watch, Transient{force:true} must NOT dial the daemon at all
+    // (srv19 only accepted 3 connections and now exits).
+    srv19.join().unwrap();
+    for (mode, tail) in [
+        (AttachMode::Durable, &["attach", "--take", "agent-w"][..]),
+        (AttachMode::NoTake, &["attach", "agent-w"][..]),
+        (AttachMode::Watch, &["watch", "agent-w"][..]),
+        (
+            AttachMode::Transient { force: true },
+            &["attach", "--take", "--restore", "agent-w"][..],
+        ),
+    ] {
+        let mut want = vec!["g3d".into(), "--ns".into(), ns19.into()];
+        want.extend(tail.iter().map(|s| (*s).into()));
+        assert_eq!(
+            client19.attach_command("agent-w", mode).unwrap(),
+            AttachPlan::Exec {
+                bin: fake_g3d_str.clone(),
+                argv: want,
+                note: None,
+            },
+            "mode={mode:?}"
+        );
     }
 }

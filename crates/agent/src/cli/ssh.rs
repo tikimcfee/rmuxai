@@ -221,6 +221,17 @@ pub fn ssh_attach(ctx: &Ctx, r: &AgentRef, verb: &str, extra: &[&str]) -> anyhow
     }
     agent_bus::validate_agent_binary(bin)
         .with_context(|| format!("won't run {}'s agent over ssh", r.host))?;
+    if verb == "attach" && !extra.is_empty() {
+        for flag in extra {
+            if !resp.attach_flags.iter().any(|f| f == flag) {
+                anyhow::bail!(
+                    "{}'s agent predates {flag} on attach: update agent on {} (and restart its bus), or run agent attach {r} without {flag}",
+                    r.host,
+                    r.host
+                );
+            }
+        }
+    }
     let dest = ssh_dest_for(ctx, &r.host);
     let mut words = vec![shell_quote(bin), verb.to_string(), shell_quote(&r.name)];
     words.extend(extra.iter().map(|s| s.to_string()));

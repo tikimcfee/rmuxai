@@ -46,6 +46,10 @@ refuses it. --skip-permissions and
 --trust-workspace are refused for another host's agent, as for agent spawn
 name@host: run agent resume on that host for those.
 
+--attach opens the resumed agent's session in this terminal with durable size
+ownership ("g3d attach --take", unlike "agent attach" on an existing agent,
+which takes a transient lease and restores size on detach).
+
 agent resume name@host --attach runs ssh to that host instead, and its own
 agent resume <name> --attach there, as agent attach name@host does (see
 agent help attach): as you on that host, not through its resume op, and
@@ -64,7 +68,7 @@ Examples:
 
 Flags:
       --all                Resume every agent here that a reboot or stopped g3d-termd ended
-      --attach             Open the agent's session in this terminal once it starts
+      --attach             Open the agent's session in this terminal once it starts (durable size ownership)
       --dry-run            With --all: list what it would resume and skip, and why, changing nothing
   -h, --help               help for resume
       --skip-permissions   Pass --dangerously-skip-permissions to Claude or Agy (use with caution)

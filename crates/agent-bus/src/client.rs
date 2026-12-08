@@ -1140,6 +1140,10 @@ impl RpcClient {
     ) -> anyhow::Result<ListResponse> {
         let mut resp: ListResponse = self.call(ctx, host, OP_LIST, &req)?;
         resp.agent_binary = clean(&resp.agent_binary);
+        resp.attach_flags.truncate(32);
+        for f in &mut resp.attach_flags {
+            *f = clean_single_line(f);
+        }
         for a in &mut resp.agents {
             clean_agent_info(a);
         }

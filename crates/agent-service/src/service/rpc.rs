@@ -680,6 +680,10 @@ impl Handler for RpcHandler {
         let mut resp = ListResponse {
             agents: Vec::with_capacity(agents.len()),
             agent_binary: self.s.cfg.agent_binary.clone(),
+            attach_flags: agent_bus::ATTACH_FLAGS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
             // Only when asked (agent export); unreadable: absent, so a reader
             // takes it as unknown, not none.
             messages: if req.messages {

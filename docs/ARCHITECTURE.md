@@ -92,8 +92,11 @@ wall terminals). `g3d-termd` gives:
 1. **Process isolation.** An agent can crash without taking others down, and
    `kill` terminates the terminal's entire process tree.
 2. **Persistent terminals.** Sessions survive disconnects, and a person can
-   attach (`agent attach <name>`, which `exec`s `g3d --ns <ns> attach --take
-   <session>`, detaching with `Ctrl-\` twice) to watch or steer any agent.
+   attach (`agent attach <name>`, which defaults to a transient lease —
+   `g3d --ns <ns> attach --take --restore --if-vacant <session>` on 1.9 after an
+   owner pre-check, or `--take --restore` on 1.8 — with `--no-take`, `--watch`,
+   and `--force`; `spawn --attach` and `resume --attach` stay durable
+   `--take`; `Ctrl-\` twice detaches) to watch or steer any agent.
 3. **Structured socket I/O.** `agent-termd` (`agent_termd::Ops`) speaks
    `g3d-termd`'s local Unix socket protocol (v1.5) directly over `g3d` and
    `g3d-wire` without spawning a CLI per call: `create_session_in` runs
@@ -3325,13 +3328,18 @@ display or agent never builds the ssh command or guesses a binary's path:
    host's name. It may be a host, `user@host`, an alias or a bracketed
    address, never starting with `-`; `~/.ssh/config` still applies.
 2. **What:** the host's `list` reply names its agent binary
-   (`agent_binary`, `Config::agent_binary`, absolute with symlinks resolved).
-   The caller refuses one that isn't an absolute path of plain characters
+   (`agent_binary`, `Config::agent_binary`, absolute with symlinks resolved)
+   and the attach flags its `agent attach` accepts (`attach_flags`, e.g.
+   `["--no-take", "--watch", "--force"]`). The caller refuses a binary that
+   isn't an absolute path of plain characters
    (`agent_bus::validate_agent_binary`), refuses an agent the reply doesn't
-   list, and says so for a host that predates the field, without running ssh.
-3. **Run:** `ssh -t -- <dest> '<binary>' attach '<name>'` (or `resume
-   '<name>' --attach`): ssh hands the command to a shell there, so both
-   are quoted. It needs a terminal here, and says so without one.
+   list, refuses a requested attach flag absent from `attach_flags`, and says
+   so for a host that predates the field, without running ssh.
+3. **Run:** `ssh -t -- <dest> '<binary>' attach '<name>' [flag]` (or `resume
+   '<name>' --attach`): ssh hands the command to a shell there, so the binary
+   and agent name are quoted. With no attach flag given, nothing is forwarded so
+   older hosts keep their durable default and newer hosts use the transient
+   default. It needs a terminal here, and says so without one.
 4. **Exec:** `exec::exec_into` (`crates/agent/src/cli/exec.rs`) replaces the
    agent process with ssh (`execvp`), so a signal to `agent attach` reaches ssh
    and nothing is orphaned; local attach does the same with `g3d`. The

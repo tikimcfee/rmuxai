@@ -257,7 +257,30 @@ runs, and the cursor). Both come from g3d-termd's cells (its `grid`
 capture, termd protocol 1.7): `--raw`'s codes are written here from them,
 never the program's own escape sequences, and a termd (or another host)
 that predates grid capture gives plain text. To watch an agent without
-taking over its terminal, use `capture`.
+taking over its terminal, use `capture`, `attach --watch`, or `attach --no-take`.
+
+### Attaching to an agent
+
+```bash
+agent attach helper                  # transient lease (--take --restore --if-vacant on 1.9)
+agent attach helper --no-take        # view and type at its current size without resizing
+agent attach helper --watch          # read-only view (Ctrl-C or Ctrl-\ twice stops)
+agent attach helper --force          # take transient lease even if owned (still restores on detach)
+agent attach helper@hub              # ssh -t to hub; forwards --no-take/--watch/--force if supported
+agent spawn helper --backend claude --attach   # durable size ownership (--take)
+```
+
+`attach` defaults on existing agents to a transient lease (`g3d attach --take
+--restore --if-vacant` on `g3d-termd` 1.9; `--take --restore` clean-detach
+fallback on 1.8; durable `--take` with a stderr note against a `g3d` binary
+older than 1.9). On 1.9, default `attach` checks whether another client already
+owns the terminal before `exec` and exits `4` with the owner and a hint for
+`--force` and `--no-take` (`-q` drops the hint); if vacant it `exec`s `g3d`
+with `--if-vacant` so a concurrent take still exits `4`. `--no-take`,
+`--watch`, and `--force` are mutually exclusive. `spawn --attach` and `resume
+--attach` stay durable (`g3d attach --take`). Exit codes match `g3d`: `0` clean
+detach/exit, `1` error, `2` invalid `g3d` args, `3` ownership demotion, `4`
+already owned.
 
 ### Live screen, for a terminal view or wall
 

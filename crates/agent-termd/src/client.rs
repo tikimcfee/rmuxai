@@ -1,5 +1,5 @@
 use crate::chord::{caller_env, caller_env_os, parse_special_key, sanitize_request_env};
-use crate::ops::{Ops, PaneInfo, Session};
+use crate::ops::{AttachMode, AttachPlan, AttachProbe, Ops, PaneInfo, Session};
 use crate::paths::{attach_binary, check_test_server, validate_namespace, validate_terminal_id};
 use crate::wire::{
     WireError, dial_namespace_as, ensure_daemon_as, is_not_running, is_wire_code, request,
@@ -314,6 +314,101 @@ pub fn env_dir_hint(ns: &str, env_dir: &Path, own: &Path) -> Option<String> {
     })
 }
 
+/// Pure decision function for [`Client::attach_command`]: maps `(mode, probe)`
+/// to either an [`AttachPlan::Owned`] refusal (1.9 pre-check saw an owner) or
+/// an [`AttachPlan::Exec`] invocation of `g3d`.
+pub fn build_attach_plan(
+    bin: &Path,
+    ns: &str,
+    session: &str,
+    mode: AttachMode,
+    probe: &AttachProbe,
+) -> AttachPlan {
+    let bin_str = bin.to_string_lossy().into_owned();
+    let mut argv = vec!["g3d".to_owned(), "--ns".to_owned(), ns.to_owned()];
+    let note = match mode {
+        AttachMode::Durable => {
+            argv.push("attach".to_owned());
+            argv.push("--take".to_owned());
+            None
+        }
+        AttachMode::NoTake => {
+            argv.push("attach".to_owned());
+            None
+        }
+        AttachMode::Watch => {
+            argv.push("watch".to_owned());
+            None
+        }
+        AttachMode::Transient { force } => {
+            argv.push("attach".to_owned());
+            argv.push("--take".to_owned());
+            if !probe.g3d_restore {
+                Some(format!(
+                    "g3d ({}) predates --restore (g3d-termd 1.9); attaching with durable --take (previous size and owner will not be restored on detach)",
+                    one_line_path(bin)
+                ))
+            } else if !force && probe.daemon_if_vacant {
+                if let Some(owner) = &probe.owner {
+                    return AttachPlan::Owned {
+                        owner: owner.clone(),
+                    };
+                }
+                argv.push("--restore".to_owned());
+                if probe.g3d_if_vacant {
+                    argv.push("--if-vacant".to_owned());
+                    None
+                } else {
+                    Some(format!(
+                        "g3d ({}) predates --if-vacant; continuing with --take --restore",
+                        one_line_path(bin)
+                    ))
+                }
+            } else {
+                argv.push("--restore".to_owned());
+                None
+            }
+        }
+    };
+    if session.starts_with('-') {
+        argv.push("--".to_owned());
+    }
+    argv.push(session.to_owned());
+    AttachPlan::Exec {
+        bin: bin_str,
+        argv,
+        note,
+    }
+}
+
+/// Probes whether the `g3d` binary at `bin` accepts `attach --take --restore`
+/// (and, when `need_if_vacant` is true, `--if-vacant`) by checking clap's exit
+/// status with `--help` (no help-text parsing, no socket or tty contact).
+pub fn probe_g3d_attach_caps(bin: &Path, need_if_vacant: bool) -> (bool, bool) {
+    if need_if_vacant {
+        if g3d_accepts_args(
+            bin,
+            &["attach", "--take", "--restore", "--if-vacant", "--help"],
+        ) {
+            return (true, true);
+        }
+        let restore = g3d_accepts_args(bin, &["attach", "--take", "--restore", "--help"]);
+        return (restore, false);
+    }
+    let restore = g3d_accepts_args(bin, &["attach", "--take", "--restore", "--help"]);
+    (restore, false)
+}
+
+fn g3d_accepts_args(bin: &Path, args: &[&str]) -> bool {
+    std::process::Command::new(bin)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 impl Client {
     /// Constructs a termd [`Client`] after validating its namespace. The daemon
     /// binary is resolved lazily when a terminal is created so read-only
@@ -415,20 +510,68 @@ impl Client {
         Ok(())
     }
 
-    /// Returns the `g3d` executable and argv to replace this process with when
-    /// attaching a local terminal to `session`.
-    pub fn attach_command(&self, session: &str) -> Result<(String, Vec<String>)> {
+    /// Plans how to attach a local terminal to `session` in `mode`: either the
+    /// `g3d` executable and argv to replace this process with, or a pre-check
+    /// refusal when another client already owns `session` on protocol 1.9.
+    pub fn attach_command(&self, session: &str, mode: AttachMode) -> Result<AttachPlan> {
         validate_terminal_id(session)?;
         let bin = attach_binary(&self.attach_bin, &self.daemon_bin)?;
-        let argv = vec![
-            "g3d".to_owned(),
-            "--ns".to_owned(),
-            self.ns.clone(),
-            "attach".to_owned(),
-            "--take".to_owned(),
-            session.to_owned(),
-        ];
-        Ok((bin.to_string_lossy().into_owned(), argv))
+        let probe = match mode {
+            AttachMode::Durable | AttachMode::NoTake | AttachMode::Watch => AttachProbe::default(),
+            AttachMode::Transient { force } => {
+                let (daemon_if_vacant, owner) = if force {
+                    (false, None)
+                } else {
+                    self.probe_daemon_attach(session)?
+                };
+                let (g3d_restore, g3d_if_vacant) =
+                    probe_g3d_attach_caps(&bin, !force && daemon_if_vacant);
+                AttachProbe {
+                    daemon_if_vacant,
+                    owner,
+                    g3d_restore,
+                    g3d_if_vacant,
+                }
+            }
+        };
+        Ok(build_attach_plan(&bin, &self.ns, session, mode, &probe))
+    }
+
+    /// Single-connection `WELCOME` + `Op::List` probe (no retries/timers) used
+    /// for `AttachMode::Transient { force: false }`: returns whether the daemon
+    /// advertises `take_if_vacant` and, if so, whether another client currently
+    /// owns `session`.
+    fn probe_daemon_attach(
+        &self,
+        session: &str,
+    ) -> Result<(bool, Option<Option<g3d_wire::OwnerInfo>>)> {
+        let mut c = match dial_namespace_as(&self.ns, self.input_only, &self.client) {
+            Ok(c) => c,
+            Err(err) if crate::wire::is_unsafe_socket(&err) => return Err(err),
+            Err(_) => return Ok((false, None)),
+        };
+        let daemon_if_vacant = c.welcome.features.iter().any(|f| f == "take_if_vacant");
+        if !daemon_if_vacant {
+            return Ok((false, None));
+        }
+        let Ok(list) = request::<g3d_wire::ListReply>(&mut c, g3d_wire::Op::List) else {
+            return Ok((true, None));
+        };
+        let owner = list
+            .terminals
+            .into_iter()
+            .find(|t| t.id == session)
+            .and_then(|t| {
+                if let Some(mut o) = t.owner {
+                    o.client = sanitize_client(&o.client);
+                    Some(Some(o))
+                } else if t.subscribers.own > 0 {
+                    Some(None)
+                } else {
+                    None
+                }
+            });
+        Ok((true, owner))
     }
 
     /// Creates a new terminal running the user's shell in the current working
@@ -995,8 +1138,8 @@ impl Ops for Client {
         Client::session_of_pane(self, pane)
     }
 
-    fn attach_command(&self, session: &str) -> Result<(String, Vec<String>)> {
-        Client::attach_command(self, session)
+    fn attach_command(&self, session: &str, mode: AttachMode) -> Result<AttachPlan> {
+        Client::attach_command(self, session, mode)
     }
 
     fn env_dir_without_daemon(&self) -> Option<String> {

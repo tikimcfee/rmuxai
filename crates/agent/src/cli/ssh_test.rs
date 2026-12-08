@@ -173,15 +173,28 @@ fn test_attach_local_execs_g3d() {
     let mut env = TestEnv::setup_cli();
     env.forbid_bus();
     let calls = env.stub_exec();
-    let (bin, argv) = match env.termd_ops().attach_command("rpc-cli-worker") {
-        Ok(c) => c,
+    let (bin, argv) = match env.termd_ops().attach_command(
+        "rpc-cli-worker",
+        agent_termd::AttachMode::Transient { force: false },
+    ) {
+        Ok(agent_termd::AttachPlan::Exec { bin, argv, .. }) => (bin, argv),
+        Ok(other) => panic!("expected Exec for vacant terminal, got {other:?}"),
         Err(e) => {
             eprintln!("skipping: {e:#}");
             return;
         }
     };
     assert_eq!(&argv[..2], ["g3d", "--ns"]);
-    assert_eq!(&argv[3..], ["attach", "--take", "rpc-cli-worker"]);
+    assert_eq!(
+        &argv[3..],
+        [
+            "attach",
+            "--take",
+            "--restore",
+            "--if-vacant",
+            "rpc-cli-worker"
+        ]
+    );
 
     attach::run(&env.ctx, &attach_args("worker")).unwrap_or_else(|e| panic!("{e:#}"));
     assert_eq!(*calls.lock().unwrap(), vec![ExecCall { path: bin, argv }]);
@@ -319,6 +332,435 @@ fn test_gone_attach_error_resumable() {
     assert!(
         !err.contains("()") && err.contains("bot has ended: "),
         "no reason: {err:?}"
+    );
+}
+
+#[test]
+fn test_format_owned_error() {
+    use g3d_wire::OwnerInfo;
+
+    assert_eq!(
+        attach::format_owned_error(
+            "worker",
+            Some(&OwnerInfo {
+                conn: 7,
+                client: "wall-workstation".into(),
+                transient: false,
+            })
+        ),
+        "worker is owned by wall-workstation (durable)"
+    );
+    assert_eq!(
+        attach::format_owned_error(
+            "worker",
+            Some(&OwnerInfo {
+                conn: 8,
+                client: "phone".into(),
+                transient: true,
+            })
+        ),
+        "worker is owned by phone (transient)"
+    );
+    assert_eq!(
+        attach::format_owned_error(
+            "worker",
+            Some(&OwnerInfo {
+                conn: 9,
+                client: "\x07\u{202e}".into(),
+                transient: false,
+            })
+        ),
+        "worker is owned by <unnamed> (durable)"
+    );
+    assert_eq!(
+        attach::format_owned_error("worker", None),
+        "worker is already owned by another client"
+    );
+}
+
+#[test]
+fn test_attach_flags_mutually_exclusive() {
+    let mut env = TestEnv::new();
+    for pair in [
+        &["attach", "worker", "--no-take", "--watch"][..],
+        &["attach", "worker", "--no-take", "--force"][..],
+        &["attach", "worker", "--watch", "--force"][..],
+        &["attach", "worker", "--no-take", "--watch", "--force"][..],
+    ] {
+        let err = super::root::run_words(&mut env.ctx, pair)
+            .expect_err("exclusive flags must be refused");
+        assert!(
+            format!("{err:#}").contains("if any flags in the group [no-take watch force] are set"),
+            "{pair:?}: {err:#}"
+        );
+    }
+}
+
+#[test]
+fn test_attach_session_owned_precheck_and_note_with_mock_ops() {
+    use agent_termd::{AttachMode, AttachPlan, Ops, Session};
+    use g3d_wire::OwnerInfo;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    struct StubAttachTerm {
+        plan: AttachPlan,
+        seen_mode: std::sync::Mutex<Option<AttachMode>>,
+    }
+
+    impl Ops for StubAttachTerm {
+        fn create_session(&self, _: &str, _: &HashMap<String, String>) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn create_session_in(
+            &self,
+            _: &str,
+            _: &str,
+            _: &HashMap<String, String>,
+        ) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn kill_session(&self, _: &str) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn respawn_pane(&self, _: &str) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn session_exists(&self, _: &str) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+        fn list_sessions(&self) -> anyhow::Result<Vec<Session>> {
+            Ok(Vec::new())
+        }
+        fn send_keys(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn paste_text(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn send_special_key(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn capture(&self, _: &str, _: i32) -> anyhow::Result<String> {
+            unreachable!()
+        }
+        fn capture_styled(&self, _: &str, _: i32) -> anyhow::Result<String> {
+            unreachable!()
+        }
+        fn pane_pids(&self) -> anyhow::Result<HashMap<i32, String>> {
+            Ok(HashMap::new())
+        }
+        fn attach_command(&self, _session: &str, mode: AttachMode) -> anyhow::Result<AttachPlan> {
+            *self.seen_mode.lock().unwrap() = Some(mode);
+            Ok(self.plan.clone())
+        }
+    }
+
+    // 1. Owned pre-check: exits 4 with owner details + hint, never execs.
+    let mut env = TestEnv::new();
+    let calls = env.stub_exec();
+    let stub = Arc::new(StubAttachTerm {
+        plan: AttachPlan::Owned {
+            owner: Some(OwnerInfo {
+                conn: 12,
+                client: "rmuxai-input/laptop-2".into(),
+                transient: false,
+            }),
+        },
+        seen_mode: std::sync::Mutex::new(None),
+    });
+    env.ctx.set_termd(Arc::clone(&stub) as Arc<dyn Ops>);
+
+    let err = attach::attach_session(
+        &env.ctx,
+        "worker",
+        "agent-worker",
+        AttachMode::Transient { force: false },
+    )
+    .expect_err("owned must fail with exit 4");
+    assert_eq!(super::exit::exit_code(&err), attach::ATTACH_OWNED_EXIT_CODE);
+    assert_eq!(
+        format!("{err:#}"),
+        "worker is owned by rmuxai-input/laptop-2 (durable)"
+    );
+    let stderr = env.take_err();
+    assert!(
+        stderr.contains("hint: agent attach --force worker")
+            && stderr.contains("agent attach --no-take worker"),
+        "missing --force/--no-take hint: {stderr:?}"
+    );
+    assert!(calls.lock().unwrap().is_empty(), "must not exec when owned");
+    assert_eq!(
+        *stub.seen_mode.lock().unwrap(),
+        Some(AttachMode::Transient { force: false })
+    );
+
+    // 2. Quiet (-q) drops the hint while keeping exit 4 and the error message.
+    env.ctx.globals.quiet = true;
+    env.ctx
+        .hinted
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let err = attach::attach_session(
+        &env.ctx,
+        "worker",
+        "agent-worker",
+        AttachMode::Transient { force: false },
+    )
+    .expect_err("owned must fail with exit 4 under -q");
+    assert_eq!(super::exit::exit_code(&err), 4);
+    assert_eq!(
+        format!("{err:#}"),
+        "worker is owned by rmuxai-input/laptop-2 (durable)"
+    );
+    assert!(env.take_err().is_empty(), "-q must suppress the owned hint");
+
+    // 3. Exec with restore-unavailable note prints notice on stderr and execs.
+    let mut env2 = TestEnv::new();
+    let calls2 = env2.stub_exec();
+    let stub2 = Arc::new(StubAttachTerm {
+        plan: AttachPlan::Exec {
+            bin: "/opt/old/g3d".into(),
+            argv: vec![
+                "g3d".into(),
+                "--ns".into(),
+                "agents".into(),
+                "attach".into(),
+                "--take".into(),
+                "agent-worker".into(),
+            ],
+            note: Some("g3d (/opt/old/g3d) predates --restore".into()),
+        },
+        seen_mode: std::sync::Mutex::new(None),
+    });
+    env2.ctx.set_termd(stub2);
+    attach::attach_session(
+        &env2.ctx,
+        "worker",
+        "agent-worker",
+        AttachMode::Transient { force: false },
+    )
+    .unwrap();
+    assert!(
+        env2.take_err().contains("predates --restore"),
+        "missing pre-1.9 g3d notice"
+    );
+    assert_eq!(
+        *calls2.lock().unwrap(),
+        vec![call(
+            "/opt/old/g3d",
+            &["g3d", "--ns", "agents", "attach", "--take", "agent-worker"]
+        )]
+    );
+}
+
+#[test]
+fn test_attach_local_modes_and_durable_spawn() {
+    crate::require_termd!();
+    let mut env = TestEnv::setup_cli();
+    env.forbid_bus();
+    let calls = env.stub_exec();
+    let ns = env.termd_ops().namespace().to_owned();
+
+    // --no-take, --watch, --force on existing agent.
+    for (flag, tail) in [
+        ("--no-take", &["attach", "rpc-cli-worker"][..]),
+        ("--watch", &["watch", "rpc-cli-worker"][..]),
+        (
+            "--force",
+            &["attach", "--take", "--restore", "rpc-cli-worker"][..],
+        ),
+    ] {
+        calls.lock().unwrap().clear();
+        let args: attach::Args = parse_args("attach", &["worker", flag]);
+        attach::run(&env.ctx, &args).unwrap_or_else(|e| panic!("{flag}: {e:#}"));
+        let c = calls.lock().unwrap();
+        assert_eq!(c.len(), 1, "{flag}: {c:?}");
+        assert_eq!(&c[0].argv[..3], ["g3d", "--ns", ns.as_str()], "{flag}");
+        assert_eq!(&c[0].argv[3..], tail, "{flag}");
+    }
+
+    // spawn --attach stays Durable (plain --take, no --restore or --if-vacant).
+    calls.lock().unwrap().clear();
+    super::root::run_words(
+        &mut env.ctx,
+        &["spawn", "durable-w", "--backend", "shell", "--attach"],
+    )
+    .unwrap_or_else(|e| panic!("spawn --attach: {e:#}"));
+    {
+        let c = calls.lock().unwrap();
+        assert_eq!(c.len(), 1, "spawn --attach: {c:?}");
+        assert_eq!(
+            &c[0].argv[3..],
+            ["attach", "--take", "rpc-cli-durable-w"],
+            "spawn --attach must stay durable"
+        );
+    }
+
+    // Durable attach_session directly (used by resume --attach too).
+    calls.lock().unwrap().clear();
+    attach::attach_session(
+        &env.ctx,
+        "worker",
+        "rpc-cli-worker",
+        agent_termd::AttachMode::Durable,
+    )
+    .unwrap();
+    {
+        let c = calls.lock().unwrap();
+        assert_eq!(c.len(), 1);
+        assert_eq!(&c[0].argv[3..], ["attach", "--take", "rpc-cli-worker"]);
+    }
+}
+
+#[test]
+fn test_attach_remote_flag_forwarding_and_legacy_refusal() {
+    use agent_bus::{AgentInfo, Context, Handler, ListRequest, ListResponse, OP_LIST};
+    use std::sync::Arc;
+
+    struct LegacyAttachHost;
+
+    impl Handler for LegacyAttachHost {
+        fn list(&self, _ctx: &Context, _req: ListRequest) -> anyhow::Result<ListResponse> {
+            Ok(ListResponse {
+                agents: vec![AgentInfo {
+                    name: "worker".into(),
+                    session: "agent-worker".into(),
+                    backend: "claude".into(),
+                    status: "idle".into(),
+                    attached: Some(true),
+                    ..Default::default()
+                }],
+                agent_binary: "/opt/legacy/agent".into(),
+                attach_flags: Vec::new(),
+                ..Default::default()
+            })
+        }
+        fn status(
+            &self,
+            _: &Context,
+            _: agent_bus::StatusRequest,
+        ) -> anyhow::Result<agent_bus::StatusResponse> {
+            anyhow::bail!("unused")
+        }
+        fn capture(
+            &self,
+            _: &Context,
+            _: agent_bus::CaptureRequest,
+        ) -> anyhow::Result<agent_bus::CaptureResponse> {
+            anyhow::bail!("unused")
+        }
+        fn send(
+            &self,
+            _: &Context,
+            _: agent_bus::SendRequest,
+        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+            anyhow::bail!("unused")
+        }
+        fn respond(&self, _: &Context, _: agent_bus::RespondRequest) -> anyhow::Result<()> {
+            anyhow::bail!("unused")
+        }
+        fn deliver(
+            &self,
+            _: &Context,
+            _: agent_bus::RespondRequest,
+        ) -> anyhow::Result<agent_bus::DeliverResponse> {
+            anyhow::bail!("unused")
+        }
+        fn keys(&self, _: &Context, _: agent_bus::KeysRequest) -> anyhow::Result<()> {
+            anyhow::bail!("unused")
+        }
+        fn spawn(
+            &self,
+            _: &Context,
+            _: agent_bus::SpawnRequest,
+        ) -> anyhow::Result<agent_bus::SpawnResponse> {
+            anyhow::bail!("unused")
+        }
+        fn friction(
+            &self,
+            _: &Context,
+            _: agent_bus::FrictionRequest,
+        ) -> anyhow::Result<agent_bus::FrictionResponse> {
+            anyhow::bail!("unused")
+        }
+        fn logs(
+            &self,
+            _: &Context,
+            _: agent_bus::LogsRequest,
+        ) -> anyhow::Result<agent_bus::LogsResponse> {
+            anyhow::bail!("unused")
+        }
+        fn resume(
+            &self,
+            _: &Context,
+            _: agent_bus::ResumeRequest,
+        ) -> anyhow::Result<agent_bus::ResumeResponse> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    crate::require_termd!();
+    let mut env = TestEnv::setup_cli();
+    if !serve_h1_with_binary(&mut env, "/home/user/.local/bin/agent") {
+        eprintln!("skipping: no agent-busd");
+        return;
+    }
+    let calls = env.stub_exec();
+
+    // Modern host h1 advertises attach_flags: every flag forwards over ssh.
+    for flag in ["--no-take", "--watch", "--force"] {
+        calls.lock().unwrap().clear();
+        let args: attach::Args = parse_args("attach", &["worker@h1", flag]);
+        attach::run(&env.ctx, &args).unwrap_or_else(|e| panic!("{flag}: {e:#}"));
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![call(
+                "/usr/bin/ssh",
+                &[
+                    "ssh",
+                    "-t",
+                    "--",
+                    "h1",
+                    &format!("'/home/user/.local/bin/agent' attach 'worker' {flag}"),
+                ]
+            )]
+        );
+    }
+
+    // Legacy host h2 has agent_binary but empty attach_flags:
+    // - bare `agent attach worker@h2` succeeds and forwards nothing;
+    // - any new flag is refused before ssh with a clear predates error.
+    env.serve_handler("h2", Arc::new(LegacyAttachHost), &[OP_LIST])
+        .expect("serve legacy h2");
+    calls.lock().unwrap().clear();
+    attach::run(&env.ctx, &attach_args("worker@h2")).unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![call(
+            "/usr/bin/ssh",
+            &[
+                "ssh",
+                "-t",
+                "--",
+                "h2",
+                "'/opt/legacy/agent' attach 'worker'"
+            ]
+        )]
+    );
+
+    calls.lock().unwrap().clear();
+    for flag in ["--no-take", "--watch", "--force"] {
+        let args: attach::Args = parse_args("attach", &["worker@h2", flag]);
+        let err = attach::run(&env.ctx, &args).expect_err("legacy host must refuse new flag");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains(&format!("h2's agent predates {flag} on attach")),
+            "{flag}: {text}"
+        );
+    }
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "must not exec ssh when remote host predates flag"
     );
 }
 

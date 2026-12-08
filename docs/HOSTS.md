@@ -138,6 +138,7 @@ untouched).
 
 ```bash
 agent attach helper@hub              # ssh -t hub '<hub's agent binary>' attach 'helper'
+agent attach helper@hub --no-take    # forwards --no-take (also --watch, --force) when hub's agent supports it
 agent resume helper@hub --attach     # ssh -t hub '<...>' resume 'helper' --attach
 agent bus ssh hub me@hub.lan         # where ssh goes for hub (default: the host's name)
 ```

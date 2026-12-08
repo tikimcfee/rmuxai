@@ -404,10 +404,16 @@ fn test_respawn_preserves_env_and_attach_command() {
     c.send_special_key(&sess.name, "Enter").unwrap();
     wait_line(&c, &sess.name, "AFTER=[respawn-agent:preserved-42]");
 
-    // attach_command builds g3d --ns <ns> attach --take <session>.
+    // attach_command(Durable) builds g3d --ns <ns> attach --take <session>.
     if attach_binary("", "").is_ok() {
-        let (bin, argv) = c.attach_command(&sess.name).unwrap();
+        let plan = c
+            .attach_command(&sess.name, agent_termd::AttachMode::Durable)
+            .unwrap();
+        let agent_termd::AttachPlan::Exec { bin, argv, note } = plan else {
+            panic!("expected Exec for Durable, got {plan:?}");
+        };
         assert!(!bin.is_empty());
+        assert!(note.is_none());
         assert_eq!(
             argv,
             vec![

@@ -19,6 +19,51 @@ pub struct PaneInfo {
     pub cwd: String,
 }
 
+/// How `agent attach` (or `spawn`/`resume --attach`) opens a local terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttachMode {
+    /// Durable ownership (`g3d attach --take`): `spawn --attach` and `resume --attach`.
+    Durable,
+    /// Transient lease (`g3d attach --take --restore [--if-vacant]`): default `agent attach`.
+    /// `force: true` omits `--if-vacant` and skips the owner pre-check.
+    Transient { force: bool },
+    /// Attached writer without taking ownership (`g3d attach`): `agent attach --no-take`.
+    NoTake,
+    /// Read-only viewer (`g3d watch`): `agent attach --watch`.
+    Watch,
+}
+
+/// Daemon capabilities, observed owner, and `g3d` binary capabilities used
+/// when planning an [`AttachMode::Transient`] attach.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AttachProbe {
+    /// Running daemon advertises `"take_if_vacant"` in `WELCOME.features` (protocol 1.9).
+    pub daemon_if_vacant: bool,
+    /// Observed terminal owner on a 1.9 daemon before exec: `None` when vacant
+    /// (or unprobed), `Some(Some(info))` when owned with `owner_meta`,
+    /// `Some(None)` when owned without `owner_meta`.
+    pub owner: Option<Option<g3d_wire::OwnerInfo>>,
+    /// Local `g3d` binary accepts `attach --take --restore`.
+    pub g3d_restore: bool,
+    /// Local `g3d` binary accepts `attach --take --if-vacant`.
+    pub g3d_if_vacant: bool,
+}
+
+/// Result of planning a local terminal attach ([`Ops::attach_command`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttachPlan {
+    /// Replace this process with `bin` and `argv` (`exec_into`).
+    Exec {
+        bin: String,
+        argv: Vec<String>,
+        /// Optional stderr notice (e.g., when an older `g3d` binary lacks `--restore`).
+        note: Option<String>,
+    },
+    /// Refused before exec because the 1.9 pre-check saw another client owning
+    /// the terminal.
+    Owned { owner: Option<g3d_wire::OwnerInfo> },
+}
+
 /// Defines the terminal multiplexer operations rmuxai uses.
 pub trait Ops: Send + Sync {
     /// Creates a new terminal running the user's shell in the caller's working
@@ -120,9 +165,10 @@ pub trait Ops: Send + Sync {
         Ok(String::new())
     }
 
-    /// Returns the `g3d` executable and argv to replace this process with when
-    /// attaching a local terminal to `session`.
-    fn attach_command(&self, _session: &str) -> Result<(String, Vec<String>)> {
+    /// Plans how to attach a local terminal to `session` in `mode`: either the
+    /// `g3d` executable and argv to replace this process with, or a pre-check
+    /// refusal when another client already owns `session`.
+    fn attach_command(&self, _session: &str, _mode: AttachMode) -> Result<AttachPlan> {
         bail!("multiplexer does not support interactive attach")
     }
 
@@ -230,8 +276,8 @@ impl<T: Ops + ?Sized> Ops for &T {
         (**self).session_of_pane(pane)
     }
 
-    fn attach_command(&self, session: &str) -> Result<(String, Vec<String>)> {
-        (**self).attach_command(session)
+    fn attach_command(&self, session: &str, mode: AttachMode) -> Result<AttachPlan> {
+        (**self).attach_command(session, mode)
     }
 
     fn env_dir_without_daemon(&self) -> Option<String> {
@@ -325,8 +371,8 @@ impl<T: Ops + ?Sized> Ops for Box<T> {
         (**self).session_of_pane(pane)
     }
 
-    fn attach_command(&self, session: &str) -> Result<(String, Vec<String>)> {
-        (**self).attach_command(session)
+    fn attach_command(&self, session: &str, mode: AttachMode) -> Result<AttachPlan> {
+        (**self).attach_command(session, mode)
     }
 
     fn env_dir_without_daemon(&self) -> Option<String> {
@@ -420,8 +466,8 @@ impl<T: Ops + ?Sized> Ops for Arc<T> {
         (**self).session_of_pane(pane)
     }
 
-    fn attach_command(&self, session: &str) -> Result<(String, Vec<String>)> {
-        (**self).attach_command(session)
+    fn attach_command(&self, session: &str, mode: AttachMode) -> Result<AttachPlan> {
+        (**self).attach_command(session, mode)
     }
 
     fn env_dir_without_daemon(&self) -> Option<String> {

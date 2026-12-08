@@ -457,6 +457,10 @@ pub struct ListRequest {
     pub messages: bool,
 }
 
+/// Flags this host's `agent attach` accepts when forwarded over ssh
+/// ([`ListResponse::attach_flags`]).
+pub const ATTACH_FLAGS: &[&str] = &["--no-take", "--watch", "--force"];
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListResponse {
     #[serde(default, deserialize_with = "null_default")]
@@ -467,6 +471,14 @@ pub struct ListResponse {
         skip_serializing_if = "String::is_empty"
     )]
     pub agent_binary: String,
+    /// Flags this host's `agent attach` accepts (e.g. `["--no-take", "--watch",
+    /// "--force"]`); empty from a host whose `agent` predates them.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub attach_flags: Vec<String>,
     /// The host's newest message lines ([`MESSAGE_LINES_KEPT`]), oldest
     /// first, when the request asked for them; `None` otherwise, and from a
     /// host that predates them (unknown).

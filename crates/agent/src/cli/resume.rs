@@ -68,6 +68,10 @@ refuses it. --skip-permissions and
 --trust-workspace are refused for another host's agent, as for agent spawn
 name@host: run agent resume on that host for those.
 
+--attach opens the resumed agent's session in this terminal with durable size
+ownership ("g3d attach --take", unlike "agent attach" on an existing agent,
+which takes a transient lease and restores size on detach).
+
 agent resume name@host --attach runs ssh to that host instead, and its own
 agent resume <name> --attach there, as agent attach name@host does (see
 agent help attach): as you on that host, not through its resume op, and
@@ -90,7 +94,10 @@ pub struct Args {
         help = "Resume every agent here that a reboot or stopped g3d-termd ended",
     )]
     pub all: bool,
-    #[arg(long = "attach", help = "Open the agent's session in this terminal once it starts")]
+    #[arg(
+        long = "attach",
+        help = "Open the agent's session in this terminal once it starts (durable size ownership)"
+    )]
     pub attach: bool,
     #[arg(
         long = "dry-run",
@@ -177,7 +184,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     )?;
     print_resumed(ctx, &r.name, &resp)?;
     if args.attach {
-        return attach_session(ctx, &resp.session);
+        return attach_session(ctx, &r.name, &resp.session, agent_termd::AttachMode::Durable);
     }
     Ok(())
 }

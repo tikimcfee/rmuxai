@@ -107,3 +107,29 @@ fn test_natstest_round_trip() {
     sub.next_msg(Duration::from_secs(2))
         .expect("event not received");
 }
+
+#[test]
+fn test_list_response_attach_flags_serde() {
+    use agent_bus::{ATTACH_FLAGS, ListResponse};
+
+    // Empty attach_flags is omitted on the wire for backwards compatibility.
+    let empty = ListResponse::default();
+    let json = serde_json::to_string(&empty).unwrap();
+    assert!(!json.contains("attach_flags"), "{json}");
+
+    // Older hosts omitting attach_flags (or sending null) deserialize to empty.
+    let from_old: ListResponse = serde_json::from_str(r#"{"agents":[]}"#).unwrap();
+    assert!(from_old.attach_flags.is_empty());
+    let from_null: ListResponse =
+        serde_json::from_str(r#"{"agents":[],"attach_flags":null}"#).unwrap();
+    assert!(from_null.attach_flags.is_empty());
+
+    // Modern hosts round-trip ATTACH_FLAGS cleanly.
+    let modern = ListResponse {
+        attach_flags: ATTACH_FLAGS.iter().map(|s| (*s).to_string()).collect(),
+        ..Default::default()
+    };
+    let wire = serde_json::to_string(&modern).unwrap();
+    let back: ListResponse = serde_json::from_str(&wire).unwrap();
+    assert_eq!(back.attach_flags, modern.attach_flags);
+}

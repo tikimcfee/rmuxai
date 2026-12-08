@@ -20,14 +20,14 @@ mod termd_tests;
 pub use chord::{KeyEvent, caller_env, caller_env_os, parse_special_key};
 pub use client::{
     Client, DEFAULT_NAMESPACE, DaemonStatus, OWN_DIR_TEST_ENV, Options, StatusDoc,
-    SubscriberStatus, TEST_SERVER_ENV, TerminalStatus, env_dir_hint, new_client,
-    resolve_terminal_cwd, walk_dirs, walk_pane_pids, walk_pane_pids_in,
+    SubscriberStatus, TEST_SERVER_ENV, TerminalStatus, build_attach_plan, env_dir_hint, new_client,
+    probe_g3d_attach_caps, resolve_terminal_cwd, walk_dirs, walk_pane_pids, walk_pane_pids_in,
 };
 pub use follow::{
     FEATURE_TERMINALS_FOLLOW, FollowStart, FollowStopper, SetChange, TerminalsFollow,
     follow_terminals, follow_terminals_with, is_follow_restart,
 };
-pub use ops::{Ops, PaneInfo, Session, ops_as};
+pub use ops::{AttachMode, AttachPlan, AttachProbe, Ops, PaneInfo, Session, ops_as};
 pub use paths::{
     attach_binary, check_test_server, daemon_binary, is_cargo_test_exe, is_test_binary, log_path,
     socket_dir, socket_path, validate_namespace, validate_terminal_id,

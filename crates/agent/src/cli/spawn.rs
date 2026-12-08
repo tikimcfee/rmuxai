@@ -130,7 +130,9 @@ be picked, the refusal lists each entry's availability (as agent roster
 list shows it) and how to add one.
 
 --attach opens the new agent's session in this terminal once it
-starts, as agent attach does (Ctrl-\ twice detaches; the agent keeps running).
+starts with durable size ownership ("g3d attach --take", unlike "agent attach"
+on an existing agent, which takes a transient lease and restores size on
+detach; Ctrl-\ twice detaches and the agent keeps running).
 
 --cwd starts the agent in that directory instead of the one spawn runs
 from (a relative task file is then taken from spawn's directory).
@@ -192,7 +194,10 @@ snippet from agent brief."#,
 /// The flags and arguments of `agent spawn`.
 #[derive(clap::Args, Debug, Clone)]
 pub struct Args {
-    #[arg(long = "attach", help = "Open the agent's session in this terminal once it starts")]
+    #[arg(
+        long = "attach",
+        help = "Open the agent's session in this terminal once it starts (durable size ownership)"
+    )]
     pub attach: bool,
     #[arg(
         long = "brief",
@@ -535,7 +540,7 @@ fn spawn_as(ctx: &Ctx, args: &Args, backend: &str) -> anyhow::Result<()> {
     }
     ctx.write_out(&out)?;
     if args.attach {
-        return attach_session(ctx, &agent.session_name);
+        return attach_session(ctx, &name, &agent.session_name, agent_termd::AttachMode::Durable);
     }
     Ok(())
 }
