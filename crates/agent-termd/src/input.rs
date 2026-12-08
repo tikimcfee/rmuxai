@@ -1431,6 +1431,7 @@ impl Session {
                 if_vacant: opts.if_vacant.then_some(true),
                 transient: opts.transient.then_some(true),
                 lease: opts.lease,
+                recall: None,
             });
             return match self.request::<g3d_wire::TakeReply>(op) {
                 Ok(reply) => {
@@ -1743,6 +1744,7 @@ fn take_op_18(handle: u32, cols: Option<u16>, rows: Option<u16>) -> g3d_wire::Ta
         if_vacant: None,
         transient: None,
         lease: None,
+        recall: None,
     }
 }
 
