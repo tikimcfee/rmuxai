@@ -965,6 +965,13 @@ mod tests {
             serde_json::from_str::<TaskReply>(&serde_json::to_string(&rpc_reply).unwrap()).unwrap(),
             rpc_reply
         );
+
+        // Serde defaults for TaskItem and TaskRecordCheckRequest.
+        let min_item: TaskItem = serde_json::from_str("{}").unwrap();
+        assert_eq!(min_item.priority, TASK_DEFAULT_PRIORITY);
+        assert_eq!(min_item.version, 1);
+        let min_check: TaskRecordCheckRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(min_check.local_changes, -1);
     }
 
     #[test]
@@ -984,8 +991,7 @@ mod tests {
             assert_eq!(reply.decode_content().unwrap(), raw);
         }
         for bad in [
-            "abc", "ab=c", "====", "a!bc", "AQ==", /* trailing bits? valid: 0x01 */
-            "AB==",
+            "abc", "ab=c", "====", "a!bc", "AQ==", "AB==", "AAB=", "AA==AAAA",
         ] {
             let reply = TaskCheckScriptReply {
                 content_base64: bad.into(),

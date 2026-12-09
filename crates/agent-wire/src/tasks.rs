@@ -1681,8 +1681,7 @@ fn b64_encode(input: &[u8]) -> String {
             out.push(b'=');
         }
     }
-    // SAFETY: every byte pushed is ASCII from `B64_ALPHABET` or `b'='`.
-    unsafe { String::from_utf8_unchecked(out) }
+    String::from_utf8(out).expect("base64 output is ASCII")
 }
 
 fn b64_val(b: u8) -> Option<u8> {

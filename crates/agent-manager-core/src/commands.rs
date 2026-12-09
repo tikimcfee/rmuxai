@@ -3,13 +3,13 @@
 
 use std::fmt;
 
-use agent_manage::{AgentRow, SessionState, View};
+use agent_manage::{AgentRow, SessionState, View, validate_stage_text};
 use agent_wire::{
-    CleanupRequest, ControlOp, DecisionAnswerRequest, LogsRequest, OP_CLEANUP, OP_LOGS, OP_RESPOND,
-    OP_RESUME, OP_REVIVE, OP_STAGE, OP_TASKS, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS,
-    RESPONSE_DELIVER, RESPONSE_DENY, RespondRequest, ResumeRequest, ReviveRequest, STAGE_STAGE,
-    StageRequest, TaskAction, TaskBlockRequest, TaskClaimRequest, TaskDoneRequest, TaskRequest,
-    TaskState, TaskUpdateRequest,
+    CleanupRequest, ControlOp, LogsRequest, OP_CLEANUP, OP_LOGS, OP_RESPOND, OP_RESUME, OP_REVIVE,
+    OP_STAGE, OP_TASKS, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS, RESPONSE_DELIVER, RESPONSE_DENY,
+    RespondRequest, ResumeRequest, ReviveRequest, STAGE_STAGE, StageRequest, TaskAction,
+    TaskBlockRequest, TaskClaimRequest, TaskDoneRequest, TaskRequest, TaskState, TaskUpdateRequest,
+    validate_host,
 };
 
 use crate::decisions;
@@ -86,10 +86,19 @@ impl fmt::Display for ActionRpcError {
 
 impl std::error::Error for ActionRpcError {}
 
-fn host_target(host: &Option<String>) -> RpcTarget {
+fn host_target(host: &Option<String>) -> Result<RpcTarget, ActionRpcError> {
     match host.as_deref() {
-        Some(h) if !h.is_empty() => RpcTarget::Host(h.to_string()),
-        _ => RpcTarget::Local,
+        Some(h) if !h.is_empty() => {
+            if h.eq_ignore_ascii_case("all") || h.eq_ignore_ascii_case("tasks") {
+                return Err(ActionRpcError::InvalidField(format!(
+                    "reserved control.sock target host {h:?}"
+                )));
+            }
+            validate_host(h)
+                .map_err(|e| ActionRpcError::InvalidField(format!("invalid host {h:?}: {e}")))?;
+            Ok(RpcTarget::Host(h.to_string()))
+        }
+        _ => Ok(RpcTarget::Local),
     }
 }
 
@@ -321,7 +330,7 @@ impl Action {
             ],
             Action::DecideAnswer { id, option, text } => {
                 let mut args = vec!["decide".to_string(), "answer".to_string()];
-                if let Some(opt) = option {
+                if let Some(opt) = option.as_deref().filter(|o| !o.is_empty()) {
                     args.push(format!("--option={opt}"));
                 }
                 args.push("--".to_string());
@@ -351,13 +360,16 @@ impl Action {
     /// Maps this action to its typed bus RPC call `(op, target, payload)` so callers
     /// on `control.sock` never hand-build JSON payloads.
     ///
-    /// Works without the `cli-runner` feature. Local-only manage/friction ops not yet
-    /// wired return [`ActionRpcError::UnsupportedOp`].
+    /// Works without the `cli-runner` feature. [`Action::DecideAnswer`] returns
+    /// [`ActionRpcError::UnsupportedOp`] directing callers to [`Action::StageDecideAnswer`]
+    /// because direct decision answers require a person proof that `control.sock`
+    /// cannot supply. Local-only manage/friction ops not yet wired also return
+    /// [`ActionRpcError::UnsupportedOp`].
     pub fn to_rpc(&self) -> Result<ActionRpc, ActionRpcError> {
         match self {
             Action::Resume { host, agent } => Ok(ActionRpc {
                 op: OP_RESUME,
-                target: host_target(host),
+                target: host_target(host)?,
                 payload: encode_payload(
                     OP_RESUME,
                     &ResumeRequest {
@@ -399,7 +411,7 @@ impl Action {
                 })?;
                 Ok(ActionRpc {
                     op: OP_LOGS,
-                    target: host_target(host),
+                    target: host_target(host)?,
                     payload: encode_payload(
                         OP_LOGS,
                         &LogsRequest {
@@ -424,16 +436,21 @@ impl Action {
                         "invalid respond response {response:?}: expected approve, approve_always, deny or deliver"
                     )));
                 }
+                let wire_expect_tool = if response == RESPONSE_DELIVER {
+                    String::new()
+                } else {
+                    expect_tool.clone().unwrap_or_default()
+                };
                 Ok(ActionRpc {
                     op: OP_RESPOND,
-                    target: host_target(host),
+                    target: host_target(host)?,
                     payload: encode_payload(
                         OP_RESPOND,
                         &RespondRequest {
                             agent: agent.clone(),
                             response: response.clone(),
                             force: false,
-                            expect_tool: expect_tool.clone().unwrap_or_default(),
+                            expect_tool: wire_expect_tool,
                         },
                     )?,
                 })
@@ -537,17 +554,9 @@ impl Action {
                     })),
                 )?,
             }),
-            Action::DecideAnswer { id, option, text } => Ok(ActionRpc {
-                op: OP_TASKS,
-                target: RpcTarget::Tasks,
-                payload: encode_payload(
-                    OP_TASKS,
-                    &TaskRequest::new(TaskAction::DecideAnswer(DecisionAnswerRequest {
-                        id: id.clone(),
-                        answer_verbatim: text.clone(),
-                        chosen_option: option.clone().unwrap_or_default(),
-                    })),
-                )?,
+            Action::DecideAnswer { .. } => Err(ActionRpcError::UnsupportedOp {
+                action: "decide_answer",
+                reason: "direct decision answers require a person proof that control.sock cannot supply; use Action::StageDecideAnswer".to_string(),
             }),
             Action::StageDecideAnswer { id, option, text } => {
                 let inner_line = command_line(
@@ -558,6 +567,8 @@ impl Action {
                     }
                     .to_args(),
                 );
+                validate_stage_text(&inner_line)
+                    .map_err(|e| ActionRpcError::InvalidField(format!("{e:#}")))?;
                 Ok(ActionRpc {
                     op: OP_STAGE,
                     target: RpcTarget::Local,
@@ -2361,11 +2372,11 @@ mod tests {
     #[test]
     fn action_to_rpc_covers_every_variant_and_round_trips() {
         use agent_wire::{
-            CleanupRequest, ControlRequest, DecisionAnswerRequest, LogsRequest, OP_CLEANUP,
-            OP_LOGS, OP_RESPOND, OP_RESUME, OP_REVIVE, OP_STAGE, OP_TASKS, RESPONSE_APPROVE,
-            RESPONSE_APPROVE_ALWAYS, RESPONSE_DELIVER, RESPONSE_DENY, RespondRequest,
-            ResumeRequest, ReviveRequest, STAGE_STAGE, StageRequest, TaskAction, TaskBlockRequest,
-            TaskClaimRequest, TaskDoneRequest, TaskRequest, TaskState, TaskUpdateRequest,
+            CleanupRequest, ControlRequest, LogsRequest, OP_CLEANUP, OP_LOGS, OP_RESPOND,
+            OP_RESUME, OP_REVIVE, OP_STAGE, OP_TASKS, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS,
+            RESPONSE_DELIVER, RESPONSE_DENY, RespondRequest, ResumeRequest, ReviveRequest,
+            STAGE_STAGE, StageRequest, TaskAction, TaskBlockRequest, TaskClaimRequest,
+            TaskDoneRequest, TaskRequest, TaskState, TaskUpdateRequest,
         };
 
         let samples = vec![
@@ -2672,21 +2683,19 @@ mod tests {
                         }))
                     );
                 }
-                Action::DecideAnswer { id, option, text } => {
-                    let rpc = action.to_rpc().unwrap();
-                    assert_eq!(rpc.op, OP_TASKS);
-                    assert_eq!(rpc.target, RpcTarget::Tasks);
-                    let decoded: TaskRequest = serde_json::from_value(rpc.payload).unwrap();
-                    assert_eq!(decoded.proof, None, "must never fabricate decision proof");
-                    assert_eq!(
-                        decoded,
-                        TaskRequest::new(TaskAction::DecideAnswer(DecisionAnswerRequest {
-                            id: id.clone(),
-                            answer_verbatim: text.clone(),
-                            chosen_option: option.clone().unwrap_or_default(),
-                        }))
-                    );
-                }
+                Action::DecideAnswer { .. } => match action.to_rpc() {
+                    Err(ActionRpcError::UnsupportedOp {
+                        action: op_name,
+                        reason,
+                    }) => {
+                        assert_eq!(op_name, "decide_answer");
+                        assert!(
+                            reason.contains("StageDecideAnswer"),
+                            "expected StageDecideAnswer pointer in reason: {reason}"
+                        );
+                    }
+                    other => panic!("expected UnsupportedOp for DecideAnswer, got {other:?}"),
+                },
                 Action::StageDecideAnswer { id, option, text } => {
                     let rpc = action.to_rpc().unwrap();
                     assert_eq!(rpc.op, OP_STAGE);
@@ -2791,6 +2800,79 @@ mod tests {
             Action::TaskNote {
                 id: "hub-t1".into(),
                 note: "   ".into(),
+            }
+            .to_rpc(),
+            Err(ActionRpcError::InvalidField(_))
+        ));
+
+        // host_target validates host names and rejects reserved control.sock targets.
+        for bad_host in ["all", "ALL", "tasks", "Tasks", "bad host", "../evil", "a/b"] {
+            assert!(
+                matches!(
+                    Action::Logs {
+                        host: Some(bad_host.into()),
+                        agent: "lead".into(),
+                        lines: 10,
+                    }
+                    .to_rpc(),
+                    Err(ActionRpcError::InvalidField(_))
+                ),
+                "expected InvalidField for Logs host {bad_host:?}"
+            );
+            assert!(
+                matches!(
+                    Action::Resume {
+                        host: Some(bad_host.into()),
+                        agent: "lead".into(),
+                    }
+                    .to_rpc(),
+                    Err(ActionRpcError::InvalidField(_))
+                ),
+                "expected InvalidField for Resume host {bad_host:?}"
+            );
+            assert!(
+                matches!(
+                    Action::Respond {
+                        host: Some(bad_host.into()),
+                        agent: "lead".into(),
+                        response: RESPONSE_APPROVE.into(),
+                        expect_tool: None,
+                    }
+                    .to_rpc(),
+                    Err(ActionRpcError::InvalidField(_))
+                ),
+                "expected InvalidField for Respond host {bad_host:?}"
+            );
+        }
+
+        // RESPONSE_DELIVER clears expect_tool to match to_args() and client::deliver.
+        let deliver_rpc = Action::Respond {
+            host: None,
+            agent: "lead".into(),
+            response: RESPONSE_DELIVER.into(),
+            expect_tool: Some("Bash".into()),
+        }
+        .to_rpc()
+        .unwrap();
+        let deliver_req: RespondRequest = serde_json::from_value(deliver_rpc.payload).unwrap();
+        assert_eq!(deliver_req.response, RESPONSE_DELIVER);
+        assert!(deliver_req.expect_tool.is_empty());
+
+        // StageDecideAnswer omits empty option and fails fast on invalid stage text.
+        let empty_opt_stage = Action::StageDecideAnswer {
+            id: "hub-d1".into(),
+            option: Some(String::new()),
+            text: "Ship it".into(),
+        }
+        .to_rpc()
+        .unwrap();
+        let stage_req: StageRequest = serde_json::from_value(empty_opt_stage.payload).unwrap();
+        assert!(!stage_req.text.contains("--option"), "{}", stage_req.text);
+        assert!(matches!(
+            Action::StageDecideAnswer {
+                id: "hub-d1".into(),
+                option: None,
+                text: "line1\nline2".into(),
             }
             .to_rpc(),
             Err(ActionRpcError::InvalidField(_))
