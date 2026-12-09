@@ -14,54 +14,63 @@ const LAYER6_RESERVED: &[&str] = &[
     "PWD",
 ];
 
+/// Daemon-internal and relay capability vars that must never be forwarded
+/// even via explicit `create.env` (`req_env`). Binary-path overrides
+/// (`G3D_TERMD_BIN`, `G3D_BIN`) explicitly supplied by `spawn`/`bus start`
+/// from config are permitted in `create.env` (though scrubbed from `env_base`).
 fn is_internal_g3d_var(name: &str) -> bool {
-    name.starts_with("G3D_RELAY_") || name.starts_with("G3D_TERMD_")
+    name != "G3D_TERMD_BIN" && (name.starts_with("G3D_RELAY_") || name.starts_with("G3D_TERMD_"))
 }
 
-fn is_shell_transient_var(name: &str) -> bool {
-    matches!(name, "SHLVL" | "OLDPWD" | "PWD" | "_")
-}
+/// Canonical prefixes of tool-owned and harness-session namespaces scrubbed
+/// from a caller's environment (`env_base`) when creating any session via
+/// `spawn`, `resume`, `revive`, `restart`, or `bus start` (friction #72).
+/// Explicit per-session values passed via `create.env` (`req_env`) overlay
+/// `env_base` and are unaffected except for daemon/relay security vars
+/// rejected by [`sanitize_request_env`].
+pub const SCRUBBED_CALLER_PREFIXES: &[&str] = &["GOMUXAI_", "RMUXAI_", "G3D_", "ANTIGRAVITY_"];
 
-/// Parent-agent and harness runtime session variables that must never leak
-/// from a spawning/resuming caller into a newly created agent's `env_base`
-/// (friction #72). Explicit per-session values passed via `create.env`
-/// (`req_env`) are unaffected; host/namespace config (`RMUXAI_TERMD_NS`,
-/// `AGENT_HOST`, `GOMUXAI_DATA_DIR`) and user auth/provider settings
-/// (`CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`,
-/// `ANTIGRAVITY_APP_DATA_DIR`) are preserved.
-fn is_inherited_agent_or_harness_var(name: &str) -> bool {
-    matches!(
-        name,
-        "RMUXAI_PRACTICE_DIR"
-            | "RMUXAI_PRACTICE_VER"
-            | "AGENT_NAME"
-            | "AI_AGENT"
-            | "CLAUDECODE"
-            | "CLAUDE_CODE_ENTRYPOINT"
-            | "CLAUDE_CODE_SSE_PORT"
-            | "CLAUDE_CODE_SESSION_ID"
-            | "CLAUDE_CODE_PARENT_SESSION_ID"
-            | "ANTIGRAVITY_AGENT"
-            | "ANTIGRAVITY_AGENTAPI_EXE"
-            | "ANTIGRAVITY_CONVERSATION_ID"
-            | "ANTIGRAVITY_CSRF_TOKEN"
-            | "ANTIGRAVITY_LS_ADDRESS"
-            | "ANTIGRAVITY_LS_VERSION"
-            | "ANTIGRAVITY_PROJECT_ID"
-            | "ANTIGRAVITY_SOURCE_METADATA"
-            | "ANTIGRAVITY_TRAJECTORY_ID"
-            | "ANTIGRAVITY_CLI_ALIAS"
-            | "AGY_SESSION_ID"
-    )
+/// Exact caller variables scrubbed from `env_base`: shell-transient state,
+/// parent-agent identity (re-supplied authoritatively via `create.env`), and
+/// selective Claude/Agy runtime session vars (preserving user auth/provider
+/// settings such as `CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_USE_BEDROCK`,
+/// `CLAUDE_CODE_USE_VERTEX`).
+pub const SCRUBBED_CALLER_VARS: &[&str] = &[
+    "SHLVL",
+    "OLDPWD",
+    "PWD",
+    "_",
+    "AGENT_NAME",
+    "AGENT_HOST",
+    "AI_AGENT",
+    "CLAUDECODE",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_SSE_PORT",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_CODE_PARENT_SESSION_ID",
+    "AGY_SESSION_ID",
+];
+
+/// Narrow exceptions under [`SCRUBBED_CALLER_PREFIXES`] preserved in `env_base`:
+/// - `ANTIGRAVITY_APP_DATA_DIR`: user-configured agy data directory.
+/// - `RMUXAI_TEST_TERMD_DIR`: test-only socket-directory safety fence that keeps
+///   subprocesses inside test panes confined to the test's private termd daemon
+///   (never set outside tests; see `crate::TEST_SERVER_ENV`).
+pub const PRESERVED_CALLER_VARS: &[&str] = &["ANTIGRAVITY_APP_DATA_DIR", crate::TEST_SERVER_ENV];
+
+/// Returns whether `name` must be scrubbed from `caller_env` (`env_base`).
+pub fn is_scrubbed_caller_var(name: &str) -> bool {
+    if PRESERVED_CALLER_VARS.contains(&name) {
+        return false;
+    }
+    SCRUBBED_CALLER_VARS.contains(&name)
+        || SCRUBBED_CALLER_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
 }
 
 fn scrub_caller_map(mut env: BTreeMap<String, String>) -> BTreeMap<String, String> {
-    env.retain(|k, v| {
-        !is_internal_g3d_var(k)
-            && !is_shell_transient_var(k)
-            && !is_inherited_agent_or_harness_var(k)
-            && !v.contains('\0')
-    });
+    env.retain(|k, v| !is_scrubbed_caller_var(k) && !v.contains('\0'));
     env
 }
 

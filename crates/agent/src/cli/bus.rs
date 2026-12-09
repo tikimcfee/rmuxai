@@ -1372,13 +1372,31 @@ pub fn start_settings(
     Ok((s, from))
 }
 
+/// Explicit per-session env passed when creating the `rmux-bus` terminal so
+/// `agent bus run` keeps its configured namespace and termd binaries even
+/// though `caller_env` scrubs `RMUXAI_*` and `G3D_*` prefixes (friction #72).
+fn bus_session_env(ctx: &Ctx) -> HashMap<String, String> {
+    let cfg = ctx.cfg();
+    let mut env = HashMap::new();
+    if !cfg.termd_namespace.is_empty() {
+        env.insert("RMUXAI_TERMD_NS".into(), cfg.termd_namespace.clone());
+    }
+    if !cfg.termd_binary.is_empty() {
+        env.insert("G3D_TERMD_BIN".into(), cfg.termd_binary.clone());
+    }
+    if !cfg.g3d_binary.is_empty() {
+        env.insert("G3D_BIN".into(), cfg.g3d_binary.clone());
+    }
+    env
+}
+
 /// Starts the bus in a new session with s, and waits for it to answer.
 fn start_bus_session(ctx: &Ctx, s: &BusSettings) -> anyhow::Result<()> {
     let host = ctx.cfg().host.clone();
     let run = bus_run_command(ctx, &host, s)?;
     let log = BusLogMark::now(ctx);
     ctx.termd()?
-        .create_session(&bus_session(), &HashMap::new())?;
+        .create_session(&bus_session(), &bus_session_env(ctx))?;
     run_bus_in(ctx, &host, &run, &log)
 }
 
@@ -1913,7 +1931,7 @@ fn respawn_bus_session(ctx: &Ctx) -> anyhow::Result<()> {
             return Err(fresh(e));
         }
         termd
-            .create_session(&session, &HashMap::new())
+            .create_session(&session, &bus_session_env(ctx))
             .map_err(fresh)?;
     }
     Ok(())
