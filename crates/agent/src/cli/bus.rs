@@ -806,12 +806,9 @@ pub fn serve_bus(
         };
     let serve_practice = practice_source_configured
         && args.remote_ops.iter().any(|o| o == agent_bus::OP_PRACTICE);
-    // Check the mux and stream socket path lengths up front (same dir as bus.sock)
-    // so an overlong data dir fails immediately with a clear error (friction #101).
-    let mux_path = super::screen_mux::mux_socket_path(std::path::Path::new(&cfg.bus_dir()));
-    super::bus_dir_watch::check_socket_path_len(&mux_path)?;
-    let stream_path = super::bus_stream::stream_socket_path(std::path::Path::new(&cfg.bus_dir()));
-    super::bus_dir_watch::check_socket_path_len(&stream_path)?;
+    // Check all bus Unix socket path lengths up front so an overlong data dir
+    // fails immediately with a clear error (frictions #80, #101).
+    let (mux_path, stream_path) = check_bus_socket_paths(std::path::Path::new(&cfg.bus_dir()))?;
     // On macOS the daemon spawns agent-busd as its own responsible process
     // when it can hold the Local Network permission (Go: runBusDisclaimed,
     // for the agent binary itself), and agent-busd watches this process
@@ -1326,6 +1323,20 @@ pub fn run_bus_start(ctx: &Ctx, args: &BusStartArgs) -> anyhow::Result<()> {
     bus_start(ctx, args, &|f| ctx.changed(f), &start_bus_session)
 }
 
+/// Checks every Unix socket `agent bus run` / `agent-busd` binds under `bus_dir`
+/// (`bus.sock`, `mux.sock`, `stream.sock`) against the OS `sun_path` limit up front,
+/// returning `(mux_path, stream_path)`.
+pub(crate) fn check_bus_socket_paths(
+    bus_dir: &std::path::Path,
+) -> anyhow::Result<(std::path::PathBuf, std::path::PathBuf)> {
+    agent_bus::zconfig::check_socket_path_len(&agent_bus::zconfig::local_socket(bus_dir))?;
+    let mux_path = super::screen_mux::mux_socket_path(bus_dir);
+    agent_bus::zconfig::check_socket_path_len(&mux_path)?;
+    let stream_path = super::bus_stream::stream_socket_path(bus_dir);
+    agent_bus::zconfig::check_socket_path_len(&stream_path)?;
+    Ok((mux_path, stream_path))
+}
+
 /// agent bus start, with changed saying which flags were given (`ctx.changed`)
 /// and `start_session` starting the non-systemd bus session.
 pub fn bus_start(
@@ -1334,6 +1345,7 @@ pub fn bus_start(
     changed: &dyn Fn(&str) -> bool,
     start_session: &dyn Fn(&Ctx, &BusSettings) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
+    check_bus_socket_paths(std::path::Path::new(&ctx.cfg().bus_dir()))?;
     let session = bus_session();
     if ctx.termd()?.session_exists(&session).unwrap_or(false) {
         check_own_bus_session(ctx)?;

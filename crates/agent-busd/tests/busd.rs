@@ -550,6 +550,62 @@ fn refuses_peer_bundle_without_certificate() {
 }
 
 #[test]
+fn refuses_overlong_socket_path_dir() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let max = zconfig::max_socket_path_len();
+    let root = tempfile::tempdir().expect("tempdir");
+    let mut long_dir = root.path().to_path_buf();
+    while zconfig::local_socket(&long_dir).as_os_str().len() <= max {
+        long_dir.push("overlong-bus-dir-segment");
+    }
+    std::fs::create_dir_all(&long_dir).expect("create long dir");
+    std::fs::set_permissions(&long_dir, std::fs::Permissions::from_mode(0o700)).expect("chmod 700");
+
+    let sock = zconfig::local_socket(&long_dir);
+    let sock_str = sock.display().to_string();
+    let sock_len = sock.as_os_str().len();
+
+    // Direct invocation reports clear error on stderr (not bare SUN_LEN).
+    let out = Command::new(BIN)
+        .args(["--dir", long_dir.to_str().unwrap(), "--host", "hub"])
+        .output()
+        .expect("running agent-busd");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(&sock_str)
+            && stderr.contains(&format!("{sock_len} bytes"))
+            && stderr.contains(&format!("{max}-byte"))
+            && stderr.contains("shorter"),
+        "expected clear socket-length error on stderr, got {stderr:?}"
+    );
+    assert!(
+        !stderr.contains("SUN_LEN"),
+        "must not leak bare Zenoh SUN_LEN error: {stderr:?}"
+    );
+
+    // `--no-stdio` invocation writes the same clear error into `busd.err`.
+    let out_ns = Command::new(BIN)
+        .args([
+            "--dir",
+            long_dir.to_str().unwrap(),
+            "--host",
+            "hub",
+            "--no-stdio",
+        ])
+        .output()
+        .expect("running agent-busd --no-stdio");
+    assert_eq!(out_ns.status.code(), Some(1));
+    let busd_err = std::fs::read_to_string(long_dir.join(agent_bus::BUSD_ERR_FILE))
+        .expect("busd.err should be written");
+    assert!(
+        busd_err.contains(&sock_str) && busd_err.contains(&format!("{max}-byte")),
+        "expected clear socket-length error in busd.err, got {busd_err:?}"
+    );
+}
+
+#[test]
 fn hub_and_leaf_link_and_local_client_flushes() {
     let hub = HostDir::new("hub");
     let leaf = HostDir::new("laptop");

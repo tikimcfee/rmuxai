@@ -69,6 +69,29 @@ pub fn local_socket(dir: &Path) -> PathBuf {
     dir.join(BUS_SOCKET_FILE)
 }
 
+/// OS `sockaddr_un.sun_path` limit (excluding the trailing NUL byte):
+/// 107 bytes on Linux, 103 bytes on macOS.
+pub fn max_socket_path_len() -> usize {
+    // SAFETY: zeroed sockaddr_un is only inspected for its fixed-size `sun_path` array length.
+    let un: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    un.sun_path.len().saturating_sub(1)
+}
+
+/// Checks up front that Unix socket `path` fits within `sockaddr_un.sun_path`
+/// so callers get a clear error instead of an opaque OS/Zenoh `SUN_LEN` failure.
+pub fn check_socket_path_len(path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let len = path.as_os_str().as_bytes().len();
+    let max = max_socket_path_len();
+    if len > max {
+        anyhow::bail!(
+            "socket path {} is {len} bytes, over this OS's {max}-byte Unix socket limit (use a shorter path or data dir)",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 /// What a host's router needs.
 pub struct RouterSpec<'a> {
     /// The bus dir: identity, peers, the local socket.
@@ -91,6 +114,7 @@ pub struct LinkPeer {
 
 /// The router configuration for this host (see the module docs).
 pub fn router_config(spec: &RouterSpec<'_>) -> anyhow::Result<zenoh::Config> {
+    check_socket_path_len(&local_socket(spec.dir))?;
     zenoh::Config::from_json5(&router_json(spec)?.to_string())
         .map_err(|e| anyhow::anyhow!("bus router config: {e}"))
 }
@@ -197,6 +221,7 @@ pub fn router_json(spec: &RouterSpec<'_>) -> anyhow::Result<Value> {
 
 /// A local client's session: a client of this host's router, over its unix socket.
 pub fn client_config(dir: &Path) -> anyhow::Result<zenoh::Config> {
+    check_socket_path_len(&local_socket(dir))?;
     let cfg = json!({
         "mode": "client",
         "connect": { "endpoints": [local_locator(dir)], "timeout_ms": 0, "exit_on_failure": true },
@@ -806,4 +831,74 @@ pub fn cert_common_name(der: &[u8]) -> anyhow::Result<String> {
         anyhow::bail!("certificate has an empty common name");
     }
     Ok(cn.to_string())
+}
+
+#[cfg(test)]
+mod socket_len_tests {
+    use super::*;
+    use crate::daemon::{DaemonConfig, start_daemon};
+    use crate::identity::init_identity;
+
+    #[test]
+    fn check_socket_path_len_enforces_os_limit_on_configs_and_daemon() {
+        let max = max_socket_path_len();
+        assert!(max == 103 || max == 107, "unexpected sun_path limit: {max}");
+
+        let exact = PathBuf::from(format!("/{}", "a".repeat(max - 1)));
+        assert!(check_socket_path_len(&exact).is_ok());
+
+        let over = PathBuf::from(format!("/{}", "a".repeat(max)));
+        let err = check_socket_path_len(&over).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains(&over.display().to_string()), "{msg}");
+        assert!(msg.contains(&format!("{} bytes", max + 1)), "{msg}");
+        assert!(msg.contains(&format!("{max}-byte")), "{msg}");
+        assert!(msg.contains("shorter"), "{msg}");
+
+        // Real long temp dir whose `bus.sock` exceeds `max_socket_path_len()`.
+        let root = tempfile::tempdir().unwrap();
+        let mut long_dir = root.path().to_path_buf();
+        while local_socket(&long_dir).as_os_str().len() <= max {
+            long_dir.push("nested-bus-dir-segment");
+        }
+        std::fs::create_dir_all(&long_dir).unwrap();
+        let id = init_identity(&long_dir, "host-long").unwrap();
+
+        let sock = local_socket(&long_dir);
+        let sock_str = sock.display().to_string();
+
+        let r_err = router_config(&RouterSpec {
+            dir: &long_dir,
+            id: &id,
+            peers: &[],
+            listen: None,
+            remote_ops: None,
+        })
+        .unwrap_err();
+        assert!(
+            format!("{r_err:#}").contains(&sock_str),
+            "router_config: {r_err:#}"
+        );
+
+        let c_err = client_config(&long_dir).unwrap_err();
+        assert!(
+            format!("{c_err:#}").contains(&sock_str),
+            "client_config: {c_err:#}"
+        );
+
+        let d_err = start_daemon(DaemonConfig {
+            dir: long_dir.clone(),
+            host: "host-long".into(),
+            leaf_listen: String::new(),
+            remote_ops: None,
+            busd_path: Some(PathBuf::from("/nonexistent-agent-busd")),
+        })
+        .err()
+        .expect("start_daemon must fail up front on overlong bus.sock");
+        let d_msg = format!("{d_err:#}");
+        assert!(
+            d_msg.contains(&sock_str) && d_msg.contains(&format!("{max}-byte")),
+            "start_daemon: {d_msg}"
+        );
+    }
 }

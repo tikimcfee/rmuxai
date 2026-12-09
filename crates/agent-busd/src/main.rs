@@ -233,6 +233,7 @@ fn launched_by(ppid: i32) -> String {
 fn run_checked(cli: &CliArgs, parent_pid: i32) -> anyhow::Result<()> {
     check_bus_dir(&cli.dir)?;
     validate_host(&cli.host)?;
+    zconfig::check_socket_path_len(&zconfig::local_socket(&cli.dir))?;
     init_logging(&cli.dir)?;
 
     // One agent-busd per bus dir, decided before any runtime file is touched: a

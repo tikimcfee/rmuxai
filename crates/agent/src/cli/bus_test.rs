@@ -517,6 +517,44 @@ fn bus_start_waits_longer_than_busd() {
 }
 
 #[test]
+fn bus_start_refuses_overlong_data_dir_before_spawning() {
+    let max = agent_bus::zconfig::max_socket_path_len();
+    let root = tempfile::tempdir().unwrap();
+    let mut long_data = root.path().to_path_buf();
+    while crate::cli::bus_stream::stream_socket_path(&long_data.join("bus"))
+        .as_os_str()
+        .len()
+        <= max
+    {
+        long_data.push("long-data-dir-segment");
+    }
+    std::fs::create_dir_all(&long_data).unwrap();
+
+    let mut env = TestEnv::new();
+    let mut cfg = env.cfg.clone();
+    cfg.database_path = long_data.join("rmuxai.db").to_string_lossy().into_owned();
+    env.ctx.replace_cfg(cfg);
+    let args = BusStartArgs {
+        listen: String::new(),
+        remote_ops: Vec::new(),
+        task_store: String::new(),
+        non_agent_namespaces: String::new(),
+        args: Vec::new(),
+    };
+    let err = bus_start(&env.ctx, &args, &|_| false, &|_, _| {
+        panic!("start_session must not be called when socket paths exceed sun_path limit");
+    })
+    .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains(&format!("{max}-byte"))
+            && msg.contains("shorter")
+            && msg.contains(long_data.to_str().unwrap()),
+        "expected clear socket-path limit error from bus_start, got: {msg}"
+    );
+}
+
+#[test]
 fn bus_run_args_match() {
     let words = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
     assert!(is_bus_run_args(&words(

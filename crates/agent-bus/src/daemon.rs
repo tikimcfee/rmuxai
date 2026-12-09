@@ -478,6 +478,7 @@ pub fn start_daemon_pipeless(cfg: DaemonConfig) -> anyhow::Result<Daemon> {
 
 /// Starts `agent-busd` with explicit [`LaunchOptions`].
 pub fn start_daemon_with(cfg: DaemonConfig, opts: LaunchOptions) -> anyhow::Result<Daemon> {
+    crate::zconfig::check_socket_path_len(&crate::zconfig::local_socket(&cfg.dir))?;
     let bin = match &cfg.busd_path {
         Some(p) => p.clone(),
         None => find_busd()?,
