@@ -60,7 +60,6 @@ Status and waiting:
   approve     Answer yes to an agent's permission prompt
   deny        Answer no to an agent's permission prompt
   capture     Print an agent's screen and recent scrollback
-  screen      Serve live terminal screens on a socket, for a terminal view or wall
   logs        Print what an agent or session did (prompts, replies, tool calls), even after cleanup
   transcript  Print one session's events as JSON lines; --follow streams them as they happen
   events      Stream agent status events from the bus (runs until Ctrl-C)

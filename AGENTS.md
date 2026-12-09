@@ -202,8 +202,7 @@ channel: use `capture` for what only the screen shows (a dialog, a covered
 input line, what a person watching sees), not to read replies.
 
 For what `_result`, `logs` and `capture` hold (an empty `_result` means the
-turn isn't done) and `agent screen`'s live view, read
-`docs/CLI-REFERENCE.md` ("4. Read the result").
+turn isn't done), read `docs/CLI-REFERENCE.md` ("4. Read the result").
 
 ### 5. Answer permission prompts
 

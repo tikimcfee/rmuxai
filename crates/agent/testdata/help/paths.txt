@@ -17,7 +17,6 @@ wait
 approve
 deny
 capture
-screen
 logs
 transcript
 events

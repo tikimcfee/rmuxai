@@ -16,7 +16,7 @@ use anyhow::{Context as _, bail};
 
 use super::bus::{BUS_START_TIMEOUT, bus_answers, bus_session, bus_set_up, query_bus};
 use super::bus_identity::{
-    BusSettings, load_bus_settings, running_bus_settings, save_bus_settings,
+    BusSettings, RETIRED_REMOTE_OPS, load_bus_settings, running_bus_settings, save_bus_settings,
 };
 use super::command::{ArgRule, Def, Doc};
 use super::dream_schedule::{systemctl, unit_value};
@@ -493,6 +493,8 @@ fn unit_settings(ctx: &Ctx) -> anyhow::Result<(BusSettings, &'static str)> {
             listen: String::new(),
             remote_ops: agent_bus::DEFAULT_REMOTE_OPS
                 .iter()
+                .copied()
+                .filter(|op| !RETIRED_REMOTE_OPS.contains(op))
                 .map(|s| s.to_string())
                 .collect(),
             task_store: None,

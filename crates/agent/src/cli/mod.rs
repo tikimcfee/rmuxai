@@ -85,10 +85,6 @@ mod friction_links;
 mod index_remote;
 mod orient;
 mod resume_all;
-// `agent screen`'s typing, for a view that subscribes as attach or own.
-mod screen_input;
-// `agent screen --mux`: multiplexed multi-host terminal bridge.
-pub mod screen_mux;
 mod spawn_pick;
 mod ssh;
 mod task_brief;
@@ -195,7 +191,7 @@ commands! {
     fleet "Fleet:" { fleet focus stage template manage dream findings roster index practice }
     messages "Messages:" { send queue deliver watch }
     status "Status and waiting:" {
-        status statuses wait approve [approve::deny_def] capture screen logs transcript events
+        status statuses wait approve [approve::deny_def] capture logs transcript events
         report
         hooks [hooks::hook_def]
     }

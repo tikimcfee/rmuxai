@@ -319,116 +319,23 @@ already owned, `75` per-link-epoch immediate redial limit reached without a link
 transition, or signal death (`SIGINT`, `SIGTERM`, `SIGHUP`, `SIGQUIT` re-raised
 after cleanup so the calling shell sees signal termination).
 
-### Live screen, for a terminal view or wall
+### Bus byte stream (`stream.sock`)
 
-```bash
-agent screen helper --socket ~/.local/run/screens/helper.sock      # this host's agent
-agent screen helper@hub --socket ~/.local/run/screens/hub.sock     # another host's, over the bus
-agent screen helper@hub --socket ~/.local/run/screens/hub.sock --read-only   # views may only watch
-agent screen --mux --socket ~/.local/run/screens/remote.sock       # dev/test mux entry point (production walls dial bus/mux.sock)
-```
+For external terminal viewers (multi-device walls, mobile clients) and remote
+`agent attach name@host`, `agent bus run` serves a credit-windowed byte stream
+socket at `<data dir>/bus/stream.sock` (in the same 0700 directory as
+`bus.sock`, mode 0600, peer-uid checked, guarded by `stream.lock`, path length
+checked up front). Viewers dial `stream.sock` directly and speak `g3d-termd`'s
+native protocol end-to-end without bus-side terminal parsing.
 
-`screen` serves live terminals on a Unix socket that speaks g3d-termd's own
-protocol, for a program with a VT emulator (the phone's TermdView, or a
-multi-device wall) to connect to as if it were termd: it says HELLO and
-subscribes, then gets termd's frames, a repaint and then the program's output
-and events, as termd sent them. Nothing is written to your terminal (that's
-`attach`, over `stream.sock`). For another host's agent, that host's bus relays one
-termd subscription per viewer (op `screen`) and reads it only while this side
-pulls, so a viewer that falls behind leaves the bytes in termd's queue, and
-termd catches it up itself (a `lagged` event and a fresh repaint).
-
-Both modes announce feature `"link_state"` and emit `EVENT link` on each
-subscription handle (`live` before `REPAINT`, `reconnecting`, `lost`, and
-`ended`). Legacy clients such as TermdView ignore unknown events per termd's
-protocol, and single-view mode preserves `EVENT closed` right after
-`EVENT link {state:"ended"}`.
-
-For multi-device walls, `agent bus run` serves the multiplexed screen bridge
-directly at `<data dir>/bus/mux.sock` (always in the same directory as
-`bus.sock`, guarded by `mux.lock` so a restarting bus waits for the previous
-one to release `mux.sock`, 0700 directory, 0600 socket, peer-uid checked, path
-length checked up front). `agent bus status` shows `mux: serving (<path>)` or
-`mux: stopped (<path>)` (whenever the bus is set up, including while stopped),
-and `agent bus status --json` includes `"mux_socket"` (the absolute path,
-present whenever the bus is set up) and `"mux"` (`"serving"` or `"stopped"`).
-The wall dials `mux.sock` directly; if the bus restarts, every mux connection
-receives EOF and the wall redials when `mux.sock` reappears.
-`agent screen --mux --socket PATH` remains as a thin development and testing
-entry point over the same server (exiting on SIGINT/SIGTERM/SIGHUP).
-
-The mux bridge announces `"mux"`, `"link_state"`, `"take_if_vacant"`,
-`"release"`, `"transient_take"`, `"viewport"`, `"owner_meta"`, and
-`"writer_meta"`, holds a dedicated viewer liveliness token per wall connection
-(so closing a wall connection or a wall crash immediately reaps its remote
-streams and input sessions while the bus process stays up), accepts many
-subscriptions per connection addressed as `<host>/<ns>/<terminal>` (including
-this host's own name) or `<name>@<host>` (resolved via the host's
-`screen_target`, covering adopted sessions and custom agents namespaces),
-rewrites each remote handle into a unique bridge-owned handle, and handles
-per-handle `INPUT`, `key`, `paste`, `mouse`, `take` (durable or transient
-lease, optional `cols`/`rows`, `if_vacant`, `lease`), `release` (with optional
-`restore`), `resize`, `viewport` (`unsupported` on 1.8), `view`, `repaint`
-(`unsupported` on older serving hosts), and `unsubscribe` plus stream-0 `probe` (`reason`: `"wake"` | `"network"`,
-optional) and `list` (`host`, `ns` or `"*"`). On reconnects with an unchanged
-termd brain generation, the mux automatically recalls per-handle transient
-leases (`EVENT role own`, or `EVENT role attach` if refused or generation
-changed); across mux restarts, the wall passes the `take` reply's `lease` back
-in its own `take`. Connection state is driven purely by bus `Alive` events and
-probes (no timers or retry pauses): when one host drops, only its handles emit
-`EVENT link {state:"reconnecting"}` while other hosts keep streaming;
-subscribing while a host is down succeeds with an offline `REPLY` (no size/seq)
-followed by `reconnecting`; when the host returns, surviving terminals reopen
-(`link live` then fresh `REPAINT`), exited terminals report `link ended` (using
-the host's recorded end time for agents), and restarted namespaces report `link
-lost {reason:"namespace_reset"}`. Hitting a host's 48-input-session cap refuses
-`attach` with `REPLY {ok:false, error:{code:"too_many", message:"<host> already
-serves 48 input sessions"}}` (no handle and no quiet downgrade to `watch`;
-`watch` is unaffected). Any socket write error or 30 s write timeout shuts that
-connection down whole so the stream is never corrupted.
-
-In single-view mode, a view that subscribes as `attach` types into the agent's terminal, as the
-phone's terminal types into a local one: its typed bytes (`INPUT`) and its
-`key` and `paste` requests (termd encodes keys for the program's modes) go
-there in the order sent, through an input session of the view's own (op
-`input` on the agent's host: a termd subscription that only types). One
-batch goes at a time; what is typed meanwhile goes in the next, and a batch
-the bus loses is sent again under its `seq`, which the host applies once.
-Each key and paste is answered with what termd made of it; the first item
-termd refuses ends its batch. A batch that fails, or may have been typed
-(the bus never answered: it is never sent again), drops what was queued
-behind it (`not_sent`), so the rest of a command isn't typed after a gap;
-past 1 MiB queued, more is refused (`input_full`). A view's `take` (or a
-subscribe as `own`) makes it the terminal's owner, so its `resize` sets the
-size; a take is refused while someone else owns the terminal unless
-`--force-take` (or explicit `if_vacant: false`). `release` lets go in place,
-and a transient lease restores the previous size when the view releases or
-closes (with no idle release timer). If `agent screen` goes away, another host
-reaps a watched session immediately on disconnect (or 60s later for legacy
-unwatched sessions); for an agent on this host only an `agent screen` that
-exits restores a 1.8 lease (on 1.9 termd restores transient leases on socket EOF
-too). Nothing is resized unless a view asks. With `--read-only`, or a host
-whose `--remote-ops` leaves `input` out (`screen` says so at start), the
-view's keys are refused and its typed input dropped, and a `watch`
-subscription is always read-only. Permission prompts are still answered
-with `agent approve` and `agent deny`, and a message is still `agent send`:
-the view is a keyboard. Each input session's open and close is in the
-agent's host's command log (`agent history`), never what it typed. The
-socket's directory must be yours and mode 0700, only your own processes may
-connect (at most 32 views), and the socket is removed when the command ends
-(Ctrl-C, SIGTERM, or its terminal closing). When the bus or the other host's
-relay fails mid-stream, the view gets termd's `restart` error and subscribes
-again; a host serves at most 48 streams (busy or full is `unavailable`: the
-view tries again) and 48 input sessions. Callers that hold a bus viewer
-liveliness token (`rmux/<caller>/view/<id>`) have their streams and input
-sessions reaped immediately when the viewer or its host disconnects; legacy
-callers without one close after 60s idle. `screen` and `input` also accept
-generic `<ns>/<terminal>` targets (non-agent namespaces such as `rs-wall` and
-`default` are served by default and can be toggled per host with
-`agent bus start|restart --non-agent-namespaces on|off`; `agents` is always
-served, and `agent bus status` shows the setting). `screen` and `input` calls
-each have an in-flight budget of their own on the bus (64 and 48), so watching
-never holds up typing, and neither starves other ops.
+`agent bus status` shows `stream: serving (<path>; ...)` or `stream: stopped
+(<path>)` (whenever the bus is set up, including while stopped), and `agent bus
+status --json` includes `"stream_socket"`, `"stream"`, and (while running)
+`"stream_counts"`. Remote `termd/<ns>` access requires `stream` in
+`--remote-ops`; non-agent namespaces (`rs-wall`, `default`, etc.) are served by
+default and can be toggled per host with `agent bus start|restart
+--non-agent-namespaces on|off` (`agents` is always served). Each stream open
+and close is recorded in the target host's command log (`agent history`).
 
 ### 5. Answer permission prompts
 
@@ -924,9 +831,7 @@ sent. `agent logs` is the same events for a person.
 | Spawn says the agent already exists | Pick another name, or clean up the old one; if it has ended, `agent resume <name>` or `agent revive <name>` continues it. |
 | `agent fleet` shows a linked host as `unreachable` | Its bus doesn't list `fleet` in `--remote-ops` (settings saved before `fleet` existed win over the defaults): on that host, `agent bus restart --remote-ops <its list>,fleet,template,manage,roster`. |
 | `agent state get name@host` says "no bus answering ... does it allow \"state\"" | That host's bus doesn't serve `state`: its `agent` (and `agent-busd`) predate it, or its saved `--remote-ops` list does (`agent bus status` there shows it). On that host, after updating both binaries: `agent bus restart --remote-ops <its list>,state`. |
-| `agent screen name@host` says "no bus answering ... does it allow \"screen\"" | The same for `screen`: on that host, after updating both binaries, `agent bus restart --remote-ops <its list>,screen`. |
 | `agent cleanup name@host` prints `failed "name@host"` with a hint that its `--remote-ops` leaves cleanup out | The same for `cleanup`: on that host, after updating both binaries, `agent bus restart --remote-ops <its list>,cleanup`. |
-| `agent screen name@host` says that host's bus "doesn't serve \"input\"": views are read-only | Its bus predates `input` or its `--remote-ops` leaves it out: on that host, after updating both binaries, `agent bus restart --remote-ops <its list>,input` (leave it out to keep views read-only). |
 | `agent run` says `runs without memory limits` or `couldn't ask systemd to spare g3d-termd's units` | On macOS or Linux without a user `systemd` manager, jobs run plainly with provenance only (`agent run --show <id>`); where `systemd-oomd` watches the root-owned user slice rather than user units, the job's own `MemoryMax` + `MemorySwapMax=0` scope is what protects the terminal (`--no-protect` skips the `g3d-termd` check). |
 | After `agent revive`, an agy agent says it runs without hooks | A person started `agy` by hand in its pane, without the `--add-dir` hooks `agent` wires at launch (status comes from its screen and messages are typed): quit `agy` there and run `agent revive <name>` again so `agent` launches it. |
 | What did I (or a helper) just run? | `agent history --agent <name> --failed`. |
@@ -1095,7 +1000,7 @@ Everything lives in `.rmuxai/` next to the binary (`agent-busd` sits next to
 ├── agents/<name>/    # launch.sh, instructions.md (the briefing), deliver.log
 │                     #   and deliver.lock (the held-message deliverer)
 ├── bus/              # this host's keys and certificate, peers/, bus.log, bus.sock,
-│                     #   mux.sock & mux.lock (served by agent bus run), ssh.json, settings.json
+│                     #   stream.sock & stream.lock (served by agent bus run), ssh.json, settings.json
 └── watch.lock        # held by each running watcher
 ```
 

@@ -1004,7 +1004,7 @@ fn non_agent_namespaces_persists_across_settings_restart_and_saved() {
     // 1. Default is on (`None`), omitted from settings.json and flag formatting.
     let mut args = BusStartArgs {
         listen: String::new(),
-        remote_ops: vec!["list".into(), "screen".into(), "input".into()],
+        remote_ops: vec!["list".into(), "stream".into()],
         task_store: String::new(),
         non_agent_namespaces: String::new(),
         args: Vec::new(),
@@ -1089,7 +1089,7 @@ fn non_agent_namespaces_persists_across_settings_restart_and_saved() {
     let Some(()) = b.running_bus(BusInfo {
         host: "local".into(),
         client_url: "unixsock-stream/bus.sock".into(),
-        remote_ops: vec!["list".into(), "screen".into(), "input".into()],
+        remote_ops: vec!["list".into(), "stream".into()],
         non_agent_namespaces: false,
         non_agent_namespaces_setting: Some(false),
         ..Default::default()
@@ -1115,4 +1115,176 @@ fn non_agent_namespaces_persists_across_settings_restart_and_saved() {
     assert!(restarted[0].effective_non_agent_namespaces());
     let saved = load_bus_settings(b.ctx()).unwrap().unwrap();
     assert_eq!(saved.non_agent_namespaces, Some(true));
+}
+
+// Saved bus/settings.json and pre-migration running buses that list retired ops
+// (`screen`, `input`) migrate cleanly: stripped on read with one stderr notice
+// naming them, saved file rewritten once (never again on subsequent reads).
+#[test]
+fn retired_ops_in_saved_settings_and_running_bus_are_migrated_once() {
+    use std::os::unix::fs::MetadataExt;
+
+    use crate::cli::bus::{BusRunArgs, bus_start, run_settings};
+
+    let mut b = BusEnv::new(TestEnv::new());
+    let none = |_: &str| false;
+    let settings_path = bus_settings_path(b.ctx());
+
+    // 1. Old bus/settings.json containing both retired ops ("screen", "input"):
+    //    `start_settings` strips them, prints one stderr notice naming both,
+    //    and rewrites bus/settings.json once.
+    std::fs::write(
+        &settings_path,
+        r#"{
+  "listen": "0.0.0.0:7422",
+  "remote_ops": [
+    "list",
+    "status",
+    "screen",
+    "input",
+    "stream"
+  ],
+  "task_store": false,
+  "non_agent_namespaces": false
+}
+"#,
+    )
+    .unwrap();
+    let start_args = BusStartArgs {
+        listen: String::new(),
+        remote_ops: vec!["list".into()],
+        task_store: String::new(),
+        non_agent_namespaces: String::new(),
+        args: Vec::new(),
+    };
+    b.env.take_err();
+    let (s, from) = start_settings(b.ctx(), &start_args, &none).unwrap();
+    assert_eq!(from, "; saved settings");
+    assert_eq!(s.listen, "0.0.0.0:7422");
+    assert_eq!(s.remote_ops, vec!["list", "status", "stream"]);
+    assert_eq!(s.task_store, Some(false));
+    assert_eq!(s.non_agent_namespaces, Some(false));
+    let err1 = b.env.take_err();
+    let lines1: Vec<&str> = err1.lines().collect();
+    assert_eq!(lines1.len(), 1, "expected 1 stderr notice:\n{err1}");
+    assert!(
+        lines1[0].contains("screen") && lines1[0].contains("input"),
+        "notice must name both retired ops: {}",
+        lines1[0]
+    );
+    let rewritten = std::fs::read_to_string(&settings_path).unwrap();
+    assert!(
+        !rewritten.contains("\"screen\"") && !rewritten.contains("\"input\""),
+        "rewritten settings still contain retired ops:\n{rewritten}"
+    );
+    let ino_after_first = std::fs::metadata(&settings_path).unwrap().ino();
+
+    // Second read (`bus run --saved` and `load_bus_settings`): zero stderr
+    // notices and no second rewrite (atomic rename would allocate a new inode).
+    let run_args = BusRunArgs {
+        listen: String::new(),
+        remote_ops: vec!["list".into()],
+        task_store: String::new(),
+        non_agent_namespaces: String::new(),
+        saved: true,
+        args: Vec::new(),
+    };
+    let from_saved = run_settings(b.ctx(), &run_args, &none).unwrap();
+    assert_eq!(from_saved.remote_ops, vec!["list", "status", "stream"]);
+    assert!(
+        b.env.take_err().is_empty(),
+        "second read of migrated settings must not emit another notice"
+    );
+    assert_eq!(
+        std::fs::metadata(&settings_path).unwrap().ino(),
+        ino_after_first,
+        "already-clean settings file must not be rewritten again"
+    );
+
+    // 2. Single retired op + duplicate retired op: deduplicated notice, rewritten once.
+    std::fs::write(
+        &settings_path,
+        r#"{"remote_ops": ["list", "screen", "screen", "stream"]}"#,
+    )
+    .unwrap();
+    b.env.take_err();
+    let loaded = load_bus_settings(b.ctx()).unwrap().unwrap();
+    assert_eq!(loaded.remote_ops, vec!["list", "stream"]);
+    let err2 = b.env.take_err();
+    assert_eq!(err2.lines().count(), 1, "{err2}");
+    assert!(
+        err2.contains("remote op screen ") && !err2.contains("input"),
+        "expected singular deduplicated notice:\n{err2}"
+    );
+
+    // 3. `bus start` with an old settings file succeeds, strips retired ops, and
+    //    emits one stderr notice naming them.
+    let Some(()) = b.running_bus(BusInfo {
+        host: "local".into(),
+        client_url: "unixsock-stream/bus.sock".into(),
+        remote_ops: vec!["list".into(), "status".into(), "stream".into()],
+        ..Default::default()
+    }) else {
+        return;
+    };
+    std::fs::write(
+        &settings_path,
+        r#"{"remote_ops": ["list", "screen", "input", "stream"]}"#,
+    )
+    .unwrap();
+    let started = std::cell::RefCell::new(Vec::new());
+    b.env.take_err();
+    bus_start(b.ctx(), &start_args, &none, &|_, s| {
+        started.borrow_mut().push(s.clone());
+        Ok(())
+    })
+    .unwrap();
+    let started = started.into_inner();
+    assert_eq!(started.len(), 1);
+    assert_eq!(started[0].remote_ops, vec!["list", "stream"]);
+    let start_err = b.env.take_err();
+    assert_eq!(start_err.lines().count(), 1, "{start_err}");
+    assert!(
+        start_err.contains("screen") && start_err.contains("input"),
+        "{start_err}"
+    );
+
+    // 4. `bus restart` against an older running bus that still advertises
+    //    `screen` and `input` strips them with one stderr notice, restarts
+    //    cleanly, and saves clean bus/settings.json.
+    let mut b2 = BusEnv::new(TestEnv::new());
+    let Some(()) = b2.running_bus(BusInfo {
+        host: "local".into(),
+        client_url: "unixsock-stream/bus.sock".into(),
+        remote_ops: vec![
+            "list".into(),
+            "status".into(),
+            "screen".into(),
+            "input".into(),
+            "stream".into(),
+        ],
+        ..Default::default()
+    }) else {
+        return;
+    };
+    b2.env.take_err();
+    run_bus_restart(b2.ctx(), &restart_args()).unwrap();
+    let restart_err = b2.env.take_err();
+    assert_eq!(restart_err.lines().count(), 1, "{restart_err}");
+    assert!(
+        restart_err.contains("screen") && restart_err.contains("input"),
+        "{restart_err}"
+    );
+    let restarted = b2.restarts();
+    assert_eq!(restarted.len(), 1);
+    assert_eq!(restarted[0].remote_ops, vec!["list", "status", "stream"]);
+    let saved_after_restart = load_bus_settings(b2.ctx()).unwrap().unwrap();
+    assert_eq!(
+        saved_after_restart.remote_ops,
+        vec!["list", "status", "stream"]
+    );
+    assert!(
+        b2.env.take_err().is_empty(),
+        "saved settings after restart must already be clean"
+    );
 }

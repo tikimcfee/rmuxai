@@ -21,9 +21,9 @@ use clap::ArgAction;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::bus_identity::{
-    BusSettings, check_bus_settings, load_bus_settings, parse_non_agent_namespaces_value,
-    parse_task_store_value, save_bus_settings, warn_practice_store_missing_op,
-    warn_task_store_missing_op,
+    BusSettings, RETIRED_REMOTE_OPS, check_bus_settings, load_bus_settings,
+    parse_non_agent_namespaces_value, parse_task_store_value, save_bus_settings,
+    warn_practice_store_missing_op, warn_task_store_missing_op,
 };
 use super::command::{ArgRule, Def, Doc};
 use super::remote::trusted_hosts;
@@ -302,7 +302,7 @@ pub struct BusRunArgs {
         long = "non-agent-namespaces",
         value_name = "string",
         default_value = "",
-        help = "Serve non-agent termd namespaces (rs-wall, default, etc.) over screen/input: on or off (default: on)"
+        help = "Serve non-agent termd namespaces (rs-wall, default, etc.) over stream: on or off (default: on)"
     )]
     pub non_agent_namespaces: String,
     #[arg(
@@ -379,7 +379,7 @@ pub struct BusInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_store_setting: Option<bool>,
     /// Whether this bus serves non-agent termd namespaces (`rs-wall`, `default`, etc.)
-    /// over `screen`/`input` (default: on; `agents` is always served).
+    /// over `stream` (default: on; `agents` is always served).
     #[serde(default = "default_true")]
     pub non_agent_namespaces: bool,
     /// Explicit `--non-agent-namespaces on|off` setting, if overridden from default.
@@ -391,12 +391,6 @@ pub struct BusInfo {
     /// Live host-version funnel health: `"running"` or `"stopped: <reason>"`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub version_funnel_status: String,
-    /// Absolute path of the multiplexed screen bridge socket (`<data dir>/bus/mux.sock`).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub mux_socket: String,
-    /// Whether the multiplexed screen bridge is actively serving on `mux_socket`.
-    #[serde(default)]
-    pub mux_serving: bool,
     /// Absolute path of the bus byte stream socket (`<data dir>/bus/stream.sock`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stream_socket: String,
@@ -426,8 +420,6 @@ impl Default for BusInfo {
             non_agent_namespaces_setting: None,
             install_watcher_status: String::new(),
             version_funnel_status: String::new(),
-            mux_socket: String::new(),
-            mux_serving: false,
             stream_socket: String::new(),
             stream_serving: false,
             stream_counts: agent_bus::StreamCounts::default(),
@@ -806,10 +798,10 @@ pub fn serve_bus(
         };
     let serve_practice = practice_source_configured
         && args.remote_ops.iter().any(|o| o == agent_bus::OP_PRACTICE);
-    // Check all bus Unix socket path lengths up front (`bus.sock`, `mux.sock`,
+    // Check all bus Unix socket path lengths up front (`bus.sock`,
     // `stream.sock`) so an overlong data dir fails immediately with a clear
     // error instead of Zenoh's bare SUN_LEN (frictions #80, #101).
-    let (mux_path, stream_path) = check_bus_dir_socket_paths(std::path::Path::new(&cfg.bus_dir()))?;
+    let stream_path = check_bus_dir_socket_paths(std::path::Path::new(&cfg.bus_dir()))?;
     // On macOS the daemon spawns agent-busd as its own responsible process
     // when it can hold the Local Network permission (Go: runBusDisclaimed,
     // for the agent binary itself), and agent-busd watches this process
@@ -888,35 +880,6 @@ pub fn serve_bus(
     // Held for as long as this runs: readers following rmux/*/alive see this
     // host up, and down when it stops (or its link goes).
     let mut alive = nc.declare_alive(&agent_bus::subject_alive(&host))?;
-    // Serve the multiplexed wall bridge on `<data dir>/bus/mux.sock` alongside
-    // the bus, stopping cleanly when `serve_bus` stops.
-    let me = ctx.caller_agent();
-    let mux_from = format!("{}@{host}", if me.is_empty() { "user" } else { &me });
-    let mux_cfg = super::screen_mux::MuxConfig {
-        own_host: host.clone(),
-        bus_dir: std::path::PathBuf::from(cfg.bus_dir()),
-        connect: ctx.bus_connector(),
-        from: mux_from,
-        read_only: false,
-        write_timeout: super::screen::WRITE_TIMEOUT,
-    };
-    let mux_lock = super::screen_mux::mux_lock_path(std::path::Path::new(&cfg.bus_dir()));
-    let mut mux_server = match super::screen_mux::MuxServer::start_with_lock(
-        &mux_path,
-        Some(&mux_lock),
-        mux_cfg,
-    ) {
-        Ok(s) => Some(s),
-        Err(e) => {
-            eprintln!(
-                "agent bus: screen mux not started on {}: {e:#}",
-                mux_path.display()
-            );
-            None
-        }
-    };
-    let mux_serving_flag = mux_server.as_ref().map(super::screen_mux::MuxServer::serving_flag);
-    let mux_socket_str = mux_path.to_string_lossy().into_owned();
     // Serve the generic credit-windowed bus byte stream on `<data dir>/bus/stream.sock`
     // alongside the bus, stopping cleanly when `serve_bus` stops.
     let stream_lock = super::bus_stream::stream_lock_path(std::path::Path::new(&cfg.bus_dir()));
@@ -1060,8 +1023,6 @@ pub fn serve_bus(
         let funnel_status_info = version_funnel_status.clone();
         let installs_ref = installs.as_ref().map(Arc::clone);
         let install_err = install_watcher_err.clone();
-        let mux_flag = mux_serving_flag.clone();
-        let mux_sock = mux_socket_str.clone();
         let stream_handle = stream_status.clone();
         let stream_sock = stream_socket_str.clone();
         move || {
@@ -1072,9 +1033,6 @@ pub fn serve_bus(
                 (None, Some(err)) => format!("stopped: {err}"),
                 (None, None) => String::new(),
             };
-            let mux_serving = mux_flag
-                .as_ref()
-                .is_some_and(|f| f.load(Ordering::SeqCst));
             let (stream_serving, stream_counts) = match &stream_handle {
                 Some(h) => (h.is_serving(), h.counts()),
                 None => (false, agent_bus::StreamCounts::default()),
@@ -1095,8 +1053,6 @@ pub fn serve_bus(
                 non_agent_namespaces_setting,
                 install_watcher_status,
                 version_funnel_status,
-                mux_socket: mux_sock.clone(),
-                mux_serving,
                 stream_socket: stream_sock.clone(),
                 stream_serving,
                 stream_counts,
@@ -1112,9 +1068,6 @@ pub fn serve_bus(
         Err(e) => {
             if let Some(mut stream) = stream_server.take() {
                 stream.stop();
-            }
-            if let Some(mut mux) = mux_server.take() {
-                mux.stop();
             }
             if let Some(pw) = practice_watcher {
                 pw.stop();
@@ -1178,14 +1131,11 @@ pub fn serve_bus(
         }
         wait_stop_or_exit(stop, exit_rx.as_raw_fd());
     }
-    // Stop the mux bridge and byte stream server first while agent-busd is still up
-    // so every connection shuts down cleanly, undeclares its liveliness tokens,
-    // closes remote streams, and removes mux.sock / stream.sock before the bus tears down.
+    // Stop the byte stream server first while agent-busd is still up so every
+    // connection shuts down cleanly, undeclares its liveliness tokens, closes
+    // remote streams, and removes stream.sock before the bus tears down.
     if let Some(mut stream) = stream_server.take() {
         stream.stop();
-    }
-    if let Some(mut mux) = mux_server.take() {
-        mux.stop();
     }
     for mut t in gone_triggers {
         let _ = t.unsubscribe();
@@ -1266,13 +1216,13 @@ start after a reboot listens for peers again, and peers may call the
 same ops. The task store role (--task-store on|off) defaults to on when
 --listen is set (the hub) and off on leaves. Non-agent termd namespaces
 (--non-agent-namespaces on|off: rs-wall, default, etc. over
-screen/input) default to on; agents is always served. A flag given
+stream) default to on; agents is always served. A flag given
 changes just that setting, and is saved. agent bus restart takes the
 same flags."#,
     example: r#"  agent bus start
   agent bus start --listen 0.0.0.0:7422   # on the hub, once; saved after
   agent bus start --task-store on         # serve the fleet task store on this host
-  agent bus start --non-agent-namespaces off  # serve only the agents namespace over screen/input
+  agent bus start --non-agent-namespaces off  # serve only the agents namespace over stream
   agent bus start --remote-ops list,status,capture,send,respond,friction,logs,fleet,template,manage,roster,state   # narrowed: no keys, spawn, resume or cleanup"#,
     args: ArgRule::None,
     ..Doc::DEFAULT
@@ -1308,7 +1258,7 @@ pub struct BusStartArgs {
         long = "non-agent-namespaces",
         value_name = "string",
         default_value = "",
-        help = "Serve non-agent termd namespaces (rs-wall, default, etc.) over screen/input: on or off (default: on)"
+        help = "Serve non-agent termd namespaces (rs-wall, default, etc.) over stream: on or off (default: on)"
     )]
     pub non_agent_namespaces: String,
     /// The positional arguments, checked against BUS_START.args.
@@ -1459,19 +1409,17 @@ fn start_bus_session(ctx: &Ctx, s: &BusSettings) -> anyhow::Result<()> {
     run_bus_in(ctx, &host, &run, &log)
 }
 
-/// Checks every Unix socket placed under `bus_dir` (`bus.sock`, `mux.sock`,
+/// Checks every Unix socket placed under `bus_dir` (`bus.sock`,
 /// `stream.sock`) against `sockaddr_un.sun_path` up front so `bus start`,
 /// `bus restart`, and `bus run` fail before spawning sessions or hitting
 /// Zenoh's bare SUN_LEN error (frictions #80, #101).
 pub(crate) fn check_bus_dir_socket_paths(
     bus_dir: &std::path::Path,
-) -> anyhow::Result<(std::path::PathBuf, std::path::PathBuf)> {
+) -> anyhow::Result<std::path::PathBuf> {
     agent_bus::check_bus_socket_path_len(bus_dir)?;
-    let mux_path = super::screen_mux::mux_socket_path(bus_dir);
-    agent_bus::check_socket_path_len(&mux_path)?;
     let stream_path = super::bus_stream::stream_socket_path(bus_dir);
     agent_bus::check_socket_path_len(&stream_path)?;
-    Ok((mux_path, stream_path))
+    Ok(stream_path)
 }
 
 /// The command line that runs the bus as host with s, checking first that
@@ -2152,7 +2100,7 @@ struct BusStatusOut {
     /// "off (tasks not in --remote-ops)".
     #[serde(skip_serializing_if = "String::is_empty")]
     task_store: String,
-    /// Serving non-agent termd namespaces over `screen`/`input` when running:
+    /// Serving non-agent termd namespaces over `stream` when running:
     /// `"on"` or `"off"`.
     #[serde(skip_serializing_if = "String::is_empty")]
     non_agent_namespaces: String,
@@ -2162,12 +2110,6 @@ struct BusStatusOut {
     /// Host-version funnel status ("running" or "stopped: ...").
     #[serde(skip_serializing_if = "String::is_empty")]
     version_funnel: String,
-    /// Absolute path of the multiplexed screen socket (`<data dir>/bus/mux.sock`),
-    /// present whenever the bus is set up.
-    #[serde(skip_serializing_if = "String::is_empty")]
-    mux_socket: String,
-    /// Multiplexed screen bridge state: `"serving"` or `"stopped"`.
-    mux: String,
     /// Absolute path of the bus byte stream socket (`<data dir>/bus/stream.sock`),
     /// present whenever the bus is set up.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -2230,7 +2172,7 @@ pub(crate) fn left_out_ops(remote_ops: &[String]) -> Option<String> {
     let missing: Vec<&str> = agent_bus::DEFAULT_REMOTE_OPS
         .iter()
         .copied()
-        .filter(|op| !remote_ops.iter().any(|o| o == op))
+        .filter(|op| !RETIRED_REMOTE_OPS.contains(op) && !remote_ops.iter().any(|o| o == op))
         .collect();
     if missing.is_empty() {
         return None;
@@ -2249,10 +2191,6 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
     let info = query_bus(ctx, Duration::from_secs(2));
     let no_bus = matches!(&info, Err(e) if agent_bus::is_no_bus(e));
     let set_up = bus_set_up(ctx);
-    let default_mux_socket =
-        super::screen_mux::mux_socket_path(std::path::Path::new(&cfg.bus_dir()))
-            .to_string_lossy()
-            .into_owned();
     let default_stream_socket =
         super::bus_stream::stream_socket_path(std::path::Path::new(&cfg.bus_dir()))
             .to_string_lossy()
@@ -2261,12 +2199,6 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         let mut out = BusStatusOut {
             host: cfg.host.clone(),
             set_up,
-            mux_socket: if set_up {
-                default_mux_socket.clone()
-            } else {
-                String::new()
-            },
-            mux: "stopped".to_string(),
             stream_socket: if set_up {
                 default_stream_socket.clone()
             } else {
@@ -2290,17 +2222,6 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         .to_string();
         out.install_watcher = info.install_watcher_status;
         out.version_funnel = info.version_funnel_status;
-        out.mux_socket = if info.mux_socket.is_empty() {
-            default_mux_socket
-        } else {
-            info.mux_socket
-        };
-        out.mux = if info.mux_serving {
-            "serving"
-        } else {
-            "stopped"
-        }
-        .to_string();
         out.stream_socket = if info.stream_socket.is_empty() {
             default_stream_socket
         } else {
@@ -2327,7 +2248,6 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
     if no_bus {
         ctx.write_out(&format!("{}: bus not running\n", cfg.host))?;
         if set_up {
-            ctx.write_out(&format!("  mux: stopped ({default_mux_socket})\n"))?;
             ctx.write_out(&format!("  stream: stopped ({default_stream_socket})\n"))?;
         }
         let session = bus_session();
@@ -2380,19 +2300,6 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
             "on"
         } else {
             "off (agents only)"
-        }
-    );
-    let mux_sock = if info.mux_socket.is_empty() {
-        default_mux_socket
-    } else {
-        info.mux_socket
-    };
-    out += &format!(
-        "  mux: {} ({mux_sock})\n",
-        if info.mux_serving {
-            "serving"
-        } else {
-            "stopped"
         }
     );
     let stream_sock = if info.stream_socket.is_empty() {
