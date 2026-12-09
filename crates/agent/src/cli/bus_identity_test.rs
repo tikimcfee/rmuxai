@@ -610,10 +610,10 @@ fn bus_start_keeps_saved_ops_without_the_new_defaults() {
     assert_eq!(
         (s.to_string(), from.as_str()),
         (
-            "--remote-ops list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state,screen,input,index,tasks,practice,cleanup,revive,restart,stream".to_string(),
+            "--remote-ops list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream".to_string(),
             ""
         ),
-        "nothing saved: the new defaults"
+        "nothing saved: the new defaults (retired ops filtered out)"
     );
 
     let old = [
@@ -1004,7 +1004,7 @@ fn non_agent_namespaces_persists_across_settings_restart_and_saved() {
     // 1. Default is on (`None`), omitted from settings.json and flag formatting.
     let mut args = BusStartArgs {
         listen: String::new(),
-        remote_ops: vec!["list".into(), "screen".into(), "input".into()],
+        remote_ops: vec!["list".into(), "stream".into()],
         task_store: String::new(),
         non_agent_namespaces: String::new(),
         args: Vec::new(),
@@ -1089,7 +1089,7 @@ fn non_agent_namespaces_persists_across_settings_restart_and_saved() {
     let Some(()) = b.running_bus(BusInfo {
         host: "local".into(),
         client_url: "unixsock-stream/bus.sock".into(),
-        remote_ops: vec!["list".into(), "screen".into(), "input".into()],
+        remote_ops: vec!["list".into(), "stream".into()],
         non_agent_namespaces: false,
         non_agent_namespaces_setting: Some(false),
         ..Default::default()
@@ -1115,4 +1115,409 @@ fn non_agent_namespaces_persists_across_settings_restart_and_saved() {
     assert!(restarted[0].effective_non_agent_namespaces());
     let saved = load_bus_settings(b.ctx()).unwrap().unwrap();
     assert_eq!(saved.non_agent_namespaces, Some(true));
+}
+
+// Saved bus/settings.json and pre-migration running buses that list retired ops
+// (`screen`, `input`) migrate cleanly: stripped on read with one stderr notice
+// naming them, saved file rewritten once (never again on subsequent reads).
+#[test]
+fn retired_ops_in_saved_settings_and_running_bus_are_migrated_once() {
+    use std::os::unix::fs::MetadataExt;
+
+    use crate::cli::bus::{BusRunArgs, bus_start, run_settings};
+
+    let mut b = BusEnv::new(TestEnv::new());
+    let none = |_: &str| false;
+    let settings_path = bus_settings_path(b.ctx());
+
+    // 1. Old bus/settings.json containing both retired ops ("screen", "input"):
+    //    `start_settings` strips them, prints one stderr notice naming both,
+    //    and rewrites bus/settings.json once.
+    std::fs::write(
+        &settings_path,
+        r#"{
+  "listen": "0.0.0.0:7422",
+  "remote_ops": [
+    "list",
+    "status",
+    "screen",
+    "input",
+    "stream"
+  ],
+  "task_store": false,
+  "non_agent_namespaces": false
+}
+"#,
+    )
+    .unwrap();
+    let start_args = BusStartArgs {
+        listen: String::new(),
+        remote_ops: vec!["list".into()],
+        task_store: String::new(),
+        non_agent_namespaces: String::new(),
+        args: Vec::new(),
+    };
+    b.env.take_err();
+    let (s, from) = start_settings(b.ctx(), &start_args, &none).unwrap();
+    assert_eq!(from, "; saved settings");
+    assert_eq!(s.listen, "0.0.0.0:7422");
+    assert_eq!(s.remote_ops, vec!["list", "status", "stream"]);
+    assert_eq!(s.task_store, Some(false));
+    assert_eq!(s.non_agent_namespaces, Some(false));
+    let err1 = b.env.take_err();
+    let lines1: Vec<&str> = err1.lines().collect();
+    assert_eq!(lines1.len(), 1, "expected 1 stderr notice:\n{err1}");
+    assert!(
+        lines1[0].contains("screen") && lines1[0].contains("input"),
+        "notice must name both retired ops: {}",
+        lines1[0]
+    );
+    let rewritten = std::fs::read_to_string(&settings_path).unwrap();
+    assert!(
+        !rewritten.contains("\"screen\"") && !rewritten.contains("\"input\""),
+        "rewritten settings still contain retired ops:\n{rewritten}"
+    );
+    let ino_after_first = std::fs::metadata(&settings_path).unwrap().ino();
+
+    // Second read (`bus run --saved` and `load_bus_settings`): zero stderr
+    // notices and no second rewrite (atomic rename would allocate a new inode).
+    let run_args = BusRunArgs {
+        listen: String::new(),
+        remote_ops: vec!["list".into()],
+        task_store: String::new(),
+        non_agent_namespaces: String::new(),
+        saved: true,
+        args: Vec::new(),
+    };
+    let from_saved = run_settings(b.ctx(), &run_args, &none).unwrap();
+    assert_eq!(from_saved.remote_ops, vec!["list", "status", "stream"]);
+    assert!(
+        b.env.take_err().is_empty(),
+        "second read of migrated settings must not emit another notice"
+    );
+    assert_eq!(
+        std::fs::metadata(&settings_path).unwrap().ino(),
+        ino_after_first,
+        "already-clean settings file must not be rewritten again"
+    );
+
+    // 2. Single retired op + duplicate retired op: deduplicated notice, rewritten once.
+    std::fs::write(
+        &settings_path,
+        r#"{"remote_ops": ["list", "screen", "screen", "stream"]}"#,
+    )
+    .unwrap();
+    b.env.take_err();
+    let loaded = load_bus_settings(b.ctx()).unwrap().unwrap();
+    assert_eq!(loaded.remote_ops, vec!["list", "stream"]);
+    let err2 = b.env.take_err();
+    assert_eq!(err2.lines().count(), 1, "{err2}");
+    assert!(
+        err2.contains("remote op screen ") && !err2.contains("input"),
+        "expected singular deduplicated notice:\n{err2}"
+    );
+
+    // 3. `bus start` with an old settings file succeeds, strips retired ops, and
+    //    emits one stderr notice naming them.
+    let Some(()) = b.running_bus(BusInfo {
+        host: "local".into(),
+        client_url: "unixsock-stream/bus.sock".into(),
+        remote_ops: vec!["list".into(), "status".into(), "stream".into()],
+        ..Default::default()
+    }) else {
+        return;
+    };
+    std::fs::write(
+        &settings_path,
+        r#"{"remote_ops": ["list", "screen", "input", "stream"]}"#,
+    )
+    .unwrap();
+    let started = std::cell::RefCell::new(Vec::new());
+    b.env.take_err();
+    bus_start(b.ctx(), &start_args, &none, &|_, s| {
+        started.borrow_mut().push(s.clone());
+        Ok(())
+    })
+    .unwrap();
+    let started = started.into_inner();
+    assert_eq!(started.len(), 1);
+    assert_eq!(started[0].remote_ops, vec!["list", "stream"]);
+    let start_err = b.env.take_err();
+    assert_eq!(start_err.lines().count(), 1, "{start_err}");
+    assert!(
+        start_err.contains("screen") && start_err.contains("input"),
+        "{start_err}"
+    );
+
+    // 4. `bus restart` against an older running bus that still advertises
+    //    `screen` and `input` strips them with one stderr notice, restarts
+    //    cleanly, and saves clean bus/settings.json.
+    let mut b2 = BusEnv::new(TestEnv::new());
+    let Some(()) = b2.running_bus(BusInfo {
+        host: "local".into(),
+        client_url: "unixsock-stream/bus.sock".into(),
+        remote_ops: vec![
+            "list".into(),
+            "status".into(),
+            "screen".into(),
+            "input".into(),
+            "stream".into(),
+        ],
+        ..Default::default()
+    }) else {
+        return;
+    };
+    b2.env.take_err();
+    run_bus_restart(b2.ctx(), &restart_args()).unwrap();
+    let restart_err = b2.env.take_err();
+    assert_eq!(restart_err.lines().count(), 1, "{restart_err}");
+    assert!(
+        restart_err.contains("screen") && restart_err.contains("input"),
+        "{restart_err}"
+    );
+    let restarted = b2.restarts();
+    assert_eq!(restarted.len(), 1);
+    assert_eq!(restarted[0].remote_ops, vec!["list", "status", "stream"]);
+    let saved_after_restart = load_bus_settings(b2.ctx()).unwrap().unwrap();
+    assert_eq!(
+        saved_after_restart.remote_ops,
+        vec!["list", "status", "stream"]
+    );
+    assert!(
+        b2.env.take_err().is_empty(),
+        "saved settings after restart must already be clean"
+    );
+}
+
+// A saved bus/settings.json containing only retired ops (`screen`, `input`)
+// strips down to `[]`, formats as `--remote-ops ""`, builds a `bus run
+// --remote-ops ''` command whose clap-parsed `[""]` collapses back to `[]` in
+// `run_settings`/`start_settings`/`bus_restart`, and produces valid
+// `zconfig::router_json`. Also checks `run_settings` validates `--remote-ops`
+// without `--saved` and filters retired ops out of fresh defaults.
+#[test]
+fn retired_only_remote_ops_round_trips_empty_through_run_command_and_router_json() {
+    use crate::cli::bus::{BusRunArgs, bus_run_command, run_settings};
+    use crate::cli::testenv::parse_args;
+
+    let mut b = BusEnv::new(TestEnv::new());
+    let settings_path = bus_settings_path(b.ctx());
+    std::fs::write(&settings_path, r#"{"remote_ops": ["screen", "input"]}"#).unwrap();
+
+    b.env.take_err();
+    let s = load_bus_settings(b.ctx())
+        .unwrap()
+        .expect("migrated settings");
+    assert!(s.remote_ops.is_empty(), "expected empty remote_ops: {s:?}");
+    assert_eq!(s.to_string(), "--remote-ops \"\"");
+    let err = b.env.take_err();
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(err.contains("screen") && err.contains("input"), "{err}");
+
+    let mut cfg = b.ctx().cfg().clone();
+    cfg.agent_binary = "/usr/local/bin/agent".into();
+    let cmd_ctx = Ctx::new(Box::new(std::io::sink()), Box::new(std::io::sink()));
+    cmd_ctx.set_cfg(cfg);
+    let cmd = bus_run_command(&cmd_ctx, "local", &s).unwrap();
+    assert!(
+        cmd.ends_with(" bus run --remote-ops ''"),
+        "unexpected bus_run_command for empty remote_ops: {cmd}"
+    );
+
+    // Clap parses `--remote-ops ""` into `vec![""]`; run_settings/start_settings/
+    // bus_restart must all collapse it to `vec![]`.
+    let parsed_run: BusRunArgs = parse_args("bus run", &["--remote-ops", ""]);
+    assert_eq!(parsed_run.remote_ops, vec![""]);
+    let effective_run = run_settings(b.ctx(), &parsed_run, &|f| f == "remote-ops").unwrap();
+    assert!(
+        effective_run.remote_ops.is_empty(),
+        "run_settings left empty string in remote_ops: {:?}",
+        effective_run.remote_ops
+    );
+
+    let parsed_start: BusStartArgs = parse_args("bus start", &["--remote-ops", ""]);
+    let (effective_start, _) =
+        start_settings(b.ctx(), &parsed_start, &|f| f == "remote-ops").unwrap();
+    assert!(effective_start.remote_ops.is_empty());
+
+    let Some(()) = b.running_bus(BusInfo {
+        host: "local".into(),
+        client_url: "unixsock-stream/bus.sock".into(),
+        remote_ops: vec!["list".into()],
+        ..Default::default()
+    }) else {
+        return;
+    };
+    let parsed_restart: BusRestartArgs = parse_args("bus restart", &["--remote-ops", ""]);
+    bus_restart(b.ctx(), &parsed_restart, &|f| f == "remote-ops").unwrap();
+    let restarted = b.restarts();
+    assert_eq!(restarted.len(), 1);
+    assert!(restarted[0].remote_ops.is_empty());
+
+    // `zconfig::router_json` accepts the empty remote_ops list cleanly.
+    let bus_dir = std::path::PathBuf::from(b.ctx().cfg().bus_dir());
+    let id = agent_bus::load_identity(&bus_dir, "local").unwrap();
+    let cfg_json = agent_bus::zconfig::router_json(&agent_bus::zconfig::RouterSpec {
+        dir: &bus_dir,
+        id: &id,
+        peers: &[],
+        listen: None,
+        remote_ops: Some(&effective_run.remote_ops),
+    })
+    .expect("router_json must accept empty remote_ops");
+    assert!(cfg_json.is_object());
+
+    // `run_settings` validates `--remote-ops` even without `--saved`, and fresh
+    // `bus run` defaults omit retired ops (`screen`, `input`).
+    let bogus_run: BusRunArgs = parse_args("bus run", &["--remote-ops", "bogus"]);
+    let bogus_err = err_text(run_settings(b.ctx(), &bogus_run, &|f| f == "remote-ops"));
+    assert!(
+        bogus_err.contains("unknown op \"bogus\""),
+        "expected check_bus_settings refusal without --saved: {bogus_err}"
+    );
+
+    let fresh_run: BusRunArgs = parse_args("bus run", &[]);
+    let effective_fresh = run_settings(b.ctx(), &fresh_run, &|_| false).unwrap();
+    assert!(
+        !effective_fresh
+            .remote_ops
+            .iter()
+            .any(|o| o == "screen" || o == "input"),
+        "fresh bus run defaults must not include retired ops: {:?}",
+        effective_fresh.remote_ops
+    );
+}
+
+// Migration preserves file permissions (`0o600` stays `0o600`), preserves
+// unknown JSON fields, does not rewrite read-only (`0o444`) files, and
+// read-only / `--no-restart` callers do not mutate settings or emit notices.
+#[test]
+fn migration_preserves_file_mode_unknown_fields_and_readonly_files() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let mut b = BusEnv::new(TestEnv::new());
+    let settings_path = bus_settings_path(b.ctx());
+
+    // 1. 0o600 file with unknown JSON fields: readonly helper leaves disk untouched,
+    //    mutating load_bus_settings rewrites once keeping 0o600 and unknown keys.
+    std::fs::write(
+        &settings_path,
+        r#"{
+  "listen": "0.0.0.0:7422",
+  "client_port": 7420,
+  "future_setting": {
+    "enabled": true
+  },
+  "remote_ops": [
+    "list",
+    "screen",
+    "input",
+    "stream"
+  ]
+}
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&settings_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let ino_before = std::fs::metadata(&settings_path).unwrap().ino();
+
+    b.env.take_err();
+    let ro = load_bus_settings_readonly(b.ctx()).unwrap().unwrap();
+    assert_eq!(ro.remote_ops, vec!["list", "stream"]);
+    assert!(
+        b.env.take_err().is_empty(),
+        "readonly load must not emit a stderr notice"
+    );
+    assert_eq!(
+        std::fs::metadata(&settings_path).unwrap().ino(),
+        ino_before,
+        "readonly load must not rewrite settings.json"
+    );
+    assert!(
+        std::fs::read_to_string(&settings_path)
+            .unwrap()
+            .contains("\"screen\""),
+        "readonly load must leave disk file intact"
+    );
+
+    let migrated = load_bus_settings(b.ctx()).unwrap().unwrap();
+    assert_eq!(migrated.remote_ops, vec!["list", "stream"]);
+    let mode_after = std::fs::metadata(&settings_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode_after, 0o600, "migration must preserve 0o600 file mode");
+    let raw_after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
+    assert_eq!(raw_after["client_port"], serde_json::json!(7420));
+    assert_eq!(
+        raw_after["future_setting"]["enabled"],
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        raw_after["remote_ops"],
+        serde_json::json!(["list", "stream"])
+    );
+    assert_eq!(b.env.take_err().lines().count(), 1);
+
+    // 2. Read-only (0o444) settings.json inside a writable bus/ dir: skipped
+    //    on disk (inode & mode preserved), stripped in memory with accurate notice.
+    std::fs::write(
+        &settings_path,
+        r#"{"remote_ops": ["list", "screen", "stream"]}"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&settings_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let ro_ino = std::fs::metadata(&settings_path).unwrap().ino();
+
+    b.env.take_err();
+    let in_mem = load_bus_settings(b.ctx()).unwrap().unwrap();
+    assert_eq!(in_mem.remote_ops, vec!["list", "stream"]);
+    assert_eq!(
+        std::fs::metadata(&settings_path).unwrap().ino(),
+        ro_ino,
+        "0o444 settings.json must not be replaced via rename"
+    );
+    assert_eq!(
+        std::fs::metadata(&settings_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o444
+    );
+    let ro_err = b.env.take_err();
+    assert_eq!(ro_err.lines().count(), 1, "{ro_err}");
+    assert!(
+        ro_err.contains("ignoring") && ro_err.contains("read-only") && ro_err.contains("screen"),
+        "expected accurate read-only notice: {ro_err}"
+    );
+    std::fs::set_permissions(&settings_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    // 3. `untrust --no-restart` against an older running bus advertising
+    //    `screen`/`input` must not emit a spurious migration notice.
+    let peer = agent_bus::init_identity(temp_dir("peer-").path(), "peer").unwrap();
+    agent_bus::trust_peer(b.ctx().cfg().bus_dir(), peer.public_bundle("")).unwrap();
+    let Some(()) = b.running_bus(BusInfo {
+        host: "local".into(),
+        client_url: "unixsock-stream/bus.sock".into(),
+        remote_ops: vec!["list".into(), "screen".into(), "input".into()],
+        ..Default::default()
+    }) else {
+        return;
+    };
+    b.env.take_err();
+    run_bus_untrust(
+        b.ctx(),
+        &BusUntrustArgs {
+            no_restart: true,
+            args: vec!["peer".into()],
+        },
+    )
+    .unwrap();
+    assert!(
+        b.env.take_err().is_empty(),
+        "untrust --no-restart must not emit a retired-op notice"
+    );
 }

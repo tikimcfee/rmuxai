@@ -221,7 +221,6 @@ pub const READS: &[&str] = &[
     "wait",
     "events",
     "capture",
-    "screen",
     "attach",
     "logs",
     "transcript",

@@ -148,11 +148,6 @@ fn bus_status_without_a_bus() {
         .is_err_and(|e| format!("{e:#}").contains("already has a bus identity")),
         "init twice"
     );
-    let expected_mux = super::super::screen_mux::mux_socket_path(std::path::Path::new(
-        &env.ctx.cfg().bus_dir(),
-    ))
-    .to_string_lossy()
-    .into_owned();
     let expected_stream = super::super::bus_stream::stream_socket_path(std::path::Path::new(
         &env.ctx.cfg().bus_dir(),
     ))
@@ -161,9 +156,7 @@ fn bus_status_without_a_bus() {
     bus_status(&env.ctx, false).unwrap();
     assert_eq!(
         env.take_out(),
-        format!(
-            "local: bus not running\n  mux: stopped ({expected_mux})\n  stream: stopped ({expected_stream})\n"
-        )
+        format!("local: bus not running\n  stream: stopped ({expected_stream})\n")
     );
     assert_eq!(
         env.take_err(),
@@ -174,7 +167,7 @@ fn bus_status_without_a_bus() {
     assert_eq!(
         v,
         serde_json::json!({"host": "local", "set_up": true, "running": false, "linked_peers": 0,
-            "trusted": [], "remote_ops": [], "mux_socket": expected_mux, "mux": "stopped",
+            "trusted": [], "remote_ops": [],
             "stream_socket": expected_stream, "stream": "stopped", "ssh": {}})
     );
 }
@@ -220,11 +213,6 @@ fn bus_run_serves_until_stopped() {
         assert_eq!(info.client_url, locator, "{info:?}");
         assert_eq!(info.remote_ops, ["list", "status"]);
         assert!(info.trusted.is_empty());
-        assert!(info.mux_serving, "serve_bus should serve mux.sock: {info:?}");
-        let expected_mux =
-            super::super::screen_mux::mux_socket_path(std::path::Path::new(&cfg.bus_dir()));
-        assert_eq!(info.mux_socket, expected_mux.to_string_lossy());
-        assert!(expected_mux.exists(), "mux.sock should exist while bus runs");
         assert!(
             info.stream_serving,
             "serve_bus should serve stream.sock: {info:?}"
@@ -249,10 +237,6 @@ fn bus_run_serves_until_stopped() {
         bus_status(ctx, false).unwrap();
         let text_before_json = env.take_out();
         assert!(
-            text_before_json.contains(&format!("  mux: serving ({})\n", expected_mux.display())),
-            "{text_before_json}"
-        );
-        assert!(
             text_before_json.contains(&format!(
                 "  stream: serving ({}; active: 0 in, 0 out)\n",
                 expected_stream.display()
@@ -261,12 +245,6 @@ fn bus_run_serves_until_stopped() {
         );
         bus_status(ctx, true).unwrap();
         let json_out: serde_json::Value = serde_json::from_str(&env.take_out()).unwrap();
-        assert_eq!(json_out["mux"], serde_json::json!("serving"), "{json_out}");
-        assert_eq!(
-            json_out["mux_socket"],
-            serde_json::json!(expected_mux.to_string_lossy()),
-            "{json_out}"
-        );
         assert_eq!(
             json_out["stream"],
             serde_json::json!("serving"),
@@ -291,10 +269,6 @@ fn bus_run_serves_until_stopped() {
         ctx.write_out(&text_before_json).unwrap();
         stop.stop();
         run.join().unwrap().expect("bus run");
-        assert!(
-            !expected_mux.exists(),
-            "mux.sock should be removed after bus stops"
-        );
         assert!(
             !expected_stream.exists(),
             "stream.sock should be removed after bus stops"
@@ -1441,6 +1415,19 @@ fn left_out_ops_names_what_a_saved_list_lacks() {
         .map(|s| s.to_string())
         .collect();
     assert_eq!(left_out_ops(&all), None);
+    let without_retired: Vec<String> = all
+        .iter()
+        .filter(|o| !RETIRED_REMOTE_OPS.contains(&o.as_str()))
+        .cloned()
+        .collect();
+    assert_eq!(
+        left_out_ops(&without_retired),
+        None,
+        "retired ops must not be reported as missing"
+    );
+    // An older running bus that still advertises retired ops (`screen`, `input`)
+    // while missing `stream` must get a restart suggestion with retired ops
+    // filtered out so the suggested command won't fail check_bus_settings.
     let old: Vec<String> = all
         .iter()
         .filter(|o| *o != agent_bus::OP_STREAM)
@@ -1451,7 +1438,9 @@ fn left_out_ops_names_what_a_saved_list_lacks() {
         line.starts_with(&format!(
             "  not served to peers (the default serves them): {}; ",
             agent_bus::OP_STREAM
-        )) && line.ends_with(&format!("--remote-ops {}\n", all.join(","))),
+        )) && line.ends_with(&format!("--remote-ops {}\n", without_retired.join(",")))
+            && !line.contains("screen")
+            && !line.contains("input"),
         "{line}"
     );
 }

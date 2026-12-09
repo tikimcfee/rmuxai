@@ -508,7 +508,7 @@ fn who_can_start(ctx: &Ctx, name: &str) -> anyhow::Result<String> {
             "Start it here with agent template start {name}; other hosts can't ask for it, since this host has no bus identity (agent bus init, then agent bus start, lets the hosts it trusts and links to ask).\n"
         ));
     }
-    if let Some(s) = super::bus_identity::load_bus_settings(ctx)?
+    if let Some(s) = super::bus_identity::load_bus_settings_readonly(ctx)?
         && !s.remote_ops.iter().any(|op| op == agent_bus::OP_TEMPLATE)
     {
         let mut ops = s.remote_ops.clone();

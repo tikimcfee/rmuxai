@@ -1,7 +1,5 @@
-//! Shared bus-directory watcher (`inotify` on Linux, `kqueue` on macOS) and
-//! local Unix-socket bind / flock helpers reused by `bus_stream.rs` and
-//! `screen_mux.rs` (kept in its own module so Stage 4 can delete `screen_mux.rs`
-//! and `screen.rs` cleanly).
+//! Bus-directory watcher (`inotify` on Linux, `kqueue` on macOS) and local
+//! Unix-socket bind / flock helpers used by `bus_stream.rs`.
 
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};

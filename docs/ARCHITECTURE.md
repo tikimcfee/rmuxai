@@ -2514,7 +2514,9 @@ A shorter `--remote-ops` narrows what peers may call, and the access list enforc
 A list saved in `bus/settings.json` by an earlier `agent` stays as saved: `agent bus start`
 saves the whole list it ran with, so a new op (`state`, say) reaches peers only once that
 host's bus restarts with it (`agent bus restart --remote-ops <its list>,state`), with an
-`agent-busd` that knows it (it refuses an op not in its own `ALL_OPS`).
+`agent-busd` that knows it (it refuses an op not in its own `ALL_OPS`). Retired ops
+(`screen`, `input`) are stripped automatically by `load_bus_settings` (rewriting
+`bus/settings.json` once) and `running_bus_settings`, with one stderr notice naming them.
 - `keys` types anything, and `spawn` and `resume` start a process on the host as the
   bus's user; served by default, so a linked host can do both.
 - `keys` with a `terminal` (`agent keys --terminal T [--ns NS] --host H`) types into any
@@ -2554,8 +2556,7 @@ host's bus restarts with it (`agent bus restart --remote-ops <its list>,state`),
   to resize it: a viewer's keyboard, as `keys` is a script's. It holds a termd connection per
   session (`attach`, input only), at most 48, closed immediately when a watched caller's
   `rmux/<caller>/view/<id>` or `rmux/<caller>/alive` drops (or after 60s unused for legacy
-  callers without `viewer`), putting back the size a take changed ([Typing](#typing-input)). A
-  host that leaves it out serves `agent screen` views read-only. It changes the terminal,
+  callers without `viewer`), putting back the size a take changed ([Typing](#typing-input)). It changes the terminal,
   but nothing a `manage` view shows, so it keeps the cached `manage` replies
   (`CACHE_KEEPING_OPS`, with the reading ops): else every keystroke and keepalive would
   cost the next view a recount. Each session's open and close goes in the host's command log
@@ -2628,8 +2629,8 @@ read the input line's dim text (`capture_styled`).
 | `manage` | `agent_manage::Request` (`sessions`, `history`, `untracked`, `stale_days`, `usage_budget_ms`) → `agent_manage::HostView` | `manage view` | yes |
 | `template` | `TemplateRequest` (`action`: `list`/`start`/`resume`, `template`, `from`) → `TemplateResponse` (`templates`, `agent`) | `template list`/`start`/`resume` | yes |
 | `stage` | `StageRequest` (`action`: `list`/`stage`/`close`, `ns`, `id`, `text`, `cwd`, `from`) → `StageResponse` (`host`, `active_ns`, `displays`, `terminals`, `staged`, `closed`, `reason`, `error`) | `stage [--list\|--close] [--host H]` | yes |
-| `screen` | `ScreenRequest` (`action`: `open` `agent` or `(ns, terminal)` `history_rows` → `ScreenOpened` (`stream`, `handle`, `cols`, `rows`, `seq`, `instance`, `generation`, `watched`); `next` `stream` `max_bytes` → termd's frames as the payload, `ScreenAttachment` (`stream`, `seq`, `lagged`, `closed`, `generation`, or `error`) as the Zenoh attachment; `view` `stream` `delta`/`live` → `ScreenView` (`offset`, `max`); `repaint` `stream` `history_rows` → none; `list` `ns` → `ScreenList`; `close` `stream` → none) | `screen name@host --socket PATH`, `mux.sock` | yes |
-| `input` | `InputRequest` (`action`: `open` `agent` `from` → `InputOpened` (`session`, `handle`, `cols`, `rows`); `send` `session` `seq` `items` (each one of `bytes`: base64, `key`: `InputKey` (`code`, `key`, `mods`, `text`, `action`, `option_as_alt`), `paste` with `allow_unsafe`) → `InputSent` (`seq`, `written` per item applied, `duplicate`, `failed`: `item`, `code`, `message`; `owner`: whether the session owns the terminal now, absent from a host that doesn't say); `take` `session` `cols` `rows` `force`, `resize` `session` `cols` `rows`, `release` `session` → `InputSize` (`cols`, `rows`); `close` `session` → none) | `screen name@host --socket PATH`, a view subscribed as `attach` or `own` | yes |
+| `screen` | `ScreenRequest` (`action`: `open` `agent` or `(ns, terminal)` `history_rows` → `ScreenOpened` (`stream`, `handle`, `cols`, `rows`, `seq`, `instance`, `generation`, `watched`); `next` `stream` `max_bytes` → termd's frames as the payload, `ScreenAttachment` (`stream`, `seq`, `lagged`, `closed`, `generation`, or `error`) as the Zenoh attachment; `view` `stream` `delta`/`live` → `ScreenView` (`offset`, `max`); `repaint` `stream` `history_rows` → none; `list` `ns` → `ScreenList`; `close` `stream` → none) | *(bus RPC only)* | yes |
+| `input` | `InputRequest` (`action`: `open` `agent` `from` → `InputOpened` (`session`, `handle`, `cols`, `rows`); `send` `session` `seq` `items` (each one of `bytes`: base64, `key`: `InputKey` (`code`, `key`, `mods`, `text`, `action`, `option_as_alt`), `paste` with `allow_unsafe`) → `InputSent` (`seq`, `written` per item applied, `duplicate`, `failed`: `item`, `code`, `message`; `owner`: whether the session owns the terminal now, absent from a host that doesn't say); `take` `session` `cols` `rows` `force`, `resize` `session` `cols` `rows`, `release` `session` → `InputSize` (`cols`, `rows`); `close` `session` → none) | *(bus RPC only)* | yes |
 | `index` | the index's own JSON, `agent_index::remote::Ask` (`query`, `queries`, `kind`, `project`, `limit`, `corpus`, `lexical`, `rerank`, `caller_project`, `who`, `host`) → `Answer` (`indexed`: false from a host with no index; `result`: the search's answer, each file hit with its `blob`; `projects`: each hit's project's `path`, `root`, `root_path`, `rel`, `branch`, `head`, `synced_at`, `synced_commit`; `left_out`, `cut`, `hint`, `miss`), cut to `MAX_INDEX_REPLY` (512 KB) by hits, never the provenance | `index search` on a host with no index, or `--host` | yes |
 
 `rpc::tests::test_all_ops_matches_rpc_ops` (`crates/agent-bus/src/rpc.rs`)
@@ -2725,13 +2726,10 @@ with `agent_bus::NoRespondersError`, to which the CLI adds the hosts it knows.
 
 ### Live screen (`screen`)
 
-`agent screen NAME[@HOST] --socket PATH` (`crates/agent/src/cli/screen.rs`)
-serves an agent's terminal, live, to a viewer with a VT emulator of its own
-(the phone's TermdView), relaying termd's own stream (a `REPAINT`, then
-`OUTPUT` deltas and events) instead of polling snapshots. The VT never goes
-anywhere but that emulator: not through a filter, not to a person's
-terminal. The screen stream is always a `watch` subscription; a view that
-types does it through a separate input session ([Typing](#typing-input)).
+The bus `screen` op relays termd's stream (a `REPAINT`, then `OUTPUT` deltas
+and events) on demand over the bus. The screen stream is always a `watch`
+subscription; typing goes through a separate input session
+([Typing](#typing-input)).
 
 **The relay** (`agent_termd::screen::Relay`, on the serving host) holds one
 termd connection per stream, its own, subscribed to the terminal as
@@ -2770,8 +2768,7 @@ so mixed rollouts keep working), while legacy callers without `viewer` still
 close after `SCREEN_IDLE` (60s) with no pull; a second `next` on a stream that
 has one waiting is refused without unregistering the stream. A `closed` event ends the stream (`exit` comes just
 before it). The bus's relay is made at the first `open`, in the `RpcHandler`
-(`agent-service`); `agent screen NAME` for this host's agent runs a relay of its
-own in-process, the same code. The handler fails a pull whose frames the bus
+(`agent-service`). The handler fails a pull whose frames the bus
 couldn't carry (16 MiB, `zconfig::MAX_MESSAGE_SIZE`, less a margin), closing the
 stream, rather than leave a reply to be dropped.
 
@@ -2810,487 +2807,7 @@ starve `status`, `send`, `fleet` or `manage`; past it they get `busy`. An older
 host that predates generic `(ns, terminal)` ignores unknown JSON fields and
 refuses an empty `agent` cleanly, and refuses unknown `list`/`view`/`repaint` actions.
 
-**The viewer's socket (single-view mode).** `agent screen` binds `PATH` in a directory that is
-the user's and closed to group and others (`check_socket_dir`; a stale
-socket, one whose connect is refused, is replaced; a live one, or one whose
-connect fails otherwise, refused), mode 0600, and checks each peer's uid
-(`SO_PEERCRED`). It serves at most 32 views (one more gets `ERROR
-unavailable`), and an `accept` that fails (out of descriptors, say) is
-reported and served on after a pause. When it ends (SIGINT, SIGTERM and
-SIGHUP are caught: `Interrupts`; an ignored SIGHUP stays ignored), it shuts
-every view's socket, gives them 1s to close their streams (on another host,
-a `close` each), and removes the socket file if it is still the one it
-bound (its device and inode), so a second instance on the same path keeps
-its own. It speaks just enough of termd's protocol (g3d-wire's
-codec): `HELLO` → `WELCOME` with `features: ["raw", "link_state", "owner_meta", "writer_meta"]` when views can't type
-(no `key`, so a view sends none), `["raw", "key", "paste", "link_state", "take_if_vacant", "release", "transient_take", "lease_recall", "viewport", "owner_meta", "writer_meta"]` when they can;
-one `subscribe` (`raw`; `watch`, or `attach`/`own` when views can type, with optional advisory `viewport` and, for `own`, `cols`/`rows`/`if_vacant`/`transient`/`lease`) →
-`open`, and the `REPLY` carries termd's handle, size, seq, and (when present)
-the namespace's `instance`, `generation`, `transient`, and `lease` with the role
-the view got (`watch`, or `attach`/`own` once its input session opened and,
-for `own`, its take went through; single-view defaults omitted `transient` to
-`true` and omitted `if_vacant` to `!force_take` so legacy `TermdView` keeps
-restore-on-close, while an explicit `if_vacant: true` refused `owned` returns a
-structured `owned` error without subscribing). Before the first `REPAINT`, it emits
-`EVENT link {state:"live", host, ns, terminal, ...}` on the handle. Remote
-single-view streams declare a viewer liveliness token (`ViewerToken`) for
-both `screen` and `input` (suppressing the legacy 20 s input `KEEPALIVE`
-whenever `watched` is true) and watch `rmux/<host>/alive` so a host disconnect
-cancels a waiting `next` immediately. Then a thread per
-view pulls `next` and writes each reply's frames to the view, after checking
-they are whole `OUTPUT`, `REPAINT` and `EVENT` frames for that handle (frames
-another host sent: nothing else reaches the view). The handle must not be 0
-and every size a view is given (the `REPLY`'s, a `REPAINT`'s head, a `size`
-event's) must be 1 to 1000 a side; an event is at most 64 KiB, read as a
-JSON object, and `owner`, `writer`, and `role` (`reason`) events are validated
-and defensively sanitized (stripping control/format/bidi characters and clamping
-to 128 UTF-8 bytes) before forwarding. A pull that brings
-nothing within 1s is followed by a pause to 1s, so a host answering empty at
-once can't spin the viewer. Messages from the far side are cut to 1 KiB
-before they go into an `ERROR` or `REPLY`. A view that can't type gets
-`REPLY ok:false` for other requests (`read_only` for `key`, `paste`, `mouse`,
-`resize`, `take`, `release`; `unsupported` otherwise) and its `INPUT` is dropped; one
-that can has its `key`, `paste`, `take`, `release`, `resize`, `viewport` and `INPUT` go to its input
-session, and `mouse` is `unsupported`. A malformed frame ends the
-view with `ERROR bad_frame`. A failed `next` (the bus, or the relay lost the
-stream) emits an `EVENT link` (`reconnecting`, `lost`, or `ended`) on the
-handle and then ends the view with `ERROR restart`: clients that ignore
-unknown events (such as the phone's TermdView, per PROTOCOL.md) keep
-reconnecting as before, while `link_state`-aware views see the reason. An
-`open` that may pass (the bus didn't answer, the host is `busy`, or serves its
-48 streams) waits 1s and ends the view with `ERROR unavailable` (it retries
-while the socket exists); an `open` the host refused (no such agent) is
-`REPLY ok:false`, which ends the view. On `closed`, `EVENT link {state:"ended"}`
-is injected right before `EVENT closed` (preserving `EVENT closed` for legacy
-views like TermdView), the frames go out, and the connection closes.
-
-**Multiplexed wall bridge (`agent bus run` → `<data dir>/bus/mux.sock`, protocol v1).**
-The multiplexed screen bridge (`cli/screen_mux.rs`) runs inside `agent bus run`
-beside `serve_bus` and serves a single Unix socket at `<data dir>/bus/mux.sock`
-(always in the same directory as `bus.sock`). A multi-device wall is a GUI: it
-dials `mux.sock` directly rather than spawning or supervising a child bridge.
-`agent screen --mux --socket PATH` stays only as a thin development and testing
-entry point over the same `serve_mux_with` server function.
-
-- *Hosting and socket lifecycle:* `serve_bus` checks `<data dir>/bus/mux.sock`
-  against the OS `sockaddr_un.sun_path` limit up front (107 bytes on Linux,
-  103 on macOS) and fails clearly if the data directory path is too long.
-  `MuxServer::start_with_lock` guards `mux.sock` with an advisory `flock` on
-  `<data dir>/bus/mux.lock` and reuses `bind_socket` (user-owned 0700 directory,
-  0600 socket, stale socket replacement, `SocketFile` dev/ino cleanup) and
-  `verify_peer_creds` (peer uid check). If a new `agent bus run` starts inside a
-  previous `agent bus run`'s shutdown grace period while `mux.lock` is held, it
-  logs once and waits on a blocking `flock` on a background thread (a kernel
-  event, never a poll, and immediately cancellable via the stop wake pipe) before
-  binding `mux.sock`; on stop, `mux.sock` is unlinked before `mux.lock` is
-  released. The accept loop runs on pure `poll(2)` with zero timers and stops on
-  the exact same stop event as `serve_bus` (or `SIGINT`/`SIGTERM`/`SIGHUP` for
-  `agent screen --mux`). On exit it cancels in-flight live/probe/alive RPCs
-  (`shutdown_ctx`), shuts down every wall connection, joins every connection and
-  actor thread (running explicit `input_close`/`screen_close` RPCs under a
-  separate `close_ctx`, each bounded by `CLOSE_RPC_BOUND`, and undeclaring every
-  connection's viewer tokens), drains the background closer thread while the
-  local bus session is still live, closes the bus session, joins remaining bus
-  threads, and removes `mux.sock` (only if it is still its own file) before
-  releasing `mux.lock`. A bus restart drops every mux connection, so the wall
-  sees EOF and redials when `mux.sock` reappears. `agent bus status` reports
-  `"mux_socket"` (absolute path, present whenever the bus is set up) and
-  `"mux": "serving" | "stopped"` in `--json`, plus a matching
-  `mux: serving|stopped (<path>)` line in text output (including when the bus is
-  set up and stopped). Multiple client connections are allowed (up to
-  `MAX_VIEWS`, 32); each owns its own subscriptions, and bridge handles are
-  unique across the server.
-- *Per-connection viewer tokens and explicit close:* each wall connection owns
-  its own `ConnViewer` (`ViewerToken` per serving host it talks to, never shared
-  across connections or bridge-wide). When a wall connection closes or crashes,
-  its viewer tokens are undeclared immediately so serving hosts reap that
-  connection's streams and input sessions at once even while `agent bus run`
-  keeps running for other walls. Every `unsubscribe`, connection close, and
-  bridge stop also runs synchronous `input_close` + `screen_close` under
-  `close_ctx` (bounded by `CLOSE_RPC_BOUND`) before replying `ok:true` or
-  closing the bus session so remote session slots are freed even on older
-  `watched: false` hosts. When a serving host drops (`Alive up:false` or
-  probe-down), that host's token is rotated and pending closes are enqueued onto
-  the background closer off the reopen path so host flaps never leak sessions or
-  delay `link live`.
-- *Handshake (g3d-termd PROTOCOL.md 1.9):* `HELLO` →
-  `WELCOME {proto: [1,9], daemon: "agent-screen-mux/<version>", instance: <32-hex random for the bridge's life>, generation: 1, features: ["raw","key","paste","mouse","view","link_state","mux","take_if_vacant","release","transient_take","lease_recall","viewport","owner_meta","writer_meta"], max_frame}`
-  (with `--read-only`: `["raw","view","link_state","mux","owner_meta","writer_meta"]`).
-  There is no `ns` field. Clients check for `"mux"` and `"link_state"` before
-  using the extensions below. `"lease_recall"` in `WELCOME.features` advertises
-  the bridge's capability/intent; per-host recall-only support is gated on the
-  serving host reporting `InputOpened.lease_recall: true` (set only when both
-  the serving `agent` and its `g3d-termd` support `recall: true`), so an
-  explicit `take {recall: true}` against a host without it answers
-  `unsupported` rather than forwarding to an older host that would ignore
-  `recall`.
-- *Subscribing:*
-  ```json
-  {"req":4,"op":"subscribe","id":"workstation/rs-wall/t1","mode":"raw","role":"attach","flow":"lossy","history_rows":0,"viewport":{"cols":120,"rows":36}}
-  ```
-  - `id` is `<host>/<ns>/<terminal>` (`ns` and `terminal` each matching
-    `[A-Za-z0-9._-]{1,64}`), or `<name>@<host>` agent shorthand. Explicit
-    `<host>/<ns>/<terminal>` opens via `screen_open_terminal` /
-    `input_open_terminal`; `<name>@<host>` opens via `screen_open_agent` /
-    `input_open_agent` so the serving host resolves `screen_target` (covering
-    adopted sessions and non-default agents namespaces, matching single-view).
-    This host's own name also works.
-  - `role` is `watch` or `attach` (which opens a remote input session, carrying
-    optional advisory `viewport`); `own` and `take` at subscribe time still
-    answer `unsupported` (use `attach` followed by `take`). `flow` is always `lossy`.
-  - Handles are bridge-assigned `u32 >= 1` (`AtomicU64` CAS stopping at
-    `u32::MAX`, never wrapping to 1; exhaustion refuses new subscribes with
-    `too_many`), and stable across every reconnect. The bridge validates every
-    remote frame and rewrites the remote termd's stream handle in the 12-byte
-    header to the bridge handle (preserving header flags verbatim) so handles
-    from different hosts never collide. `seq` is the remote terminal's counter,
-    passed through.
-  - *Order when the host is up:*
-    1. `REPLY {req, ok:true, handle, role, seq, cols, rows, instance?, generation?}`
-       where `instance` and `generation` come from the remote namespace's
-       `ScreenOpened`;
-    2. `EVENT link {state:"live", ...}` (always before `REPAINT`, on both
-       initial subscribe and reopen);
-    3. `REPAINT`;
-    4. state events (`modes`, `title`, `pwd`);
-    5. `OUTPUT` and events.
-  - *When the host (or local bus) is down at subscribe time:*
-    `REPLY {req, ok:true, handle, role}` with `seq`/`cols`/`rows`/`instance`/`generation`
-    omitted, followed immediately by `EVENT link {state:"reconnecting", reason:"host_offline"|"bus_down"}`.
-    When the host comes back, the bridge reopens and emits `EVENT link {state:"live"}`
-    followed by a fresh `REPAINT`.
-  - *Refusals* (`REPLY ok:false` with no `handle`): `bad_request` (malformed
-    id/args), `no_host` (not a linked/known host), `no_terminal` (terminal
-    doesn't exist while host is up), `refused` (host doesn't serve that
-    namespace or lacks `screen` in `--remote-ops`), `read_only` (`attach` on a
-    `--read-only` bridge), `unsupported` (`own`/`take` or non-`raw` mode),
-    `too_many` (host already serves 48 input sessions — `REPLY {req, ok:false,
-    error:{code:"too_many", message:"<host> already serves 48 input sessions"}}`
-    with no handle and no quiet downgrade to `watch`, closing the opened screen
-    stream synchronously while `watch` subscribes remain unaffected; also
-    returned for the 48-screen-stream cap, per-connection handle cap, and
-    `u32::MAX` handle exhaustion).
-- *`EVENT link` (sent on the subscription's handle):*
-  ```json
-  {"ev":"link","state":"live","host":"workstation","ns":"rs-wall","terminal":"t1","instance":"8c1f...","generation":2}
-  {"ev":"link","state":"reconnecting","host":"workstation","ns":"rs-wall","terminal":"t1","reason":"host_offline"}
-  {"ev":"link","state":"lost","host":"workstation","ns":"rs-wall","terminal":"t1","reason":"brain_failed","message":"..."}
-  {"ev":"link","state":"ended","host":"workstation","ns":"rs-wall","terminal":"t1","ended_at_ms":1796662800000,"ended_at_approx":false,"exit":{"code":0}}
-  ```
-  - `host`, `ns` and `terminal` are always present; other fields appear only
-    with their state.
-  - `reconnecting` reasons: `host_offline` (bus `Alive up:false`), `bus_down`
-    (the bus process's own Zenoh session is lost — rare now that `agent bus run`
-    hosts the mux), `termd_restart` (remote termd restarting or stream-local
-    error while host stays up), `waking` / `network_changed` (a `probe`
-    carrying that reason found the link dead).
-  - `lost` reasons: `brain_failed` (remote termd engine down), `namespace_reset`
-    (reopen found a different namespace `instance`, including when the restarted
-    namespace has no terminal of that id — detected via `agent-termd`'s
-    `(namespace instance <id>)` tag on `NO_TERMINAL` with a `screen_list`
-    fallback), `refused` (host stopped serving that namespace or lacks `screen`
-    in `--remote-ops`: emitted immediately on a structured refusal reply such as
-    `--non-agent-namespaces off`, or after two consecutive `NoResponders` on the
-    same op with `rmux/<host>/alive` still held at an unchanged host `alive_seq`
-    and no host-down/session event in between; on initial `subscribe`, a first
-    `NoResponders` on `screen_open` or `input_open` while alive confirms once
-    inline before `REPLY` (with separate per-op confirm budgets: answering
-    `REPLY refused` for missing `screen`, `REPLY ok` with `role: "watch"` for
-    missing `input`, `ok` + `reconnecting` with the real `down_reason` if
-    `alive` drops during the confirm, or `REPLY unavailable` if the confirm
-    bound is reached while `alive_seq`/session keeps moving without a down
-    event), and on a live pull or reopen it confirms once via `ReopenNow` with
-    `reconnecting` deferred and separate `screen`/`input` strike slots capped at
-    `MAX_EVENT_FREE_REFUSED_REOPENS` (2) — per-op strike markers clear on open
-    success and any answered pull, `event_free_reopens` resets on forwarded
-    frames or a `Reconnecting` cycle, and hitting the bound without a matching
-    second strike exits with `lost failed` + message (flapping, not refusal).
-    This narrows the Zenoh transport-teardown window
-    rather than closing it completely: a two-hop `UndeclareQueryable` /
-    `UndeclareToken` skew that outlasts one retry round trip with no alive event
-    in between can still classify as `refused`), `failed`
-    (anything else, with `message`). `message` is at most 1 KiB on a UTF-8
-    boundary, single-line, with control and bidi characters stripped.
-  - `ended`: while live, termd's `EVENT exit` passes through verbatim and the
-    `EVENT closed` after it is stripped and replaced with `EVENT link
-    {state:"ended", ended_at_ms, ended_at_approx:false, exit?}` (mux handles
-    never carry `EVENT closed`). `exit` is optional (`{code}` or `{signal}`,
-    never both, omitted when unknown). When found gone on reopen: for an agent,
-    `ended_at_ms` comes from the host's recorded `status.reported_at` when
-    `reported_status == "ended"` (`ended_at_approx: false`); otherwise
-    discovery time with `ended_at_approx: true`.
-  - After `link reconnecting`, no frames are emitted on that handle until
-    `link live` (followed by a fresh `REPAINT`), `link ended`, or `link lost`.
-  - After `ended` or `lost`, the handle stays allocated and silent until the
-    client sends `unsubscribe` (Dismiss). One host going down affects only that
-    host's handles; the socket stays open and other hosts keep streaming.
-- *Transport write bound and fail-closed teardown:* every socket write uses
-  `MSG_DONTWAIT` + `poll(POLLOUT)` against a single `WRITE_TIMEOUT` (30 s)
-  deadline (avoiding Linux's ~2× `SO_SNDTIMEO` bound when a partial send
-  returns right at the timeout). Any write error marks the connection's
-  `MuxWriter` dead and calls `shutdown(Shutdown::Both)` immediately under the
-  writer mutex so no later writer can append bytes after a truncated frame;
-  connection teardown unsubscribes every handle on that connection, undeclares
-  its viewer tokens, and closes all remote streams and input sessions. All
-  writers on a single connection share one `MuxWriter` mutex, so a blocked write
-  on one handle holds up other handles on that connection until `WRITE_TIMEOUT`
-  (acceptable while one connection is one wall).
-- *Event-driven liveness (zero timers):*
-  - Down: `Alive {host, up:false}` (via a dedicated `follow_alive("rmux/*/alive")`
-    local session paired with the RPC/query `Conn` under the same bus
-    `session_id` so `alive_now` queries on the RPC `Conn` always hit `agent-busd`
-    directly instead of reading Zenoh's client-side `remote_tokens` cache), a
-    dropped local bus session (checked against the current bus session id so a
-    stale session error never tears down a newer session or parks handles in
-    `host_down`, tearing down and reconnecting both sessions together), or a
-    failed `next` cancels waiting `next` calls for that host's handles
-    immediately (`Context` cancellation) and emits `link reconnecting`.
-    The `Alive` watcher thread only signals handles and never blocks on socket
-    writes or input-pump joins (each handle's own actor joins its `MuxInput`).
-    When the local bus drops (`bus_down`), the alive loop waits on filesystem
-    events in `bus_dir` (Linux `inotify`, macOS `kqueue` `EVFILT_VNODE`) or the
-    shutdown wake pipe and reconnects as soon as `agent-busd` comes back.
-  - Up: `Alive {host, up:true}`, local bus reconnect, or a `probe` reopens
-    `screen` and `input` for every non-ended handle on that host (enqueuing any
-    pending closes onto the background closer off the reopen path) and emits
-    `link live`, then `REPAINT` (clearing any stale `need_reopen` once live).
-    A canceled `screen_open` or `input_open` during a host flap returns to
-    `Reconnecting` and takes the next up rather than going `lost failed` or
-    live without input.
-  - Stream-local errors while the host stays up (`termd_restart`, `"no screen
-    stream"`, relay stream closed, unanswered `next` when `alive_now` says the
-    host is still up, or `"viewer token ... is no longer live"`, which rotates
-    the connection's token for that host first) reopen immediately at most once
-    without waiting for an `Alive` transition or `probe`; a second consecutive
-    failure without forwarding healthy frames transitions to `link lost
-    {reason:"failed"}`. Only reaching `live` (forwarding healthy frames), an
-    `Alive up:true` event, or a `probe` resets the single retry allowance — no
-    path retries in a loop without an external event. Only `host_offline` and
-    `bus_down` wait for `Alive up:true` or a `probe`.
-  - A `g3d-termd` engine restart (`g3d upgrade`, or the holder restarting a
-    crashed brain) on a host that stays up is ridden by `agent-termd`'s relay,
-    which subscribes again in place in the same namespace instance. The `next`
-    reply that carries the new subscription's frames reports the new
-    `generation` in its `ScreenAttachment`, and the bridge sends `EVENT link
-    {state:"live", instance, generation}` on the handle right before them (they
-    start with the new `REPAINT`); no `reconnecting` comes first, since the link
-    never went down. When the handle held ownership before an upgrade,
-    `g3d-termd`'s cut-time `EVENT owner {owner: null, owner_seq, reason:
-    "upgrade"}` (or, on older daemons lacking `owner_seq`, the generation
-    change on `EVENT link live`) drops any saved transient lease token and
-    immediately emits `EVENT role {role:"attach", reason?:"upgrade"}` strictly
-    before `REPAINT`, even while the viewer is idle. Single-view `agent screen`
-    does the same. A host too old to report a generation announces nothing. On
-    1.9, the input session never runs the 1.8 `retake()` heuristic or reuses an
-    old lease token across a restart; on 1.8 it keeps `retake()`.
-  - Watched `input` sessions (`watched: true`) never send keepalives;
-    `UNWATCHED_KEEPALIVE` (20 s) is retained strictly as the backward-compatibility
-    path for older serving hosts answering `watched: false` on `input` `open`.
-- *Per-handle requests:* `unsubscribe`, `INPUT` frames, `key`, `paste`, `mouse`
-  (via `InputItem::mouse`), `view` (per-stream scrollback via `screen_view`),
-  `repaint` (per-handle `Op::Repaint` with optional `history_rows`, forwarded
-  asynchronously via `screen_repaint` on both `watch` and `attach` live handles;
-  replies `{ok: true}` once the serving host accepts it, with the `REPAINT`
-  frame arriving in order on the pull stream; maps older serving hosts' unknown
-  screen action or explicit `unsupported` refusals to `unsupported` so walls can
-  fall back to resubscribing), plus 1.9 ownership and viewport ops on `attach`
-  handles (queued in strict FIFO order on the handle's `MuxInput` pump):
-  - `take`: `cols` and `rows` are both optional (both omitted takes at the
-    current PTY size; both present must be `1..=4096`; one without the other is
-    `bad_request`), `if_vacant` defaults to `false`, `transient` defaults to
-    `false`, optional `lease` requires `transient: true`, and optional
-    `recall: true` (feature `lease_recall`) requires both `transient: true` and
-    `lease` (matching `PROTOCOL.md`). Without `recall: true`, a stale `lease`
-    gets no special error and follows termd's normal rules (`owned` under
-    `if_vacant: true` if owned; else a fresh transient lease with a new token).
-    With `recall: true`, a stale or non-matching `lease` refuses with
-    `no_lease` without touching PTY size, ownership, or events. On success, the
-    reply always carries `role: "own"`, `cols`, `rows`, `transient` (on 1.9),
-    `generation`, and (when transient) `lease` (a new token means no recall).
-    When `if_vacant: true` is refused, the reply carries `error: {code:
-    "owned", message, owner?: {conn, client, transient}}` (with `owner.client`
-    sanitized).
-  - `release`: optional `restore: {cols, rows}` (`1..=4096`); replies
-    `{ok: true, role: "attach", cols, rows}` (or `not_owner`). On a non-live
-    (reconnecting) `attach` handle, termd already restored the lease at EOF, so
-    `release` drops the saved recall token and replies `{ok: true, role:
-    "attach"}` (no `cols`/`rows`); a failed `release` reply also drops the
-    saved recall token so the handle is never recalled later. On a handle whose
-    last-told role is `watch` (including a downgraded `attach` handle while
-    reconnecting), `release` replies `not_owner`.
-  - `resize`: required `cols` and `rows` (`1..=4096`); replies `{ok: true}` (or
-    `not_owner`).
-  - `viewport`: required advisory `cols` and `rows` (`1..=4096`); replies
-    `{ok: true}` on 1.9, or `unsupported` on 1.8 / older serving hosts.
-  - On `watch` handles: `take` answers `read_only`, `resize` and `release`
-    answer `not_owner`, and `viewport` answers `unsupported`. `own` answers
-    `unsupported` (use `subscribe {role:"attach"}` + `take`).
-  - Error-code contract on per-handle requests: control ops (`repaint`, `view`,
-    and input ops) only ever reply and **never change link state**
-    (`HandleActor`'s pull loop remains the single source of `EVENT link`).
-    - `unavailable` is reserved strictly for a non-live handle, a down local
-      bus, or an offline serving host (`INPUT` on a non-live handle is dropped
-      with `EVENT error {code:"unavailable"}`).
-    - Overload answers `busy` on `view`, input ops, and a full per-connection
-      async request queue (`MAX_ASYNC_REQS`) — as well as `list` on stream 0 —
-      so walls do not add reconnect load when the mux or serving host is
-      saturated.
-    - `repaint` **never replies `busy`**: the mux coalesces repaints per handle
-      (at most one in flight and one pending; joiners share the pending
-      repaint's reply and take the max `history_rows`, capped at
-      `MAX_ASYNC_REQS` joined requests per handle with `bad_request` past the
-      cap) and exempts repaints from `MAX_ASYNC_REQS`. `ScreenOpHub` tracks
-      this mux's own in-flight `OP_SCREEN` RPCs per host (pulls, repaints,
-      views, lists, opens, closes) under one lock so busy checks and parking
-      are atomic against completions. On a serving-host `busy` reply:
-      - If this mux still has at least one `OP_SCREEN` RPC in flight to that
-        host, both `repaint` and `screen_next` pulls park (event-driven, no
-        timers) and wake immediately on the next non-busy `OP_SCREEN`
-        completion for that host (with no `EVENT link` change), or wake
-        immediately as host-idle if all remaining in-flight ops of ours also
-        hit `busy`.
-      - If nothing of this mux's is in flight to that host (the host is
-        saturated by other clients), a busy `repaint` does not park and replies
-        `failed` with a sanitized message naming `busy` (so the wall can
-        resubscribe), and a busy `screen_next` pull takes a single immediate
-        re-pull on the live stream; if that also gets `busy` with nothing of
-        ours in flight, it transitions visibly to `EVENT link lost
-        {reason:"failed", message}` (naming `busy`) instead of freezing on a
-        live-looking handle. A wall-visible `failed` (on `repaint`) or `lost
-        failed` (on pull) from `busy` therefore happens only when the serving
-        host is saturated by other callers and this mux has nothing in flight
-        there. Parked repaints cancel immediately with `unavailable` if the
-        handle leaves live.
-    - Structured remote codes (`alt_screen`, `unsupported`, `bad_request`,
-      `refused`, `owned`, `not_owner`, `no_lease`, `too_large`, `busy`) are
-      classified by downcast (`WireError` / `RemoteError`) and fixed-position
-      code tokens before consulting bus or host state. Any other transient bus
-      or serving-host failure on a live handle while local bus and host stay up
-      answers `failed` with a sanitized one-line message and no `EVENT link`
-      change (including unclassified and unanswered input failures while live
-      and up, and `INPUT` batch errors via `EVENT error {code:"failed"}`; if
-      the remote stream actually broke, the pull loop observes the break and
-      emits `EVENT link reconnecting` or `ended` after delivering any final
-      output and `exit`).
-- *Transient lease recall (two layers):*
-  1. *Across a link reconnect on the same mux handle* (`host_offline`,
-     `bus_down`, `probe`, or stream-local error): the mux holds the handle's
-     latest transient `lease` token, `generation`, and size (updated on
-     `resize`). When the handle reopens on the same brain `generation` **and**
-     the serving host advertises `InputOpened.lease_recall: true`, the mux
-     synchronously flushes any pending close of its previous input session and
-     calls `take {if_vacant: true, transient: true, lease, recall: true}` itself
-     before going live. If `InputOpened.lease_recall` is false (an older serving
-     host or a termd lacking `lease_recall`), the mux skips automatic recall
-     entirely (avoiding size/owner flicker on mixed fleets), drops the token,
-     and emits `EVENT role {role: "attach"}`. On recall success — checked and
-     adopted atomically under the same `shared.live` + `shared.role` lock as
-     publishing the live handle (with `MuxInput` paused until `EVENT link live`
-     + `EVENT role` are written) so a racing non-live `release` either wins and
-     triggers an immediate `input_release_with` without emitting `role own`
-     (closing that input session and opening a fresh `attach` session if the
-     release cannot be confirmed) or queues cleanly after `role own` — it emits
-     `EVENT link live` followed atomically by `EVENT role {role: "own"}` (then
-     `REPAINT`); if refused (`no_lease`, `owned`, `unsupported`, or other
-     non-flap error) or if `generation` changed, it drops the token and emits
-     `EVENT role {role: "attach"}` (with `reason: "upgrade"` when `generation`
-     changed), leaving the terminal's size and owner untouched. A transient host
-     or bus flap mid-recall (`canceled`, `no_bus`, host offline, or local bus
-     down) in either `HandleActor::try_reopen` or `MuxInputPump::reopen` keeps
-     the token for the actor's reconnect path (clearing unconfirmed `owner`); an
-     unanswered recall during a live `MuxInputPump::reopen` while the host and
-     bus remain up drops the token, closes that session and opens a fresh
-     `attach` session so termd cannot retain a lease, and emits `EVENT role
-     attach`.
-  2. *Across mux connections* (for example, an `agent bus run` restart drops
-     the wall's socket connection): the `take` reply gives `lease` and
-     `generation` to the wall, so after redialing `mux.sock` and resubscribing
-     the wall passes that `lease` in its own `take {transient: true,
-     if_vacant: true, lease}` (keeping termd's normal rules) when the reopened
-     generation matches.
-- *Remote metadata events and event-driven role push:* `EVENT owner` (including
-  optional per-terminal-instance monotonic `owner_seq` and `reason`), `EVENT
-  writer`, and `EVENT role` (including additive `reason` such as `"upgrade"`,
-  `"take"`, or `"release"`) pass through `check_event` / `rewrite_mux_frames`
-  with schema validation and defensive sanitization (C0/DEL/C1/format/bidi
-  characters stripped, strings clamped to 128 UTF-8 bytes) before reaching the
-  wall. Because `mux.sock` proxies `screen` and `input` over separate termd
-  connections, `HandleRole` runs a pure `RoleTracker` state machine pairing the
-  input session's `(generation, WELCOME.conn)` with `(generation, owner_seq)`
-  carried on `EVENT owner` and input RPC replies (`InputOpened`, `InputSize`,
-  `InputSent`): any idle foreign take, transient release / durable
-  reinstatement, or upgrade cut splices the derived `EVENT role` frame
-  immediately before its corresponding `EVENT owner` (and `EVENT size`) with
-  zero timers, zero duplicate events on client-initiated `take`/`release`/`send`,
-  and idempotent handling of lossy watch-stream gaps and resync repeats.
-  `(generation, owner_seq)` resets on every new subscription, closed/ended
-  terminal, new namespace `instance`, changed remote terminal handle, or new
-  brain `generation`, and `'owned'` refusal `OwnerInfo` never mutates role. A
-  per-handle outermost `role_write` lock (`role_write -> live -> role ->
-  MuxWriter::inner`, never held across bus RPCs or touched by `alive_thread` /
-  `probe`) serializes every last-told role (`(client_watch, client_owner)`)
-  mutation with its role-bearing socket write without stalling `signal_down` /
-  `invalidate_live`, and pump role writers re-check the live epoch and `ctx`
-  under `role_write -> live -> role` so a stale reply never adopts a lease or
-  writes `own` after a release. On every reopen publish (including after an
-  offline-accepted subscribe or a flap during an inline confirm), `HandleRole`
-  compares the effective role (`watch` when `input` is absent/refused, `attach`
-  when `input` opens without recall, `own` when recall is adopted) against the
-  role last told to the client in `REPLY` or `EVENT role`, and writes
-  `[optional deferred reconnecting, EVENT link live, optional EVENT role]` in
-  one frame write under `role_write` before unpausing `MuxInput` (and
-  `live.input == None` watch-refusal replies on `attach`-requested handles
-  synchronize on `role_write` so `read_only` / `not_owner` never precede
-  `[EVENT link live, EVENT role watch]`): `EVENT role` is sent whenever the
-  effective role differs from what the client was last told — including
-  `role: "watch"` on a downgrade (whether previously `attach` or `own`,
-  clearing `host_role_push` so `watch` handles stay quiet on `EVENT owner`)
-  and `role: "attach"` on an upgrade when a later reopen on an
-  `attach`-requested handle finds `input` served again — and `EVENT role own`
-  stays emitted on transient lease recall adoption. When a handle's last-told
-  role is already `watch`, a first `input` `NoResponders` on reopen is treated
-  as confirmed without the two-strike retry so reconnects cost one screen open
-  and preserve the local-retry allowance (a transient `input` miss delays the
-  upgrade to `attach` until the next reopen). When talking to older
-  daemons or hosts omitting `conn` / `owner_seq` on input
-  replies (including rollout step 1 where an old serving host forwards new
-  termd `EVENT owner { owner_seq }` frames verbatim), per-handle
-  `host_role_push` remains unset so derivation and `owner_seq` tracking stay
-  quiet and fall back cleanly to pre-push `InputSent.owner` and `generation`
-  behavior. Unclosed input sessions recorded by `close_and_reopen_attach` into
-  `pending_closes` are flushed immediately while live as soon as reopen
-  succeeds (and opportunistically on subsequent live events). Known limits: an
-  unanswered `take` that succeeded while the input `conn` was unknown is
-  corrected only by the next `send` (same as before role push); while
-  `host_role_push` is unset (e.g. across a live upgrade from a pre-`owner_seq`
-  daemon/host before the first post-upgrade input RPC enables it),
-  `last_screen_owner` is not recorded during that upgrade window and role
-  tracking falls back to subsequent events / `send` replies; synchronous
-  closes that fail are logged rather than retained; and the pump can reuse a
-  session it could not close if the subsequent reopen also fails, correcting on
-  the next use.
-- *Stream-0 requests:*
-  - `{"req":N,"op":"probe","reason"?: "wake"|"network"|"manual"}`: replies
-    `{ok:true}` at once and schedules the serialized probe worker, which calls
-    `Conn::probe_ctx()` on local `agent-busd` and `Conn::alive_now_ctx()`
-    (both cancellable through `shutdown_ctx`), refreshes `alive_now` guarded by
-    a per-host `Alive` event sequence (so a slower probe snapshot never
-    overwrites a newer `Alive` transition), rotates viewer tokens for hosts
-    found down, and for `wake`/`network` runs one parallel
-    `screen_close("probe")` check on hosts that still have live handles in cache
-    so half-open links surface promptly as `link reconnecting` with `waking` or
-    `network_changed`.
-  - `{"req":N,"op":"list","host":"workstation","ns":"rs-wall"}` (or `"ns":"*"`):
-    forwards to `screen_list` and replies `{ok:true, terminals:[{ns, id,
-    handle_hint?, title?, cols, rows}]}` (or `refused` / `no_host` /
-    `bad_request` / `unsupported` / `busy` on overload / `failed` for transient
-    errors while up / `unavailable` only when the local bus is down or the host
-    is offline).
-
 **Flow control, end to end.** Nothing grows without bound anywhere:
-- The view's socket: the forwarding thread writes one pull's frames
-  (≤256 KiB, or one frame) at a time; a view that stops reading blocks that
-  write (dropped after 30s), so no further `next` is sent.
 - The bus: one `next` in flight per stream, one reply of at most 256 KiB (or
   one termd frame) at a time; nothing is pushed.
 - The agent's host: the relay reads its termd socket only during a `next`, so
@@ -3304,49 +2821,17 @@ Tests: `crates/agent-termd/tests/screen.rs` against a scratch termd, a test
 binary of its own since its flood holds termd's shared test guard for
 seconds (output after the repaint, `max_bytes`, a flood past 4 MiB with no
 pulls giving `lagged` and a repaint, the stream cap, idle expiry, `closed`,
-an engine upgrade ridden by subscribing again); `natsbus/rpc.rs`
+an engine upgrade ridden by subscribing again); and `natsbus/rpc.rs`
 `test_rpc_screen_*` (the binary reply and attachment round trip, errors in
 the attachment and outside it, a stop during a `next`, the own in-flight
-budget with `status` still served, `screen` not served);
-`cli::screen::screen_test` (a test view over the socket: the handshake
-without `key`, subscribe, `EVENT link`, refusals, `INPUT` dropped, the same through a test
-bus with the real service, `ERROR restart` when the bus stops answering, the
-socket removed on Ctrl-C, a 0755 directory refused, a replaced socket kept;
-with a fake source: busy is `unavailable` after a pause, a long refusal cut,
-empty pulls paced, bad handles and sizes refused, the 33rd view refused;
-`check_frames` on hostile frames); `cli::screen_mux::tests` (id parsing, handle rewriting with flags preserved and
-`closed` stripped, single-line message sanitization, `(namespace instance ...)`
-extraction, `u32::MAX` handle exhaustion without wrap, socket path length check,
-single-timeout bounded write and fail-closed writer shutdown, and `mux.lock`
-handoff + cancellation on stop); and `crates/agent/tests/screen_mux.rs`
-(zero-sleep, zero-poll integration tests against real `agent-busd`, `agent bus
-run` serving `<data dir>/bus/mux.sock`, `AgentService` + `RpcHandler::watch_bus`,
-and scratch `g3d-termd`: `agent bus run` hosting + `agent bus status` text and
-`--json` (`mux_socket` and `mux: "serving"|"stopped"`, including while stopped)
-+ per-connection viewer token reaping + bus stop socket removal + overlong
-socket path rejection; multi-host subscriptions including own host and
-`<name>@<host>`, `INPUT`/`key`/`paste`/`mouse`/`view`, live `exit` +
-`closed`→`link ended` swap, stream-0 `list`/`probe`, refusals including
-`non_agent_namespaces: false` and missing `screen` op, host down→`link
-reconnecting` while other hosts keep streaming, subscribe-while-offline,
-reopen→`link live` before `REPAINT`, exited plain shell `approx:true` vs
-recorded agent `approx:false`, `namespace_reset` on recreated and missing
-terminals, local `bus_down` + filesystem-event recovery, half-open TCP proxy
-detection via stream-0 `probe` → `Conn::probe()`, rapid host flaps during
-reopen, 60× unsubscribe + disconnect cleanup + 48-input-cap `too_many` refusal
-without downgrading to `watch`, stalled-wall single-timeout whole-connection
-teardown without stream corruption, adopted/custom-namespace `<name>@<host>`
-resolution, immediate reopen + second-failure `lost failed` on stream-local
-errors while the host stays up, viewer-token rotation + exact 2-open cap on
-`"viewer token ... is no longer live"`, and explicit `input_close` +
-`screen_close` on bridge shutdown for `watched: false` hosts).
+budget with `status` still served, `screen` not served).
 
 ### Generic bus byte stream (`stream.sock`)
 
 `crates/agent-bus/src/stream.rs` and `crates/agent/src/cli/bus_stream.rs` provide a
 terminal-agnostic, credit-windowed bidirectional byte stream over the Zenoh bus,
 exposed locally on `<data dir>/bus/stream.sock` inside `agent bus run` (alongside
-`bus.sock` and `mux.sock`). The bus carries raw bytes without parsing `g3d-wire` or
+`bus.sock`). The bus carries raw bytes without parsing `g3d-wire` or
 any other application protocol; viewers speak `g3d-termd`'s native protocol end-to-end
 over the dialed Unix socket.
 
@@ -3358,9 +2843,8 @@ over the dialed Unix socket.
     directory, checks peer UID on every accepted connection (`SO_PEERCRED` /
     `getpeereid`), and unlinks `stream.sock` before releasing `stream.lock` on stop.
   - Local `agent-busd` disconnects are detected immediately (zero timers) via a Zenoh
-    querier `matching_listener` on `rmux/<own_host>/local/flush`; reconnection reuses
-    the shared `cli/bus_dir_watch.rs` (`BusDirWatcher`: Linux inotify / macOS kqueue,
-    extracted from `screen_mux.rs`).
+    querier `matching_listener` on `rmux/<own_host>/local/flush`; reconnection uses
+    `cli/bus_dir_watch.rs` (`BusDirWatcher`: Linux inotify / macOS kqueue).
   - `agent bus status` reports `stream: serving (<path>; active: N in, M out; ...)`
     (with per-caller and per-host counts when non-zero) or `stream: stopped (<path>)`,
     and `--json` includes `stream_socket`, `stream`, and (while running) `stream_counts`.
@@ -3527,22 +3011,18 @@ over the dialed Unix socket.
 
 ### Typing (`input`)
 
-A view of `agent screen` that subscribes as `attach` (or `own`) types into the
-agent's terminal through an input session of its own; `--read-only`, or a
-host whose `--remote-ops` leaves `input` out, keeps every view a watcher
-(`agent screen` probes the op at start, as it does `screen`, closing a session
-named `probe`, and says when it isn't served). Permission prompts stay with
+The bus `input` op provides input-only termd sessions for remote typing,
+ownership (`take`/`release`), and resize. Permission prompts stay with
 `respond` (`agent approve|deny NAME@HOST --expect TOOL`), and a message for the
 agent with `agent send`: the input session is a keyboard, not a channel.
 
 **The relay** (`agent_termd::input::Relay`, on the serving host; the bus's is
-made at the first `open`, with a hook writing each close to the command log;
-`agent screen NAME` runs one in-process for this host's agent) holds one termd
-connection per session, its own, dialed with an explicit `HELLO.client` name
-(`rmuxai-input/<device>`, where `<device>` is the bus-verified caller host for
-remote ops, falling back defensively to `"unverified"` if no caller host is
-present — never caller-supplied `from` or the serving host's own name — or this
-host for local `agent screen`; screen relays dial as `rmuxai-screen/<device>`
+made at the first `open`, with a hook writing each close to the command log)
+holds one termd connection per session, its own, dialed with an explicit
+`HELLO.client` name (`rmuxai-input/<device>`, where `<device>` is the
+bus-verified caller host for remote ops, falling back defensively to
+`"unverified"` if no caller host is present — never caller-supplied `from` or
+the serving host's own name; screen relays dial as `rmuxai-screen/<device>`
 under the same rule, and automated writers explicitly pass
 `rmuxai-auto/{send,deliver,keys,approve,stage}`
 through `_as` dial variants, `Options.client`, and `Ops::with_client`, never a
@@ -3642,44 +3122,6 @@ reused in the relay), and durable ownership stays vacant until explicitly taken
 again. On 1.8, `retake_18()` preserves the legacy heuristic (taking back only if
 vacant and at the size left).
 
-**The proxy** (`crates/agent/src/cli/screen_input.rs`). A view's `INPUT`
-frames (split at 64 KiB) and its `key` and `paste` requests go in one queue,
-in arrival order, with its `take`, `release`, `resize`, and `viewport`, at most
-1 MiB and 8192 items not yet sent (past that, `input_full`: a reply, or an
-`error` event for `INPUT`). One thread per view sends it on: one batch in flight
-at a time, everything queued meanwhile (up to a send's caps) in the next, and
-each control op (`take`, `release`, `resize`, `viewport`) alone, in its place. A
-batch the bus didn't answer is sent again with its `seq`, twice at most; the
-host's answer, once one comes, is the batch's. Each `key` and `paste` request is
-answered once its batch is applied: `{ok: true, written}`, termd's error for the
-refused item, `not_sent` for the ones after it; a refused `INPUT` is an `error`
-event on the handle, as termd sends it. A batch that fails, or whose fate is
-unknown (a try went unanswered and no answer came, or a later try failed: the
-host's bus may have restarted after typing it), ends the queue behind it: each
-queued request is answered `not_sent`, dropped `INPUT` gets one `error` event,
-and the failed batch's own answer says it may have been typed. So the rest of a
-command is never typed after a gap (half of it, then its Enter). Only a first
-try answered "no input session" opens a new session and sends the batch there;
-after an unanswered try it never is. `take` answers `role: "own"` with size,
-`transient`, `generation`, and `lease` when present (or structured `owned` with
-`owner`, `not_owner`, `too_large`, `unavailable`); a subscribe as `own` takes
-before its `REPLY`, which carries the same fields, or (for legacy callers
-omitting `if_vacant`) downgrades to `attach`. Nothing is resized unless a view
-asks; `--force-take` defaults an omitted `if_vacant` to `false`. There is no
-idle ownership release timer (`TAKE_IDLE` was removed in favor of timerless 1.9
-transient leases). Unwatched legacy sessions still send an empty `send`
-keepalive every 20s; watched sessions send none. Single-view `agent screen`
-shares `RoleTracker` and `role_write` with `screen_mux`: screen-stream `EVENT
-owner` frames with `owner_seq` immediately splice `EVENT role` ahead of `EVENT
-owner` / `EVENT size` even while the view is idle, while legacy daemons/hosts
-omitting `conn`/`owner_seq` still fall back to `send` replies and `generation`
-changes (carrying sanitized `reason` when present). A session the host no longer has is opened
-again (a take it held is gone: `role`, `attach`). Closing the view sends what is
-still queued, for up to 1s, then closes its session, which restores a transient
-lease's size. For an agent on this host the relay runs in `agent screen` itself;
-over the bus, viewer liveliness tokens reap sessions immediately on disconnect
-(or after 60s for legacy unwatched callers).
-
 Tests: `crates/agent-termd/tests/input.rs` against a scratch termd (ArrowUp
 as `ESC O A` with DECCKM on and `ESC [ A` off, read back by a shell loop
 printing each byte; an interleaved burst of bytes, keys and pastes in order; a
@@ -3688,18 +3130,10 @@ its batch; a batch over 64 KiB refused; take refused over an owner, forced,
 resized, and the size back on release, close and idle expiry with no owner
 left; a take taken away putting nothing back and `owner` false in the next
 reply; chained forced takes putting back the first size; the session cap; the
-close hook; an engine upgrade ridden with the take kept); `natsbus/rpc.rs`
+close hook; an engine upgrade ridden with the take kept); and `natsbus/rpc.rs`
 `test_rpc_input_*` (the actions' shapes, malformed requests refused before
 the handler, the own budget with `status` served, typing beside a full screen
-budget, `input` not served); `cli::screen::screen_test` (a view typing into an
-agent here, refusals and take/resize with the size back and the command log's
-rows; the same over a test bus, subscribing as `own`; a host without `input`:
-no `key` feature, `attach` and keys refused, `INPUT` never reaching the
-terminal; with a fake host: a batch that may have been typed reported so,
-never sent again, and what was queued behind it `not_sent`; a first-try "no
-input session" opening a new session and sending there once; the queue cap;
-an unused take released with a `role` event and the size back, the `own`
-subscribe's `REPLY` carrying the size after the take).
+budget, `input` not served).
 
 ### Remote attach over `stream.sock` (`g3d --fd`)
 

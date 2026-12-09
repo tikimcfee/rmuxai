@@ -41,7 +41,7 @@ agent-roster.workspace = true
 agent-index.workspace = true
 agent-practice.workspace = true
 agent-source.workspace = true
-# termd's frame codec, for agent screen's socket.
+# termd's wire types, for attach, capture, and stream tests.
 g3d-wire.workspace = true
 libc.workspace = true
 anyhow.workspace = true
@@ -60,6 +60,6 @@ mimalloc.workspace = true
 agent-bus = { workspace = true, features = ["test-seams"] }
 # A private termd socket dir for the session and key tests (agent_termd::testing).
 agent-termd = { workspace = true, features = ["testing"] }
-# termd's client, for agent screen's tests to read a terminal's size and owner.
+# termd's client, for attach and bus stream end-to-end tests.
 g3d.workspace = true
 tempfile.workspace = true

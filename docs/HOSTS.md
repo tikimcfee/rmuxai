@@ -19,7 +19,6 @@ agent status helper@hub -v
 agent send helper@hub "run the tests"
 agent wait helper@hub --for idle,waiting --next --timeout 30m
 agent capture helper@hub --lines 100
-agent screen helper@hub --socket ~/.local/run/screens/hub.sock
 agent approve helper@hub --expect Bash
 agent spawn helper@hub --backend claude --cwd /srv/project tasks/build.md
 ```
@@ -34,7 +33,7 @@ lists it there. Its ids open the same way: `agent index show ID@HOST`
 (and `tree`, `related`; or `--host H`) reads that host's index, by id,
 never by path, and a host with no index asks every one that answers.
 
-`status`, `capture`, `screen`, `logs`, `state get`, `state list`, `send`,
+`status`, `capture`, `logs`, `state get`, `state list`, `send`,
 `deliver`, `wait`, `events`, `approve`, `deny`, `keys`, `spawn`, `resume`,
 `cleanup` and `attach` take `name@host` (`spawn` also takes `--host hub`). Host names
 match ignoring case for this host and the peers it trusts (a hub trusts
@@ -46,7 +45,7 @@ host), `queue` (use `send`), `revive` (use `resume
 name@host`, or run `revive` on that host), `cleanup --ended` (run it on that
 host).
 The other host's bus serves only its `--remote-ops`, which by default is
-every op (`keys`, `input`, `spawn`, `resume` and `cleanup` included): with
+every op (`keys`, `spawn`, `resume` and `cleanup` included): with
 those, a linked host can type into terminals, start processes there as its
 user, and stop its agents. A host
 narrows the list with `agent bus restart --remote-ops <list>`, and refuses

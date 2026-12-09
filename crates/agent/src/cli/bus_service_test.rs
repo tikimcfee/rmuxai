@@ -278,7 +278,12 @@ fn service_runs_the_bus() {
     let saved = load_bus_settings(&env.ctx)
         .unwrap()
         .expect("settings saved");
-    assert_eq!(saved.remote_ops, agent_bus::DEFAULT_REMOTE_OPS);
+    let expected_ops: Vec<&str> = agent_bus::DEFAULT_REMOTE_OPS
+        .iter()
+        .copied()
+        .filter(|op| !crate::cli::bus_identity::RETIRED_REMOTE_OPS.contains(op))
+        .collect();
+    assert_eq!(saved.remote_ops, expected_ops);
     assert_eq!(own_unit(&env.ctx).as_deref(), Some("rmuxai-bus.service"));
 
     let out = run(&mut env, &["bus", "status"]);

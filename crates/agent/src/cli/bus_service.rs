@@ -16,7 +16,8 @@ use anyhow::{Context as _, bail};
 
 use super::bus::{BUS_START_TIMEOUT, bus_answers, bus_session, bus_set_up, query_bus};
 use super::bus_identity::{
-    BusSettings, load_bus_settings, running_bus_settings, save_bus_settings,
+    BusSettings, RETIRED_REMOTE_OPS, load_bus_settings, load_bus_settings_readonly,
+    running_bus_settings, running_bus_settings_readonly, save_bus_settings,
 };
 use super::command::{ArgRule, Def, Doc};
 use super::dream_schedule::{systemctl, unit_value};
@@ -481,11 +482,21 @@ fn resume_wanted(args: &ServiceArgs) -> anyhow::Result<Option<Option<Resume>>> {
 
 /// The settings the unit will run with: the running bus's, else the saved
 /// ones, else the defaults. The second value says which.
-fn unit_settings(ctx: &Ctx) -> anyhow::Result<(BusSettings, &'static str)> {
-    if let Ok(Some(s)) = running_bus_settings(ctx) {
+fn unit_settings(ctx: &Ctx, dry_run: bool) -> anyhow::Result<(BusSettings, &'static str)> {
+    let running = if dry_run {
+        running_bus_settings_readonly(ctx)
+    } else {
+        running_bus_settings(ctx)
+    };
+    if let Ok(Some(s)) = running {
         return Ok((s, "as the bus runs now"));
     }
-    if let Some(s) = load_bus_settings(ctx)? {
+    let saved = if dry_run {
+        load_bus_settings_readonly(ctx)?
+    } else {
+        load_bus_settings(ctx)?
+    };
+    if let Some(s) = saved {
         return Ok((s, "the saved settings"));
     }
     Ok((
@@ -493,6 +504,8 @@ fn unit_settings(ctx: &Ctx) -> anyhow::Result<(BusSettings, &'static str)> {
             listen: String::new(),
             remote_ops: agent_bus::DEFAULT_REMOTE_OPS
                 .iter()
+                .copied()
+                .filter(|op| !RETIRED_REMOTE_OPS.contains(op))
                 .map(|s| s.to_string())
                 .collect(),
             task_store: None,
@@ -572,7 +585,7 @@ fn install(ctx: &Ctx, args: &ServiceArgs, dir: &Path) -> anyhow::Result<()> {
         }
     }
 
-    let (settings, from) = unit_settings(ctx)?;
+    let (settings, from) = unit_settings(ctx, args.dry_run)?;
     let answering = query_bus(ctx, Duration::from_secs(2)).is_ok();
     let by_unit = running_unit(ctx).is_some();
     let bus_text = bus_unit_text(&binary, &path_env, &workdir);
@@ -727,7 +740,7 @@ fn status(ctx: &Ctx, dir: &Path) -> anyhow::Result<()> {
             ctx.cfg().agent_binary
         ));
     } else {
-        match load_bus_settings(ctx)? {
+        match load_bus_settings_readonly(ctx)? {
             Some(s) => out.push_str(&format!("  saved settings: {s}\n")),
             None => out.push_str("  no saved settings: it runs with the defaults\n"),
         }
