@@ -732,7 +732,6 @@ fn report_task_check(ctx: &Ctx, task_id: &str, store_flag: &str, j: &Job) {
             store_flag,
             task_id,
             &j.source_dir,
-            &j.source,
             &j.revision,
         )
     } else {

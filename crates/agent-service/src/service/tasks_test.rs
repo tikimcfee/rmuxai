@@ -7536,3 +7536,219 @@ fn batch_record_check_batch_update_and_batch_land_match() {
     assert_eq!(child_landed.green_revision, rev_c1);
     assert_eq!(child_landed.landed_revision, sha('f'));
 }
+
+#[test]
+fn batch_land_match_verifies_child_ancestry_and_record_check_rejects_unknown_sha() {
+    let (_repo_tmp, repo_dir, rev_c1, _rev_c2, rev_batch) = init_service_git_repo();
+    let git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test")
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&["checkout", "-b", "unmerged", &rev_c1]);
+    std::fs::write(repo_dir.join("unmerged.txt"), "diverged\n").unwrap();
+    git(&["add", "unmerged.txt"]);
+    git(&["commit", "-m", "unmerged change"]);
+    let rev_unmerged = git(&["rev-parse", "HEAD"]);
+    git(&["checkout", "main"]);
+
+    let script_sha = "ab".repeat(32);
+    let env = TaskTestEnv::with_pinned_checks("hub", &[("rmuxai", "rmuxai-check", &script_sha)]);
+    let c = TaskCaller::local("hub", "lead", None);
+    let person = TaskCaller::local("hub", "", Some(AnswerProof::Person));
+
+    env.run(
+        &person,
+        TaskAction::ConfigSetSource(agent_bus::TaskConfigSetSourceRequest {
+            source: "rmuxai".into(),
+            dir: repo_dir.to_string_lossy().into_owned(),
+        }),
+    )
+    .unwrap();
+
+    let mk_task = |title: &str, parent_id: &str| -> agent_bus::TaskItem {
+        let TaskReply::Item(it) = env
+            .run(
+                &c,
+                TaskAction::Create(TaskCreateRequest {
+                    title: title.into(),
+                    source: "rmuxai".into(),
+                    parent_id: parent_id.into(),
+                    target_hosts: vec!["hub".into()],
+                    ..Default::default()
+                }),
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        it
+    };
+
+    let parent = mk_task("Batch parent", "");
+    let child_unmerged = mk_task("Child unmerged", &parent.id);
+    let child_unknown = mk_task("Child unknown SHA", &parent.id);
+    let unknown_sha = sha('e');
+
+    for (t, rev) in [
+        (&parent, &rev_batch),
+        (&child_unmerged, &rev_unmerged),
+        (&child_unknown, &unknown_sha),
+    ] {
+        env.run(
+            &c,
+            TaskAction::Claim(TaskClaimRequest {
+                id: t.id.clone(),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        env.run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: t.id.clone(),
+                state: Some(TaskState::Review),
+                source_ref: Some(TaskRefInput {
+                    source: "rmuxai".into(),
+                    line: "batch".into(),
+                    revision: rev.clone(),
+                    subject: t.title.clone(),
+                    published: false,
+                    source_url: "github.com/example/rmuxai".into(),
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap();
+    }
+
+    // L5: When the store checkout contains `rev_batch`, a child whose head SHA
+    // is unknown to the store repo (`git merge-base` exits 128) must be skipped
+    // rather than falling back to a spoofed caller `BatchChildProof`.
+    let TaskReply::CheckRecorded(chk) = env
+        .run(
+            &c,
+            TaskAction::RecordCheck(TaskRecordCheckRequest {
+                item_id: parent.id.clone(),
+                job_id: 88,
+                script: "rmuxai-check".into(),
+                promoted_script: "rmuxai-check".into(),
+                sha256: script_sha.clone(),
+                cwd: "/var/tmp".into(),
+                source_dir: repo_dir.to_string_lossy().into_owned(),
+                source: "rmuxai".into(),
+                revision: rev_batch.clone(),
+                local_changes: 0,
+                exit_code: Some(0),
+                not_run: false,
+                batch_children: vec![agent_bus::BatchChildProof {
+                    item_id: child_unknown.id.clone(),
+                    revision: unknown_sha.clone(),
+                    source_url: "github.com/example/rmuxai".into(),
+                }],
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(chk.moved_to_green, "reason = {}", chk.reason);
+    assert!(
+        chk.batch_greened.is_empty(),
+        "unknown/unmerged children must not be greened: {:?}",
+        chk.batch_greened
+    );
+    assert!(
+        chk.batch_skipped
+            .iter()
+            .any(|s| s.id == child_unknown.id && s.reason.contains("verifying ancestry")),
+        "expected unknown SHA skip reason, got {:?}",
+        chk.batch_skipped
+    );
+
+    // M2: Give `child_unmerged` its own passing check so it reaches `green`
+    // with `rev_unmerged`, then squash-land `parent` at `sha('f')`. Attempting
+    // to land `child_unmerged` via `LAND_MATCH_BATCH` must be refused by the
+    // store because `rev_unmerged` is not an ancestor of `parent.green_revision`.
+    let TaskReply::CheckRecorded(child_chk) = env
+        .run(
+            &c,
+            TaskAction::RecordCheck(TaskRecordCheckRequest {
+                item_id: child_unmerged.id.clone(),
+                job_id: 89,
+                script: "rmuxai-check".into(),
+                promoted_script: "rmuxai-check".into(),
+                sha256: script_sha,
+                cwd: "/var/tmp".into(),
+                source_dir: repo_dir.to_string_lossy().into_owned(),
+                source: "rmuxai".into(),
+                revision: rev_unmerged.clone(),
+                local_changes: 0,
+                exit_code: Some(0),
+                not_run: false,
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(child_chk.moved_to_green);
+
+    env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: parent.id.clone(),
+            state: Some(TaskState::Landed),
+            land_check: Some(TaskLandCheck {
+                published_line: "origin/main".into(),
+                published_tip: sha('f'),
+                source_url: "github.com/example/rmuxai".into(),
+                match_kind: agent_bus::LAND_MATCH_SQUASH_PATCH_ID.into(),
+                landed_revision: sha('f'),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+
+    let err = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: child_unmerged.id.clone(),
+                state: Some(TaskState::Landed),
+                land_check: Some(TaskLandCheck {
+                    published_line: "origin/main".into(),
+                    published_tip: sha('f'),
+                    source_url: "github.com/example/rmuxai".into(),
+                    match_kind: agent_bus::LAND_MATCH_BATCH.into(),
+                    landed_revision: sha('f'),
+                    batch_parent: parent.id.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("not an ancestor"),
+        "expected store-side ancestry refusal on LAND_MATCH_BATCH, got: {err:#}"
+    );
+}

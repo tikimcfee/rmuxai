@@ -1288,10 +1288,16 @@ fn read_transcripts(svc: &AgentService, name: &str, n: i64) -> (Vec<LogsSession>
                 );
             }
         };
-        let dedupe_key = if !f.session.session_id.is_empty() {
+        // Only deduplicate by `(harness, session_id)` for built-in transcript
+        // readers (claude/agy/kimi), where `session_id` identifies one
+        // conversation across sibling paths (e.g. agy's compact vs full logs).
+        // Custom/unknown backends fall back to stem-based IDs that can collide
+        // across distinct directories (e.g. `/a/chat.jsonl` vs `/b/chat.jsonl`),
+        // so key them by `(backend, path)`.
+        let dedupe_key = if reader.is_some() && !f.session.session_id.is_empty() {
             (f.session.harness.clone(), f.session.session_id.clone())
         } else {
-            (f.session.harness.clone(), r.path.clone())
+            (r.backend.clone(), r.path.clone())
         };
         if !seen_sessions.insert(dedupe_key) {
             continue;

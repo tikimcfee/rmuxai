@@ -31,11 +31,11 @@ use serde::{Deserialize, Serialize};
 
 use super::bus_control::control_socket_path;
 use super::command::{ArgRule, Def, Doc};
-use super::exit::ExitError;
+use super::exit::{self, ExitError};
 use super::flags;
 use super::remote::canonical_host;
 use super::root::Ctx;
-use super::task_route::{call_task_list, call_task_op, clean_line};
+use super::task_route::{call_task_list_timeout, call_task_op_timeout, clean_line};
 use super::wait::WAIT_TIMEOUT_EXIT_CODE;
 use super::watch::Interrupts;
 
@@ -469,6 +469,12 @@ enum ControlFrame {
     Closing(ControlClosingEvent),
 }
 
+enum WriteOutcome {
+    Done,
+    TimedOut,
+    Interrupted,
+}
+
 enum ReadOutcome {
     Frame(Box<ControlFrame>),
     TimedOut,
@@ -501,35 +507,28 @@ impl ControlClient {
         data: &[u8],
         deadline: Option<Instant>,
         interrupts: &Interrupts,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<WriteOutcome> {
         let sock_fd = self.stream.as_raw_fd();
-        let wake_fd = interrupts.wake_fd();
         let mut written = 0usize;
         while written < data.len() {
             if interrupts.fired() {
-                anyhow::bail!("interrupted");
+                return Ok(WriteOutcome::Interrupted);
             }
             match self.stream.write(&data[written..]) {
                 Ok(0) => anyhow::bail!("control.sock closed while writing request"),
                 Ok(n) => written += n,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    let timeout_ms = poll_timeout_ms(deadline);
-                    if timeout_ms == 0 {
-                        anyhow::bail!("timed out writing request to control.sock");
-                    }
-                    let ready = poll_two_fds(sock_fd, libc::POLLOUT, wake_fd, timeout_ms)?;
-                    if ready == PollReady::TimedOut {
-                        anyhow::bail!("timed out writing request to control.sock");
-                    }
-                    if ready == PollReady::Wake {
-                        anyhow::bail!("interrupted");
+                    match poll_two_fds(sock_fd, libc::POLLOUT, deadline, interrupts)? {
+                        PollReady::Sock => continue,
+                        PollReady::TimedOut => return Ok(WriteOutcome::TimedOut),
+                        PollReady::Wake => return Ok(WriteOutcome::Interrupted),
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e).context("writing control.sock request"),
             }
         }
-        Ok(())
+        Ok(WriteOutcome::Done)
     }
 
     fn read_frame_until(
@@ -538,7 +537,6 @@ impl ControlClient {
         interrupts: &Interrupts,
     ) -> anyhow::Result<ReadOutcome> {
         let sock_fd = self.stream.as_raw_fd();
-        let wake_fd = interrupts.wake_fd();
         loop {
             if let Some(pos) = self.read_buf.iter().position(|&b| b == b'\n') {
                 let mut line: Vec<u8> = self.read_buf.drain(..=pos).collect();
@@ -572,11 +570,7 @@ impl ControlClient {
                     self.read_buf.extend_from_slice(&chunk[..n]);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    let timeout_ms = poll_timeout_ms(deadline);
-                    if timeout_ms == 0 {
-                        return Ok(ReadOutcome::TimedOut);
-                    }
-                    match poll_two_fds(sock_fd, libc::POLLIN, wake_fd, timeout_ms)? {
+                    match poll_two_fds(sock_fd, libc::POLLIN, deadline, interrupts)? {
                         PollReady::Sock => continue,
                         PollReady::Wake => return Ok(ReadOutcome::Interrupted),
                         PollReady::TimedOut => return Ok(ReadOutcome::TimedOut),
@@ -603,7 +597,22 @@ impl ControlClient {
             Some(d) => Some(d.min(Instant::now() + CONTROL_RPC_TIMEOUT)),
             None => Some(Instant::now() + CONTROL_RPC_TIMEOUT),
         };
-        self.write_all_until(&wire, rpc_deadline, interrupts)?;
+        match self.write_all_until(&wire, rpc_deadline, interrupts)? {
+            WriteOutcome::Done => {}
+            WriteOutcome::TimedOut => {
+                if let Some(d) = deadline
+                    && Instant::now() >= d
+                {
+                    return Err(ExitError::new(
+                        WAIT_TIMEOUT_EXIT_CODE,
+                        anyhow::anyhow!("timed out writing request to control.sock"),
+                    )
+                    .into());
+                }
+                anyhow::bail!("timed out writing request to control.sock");
+            }
+            WriteOutcome::Interrupted => anyhow::bail!("interrupted"),
+        }
         loop {
             match self.read_frame_until(rpc_deadline, interrupts)? {
                 ReadOutcome::Frame(frame) => match *frame {
@@ -740,12 +749,32 @@ fn poll_timeout_ms(deadline: Option<Instant>) -> libc::c_int {
     }
 }
 
+/// Blocks in `poll(2)` until `fd` is readable/closed/errored, retrying on
+/// `EINTR` (e.g. `SIGWINCH`) so terminal resizes never cancel a bus watch.
+fn poll_fd_until_ready(fd: libc::c_int) {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        pfd.revents = 0;
+        // SAFETY: single valid pollfd entry.
+        let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+        if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        break;
+    }
+}
+
 fn poll_two_fds(
     sock_fd: libc::c_int,
     sock_events: libc::c_short,
-    wake_fd: Option<libc::c_int>,
-    timeout_ms: libc::c_int,
+    deadline: Option<Instant>,
+    interrupts: &Interrupts,
 ) -> anyhow::Result<PollReady> {
+    let wake_fd = interrupts.wake_fd();
     let mut fds = [
         libc::pollfd {
             fd: sock_fd,
@@ -760,12 +789,24 @@ fn poll_two_fds(
     ];
     let nfds: libc::nfds_t = if wake_fd.is_some() { 2 } else { 1 };
     loop {
+        if interrupts.fired() {
+            return Ok(PollReady::Wake);
+        }
+        let timeout_ms = poll_timeout_ms(deadline);
+        if timeout_ms == 0 {
+            return Ok(PollReady::TimedOut);
+        }
+        fds[0].revents = 0;
+        fds[1].revents = 0;
         // SAFETY: `fds` points to `nfds` valid `pollfd` entries.
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds, timeout_ms) };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
-                return Ok(PollReady::Wake);
+                if interrupts.fired() {
+                    return Ok(PollReady::Wake);
+                }
+                continue;
             }
             return Err(err).context("poll(2) on control.sock");
         }
@@ -879,23 +920,39 @@ fn run_over_control_sock(
                         if !state.wants_id(&c.id) {
                             continue;
                         }
-                        if let Ok(TaskReply::Detail(d)) = client.call_tasks(
+                        match client.call_tasks(
                             &rpc_target,
                             TaskAction::Show { id: c.id.clone() },
                             deadline,
                             interrupts,
-                        ) && matches!(state.apply_update(ctx, d.item)?, WatchOutcome::Done)
-                        {
-                            return Ok(());
+                        ) {
+                            Ok(TaskReply::Detail(d)) => {
+                                if matches!(state.apply_update(ctx, d.item)?, WatchOutcome::Done) {
+                                    return Ok(());
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                if interrupts.fired() {
+                                    return Ok(());
+                                }
+                                if exit::exit_code(&e) == WAIT_TIMEOUT_EXIT_CODE {
+                                    return Err(e);
+                                }
+                            }
                         }
                     } else {
-                        let items = fetch_items_control(
+                        let items = match fetch_items_control(
                             &mut client,
                             &rpc_target,
                             opts,
                             deadline,
                             interrupts,
-                        )?;
+                        ) {
+                            Ok(items) => items,
+                            Err(_) if interrupts.fired() => return Ok(()),
+                            Err(e) => return Err(e),
+                        };
                         for item in items {
                             if matches!(state.apply_update(ctx, item)?, WatchOutcome::Done) {
                                 return Ok(());
@@ -906,21 +963,43 @@ fn run_over_control_sock(
                 KindedEvent::Connected { reason, .. }
                     if matches!(reason.as_str(), "reconnected" | "dropped") =>
                 {
-                    let items =
-                        fetch_items_control(&mut client, &rpc_target, opts, deadline, interrupts)?;
-                    for item in items {
-                        if matches!(state.apply_update(ctx, item)?, WatchOutcome::Done) {
-                            return Ok(());
+                    match fetch_items_control(&mut client, &rpc_target, opts, deadline, interrupts)
+                    {
+                        Ok(items) => {
+                            for item in items {
+                                if matches!(state.apply_update(ctx, item)?, WatchOutcome::Done) {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if interrupts.fired() {
+                                return Ok(());
+                            }
+                            if exit::exit_code(&e) == WAIT_TIMEOUT_EXIT_CODE {
+                                return Err(e);
+                            }
+                            // On reconnect, `serves/tasks` liveliness may not have propagated
+                            // yet; wait for the subsequent `KindedEvent::Alive { up: true }` resync.
                         }
                     }
                 }
                 KindedEvent::Alive { up: true, .. } => {
-                    if let Ok(items) =
-                        fetch_items_control(&mut client, &rpc_target, opts, deadline, interrupts)
+                    match fetch_items_control(&mut client, &rpc_target, opts, deadline, interrupts)
                     {
-                        for item in items {
-                            if matches!(state.apply_update(ctx, item)?, WatchOutcome::Done) {
+                        Ok(items) => {
+                            for item in items {
+                                if matches!(state.apply_update(ctx, item)?, WatchOutcome::Done) {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if interrupts.fired() {
                                 return Ok(());
+                            }
+                            if exit::exit_code(&e) == WAIT_TIMEOUT_EXIT_CODE {
+                                return Err(e);
                             }
                         }
                     }
@@ -933,24 +1012,53 @@ fn run_over_control_sock(
 
 // --- Fallback transport: `bus.sock` (`SubscribeKey::Put(changed)` + `call_task_op`) ---
 
-fn fetch_items_bus(ctx: &Ctx, opts: &TaskWatchOptions) -> anyhow::Result<Vec<TaskItem>> {
+fn bus_rpc_timeout(deadline: Option<Instant>) -> Result<Duration, ExitError> {
+    match deadline {
+        Some(d) => match d.checked_duration_since(Instant::now()) {
+            Some(rem) if !rem.is_zero() => Ok(rem.min(CONTROL_RPC_TIMEOUT)),
+            _ => Err(ExitError::new(
+                WAIT_TIMEOUT_EXIT_CODE,
+                anyhow::anyhow!("timed out waiting for task store reply"),
+            )),
+        },
+        None => Ok(CONTROL_RPC_TIMEOUT),
+    }
+}
+
+fn fetch_items_bus(
+    ctx: &Ctx,
+    opts: &TaskWatchOptions,
+    deadline: Option<Instant>,
+) -> anyhow::Result<Vec<TaskItem>> {
+    let map_timeout = |e: anyhow::Error| -> anyhow::Error {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            ExitError::new(WAIT_TIMEOUT_EXIT_CODE, e).into()
+        } else {
+            e
+        }
+    };
     if !opts.ids.is_empty() {
         let mut items = Vec::with_capacity(opts.ids.len());
         for id in &opts.ids {
-            match call_task_op(
+            let timeout = bus_rpc_timeout(deadline)?;
+            match call_task_op_timeout(
                 ctx,
                 &opts.store,
                 Some(id),
                 TaskAction::Show { id: id.clone() },
                 None,
-            )? {
+                timeout,
+            )
+            .map_err(map_timeout)?
+            {
                 TaskReply::Detail(d) => items.push(d.item),
                 other => anyhow::bail!("unexpected task show reply for {id}: {other:?}"),
             }
         }
         return Ok(items);
     }
-    call_task_list(ctx, &opts.store, list_request_for(opts))
+    let timeout = bus_rpc_timeout(deadline)?;
+    call_task_list_timeout(ctx, &opts.store, list_request_for(opts), timeout).map_err(map_timeout)
 }
 
 fn run_over_bus_sock(
@@ -983,10 +1091,21 @@ fn run_over_bus_sock(
     let mut sub = nc
         .subscribe_keys(&keys)
         .context("subscribing to task change events on the bus")?;
-    let _ = nc.flush_timeout(SUBSCRIBE_FLUSH_TIMEOUT);
+    let flush_timeout = match deadline {
+        Some(d) => match d.checked_duration_since(Instant::now()) {
+            Some(rem) if !rem.is_zero() => rem.min(SUBSCRIBE_FLUSH_TIMEOUT),
+            _ => {
+                let _ = sub.unsubscribe();
+                nc.close();
+                return Err(state.timeout_error());
+            }
+        },
+        None => SUBSCRIBE_FLUSH_TIMEOUT,
+    };
+    let _ = nc.flush_timeout(flush_timeout);
 
     // Subscribe BEFORE taking the initial snapshot so zero transitions are lost.
-    let initial = fetch_items_bus(ctx, opts)?;
+    let initial = fetch_items_bus(ctx, opts, deadline)?;
     if matches!(state.apply_initial(ctx, initial)?, WatchOutcome::Done) {
         if let Some(tx) = ready {
             let _ = tx.send(());
@@ -1011,13 +1130,7 @@ fn run_over_bus_sock(
     let cancel_thread = interrupts.wake_fd().map(|wake_rd| {
         let cancel_cl = cancel.clone();
         std::thread::spawn(move || {
-            let mut pfd = libc::pollfd {
-                fd: wake_rd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: single valid pollfd entry.
-            let _ = unsafe { libc::poll(&mut pfd, 1, -1) };
+            poll_fd_until_ready(wake_rd);
             cancel_cl.cancel();
         })
     });
@@ -1048,24 +1161,32 @@ fn run_over_bus_sock(
                 }
             };
 
-            if sub.take_dropped()
-                && let Ok(items) = fetch_items_bus(ctx, opts)
-            {
-                for item in items {
-                    if matches!(state.apply_update(ctx, item)?, WatchOutcome::Done) {
-                        return Ok(());
+            if sub.take_dropped() {
+                match fetch_items_bus(ctx, opts, deadline) {
+                    Ok(items) => {
+                        for item in items {
+                            if matches!(state.apply_update(ctx, item)?, WatchOutcome::Done) {
+                                return Ok(());
+                            }
+                        }
                     }
+                    Err(e) if exit::exit_code(&e) == WAIT_TIMEOUT_EXIT_CODE => return Err(e),
+                    Err(_) => {}
                 }
             }
 
             if !host_of_key(&msg.subject, "alive").is_empty() {
-                if !msg.is_delete()
-                    && let Ok(items) = fetch_items_bus(ctx, opts)
-                {
-                    for item in items {
-                        if matches!(state.apply_update(ctx, item)?, WatchOutcome::Done) {
-                            return Ok(());
+                if !msg.is_delete() {
+                    match fetch_items_bus(ctx, opts, deadline) {
+                        Ok(items) => {
+                            for item in items {
+                                if matches!(state.apply_update(ctx, item)?, WatchOutcome::Done) {
+                                    return Ok(());
+                                }
+                            }
                         }
+                        Err(e) if exit::exit_code(&e) == WAIT_TIMEOUT_EXIT_CODE => return Err(e),
+                        Err(_) => {}
                     }
                 }
                 continue;
@@ -1083,18 +1204,28 @@ fn run_over_bus_sock(
                 if !state.wants_id(&ev.id) {
                     continue;
                 }
-                if let Ok(TaskReply::Detail(d)) = call_task_op(
+                let timeout = bus_rpc_timeout(deadline)?;
+                match call_task_op_timeout(
                     ctx,
                     &opts.store,
                     Some(&ev.id),
                     TaskAction::Show { id: ev.id.clone() },
                     None,
-                ) && matches!(state.apply_update(ctx, d.item)?, WatchOutcome::Done)
-                {
-                    return Ok(());
+                    timeout,
+                ) {
+                    Ok(TaskReply::Detail(d)) => {
+                        if matches!(state.apply_update(ctx, d.item)?, WatchOutcome::Done) {
+                            return Ok(());
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) if deadline.is_some_and(|d| Instant::now() >= d) => {
+                        return Err(ExitError::new(WAIT_TIMEOUT_EXIT_CODE, e).into());
+                    }
+                    Err(_) => {}
                 }
             } else {
-                let items = fetch_items_bus(ctx, opts)?;
+                let items = fetch_items_bus(ctx, opts, deadline)?;
                 for item in items {
                     if matches!(state.apply_update(ctx, item)?, WatchOutcome::Done) {
                         return Ok(());

@@ -1532,7 +1532,9 @@ impl AgentService {
             parent_id: String,
             parent_source: String,
             parent_source_url: String,
+            parent_green_revision: String,
             parent_effective_landed_rev: String,
+            store_src: Option<agent_source::LocalSource>,
         }
         let verified_batch_land: Option<VerifiedBatchLand> = if let Some(lc) = &req.land_check
             && lc.match_kind.trim() == LAND_MATCH_BATCH
@@ -1555,6 +1557,13 @@ impl AgentService {
                     parent_detail.item.state
                 );
             }
+            let parent_green_rev = parent_detail.item.green_revision.trim().to_string();
+            if parent_green_rev.is_empty() {
+                bail!(
+                    "green -> landed via batch parent {parent_id} refused on {}: parent has no green_revision",
+                    req.id
+                );
+            }
             let eff_rev = parent_detail.item.effective_landed_revision().to_string();
             if eff_rev.is_empty() {
                 bail!(
@@ -1566,11 +1575,14 @@ impl AgentService {
             let parent_source_url = head_ref_for_source(&parent_detail.refs, &parent_source)
                 .map(|r| r.source_url.trim().to_string())
                 .unwrap_or_default();
+            let store_src = self.open_store_source_containing(&parent_source, &parent_green_rev)?;
             Some(VerifiedBatchLand {
                 parent_id: parent_detail.item.id,
                 parent_source,
                 parent_source_url,
+                parent_green_revision: parent_green_rev,
                 parent_effective_landed_rev: eff_rev,
+                store_src,
             })
         } else {
             None
@@ -2341,6 +2353,38 @@ impl AgentService {
                                         raw_landed,
                                         bl.parent_effective_landed_rev,
                                     );
+                                }
+                                if let Some(ref store_src) = bl.store_src {
+                                    match store_src
+                                        .contains(&ctx.item.green_revision, &bl.parent_green_revision)
+                                    {
+                                        Ok(true) => {}
+                                        Ok(false) => {
+                                            let child_short: String = ctx
+                                                .item
+                                                .green_revision
+                                                .chars()
+                                                .take(12)
+                                                .collect();
+                                            let parent_short: String = bl
+                                                .parent_green_revision
+                                                .chars()
+                                                .take(12)
+                                                .collect();
+                                            bail!(
+                                                "green -> landed via batch parent {} refused on {}: child green_revision {child_short} is not an ancestor of parent green_revision {parent_short}",
+                                                bl.parent_id,
+                                                ctx.item.id,
+                                            );
+                                        }
+                                        Err(e) => {
+                                            bail!(
+                                                "green -> landed via batch parent {} refused on {}: verifying ancestry on store checkout failed: {e:#}",
+                                                bl.parent_id,
+                                                ctx.item.id,
+                                            );
+                                        }
+                                    }
                                 }
                                 transition_meta
                                     .insert("batch_parent".into(), serde_json::json!(&bl.parent_id));
@@ -3141,10 +3185,9 @@ impl AgentService {
                             Ok(false) => Err(format!(
                                 "head revision {short_child} is not an ancestor of checked revision {short_parent}"
                             )),
-                            Err(_) => {
-                                // Store checkout doesn't have the child object yet; fall back to caller proof.
-                                Ok(false)
-                            }
+                            Err(e) => Err(format!(
+                                "verifying ancestry of head revision {short_child} against {short_parent} on store checkout failed: {e:#}"
+                            )),
                         }
                     } else {
                         Ok(false)

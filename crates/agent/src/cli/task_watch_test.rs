@@ -445,3 +445,343 @@ fn task_watch_falls_back_to_bus_sock_when_control_sock_is_absent() {
 
     rpc.stop();
 }
+
+static SIGWINCH_NOTIFY_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+extern "C" fn on_sigwinch(_: libc::c_int) {
+    let fd = SIGWINCH_NOTIFY_FD.load(std::sync::atomic::Ordering::Acquire);
+    if fd >= 0 {
+        let byte: u8 = 1;
+        // SAFETY: async-signal-safe write to non-blocking pipe owned by `SigwinchGuard`.
+        let _ = unsafe { libc::write(fd, (&byte as *const u8).cast(), 1) };
+    }
+}
+
+struct SigwinchGuard {
+    prev: libc::sigaction,
+    notify_rd: std::os::fd::OwnedFd,
+    _notify_wr: std::os::fd::OwnedFd,
+}
+
+impl SigwinchGuard {
+    fn install() -> Self {
+        use std::os::fd::AsRawFd;
+        let (rd, wr) = super::super::watch::nonblocking_pipe().unwrap();
+        SIGWINCH_NOTIFY_FD.store(wr.as_raw_fd(), std::sync::atomic::Ordering::SeqCst);
+        let mut prev: libc::sigaction = unsafe { std::mem::zeroed() };
+        let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+        sa.sa_sigaction = on_sigwinch as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        sa.sa_flags = 0; // Ensure EINTR is delivered to poll(2).
+        // SAFETY: valid sigaction structs and async-signal-safe handler.
+        unsafe {
+            libc::sigemptyset(&mut sa.sa_mask);
+            assert_eq!(libc::sigaction(libc::SIGWINCH, &sa, &mut prev), 0);
+        }
+        Self {
+            prev,
+            notify_rd: rd,
+            _notify_wr: wr,
+        }
+    }
+
+    fn wait_delivered(&self, timeout: Duration) {
+        use std::os::fd::AsRawFd;
+        let mut pfd = libc::pollfd {
+            fd: self.notify_rd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let rem = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .expect("SIGWINCH delivery timed out");
+            let ms = rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+            // SAFETY: valid single pollfd entry.
+            let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+            if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            assert!(rc > 0, "SIGWINCH notification pipe did not become readable");
+            let mut b = [0u8; 1];
+            // SAFETY: draining the 1-byte notification from our own pipe.
+            let n = unsafe { libc::read(self.notify_rd.as_raw_fd(), b.as_mut_ptr().cast(), 1) };
+            assert_eq!(n, 1);
+            return;
+        }
+    }
+}
+
+impl Drop for SigwinchGuard {
+    fn drop(&mut self) {
+        // SAFETY: restore prior SIGWINCH disposition before closing pipe FDs.
+        unsafe {
+            libc::sigaction(libc::SIGWINCH, &self.prev, std::ptr::null_mut());
+        }
+        SIGWINCH_NOTIFY_FD.store(-1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn task_watch_survives_sigwinch_eintr_on_control_sock_and_cancel_poll() {
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let _guard = INTERRUPT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let sigwinch = SigwinchGuard::install();
+
+    // 1. Direct test of `poll_fd_until_ready` (used by `bus.sock` `cancel_thread`):
+    //    delivering SIGWINCH must retry poll(2) on EINTR and only exit once the
+    //    wake pipe actually receives a byte.
+    let (wake_rd, wake_wr) = super::super::watch::nonblocking_pipe().unwrap();
+    let (tid_tx, tid_rx) = mpsc::channel();
+    let poll_done = Arc::new(AtomicBool::new(false));
+    let poll_done_cl = Arc::clone(&poll_done);
+    let rd_fd = wake_rd.as_raw_fd();
+    let poll_handle = std::thread::spawn(move || {
+        // SAFETY: pthread_self() returns the calling thread's ID.
+        let _ = tid_tx.send(unsafe { libc::pthread_self() });
+        super::poll_fd_until_ready(rd_fd);
+        poll_done_cl.store(true, Ordering::SeqCst);
+    });
+    let poll_tid = tid_rx.recv_timeout(WAIT).unwrap();
+    // Deliver SIGWINCH twice; neither may wake `poll_fd_until_ready`.
+    for _ in 0..2 {
+        // SAFETY: `poll_tid` is a live thread joined below.
+        assert_eq!(unsafe { libc::pthread_kill(poll_tid, libc::SIGWINCH) }, 0);
+        sigwinch.wait_delivered(WAIT);
+    }
+    assert!(
+        !poll_done.load(Ordering::SeqCst),
+        "poll_fd_until_ready exited early on SIGWINCH EINTR"
+    );
+    let byte: u8 = 1;
+    // SAFETY: writing 1 byte to open wake pipe ends `poll_fd_until_ready`.
+    assert_eq!(
+        unsafe { libc::write(wake_wr.as_raw_fd(), (&byte as *const u8).cast(), 1) },
+        1
+    );
+    poll_handle.join().unwrap();
+    assert!(poll_done.load(Ordering::SeqCst));
+
+    // 2. End-to-end `control.sock` watcher: delivering SIGWINCH directly to the
+    //    watcher thread must NOT cause a silent exit 0; it must keep waiting
+    //    and exit only on the real task transition.
+    let Some(h) = ControlTestHarness::start() else {
+        return;
+    };
+    let t_id = create_task(&h.svc, "SIGWINCH target", "rmuxai", "");
+    move_task(&h.svc, &t_id, TaskState::InProgress);
+
+    let (watch_ctx, out_buf) = make_watcher_ctx(h.cfg.clone());
+    watch_ctx.set_bus_connect(|| anyhow::bail!("bus_connect forbidden"));
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (wtid_tx, wtid_rx) = mpsc::channel();
+    let watch_done = Arc::new(AtomicBool::new(false));
+    let watch_done_cl = Arc::clone(&watch_done);
+    let opts = TaskWatchOptions {
+        ids: vec![t_id.clone()],
+        states: vec![TaskState::Review],
+        timeout: WAIT,
+        json: true,
+        ..Default::default()
+    };
+    let handle = std::thread::spawn(move || {
+        // SAFETY: pthread_self() returns the calling thread's ID.
+        let _ = wtid_tx.send(unsafe { libc::pthread_self() });
+        let res = run_task_watch_with_ready(&watch_ctx, &opts, ready_tx);
+        watch_done_cl.store(true, Ordering::SeqCst);
+        res
+    });
+
+    let watcher_tid = wtid_rx.recv_timeout(WAIT).unwrap();
+    ready_rx.recv_timeout(WAIT).expect("watcher ready");
+
+    for _ in 0..2 {
+        // SAFETY: `watcher_tid` is a live thread joined below.
+        assert_eq!(
+            unsafe { libc::pthread_kill(watcher_tid, libc::SIGWINCH) },
+            0
+        );
+        sigwinch.wait_delivered(WAIT);
+    }
+    assert!(
+        !watch_done.load(Ordering::SeqCst),
+        "control.sock watcher exited early on SIGWINCH EINTR"
+    );
+
+    // Real transition wakes the watcher and emits the JSON event.
+    move_task(&h.svc, &t_id, TaskState::Review);
+    handle.join().unwrap().unwrap();
+    let out = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
+    let ev: TaskWatchEvent = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(ev.item.id, t_id);
+    assert_eq!(ev.from_state, Some(TaskState::InProgress));
+    assert_eq!(ev.item.state, TaskState::Review);
+
+    h.stop();
+}
+
+#[test]
+fn task_watch_control_sock_survives_reconnect_before_serves_tasks_and_write_timeout_exits_2() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let _guard = INTERRUPT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+
+    // 1. M4: mock control.sock emits `Connected { reason: "reconnected" }` before
+    //    `serves/tasks` is advertised (so the first resync RPC fails), then emits
+    //    `Alive { up: true }` once `serves/tasks` returns and delivers the new state.
+    let env = TestEnv::new();
+    let cfg = env.ctx.cfg().clone();
+    std::fs::create_dir_all(cfg.bus_dir()).unwrap();
+    let sock_path = control_socket_path(std::path::Path::new(&cfg.bus_dir()));
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let server_handle = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+
+        let read_req_id = |r: &mut BufReader<UnixStream>| -> u64 {
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            v["id"].as_u64().unwrap()
+        };
+        let write_json = |w: &mut UnixStream, v: &serde_json::Value| {
+            let mut s = serde_json::to_string(v).unwrap();
+            s.push('\n');
+            w.write_all(s.as_bytes()).unwrap();
+        };
+
+        // 1) Hello
+        let id = read_req_id(&mut reader);
+        write_json(&mut writer, &serde_json::json!({"id": id, "ok": true}));
+        // 2) EventsSubscribe
+        let id = read_req_id(&mut reader);
+        write_json(&mut writer, &serde_json::json!({"id": id, "ok": true}));
+        // 3) Initial snapshot -> task is in_progress
+        let id = read_req_id(&mut reader);
+        let item_ip = agent_bus::TaskItem {
+            id: "hub-t9".into(),
+            title: "Reconnect test".into(),
+            source: "rmuxai".into(),
+            state: TaskState::InProgress,
+            version: 1,
+            ..Default::default()
+        };
+        write_json(
+            &mut writer,
+            &serde_json::json!({
+                "id": id,
+                "ok": true,
+                "data": TaskReply::Items(vec![item_ip]),
+            }),
+        );
+        // 4) Emit Connected { reason: "reconnected" } before serves/tasks returns
+        let connected = agent_wire::ControlEvent {
+            ev: agent_wire::CONTROL_EV_BUS.into(),
+            bus_instance: "inst1".into(),
+            host_ver: 1,
+            event: agent_wire::KindedEvent::Connected {
+                at: agent_bus::Time::parse_rfc3339("2026-12-09T10:00:00Z").unwrap(),
+                reason: "reconnected".into(),
+            },
+        };
+        write_json(&mut writer, &serde_json::to_value(connected).unwrap());
+        // 5) Resync RPC fails because serves/tasks is not yet advertised
+        let id = read_req_id(&mut reader);
+        write_json(
+            &mut writer,
+            &serde_json::json!({
+                "id": id,
+                "ok": false,
+                "error": "no host currently advertises serves/tasks",
+            }),
+        );
+        // 6) Emit Alive { up: true } -> watcher resyncs and sees `green`
+        let alive = agent_wire::ControlEvent {
+            ev: agent_wire::CONTROL_EV_BUS.into(),
+            bus_instance: "inst1".into(),
+            host_ver: 2,
+            event: agent_wire::KindedEvent::Alive {
+                at: agent_bus::Time::parse_rfc3339("2026-12-09T10:00:01Z").unwrap(),
+                host: "hub".into(),
+                up: true,
+            },
+        };
+        write_json(&mut writer, &serde_json::to_value(alive).unwrap());
+        let id = read_req_id(&mut reader);
+        let item_green = agent_bus::TaskItem {
+            id: "hub-t9".into(),
+            title: "Reconnect test".into(),
+            source: "rmuxai".into(),
+            state: TaskState::Green,
+            version: 2,
+            ..Default::default()
+        };
+        write_json(
+            &mut writer,
+            &serde_json::json!({
+                "id": id,
+                "ok": true,
+                "data": TaskReply::Items(vec![item_green]),
+            }),
+        );
+    });
+
+    let (watch_ctx, out_buf) = make_watcher_ctx(cfg);
+    watch_ctx.set_bus_connect(|| anyhow::bail!("bus_connect forbidden"));
+    let (rtx, _rrx) = mpsc::channel();
+    run_task_watch_with_ready(
+        &watch_ctx,
+        &TaskWatchOptions {
+            source: "rmuxai".into(),
+            states: vec![TaskState::Green],
+            timeout: WAIT,
+            json: true,
+            ..Default::default()
+        },
+        rtx,
+    )
+    .unwrap();
+    server_handle.join().unwrap();
+
+    let out = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
+    let ev: TaskWatchEvent = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(ev.item.id, "hub-t9");
+    assert_eq!(ev.from_state, Some(TaskState::InProgress));
+    assert_eq!(ev.item.state, TaskState::Green);
+
+    // 2. L7: `send_op` write timeout when deadline expires returns exit code 2
+    //    (`WAIT_TIMEOUT_EXIT_CODE`), not plain exit 1.
+    let (client_sock, _peer_sock) = UnixStream::pair().unwrap();
+    let mut client = super::ControlClient::new(client_sock).unwrap();
+    let interrupts = super::super::watch::Interrupts::with_wake().unwrap();
+    // Fill the non-blocking socket send buffer so the next write hits WouldBlock.
+    let filler = vec![b'x'; 65536];
+    loop {
+        match std::io::Write::write(&mut client.stream, &filler) {
+            Ok(0) => break,
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) => panic!("unexpected socket fill error: {e}"),
+        }
+    }
+    let past_deadline = Some(std::time::Instant::now());
+    let err = client
+        .send_op(
+            agent_wire::ControlOp::Hello {
+                client: "timeout-test".into(),
+            },
+            past_deadline,
+            &interrupts,
+        )
+        .unwrap_err();
+    assert_eq!(
+        exit::exit_code(&err),
+        WAIT_TIMEOUT_EXIT_CODE,
+        "expected exit code 2 on write timeout, got: {err:#}"
+    );
+}
