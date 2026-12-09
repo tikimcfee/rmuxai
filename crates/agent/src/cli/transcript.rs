@@ -2739,6 +2739,13 @@ struct OwnStoreIndex {
     canon_own_dir: String,
     /// Canonical transcript/history path -> owning agent name in THIS host's store.
     owner_by_path: HashMap<String, String>,
+    /// Deterministic unique `(canon_path, owner)` entries mirroring `owner_by_path`,
+    /// used to walk forward `continued_in` chains from own-store roots on
+    /// `session_id`-only reads without touching personal/unowned stubs.
+    owned_paths: Vec<(String, String)>,
+    /// Live own-store agents with a recorded `session_id` but no `transcript`
+    /// path yet: `(harness, session_id, owner)`.
+    owned_session_ids: Vec<(String, String, String)>,
     /// Canonical transcript/history paths grouped per own-store agent (for targeted
     /// single-agent `continued_in` lookups when `agent` is explicitly supplied).
     paths_by_agent: HashMap<String, Vec<String>>,
@@ -2749,6 +2756,8 @@ impl OwnStoreIndex {
         let clean_own_dir = filepath::clean(own_dir);
         let canon_own_dir = canonical_path_key(own_dir);
         let mut owner_by_path: HashMap<String, String> = HashMap::new();
+        let mut path_order: Vec<String> = Vec::new();
+        let mut owned_session_ids: Vec<(String, String, String)> = Vec::new();
         let mut paths_by_agent: HashMap<String, Vec<String>> = HashMap::new();
         let mut canon_cache: HashMap<String, String> = HashMap::new();
         let mut store_match_cache: HashMap<String, bool> = HashMap::new();
@@ -2760,6 +2769,13 @@ impl OwnStoreIndex {
             });
             if !is_own {
                 continue;
+            }
+            if a.live && a.transcript.is_empty() && !a.session_id.is_empty() {
+                owned_session_ids.push((
+                    a.backend.clone(),
+                    a.session_id.clone(),
+                    a.name.clone(),
+                ));
             }
             let mut resolve_key = |raw: &str| -> Option<String> {
                 if raw.is_empty() {
@@ -2776,20 +2792,35 @@ impl OwnStoreIndex {
             let agent_paths = paths_by_agent.entry(a.name.to_ascii_lowercase()).or_default();
             for h in &a.history {
                 if let Some(k) = resolve_key(h) {
-                    owner_by_path.entry(k.clone()).or_insert_with(|| a.name.clone());
-                    agent_paths.push(k);
+                    if !owner_by_path.contains_key(&k) {
+                        owner_by_path.insert(k.clone(), a.name.clone());
+                        path_order.push(k.clone());
+                    }
+                    if !agent_paths.contains(&k) {
+                        agent_paths.push(k);
+                    }
                 }
             }
             if let Some(k) = resolve_key(&a.transcript) {
                 // Current transcript takes precedence over older history entries.
-                owner_by_path.insert(k.clone(), a.name.clone());
-                agent_paths.push(k);
+                if owner_by_path.insert(k.clone(), a.name.clone()).is_none() {
+                    path_order.push(k.clone());
+                }
+                if !agent_paths.contains(&k) {
+                    agent_paths.push(k);
+                }
             }
         }
+        let owned_paths = path_order
+            .into_iter()
+            .filter_map(|k| owner_by_path.get(&k).cloned().map(|o| (k, o)))
+            .collect();
         Self {
             clean_own_dir,
             canon_own_dir,
             owner_by_path,
+            owned_paths,
+            owned_session_ids,
             paths_by_agent,
         }
     }
@@ -2934,6 +2965,72 @@ fn verify_session_path_containment(
     verify_session_path_containment_with_index(path, dirs, &own_index, label)
 }
 
+const MAX_CONTINUED_IN_CACHE: usize = 4096;
+const MAX_FORWARD_CONTINUATION_DEPTH: usize = 24;
+const MAX_FORWARD_CONTINUATION_STEPS: usize = 256;
+
+struct ContinuedInEntry {
+    size: i64,
+    mtime_nanos: i64,
+    continued_in: String,
+}
+
+/// Bounded process-local cache mapping canonical transcript path to
+/// `(size, mtime_nanos, continued_in)` so repeated `session_id`-only reads of
+/// personal/unowned Claude sessions do not re-open own-store Claude files on
+/// every page.
+static CONTINUED_IN_CACHE: LazyLock<Mutex<HashMap<String, ContinuedInEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn lookup_continued_in_cache(canon_key: &str, stub: &Session) -> Option<String> {
+    if canon_key.is_empty() || stub.size <= 0 {
+        return None;
+    }
+    let mtime_nanos = stub.mtime.and_then(|t| t.timestamp_nanos_opt())?;
+    let guard = CONTINUED_IN_CACHE.lock().ok()?;
+    let entry = guard.get(canon_key)?;
+    (entry.size == stub.size && entry.mtime_nanos == mtime_nanos)
+        .then(|| entry.continued_in.clone())
+}
+
+fn resolve_and_cache_continued_in(
+    index: &mut Index,
+    stub: &Session,
+    canon_key: &str,
+    live: &discovery::Live,
+) -> String {
+    let resolved = index.resolve(std::slice::from_ref(stub), live);
+    let cur = if !stub.path.is_empty()
+        && let Some(i) = session_at(&resolved, &stub.path)
+    {
+        resolved[i].clone()
+    } else {
+        resolved
+            .into_iter()
+            .find(|s| s.harness == stub.harness && s.session_id == stub.session_id)
+            .unwrap_or_else(|| stub.clone())
+    };
+    let cid = cur.continued_in;
+    if !canon_key.is_empty()
+        && stub.size > 0
+        && let Some(mtime_nanos) = stub.mtime.and_then(|t| t.timestamp_nanos_opt())
+        && let Ok(mut guard) = CONTINUED_IN_CACHE.lock()
+    {
+        if guard.len() >= MAX_CONTINUED_IN_CACHE && !guard.contains_key(canon_key) {
+            guard.clear();
+        }
+        guard.insert(
+            canon_key.to_string(),
+            ContinuedInEntry {
+                size: stub.size,
+                mtime_nanos,
+                continued_in: cid.clone(),
+            },
+        );
+    }
+    cid
+}
+
 /// Finds the owning agent name in THIS host's own store (`own_dir`) for `session`
 /// or any ancestor/continuation (`parent_session`, `continued_in`, or own-store
 /// agent transcript history). Returns `None` for unregistered terminal sessions
@@ -2941,9 +3038,11 @@ fn verify_session_path_containment(
 /// `store_owner`, `allow_provisional`, store-owner-only unwritten waits, and
 /// `agent` + `session_id` ownership verification).
 ///
-/// Uses the precomputed O(1) `OwnStoreIndex` map and indexed stub lookups;
-/// skips walking stubs entirely when `session` has no `continued_in` or
-/// `parent_session` links (and no explicit `hint_agent`) (M1).
+/// Uses the precomputed O(1) `OwnStoreIndex` map and `Index::get_by_canonical_key`
+/// (never scanning or canonicalizing unrelated personal stubs). Also follows
+/// forward `continued_in` links from own-store Claude sessions on both explicit
+/// `agent` reads and `session_id`-only reads (`agent == ""`) so an unrecorded
+/// continuation (or its subagent) still attributes to its own-store owner.
 fn find_own_store_owner(
     ctx: &Ctx,
     own_index: &OwnStoreIndex,
@@ -2971,101 +3070,57 @@ fn find_own_store_owner(
         queue.push_back(ps.session_id.clone());
     }
 
-    // Fast path (M1): no outgoing links and no explicit agent hint -> personal
-    // unowned session; skip scanning stubs or running any forward walk.
-    let hint_paths = hint_agent
-        .filter(|a| !a.is_empty())
-        .and_then(|a| own_index.paths_by_agent.get(&a.to_ascii_lowercase()));
-    if queue.is_empty() && hint_paths.is_none() {
+    let hint = hint_agent.filter(|a| !a.is_empty());
+    let hint_paths = hint.and_then(|a| own_index.paths_by_agent.get(&a.to_ascii_lowercase()));
+    let hint_has_sid = hint.is_some_and(|want| {
+        own_index
+            .owned_session_ids
+            .iter()
+            .any(|(h, _, o)| h == &session.harness && o.eq_ignore_ascii_case(want))
+    });
+    // Only Claude emits `continued-in` records; skip the forward walk entirely
+    // for other harnesses or when no candidate own-store roots exist.
+    let can_walk_forward = session.harness == discovery::HARNESS_CLAUDE
+        && match hint {
+            Some(_) => hint_paths.is_some_and(|p| !p.is_empty()) || hint_has_sid,
+            None => !own_index.owned_paths.is_empty() || !own_index.owned_session_ids.is_empty(),
+        };
+    if queue.is_empty() && !can_walk_forward {
         return None;
     }
 
     let live = live_for(ctx, &session.harness);
-    let all_stubs = index.sessions();
-    let mut stubs_by_id: HashMap<&str, Vec<&Session>> = HashMap::new();
-    let mut stubs_by_key: HashMap<String, &Session> = HashMap::new();
-    for s in &all_stubs {
-        if s.harness != session.harness {
-            continue;
-        }
-        stubs_by_id.entry(s.session_id.as_str()).or_default().push(s);
-        if hint_paths.is_some() && !s.path.is_empty() {
-            stubs_by_key.insert(session_canon_key(s), s);
-        }
-    }
+    let mut all_stubs_cache: Option<Vec<Session>> = None;
+    let mut stubs_by_id_cache: Option<HashMap<String, Vec<usize>>> = None;
 
-    let mut steps = 0usize;
-    while let Some(cur_id) = queue.pop_front() {
-        if steps >= 24 {
-            break;
-        }
-        steps += 1;
-        let Some(matching) = stubs_by_id.get(cur_id.as_str()) else {
-            continue;
-        };
-        for stub in matching {
-            if let Some(owner) = own_index.owner_for_session(stub) {
-                return Some(owner);
-            }
-            let resolved = index.resolve(std::slice::from_ref(*stub), &live);
-            let next = if !stub.path.is_empty()
-                && let Some(i) = session_at(&resolved, &stub.path)
-            {
-                resolved[i].clone()
-            } else {
-                resolved
-                    .into_iter()
-                    .find(|s| s.harness == stub.harness && s.session_id == cur_id)
-                    .unwrap_or_else(|| (*stub).clone())
-            };
-            if let Some(owner) = own_index.owner_for_session(&next) {
-                return Some(owner);
-            }
-            if !next.continued_in.is_empty() && seen.insert(next.continued_in.clone()) {
-                queue.push_back(next.continued_in);
-            }
-            if let Some(ps) = next.parent_session
-                && !ps.session_id.is_empty()
-                && seen.insert(ps.session_id.clone())
-            {
-                queue.push_back(ps.session_id);
-            }
-        }
-    }
-
-    // Only when the caller explicitly named an owning `agent`, check forward
-    // `continued_in` chains from THAT agent's own stubs (keyed O(1) lookup, never
-    // scanning unrelated agents or personal sessions).
-    if let (Some(want_agent), Some(agent_keys)) = (hint_agent, hint_paths) {
-        let mut fwd_seen: HashSet<String> = HashSet::new();
-        let mut fwd_queue: VecDeque<String> = VecDeque::new();
-        for key in agent_keys {
-            let Some(&stub) = stubs_by_key.get(key) else {
-                continue;
-            };
-            let resolved = index.resolve(std::slice::from_ref(stub), &live);
-            let cur = session_at(&resolved, &stub.path)
-                .map(|i| resolved[i].clone())
-                .unwrap_or_else(|| stub.clone());
-            if !cur.continued_in.is_empty() && fwd_seen.insert(cur.continued_in.clone()) {
-                if seen.contains(&cur.continued_in) {
-                    return Some(want_agent.to_string());
+    if !queue.is_empty() {
+        let all_stubs = all_stubs_cache.get_or_insert_with(|| index.sessions());
+        let stubs_by_id = stubs_by_id_cache.get_or_insert_with(|| {
+            let mut map: HashMap<String, Vec<usize>> = HashMap::new();
+            for (i, s) in all_stubs.iter().enumerate() {
+                if s.harness == session.harness {
+                    map.entry(s.session_id.clone()).or_default().push(i);
                 }
-                fwd_queue.push_back(cur.continued_in);
             }
-        }
-        let mut fwd_steps = 0usize;
-        while let Some(cur_id) = fwd_queue.pop_front() {
-            if fwd_steps >= 24 {
+            map
+        });
+
+        let mut steps = 0usize;
+        while let Some(cur_id) = queue.pop_front() {
+            if steps >= 24 {
                 break;
             }
-            fwd_steps += 1;
-            let Some(matching) = stubs_by_id.get(cur_id.as_str()) else {
+            steps += 1;
+            let Some(indices) = stubs_by_id.get(&cur_id) else {
                 continue;
             };
-            for stub in matching {
-                let resolved = index.resolve(std::slice::from_ref(*stub), &live);
-                let cur = if !stub.path.is_empty()
+            for &idx in indices {
+                let stub = &all_stubs[idx];
+                if let Some(owner) = own_index.owner_for_session(stub) {
+                    return Some(owner);
+                }
+                let resolved = index.resolve(std::slice::from_ref(stub), &live);
+                let next = if !stub.path.is_empty()
                     && let Some(i) = session_at(&resolved, &stub.path)
                 {
                     resolved[i].clone()
@@ -3073,13 +3128,177 @@ fn find_own_store_owner(
                     resolved
                         .into_iter()
                         .find(|s| s.harness == stub.harness && s.session_id == cur_id)
-                        .unwrap_or_else(|| (*stub).clone())
+                        .unwrap_or_else(|| stub.clone())
                 };
-                if !cur.continued_in.is_empty() && fwd_seen.insert(cur.continued_in.clone()) {
-                    if seen.contains(&cur.continued_in) {
-                        return Some(want_agent.to_string());
-                    }
-                    fwd_queue.push_back(cur.continued_in);
+                if let Some(owner) = own_index.owner_for_session(&next) {
+                    return Some(owner);
+                }
+                if !next.continued_in.is_empty() && seen.insert(next.continued_in.clone()) {
+                    queue.push_back(next.continued_in);
+                }
+                if let Some(ps) = next.parent_session
+                    && !ps.session_id.is_empty()
+                    && seen.insert(ps.session_id.clone())
+                {
+                    queue.push_back(ps.session_id);
+                }
+            }
+        }
+    }
+
+    if !can_walk_forward {
+        return None;
+    }
+
+    // Forward `continued_in` walk from own-store Claude roots (targeted to
+    // `hint_agent`'s paths when supplied, or all own-store roots on
+    // `session_id`-only reads) via O(1) `Index::get_by_canonical_key` and
+    // `(size, mtime)`-validated `CONTINUED_IN_CACHE` — never touching personal
+    // stubs or other stores.
+    let mut fwd_seen: HashSet<String> = HashSet::new();
+    let mut fwd_queue: VecDeque<(String, String, usize)> = VecDeque::new();
+
+    // Pre-seed every own-store root session id so agent A's older chain never
+    // steals continuations past a session already directly owned by agent B
+    // (for both explicit `hint_agent` and `session_id`-only reads).
+    for (key, _) in &own_index.owned_paths {
+        if let Some(stub) = index.get_by_canonical_key(key)
+            && stub.harness == session.harness
+            && stub.parent_session.is_none()
+            && !stub.session_id.is_empty()
+        {
+            fwd_seen.insert(stub.session_id.clone());
+        }
+    }
+    for (h, sid, _) in &own_index.owned_session_ids {
+        if h == &session.harness && !sid.is_empty() {
+            fwd_seen.insert(sid.clone());
+        }
+    }
+
+    let mut visit_root =
+        |index: &mut Index,
+         lookup: &dyn Fn(&Index) -> Option<&Session>,
+         canon_key: Option<&str>,
+         owner: &str|
+         -> Option<String> {
+            let (key_owned, cached_or_stub) = {
+                let stub = lookup(index)?;
+                if stub.harness != session.harness || stub.parent_session.is_some() {
+                    return None;
+                }
+                let key = match canon_key {
+                    Some(k) if !k.is_empty() => k.to_string(),
+                    _ => session_canon_key(stub),
+                };
+                let res = if !stub.continued_in.is_empty() {
+                    Ok(stub.continued_in.clone())
+                } else if let Some(cached) = lookup_continued_in_cache(&key, stub) {
+                    Ok(cached)
+                } else {
+                    Err(stub.clone())
+                };
+                (key, res)
+            };
+            let next_id = match cached_or_stub {
+                Ok(cid) => cid,
+                Err(stub) => resolve_and_cache_continued_in(index, &stub, &key_owned, &live),
+            };
+            if !next_id.is_empty() {
+                if seen.contains(&next_id) {
+                    return Some(owner.to_string());
+                }
+                if fwd_seen.insert(next_id.clone()) {
+                    fwd_queue.push_back((next_id, owner.to_string(), 1));
+                }
+            }
+            None
+        };
+
+    if let Some(want_agent) = hint {
+        if let Some(agent_keys) = hint_paths {
+            for key in agent_keys {
+                if let Some(found) =
+                    visit_root(index, &|idx| idx.get_by_canonical_key(key), Some(key), want_agent)
+                {
+                    return Some(found);
+                }
+            }
+        }
+        for (h, sid, owner) in &own_index.owned_session_ids {
+            if h == &session.harness
+                && owner.eq_ignore_ascii_case(want_agent)
+                && let Some(found) = visit_root(index, &|idx| idx.get_by_id(h, sid), None, owner)
+            {
+                return Some(found);
+            }
+        }
+    } else {
+        for (key, owner) in &own_index.owned_paths {
+            if let Some(found) = visit_root(
+                index,
+                &|idx| idx.get_by_canonical_key(key),
+                Some(key),
+                owner,
+            ) {
+                return Some(found);
+            }
+        }
+        for (h, sid, owner) in &own_index.owned_session_ids {
+            if h == &session.harness
+                && let Some(found) = visit_root(index, &|idx| idx.get_by_id(h, sid), None, owner)
+            {
+                return Some(found);
+            }
+        }
+    }
+
+    if fwd_queue.is_empty() {
+        return None;
+    }
+
+    // Multi-hop unrecorded continuation chain (`S1 -> S2 -> S3`): lazily build
+    // `stubs_by_id` only if an own-store root actually pointed to an unrecorded
+    // continuation that wasn't already in `seen`.
+    let all_stubs = all_stubs_cache.get_or_insert_with(|| index.sessions());
+    let stubs_by_id = stubs_by_id_cache.get_or_insert_with(|| {
+        let mut map: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, s) in all_stubs.iter().enumerate() {
+            if s.harness == session.harness {
+                map.entry(s.session_id.clone()).or_default().push(i);
+            }
+        }
+        map
+    });
+
+    let mut fwd_steps = 0usize;
+    while let Some((cur_id, owner, depth)) = fwd_queue.pop_front() {
+        if depth >= MAX_FORWARD_CONTINUATION_DEPTH || fwd_steps >= MAX_FORWARD_CONTINUATION_STEPS {
+            break;
+        }
+        fwd_steps += 1;
+        let Some(indices) = stubs_by_id.get(&cur_id) else {
+            continue;
+        };
+        for &idx in indices {
+            let stub = &all_stubs[idx];
+            if stub.parent_session.is_some() {
+                continue;
+            }
+            let key = session_canon_key(stub);
+            let next_id = if !stub.continued_in.is_empty() {
+                stub.continued_in.clone()
+            } else if let Some(cached) = lookup_continued_in_cache(&key, stub) {
+                cached
+            } else {
+                resolve_and_cache_continued_in(index, stub, &key, &live)
+            };
+            if !next_id.is_empty() {
+                if seen.contains(&next_id) {
+                    return Some(owner);
+                }
+                if fwd_seen.insert(next_id.clone()) {
+                    fwd_queue.push_back((next_id, owner.clone(), depth + 1));
                 }
             }
         }
