@@ -1091,6 +1091,7 @@ fn test_transcript_shapes() {
         talk: true,
         results: Results::parse("whole", true).unwrap(),
         scrub: false,
+        rpc_bounded: false,
     };
     assert!(talk.apply(think.clone()).is_none(), "--talk drops thinking");
     let t = talk.apply(tool("lots of output")).unwrap().tool.unwrap();
@@ -1877,9 +1878,9 @@ fn test_serve_transcript_provisional_stop_reply_scrubbed_and_cursor_safe() {
     }
 }
 
-/// M5 + L7: Tool-result images (`toolUseResult.file.base64`) and request-channel
-/// blobs (`requests: true` carrying base64 images, data URIs, and secrets) are
-/// unconditionally replaced before serialization on `serve_transcript`.
+/// Round 3 narrowed RPC shape: `requests: true` is refused on `serve_transcript`,
+/// `tool.result.structured` (including Claude `toolUseResult.file.base64`) is
+/// dropped, and request blobs never leave `OP_TRANSCRIPT`.
 #[test]
 fn test_serve_transcript_scrubs_tool_result_and_request_images() {
     let env = plain_env();
@@ -1950,12 +1951,30 @@ fn test_serve_transcript_scrubs_tool_result_and_request_images() {
     write_test_file(&path, &body);
     hook_transcript(&env, &path);
 
+    // `requests: true` is refused explicitly on `serve_transcript`.
+    let req_err = format!(
+        "{:#}",
+        serve_transcript(
+            &env.ctx,
+            &Context::background(),
+            TranscriptRequest {
+                agent: "worker".into(),
+                requests: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+    );
+    assert!(
+        req_err.contains("request blobs") && req_err.contains("agent transcript --requests"),
+        "expected explicit requests refusal: {req_err}"
+    );
+
     let resp = serve_transcript(
         &env.ctx,
         &Context::background(),
         TranscriptRequest {
             agent: "worker".into(),
-            requests: true,
             ..Default::default()
         },
     )
@@ -1965,11 +1984,27 @@ fn test_serve_transcript_scrubs_tool_result_and_request_images() {
     for secret in [png_b64, jpg_b64, webp_b64, req_tok.as_str()] {
         assert!(!wire.contains(secret), "leaked payload {secret:?}: {wire}");
     }
-    assert!(wire.contains("[redacted: image, image/png,"), "{wire}");
-    assert!(wire.contains("[redacted: image, image/jpeg,"), "{wire}");
-    assert!(wire.contains("[redacted: image, image/webp,"), "{wire}");
-    assert!(wire.contains("[redacted: token]"), "{wire}");
-    assert!(resp.events.iter().any(|e| e["kind"] == "request"), "expected request event");
+    assert!(
+        resp.events.iter().all(|e| e["kind"] != "request"),
+        "OP_TRANSCRIPT must never emit request events: {wire}"
+    );
+    assert!(
+        resp.events
+            .iter()
+            .all(|e| e.pointer("/tool/result/structured").is_none()),
+        "OP_TRANSCRIPT must drop tool.result.structured: {wire}"
+    );
+    // Tool summary & text output remain available.
+    let tool_upd = resp
+        .events
+        .iter()
+        .find(|e| e["id"] == "t_img" && e["op"] == "update")
+        .expect("expected Read tool update");
+    assert_eq!(tool_upd.pointer("/tool/action").and_then(|v| v.as_str()), Some("read"));
+    assert_eq!(
+        tool_upd.pointer("/tool/result/output").and_then(|v| v.as_str()),
+        Some("Read image shot.png")
+    );
 }
 
 /// M1: Raw lines exceeding the serve line cap are discarded without buffering
@@ -3334,4 +3369,478 @@ fn test_serve_transcript_b1_end_to_end_and_fit_first_line_cancel() {
         format!("{err:#}").to_lowercase().contains("cancel"),
         "expected cancellation error from fit_first_line, got {err:#}"
     );
+}
+
+/// Round 3 bounded RPC shape:
+/// - `requests: true` is refused;
+/// - `tool.result.structured` is always dropped (even for `results: "whole"` / `"once"` with empty output);
+/// - `tool.result.output`, `tool.input` (single large string + many-key fallback),
+///   `tool.file.text`, `tool.meta` (huge patch), and `tool.detail` are capped at
+///   `MAX_RPC_TOOL_BYTES` (8 KiB) with truncation notes, AFTER secret scrubbing;
+/// - prompts, replies, thinking, and small tool summaries stay intact;
+/// - local CLI `stream_transcript` on the same file keeps the full un-capped shape.
+#[test]
+fn test_serve_transcript_bounded_rpc_shape_and_caps() {
+    let env = plain_env();
+    add_store_agent(&env, "worker", "claude");
+    let dir = temp_dir("agent-rpc-tx-bounded-");
+    let path = temp_path(&dir, "bounded-sess.jsonl");
+
+    let secret_near_cut = fake_tok(&["gh", "p_"], "BoundarySec0123456789abc");
+    let big_output = format!("{} {secret_near_cut} {}", "O".repeat(8170), "Z".repeat(6000));
+    let big_write_content = "W".repeat(15_000);
+    let big_file_text = "F".repeat(14_000);
+    let big_bash_cmd = format!("echo {}", "C".repeat(12_000));
+    let mut many_keys = serde_json::Map::new();
+    for i in 0..400 {
+        many_keys.insert(format!("key_{i:04}"), serde_json::json!("v".repeat(40)));
+    }
+    let big_patch_lines: Vec<String> = (0..250).map(|i| format!("+added line {i:04} {}", "p".repeat(40))).collect();
+
+    let lines = [
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u0",
+            "sessionId": "bounded-sess",
+            "cwd": "/home/user/proj",
+            "promptId": "p0",
+            "timestamp": "2026-08-01T12:00:00Z",
+            "message": {"role": "user", "content": "run tools"},
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "uuid": "a0",
+            "parentUuid": "u0",
+            "promptId": "p0",
+            "timestamp": "2026-08-01T12:00:01Z",
+            "message": {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "careful thought"},
+                {"type": "tool_use", "id": "t_write", "name": "Write", "input": {"file_path": "/home/user/proj/out.txt", "content": big_write_content}},
+                {"type": "tool_use", "id": "t_many", "name": "CustomMany", "input": serde_json::Value::Object(many_keys)},
+                {"type": "tool_use", "id": "t_bash", "name": "Bash", "input": {"command": big_bash_cmd}},
+                {"type": "tool_use", "id": "t_read", "name": "Read", "input": {"file_path": "/home/user/proj/big.rs"}},
+                {"type": "tool_use", "id": "t_edit", "name": "Edit", "input": {"file_path": "/home/user/proj/ed.rs", "old_string": "a", "new_string": "b"}},
+            ]},
+        }),
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u1",
+            "parentUuid": "a0",
+            "promptId": "p0",
+            "timestamp": "2026-08-01T12:00:02Z",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t_bash", "content": big_output},
+            ]},
+            "toolUseResult": {"stdout": "structured copy should drop", "interrupted": false},
+        }),
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u2",
+            "parentUuid": "u1",
+            "promptId": "p0",
+            "timestamp": "2026-08-01T12:00:03Z",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t_read", "content": ""},
+            ]},
+            "toolUseResult": {
+                "type": "text",
+                "file": {
+                    "filePath": "/home/user/proj/big.rs",
+                    "content": big_file_text,
+                    "numLines": 200,
+                    "startLine": 1,
+                    "totalLines": 200,
+                }
+            },
+        }),
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u3",
+            "parentUuid": "u2",
+            "promptId": "p0",
+            "timestamp": "2026-08-01T12:00:04Z",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t_edit", "content": "edited"},
+            ]},
+            "toolUseResult": {
+                "filePath": "/home/user/proj/ed.rs",
+                "originalFile": "old\n",
+                "structuredPatch": [{
+                    "oldStart": 1,
+                    "oldLines": 1,
+                    "newStart": 1,
+                    "newLines": 250,
+                    "lines": big_patch_lines,
+                }],
+            },
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "uuid": "a1",
+            "parentUuid": "u3",
+            "promptId": "p0",
+            "timestamp": "2026-08-01T12:00:05Z",
+            "message": {"role": "assistant", "stop_reason": "end_turn", "content": [
+                {"type": "text", "text": "all done"},
+            ]},
+        }),
+    ];
+    let body = lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n";
+    write_test_file(&path, &body);
+    hook_transcript(&env, &path);
+
+    let resp = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            results: "once".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(resp.eof && resp.scrubbed);
+
+    let wire = serde_json::to_string(&resp).unwrap();
+    assert!(!wire.contains(&secret_near_cut), "secret near 8 KiB cut boundary leaked");
+    assert!(
+        resp.events
+            .iter()
+            .all(|e| e.pointer("/tool/result/structured").is_none()),
+        "tool.result.structured must always be dropped on RPC (even when output is empty)"
+    );
+
+    // Prompts, thinking, and final reply stay intact.
+    assert!(resp.events.iter().any(|e| e.pointer("/prompt/text").and_then(|v| v.as_str()) == Some("run tools")));
+    assert!(resp.events.iter().any(|e| e.pointer("/think/text").and_then(|v| v.as_str()) == Some("careful thought")));
+    assert!(resp.events.iter().any(|e| e.pointer("/say/text").and_then(|v| v.as_str()) == Some("all done")));
+
+    // Single large string in `tool.input` preserves structured keys (`file_path`) and caps `content`.
+    let w_ev = resp.events.iter().find(|e| e["id"] == "t_write").unwrap();
+    let w_input = w_ev.pointer("/tool/input").unwrap();
+    assert_eq!(w_input["file_path"], "/home/user/proj/out.txt");
+    let w_content = w_input["content"].as_str().unwrap();
+    assert!(w_content.contains("[truncated "), "{w_content}");
+    assert!(serde_json::to_string(w_input).unwrap().len() <= MAX_RPC_TOOL_BYTES);
+
+    // Many-key `tool.input` falls back to bounded truncation summary `<= 8 KiB`.
+    let many_ev = resp.events.iter().find(|e| e["id"] == "t_many").unwrap();
+    let many_in = many_ev.pointer("/tool/input").unwrap();
+    assert_eq!(many_in["_truncated"], true);
+    assert!(serde_json::to_string(many_in).unwrap().len() <= MAX_RPC_TOOL_BYTES);
+
+    // `tool.detail` and `tool.result.output` are capped at `<= 8 KiB` with truncation notes.
+    let bash_upd = resp
+        .events
+        .iter()
+        .find(|e| e["id"] == "t_bash" && e["op"] == "update")
+        .unwrap();
+    let detail = bash_upd.pointer("/tool/detail").and_then(|v| v.as_str()).unwrap();
+    assert!(detail.len() <= MAX_RPC_TOOL_BYTES && detail.contains("[truncated "), "{detail}");
+    let out = bash_upd
+        .pointer("/tool/result/output")
+        .and_then(|v| v.as_str())
+        .unwrap();
+    assert!(out.len() <= MAX_RPC_TOOL_BYTES && out.contains("[truncated "), "{out}");
+    assert!(!out.contains(&secret_near_cut), "secret leaked across 8 KiB cut");
+
+    // `tool.file` is preserved for the wall (`start`, `total`) with `text` capped at `<= 8 KiB`.
+    let read_upd = resp
+        .events
+        .iter()
+        .find(|e| e["id"] == "t_read" && e["op"] == "update")
+        .unwrap();
+    let file_obj = read_upd.pointer("/tool/file").expect("expected tool.file");
+    assert_eq!(file_obj["start"], 1);
+    assert_eq!(file_obj["total"], 200);
+    let ftext = file_obj["text"].as_str().unwrap();
+    assert!(ftext.len() <= MAX_RPC_TOOL_BYTES && ftext.contains("[truncated "));
+
+    // Huge `tool.meta.patch` is stripped while preserving `added`/`removed` counts `<= 8 KiB`.
+    let edit_upd = resp
+        .events
+        .iter()
+        .find(|e| e["id"] == "t_edit" && e["op"] == "update")
+        .unwrap();
+    let meta_obj = edit_upd.pointer("/tool/meta").expect("expected tool.meta");
+    assert_eq!(meta_obj["added"], 250);
+    assert_eq!(meta_obj["patch_truncated"], true);
+    assert!(meta_obj.get("patch").is_none());
+    assert!(serde_json::to_string(meta_obj).unwrap().len() <= MAX_RPC_TOOL_BYTES);
+
+    // Local CLI `stream_transcript` keeps full shapes (structured + uncapped output/input).
+    let target = resolve_transcript(&env.ctx, &path).unwrap();
+    let mut cli_out = Vec::new();
+    stream_transcript(
+        &env.ctx,
+        &Context::background(),
+        &target,
+        &mut cli_out,
+        &StreamOptions {
+            from: -1,
+            until: -1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cli_str = String::from_utf8(cli_out).unwrap();
+    assert!(
+        cli_str.contains("structured copy should drop"),
+        "local CLI must still preserve tool.result.structured"
+    );
+    assert!(
+        cli_str.contains(&big_write_content),
+        "local CLI must still preserve full tool.input"
+    );
+    assert!(
+        cli_str.contains(&big_file_text),
+        "local CLI must still preserve full tool.file.text"
+    );
+}
+
+/// B-v2-2: Forged / malformed / overflow `session_token` values are rejected or
+/// stripped, tampered HMAC tags ignore provisional state while keeping
+/// `file_gen` switch detection, and caller-supplied seeded state never writes
+/// into `TRANSCRIPT_CHECKPOINTS` (preventing cross-reader cache poisoning).
+#[test]
+fn test_serve_transcript_b_v2_2_forged_token_overflow_poisoning_and_tampered_tag() {
+    let env = plain_env();
+    add_store_agent(&env, "worker", "claude");
+    let dir = temp_dir("agent-rpc-tx-bv22-");
+    let path = temp_path(&dir, "bv22-sess.jsonl");
+
+    let l0 = serde_json::json!({
+        "type": "user",
+        "uuid": "u1",
+        "sessionId": "bv22-sess",
+        "cwd": "/home/user/proj",
+        "promptId": "p1",
+        "timestamp": "2026-08-01T12:00:00Z",
+        "message": {"role": "user", "content": "hello"},
+    })
+    .to_string()
+        + "\n";
+    let l1 = serde_json::json!({
+        "type": "assistant",
+        "uuid": "a1",
+        "parentUuid": "u1",
+        "promptId": "p1",
+        "timestamp": "2026-08-01T12:00:01Z",
+        "message": {
+            "role": "assistant",
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "real reply"}],
+        },
+    })
+    .to_string()
+        + "\n";
+    write_test_file(&path, &format!("{l0}{l1}"));
+    hook_transcript(&env, &path);
+
+    let cache = Mutex::new(Vec::new());
+    let (init, _) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )
+    .unwrap();
+    let gen_prefix = init.session_token.split(';').next().unwrap().to_string();
+    assert!(!gen_prefix.is_empty());
+
+    // 1. Overflow, empty-gen, negative pos_at, leading '+', zero stop_ns, n > 10_000,
+    //    and missing-tag tokens are all rejected without panicking.
+    let bad_tokens = [
+        ";p=1:0:ffffffffffffffff:0".to_string(),
+        ";p=1:1:0:0:0123456789abcdef".to_string(),
+        ";s=1:0123456789abcdef".to_string(),
+        format!("{gen_prefix};p=1:1:ffffffffffffffff:0:0123456789abcdef"),
+        format!("{gen_prefix};p=1:1:2711:0:0123456789abcdef"), // 10_001 > 10_000
+        format!("{gen_prefix};p=ffffffffffffffff:1:0:0:0123456789abcdef"), // negative pos_at
+        format!("{gen_prefix};p=+1:1:0:0:0123456789abcdef"), // leading '+'
+        format!("{gen_prefix};p=1:0:0:0:0123456789abcdef"),  // stop_ns == 0
+        format!("{gen_prefix};s=0:0123456789abcdef"),        // stop_ns == 0
+        format!("{gen_prefix};p=1:1:5:0"),                   // missing tag
+    ];
+    for tok in &bad_tokens {
+        let err = serve_transcript_inner(
+            &env.ctx,
+            &Context::background(),
+            TranscriptRequest {
+                agent: "worker".into(),
+                from: 0,
+                session_token: tok.clone(),
+                ..Default::default()
+            },
+            MAX_SERVE_LINE_BYTES,
+            &cache,
+            MAX_CHECKPOINT_CACHE_BYTES,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("session_token is invalid"),
+            "token {tok:?} gave unexpected error: {err:#}"
+        );
+    }
+
+    // 2. Tampered tag with valid syntax: provisional part is ignored (treated as
+    //    fresh read from `from` with no seeded state) — does NOT turn `a1#0` into
+    //    an orphaned `p1#final6` update.
+    cache.lock().unwrap().clear();
+    let forged_tag = format!("{gen_prefix};p=1:1:5:0:deadbeef01234567");
+    let (tampered_resp, _) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: 0,
+            session_token: forged_tag,
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )
+    .unwrap();
+    assert!(!tampered_resp.session_changed);
+    assert_eq!(tampered_resp.events.len(), 1);
+    assert_eq!(tampered_resp.events[0]["id"], "a1#0");
+    assert_eq!(tampered_resp.events[0]["op"], "add");
+
+    // A tampered tag whose `file_gen` is stale STILL reports `session_changed: true`.
+    let stale_tampered = "dead:beef:0123456789abcdef;p=1:1:0:0:deadbeef01234567".to_string();
+    let (stale_resp, _) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: 0,
+            session_token: stale_tampered,
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )
+    .unwrap();
+    assert!(stale_resp.session_changed && stale_resp.events.is_empty());
+
+    // 3. Defense-in-depth checkpoint poisoning check: even with a legitimately
+    //    keyed cursor built from caller-supplied seeded state on a cache miss,
+    //    `serve_transcript_inner` must NEVER write that seeded `Finals` into
+    //    `checkpoints`, so honest readers cannot inherit polluted `made`/`sent_as`.
+    cache.lock().unwrap().clear();
+    let signed_poison = format_session_token_with_key(
+        &gen_prefix,
+        Some(&ProvisionalCursor {
+            pending: Some(PendingProvisional {
+                pos_at: 1,
+                n: 5,
+                text_hash: 0,
+            }),
+            stop_ns: 1_700_000_000_000_000_000,
+        }),
+        &CURSOR_MAC_KEY,
+    );
+    let (seeded_resp, m_seeded) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: 0,
+            session_token: signed_poison,
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )
+    .unwrap();
+    assert!(!m_seeded.used_checkpoint);
+    assert_eq!(seeded_resp.events[0]["id"], "p1#final6");
+    assert!(
+        cache.lock().unwrap().is_empty(),
+        "checkpoint cache must never store state built from caller-supplied seeded cursor"
+    );
+
+    // Honest reader starting fresh is completely unaffected.
+    let (honest, _) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: 0,
+            session_token: gen_prefix,
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )
+    .unwrap();
+    assert_eq!(honest.events.len(), 1);
+    assert_eq!(honest.events[0]["id"], "a1#0");
+    assert_eq!(honest.events[0]["op"], "add");
+}
+
+/// B-v2-1 + M-v2-1 end-to-end on `serve_transcript`: a leading `data:image/*`
+/// URI followed by a `>= 32 KiB` base64 blob and a fully percent-encoded data
+/// URI in a prompt event are both scrubbed on the RPC wire.
+#[test]
+fn test_serve_transcript_b_v2_1_and_percent_uri_end_to_end() {
+    let env = plain_env();
+    add_store_agent(&env, "worker", "claude");
+    let dir = temp_dir("agent-rpc-tx-bv21-");
+    let path = temp_path(&dir, "bv21-sess.jsonl");
+
+    let big_b64 = "AbCdEf0123456789+/".repeat(2000); // 36,000 bytes
+    let pct_b64 = "iVBOR%2Fw0KGgoPctRpcTest1234%3D%3D";
+    let prose = "some normal prompt prose! ".repeat(200); // >2% non-base64 chars so run loop executes
+    let line0 = serde_json::json!({
+        "type": "user",
+        "uuid": "u0",
+        "sessionId": "bv21-sess",
+        "cwd": "/home/user/proj",
+        "timestamp": "2026-08-01T12:00:00Z",
+        "message": {
+            "role": "user",
+            "content": format!("data:image/png;base64,AAAA; {prose} raw: {big_b64}"),
+        },
+    })
+    .to_string()
+        + "\n";
+    let line1 = serde_json::json!({
+        "type": "user",
+        "uuid": "u1",
+        "parentUuid": "u0",
+        "timestamp": "2026-08-01T12:00:01Z",
+        "message": {
+            "role": "user",
+            "content": format!("pct data%3Aimage%2Fpng%3Bbase64%2C{pct_b64} end"),
+        },
+    })
+    .to_string()
+        + "\n";
+    write_test_file(&path, &format!("{line0}{line1}"));
+    hook_transcript(&env, &path);
+
+    let resp = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let wire = serde_json::to_string(&resp).unwrap();
+    assert!(!wire.contains(&big_b64), "B-v2-1: serve_transcript leaked trailing 36 KiB base64");
+    assert!(!wire.contains(pct_b64), "M-v2-1: serve_transcript leaked percent-encoded data URI");
+    assert!(wire.contains("[redacted: image, base64, 36000 bytes of base64]"), "{wire}");
+    assert!(wire.contains("[redacted: image, image/png,"), "{wire}");
 }

@@ -209,8 +209,28 @@ never abandoned.
 
 ### Bounded RPC paging (`OP_TRANSCRIPT`)
 
-When events are served page-by-page over the bus (`OP_TRANSCRIPT`, `crates/agent-wire/src/transcript.rs`),
-each reply stays within `max_bytes` (capped below `MAX_TRANSCRIPT_REPLY` with a 256-byte wrapper
+When events are served page-by-page over `OP_TRANSCRIPT` — both to local `control.sock` clients and
+remote bus callers (`crates/agent-wire/src/transcript.rs`) — the server enforces one uniform bounded
+shape (full shapes stay in local CLI `agent logs` and `agent transcript` only):
+
+- **Served shape & per-field caps:**
+  - **No request blobs:** setting `requests: true` on `OP_TRANSCRIPT` is refused with an RPC error
+    (use local `agent transcript --requests` for `kind: "request"` blobs).
+  - **No `tool.result.structured`:** `tool.result.structured` is always dropped on the RPC path
+    (for every `results` mode); `"whole"` and `"once"` keep bounded `tool.result.output`, while
+    `"none"` keeps only `tool.result.status`.
+  - **Bounded tool & system fields (8 KiB cap):** after serving-host scrubbing, `tool.result.output`,
+    `tool.detail`, and `tool.file.text` (kept so file-card views still render capped file previews
+    with `start`/`total`) are truncated on a UTF-8 boundary to `<= 8 KiB` with a
+    `"... [truncated N bytes]"` footer. `tool.input` and `system.data` are capped to `<= 8 KiB`
+    (truncating long string values first to preserve structured keys, falling back to a bounded
+    `{"_truncated": true, "_omitted_bytes": N, "preview": "..."}` object). `tool.meta` is capped to
+    `<= 8 KiB` (stripping an oversized `patch` with `"patch_truncated": true` and
+    `"patch_omitted_bytes": N` while keeping numeric summary fields such as `added`/`removed`).
+  - **What stays whole (within the page budget):** scrubbed prompts, replies, thinking blocks, tool
+    names and summaries (`action`, `target`, small `meta`/`file`), and the bounded inputs and outputs.
+
+Each reply stays within `max_bytes` (capped below `MAX_TRANSCRIPT_REPLY` with a 256-byte wrapper
 reserve) and commits source lines atomically so `next_from` is always a whole-line start:
 
 - **Omitted markers:** if a single event alone exceeds the page budget, or a raw source line exceeds
@@ -219,7 +239,7 @@ reserve) and commits source lines atomically so `next_from` is always a whole-li
   ```jsonc
   { "id": "…", "op": "add|update", "seq": 0, "at": 0, "line": 0, "ts": "…",
     "turn": { … }, "agent": "…", "abandoned": true,
-    "kind": "prompt|think|say|tool|system|request|omitted",
+    "kind": "prompt|think|say|tool|system|omitted",
     "omitted": true,
     "omitted_bytes": 1234567,
     "omitted_reason": "omitted: too large for one page" }
@@ -237,20 +257,25 @@ reserve) and commits source lines atomically so `next_from` is always a whole-li
   (`"op": "update"`, `"abandoned": true`) omit their unchanged `<kind>` payload fields on bounded
   RPC pages so a large abandoned branch stays compact. Readers apply `"abandoned": true` to the
   existing event for `id` without clearing its stored payload.
-- **Session switch, per-reader provisional cursor, checkpoints & scrubbing:** every reply carries an
-  opaque `session_token`. Passing it back on the next page returns `"session_changed": true` with
-  the new token and empty `events` if the agent switched transcripts, signalling the caller to
-  restart at `from = -1`. For Claude sessions, the token also carries that reader's unconfirmed
-  Stop-hook provisional reply state so concurrent readers never interfere with each other and the
-  transcript's own copy still arrives as `"op": "update"` under `#final`. The serving host's
-  bounded parser checkpoint cache (16 entries / 16 MiB LRU, no idle TTL) assumes append-only
-  harness logs and verifies cached entries by `(dev, ino)`, size, a 64-byte head sample, and a
-  64-byte tail sample only (a rewrite preserving all four can serve stale state, acceptable for
-  append-only harness logs). Scrubbing is mandatory on the serving host (including base64/data-URI
-  images in prompts, tool results, request blobs, nested JSON strings, session titles, and a
-  `>= 32 KiB` base64 backstop); only session metadata and errors are host-path-free, while event
-  content (tool inputs, Bash commands, prompts, file bodies) can still contain absolute paths and
-  usernames.
+- **Session switch, authenticated per-reader provisional cursor, checkpoints & scrubbing:** every
+  reply carries an opaque `session_token`. Passing it back on the next page returns
+  `"session_changed": true` with the new token and empty `events` if the agent switched transcripts,
+  signalling the caller to restart at `from = -1`. For Claude sessions, the token also carries that
+  reader's unconfirmed Stop-hook provisional reply state authenticated with an HMAC-SHA256 tag
+  keyed by a per-process random key so concurrent readers never interfere with each other, forged
+  tokens cannot seed state, and the transcript's own copy still arrives as `"op": "update"` under
+  `#final`. Malformed tokens (empty generation, negative offsets, non-positive timestamps, leading
+  `+`, Stop index `> 10,000`, or missing tag) are rejected with an RPC error; a syntactically valid
+  token whose tag does not match this process's key (e.g. a tampered tag or a bus restart) ignores
+  the provisional suffix and treats the call as a fresh read from `from` with no seeded state while
+  preserving transcript-switch detection. The serving host's bounded parser checkpoint cache (16
+  entries / 16 MiB LRU, no idle TTL) assumes append-only harness logs, verifies cached entries by
+  `(dev, ino)`, size, a 64-byte head sample, and a 64-byte tail sample, and never caches parser
+  state built from caller-supplied seeded provisional cursors. Scrubbing is mandatory on the serving
+  host (including base64 and literal/percent-encoded data-URI images across prompts, tool calls,
+  nested JSON strings, session titles, and a `>= 32 KiB` base64 backstop); only session metadata and
+  errors are host-path-free, while event content (tool inputs, Bash commands, prompts, file bodies)
+  can still contain absolute paths and usernames.
 
 ## Rules
 

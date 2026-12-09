@@ -530,6 +530,11 @@ fn run_transcript(
             req.from
         );
     }
+    if req.requests {
+        anyhow::bail!(
+            "transcript RPC does not serve request blobs; use local agent transcript --requests"
+        );
+    }
     if !req.results.is_empty() && !matches!(req.results.as_str(), "whole" | "once" | "none") {
         anyhow::bail!(
             "transcript request's results {} must be whole, once, or none",
@@ -1678,6 +1683,7 @@ mod tests {
             br#"{"agent":"worker","from":100,"until":100}"#,
             br#"{"agent":"worker","from":100,"until":50}"#,
             br#"{"agent":"worker","results":"bogus"}"#,
+            br#"{"agent":"worker","requests":true}"#,
             br#"{"agent":"worker","session_token":"has space"}"#,
             br#"{"agent":"worker","session_token":"bad\ntok"}"#,
             long_tok.as_bytes(),

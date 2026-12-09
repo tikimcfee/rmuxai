@@ -268,3 +268,23 @@ fn test_finals_seed_waiting_identical_second_stop_same_turn() {
         assert!(!f.has_waiting("p1", "p1#final2"));
     }
 }
+
+#[test]
+fn test_finals_saturating_index_near_usize_max() {
+    let mut f = new_finals();
+    let max_id = f
+        .seed_waiting_hash("p1", usize::MAX, 0)
+        .expect("seed at usize::MAX");
+    assert_eq!(max_id, format!("p1#final{}", usize::MAX));
+    assert!(f.has_waiting("p1", &max_id));
+
+    let next_ev = f
+        .provisional(
+            "p1",
+            "after max",
+            "2026-10-20T11:00:05Z",
+            crate::Pos::default(),
+        )
+        .expect("provisional after usize::MAX must saturate instead of panicking");
+    assert_eq!(next_ev.id, format!("p1#final{}", usize::MAX));
+}

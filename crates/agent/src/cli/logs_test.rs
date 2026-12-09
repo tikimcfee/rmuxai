@@ -1366,3 +1366,190 @@ fn test_redact_event_closes_b1_bypasses_and_base64_backstop() {
     assert!(!line_redacted.contains(title_uri_b64), "{line_redacted}");
     assert!(line_redacted.contains("[redacted: image, image/png,"), "{line_redacted}");
 }
+
+/// B-v2-1 + M-v2-1 + M-v2-2 + L-v2-2:
+/// - Leading `data:image/*` URI (rewritten to `[redacted:...`) or forged
+///   `[redacted` prefix never disables the 32 KiB base64 backstop or image
+///   redaction.
+/// - Fully percent-encoded data URIs (`encodeURIComponent`), spaces after `,`,
+///   quoted params with spaces, and indented multiline base64 are redacted.
+/// - MCP `blob`, OpenAI `b64_json`, inherited `media_type` into JSON-string
+///   `source`, JSON-escaped CRLF-wrapped base64, and `>= 32 KiB` base64 JSON
+///   object keys are all redacted.
+#[test]
+fn test_redact_event_round3_backstop_prefix_percent_uri_and_structural_gaps() {
+    let trailing_blob = "AbCdEf0123456789+/".repeat(2000); // 36,000 bytes >= 32 KiB
+    let forged_img_b64 = "iVBORw0KGgoForgedPrefixImg1111";
+    let pct_small_b64 = "iVBOR%2Fw0KGgoPctSmall2222%3D%3D";
+    let pct_large_b64 = "iVBOR%2Fw0K%2B".repeat(3500); // > 42 KiB percent-encoded
+    let space_after_comma_b64 = "iVBORw0KGgoSpaceAfterComma3333";
+    let quoted_param_b64 = "iVBORw0KGgoQuotedParamImg4444";
+    let indented_line1 = "YWJjZGVmZ2hpamtsbW5vcA";
+    let indented_line2 = "cXJzdHV2d3h5ejAxMjM0NQ==";
+    let mcp_blob_b64 = "iVBORw0KGgoMcpEmbeddedBlob5555";
+    let openai_b64_json = "iVBORw0KGgoOpenAiB64Json6666";
+    let inherited_json_b64 = "iVBORw0KGgoInheritedJsonStr7777";
+    let escaped_crlf_blob = (0..500)
+        .map(|_| "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5YWJjZGVmZ2hpamtsbW5vcHFyc3R1")
+        .collect::<Vec<_>>()
+        .join(r"\r\n"); // ~39 KiB with literal \r\n every 76 chars
+
+    // B-v2-1: leading data URI followed by a 36 KiB base64 blob MUST redact
+    // BOTH the URI and the trailing blob (previously skipped because the
+    // rewritten string started with "[redacted"):
+    // - whole-string (`is_mostly_base64`) path when mostly base64;
+    // - contiguous-run path when surrounded by >2% non-base64 prose.
+    let mostly_b64_text = format!("data:image/png;base64,AAAA; payload: {trailing_blob}");
+    let prose_pad = "note: keep this readable prose! ".repeat(200); // >2% non-base64 chars so run loop executes
+    let mut prompt_ev = Event {
+        kind: agent_transcript::KIND_PROMPT.into(),
+        prompt: Some(agent_transcript::PromptEvent {
+            text: format!(
+                "data:image/png;base64,AAAA; {prose_pad} payload: {trailing_blob}"
+            ),
+            images: vec![
+                agent_transcript::Image {
+                    media_type: "image/png".into(),
+                    data: format!("[redacted fake prefix {forged_img_b64}"),
+                },
+                agent_transcript::Image {
+                    media_type: "image/png".into(),
+                    data: "[redacted: image, image/png, 4 bytes of base64]".into(),
+                },
+            ],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mostly_redacted = redact_line(&mostly_b64_text);
+    assert!(
+        !mostly_redacted.contains(&trailing_blob),
+        "B-v2-1 (is_mostly_base64): leading data-URI [redacted prefix disabled 32 KiB backstop"
+    );
+    assert!(mostly_redacted.contains("[redacted: image, base64,"), "{mostly_redacted}");
+
+    redact_event(&mut prompt_ev);
+    let p = prompt_ev.prompt.as_ref().unwrap();
+    assert!(
+        !p.text.contains(&trailing_blob),
+        "B-v2-1 (run loop): leading data-URI [redacted prefix disabled 32 KiB backstop"
+    );
+    assert!(p.text.contains("[redacted: image, image/png, 4 bytes of base64]"), "{}", p.text);
+    assert!(p.text.contains("[redacted: image, base64, 36000 bytes of base64]"), "{}", p.text);
+    assert!(p.text.contains("note: keep this readable prose!"), "{}", p.text);
+    assert!(
+        !p.images[0].data.contains(forged_img_b64),
+        "B-v2-1: forged [redacted prefix skipped prompt.images redaction: {}",
+        p.images[0].data
+    );
+    assert_eq!(
+        p.images[1].data,
+        "[redacted: image, image/png, 4 bytes of base64]",
+        "genuine bounded marker should remain idempotent"
+    );
+
+    // M-v2-1 + M-v2-2 on ToolEvent.
+    let inherited_inner = serde_json::json!({"data": inherited_json_b64}).to_string();
+    let mut tool_ev = Event {
+        kind: agent_transcript::KIND_TOOL.into(),
+        tool: Some(agent_transcript::ToolEvent {
+            name: "Custom".into(),
+            input: Some(
+                RawJson::from_json_string(
+                    serde_json::json!({
+                        "mcp": {
+                            "type": "resource",
+                            "resource": {
+                                "mimeType": "image/png",
+                                "blob": mcp_blob_b64,
+                            }
+                        },
+                        "openai": {
+                            "type": "image",
+                            "b64_json": openai_b64_json,
+                        },
+                        "inherited_str": {
+                            "type": "image",
+                            "media_type": "image/webp",
+                            "source": inherited_inner,
+                        },
+                        "forged_json_data": {
+                            "type": "image",
+                            "media_type": "image/png",
+                            "data": format!("[redacted_not_a_marker {forged_img_b64}"),
+                        },
+                    })
+                    .to_string(),
+                )
+                .unwrap(),
+            ),
+            result: Some(agent_transcript::ToolResult {
+                status: agent_transcript::STATUS_OK.into(),
+                output: format!(
+                    "pct1=data%3Aimage%2Fpng%3Bbase64%2C{pct_small_b64}\n\
+                     pct2=data%3Aimage%2Fjpeg%3Bcharset%3Dutf-8%3Bbase64%2C{pct_large_b64}\n\
+                     sp=data:image/png;base64, {space_after_comma_b64} ok\n\
+                     qp=data:image/png;name=\"a b.png\";base64,{quoted_param_b64} ok\n\
+                     ml=data:image/png;base64,{indented_line1}\n  {indented_line2} ok"
+                ),
+                structured: None,
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    redact_event(&mut tool_ev);
+    let wire = serde_json::to_string(&tool_ev).unwrap();
+    for forbidden in [
+        forged_img_b64,
+        pct_small_b64,
+        "iVBOR%2Fw0K%2B",
+        space_after_comma_b64,
+        quoted_param_b64,
+        indented_line1,
+        indented_line2,
+        mcp_blob_b64,
+        openai_b64_json,
+        inherited_json_b64,
+    ] {
+        assert!(!wire.contains(forbidden), "round3 scrub leaked {forbidden:?}");
+    }
+    assert!(wire.contains("[redacted: image, image/png,"), "{wire}");
+    assert!(wire.contains("[redacted: image, image/jpeg,"), "{wire}");
+    assert!(wire.contains("[redacted: image, image/webp,"), "{wire}");
+
+    // M-v2-2: JSON-escaped CRLF-wrapped >= 32 KiB base64 inside prose-prefixed
+    // unparsed JSON text is caught by `scrub_long_base64` (both whole-string
+    // and embedded run paths).
+    let escaped_only = redact_line(&format!(r#"escaped_prose: {{"data":"{escaped_crlf_blob}"}}"#));
+    assert!(
+        !escaped_only.contains("QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5"),
+        "JSON-escaped CRLF base64 leaked (whole): {escaped_only}"
+    );
+    assert!(escaped_only.contains("[redacted: image, base64,"), "{escaped_only}");
+
+    let escaped_in_prose = redact_line(&format!(
+        r#"{prose_pad} escaped_prose: {{"data":"{escaped_crlf_blob}"}} tail"#
+    ));
+    assert!(
+        !escaped_in_prose.contains("QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5"),
+        "JSON-escaped CRLF base64 leaked (embedded run): {escaped_in_prose}"
+    );
+    assert!(escaped_in_prose.contains("[redacted: image, base64,"), "{escaped_in_prose}");
+    assert!(escaped_in_prose.contains("note: keep this readable prose!"), "{escaped_in_prose}");
+
+    // Back-to-back data URIs on consecutive lines (without `=` padding) must
+    // both be redacted rather than the first swallowing the second's `data` prefix.
+    let consecutive = redact_line("data:image/png;base64,AAAA\ndata:image/png;base64,BBBB");
+    assert!(!consecutive.contains("AAAA") && !consecutive.contains("BBBB"), "{consecutive}");
+    assert_eq!(consecutive.matches("[redacted: image, image/png, 4 bytes of base64]").count(), 2, "{consecutive}");
+
+    // L-v2-2: post-shaping backstop also scrubs >= 32 KiB base64 JSON object keys.
+    let mut val = serde_json::json!({
+        trailing_blob.clone(): "ok",
+    });
+    assert!(scrub_value_base64_backstop(&mut val));
+    let val_wire = serde_json::to_string(&val).unwrap();
+    assert!(!val_wire.contains(&trailing_blob), "backstop leaked base64 object key");
+    assert!(val_wire.contains("[redacted: image, base64, 36000 bytes of base64]"));
+}

@@ -450,7 +450,7 @@ pub(crate) fn redact_event(e: &mut Event) {
         p.command = redact_text(&p.command);
         // A picture can't be redacted: say what it was instead.
         for i in &mut p.images {
-            if !i.data.starts_with("[redacted") {
+            if !is_redacted_marker(&i.data) {
                 i.data = redact_image_marker(&i.media_type, i.data.len());
             }
         }
@@ -507,6 +507,13 @@ pub(crate) fn redact_image_marker(media_type: &str, bytes: usize) -> String {
     format!("[redacted: image, {mt}, {bytes} bytes of base64]")
 }
 
+/// Reports whether `s` is already a complete, bounded redaction marker
+/// (`[redacted:...]` under 128 bytes) so an attacker-controlled prefix like
+/// `"[redacted..."` followed by a real payload cannot disable redaction.
+fn is_redacted_marker(s: &str) -> bool {
+    s.len() < 128 && s.starts_with("[redacted:") && s.ends_with(']')
+}
+
 /// ASCII case-insensitive substring check without allocating.
 fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
     let h = haystack.as_bytes();
@@ -517,26 +524,126 @@ fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
     h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
-static DATA_URI_IMAGE_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+fn might_contain_data_uri(s: &str) -> bool {
+    contains_ascii_ci(s, "data:") || contains_ascii_ci(s, "data%3a")
+}
+
+static DATA_URI_HEADER_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(
-        r"(?i)data:(image/[A-Za-z0-9.+-]+)(?:;[ \t]*[^;,\s<>()]+)*;[ \t]*base64,((?:[A-Za-z0-9+/=_\-\r\n]|%[0-9a-fA-F]{2})+)",
+        r#"(?i)data(?::|%3a)(image(?:/|%2f)[A-Za-z0-9.+-]+)(?:(?:;|%3b)(?:[ \t]|%20)*(?:"[^"]*"|[^;,\s<>()"]+)*?)*(?:;|%3b)(?:[ \t]|%20)*base64(?:,|%2c)(?:[ \t]|%20)*"#,
     )
     .unwrap()
 });
 
+/// Consumes one contiguous run of base64 / percent-encoded bytes starting at
+/// `s[0]`, returning its byte length.
+fn scan_data_uri_b64_segment(s: &str) -> usize {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if is_base64_byte(b[i]) {
+            i += 1;
+        } else if b[i] == b'%'
+            && i + 2 < b.len()
+            && b[i + 1].is_ascii_hexdigit()
+            && b[i + 2].is_ascii_hexdigit()
+        {
+            i += 3;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn ends_with_b64_padding(seg: &str) -> bool {
+    seg.ends_with('=')
+        || (seg.len() >= 3 && seg.as_bytes()[seg.len() - 3..].eq_ignore_ascii_case(b"%3d"))
+}
+
 /// Replaces inline `data:image/*[;params];base64,...` data URIs in text
-/// (matching `;base64,` in any case, RFC 2397 parameters, URL-safe base64,
-/// percent-encoded padding, and embedded line breaks) with the standard image
-/// redaction marker.
+/// (matching literal or percent-encoded delimiters, `;base64,` in any case,
+/// RFC 2397 parameters including quoted values, URL-safe base64, percent-encoded
+/// padding, optional spaces after `,`, and indented wrapped lines without
+/// swallowing subsequent `data:` URIs or `key=val` lines) with the standard
+/// image redaction marker.
 fn scrub_data_uri_images(s: &str) -> String {
-    if !contains_ascii_ci(s, "data:image/") {
+    if !might_contain_data_uri(s) {
         return s.to_string();
     }
-    DATA_URI_IMAGE_RE
-        .replace_all(s, |caps: &regex::Captures<'_>| {
-            redact_image_marker(&caps[1], caps[2].len())
-        })
-        .into_owned()
+    let mut out = String::with_capacity(s.len().min(4096));
+    let mut pos = 0usize;
+    let mut changed = false;
+    while pos < s.len() {
+        let Some(caps) = DATA_URI_HEADER_RE.captures(&s[pos..]) else {
+            break;
+        };
+        let header = caps.get(0).unwrap();
+        let header_start = pos + header.start();
+        let payload_start = pos + header.end();
+        let first_len = scan_data_uri_b64_segment(&s[payload_start..]);
+        if first_len == 0 {
+            out.push_str(&s[pos..payload_start]);
+            pos = payload_start;
+            continue;
+        }
+        let mut payload_end = payload_start + first_len;
+        let mut last_seg = &s[payload_start..payload_end];
+        // Consume wrapped / indented multiline base64 continuations while
+        // stopping before padding termination, `key=val`, `label:`, or another
+        // `data:` / `data%3a` URI on the next line.
+        while !ends_with_b64_padding(last_seg) {
+            let rem = &s[payload_end..];
+            let nl_len = if rem.starts_with("\r\n") {
+                2
+            } else if rem.starts_with('\n') {
+                1
+            } else {
+                break;
+            };
+            let after_nl = &rem[nl_len..];
+            let indent = after_nl
+                .bytes()
+                .take_while(|&c| c == b' ' || c == b'\t')
+                .count();
+            let cand = &after_nl[indent..];
+            let seg_len = scan_data_uri_b64_segment(cand);
+            if seg_len == 0 {
+                break;
+            }
+            let seg = &cand[..seg_len];
+            let after_seg = &cand[seg_len..];
+            if after_seg.starts_with(':')
+                || contains_ascii_ci(seg, "data%3a")
+                || seg.trim_end_matches('=').contains('=')
+            {
+                break;
+            }
+            payload_end += nl_len + indent + seg_len;
+            last_seg = seg;
+            if !after_seg.starts_with('\r') && !after_seg.starts_with('\n') {
+                break;
+            }
+        }
+
+        let raw_mt = &caps[1];
+        let mt_owned;
+        let mt = if raw_mt.len() > 8 && raw_mt.as_bytes()[5..8].eq_ignore_ascii_case(b"%2f") {
+            mt_owned = format!("image/{}", &raw_mt[8..]);
+            mt_owned.as_str()
+        } else {
+            raw_mt
+        };
+        out.push_str(&s[pos..header_start]);
+        out.push_str(&redact_image_marker(mt, payload_end - payload_start));
+        pos = payload_end;
+        changed = true;
+    }
+    if !changed {
+        return s.to_string();
+    }
+    out.push_str(&s[pos..]);
+    out
 }
 
 fn is_base64_byte(b: u8) -> bool {
@@ -547,30 +654,41 @@ fn is_base64_byte(b: u8) -> bool {
 }
 
 /// Reports whether `s` is at least `BASE64_BACKSTOP_MIN_BYTES` long and at
-/// least 98% of its non-CR/LF bytes belong to the standard or URL-safe base64
-/// alphabet.
+/// least 98% of its non-line-break bytes (ignoring literal CR/LF and
+/// JSON-escaped `\r`/`\n`) belong to the standard or URL-safe base64 alphabet.
 pub(crate) fn is_mostly_base64(s: &str) -> bool {
-    if s.len() < BASE64_BACKSTOP_MIN_BYTES || s.starts_with("[redacted") {
+    if s.len() < BASE64_BACKSTOP_MIN_BYTES {
         return false;
     }
+    let bytes = s.as_bytes();
     let mut b64: usize = 0;
     let mut denom: usize = 0;
-    for &b in s.as_bytes() {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\r' || b == b'\n' {
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'r' | b'n') {
+            i += 2;
+            continue;
+        }
         if is_base64_byte(b) {
             b64 += 1;
-            denom += 1;
-        } else if b != b'\r' && b != b'\n' {
-            denom += 1;
         }
+        denom += 1;
+        i += 1;
     }
     denom >= BASE64_BACKSTOP_MIN_BYTES && b64.saturating_mul(100) >= denom.saturating_mul(98)
 }
 
 /// Blunt backstop: replaces a string that is mostly base64 (`>= 32 KiB`), or
-/// any embedded contiguous base64 run of `>= 32 KiB` non-CR/LF bytes inside a
-/// larger string, with `[redacted: image, base64, <n> bytes of base64]`.
+/// any embedded contiguous base64 run of `>= 32 KiB` non-line-break bytes
+/// (treating both literal CR/LF and JSON-escaped `\r`/`\n` as line breaks)
+/// inside a larger string, with `[redacted: image, base64, <n> bytes of base64]`.
 pub(crate) fn scrub_long_base64(s: &str) -> std::borrow::Cow<'_, str> {
-    if s.len() < BASE64_BACKSTOP_MIN_BYTES || s.starts_with("[redacted") {
+    if s.len() < BASE64_BACKSTOP_MIN_BYTES {
         return std::borrow::Cow::Borrowed(s);
     }
     if is_mostly_base64(s) {
@@ -588,13 +706,21 @@ pub(crate) fn scrub_long_base64(s: &str) -> std::borrow::Cow<'_, str> {
         let start = i;
         let mut last_b64 = i;
         let mut b64_count = 0usize;
-        while i < bytes.len() && (is_base64_byte(bytes[i]) || bytes[i] == b'\r' || bytes[i] == b'\n')
-        {
+        while i < bytes.len() {
             if is_base64_byte(bytes[i]) {
                 b64_count += 1;
                 last_b64 = i;
+                i += 1;
+            } else if bytes[i] == b'\r' || bytes[i] == b'\n' {
+                i += 1;
+            } else if bytes[i] == b'\\'
+                && i + 1 < bytes.len()
+                && matches!(bytes[i + 1], b'r' | b'n')
+            {
+                i += 2;
+            } else {
+                break;
             }
-            i += 1;
         }
         if b64_count >= BASE64_BACKSTOP_MIN_BYTES {
             let end = last_b64 + 1;
@@ -688,14 +814,14 @@ fn scrub_json_images(
                 if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
                     || (trimmed.starts_with('[') && trimmed.ends_with(']')))
                     && let Ok(mut inner) = serde_json::from_str::<serde_json::Value>(trimmed)
-                    && scrub_json_images(&mut inner, None, depth + 1)
+                    && scrub_json_images(&mut inner, inherited_media_type, depth + 1)
                     && let Ok(reserialized) = serde_json::to_string(&inner)
                 {
                     *s = reserialized;
                     changed = true;
                 }
             }
-            if contains_ascii_ci(s, "data:image/") {
+            if might_contain_data_uri(s) {
                 let next = scrub_data_uri_images(s);
                 if next != *s {
                     *s = next;
@@ -753,22 +879,25 @@ fn scrub_json_images(
                 "image"
             };
 
-            if (is_base64_source || is_image_obj)
-                && let Some(serde_json::Value::String(d)) = map.get_mut("data")
-                && !d.starts_with("[redacted")
-            {
-                *d = redact_image_marker(effective_mt, d.len());
-                changed = true;
+            if is_base64_source || is_image_obj {
+                for field in ["data", "blob", "b64_json"] {
+                    if let Some(serde_json::Value::String(d)) = map.get_mut(field)
+                        && !is_redacted_marker(d)
+                    {
+                        *d = redact_image_marker(effective_mt, d.len());
+                        changed = true;
+                    }
+                }
             }
             if let Some(serde_json::Value::String(b)) = map.get_mut("base64")
-                && !b.starts_with("[redacted")
+                && !is_redacted_marker(b)
             {
                 *b = redact_image_marker(effective_mt, b.len());
                 changed = true;
             }
             for (key, val) in map.iter_mut() {
                 let child_inherited = if (is_image_obj
-                    && matches!(key.as_str(), "source" | "image" | "file"))
+                    && matches!(key.as_str(), "source" | "image" | "file" | "resource"))
                     || key == "image"
                 {
                     Some(if is_image_obj { effective_mt } else { "image" })
@@ -786,26 +915,57 @@ fn scrub_json_images(
 }
 
 /// Post-shaping backstop over an already-serialized `serde_json::Value`:
-/// ensures no string value anywhere in an outgoing event carries an
-/// unrecognized `>= 32 KiB` base64 payload.
-pub(crate) fn scrub_value_base64_backstop(v: &mut serde_json::Value) {
+/// ensures no string value (or object key) anywhere in an outgoing event
+/// carries an unrecognized `>= 32 KiB` base64 payload. Returns `true` if `v`
+/// was modified.
+pub(crate) fn scrub_value_base64_backstop(v: &mut serde_json::Value) -> bool {
     match v {
         serde_json::Value::String(s) => {
             if let std::borrow::Cow::Owned(next) = scrub_long_base64(s) {
                 *s = next;
+                return true;
             }
+            false
         }
         serde_json::Value::Array(arr) => {
+            let mut changed = false;
             for item in arr {
-                scrub_value_base64_backstop(item);
+                if scrub_value_base64_backstop(item) {
+                    changed = true;
+                }
             }
+            changed
         }
         serde_json::Value::Object(map) => {
-            for val in map.values_mut() {
-                scrub_value_base64_backstop(val);
+            let mut changed = false;
+            let has_long_key = map
+                .keys()
+                .any(|k| k.len() >= BASE64_BACKSTOP_MIN_BYTES);
+            if has_long_key {
+                let old = std::mem::take(map);
+                for (k, mut val) in old {
+                    let new_k = match scrub_long_base64(&k) {
+                        std::borrow::Cow::Owned(next) => {
+                            changed = true;
+                            next
+                        }
+                        std::borrow::Cow::Borrowed(_) => k,
+                    };
+                    if scrub_value_base64_backstop(&mut val) {
+                        changed = true;
+                    }
+                    map.insert(new_k, val);
+                }
+            } else {
+                for val in map.values_mut() {
+                    if scrub_value_base64_backstop(val) {
+                        changed = true;
+                    }
+                }
             }
+            changed
         }
-        _ => {}
+        _ => false,
     }
 }
 

@@ -95,7 +95,7 @@ fn final_id(prompt_id: &str, n: usize) -> String {
     if n == 0 {
         format!("{prompt_id}#final")
     } else {
-        format!("{prompt_id}#final{}", n + 1)
+        format!("{prompt_id}#final{}", n.saturating_add(1))
     }
 }
 
@@ -134,7 +134,7 @@ impl Finals {
         let made = self.made.get(prompt_id).copied().unwrap_or(0);
         let seen = self.seen.get(prompt_id).copied().unwrap_or(0);
         let n = made.max(seen);
-        self.made.insert(prompt_id.to_string(), n + 1);
+        self.made.insert(prompt_id.to_string(), n.saturating_add(1));
         let id = final_id(prompt_id, n);
         self.waiting
             .entry(prompt_id.to_string())
@@ -187,7 +187,8 @@ impl Finals {
         });
         let made = self.made.get(prompt_id).copied().unwrap_or(0);
         let seen = self.seen.get(prompt_id).copied().unwrap_or(0);
-        let min_made = final_id_index(id).map_or(made.max(seen) + 1, |n| n + 1);
+        let min_made =
+            final_id_index(id).map_or(made.max(seen).saturating_add(1), |n| n.saturating_add(1));
         self.made
             .insert(prompt_id.to_string(), made.max(seen).max(min_made));
     }
@@ -214,8 +215,10 @@ impl Finals {
         }
         let made = self.made.get(prompt_id).copied().unwrap_or(0);
         let seen = self.seen.get(prompt_id).copied().unwrap_or(0);
-        self.made
-            .insert(prompt_id.to_string(), made.max(seen).max(n + 1));
+        self.made.insert(
+            prompt_id.to_string(),
+            made.max(seen).max(n.saturating_add(1)),
+        );
         Some(id)
     }
 
@@ -271,7 +274,8 @@ impl Finals {
         }
         self.said.insert(turn.clone(), say.text.clone());
         if say.r#final {
-            *self.seen.entry(turn.clone()).or_insert(0) += 1;
+            let entry = self.seen.entry(turn.clone()).or_insert(0);
+            *entry = entry.saturating_add(1);
         }
         let Some(w) = self.waiting.get_mut(&turn) else {
             return e;

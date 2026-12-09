@@ -20,7 +20,13 @@ pub const TRANSCRIPT_OMITTED_REASON: &str = "omitted: too large for one page";
 /// Request payload for `OP_TRANSCRIPT`: reads one bounded, scrubbed page of a
 /// store-registered agent's current transcript.
 ///
-/// Scrubbing is mandatory on the serving host and cannot be disabled by callers.
+/// Both local (`control.sock`) and remote (`OP_TRANSCRIPT`) callers receive
+/// the same bounded shape: scrubbing is mandatory on the serving host, model
+/// request blobs (`requests: true`) are refused, `tool.result.structured` is
+/// dropped, and tool text/JSON payloads (`tool.result.output`, `tool.input`,
+/// `tool.detail`, `tool.file.text`, `tool.meta`, and `system.data`) are capped
+/// at 8 KiB with a truncation note. Full shapes remain available only through
+/// local CLI commands (`agent logs`, `agent transcript`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptRequest {
     /// Store-registered agent name on the serving host (never a path or raw session ID).
@@ -52,14 +58,19 @@ pub struct TranscriptRequest {
     #[serde(default, skip_serializing_if = "is_false")]
     pub talk: bool,
     /// Tool result retention: `"whole"`, `"once"`, or `"none"`. Empty defaults
-    /// to `"none"` when `talk` is true, else `"whole"`.
+    /// to `"none"` when `talk` is true, else `"whole"`. On `OP_TRANSCRIPT`,
+    /// `tool.result.structured` is always dropped; `"whole"` and `"once"` keep
+    /// bounded `tool.result.output` (capped at 8 KiB), while `"none"` keeps
+    /// only `tool.result.status`.
     #[serde(
         default,
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub results: String,
-    /// Include the model-request channel (`kind: "request"`). Off by default.
+    /// Unsupported on `OP_TRANSCRIPT`: setting `requests: true` is refused
+    /// with an RPC error (use local `agent transcript --requests` for model
+    /// request blobs). Kept on the wire struct for explicit refusal.
     #[serde(default, skip_serializing_if = "is_false")]
     pub requests: bool,
     /// Opaque token returned in a previous [`TranscriptResponse::session_token`].

@@ -220,6 +220,7 @@ pub(crate) fn run_transcript(
             talk: args.talk,
             results: Results::parse(&args.results, args.talk && !ctx.changed("results"))?,
             scrub: args.scrub || super::logs::in_dream(ctx),
+            rpc_bounded: false,
         },
     };
 
@@ -734,14 +735,18 @@ pub(crate) struct StreamOptions {
     pub shape: Shape,
 }
 
-/// What --talk and --results leave out of the stream.
+/// What --talk, --results, --scrub, and bounded RPC shaping leave out of the stream.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Shape {
     /// Only prompts, replies and tool calls.
     pub talk: bool,
     pub results: Results,
-    /// Scrub each event (logs::scrub_event).
+    /// Scrub each event (logs::redact_event).
     pub scrub: bool,
+    /// Bounded RPC shape (`OP_TRANSCRIPT` / `control.sock`): drops request
+    /// blobs and `tool.result.structured`, and caps tool text/JSON fields at
+    /// `MAX_RPC_TOOL_BYTES`. Local CLI commands leave this `false`.
+    pub rpc_bounded: bool,
 }
 
 /// How much of a tool's result an event carries.
@@ -784,6 +789,16 @@ impl Shape {
         if self.talk && e.prompt.is_none() && e.say.is_none() && e.tool.is_none() {
             return None;
         }
+        if self.rpc_bounded {
+            // OP_TRANSCRIPT never serves request blobs or `tool.result.structured`.
+            // Drop them before redaction to avoid spending work on discarded blobs.
+            if e.kind == transcript::KIND_REQUEST || e.request.is_some() {
+                return None;
+            }
+            if let Some(r) = e.tool.as_mut().and_then(|t| t.result.as_mut()) {
+                r.structured = None;
+            }
+        }
         if self.scrub {
             super::logs::redact_event(&mut e);
         }
@@ -806,6 +821,9 @@ impl Shape {
                     r.structured = None;
                 }
             }
+        }
+        if self.rpc_bounded {
+            bound_rpc_event(&mut e);
         }
         Some(e)
     }
@@ -1572,6 +1590,225 @@ const TRANSCRIPT_HEAD_SAMPLE: usize = 64;
 /// switching to `omitted_first_id` / `omitted_last_id`.
 const MAX_OMITTED_LINE_IDS: usize = 32;
 
+/// Maximum serialized byte size of individual tool/system payload fields
+/// (`tool.result.output`, `tool.input`, `tool.detail`, `tool.file.text`,
+/// `tool.meta`, and `system.data`) on the bounded `OP_TRANSCRIPT` /
+/// `control.sock` RPC shape. Larger fields are truncated with a
+/// `"... [truncated N bytes]"` note so any missed image shape can at worst
+/// produce a small fragment.
+pub(crate) const MAX_RPC_TOOL_BYTES: usize = 8 << 10;
+
+/// Maximum 0-based Stop index accepted in a provisional cursor token.
+const MAX_PROVISIONAL_STOP_INDEX: usize = 10_000;
+
+/// Domain separation prefix for `session_token` HMAC-SHA256 cursor tags.
+const CURSOR_MAC_DOMAIN: &[u8] = b"rmux-transcript-cursor-v1\0";
+
+/// Ephemeral per-process 256-bit key authenticating `session_token` provisional
+/// cursors so callers cannot forge `Finals` / `stop_at` state.
+static CURSOR_MAC_KEY: LazyLock<[u8; 32]> = LazyLock::new(generate_cursor_mac_key);
+
+fn generate_cursor_mac_key() -> [u8; 32] {
+    use std::io::Read;
+    let mut key = [0u8; 32];
+    if std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut key))
+        .is_ok()
+    {
+        return key;
+    }
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(uuid::Uuid::new_v4().as_bytes());
+    h.update(uuid::Uuid::new_v4().as_bytes());
+    key.copy_from_slice(&h.finalize());
+    key
+}
+
+fn hmac_sha256_tag64(key: &[u8; 32], file_gen: &str, cursor_body: &str) -> u64 {
+    use sha2::{Digest, Sha256};
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..key.len() {
+        ipad[i] ^= key[i];
+        opad[i] ^= key[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(CURSOR_MAC_DOMAIN);
+    inner.update(file_gen.as_bytes());
+    inner.update(b"\0");
+    inner.update(cursor_body.as_bytes());
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let mac = outer.finalize();
+    u64::from_be_bytes(mac[..8].try_into().expect("sha256 digest is 32 bytes"))
+}
+
+/// Truncates `s` on a UTF-8 char boundary so the result (including the
+/// `"\n... [truncated N bytes]"` footer) fits within `max_bytes`.
+fn cap_utf8_str(s: &str, max_bytes: usize) -> Option<String> {
+    if s.len() <= max_bytes {
+        return None;
+    }
+    let mut keep = max_bytes;
+    for _ in 0..4 {
+        let omitted = s.len().saturating_sub(keep);
+        let suffix_len = format!("\n... [truncated {omitted} bytes]").len();
+        let budget = max_bytes.saturating_sub(suffix_len);
+        let next_keep = s.floor_char_boundary(budget);
+        if next_keep == keep {
+            break;
+        }
+        keep = next_keep;
+    }
+    let omitted = s.len().saturating_sub(keep);
+    Some(format!("{}\n... [truncated {omitted} bytes]", &s[..keep]))
+}
+
+fn cap_utf8_in_place(s: &mut String, max_bytes: usize) {
+    if let Some(capped) = cap_utf8_str(s, max_bytes) {
+        *s = capped;
+    }
+}
+
+fn cap_json_strings(v: &mut serde_json::Value, per_string_cap: usize) {
+    match v {
+        serde_json::Value::String(s) => cap_utf8_in_place(s, per_string_cap),
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                cap_json_strings(item, per_string_cap);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for val in map.values_mut() {
+                cap_json_strings(val, per_string_cap);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn capped_json_fallback(src: &str, orig_len: usize, max_bytes: usize) -> transcript::RawJson {
+    let mut preview_budget = (max_bytes / 2).min(src.len());
+    loop {
+        let keep = src.floor_char_boundary(preview_budget);
+        let omitted = orig_len.saturating_sub(keep);
+        let preview = format!("{}\n... [truncated {omitted} bytes]", &src[..keep]);
+        let obj = serde_json::json!({
+            "_truncated": true,
+            "_omitted_bytes": omitted,
+            "preview": preview,
+        });
+        if let Ok(s) = serde_json::to_string(&obj)
+            && s.len() <= max_bytes
+            && let Ok(raw) = transcript::RawJson::from_json_string(s)
+        {
+            return raw;
+        }
+        if preview_budget == 0 {
+            let minimal = serde_json::json!({
+                "_truncated": true,
+                "_omitted_bytes": orig_len,
+            })
+            .to_string();
+            return transcript::RawJson::from_json_string(minimal)
+                .expect("valid minimal truncation json");
+        }
+        preview_budget /= 2;
+    }
+}
+
+/// Bounds an arbitrary `RawJson` field (e.g., `tool.input` or `system.data`) to
+/// `<= max_bytes`, preserving structured JSON keys whenever capping string
+/// leaves brings the object within budget, and otherwise returning a compact
+/// truncation summary object.
+fn cap_rpc_json_field(raw: transcript::RawJson, max_bytes: usize) -> transcript::RawJson {
+    let src = raw.as_str();
+    if src.len() <= max_bytes {
+        return raw;
+    }
+    let orig_len = src.len();
+    if let Ok(orig_val) = serde_json::from_str::<serde_json::Value>(src) {
+        for str_cap in [(max_bytes / 2).max(256), (max_bytes / 4).max(128)] {
+            let mut candidate = orig_val.clone();
+            cap_json_strings(&mut candidate, str_cap);
+            if let Ok(compact) = serde_json::to_string(&candidate)
+                && compact.len() <= max_bytes
+                && let Ok(out) = transcript::RawJson::from_json_string(compact)
+            {
+                return out;
+            }
+        }
+    }
+    capped_json_fallback(src, orig_len, max_bytes)
+}
+
+/// Bounds `tool.meta` to `<= max_bytes`. For large `Edit` diffs where
+/// `meta.patch` pushes `meta` over budget, strips `patch` (and `ranges` if
+/// still oversized) while preserving numeric summary fields (`added`,
+/// `removed`, `lines`, etc.) so wall badges remain intact.
+fn cap_rpc_meta_field(raw: transcript::RawJson, max_bytes: usize) -> transcript::RawJson {
+    let src = raw.as_str();
+    if src.len() <= max_bytes {
+        return raw;
+    }
+    if let Ok(serde_json::Value::Object(mut map)) = serde_json::from_str::<serde_json::Value>(src) {
+        if let Some(patch) = map.remove("patch") {
+            let patch_bytes = serde_json::to_string(&patch).map_or(0, |s| s.len());
+            map.insert("patch_truncated".into(), serde_json::Value::Bool(true));
+            map.insert("patch_omitted_bytes".into(), serde_json::json!(patch_bytes));
+            if let Ok(compact) = serde_json::to_string(&serde_json::Value::Object(map.clone()))
+                && compact.len() <= max_bytes
+                && let Ok(out) = transcript::RawJson::from_json_string(compact)
+            {
+                return out;
+            }
+        }
+        if map.remove("ranges").is_some() {
+            map.insert("ranges_truncated".into(), serde_json::Value::Bool(true));
+            if let Ok(compact) = serde_json::to_string(&serde_json::Value::Object(map))
+                && compact.len() <= max_bytes
+                && let Ok(out) = transcript::RawJson::from_json_string(compact)
+            {
+                return out;
+            }
+        }
+    }
+    cap_rpc_json_field(raw, max_bytes)
+}
+
+/// Applies the bounded RPC shape to an already-scrubbed event: drops request
+/// blobs and `tool.result.structured`, and caps tool inputs, outputs,
+/// `detail`, `file.text`, `meta`, and `system.data` at `MAX_RPC_TOOL_BYTES`.
+fn bound_rpc_event(e: &mut Event) {
+    e.request = None;
+    if let Some(t) = &mut e.tool {
+        cap_utf8_in_place(&mut t.tool_summary.detail, MAX_RPC_TOOL_BYTES);
+        if let Some(input) = t.input.take() {
+            t.input = Some(cap_rpc_json_field(input, MAX_RPC_TOOL_BYTES));
+        }
+        if let Some(meta) = t.tool_summary.meta.take() {
+            t.tool_summary.meta = Some(cap_rpc_meta_field(meta, MAX_RPC_TOOL_BYTES));
+        }
+        if let Some(f) = &mut t.tool_summary.file {
+            cap_utf8_in_place(&mut f.text, MAX_RPC_TOOL_BYTES);
+        }
+        if let Some(r) = &mut t.result {
+            r.structured = None;
+            cap_utf8_in_place(&mut r.output, MAX_RPC_TOOL_BYTES);
+        }
+    }
+    if let Some(s) = &mut e.system
+        && let Some(data) = s.data.take()
+    {
+        s.data = Some(cap_rpc_json_field(data, MAX_RPC_TOOL_BYTES));
+    }
+}
+
 struct PendingProvisionalCommit {
     finals: Finals,
     stop_at: Time,
@@ -1744,75 +1981,137 @@ fn make_session_gen(dev: u64, ino: u64, path: &str) -> String {
     format!("{dev:x}:{ino:x}:{h:016x}")
 }
 
-/// Encodes `file_gen` plus optional per-reader provisional cursor state into
-/// an ASCII-graphic token (`<= 108` bytes, within the 128-byte bus wire cap).
+/// Encodes `file_gen` plus optional authenticated per-reader provisional cursor
+/// state into an ASCII-graphic token (`<= 125` bytes on 64-bit, within the
+/// 128-byte bus wire cap).
 fn format_session_token(file_gen: &str, prov: Option<&ProvisionalCursor>) -> String {
-    match prov {
-        None => file_gen.to_string(),
-        Some(ProvisionalCursor {
-            pending: Some(p),
-            stop_ns,
-        }) => format!(
-            "{file_gen};p={:x}:{:x}:{:x}:{:x}",
-            p.pos_at as u64, *stop_ns as u64, p.n, p.text_hash
-        ),
-        Some(ProvisionalCursor {
-            pending: None,
-            stop_ns,
-        }) => format!("{file_gen};s={:x}", *stop_ns as u64),
-    }
+    format_session_token_with_key(file_gen, prov, &CURSOR_MAC_KEY)
 }
 
-/// Parses an incoming `session_token` into `(generation_prefix, provisional_cursor)`.
+fn format_session_token_with_key(
+    file_gen: &str,
+    prov: Option<&ProvisionalCursor>,
+    key: &[u8; 32],
+) -> String {
+    let Some(prov) = prov else {
+        return file_gen.to_string();
+    };
+    if prov.stop_ns <= 0 {
+        return file_gen.to_string();
+    }
+    let body = match &prov.pending {
+        Some(p) if p.pos_at >= 0 && p.n <= MAX_PROVISIONAL_STOP_INDEX => format!(
+            "p={:x}:{:x}:{:x}:{:x}",
+            p.pos_at as u64, prov.stop_ns as u64, p.n, p.text_hash
+        ),
+        Some(_) => return file_gen.to_string(),
+        None => format!("s={:x}", prov.stop_ns as u64),
+    };
+    let tag = hmac_sha256_tag64(key, file_gen, &body);
+    format!("{file_gen};{body}:{tag:016x}")
+}
+
+fn parse_strict_hex_u64(s: &str) -> anyhow::Result<u64> {
+    if s.is_empty() || s.len() > 16 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        anyhow::bail!("transcript request's session_token is invalid");
+    }
+    u64::from_str_radix(s, 16)
+        .map_err(|_| anyhow::anyhow!("transcript request's session_token is invalid"))
+}
+
+fn parse_strict_tag_u64(s: &str) -> anyhow::Result<u64> {
+    if s.len() != 16 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        anyhow::bail!("transcript request's session_token is invalid");
+    }
+    u64::from_str_radix(s, 16)
+        .map_err(|_| anyhow::anyhow!("transcript request's session_token is invalid"))
+}
+
+/// Parses and authenticates an incoming `session_token` into
+/// `(generation_prefix, provisional_cursor)`.
+///
+/// Rejects malformed tokens (non-graphic chars, > 128 bytes, empty `file_gen`,
+/// leading `+`, negative `pos_at`, `stop_ns <= 0`, `n > 10_000`, or missing
+/// 16-hex-char tag). If the syntax is valid but the HMAC tag does not match
+/// this process's ephemeral key (forged token or bus restart), the provisional
+/// part is ignored and treated as a fresh read from `from` with no seeded state
+/// while preserving `file_gen` transcript-switch detection.
 fn parse_session_token(tok: &str) -> anyhow::Result<(&str, Option<ProvisionalCursor>)> {
+    parse_session_token_with_key(tok, &CURSOR_MAC_KEY)
+}
+
+fn parse_session_token_with_key<'a>(
+    tok: &'a str,
+    key: &[u8; 32],
+) -> anyhow::Result<(&'a str, Option<ProvisionalCursor>)> {
     if tok.is_empty() {
         return Ok(("", None));
+    }
+    if tok.len() > 128 || !tok.bytes().all(|b| b.is_ascii_graphic()) {
+        anyhow::bail!("transcript request's session_token is invalid");
     }
     let Some((file_gen, rest)) = tok.split_once(';') else {
         return Ok((tok, None));
     };
-    if let Some(hex) = rest.strip_prefix("s=") {
-        let stop_ns = u64::from_str_radix(hex, 16)
-            .map_err(|_| anyhow::anyhow!("transcript request's session_token is invalid"))?
-            as i64;
-        return Ok((
-            file_gen,
-            Some(ProvisionalCursor {
-                pending: None,
-                stop_ns,
-            }),
-        ));
+    if file_gen.is_empty() {
+        anyhow::bail!("transcript request's session_token is invalid");
     }
-    if let Some(parts) = rest.strip_prefix("p=") {
+    let (cursor_body, tag_hex) = rest
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow::anyhow!("transcript request's session_token is invalid"))?;
+    let got_tag = parse_strict_tag_u64(tag_hex)?;
+
+    let cursor = if let Some(hex) = cursor_body.strip_prefix("s=") {
+        let stop_u64 = parse_strict_hex_u64(hex)?;
+        let stop_ns = i64::try_from(stop_u64)
+            .map_err(|_| anyhow::anyhow!("transcript request's session_token is invalid"))?;
+        if stop_ns <= 0 {
+            anyhow::bail!("transcript request's session_token is invalid");
+        }
+        ProvisionalCursor {
+            pending: None,
+            stop_ns,
+        }
+    } else if let Some(parts) = cursor_body.strip_prefix("p=") {
         let mut it = parts.split(':');
         let (Some(a), Some(b), Some(c), Some(d), None) =
             (it.next(), it.next(), it.next(), it.next(), it.next())
         else {
             anyhow::bail!("transcript request's session_token is invalid");
         };
-        let pos_at = u64::from_str_radix(a, 16)
-            .map_err(|_| anyhow::anyhow!("transcript request's session_token is invalid"))?
-            as i64;
-        let stop_ns = u64::from_str_radix(b, 16)
-            .map_err(|_| anyhow::anyhow!("transcript request's session_token is invalid"))?
-            as i64;
-        let n = usize::from_str_radix(c, 16)
+        let pos_u64 = parse_strict_hex_u64(a)?;
+        let pos_at = i64::try_from(pos_u64)
             .map_err(|_| anyhow::anyhow!("transcript request's session_token is invalid"))?;
-        let text_hash = u64::from_str_radix(d, 16)
+        let stop_u64 = parse_strict_hex_u64(b)?;
+        let stop_ns = i64::try_from(stop_u64)
             .map_err(|_| anyhow::anyhow!("transcript request's session_token is invalid"))?;
-        return Ok((
-            file_gen,
-            Some(ProvisionalCursor {
-                pending: Some(PendingProvisional {
-                    pos_at,
-                    n,
-                    text_hash,
-                }),
-                stop_ns,
+        if stop_ns <= 0 {
+            anyhow::bail!("transcript request's session_token is invalid");
+        }
+        let n_u64 = parse_strict_hex_u64(c)?;
+        let n = usize::try_from(n_u64)
+            .map_err(|_| anyhow::anyhow!("transcript request's session_token is invalid"))?;
+        if n > MAX_PROVISIONAL_STOP_INDEX {
+            anyhow::bail!("transcript request's session_token is invalid");
+        }
+        let text_hash = parse_strict_hex_u64(d)?;
+        ProvisionalCursor {
+            pending: Some(PendingProvisional {
+                pos_at,
+                n,
+                text_hash,
             }),
-        ));
+            stop_ns,
+        }
+    } else {
+        anyhow::bail!("transcript request's session_token is invalid");
+    };
+
+    let expected_tag = hmac_sha256_tag64(key, file_gen, cursor_body);
+    if (got_tag ^ expected_tag) != 0 {
+        return Ok((file_gen, None));
     }
-    anyhow::bail!("transcript request's session_token is invalid")
+    Ok((file_gen, Some(cursor)))
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1864,9 +2163,14 @@ fn open_regular_transcript(
 ///   paths, or session discovery).
 /// - The transcript is opened with `O_NOFOLLOW | O_NONBLOCK` and checked with
 ///   `is_file()`, refusing symlinks, FIFOs, devices, and directories.
-/// - Scrubbing (`Shape { scrub: true }`, `logs::redact_event`, `logs::redact_line`)
-///   runs unconditionally on the serving host before serialization, including
-///   image redaction in prompts, tool results, and request blobs.
+/// - Scrubbing (`Shape { scrub: true, rpc_bounded: true }`, `logs::redact_event`,
+///   `logs::redact_line`) runs unconditionally on the serving host before
+///   serialization, serving the same bounded shape for local (`control.sock`)
+///   and remote (`OP_TRANSCRIPT`) callers: `requests: true` is refused,
+///   `tool.result.structured` is dropped, and tool text/JSON fields
+///   (`tool.result.output`, `tool.input`, `tool.detail`, `tool.file.text`,
+///   `tool.meta`, `system.data`) are capped at `MAX_RPC_TOOL_BYTES` (8 KiB)
+///   with a truncation note. Full shapes stay in local CLI commands only.
 /// - No raw host filesystem path (`path`, `workgroup.store`, `cwd`, `PathError`)
 ///   appears in session metadata or errors (event content itself can still
 ///   contain paths and usernames from tool inputs or prompts).
@@ -1880,11 +2184,13 @@ fn open_regular_transcript(
 /// - Sequential paging reuses a bounded per-process parser checkpoint cache
 ///   (up to 16 entries and 16 MiB total, LRU eviction, no idle TTL) keyed by
 ///   `(dev, ino, from, talk, results, max_bytes, prov)`. Checkpoints assume
-///   append-only harness transcripts and detect mutations by file identity,
-///   size, 64-byte head sample, and 64-byte tail sample only.
+///   append-only harness transcripts, detect mutations by file identity, size,
+///   64-byte head sample, and 64-byte tail sample, and are never stored from
+///   caller-supplied seeded provisional state.
 /// - Per-reader Claude provisional reply state is carried inside each reader's
-///   opaque `session_token` so concurrent readers never interfere with each
-///   other and no global per-file provisional table grows.
+///   HMAC-SHA256-authenticated `session_token` (per-process random key) so
+///   concurrent readers never interfere with each other and callers cannot
+///   forge cursor state.
 pub fn serve_transcript(
     ctx: &Ctx,
     c: &Context,
@@ -1944,6 +2250,11 @@ fn serve_transcript_inner(
             req.from
         );
     }
+    if req.requests {
+        anyhow::bail!(
+            "transcript RPC does not serve request blobs; use local agent transcript --requests"
+        );
+    }
     let results = Results::parse_with_label(
         if req.results.is_empty() { "whole" } else { &req.results },
         req.talk && req.results.is_empty(),
@@ -1953,6 +2264,7 @@ fn serve_transcript_inner(
         talk: req.talk,
         results,
         scrub: true,
+        rpc_bounded: true,
     };
     let wire_cap = MAX_TRANSCRIPT_REPLY.saturating_sub(RPC_WRAPPER_RESERVE);
     let max_bytes = if req.max_bytes == 0 {
@@ -2164,7 +2476,7 @@ fn serve_transcript_inner(
         ),
         None => {
             let mut popts = transcript::file_options(reader.harness(), &tref.path);
-            popts.requests = req.requests;
+            popts.requests = false;
             popts.slim_rewind = true;
             (
                 reader.new_parser(popts),
@@ -2180,11 +2492,13 @@ fn serve_transcript_inner(
     };
 
     let mut seeded_cursor = used_checkpoint;
+    let mut seeded_from_caller = false;
     let mut seed_cursor_at = |pos_at: i64,
                               turn: Option<&TurnRef>,
                               finals: &mut Finals,
                               stop_at: &mut Time,
-                              active_pending: &mut Option<(String, String, PendingProvisional)>| {
+                              active_pending: &mut Option<(String, String, PendingProvisional)>,
+                              seeded_from_caller: &mut bool| {
         if seeded_cursor {
             return;
         }
@@ -2198,6 +2512,7 @@ fn serve_transcript_inner(
                     return;
                 }
                 seeded_cursor = true;
+                *seeded_from_caller = true;
                 if let Some(t) = turn
                     && let Some(id) = finals.seed_waiting_hash(&t.id, pend.n, pend.text_hash)
                 {
@@ -2210,6 +2525,7 @@ fn serve_transcript_inner(
             }
             None => {
                 seeded_cursor = true;
+                *seeded_from_caller = true;
                 let t_stop = time_from_unix_nanos(rp.stop_ns);
                 if t_stop.after(stop_at) {
                     *stop_at = t_stop;
@@ -2405,6 +2721,7 @@ fn serve_transcript_inner(
                         &mut finals,
                         &mut stop_at,
                         &mut active_pending,
+                        &mut seeded_from_caller,
                     );
 
                     let events = if pending.is_empty() {
@@ -2528,6 +2845,7 @@ fn serve_transcript_inner(
             &mut finals,
             &mut stop_at,
             &mut active_pending,
+            &mut seeded_from_caller,
         );
     }
 
@@ -2635,7 +2953,7 @@ fn serve_transcript_inner(
         base_prov
     };
 
-    if !req.requests && req.until < 0 && !popped_lines && resp.next_from >= 0 {
+    if req.until < 0 && !popped_lines && !seeded_from_caller && resp.next_from >= 0 {
         let overflow_bytes_ok = next_overflow_line.as_ref().is_none_or(|l| {
             l.events
                 .iter()
@@ -2918,13 +3236,17 @@ impl BufferedEvent {
             });
         }
         let mut val: serde_json::Value = serde_json::from_slice(&w.buf)?;
-        // Post-shaping blunt backstop: ensure no serialized string value
-        // carries a >= 32 KiB base64 payload regardless of shape.
-        super::logs::scrub_value_base64_backstop(&mut val);
+        // Post-shaping blunt backstop: ensure no serialized string value or
+        // object key carries a >= 32 KiB base64 payload regardless of shape.
+        let raw_bytes = if super::logs::scrub_value_base64_backstop(&mut val) {
+            serde_json::to_vec(&val)?.len()
+        } else {
+            w.total
+        };
         Ok(Self::Full {
             meta,
             val,
-            raw_bytes: w.total,
+            raw_bytes,
         })
     }
 

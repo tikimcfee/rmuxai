@@ -2534,23 +2534,31 @@ host's bus restarts with it (`agent bus restart --remote-ops <its list>,state`),
   serves bounded, serving-host-scrubbed pages of a store-registered agent's current transcript
   (validated via `validate_agent_name` and `svc.transcripts`; never raw paths or session IDs;
   consistent with `logs`, a cleaned-up agent's registered transcripts remain served with
-  `status: "ended"`, `end_reason: "closed"`). It opens transcripts with `O_NOFOLLOW | O_NONBLOCK`
-  and requires `is_file()`, refusing symlinks, FIFOs, devices, and directories. Only session
-  metadata (`TranscriptSession`) and RPC errors are host-path-free; event content itself (tool
-  inputs, Bash commands, prompts, file bodies) can still contain absolute paths and usernames.
-  Scrubbing runs unconditionally on the serving host before serialization, redacting secrets and
-  replacing base64/data-URI images across prompts, tool results, request blobs, nested JSON
-  strings, session titles/names, and any unrecognized `>= 32 KiB` base64 blob backstop. Replies
-  reserve 256 bytes below `MAX_TRANSCRIPT_REPLY` = 512 KB for the enclosing `RPCResponse`, cap raw
-  input lines at 8 MiB, use line-atomic paging with slim abandon-only rewind updates (retaining
-  payload-free framing in Claude's rewind tree and pruning settled tools in agy/Kimi) and compact
-  omitted markers (`docs/EVENTS.md`), carry an opaque `session_token` (`session_changed: true` on
-  a transcript switch so callers restart at `-1`; per-reader Claude provisional reply state is
-  carried inside the reader's own token rather than shared globally), and keep a bounded
-  per-process parser checkpoint cache (up to 16 entries and 16 MiB total, LRU eviction, no idle
-  TTL). Checkpoints assume append-only harness logs and detect mutations by `(dev, ino)`, size, a
-  64-byte head sample, and a 64-byte tail sample only (an in-place rewrite preserving all four can
-  serve stale cached state, which is acceptable for append-only harness transcripts).
+  `status: "ended"`, `end_reason: "closed"`). Both local `control.sock` and remote bus callers
+  receive the same bounded shape (full shapes stay in local CLI `agent logs` and `agent transcript`
+  only): `requests: true` is refused, `tool.result.structured` is dropped, and tool/system payload
+  fields (`tool.result.output`, `tool.input`, `tool.detail`, `tool.file.text`, `tool.meta`,
+  `system.data`) are capped at 8 KiB with truncation notes while prompts, replies, thinking, and
+  tool summaries remain intact. It opens transcripts with `O_NOFOLLOW | O_NONBLOCK` and requires
+  `is_file()`, refusing symlinks, FIFOs, devices, and directories. Only session metadata
+  (`TranscriptSession`) and RPC errors are host-path-free; event content itself (tool inputs, Bash
+  commands, prompts, file bodies) can still contain absolute paths and usernames. Scrubbing runs
+  unconditionally on the serving host before capping and serialization, redacting secrets and
+  replacing base64 and literal/percent-encoded data-URI images across prompts, tool calls, nested
+  JSON strings, session titles/names, and any unrecognized `>= 32 KiB` base64 blob backstop.
+  Replies reserve 256 bytes below `MAX_TRANSCRIPT_REPLY` = 512 KB for the enclosing `RPCResponse`,
+  cap raw input lines at 8 MiB, use line-atomic paging with slim abandon-only rewind updates
+  (retaining payload-free framing in Claude's rewind tree and pruning settled tools in agy/Kimi)
+  and compact omitted markers (`docs/EVENTS.md`), carry an opaque `session_token` (`session_changed:
+  true` on a transcript switch so callers restart at `-1`; per-reader Claude provisional reply
+  state is carried inside the token and authenticated with an HMAC-SHA256 tag keyed by a
+  per-process random key — malformed tokens fail, and a bad/stale tag ignores the provisional part
+  while keeping `file_gen` switch detection), and keep a bounded per-process parser checkpoint
+  cache (up to 16 entries and 16 MiB total, LRU eviction, no idle TTL; never populated from
+  caller-supplied seeded provisional state). Checkpoints assume append-only harness logs and detect
+  mutations by `(dev, ino)`, size, a 64-byte head sample, and a 64-byte tail sample only (an
+  in-place rewrite preserving all four can serve stale cached state, which is acceptable for
+  append-only harness transcripts).
 - `index` only reads: a search of the host's index (docs/INDEX-V2.md, "Across hosts"),
   or a show, tree or related of one of its ids (by id or old id, never a path), answered
   by its warm search process or cold in the bus's own, from at most
@@ -2619,7 +2627,7 @@ read the input line's dim text (`capture_styled`).
 | `keys` | `KeysRequest` (`agent`: text, then a key) → none; with `terminal` (and `ns`, `text`, `enter`; no agent or key) → `KeysResponse` (`typed`, `reason`: `no_terminal`/`input_full`) | `keys name@host`, `keys --terminal T --host H` | no |
 | `spawn` | `SpawnRequest` (`agent`, `backend`, `cwd`, `task_file`, `task_content`, `spawned_by`, `model`) → `SpawnResponse` (`name`, `session`, `backend`, `spawned_by`, `cwd`, `task_file`, `model`, `status`, `end_reason`) | `spawn name@host`, `spawn --host H` | no |
 | `logs` | `LogsRequest` (`agent`, `lines`, `full`, `json`, `terminal`, `talk`, `grep`, `start`, `since`: RFC 3339) → `LogsResponse` (`output`: what `agent logs` prints there, `hint`: its stderr hint, `truncated`: bytes left out, `scrubbed`: redacted there, `parts`: it read talk, grep, start and since) | `logs name@host` | yes |
-| `transcript` | `TranscriptRequest` (`agent`, `from` default `-1`, `until` default `-1`, `max_bytes`, `talk`, `results`, `requests`, `session_token`) → `TranscriptResponse` (`agent`, path-free `session`, scrubbed `events`, `from`, `next_from`, `size`, `truncated`, `eof`, `scrubbed`, `session_token`, `session_changed`); store-validated agent only (cleaned-up agents' registered transcripts remain served), capped at `MAX_TRANSCRIPT_REPLY` (512 KB, 256-byte wrapper reserve) | `RpcClient::transcript` / `control.sock` | yes |
+| `transcript` | `TranscriptRequest` (`agent`, `from` default `-1`, `until` default `-1`, `max_bytes`, `talk`, `results`, `requests` refused when `true`, `session_token`) → `TranscriptResponse` (`agent`, path-free `session`, scrubbed bounded `events` with `tool.result.structured` dropped and tool/system payloads capped at 8 KiB, `from`, `next_from`, `size`, `truncated`, `eof`, `scrubbed`, HMAC-authenticated `session_token`, `session_changed`); store-validated agent only (cleaned-up agents' registered transcripts remain served), capped at `MAX_TRANSCRIPT_REPLY` (512 KB, 256-byte wrapper reserve) | `RpcClient::transcript` / `control.sock` | yes |
 | `state` | `StateRequest` (`agent`, `key`: one key, or empty for all) → `StateResponse` (`entries`: `key`, `value` redacted, `updated_at`; `keys`: the keys set, when the one asked for isn't; `redacted`: keys whose values had secrets replaced; `cut`, `truncated`: keys cut to fit `MAX_STATE_REPLY` and bytes left out) | `state get name@host`, `state list name@host` | yes |
 | `resume` | `ResumeRequest` (`agent`, `resumed_by`) → `ResumeResponse` (`name`, `session`, `backend`, `session_id`, `cwd`, `held`, `status`, `end_reason`) | `resume name@host` | no |
 | `cleanup` | `CleanupRequest` (`agent`, `cleaned_by`: vouched `name@host`, empty for a person) → `CleanupResponse` (`output`: the lines `agent cleanup` printed there, `cleaned`: whether it went through in full); the serving host refuses the asking agent itself and a caller whose host the bus couldn't verify, clears focus in the asker's name, and logs a command row (`cleanup NAME`, its agent field the asker: `name@host`, or `person@host`, the host the verified one) | `cleanup name@host` | yes |

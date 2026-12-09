@@ -756,7 +756,8 @@ fn test_remote_transcript_over_bus_scrubbed_paginated_and_narrowed() {
 
     // Switch the agent to a new transcript containing a tool-result image and
     // request blob image: stale `session_token` returns `session_changed: true`,
-    // and restarting at -1 with `requests: true` scrubs both images over the bus.
+    // `requests: true` is refused over the bus, and restarting at -1 serves the
+    // narrowed bounded shape (no `tool.result.structured`, no request blobs).
     let path2 = dir
         .path()
         .join("remote-sess-2.jsonl")
@@ -831,6 +832,28 @@ fn test_remote_transcript_over_bus_scrubbed_paginated_and_narrowed() {
     assert_eq!((switched.from, switched.next_from), (-1, -1));
     assert_ne!(switched.session_token, session_token);
 
+    // `requests: true` is explicitly refused over the bus.
+    let req_err = format!(
+        "{:#}",
+        super::remote::call_remote(&env.ctx, "h1", |c| {
+            c.transcript(
+                &ctx,
+                &target,
+                agent_bus::TranscriptRequest {
+                    from: switched.next_from,
+                    session_token: switched.session_token.clone(),
+                    requests: true,
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap_err()
+    );
+    assert!(
+        req_err.contains("request blobs"),
+        "expected requests refusal over bus: {req_err}"
+    );
+
     let after_switch = super::remote::call_remote(&env.ctx, "h1", |c| {
         c.transcript(
             &ctx,
@@ -838,7 +861,6 @@ fn test_remote_transcript_over_bus_scrubbed_paginated_and_narrowed() {
             agent_bus::TranscriptRequest {
                 from: switched.next_from,
                 session_token: switched.session_token.clone(),
-                requests: true,
                 ..Default::default()
             },
         )
@@ -854,8 +876,17 @@ fn test_remote_transcript_over_bus_scrubbed_paginated_and_narrowed() {
         !wire2.contains(req_img),
         "request image leaked over bus: {wire2}"
     );
-    assert!(wire2.contains("[redacted: image, image/gif,"), "{wire2}");
-    assert!(wire2.contains("[redacted: image, image/png,"), "{wire2}");
+    assert!(
+        after_switch.events.iter().all(|e| e["kind"] != "request"),
+        "RPC must not serve request events: {wire2}"
+    );
+    assert!(
+        after_switch
+            .events
+            .iter()
+            .all(|e| e.pointer("/tool/result/structured").is_none()),
+        "RPC must drop tool.result.structured: {wire2}"
+    );
 
     // Unknown agent rejected over the bus without leaking paths.
     let err = format!(
