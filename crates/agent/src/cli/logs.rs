@@ -465,6 +465,9 @@ pub(crate) fn redact_event(e: &mut Event) {
         t.tool_summary.detail = redact(&t.tool_summary.detail);
         t.input = t.input.take().and_then(redact_json);
         t.meta = t.meta.take().and_then(redact_json);
+        if let Some(f) = &mut t.tool_summary.file {
+            f.text = redact(&f.text);
+        }
         if let Some(r) = &mut t.result {
             r.output = redact(&r.output);
             r.structured = r.structured.take().and_then(redact_json);

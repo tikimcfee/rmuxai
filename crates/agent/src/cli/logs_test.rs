@@ -940,3 +940,158 @@ fn test_serve_logs_cut_page_keeps_its_start() {
     assert!(resp.truncated > 0 && resp.last == 300 && resp.first > 1, "{}-{}", resp.first, resp.last);
     assert!(resp.hint.ends_with(&format!("this holds #{}-#300", resp.first)), "hint: {}", resp.hint);
 }
+
+/// `redact_event` scrubs secrets inside `ToolSummary.file.text` for `Read`,
+/// `Write`, and `Edit` tool calls (both `--json --scrub` and `serve_logs`).
+#[test]
+fn test_redact_event_scrubs_tool_file_bodies() {
+    // Build token shapes dynamically so static scanners don't flag test fixtures.
+    let tok = |prefix: &[&str], body: &str| format!("{}{body}", prefix.concat());
+    let read_tok = tok(&["gh", "p_"], "ReadSecret0123456789abcd");
+    let write_tok = tok(&["sk-", "ant-"], "WriteSecret0123456789ab");
+    let edit_pw = "EditSecretPassword99";
+
+    // Direct redact_event check on ToolSummary.file.
+    let mut direct = Event {
+        kind: KIND_TOOL.into(),
+        tool: Some(agent_transcript::ToolEvent {
+            name: "Read".into(),
+            tool_summary: ToolSummary {
+                action: "read".into(),
+                target: ".env".into(),
+                file: Some(agent_transcript::FileText {
+                    text: format!("TOKEN={read_tok}\n"),
+                    start: 1,
+                    total: 1,
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    redact_event(&mut direct);
+    let direct_file = direct.tool.unwrap().tool_summary.file.unwrap().text;
+    assert!(!direct_file.contains(&read_tok), "raw token survived: {direct_file}");
+    assert!(direct_file.contains("[redacted: token]"), "missing marker: {direct_file}");
+
+    // End-to-end Claude transcript populating tool.file for Read, Write, and Edit.
+    let mut env = setup_logs();
+    let dir = temp_dir("agent-logs-file-scrub-");
+    let path = temp_path(&dir, "sess-file-scrub.jsonl");
+    let lines = [
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u1",
+            "sessionId": "sess-file-scrub",
+            "cwd": "/home/user/proj",
+            "timestamp": "2026-08-01T12:00:00Z",
+            "message": {"role": "user", "content": "inspect and update config"},
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "uuid": "a1",
+            "timestamp": "2026-08-01T12:00:01Z",
+            "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t_read", "name": "Read", "input": {"file_path": "/home/user/proj/.env"}},
+                {"type": "tool_use", "id": "t_write", "name": "Write", "input": {"file_path": "/home/user/proj/out.env", "content": format!("API={write_tok}\n")}},
+                {"type": "tool_use", "id": "t_edit", "name": "Edit", "input": {"file_path": "/home/user/proj/db.env", "old_string": "DB_PASSWORD=oldval", "new_string": format!("DB_PASSWORD={edit_pw}")}},
+            ]},
+        }),
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u2",
+            "timestamp": "2026-08-01T12:00:02Z",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t_read", "content": "ok"},
+            ]},
+            "toolUseResult": {
+                "type": "text",
+                "file": {
+                    "filePath": "/home/user/proj/.env",
+                    "content": format!("GITHUB_TOKEN={read_tok}\n"),
+                    "startLine": 1,
+                    "totalLines": 1,
+                },
+            },
+        }),
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u3",
+            "timestamp": "2026-08-01T12:00:03Z",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t_write", "content": "ok"},
+            ]},
+            "toolUseResult": {
+                "type": "create",
+                "filePath": "/home/user/proj/out.env",
+                "content": format!("API={write_tok}\n"),
+            },
+        }),
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u4",
+            "timestamp": "2026-08-01T12:00:04Z",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t_edit", "content": "ok"},
+            ]},
+            "toolUseResult": {
+                "filePath": "/home/user/proj/db.env",
+                "originalFile": "DB_PASSWORD=oldval\n",
+                "oldString": "DB_PASSWORD=oldval",
+                "newString": format!("DB_PASSWORD={edit_pw}"),
+            },
+        }),
+    ];
+    let body = lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n";
+    write_test_file(&path, &body);
+    hook_transcript(&env, &path);
+
+    let check_json_lines = |label: &str, out: &str| {
+        for secret in [&read_tok, &write_tok, &edit_pw.to_string()] {
+            assert!(!out.contains(secret.as_str()), "{label}: raw secret {secret:?} leaked:\n{out}");
+        }
+        let mut saw = std::collections::HashMap::new();
+        for line in out.lines() {
+            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+            if v.get("type").and_then(|t| t.as_str()) != Some("event") {
+                continue;
+            }
+            if let Some(id) = v.get("id").and_then(|x| x.as_str())
+                && let Some(text) = v.pointer("/tool/file/text").and_then(|x| x.as_str())
+            {
+                saw.insert(id.to_string(), text.to_string());
+            }
+        }
+        assert!(
+            saw.get("t_read").is_some_and(|t| t.contains("[redacted: token]")),
+            "{label}: expected redacted Read tool.file.text, got {saw:?}"
+        );
+        assert!(
+            saw.get("t_write").is_some_and(|t| t.contains("[redacted: token]")),
+            "{label}: expected redacted Write tool.file.text, got {saw:?}"
+        );
+        assert!(
+            saw.get("t_edit").is_some_and(|t| t.contains("[redacted: secret]")),
+            "{label}: expected redacted Edit tool.file.text, got {saw:?}"
+        );
+    };
+
+    let (res, local_out, _) = run_words(&mut env, &["logs", &path, "--json", "--scrub"]);
+    res.unwrap();
+    check_json_lines("local --json --scrub", &local_out);
+
+    let remote_resp = serve_logs(
+        &env.ctx,
+        &agent_bus::Context::background(),
+        agent_bus::LogsRequest {
+            agent: "worker".into(),
+            lines: 50,
+            json: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(remote_resp.scrubbed);
+    check_json_lines("serve_logs --json", &remote_resp.output);
+}
