@@ -2042,3 +2042,81 @@ fn test_stop_wakes_parked_probe_promptly() {
     let err = res.expect_err("probe interrupted by stop must return BusDown");
     assert_eq!(err.code, StreamErrorCode::BusDown);
 }
+
+/// L1 (full 2-bus E2E): when a remote target replies with a link-wait code
+/// (`bus_down`, `host_offline`, `not_ready`) while the caller's `LinkTracker`
+/// gate still shows the host alive and advertising `serves/stream`,
+/// `LinkTracker::open` clamps the error to `Refused` (preserving the message)
+/// so callers fail loud instead of parking on a `watch_links` transition that
+/// will not arrive.
+#[test]
+fn test_open_clamps_remote_link_wait_reply_to_refused_while_gate_up() {
+    let Some(pair) = linked_pair(None, None) else {
+        return;
+    };
+    let hub_alive = pair.hub.connect();
+    let _hub_alive_tok = hub_alive.declare_alive(&subject_alive("hub")).unwrap();
+    hub_alive.flush().unwrap();
+
+    let resolver = FnResolver::new(|_caller, service| match service {
+        "bus-down" => Err(StreamDialError::new(
+            StreamErrorCode::BusDown,
+            "remote target stopping",
+        )),
+        "host-offline" => Err(StreamDialError::new(
+            StreamErrorCode::HostOffline,
+            "caller stream token already closed",
+        )),
+        "not-ready" => Err(StreamDialError::new(
+            StreamErrorCode::NotReady,
+            "remote handler not ready",
+        )),
+        _ => Err(StreamDialError::new(
+            StreamErrorCode::NotFound,
+            "unknown service",
+        )),
+    });
+    let target =
+        StreamTarget::start(pair.hub.connect(), StreamTargetConfig::new("hub"), resolver).unwrap();
+
+    let dialer = StreamDialer::start(
+        "leaf",
+        Some(pair.leaf.dir().to_path_buf()),
+        pair.leaf.connect(),
+        pair.leaf.connect(),
+    )
+    .unwrap();
+    let sub = dialer.subscribe_links();
+    wait_link_event(
+        &sub,
+        |ev| matches!(ev, LinkFeedEvent::Link { host, up: true, .. } if host == "hub"),
+        "hub link up",
+    );
+
+    for (svc, want_msg) in [
+        ("bus-down", "remote target stopping"),
+        ("host-offline", "caller stream token already closed"),
+        ("not-ready", "remote handler not ready"),
+    ] {
+        let err = dialer
+            .open("hub", svc)
+            .err()
+            .expect("remote link-wait reply must fail open");
+        assert_eq!(
+            err.code,
+            StreamErrorCode::Refused,
+            "service={svc}: link-wait code while gate is up must clamp to Refused (got {err})"
+        );
+        assert_eq!(err.message, want_msg);
+    }
+
+    // Non-link-wait error codes still pass through untouched.
+    let err = dialer.open("hub", "other").err().unwrap();
+    assert_eq!(err.code, StreamErrorCode::NotFound);
+    assert_eq!(err.message, "unknown service");
+
+    drop(sub);
+    dialer.stop();
+    target.stop();
+    hub_alive.close();
+}

@@ -3364,6 +3364,49 @@ impl LinkTracker {
             || st.known_hosts.contains(host)
     }
 
+    /// Returns a link-wait error code only when `LinkTracker`'s own gate
+    /// currently considers `host` down or not ready (meaning a `watch_links`
+    /// transition backs waiting for it). Returns `None` when `bus_up`,
+    /// `alive`, and `serves_stream` are all true and the tracker is not
+    /// stopping.
+    fn gate_down_code(&self, host: &str) -> Option<StreamErrorCode> {
+        if self.stop_ctx.is_done() {
+            return Some(StreamErrorCode::BusDown);
+        }
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.bus_up {
+            Some(StreamErrorCode::BusDown)
+        } else if !st.alive_hosts.contains(host) {
+            Some(StreamErrorCode::HostOffline)
+        } else if !st.serves_stream_hosts.contains(host) {
+            Some(StreamErrorCode::NotReady)
+        } else {
+            None
+        }
+    }
+
+    /// Clamps non-gate failures (local resource/Zenoh setup errors or remote
+    /// `StreamOpenReply` rejections) to `LinkTracker`'s gate state. While the
+    /// gate still shows `host` alive and serving, link-wait codes (`BusDown`,
+    /// `HostOffline`, `NotReady`) map to [`StreamErrorCode::Refused`] so
+    /// callers fail loud with `message` rather than parking on a `watch_links`
+    /// transition that will not arrive.
+    fn clamp_error_to_gate(
+        &self,
+        host: &str,
+        code: StreamErrorCode,
+        message: impl Into<String>,
+    ) -> StreamDialError {
+        let final_code = match code {
+            StreamErrorCode::BusDown | StreamErrorCode::HostOffline | StreamErrorCode::NotReady => {
+                self.gate_down_code(host)
+                    .unwrap_or(StreamErrorCode::Refused)
+            }
+            other => other,
+        };
+        StreamDialError::new(final_code, message)
+    }
+
     /// Opens a remote byte stream to `(raw_host, service)` following strict
     /// B1 readiness checks and B2 open ordering.
     ///
@@ -3450,10 +3493,12 @@ impl LinkTracker {
         };
 
         let caller = conn.caller().to_string();
-        let stream_id = random_stream_id()
-            .map_err(|e| StreamDialError::new(StreamErrorCode::BusDown, format!("{e:#}")))?;
+        let stream_id = random_stream_id().map_err(|e| {
+            self.clamp_error_to_gate(&host, StreamErrorCode::BusDown, format!("{e:#}"))
+        })?;
         let (wake_rd, wake_tx) = wake_pipe().map_err(|e| {
-            StreamDialError::new(
+            self.clamp_error_to_gate(
+                &host,
                 StreamErrorCode::BusDown,
                 format!("allocating wake pipe: {e}"),
             )
@@ -3482,6 +3527,12 @@ impl LinkTracker {
                     format!("host {host} went offline"),
                 ));
             }
+            if !st.serves_stream_hosts.contains(&host) {
+                return Err(StreamDialError::new(
+                    StreamErrorCode::NotReady,
+                    format!("host {host} stopped advertising serves/stream"),
+                ));
+            }
             st.outgoing
                 .entry(host.clone())
                 .or_default()
@@ -3503,18 +3554,23 @@ impl LinkTracker {
         // B2 step 1: declare `s2c` subscriber, `c2s` publisher (with matching
         // listener), and `rmux/<caller>/stream/<id>` token, then flush router
         // BEFORE sending the open query.
-        let s2c_sub = declare_stream_subscriber(&conn, &s2c_key, Arc::clone(&rx_state))
-            .map_err(|e| StreamDialError::new(StreamErrorCode::BusDown, format!("{e:#}")))?;
-        let c2s_pub = declare_stream_publisher(&conn, &c2s_key)
-            .map_err(|e| StreamDialError::new(StreamErrorCode::BusDown, format!("{e:#}")))?;
-        let mut pub_match = PubMatch::attach(&c2s_pub, wake_tx)
-            .map_err(|e| StreamDialError::new(StreamErrorCode::BusDown, format!("{e:#}")))?;
+        let s2c_sub =
+            declare_stream_subscriber(&conn, &s2c_key, Arc::clone(&rx_state)).map_err(|e| {
+                self.clamp_error_to_gate(&host, StreamErrorCode::BusDown, format!("{e:#}"))
+            })?;
+        let c2s_pub = declare_stream_publisher(&conn, &c2s_key).map_err(|e| {
+            self.clamp_error_to_gate(&host, StreamErrorCode::BusDown, format!("{e:#}"))
+        })?;
+        let mut pub_match = PubMatch::attach(&c2s_pub, wake_tx).map_err(|e| {
+            self.clamp_error_to_gate(&host, StreamErrorCode::BusDown, format!("{e:#}"))
+        })?;
         rx_state.notify_on_peer_terminal(pub_match.terminal_notifier());
-        let stream_token = conn
-            .declare_alive(&token_key)
-            .map_err(|e| StreamDialError::new(StreamErrorCode::BusDown, format!("{e:#}")))?;
-        conn.flush_timeout(self.open_timeout)
-            .map_err(|e| StreamDialError::new(StreamErrorCode::BusDown, format!("{e:#}")))?;
+        let stream_token = conn.declare_alive(&token_key).map_err(|e| {
+            self.clamp_error_to_gate(&host, StreamErrorCode::BusDown, format!("{e:#}"))
+        })?;
+        conn.flush_timeout(self.open_timeout).map_err(|e| {
+            self.clamp_error_to_gate(&host, StreamErrorCode::BusDown, format!("{e:#}"))
+        })?;
 
         // B2 step 2: send one-shot open query bounded by `self.open_timeout`.
         let req_payload = serde_json::to_vec(&StreamOpenRequest {
@@ -3543,7 +3599,9 @@ impl LinkTracker {
             .consolidation(ConsolidationMode::None)
             .timeout(rem.saturating_add(OPEN_GET_TIMEOUT_MARGIN))
             .wait()
-            .map_err(|e| StreamDialError::new(StreamErrorCode::BusDown, format!("{e}")))?;
+            .map_err(|e| {
+                self.clamp_error_to_gate(&host, StreamErrorCode::BusDown, format!("{e}"))
+            })?;
 
         let (query_ctx, query_cancel) = Context::with_timeout(&abort_ctx, rem);
         let reply_bytes = block_on(async {
@@ -3632,14 +3690,12 @@ impl LinkTracker {
             )
         })?;
         if !reply.ok {
-            return Err(StreamDialError::new(
-                StreamErrorCode::parse(&reply.code),
-                if reply.message.is_empty() {
-                    format!("host {host} refused stream open ({})", reply.code)
-                } else {
-                    reply.message
-                },
-            ));
+            let msg = if reply.message.is_empty() {
+                format!("host {host} refused stream open ({})", reply.code)
+            } else {
+                reply.message
+            };
+            return Err(self.clamp_error_to_gate(&host, StreamErrorCode::parse(&reply.code), msg));
         }
         if reply.init_window == 0 || reply.init_window > STREAM_WINDOW {
             return Err(StreamDialError::new(
@@ -5074,5 +5130,84 @@ mod wire_tests {
                 .expect("wait_matched must return Ok on early RST");
             th.join().unwrap();
         }
+    }
+
+    #[test]
+    fn clamp_error_to_gate_keeps_link_wait_codes_aligned_with_gate() {
+        let tracker = LinkTracker::new("host-a", None);
+
+        // Gate up: host-b is alive and advertising serves/stream.
+        {
+            let mut st = tracker.state.lock().unwrap();
+            st.bus_up = true;
+            st.alive_hosts.insert("host-b".to_string());
+            st.serves_stream_hosts.insert("host-b".to_string());
+        }
+        for code in [
+            StreamErrorCode::BusDown,
+            StreamErrorCode::HostOffline,
+            StreamErrorCode::NotReady,
+        ] {
+            let err = tracker.clamp_error_to_gate("host-b", code, "remote target stopping");
+            assert_eq!(
+                err.code,
+                StreamErrorCode::Refused,
+                "{code:?} must clamp to Refused while gate shows host-b up"
+            );
+            assert_eq!(err.message, "remote target stopping");
+        }
+        // Non-link-wait error codes pass through unchanged even when gate is up.
+        for code in [
+            StreamErrorCode::NoHost,
+            StreamErrorCode::Local,
+            StreamErrorCode::Refused,
+            StreamErrorCode::NotFound,
+            StreamErrorCode::TooMany,
+            StreamErrorCode::Timeout,
+            StreamErrorCode::BadRequest,
+        ] {
+            let err = tracker.clamp_error_to_gate("host-b", code, "keep me");
+            assert_eq!(err.code, code);
+            assert_eq!(err.message, "keep me");
+        }
+
+        // Gate drops serves/stream -> NotReady.
+        {
+            let mut st = tracker.state.lock().unwrap();
+            st.serves_stream_hosts.remove("host-b");
+        }
+        let err = tracker.clamp_error_to_gate("host-b", StreamErrorCode::BusDown, "target busy");
+        assert_eq!(err.code, StreamErrorCode::NotReady);
+        assert_eq!(err.message, "target busy");
+
+        // Gate drops alive -> HostOffline.
+        {
+            let mut st = tracker.state.lock().unwrap();
+            st.alive_hosts.remove("host-b");
+        }
+        let err = tracker.clamp_error_to_gate("host-b", StreamErrorCode::BusDown, "target gone");
+        assert_eq!(err.code, StreamErrorCode::HostOffline);
+        assert_eq!(err.message, "target gone");
+
+        // Gate drops bus_up -> BusDown.
+        {
+            let mut st = tracker.state.lock().unwrap();
+            st.bus_up = false;
+        }
+        let err = tracker.clamp_error_to_gate("host-b", StreamErrorCode::HostOffline, "bus gone");
+        assert_eq!(err.code, StreamErrorCode::BusDown);
+        assert_eq!(err.message, "bus gone");
+
+        // Tracker stopped -> BusDown even if state fields were still set.
+        {
+            let mut st = tracker.state.lock().unwrap();
+            st.bus_up = true;
+            st.alive_hosts.insert("host-b".to_string());
+            st.serves_stream_hosts.insert("host-b".to_string());
+        }
+        tracker.stop();
+        let err = tracker.clamp_error_to_gate("host-b", StreamErrorCode::HostOffline, "stopping");
+        assert_eq!(err.code, StreamErrorCode::BusDown);
+        assert_eq!(err.message, "stopping");
     }
 }
