@@ -264,6 +264,7 @@ pub fn resume_agent(
     )?;
     let mut resp = ResumeResponse {
         name: resumed.name,
+        namespace: svc.agent_namespace().to_string(),
         session: resumed.session_name,
         backend: resumed.backend,
         session_id: s.session_id,

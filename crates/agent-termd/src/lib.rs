@@ -23,8 +23,9 @@ pub use chord::{
 };
 pub use client::{
     Client, DEFAULT_NAMESPACE, DaemonStatus, OWN_DIR_TEST_ENV, Options, StatusDoc,
-    SubscriberStatus, TEST_SERVER_ENV, TerminalStatus, build_attach_plan, env_dir_hint, new_client,
-    probe_g3d_attach_caps, resolve_terminal_cwd, walk_dirs, walk_pane_pids, walk_pane_pids_in,
+    SubscriberStatus, TEST_SERVER_ENV, TerminalStatus, build_attach_plan, build_attach_plan_for_fd,
+    env_dir_hint, new_client, probe_attach_stream, probe_g3d_attach_caps, probe_g3d_fd_support,
+    resolve_terminal_cwd, walk_dirs, walk_pane_pids, walk_pane_pids_in,
 };
 pub use follow::{
     FEATURE_TERMINALS_FOLLOW, FollowStart, FollowStopper, SetChange, TerminalsFollow,

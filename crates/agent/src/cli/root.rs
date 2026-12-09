@@ -179,7 +179,9 @@ pub fn execute_ctx(ctx: &mut Ctx, argv: &[String]) -> anyhow::Result<()> {
     ctx.argv = Some(argv.to_vec());
     let result = run_line(ctx, tree(), argv);
     if let Err(e) = &result {
-        let _ = writeln!(ctx.err(), "Error: {e:#}");
+        if !super::exit::is_silent(e) {
+            let _ = writeln!(ctx.err(), "Error: {e:#}");
+        }
         if let Some(hint) = super::exit::error_hint(e) {
             ctx.hint(hint);
         }

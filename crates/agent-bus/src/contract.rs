@@ -1997,6 +1997,12 @@ pub struct ResumeRequest {
 pub struct ResumeResponse {
     #[serde(default, deserialize_with = "null_default")]
     pub name: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub namespace: String,
     #[serde(default, deserialize_with = "null_default")]
     pub session: String,
     #[serde(default, deserialize_with = "null_default")]

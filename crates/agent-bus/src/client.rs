@@ -1996,6 +1996,7 @@ impl RpcClient {
         let long = self.with_min_timeout(SPAWN_TIMEOUT);
         let mut resp: ResumeResponse = long.call_agent(ctx, ref_, OP_RESUME, &req)?;
         resp.name = clean(&resp.name);
+        resp.namespace = clean(&resp.namespace);
         resp.session = clean(&resp.session);
         resp.backend = clean(&resp.backend);
         resp.session_id = clean(&resp.session_id);

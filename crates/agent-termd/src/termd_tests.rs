@@ -2907,6 +2907,193 @@ fn test_build_attach_plan_matrix() {
 }
 
 #[test]
+fn test_build_attach_plan_for_fd_initial_and_redial() {
+    use crate::{AttachMode, AttachPlan, AttachProbe, build_attach_plan_for_fd};
+    use g3d_wire::OwnerInfo;
+
+    let bin = Path::new("/usr/local/bin/g3d");
+    let full_19 = AttachProbe {
+        daemon_if_vacant: true,
+        owner: None,
+        g3d_restore: true,
+        g3d_if_vacant: true,
+    };
+    let full_19_owned = AttachProbe {
+        daemon_if_vacant: true,
+        owner: Some(Some(OwnerInfo {
+            conn: 7,
+            client: "wall-laptop".into(),
+            transient: false,
+        })),
+        g3d_restore: true,
+        g3d_if_vacant: true,
+    };
+    let want_fd = |tail: &[&str]| {
+        let mut argv = vec!["g3d".to_owned(), "--fd".to_owned(), "7".to_owned()];
+        argv.extend(tail.iter().map(|s| (*s).to_owned()));
+        argv
+    };
+
+    // Initial transient default pre-checks owned -> AttachPlan::Owned.
+    assert_eq!(
+        build_attach_plan_for_fd(
+            bin,
+            7,
+            "agent-a",
+            AttachMode::Transient { force: false },
+            &full_19_owned,
+            false
+        ),
+        AttachPlan::Owned {
+            owner: full_19_owned.owner.clone().unwrap(),
+            restores: true,
+        }
+    );
+
+    // Initial durable, force, no-take, watch emit `--fd 7` with initial flags.
+    assert_eq!(
+        build_attach_plan_for_fd(bin, 7, "agent-a", AttachMode::Durable, &full_19, false),
+        AttachPlan::Exec {
+            bin: "/usr/local/bin/g3d".into(),
+            argv: want_fd(&["attach", "--take", "agent-a"]),
+            note: None,
+        }
+    );
+    assert_eq!(
+        build_attach_plan_for_fd(
+            bin,
+            7,
+            "agent-a",
+            AttachMode::Transient { force: true },
+            &full_19,
+            false
+        ),
+        AttachPlan::Exec {
+            bin: "/usr/local/bin/g3d".into(),
+            argv: want_fd(&["attach", "--take", "--restore", "agent-a"]),
+            note: None,
+        }
+    );
+    assert_eq!(
+        build_attach_plan_for_fd(bin, 7, "-lead", AttachMode::Watch, &full_19, false),
+        AttachPlan::Exec {
+            bin: "/usr/local/bin/g3d".into(),
+            argv: want_fd(&["watch", "--", "-lead"]),
+            note: None,
+        }
+    );
+
+    // Redial passes --if-vacant for BOTH Durable and Transient (even --force),
+    // skips Owned pre-check, and keeps Watch/NoTake untouched.
+    assert_eq!(
+        build_attach_plan_for_fd(bin, 7, "agent-a", AttachMode::Durable, &full_19, true),
+        AttachPlan::Exec {
+            bin: "/usr/local/bin/g3d".into(),
+            argv: want_fd(&["attach", "--take", "--if-vacant", "agent-a"]),
+            note: None,
+        }
+    );
+    for force in [false, true] {
+        assert_eq!(
+            build_attach_plan_for_fd(
+                bin,
+                7,
+                "agent-a",
+                AttachMode::Transient { force },
+                &full_19_owned,
+                true
+            ),
+            AttachPlan::Exec {
+                bin: "/usr/local/bin/g3d".into(),
+                argv: want_fd(&["attach", "--take", "--restore", "--if-vacant", "agent-a"]),
+                note: None,
+            }
+        );
+    }
+    assert_eq!(
+        build_attach_plan_for_fd(bin, 7, "agent-a", AttachMode::NoTake, &full_19, true),
+        AttachPlan::Exec {
+            bin: "/usr/local/bin/g3d".into(),
+            argv: want_fd(&["attach", "agent-a"]),
+            note: None,
+        }
+    );
+    assert_eq!(
+        build_attach_plan_for_fd(bin, 7, "agent-a", AttachMode::Watch, &full_19, true),
+        AttachPlan::Exec {
+            bin: "/usr/local/bin/g3d".into(),
+            argv: want_fd(&["watch", "agent-a"]),
+            note: None,
+        }
+    );
+}
+
+#[test]
+fn test_probe_attach_stream_reads_owner_and_sanitizes() {
+    use crate::probe_attach_stream;
+
+    let (client_end, mut server_end) = UnixStream::pair().unwrap();
+    let srv = std::thread::spawn(move || {
+        let hello = read_one_frame(&mut server_end).expect("HELLO frame");
+        assert_eq!(hello.ty, ty::HELLO);
+        let welcome = json!({
+            "proto": [1, 10],
+            "daemon": "g3d-termd",
+            "engine": "ghostty",
+            "ns": "agents",
+            "pid": 42,
+            "features": ["take_if_vacant", "transient_take"],
+            "max_frame": frame::DEFAULT_MAX_FRAME,
+            "instance": "inst-1",
+            "generation": 1,
+            "conn": 2,
+        });
+        server_end
+            .write_all(&frame::encode_json(ty::WELCOME, 0, &welcome))
+            .unwrap();
+
+        let req_frame = read_one_frame(&mut server_end).expect("REQUEST frame");
+        assert_eq!(req_frame.ty, ty::REQUEST);
+        let v: Value = serde_json::from_slice(&req_frame.payload).unwrap();
+        assert_eq!(v["op"], "list");
+        let req_id = v["req"].as_u64().unwrap();
+        let reply = json!({
+            "req": req_id,
+            "ok": true,
+            "terminals": [{
+                "id": "agent-w",
+                "handle": 1,
+                "cols": 120,
+                "rows": 40,
+                "alt": false,
+                "title": "",
+                "cwd": "",
+                "argv": [],
+                "pid": 100,
+                "created_at": 1,
+                "seq": 0,
+                "subscribers": {"own": 1, "attach": 0, "watch": 0},
+                "owner": {
+                    "conn": 5,
+                    "client": "wall\x07-laptop",
+                    "transient": false,
+                }
+            }]
+        });
+        server_end
+            .write_all(&frame::encode_json(ty::REPLY, 0, &reply))
+            .unwrap();
+    });
+
+    let (if_vacant, owner) = probe_attach_stream(client_end, "agent-w").unwrap();
+    srv.join().unwrap();
+    assert!(if_vacant);
+    let info = owner.expect("owned").expect("owner info");
+    assert_eq!(info.client, "wall-laptop");
+    assert!(!info.transient);
+}
+
+#[test]
 fn test_probe_g3d_attach_caps_scripts() {
     use crate::probe_g3d_attach_caps;
 

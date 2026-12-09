@@ -324,12 +324,59 @@ pub fn build_attach_plan(
     mode: AttachMode,
     probe: &AttachProbe,
 ) -> AttachPlan {
+    build_attach_plan_inner(
+        bin,
+        vec!["g3d".to_owned(), "--ns".to_owned(), ns.to_owned()],
+        session,
+        mode,
+        probe,
+        false,
+    )
+}
+
+/// Pure decision function for attaching over an already-connected socket
+/// descriptor (`g3d --fd <fd>`).
+///
+/// On initial attach (`redial == false`), applies the same owner pre-check and
+/// flag rules as [`build_attach_plan`]. On a reconnect redial (`redial == true`),
+/// skips the pre-check and passes `--if-vacant` for both [`AttachMode::Transient`]
+/// (including `--force`) and [`AttachMode::Durable`] whenever the daemon and
+/// `g3d` binary support it, so a redial never steals ownership taken by another
+/// client while offline or reinstated across a termd upgrade.
+pub fn build_attach_plan_for_fd(
+    bin: &Path,
+    fd: i32,
+    session: &str,
+    mode: AttachMode,
+    probe: &AttachProbe,
+    redial: bool,
+) -> AttachPlan {
+    build_attach_plan_inner(
+        bin,
+        vec!["g3d".to_owned(), "--fd".to_owned(), fd.to_string()],
+        session,
+        mode,
+        probe,
+        redial,
+    )
+}
+
+fn build_attach_plan_inner(
+    bin: &Path,
+    mut argv: Vec<String>,
+    session: &str,
+    mode: AttachMode,
+    probe: &AttachProbe,
+    redial: bool,
+) -> AttachPlan {
     let bin_str = bin.to_string_lossy().into_owned();
-    let mut argv = vec!["g3d".to_owned(), "--ns".to_owned(), ns.to_owned()];
     let note = match mode {
         AttachMode::Durable => {
             argv.push("attach".to_owned());
             argv.push("--take".to_owned());
+            if redial && probe.daemon_if_vacant && probe.g3d_if_vacant {
+                argv.push("--if-vacant".to_owned());
+            }
             None
         }
         AttachMode::NoTake => {
@@ -343,7 +390,8 @@ pub fn build_attach_plan(
         AttachMode::Transient { force } => {
             argv.push("attach".to_owned());
             argv.push("--take".to_owned());
-            if !force
+            if !redial
+                && !force
                 && probe.daemon_if_vacant
                 && let Some(owner) = &probe.owner
             {
@@ -352,15 +400,25 @@ pub fn build_attach_plan(
                     restores: probe.g3d_restore,
                 };
             }
+            let want_if_vacant = redial || !force;
             if !probe.g3d_restore {
-                Some(format!(
-                    "g3d ({}) predates --restore (g3d-termd 1.9); attaching with durable --take (previous size and owner will not be restored on detach)",
-                    one_line_path(bin)
-                ))
-            } else if !force && probe.daemon_if_vacant {
+                if redial && probe.daemon_if_vacant && probe.g3d_if_vacant {
+                    argv.push("--if-vacant".to_owned());
+                }
+                if redial {
+                    None
+                } else {
+                    Some(format!(
+                        "g3d ({}) predates --restore (g3d-termd 1.9); attaching with durable --take (previous size and owner will not be restored on detach)",
+                        one_line_path(bin)
+                    ))
+                }
+            } else if want_if_vacant && probe.daemon_if_vacant {
                 argv.push("--restore".to_owned());
                 if probe.g3d_if_vacant {
                     argv.push("--if-vacant".to_owned());
+                    None
+                } else if redial {
                     None
                 } else {
                     Some(format!(
@@ -383,6 +441,59 @@ pub fn build_attach_plan(
         argv,
         note,
     }
+}
+
+/// Probes whether the `g3d` binary at `bin` accepts `--fd <FD>` (g3d-termd 1.10)
+/// by checking clap's exit status with `--help` (no socket or tty contact).
+pub fn probe_g3d_fd_support(bin: &Path) -> bool {
+    g3d_accepts_args(bin, &["--fd", "3", "attach", "--help"])
+}
+
+/// Single-connection `HELLO` + `Op::List` probe over an already-connected
+/// stream (such as a dialed `stream.sock` tunnel) used by remote default
+/// `agent attach` for the 1.9 owner pre-check. Zero retries and zero timers:
+/// liveness comes strictly from the stream's own EOF or error.
+pub fn probe_attach_stream(
+    stream: std::os::unix::net::UnixStream,
+    session: &str,
+) -> Result<(bool, Option<Option<g3d_wire::OwnerInfo>>)> {
+    stream.set_nonblocking(false)?;
+    let mut c = g3d::Client::handshake(stream, "rmuxai")
+        .map_err(crate::wire::client_err_to_anyhow)
+        .map_err(|e| {
+            e.context(
+                "could not check remote daemon capabilities or terminal owner before attach (run agent attach again, or use --force to attach without the check)",
+            )
+        })?;
+    Ok(probe_client_attach(&mut c, session))
+}
+
+fn probe_client_attach(
+    c: &mut g3d::Client,
+    session: &str,
+) -> (bool, Option<Option<g3d_wire::OwnerInfo>>) {
+    let daemon_if_vacant = c.welcome.features.iter().any(|f| f == "take_if_vacant");
+    if !daemon_if_vacant {
+        return (false, None);
+    }
+    let Ok(list) = request::<g3d_wire::ListReply>(c, g3d_wire::Op::List) else {
+        return (true, None);
+    };
+    let owner = list
+        .terminals
+        .into_iter()
+        .find(|t| t.id == session)
+        .and_then(|t| {
+            if let Some(mut o) = t.owner {
+                o.client = sanitize_client(&o.client);
+                Some(Some(o))
+            } else if t.subscribers.own > 0 {
+                Some(None)
+            } else {
+                None
+            }
+        });
+    (true, owner)
 }
 
 /// Probes whether the `g3d` binary at `bin` accepts `attach --take --restore`
@@ -561,28 +672,7 @@ impl Client {
                 ));
             }
         };
-        let daemon_if_vacant = c.welcome.features.iter().any(|f| f == "take_if_vacant");
-        if !daemon_if_vacant {
-            return Ok((false, None));
-        }
-        let Ok(list) = request::<g3d_wire::ListReply>(&mut c, g3d_wire::Op::List) else {
-            return Ok((true, None));
-        };
-        let owner = list
-            .terminals
-            .into_iter()
-            .find(|t| t.id == session)
-            .and_then(|t| {
-                if let Some(mut o) = t.owner {
-                    o.client = sanitize_client(&o.client);
-                    Some(Some(o))
-                } else if t.subscribers.own > 0 {
-                    Some(None)
-                } else {
-                    None
-                }
-            });
-        Ok((true, owner))
+        Ok(probe_client_attach(&mut c, session))
     }
 
     /// Creates a new terminal running the user's shell in the current working

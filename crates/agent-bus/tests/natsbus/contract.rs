@@ -133,3 +133,26 @@ fn test_list_response_attach_flags_serde() {
     let back: ListResponse = serde_json::from_str(&wire).unwrap();
     assert_eq!(back.attach_flags, modern.attach_flags);
 }
+
+#[test]
+fn test_resume_response_namespace_serde() {
+    use agent_bus::ResumeResponse;
+
+    let empty = ResumeResponse::default();
+    let json = serde_json::to_string(&empty).unwrap();
+    assert!(!json.contains("namespace"), "{json}");
+
+    let from_old: ResumeResponse =
+        serde_json::from_str(r#"{"name":"w","session":"agent-w"}"#).unwrap();
+    assert!(from_old.namespace.is_empty());
+
+    let modern = ResumeResponse {
+        name: "w".into(),
+        namespace: "agents".into(),
+        session: "agent-w".into(),
+        ..Default::default()
+    };
+    let wire = serde_json::to_string(&modern).unwrap();
+    let back: ResumeResponse = serde_json::from_str(&wire).unwrap();
+    assert_eq!(back.namespace, "agents");
+}

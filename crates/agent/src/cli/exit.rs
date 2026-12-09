@@ -13,6 +13,11 @@ pub struct ExitError {
     pub err: anyhow::Error,
     /// Optional hint printed on stderr right after `Error: ...` (suppressed by `-q`).
     pub hint: Option<String>,
+    /// When true, `execute_ctx` skips printing `Error: ...` because a child
+    /// process (such as `g3d --fd`) already printed its own diagnostic, while
+    /// still printing `hint` (if any), recording the command log, and exiting
+    /// with `code`.
+    pub silent: bool,
 }
 
 impl ExitError {
@@ -21,6 +26,16 @@ impl ExitError {
             code,
             err,
             hint: None,
+            silent: false,
+        }
+    }
+
+    pub fn silent(code: i32, err: anyhow::Error) -> ExitError {
+        ExitError {
+            code,
+            err,
+            hint: None,
+            silent: true,
         }
     }
 
@@ -54,6 +69,14 @@ pub fn error_hint(err: &anyhow::Error) -> Option<&str> {
         .and_then(|e| e.hint.as_deref())
 }
 
+/// Whether `execute_ctx` should suppress `Error: ...` for `err` (a child
+/// process already printed its own error).
+pub fn is_silent(err: &anyhow::Error) -> bool {
+    err.chain()
+        .find_map(|e| e.downcast_ref::<ExitError>())
+        .is_some_and(|e| e.silent)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,5 +105,12 @@ mod tests {
         assert_eq!(exit_code(&hinted), 4);
         assert_eq!(error_hint(&hinted), Some("try --force"));
         assert_eq!(error_hint(&anyhow::anyhow!("plain")), None);
+        assert!(!is_silent(&hinted));
+        let silent = anyhow::Error::new(
+            ExitError::silent(3, anyhow::anyhow!("demoted")).with_hint("attach again"),
+        );
+        assert_eq!(exit_code(&silent), 3);
+        assert!(is_silent(&silent));
+        assert_eq!(error_hint(&silent), Some("attach again"));
     }
 }
