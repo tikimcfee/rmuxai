@@ -1,15 +1,26 @@
 //! Capturing a job's live stdout and stderr to `<data dir>/jobs/<id>/output.log`
 //! while forwarding both streams unchanged to the caller, and reading back a
 //! bounded tail for `agent run --show` (friction #99).
+//!
+//! A single `poll(2)` tee thread multiplexes the child's non-blocking stdout
+//! and stderr pipes together with an internal exit-notification pipe. Each
+//! chunk is logged to `output.log` *before* forwarding to the caller so a slow
+//! or stalled caller cannot lose the log's tail. Once `waitpid` reaps the main
+//! job process, `OutputTee::finish` wakes the tee thread, which drains all
+//! bytes already buffered in both pipes until `EOF` or `EAGAIN` (and finishes
+//! any in-flight forward to the caller) with zero timers or grace periods.
+//! Output written later by a detached background grandchild is out of scope
+//! once the main job exits.
 
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::process::{ChildStderr, ChildStdout};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
 
 use anyhow::{Context, Result};
 
@@ -37,11 +48,6 @@ pub const SHOW_DEFAULT_MAX_LINES: usize = 100;
 
 /// Default maximum bytes read for inline `agent run --show`.
 pub const SHOW_DEFAULT_MAX_BYTES: usize = 16 * 1024;
-
-/// How long `OutputTee::finish` waits after the main job process exits for the
-/// tee threads to drain remaining buffered bytes (protects against hanging
-/// forever if a detached background grandchild inherited stdout/stderr).
-const DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Path to a job's captured output log: `<data dir>/jobs/<id>/output.log`.
 pub fn job_output_log(data_dir: &str, id: i64) -> String {
@@ -73,10 +79,13 @@ pub fn read_job_output_tail(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("opening job output log {path}")),
     };
-    let total_bytes = f
+    let meta = f
         .metadata()
-        .with_context(|| format!("stating job output log {path}"))?
-        .len();
+        .with_context(|| format!("stating job output log {path}"))?;
+    if !meta.is_file() {
+        anyhow::bail!("job output log {path} is not a regular file");
+    }
+    let total_bytes = meta.len();
     if total_bytes == 0 || max_bytes == 0 || max_lines == 0 {
         return Ok(Some(JobOutput {
             path,
@@ -88,16 +97,32 @@ pub fn read_job_output_tail(
     }
 
     let start = total_bytes.saturating_sub(max_bytes as u64);
-    f.seek(SeekFrom::Start(start))
-        .with_context(|| format!("seeking job output log {path}"))?;
-    let mut raw = Vec::new();
-    f.take(max_bytes as u64)
-        .read_to_end(&mut raw)
-        .with_context(|| format!("reading job output log {path}"))?;
+    // When seeking mid-file, read 1 byte before `start` so we know whether
+    // `start` already landed on a line boundary (avoids dropping a full line).
+    let (prev_is_newline, raw) = if start > 0 {
+        f.seek(SeekFrom::Start(start - 1))
+            .with_context(|| format!("seeking job output log {path}"))?;
+        let mut buf = Vec::new();
+        f.take((max_bytes as u64).saturating_add(1))
+            .read_to_end(&mut buf)
+            .with_context(|| format!("reading job output log {path}"))?;
+        if buf.is_empty() {
+            (true, buf)
+        } else {
+            let prev = buf[0] == b'\n';
+            (prev, buf[1..].to_vec())
+        }
+    } else {
+        let mut buf = Vec::new();
+        f.take(max_bytes as u64)
+            .read_to_end(&mut buf)
+            .with_context(|| format!("reading job output log {path}"))?;
+        (true, buf)
+    };
 
     let mut truncated = start > 0;
     let mut slice: &[u8] = &raw;
-    if start > 0 {
+    if start > 0 && !prev_is_newline {
         // Skip any partial leading UTF-8 codepoint after mid-file seek.
         while let Some(&b) = slice.first() {
             if (b & 0b1100_0000) != 0b1000_0000 {
@@ -109,6 +134,7 @@ pub fn read_job_output_tail(
     let decoded = String::from_utf8_lossy(slice);
     let mut view = decoded.as_ref();
     if start > 0
+        && !prev_is_newline
         && let Some((_, rest)) = view.split_once('\n')
         && !rest.is_empty()
     {
@@ -168,6 +194,10 @@ impl LogSink {
         head_keep: usize,
         tail_keep: usize,
     ) -> Self {
+        debug_assert!(
+            max_bytes >= head_keep.saturating_add(tail_keep),
+            "max_bytes ({max_bytes}) must be >= head_keep ({head_keep}) + tail_keep ({tail_keep})"
+        );
         let file = OpenOptions::new()
             .create(true)
             .write(true)
@@ -355,7 +385,6 @@ fn utf8_floor_boundary(bytes: &[u8]) -> usize {
     if bytes.is_empty() {
         return 0;
     }
-    // Check at most the last 4 bytes for a truncated UTF-8 lead byte.
     let lookback = bytes.len().min(4);
     let tail = &bytes[bytes.len() - lookback..];
     match std::str::from_utf8(tail) {
@@ -370,12 +399,48 @@ fn utf8_floor_boundary(bytes: &[u8]) -> usize {
     }
 }
 
+fn set_nonblocking(fd: RawFd) {
+    // SAFETY: fcntl on an owned fd.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
+fn set_cloexec(fd: RawFd) {
+    // SAFETY: fcntl on an owned fd.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
+    }
+}
+
+fn make_wake_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as RawFd; 2];
+    // SAFETY: pipe writes two new fds into our array.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: both fds were just created by pipe(2).
+    let rx = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let tx = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    set_cloexec(rx.as_raw_fd());
+    set_cloexec(tx.as_raw_fd());
+    set_nonblocking(rx.as_raw_fd());
+    set_nonblocking(tx.as_raw_fd());
+    Ok((rx, tx))
+}
+
 /// Tees a spawned child's stdout and stderr live to the caller's stdout/stderr
 /// while recording combined output into `<data dir>/jobs/<id>/output.log`.
 pub(crate) struct OutputTee {
-    path: String,
-    sink: Arc<Mutex<LogSink>>,
-    active: Arc<(Mutex<usize>, Condvar)>,
+    wake_tx: Option<OwnedFd>,
+    discard: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
 }
 
 impl OutputTee {
@@ -384,68 +449,64 @@ impl OutputTee {
         stdout: Option<ChildStdout>,
         stderr: Option<ChildStderr>,
     ) -> Self {
-        let sink = Arc::new(Mutex::new(LogSink::open(log_path.clone())));
-        let active = Arc::new((Mutex::new(0usize), Condvar::new()));
-
-        if let Some(out) = stdout {
-            spawn_tee_thread(
-                out,
-                StreamDest::Stdout,
-                Arc::clone(&sink),
-                Arc::clone(&active),
-            );
+        let discard = Arc::new(AtomicBool::new(false));
+        let Ok((wake_rx, wake_tx)) = make_wake_pipe() else {
+            return Self {
+                wake_tx: None,
+                discard,
+                thread: None,
+            };
+        };
+        if let Some(ref out) = stdout {
+            set_nonblocking(out.as_raw_fd());
         }
-        if let Some(err) = stderr {
-            spawn_tee_thread(
-                err,
-                StreamDest::Stderr,
-                Arc::clone(&sink),
-                Arc::clone(&active),
-            );
+        if let Some(ref err) = stderr {
+            set_nonblocking(err.as_raw_fd());
         }
-
+        let discard_bg = Arc::clone(&discard);
+        let thread = thread::Builder::new()
+            .name("job-output-tee".into())
+            .spawn(move || run_tee_loop(log_path, stdout, stderr, wake_rx, discard_bg))
+            .ok();
         Self {
-            path: log_path,
-            sink,
-            active,
+            wake_tx: Some(wake_tx),
+            discard,
+            thread,
         }
     }
 
-    /// Waits briefly for both tee threads to drain buffered output after the
-    /// child exits, then flushes/finalizes `output.log`.
-    pub(crate) fn finish(self) {
-        self.wait_drain(DRAIN_TIMEOUT);
-        if let Ok(mut sink) = self.sink.lock() {
-            sink.finalize();
-        }
+    /// Signals that the main job process has exited and waits for the tee
+    /// thread to drain all remaining buffered pipe data and finalize `output.log`.
+    pub(crate) fn finish(mut self) {
+        self.signal_and_join();
     }
 
     /// Used when an attempted run never started the script (e.g. systemd-run
-    /// `NoScope` fallback): drains briefly and deletes the temporary log file.
-    pub(crate) fn discard(self) {
-        self.wait_drain(DRAIN_TIMEOUT);
-        if let Ok(mut sink) = self.sink.lock() {
-            sink.file = None;
-        }
-        let _ = std::fs::remove_file(&self.path);
+    /// `NoScope` fallback): drains any buffered error output and removes the
+    /// temporary `output.log`.
+    pub(crate) fn discard(mut self) {
+        self.discard.store(true, Ordering::Release);
+        self.signal_and_join();
     }
 
-    fn wait_drain(&self, timeout: Duration) {
-        let (lock, cvar) = &*self.active;
-        let deadline = Instant::now() + timeout;
-        let mut remaining = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while *remaining > 0 {
-            let Some(wait) = deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            let (guard, res) = cvar
-                .wait_timeout(remaining, wait)
-                .unwrap_or_else(|e| e.into_inner());
-            remaining = guard;
-            if res.timed_out() {
-                break;
+    fn signal_and_join(&mut self) {
+        if let Some(tx) = self.wake_tx.take() {
+            let b = [1u8];
+            // SAFETY: non-blocking write of 1 byte to our owned wake pipe.
+            unsafe {
+                let _ = libc::write(tx.as_raw_fd(), b.as_ptr().cast(), b.len());
             }
+            // Dropping `tx` also closes the write end (POLLHUP) as a second wake.
         }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for OutputTee {
+    fn drop(&mut self) {
+        self.signal_and_join();
     }
 }
 
@@ -455,64 +516,174 @@ enum StreamDest {
     Stderr,
 }
 
-fn spawn_tee_thread<R: Read + Send + 'static>(
-    mut reader: R,
-    dest: StreamDest,
-    sink: Arc<Mutex<LogSink>>,
-    active: Arc<(Mutex<usize>, Condvar)>,
-) {
-    let name = match dest {
-        StreamDest::Stdout => "job-stdout-tee",
-        StreamDest::Stderr => "job-stderr-tee",
-    };
-    {
-        let (lock, _) = &*active;
-        let mut remaining = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *remaining += 1;
+fn forward_chunk(dest: StreamDest, chunk: &[u8], forward_open: &mut bool) {
+    if !*forward_open {
+        return;
     }
-    let active_for_thread = Arc::clone(&active);
-    let spawned = thread::Builder::new().name(name.into()).spawn(move || {
-        let mut buf = [0u8; 8192];
-        let mut forward_open = true;
-        loop {
-            let n = match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            };
-            let chunk = &buf[..n];
-            if forward_open {
-                let res = match dest {
-                    StreamDest::Stdout => {
-                        let mut out = std::io::stdout().lock();
-                        out.write_all(chunk).and_then(|_| out.flush())
-                    }
-                    StreamDest::Stderr => {
-                        let mut err = std::io::stderr().lock();
-                        err.write_all(chunk).and_then(|_| err.flush())
-                    }
-                };
-                if res.is_err() {
-                    // Caller closed its pipe (e.g. `| head`); keep draining
-                    // child output into output.log without failing the job.
-                    forward_open = false;
-                }
+    let res = match dest {
+        StreamDest::Stdout => {
+            let mut out = std::io::stdout().lock();
+            out.write_all(chunk).and_then(|_| out.flush())
+        }
+        StreamDest::Stderr => {
+            let mut err = std::io::stderr().lock();
+            err.write_all(chunk).and_then(|_| err.flush())
+        }
+    };
+    if res.is_err() {
+        // Caller closed its pipe (e.g. `| head`); keep draining child output
+        // into output.log without failing the job.
+        *forward_open = false;
+    }
+}
+
+fn drain_stream<R: Read>(
+    stream: &mut Option<R>,
+    dest: StreamDest,
+    sink: &mut LogSink,
+    forward_open: &mut bool,
+    child_exited: bool,
+) {
+    let mut buf = [0u8; 8192];
+    loop {
+        let Some(reader) = stream.as_mut() else {
+            return;
+        };
+        match reader.read(&mut buf) {
+            Ok(0) => {
+                *stream = None;
+                return;
             }
-            if let Ok(mut s) = sink.lock() {
-                s.append(chunk);
+            Ok(n) => {
+                let chunk = &buf[..n];
+                // Log BEFORE forwarding so a slow/stalled caller never causes
+                // output.log to drop the job's tail.
+                sink.append(chunk);
+                forward_chunk(dest, chunk, forward_open);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if child_exited {
+                    // Main job already exited and no more bytes are buffered in
+                    // the kernel pipe (e.g. a detached background grandchild
+                    // still holds the write end): stop waiting on this pipe.
+                    *stream = None;
+                }
+                return;
+            }
+            Err(_) => {
+                *stream = None;
+                return;
             }
         }
-        let (lock, cvar) = &*active_for_thread;
-        let mut remaining = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *remaining = remaining.saturating_sub(1);
-        cvar.notify_all();
-    });
-    if spawned.is_err() {
-        let (lock, cvar) = &*active;
-        let mut remaining = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *remaining = remaining.saturating_sub(1);
-        cvar.notify_all();
+    }
+}
+
+fn run_tee_loop(
+    log_path: String,
+    mut stdout: Option<ChildStdout>,
+    mut stderr: Option<ChildStderr>,
+    wake_rx: OwnedFd,
+    discard: Arc<AtomicBool>,
+) {
+    let mut sink = LogSink::open(log_path);
+    let mut stdout_open = true;
+    let mut stderr_open = true;
+    let mut child_exited = false;
+
+    while stdout.is_some() || stderr.is_some() {
+        let mut fds = [libc::pollfd {
+            fd: -1,
+            events: 0,
+            revents: 0,
+        }; 3];
+        let mut count = 0usize;
+        let out_idx = stdout.as_ref().map(|s| {
+            let idx = count;
+            fds[idx] = libc::pollfd {
+                fd: s.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            count += 1;
+            idx
+        });
+        let err_idx = stderr.as_ref().map(|s| {
+            let idx = count;
+            fds[idx] = libc::pollfd {
+                fd: s.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            count += 1;
+            idx
+        });
+        let wake_idx = if !child_exited {
+            let idx = count;
+            fds[idx] = libc::pollfd {
+                fd: wake_rx.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            count += 1;
+            Some(idx)
+        } else {
+            None
+        };
+
+        let timeout = if child_exited { 0 } else { -1 };
+        // SAFETY: `fds[..count]` holds valid open fds owned by this function.
+        let r = unsafe { libc::poll(fds.as_mut_ptr(), count as libc::nfds_t, timeout) };
+        if r < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if let Some(idx) = wake_idx
+            && (fds[idx].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
+        {
+            child_exited = true;
+            let mut drain = [0u8; 32];
+            // SAFETY: non-blocking drain of owned wake pipe.
+            unsafe {
+                let _ = libc::read(wake_rx.as_raw_fd(), drain.as_mut_ptr().cast(), drain.len());
+            }
+        }
+        if r == 0 && child_exited {
+            // Non-blocking poll found nothing left in either pipe after child exit.
+            break;
+        }
+        if let Some(idx) = out_idx
+            && (fds[idx].revents != 0 || child_exited)
+        {
+            drain_stream(
+                &mut stdout,
+                StreamDest::Stdout,
+                &mut sink,
+                &mut stdout_open,
+                child_exited,
+            );
+        }
+        if let Some(idx) = err_idx
+            && (fds[idx].revents != 0 || child_exited)
+        {
+            drain_stream(
+                &mut stderr,
+                StreamDest::Stderr,
+                &mut sink,
+                &mut stderr_open,
+                child_exited,
+            );
+        }
+    }
+
+    if discard.load(Ordering::Acquire) {
+        sink.file = None;
+        let _ = std::fs::remove_file(&sink.path);
+    } else {
+        sink.finalize();
     }
 }
 
@@ -606,7 +777,8 @@ mod tests {
             "line 21\nline 22\nline 23\nline 24\nline 25\n"
         );
 
-        // Trimmed by max_bytes lands on clean line boundary.
+        // Trimmed by max_bytes lands on clean line boundary (and exact line
+        // boundary keeps the line rather than dropping it, N1).
         let by_bytes = read_job_output_tail(&data_dir, 1, 100, 30)
             .unwrap()
             .unwrap();
@@ -621,5 +793,11 @@ mod tests {
             "must start on clean line boundary, got {:?}",
             by_bytes.text
         );
+        // Exact boundary: each line is 8 bytes ("line XX\n"), so 24 bytes = last 3 lines.
+        let exact = read_job_output_tail(&data_dir, 1, 100, 24)
+            .unwrap()
+            .unwrap();
+        assert!(exact.truncated_for_display);
+        assert_eq!(exact.text, "line 23\nline 24\nline 25\n");
     }
 }

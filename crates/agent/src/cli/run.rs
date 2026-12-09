@@ -43,8 +43,11 @@ record is what ran even if the file changes meanwhile. The script sees that
 copy as $0; AGENT_RUN_SCRIPT holds the original's path, and AGENT_JOB_ID
 the job's id. A script with a #! line runs with the interpreter it names,
 an executable binary as itself, anything else with sh. Combined stdout and
-stderr are streamed live and also saved to <data dir>/jobs/<id>/output.log
-(up to 4 MiB verbatim; larger outputs keep the start and tail).
+stderr are captured via pipes (so isatty is false, and stdout/stderr are
+interleaved in arrival order), streamed live, and saved to
+<data dir>/jobs/<id>/output.log (up to 4 MiB verbatim; larger outputs keep
+the start and tail once the job ends; output written later by a detached
+background child after the main job exits is not awaited).
 
 On Linux the job runs in its own systemd user scope
 (agent-job-<store>-<id>.scope, <store> naming this data dir) with
@@ -741,18 +744,27 @@ struct ShowJobJson {
     output_tail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     output_truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_error: Option<String>,
 }
 
 fn run_show(ctx: &Ctx, args: &Args, id: i64) -> anyhow::Result<()> {
     let Some(j) = job::show(ctx.store()?, id)? else {
         anyhow::bail!("no job {id} (agent run --list --all lists them)");
     };
-    let output = job::read_job_output_tail(
-        &ctx.data_dir(),
-        j.id,
-        job::SHOW_DEFAULT_MAX_LINES,
-        job::SHOW_DEFAULT_MAX_BYTES,
-    )?;
+    let (output, output_err) = if j.not_run {
+        (None, None)
+    } else {
+        match job::read_job_output_tail(
+            &ctx.data_dir(),
+            j.id,
+            job::SHOW_DEFAULT_MAX_LINES,
+            job::SHOW_DEFAULT_MAX_BYTES,
+        ) {
+            Ok(o) => (o, None),
+            Err(e) => (None, Some(format!("{e:#}"))),
+        }
+    };
     if args.json {
         let payload = ShowJobJson {
             job: j,
@@ -760,6 +772,7 @@ fn run_show(ctx: &Ctx, args: &Args, id: i64) -> anyhow::Result<()> {
             output_bytes: output.as_ref().map(|o| o.total_bytes),
             output_tail: output.as_ref().map(|o| o.text.clone()),
             output_truncated: output.as_ref().map(|o| o.truncated_for_display),
+            output_error: output_err,
         };
         return ctx.print_json(&payload);
     }
@@ -853,6 +866,13 @@ fn run_show(ctx: &Ctx, args: &Args, id: i64) -> anyhow::Result<()> {
         } else {
             let _ = writeln!(out, "Output:   {} ({} bytes)", o.path, o.total_bytes);
         }
+    } else if let Some(ref err) = output_err {
+        let _ = writeln!(
+            out,
+            "Output:   {} (unreadable: {})",
+            job::job_output_log(&ctx.data_dir(), j.id),
+            clean_line(err)
+        );
     }
     out.push_str("Script:\n");
     out.push_str(&j.content);
