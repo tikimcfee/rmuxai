@@ -1017,9 +1017,20 @@ mod linux_inotify {
                 return Err(io::Error::from_raw_os_error(libc::ELOOP));
             }
             if let Some(parent) = path.parent() {
+                // Include `IN_DELETE` and `IN_MOVED_FROM` (filtered to
+                // `path.file_name()`): on Linux, `vfs_unlink` emits `IN_ATTRIB`
+                // on the open file inode *before* `d_delete` unhashes the
+                // dentry, whereas `IN_DELETE` / `IN_MOVED_FROM` on `parent`
+                // fire *after* the directory entry is removed/moved so a wake
+                // racing ahead of `d_delete` can never park forever.
                 w.add(
                     parent,
-                    libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF,
+                    libc::IN_CREATE
+                        | libc::IN_DELETE
+                        | libc::IN_MOVED_FROM
+                        | libc::IN_MOVED_TO
+                        | libc::IN_DELETE_SELF
+                        | libc::IN_MOVE_SELF,
                     path.file_name().map(OsStr::to_os_string),
                     false,
                 )?;

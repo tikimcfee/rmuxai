@@ -1566,6 +1566,49 @@ fn session_changed_on_stale_token_clear_truncate_rewrite_and_midstream_symlink()
             "expected not_found error on mid-stream removal, got {rest:?}"
         );
     }
+
+    // F. Mid-stream rename-away of the active transcript file deterministically yields `not_found`.
+    {
+        let tx5 = dir.path().join("sess-e.jsonl");
+        let tx5_moved = dir.path().join("sess-e.jsonl.moved");
+        append_lines(
+            &tx5,
+            &[claude_user_line(
+                "u5",
+                "before rename away",
+                "2026-08-01T12:04:00Z",
+            )],
+        );
+        register_transcript(&svc, "worker", "claude", &tx5);
+
+        let resolved = resolver.connect("leaf", "transcript/worker").unwrap();
+        let mut s = resolved.stream;
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(&start_line_bytes(&TranscriptStreamStart::default()))
+            .unwrap();
+        let mut r = BufReader::new(s);
+        assert!(matches!(
+            read_frame(&mut r),
+            Some(TranscriptStreamFrame::Session(_))
+        ));
+        assert!(matches!(
+            read_frame(&mut r),
+            Some(TranscriptStreamFrame::Event(_))
+        ));
+
+        fs::rename(&tx5, &tx5_moved).unwrap();
+        let rest = read_all_frames(&mut r);
+        if let Some(cb) = resolved.on_close {
+            cb("eof", Duration::from_millis(1));
+        }
+        assert!(
+            matches!(
+                rest.last(),
+                Some(TranscriptStreamFrame::Error(e)) if e.code == "not_found"
+            ),
+            "expected not_found error on mid-stream rename-away, got {rest:?}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
