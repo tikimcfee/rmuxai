@@ -15,8 +15,9 @@ fn set(xs: &[&str]) -> BTreeSet<String> {
     xs.iter().map(|s| s.to_string()).collect()
 }
 
-/// A small invented command tree: `agent send`, `agent wait`, `agent dream
-/// memory check`, `agent dream note`, with a global --json.
+/// A small invented command tree: `agent send`, `agent wait`, `agent status`,
+/// `agent dream memory check`, `agent dream note`, `agent dream run` and
+/// `agent dream gather`, with a global --json.
 fn commands() -> AgentCommands {
     let mut c = AgentCommands::default();
     let mut add = |path: &str, subs: &[&str], needs_sub: bool, flags: &[&str]| {
@@ -32,13 +33,16 @@ fn commands() -> AgentCommands {
             },
         );
     };
-    add("", &["send", "wait", "dream"], true, &["quiet"]);
-    add("send", &[], false, &["now"]);
+    add("", &["send", "wait", "status", "dream"], true, &["quiet"]);
+    add("send", &[], false, &["now", "replace"]);
     add("wait", &[], false, &["for", "next", "timeout"]);
-    add("dream", &["memory", "note"], true, &[]);
+    add("status", &[], false, &["receipt"]);
+    add("dream", &["memory", "note", "run", "gather"], true, &[]);
     add("dream memory", &["check"], true, &["dir"]);
     add("dream memory check", &[], false, &["dir", "repo"]);
     add("dream note", &[], false, &[]);
+    add("dream run", &[], false, &["project", "global"]);
+    add("dream gather", &[], false, &["project"]);
     c
 }
 
@@ -216,6 +220,120 @@ fn agent_subcommands_and_flags() {
             "g.md:4: `--bogus`: agent dream memory check has no --bogus flag",
             "g.md:6: `bin/agent sned`: agent has no subcommand \"sned\"",
         ]
+    );
+}
+
+/// Friction #56: a subcommand written `run|gather` stands for each command,
+/// checked on its own; anything else with a `|` where a subcommand goes (a
+/// typo, an unspaced shell pipe, `run|`) isn't judged.
+#[test]
+fn agent_subcommand_alternatives() {
+    let f = fixture();
+    write(
+        &f.mem,
+        "g.md",
+        "`agent dream run|gather --project DIR`\n\
+         `agent dream run|gather --global`\n\
+         `agent dream run|gather --bogus`\n\
+         `agent dream run|gahter --project DIR`, `agent send|grep foo`\n\
+         `agent dream run| --project DIR`, `agent dream |gather --project DIR`\n\
+         `agent dream <sub> --project DIR`, `agent wait x --for idle|waiting --next`\n\
+         `agent send alice|bob --later`\n\
+         `agent dream run|gather --project DIR` and `--global`\n\
+         `agent dream memory|note --dir x`\n",
+    );
+    assert_eq!(
+        found(&f),
+        vec![
+            "g.md:2: `agent dream run|gather --global`: agent dream gather has no --global flag",
+            "g.md:3: `agent dream run|gather --bogus`: agent dream gather has no --bogus flag",
+            "g.md:3: `agent dream run|gather --bogus`: agent dream run has no --bogus flag",
+            "g.md:7: `agent send alice|bob --later`: agent send has no --later flag",
+            "g.md:9: `agent dream memory|note --dir x`: agent dream note has no --dir flag",
+        ]
+    );
+    // A positional a|b is one command, found once; so is a repeated
+    // alternative.
+    let cmds = commands();
+    assert_eq!(
+        stale_agent(&["agent send alice|bob --later"], &cmds).len(),
+        1
+    );
+    assert_eq!(
+        stale_agent(&["agent dream gather|gather|gather --global"], &cmds).len(),
+        1
+    );
+    // Alternatives at two levels (after `send`, a leaf, `memory|note` is its
+    // argument); past the cap, none judged.
+    assert_eq!(
+        resolve_agent(&["dream|send", "memory|note"], &cmds),
+        Ok(vec![
+            "dream memory".to_string(),
+            "dream note".to_string(),
+            "send".to_string()
+        ])
+    );
+    assert_eq!(
+        resolve_agent(&["dream", "run|gather|note"], &cmds),
+        Ok(vec![
+            "dream gather".to_string(),
+            "dream note".to_string(),
+            "dream run".to_string()
+        ])
+    );
+    let mut wide = AgentCommands::default();
+    let subs: Vec<String> = (0..=MAX_ALTERNATIVES).map(|i| format!("s{i}")).collect();
+    wide.commands.insert(
+        String::new(),
+        AgentCommand {
+            subs: subs.iter().cloned().collect(),
+            needs_sub: true,
+            flags: BTreeSet::new(),
+        },
+    );
+    for s in &subs {
+        wide.commands.insert(s.clone(), AgentCommand::default());
+    }
+    let all = subs.join("|");
+    assert_eq!(resolve_agent(&[all.as_str()], &wide), Err(None));
+}
+
+/// Friction #56: a line's loose flags are pinned on its one `agent` command
+/// only when no bare word on the line names another command or subcommand
+/// (the command's own last word is fine).
+#[test]
+fn agent_loose_flags_and_bare_command_words() {
+    let f = fixture();
+    write(
+        &f.mem,
+        "g.md",
+        "`send` takes `--now` and `--replace`; `agent status x --receipt 3` reads it\n\
+         `agent status x` and `--now`\n\
+         `status` and `agent status x` and `--bogus`\n\
+         `run` (`agent dream run`) takes `--bogus`\n\
+         `dream` takes `--global`; `agent dream gather --project DIR` gathers\n\
+         `note` takes `--global`; `agent dream gather` gathers\n\
+         `send|wait` take `--now`; `agent status x` reads it\n\
+         `||` and `agent status x` and `--bogus`\n\
+         `agent dream <sub>` takes `--project`; `agent status x` reads it\n",
+    );
+    assert_eq!(
+        found(&f),
+        vec![
+            "g.md:2: `--now`: agent status has no --now flag",
+            "g.md:3: `--bogus`: agent status has no --bogus flag",
+            "g.md:4: `--bogus`: agent dream run has no --bogus flag",
+            "g.md:8: `--bogus`: agent status has no --bogus flag",
+        ]
+    );
+    // An agent command it can't judge, or names wrongly, may still own them.
+    let cmds = commands();
+    assert_eq!(
+        stale_agent(&["agent sned x", "agent status x", "--now"], &cmds),
+        vec![(
+            "agent sned x".to_string(),
+            "agent has no subcommand \"sned\"".to_string()
+        )]
     );
 }
 
