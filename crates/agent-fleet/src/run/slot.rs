@@ -112,29 +112,32 @@ pub struct SlotGuard {
 impl SlotGuard {
     /// Acquires one of `req.count` slots for `req.name` under `<data dir>/run-slots/`,
     /// printing waiting/acquired notices to stderr when all slots are busy.
+    /// `inherited` is the enclosing run's `AGENT_RUN_SLOTS` as the caller read it
+    /// (the CLI passes its own environment; tests pass what they mean to test).
     pub fn acquire(
         data_dir: &str,
         req: &SlotRequest,
+        inherited: Option<&str>,
         by: &str,
         script: &str,
         quiet: bool,
     ) -> Result<Self> {
         let mut stderr = std::io::stderr();
-        Self::acquire_with_writer(data_dir, req, by, script, quiet, &mut stderr)
+        Self::acquire_with_writer(data_dir, req, inherited, by, script, quiet, &mut stderr)
     }
 
     /// Like [`Self::acquire`], writing waiting/acquired notices to `out`.
     pub fn acquire_with_writer(
         data_dir: &str,
         req: &SlotRequest,
+        inherited: Option<&str>,
         by: &str,
         script: &str,
         quiet: bool,
         out: &mut dyn Write,
     ) -> Result<Self> {
         validate_run_slot_entry(&req.name, req.count)?;
-        let inherited = std::env::var(RUN_SLOTS_ENV).ok();
-        check_reentrant_slot(&req.name, inherited.as_deref())?;
+        check_reentrant_slot(&req.name, inherited)?;
         ensure_slots_dir(data_dir)?;
 
         let mut holder = SlotHolder {
@@ -486,7 +489,7 @@ mod tests {
         };
         let lock1 = slot_lock_path(data, "heavy", 1);
         {
-            let mut g = SlotGuard::acquire(data, &req, "tester", "build.sh", true).unwrap();
+            let mut g = SlotGuard::acquire(data, &req, None, "tester", "build.sh", true).unwrap();
             assert_eq!(
                 (g.name(), g.index(), g.count(), g.waited()),
                 ("heavy", 1, 2, false)

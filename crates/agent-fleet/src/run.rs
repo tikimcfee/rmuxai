@@ -138,6 +138,10 @@ pub struct StartOptions {
     pub protect_termd: bool,
     /// Optional host-wide `flock` run slot (`--slot NAME`, count from `config.run.slots`).
     pub slot: Option<SlotRequest>,
+    /// Slot names already held by an enclosing `agent run` (its `AGENT_RUN_SLOTS`),
+    /// passed in by the caller so the library never reads the process environment:
+    /// a re-entrant request fails fast, and the job's own export appends to it.
+    pub inherited_slots: Option<String>,
     /// Leave out the line start prints when the job starts. Problems are
     /// printed regardless.
     pub quiet: bool,
@@ -190,6 +194,7 @@ impl StartOptions {
             cgroup_root: "/sys/fs/cgroup".to_string(),
             protect_termd: true,
             slot: None,
+            inherited_slots: None,
             quiet: false,
             on_job_change: None,
         }
@@ -342,6 +347,7 @@ pub fn start_with_source_sampler(
         Some(req) => Some(SlotGuard::acquire(
             &opts.data_dir,
             req,
+            opts.inherited_slots.as_deref(),
             &opts.by,
             &resolved.given,
             opts.quiet,
@@ -437,10 +443,9 @@ pub fn start_with_source_sampler(
     env.push(("AGENT_JOB_ID".into(), job.id.to_string()));
     env.push(("AGENT_RUN_SCRIPT".into(), resolved.path.clone()));
     if let Some(req) = &opts.slot {
-        let inherited = std::env::var(RUN_SLOTS_ENV).ok();
         env.push((
             RUN_SLOTS_ENV.into(),
-            append_slot_env(inherited.as_deref(), &req.name),
+            append_slot_env(opts.inherited_slots.as_deref(), &req.name),
         ));
     }
     let exec_cwd = opts.exec_cwd.as_deref().unwrap_or(&opts.cwd);

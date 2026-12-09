@@ -650,6 +650,9 @@ fn run_job(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
             count,
         });
     }
+    // The CLI is the one place that reads the enclosing run's slots from the
+    // environment; the library only sees what it is given.
+    opts.inherited_slots = std::env::var(job::RUN_SLOTS_ENV).ok();
     let job_pub = std::sync::Arc::clone(ctx.bus_publisher());
     let job_host = ctx.cfg().host.clone();
     opts.on_job_change = Some(std::sync::Arc::new(move |id| {

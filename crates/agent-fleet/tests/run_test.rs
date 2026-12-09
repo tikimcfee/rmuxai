@@ -1488,6 +1488,42 @@ impl std::io::Write for LineChannelWriter {
     }
 }
 
+/// The re-entrant check uses only the caller's `inherited_slots`, never this
+/// process's environment: a test suite run inside `agent run --slot heavy`
+/// (which exports AGENT_RUN_SLOTS=heavy) must still be able to take "heavy".
+#[test]
+fn slot_reentrancy_reads_inherited_slots_not_process_env() {
+    let e = Env::new();
+    e.script("ok.sh", "#!/bin/sh\necho ran\n", true);
+    let db = e.dir.path().join(".rmuxai/rmuxai.db");
+    let s = Store::open(&db).unwrap();
+    let req = run::SlotRequest {
+        name: "heavy".into(),
+        count: 1,
+    };
+
+    let mut fresh = e.opts("ok.sh", &[], false);
+    fresh.slot = Some(req.clone());
+    fresh.inherited_slots = None;
+    let done = run::start(&s, &fresh).expect("no inherited slots: takes heavy");
+    assert_eq!(done.exit_code, 0);
+
+    let mut nested = e.opts("ok.sh", &[], false);
+    nested.slot = Some(req.clone());
+    nested.inherited_slots = Some("gpu,heavy".into());
+    let err = run::start(&s, &nested).expect_err("heavy inherited: refused");
+    assert!(
+        err.to_string().contains("re-entrant run slot \"heavy\""),
+        "{err:#}"
+    );
+
+    let mut other = e.opts("ok.sh", &[], false);
+    other.slot = Some(req);
+    other.inherited_slots = Some("gpu".into());
+    let done = run::start(&s, &other).expect("a different inherited slot: takes heavy");
+    assert_eq!(done.exit_code, 0);
+}
+
 /// Two runs contending on a 1-slot pool serialize cleanly (zero sleeps,
 /// FIFO barriers), waiter prints holder info, and a detached background child
 /// spawned by run 1 cannot keep the O_CLOEXEC lock fd held after run 1 exits.
@@ -1541,9 +1577,10 @@ fn slot_serializes_contending_runs_and_detached_child_cannot_hold_slot() {
             tx: line_tx,
             buf: Vec::new(),
         };
-        let guard =
-            run::SlotGuard::acquire_with_writer(&data2, &req2, "waiter", "after.sh", false, &mut w)
-                .unwrap();
+        let guard = run::SlotGuard::acquire_with_writer(
+            &data2, &req2, None, "waiter", "after.sh", false, &mut w,
+        )
+        .unwrap();
         assert!(guard.waited());
         let s = Store::open(&db2).unwrap();
         let finished = run::start(&s, &o2).unwrap();
@@ -1644,9 +1681,10 @@ fn slot_allows_n_concurrent_runs_and_blocks_third() {
             tx: line_tx,
             buf: Vec::new(),
         };
-        let g =
-            run::SlotGuard::acquire_with_writer(&data3, &req3, "third", "third.sh", false, &mut w)
-                .unwrap();
+        let g = run::SlotGuard::acquire_with_writer(
+            &data3, &req3, None, "third", "third.sh", false, &mut w,
+        )
+        .unwrap();
         assert!(g.waited());
     });
 
