@@ -691,6 +691,263 @@ fn wait_for_bus_wakes_on_bus_dir_event_without_waiting_for_timeout() {
     );
 }
 
+#[test]
+fn bus_start_waiter_reprobes_after_one_shot_failure_when_matching() {
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let Some(b) = TestBus::start() else {
+        eprintln!("skipping: no agent-busd");
+        return;
+    };
+    let env = TestEnv::new();
+    let me = env.ctx.cfg().host.clone();
+    let connects = Arc::new(AtomicUsize::new(0));
+    let connects_cb = Arc::clone(&connects);
+    let (dir, host) = (b.dir.path().to_path_buf(), b.host.clone());
+    env.ctx.set_bus_connect(move || {
+        connects_cb.fetch_add(1, Ordering::SeqCst);
+        agent_bus::connect_local(&dir, &host)
+    });
+
+    let overall_deadline = Instant::now() + Duration::from_secs(10);
+    let waiter = RefCell::new(BusStartWaiter::open(
+        &env.ctx,
+        &me,
+        &NoTerm,
+        "rmux-bus",
+        overall_deadline,
+    ));
+
+    let subject = agent_bus::subject_local(&me, "bus");
+    let (armed_tx, armed_rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let serve_conn = b.conn.clone();
+    let serve_subject = subject.clone();
+    let server = std::thread::spawn(move || {
+        armed_rx.recv().unwrap();
+        let _q = serve_conn
+            .serve(&serve_subject, |m| {
+                let _ = m.respond(b"{}".to_vec());
+            })
+            .unwrap();
+        serve_conn.flush().unwrap();
+        let _ = done_rx.recv();
+    });
+
+    // Inject a one-shot readiness probe failure right after the matching edge
+    // fires: because matching_listener is edge-triggered, no second edge will
+    // arrive, so `BusStartWaiter` must re-probe via level-triggered
+    // `matching_status()` on the same Zenoh session.
+    let failed_once = AtomicBool::new(false);
+    let mut armed = Some(armed_tx);
+    let started = Instant::now();
+    let timing = BusWaitTiming {
+        timeout: Duration::from_secs(10),
+        note_after: Duration::from_secs(5),
+    };
+    let got = wait_for_bus(
+        timing,
+        &|| {
+            waiter
+                .borrow_mut()
+                .probe_bus_with(&env.ctx, overall_deadline, &mut |nc| {
+                    let ok = nc
+                        .request(&subject, Vec::new(), Duration::from_millis(500))
+                        .is_ok();
+                    if ok && !failed_once.swap(true, Ordering::SeqCst) {
+                        return false;
+                    }
+                    ok
+                })
+        },
+        &|| BusProc::Running,
+        &mut || {},
+        &mut |deadline| {
+            if let Some(tx) = armed.take() {
+                let _ = tx.send(());
+            }
+            waiter.borrow_mut().wait_until(&env.ctx, deadline);
+        },
+    );
+    let _ = done_tx.send(());
+    server.join().unwrap();
+
+    assert_eq!(got, BusWait::Up);
+    assert!(
+        failed_once.load(Ordering::SeqCst),
+        "expected one-shot failure to trigger after match fired"
+    );
+    assert_eq!(
+        connects.load(Ordering::SeqCst),
+        1,
+        "readiness probe must reuse the single Zenoh session holding the matching watch"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "level-triggered re-probe stalled for {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn bus_start_waiter_reconnects_when_sock_replaced_with_same_inode() {
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+
+    let Some(b) = TestBus::start() else {
+        eprintln!("skipping: no agent-busd");
+        return;
+    };
+    let env = TestEnv::new();
+    let me = env.ctx.cfg().host.clone();
+    let connects = Arc::new(AtomicUsize::new(0));
+    let connects_cb = Arc::clone(&connects);
+    let (dir, host) = (b.dir.path().to_path_buf(), b.host.clone());
+    env.ctx.set_bus_connect(move || {
+        connects_cb.fetch_add(1, Ordering::SeqCst);
+        agent_bus::connect_local(&dir, &host)
+    });
+
+    let ctime_ns = Arc::new(AtomicI64::new(100));
+    let ctime_reader = Arc::clone(&ctime_ns);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut waiter = BusStartWaiter::open(&env.ctx, &me, &NoTerm, "rmux-bus", deadline)
+        .with_sock_id_reader(move |_| {
+            Some(SockId {
+                dev: 7,
+                ino: 42,
+                ctime_ns: i128::from(ctime_reader.load(Ordering::SeqCst)),
+            })
+        });
+
+    // First probe connects; second probe with the same (dev, ino, ctime) reuses
+    // the existing session.
+    assert!(!waiter.probe_bus_with(&env.ctx, deadline, &mut |_| false));
+    assert_eq!(connects.load(Ordering::SeqCst), 1);
+    assert!(!waiter.probe_bus_with(&env.ctx, deadline, &mut |_| false));
+    assert_eq!(connects.load(Ordering::SeqCst), 1);
+
+    // Replacing bus.sock with the same (dev, ino) and a newer ctime must drop
+    // the stale session and reconnect.
+    ctime_ns.store(200, Ordering::SeqCst);
+    assert!(waiter.probe_bus_with(&env.ctx, deadline, &mut |_| true));
+    assert_eq!(connects.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn bus_start_waiter_parent_dir_upgrade_and_transient_connect_retry() {
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let Some(b) = TestBus::start() else {
+        eprintln!("skipping: no agent-busd");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let nested_data = tmp.path().join("missing-a").join("missing-b");
+    let nested_bus_dir = nested_data.join("bus");
+
+    let env = TestEnv::new();
+    let mut cfg = env.ctx.cfg().clone();
+    cfg.database_path = nested_data.join("rmuxai.db").to_string_lossy().into_owned();
+    let (out, err) = (
+        crate::cli::root::SharedBuf::default(),
+        crate::cli::root::SharedBuf::default(),
+    );
+    let ctx = Ctx::new(out.writer(), err.writer());
+    ctx.set_cfg(cfg);
+    let me = ctx.cfg().host.clone();
+
+    let _status = b
+        .conn
+        .serve(&agent_bus::subject_local(&me, "bus"), |m| {
+            let _ = m.respond(b"{}".to_vec());
+        })
+        .unwrap();
+    b.conn.flush().unwrap();
+
+    // Fail the first connect attempt transiently (simulating LOCAL_CONNECT_TIMEOUT
+    // under load), then connect cleanly on the retry woken by the next bus_dir event.
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_cb = Arc::clone(&attempts);
+    let (dir, host) = (b.dir.path().to_path_buf(), b.host.clone());
+    ctx.set_bus_connect(move || {
+        if attempts_cb.fetch_add(1, Ordering::SeqCst) == 0 {
+            anyhow::bail!("simulated transient connect timeout");
+        }
+        agent_bus::connect_local(&dir, &host)
+    });
+
+    // Open waiter BEFORE `missing-a/missing-b/bus` exists: BusDirWatcher climbs
+    // past `bus_dir.parent()` to `tmp`.
+    let overall_deadline = Instant::now() + Duration::from_secs(10);
+    let waiter = RefCell::new(BusStartWaiter::open(
+        &ctx,
+        &me,
+        &NoTerm,
+        "rmux-bus",
+        overall_deadline,
+    ));
+
+    // Create `bus_dir` synchronously before `wait_until` runs (the parent-dir
+    // upgrade race): `wait_until` must re-arm on `bus_dir` and return right
+    // away rather than parking on an empty new watch queue.
+    std::fs::create_dir_all(&nested_bus_dir).unwrap();
+    let upgrade_start = Instant::now();
+    waiter.borrow_mut().wait_until(&ctx, overall_deadline);
+    assert!(
+        upgrade_start.elapsed() < Duration::from_secs(1),
+        "parent-dir upgrade parked instead of re-checking: {:?}",
+        upgrade_start.elapsed()
+    );
+
+    // Writing a file into `bus_dir` wakes the upgraded dir watcher so the
+    // pending connect (failed transiently on attempt 1) retries immediately
+    // without waiting for `note_after`.
+    let (armed_tx, armed_rx) = std::sync::mpsc::channel::<()>();
+    let marker = nested_bus_dir.join("busd.ready");
+    let writer = std::thread::spawn(move || {
+        if armed_rx.recv().is_ok() {
+            std::fs::write(&marker, "{}\n").unwrap();
+        }
+    });
+
+    let mut armed = Some(armed_tx);
+    let mut saw_pending = false;
+    let started = Instant::now();
+    let timing = BusWaitTiming {
+        timeout: Duration::from_secs(10),
+        note_after: Duration::from_secs(5),
+    };
+    let got = wait_for_bus(
+        timing,
+        &|| waiter.borrow_mut().probe_bus(&ctx, overall_deadline),
+        &|| BusProc::Running,
+        &mut || {},
+        &mut |deadline| {
+            if waiter.borrow().connect_pending() {
+                saw_pending = true;
+            }
+            if let Some(tx) = armed.take() {
+                let _ = tx.send(());
+            }
+            waiter.borrow_mut().wait_until(&ctx, deadline);
+        },
+    );
+    drop(armed);
+    writer.join().unwrap();
+
+    assert_eq!(got, BusWait::Up);
+    assert!(saw_pending, "expected transient connect failure to set connect_pending");
+    assert!(!waiter.borrow().connect_pending());
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "transient connect retry stalled for {:?}",
+        started.elapsed()
+    );
+}
+
 // The exit marker counts only as a line of its own, as the shell prints it:
 // the typed command's echo never shows it whole, at whatever width the
 // terminal wraps it (and with or without a prompt before it: typeahead).

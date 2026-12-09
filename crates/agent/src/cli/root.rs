@@ -924,6 +924,12 @@ impl Ctx {
     /// fast in that case: hooks call the CLI on every agent event. Tests
     /// point it at a test bus with set_bus_connect.
     pub fn bus_connect(&self) -> anyhow::Result<Conn> {
+        self.bus_connect_timeout(agent_bus::LOCAL_CONNECT_TIMEOUT)
+    }
+
+    /// Like [`Ctx::bus_connect`], bounding local Zenoh session open by
+    /// `timeout` (custom test connectors run directly).
+    pub fn bus_connect_timeout(&self, timeout: std::time::Duration) -> anyhow::Result<Conn> {
         let custom = self
             .bus_connector
             .lock()
@@ -933,7 +939,7 @@ impl Ctx {
             Some(f) => f(),
             None => {
                 let cfg = self.cfg();
-                agent_bus::connect_local(cfg.bus_dir(), &cfg.host)
+                agent_bus::connect_local_timeout(cfg.bus_dir(), &cfg.host, timeout)
             }
         }
     }

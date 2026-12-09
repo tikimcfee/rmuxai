@@ -84,10 +84,27 @@ fn drain_inotify_events(fd: RawFd) -> bool {
     watch_dead
 }
 
-/// Persistent filesystem watcher on `bus_dir` (or its parent until `bus_dir`
-/// exists), kept open across failed connect attempts so an event (e.g.
-/// `bus.sock` created or renamed back) arriving during a failed connect is
-/// already queued when `wait_or_wake` enters `poll()`.
+/// Returns the deepest existing ancestor of `bus_dir` (or `bus_dir` itself once
+/// it exists) so watching works even when multiple parent directories have yet
+/// to be created.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn target_dir(bus_dir: &Path) -> &Path {
+    let mut cur = bus_dir;
+    loop {
+        if cur.is_dir() {
+            return cur;
+        }
+        match cur.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => cur = parent,
+            _ => return Path::new("/"),
+        }
+    }
+}
+
+/// Persistent filesystem watcher on `bus_dir` (or its deepest existing ancestor
+/// until `bus_dir` exists), kept open across failed connect attempts so an
+/// event (e.g. `bus.sock` created or renamed back) arriving during a failed
+/// connect is already queued when `wait_or_wake` enters `poll()`.
 #[cfg(target_os = "linux")]
 pub(crate) struct BusDirWatcher {
     inotify_fd: Option<OwnedFd>,
@@ -105,20 +122,12 @@ impl BusDirWatcher {
         Some((md.dev(), md.ino()))
     }
 
-    fn target_dir(bus_dir: &Path) -> &Path {
-        if bus_dir.is_dir() {
-            bus_dir
-        } else {
-            bus_dir.parent().unwrap_or_else(|| Path::new("/"))
-        }
-    }
-
     pub(crate) fn open(bus_dir: &Path) -> Self {
         use std::ffi::CString;
         use std::os::fd::FromRawFd;
         use std::os::unix::ffi::OsStrExt;
 
-        let watch_dir = Self::target_dir(bus_dir);
+        let watch_dir = target_dir(bus_dir);
         let watch_ino = Self::dir_ino(watch_dir);
         // SAFETY: Linux inotify_init1 with valid flags.
         let ifd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
@@ -165,11 +174,20 @@ impl BusDirWatcher {
         }
     }
 
-    pub(crate) fn refresh(&mut self, bus_dir: &Path) {
-        let cur_ino = Self::dir_ino(Self::target_dir(bus_dir));
+    /// Re-opens the watch if `bus_dir` appeared, moved, or the previous watch
+    /// died. Returns `true` when the watch transitioned to a newly armed
+    /// descriptor or a different directory inode (so callers should re-check
+    /// state created before the new watch was armed instead of parking).
+    pub(crate) fn refresh(&mut self, bus_dir: &Path) -> bool {
+        let cur_ino = Self::dir_ino(target_dir(bus_dir));
         if self.inotify_fd.is_none() || self.watch_dead || self.watch_ino != cur_ino {
+            let prev_ino = self.watch_ino;
+            let was_armed = self.inotify_fd.is_some() && !self.watch_dead;
             *self = Self::open(bus_dir);
+            let now_armed = self.inotify_fd.is_some() && !self.watch_dead;
+            return now_armed && (!was_armed || self.watch_ino != prev_ino);
         }
+        false
     }
 
     pub(crate) fn raw_fd(&self) -> Option<RawFd> {
@@ -251,20 +269,12 @@ impl BusDirWatcher {
         Some((md.dev(), md.ino()))
     }
 
-    fn target_dir(bus_dir: &Path) -> &Path {
-        if bus_dir.is_dir() {
-            bus_dir
-        } else {
-            bus_dir.parent().unwrap_or_else(|| Path::new("/"))
-        }
-    }
-
     pub(crate) fn open(bus_dir: &Path) -> Self {
         use std::ffi::CString;
         use std::os::fd::FromRawFd;
         use std::os::unix::ffi::OsStrExt;
 
-        let watch_dir = Self::target_dir(bus_dir);
+        let watch_dir = target_dir(bus_dir);
         let watch_ino = Self::dir_ino(watch_dir);
         let Ok(cpath) = CString::new(watch_dir.as_os_str().as_bytes()) else {
             return Self {
@@ -344,11 +354,16 @@ impl BusDirWatcher {
         }
     }
 
-    pub(crate) fn refresh(&mut self, bus_dir: &Path) {
-        let cur_ino = Self::dir_ino(Self::target_dir(bus_dir));
+    pub(crate) fn refresh(&mut self, bus_dir: &Path) -> bool {
+        let cur_ino = Self::dir_ino(target_dir(bus_dir));
         if self.kq_fd.is_none() || self.watch_dead || self.watch_ino != cur_ino {
+            let prev_ino = self.watch_ino;
+            let was_armed = self.kq_fd.is_some() && !self.watch_dead;
             *self = Self::open(bus_dir);
+            let now_armed = self.kq_fd.is_some() && !self.watch_dead;
+            return now_armed && (!was_armed || self.watch_ino != prev_ino);
         }
+        false
     }
 
     pub(crate) fn raw_fd(&self) -> Option<RawFd> {
@@ -437,7 +452,9 @@ impl BusDirWatcher {
     pub(crate) fn open(_bus_dir: &Path) -> Self {
         Self
     }
-    pub(crate) fn refresh(&mut self, _bus_dir: &Path) {}
+    pub(crate) fn refresh(&mut self, _bus_dir: &Path) -> bool {
+        false
+    }
     pub(crate) fn raw_fd(&self) -> Option<RawFd> {
         None
     }

@@ -1140,8 +1140,8 @@ impl GitSource {
     }
 
     /// A read whose exit 1 is an answer, not a failure (`symbolic-ref -q` on
-    /// a detached head, `rev-parse --verify -q` on a missing ref, `grep` with
-    /// no match): `Ok(Some(stdout))` on exit 0, `Ok(None)` on exit 1, `Err`
+    /// a detached head, `rev-parse --verify -q` on a missing ref):
+    /// `Ok(Some(stdout))` on exit 0, `Ok(None)` on exit 1, `Err`
     /// on any other exit or a timeout. Keeps at most [`LISTING_CAP`] bytes.
     fn readonly_maybe(&self, args: &[&str]) -> Result<Option<String>> {
         let (label, out) = self.run_capped(args)?;

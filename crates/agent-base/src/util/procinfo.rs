@@ -113,16 +113,22 @@ pub fn proc_args_state(pid: i32) -> ProcArgs {
     match procargs(pid) {
         Some((argv, _)) if !argv.is_empty() => ProcArgs::Args(argv),
         _ => {
+            // Darwin `SZOMB == 5` (`<sys/proc.h>`): exited and awaiting reap;
+            // `KERN_PROCARGS2` returns EINVAL for zombies.
+            const DARWIN_SZOMB: u32 = 5;
+            if let Some(b) = bsdinfo(pid) {
+                if b.pbi_status == DARWIN_SZOMB {
+                    return ProcArgs::Gone;
+                }
+                return ProcArgs::Unreadable;
+            }
+            // `bsdinfo` failed: check `kill(pid, 0)` after it so a process
+            // that exited just before `bsdinfo` reads as `Gone` (ESRCH)
+            // rather than `Unreadable`.
             // SAFETY: `kill(pid, 0)` only checks process existence.
             if unsafe { libc::kill(pid, 0) } != 0
                 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
             {
-                return ProcArgs::Gone;
-            }
-            // Darwin `SZOMB == 5` (`<sys/proc.h>`): exited and awaiting reap;
-            // `KERN_PROCARGS2` returns EINVAL for zombies.
-            const DARWIN_SZOMB: u32 = 5;
-            if bsdinfo(pid).is_some_and(|b| b.pbi_status == DARWIN_SZOMB) {
                 return ProcArgs::Gone;
             }
             ProcArgs::Unreadable
@@ -273,6 +279,9 @@ fn procargs(pid: i32) -> Option<(Vec<String>, Vec<String>)> {
         Some(s)
     };
     let argv: Vec<String> = (0..argc).map_while(|_| next()).collect();
+    if argv.len() < argc {
+        return None;
+    }
     let apple = |s: &str| APPLE_KEYS.iter().any(|k| s.starts_with(k));
     let env: Vec<String> =
         std::iter::from_fn(|| next().filter(|s| !s.is_empty() && !apple(s))).collect();

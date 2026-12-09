@@ -229,6 +229,16 @@ impl Drop for SessionActivityWatch {
 /// [`SessionActivityWatch`] whose [`raw_fd`](SessionActivityWatch::raw_fd)
 /// wakes on terminal output or session close.
 pub fn watch_session_activity(ns: &str, session: &str) -> Result<SessionActivityWatch> {
+    watch_session_activity_with(ns, session, REPLY_TIMEOUT)
+}
+
+/// Like [`watch_session_activity`], bounding the subscribe handshake reply by
+/// `reply_timeout`.
+pub fn watch_session_activity_with(
+    ns: &str,
+    session: &str,
+    reply_timeout: Duration,
+) -> Result<SessionActivityWatch> {
     let mut fds = [0 as RawFd; 2];
     // SAFETY: valid 2-element fd array for pipe(2).
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
@@ -252,7 +262,7 @@ pub fn watch_session_activity(ns: &str, session: &str) -> Result<SessionActivity
     }
 
     let mut client = dial_namespace(ns)?;
-    client.set_read_timeout(Some(REPLY_TIMEOUT))?;
+    client.set_read_timeout(Some(reply_timeout))?;
     let sub: g3d_wire::SubscribeReply = client
         .request(g3d_wire::Op::Subscribe(g3d_wire::Subscribe {
             id: session.to_owned(),
