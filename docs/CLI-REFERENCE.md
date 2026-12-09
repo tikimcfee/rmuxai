@@ -269,7 +269,7 @@ agent attach helper                  # transient lease (--take --restore --if-va
 agent attach helper --no-take        # view and type at its current size without resizing
 agent attach helper --watch          # read-only view (Ctrl-C or Ctrl-\ twice stops)
 agent attach helper --force          # take transient lease even if owned (still restores on detach)
-agent attach helper@hub              # ssh -t to hub; forwards --no-take/--watch/--force if supported
+agent attach helper@hub              # stream.sock + local g3d --fd (same --no-take/--watch/--force flags)
 agent spawn helper --backend claude --attach   # durable size ownership (--take)
 ```
 
@@ -277,13 +277,28 @@ agent spawn helper --backend claude --attach   # durable size ownership (--take)
 --restore --if-vacant` on `g3d-termd` 1.9; `--take --restore` clean-detach
 fallback on 1.8; durable `--take` with a stderr note against a `g3d` binary
 older than 1.9). On 1.9, default `attach` checks whether another client already
-owns the terminal before `exec` and exits `4` with the owner and a hint for
-`--force` and `--no-take` (`-q` drops the hint); if vacant it `exec`s `g3d`
-with `--if-vacant` so a concurrent take still exits `4`. `--no-take`,
-`--watch`, and `--force` are mutually exclusive. `spawn --attach` and `resume
---attach` stay durable (`g3d attach --take`). Exit codes match `g3d`: `0` clean
+owns the terminal before running `g3d` and exits `4` with the owner and a hint
+for `--force` and `--no-take` (`-q` drops the hint); if vacant it passes
+`--if-vacant` so a concurrent take still exits `4`. `--no-take`, `--watch`, and
+`--force` are mutually exclusive.
+
+For `name@host`, `attach` resolves the remote agent's `(namespace, session)`
+through the bus, dials `<bus_dir>/stream.sock` (`termd/<ns>`), runs the 1.9
+owner pre-check over a short-lived probe stream for default transient attach,
+and runs local `g3d --fd N` as a foreground child process (no SSH required). On
+`g3d` exit `75` (`ERROR restart` or stream EOF), `attach` redials automatically
+on events — immediately when the bus link stays up for a remote `g3d-termd`
+upgrade (capped at 3 consecutive restarts), or on the next `watch_links`
+link-up event when the link or local bus drops — passing `--if-vacant` on every
+redial so it never steals ownership taken meanwhile (`Ctrl-C` stops waiting
+while offline).
+
+`spawn --attach` and `resume --attach` stay durable (`g3d attach --take`);
+`resume name@host --attach` runs the remote `resume` op over the bus and then
+attaches over `stream.sock` with `g3d --fd`. Exit codes match `g3d`: `0` clean
 detach/exit, `1` error, `2` invalid `g3d` args, `3` ownership demotion, `4`
-already owned.
+already owned, `75` remote termd kept restarting across consecutive immediate
+redials.
 
 ### Live screen, for a terminal view or wall
 
@@ -299,7 +314,7 @@ protocol, for a program with a VT emulator (the phone's TermdView, or a
 multi-device wall) to connect to as if it were termd: it says HELLO and
 subscribes, then gets termd's frames, a repaint and then the program's output
 and events, as termd sent them. Nothing is written to your terminal (that's
-`attach`, over ssh). For another host's agent, that host's bus relays one
+`attach`, over `stream.sock`). For another host's agent, that host's bus relays one
 termd subscription per viewer (op `screen`) and reads it only while this side
 pulls, so a viewer that falls behind leaves the bytes in termd's queue, and
 termd catches it up itself (a `lagged` event and a fresh repaint).

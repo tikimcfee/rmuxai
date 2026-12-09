@@ -137,23 +137,32 @@ or caller started it. A host with no `templates.json` starts nothing; `add` and
 untouched).
 
 ```bash
-agent attach helper@hub              # ssh -t hub '<hub's agent binary>' attach 'helper'
-agent attach helper@hub --no-take    # forwards --no-take (also --watch, --force) when hub's agent supports it
-agent resume helper@hub --attach     # ssh -t hub '<...>' resume 'helper' --attach
-agent bus ssh hub me@hub.lan         # where ssh goes for hub (default: the host's name)
+agent attach helper@hub              # opens over bus stream.sock with local g3d --fd
+agent attach helper@hub --no-take    # same --no-take, --watch, --force flags as local attach
+agent resume helper@hub --attach     # resumes via bus RPC, then attaches durably over stream.sock
+agent bus ssh hub hub-ssh            # optional ssh destination mapping for direct ssh access
 ```
 
-The bus can't carry a terminal, so `attach name@host` and `resume
-name@host --attach` run ssh: to the host's destination (`agent bus ssh
-<host> <dest>` sets one, `agent bus status` shows them; `~/.ssh/config`
-still applies), running the agent binary that host names in its `list`
-reply (an absolute path of plain characters, quoted). `agent` becomes ssh
-(exec, so a signal to it reaches ssh and nothing is orphaned), and so
-needs a terminal. ssh is a separate trust path from the bus: your ssh
-keys, not the bus's pinned ones. Attaching to another host needs `ssh
-<dest>` to work from here; if ssh fails, its own error is what you see,
-after a line saying it was ssh. Over ssh, `resume --attach` runs as you on
-that host, as if typed there, not through its `resume` op.
+`attach name@host` and `resume name@host --attach` connect directly to the
+remote host's `g3d-termd` over the bus byte stream (`<bus_dir>/stream.sock`,
+requiring `g3d-termd` 1.10 / `g3d --fd` and `stream` in the target host's
+`--remote-ops`, on by default):
+
+- `attach name@host` resolves the agent's `(namespace, session)` over the bus,
+  checks ownership over a short-lived probe stream for default transient attach
+  (exit `4` with the owner and `--force`/`--no-take` hint), dials `termd/<ns>`
+  on `stream.sock`, and runs local `g3d --fd N` as a foreground child with
+  signals forwarded. If the remote `g3d-termd` upgrades or the bus link drops
+  (`g3d` exit `75`), `attach` redials automatically on events — immediately
+  when the link stays up (capped at 3 consecutive restarts), or on the next
+  `watch_links` link-up event when the link drops — passing `--if-vacant` so it
+  never steals ownership taken meanwhile (`Ctrl-C` stops waiting while offline).
+- `resume name@host --attach` calls the remote host's `resume` op over the bus
+  and then attaches over `stream.sock` in durable `--take` mode.
+- Hosts not linked on the bus fail with a clear bus error rather than trying
+  SSH. `agent bus ssh <host> [<dest>]` remains as a peer SSH destination lookup
+  table (`bus/ssh.json`, shown by `agent bus status`) for direct `ssh` access
+  during maintenance or when `--remote-ops` omits an op.
 
 ### Setting up the bus
 

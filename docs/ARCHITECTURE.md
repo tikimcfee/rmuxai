@@ -3722,39 +3722,62 @@ input session" opening a new session and sending there once; the queue cap;
 an unused take released with a `role` event and the size back, the `own`
 subscribe's `REPLY` carrying the size after the take).
 
-### Attach over ssh
+### Remote attach over `stream.sock` (`g3d --fd`)
 
-The bus can't carry a terminal, so `attach name@host` and `resume
-name@host --attach` (`crates/agent/src/cli/ssh.rs`) run ssh themselves; a
-display or agent never builds the ssh command or guesses a binary's path:
+`attach name@host` and `resume name@host --attach`
+(`crates/agent/src/cli/attach_stream.rs`, `agent-termd`'s
+`build_attach_plan_for_fd` and `probe_attach_stream`) speak `g3d-termd`'s
+native protocol end-to-end through the local bus's `<bus_dir>/stream.sock`
+without parsing any terminal frames in the bus and without SSH:
 
-1. **Where:** the destination set per peer with `agent bus ssh <host>
-   <dest>` (`bus/ssh.json`, plain config, shown by `bus status`), else the
-   host's name. It may be a host, `user@host`, an alias or a bracketed
-   address, never starting with `-`; `~/.ssh/config` still applies.
-2. **What:** the host's `list` reply names its agent binary
-   (`agent_binary`, `Config::agent_binary`, absolute with symlinks resolved)
-   and the attach flags its `agent attach` accepts (`attach_flags`, e.g.
-   `["--no-take", "--watch", "--force"]`). The caller refuses a binary that
-   isn't an absolute path of plain characters
-   (`agent_bus::validate_agent_binary`), refuses an agent the reply doesn't
-   list, refuses a requested attach flag absent from `attach_flags`, and says
-   so for a host that predates the field, without running ssh.
-3. **Run:** `ssh -t -- <dest> '<binary>' attach '<name>' [flag]` (or `resume
-   '<name>' --attach`): ssh hands the command to a shell there, so the binary
-   and agent name are quoted. With no attach flag given, nothing is forwarded so
-   older hosts keep their durable default and newer hosts use the transient
-   default. It needs a terminal here, and says so without one.
-4. **Exec:** `exec::exec_into` (`crates/agent/src/cli/exec.rs`) replaces the
-   agent process with ssh (`execvp`), so a signal to `agent attach` reaches ssh
-   and nothing is orphaned; local attach does the same with `g3d`. The
-   command-log row is written just before, since nothing runs after. Before the
-   exec, a line on stderr says it is ssh, not the bus, and needs `ssh <dest>`
-   to work: once ssh runs, its errors are its own.
+1. **Resolution:** `attach name@host` calls the remote `list` op to resolve
+   `(namespace, session)` from `AgentInfo.{namespace, session}` (defaulting
+   `namespace` to `"agents"` for older peers), verifies the session is live
+   (`attached != Some(false)`), and validates `ns` and `session`. Unlinked
+   hosts fail with a clear bus error (`format_unlinked_host_error`). `resume
+   name@host --attach` runs the remote `resume` op over the bus first (using
+   `ResumeResponse.namespace`, falling back to `list` for older peers) and then
+   enters the same stream attach path in `AttachMode::Durable`.
+2. **Owner pre-check:** For default `AttachMode::Transient { force: false }` on
+   initial attach only, `agent` dials a short-lived `stream.sock` probe to
+   `termd/<ns>`, runs `HELLO` + `Op::List` via `probe_attach_stream` (zero
+   timers), closes the probe stream, and refuses with exit `4` plus owner and
+   `--force`/`--no-take` hint (`-q` drops the hint) before touching the tty.
+3. **Stream handoff:** `agent` opens a persistent `watch_links` stream on
+   `<bus_dir>/stream.sock` before dialing `{"op":"dial","host":H,"service":"termd/<ns>"}\n`,
+   reads the dial reply byte-by-byte up to `\n` (bounded at 8 KiB, zero
+   `BufReader` read-ahead so no post-`\n` bytes are consumed from the kernel
+   socket buffer), ensures `fd >= 3` (`F_DUPFD_CLOEXEC`), clears `FD_CLOEXEC`
+   only on that fd inside `Command::pre_exec` (resetting signal dispositions
+   and mask to defaults), spawns local `g3d --fd <N> ...` as a foreground child
+   sharing stdin/stdout/stderr and process group, and immediately drops the
+   parent's copy of the stream fd.
+4. **Signals & event-driven redial (exit `75`):** While `g3d` runs, a
+   single-threaded `poll([sig_rd, watch_sock], -1)` loop continuously drains
+   `watch_links` and forwards `SIGTERM`/`SIGHUP`/`SIGINT`/`SIGQUIT` to the
+   child. Any `g3d` exit code other than `75` is propagated directly (via
+   silent `ExitError`, suppressing duplicate `Error:` lines while recording the
+   command log and carrying exit-4 hints). On `g3d` exit `75` (`ERROR restart`
+   or stream EOF):
+   - When `watch_links` still reports `bus_up && host_up` (for example, a
+     remote `g3d-termd` upgrade whose listening socket stays open in `g3d-hold`'s
+     backlog), `agent` redials immediately, bounded structurally by
+     `MAX_IMMEDIATE_REDIALS` (3 consecutive immediate redials without a
+     `watch_links` transition; a 4th fails loud with exit `75`). Any
+     `watch_links` transition resets the counter.
+   - When the host link or local bus is down (or an immediate dial returns
+     `host_offline`, `not_ready`, `bus_down`, or local socket unavailable),
+     `agent` parks purely event-driven on `watch_links` (using `BusDirWatcher`
+     if local `stream.sock` closed during a bus restart) until `link up`
+     arrives (`Ctrl-C` exits cleanly). `timeout` and other refusals fail loud
+     immediately without auto-redial.
+   - Every redial passes `--if-vacant` for both `Transient` (including
+     `--force`) and `Durable` modes so a reconnect never steals ownership taken
+     meanwhile.
 
-Over ssh, the remote `resume --attach` is the person's own command on that
-host, not the `resume` op: that host's `--remote-ops` doesn't apply, and
-the `--skip-permissions` and `--trust-workspace` refusals are the caller's.
+`agent bus ssh <host> [<dest>]` (`crates/agent/src/cli/ssh.rs`, `bus/ssh.json`,
+`BusStatusOut.ssh`) stays as a per-host SSH destination lookup table for direct
+SSH access; it no longer drives `agent attach` or `agent resume --attach`.
 
 ### Status events and wait
 
@@ -3956,14 +3979,13 @@ treated like SSH:
   could forge events, which is why consumers confirm events with a status
   check. Run it on the machine you trust most.
 - Text from other hosts is sanitized before printing.
-- Attaching to another host's agent runs ssh, a separate trust path (the
-  person's ssh keys and `~/.ssh/config`), to run the binary that host
-  names in its `list` reply. The path must be absolute and of plain
-  characters (`validate_agent_binary`), and is shell-quoted, as the agent
-  name is; the destination can't start with `-`, and `--` ends ssh's
-  options. A host (or the hub, see below) that lies about its path can at
-  most make ssh run another existing program there, as the person, with
-  `attach <name>` as its arguments.
+- Remote attach (`attach name@host`, `resume name@host --attach`) runs over the
+  bus's pinned-mTLS byte stream (`stream.sock`, authorized by `stream` in
+  `--remote-ops` and `--non-agent-namespaces` with verified caller audit in
+  `command_log`); the caller validates `ns` (`validate_termd_name`, rejecting
+  `.`/`..`) and `session` (`validate_terminal_id`), verifies local bus dir
+  permissions (`0700`) and peer UID on `stream.sock`, and passes `--` before
+  any leading-hyphen session id.
 `crates/agent-bus/tests/natsbus/zpolicy.rs` and `public_ca.rs` test these on the
 routers the bus runs (`zconfig`), including a hostile trusted leaf whose router
 has no list of its own and a hub presenting a publicly signed certificate;
