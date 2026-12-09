@@ -973,7 +973,10 @@ fn serve_view(sock: UnixStream, w: Writer, source: Arc<dyn Source>, typing: Opti
         Err(e) => return write_error(&w, "bad_frame", &format!("HELLO: {e}")),
     }
     let welcome = g3d_wire::Welcome {
-        proto: g3d_wire::PROTO,
+        // The single-view relay speaks termd protocol 1.9; it does not serve
+        // 1.10's state_table or suspend, so it keeps saying 1.9 whatever
+        // g3d-wire's own PROTO is.
+        proto: [1, 9],
         daemon: format!("rmuxai-screen/{}", env!("CARGO_PKG_VERSION")),
         engine: "relay".into(),
         ns: None,
