@@ -102,27 +102,32 @@ fn test_agent_service_end_to_end_on_termd() {
     // by termd's holder) is out of the pane's ancestry, but on Linux under a
     // systemd user manager still in its terminal's cgroup: caller_in names
     // the agent from its cgroup alone (friction #88 review).
+    // Echo the PID only AFTER the subshell exits (and the parent shell waits
+    // for it), so the kernel has already reparented `sleep` before Capture
+    // can see `orphan-pid-<pid>`.
     svc.send(
         &ctx,
         "helper",
-        "( sleep 300 & echo orphan-pid-$! )",
+        "( sleep 300 & echo $! > p ); echo orphan-pid-$(cat p)",
         SendOptions::default(),
     )
     .unwrap_or_else(|e| panic!("Send: {e:#}"));
+    let parse_orphan_pid = |out: &str| -> Option<i32> {
+        out.lines().find_map(|l| {
+            l.strip_prefix("orphan-pid-")
+                .and_then(|p| p.trim().parse().ok())
+        })
+    };
     let screen = await_::until("orphan-pid in Capture", || {
         match svc.capture("helper", 50, false) {
             Ok(out) => {
-                let ok = out.lines().any(|l| l.starts_with("orphan-pid-"));
+                let ok = parse_orphan_pid(&out).is_some();
                 (out, ok)
             }
             Err(e) => (format!("{e:#}"), false),
         }
     });
-    let orphan: i32 = screen
-        .lines()
-        .find_map(|l| l.strip_prefix("orphan-pid-"))
-        .and_then(|p| p.trim().parse().ok())
-        .expect("the orphan's pid");
+    let orphan: i32 = parse_orphan_pid(&screen).expect("the orphan's pid");
     let in_term_leaf = agent_service::termd_cgroup_leaf(orphan).is_some();
     // As `agent` builds it: the process, and its parents only (the orphan's
     // reach termd's holder, never the pane).

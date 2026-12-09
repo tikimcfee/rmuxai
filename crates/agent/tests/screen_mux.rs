@@ -1971,8 +1971,120 @@ fn mux_stream0_probe_detects_half_open_proxy_link() {
             ..Default::default()
         },
     ));
+    struct CountNextHandler {
+        inner: Arc<agent_service::RpcHandler>,
+        next_entries: Arc<(Mutex<usize>, std::sync::Condvar)>,
+    }
+    impl agent_bus::Handler for CountNextHandler {
+        fn list(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::ListRequest,
+        ) -> anyhow::Result<agent_bus::ListResponse> {
+            self.inner.list(c, r)
+        }
+        fn status(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::StatusRequest,
+        ) -> anyhow::Result<agent_bus::StatusResponse> {
+            self.inner.status(c, r)
+        }
+        fn capture(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::CaptureRequest,
+        ) -> anyhow::Result<agent_bus::CaptureResponse> {
+            self.inner.capture(c, r)
+        }
+        fn send(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::SendRequest,
+        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+            self.inner.send(c, r)
+        }
+        fn respond(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::RespondRequest,
+        ) -> anyhow::Result<()> {
+            self.inner.respond(c, r)
+        }
+        fn deliver(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::RespondRequest,
+        ) -> anyhow::Result<agent_bus::DeliverResponse> {
+            self.inner.deliver(c, r)
+        }
+        fn keys(&self, c: &agent_bus::Context, r: agent_bus::KeysRequest) -> anyhow::Result<()> {
+            self.inner.keys(c, r)
+        }
+        fn spawn(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::SpawnRequest,
+        ) -> anyhow::Result<agent_bus::SpawnResponse> {
+            self.inner.spawn(c, r)
+        }
+        fn friction(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::FrictionRequest,
+        ) -> anyhow::Result<agent_bus::FrictionResponse> {
+            self.inner.friction(c, r)
+        }
+        fn logs(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::LogsRequest,
+        ) -> anyhow::Result<agent_bus::LogsResponse> {
+            self.inner.logs(c, r)
+        }
+        fn resume(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::ResumeRequest,
+        ) -> anyhow::Result<agent_bus::ResumeResponse> {
+            self.inner.resume(c, r)
+        }
+        fn screen_open(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<agent_bus::ScreenOpened> {
+            self.inner.screen_open(c, r)
+        }
+        fn screen_next(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<agent_bus::ScreenFrames> {
+            {
+                let (lock, cv) = &*self.next_entries;
+                let mut n = lock.lock().unwrap();
+                *n += 1;
+                cv.notify_all();
+            }
+            self.inner.screen_next(c, r)
+        }
+        fn screen_close(
+            &self,
+            c: &agent_bus::Context,
+            r: agent_bus::ScreenRequest,
+        ) -> anyhow::Result<()> {
+            self.inner.screen_close(c, r)
+        }
+    }
+
+    let next_entries = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
+    let wrapped_h = Arc::new(CountNextHandler {
+        inner: Arc::clone(&handler_h),
+        next_entries: Arc::clone(&next_entries),
+    });
     handler_h.watch_bus(conn_h.clone()).unwrap();
-    let _rpc_h = serve_rpc(&conn_h, "hub", Arc::clone(&handler_h) as _, ALL_OPS).unwrap();
+    let _rpc_h = serve_rpc(&conn_h, "hub", wrapped_h as _, ALL_OPS).unwrap();
     let _alive_h = conn_h.declare_alive(&subject_alive("hub")).unwrap();
     wait_alive(&mut v_sub, &subject_alive("hub"), false);
 
@@ -1982,6 +2094,27 @@ fn mux_stream0_probe_detects_half_open_proxy_link() {
     let mut c = MuxClient::connect(&sock);
     c.hello();
     let (h, _, _) = c.subscribe_live("hub/pr-wall/p1", "watch");
+
+    // Wait until `HandleActor::run_live` has issued its parked idle pull
+    // (`screen_next` #2 after initial REPAINT) so severing the proxy leaves
+    // the link genuinely quiescent until `op: "probe"` triggers transmit.
+    {
+        let (lock, cv) = &*next_entries;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut n = lock.lock().unwrap();
+        while *n < 2 {
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .expect("timed out waiting for idle screen_next #2");
+            let (g, res) = cv.wait_timeout(n, rem).unwrap();
+            n = g;
+            assert!(
+                !res.timed_out() || *n >= 2,
+                "timed out waiting for idle screen_next #2 (got {})",
+                *n
+            );
+        }
+    }
 
     // Simulate peer closed while asleep (half-open under a 1-hour Zenoh lease):
     // without `Conn::probe()` forcing transmit, viewer would wait 1 hour.
