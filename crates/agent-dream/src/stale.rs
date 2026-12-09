@@ -471,10 +471,14 @@ fn resolve_from(
             continue;
         }
         if !cmd.subs.is_empty() && w.contains('|') {
-            let alts: Vec<&str> = w.split('|').collect();
+            let mut alts: Vec<&str> = w.split('|').collect();
             if !alts.iter().all(|a| cmd.subs.contains(*a)) {
                 return Err(None);
             }
+            // Each distinct alternative names a distinct command, so the
+            // cap below bounds the work too.
+            alts.sort_unstable();
+            alts.dedup();
             for a in alts {
                 let next = sub_path(a).ok_or(None)?;
                 resolve_from(&words[i + 1..], next, true, cmds, out)?;
@@ -523,11 +527,12 @@ fn long_flags<'a>(words: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
 /// subcommand anywhere in the tree, other than `leaf` itself.
 fn names_another_command(span: &str, leaf: &str, cmds: &AgentCommands) -> bool {
     span.split('|').any(|w| {
-        w != leaf
+        !w.is_empty()
+            && w != leaf
             && cmds
                 .commands
                 .keys()
-                .any(|k| k.rsplit(' ').next() == Some(w))
+                .any(|k| !k.is_empty() && k.rsplit(' ').next() == Some(w))
     })
 }
 
@@ -556,8 +561,12 @@ fn stale_agent(line_spans: &[&str], cmds: &AgentCommands) -> Vec<(String, String
             continue;
         }
         match resolve_agent(&words, cmds) {
-            Err(Some(why)) => out.push(((*s).to_string(), why)),
-            Err(None) => {}
+            // A command it can't name still might own the line's loose flags.
+            Err(Some(why)) => {
+                out.push(((*s).to_string(), why));
+                other_commands += 1;
+            }
+            Err(None) => other_commands += 1,
             Ok(paths) => {
                 for path in paths {
                     let cmd = &cmds.commands[&path];
