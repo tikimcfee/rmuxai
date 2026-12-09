@@ -20,7 +20,6 @@ mod gone;
 mod handover;
 mod held;
 mod hook;
-mod input;
 mod instructions;
 mod message_lines;
 mod model;
@@ -55,9 +54,6 @@ pub use gone::*;
 pub use handover::*;
 pub use held::*;
 pub use hook::*;
-pub use input::{
-    input_items, input_limits, input_relay, input_sent, open_input, open_input_with_viewport,
-};
 pub use instructions::{
     ACT_AGENT_COMMANDS, AGENT_SAFE_COMMANDS, AssignedWorkBrief, BRIEF_DATA_CLOSE, BRIEF_DATA_OPEN,
     BriefContext, DREAM_READ_COMMANDS, MAX_BRIEF_ANSWER_CHARS, MAX_BRIEF_DECISIONS_PER_TASK,

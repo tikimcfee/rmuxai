@@ -2,7 +2,6 @@
 //! `0700` socket directory under the temp dir (falling back to `/var/tmp`).
 //! Ported from `tests/termd/client_test.go`.
 
-use agent_termd::screen::{Limits, Relay};
 use agent_termd::testing::{SharedGuard, TestClient, new_test_client, require};
 use agent_termd::{Client, DEFAULT_NAMESPACE, Options, attach_binary};
 use std::collections::HashMap;
@@ -63,30 +62,61 @@ fn await_screen(
     mut cond: impl FnMut(&str) -> bool,
 ) -> String {
     let deadline = Instant::now() + WAIT;
-    let relay = Relay::new(Limits {
-        poll: WAIT,
-        ..Limits::default()
-    });
-    let stream = relay
-        .open(c.namespace(), session, 0)
-        .unwrap_or_else(|e| panic!("subscribing to {session} for {desc}: {e:#}"))
-        .stream;
+    let mut conn = g3d::Client::connect(&agent_termd::socket_path(c.namespace()), "await-screen")
+        .unwrap_or_else(|e| panic!("connecting to {} for {desc}: {e:#}", c.namespace()));
+    conn.set_read_timeout(Some(WAIT)).unwrap();
+    let sub: g3d_wire::SubscribeReply = conn
+        .request(g3d_wire::Op::Subscribe(g3d_wire::Subscribe {
+            id: session.to_owned(),
+            mode: g3d_wire::Mode::Raw,
+            role: g3d_wire::Role::Watch,
+            history_rows: None,
+            flow: Some(g3d_wire::Flow::Lossy),
+            cols: None,
+            rows: None,
+            if_vacant: None,
+            transient: None,
+            lease: None,
+            viewport: None,
+            state_events: None,
+            suspended: None,
+            last_created_at: None,
+        }))
+        .unwrap_or_else(|e| panic!("subscribing to {session} for {desc}: {e:#}"));
+    let _ = conn.take_backlog();
     loop {
         let screen = c
             .capture(session, lines)
             .unwrap_or_else(|e| format!("capture error: {e:#}"));
         if cond(&screen) {
-            relay.close(&stream);
             return screen;
         }
-        if Instant::now() >= deadline {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
             panic!("timed out waiting for {desc}; last screen:\n{screen}");
         }
-        let pulled = relay
-            .next(&stream, 0, &|| Instant::now() >= deadline)
-            .unwrap_or_else(|e| panic!("screen of {session} waiting for {desc}: {e:#}"));
-        if pulled.closed {
-            panic!("{session} closed waiting for {desc}; last screen:\n{screen}");
+        conn.set_read_timeout(Some(rem)).unwrap();
+        match conn.read_frame() {
+            Ok(f) => {
+                if f.stream == sub.handle
+                    && f.ty == g3d_wire::frame::ty::EVENT
+                    && serde_json::from_slice::<serde_json::Value>(&f.payload)
+                        .ok()
+                        .and_then(|v| v.get("ev").and_then(|e| e.as_str()).map(str::to_owned))
+                        .as_deref()
+                        == Some("closed")
+                {
+                    panic!("{session} closed waiting for {desc}; last screen:\n{screen}");
+                }
+            }
+            Err(g3d::ClientError::Io(e))
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(e) => panic!("screen of {session} waiting for {desc}: {e:#}"),
         }
     }
 }

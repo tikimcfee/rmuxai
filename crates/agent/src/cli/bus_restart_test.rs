@@ -329,9 +329,8 @@ impl BusHost {
         let share = base_ctx.share().unwrap();
         let restart_ctrl =
             RestartController::new(host.to_string(), conn.clone(), share, stderr_log());
-        let handler = Arc::new(
-            bus_handler_with_restart(&base_ctx, true, Some(Arc::clone(&restart_ctrl))).unwrap(),
-        );
+        let handler =
+            Arc::new(bus_handler_with_restart(&base_ctx, Some(Arc::clone(&restart_ctrl))).unwrap());
         let rpc = serve_rpc(&conn, host, handler, ALL_OPS).unwrap();
 
         Some(Self {
@@ -977,7 +976,7 @@ fn remote_revive_preserves_launch_spec_vouched_sender_host_and_refuses_skip_perm
         Arc::clone(&leaf_svc),
         "",
     );
-    let leaf_handler = Arc::new(bus_handler_with_restart(&leaf_ctx, true, None).unwrap());
+    let leaf_handler = Arc::new(bus_handler_with_restart(&leaf_ctx, None).unwrap());
     let leaf_rpc = serve_rpc(&leaf_conn, "leaf", leaf_handler, ALL_OPS).unwrap();
 
     // Create an ended agy agent on `leaf` with saved _launch_spec + handoff doc.

@@ -4,10 +4,8 @@
 pub mod chord;
 pub mod client;
 pub mod follow;
-pub mod input;
 pub mod ops;
 pub mod paths;
-pub mod screen;
 pub mod stage;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
@@ -39,7 +37,6 @@ pub use paths::{
 pub use typing::{Refusal, for_namespace, type_into};
 pub use wire::{
     MAX_CLIENT_BYTES, NotRunningError, UnsafeSocketError, WireError, check_socket_dir, daemon_env,
-    dial_raw_socket, format_client, is_not_running, is_unsafe_socket, is_wire_code,
-    read_owned_regular_file, sanitize_client, stop_socket, verify_peer_creds,
-    verify_peer_creds_for_uid,
+    dial_raw_socket, is_not_running, is_unsafe_socket, is_wire_code, read_owned_regular_file,
+    sanitize_client, stop_socket, verify_peer_creds, verify_peer_creds_for_uid,
 };

@@ -1729,3 +1729,132 @@ fn bus_session_env_and_respawn_overlay_configured_vars() {
     let passed = ops.respawn_env.lock().unwrap().clone().unwrap();
     assert_eq!(passed, got);
 }
+
+// `serve_bus` (`agent bus run`) removes leftover unlocked `bus/mux.lock` and
+// stale `bus/mux.sock` once on startup, and leaves both alone with a stderr
+// notice when another process holds an exclusive flock on `mux.lock`.
+#[test]
+fn serve_bus_cleans_up_unlocked_retired_mux_files_and_respects_held_lock() {
+    use std::os::unix::net::UnixListener;
+    use std::sync::Mutex;
+
+    use super::super::bus_dir_watch::{LockAttempt, open_lock_file, try_flock_nonblocking};
+
+    let Some(busd) = busd_binary() else {
+        eprintln!(
+            "skipping: no agent-busd binary (run `cargo build -p agent-busd` or `make test`)"
+        );
+        return;
+    };
+
+    struct ReadyNotifyWriter(Option<std::sync::mpsc::SyncSender<()>>);
+    impl std::io::Write for ReadyNotifyWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if !buf.is_empty()
+                && let Some(tx) = self.0.take()
+            {
+                let _ = tx.try_send(());
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let env = TestEnv::new();
+    let cfg = env.ctx.cfg().clone();
+    agent_bus::init_identity(cfg.bus_dir(), "local").unwrap();
+    let bus_dir = std::path::PathBuf::from(cfg.bus_dir());
+    let lock_path = bus_dir.join("mux.lock");
+    let sock_path = bus_dir.join("mux.sock");
+    let args = BusRunArgs {
+        listen: String::new(),
+        remote_ops: vec!["list".into(), "status".into(), "stream".into()],
+        task_store: String::new(),
+        non_agent_namespaces: String::new(),
+        saved: false,
+        args: Vec::new(),
+    };
+
+    let run_once = || -> String {
+        let err_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let mut serve_ctx = Ctx::new(
+            Box::new(ReadyNotifyWriter(Some(ready_tx))),
+            Box::new(SharedBuf(Arc::clone(&err_buf))),
+        );
+        serve_ctx.base_cfg = Some(cfg.clone());
+        serve_ctx.set_cfg(cfg.clone());
+        serve_ctx.set_termd(Arc::new(NoTerm));
+        serve_ctx.set_caller_chain(|| Ok(Vec::new()));
+
+        let stop = BusStop::new().unwrap();
+        std::thread::scope(|s| {
+            let stop_ref = &stop;
+            let args_ref = &args;
+            let busd_clone = busd.clone();
+            let run = s.spawn(move || serve_bus(&serve_ctx, args_ref, Some(busd_clone), stop_ref));
+            let _stop_on_panic = StopOnDrop(&stop);
+            ready_rx
+                .recv_timeout(BUS_START_TIMEOUT)
+                .expect("serve_bus exited or timed out before coming up");
+            stop.stop();
+            run.join().unwrap().expect("serve_bus");
+        });
+        String::from_utf8(err_buf.lock().unwrap().clone()).unwrap()
+    };
+
+    // 1. Held mux.lock + stale mux.sock: serve_bus leaves both alone and says so.
+    let holder = match try_flock_nonblocking(open_lock_file(&lock_path).unwrap()).unwrap() {
+        LockAttempt::Acquired(f) => f,
+        LockAttempt::Contended(_) => panic!("fresh mux.lock should not be contended"),
+    };
+    let stale_ln = UnixListener::bind(&sock_path).unwrap();
+    drop(stale_ln);
+
+    let err_held = run_once();
+    assert!(lock_path.exists(), "held mux.lock must stay in place");
+    assert!(
+        sock_path.exists(),
+        "mux.sock must stay in place while mux.lock is held"
+    );
+    assert!(
+        err_held.contains("mux.lock") && err_held.contains("held"),
+        "expected held-lock stderr notice: {err_held}"
+    );
+
+    // 2. After the lock is released, serve_bus removes both files once.
+    drop(holder);
+    let err_removed = run_once();
+    assert!(
+        !lock_path.exists(),
+        "unlocked mux.lock must be removed on serve_bus"
+    );
+    assert!(
+        !sock_path.exists(),
+        "stale mux.sock must be removed on serve_bus"
+    );
+    assert!(
+        err_removed.contains("mux.lock") && err_removed.contains("mux.sock"),
+        "expected removal stderr notice: {err_removed}"
+    );
+
+    // 3. Subsequent serve_bus start has no retired mux files and emits no notice.
+    let err_clean = run_once();
+    assert!(
+        !err_clean.contains("mux.lock") && !err_clean.contains("mux.sock"),
+        "unexpected mux notice after cleanup: {err_clean}"
+    );
+    assert!(!lock_path.exists() && !sock_path.exists());
+}

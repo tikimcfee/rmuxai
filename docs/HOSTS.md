@@ -250,7 +250,7 @@ links to one hub, so only one trusted bundle may carry a `url`. Every
 call names its caller's host, and the access lists let a host call only as
 itself, so the serving host knows which host asked: the host in `[from
 name@host]`, `spawned_by`, a staged terminal's `RMUXAI_STAGED_BY`, the
-command log's `input` rows and the index's query log is that verified
+command log's `stream` rows and the index's query log is that verified
 host (a host reached through the hub is as verified as the hub); the
 agent name is what the caller says. Only verified calls are served
 (historical store or log entries from earlier releases can still carry

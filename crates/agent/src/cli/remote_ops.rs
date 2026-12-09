@@ -18,32 +18,15 @@ use super::root::{Ctx, CtxShare, SharedBuf};
 /// and resume, whose logic lives here in the CLI (Go: busHandler). Each
 /// request gets a Ctx of its own over ctx's store, termd and service.
 pub fn bus_handler(ctx: &Ctx) -> anyhow::Result<RpcHandler> {
-    bus_handler_with_opts(ctx, Arc::clone(ctx.service()?), None, None, None)
+    bus_handler_with_opts(ctx, Arc::clone(ctx.service()?), None, None)
 }
 
-/// [`bus_handler`] with an explicit `--non-agent-namespaces` setting (`true`:
-/// serve non-agent termd namespaces over `screen`/`input`; `false`: agents only)
-/// and an optional host-local [`RestartController`] for `OP_RESTART`.
-pub fn bus_handler_with_non_agent_ns(
-    ctx: &Ctx,
-    non_agent_namespaces: bool,
-) -> anyhow::Result<RpcHandler> {
-    bus_handler_with_opts(
-        ctx,
-        Arc::clone(ctx.service()?),
-        Some(non_agent_namespaces),
-        None,
-        None,
-    )
-}
-
-/// [`bus_handler_with_non_agent_ns`] wired with a host-local [`RestartController`].
+/// [`bus_handler`] wired with a host-local [`RestartController`] for `OP_RESTART`.
 pub fn bus_handler_with_restart(
     ctx: &Ctx,
-    non_agent_namespaces: bool,
     restart: Option<Arc<RestartController>>,
 ) -> anyhow::Result<RpcHandler> {
-    bus_handler_with_restart_and_version(ctx, non_agent_namespaces, restart, None)
+    bus_handler_with_restart_and_version(ctx, restart, None)
 }
 
 /// [`bus_handler_with_restart`] wired with this bus's monotonic
@@ -51,29 +34,21 @@ pub fn bus_handler_with_restart(
 /// `(bus_instance, host_ver)` captured before reading SQLite.
 pub fn bus_handler_with_restart_and_version(
     ctx: &Ctx,
-    non_agent_namespaces: bool,
     restart: Option<Arc<RestartController>>,
     host_ver: Option<Arc<agent_bus::HostVersionState>>,
 ) -> anyhow::Result<RpcHandler> {
-    bus_handler_with_opts(
-        ctx,
-        Arc::clone(ctx.service()?),
-        Some(non_agent_namespaces),
-        restart,
-        host_ver,
-    )
+    bus_handler_with_opts(ctx, Arc::clone(ctx.service()?), restart, host_ver)
 }
 
 /// bus_handler serving svc's ops (tests: a service with a config of its
 /// own); logs and resume still run on ctx's.
 pub fn bus_handler_with(ctx: &Ctx, svc: Arc<AgentService>) -> anyhow::Result<RpcHandler> {
-    bus_handler_with_opts(ctx, svc, None, None, None)
+    bus_handler_with_opts(ctx, svc, None, None)
 }
 
 fn bus_handler_with_opts(
     ctx: &Ctx,
     svc: Arc<AgentService>,
-    non_agent_namespaces: Option<bool>,
     restart_ctrl: Option<Arc<RestartController>>,
     host_ver: Option<Arc<agent_bus::HostVersionState>>,
 ) -> anyhow::Result<RpcHandler> {
@@ -146,7 +121,6 @@ fn bus_handler_with_opts(
                     )
                 },
             )),
-            non_agent_namespaces,
         },
     ))
 }

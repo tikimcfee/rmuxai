@@ -34,18 +34,6 @@ pub fn sanitize_client(s: &str) -> String {
     out
 }
 
-/// Formats `<prefix>/<detail>` (or `<prefix>` when `detail` is empty after
-/// sanitization) for `HELLO.client`, clamped to [`MAX_CLIENT_BYTES`].
-pub fn format_client(prefix: &str, detail: &str) -> String {
-    let p = sanitize_client(prefix);
-    let d = sanitize_client(detail);
-    if d.is_empty() {
-        p
-    } else {
-        sanitize_client(&format!("{p}/{d}"))
-    }
-}
-
 fn client_or_default(client: &str) -> String {
     let clean = sanitize_client(client);
     if clean.is_empty() {
@@ -588,14 +576,6 @@ pub(crate) fn dial_namespace(ns: &str) -> Result<g3d::Client> {
     dial_namespace_as(ns, false, CLIENT_NAME)
 }
 
-/// dial_namespace, but with `any` it dials the reserved namespaces too
-/// (`"default"`, `"wall"`): only for typing into their terminals
-/// ([`crate::Client::for_input`]).
-#[allow(dead_code)]
-pub(crate) fn dial_namespace_for(ns: &str, any: bool) -> Result<g3d::Client> {
-    dial_namespace_as(ns, any, CLIENT_NAME)
-}
-
 /// Dials `ns` with an explicit `HELLO.client` name.
 pub(crate) fn dial_namespace_as(ns: &str, any: bool, client_name: &str) -> Result<g3d::Client> {
     check_test_server()?;
@@ -638,7 +618,7 @@ pub(crate) fn with_read_conn<T>(
     with_read_conn_as(ns, false, CLIENT_NAME, f)
 }
 
-/// with_read_conn, dialing as [`dial_namespace_for`] does.
+/// with_read_conn, dialing as [`dial_namespace_as`] does.
 #[allow(dead_code)]
 pub(crate) fn with_read_conn_for<T>(
     ns: &str,

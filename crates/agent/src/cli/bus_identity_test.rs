@@ -1521,3 +1521,221 @@ fn migration_preserves_file_mode_unknown_fields_and_readonly_files() {
         "untrust --no-restart must not emit a retired-op notice"
     );
 }
+
+// Leftover `bus/mux.lock` (and stale `bus/mux.sock`) are removed once iff no
+// process holds an exclusive flock on `mux.lock`. A held lock leaves both
+// files untouched and says so; a live listener on an orphaned `mux.sock`, an
+// unreadable lock file, or symlinks are also left untouched with a notice.
+#[test]
+fn retired_mux_files_cleanup_respects_flock_socket_state_and_runs_once() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::net::UnixListener;
+
+    use crate::cli::bus_dir_watch::{LockAttempt, open_lock_file, try_flock_nonblocking};
+
+    let b = BusEnv::new(TestEnv::new());
+    let bus_dir = std::path::PathBuf::from(b.ctx().cfg().bus_dir());
+    let lock_path = bus_dir.join("mux.lock");
+    let sock_path = bus_dir.join("mux.sock");
+
+    // 1. Unlocked leftover mux.lock + stale mux.sock: removed on first call
+    //    with one stderr notice naming both; second call is a silent no-op.
+    std::fs::write(&lock_path, b"").unwrap();
+    let stale_ln = UnixListener::bind(&sock_path).unwrap();
+    drop(stale_ln);
+    assert!(lock_path.exists() && sock_path.exists());
+
+    b.env.take_err();
+    cleanup_retired_mux_files(b.ctx());
+    assert!(!lock_path.exists(), "unlocked mux.lock must be removed");
+    assert!(!sock_path.exists(), "stale mux.sock must be removed");
+    let err1 = b.env.take_err();
+    assert_eq!(err1.lines().count(), 1, "{err1}");
+    assert!(
+        err1.contains("mux.lock") && err1.contains("mux.sock"),
+        "expected notice naming both removed files: {err1}"
+    );
+
+    cleanup_retired_mux_files(b.ctx());
+    assert!(
+        b.env.take_err().is_empty(),
+        "second cleanup call must be a silent no-op"
+    );
+    assert!(!lock_path.exists() && !sock_path.exists());
+
+    // 2. Read-only (0o400) unlocked mux.lock alone: removed cleanly.
+    std::fs::write(&lock_path, b"").unwrap();
+    std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o400)).unwrap();
+    b.env.take_err();
+    cleanup_retired_mux_files(b.ctx());
+    assert!(
+        !lock_path.exists(),
+        "read-only unlocked mux.lock must be removed"
+    );
+    let err2 = b.env.take_err();
+    assert_eq!(err2.lines().count(), 1, "{err2}");
+    assert!(
+        err2.contains("mux.lock") && !err2.contains("mux.sock"),
+        "{err2}"
+    );
+
+    // 3. Unreadable (0o000) mux.lock: left untouched with a notice (skipped as root).
+    // SAFETY: `geteuid` has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        std::fs::write(&lock_path, b"").unwrap();
+        std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        b.env.take_err();
+        cleanup_retired_mux_files(b.ctx());
+        assert!(lock_path.exists(), "unreadable mux.lock must stay in place");
+        let err_unreadable = b.env.take_err();
+        assert_eq!(err_unreadable.lines().count(), 1, "{err_unreadable}");
+        assert!(
+            err_unreadable.contains("mux.lock") && err_unreadable.contains("open failed"),
+            "{err_unreadable}"
+        );
+        std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::remove_file(&lock_path).unwrap();
+    }
+
+    // 4. Held mux.lock + stale mux.sock: both left untouched with a stderr
+    //    notice explaining why; once released, both are removed cleanly.
+    let holder = match try_flock_nonblocking(open_lock_file(&lock_path).unwrap()).unwrap() {
+        LockAttempt::Acquired(f) => f,
+        LockAttempt::Contended(_) => panic!("fresh mux.lock should not be contended"),
+    };
+    let stale_ln2 = UnixListener::bind(&sock_path).unwrap();
+    drop(stale_ln2);
+
+    b.env.take_err();
+    cleanup_retired_mux_files(b.ctx());
+    assert!(lock_path.exists(), "held mux.lock must stay in place");
+    assert!(
+        sock_path.exists(),
+        "mux.sock must stay in place while mux.lock is held"
+    );
+    let held_err = b.env.take_err();
+    assert_eq!(held_err.lines().count(), 1, "{held_err}");
+    assert!(
+        held_err.contains("mux.lock") && held_err.contains("held"),
+        "expected held-lock notice: {held_err}"
+    );
+
+    drop(holder);
+    cleanup_retired_mux_files(b.ctx());
+    assert!(!lock_path.exists(), "released mux.lock must be removed");
+    assert!(!sock_path.exists(), "stale mux.sock must be removed");
+    let rel_err = b.env.take_err();
+    assert_eq!(rel_err.lines().count(), 1, "{rel_err}");
+    assert!(
+        rel_err.contains("mux.lock") && rel_err.contains("mux.sock"),
+        "{rel_err}"
+    );
+
+    // 5. Orphaned mux.sock (no mux.lock): a live listener is left alone with
+    //    a notice; once the listener stops, the stale socket is removed.
+    let live_ln = UnixListener::bind(&sock_path).unwrap();
+    b.env.take_err();
+    cleanup_retired_mux_files(b.ctx());
+    assert!(sock_path.exists(), "live mux.sock must not be removed");
+    let live_err = b.env.take_err();
+    assert_eq!(live_err.lines().count(), 1, "{live_err}");
+    assert!(
+        live_err.contains("mux.sock") && live_err.contains("listening"),
+        "{live_err}"
+    );
+
+    drop(live_ln);
+    cleanup_retired_mux_files(b.ctx());
+    assert!(
+        !sock_path.exists(),
+        "stale orphaned mux.sock must be removed"
+    );
+    let stale_err = b.env.take_err();
+    assert_eq!(stale_err.lines().count(), 1, "{stale_err}");
+    assert!(
+        stale_err.contains("mux.sock") && !stale_err.contains("mux.lock"),
+        "{stale_err}"
+    );
+
+    // 6. Symlink mux.lock pointing at another file: neither link nor target is removed.
+    let target = bus_dir.join("keep-me.txt");
+    std::fs::write(&target, b"keep").unwrap();
+    symlink(&target, &lock_path).unwrap();
+    b.env.take_err();
+    cleanup_retired_mux_files(b.ctx());
+    assert!(
+        std::fs::symlink_metadata(&lock_path).is_ok(),
+        "symlink mux.lock must not be unlinked"
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+    let sym_lock_err = b.env.take_err();
+    assert_eq!(sym_lock_err.lines().count(), 1, "{sym_lock_err}");
+    assert!(sym_lock_err.contains("mux.lock"), "{sym_lock_err}");
+    std::fs::remove_file(&lock_path).unwrap();
+
+    // 7. Symlink mux.sock pointing at another file: neither link nor target is removed.
+    symlink(&target, &sock_path).unwrap();
+    b.env.take_err();
+    cleanup_retired_mux_files(b.ctx());
+    assert!(
+        std::fs::symlink_metadata(&sock_path).is_ok(),
+        "symlink mux.sock must not be unlinked"
+    );
+    assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+    let sym_sock_err = b.env.take_err();
+    assert_eq!(sym_sock_err.lines().count(), 1, "{sym_sock_err}");
+    assert!(
+        sym_sock_err.contains("mux.sock") && sym_sock_err.contains("not a Unix socket"),
+        "{sym_sock_err}"
+    );
+    std::fs::remove_file(&sock_path).unwrap();
+}
+
+// `bus_start` runs `cleanup_retired_mux_files` once before starting the bus.
+#[test]
+fn bus_start_cleans_up_retired_mux_files_once() {
+    use std::os::unix::net::UnixListener;
+
+    use crate::cli::bus::bus_start;
+
+    let mut b = BusEnv::new(TestEnv::new());
+    let Some(()) = b.running_bus(BusInfo {
+        host: "local".into(),
+        client_url: "unixsock-stream/bus.sock".into(),
+        remote_ops: vec!["list".into(), "stream".into()],
+        ..Default::default()
+    }) else {
+        return;
+    };
+    let bus_dir = std::path::PathBuf::from(b.ctx().cfg().bus_dir());
+    let lock_path = bus_dir.join("mux.lock");
+    let sock_path = bus_dir.join("mux.sock");
+    std::fs::write(&lock_path, b"").unwrap();
+    let stale_ln = UnixListener::bind(&sock_path).unwrap();
+    drop(stale_ln);
+
+    let start_args = BusStartArgs {
+        listen: String::new(),
+        remote_ops: vec!["list".into(), "stream".into()],
+        task_store: String::new(),
+        non_agent_namespaces: String::new(),
+        args: Vec::new(),
+    };
+    b.env.take_err();
+    bus_start(b.ctx(), &start_args, &|_| false, &|_, _| Ok(())).unwrap();
+    assert!(
+        !lock_path.exists(),
+        "bus_start must remove leftover mux.lock"
+    );
+    assert!(!sock_path.exists(), "bus_start must remove stale mux.sock");
+    let start_err = b.env.take_err();
+    assert_eq!(start_err.lines().count(), 1, "{start_err}");
+    assert!(
+        start_err.contains("mux.lock") && start_err.contains("mux.sock"),
+        "{start_err}"
+    );
+
+    // Second start with no leftover files emits no mux notice.
+    bus_start(b.ctx(), &start_args, &|_| false, &|_, _| Ok(())).unwrap();
+    assert!(b.env.take_err().is_empty());
+}

@@ -22,8 +22,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use super::bus_identity::{
     BusSettings, RETIRED_REMOTE_OPS, check_bus_settings, clean_parsed_remote_ops,
-    load_bus_settings, parse_non_agent_namespaces_value, parse_task_store_value, save_bus_settings,
-    warn_practice_store_missing_op, warn_task_store_missing_op,
+    cleanup_retired_mux_files, load_bus_settings, parse_non_agent_namespaces_value,
+    parse_task_store_value, save_bus_settings, warn_practice_store_missing_op,
+    warn_task_store_missing_op,
 };
 use super::command::{ArgRule, Def, Doc};
 use super::remote::trusted_hosts;
@@ -820,6 +821,7 @@ pub fn serve_bus(
         remote_ops: Some(args.remote_ops.clone()),
         busd_path: busd.clone(),
     })?);
+    cleanup_retired_mux_files(ctx);
 
     let nc = ctx
         .bus_connect()
@@ -856,20 +858,15 @@ pub fn serve_bus(
     );
     let handler = Arc::new(super::remote_ops::bus_handler_with_restart_and_version(
         ctx,
-        serve_non_agent_namespaces,
         Some(Arc::clone(&restart_ctrl)),
         Some(Arc::clone(&host_ver)),
     )?);
-    if let Err(e) = handler.watch_bus(nc.clone()) {
-        eprintln!(
-            "agent bus: viewer liveliness watcher not started (watched streams will use idle reaping): {e:#}"
-        );
-    }
     let served_ops: Vec<&str> = agent_bus::ALL_OPS
         .iter()
         .copied()
         .filter(|&op| {
-            (op != agent_bus::OP_TASKS || serve_tasks)
+            !RETIRED_REMOTE_OPS.contains(&op)
+                && (op != agent_bus::OP_TASKS || serve_tasks)
                 && (op != agent_bus::OP_PRACTICE || serve_practice)
         })
         .collect();
@@ -1175,7 +1172,6 @@ pub fn serve_bus(
     let _ = client_focus_sub.unsubscribe();
     rpc.stop();
     version_funnel.stop();
-    handler.stop();
     nc.close();
     d.shutdown();
     if let Some(e) = died {
@@ -1309,6 +1305,7 @@ pub fn bus_start(
         }
         let host = ctx.cfg().host.clone();
         bus_run_command(ctx, &host, &s)?;
+        cleanup_retired_mux_files(ctx);
         super::bus_service::start(ctx, &unit, &host, &s)?;
         ctx.write_out(&format!(
             "Bus started under systemd unit {unit} ({s}{from})\n"
@@ -1317,6 +1314,7 @@ pub fn bus_start(
         warn_practice_store_missing_op(ctx, &s);
         return bus_status(ctx, false);
     }
+    cleanup_retired_mux_files(ctx);
     start_session(ctx, &s)?;
     if let Err(e) = save_bus_settings(ctx, &s) {
         return Err(e.context(format!(

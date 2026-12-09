@@ -125,7 +125,7 @@ fn test_audited_write_paths_bump_host_ver_and_invalidate_manage_cache() {
 
     let host_ver = Arc::new(HostVersionState::new());
     let handler = Arc::new(
-        bus_handler_with_restart_and_version(&env.ctx, true, None, Some(Arc::clone(&host_ver)))
+        bus_handler_with_restart_and_version(&env.ctx, None, Some(Arc::clone(&host_ver)))
             .expect("bus handler"),
     );
     let rpc = serve_rpc(&bus.conn, "local", handler, &[OP_FLEET, OP_MANAGE]).unwrap();
@@ -1012,7 +1012,7 @@ fn test_op_fleet_and_op_manage_golden_wire_shapes_with_version_stamp() {
         host_ver.bump();
     }
     let handler = Arc::new(
-        bus_handler_with_restart_and_version(&env.ctx, true, None, Some(Arc::clone(&host_ver)))
+        bus_handler_with_restart_and_version(&env.ctx, None, Some(Arc::clone(&host_ver)))
             .expect("bus handler"),
     );
     let rpc = serve_rpc(&bus.conn, "local", handler, &[OP_FLEET, OP_MANAGE]).unwrap();

@@ -35,6 +35,5 @@ libc.workspace = true
 
 [dev-dependencies]
 agent-termd = { workspace = true, features = ["testing"] }
-g3d.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true

@@ -2179,7 +2179,7 @@ callbacks) on threads of its own, never Zenoh's.
 Each `agent bus run` process owns one `agent_bus::HostVersionState`
 (`crates/agent-bus/src/version.rs`): a random UUID v4 `bus_instance` chosen at
 startup and a monotonic `host_ver` starting at `1`. Before calling
-`handler.watch_bus`, `agent_bus::serve_rpc`, or declaring `rmux/<host>/alive`,
+`agent_bus::serve_rpc` or declaring `rmux/<host>/alive`,
 `serve_bus` starts one `HostVersionFunnel` subscribing on a single FIFO Zenoh
 subscription to all seven own-host event keys
 (`rmux/<host>/{agent/*/status, agent/*/lifecycle, focus, focus/*, message,
@@ -2496,10 +2496,7 @@ link, as they bind an event's host (a peer may only put under `rmux/<its host>/.
   the caller's host (else refused). A resolve follows links, so a host resolves a third host's
   entry for one linked to it (`#2@h2` because `#1@h1` is resolved), and the serving host
   closes only an entry its own links tie to that one.
-- A `screen` stream's and an `input` session's id is no bearer token: the handler records the
-  host that opened it (`RpcHandler`'s `openers`) and refuses `next`, `close`, `send`,
-  `take`, `resize` and `release` from any other.
-- `keys`, `input` `send` and a spawn's task carry text the bus can't vet: a `[from ...]` typed
+- `keys` and a spawn's task carry text the bus can't vet: a `[from ...]` typed
   through them is just text.
 
 The NATS bus couldn't refuse "events claiming to be me" on a leaf without silencing its own;
@@ -2507,9 +2504,10 @@ Zenoh's flows are one-way. `crates/agent-bus/tests/natsbus/zpolicy.rs` runs the 
 against a trusted leaf whose router has no list of its own. A control test shows the same
 forgeries crossing when the hub's list is off too.
 
-The bus serves local clients every op (`ALL_OPS`). Peers get `--remote-ops`, default
-`DEFAULT_REMOTE_OPS`, which is `ALL_OPS` too:
-`list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state,screen,input,index,tasks,practice,cleanup,revive,restart,stream`.
+The bus serves local clients every active op (`ALL_OPS` excluding the retired `screen` and
+`input` ops, for which `agent bus run` registers no queryables). Peers get `--remote-ops`,
+defaulting to the active ops:
+`list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream`.
 A shorter `--remote-ops` narrows what peers may call, and the access list enforces it.
 A list saved in `bus/settings.json` by an earlier `agent` stays as saved: `agent bus start`
 saves the whole list it ran with, so a new op (`state`, say) reaches peers only once that
@@ -2532,15 +2530,7 @@ host's bus restarts with it (`agent bus restart --remote-ops <its list>,state`),
   `keys`, and the error says what to run there) and `error` for its `--json` output. A host
   from before `terminal` refuses such a request as one for an agent with no name. Serving
   `keys` lets every linked peer type into a person's own shells too.
-- `logs`, `fleet`, `state` and `screen` only read, like `capture` and `list`. `screen`
-  opens either an agent (`agent`) or a generic `<ns>/<terminal>` (`ns` + `terminal`), lists
-  terminals in one namespace or `"*"` (`list`), and adjusts per-stream scrollback (`view`);
-  it holds a termd connection per stream on the serving host, at most 48. Watched streams
-  carrying a caller `viewer` token are reaped immediately when `rmux/<caller>/view/<id>` or
-  `rmux/<caller>/alive` drops; legacy callers without `viewer` still reap after 60s with no
-  pull ([Live screen](#live-screen-screen)). Non-agent namespaces (`rs-wall`, `default`,
-  etc.) are served by default and can be turned off per host with
-  `--non-agent-namespaces off` (`agents` is always served).
+- `logs`, `fleet` and `state` only read, like `capture` and `list`.
 - `index` only reads: a search of the host's index (docs/INDEX-V2.md, "Across hosts"),
   or a show, tree or related of one of its ids (by id or old id, never a path), answered
   by its warm search process or cold in the bus's own, from at most
@@ -2551,25 +2541,15 @@ host's bus restarts with it (`agent bus restart --remote-ops <its list>,state`),
   liveliness token `rmux/<host>/serves/index` while its bus runs with `index` in
   `--remote-ops`; `agent index search` on a host with no index asks the holders
   (`Conn::alive_now`).
-- `input` types into an agent's terminal (`agent`) or a generic `<ns>/<terminal>` (`ns` +
-  `terminal`, subject to `--non-agent-namespaces on|off`) and may take it (become its owner)
-  to resize it: a viewer's keyboard, as `keys` is a script's. It holds a termd connection per
-  session (`attach`, input only), at most 48, closed immediately when a watched caller's
-  `rmux/<caller>/view/<id>` or `rmux/<caller>/alive` drops (or after 60s unused for legacy
-  callers without `viewer`), putting back the size a take changed ([Typing](#typing-input)). It changes the terminal,
-  but nothing a `manage` view shows, so it keeps the cached `manage` replies
-  (`CACHE_KEEPING_OPS`, with the reading ops): else every keystroke and keepalive would
-  cost the next view a recount. Each session's open and close goes in the host's command log
-  (recording the agent name or `<ns>/<terminal>`), with who asked (`from`: the name as the
-  asker says it, the host the verified caller's); what was typed never does.
 - `template` is safe to serve by default: a host with no `templates.json` starts nothing,
   and any start uses only the receiving host's own template parameters.
 - `stream` opens generic, credit-windowed bidirectional byte streams across the bus
   (`rmux/<target>/stream/open/<caller>` and `rmux/<target>/s/<caller>/<id>/{c2s,s2c}`),
   leaving protocol parsing to the endpoints ([Generic bus byte stream](#generic-bus-byte-stream-streamsock)).
   On the target side, `agent bus run` exposes only the static `termd/<ns>` allowlist
-  (subject to `--non-agent-namespaces on|off`) and logs every stream open and close to
-  `command_log`.
+  (non-agent namespaces like `rs-wall` and `default` are served by default and can be
+  turned off per host with `--non-agent-namespaces off`; `agents` is always served) and
+  logs every stream open and close to `command_log`.
 - `friction` is on by default: what it lets a peer do (read entries, link them, resolve a
   linked one) is far less than `send` already does.
 
@@ -2577,20 +2557,16 @@ host's bus restarts with it (`agent bus restart --remote-ops <its list>,state`),
 
 `crates/agent-bus/src/rpc.rs` (`serve_rpc`) serves each op on its subject,
 at most 32 requests in flight across ops (more get an immediate `"busy: 32
-requests already in flight"` reply; `screen` has a budget of its own,
-`MAX_SCREEN_IN_FLIGHT` = 64, so long polls never starve other ops, and so has `input`,
-`MAX_INPUT_IN_FLIGHT` = 48, so typing is never held up by screens' waiting pulls and
-never holds up the rest, and so has `index`, `MAX_INDEX_IN_FLIGHT` = 3, so searches that
-share the host's GPU with its own never starve `status` or `send`), with handler panics caught via
+requests already in flight"` reply; `index` has a budget of its own,
+`MAX_INDEX_IN_FLIGHT` = 3, so searches that share the host's GPU with its own
+never starve `status` or `send`), with handler panics caught via
 `catch_unwind` and turned into `"internal error in <op>: ..."` replies. Both
 `serve_rpc` and `RpcServer::stop` flush (a round trip through the router, see
 [Key expressions](#key-expressions)), so queryables are declared before `serve_rpc`
-returns and gone before `stop` returns. Every reply is an
-`RPCResponse{error, data}`, but one: `screen`'s `next` answers binary
-([Live screen](#live-screen-screen)). `RpcClient` (`crates/agent-bus/src/client.rs`)
+returns and gone before `stop` returns. Every active op replies with an
+`RPCResponse{error, data}`. `RpcClient` (`crates/agent-bus/src/client.rs`)
 times out after 10s by default (`FLEET_TIMEOUT` = 3s for `fleet`,
 `STAGE_TIMEOUT` = 15s for `stage`, `DELIVER_TIMEOUT` = 30s for `deliver`,
-`SCREEN_NEXT_TIMEOUT` = 30s for `screen` `next`,
 `SPAWN_TIMEOUT` = 2m for `spawn`, `resume`, and `template` `start`/`resume`)
 and strips terminal control
 sequences from text another host sent (`util::sanitize_terminal`, including
@@ -2629,8 +2605,6 @@ read the input line's dim text (`capture_styled`).
 | `manage` | `agent_manage::Request` (`sessions`, `history`, `untracked`, `stale_days`, `usage_budget_ms`) → `agent_manage::HostView` | `manage view` | yes |
 | `template` | `TemplateRequest` (`action`: `list`/`start`/`resume`, `template`, `from`) → `TemplateResponse` (`templates`, `agent`) | `template list`/`start`/`resume` | yes |
 | `stage` | `StageRequest` (`action`: `list`/`stage`/`close`, `ns`, `id`, `text`, `cwd`, `from`) → `StageResponse` (`host`, `active_ns`, `displays`, `terminals`, `staged`, `closed`, `reason`, `error`) | `stage [--list\|--close] [--host H]` | yes |
-| `screen` | `ScreenRequest` (`action`: `open` `agent` or `(ns, terminal)` `history_rows` → `ScreenOpened` (`stream`, `handle`, `cols`, `rows`, `seq`, `instance`, `generation`, `watched`); `next` `stream` `max_bytes` → termd's frames as the payload, `ScreenAttachment` (`stream`, `seq`, `lagged`, `closed`, `generation`, or `error`) as the Zenoh attachment; `view` `stream` `delta`/`live` → `ScreenView` (`offset`, `max`); `repaint` `stream` `history_rows` → none; `list` `ns` → `ScreenList`; `close` `stream` → none) | *(bus RPC only)* | yes |
-| `input` | `InputRequest` (`action`: `open` `agent` `from` → `InputOpened` (`session`, `handle`, `cols`, `rows`); `send` `session` `seq` `items` (each one of `bytes`: base64, `key`: `InputKey` (`code`, `key`, `mods`, `text`, `action`, `option_as_alt`), `paste` with `allow_unsafe`) → `InputSent` (`seq`, `written` per item applied, `duplicate`, `failed`: `item`, `code`, `message`; `owner`: whether the session owns the terminal now, absent from a host that doesn't say); `take` `session` `cols` `rows` `force`, `resize` `session` `cols` `rows`, `release` `session` → `InputSize` (`cols`, `rows`); `close` `session` → none) | *(bus RPC only)* | yes |
 | `index` | the index's own JSON, `agent_index::remote::Ask` (`query`, `queries`, `kind`, `project`, `limit`, `corpus`, `lexical`, `rerank`, `caller_project`, `who`, `host`) → `Answer` (`indexed`: false from a host with no index; `result`: the search's answer, each file hit with its `blob`; `projects`: each hit's project's `path`, `root`, `root_path`, `rel`, `branch`, `head`, `synced_at`, `synced_commit`; `left_out`, `cut`, `hint`, `miss`), cut to `MAX_INDEX_REPLY` (512 KB) by hits, never the provenance | `index search` on a host with no index, or `--host` | yes |
 
 `rpc::tests::test_all_ops_matches_rpc_ops` (`crates/agent-bus/src/rpc.rs`)
@@ -2723,108 +2697,6 @@ whichever matches ignoring case; `name@host`, `list --host`, `spawn
 peer, so it knows every spelling; a leaf trusts only the hub, and reaches
 other leaves by the exact name it is given. A request no bus answers fails
 with `agent_bus::NoRespondersError`, to which the CLI adds the hosts it knows.
-
-### Live screen (`screen`)
-
-The bus `screen` op relays termd's stream (a `REPAINT`, then `OUTPUT` deltas
-and events) on demand over the bus. The screen stream is always a `watch`
-subscription; typing goes through a separate input session
-([Typing](#typing-input)).
-
-**The relay** (`agent_termd::screen::Relay`, on the serving host) holds one
-termd connection per stream, its own, subscribed to the terminal as
-`role: "watch"`, `mode: "raw"`, `flow: "lossy"`, with the viewer's
-`history_rows` (at most `MAX_HISTORY_ROWS`, 10000; none when it subscribes
-again). It resolves namespaces through `agent_termd` (`dial_namespace_for` and
-`socket_dir()`, matching the agents relay) and supports both legacy `agent`
-opens and generic `(ns, terminal)` opens (non-agent namespaces allowed by
-default, controlled per host by `BusSettings.non_agent_namespaces` /
-`--non-agent-namespaces on|off`; `agents` is always allowed). It reads that
-connection only during a `next`: the first frame waits up to `SCREEN_POLL`
-(20s, polling the termd socket alongside an internal Unix socketpair wake fd so
-`close`, liveliness reaping, and concurrent `view` / `repaint` calls wake immediately), then
-it takes what is already there, without waiting, up to `max_bytes` (default and
-cap `MAX_SCREEN_BYTES`, 256 KiB; a frame larger than that goes alone; one that
-doesn't fit waits for the next pull). Frames go out whole, as termd sent them
-(12-byte header, flags included); only `OUTPUT`, `REPAINT` and `EVENT` frames
-for the subscription's handle. The relay reads each frame's header and, for
-events, `ev`, to report `seq` (where output continues), `lagged` and `closed`;
-it never looks inside the VT. `view` sends termd `Op::View` (`delta` or `live:
-true`) on that stream's subscription (even while a `next` pull is blocked
-waiting, preserving frame order) and returns `{offset, max}`; `repaint` sends
-termd `Op::Repaint` (optional `history_rows`, capped at `MAX_HISTORY_ROWS`) on
-that stream's subscription through the same control queue and wake path so the
-fresh `REPAINT` frame arrives in order on `next`; `list` enumerates
-terminals in one namespace or `"*"` (`list_terminals`, respecting
-`non_agent_namespaces`). At most `MAX_SCREEN_STREAMS` (48) streams at once (the
-49th open is refused, saying so); streams opened with a verified caller's
-`viewer` token that is live at open (`watched: true`) skip the 60s idle reaper
-and are reaped immediately by `ViewerWatcher` when `rmux/<caller>/view/<id>` or
-`rmux/<caller>/alive` drops (where `<caller>` is always the bus-verified caller
-host, never a request field; if the token is not seen at open — e.g. behind an
-older hub whose ACL lacks `view/*`, or if the watcher did not start — the host
-falls back to an unwatched stream with `watched: false` and the 60s idle reaper
-so mixed rollouts keep working), while legacy callers without `viewer` still
-close after `SCREEN_IDLE` (60s) with no pull; a second `next` on a stream that
-has one waiting is refused without unregistering the stream. A `closed` event ends the stream (`exit` comes just
-before it). The bus's relay is made at the first `open`, in the `RpcHandler`
-(`agent-service`). The handler fails a pull whose frames the bus
-couldn't carry (16 MiB, `zconfig::MAX_MESSAGE_SIZE`, less a margin), closing the
-stream, rather than leave a reply to be dropped.
-
-**Restarts.** termd restarting its engine (an upgrade, a crash) drops the
-relay's connection (`ERROR restart`, or the socket closing). The next pull
-dials again and subscribes by id (PROTOCOL.md "Restarts", backing off 50ms
-doubling to 2s, each subscribe given at most 5s): the same `instance` and the
-same handle, or the stream fails, saying why. Only what may pass is retried
-(termd's `restart`, `brain_failed`, `busy`, `no_descriptors`; a dropped, slow
-or refused-for-now connection): no termd in the namespace or `no_terminal`
-means gone, and anything else (an unsafe socket, a termd without `raw`)
-fails at once. It retries for up to 8s, but never past 2s after the pull's
-poll ends, so the pull answers within the caller's 30s; a stop or a close
-ends it early (the next pull tries again). The new subscription's `REPAINT`
-resets the viewer's screen.
-
-**Binary replies.** Bus replies are JSON (`RPCResponse`), but Zenoh carries
-bytes, so the RPC table (`rpc.rs`) has a second runner kind, `Runner::Binary`,
-used by `screen` alone: its `next` answers with termd's frames as the reply's
-payload, unencoded, and a JSON `ScreenAttachment` (`{stream, seq, lagged,
-closed, generation}`, or `{stream, error}` with no payload when the stream
-failed; `generation` is termd's brain generation for those frames, absent from
-older hosts, and never mixed within one reply) as the
-reply's Zenoh attachment (`Msg::respond_with_attachment`; `Msg::attachment`
-on the asking side). `open` (→ `ScreenOpened`: `{stream, handle, cols, rows, seq, instance,
-generation, watched}`, forwarding termd's `WELCOME` `instance` and
-`generation`), `view` (→ `ScreenView`: `{offset, max}`), `repaint` (→ none),
-`list` (→ `ScreenList`: `{terminals}`), and `close` answer JSON as every other op. A
-failure before the op runs (busy, a malformed request, a panic) is an ordinary
-`RPCResponse` error, which `RpcClient::screen_next` reads when a reply has no
-attachment. `screen` is in `CACHE_KEEPING_OPS`, so it leaves the `manage` reply
-cache alone. Its requests count against a budget of their own
-(`MAX_SCREEN_IN_FLIGHT`, 64: a waiting `next` per stream, and room for opens,
-views, repaints, lists, and closes), not the shared 32, so screens being watched never
-starve `status`, `send`, `fleet` or `manage`; past it they get `busy`. An older
-host that predates generic `(ns, terminal)` ignores unknown JSON fields and
-refuses an empty `agent` cleanly, and refuses unknown `list`/`view`/`repaint` actions.
-
-**Flow control, end to end.** Nothing grows without bound anywhere:
-- The bus: one `next` in flight per stream, one reply of at most 256 KiB (or
-  one termd frame) at a time; nothing is pushed.
-- The agent's host: the relay reads its termd socket only during a `next`, so
-  unread output stays in the kernel's socket buffer and then termd's queue
-  for that subscription; past 4 MiB termd lags it, drops what it queued, and
-  on the next read resyncs it (`lagged` event, `REPAINT`, state events),
-  which the viewer gets as is. The relay holds at most the frame left over
-  from the last pull.
-
-Tests: `crates/agent-termd/tests/screen.rs` against a scratch termd, a test
-binary of its own since its flood holds termd's shared test guard for
-seconds (output after the repaint, `max_bytes`, a flood past 4 MiB with no
-pulls giving `lagged` and a repaint, the stream cap, idle expiry, `closed`,
-an engine upgrade ridden by subscribing again); and `natsbus/rpc.rs`
-`test_rpc_screen_*` (the binary reply and attachment round trip, errors in
-the attachment and outside it, a stop during a `next`, the own in-flight
-budget with `status` still served, `screen` not served).
 
 ### Generic bus byte stream (`stream.sock`)
 
@@ -3009,132 +2881,6 @@ over the dialed Unix socket.
     (pinned mTLS + `stream` in `--remote-ops` + `--non-agent-namespaces`), and the
     verified caller host is recorded in `command_log`.
 
-### Typing (`input`)
-
-The bus `input` op provides input-only termd sessions for remote typing,
-ownership (`take`/`release`), and resize. Permission prompts stay with
-`respond` (`agent approve|deny NAME@HOST --expect TOOL`), and a message for the
-agent with `agent send`: the input session is a keyboard, not a channel.
-
-**The relay** (`agent_termd::input::Relay`, on the serving host; the bus's is
-made at the first `open`, with a hook writing each close to the command log)
-holds one termd connection per session, its own, dialed with an explicit
-`HELLO.client` name (`rmuxai-input/<device>`, where `<device>` is the
-bus-verified caller host for remote ops, falling back defensively to
-`"unverified"` if no caller host is present — never caller-supplied `from` or
-the serving host's own name; screen relays dial as `rmuxai-screen/<device>`
-under the same rule, and automated writers explicitly pass
-`rmuxai-auto/{send,deliver,keys,approve,stage}`
-through `_as` dial variants, `Options.client`, and `Ops::with_client`, never a
-thread-local). Each input session subscribes to the terminal (by legacy `agent`
-or generic `ns` + `terminal`) as `role: "attach"`, `mode: "none"` (carrying
-optional 1.9 advisory `viewport`): termd's input-only subscription, which may
-send `INPUT`, `key`, `paste`, and `mouse` and gets no output, only events (which
-the session reads before each use, for a `role` taken away or reinstated, a
-`size`, `closed`). `InputOpened` also forwards termd's `instance`, `generation`,
-`watched`, and (when termd reports them) `WELCOME.conn` (`conn`) and
-`SubscribeReply.owner_seq` (`owner_seq`), and `InputSize` / `InputSent` carry
-`conn` and `owner_seq` so clients can order screen-stream `EVENT owner` frames
-against input RPC replies. At most `MAX_INPUT_SESSIONS` (48); watched sessions (`viewer`
-token present) skip the 60s idle reaper and reap immediately (restoring any
-transient lease's size) when `rmux/<caller>/view/<id>` or `rmux/<caller>/alive`
-drops, while legacy callers without `viewer` still close after `INPUT_IDLE`
-(60s unused; a `send`, `take`, `resize`, `release`, or `viewport` uses it).
-
-**Ordering and dedupe.** A `send` carries `seq` (from 1) and up to
-`MAX_INPUT_ITEMS` (4096) items of at most `MAX_INPUT_BATCH` (64 KiB) together,
-bytes counted decoded (`bytes` is base64, standard alphabet, padded: input is
-small, so JSON is fine). They are applied in order on the session's one
-connection: `bytes` as `INPUT`, `key` as termd's `key` (`InputKey` is termd's
-`key` without the handle: termd encodes it for the program's modes, DECCKM,
-Kitty flags, modifyOtherKeys and the rest), `paste` as termd's `paste` (with
-`allow_unsafe` as given), `mouse` as termd's `mouse` (`InputMouse` carries
-`action`, `button`, finite `col`/`row`, and `mods`, without the handle). termd
-answers `key`, `paste` and `mouse` but not `INPUT`, whose refusal (`input_full`,
-say) comes back as an `error` event; so after each `INPUT` the session sends
-termd 1.9's `sync` op as a barrier (falling back to `repaint` on 1.8 daemons
-lacking feature `sync`): termd's terminal thread takes a connection's input and
-that request in order, so the `INPUT`'s `error` event arrives before the
-barrier's reply. The first item termd refuses ends the batch: the reply's
-`failed` names it (`item`, termd's `code` and `message`), `written` has one
-entry per item applied before it, and the items after it aren't sent. The
-session keeps the last `seq` applied and its reply: the same `seq` again gets
-that reply with `duplicate` and types nothing; an older one gets `duplicate`
-and nothing; a gap is fine. So a caller sends a batch the bus didn't answer
-again with the same `seq`. Input is at most once: an item whose connection
-termd dropped under it fails `restart` (it may or may not have reached the
-program) and is never sent again; the next use subscribes again (below).
-
-**Timeouts drop the connection.** Each request (and the barrier's reply, with
-one overall deadline however many events come first) gets `REPLY_WAIT` (5s);
-the socket's writes the same. A write or a wait that runs out drops the
-connection, reported as `timeout` ("may still reach the program"), and the
-next use dials again. Keeping it would be worse either way: a write cut short
-leaves part of a frame, so termd would read the next frame's header and JSON
-as that `INPUT`'s bytes and type them; and a reply (or a late `error` event)
-that comes after its wait would be read as the next request's.
-
-**Take, release, viewport, and 1.8 fallback.** On `g3d-termd` 1.9 (detected from
-`WELCOME.features`: `take_if_vacant`, `transient_take`, `lease_recall`,
-`release`, `viewport`, `sync`):
-- `take` sends a single atomic `Op::Take {cols, rows, if_vacant, transient,
-  lease, recall}` — retiring the racy 1.8 `list` + `take` check — and returns
-  `Taken {cols, rows, transient, generation, lease}`, structured `Owned
-  {message, owner}`, or (when `recall: true` and no matching same-generation
-  `last_lease` exists) `no_lease` without touching PTY size, ownership, or
-  events. When `recall: true` is asked against a daemon lacking feature
-  `lease_recall`, the relay refuses with `unsupported` without sending a fresh
-  take.
-- `release` sends `Op::Release {restore}` in place (keeping the subscription
-  open, restoring `pre_lease_size` or `restore`, and reinstating `prior_owner`),
-  retiring 1.8's `vacate()` unsubscribe+resubscribe dance. If the session still
-  carries a promised 1.8 `legacy_restore` size across a 1.8→1.9 upgrade (and
-  subsequent transient takes; cleared by any durable take), `legacy_restore` is
-  the default `restore` when the caller omits one.
-- `close` sends `Op::Unsubscribe` (leaving termd to atomically restore
-  `pre_lease_size`, reinstate `prior_owner`, and stash the inert `last_lease`
-  recall token on transient leases; durable takes leave the PTY size alone).
-  Rollout-only exception: a session carrying a promised 1.8 `legacy_restore`
-  size sends `Op::Release {restore}` before `Op::Unsubscribe` so the promised
-  legacy size wins over termd's `pre_lease_size` (which drops termd's
-  `last_lease` recall record on that one-time rollout close).
-- `resize` delegates ownership checks to termd so a durable owner reinstated
-  after a transient lessee leaves can resize immediately without a local
-  pre-check race.
-- `viewport` sends `Op::Viewport {cols, rows}` (saved and re-sent on
-  `Subscribe.viewport` after reconnect); on 1.8 daemons lacking `viewport` it
-  honestly returns `unsupported`.
-- On 1.8 daemons, the relay retains the full legacy fallback (`list` + `take`,
-  relay-side sibling chain `before` tracking, `vacate()`, and redial+resize on
-  close for transient takes).
-- Each `send` reply reports `owner`, `generation`, and any sanitized
-  `role_reason` from `EVENT role`. `EVENT role {role: "attach", reason:
-  "upgrade"}` is treated identically to a generation change (immediate disown,
-  no reinstatement, no lease reuse). When the session owns the terminal or was a
-  durable owner that may be reinstated, `settle()` issues a `ping` round trip so
-  queued `role` events arrive ahead of ownership queries.
-
-**Restarts.** As the screen relay: a connection termd dropped is dialed again
-and subscribed by id, the same `instance` and handle or the session ends. On
-1.9, the legacy `retake()` heuristic is retired: transient leases were already
-restored and dropped at the upgrade cut (with no lease token ever cached or
-reused in the relay), and durable ownership stays vacant until explicitly taken
-again. On 1.8, `retake_18()` preserves the legacy heuristic (taking back only if
-vacant and at the size left).
-
-Tests: `crates/agent-termd/tests/input.rs` against a scratch termd (ArrowUp
-as `ESC O A` with DECCKM on and `ESC [ A` off, read back by a shell loop
-printing each byte; an interleaved burst of bytes, keys and pastes in order; a
-repeated `seq` typed once and an older one a duplicate; a refused key ending
-its batch; a batch over 64 KiB refused; take refused over an owner, forced,
-resized, and the size back on release, close and idle expiry with no owner
-left; a take taken away putting nothing back and `owner` false in the next
-reply; chained forced takes putting back the first size; the session cap; the
-close hook; an engine upgrade ridden with the take kept); and `natsbus/rpc.rs`
-`test_rpc_input_*` (the actions' shapes, malformed requests refused before
-the handler, the own budget with `status` served, typing beside a full screen
-budget, `input` not served).
-
 ### Remote attach over `stream.sock` (`g3d --fd`)
 
 `attach name@host` and `resume name@host --attach`
@@ -3258,11 +3004,11 @@ fails the command), JSON, fields only grow. The keys are in `crates/agent-bus/sr
 | `rmux/<host>/agent/<name>/status` | `StatusEvent` (above; also carries sanitized, length-bounded optional `session_id` and `transcript`; never `tool_input`, which is served redacted and capped via `OP_MANAGE`) | every recorded report |
 | `rmux/<host>/agent/<name>/lifecycle` | `{host, agent, change: "spawned"\|"removed", reason?, at}` | the service, after the store commits an agent's spawned or removed event: spawn, a failed spawn's removal, cleanup; a resume or revive closes the run and opens the next, so it publishes removed then spawned |
 | `rmux/<host>/session` | `{host, harness: "claude", session_id, event, status, agent?, at}` | the global Claude hook (`handle_claude_hook`), when it records a session's report for SessionStart, UserPromptSubmit, Stop, SessionEnd or Notification; `status` as the report records it, `agent` when an agent owns the session. A session no agent owns (a person's own) is published only while this host's bus serves `manage` to linked hosts (below) |
-| `rmux/<host>/changed` | `{host, what: "friction"\|"roster"\|"history"\|"tasks"\|"decisions"\|"usage"\|"practice"\|"restart"\|"sessions"\|"data"\|"jobs"\|"findings"\|"state", id?, at}` | directly at each write site: `friction` (`cli/friction.rs`, `cli/friction_links.rs`, `cli/dream*.rs`, `service/friction.rs`, `bus trust --renames`); `roster` (`cli/roster.rs`, `cli/dream*.rs`); `tasks` / `decisions` (`service/tasks.rs`, including task config and install-watcher status); `usage` (`agent bus announce usage`); `practice` (`practice publish`, `practice sync` / `PracticeWatcher`, `practice apply --apply`, and turn-boundary restart apply); `restart` (`RestartController` phase transitions); `sessions` (`manage untrack`/`track`); `data` (`manage backup`/`prune`, `brief set`/`clear`, `run --promote`/`--unpromote`); `jobs` (`agent_fleet::run` create/end/gone, including lazy settle during `run --list`/`--show`, `task check --job`, and `OP_FLEET`); `findings` (`cli/findings.rs`, `cli/dream*.rs`); `state` (`cli/state.rs`, `cli/handoff.rs`, `spawn`/`revive`/`bus_restart` handoff state, `template_op`, `mark_unverified_parent`, `bus trust --renames`, `watcher` `fail_message`, and `held.rs` error rollbacks); and `history` from `cli/history.rs::record_command` at exit for mutating CLI commands (producing a second bump after the write-site event) plus `serve_cleanup`, `bus_stream`, and `service/input.rs` inside `agent bus run` |
+| `rmux/<host>/changed` | `{host, what: "friction"\|"roster"\|"history"\|"tasks"\|"decisions"\|"usage"\|"practice"\|"restart"\|"sessions"\|"data"\|"jobs"\|"findings"\|"state", id?, at}` | directly at each write site: `friction` (`cli/friction.rs`, `cli/friction_links.rs`, `cli/dream*.rs`, `service/friction.rs`, `bus trust --renames`); `roster` (`cli/roster.rs`, `cli/dream*.rs`); `tasks` / `decisions` (`service/tasks.rs`, including task config and install-watcher status); `usage` (`agent bus announce usage`); `practice` (`practice publish`, `practice sync` / `PracticeWatcher`, `practice apply --apply`, and turn-boundary restart apply); `restart` (`RestartController` phase transitions); `sessions` (`manage untrack`/`track`); `data` (`manage backup`/`prune`, `brief set`/`clear`, `run --promote`/`--unpromote`); `jobs` (`agent_fleet::run` create/end/gone, including lazy settle during `run --list`/`--show`, `task check --job`, and `OP_FLEET`); `findings` (`cli/findings.rs`, `cli/dream*.rs`); `state` (`cli/state.rs`, `cli/handoff.rs`, `spawn`/`revive`/`bus_restart` handoff state, `template_op`, `mark_unverified_parent`, `bus trust --renames`, `watcher` `fail_message`, and `held.rs` error rollbacks); and `history` from `cli/history.rs::record_command` at exit for mutating CLI commands (producing a second bump after the write-site event) plus `serve_cleanup` and `bus_stream` inside `agent bus run` |
 | `rmux/<host>/message` | `MessageLine` (`{type?: "message", id?, msg, origin?, from, to, at?, state?, via?, preview?}`; empty strings, zero `id`, and zero `at` are omitted on the wire) | the service, on every message step (`typed`, `held`, `delivered`, `unsent`) recorded on the destination host |
 | `rmux/<host>/alive` | a liveliness token, no payload | `agent bus run`, for as long as it runs |
 | `rmux/<host>/serves/<what>` | a liveliness token | a host advertising what it serves: `index` (when configured for pg and `index` is in `--remote-ops`) and `tasks` (when the task store role is on and `tasks` is in `--remote-ops`, declared alongside the `tasks` RPC queryable) |
-| `rmux/<host>/view/<id>` | a liveliness token | a live terminal viewer (`Conn::declare_viewer` / `ViewerToken`, `<id>` 1–64 chars `[A-Za-z0-9_-]`), watched by serving hosts to reap watched `screen` streams and `input` sessions immediately when the viewer exits |
+| `rmux/<host>/view/<id>` | a liveliness token | a viewer token (`Conn::declare_viewer` / `ViewerToken`, `<id>` 1–64 chars `[A-Za-z0-9_-]`) |
 
 `history`'s read/write split is per command (`crates/agent/src/cli/history.rs`): every
 command path is in `READS`, `WRITES` or `DEPENDS`, or is a group that only prints its help (a
@@ -3286,9 +3032,7 @@ hook reads that file for such a session's five events only. An agent's session's
 always go.
 
 **Liveliness.** `bus run` declares `rmux/<host>/alive` with `Conn::declare_alive`; Zenoh
-drops the token when the process, its session or its link goes. Viewers declare
-`rmux/<host>/view/<id>` via `Conn::declare_viewer` (`ViewerToken`), which serving hosts
-watch alongside `rmux/*/alive` to reap watched `screen`/`input` handles immediately. Readers
+drops the token when the process, its session or its link goes. Readers
 follow `rmux/*/alive` with history (`Conn::follow_alive`, or `SubscribeKey::Alive`), so the
 hosts already up are reported when they start, then each one coming and going. The access
 lists let a linked host hold only its own `rmux/<host>/alive`, `rmux/<host>/serves/*`, and

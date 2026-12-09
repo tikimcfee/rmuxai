@@ -464,6 +464,229 @@ pub fn load_bus_settings_readonly(ctx: &Ctx) -> anyhow::Result<Option<BusSetting
     load_bus_settings_inner(ctx, false)
 }
 
+const RETIRED_MUX_LOCK_FILE: &str = "mux.lock";
+const RETIRED_MUX_SOCKET_FILE: &str = "mux.sock";
+
+fn open_existing_no_follow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut rw = std::fs::OpenOptions::new();
+    rw.read(true).write(true).custom_flags(libc::O_NOFOLLOW);
+    match rw.open(path) {
+        Ok(f) => Ok(f),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path),
+        Err(e) => Err(e),
+    }
+}
+
+enum SockCleanup {
+    Absent,
+    Removed,
+    LeftAlone,
+}
+
+fn remove_stale_retired_mux_sock(ctx: &Ctx, sock_path: &std::path::Path) -> SockCleanup {
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::net::UnixStream;
+
+    match std::fs::symlink_metadata(sock_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SockCleanup::Absent,
+        Err(e) => {
+            let _ = writeln!(
+                ctx.err(),
+                "note: leaving retired bus/mux.sock in place (stat failed: {e})"
+            );
+            SockCleanup::LeftAlone
+        }
+        Ok(m) if !m.file_type().is_socket() => {
+            let _ = writeln!(
+                ctx.err(),
+                "note: leaving retired bus/mux.sock in place (not a Unix socket)"
+            );
+            SockCleanup::LeftAlone
+        }
+        Ok(_) => match UnixStream::connect(sock_path) {
+            Ok(_) => {
+                let _ = writeln!(
+                    ctx.err(),
+                    "note: leaving retired bus/mux.sock in place (another process is listening on it)"
+                );
+                SockCleanup::LeftAlone
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                match std::fs::remove_file(sock_path) {
+                    Ok(()) => SockCleanup::Removed,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => SockCleanup::Absent,
+                    Err(e) => {
+                        let _ = writeln!(
+                            ctx.err(),
+                            "note: leaving retired bus/mux.sock in place (remove failed: {e})"
+                        );
+                        SockCleanup::LeftAlone
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => SockCleanup::Absent,
+            Err(e) => {
+                let _ = writeln!(
+                    ctx.err(),
+                    "note: leaving retired bus/mux.sock in place (probing socket failed: {e})"
+                );
+                SockCleanup::LeftAlone
+            }
+        },
+    }
+}
+
+/// Removes leftover retired `bus/mux.lock` (and stale `bus/mux.sock` if
+/// present) once on `bus start` or `bus run`, only if no process holds a flock
+/// on `mux.lock` (checked via non-blocking `flock`; if held, both files are
+/// left alone and a stderr notice explains why).
+pub(crate) fn cleanup_retired_mux_files(ctx: &Ctx) {
+    use std::os::unix::fs::MetadataExt;
+
+    use super::bus_dir_watch::{LockAttempt, try_flock_nonblocking};
+
+    let bus_dir = std::path::PathBuf::from(ctx.cfg().bus_dir());
+    let lock_path = bus_dir.join(RETIRED_MUX_LOCK_FILE);
+    let sock_path = bus_dir.join(RETIRED_MUX_SOCKET_FILE);
+
+    match std::fs::symlink_metadata(&lock_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if matches!(
+                remove_stale_retired_mux_sock(ctx, &sock_path),
+                SockCleanup::Removed
+            ) {
+                let _ = writeln!(
+                    ctx.err(),
+                    "note: removed retired bus/mux.sock (terminal views now use stream.sock)"
+                );
+            }
+            return;
+        }
+        Err(e) => {
+            let _ = writeln!(
+                ctx.err(),
+                "note: leaving retired bus/mux.lock in place (stat failed: {e})"
+            );
+            return;
+        }
+        Ok(m) if !m.file_type().is_file() => {
+            let _ = writeln!(
+                ctx.err(),
+                "note: leaving retired bus/mux.lock in place (not a regular file)"
+            );
+            return;
+        }
+        Ok(_) => {}
+    }
+
+    let file = match open_existing_no_follow(&lock_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            let _ = writeln!(
+                ctx.err(),
+                "note: leaving retired bus/mux.lock in place (open failed: {e})"
+            );
+            return;
+        }
+    };
+    let fd_meta = match file.metadata() {
+        Ok(m) if m.file_type().is_file() => m,
+        Ok(_) => {
+            let _ = writeln!(
+                ctx.err(),
+                "note: leaving retired bus/mux.lock in place (not a regular file)"
+            );
+            return;
+        }
+        Err(e) => {
+            let _ = writeln!(
+                ctx.err(),
+                "note: leaving retired bus/mux.lock in place (fstat failed: {e})"
+            );
+            return;
+        }
+    };
+
+    let locked_file = match try_flock_nonblocking(file) {
+        Ok(LockAttempt::Acquired(f)) => f,
+        Ok(LockAttempt::Contended(_)) => {
+            let _ = writeln!(
+                ctx.err(),
+                "note: leaving retired bus/mux.lock in place (lock is held by another process)"
+            );
+            return;
+        }
+        Err(e) => {
+            let _ = writeln!(
+                ctx.err(),
+                "note: leaving retired bus/mux.lock in place ({e:#})"
+            );
+            return;
+        }
+    };
+
+    match std::fs::symlink_metadata(&lock_path) {
+        Ok(cur) if cur.dev() == fd_meta.dev() && cur.ino() == fd_meta.ino() => {}
+        Ok(_) => {
+            let _ = writeln!(
+                ctx.err(),
+                "note: leaving retired bus/mux.lock in place (file was replaced while checking lock)"
+            );
+            return;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            let _ = writeln!(
+                ctx.err(),
+                "note: leaving retired bus/mux.lock in place (stat failed: {e})"
+            );
+            return;
+        }
+    }
+
+    let sock_state = remove_stale_retired_mux_sock(ctx, &sock_path);
+    let lock_removed = match std::fs::remove_file(&lock_path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            let _ = writeln!(
+                ctx.err(),
+                "note: leaving retired bus/mux.lock in place (remove failed: {e})"
+            );
+            false
+        }
+    };
+    drop(locked_file);
+
+    match (lock_removed, sock_state) {
+        (true, SockCleanup::Removed) => {
+            let _ = writeln!(
+                ctx.err(),
+                "note: removed retired bus/mux.lock and bus/mux.sock (terminal views now use stream.sock)"
+            );
+        }
+        (true, _) => {
+            let _ = writeln!(
+                ctx.err(),
+                "note: removed retired bus/mux.lock (terminal views now use stream.sock)"
+            );
+        }
+        (false, SockCleanup::Removed) => {
+            let _ = writeln!(
+                ctx.err(),
+                "note: removed retired bus/mux.sock (terminal views now use stream.sock)"
+            );
+        }
+        (false, _) => {}
+    }
+}
+
 pub fn save_bus_settings(ctx: &Ctx, s: &BusSettings) -> anyhow::Result<()> {
     let path = bus_settings_path(ctx);
     let mode = existing_file_mode(&path).unwrap_or(0o644);
