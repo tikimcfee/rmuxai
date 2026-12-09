@@ -22,8 +22,8 @@ use agent_bus::{
     is_deadline_exceeded, is_no_bus, subject_alive, subject_changed, validate_host,
 };
 use agent_wire::{
-    CONTROL_EV_CLOSING, ControlClosingEvent, ControlEvent, ControlOp, ControlRequest,
-    ControlResponse, KindedEvent,
+    ControlClosingEvent, ControlEvent, ControlLine, ControlOp, ControlRequest, ControlResponse,
+    KindedEvent, parse_control_line_bytes,
 };
 use anyhow::Context as _;
 use clap::ArgAction;
@@ -467,6 +467,7 @@ enum ControlFrame {
     Response(ControlResponse),
     Event(Box<ControlEvent>),
     Closing(ControlClosingEvent),
+    UnknownEvent,
 }
 
 enum WriteOutcome {
@@ -626,6 +627,7 @@ impl ControlClient {
                             clean_line(&c.message)
                         );
                     }
+                    ControlFrame::UnknownEvent => continue,
                 },
                 ReadOutcome::TimedOut => {
                     if let Some(d) = deadline
@@ -692,6 +694,7 @@ impl ControlClient {
                             clean_line(&c.message)
                         ));
                     }
+                    ControlFrame::UnknownEvent => continue,
                 },
                 ReadOutcome::TimedOut => return Ok(EventOutcome::TimedOut),
                 ReadOutcome::Interrupted => return Ok(EventOutcome::Interrupted),
@@ -710,19 +713,13 @@ enum EventOutcome {
 }
 
 fn parse_control_frame(line: &[u8]) -> anyhow::Result<ControlFrame> {
-    let val: serde_json::Value =
-        serde_json::from_slice(line).context("parsing control.sock JSON line")?;
-    if let Some(ev) = val.get("ev").and_then(|v| v.as_str()) {
-        if ev == CONTROL_EV_CLOSING {
-            let c: ControlClosingEvent =
-                serde_json::from_value(val).context("decoding ControlClosingEvent")?;
-            return Ok(ControlFrame::Closing(c));
-        }
-        let ce: ControlEvent = serde_json::from_value(val).context("decoding ControlEvent")?;
-        return Ok(ControlFrame::Event(Box::new(ce)));
+    match parse_control_line_bytes(line) {
+        ControlLine::Reply(resp) => Ok(ControlFrame::Response(resp)),
+        ControlLine::Event(ce) => Ok(ControlFrame::Event(ce)),
+        ControlLine::Closing(c) => Ok(ControlFrame::Closing(c)),
+        ControlLine::UnknownEvent(_) => Ok(ControlFrame::UnknownEvent),
+        ControlLine::Other(why) => anyhow::bail!("parsing control.sock JSON line: {why}"),
     }
-    let resp: ControlResponse = serde_json::from_value(val).context("decoding ControlResponse")?;
-    Ok(ControlFrame::Response(resp))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

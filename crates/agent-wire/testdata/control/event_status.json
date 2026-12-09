@@ -1,0 +1,1 @@
+{"ev":"bus","bus_instance":"0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d","host_ver":3,"kind":"status","host":"h1","agent":"w1","status":"processing","event":"PreToolUse","detail":"Read","tool":"Read","session_id":"11111111-2222-3333-4444-555555555555","at":"2026-12-09T15:30:00.123456Z","delivered_ids":[10],"superseded_ids":[9]}

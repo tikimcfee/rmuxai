@@ -7780,4 +7780,36 @@ mod tests {
 
         assert!(initial_alive_hosts_from_check(Err(anyhow::anyhow!("session closed"))).is_empty());
     }
+
+    #[test]
+    fn control_sock_encoders_match_agent_wire_goldens() {
+        for g in agent_wire::golden::control_events() {
+            let ev = match agent_wire::parse_control_line(g.json) {
+                agent_wire::ControlLine::Event(ev) => ev,
+                other => panic!("{}: expected Event, got {other:?}", g.name),
+            };
+            let encoded = encode_event_line(&ev).expect("encode_event_line");
+            let mut want = g.json.as_bytes().to_vec();
+            want.push(b'\n');
+            assert_eq!(
+                encoded, want,
+                "encode_event_line diverged from agent_wire::golden {}",
+                g.name
+            );
+        }
+        for g in agent_wire::golden::control_replies() {
+            let resp = match agent_wire::parse_control_line(g.json) {
+                agent_wire::ControlLine::Reply(r) => r,
+                other => panic!("{}: expected Reply, got {other:?}", g.name),
+            };
+            let encoded = encode_response_line(&resp);
+            let mut want = g.json.as_bytes().to_vec();
+            want.push(b'\n');
+            assert_eq!(
+                encoded, want,
+                "encode_response_line diverged from agent_wire::golden {}",
+                g.name
+            );
+        }
+    }
 }
