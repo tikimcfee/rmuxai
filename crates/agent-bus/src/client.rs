@@ -63,6 +63,46 @@ pub const SPAWN_TIMEOUT: Duration = Duration::from_secs(120);
 /// unbounded on bus events instead.
 pub const DEFAULT_RESTART_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// Failure-bound timeout waiting for `/exit` to produce `ended` during a
+/// turn-boundary restart.
+pub const RESTART_EXIT_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Failure-bound timeout waiting for exiting CLI processes to reap via OS
+/// `pidfd_open` / `kqueue` events during a turn-boundary restart.
+pub const RESTART_PID_REAP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Computes the minimum RPC client timeout covering every server-side phase a
+/// [`RestartRequest`] can execute synchronously before replying.
+pub fn restart_rpc_timeout(req: &RestartRequest) -> Duration {
+    if req.cancel || req.detach {
+        return DEFAULT_RPC_TIMEOUT;
+    }
+    let explicit = (req.timeout_ms > 0).then(|| Duration::from_millis(req.timeout_ms));
+    let wait_bound = explicit.unwrap_or(DEFAULT_RESTART_TIMEOUT);
+    // Turn/job wait only runs synchronously when neither `--now` nor
+    // `detach_if_busy` is set (under `detach_if_busy`, a busy agent detaches
+    // immediately on the controller).
+    let turn_wait = if req.now || req.detach_if_busy {
+        Duration::ZERO
+    } else {
+        wait_bound
+    };
+    let handoff_wait = if req.with_handoff {
+        wait_bound
+    } else {
+        Duration::ZERO
+    };
+    let exit_wait = explicit.map_or(RESTART_EXIT_WAIT_TIMEOUT, |t| {
+        RESTART_EXIT_WAIT_TIMEOUT.min(t.max(Duration::from_secs(1)))
+    });
+    turn_wait
+        .saturating_add(handoff_wait)
+        .saturating_add(exit_wait)
+        .saturating_add(RESTART_PID_REAP_TIMEOUT)
+        .saturating_add(SPAWN_TIMEOUT)
+        .saturating_add(Duration::from_secs(15))
+}
+
 /// Bounds `stage` requests: covers daemon startup, login-shell prompt settle
 /// (up to 3s), and screen capture.
 pub const STAGE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -1729,18 +1769,7 @@ impl RpcClient {
         mut req: RestartRequest,
     ) -> anyhow::Result<RestartResponse> {
         req.agent = ref_.name.clone();
-        let min_timeout = if req.detach {
-            DEFAULT_RPC_TIMEOUT
-        } else {
-            let requested = if req.timeout_ms > 0 {
-                Duration::from_millis(req.timeout_ms)
-            } else {
-                DEFAULT_RESTART_TIMEOUT
-            };
-            requested
-                .saturating_add(Duration::from_secs(15))
-                .max(SPAWN_TIMEOUT)
-        };
+        let min_timeout = restart_rpc_timeout(&req);
         let long = self.with_min_timeout(min_timeout);
         let mut resp: RestartResponse = long.call_agent(ctx, ref_, OP_RESTART, &req)?;
         resp.name = clean(&resp.name);
@@ -2058,15 +2087,7 @@ impl RpcClient {
             }
             OP_RESTART => {
                 let min_timeout = serde_json::from_slice::<RestartRequest>(data)
-                    .map(|r| {
-                        if r.detach {
-                            DEFAULT_RPC_TIMEOUT
-                        } else {
-                            Duration::from_millis(r.timeout_ms)
-                                .saturating_add(Duration::from_secs(15))
-                                .max(SPAWN_TIMEOUT)
-                        }
-                    })
+                    .map(|r| restart_rpc_timeout(&r))
                     .unwrap_or(SPAWN_TIMEOUT);
                 self.with_min_timeout(min_timeout)
             }
@@ -2426,6 +2447,74 @@ mod tests {
         assert_eq!(
             format!("{empty:#}"),
             "asking for liveliness on rmux/*/alive: error"
+        );
+    }
+
+    #[test]
+    fn restart_rpc_timeout_aligns_with_server_bounds() {
+        let detach = RestartRequest {
+            detach: true,
+            ..Default::default()
+        };
+        assert_eq!(restart_rpc_timeout(&detach), DEFAULT_RPC_TIMEOUT);
+
+        let cancel = RestartRequest {
+            cancel: true,
+            ..Default::default()
+        };
+        assert_eq!(restart_rpc_timeout(&cancel), DEFAULT_RPC_TIMEOUT);
+
+        // Synchronous default covers turn wait + /exit + PID reap + spawn + margin.
+        let sync_default = RestartRequest::default();
+        assert_eq!(
+            restart_rpc_timeout(&sync_default),
+            DEFAULT_RESTART_TIMEOUT
+                + RESTART_EXIT_WAIT_TIMEOUT
+                + RESTART_PID_REAP_TIMEOUT
+                + SPAWN_TIMEOUT
+                + Duration::from_secs(15)
+        );
+
+        // Synchronous --with-handoff covers both turn wait and handoff wait.
+        let sync_handoff = RestartRequest {
+            with_handoff: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            restart_rpc_timeout(&sync_handoff),
+            DEFAULT_RESTART_TIMEOUT * 2
+                + RESTART_EXIT_WAIT_TIMEOUT
+                + RESTART_PID_REAP_TIMEOUT
+                + SPAWN_TIMEOUT
+                + Duration::from_secs(15)
+        );
+
+        // Bulk detach_if_busy skips turn wait (busy agents detach immediately)
+        // while covering synchronous /exit + reap + spawn for idle agents.
+        let bulk = RestartRequest {
+            detach_if_busy: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            restart_rpc_timeout(&bulk),
+            RESTART_EXIT_WAIT_TIMEOUT
+                + RESTART_PID_REAP_TIMEOUT
+                + SPAWN_TIMEOUT
+                + Duration::from_secs(15)
+        );
+
+        // Short explicit --timeout still includes exit + reap + spawn.
+        let short = RestartRequest {
+            timeout_ms: 5_000,
+            ..Default::default()
+        };
+        assert_eq!(
+            restart_rpc_timeout(&short),
+            Duration::from_secs(5)
+                + Duration::from_secs(5)
+                + RESTART_PID_REAP_TIMEOUT
+                + SPAWN_TIMEOUT
+                + Duration::from_secs(15)
         );
     }
 }

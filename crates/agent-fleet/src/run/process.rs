@@ -19,35 +19,56 @@ pub fn process_start(pid: i64) -> Option<String> {
         return stat_start_time(&stat);
     }
     let out = Command::new("ps")
-        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .args(["-o", "state=,lstart=", "-p", &pid.to_string()])
         .output()
         .ok()?;
-    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if !out.status.success() || s.is_empty() {
+    if !out.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&out.stdout);
+    let (state, rest) = line.trim().split_once(char::is_whitespace)?;
+    if state.starts_with('Z') {
+        return None;
+    }
+    let s = rest.trim();
+    if s.is_empty() {
         None
     } else {
-        Some(s)
+        Some(s.to_string())
     }
 }
 
 /// stat_start_time reads the start time from a /proc/<pid>/stat line. The
 /// command name (field 2) is in parentheses and may hold spaces or
-/// parentheses itself, so fields are counted from the last ')'.
+/// parentheses itself, so fields are counted from the last ')'. Returns `None`
+/// for zombie (`Z`) or dead (`X`/`x`) processes so an exited-but-unreaped job
+/// runner settles immediately instead of appearing alive.
 pub(crate) fn stat_start_time(stat: &str) -> Option<String> {
     let rest = &stat[stat.rfind(')')? + 1..];
     // rest starts at field 3 (state); starttime is field 22.
-    rest.split_whitespace().nth(22 - 3).map(str::to_string)
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?;
+    if matches!(state, "Z" | "X" | "x") {
+        return None;
+    }
+    fields.nth(22 - 4).map(str::to_string)
 }
 
 /// pid_alive says whether the process recorded as pid, started at start, is
 /// still running. Without a recorded start time it can only say whether some
-/// process has that pid.
+/// non-zombie process has that pid.
 pub fn pid_alive(pid: i64, start: &str) -> bool {
     if pid <= 0 {
         return false;
     }
     if !start.is_empty() {
         return process_start(pid).as_deref() == Some(start);
+    }
+    if cfg!(target_os = "linux")
+        && let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        && stat_start_time(&stat).is_none()
+    {
+        return false;
     }
     // SAFETY: kill with signal 0 only checks that the process exists.
     let r = unsafe { libc::kill(pid as libc::pid_t, 0) };
@@ -227,6 +248,10 @@ mod tests {
     fn stat_start_time_counts_from_the_last_paren() {
         let stat = "4242 (a (weird) name) S 1 4242 4242 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000 10";
         assert_eq!(stat_start_time(stat).as_deref(), Some("987654"));
+        let zombie = "4242 (a (weird) name) Z 1 4242 4242 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000 10";
+        assert_eq!(stat_start_time(zombie), None);
+        let dead = "4242 (a (weird) name) X 1 4242 4242 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000 10";
+        assert_eq!(stat_start_time(dead), None);
         assert_eq!(stat_start_time("garbage"), None);
         assert_eq!(stat_start_time("1 (x) S 1"), None);
     }
