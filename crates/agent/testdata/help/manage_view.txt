@@ -68,19 +68,19 @@ Flags:
       --departed                Also include departed (cleaned up) agents in the agents slice
       --fresh                   Bypass peers' manage reply cache (for event-triggered refreshes)
   -h, --help                    help for view
-      --history int             The newest N commands of each host's history (0: none) (default 200)
+      --history int             The newest N commands of each host's history (0: none; config: manage.history) (default 200)
       --host string             Show only this host (default: this host and every trusted peer)
-      --hosts string            Ask only these comma-separated hosts (this host only if named)
+      --hosts string            Ask only these comma-separated hosts (this host only if named; config: manage.hosts; --hosts "" clears config)
       --json                    Print the view as one JSON document
       --local                   This host only, asking no peer
       --only string             Only include these comma-separated slices (agents, sessions, friction, history, data, usage, practice, tasks, decisions)
       --sessions int            Only the newest N sessions of each host, each with its subagents (0: all here, the newest 300 of a peer)
-      --stale-days int          Flag a session that isn't running and wasn't written for this many days as stale (0: never) (default 14)
+      --stale-days int          Flag a session that isn't running and wasn't written for this many days as stale (0: never; config: manage.stale_days) (default 14)
       --untracked               Include the sessions a person stopped tracking
-      --usage-budget duration   Spend at most this long counting tokens in transcripts not counted yet (2s, 500ms; default: as long as it takes) (default )
+      --usage-budget duration   Spend at most this long counting tokens in transcripts not counted yet (2s, 500ms; default: as long as it takes; config: manage.usage_budget) (default )
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
       --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
-  -q, --quiet                   Don't print hints (results and errors still print)
+  -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
       --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

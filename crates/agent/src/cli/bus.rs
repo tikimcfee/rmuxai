@@ -453,6 +453,9 @@ pub struct BusInfo {
     /// Live store-level version backstop watcher health: `"running"` or `"stopped: <reason>"`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub store_backstop_status: String,
+    /// Live `<data dir>/config.json` watcher health: `"running"`, `"error: <reason>"`, or `"stopped: <reason>"`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub config_watcher_status: String,
     /// Absolute path of the bus byte stream socket (`<data dir>/bus/stream.sock`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stream_socket: String,
@@ -494,6 +497,7 @@ impl Default for BusInfo {
             install_watcher_status: String::new(),
             version_funnel_status: String::new(),
             store_backstop_status: String::new(),
+            config_watcher_status: String::new(),
             stream_socket: String::new(),
             stream_serving: false,
             stream_counts: agent_bus::StreamCounts::default(),
@@ -1227,6 +1231,42 @@ pub fn serve_bus(
     } else {
         None
     };
+    // Event-driven config file watcher: reloads `<data dir>/config.json` live
+    // into the running bus without timers or polling.
+    let (config_watcher, config_watcher_status) = {
+        let status = super::store_watch::ConfigWatcherStatus::new_running();
+        let data_dir_cfg = data_dir.to_string_lossy().into_owned();
+        let svc_cfg = Arc::clone(ctx.service()?);
+        let invalidate_cfg = Arc::clone(&invalidate_manage);
+        let status_cb = status.clone();
+        let log_cb = super::bus_gone::stderr_log();
+        match super::store_watch::ConfigFileWatcher::start(
+            &data_dir,
+            status.clone(),
+            Arc::new(move || {
+                super::store_watch::reload_bus_config(
+                    &data_dir_cfg,
+                    &svc_cfg,
+                    invalidate_cfg.as_ref(),
+                    &status_cb,
+                    log_cb.as_ref(),
+                );
+            }),
+        ) {
+            Ok(w) => (Some(w), status),
+            Err(e) => {
+                let reason = format!("{e:#}");
+                eprintln!(
+                    "agent bus: config watcher not started for {}: {reason}",
+                    data_dir.display()
+                );
+                (
+                    None,
+                    super::store_watch::ConfigWatcherStatus::stopped(reason),
+                )
+            }
+        }
+    };
     let info = {
         let d = Arc::clone(&d);
         let (host, trusted) = (host.clone(), trusted.clone());
@@ -1234,6 +1274,7 @@ pub fn serve_bus(
         let host_ver_info = Arc::clone(&host_ver);
         let funnel_status_info = version_funnel_status.clone();
         let store_backstop_info = store_backstop_status.clone();
+        let config_watcher_info = config_watcher_status.clone();
         let installs_ref = installs.as_ref().map(Arc::clone);
         let install_err = install_watcher_err.clone();
         let stream_handle = stream_status.clone();
@@ -1244,6 +1285,7 @@ pub fn serve_bus(
             let (bus_instance, current_host_ver) = host_ver_info.snapshot();
             let version_funnel_status = funnel_status_info.label();
             let store_backstop_status = store_backstop_info.label();
+            let config_watcher_status = config_watcher_info.label();
             let install_watcher_status = match (&installs_ref, &install_err) {
                 (Some(w), _) => w.status_label(),
                 (None, Some(err)) => format!("stopped: {err}"),
@@ -1274,6 +1316,7 @@ pub fn serve_bus(
                 install_watcher_status,
                 version_funnel_status,
                 store_backstop_status,
+                config_watcher_status,
                 stream_socket: stream_sock.clone(),
                 stream_serving,
                 stream_counts,
@@ -1311,6 +1354,9 @@ pub fn serve_bus(
             }
             for mut t in gone_triggers {
                 let _ = t.unsubscribe();
+            }
+            if let Some(cw) = config_watcher {
+                cw.stop();
             }
             if let Some(pw) = practice_watcher {
                 pw.stop();
@@ -1412,6 +1458,9 @@ pub fn serve_bus(
     }
     if let Some(installs) = installs {
         installs.stop();
+    }
+    if let Some(cw) = config_watcher {
+        cw.stop();
     }
     if let Some(pw) = practice_watcher {
         pw.stop();
@@ -3375,6 +3424,9 @@ struct BusStatusOut {
     /// Store-level version backstop watcher status ("running" or "stopped: ...").
     #[serde(skip_serializing_if = "String::is_empty")]
     store_backstop: String,
+    /// Config file live-reload watcher status ("running", "error: ...", or "stopped: ...").
+    #[serde(skip_serializing_if = "String::is_empty")]
+    config_watcher: String,
     /// Absolute path of the bus byte stream socket (`<data dir>/bus/stream.sock`),
     /// present whenever the bus is set up.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -3523,6 +3575,7 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         out.install_watcher = info.install_watcher_status;
         out.version_funnel = info.version_funnel_status;
         out.store_backstop = info.store_backstop_status;
+        out.config_watcher = info.config_watcher_status;
         out.stream_socket = if info.stream_socket.is_empty() {
             default_stream_socket
         } else {
@@ -3637,6 +3690,9 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
     }
     if !info.store_backstop_status.is_empty() {
         out += &format!("  store backstop: {}\n", info.store_backstop_status);
+    }
+    if !info.config_watcher_status.is_empty() {
+        out += &format!("  config watcher: {}\n", info.config_watcher_status);
     }
     if let Some(unit) = super::bus_service::running_unit(ctx) {
         out += &format!("  run by systemd unit {unit} (agent bus service)\n");

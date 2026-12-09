@@ -133,7 +133,7 @@ impl AgentService {
     /// submitChecker returns the agent's backend as a SubmitChecker, if it is
     /// one and checking is on.
     pub(crate) fn submit_checker(&self, agent: &Agent) -> Option<Checker> {
-        if self.cfg.submit_wait.is_zero() {
+        if self.live_config().submit_wait.is_zero() {
             return None;
         }
         let p = self.provider(agent).ok()?;
@@ -297,7 +297,7 @@ impl AgentService {
         ir: &dyn InputReader,
         dialogs: bool,
     ) -> Result<(String, String)> {
-        let bound = self.cfg.submit_wait * STARTUP_WAITS;
+        let bound = self.live_config().submit_wait * STARTUP_WAITS;
         let deadline = Instant::now() + bound;
         loop {
             if dialogs {
@@ -332,7 +332,7 @@ impl AgentService {
         ir: &dyn InputReader,
         before: &str,
     ) -> Result<(String, bool)> {
-        let deadline = Instant::now() + self.cfg.submit_wait;
+        let deadline = Instant::now() + self.live_config().submit_wait;
         let mut last = String::new();
         let mut since: Option<Instant> = None;
         while Instant::now() < deadline {
@@ -373,7 +373,8 @@ impl AgentService {
         mut typed: String,
         mut seen: bool,
     ) -> Result<(String, bool, bool)> {
-        let mut deadline = Instant::now() + self.cfg.submit_wait;
+        let submit_wait = self.live_config().submit_wait;
+        let mut deadline = Instant::now() + submit_wait;
         let mut last = String::new();
         let mut since: Option<Instant> = None;
         while Instant::now() < deadline {
@@ -395,7 +396,7 @@ impl AgentService {
             } else if since.is_some_and(|s| s.elapsed() >= SUBMIT_QUIET) {
                 typed = text;
                 seen = true;
-                deadline = Instant::now() + self.cfg.submit_wait;
+                deadline = Instant::now() + submit_wait;
             }
         }
         Ok((typed, seen, seen))

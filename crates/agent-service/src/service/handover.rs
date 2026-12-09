@@ -159,10 +159,11 @@ pub(crate) fn byte_size(n: usize) -> String {
 impl AgentService {
     /// handoverWait is that wait, or 9s with checking off.
     fn handover_wait(&self) -> Duration {
-        if self.cfg.submit_wait.is_zero() {
+        let submit_wait = self.live_config().submit_wait;
+        if submit_wait.is_zero() {
             return DEFAULT_SUBMIT_WAIT * HANDOVER_WAITS;
         }
-        self.cfg.submit_wait * HANDOVER_WAITS
+        submit_wait * HANDOVER_WAITS
     }
 
     /// promptHandover returns the agent's backend, which is a PromptHandover,

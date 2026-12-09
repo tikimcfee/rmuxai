@@ -883,12 +883,13 @@ impl AgentService {
             }
             return Ok(floors);
         }
-        self.cfg.tasks.floors.validate()?;
+        let live = self.live_config();
+        live.tasks.floors.validate()?;
         Ok(TaskDecisionFloors {
-            design: self.cfg.tasks.floors.design.parse()?,
-            install: self.cfg.tasks.floors.install.parse()?,
-            push: self.cfg.tasks.floors.push.parse()?,
-            delete: self.cfg.tasks.floors.delete.parse()?,
+            design: live.tasks.floors.design.parse()?,
+            install: live.tasks.floors.install.parse()?,
+            push: live.tasks.floors.push.parse()?,
+            delete: live.tasks.floors.delete.parse()?,
         })
     }
 
@@ -905,8 +906,9 @@ impl AgentService {
             }
             return Ok(out);
         }
-        self.cfg.tasks.validate()?;
-        Ok(self.cfg.tasks.checks.clone())
+        let live = self.live_config();
+        live.tasks.validate()?;
+        Ok(live.tasks.checks)
     }
 
     fn effective_check_for_source(&self, source: &str) -> Result<Option<TaskCheckConfig>> {

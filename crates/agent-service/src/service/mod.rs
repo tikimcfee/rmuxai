@@ -61,7 +61,9 @@ pub use instructions::{
     MAX_BRIEFING_BYTES, format_assigned_work, skill_text,
 };
 pub use message_lines::{message_line, message_preview, message_sender};
-pub use model::{validate_effort, validate_model};
+pub use model::{
+    ResolvedSpawnModel, resolve_spawn_model_and_effort, validate_effort, validate_model,
+};
 pub use practice_wire::{
     practice_bundle_from_snapshot, practice_meta_from_snapshot, snapshot_bundle_from_wire,
     snapshot_meta_from_wire,

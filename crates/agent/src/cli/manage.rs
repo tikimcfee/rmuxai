@@ -160,7 +160,7 @@ pub struct ViewArgs {
     )]
     pub fresh: bool,
     #[arg(long = "history", value_name = "int", default_value = "200", value_parser = super::flags::parse_int,
-        help = "The newest N commands of each host's history (0: none)")]
+        help = "The newest N commands of each host's history (0: none; config: manage.history)")]
     pub history: i64,
     #[arg(
         long = "host",
@@ -173,7 +173,7 @@ pub struct ViewArgs {
         long = "hosts",
         value_name = "string",
         default_value = "",
-        help = "Ask only these comma-separated hosts (this host only if named)"
+        help = "Ask only these comma-separated hosts (this host only if named; config: manage.hosts; --hosts \"\" clears config)"
     )]
     pub hosts: String,
     #[arg(long = "json", help = "Print the view as one JSON document")]
@@ -191,7 +191,7 @@ pub struct ViewArgs {
         help = "Only the newest N sessions of each host, each with its subagents (0: all here, the newest 300 of a peer)")]
     pub sessions: i64,
     #[arg(long = "stale-days", value_name = "int", default_value = "14", value_parser = super::flags::parse_int,
-        help = "Flag a session that isn't running and wasn't written for this many days as stale (0: never)")]
+        help = "Flag a session that isn't running and wasn't written for this many days as stale (0: never; config: manage.stale_days)")]
     pub stale_days: i64,
     #[arg(long = "untracked", help = "Include the sessions a person stopped tracking")]
     pub untracked: bool,
@@ -199,7 +199,7 @@ pub struct ViewArgs {
         long = "usage-budget",
         value_name = "duration",
         default_value = "",
-        help = "Spend at most this long counting tokens in transcripts not counted yet (2s, 500ms; default: as long as it takes)"
+        help = "Spend at most this long counting tokens in transcripts not counted yet (2s, 500ms; default: as long as it takes; config: manage.usage_budget)"
     )]
     pub usage_budget: String,
     /// The positional arguments, checked against VIEW.args.
@@ -248,30 +248,56 @@ pub(crate) struct LiveViewBus<'a> {
 }
 
 pub fn run_view(ctx: &Ctx, args: &ViewArgs) -> anyhow::Result<()> {
-    let has_hosts = ctx.changed("hosts") || !args.hosts.is_empty();
+    let manage_cfg = &ctx.cfg().manage;
+    let explicit_hosts = ctx.changed("hosts") || !args.hosts.is_empty();
     if args.local && !args.host.is_empty() {
         anyhow::bail!("--local and --host don't go together: --local is this host, --host names one");
     }
-    if args.local && has_hosts {
+    if args.local && explicit_hosts {
         anyhow::bail!(
             "--local and --hosts don't go together: --local is this host, --hosts names hosts"
         );
     }
-    if !args.host.is_empty() && has_hosts {
+    if !args.host.is_empty() && explicit_hosts {
         anyhow::bail!("use --host or --hosts, not both");
     }
-    let hosts = if has_hosts {
-        parse_host_list(ctx, &args.hosts)?
+    let hosts = if explicit_hosts {
+        if args.hosts.trim().is_empty() && !manage_cfg.hosts.is_empty() {
+            // `--hosts ""` clears `manage.hosts` back to all trusted peers.
+            Vec::new()
+        } else {
+            parse_host_list(ctx, &args.hosts)?
+        }
+    } else if !args.local && args.host.is_empty() && !manage_cfg.hosts.is_empty() {
+        parse_host_list(ctx, &manage_cfg.hosts.join(","))?
     } else {
         Vec::new()
     };
-    let budget = if args.usage_budget.is_empty() {
+    let raw_budget = if ctx.changed("usage-budget") || !args.usage_budget.is_empty() {
+        args.usage_budget.as_str()
+    } else {
+        manage_cfg.usage_budget.as_str()
+    };
+    let budget = if raw_budget.is_empty() {
         0
     } else {
-        parse_duration(&args.usage_budget)
-            .with_context(|| format!("--usage-budget {}", args.usage_budget))?
-            .as_millis()
-            .max(1) as i64
+        let d = parse_duration(raw_budget)
+            .with_context(|| format!("--usage-budget {raw_budget}"))?;
+        if d.is_zero() {
+            0
+        } else {
+            d.as_millis().max(1) as i64
+        }
+    };
+    let stale_days = if ctx.changed("stale-days") {
+        args.stale_days
+    } else {
+        manage_cfg.stale_days
+    };
+    let history = if ctx.changed("history") {
+        args.history
+    } else {
+        manage_cfg.history
     };
     let only = if args.only.is_empty() {
         Vec::new()
@@ -281,9 +307,9 @@ pub fn run_view(ctx: &Ctx, args: &ViewArgs) -> anyhow::Result<()> {
     let view_req = ManageViewRequest {
         manage: Request {
             sessions: args.sessions.max(0),
-            history: args.history.max(0),
+            history: history.max(0),
             untracked: args.untracked,
-            stale_days: args.stale_days.max(0),
+            stale_days: stale_days.max(0),
             usage_budget_ms: budget,
             only,
             fresh: args.fresh,
@@ -1979,7 +2005,7 @@ neither is in the database, so neither is in a backup.
 #[derive(clap::Args, Debug, Clone)]
 pub struct BackupArgs {
     #[arg(long = "keep", value_name = "int", default_value = "0", value_parser = super::flags::parse_int,
-        help = "Afterwards, delete all but the newest N backups this command made (0: keep all)")]
+        help = "Afterwards, delete all but the newest N backups this command made (0: keep all; config: manage.backup_keep)")]
     pub keep: i64,
     /// The positional arguments, checked against BACKUP.args.
     #[arg(hide = true)]
@@ -2084,7 +2110,12 @@ fn made_by_backup(path: &str) -> bool {
 }
 
 pub fn run_backup(ctx: &Ctx, args: &BackupArgs) -> anyhow::Result<()> {
-    let req = ManageBackupRequest { keep: args.keep };
+    let keep = if ctx.changed("keep") {
+        args.keep
+    } else {
+        ctx.cfg().manage.backup_keep
+    };
+    let req = ManageBackupRequest { keep };
     let store = ctx.store()?;
     exec_backup_with_sink(ctx, store, &req, None, None, |s| ctx.write_out(s))?;
     Ok(())

@@ -116,7 +116,7 @@ pub struct Args {
         long = "for-bot",
         value_name = "string",
         default_value = "",
-        help = "With --client and a target: the one bot this record is for (default: any)"
+        help = "With --client and a target: the one bot this record is for (default: any; config: focus.for_bot)"
     )]
     pub for_bot: String,
     /// The positional arguments, checked against DOC.args.

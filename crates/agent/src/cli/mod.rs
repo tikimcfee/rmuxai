@@ -109,6 +109,8 @@ mod cleanup_test;
 #[cfg(test)]
 mod commands_test;
 #[cfg(test)]
+mod config_test;
+#[cfg(test)]
 mod dream_claims_test;
 #[cfg(test)]
 mod dream_state_test;
@@ -203,7 +205,7 @@ commands! {
     state "State and tasks:" { state brief task decide }
     jobs "Jobs:" { run }
     bus "Machines (bus):" { bus }
-    tool "About this tool:" { friction history skill version }
+    tool "About this tool:" { config friction history skill version }
     sessions "Low-level sessions (session names, not agent names):" { session keys key }
 }
 

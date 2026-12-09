@@ -1,0 +1,36 @@
+Config prints the resolved <data dir>/config.json path, any unknown-key
+warnings from loading it, and each effective setting with its provenance
+(flag, env, config, or default).
+
+Precedence is flag > env > config > default. CLI flags override config.json
+for one run: boolean flags negate with --flag=false (e.g. --quiet=false,
+--no-protect=false, --no-limit-ok=false), and string flags clear a configured
+value with an empty string (e.g. --effort "", --model "", --for-bot "",
+--usage-budget "").
+
+When agent bus run is running, edits to <data dir>/config.json apply live to
+the bus (spawn.*, manage.*, tasks.*, run.*, focus.*, quiet, timeouts, and
+transcript dirs); startup-fixed keys (host, database_path, log_dir, state_dir,
+termd_namespace, and binary paths) require a bus restart.
+
+For remote spawns (agent spawn name@host), the target host's own
+spawn.models and spawn.effort apply when --model / --effort are omitted; the
+caller's local spawn config does not apply to remote hosts.
+
+Usage:
+  agent config [flags]
+
+Examples:
+  agent config
+  agent config --json
+  agent config --backend claude -q --json
+
+Flags:
+  -h, --help   help for config
+      --json   Print as JSON
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

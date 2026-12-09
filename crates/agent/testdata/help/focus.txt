@@ -53,7 +53,7 @@ Flags:
       --clear                Clear this host's focus: nothing has focus
       --client string        A display client's own focus record (a wall, say), not the host's
       --follow               Print the focus, then each change, until Ctrl-C
-      --for-bot string       With --client and a target: the one bot this record is for (default: any)
+      --for-bot string       With --client and a target: the one bot this record is for (default: any; config: focus.for_bot)
   -h, --help                 help for focus
       --host string          Host whose focus to show or follow (default: this host)
       --json                 Print as JSON (with --follow, a JSON line each)
@@ -64,5 +64,5 @@ Flags:
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
       --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
-  -q, --quiet                   Don't print hints (results and errors still print)
+  -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
       --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

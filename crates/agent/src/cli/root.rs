@@ -64,7 +64,7 @@ pub struct Globals {
     #[arg(
         long = "quiet",
         short = 'q',
-        help = "Don't print hints (results and errors still print)"
+        help = "Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)"
     )]
     pub quiet: bool,
     #[arg(
@@ -465,6 +465,8 @@ pub struct Ctx {
     pub base_cfg: Option<Config>,
     /// Go: cfg. Set by setup.
     cfg: OnceLock<Config>,
+    /// Provenance metadata and unknown-key warnings from loading `<data dir>/config.json`.
+    pub(crate) config_meta: config::ConfigMeta,
     /// Go: store. Opened by store().
     store: OnceLock<Arc<Store>>,
     /// Go: tmuxClient. Opened by termd().
@@ -522,7 +524,6 @@ pub struct Ctx {
 #[derive(Clone)]
 pub struct CtxShare {
     globals: Globals,
-    cfg: Config,
     store: Arc<Store>,
     termd: Arc<dyn Ops>,
     backends: Arc<Registry>,
@@ -534,10 +535,11 @@ pub struct CtxShare {
 impl CtxShare {
     /// A Ctx over the shared parts, writing to out and err.
     pub fn ctx(&self, out: Writer, err: Writer) -> Ctx {
+        let live_cfg = self.service.live_config();
         let mut ctx = Ctx::new(out, err);
         ctx.globals = self.globals.clone();
-        ctx.base_cfg = Some(self.cfg.clone());
-        ctx.set_cfg(self.cfg.clone());
+        ctx.base_cfg = Some(live_cfg.clone());
+        ctx.set_cfg(live_cfg);
         ctx.set_store(Arc::clone(&self.store));
         ctx.set_termd(Arc::clone(&self.termd));
         ctx.set_backends(Arc::clone(&self.backends));
@@ -557,7 +559,7 @@ impl CtxShare {
     /// A quiet Ctx bound to a specific `AgentService` and its config (for
     /// `bus_handler_with`, where the served service may have its own host).
     pub fn quiet_ctx_with_service(&self, svc: Arc<AgentService>) -> Ctx {
-        let cfg = svc.config().clone();
+        let cfg = svc.live_config();
         let mut ctx = Ctx::new(Box::new(std::io::sink()), Box::new(std::io::sink()));
         ctx.globals = self.globals.clone();
         ctx.base_cfg = Some(cfg.clone());
@@ -577,7 +579,7 @@ impl Ctx {
     /// Builds a quiet `Ctx` directly from an `AgentService` when no `CtxShare`
     /// is available (e.g. unit-test `BusServiceResolver` instances).
     pub(crate) fn quiet_from_service(svc: Arc<AgentService>) -> Ctx {
-        let cfg = svc.config().clone();
+        let cfg = svc.live_config();
         let mut ctx = Ctx::new(Box::new(std::io::sink()), Box::new(std::io::sink()));
         ctx.base_cfg = Some(cfg.clone());
         ctx.set_cfg(cfg);
@@ -695,6 +697,7 @@ impl Ctx {
             run_recorded: AtomicBool::new(false),
             base_cfg: None,
             cfg: OnceLock::new(),
+            config_meta: config::ConfigMeta::default(),
             store: OnceLock::new(),
             termd: OnceLock::new(),
             backends: OnceLock::new(),
@@ -815,9 +818,12 @@ impl Ctx {
         self.changed.contains(long)
     }
 
-    /// -q: don't print hints.
+    /// -q / config `quiet`: don't print hints (`--quiet=false` overrides config).
     pub fn quiet(&self) -> bool {
-        self.globals.quiet
+        if self.changed("quiet") {
+            return self.globals.quiet;
+        }
+        self.cfg.get().map_or(self.globals.quiet, |c| c.quiet)
     }
 
     /// The command's stdout (Go: os.Stdout, cmd.OutOrStdout()).
@@ -845,13 +851,51 @@ impl Ctx {
     /// that asks (termd(), service()): making them connects to nothing and can't
     /// fail once the namespace is valid.
     pub fn setup(&mut self, cmd: &Cmd) -> anyhow::Result<()> {
-        let mut cfg = if !self.globals.backend_config.is_empty() {
-            config::load_from_file(&self.globals.backend_config).context("loading config")?
+        let mut emit_unknown_warnings = false;
+        let (mut cfg, meta) = if !self.globals.backend_config.is_empty() {
+            // `--backend-config` may be a custom backend definition file whose
+            // schema includes backend fields (`command`, `args`, etc.), so
+            // unknown app-config keys are never warned here.
+            let loaded = config::load_from_file_with_meta(&self.globals.backend_config)
+                .context("loading config")?;
+            (loaded.config, loaded.meta)
         } else if let Some(c) = &self.base_cfg {
-            c.clone()
+            let mut cfg = c.clone();
+            let data_dir = filepath::dir(&cfg.database_path);
+            let path = config::data_dir_config_path(&data_dir);
+            let mut meta = config::ConfigMeta {
+                path: path.clone(),
+                ..Default::default()
+            };
+            if std::path::Path::new(&path).exists() {
+                let data = std::fs::read(&path).with_context(|| format!("loading {path}"))?;
+                meta.exists = true;
+                cfg.unmarshal_json_with_meta(&data, Some(&mut meta))
+                    .with_context(|| format!("loading {path}"))?;
+                emit_unknown_warnings = true;
+            }
+            (cfg, meta)
         } else {
-            config::load_default_config()?
+            let loaded = config::load_default_config_with_meta()?;
+            emit_unknown_warnings = true;
+            (loaded.config, loaded.meta)
         };
+        if emit_unknown_warnings {
+            // Warn on unknown keys in `<data dir>/config.json` even when
+            // `quiet: true` so typos in config stay visible.
+            for key in &meta.unknown_keys {
+                let _ = writeln!(
+                    self.err(),
+                    "agent: warning: {}: unknown config key {:?} (ignored)",
+                    meta.path,
+                    key
+                );
+            }
+        }
+        self.config_meta = meta;
+        if self.changed("quiet") {
+            cfg.quiet = self.globals.quiet;
+        }
         if !self.globals.backend.is_empty() {
             cfg.backend = self.globals.backend.clone();
         }
@@ -1043,7 +1087,6 @@ impl Ctx {
     pub fn share(&self) -> anyhow::Result<CtxShare> {
         Ok(CtxShare {
             globals: self.globals.clone(),
-            cfg: self.cfg().clone(),
             store: Arc::clone(self.store()?),
             termd: Arc::clone(self.termd()?),
             backends: Arc::clone(self.backends()),

@@ -68,3 +68,83 @@ pub(crate) fn model_refusal(backend_name: &str) -> anyhow::Error {
         "backend {backend_name} takes no --model: claude, agy and aider do (for another, put the model in its launch command)"
     )
 }
+
+/// Resolved spawn model and effort together with their provenance labels
+/// (`""` for backend default, `"request"` for explicit caller input, `"config"`
+/// for `<data dir>/config.json` `spawn.models` / `spawn.effort`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedSpawnModel {
+    pub model: String,
+    pub model_source: &'static str,
+    pub effort: String,
+    pub effort_source: &'static str,
+}
+
+/// Resolves the effective `model` and `effort` for a spawn on `backend` from
+/// explicit request/flag values and `cfg.spawn`.
+///
+/// - Explicit non-empty `req_model` / `req_effort` always wins (`"request"`),
+///   leaving capability and conflict checks to [`crate::AgentService::spawn`]
+///   so invalid explicit combinations still error as before.
+/// - Config defaults (`spawn.models.<backend>` / `spawn.effort`) apply only
+///   when `allow_config_model` / `allow_config_effort` is true and the backend
+///   supports that capability.
+/// - Config `spawn.effort` is skipped when the resolved `model` already embeds
+///   an effort for a backend whose model ids carry the effort (e.g. `agy` with
+///   `gemini-3.8-flash-medium`), so a global `spawn.effort` does not break a
+///   backend-specific model id that already names an effort.
+pub fn resolve_spawn_model_and_effort(
+    backends: &agent_backend::Registry,
+    cfg: &agent_base::config::Config,
+    backend: &str,
+    req_model: &str,
+    req_effort: &str,
+    allow_config_model: bool,
+    allow_config_effort: bool,
+) -> ResolvedSpawnModel {
+    let provider = backends.create_provider(backend, Default::default()).ok();
+    let takes_model = provider
+        .as_ref()
+        .is_some_and(|p| p.as_model_chooser().is_some());
+    let takes_effort = provider
+        .as_ref()
+        .is_some_and(|p| p.as_effort_chooser().is_some());
+
+    let (model, model_source) = if !req_model.is_empty() {
+        (req_model.to_string(), "request")
+    } else if allow_config_model && takes_model {
+        match cfg.spawn.model_for(backend) {
+            Some(m) => (m.to_string(), "config"),
+            None => (String::new(), ""),
+        }
+    } else {
+        (String::new(), "")
+    };
+
+    let (effort, effort_source) = if !req_effort.is_empty() {
+        (req_effort.to_string(), "request")
+    } else if allow_config_effort && takes_effort && !cfg.spawn.effort.is_empty() {
+        let conflicts_with_model = provider
+            .as_ref()
+            .and_then(|p| p.as_effort_chooser())
+            .is_some_and(|ec| {
+                !model.is_empty()
+                    && ec.model_at_effort(&model, &cfg.spawn.effort).is_some()
+                    && check_model_names_no_effort(backend, &model, &cfg.spawn.effort).is_err()
+            });
+        if conflicts_with_model {
+            (String::new(), "")
+        } else {
+            (cfg.spawn.effort.clone(), "config")
+        }
+    } else {
+        (String::new(), "")
+    };
+
+    ResolvedSpawnModel {
+        model,
+        model_source,
+        effort,
+        effort_source,
+    }
+}

@@ -174,11 +174,11 @@ Flags:
       --brief string       Reference a brief from the repository by name
   -c, --continue           Continue the session the CLI's own --continue would pick here (claude, agy): its most recent one in this directory, or --cwd's
       --cwd string         Directory the agent starts in (on another host: an absolute path there)
-      --effort string      Reasoning effort the CLI runs at, passed as its --effort (claude, agy): low, medium, high, xhigh or max; resume keeps it
+      --effort string      Reasoning effort the CLI runs at, passed as its --effort (claude, agy): low, medium, high, xhigh or max; resume keeps it (config: spawn.effort; remote spawns use the target host's config when omitted)
       --handoff string     The agent's handoff doc, stored as its state key handoff (agent revive re-briefs it from there)
   -h, --help               help for spawn
       --host string        Start the agent on this host, through the agent bus (same as name@host)
-      --model string       Model the CLI runs on, passed as its --model (claude, agy, aider); resume keeps it
+      --model string       Model the CLI runs on, passed as its --model (claude, agy, aider); resume keeps it (config: spawn.models.<backend>; remote spawns use the target host's config when omitted)
       --pick string        Let the roster choose backend, model, effort and host for this task kind (edit, bugfix, feature, long-horizon, review, research, design, test, kernel, chat), as agent roster pick does
       --resume string      Continue this ended Claude or agy session as the agent (an id, the start of one, or a transcript's path)
       --role string        Practice role overlay (roles/<name>.md) injected into the agent's briefing
@@ -190,5 +190,5 @@ Flags:
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
       --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
-  -q, --quiet                   Don't print hints (results and errors still print)
+  -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
       --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

@@ -85,6 +85,7 @@ bus service
 bus announce
 bus probe
 bus ops
+config
 friction
 friction add
 friction +1

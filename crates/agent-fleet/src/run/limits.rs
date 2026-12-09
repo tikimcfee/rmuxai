@@ -81,46 +81,7 @@ impl Limits {
 /// number (decimals allowed) with a K, M, G, T, P or E suffix (powers of
 /// 1024), a percentage of physical memory (ram), or "infinity" (u64::MAX).
 pub fn parse_size(s: &str, ram: u64) -> Result<u64> {
-    let bad = || {
-        anyhow::anyhow!(
-            "invalid size {s:?}: use bytes, a K/M/G/T suffix (24G), a percentage of RAM (80%), or infinity"
-        )
-    };
-    if s == "infinity" {
-        return Ok(u64::MAX);
-    }
-    if let Some(pct) = s.strip_suffix('%') {
-        let p = parse_decimal(pct).ok_or_else(bad)?;
-        if p > 100.0 {
-            return Err(bad());
-        }
-        return Ok((ram as f64 * p / 100.0) as u64);
-    }
-    let (num, mult) = match s.chars().last() {
-        Some(c @ ('K' | 'M' | 'G' | 'T' | 'P' | 'E')) => {
-            let shift = 10 * (1 + "KMGTPE".find(c).unwrap_or(0) as u32);
-            (&s[..s.len() - 1], 1u64 << shift)
-        }
-        Some('B') => (&s[..s.len() - 1], 1),
-        _ => (s, 1),
-    };
-    if mult == 1 {
-        return num.parse::<u64>().map_err(|_| bad());
-    }
-    let v = parse_decimal(num).ok_or_else(bad)? * mult as f64;
-    if v >= u64::MAX as f64 {
-        return Err(bad());
-    }
-    Ok(v as u64)
-}
-
-fn parse_decimal(s: &str) -> Option<f64> {
-    let ok = !s.is_empty()
-        && s.chars().all(|c| c.is_ascii_digit() || c == '.')
-        && s.chars().filter(|&c| c == '.').count() <= 1
-        && !s.starts_with('.')
-        && !s.ends_with('.');
-    if ok { s.parse().ok() } else { None }
+    agent_base::config::parse_memory_size(s, ram)
 }
 
 /// format_size writes bytes the way a person would pass them: whole G when

@@ -141,6 +141,10 @@ pub type DelivererStarter = Box<dyn Fn(&str) -> Result<()> + Send + Sync>;
 /// AgentService handles agent lifecycle operations.
 pub struct AgentService {
     pub(crate) cfg: Config,
+    /// Live-reloaded config overlay updated by `agent bus run`'s config file
+    /// watcher. `None` falls back to `self.cfg`, keeping startup-fixed fields
+    /// and existing `config_mut()` tests untouched.
+    pub(crate) live_cfg: Arc<std::sync::RwLock<Option<Config>>>,
     pub(crate) storage: Arc<Store>,
     pub(crate) tmux: Arc<dyn Ops>,
     /// Cached per-namespace `g3d-termd` clients for agents recorded in a
@@ -315,6 +319,7 @@ impl AgentService {
     ) -> AgentService {
         AgentService {
             cfg,
+            live_cfg: Arc::new(std::sync::RwLock::new(None)),
             storage: store,
             tmux: mux_client,
             ns_ops: Mutex::new(HashMap::new()),
@@ -363,6 +368,29 @@ impl AgentService {
     /// callers can change).
     pub fn config_mut(&mut self) -> &mut Config {
         &mut self.cfg
+    }
+
+    /// The live-reloaded config for fields that take effect without restarting
+    /// the bus (falls back to startup [`Self::config`] when no reload has run).
+    pub fn live_config(&self) -> Config {
+        if let Some(cfg) = self
+            .live_cfg
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            return cfg.clone();
+        }
+        self.cfg.clone()
+    }
+
+    /// Applies live-reloadable settings from `next` on top of the startup
+    /// config and returns the list of restart-required keys that differed from
+    /// startup.
+    pub fn update_live_config(&self, next: Config) -> Vec<&'static str> {
+        let (merged, restart_required) = self.cfg.merge_live_reload(next);
+        *self.live_cfg.write().unwrap_or_else(|e| e.into_inner()) = Some(merged);
+        restart_required
     }
 
     /// The store the service records in.
@@ -1029,11 +1057,9 @@ impl AgentService {
             ("AGENT_HOST".to_string(), self.cfg.host.clone()),
             ("RMUXAI_TERMD_NS".to_string(), ns),
         ]);
-        if !self.cfg.display_namespace.is_empty() {
-            env.insert(
-                "RMUXAI_DISPLAY_NS".into(),
-                self.cfg.display_namespace.clone(),
-            );
+        let display_namespace = self.live_config().display_namespace;
+        if !display_namespace.is_empty() {
+            env.insert("RMUXAI_DISPLAY_NS".into(), display_namespace);
         }
         if !self.cfg.termd_binary.is_empty() {
             env.insert("G3D_TERMD_BIN".into(), self.cfg.termd_binary.clone());
@@ -1344,10 +1370,11 @@ impl AgentService {
 
     /// waitForStartup gives a just-launched CLI the configured time to start.
     pub(crate) fn wait_for_startup(&self, ctx: &Ctx) -> Result<()> {
-        if self.cfg.startup_delay.is_zero() {
+        let delay = self.live_config().startup_delay;
+        if delay.is_zero() {
             return Ok(());
         }
-        ctx.sleep(self.cfg.startup_delay)?;
+        ctx.sleep(delay)?;
         Ok(())
     }
 
@@ -1640,7 +1667,7 @@ impl AgentService {
         }
         let mut lines = lines;
         if lines <= 0 {
-            lines = self.cfg.default_scrollback as i32;
+            lines = self.live_config().default_scrollback as i32;
         }
 
         // Plain text by default. Raw keeps the colors and styling, drawn here from termd's cells
@@ -1664,7 +1691,7 @@ impl AgentService {
             return Err(self.session_gone_err(&agent));
         }
         let lines = if lines <= 0 {
-            self.cfg.default_scrollback as i32
+            self.live_config().default_scrollback as i32
         } else {
             lines
         };
@@ -1699,7 +1726,7 @@ impl AgentService {
         // a later snapshot. (The Go took it after the exit, and so saved no log
         // for an idle agent whose CLI quit.)
         if !agent.adopted && matches!(ops.session_exists(&agent.session_name), Ok(true)) {
-            let lines = self.cfg.default_scrollback.max(2000) as i32;
+            let lines = self.live_config().default_scrollback.max(2000) as i32;
             if let Ok(out) = ops.capture(&agent.session_name, lines)
                 && !out.is_empty()
                 && goos::mkdir_all(&self.cfg.log_dir, 0o700).is_ok()

@@ -1028,12 +1028,30 @@ pub struct SpawnResponse {
         skip_serializing_if = "String::is_empty"
     )]
     pub model: String,
+    /// Where `model` came from on the target host: `"request"` (from
+    /// `SpawnRequest.model`), `"config"` (from target host's `spawn.models`),
+    /// or `""` (backend default / older peer).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub model_source: String,
     #[serde(
         default,
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub effort: String,
+    /// Where `effort` came from on the target host: `"request"` (from
+    /// `SpawnRequest.effort`), `"config"` (from target host's `spawn.effort`),
+    /// or `""` (backend default / older peer).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub effort_source: String,
     #[serde(
         default,
         deserialize_with = "null_default",

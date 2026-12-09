@@ -1590,8 +1590,9 @@ impl AgentService {
         };
         let home = std::env::var("HOME").unwrap_or_default();
         let config_dir = std::env::var("CLAUDE_CONFIG_DIR").unwrap_or_default();
+        let claude_projects_dir = self.live_config().claude_projects_dir;
         let projects = agent_dream::start_here::projects_dir(
-            self.cfg.claude_projects_dir.as_deref(),
+            claude_projects_dir.as_deref(),
             &config_dir,
             &home,
         )?;

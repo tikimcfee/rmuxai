@@ -1066,6 +1066,51 @@ agent friction add "<summary>" --practice <file>     # cite a practice file for 
   `store_host` (practice store host name when the task store and practice
   store live on different hosts; defaults to the local store host).
 
+## Host Settings (`<data dir>/config.json` and `agent config`)
+
+Every `agent` invocation automatically loads optional host settings from `<data dir>/config.json` (next to `rmuxai.db`). Run `agent config` (or `agent config --json`) to inspect the resolved file path, any unknown-key warnings, and every effective setting with its source (`flag`, `env`, `config`, or `default`).
+
+**Precedence:** `CLI flag > environment variable > <data dir>/config.json > built-in default`.
+CLI flags always override `config.json` for a single run:
+- Boolean flags negate with `=false` (e.g. `--quiet=false`, `--no-protect=false`, `--no-limit-ok=false`).
+- String flags clear a configured default with an empty string (e.g. `--effort ""`, `--model ""`, `--for-bot ""`, `--usage-budget ""`, `--memory-max ""`, `--hosts ""` when `manage.hosts` is set).
+
+| Key | Type | Default | Override flag / notes |
+|-----|------|---------|-----------------------|
+| `quiet` | bool | `false` | `-q` / `--quiet[=bool]` |
+| `backend` | string | `""` | `--backend` |
+| `host` | string | hostname | `AGENT_HOST` env (restart-required for running bus) |
+| `termd_namespace` | string | `"agents"` | `--termd-ns`, `RMUXAI_TERMD_NS` (restart-required) |
+| `display_namespace` | string | `""` | `RMUXAI_DISPLAY_NS` |
+| `default_scrollback` | int | `100` | `agent capture --lines` |
+| `startup_delay` | duration | `"2s"` | post-launch wait before sending initial task |
+| `submit_wait` | duration | `"3s"` | input-box submission check timeout (`"0s"` disables) |
+| `claude_projects_dir` | string / null | `null` | overrides Claude projects discovery directory |
+| `agy_brain_dir` | string / null | `null` | overrides agy brain discovery directory |
+| `kimi_sessions_dir` | string / null | `null` | overrides Kimi sessions discovery directory |
+| `run.memory_high` | string | `""` (`75%`) | `agent run --memory-high` (systemd size or `%`) |
+| `run.memory_max` | string | `""` (`85%`) | `agent run --memory-max` |
+| `run.memory_swap_max` | string | `""` (`0`) | `agent run --memory-swap-max` |
+| `run.protect_termd` | bool | `true` | `agent run --no-protect[=bool]` |
+| `run.no_limit_ok` | bool | `false` | `agent run --no-limit-ok[=bool]` |
+| `run.slots.<name>` | int `1..=64` | none | `agent run --slot <name>` |
+| `manage.stale_days` | int `>= 0` | `14` | `agent manage view --stale-days` (`0`: never) |
+| `manage.history` | int `>= 0` | `200` | `agent manage view --history` (`0`: none) |
+| `manage.hosts` | string[] | `[]` | `agent manage view --hosts` (`--local`/`--host` win; `--hosts ""` clears) |
+| `manage.usage_budget` | duration | `""` | `agent manage view --usage-budget` |
+| `manage.backup_keep` | int `>= 0` | `0` | `agent manage backup --keep` (`0`: keep all) |
+| `spawn.effort` | string | `""` | `agent spawn --effort` (`low`, `medium`, `high`, `xhigh`, `max`) |
+| `spawn.models.<backend>` | string | `""` | `agent spawn --model` per backend (`claude`, `agy`, `aider`, ...) |
+| `focus.for_bot` | string | `""` | `agent focus --client <c> <target> --for-bot` (target sets only) |
+| `tasks.floors.*` | string | `either`/`person` | `agent task config floors` (`design`, `install`, `push`, `delete`) |
+| `tasks.checks.<source>` | object | none | `agent task config checks` (`{ name, sha256 }`) |
+
+**Remote spawns (`agent spawn name@host`):** Each host's `config.json` is local to that host. A caller's `spawn.models` and `spawn.effort` never apply to remote spawns; when `--model` or `--effort` is omitted from the request, the target host applies its own `spawn.models` / `spawn.effort`. `agent spawn` prints which model and effort were used and where each came from (`--model`, `--effort`, `--pick`, `--saved`, `config`, or `<host> config`).
+
+**Validation & warnings:** Unknown keys in `<data dir>/config.json` are ignored and emit a warning on stderr naming the file and key (even when `quiet: true`), and are also listed by `agent config [--json]`. Unknown-key warnings are suppressed for `--backend-config <file>`, which may be a custom backend definition. Invalid values (wrong type, out of range, bad syntax) fail fast with an error naming both the key and file.
+
+**Live reload in `agent bus run`:** The bus watches `<data dir>/config.json` using OS file notifications (`inotify` on Linux, `kqueue` on macOS; zero polling). Edits apply live to `spawn.*`, `manage.*`, `tasks.*`, `run.*`, `focus.*`, `quiet`, `display_namespace`, `default_scrollback`, `startup_delay`, `submit_wait`, and transcript directories, invalidating the manage view cache when manage-affecting keys change. Invalid edits preserve the previous valid config and surface in `agent bus status` (`config watcher: error: ...`). Startup-fixed keys (`host`, `database_path`, `log_dir`, `state_dir`, `termd_namespace`, `termd_binary`, `g3d_binary`, `agent_binary`) stay unchanged until the bus restarts and log a restart-required notice on stderr.
+
 ## Data
 
 Everything lives in `.rmuxai/` next to the binary (`agent-busd` sits next to
@@ -1074,7 +1119,7 @@ Everything lives in `.rmuxai/` next to the binary (`agent-busd` sits next to
 ```
 .rmuxai/
 ├── rmuxai.db        # agents, runs, agent events, messages, tasks, state, command log, friction, jobs, scripts, host_state
-├── config.json      # optional: host settings (including run.slots.<name> for agent run --slot)
+├── config.json      # optional: host settings (inspect with `agent config [--json]`)
 ├── templates.json    # optional: agent templates peers may start or resume on this host
 ├── scripts/          # scripts saved by agent run --promote
 ├── jobs/             # <id>/script (pre-run snapshot / immutable copy) and <id>/output.log

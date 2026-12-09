@@ -2993,7 +2993,12 @@ fn run_local_only_op(
                 req.manage.sessions = DEFAULT_VIEW_SESSIONS;
             }
             if req.manage.usage_budget_ms <= 0 {
-                req.manage.usage_budget_ms = DEFAULT_VIEW_USAGE_BUDGET_MS;
+                let configured = qctx.cfg().manage.usage_budget_ms().unwrap_or(0);
+                req.manage.usage_budget_ms = if configured > 0 {
+                    configured.min(DEFAULT_VIEW_USAGE_BUDGET_MS)
+                } else {
+                    DEFAULT_VIEW_USAGE_BUDGET_MS
+                };
             }
             let live_bus = super::manage::LiveViewBus {
                 nc: &shared.nc,

@@ -113,11 +113,11 @@ Flags:
   -h, --help                     help for run
       --json                     With --list or --show: print as JSON
       --list                     List the running jobs
-      --memory-high string       MemoryHigh for the job's scope: throttled above it (default: 75% of RAM)
-      --memory-max string        MemoryMax for the job's scope: killed above it (default: 85% of RAM)
-      --memory-swap-max string   MemorySwapMax for the job's scope (default: 0, no swap)
-      --no-limit-ok              Run the job even where a limit given can't be applied (saying so)
-      --no-protect               Don't ask systemd to kill g3d-termd's units last
+      --memory-high string       MemoryHigh for the job's scope: throttled above it (default: 75% of RAM; config: run.memory_high)
+      --memory-max string        MemoryMax for the job's scope: killed above it (default: 85% of RAM; config: run.memory_max)
+      --memory-swap-max string   MemorySwapMax for the job's scope (default: 0, no swap; config: run.memory_swap_max)
+      --no-limit-ok              Run the job even where a limit given can't be applied (saying so; config: run.no_limit_ok)
+      --no-protect               Don't ask systemd to kill g3d-termd's units last (config: run.protect_termd)
       --promote                  Copy the script to the shared scripts dir, to run by name
       --show int                 Print one job's record, with the script as it ran and saved output tail
       --slot string              Acquire one of the host-wide flock slots configured under run.slots.<name> before running
@@ -128,5 +128,5 @@ Flags:
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
       --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
-  -q, --quiet                   Don't print hints (results and errors still print)
+  -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
       --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

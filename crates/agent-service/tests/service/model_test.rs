@@ -414,3 +414,132 @@ fn test_rpc_spawn_effort() {
         .unwrap_err();
     assert!(format!("{err:#}").contains("invalid effort"), "{err:#}");
 }
+
+#[test]
+fn test_resolve_spawn_model_and_effort_config_rules() {
+    let reg = agent_backend::Registry::new();
+    let mut cfg = agent_base::config::default_config();
+    cfg.spawn.effort = "high".into();
+    cfg.spawn.models.insert("claude".into(), "opus".into());
+    cfg.spawn
+        .models
+        .insert("agy".into(), "gemini-3.8-flash-medium".into());
+    cfg.spawn.models.insert("aider".into(), "sonnet".into());
+    cfg.spawn.models.insert("shell".into(), "ignored".into());
+
+    // Claude gets both model and effort from config when omitted.
+    let r = agent_service::resolve_spawn_model_and_effort(&reg, &cfg, "claude", "", "", true, true);
+    assert_eq!(r.model, "opus");
+    assert_eq!(r.model_source, "config");
+    assert_eq!(r.effort, "high");
+    assert_eq!(r.effort_source, "config");
+
+    // Explicit flag wins; allow_config=false clears config default.
+    let r = agent_service::resolve_spawn_model_and_effort(
+        &reg, &cfg, "claude", "sonnet", "", false, false,
+    );
+    assert_eq!(r.model, "sonnet");
+    assert_eq!(r.model_source, "request");
+    assert_eq!(r.effort, "");
+    assert_eq!(r.effort_source, "");
+
+    // agy model already naming effort skips config spawn.effort cleanly.
+    let r = agent_service::resolve_spawn_model_and_effort(&reg, &cfg, "agy", "", "", true, true);
+    assert_eq!(r.model, "gemini-3.8-flash-medium");
+    assert_eq!(r.model_source, "config");
+    assert_eq!(r.effort, "");
+    assert_eq!(r.effort_source, "");
+
+    // agy with bare explicit model gets config spawn.effort.
+    let r = agent_service::resolve_spawn_model_and_effort(
+        &reg,
+        &cfg,
+        "agy",
+        "gemini-3.8-flash",
+        "",
+        false,
+        true,
+    );
+    assert_eq!(r.model, "gemini-3.8-flash");
+    assert_eq!(r.model_source, "request");
+    assert_eq!(r.effort, "high");
+    assert_eq!(r.effort_source, "config");
+
+    // aider takes model from config, skips effort (no EffortChooser).
+    let r = agent_service::resolve_spawn_model_and_effort(&reg, &cfg, "aider", "", "", true, true);
+    assert_eq!(r.model, "sonnet");
+    assert_eq!(r.model_source, "config");
+    assert_eq!(r.effort, "");
+    assert_eq!(r.effort_source, "");
+
+    // shell skips both model and effort (neither ModelChooser nor EffortChooser).
+    let r = agent_service::resolve_spawn_model_and_effort(&reg, &cfg, "shell", "", "", true, true);
+    assert_eq!(r.model, "");
+    assert_eq!(r.effort, "");
+}
+
+// Remote OP_SPAWN applies the target host's live spawn.models and spawn.effort
+// when the request omits them, reports model_source/effort_source, and picks up
+// live config reloads immediately.
+#[test]
+fn test_rpc_spawn_uses_target_host_live_config_defaults() {
+    require_termd!();
+    let env = setup_test_env();
+    let bus = crate::require_bus!();
+    let (_server, client) = serve_spawn(&env, &bus);
+    register_fake_agy(&env);
+
+    // Apply initial live config on target host h1.
+    let mut live1 = env.service.config().clone();
+    live1.spawn.effort = "high".into();
+    live1
+        .spawn
+        .models
+        .insert("agy".into(), "gemini-3.8-flash".into());
+    env.service.update_live_config(live1);
+
+    let cwd1 = tempdir();
+    let resp1 = client
+        .spawn(
+            &bg(),
+            &agent_bus::AgentRef::new("cfg1", "h1"),
+            agent_bus::SpawnRequest {
+                backend: "agy".into(),
+                cwd: cwd1.path().display().to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("Spawn cfg1: {e:#}"));
+    assert_eq!(resp1.model, "gemini-3.8-flash");
+    assert_eq!(resp1.model_source, "config");
+    assert_eq!(resp1.effort, "high");
+    assert_eq!(resp1.effort_source, "config");
+
+    // Live reload changes target host's defaults; explicit request model wins
+    // while omitted effort picks up the new live config.
+    let mut live2 = env.service.config().clone();
+    live2.spawn.effort = "low".into();
+    live2
+        .spawn
+        .models
+        .insert("agy".into(), "gemini-4-neon".into());
+    env.service.update_live_config(live2);
+
+    let cwd2 = tempdir();
+    let resp2 = client
+        .spawn(
+            &bg(),
+            &agent_bus::AgentRef::new("cfg2", "h1"),
+            agent_bus::SpawnRequest {
+                backend: "agy".into(),
+                cwd: cwd2.path().display().to_string(),
+                model: "gemini-3.8-flash".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("Spawn cfg2: {e:#}"));
+    assert_eq!(resp2.model, "gemini-3.8-flash");
+    assert_eq!(resp2.model_source, "request");
+    assert_eq!(resp2.effort, "low");
+    assert_eq!(resp2.effort_source, "config");
+}

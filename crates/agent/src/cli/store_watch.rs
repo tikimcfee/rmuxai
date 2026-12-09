@@ -1484,6 +1484,583 @@ mod ref_platform {
     }
 }
 
+#[derive(Default)]
+struct ConfigStatusState {
+    stopped: Option<String>,
+    last_error: Option<String>,
+}
+
+/// Live health of `<data dir>/config.json` watching and live reload in
+/// `agent bus run`, surfaced in `agent bus status`.
+#[derive(Clone)]
+pub struct ConfigWatcherStatus {
+    inner: Arc<(Mutex<ConfigStatusState>, Condvar)>,
+}
+
+impl ConfigWatcherStatus {
+    pub fn new_running() -> Self {
+        Self {
+            inner: Arc::new((Mutex::new(ConfigStatusState::default()), Condvar::new())),
+        }
+    }
+
+    pub fn stopped(reason: impl Into<String>) -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(ConfigStatusState {
+                    stopped: Some(reason.into()),
+                    last_error: None,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn set_stopped(&self, reason: String) {
+        self.inner
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stopped = Some(reason);
+        self.inner.1.notify_all();
+    }
+
+    pub fn set_error(&self, reason: String) {
+        self.inner
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_error = Some(reason);
+        self.inner.1.notify_all();
+    }
+
+    pub fn clear_error(&self) {
+        self.inner
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_error = None;
+        self.inner.1.notify_all();
+    }
+
+    fn label_from(g: &ConfigStatusState) -> String {
+        if let Some(reason) = g.stopped.as_deref() {
+            return format!("stopped: {reason}");
+        }
+        if let Some(reason) = g.last_error.as_deref() {
+            return format!("error: {reason}");
+        }
+        "running".to_string()
+    }
+
+    pub fn label(&self) -> String {
+        let g = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        Self::label_from(&g)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_label(
+        &self,
+        pred: impl Fn(&str) -> bool,
+        timeout: std::time::Duration,
+    ) -> String {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut g = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let label = Self::label_from(&g);
+            if pred(&label) {
+                return label;
+            }
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return label;
+            };
+            let (next, res) = self
+                .inner
+                .1
+                .wait_timeout(g, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            g = next;
+            if res.timed_out() {
+                return Self::label_from(&g);
+            }
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum ConfigSnap {
+    Missing,
+    Bytes(Vec<u8>),
+    ReadErr(String),
+}
+
+fn snapshot_config_file(path: &Path) -> ConfigSnap {
+    match std::fs::read(path) {
+        Ok(bytes) => ConfigSnap::Bytes(bytes),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => ConfigSnap::Missing,
+        Err(e) => ConfigSnap::ReadErr(e.to_string()),
+    }
+}
+
+/// Zero-timer OS file watcher (`inotify` on Linux, `kqueue` on macOS) for
+/// `<data dir>/config.json`.
+///
+/// Watches the parent `<data dir>` (and `config.json` itself on macOS) so
+/// direct edits, creation from scratch, atomic `rename(2)` replacement, and
+/// deletion all trigger `on_change` immediately without timers or polling,
+/// while deduplicating unchanged bytes.
+pub struct ConfigFileWatcher {
+    stop_flag: Arc<AtomicBool>,
+    ctrl_wr: Arc<OwnedFd>,
+    stopped: AtomicBool,
+    thread: Mutex<Option<JoinHandle<()>>>,
+    status: ConfigWatcherStatus,
+}
+
+impl ConfigFileWatcher {
+    pub fn start(
+        data_dir: impl AsRef<Path>,
+        status: ConfigWatcherStatus,
+        on_change: Arc<dyn Fn() + Send + Sync>,
+    ) -> anyhow::Result<Self> {
+        let data_dir = data_dir.as_ref().to_path_buf();
+        let config_path = data_dir.join(agent_base::config::CONFIG_FILE);
+        let initial_snap = snapshot_config_file(&config_path);
+
+        let (ctrl_rd, ctrl_wr) = nonblocking_pipe().context("creating config watcher ctrl pipe")?;
+        let ctrl_wr = Arc::new(ctrl_wr);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let state = config_platform::ConfigWatchState::arm(&data_dir, ctrl_rd.as_raw_fd())?;
+
+        let stop_t = Arc::clone(&stop_flag);
+        let status_t = status.clone();
+        let handle = std::thread::Builder::new()
+            .name("config-watch".into())
+            .spawn(move || {
+                let mut last_snap = initial_snap;
+                config_platform::run_config_loop(state, ctrl_rd, stop_t, &status_t, || {
+                    let cur = snapshot_config_file(&config_path);
+                    if cur != last_snap {
+                        last_snap = cur;
+                        on_change();
+                    }
+                });
+            })
+            .context("spawning config watcher thread")?;
+
+        Ok(Self {
+            stop_flag,
+            ctrl_wr,
+            stopped: AtomicBool::new(false),
+            thread: Mutex::new(Some(handle)),
+            status,
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn status(&self) -> ConfigWatcherStatus {
+        self.status.clone()
+    }
+
+    pub fn stop(&self) {
+        if self.stopped.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.stop_flag.store(true, Ordering::Release);
+        write_stop_byte(self.ctrl_wr.as_raw_fd());
+        if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for ConfigFileWatcher {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Reloads `<data dir>/config.json` into `svc`'s live config overlay,
+/// invalidating the manage view cache when manage-affecting keys change,
+/// keeping the previous valid config on parse/validation errors, and logging
+/// unknown keys or restart-required changes via `log`.
+pub(crate) fn reload_bus_config(
+    data_dir: &str,
+    svc: &agent_service::AgentService,
+    invalidate_manage: &(dyn Fn() + Send + Sync),
+    status: &ConfigWatcherStatus,
+    log: &(dyn Fn(&str) + Send + Sync),
+) {
+    match agent_base::config::load_from_data_dir_with_meta(data_dir) {
+        Ok(loaded) => {
+            for key in &loaded.meta.unknown_keys {
+                log(&format!(
+                    "agent bus: {}: unknown config key {:?} (ignored)",
+                    loaded.meta.path, key
+                ));
+            }
+            let prev = svc.live_config();
+            let restart_required = svc.update_live_config(loaded.config.clone());
+            if !restart_required.is_empty() {
+                log(&format!(
+                    "agent bus: config reloaded; restart bus to apply: {}",
+                    restart_required.join(", ")
+                ));
+            }
+            if prev.manage_cache_affected(&loaded.config) {
+                invalidate_manage();
+            }
+            status.clear_error();
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            log(&format!(
+                "agent bus: config reload failed (keeping previous config): {msg}"
+            ));
+            status.set_error(msg);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod config_platform {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    use super::*;
+
+    const CONFIG_WATCH_MASK: u32 = libc::IN_MODIFY
+        | libc::IN_CLOSE_WRITE
+        | libc::IN_CREATE
+        | libc::IN_MOVED_TO
+        | libc::IN_MOVED_FROM
+        | libc::IN_DELETE
+        | libc::IN_DELETE_SELF
+        | libc::IN_MOVE_SELF;
+
+    pub(super) struct ConfigWatchState {
+        data_dir: PathBuf,
+        inotify_fd: OwnedFd,
+        dir_wd: i32,
+    }
+
+    fn add_watch(fd: RawFd, dir: &Path) -> anyhow::Result<i32> {
+        let cdir = CString::new(dir.as_os_str().as_bytes())
+            .with_context(|| format!("invalid config data dir {}", dir.display()))?;
+        // SAFETY: valid owned inotify fd and NUL-terminated path.
+        let wd = unsafe { libc::inotify_add_watch(fd, cdir.as_ptr(), CONFIG_WATCH_MASK) };
+        if wd < 0 {
+            return Err(io::Error::last_os_error())
+                .with_context(|| format!("inotify_add_watch({})", dir.display()));
+        }
+        Ok(wd)
+    }
+
+    impl ConfigWatchState {
+        pub(super) fn arm(data_dir: &Path, _ctrl_rd: RawFd) -> anyhow::Result<Self> {
+            // SAFETY: valid flags to inotify_init1.
+            let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error()).context("inotify_init1");
+            }
+            // SAFETY: `fd >= 0` is freshly created.
+            let inotify_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+            let dir_wd = add_watch(inotify_fd.as_raw_fd(), data_dir)?;
+            Ok(Self {
+                data_dir: data_dir.to_path_buf(),
+                inotify_fd,
+                dir_wd,
+            })
+        }
+
+        fn drain(&mut self, status: &ConfigWatcherStatus) -> bool {
+            let target = agent_base::config::CONFIG_FILE.as_bytes();
+            let mut buf = [0u8; 4096];
+            let hdr_size = std::mem::size_of::<libc::inotify_event>();
+            let mut relevant = false;
+            let mut needs_rearm = false;
+            loop {
+                // SAFETY: non-blocking read into stack buffer from owned inotify fd.
+                let n = unsafe {
+                    libc::read(
+                        self.inotify_fd.as_raw_fd(),
+                        buf.as_mut_ptr().cast(),
+                        buf.len(),
+                    )
+                };
+                if n < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if err.kind() != io::ErrorKind::WouldBlock {
+                        needs_rearm = true;
+                    }
+                    break;
+                }
+                if n == 0 {
+                    break;
+                }
+                let n = n as usize;
+                let mut off = 0usize;
+                while off + hdr_size <= n {
+                    // SAFETY: bounds checked above; read_unaligned handles alignment.
+                    let ev = unsafe {
+                        std::ptr::read_unaligned(
+                            buf.as_ptr().add(off).cast::<libc::inotify_event>(),
+                        )
+                    };
+                    if (ev.mask & (libc::IN_Q_OVERFLOW | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF))
+                        != 0
+                    {
+                        relevant = true;
+                        needs_rearm = true;
+                    }
+                    let name_len = ev.len as usize;
+                    let Some(step) = hdr_size.checked_add(name_len) else {
+                        relevant = true;
+                        break;
+                    };
+                    if step == 0 || off + step > n {
+                        break;
+                    }
+                    if name_len > 0 && ev.wd == self.dir_wd {
+                        let raw_name = &buf[off + hdr_size..off + step];
+                        let name = raw_name.split(|&b| b == 0).next().unwrap_or(&[]);
+                        if name == target {
+                            relevant = true;
+                        }
+                    }
+                    off += step;
+                }
+            }
+            if needs_rearm {
+                match add_watch(self.inotify_fd.as_raw_fd(), &self.data_dir) {
+                    Ok(wd) => self.dir_wd = wd,
+                    Err(e) => status.set_stopped(format!("re-arm failed: {e:#}")),
+                }
+            }
+            relevant
+        }
+    }
+
+    pub(super) fn run_config_loop(
+        mut state: ConfigWatchState,
+        ctrl_rd: OwnedFd,
+        stop_flag: Arc<AtomicBool>,
+        status: &ConfigWatcherStatus,
+        mut check_cfg: impl FnMut(),
+    ) {
+        while !stop_flag.load(Ordering::Acquire) {
+            let mut fds = [
+                libc::pollfd {
+                    fd: ctrl_rd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: state.inotify_fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: valid pollfd array of length 2.
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                status.set_stopped(format!("poll failed: {err}"));
+                break;
+            }
+            if (fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                drain_fd(ctrl_rd.as_raw_fd());
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            if (fds[1].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0
+                && state.drain(status)
+            {
+                check_cfg();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod config_platform {
+    use std::fs::File;
+    use std::os::fd::FromRawFd;
+
+    use super::*;
+
+    const VNODE_FLAGS: u32 = libc::NOTE_WRITE
+        | libc::NOTE_EXTEND
+        | libc::NOTE_ATTRIB
+        | libc::NOTE_RENAME
+        | libc::NOTE_DELETE;
+
+    pub(super) struct ConfigWatchState {
+        kq: OwnedFd,
+        config_path: PathBuf,
+        _dir_fd: File,
+        file_fd: Option<File>,
+    }
+
+    fn register_vnode(kq: RawFd, f: &File, ident_tag: usize) -> anyhow::Result<()> {
+        let ev = libc::kevent {
+            ident: f.as_raw_fd() as usize,
+            filter: libc::EVFILT_VNODE,
+            flags: libc::EV_ADD | libc::EV_CLEAR,
+            fflags: VNODE_FLAGS,
+            data: 0,
+            udata: ident_tag as *mut libc::c_void,
+        };
+        // SAFETY: valid kqueue fd and single kevent.
+        let rc = unsafe { libc::kevent(kq, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error()).context("kevent EVFILT_VNODE");
+        }
+        Ok(())
+    }
+
+    impl ConfigWatchState {
+        pub(super) fn arm(data_dir: &Path, ctrl_rd: RawFd) -> anyhow::Result<Self> {
+            // SAFETY: kqueue() takes no arguments.
+            let kq_raw = unsafe { libc::kqueue() };
+            if kq_raw < 0 {
+                return Err(io::Error::last_os_error()).context("kqueue");
+            }
+            // SAFETY: freshly created fd.
+            let kq = unsafe { OwnedFd::from_raw_fd(kq_raw) };
+            let ctrl_ev = libc::kevent {
+                ident: ctrl_rd as usize,
+                filter: libc::EVFILT_READ,
+                flags: libc::EV_ADD | libc::EV_CLEAR,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            // SAFETY: valid kqueue fd and ctrl_rd.
+            let rc = unsafe {
+                libc::kevent(
+                    kq.as_raw_fd(),
+                    &ctrl_ev,
+                    1,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if rc < 0 {
+                return Err(io::Error::last_os_error()).context("kevent ctrl_rd");
+            }
+            let dir_fd =
+                File::open(data_dir).with_context(|| format!("opening {}", data_dir.display()))?;
+            register_vnode(kq.as_raw_fd(), &dir_fd, 1)?;
+            let config_path = data_dir.join(agent_base::config::CONFIG_FILE);
+            let file_fd = File::open(&config_path).ok();
+            if let Some(ref f) = file_fd {
+                let _ = register_vnode(kq.as_raw_fd(), f, 2);
+            }
+            Ok(Self {
+                kq,
+                config_path,
+                _dir_fd: dir_fd,
+                file_fd,
+            })
+        }
+
+        fn rearm_file(&mut self) {
+            if let Ok(f) = File::open(&self.config_path) {
+                let _ = register_vnode(self.kq.as_raw_fd(), &f, 2);
+                self.file_fd = Some(f);
+            } else {
+                self.file_fd = None;
+            }
+        }
+    }
+
+    pub(super) fn run_config_loop(
+        mut state: ConfigWatchState,
+        ctrl_rd: OwnedFd,
+        stop_flag: Arc<AtomicBool>,
+        status: &ConfigWatcherStatus,
+        mut check_cfg: impl FnMut(),
+    ) {
+        let mut events = [libc::kevent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        }; 8];
+        while !stop_flag.load(Ordering::Acquire) {
+            // SAFETY: valid kqueue fd and event buffer.
+            let n = unsafe {
+                libc::kevent(
+                    state.kq.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    events.as_mut_ptr(),
+                    events.len() as libc::c_int,
+                    std::ptr::null(),
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                status.set_stopped(format!("kevent failed: {err}"));
+                break;
+            }
+            let mut saw_vnode = false;
+            for ev in &events[..n as usize] {
+                if ev.filter == libc::EVFILT_READ {
+                    drain_fd(ctrl_rd.as_raw_fd());
+                } else if ev.filter == libc::EVFILT_VNODE {
+                    saw_vnode = true;
+                }
+            }
+            if stop_flag.load(Ordering::Acquire) {
+                break;
+            }
+            if saw_vnode {
+                state.rearm_file();
+                check_cfg();
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+mod config_platform {
+    use super::*;
+
+    pub(super) struct ConfigWatchState;
+
+    impl ConfigWatchState {
+        pub(super) fn arm(_data_dir: &Path, _ctrl_rd: RawFd) -> anyhow::Result<Self> {
+            anyhow::bail!("OS config watcher is not supported on this platform")
+        }
+    }
+
+    pub(super) fn run_config_loop(
+        _state: ConfigWatchState,
+        _ctrl_rd: OwnedFd,
+        _stop_flag: Arc<AtomicBool>,
+        _status: &ConfigWatcherStatus,
+        _check_cfg: impl FnMut(),
+    ) {
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
@@ -2240,6 +2817,144 @@ mod tests {
             .recv_timeout(WAIT)
             .expect("PracticeRefWatcher must fire after pack-refs + new commit");
         assert_eq!(got3, sha3);
+
+        watcher.stop();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn config_file_watcher_live_reloads_and_preserves_valid_config_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_string_lossy().into_owned();
+        let db_path = dir.path().join("rmuxai.db");
+        let cfg_path = dir.path().join(agent_base::config::CONFIG_FILE);
+
+        let mut startup = agent_base::config::default_config();
+        startup.database_path = db_path.to_string_lossy().into_owned();
+        startup.log_dir = dir.path().join("logs").to_string_lossy().into_owned();
+        startup.state_dir = dir.path().join("state").to_string_lossy().into_owned();
+        startup.host = "hub-start".into();
+
+        let store = Arc::new(Store::open(&startup.database_path).unwrap());
+        let termd: Arc<dyn agent_termd::Ops> =
+            Arc::new(crate::cli::friction_links::friction_links_test::NoTerm);
+        let svc = Arc::new(agent_service::AgentService::new(
+            startup,
+            store,
+            termd,
+            Arc::new(agent_backend::Registry::new()),
+            "test-build",
+        ));
+
+        let status = super::ConfigWatcherStatus::new_running();
+        let invalidations = Arc::new(AtomicUsize::new(0));
+        let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let (tx, rx) = mpsc::channel::<()>();
+
+        let watcher = {
+            let data_dir_cb = data_dir.clone();
+            let svc_cb = Arc::clone(&svc);
+            let inv_cb = Arc::clone(&invalidations);
+            let logs_cb = Arc::clone(&logs);
+            let status_cb = status.clone();
+            super::ConfigFileWatcher::start(
+                dir.path(),
+                status.clone(),
+                Arc::new(move || {
+                    super::reload_bus_config(
+                        &data_dir_cb,
+                        &svc_cb,
+                        &|| {
+                            inv_cb.fetch_add(1, Ordering::AcqRel);
+                        },
+                        &status_cb,
+                        &|msg| {
+                            logs_cb.lock().unwrap().push(msg.to_string());
+                        },
+                    );
+                    let _ = tx.send(());
+                }),
+            )
+            .unwrap()
+        };
+        assert_eq!(status.label(), "running");
+
+        // 1. Create config.json from scratch -> live reloads & invalidates manage cache.
+        std::fs::write(
+            &cfg_path,
+            r#"{"spawn":{"effort":"high"},"manage":{"stale_days":7}}"#,
+        )
+        .unwrap();
+        rx.recv_timeout(WAIT)
+            .expect("watcher must fire on config.json create");
+        assert_eq!(svc.live_config().spawn.effort, "high");
+        assert_eq!(svc.live_config().manage.stale_days, 7);
+        assert_eq!(invalidations.load(Ordering::Acquire), 1);
+        assert_eq!(status.label(), "running");
+
+        // 2. Atomic rename replacement with unknown key -> updates live config & logs warning.
+        let tmp_path = dir.path().join(".config.json.tmp");
+        std::fs::write(
+            &tmp_path,
+            r#"{"spawn":{"effort":"xhigh"},"manage":{"stale_days":7},"bogus_key":1}"#,
+        )
+        .unwrap();
+        std::fs::rename(&tmp_path, &cfg_path).unwrap();
+        rx.recv_timeout(WAIT)
+            .expect("watcher must fire on atomic rename");
+        assert_eq!(svc.live_config().spawn.effort, "xhigh");
+        assert_eq!(
+            invalidations.load(Ordering::Acquire),
+            1,
+            "spawn-only edit must not invalidate manage cache"
+        );
+        assert!(
+            logs.lock().unwrap().iter().any(|l| l.contains("bogus_key")),
+            "expected unknown-key log"
+        );
+
+        // 3. Invalid JSON -> keeps previous valid config, status shows error.
+        std::fs::write(&cfg_path, "{not valid json").unwrap();
+        rx.recv_timeout(WAIT)
+            .expect("watcher must fire on invalid edit");
+        assert_eq!(
+            svc.live_config().spawn.effort,
+            "xhigh",
+            "invalid edit must keep previous valid config"
+        );
+        assert!(
+            status
+                .wait_label(|l| l.starts_with("error:"), WAIT)
+                .starts_with("error:"),
+            "status must report reload error"
+        );
+
+        // 4. Valid JSON editing restart-required `host` + live `spawn.effort` ->
+        //    preserves startup host, applies live field, logs restart notice, clears error.
+        std::fs::write(
+            &cfg_path,
+            r#"{"host":"renamed-host","spawn":{"effort":"medium"}}"#,
+        )
+        .unwrap();
+        rx.recv_timeout(WAIT)
+            .expect("watcher must fire on recovery edit");
+        assert_eq!(svc.live_config().host, "hub-start");
+        assert_eq!(svc.live_config().spawn.effort, "medium");
+        assert_eq!(status.wait_label(|l| l == "running", WAIT), "running");
+        assert!(
+            logs.lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("restart bus to apply: host")),
+            "expected restart-required notice"
+        );
+
+        // 5. Delete config.json -> reverts live-reloadable settings to defaults.
+        std::fs::remove_file(&cfg_path).unwrap();
+        rx.recv_timeout(WAIT).expect("watcher must fire on delete");
+        assert_eq!(svc.live_config().spawn.effort, "");
+        assert_eq!(svc.live_config().manage.stale_days, 14);
+        assert_eq!(status.label(), "running");
 
         watcher.stop();
     }

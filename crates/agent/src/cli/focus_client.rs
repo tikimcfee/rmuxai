@@ -95,11 +95,16 @@ pub(crate) fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
 
 /// The record `agent focus --client C NAME[@HOST]` or `--terminal T` sets on this host.
 fn target(ctx: &Ctx, args: &Args, this: &str, name: Option<&str>) -> anyhow::Result<ClientFocus> {
-    let for_bot = if args.for_bot.is_empty() {
+    let raw_for_bot = if ctx.changed("for-bot") || !args.for_bot.is_empty() {
+        args.for_bot.as_str()
+    } else {
+        ctx.cfg().focus.for_bot.as_str()
+    };
+    let for_bot = if raw_for_bot.is_empty() {
         None
     } else {
-        agent_bus::validate_bot(&args.for_bot)?;
-        Some(args.for_bot.clone())
+        agent_bus::validate_bot(raw_for_bot)?;
+        Some(raw_for_bot.to_string())
     };
     let mut rec = ClientFocus {
         host: this.to_string(),

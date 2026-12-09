@@ -77,25 +77,87 @@ pub struct Config {
     /// Fleet task & decision store settings (`"tasks": { "floors": { ... }, "checks": { ... } }`).
     pub tasks: TasksConfig,
 
-    /// `agent run` settings (`"run": { "slots": { "<name>": <count> } }`).
+    /// `agent run` settings (`"run": { "slots": ..., "memory_high": ..., ... }`).
     pub run: RunConfig,
+
+    /// `agent manage` defaults (`"manage": { "stale_days": ..., "history": ..., "hosts": ..., "usage_budget": ..., "backup_keep": ... }`).
+    pub manage: ManageConfig,
+
+    /// `agent spawn` defaults (`"spawn": { "effort": ..., "models": { "<backend>": "<model>" } }`).
+    pub spawn: SpawnConfig,
+
+    /// `agent focus` defaults (`"focus": { "for_bot": ... }`).
+    pub focus: FocusConfig,
+
+    /// Global `-q` / `--quiet` default: suppress stderr hints and notices.
+    pub quiet: bool,
 }
+
+/// Built-in default for `manage.stale_days` (`14` days).
+pub const DEFAULT_MANAGE_STALE_DAYS: i64 = 14;
+/// Built-in default for `manage.history` (`200` commands).
+pub const DEFAULT_MANAGE_HISTORY: i64 = 200;
+/// Valid reasoning efforts accepted by `spawn.effort` (mirrors `agent_roster::EFFORTS`).
+pub const VALID_SPAWN_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 /// Maximum concurrency count allowed for one configured `run.slots` entry.
 pub const MAX_RUN_SLOT_COUNT: usize = 64;
 
 /// `agent run` configuration (`Config.run`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunConfig {
     /// Host-wide shared run slots (`name -> max concurrent runs`, each in `1..=64`).
     pub slots: std::collections::BTreeMap<String, usize>,
+    /// Default `MemoryHigh` for job scopes (systemd size syntax; `""` = 75% of RAM).
+    pub memory_high: String,
+    /// Default `MemoryMax` for job scopes (systemd size syntax; `""` = 85% of RAM).
+    pub memory_max: String,
+    /// Default `MemorySwapMax` for job scopes (systemd size syntax; `""` = `"0"`).
+    pub memory_swap_max: String,
+    /// Ask systemd to kill `g3d-termd` units last (`ManagedOOMPreference=avoid`). Default `true`.
+    pub protect_termd: bool,
+    /// Run jobs even when an explicit memory limit cannot be applied. Default `false`.
+    pub no_limit_ok: bool,
+}
+
+impl Default for RunConfig {
+    fn default() -> Self {
+        Self {
+            slots: std::collections::BTreeMap::new(),
+            memory_high: String::new(),
+            memory_max: String::new(),
+            memory_swap_max: String::new(),
+            protect_termd: true,
+            no_limit_ok: false,
+        }
+    }
 }
 
 impl RunConfig {
-    /// Validates every configured run slot entry.
+    /// Validates every configured run slot and memory limit entry.
     pub fn validate(&self) -> anyhow::Result<()> {
         for (name, &count) in &self.slots {
             validate_run_slot_entry(name, count)?;
+        }
+        validate_config_memory_size("run.memory_high", &self.memory_high)?;
+        validate_config_memory_size("run.memory_max", &self.memory_max)?;
+        validate_config_memory_size("run.memory_swap_max", &self.memory_swap_max)?;
+        if !self.memory_high.is_empty() && !self.memory_max.is_empty() {
+            let high_pct = self.memory_high.ends_with('%');
+            let max_pct = self.memory_max.ends_with('%');
+            if high_pct == max_pct {
+                // Compare with a common reference RAM when both share the same unit family.
+                let ref_ram = 100u64 << 30;
+                let h = parse_memory_size(&self.memory_high, ref_ram)?;
+                let m = parse_memory_size(&self.memory_max, ref_ram)?;
+                if h > m {
+                    anyhow::bail!(
+                        "run.memory_high ({}) is above run.memory_max ({})",
+                        self.memory_high,
+                        self.memory_max
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -104,6 +166,291 @@ impl RunConfig {
     pub fn slot_count(&self, name: &str) -> Option<usize> {
         self.slots.get(name).copied()
     }
+}
+
+/// `agent manage` defaults (`Config.manage`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManageConfig {
+    /// Default `--stale-days` for `agent manage view` (`0` disables staleness). Default `14`.
+    pub stale_days: i64,
+    /// Default `--history` command count for `agent manage view` (`0` = none). Default `200`.
+    pub history: i64,
+    /// Default host list for `agent manage view` (empty = local + all trusted peers).
+    pub hosts: Vec<String>,
+    /// Default `--usage-budget` duration string (`""` = unbounded locally).
+    pub usage_budget: String,
+    /// Default `--keep` retention count for `agent manage backup` (`0` = keep all).
+    pub backup_keep: i64,
+}
+
+impl Default for ManageConfig {
+    fn default() -> Self {
+        Self {
+            stale_days: DEFAULT_MANAGE_STALE_DAYS,
+            history: DEFAULT_MANAGE_HISTORY,
+            hosts: Vec::new(),
+            usage_budget: String::new(),
+            backup_keep: 0,
+        }
+    }
+}
+
+impl ManageConfig {
+    /// Validates every `manage.*` setting.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.stale_days < 0 {
+            anyhow::bail!("manage.stale_days: must be >= 0 (got {})", self.stale_days);
+        }
+        if self.history < 0 {
+            anyhow::bail!("manage.history: must be >= 0 (got {})", self.history);
+        }
+        if self.backup_keep < 0 {
+            anyhow::bail!(
+                "manage.backup_keep: must be >= 0 (got {})",
+                self.backup_keep
+            );
+        }
+        for h in &self.hosts {
+            validate_config_host("manage.hosts", h)?;
+        }
+        validate_config_duration("manage.usage_budget", &self.usage_budget)?;
+        Ok(())
+    }
+
+    /// Parses `usage_budget` into milliseconds (`0` when empty/zero).
+    pub fn usage_budget_ms(&self) -> anyhow::Result<i64> {
+        if self.usage_budget.trim().is_empty() {
+            return Ok(0);
+        }
+        validate_config_duration("manage.usage_budget", &self.usage_budget)?;
+        let d = crate::gostd::time::parse_duration(self.usage_budget.trim())?;
+        if d.is_zero() {
+            Ok(0)
+        } else {
+            Ok(d.as_millis().max(1) as i64)
+        }
+    }
+}
+
+/// `agent spawn` defaults (`Config.spawn`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpawnConfig {
+    /// Default reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`, or `""`).
+    pub effort: String,
+    /// Per-backend default model (`backend -> model`).
+    pub models: std::collections::BTreeMap<String, String>,
+}
+
+impl SpawnConfig {
+    /// Validates `spawn.effort` and every entry in `spawn.models`.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        validate_config_effort(&self.effort)?;
+        for (backend, model) in &self.models {
+            validate_config_backend_key(backend)?;
+            if !model.is_empty() {
+                validate_config_model(&format!("spawn.models.{backend}"), model)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Looks up the configured default model for `backend` (case-insensitive).
+    pub fn model_for(&self, backend: &str) -> Option<&str> {
+        let trimmed = backend.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.models
+            .get(trimmed)
+            .or_else(|| {
+                self.models
+                    .iter()
+                    .find(|(k, _)| equal_fold(k, trimmed))
+                    .map(|(_, v)| v)
+            })
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+    }
+}
+
+/// `agent focus` defaults (`Config.focus`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FocusConfig {
+    /// Default `--for-bot` target when setting a `--client` focus record.
+    pub for_bot: String,
+}
+
+impl FocusConfig {
+    /// Validates `focus.for_bot`.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        validate_config_bot(&self.for_bot)
+    }
+}
+
+/// Metadata recorded while loading `<data dir>/config.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigMeta {
+    /// Resolved path of the config file (may not exist on disk).
+    pub path: String,
+    /// Whether `path` existed on disk when loaded.
+    pub exists: bool,
+    /// Dotted keys explicitly set to non-null values by the config file.
+    pub set_keys: std::collections::BTreeSet<String>,
+    /// Dotted keys overridden by environment variables during load.
+    pub env_keys: std::collections::BTreeSet<String>,
+    /// Unknown dotted key paths ignored during parsing (surfaced as warnings).
+    pub unknown_keys: Vec<String>,
+}
+
+/// Loaded [`Config`] together with its provenance and unknown-key warnings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoadedConfig {
+    pub config: Config,
+    pub meta: ConfigMeta,
+}
+
+/// Parses a size in systemd's `MemoryMax=` syntax: bytes, a decimal number with
+/// `K`/`M`/`G`/`T`/`P`/`E` (powers of 1024) or `B`, a percentage of `ram`
+/// (`0%..=100%`), or `"infinity"` (`u64::MAX`).
+pub fn parse_memory_size(s: &str, ram: u64) -> anyhow::Result<u64> {
+    let bad = || {
+        anyhow::anyhow!(
+            "invalid size {s:?}: use bytes, a K/M/G/T suffix (24G), a percentage of RAM (80%), or infinity"
+        )
+    };
+    if s == "infinity" {
+        return Ok(u64::MAX);
+    }
+    if let Some(pct) = s.strip_suffix('%') {
+        let p = parse_decimal(pct).ok_or_else(bad)?;
+        if p > 100.0 {
+            return Err(bad());
+        }
+        return Ok((ram as f64 * p / 100.0) as u64);
+    }
+    let (num, mult) = match s.chars().last() {
+        Some(c @ ('K' | 'M' | 'G' | 'T' | 'P' | 'E')) => {
+            let shift = 10 * (1 + "KMGTPE".find(c).unwrap_or(0) as u32);
+            (&s[..s.len() - 1], 1u64 << shift)
+        }
+        Some('B') => (&s[..s.len() - 1], 1),
+        _ => (s, 1),
+    };
+    if mult == 1 {
+        return num.parse::<u64>().map_err(|_| bad());
+    }
+    let v = parse_decimal(num).ok_or_else(bad)? * mult as f64;
+    if v >= u64::MAX as f64 {
+        return Err(bad());
+    }
+    Ok(v as u64)
+}
+
+fn parse_decimal(s: &str) -> Option<f64> {
+    let ok = !s.is_empty()
+        && s.chars().all(|c| c.is_ascii_digit() || c == '.')
+        && s.chars().filter(|&c| c == '.').count() <= 1
+        && !s.starts_with('.')
+        && !s.ends_with('.');
+    if ok { s.parse().ok() } else { None }
+}
+
+/// Validates a `run.memory_*` size string (empty is valid and means unset/default).
+pub fn validate_config_memory_size(key: &str, s: &str) -> anyhow::Result<()> {
+    if s.is_empty() {
+        return Ok(());
+    }
+    parse_memory_size(s, 100u64 << 30).map_err(|e| anyhow::anyhow!("{key}: {e}"))?;
+    Ok(())
+}
+
+/// Validates a host token stored in `config.json` (mirrors `agent_bus::validate_host`).
+pub fn validate_config_host(key: &str, host: &str) -> anyhow::Result<()> {
+    let ok = !host.is_empty()
+        && host.len() <= 64
+        && host
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !ok {
+        anyhow::bail!(
+            "{key}: invalid host name {}: use 1 to 64 letters, digits, '-' and '_', starting with a letter or digit",
+            crate::gostd::strconv::quote(host)
+        );
+    }
+    Ok(())
+}
+
+/// Validates a non-negative Go duration string stored in `config.json` (empty = unset).
+pub fn validate_config_duration(key: &str, s: &str) -> anyhow::Result<()> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.starts_with('-') {
+        anyhow::bail!(
+            "{key}: negative duration {} is not allowed",
+            crate::gostd::strconv::quote(s)
+        );
+    }
+    crate::gostd::time::parse_duration(trimmed).map_err(|e| anyhow::anyhow!("{key}: {e}"))?;
+    Ok(())
+}
+
+/// Validates `spawn.effort` (empty = unset).
+pub fn validate_config_effort(effort: &str) -> anyhow::Result<()> {
+    if effort.is_empty() {
+        return Ok(());
+    }
+    if !VALID_SPAWN_EFFORTS.contains(&effort) {
+        anyhow::bail!(
+            "spawn.effort: invalid effort {}: use {}",
+            crate::gostd::strconv::quote(effort),
+            VALID_SPAWN_EFFORTS.join(", ")
+        );
+    }
+    Ok(())
+}
+
+static CONFIG_MODEL_PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._:/@\[\]+-]{0,127}$").unwrap());
+
+/// Validates a backend key in `spawn.models`.
+pub fn validate_config_backend_key(backend: &str) -> anyhow::Result<()> {
+    let ok = !backend.is_empty()
+        && backend.len() <= 64
+        && backend
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !ok {
+        anyhow::bail!(
+            "spawn.models: invalid backend name {}: use 1 to 64 bytes of [A-Za-z0-9._-]",
+            crate::gostd::strconv::quote(backend)
+        );
+    }
+    Ok(())
+}
+
+/// Validates a model string in `spawn.models.<backend>` (mirrors `agent_service::validate_model`).
+pub fn validate_config_model(key: &str, model: &str) -> anyhow::Result<()> {
+    if !CONFIG_MODEL_PATTERN.is_match(model) {
+        anyhow::bail!(
+            "{key}: invalid model {}: a model name is letters, digits and . _ : / @ [ ] + -, starting with a letter or digit",
+            crate::gostd::strconv::quote(model)
+        );
+    }
+    Ok(())
+}
+
+/// Validates `focus.for_bot` (empty = unset; mirrors `agent_bus::validate_bot`).
+pub fn validate_config_bot(bot: &str) -> anyhow::Result<()> {
+    if bot.is_empty() {
+        return Ok(());
+    }
+    validate_termd_name("focus.for_bot", bot)
 }
 
 /// Validates a `run.slots` slot name: 1..=64 ASCII bytes of `[A-Za-z0-9._-]`,
@@ -522,17 +869,46 @@ pub fn data_dir_config_path(data_dir: &str) -> String {
 /// Missing `config.json` returns [`default_config`]; an unreadable or invalid
 /// `config.json` returns an error.
 pub fn load_default_config() -> anyhow::Result<Config> {
+    Ok(load_default_config_with_meta()?.config)
+}
+
+/// Like [`load_default_config`], returning provenance and unknown-key warnings.
+pub fn load_default_config_with_meta() -> anyhow::Result<LoadedConfig> {
     let base_dir = get_storage_dir();
-    let path = data_dir_config_path(&base_dir);
+    load_from_data_dir_with_meta(&base_dir)
+}
+
+/// Loads default configuration overlaid with `<data_dir>/config.json` if present,
+/// returning provenance (`ConfigMeta`) and unknown-key warnings.
+pub fn load_from_data_dir_with_meta(data_dir: &str) -> anyhow::Result<LoadedConfig> {
+    let path = data_dir_config_path(data_dir);
     match std::fs::metadata(&path) {
-        Ok(_) => load_from_file(&path).with_context(|| format!("loading {path}")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(default_config()),
+        Ok(_) => load_from_file_with_meta(&path).with_context(|| format!("loading {path}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut cfg = default_config();
+            let mut meta = ConfigMeta {
+                path,
+                exists: false,
+                ..Default::default()
+            };
+            cfg.apply_termd_env_meta(&mut meta.env_keys);
+            if !getenv("AGENT_HOST").is_empty() {
+                meta.env_keys.insert("host".to_string());
+            }
+            Ok(LoadedConfig { config: cfg, meta })
+        }
         Err(e) => Err(e).with_context(|| format!("stating {path}")),
     }
 }
 
 /// Loads configuration from a JSON file, over the defaults.
 pub fn load_from_file(path: &str) -> anyhow::Result<Config> {
+    Ok(load_from_file_with_meta(path)?.config)
+}
+
+/// Like [`load_from_file`], returning [`ConfigMeta`] with explicitly set keys,
+/// environment overrides, and any unknown keys encountered.
+pub fn load_from_file_with_meta(path: &str) -> anyhow::Result<LoadedConfig> {
     let data = os::read_file(path).context("reading config file")?;
 
     let mut cfg = default_config();
@@ -541,17 +917,27 @@ pub fn load_from_file(path: &str) -> anyhow::Result<Config> {
     cfg.termd_binary = String::new();
     cfg.g3d_binary = String::new();
 
-    let host_set = cfg.unmarshal_json(&data).context("parsing config file")?;
+    let mut meta = ConfigMeta {
+        path: path.to_string(),
+        exists: true,
+        ..Default::default()
+    };
+    let host_set = cfg
+        .unmarshal_json_with_meta(&data, Some(&mut meta))
+        .context("parsing config file")?;
     // A database_path elsewhere has its own bus dir, unless the file names
     // host itself.
     if !host_set {
         cfg.host = default_host(&cfg.bus_dir());
+        if !getenv("AGENT_HOST").is_empty() {
+            meta.env_keys.insert("host".to_string());
+        }
     } else if !cfg.host.is_empty() {
         cfg.host = current_host(&cfg.bus_dir(), &cfg.host);
     }
-    cfg.apply_termd_env();
+    cfg.apply_termd_env_meta(&mut meta.env_keys);
 
-    Ok(cfg)
+    Ok(LoadedConfig { config: cfg, meta })
 }
 
 // The fields as Go's encoding/json sees them, by json tag.
@@ -575,6 +961,10 @@ const FIELDS: &[&str] = &[
     "g3d_binary",
     "tasks",
     "run",
+    "manage",
+    "spawn",
+    "focus",
+    "quiet",
 ];
 
 impl Config {
@@ -584,6 +974,16 @@ impl Config {
     /// leaves a field as it is (and unsets an Option). It returns whether
     /// `data` set "host" to a string.
     pub fn unmarshal_json(&mut self, data: &[u8]) -> anyhow::Result<bool> {
+        self.unmarshal_json_with_meta(data, None)
+    }
+
+    /// Like [`Self::unmarshal_json`], optionally recording set keys and
+    /// unknown dotted key paths in `meta`.
+    pub fn unmarshal_json_with_meta(
+        &mut self,
+        data: &[u8],
+        mut meta: Option<&mut ConfigMeta>,
+    ) -> anyhow::Result<bool> {
         let v: Value = serde_json::from_slice(data).map_err(json_syntax_error)?;
         let obj = match v {
             Value::Null => return Ok(false),
@@ -601,9 +1001,12 @@ impl Config {
                 .find(|f| **f == key)
                 .or_else(|| FIELDS.iter().find(|f| equal_fold(f, key)));
             let Some(&field) = field else {
+                if let Some(m) = meta.as_deref_mut() {
+                    m.unknown_keys.push(key.clone());
+                }
                 continue;
             };
-            if let Err(e) = self.set_field(field, value) {
+            if let Err(e) = self.set_field(field, value, meta.as_deref_mut()) {
                 first_err.get_or_insert(e);
                 continue;
             }
@@ -617,85 +1020,109 @@ impl Config {
         }
     }
 
-    fn set_field(&mut self, field: &str, value: &Value) -> anyhow::Result<()> {
+    fn set_field(
+        &mut self,
+        field: &str,
+        value: &Value,
+        mut meta: Option<&mut ConfigMeta>,
+    ) -> anyhow::Result<()> {
         let type_err = |go_type: &str| {
             anyhow::anyhow!(
                 "json: cannot unmarshal {} into Go struct field Config.{field} of type {go_type}",
                 json_kind(value)
             )
         };
-        let string = |dst: &mut String| -> anyhow::Result<()> {
-            match value {
-                Value::Null => Ok(()),
-                Value::String(s) => {
-                    *dst = s.clone();
-                    Ok(())
-                }
-                _ => Err(type_err("string")),
+        let mut record = |k: &str| {
+            if let Some(m) = meta.as_deref_mut() {
+                m.set_keys.insert(k.to_string());
             }
         };
-        let opt_string = |dst: &mut Option<String>| -> anyhow::Result<()> {
-            match value {
-                Value::Null => {
-                    *dst = None;
-                    Ok(())
-                }
-                Value::String(s) => {
-                    *dst = Some(s.clone());
-                    Ok(())
-                }
-                _ => Err(type_err("string")),
-            }
-        };
-        let int = |go_type: &str| -> anyhow::Result<Option<i64>> {
-            match value {
-                Value::Null => Ok(None),
-                Value::Number(n) => n.as_i64().map(Some).ok_or_else(|| type_err(go_type)),
-                _ => Err(type_err(go_type)),
-            }
-        };
-        // A negative duration acts as zero wherever Go reads one (<= 0).
-        let duration = |n: i64| Duration::from_nanos(n.max(0) as u64);
         match field {
-            "backend" => string(&mut self.backend),
-            "database_path" => string(&mut self.database_path),
-            "log_dir" => string(&mut self.log_dir),
-            "state_dir" => string(&mut self.state_dir),
-            "session_prefix" => string(&mut self.session_prefix),
-            "default_scrollback" => {
-                if let Some(n) = int("int")? {
-                    self.default_scrollback = n;
+            "backend" | "database_path" | "log_dir" | "state_dir" | "session_prefix"
+            | "agent_binary" | "host" | "termd_namespace" | "display_namespace"
+            | "termd_binary" | "g3d_binary" => {
+                let s = match value {
+                    Value::Null => return Ok(()),
+                    Value::String(s) => s.clone(),
+                    _ => return Err(type_err("string")),
+                };
+                match field {
+                    "backend" => self.backend = s,
+                    "database_path" => self.database_path = s,
+                    "log_dir" => self.log_dir = s,
+                    "state_dir" => self.state_dir = s,
+                    "session_prefix" => self.session_prefix = s,
+                    "agent_binary" => self.agent_binary = s,
+                    "host" => self.host = s,
+                    "termd_namespace" => self.termd_namespace = s,
+                    "display_namespace" => self.display_namespace = s,
+                    "termd_binary" => self.termd_binary = s,
+                    "g3d_binary" => self.g3d_binary = s,
+                    _ => {}
+                }
+                record(field);
+                Ok(())
+            }
+            "claude_projects_dir" | "agy_brain_dir" | "kimi_sessions_dir" => {
+                let opt = match value {
+                    Value::Null => None,
+                    Value::String(s) => Some(s.clone()),
+                    _ => return Err(type_err("string")),
+                };
+                match field {
+                    "claude_projects_dir" => self.claude_projects_dir = opt,
+                    "agy_brain_dir" => self.agy_brain_dir = opt,
+                    "kimi_sessions_dir" => self.kimi_sessions_dir = opt,
+                    _ => {}
+                }
+                if !value.is_null() {
+                    record(field);
                 }
                 Ok(())
             }
-            "startup_delay" => {
-                if let Some(n) = int("time.Duration")? {
-                    self.startup_delay = duration(n);
+            "default_scrollback" | "startup_delay" | "submit_wait" => {
+                let go_type = if field == "default_scrollback" {
+                    "int"
+                } else {
+                    "time.Duration"
+                };
+                let n = match value {
+                    Value::Null => return Ok(()),
+                    Value::Number(n) => n.as_i64().ok_or_else(|| type_err(go_type))?,
+                    _ => return Err(type_err(go_type)),
+                };
+                match field {
+                    "default_scrollback" => self.default_scrollback = n,
+                    "startup_delay" => self.startup_delay = Duration::from_nanos(n.max(0) as u64),
+                    "submit_wait" => self.submit_wait = Duration::from_nanos(n.max(0) as u64),
+                    _ => {}
                 }
+                record(field);
                 Ok(())
             }
-            "submit_wait" => {
-                if let Some(n) = int("time.Duration")? {
-                    self.submit_wait = duration(n);
+            "quiet" => match value {
+                Value::Null => Ok(()),
+                Value::Bool(b) => {
+                    self.quiet = *b;
+                    record("quiet");
+                    Ok(())
                 }
-                Ok(())
-            }
-            "agent_binary" => string(&mut self.agent_binary),
-            "host" => string(&mut self.host),
-            "claude_projects_dir" => opt_string(&mut self.claude_projects_dir),
-            "agy_brain_dir" => opt_string(&mut self.agy_brain_dir),
-            "kimi_sessions_dir" => opt_string(&mut self.kimi_sessions_dir),
-            "termd_namespace" => string(&mut self.termd_namespace),
-            "display_namespace" => string(&mut self.display_namespace),
-            "termd_binary" => string(&mut self.termd_binary),
-            "g3d_binary" => string(&mut self.g3d_binary),
-            "tasks" => self.set_tasks_field(value),
-            "run" => self.set_run_field(value),
+                _ => anyhow::bail!("quiet: expected boolean (got {})", json_kind(value)),
+            },
+            "tasks" => self.set_tasks_field(value, meta),
+            "run" => self.set_run_field(value, meta),
+            "manage" => self.set_manage_field(value, meta),
+            "spawn" => self.set_spawn_field(value, meta),
+            "focus" => self.set_focus_field(value, meta),
             _ => Ok(()),
         }
     }
 
-    fn set_tasks_field(&mut self, value: &Value) -> anyhow::Result<()> {
+    fn set_tasks_field(
+        &mut self,
+        value: &Value,
+        mut meta: Option<&mut ConfigMeta>,
+    ) -> anyhow::Result<()> {
         let obj = match value {
             Value::Null => return Ok(()),
             Value::Object(o) => o,
@@ -723,6 +1150,9 @@ impl Config {
                             let entry = TaskCheckConfig::by_name(name);
                             validate_task_check_entry(source, &entry)?;
                             self.tasks.checks.insert(source.clone(), entry);
+                            if let Some(m) = meta.as_deref_mut() {
+                                m.set_keys.insert(format!("tasks.checks.{source}"));
+                            }
                         }
                         Value::Object(map) => {
                             let mut name = String::new();
@@ -756,6 +1186,9 @@ impl Config {
                             let entry = TaskCheckConfig::pinned(name, sha256);
                             validate_task_check_entry(source, &entry)?;
                             self.tasks.checks.insert(source.clone(), entry);
+                            if let Some(m) = meta.as_deref_mut() {
+                                m.set_keys.insert(format!("tasks.checks.{source}"));
+                            }
                         }
                         _ => anyhow::bail!(
                             "json: cannot unmarshal {} into Go struct field TasksConfig.checks.{source} of type string or object",
@@ -766,6 +1199,9 @@ impl Config {
                 continue;
             }
             if !equal_fold(k, "floors") {
+                if let Some(m) = meta.as_deref_mut() {
+                    m.unknown_keys.push(format!("tasks.{k}"));
+                }
                 continue;
             }
             let floors = match v {
@@ -781,6 +1217,9 @@ impl Config {
                     .into_iter()
                     .find(|c| equal_fold(c, fk))
                 else {
+                    if let Some(m) = meta.as_deref_mut() {
+                        m.unknown_keys.push(format!("tasks.floors.{fk}"));
+                    }
                     continue;
                 };
                 match fv {
@@ -794,6 +1233,9 @@ impl Config {
                             "delete" => self.tasks.floors.delete = s.clone(),
                             _ => {}
                         }
+                        if let Some(m) = meta.as_deref_mut() {
+                            m.set_keys.insert(format!("tasks.floors.{kind}"));
+                        }
                     }
                     _ => anyhow::bail!(
                         "json: cannot unmarshal {} into Go struct field TaskFloorsConfig.{kind} of type string",
@@ -805,7 +1247,11 @@ impl Config {
         Ok(())
     }
 
-    fn set_run_field(&mut self, value: &Value) -> anyhow::Result<()> {
+    fn set_run_field(
+        &mut self,
+        value: &Value,
+        mut meta: Option<&mut ConfigMeta>,
+    ) -> anyhow::Result<()> {
         let obj = match value {
             Value::Null => return Ok(()),
             Value::Object(o) => o,
@@ -815,64 +1261,400 @@ impl Config {
             ),
         };
         for (k, v) in obj {
-            if !equal_fold(k, "slots") {
-                continue;
-            }
-            let slots = match v {
-                Value::Null => continue,
-                Value::Object(m) => m,
-                _ => anyhow::bail!(
-                    "json: cannot unmarshal {} into Go struct field RunConfig.slots of type map[string]int",
-                    json_kind(v)
-                ),
-            };
-            for (name, count_val) in slots {
-                match count_val {
-                    Value::Null => {
-                        self.run.slots.remove(name);
-                    }
-                    Value::Number(n) => {
-                        let Some(raw) = n.as_i64() else {
-                            anyhow::bail!(
-                                "run.slots.{name}: slot count must be an integer between 1 and {MAX_RUN_SLOT_COUNT}"
-                            );
-                        };
-                        if raw <= 0 || raw > MAX_RUN_SLOT_COUNT as i64 {
-                            anyhow::bail!(
-                                "run.slots.{name}: slot count must be between 1 and {MAX_RUN_SLOT_COUNT} (got {raw})"
-                            );
+            if equal_fold(k, "slots") {
+                let slots = match v {
+                    Value::Null => continue,
+                    Value::Object(m) => m,
+                    _ => anyhow::bail!(
+                        "json: cannot unmarshal {} into Go struct field RunConfig.slots of type map[string]int",
+                        json_kind(v)
+                    ),
+                };
+                for (name, count_val) in slots {
+                    match count_val {
+                        Value::Null => {
+                            self.run.slots.remove(name);
                         }
-                        let count = raw as usize;
-                        validate_run_slot_entry(name, count)?;
-                        self.run.slots.insert(name.clone(), count);
+                        Value::Number(n) => {
+                            let Some(raw) = n.as_i64() else {
+                                anyhow::bail!(
+                                    "run.slots.{name}: slot count must be an integer between 1 and {MAX_RUN_SLOT_COUNT}"
+                                );
+                            };
+                            if raw <= 0 || raw > MAX_RUN_SLOT_COUNT as i64 {
+                                anyhow::bail!(
+                                    "run.slots.{name}: slot count must be between 1 and {MAX_RUN_SLOT_COUNT} (got {raw})"
+                                );
+                            }
+                            let count = raw as usize;
+                            validate_run_slot_entry(name, count)?;
+                            self.run.slots.insert(name.clone(), count);
+                            if let Some(m) = meta.as_deref_mut() {
+                                m.set_keys.insert(format!("run.slots.{name}"));
+                            }
+                        }
+                        _ => anyhow::bail!(
+                            "json: cannot unmarshal {} into Go struct field RunConfig.slots.{name} of type int",
+                            json_kind(count_val)
+                        ),
+                    }
+                }
+            } else if equal_fold(k, "memory_high") {
+                match v {
+                    Value::Null => {}
+                    Value::String(s) => {
+                        validate_config_memory_size("run.memory_high", s)?;
+                        self.run.memory_high = s.clone();
+                        if let Some(m) = meta.as_deref_mut() {
+                            m.set_keys.insert("run.memory_high".to_string());
+                        }
+                    }
+                    _ => anyhow::bail!("run.memory_high: expected string (got {})", json_kind(v)),
+                }
+            } else if equal_fold(k, "memory_max") {
+                match v {
+                    Value::Null => {}
+                    Value::String(s) => {
+                        validate_config_memory_size("run.memory_max", s)?;
+                        self.run.memory_max = s.clone();
+                        if let Some(m) = meta.as_deref_mut() {
+                            m.set_keys.insert("run.memory_max".to_string());
+                        }
+                    }
+                    _ => anyhow::bail!("run.memory_max: expected string (got {})", json_kind(v)),
+                }
+            } else if equal_fold(k, "memory_swap_max") {
+                match v {
+                    Value::Null => {}
+                    Value::String(s) => {
+                        validate_config_memory_size("run.memory_swap_max", s)?;
+                        self.run.memory_swap_max = s.clone();
+                        if let Some(m) = meta.as_deref_mut() {
+                            m.set_keys.insert("run.memory_swap_max".to_string());
+                        }
                     }
                     _ => anyhow::bail!(
-                        "json: cannot unmarshal {} into Go struct field RunConfig.slots.{name} of type int",
-                        json_kind(count_val)
+                        "run.memory_swap_max: expected string (got {})",
+                        json_kind(v)
                     ),
                 }
+            } else if equal_fold(k, "protect_termd") {
+                match v {
+                    Value::Null => {}
+                    Value::Bool(b) => {
+                        self.run.protect_termd = *b;
+                        if let Some(m) = meta.as_deref_mut() {
+                            m.set_keys.insert("run.protect_termd".to_string());
+                        }
+                    }
+                    _ => {
+                        anyhow::bail!("run.protect_termd: expected boolean (got {})", json_kind(v))
+                    }
+                }
+            } else if equal_fold(k, "no_limit_ok") {
+                match v {
+                    Value::Null => {}
+                    Value::Bool(b) => {
+                        self.run.no_limit_ok = *b;
+                        if let Some(m) = meta.as_deref_mut() {
+                            m.set_keys.insert("run.no_limit_ok".to_string());
+                        }
+                    }
+                    _ => anyhow::bail!("run.no_limit_ok: expected boolean (got {})", json_kind(v)),
+                }
+            } else if let Some(m) = meta.as_deref_mut() {
+                m.unknown_keys.push(format!("run.{k}"));
             }
         }
+        self.run.validate()?;
+        Ok(())
+    }
+
+    fn set_manage_field(
+        &mut self,
+        value: &Value,
+        mut meta: Option<&mut ConfigMeta>,
+    ) -> anyhow::Result<()> {
+        let obj = match value {
+            Value::Null => return Ok(()),
+            Value::Object(o) => o,
+            _ => anyhow::bail!("manage: expected object (got {})", json_kind(value)),
+        };
+        for (k, v) in obj {
+            if equal_fold(k, "stale_days") {
+                match v {
+                    Value::Null => {}
+                    Value::Number(n) => {
+                        let Some(raw) = n.as_i64() else {
+                            anyhow::bail!("manage.stale_days: expected non-negative integer");
+                        };
+                        if raw < 0 {
+                            anyhow::bail!("manage.stale_days: must be >= 0 (got {raw})");
+                        }
+                        self.manage.stale_days = raw;
+                        if let Some(m) = meta.as_deref_mut() {
+                            m.set_keys.insert("manage.stale_days".to_string());
+                        }
+                    }
+                    _ => {
+                        anyhow::bail!("manage.stale_days: expected integer (got {})", json_kind(v))
+                    }
+                }
+            } else if equal_fold(k, "history") {
+                match v {
+                    Value::Null => {}
+                    Value::Number(n) => {
+                        let Some(raw) = n.as_i64() else {
+                            anyhow::bail!("manage.history: expected non-negative integer");
+                        };
+                        if raw < 0 {
+                            anyhow::bail!("manage.history: must be >= 0 (got {raw})");
+                        }
+                        self.manage.history = raw;
+                        if let Some(m) = meta.as_deref_mut() {
+                            m.set_keys.insert("manage.history".to_string());
+                        }
+                    }
+                    _ => anyhow::bail!("manage.history: expected integer (got {})", json_kind(v)),
+                }
+            } else if equal_fold(k, "hosts") {
+                match v {
+                    Value::Null => {}
+                    Value::Array(arr) => {
+                        let mut hosts = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            let Value::String(s) = item else {
+                                anyhow::bail!(
+                                    "manage.hosts: expected array of strings (got element {})",
+                                    json_kind(item)
+                                );
+                            };
+                            let trimmed = s.trim();
+                            validate_config_host("manage.hosts", trimmed)?;
+                            hosts.push(trimmed.to_string());
+                        }
+                        self.manage.hosts = hosts;
+                        if let Some(m) = meta.as_deref_mut() {
+                            m.set_keys.insert("manage.hosts".to_string());
+                        }
+                    }
+                    _ => anyhow::bail!(
+                        "manage.hosts: expected array of strings (got {})",
+                        json_kind(v)
+                    ),
+                }
+            } else if equal_fold(k, "usage_budget") {
+                match v {
+                    Value::Null => {}
+                    Value::String(s) => {
+                        validate_config_duration("manage.usage_budget", s)?;
+                        self.manage.usage_budget = s.trim().to_string();
+                        if let Some(m) = meta.as_deref_mut() {
+                            m.set_keys.insert("manage.usage_budget".to_string());
+                        }
+                    }
+                    _ => anyhow::bail!(
+                        "manage.usage_budget: expected duration string (got {})",
+                        json_kind(v)
+                    ),
+                }
+            } else if equal_fold(k, "backup_keep") {
+                match v {
+                    Value::Null => {}
+                    Value::Number(n) => {
+                        let Some(raw) = n.as_i64() else {
+                            anyhow::bail!("manage.backup_keep: expected non-negative integer");
+                        };
+                        if raw < 0 {
+                            anyhow::bail!("manage.backup_keep: must be >= 0 (got {raw})");
+                        }
+                        self.manage.backup_keep = raw;
+                        if let Some(m) = meta.as_deref_mut() {
+                            m.set_keys.insert("manage.backup_keep".to_string());
+                        }
+                    }
+                    _ => anyhow::bail!(
+                        "manage.backup_keep: expected integer (got {})",
+                        json_kind(v)
+                    ),
+                }
+            } else if let Some(m) = meta.as_deref_mut() {
+                m.unknown_keys.push(format!("manage.{k}"));
+            }
+        }
+        self.manage.validate()?;
+        Ok(())
+    }
+
+    fn set_spawn_field(
+        &mut self,
+        value: &Value,
+        mut meta: Option<&mut ConfigMeta>,
+    ) -> anyhow::Result<()> {
+        let obj = match value {
+            Value::Null => return Ok(()),
+            Value::Object(o) => o,
+            _ => anyhow::bail!("spawn: expected object (got {})", json_kind(value)),
+        };
+        for (k, v) in obj {
+            if equal_fold(k, "effort") {
+                match v {
+                    Value::Null => {}
+                    Value::String(s) => {
+                        let trimmed = s.trim();
+                        validate_config_effort(trimmed)?;
+                        self.spawn.effort = trimmed.to_string();
+                        if let Some(m) = meta.as_deref_mut() {
+                            m.set_keys.insert("spawn.effort".to_string());
+                        }
+                    }
+                    _ => anyhow::bail!("spawn.effort: expected string (got {})", json_kind(v)),
+                }
+            } else if equal_fold(k, "models") {
+                let models = match v {
+                    Value::Null => continue,
+                    Value::Object(m) => m,
+                    _ => anyhow::bail!("spawn.models: expected object (got {})", json_kind(v)),
+                };
+                for (backend, model_val) in models {
+                    validate_config_backend_key(backend)?;
+                    match model_val {
+                        Value::Null => {
+                            self.spawn.models.remove(backend);
+                        }
+                        Value::String(s) => {
+                            let trimmed = s.trim();
+                            if !trimmed.is_empty() {
+                                validate_config_model(&format!("spawn.models.{backend}"), trimmed)?;
+                            }
+                            self.spawn
+                                .models
+                                .insert(backend.clone(), trimmed.to_string());
+                            if let Some(m) = meta.as_deref_mut() {
+                                m.set_keys.insert(format!("spawn.models.{backend}"));
+                            }
+                        }
+                        _ => anyhow::bail!(
+                            "spawn.models.{backend}: expected string (got {})",
+                            json_kind(model_val)
+                        ),
+                    }
+                }
+            } else if let Some(m) = meta.as_deref_mut() {
+                m.unknown_keys.push(format!("spawn.{k}"));
+            }
+        }
+        self.spawn.validate()?;
+        Ok(())
+    }
+
+    fn set_focus_field(
+        &mut self,
+        value: &Value,
+        mut meta: Option<&mut ConfigMeta>,
+    ) -> anyhow::Result<()> {
+        let obj = match value {
+            Value::Null => return Ok(()),
+            Value::Object(o) => o,
+            _ => anyhow::bail!("focus: expected object (got {})", json_kind(value)),
+        };
+        for (k, v) in obj {
+            if equal_fold(k, "for_bot") {
+                match v {
+                    Value::Null => {}
+                    Value::String(s) => {
+                        let trimmed = s.trim();
+                        validate_config_bot(trimmed)?;
+                        self.focus.for_bot = trimmed.to_string();
+                        if let Some(m) = meta.as_deref_mut() {
+                            m.set_keys.insert("focus.for_bot".to_string());
+                        }
+                    }
+                    _ => anyhow::bail!("focus.for_bot: expected string (got {})", json_kind(v)),
+                }
+            } else if let Some(m) = meta.as_deref_mut() {
+                m.unknown_keys.push(format!("focus.{k}"));
+            }
+        }
+        self.focus.validate()?;
         Ok(())
     }
 
     fn apply_termd_env(&mut self) {
+        let mut ignored = std::collections::BTreeSet::new();
+        self.apply_termd_env_meta(&mut ignored);
+    }
+
+    fn apply_termd_env_meta(&mut self, env_keys: &mut std::collections::BTreeSet<String>) {
         let v = getenv("RMUXAI_TERMD_NS");
         if !v.is_empty() {
             self.termd_namespace = v;
+            env_keys.insert("termd_namespace".to_string());
         }
         let v = getenv("RMUXAI_DISPLAY_NS");
         if !v.is_empty() {
             self.display_namespace = v;
+            env_keys.insert("display_namespace".to_string());
         }
         let v = getenv("G3D_TERMD_BIN");
         if !v.is_empty() {
             self.termd_binary = v;
+            env_keys.insert("termd_binary".to_string());
         }
         let v = getenv("G3D_BIN");
         if !v.is_empty() {
             self.g3d_binary = v;
+            env_keys.insert("g3d_binary".to_string());
         }
+    }
+
+    /// Merges a freshly reloaded [`Config`] into a running bus's active config:
+    /// applies every live-reloadable setting from `next`, preserves all
+    /// restart-required identity/path fields from `self`, and returns the merged
+    /// config plus the names of any restart-required keys whose values differed.
+    pub fn merge_live_reload(&self, mut next: Config) -> (Config, Vec<&'static str>) {
+        let mut restart_required = Vec::new();
+        if next.host != self.host {
+            restart_required.push("host");
+            next.host = self.host.clone();
+        }
+        if next.database_path != self.database_path {
+            restart_required.push("database_path");
+            next.database_path = self.database_path.clone();
+        }
+        if next.log_dir != self.log_dir {
+            restart_required.push("log_dir");
+            next.log_dir = self.log_dir.clone();
+        }
+        if next.state_dir != self.state_dir {
+            restart_required.push("state_dir");
+            next.state_dir = self.state_dir.clone();
+        }
+        if next.termd_namespace != self.termd_namespace {
+            restart_required.push("termd_namespace");
+            next.termd_namespace = self.termd_namespace.clone();
+        }
+        if next.termd_binary != self.termd_binary {
+            restart_required.push("termd_binary");
+            next.termd_binary = self.termd_binary.clone();
+        }
+        if next.g3d_binary != self.g3d_binary {
+            restart_required.push("g3d_binary");
+            next.g3d_binary = self.g3d_binary.clone();
+        }
+        if next.agent_binary != self.agent_binary {
+            restart_required.push("agent_binary");
+            next.agent_binary = self.agent_binary.clone();
+        }
+        (next, restart_required)
+    }
+
+    /// Reports whether any config field affecting `OP_MANAGE` replies changed.
+    pub fn manage_cache_affected(&self, other: &Config) -> bool {
+        self.manage != other.manage
+            || self.claude_projects_dir != other.claude_projects_dir
+            || self.agy_brain_dir != other.agy_brain_dir
+            || self.kimi_sessions_dir != other.kimi_sessions_dir
     }
 
     /// Checks that required configuration is present.
@@ -1141,5 +1923,193 @@ mod stage_text_tests {
                 "expected error for {bad_json}"
             );
         }
+    }
+
+    #[test]
+    fn settings_schema_validation_unknown_keys_and_live_reload() {
+        let defaults = super::default_config();
+        assert!(!defaults.quiet);
+        assert!(defaults.run.protect_termd);
+        assert!(!defaults.run.no_limit_ok);
+        assert_eq!(defaults.run.memory_high, "");
+        assert_eq!(defaults.run.memory_max, "");
+        assert_eq!(defaults.run.memory_swap_max, "");
+        assert_eq!(defaults.manage.stale_days, 14);
+        assert_eq!(defaults.manage.history, 200);
+        assert!(defaults.manage.hosts.is_empty());
+        assert_eq!(defaults.manage.usage_budget, "");
+        assert_eq!(defaults.manage.backup_keep, 0);
+        assert_eq!(defaults.spawn.effort, "");
+        assert!(defaults.spawn.models.is_empty());
+        assert_eq!(defaults.focus.for_bot, "");
+
+        let mut cfg = super::default_config();
+        let mut meta = super::ConfigMeta::default();
+        cfg.unmarshal_json_with_meta(
+            br#"{
+                "quiet": true,
+                "backend": "claude",
+                "unknown_top": 123,
+                "run": {
+                    "memory_high": "20G",
+                    "memory_max": "24G",
+                    "memory_swap_max": "0",
+                    "protect_termd": false,
+                    "no_limit_ok": true,
+                    "slots": {"heavy": 2},
+                    "unknown_run": true
+                },
+                "manage": {
+                    "stale_days": 7,
+                    "history": 50,
+                    "hosts": ["hub", "laptop"],
+                    "usage_budget": "1500ms",
+                    "backup_keep": 5,
+                    "unknown_manage": "x"
+                },
+                "spawn": {
+                    "effort": "high",
+                    "models": {"claude": "opus", "agy": "gemini-3.8-flash-medium"},
+                    "unknown_spawn": 1
+                },
+                "focus": {
+                    "for_bot": "phone",
+                    "unknown_focus": 2
+                },
+                "tasks": {
+                    "floors": {"design": "person", "unknown_floor": "x"},
+                    "unknown_tasks": 3
+                }
+            }"#,
+            Some(&mut meta),
+        )
+        .unwrap();
+        assert!(cfg.quiet);
+        assert_eq!(cfg.backend, "claude");
+        assert_eq!(cfg.run.memory_high, "20G");
+        assert_eq!(cfg.run.memory_max, "24G");
+        assert_eq!(cfg.run.memory_swap_max, "0");
+        assert!(!cfg.run.protect_termd);
+        assert!(cfg.run.no_limit_ok);
+        assert_eq!(cfg.run.slot_count("heavy"), Some(2));
+        assert_eq!(cfg.manage.stale_days, 7);
+        assert_eq!(cfg.manage.history, 50);
+        assert_eq!(cfg.manage.hosts, vec!["hub", "laptop"]);
+        assert_eq!(cfg.manage.usage_budget, "1500ms");
+        assert_eq!(cfg.manage.usage_budget_ms().unwrap(), 1500);
+        assert_eq!(cfg.manage.backup_keep, 5);
+        assert_eq!(cfg.spawn.effort, "high");
+        assert_eq!(cfg.spawn.model_for("CLAUDE"), Some("opus"));
+        assert_eq!(cfg.spawn.model_for("agy"), Some("gemini-3.8-flash-medium"));
+        assert_eq!(cfg.focus.for_bot, "phone");
+
+        for expected_key in [
+            "quiet",
+            "backend",
+            "run.memory_high",
+            "run.memory_max",
+            "run.memory_swap_max",
+            "run.protect_termd",
+            "run.no_limit_ok",
+            "run.slots.heavy",
+            "manage.stale_days",
+            "manage.history",
+            "manage.hosts",
+            "manage.usage_budget",
+            "manage.backup_keep",
+            "spawn.effort",
+            "spawn.models.claude",
+            "focus.for_bot",
+            "tasks.floors.design",
+        ] {
+            assert!(
+                meta.set_keys.contains(expected_key),
+                "missing set_key {expected_key}; got {:?}",
+                meta.set_keys
+            );
+        }
+        for unknown in [
+            "unknown_top",
+            "run.unknown_run",
+            "manage.unknown_manage",
+            "spawn.unknown_spawn",
+            "focus.unknown_focus",
+            "tasks.unknown_tasks",
+            "tasks.floors.unknown_floor",
+        ] {
+            assert!(
+                meta.unknown_keys.iter().any(|k| k == unknown),
+                "missing unknown key {unknown}; got {:?}",
+                meta.unknown_keys
+            );
+        }
+
+        // Null unsets nested model entry and leaves other fields intact.
+        cfg.unmarshal_json(br#"{"spawn":{"models":{"claude":null}}}"#)
+            .unwrap();
+        assert_eq!(cfg.spawn.model_for("claude"), None);
+        assert_eq!(cfg.spawn.model_for("agy"), Some("gemini-3.8-flash-medium"));
+
+        // Bad values fail fast naming the dotted key.
+        for (raw, needle) in [
+            (r#"{"quiet":"yes"}"#, "quiet"),
+            (r#"{"run":{"memory_high":"bogus"}}"#, "run.memory_high"),
+            (
+                r#"{"run":{"memory_high":"24G","memory_max":"16G"}}"#,
+                "run.memory_high",
+            ),
+            (r#"{"run":{"protect_termd":1}}"#, "run.protect_termd"),
+            (r#"{"run":{"no_limit_ok":"true"}}"#, "run.no_limit_ok"),
+            (r#"{"manage":{"stale_days":-1}}"#, "manage.stale_days"),
+            (r#"{"manage":{"history":-2}}"#, "manage.history"),
+            (r#"{"manage":{"backup_keep":-3}}"#, "manage.backup_keep"),
+            (r#"{"manage":{"hosts":["bad host"]}}"#, "manage.hosts"),
+            (
+                r#"{"manage":{"usage_budget":"-5s"}}"#,
+                "manage.usage_budget",
+            ),
+            (
+                r#"{"manage":{"usage_budget":"notadur"}}"#,
+                "manage.usage_budget",
+            ),
+            (r#"{"spawn":{"effort":"ultra"}}"#, "spawn.effort"),
+            (
+                r#"{"spawn":{"models":{"claude":"bad model!"}}}"#,
+                "spawn.models.claude",
+            ),
+            (r#"{"focus":{"for_bot":"bad bot!"}}"#, "focus.for_bot"),
+        ] {
+            let mut c = super::default_config();
+            let err = c
+                .unmarshal_json(raw.as_bytes())
+                .expect_err(&format!("expected error for {raw}"));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(needle),
+                "error for {raw} should name {needle:?}: {msg}"
+            );
+        }
+
+        // Live reload merge keeps startup-fixed keys and applies live keys.
+        let mut startup = super::default_config();
+        startup.host = "hub-start".into();
+        startup.termd_namespace = "agents".into();
+        let mut next = startup.clone();
+        next.host = "hub-new".into();
+        next.termd_namespace = "other-ns".into();
+        next.spawn.effort = "xhigh".into();
+        next.manage.stale_days = 30;
+        let (merged, restart_req) = startup.merge_live_reload(next.clone());
+        assert_eq!(merged.host, "hub-start");
+        assert_eq!(merged.termd_namespace, "agents");
+        assert_eq!(merged.spawn.effort, "xhigh");
+        assert_eq!(merged.manage.stale_days, 30);
+        assert!(restart_req.contains(&"host"));
+        assert!(restart_req.contains(&"termd_namespace"));
+        assert!(startup.manage_cache_affected(&merged));
+
+        let mut spawn_only = merged.clone();
+        spawn_only.spawn.effort = "low".into();
+        assert!(!merged.manage_cache_affected(&spawn_only));
     }
 }

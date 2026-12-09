@@ -546,6 +546,16 @@ impl Handler for RpcHandler {
         } else {
             SpawnBriefOutput::default()
         };
+        let live_cfg = self.s.live_config();
+        let resolved_model = super::model::resolve_spawn_model_and_effort(
+            self.s.backends(),
+            &live_cfg,
+            &req.backend,
+            &req.model,
+            &req.effort,
+            req.model.is_empty(),
+            req.effort.is_empty(),
+        );
         let agent = self.s.spawn(
             ctx,
             SpawnOptions {
@@ -555,8 +565,8 @@ impl Handler for RpcHandler {
                 task_content: req.task_content.clone(),
                 spawned_by: req.spawned_by.clone(),
                 cwd,
-                model: req.model.clone(),
-                effort: req.effort.clone(),
+                model: resolved_model.model.clone(),
+                effort: resolved_model.effort.clone(),
                 assigned_work: brief_out.markdown,
                 ..Default::default()
             },
@@ -602,8 +612,10 @@ impl Handler for RpcHandler {
             spawned_by: agent.spawned_by.clone(),
             cwd: agent.cwd.clone(),
             task_file,
-            model: req.model,
-            effort: req.effort,
+            model: resolved_model.model,
+            model_source: resolved_model.model_source.to_string(),
+            effort: resolved_model.effort,
+            effort_source: resolved_model.effort_source.to_string(),
             task_item,
             task_status: reg_out.status,
             task_artifacts: reg_out.artifacts,
@@ -832,7 +844,7 @@ impl AgentService {
     pub fn stage_local(&self, req: &StageRequest, by: &str) -> Result<StageResponse> {
         let scfg = agent_termd::stage::StageConfig {
             agents_ns: self.cfg.termd_namespace.clone(),
-            display_ns: self.cfg.display_namespace.clone(),
+            display_ns: self.live_config().display_namespace,
             session_prefix: self.cfg.session_prefix.clone(),
             daemon_bin: self.cfg.termd_binary.clone(),
         };

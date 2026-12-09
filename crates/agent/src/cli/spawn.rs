@@ -234,7 +234,7 @@ pub struct Args {
         long = "effort",
         value_name = "string",
         default_value = "",
-        help = "Reasoning effort the CLI runs at, passed as its --effort (claude, agy): low, medium, high, xhigh or max; resume keeps it",
+        help = "Reasoning effort the CLI runs at, passed as its --effort (claude, agy): low, medium, high, xhigh or max; resume keeps it (config: spawn.effort; remote spawns use the target host's config when omitted)",
     )]
     pub effort: String,
     #[arg(
@@ -255,7 +255,7 @@ pub struct Args {
         long = "model",
         value_name = "string",
         default_value = "",
-        help = "Model the CLI runs on, passed as its --model (claude, agy, aider); resume keeps it",
+        help = "Model the CLI runs on, passed as its --model (claude, agy, aider); resume keeps it (config: spawn.models.<backend>; remote spawns use the target host's config when omitted)",
     )]
     pub model: String,
     // The help names TASK_KINDS (a test checks).
@@ -324,9 +324,14 @@ pub fn def() -> Def {
 
 pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let Some(c) = spawn_pick::choose(ctx, args)? else {
-        return spawn_as(ctx, args, &ctx.cfg().backend);
+        return spawn_as(ctx, args, &ctx.cfg().backend, None);
     };
     ctx.write_out(&c.said)?;
+    let pick_source = if !args.pick.trim().is_empty() {
+        "--pick"
+    } else {
+        "--saved"
+    };
     let (r, _) = spawn_target(ctx, &args.args[0], &args.host)?;
     let mut picked = Args {
         model: c.model.clone(),
@@ -337,7 +342,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         ..args.clone()
     };
     picked.args[0] = r.name.clone();
-    let res = spawn_as(ctx, &picked, &c.backend);
+    let res = spawn_as(ctx, &picked, &c.backend, Some(pick_source));
     if c.remote {
         // Another host starts it only if its bus serves spawn to this one.
         let local = ctx.cfg().host.clone();
@@ -358,11 +363,18 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
 }
 
 /// Spawns as args say, on backend (the --backend flag's, or the one --pick
-/// or --saved chose).
-fn spawn_as(ctx: &Ctx, args: &Args, backend: &str) -> anyhow::Result<()> {
+/// or --saved chose). `pick_source` is `Some("--pick")` / `Some("--saved")`
+/// when the roster chose the backend, model and effort (so local config
+/// `spawn.*` defaults do not layer on top).
+fn spawn_as(
+    ctx: &Ctx,
+    args: &Args,
+    backend: &str,
+    pick_source: Option<&str>,
+) -> anyhow::Result<()> {
     let (r, remote) = spawn_target(ctx, &args.args[0], &args.host)?;
     if remote {
-        return run_remote_spawn(ctx, args, backend, &r, &args.args[1..]);
+        return run_remote_spawn(ctx, args, backend, &r, &args.args[1..], pick_source);
     }
     let name = r.name;
     let mut task_file = String::new();
@@ -455,6 +467,37 @@ fn spawn_as(ctx: &Ctx, args: &Args, backend: &str) -> anyhow::Result<()> {
         (String::new(), Default::default())
     };
 
+    let (effective_model, model_source, effective_effort, effort_source) = match pick_source {
+        Some(src) => (
+            args.model.clone(),
+            if args.model.is_empty() { "" } else { src },
+            args.effort.clone(),
+            if args.effort.is_empty() { "" } else { src },
+        ),
+        None => {
+            let resolved = agent_service::resolve_spawn_model_and_effort(
+                svc.backends(),
+                ctx.cfg(),
+                &backend,
+                &args.model,
+                &args.effort,
+                !ctx.changed("model"),
+                !ctx.changed("effort"),
+            );
+            let msrc = match resolved.model_source {
+                "request" => "--model",
+                "config" => "config",
+                other => other,
+            };
+            let esrc = match resolved.effort_source {
+                "request" => "--effort",
+                "config" => "config",
+                other => other,
+            };
+            (resolved.model, msrc, resolved.effort, esrc)
+        }
+    };
+
     let opts = SpawnOptions {
         name: name.clone(),
         backend: backend.clone(),
@@ -465,8 +508,8 @@ fn spawn_as(ctx: &Ctx, args: &Args, backend: &str) -> anyhow::Result<()> {
         spawned_by: ctx.caller_agent(),
         resume: resume.clone(),
         cwd: session_dir,
-        model: args.model.clone(),
-        effort: args.effort.clone(),
+        model: effective_model.clone(),
+        effort: effective_effort.clone(),
         assigned_work: task_brief.markdown,
         role: args.role.clone(),
         state: if handoff_doc.is_empty() {
@@ -503,7 +546,12 @@ fn spawn_as(ctx: &Ctx, args: &Args, backend: &str) -> anyhow::Result<()> {
         format!("in {cwd}")
     };
     let mut out = spawn_summary(&agent, &where_, brief_name, &task_file, &resume);
-    out += &runs_on(&args.model, &args.effort);
+    out += &runs_on_with_sources(
+        &effective_model,
+        model_source,
+        &effective_effort,
+        effort_source,
+    );
     if !task_id.is_empty() {
         match reg_out.status {
             SpawnTaskStatus::Registered => {
@@ -534,7 +582,7 @@ fn spawn_as(ctx: &Ctx, args: &Args, backend: &str) -> anyhow::Result<()> {
             SpawnTaskStatus::None => {}
         }
     }
-    if agent.backend == HARNESS_AGY && !(args.model.is_empty() && args.effort.is_empty()) {
+    if agent.backend == HARNESS_AGY && !(effective_model.is_empty() && effective_effort.is_empty()) {
         out += &agy_reports(&name, svc.capture(&name, 0, false).ok().as_deref());
     }
     if !handoff_doc.is_empty() {
@@ -697,12 +745,17 @@ pub fn spawn_target(ctx: &Ctx, arg: &str, host: &str) -> anyhow::Result<(AgentRe
 
 /// Starts r.name on r.host through the agent bus. rest is spawn's arguments
 /// after the name: the task file, if any (Go: runRemoteSpawn).
+///
+/// The caller's own `spawn.models` / `spawn.effort` config does NOT apply to
+/// remote spawns: when `args.model` / `args.effort` are omitted, `r.host`
+/// applies its own `<data dir>/config.json` defaults.
 fn run_remote_spawn(
     ctx: &Ctx,
     args: &Args,
     backend: &str,
     r: &AgentRef,
     rest: &[String],
+    pick_source: Option<&str>,
 ) -> anyhow::Result<()> {
     // The local spawn's checks on the task, which hold whatever host the
     // agent starts on. (The Go skips them for another host: a [task-file]
@@ -795,7 +848,43 @@ fn run_remote_spawn(
         &resp.task_file,
         "",
     );
-    out += &runs_on(&resp.model, &resp.effort);
+    let caller_model_src = if args.model.is_empty() {
+        ""
+    } else {
+        pick_source.unwrap_or("--model")
+    };
+    let caller_effort_src = if args.effort.is_empty() {
+        ""
+    } else {
+        pick_source.unwrap_or("--effort")
+    };
+    let model_src = if resp.model.is_empty() {
+        String::new()
+    } else if resp.model_source == "config" {
+        format!("{} config", r.host)
+    } else if resp.model_source == "request" {
+        if caller_model_src.is_empty() {
+            "--model".to_string()
+        } else {
+            caller_model_src.to_string()
+        }
+    } else {
+        caller_model_src.to_string()
+    };
+    let effort_src = if resp.effort.is_empty() {
+        String::new()
+    } else if resp.effort_source == "config" {
+        format!("{} config", r.host)
+    } else if resp.effort_source == "request" {
+        if caller_effort_src.is_empty() {
+            "--effort".to_string()
+        } else {
+            caller_effort_src.to_string()
+        }
+    } else {
+        caller_effort_src.to_string()
+    };
+    out += &runs_on_with_sources(&resp.model, &model_src, &resp.effort, &effort_src);
     // A host that predates --model or --effort ignores it.
     if resp.model.is_empty() && !args.model.is_empty() {
         out += &format!(
@@ -856,7 +945,7 @@ fn run_remote_spawn(
             }
         }
     }
-    if resp.backend == HARNESS_AGY && !(args.model.is_empty() && args.effort.is_empty()) {
+    if resp.backend == HARNESS_AGY && !(resp.model.is_empty() && resp.effort.is_empty()) {
         let screen = call_remote(ctx, &r.host, |c| c.capture(&Context::background(), r, 0));
         out += &agy_reports(&r.to_string(), screen.ok().as_deref());
     }
@@ -877,12 +966,36 @@ fn run_remote_spawn(
 
 /// Says the model and effort the agent runs on, if spawn named either ("" if
 /// neither).
+#[allow(dead_code)]
 pub fn runs_on(model: &str, effort: &str) -> String {
+    runs_on_with_sources(model, "", effort, "")
+}
+
+/// Says the model and effort the agent runs on together with where each came
+/// from (`"--model"`, `"--effort"`, `"--pick"`, `"--saved"`, `"config"`,
+/// `"<host> config"`), or `""` if neither was set.
+pub fn runs_on_with_sources(
+    model: &str,
+    model_source: &str,
+    effort: &str,
+    effort_source: &str,
+) -> String {
+    let fmt = |val: &str, src: &str| {
+        if src.is_empty() {
+            val.to_string()
+        } else {
+            format!("{val} ({src})")
+        }
+    };
     match (model.is_empty(), effort.is_empty()) {
         (true, true) => String::new(),
-        (false, true) => format!("It runs on model {model}.\n"),
-        (true, false) => format!("It runs at effort {effort}.\n"),
-        (false, false) => format!("It runs on model {model} at effort {effort}.\n"),
+        (false, true) => format!("It runs on model {}.\n", fmt(model, model_source)),
+        (true, false) => format!("It runs at effort {}.\n", fmt(effort, effort_source)),
+        (false, false) => format!(
+            "It runs on model {} at effort {}.\n",
+            fmt(model, model_source),
+            fmt(effort, effort_source),
+        ),
     }
 }
 

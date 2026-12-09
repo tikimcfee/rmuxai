@@ -178,31 +178,31 @@ pub struct Args {
         long = "memory-high",
         value_name = "string",
         default_value = "",
-        help = "MemoryHigh for the job's scope: throttled above it (default: 75% of RAM)"
+        help = "MemoryHigh for the job's scope: throttled above it (default: 75% of RAM; config: run.memory_high)"
     )]
     pub memory_high: String,
     #[arg(
         long = "memory-max",
         value_name = "string",
         default_value = "",
-        help = "MemoryMax for the job's scope: killed above it (default: 85% of RAM)"
+        help = "MemoryMax for the job's scope: killed above it (default: 85% of RAM; config: run.memory_max)"
     )]
     pub memory_max: String,
     #[arg(
         long = "memory-swap-max",
         value_name = "string",
         default_value = "",
-        help = "MemorySwapMax for the job's scope (default: 0, no swap)"
+        help = "MemorySwapMax for the job's scope (default: 0, no swap; config: run.memory_swap_max)"
     )]
     pub memory_swap_max: String,
     #[arg(
         long = "no-limit-ok",
-        help = "Run the job even where a limit given can't be applied (saying so)"
+        help = "Run the job even where a limit given can't be applied (saying so; config: run.no_limit_ok)"
     )]
     pub no_limit_ok: bool,
     #[arg(
         long = "no-protect",
-        help = "Don't ask systemd to kill g3d-termd's units last"
+        help = "Don't ask systemd to kill g3d-termd's units last (config: run.protect_termd)"
     )]
     pub no_protect: bool,
     #[arg(
@@ -604,12 +604,35 @@ fn run_job(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     if let Some(systemd_run) = &ctx.run_systemd {
         opts.systemd_run = systemd_run.clone();
     }
+    let run_cfg = &ctx.cfg().run;
     let size = |s: &str| (!s.is_empty()).then(|| s.to_string());
-    opts.memory_high = size(&args.memory_high);
-    opts.memory_max = size(&args.memory_max);
-    opts.memory_swap_max = size(&args.memory_swap_max);
-    opts.no_limit_ok = args.no_limit_ok;
-    opts.protect_termd = !args.no_protect;
+    opts.memory_high = size(if ctx.changed("memory-high") || !args.memory_high.is_empty() {
+        &args.memory_high
+    } else {
+        &run_cfg.memory_high
+    });
+    opts.memory_max = size(if ctx.changed("memory-max") || !args.memory_max.is_empty() {
+        &args.memory_max
+    } else {
+        &run_cfg.memory_max
+    });
+    opts.memory_swap_max = size(
+        if ctx.changed("memory-swap-max") || !args.memory_swap_max.is_empty() {
+            &args.memory_swap_max
+        } else {
+            &run_cfg.memory_swap_max
+        },
+    );
+    opts.no_limit_ok = if ctx.changed("no-limit-ok") || args.no_limit_ok {
+        args.no_limit_ok
+    } else {
+        run_cfg.no_limit_ok
+    };
+    opts.protect_termd = if ctx.changed("no-protect") || args.no_protect {
+        !args.no_protect
+    } else {
+        run_cfg.protect_termd
+    };
     opts.quiet = ctx.quiet();
     let slot_name = args.slot.trim();
     if !slot_name.is_empty() {
