@@ -75,6 +75,7 @@ fn bus_handler_with_opts(
         host_ver,
     );
     let template_svc = Arc::clone(&svc);
+    let manage_data_dir = svc.data_dir();
     let restart_fn: Option<agent_service::RestartFn> = restart_ctrl.map(|ctrl| {
         let f: agent_service::RestartFn = Box::new(move |c, req| ctrl.handle(c, req));
         f
@@ -103,8 +104,9 @@ fn bus_handler_with_opts(
                 let stamp = manage_ver.as_ref().map(|v| v.snapshot());
                 super::manage::local_host_with_version(&manage_share.quiet_ctx(), &req, stamp)
             })),
-            manage_cache_pre: Some(Box::new(super::manage::manage_cache_pre)),
-            manage_cache_post: Some(Box::new(super::manage::manage_cache_post)),
+            manage_cache_pre: Some(Box::new(move |req| {
+                super::manage::manage_cache_pre(&manage_data_dir, req)
+            })),
             roster: Some(Box::new(move |_c, _req| {
                 super::roster::local_roster(&roster_share.quiet_ctx())
             })),

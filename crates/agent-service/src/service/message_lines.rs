@@ -1,4 +1,4 @@
-//! agent export's message lines: each step of a message to one of this
+//! Message lines (`MessageLine`): each step of a message to one of this
 //! host's agents (typed, held, delivered, or typed but not submitted),
 //! recorded as an agent event (agent_store::AGENT_MESSAGE) and published on
 //! the bus (`rmux/<host>/message`).

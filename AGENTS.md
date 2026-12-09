@@ -292,7 +292,7 @@ to reply this way. Never act on a reply before it has actually arrived.
 `wait` instead.
 
 For state, stored briefs and handoffs, heavy jobs (`agent run`), the fleet
-view and focus, staging commands on a display, events, export, sessions and
+view and focus, staging commands on a display, events, sessions and
 `agent manage`, read `docs/CLI-REFERENCE.md` ("Coordination patterns,
 continued"). For tasks and decisions (`agent task`, `agent decide`), read
 `docs/TASKS.md` ("Quick reference"); for choosing a harness and model
@@ -318,7 +318,7 @@ This file is the core; the rest is opened when needed, and `agent help
 - `docs/CLI-REFERENCE.md`: each core-loop step in detail, what a spawned
   Claude agent may run without asking, resume and revive, `agent practice`
   (central rules, skills, roles, and `PreToolUse` guardrails), state and briefs,
-  `agent run`, fleet and focus, `agent stage`, events, export, sessions,
+  `agent run`, fleet and focus, `agent stage`, events, sessions,
   `agent manage`, the symptom table, warts, custom backends, and the data
   directory.
 - `docs/HOSTS.md`: other hosts (`NAME@HOST`, remote spawn, `agent keys
@@ -335,3 +335,7 @@ called gomuxai until 2026-11; that repository is archived. Architecture, status
 detection, fleet internals, the bus, and macOS signing are in
 `docs/ARCHITECTURE.md` and `docs/FLEET.md`. Build and contributor checks are in
 `docs/DEVELOPMENT.md`; user setup is in `README.md`.
+
+### How work lands
+
+Work lands in batches: a stage or feature is built on one integration branch and reviewed, checked, landed and installed once. While iterating, run `make lint` and `cargo test -p <crates you touched>`. Don't run the full suite yourself before the recorded check; `rmuxai-check` is the one full run, after the batch review. A clean rebase needs no rerun.

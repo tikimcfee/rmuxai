@@ -78,7 +78,7 @@ pub struct SendOptions {
     /// earlier pending messages from the same sender with the same topic.
     pub topic: String,
     /// Origin is the host a send that came over the bus was sent from; ""
-    /// for one sent on this host (agent export's message lines say which).
+    /// for one sent on this host (`MessageLine::origin` records it).
     pub origin: String,
 }
 

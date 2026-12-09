@@ -30,9 +30,9 @@ use crate::tree::{
     insert_agent_event, replace_agent_tx,
 };
 
-/// What a message write records with it: the message events (agent export's
-/// message lines) for the messages it wrote, built from them once they have
-/// their ids, and appended in the same transaction.
+/// What a message write records with it: the `AGENT_MESSAGE` events
+/// (`MessageLine` records) for the messages it wrote, built from them once they
+/// have their ids, and appended in the same transaction.
 pub type MessageEvents<'a> = &'a mut dyn FnMut(&[Message]) -> Vec<AgentEvent>;
 
 /// Thread-safe handle to interrupt an in-flight SQLite operation on a

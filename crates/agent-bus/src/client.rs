@@ -1329,7 +1329,7 @@ impl RpcClient {
     }
 
     /// Returns `host`'s `list` reply with its newest message lines too
-    /// (`messages`, absent from a host that predates them): `agent export`'s.
+    /// (`messages`, absent from a host that predates them).
     pub fn list_with_messages(&self, ctx: &Context, host: &str) -> anyhow::Result<ListResponse> {
         self.list_request(ctx, host, ListRequest { messages: true })
     }

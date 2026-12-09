@@ -33,14 +33,16 @@ use crate::contract::{
 };
 use crate::runtime::{CancelFn, Context};
 
-/// Snapshot of one file's existence, byte length, and modification timestamp,
-/// used to validate event-invalidated [`RpcServer`] `OP_MANAGE` cache entries
-/// against non-event-covered disk files (such as `usage.json` or agent
-/// transcripts) without any TTL or timer.
+/// Snapshot of one file's existence, inode (on Unix), byte length, and
+/// modification timestamp, used to validate event-invalidated [`RpcServer`]
+/// `OP_MANAGE` cache entries against non-event-covered disk files (such as
+/// `usage-snapshot.json` or practice metadata) without any TTL or timer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileStamp {
     Missing,
     Present {
+        #[cfg(unix)]
+        ino: u64,
         len: u64,
         mtime_secs: i64,
         mtime_nanos: u32,
@@ -54,7 +56,14 @@ impl FileStamp {
             Ok(info) => match info.modified() {
                 Ok(modified) => {
                     let dt: chrono::DateTime<chrono::Utc> = modified.into();
+                    #[cfg(unix)]
+                    let ino = {
+                        use std::os::unix::fs::MetadataExt;
+                        info.ino()
+                    };
                     Self::Present {
+                        #[cfg(unix)]
+                        ino,
                         len: info.len(),
                         mtime_secs: dt.timestamp(),
                         mtime_nanos: dt.timestamp_subsec_nanos(),
@@ -152,11 +161,6 @@ pub trait Handler: Send + Sync + 'static {
     /// event- or RPC-invalidated.
     fn manage_cache_pre(&self, _req: &[u8]) -> Option<Vec<FileWatch>> {
         Some(Vec::new())
-    }
-    /// Post-call file watches extracted from a freshly computed `OP_MANAGE`
-    /// reply (for example each live agent's transcript path, size, and mtime).
-    fn manage_cache_post(&self, _req: &[u8], _reply: Option<&RawValue>) -> Vec<FileWatch> {
-        Vec::new()
     }
     fn roster(
         &self,
@@ -1090,28 +1094,22 @@ impl ReplyCache {
     }
 }
 
-fn merge_watches(mut pre: Vec<FileWatch>, post: Vec<FileWatch>) -> Vec<FileWatch> {
-    for w in post {
-        if !pre.iter().any(|existing| existing.path == w.path) {
-            pre.push(w);
-        }
-    }
-    pre
-}
-
-/// Checks whether a raw `OP_MANAGE` request asked to bypass the reply cache
-/// (`fresh: true`). When it did, returns `(true, Some(canonical_key))` where
-/// `canonical_key` is the same request with `fresh: false` so a succeeding
-/// fresh read also refreshes the cached entry for subsequent plain refreshes.
-fn manage_fresh_request(raw: &[u8]) -> (bool, Option<Vec<u8>>) {
-    let Ok(mut req) = serde_json::from_slice::<agent_wire::ManageRequest>(raw) else {
-        return (false, None);
+/// Parses a raw `OP_MANAGE` request to determine whether `fresh: true` was set
+/// and returns a canonical cache key with `fresh: false` so minimal JSON (e.g.
+/// `{"only":["friction"]}`) and default-populated `ManageRequest` JSON share
+/// one `ReplyCache` slot whether populated by a plain or `fresh: true` read.
+fn manage_cache_key(raw: &[u8]) -> (bool, Vec<u8>) {
+    let mut req: agent_wire::ManageRequest = if raw.is_empty() {
+        Default::default()
+    } else if let Ok(r) = serde_json::from_slice(raw) {
+        r
+    } else {
+        return (false, raw.to_vec());
     };
-    if !req.fresh {
-        return (false, None);
-    }
+    let fresh = req.fresh;
     req.fresh = false;
-    (true, serde_json::to_vec(&req).ok())
+    let key = serde_json::to_vec(&req).unwrap_or_else(|_| raw.to_vec());
+    (fresh, key)
 }
 
 /// Handle returned by [`serve_rpc`]. Calling [`RpcServer::stop`] (or dropping
@@ -1221,14 +1219,13 @@ impl RpcServer {
 
         let cached = static_op == OP_MANAGE;
         let reads = CACHE_KEEPING_OPS.contains(&static_op);
-        let (bypass_cache, canonical_key) = if cached {
-            manage_fresh_request(data)
+        let (bypass_cache, cache_key) = if cached {
+            manage_cache_key(data)
         } else {
-            (false, None)
+            (false, Vec::new())
         };
-        let store_key = canonical_key.as_deref().unwrap_or(data);
         let pre_watches = if cached {
-            self.handler.manage_cache_pre(store_key)
+            self.handler.manage_cache_pre(&cache_key)
         } else {
             None
         };
@@ -1239,7 +1236,7 @@ impl RpcServer {
                 .cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .get(data)
+                .get(&cache_key)
         {
             return Ok(hit);
         }
@@ -1306,14 +1303,10 @@ impl RpcServer {
                 .invalidate();
         } else if cached
             && resp.error.is_empty()
-            && let Some(pre) = pre_watches
+            && let Some(watches) = pre_watches
         {
-            let post = self
-                .handler
-                .manage_cache_post(store_key, resp.data.as_deref());
-            let watches = merge_watches(pre, post);
             self.cache.lock().unwrap_or_else(|e| e.into_inner()).put(
-                store_key,
+                &cache_key,
                 generation,
                 watches,
                 resp.data.clone(),
@@ -1451,21 +1444,20 @@ pub fn serve_rpc<S: AsRef<str>>(
                     return;
                 }
             };
-            let (bypass_cache, canonical_key) = if cached {
-                manage_fresh_request(&msg.data)
+            let (bypass_cache, cache_key) = if cached {
+                manage_cache_key(&msg.data)
             } else {
-                (false, None)
+                (false, Vec::new())
             };
             let pre_watches = if cached {
-                let key = canonical_key.as_deref().unwrap_or(&msg.data);
-                handler_cl.manage_cache_pre(key)
+                handler_cl.manage_cache_pre(&cache_key)
             } else {
                 None
             };
             if cached
                 && !bypass_cache
                 && pre_watches.is_some()
-                && let Some(data) = cache_cl.lock().unwrap().get(&msg.data)
+                && let Some(data) = cache_cl.lock().unwrap().get(&cache_key)
             {
                 reply(
                     &msg,
@@ -1515,15 +1507,14 @@ pub fn serve_rpc<S: AsRef<str>>(
                     cache_worker.lock().unwrap().invalidate();
                 } else if cached
                     && resp.error.is_empty()
-                    && let Some(pre) = pre_watches
+                    && let Some(watches) = pre_watches
                 {
-                    let key = canonical_key.as_deref().unwrap_or(&msg.data);
-                    let post = handler_worker.manage_cache_post(key, resp.data.as_deref());
-                    let watches = merge_watches(pre, post);
-                    cache_worker
-                        .lock()
-                        .unwrap()
-                        .put(key, generation, watches, resp.data.clone());
+                    cache_worker.lock().unwrap().put(
+                        &cache_key,
+                        generation,
+                        watches,
+                        resp.data.clone(),
+                    );
                 }
                 reply(&msg, resp);
                 let (lock, cvar) = &*state_worker;
@@ -1822,6 +1813,22 @@ mod tests {
                 "recent key {key} should remain cached"
             );
         }
+
+        // 4. Canonical cache keys: minimal JSON, default-populated JSON, and
+        //    fresh:true requests all map to one canonical ReplyCache key.
+        let (fresh_a, key_a) = manage_cache_key(br#"{"only":["friction"],"fresh":true}"#);
+        let (fresh_b, key_b) = manage_cache_key(br#"{"only":["friction"]}"#);
+        let full = serde_json::to_vec(&agent_wire::ManageRequest {
+            only: vec![agent_wire::Slice::Friction],
+            ..Default::default()
+        })
+        .unwrap();
+        let (fresh_c, key_c) = manage_cache_key(&full);
+        assert!(fresh_a);
+        assert!(!fresh_b);
+        assert!(!fresh_c);
+        assert_eq!(key_a, key_b);
+        assert_eq!(key_b, key_c);
     }
 
     #[test]

@@ -11,8 +11,8 @@ use super::status::StatusReport;
 pub trait EventPublisher: Send + Sync {
     fn publish_status(&self, ev: &StatusEvent) -> anyhow::Result<()>;
 
-    /// Publishes a message line agent export records (on
-    /// `rmux/<host>/message`). A publisher for status alone publishes none.
+    /// Publishes a recorded `MessageLine` (on `rmux/<host>/message`).
+    /// A publisher for status alone publishes none.
     fn publish_message_line(&self, _line: &MessageLine) -> anyhow::Result<()> {
         Ok(())
     }

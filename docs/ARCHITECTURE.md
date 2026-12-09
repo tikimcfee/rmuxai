@@ -210,7 +210,7 @@ at a dialog answers the dialog. `send` and the watcher guard against that
 4. Stores the agent record, with `spawned_by` the calling agent (see
    [Who sends](#who-sends); "" for a person) and the spawn's cwd, and in the same
    transaction opens a run and records a `spawned` agent event (see
-   [Export](#export)). The record exists before the CLI starts, because
+   [Agent events and message lines](#agent-events-and-message-lines)). The record exists before the CLI starts, because
    hooks report against it immediately. When `spawn --handoff <file>` is
    given (`crates/agent/src/cli/spawn.rs`), its absolute path is stored as
    the agent's `handoff` state key for `agent revive`.
@@ -429,7 +429,7 @@ session, deletes the agent's messages and agent dir, and deletes the record;
 state rows go with it through the foreign key's `ON DELETE CASCADE`. The same
 transaction closes the agent's run (with its last `_status`, `_end_reason` and
 `_transcript`) and records a `removed` agent event, so the run stays readable
-(`export --all`). The terminal log and the transcripts list stay.
+(`manage view --departed`). The terminal log and the transcripts list stay.
 
 
 ### Resuming an ended agent
@@ -901,7 +901,7 @@ The rules between native and report are one function,
   `interrupted; at its prompt` when agy's `Interrupted · What should
   Antigravity CLI do instead?` line is right above the box (else `at its
   prompt; no hook reported the turn's end`). Nothing is recorded: the next
-  hook reports as usual, and `export` keeps showing the last report. The
+  hook reports as usual. The
   screen was chosen over agy's log (`Cancelling conversation <id>`, with a
   per-agent `--log-file`): it is the same kind of signal rmuxai already
   reads for agy's dialogs, it needs no log tailing, and it catches any turn
@@ -1141,7 +1141,7 @@ agent takes a prompt (`UserPromptSubmit`, for its own prompts), or when a
 turn ends with nothing running (`Stop` with no background tasks,
 `StopFailure`, `SessionStart`, `SessionEnd`). Report writes and deletes in
 one transaction (`Store::record_report`), which also appends a `status` agent
-event (see [Export](#export)).
+event (see [Agent events and message lines](#agent-events-and-message-lines)).
 
 Timestamps are stored with nanoseconds: a whole turn can fit in one second,
 and `wait --next` tells reports apart by time. Every recorded report also
@@ -1471,7 +1471,7 @@ value the parser hasn't found leaves the known one. Status comes from
 checks beside the poll, one at a time on a worker thread the stream waits for
 before it returns, so a slow one never holds up the poll. For a session an
 agent of this store owns, a report check every 2s reads that agent's
-record and state from the store alone (`own_agent`: what export reads, no
+record and state from the store alone (`own_agent`: store-only read, no
 termd, no other store) and resolves the probed session against it with no
 harness list, counting only when the agent has reported since the status
 was last set. A full check, `agent_discovery::resolve` over every store's agents,
@@ -1567,8 +1567,8 @@ so only its metadata is looked for. Measured on 1851 transcripts (896 MB):
 117 MB read, at most about 0.5 MB per file. `project` is the cwd's last
 part.
 
-**Workgroup join.** The agents come from export's tree with `--all` (this
-store and those its `g3d-termd` sessions point at), each with its name's
+**Workgroup join.** The agents come from this store and the stores its
+`g3d-termd` sessions point at (live agents and closed `runs`), each with its name's
 `logs/<name>.transcripts`. A transcript belongs to the run whose current or
 last transcript it is; one only the history names, to that name's newest
 run created before the file's last write. A subagent's session belongs to
@@ -1765,18 +1765,33 @@ peer that doesn't answer is `reachable: false` with why. Serving a view logs no
 command.
 
 `serve_rpc` reuses cacheable `manage` replies purely until invalidated (zero
-TTL / zero timers; bounded at 8 distinct requests with FIFO eviction). Replies
-covering non-event-tracked inputs (`Sessions`, `Data`, `History`, and `Agents`
-with `departed: true`) bypass `ReplyCache` and are computed fresh per request so
-untriggered tables (`command_log`, `roster_*`, `scripts`, `session_usage`),
-backups/logs, and transcript scans are never served stale. Cacheable subsets of
-`{Agents (departed: false), Friction, Usage}` attach `FileWatch` `(len, mtime)`
-stamps for live agent transcripts and `llm-exp`'s `usage-snapshot.json` (checked
-on hit and re-verified before store to prevent TOCTOU races), while SQLite
-changes invalidate immediately via `HostVersionFunnel` + `StoreBackstop` and any
-state-changing RPC outside `CACHE_KEEPING_OPS`. Event-triggered reads may still
-pass `--fresh` (`Request::fresh = true`) to bypass lookup and refresh the
-canonical entry.
+TTL / zero timers; bounded at 8 distinct canonical requests with FIFO eviction).
+Only slices whose every input is event- or file-invalidated are cached:
+
+- **Computed fresh per request (never cached):**
+  - `Agents` (live or departed): depends on wall-clock `stuck` flags
+    (`now - since > 10m` / `now - oldest_held > 10m`), screen-scraped trust and
+    CLI dialogs, hookless backends (`aider`, `shell`), and live transcript stats.
+  - `Sessions`: disk transcript scan, token counting, and wall-clock `stale`.
+  - `Data`: `backups/`/`logs/`/`briefs/`, transcript footprints, and untriggered
+    `table_counts()` (`command_log`, `roster_*`, `scripts`, `session_usage`).
+  - `History`: untriggered `command_log`.
+- **Cached until invalidated (subsets of `{Friction, Usage}`):**
+  - `Friction`: fully covered by SQLite `store_slice_seq` triggers +
+    `changed(friction)` events via `HostVersionFunnel` / `StoreBackstop` and any
+    state-changing RPC outside `CACHE_KEEPING_OPS`.
+  - `Usage`: attaches a `FileWatch` (`ino`, `len`, `mtime`) on `llm-exp`'s
+    `usage-snapshot.json`.
+  - Every cached reply also attaches `FileWatch` stamps on the host's practice
+    metadata (`practice/current/meta.json` and `practice/applied.json`) because
+    `HostView` always carries `practice_ver`, `practice_applied_ver`, and
+    `practice_drift`. All watches are checked on cache hit and re-verified
+    before store to prevent TOCTOU races.
+
+Requests are canonicalized to one `ManageRequest` JSON key (with `fresh: false`)
+so minimal JSON (`{"only":["friction"]}`), default-populated requests, and
+`fresh: true` refreshes share one cache slot; `--fresh` (`Request::fresh = true`)
+bypasses lookup and refreshes that canonical entry.
 
 The static musl builds (`make arm64`, the phone) allocate with mimalloc
 (`#[global_allocator]` in agent's and agent-busd's `main.rs`, only on
@@ -2425,14 +2440,14 @@ link, as they bind an event's host (a peer may only put under `rmux/<its host>/.
   claims for its caller, and onto each bare name (`vouch` in `crates/agent-bus/src/rpc.rs`; a
   name that isn't an agent name is refused), and says on `agent bus run`'s stderr when the
   claim named another host: `send`'s `[from ...]` tag and `from` (but `user` and `remote`,
-  send's marks for a sender with no agent record, stay: a person may interrupt, and export
-  shows one as `person@<origin>`, the origin being the verified host);
+  send's marks for a sender with no agent record, stay: a person may interrupt, and message lines
+  show one as `person@<origin>`, the origin being the verified host);
   `spawn`'s `spawned_by`; `resume`'s `resumed_by`; `template`'s `from` (the started agent's
   `spawned_by`); `stage`'s `from` (`RMUXAI_STAGED_BY`; none given: `person@<host>`);
   `friction`'s `by` (link, unlink, resolve: the entry's `linked_by`, `resolved_by`; none
   given: `person@<host>`); `input` `open`'s `from` (the command log's `input open`/`close`
   rows; none given: `person@<host>`); and the `index` op's `host` (its query log's).
-  `send`'s origin (export's message lines) is the verified host too. Agent
+  `send`'s origin (in `MessageLine`s) is the verified host too. Agent
   names stay the caller's claim.
 - A `send` message from a bus caller starts with a tag of one of `send`'s forms and one space
   (`[from name@host] `, `[from a person on host] `, `[from a Claude session on host] `, `[from
@@ -2586,7 +2601,7 @@ read the input line's dim text (`capture_styled`).
 
 | Op | Request → reply | CLI | Remote by default |
 |---|---|---|---|
-| `list` | `ListRequest` → `ListResponse` (`agent_binary`: the serving host's agent binary, absolute; agents: `name`, `namespace`, `session`, `backend`, `model`, `spawned_by`, `adopted`, `created_at`, resolved `status`, `end_reason`, `detail`, `session_id`, `cwd`, `attached`, `resumable`; older hosts omit `namespace`, `detail` onward, or `model`) | `list --host H`, `export --hosts` | yes |
+| `list` | `ListRequest` → `ListResponse` (`agent_binary`: the serving host's agent binary, absolute; agents: `name`, `namespace`, `session`, `backend`, `model`, `spawned_by`, `adopted`, `created_at`, resolved `status`, `end_reason`, `detail`, `session_id`, `cwd`, `attached`, `resumable`; older hosts omit `namespace`, `detail` onward, or `model`) | `list --host H` | yes |
 | `status` | `StatusRequest` → `StatusResponse` (mirrors `StatusInfo`) | `status`, `wait` | yes |
 | `capture` | `CaptureRequest` → `CaptureResponse` | `capture` | yes |
 | `send` | `SendRequest` (`now`) → `SendResponse` (status, held, typed); none from older hosts | `send` | yes |
@@ -2691,7 +2706,7 @@ Host names match ignoring case, but subjects don't: a request to
 So the CLI spells a host as the bus does before it builds a subject
 (`canonical_host`): this host's name, or a trusted peer's (`bus/peers/`),
 whichever matches ignoring case; `name@host`, `list --host`, `spawn
---host`, `wait` and `export --hosts` all go through it. A hub trusts every
+--host`, `wait` and `manage view --hosts` all go through it. A hub trusts every
 peer, so it knows every spelling; a leaf trusts only the hub, and reaches
 other leaves by the exact name it is given. A request no bus answers fails
 with `agent_bus::NoRespondersError`, to which the CLI adds the hosts it knows.
@@ -2716,7 +2731,7 @@ validates `control.sock`'s path length up front alongside `bus.sock` and
 `--json`).
 
 - **Wire contract (`crates/agent-wire/src/control.rs`):**
-  - `hello` → `ControlHelloData { local_host, bus_instance, host_ver, stream_socket, capabilities }` (`["rpc", "events", "focus", "transcript", "view", "manage_ops", "events_unsubscribe"]`), with envelope `(bus_instance, host_ver)` stamped.
+  - `hello` → `ControlHelloData { local_host, bus_instance, host_ver, stream_socket, capabilities }` (`["rpc", "events", "focus", "transcript", "view", "manage_ops", "events_unsubscribe", "transcript_tail", "transcript_session"]`), with envelope `(bus_instance, host_ver)` stamped.
   - `rpc { target, rpc, payload }` → rejects `OP_STREAM` (which uses `stream.sock`).
     - **Local-only control ops (`LOCAL_ONLY_OPS`: `view`, `manage_backup`, `manage_prune`, `manage_track`, `manage_untrack`, `friction_resolve`):** strictly local to `control.sock` — never registered in `agent_bus::ALL_OPS`, `RPC_OPS`, `RpcServer` queryables, or Zenoh peer ACLs. Rejected immediately if `target` is `"all"`, `"tasks"`, or any remote host; when `target` is `""` or `own_host`, acquires one slot from `RpcServer`'s single shared `MAX_LOCAL_IN_FLIGHT` (32) local budget (`RpcServer::acquire_local_slot`, drained on `RpcServer::stop()`), runs with `catch_unwind` isolation and `conn_ctx`/`stop_ctx` cancellation, and stamps pre-read `(bus_instance, host_ver)` on the envelope. Because `control.sock` authenticates by peer UID (mode `0600` in a `0700` dir), any same-user local process can call it and mutations are recorded as the person (`"user"` / `"a person"`): this follows rmuxai's goodwill model of host-level vouching and is a deliberate local escape hatch rather than per-process identity isolation. `view` takes `ManageViewRequest` (flattened `ManageRequest` with CLI defaults `history: 200`, `stale_days: 14`, plus `hosts` capped at `64` and `local`) and calls the shared `cli/manage.rs::assemble_view` (the same function `agent manage view` calls), building the local `HostView` through `RpcServer::dispatch_local_with_slot(OP_MANAGE)` (reusing the event-invalidated reply cache without consuming a second slot) and borrowing `serve_bus`'s live `nc` (never closing it, zero `bus.sock` reconnects) with a bounded 8-worker pool for peers (`retain_slices` applied), merged fleet tasks/decisions across `serves/tasks` hosts, `tasks_error`/`decisions_error`, and `stage_display`. When omitted (`0`), the `view` op defaults `sessions` to `DEFAULT_VIEW_SESSIONS` (`200`) and `usage_budget_ms` to `DEFAULT_VIEW_USAGE_BUDGET_MS` (`2000`) so replies stay well within `control.sock`'s 16 MiB frame ceiling and cannot stall shutdown (CLI `agent manage view` keeps its own unbounded local defaults); replies still exceeding 16 MiB fail with guidance to narrow `only`, `sessions`, or `history`. `manage_backup`, `manage_prune`, `manage_track`, `manage_untrack`, and `friction_resolve` reuse the shared `cli/manage.rs::exec_*` and `cli/friction.rs::exec_friction_resolve` implementations (`manage_backup` and `manage_prune` open a dedicated SQLite connection wired to `sqlite3_interrupt` on cancellation so `VACUUM INTO` / `VACUUM` never stalls the bus's main store connection; `manage_prune` and `manage_untrack` require explicit `dry_run` on the wire; `friction_resolve` returns structured per-peer outcomes plus `left` and supports `linked: true` retries and partial structured responses on propagation failure), call `RpcServer::invalidate_manage_cache()` on non-dry-run mutations, and publish `ChangedEvent` (`data` / `sessions` / `friction`) directly on `nc` via `publish_changed_on` so `HostVersionFunnel` bumps `host_ver` and notifies subscribers.
     - Local (`target == ""` or `canonical_host == own_host`) dispatches in-process via `RpcServer::dispatch_local` reusing `ReplyCache`, `serve_one`, and `vouch` as `Caller::verified(own_host)` because `control.sock` peers are UID-verified local clients (zero `bus.sock` reconnects), under its own `MAX_LOCAL_IN_FLIGHT` (32) budget separate from remote `MAX_IN_FLIGHT` (32) so local load cannot starve remote peers, and stamps envelope `(bus_instance, host_ver)`.
@@ -3405,7 +3420,7 @@ SQLite (`crates/agent-store/src/sqlite.rs`). Each `Store` holds one
 |---|---|---|
 | `agents` | `name` PK, `session_name`, `backend`, `task_file`, `log_file`, `created_at`, `spawned_by`, `cwd`, `adopted`, `namespace` | one row per live agent (`namespace` empty means `"agents"` for pre-column rows) |
 | `runs` | `id`, `name`, `parent`, `backend`, `session`, `cwd`, `created_at`, `ended_at`, `status`, `transcript`, `end_reason` | one per spawn; cleanup sets `ended_at` and the last status, transcript and end reason; indexed on `(name, id)` |
-| `agent_events` | `id`, `at`, `kind`, `agent`, `run`, `status`, `event`, `detail`, `tool`, `tool_input`, `session_id`, `transcript`, `end_reason` | `spawned`/`status`/`removed`, for `export --follow` and `fleet`; the newest 20000 are kept |
+| `agent_events` | `id`, `at`, `kind`, `agent`, `run`, `status`, `event`, `detail`, `tool`, `tool_input`, `session_id`, `transcript`, `end_reason` | `spawned`/`status`/`removed`/`message`, for `fleet` and `manage view`; the newest 20000 are kept |
 | `session_reports` | `session_id` PK, `harness`, `status`, `end_reason`, `event`, `detail`, `transcript`, `at` | the global hook's last report for every Claude session it heard (a subagent's under `agent-<id>`), for `agent sessions`; a write older than the stored one is dropped; never pruned |
 | `messages` | `id`, `sender_id`, `receiver_id`, `content`, `status`, `created_at` | held and queued messages: `pending`/`delivered`/`failed`, and `handover` for a long message typed as a short line whose `UserPromptSubmit` hook hands it over; indexed on `(receiver_id, status)`; claimed with `UPDATE ... WHERE status = 'pending'` (or `'handover'`, by id and receiver) |
 | `tasks` | `name` PK, `content`, `source_file`, `created_at` | independent of agents |
@@ -3446,7 +3461,7 @@ process commits, SQLite can't upgrade its read to a write (`SQLITE_BUSY`, which
 `busy_timeout` doesn't wait out). So `Store::delete_agent` starts with the
 run's `UPDATE ... RETURNING`.
 
-Readers that only read (`export`) open the store with `open_read_only`
+Readers that only read open the store with `open_read_only`
 (`SQLITE_OPEN_READ_ONLY`, no schema writes) and use short transactions, so they
 never hold up writers in WAL mode.
 
@@ -3458,8 +3473,7 @@ never hold up writers in WAL mode.
 ([Who sends](#who-sends)), cwd, and build id. Help is recorded too when a data
 dir already exists (`record_command` opens the store itself when setup didn't);
 `report --hook` and `agent hook` (every hook event of every session) and `bus
-run` (a daemon) are not. `export --follow` is recorded once, when it ends
-(Ctrl-C or SIGTERM; a SIGPIPE or SIGKILL leaves no row). Commands that `exec`
+run` (a daemon) are not. Commands that `exec`
 another binary (`attach`) record their row right before `exec_into`. The log
 keeps the newest 20000 rows: every 100th insert deletes older ones, so most
 inserts don't pay for pruning.
@@ -3506,8 +3520,7 @@ on its next check).
   (no link back), `not found` (no such id, or a different `uid`),
   `unreachable`, or `linked`. (Not "missing": that is a friction kind,
   and `show` prints the other entry's kind in parentheses, `#34@hub
-  (bug) open, +2 there`, so neither reads as the other.) `export` uses only
-  the saved state, with no bus.
+  (bug) open, +2 there`, so neither reads as the other.)
 - `resolve` (fixed or won't fix) closes the entry here, then sends
   `resolve` for each link, with the uid it knows and the same status and
   note (`resolved_by` is `name@host`). The other host closes its entry only
@@ -3564,9 +3577,9 @@ Shared by every command (`crates/agent/src/cli/mod.rs`, `command.rs`,
   the bus publisher; `main.rs` exits with `exit::exit_code(&err)`.
 - **`--json`** (on `list`, `status`, `state get`/`list`, `brief get`/`list`,
   `session list`, `bus status`, `logs`, `history`, `friction list`/`show`,
-  `run --list`/`--show`, `events`, `export`, `fleet`, `focus`, `template list`)
+  `run --list`/`--show`, `events`, `fleet`, `focus`, `manage view`, `template list`)
   goes through `Ctx::print_json`: indented, with `&`, `<`, `>` unescaped.
-  Streams (`events --json`, `export --json --follow`, `focus --follow --json`)
+  Streams (`events --json`, `focus --follow --json`)
   print one compact object per line instead.
 - **Help is grouped by task** (`commands!` in `cli/mod.rs`), and tested:
   `help_examples_parse` (`crates/agent/src/cli/commands_test.rs`) parses
@@ -3715,11 +3728,8 @@ skip when there is none.
   between the screen check and the keypress.
 - Two data dirs on one machine can't both `bus start` in one `g3d-termd`
   namespace: they share the `rmux-bus` session name.
-- `export` shows reported, not resolved, status (see [Export](#export));
-  a store from a binary built before it has no events, and other hosts
-  come only from `list`. An old binary writing into a store that has
-  `agent_events` (a downgrade) records no events, and followers miss its
-  changes.
+- An old binary writing into a store that has `agent_events` (a downgrade)
+  records no events.
 - `runs`, `session_reports` (one row per Claude session and subagent the
   global hook heard) and `jobs` are pruned only by `agent manage prune`, which
   a person runs; nothing prunes them on its own.
@@ -3748,7 +3758,7 @@ skip when there is none.
   reports nothing and holds no messages until it is restarted; native
   status and pane adoption still see it.
 - Pane adoption happens in a status check (`status`, `list`, `wait`, a
-  `send`); `export` and `sessions` show the new session only after one.
+  `send`); `sessions` shows the new session only after one.
 - The open friction entries: `agent friction list`.
 
 ## History
@@ -3773,7 +3783,7 @@ once; there is no mixed NATS/Zenoh bus.
 
 The Go implementation the Rust tool replaced was removed once every host ran
 the Rust build, along with the tests that proved a Go host and a Rust host work
-together (a mixed bus, bus identities, a shared database, export JSON parity,
+together (a mixed bus, bus identities, a shared database, JSON parity,
 an allowlist differential). Both are in the old gomuxai repository's git
 history: commit `0c2eab5` is the last with `legacy/`. What stays from the Go is the formats: the store's
 schema, the bus's subjects and payloads, and the Go-style JSON, time and path

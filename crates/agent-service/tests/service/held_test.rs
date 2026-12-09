@@ -1109,7 +1109,7 @@ fn test_failed_send_now_and_idle_send_undo_supersedes_and_publish_event_ids() {
     assert!(!rec_after.delivered_at.is_zero());
 }
 
-// Each step of a message is a message line (agent export's): a held one,
+// Each step of a message is a `MessageLine`: a held one,
 // then delivered by the Stop hook with the same msg, and one sent at the
 // prompt typed; a slash command is none. Each line is published as
 // recorded, with the id its event got.

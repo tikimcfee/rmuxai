@@ -856,7 +856,7 @@ fn test_rpc_manage_reply_reused_until_a_change() {
     assert_eq!(
         runs(&req),
         1,
-        "the same request within the TTL reuses the reply"
+        "the same request before a change reuses the reply"
     );
 
     // A different request is its own entry.
@@ -895,6 +895,38 @@ fn test_rpc_manage_reply_reused_until_a_change() {
         runs(&req),
         6,
         "subsequent plain refresh sees the freshly cached reply without re-running"
+    );
+
+    // Minimal JSON (`{"only":["friction"],"fresh":true}`) and minimal plain JSON
+    // (`{"only":["friction"]}`) share the same canonical cache key as the full
+    // default-populated ManageRequest.
+    let raw_fresh = _srv
+        .dispatch_local(
+            &ctx,
+            agent_bus::OP_MANAGE,
+            br#"{"only":["friction"],"fresh":true}"#,
+        )
+        .unwrap()
+        .unwrap();
+    let hv_fresh: agent_wire::HostView = serde_json::from_str(raw_fresh.get()).unwrap();
+    assert_eq!(hv_fresh.usage_pending, 7);
+
+    let raw_min = _srv
+        .dispatch_local(&ctx, agent_bus::OP_MANAGE, br#"{"only":["friction"]}"#)
+        .unwrap()
+        .unwrap();
+    let hv_min: agent_wire::HostView = serde_json::from_str(raw_min.get()).unwrap();
+    assert_eq!(
+        hv_min.usage_pending, 7,
+        "minimal JSON plain refresh must hit the entry stored by fresh:true"
+    );
+    assert_eq!(
+        runs(&agent_wire::ManageRequest {
+            only: vec![agent_wire::Slice::Friction],
+            ..Default::default()
+        }),
+        7,
+        "default-populated ManageRequest must share the same canonical cache key"
     );
 }
 
