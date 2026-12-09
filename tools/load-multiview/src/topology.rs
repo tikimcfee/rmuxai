@@ -377,13 +377,14 @@ impl Drop for ScratchTermd {
     }
 }
 
-/// Real `agent bus run` subprocess hosting `agent-busd`, RPCs, `Alive`, and `bus/mux.sock`.
+/// Real `agent bus run` subprocess hosting `agent-busd`, RPCs, `Alive`, `bus/mux.sock`, and `bus/stream.sock`.
 pub struct BusRunHost {
     pub host: String,
     pub pid: u32,
     pub busd_pid: u32,
     pub leaf_addr: Option<SocketAddr>,
     pub mux_sock: PathBuf,
+    pub stream_sock: PathBuf,
     child: Option<Child>,
     stdout_drain: Option<JoinHandle<String>>,
     stderr_drain: Option<JoinHandle<String>>,
@@ -494,6 +495,13 @@ impl BusRunHost {
                 mux_sock.display()
             );
         }
+        let stream_sock = bus_dir.join("stream.sock");
+        if !stream_sock.exists() {
+            bail!(
+                "expected stream.sock at {} after bus run ready",
+                stream_sock.display()
+            );
+        }
 
         Ok(Self {
             host: host.to_string(),
@@ -501,6 +509,7 @@ impl BusRunHost {
             busd_pid,
             leaf_addr,
             mux_sock,
+            stream_sock,
             child: Some(child),
             stdout_drain: Some(stdout_drain),
             stderr_drain: Some(stderr_drain),
@@ -824,7 +833,7 @@ impl ScratchCluster {
                 std::fs::create_dir_all(d)?;
                 std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700))?;
             }
-            for sock_name in ["bus.sock", "mux.sock"] {
+            for sock_name in ["bus.sock", "mux.sock", "stream.sock"] {
                 let p = bus_dir.join(sock_name);
                 if p.as_os_str().len() > MAX_SOCKET_PATH {
                     bail!(

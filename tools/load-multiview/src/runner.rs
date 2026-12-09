@@ -2415,7 +2415,7 @@ fn read_binary_version(bin: &Path) -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
-fn read_git_provenance() -> (String, String, bool) {
+pub(crate) fn read_git_provenance() -> (String, String, bool) {
     let run_git = |args: &[&str]| -> String {
         Command::new("git")
             .args(args)
@@ -2431,7 +2431,7 @@ fn read_git_provenance() -> (String, String, bool) {
     (sha, branch, dirty)
 }
 
-fn read_nofile_limits() -> (u64, u64) {
+pub(crate) fn read_nofile_limits() -> (u64, u64) {
     let mut lim = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,

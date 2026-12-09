@@ -52,6 +52,7 @@ pub enum ProcRole {
     TermdBrain,
     AgentBusd,
     AgentBusRun,
+    StreamViewer,
     WallViewer,
 }
 
@@ -62,6 +63,7 @@ impl ProcRole {
             Self::TermdBrain => "g3d-termd (brain)",
             Self::AgentBusd => "agent-busd",
             Self::AgentBusRun => "agent bus run",
+            Self::StreamViewer => "stream-viewer",
             Self::WallViewer => "wall-viewer",
         }
     }
@@ -511,7 +513,10 @@ pub fn measure_idle_window(
         #[cfg(target_os = "linux")]
         if matches!(
             p.role,
-            ProcRole::AgentBusd | ProcRole::AgentBusRun | ProcRole::WallViewer
+            ProcRole::AgentBusd
+                | ProcRole::AgentBusRun
+                | ProcRole::StreamViewer
+                | ProcRole::WallViewer
         ) {
             for (tid, ts) in sample_proc_threads(p.pid) {
                 before_threads.insert((p.pid, tid), (p.role, ts));
@@ -585,7 +590,10 @@ pub fn measure_idle_window(
         for p in procs {
             if matches!(
                 p.role,
-                ProcRole::AgentBusd | ProcRole::AgentBusRun | ProcRole::WallViewer
+                ProcRole::AgentBusd
+                    | ProcRole::AgentBusRun
+                    | ProcRole::StreamViewer
+                    | ProcRole::WallViewer
             ) {
                 after_cache.insert(p.pid, sample_proc_threads(p.pid));
             }

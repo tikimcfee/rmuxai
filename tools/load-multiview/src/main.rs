@@ -7,6 +7,8 @@ mod proxy;
 mod pty_worker;
 mod report;
 mod runner;
+mod stream_runner;
+mod stream_viewer;
 mod topology;
 mod viewer;
 mod vt;
@@ -27,6 +29,10 @@ struct Cli {
     /// Preset topology: `small` (1 hub + 2 leaves, 8 terminals) or `spec` (1 hub + 3 leaves, 64 terminals, 48 streams/host).
     #[arg(long, default_value = "small")]
     preset: String,
+
+    /// Transport mode: `mux` (legacy `bus/mux.sock` 1.9) or `stream` (Stage 1.5 `bus/stream.sock` + `g3d-termd` 1.10).
+    #[arg(long, default_value = "mux")]
+    transport: String,
 
     /// Override number of leaf hosts (default: 2 for small, 3 for spec).
     #[arg(long)]
@@ -196,6 +202,13 @@ struct Cli {
     termd_dir: Option<PathBuf>,
     #[arg(long, hide = true, default_value = "mock-wall")]
     viewer_id: String,
+
+    #[arg(long, hide = true)]
+    stream_viewer: bool,
+    #[arg(long, hide = true)]
+    viewer_host: Option<String>,
+    #[arg(long, hide = true)]
+    stream_sock: Option<PathBuf>,
 }
 
 fn main() {
@@ -227,6 +240,15 @@ fn dispatch(cli: Cli) -> anyhow::Result<i32> {
             .mux_socket
             .ok_or_else(|| anyhow::anyhow!("--mock-wall-viewer requires --mux-socket"))?;
         return wall_viewer::run_mock(&cli.viewer_id, &sock);
+    }
+    if cli.stream_viewer {
+        let host = cli
+            .viewer_host
+            .ok_or_else(|| anyhow::anyhow!("--stream-viewer requires --viewer-host"))?;
+        let sock = cli
+            .stream_sock
+            .ok_or_else(|| anyhow::anyhow!("--stream-viewer requires --stream-sock"))?;
+        return stream_viewer::run_stream_viewer_proc(&host, &sock);
     }
 
     if cli.xhost_hub_init || cli.xhost_leaf_init {
@@ -404,9 +426,23 @@ fn dispatch(cli: Cli) -> anyhow::Result<i32> {
         json_report_path: cli.json_report,
     };
 
-    let rep = runner::run(cfg)?;
-    println!("{}", rep.render_markdown());
-    Ok(if rep.passed { 0 } else { 1 })
+    if !matches!(cli.transport.as_str(), "mux" | "stream") {
+        anyhow::bail!(
+            "unknown --transport {:?} (expected `mux` or `stream`)",
+            cli.transport
+        );
+    }
+
+    let rep_passed = if cli.transport == "stream" {
+        let rep = stream_runner::run_stream(cfg)?;
+        println!("{}", rep.render_markdown());
+        rep.passed
+    } else {
+        let rep = runner::run(cfg)?;
+        println!("{}", rep.render_markdown());
+        rep.passed
+    };
+    Ok(if rep_passed { 0 } else { 1 })
 }
 
 fn read_ctrl_token(inline: Option<&str>, file: Option<&std::path::Path>) -> anyhow::Result<String> {

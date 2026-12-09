@@ -758,6 +758,9 @@ pub fn run_direct_sync_barrier_check(
         transient: None,
         lease: None,
         viewport: None,
+        state_events: None,
+        suspended: None,
+        last_created_at: None,
     }))?;
     let handle = sub.handle;
 
@@ -802,6 +805,9 @@ pub fn run_direct_sync_barrier_check(
         transient: None,
         lease: None,
         viewport: None,
+        state_events: None,
+        suspended: None,
+        last_created_at: None,
     }))?;
     let p_handle = p_sub.handle;
 
