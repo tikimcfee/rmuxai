@@ -8537,10 +8537,28 @@ mod tests {
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let dead_pid = child.id() as i32;
         let _ = child.wait().unwrap();
-        assert!(matches!(
-            resolve_peer_caller_for_pid(Some(dead_pid), &shared),
-            PeerCaller::Unknown(_)
-        ));
+        // The dead pid must be Unknown for the dead-pid reason (no environ on
+        // Linux, missing from the process tree on macOS), not because the test's
+        // service context is missing or the agent walk errored.
+        assert!(
+            shared.ctx_share.is_some(),
+            "test needs a service context share"
+        );
+        match resolve_peer_caller_for_pid(Some(dead_pid), &shared) {
+            PeerCaller::Unknown(reason) => {
+                for setup in [
+                    "no local service context",
+                    "opening local service",
+                    "caller_agent(",
+                ] {
+                    assert!(
+                        !reason.contains(setup),
+                        "dead pid was Unknown for a setup reason: {reason}"
+                    );
+                }
+            }
+            other => panic!("dead pid must resolve Unknown, got {other:?}"),
+        }
         assert!(matches!(
             resolve_peer_caller_for_pid(Some(i32::MAX), &shared),
             PeerCaller::Unknown(_)
