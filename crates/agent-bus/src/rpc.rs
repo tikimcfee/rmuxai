@@ -1139,7 +1139,9 @@ impl Drop for LocalSlotGuard<'_> {
     fn drop(&mut self) {
         let (lock, cvar) = self.state;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        debug_assert!(st.local_in_flight > 0, "local_in_flight underflow");
         st.local_in_flight = st.local_in_flight.saturating_sub(1);
+        debug_assert!(st.active_workers > 0, "active_workers underflow");
         st.active_workers = st.active_workers.saturating_sub(1);
         if st.active_workers == 0 {
             cvar.notify_all();
@@ -1271,14 +1273,24 @@ impl RpcServer {
             fn drop(&mut self) {
                 let (lock, cvar) = self.state;
                 let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                *st.local_budget(self.op).0 -= 1;
-                st.active_workers -= 1;
+                let count = st.local_budget(self.op).0;
+                debug_assert!(*count > 0, "local_budget underflow for {}", self.op);
+                *count = count.saturating_sub(1);
+                debug_assert!(
+                    st.active_workers > 0,
+                    "active_workers underflow for {}",
+                    self.op
+                );
+                st.active_workers = st.active_workers.saturating_sub(1);
                 if st.active_workers == 0 {
                     cvar.notify_all();
                 }
             }
         }
-        let _guard = need_slot.then_some(WorkerGuard {
+        // Lazy `then` (never `then_some`): constructing `WorkerGuard` eagerly
+        // when `need_slot == false` drops it immediately and underflows
+        // `local_in_flight` / `active_workers`.
+        let _guard = need_slot.then(|| WorkerGuard {
             state: &self.state,
             op: static_op,
         });

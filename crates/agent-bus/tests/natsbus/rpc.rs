@@ -1598,6 +1598,147 @@ fn test_dispatch_local_reuses_cache_budget_caller_and_rejects_stream() {
 }
 
 #[test]
+fn test_dispatch_local_with_slot_does_not_decrement_or_underflow_local_budget() {
+    let Some(bus) = crate::common::TestBus::start() else {
+        return;
+    };
+    struct PracticeManageHandler;
+    impl agent_bus::Handler for PracticeManageHandler {
+        fn list(
+            &self,
+            _: &Context,
+            _: agent_bus::ListRequest,
+        ) -> anyhow::Result<agent_bus::ListResponse> {
+            Ok(agent_bus::ListResponse::default())
+        }
+        fn status(&self, _: &Context, _: StatusRequest) -> anyhow::Result<StatusResponse> {
+            Ok(StatusResponse::default())
+        }
+        fn capture(&self, _: &Context, _: CaptureRequest) -> anyhow::Result<CaptureResponse> {
+            Ok(CaptureResponse::default())
+        }
+        fn send(
+            &self,
+            _: &Context,
+            _: SendRequest,
+        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+            Ok(None)
+        }
+        fn respond(&self, _: &Context, _: agent_bus::RespondRequest) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn deliver(
+            &self,
+            _: &Context,
+            _: agent_bus::RespondRequest,
+        ) -> anyhow::Result<agent_bus::DeliverResponse> {
+            Ok(agent_bus::DeliverResponse::default())
+        }
+        fn keys(&self, _: &Context, _: agent_bus::KeysRequest) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn spawn(
+            &self,
+            _: &Context,
+            _: agent_bus::SpawnRequest,
+        ) -> anyhow::Result<agent_bus::SpawnResponse> {
+            anyhow::bail!("unused")
+        }
+        fn friction(
+            &self,
+            _: &Context,
+            _: agent_bus::FrictionRequest,
+        ) -> anyhow::Result<agent_bus::FrictionResponse> {
+            anyhow::bail!("unused")
+        }
+        fn logs(
+            &self,
+            _: &Context,
+            _: agent_bus::LogsRequest,
+        ) -> anyhow::Result<agent_bus::LogsResponse> {
+            anyhow::bail!("unused")
+        }
+        fn resume(
+            &self,
+            _: &Context,
+            _: agent_bus::ResumeRequest,
+        ) -> anyhow::Result<agent_bus::ResumeResponse> {
+            anyhow::bail!("unused")
+        }
+        fn manage(
+            &self,
+            _: &Context,
+            req: agent_wire::ManageRequest,
+        ) -> anyhow::Result<agent_wire::HostView> {
+            Ok(agent_wire::HostView {
+                host: "h1".into(),
+                reachable: true,
+                slices: req.only,
+                ..Default::default()
+            })
+        }
+    }
+
+    let srv = agent_bus::serve_rpc(
+        &bus.conn,
+        "h1",
+        Arc::new(PracticeManageHandler),
+        &[agent_bus::OP_MANAGE, agent_bus::OP_LIST],
+    )
+    .unwrap();
+    let ctx = Context::background();
+
+    // Exact overlapping sequence that wedged the hub bus in release builds:
+    // 1. Request A acquires a local slot and runs `dispatch_local_with_slot(OP_MANAGE)`.
+    // 2. Request B acquires a second local slot while A is still holding its slot.
+    // 3. Request A drops its slot.
+    // 4. Request B runs `dispatch_local_with_slot(OP_MANAGE)` (with eager
+    //    `need_slot.then_some(WorkerGuard { .. })`, step 1 dropped `local_in_flight`
+    //    1 -> 0, step 2 raised 0 -> 1, step 3 dropped 1 -> 0, and step 4 underflowed
+    //    `0 - 1` -> panic in debug / `usize::MAX` in release!).
+    let slot_a = srv.acquire_local_slot().unwrap();
+    let _ = srv
+        .dispatch_local_with_slot(
+            &slot_a,
+            &ctx,
+            agent_bus::OP_MANAGE,
+            br#"{"only":["practice"]}"#,
+        )
+        .unwrap();
+
+    // While `slot_a` is still held, exactly `MAX_LOCAL_IN_FLIGHT - 1` slots remain.
+    let mut others = Vec::with_capacity(agent_bus::MAX_LOCAL_IN_FLIGHT - 1);
+    for _ in 0..(agent_bus::MAX_LOCAL_IN_FLIGHT - 1) {
+        others.push(srv.acquire_local_slot().unwrap());
+    }
+    let full_err = srv
+        .acquire_local_slot()
+        .err()
+        .expect("slot_a must still occupy 1 slot after dispatch_local_with_slot");
+    assert!(full_err.contains("busy:"), "{full_err}");
+    drop(others);
+
+    let slot_b = srv.acquire_local_slot().unwrap();
+    drop(slot_a);
+    let _ = srv
+        .dispatch_local_with_slot(
+            &slot_b,
+            &ctx,
+            agent_bus::OP_MANAGE,
+            br#"{"only":["practice"]}"#,
+        )
+        .unwrap();
+    drop(slot_b);
+
+    // Subsequent local calls must succeed (no wedged "busy: 32 local requests already in flight")
+    // and `srv.stop()` must drain immediately (`active_workers == 0`).
+    let _ = srv.dispatch_local(&ctx, agent_bus::OP_LIST, b"{}").unwrap();
+    let _slot_c = srv.acquire_local_slot().unwrap();
+    drop(_slot_c);
+    srv.stop();
+}
+
+#[test]
 fn test_call_raw_sanitizes_json_and_rejects_stream() {
     let Some(bus) = crate::common::TestBus::start() else {
         return;
