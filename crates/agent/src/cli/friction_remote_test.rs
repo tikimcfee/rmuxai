@@ -44,7 +44,7 @@ fn remote_list_names_the_host_marks_links_and_counts_the_rest() {
     }];
     let b = entry(9, "accepted", "send --now times out");
     let now = Time::parse_rfc3339("2026-12-08T10:00:00Z").unwrap();
-    let out = format_remote_list("laptop-2", &[a, b], 3, &now);
+    let out = format_remote_list("laptop-2", &[a, b], 3, false, &now);
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(
         lines[0],
@@ -63,8 +63,26 @@ fn remote_list_names_the_host_marks_links_and_counts_the_rest() {
         lines[4],
         "(3 more not shown: narrow it with --status, --kind or --by)"
     );
-    let empty = format_remote_list("laptop-2", &[], 0, &now);
+    let empty = format_remote_list("laptop-2", &[], 0, false, &now);
     assert!(empty.starts_with("No entries on host laptop-2 match"), "{empty}");
+    assert_eq!(
+        format_remote_list("laptop-2", &[], 0, true, &now),
+        "The friction box on host laptop-2 is empty.\n"
+    );
+}
+
+/// An entry from a host that doesn't send who filed it or when (older than
+/// friction list) shows without that line, and a zero time is never printed.
+#[test]
+fn remote_show_without_filer_or_time() {
+    let mut e = entry(5, "open", "old host entry");
+    e.filed_by = String::new();
+    e.created_at = agent_bus::Time::default();
+    let out = format_remote_show(5, "laptop-2", &e);
+    assert!(!out.contains("Filed by"), "{out}");
+    e.filed_by = "lead".into();
+    let out = format_remote_show(5, "laptop-2", &e);
+    assert!(out.contains("\nFiled by lead on laptop-2\n"), "{out}");
 }
 
 #[test]

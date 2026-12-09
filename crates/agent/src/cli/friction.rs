@@ -510,15 +510,23 @@ pub fn run_friction_list(ctx: &Ctx, args: &FrictionListArgs) -> anyhow::Result<(
         by: &args.by,
     };
     if !args.host.is_empty()
-        && let Some(host) = friction_remote::other_host(ctx, &args.host)
+        && let Some(host) = friction_remote::other_host(ctx, &args.host)?
     {
-        // Checked here, so a typo gets this host's suggestions.
-        parse_friction_statuses(status)?;
+        // Checked here, so a typo gets this host's suggestions, and sent as
+        // this host reads it: "all" for every status, as `--status ,` is.
+        let statuses = parse_friction_statuses(status)?;
         if !args.kind.is_empty() && !FRICTION_KINDS.contains(&args.kind.as_str()) {
             return Err(unknown_choice("kind", &args.kind, FRICTION_KINDS));
         }
+        let status = if status.trim().is_empty() {
+            String::new()
+        } else if statuses.is_empty() {
+            "all".to_string()
+        } else {
+            statuses.join(",")
+        };
         let remote = friction_remote::RemoteListFilter {
-            status,
+            status: &status,
             kind: &args.kind,
             by: &args.by,
         };
@@ -767,7 +775,7 @@ pub struct FrictionDetails {
 pub fn run_friction_show(ctx: &Ctx, args: &FrictionShowArgs) -> anyhow::Result<()> {
     let mut arg = args.args[0].as_str();
     if let Some((id, host)) = friction_remote::split_remote_id(arg)? {
-        match friction_remote::other_host(ctx, host) {
+        match friction_remote::other_host(ctx, host)? {
             Some(host) => return friction_remote::run_remote_show(ctx, id, &host, args.json),
             // This host's own entry, written N@HOST.
             None => arg = arg.split_once('@').map_or(arg, |(n, _)| n),
