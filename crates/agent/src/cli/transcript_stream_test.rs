@@ -5238,6 +5238,7 @@ fn phase1_wait_directory_swapped_for_symlink_refuses_immediately() {
 ///   rewrite/truncation or mid-line offset returns `SessionChanged`.
 #[test]
 fn s5fix_lows_2_4_5_11_stream_checkpoint_upgrade_rearm_and_session_changed() {
+    let _termd_guard = agent_termd::testing::setup();
     // --- Part A: Low 5 (`from_seq >= 0` warm checkpoint hit & mid-line miss) ---
     {
         let dir = short_tempdir();
