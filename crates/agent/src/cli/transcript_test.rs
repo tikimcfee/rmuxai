@@ -5060,9 +5060,15 @@ fn test_serve_transcript_session_id_security_refusals_and_path_free_errors() {
     // symlink directory, trailing symlink, or FIFO, containment rejects it
     // deterministically with a path-free error.
     let dirs = session_dirs(&env.ctx);
+    let own_dir = env.ctx.data_dir();
     let esc_file = esc_parent_dir.join("subagents").join("agent-esc1.jsonl");
-    match verify_session_path_containment(esc_file.to_str().unwrap(), &dirs, &[], "session \"esc\"")
-    {
+    match verify_session_path_containment(
+        esc_file.to_str().unwrap(),
+        &dirs,
+        &own_dir,
+        &[],
+        "session \"esc\"",
+    ) {
         Err(SessionResolveError::Refused(m)) => {
             assert!(m.contains("outside configured session directories"), "{m}");
             assert!(!m.contains(&root_str) && !m.contains(&outside_str), "{m}");
@@ -5072,6 +5078,7 @@ fn test_serve_transcript_session_id_security_refusals_and_path_free_errors() {
     match verify_session_path_containment(
         proj_dir.join("sym-trail.jsonl").to_str().unwrap(),
         &dirs,
+        &own_dir,
         &[],
         "session \"sym\"",
     ) {
@@ -5081,12 +5088,843 @@ fn test_serve_transcript_session_id_security_refusals_and_path_free_errors() {
         }
         other => panic!("expected Refused for trailing symlink, got {other:?}"),
     }
-    match verify_session_path_containment(fifo_path.to_str().unwrap(), &dirs, &[], "session \"fifo\"")
-    {
+    match verify_session_path_containment(
+        fifo_path.to_str().unwrap(),
+        &dirs,
+        &own_dir,
+        &[],
+        "session \"fifo\"",
+    ) {
         Err(SessionResolveError::Refused(m)) => {
             assert!(m.contains("not a regular file"), "{m}");
             assert!(!m.contains(&root_str), "{m}");
         }
         other => panic!("expected Refused for FIFO, got {other:?}"),
     }
+}
+
+/// P1 + L1 + L2 + L6:
+/// - Remote callers may read ONLY sessions owned by, or descended from, an agent
+///   in this host's own store; unowned personal sessions stay local-only and
+///   return the exact same generic `not_found` remotely as unknown IDs (P1/L1).
+/// - Remote ownership mismatches (`agent` + another agent's `session_id`) return
+///   the same generic `not_found` remotely without leaking ownership (L1).
+/// - Internal errors return a fixed generic message to remote callers (L2).
+/// - Within-harness duplicate `session_id`s are refused as ambiguous (L6).
+/// - Backward pages echo the caller's tail `@origin` in `session_token` (L6).
+/// - Kimi mid-file `call_id`s stay unique across backward pages (L6).
+#[test]
+fn test_serve_transcript_p1_remote_ownership_l1_l2_and_l6() {
+    let (env, _root, claude_dir, _agy_dir, kimi_dir) = env_with_session_dirs();
+    let proj_a = claude_dir.join("-home-user-proj-a");
+    let proj_b = claude_dir.join("-home-user-proj-b");
+    std::fs::create_dir_all(&proj_a).unwrap();
+    std::fs::create_dir_all(&proj_b).unwrap();
+    add_store_agent(&env, "worker", "claude");
+    add_store_agent(&env, "other", "claude");
+
+    let host = env.ctx.cfg().host.clone();
+    let local_bg = Context::background();
+    let local_caller = Context::background().with_caller(agent_bus::Caller::verified(host.clone()));
+    let remote_caller = Context::background().with_caller(agent_bus::Caller::verified("leaf"));
+
+    let secret = fake_tok(&["gh", "p_"], "P1RemoteSecret0123456789abcdef0123");
+
+    // 1. Owned earlier session + current session + descendant subagent for `worker`.
+    let prev_path = proj_a.join("owned-prev.jsonl");
+    write_test_file(
+        &prev_path.to_string_lossy(),
+        &(serde_json::json!({
+            "type": "user", "uuid": "p0", "sessionId": "owned-prev",
+            "cwd": "/home/user/proj-a", "timestamp": "2026-08-01T11:00:00Z",
+            "message": {"role": "user", "content": format!("earlier work {secret}")}
+        })
+        .to_string()
+            + "\n"),
+    );
+    let cur_path = proj_a.join("owned-cur.jsonl");
+    write_test_file(
+        &cur_path.to_string_lossy(),
+        &(serde_json::json!({
+            "type": "user", "uuid": "c0", "sessionId": "owned-cur",
+            "cwd": "/home/user/proj-a", "timestamp": "2026-08-01T12:00:00Z",
+            "message": {"role": "user", "content": "current work"}
+        })
+        .to_string()
+            + "\n"),
+    );
+    let sub_dir = proj_a.join("owned-cur").join("subagents");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let sub_path = sub_dir.join("agent-sub1.jsonl");
+    write_test_file(
+        &sub_path.to_string_lossy(),
+        &(serde_json::json!({
+            "type": "user", "uuid": "s0", "sessionId": "owned-cur", "agentId": "sub1",
+            "isSidechain": true, "cwd": "/home/user/proj-a", "timestamp": "2026-08-01T12:00:02Z",
+            "message": {"role": "user", "content": format!("subagent secret {secret}")}
+        })
+        .to_string()
+            + "\n"),
+    );
+    // Register owned-prev then owned-cur in worker's transcript history.
+    hook_transcript(&env, &prev_path.to_string_lossy());
+    hook_transcript(&env, &cur_path.to_string_lossy());
+
+    // 2. Owned session for `other`.
+    let other_path = proj_a.join("other-owned.jsonl");
+    write_test_file(
+        &other_path.to_string_lossy(),
+        &(serde_json::json!({
+            "type": "user", "uuid": "o0", "sessionId": "other-owned",
+            "cwd": "/home/user/proj-a", "timestamp": "2026-08-01T12:00:05Z",
+            "message": {"role": "user", "content": "other agent task"}
+        })
+        .to_string()
+            + "\n"),
+    );
+    let hook_other = |p: &std::path::Path| {
+        let payload = serde_json::json!({
+            "hook_event_name": "UserPromptSubmit",
+            "transcript_path": p.to_string_lossy(),
+        });
+        env.service()
+            .report_hook("other", "", "", payload.to_string().as_bytes())
+            .unwrap();
+    };
+    hook_other(&other_path);
+
+    // 3. Unowned personal session (NOT registered in any store).
+    let personal_path = proj_a.join("personal-sess.jsonl");
+    write_test_file(
+        &personal_path.to_string_lossy(),
+        &(serde_json::json!({
+            "type": "user", "uuid": "u0", "sessionId": "personal-sess",
+            "cwd": "/home/user/proj-a", "timestamp": "2026-08-01T12:00:10Z",
+            "message": {"role": "user", "content": "my private terminal session"}
+        })
+        .to_string()
+            + "\n"),
+    );
+
+    // 4. Within-harness duplicate (`same-harness-dup` in two Claude project dirs).
+    for (dir, text) in [(&proj_a, "dup in A"), (&proj_b, "dup in B")] {
+        write_test_file(
+            &dir.join("same-harness-dup.jsonl").to_string_lossy(),
+            &(serde_json::json!({
+                "type": "user", "uuid": "d0", "sessionId": "same-harness-dup",
+                "cwd": "/home/user/proj", "timestamp": "2026-08-01T12:00:15Z",
+                "message": {"role": "user", "content": text}
+            })
+            .to_string()
+                + "\n"),
+        );
+    }
+
+    // 5. Owned + unowned collision (`mixed-dup`): owned in proj_a (by `other`), unowned in proj_b.
+    let mixed_owned = proj_a.join("mixed-dup.jsonl");
+    write_test_file(
+        &mixed_owned.to_string_lossy(),
+        &(serde_json::json!({
+            "type": "user", "uuid": "m0", "sessionId": "mixed-dup",
+            "cwd": "/home/user/proj-a", "timestamp": "2026-08-01T12:00:20Z",
+            "message": {"role": "user", "content": "owned mixed"}
+        })
+        .to_string()
+            + "\n"),
+    );
+    write_test_file(
+        &proj_b.join("mixed-dup.jsonl").to_string_lossy(),
+        &(serde_json::json!({
+            "type": "user", "uuid": "m1", "sessionId": "mixed-dup",
+            "cwd": "/home/user/proj-b", "timestamp": "2026-08-01T12:00:21Z",
+            "message": {"role": "user", "content": "personal mixed"}
+        })
+        .to_string()
+            + "\n"),
+    );
+    hook_other(&mixed_owned);
+
+    // P1 + L1: remote read of unowned personal session returns exact same generic `not_found`
+    // as an unknown ID (never revealing existence).
+    let unknown_err = format!(
+        "{:#}",
+        serve_transcript(
+            &env.ctx,
+            &remote_caller,
+            TranscriptRequest {
+                session_id: "unknown-xyz".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+    );
+    assert_eq!(
+        unknown_err,
+        format!("no session named \"unknown-xyz\" on host {host}")
+    );
+    let personal_remote_err = format!(
+        "{:#}",
+        serve_transcript(
+            &env.ctx,
+            &remote_caller,
+            TranscriptRequest {
+                session_id: "personal-sess".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+    );
+    assert_eq!(
+        personal_remote_err,
+        format!("no session named \"personal-sess\" on host {host}"),
+        "remote unowned session must return uniform generic not_found"
+    );
+
+    // P1: local reads (both Context::background() and Caller::verified(own_host)) SUCCEED
+    // on the same unowned personal session.
+    for local_ctx in [&local_bg, &local_caller] {
+        let local_resp = serve_transcript(
+            &env.ctx,
+            local_ctx,
+            TranscriptRequest {
+                session_id: "personal-sess".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            local_resp.events[0]["prompt"]["text"],
+            "my private terminal session"
+        );
+    }
+
+    // P1: remote reads of owned current session, owned earlier history session, AND
+    // owned descendant subagent all SUCCEED and scrub on the serving host.
+    for (sid, want_text) in [
+        ("owned-cur", "current work"),
+        ("owned-prev", "earlier work [redacted: token]"),
+        ("agent-sub1", "subagent secret [redacted: token]"),
+    ] {
+        let r = serve_transcript(
+            &env.ctx,
+            &remote_caller,
+            TranscriptRequest {
+                session_id: sid.into(),
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("remote read of owned {sid} must succeed: {e:#}"));
+        let wire = serde_json::to_string(&r).unwrap();
+        assert!(!wire.contains(&secret), "secret leaked in {sid}: {wire}");
+        assert_eq!(r.events[0]["prompt"]["text"], want_text, "{sid}");
+    }
+
+    // L1: remote ownership mismatch (`worker` asking for `other-owned`) returns the exact
+    // same generic `not_found` (does NOT leak `"does not belong"` remotely); local keeps detail.
+    let remote_mismatch = format!(
+        "{:#}",
+        serve_transcript(
+            &env.ctx,
+            &remote_caller,
+            TranscriptRequest {
+                agent: "worker".into(),
+                session_id: "other-owned".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+    );
+    assert_eq!(
+        remote_mismatch,
+        format!("no session named \"other-owned\" on host {host}")
+    );
+    let local_mismatch = format!(
+        "{:#}",
+        serve_transcript(
+            &env.ctx,
+            &local_caller,
+            TranscriptRequest {
+                agent: "worker".into(),
+                session_id: "other-owned".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+    );
+    assert!(local_mismatch.contains("does not belong"), "{local_mismatch}");
+
+    // P1 + L6: remote filters out unowned before ambiguity check, so `mixed-dup` resolves
+    // cleanly to the owned session without revealing the unowned personal session exists;
+    // local sees both and refuses as ambiguous.
+    let remote_mixed = serve_transcript(
+        &env.ctx,
+        &remote_caller,
+        TranscriptRequest {
+            session_id: "mixed-dup".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(remote_mixed.events[0]["prompt"]["text"], "owned mixed");
+    let local_mixed_err = format!(
+        "{:#}",
+        serve_transcript(
+            &env.ctx,
+            &local_caller,
+            TranscriptRequest {
+                session_id: "mixed-dup".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+    );
+    assert!(
+        local_mixed_err.contains("matches multiple sessions"),
+        "{local_mixed_err}"
+    );
+
+    // L6: within-harness duplicate `same-harness-dup` is refused (both bare and `claude:`).
+    for sid in ["same-harness-dup", "claude:same-harness-dup"] {
+        let err = format!(
+            "{:#}",
+            serve_transcript(
+                &env.ctx,
+                &local_caller,
+                TranscriptRequest {
+                    session_id: sid.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+        );
+        assert!(
+            err.contains("matches multiple sessions"),
+            "{sid} must be refused as ambiguous: {err}"
+        );
+    }
+
+    // L2: internal errors are sanitized to a fixed string for remote callers only.
+    let leaked_path_err = anyhow::anyhow!("sqlite failed at /var/lib/secret/rmuxai.db: disk full");
+    let remote_internal = format!(
+        "{:#}",
+        SessionResolveError::Internal(leaked_path_err).into_anyhow_for(true, "session \"x\"")
+    );
+    assert_eq!(remote_internal, "internal error serving transcript");
+    assert_eq!(
+        sanitize_remote_internal(true, "session \"x\"", "os error 13 on /etc/shadow"),
+        "internal error serving transcript"
+    );
+    assert_eq!(
+        sanitize_remote_internal(false, "session \"x\"", "local path-free detail"),
+        "local path-free detail"
+    );
+
+    // L6: backward page (`until >= 0`) echoes the caller's tail `@origin` in `session_token`
+    // so any page's token is safe to hand directly to a live follow / forward poll.
+    let mut multi_lines = Vec::new();
+    for i in 0..90 {
+        multi_lines.push(
+            serde_json::json!({
+                "type": "user",
+                "uuid": format!("u{i}"),
+                "sessionId": "owned-cur",
+                "cwd": "/home/user/proj-a",
+                "timestamp": format!("2026-08-01T12:{:02}:{:02}Z", i / 60, i % 60),
+                "message": {"role": "user", "content": format!("msg {i:02} {}", "x".repeat(900))}
+            })
+            .to_string(),
+        );
+    }
+    write_test_file(&cur_path.to_string_lossy(), &(multi_lines.join("\n") + "\n"));
+    let tail_page = serve_transcript(
+        &env.ctx,
+        &remote_caller,
+        TranscriptRequest {
+            session_id: "owned-cur".into(),
+            tail: true,
+            max_bytes: 2048,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let tail_origin = parse_session_token_full(&tail_page.session_token)
+        .unwrap()
+        .origin_at;
+    assert!(tail_origin > 0, "tail page must start mid-file");
+    let prev_page = serve_transcript(
+        &env.ctx,
+        &remote_caller,
+        TranscriptRequest {
+            session_id: "owned-cur".into(),
+            tail: true,
+            until: tail_page.first_at,
+            session_token: tail_page.session_token.clone(),
+            max_bytes: 2048,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(prev_page.first_at < tail_page.first_at);
+    let prev_origin = parse_session_token_full(&prev_page.session_token)
+        .unwrap()
+        .origin_at;
+    assert_eq!(
+        prev_origin, tail_origin,
+        "backward page must echo caller's tail @origin so any page's token is safe to follow with"
+    );
+    // Verify forward poll using `prev_page.session_token` succeeds with zero byte-0 re-read.
+    let cache = Mutex::new(Vec::new());
+    let (fwd, fwd_m) = serve_transcript_inner(
+        &env.ctx,
+        &remote_caller,
+        TranscriptRequest {
+            session_id: "owned-cur".into(),
+            from: tail_page.next_from,
+            session_token: prev_page.session_token.clone(),
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )
+    .unwrap();
+    assert!(!fwd.session_changed && fwd.eof);
+    assert!(
+        fwd_m.bytes_read < tail_page.session.size as u64,
+        "forward poll using backward page's echoed token must not re-read from byte 0"
+    );
+
+    // L6: Kimi repeated `call_id` across backward pages never collides (even when
+    // backward pages start mid-file with `origin_at > 0`).
+    let kimi_sess_dir = kimi_dir
+        .join("ws1")
+        .join("session_kimi-repeat-cid")
+        .join("agents")
+        .join("main");
+    std::fs::create_dir_all(&kimi_sess_dir).unwrap();
+    let kimi_wire = kimi_sess_dir.join("wire.jsonl");
+    let mut k_lines = Vec::new();
+    for i in 0..70 {
+        k_lines.push(
+            serde_json::json!({
+                "type": "turn.prompt",
+                "time": 1700000000000.0 + (i as f64) * 1000.0,
+                "input": format!("pad-{i:02} {}", "p".repeat(1000)),
+            })
+            .to_string(),
+        );
+        if matches!(i, 5 | 35 | 68) {
+            k_lines.push(
+                serde_json::json!({
+                    "type": "context.append_loop_event",
+                    "time": 1700000000500.0 + (i as f64) * 1000.0,
+                    "event": {
+                        "type": "tool.call",
+                        "toolCallId": "c1",
+                        "name": "Shell",
+                        "args": {"command": format!("echo {i}")},
+                    }
+                })
+                .to_string(),
+            );
+        }
+    }
+    write_test_file(&kimi_wire.to_string_lossy(), &(k_lines.join("\n") + "\n"));
+    let mut k_tool_ids: Vec<String> = Vec::new();
+    let mut until = TRANSCRIPT_OFFSET_NONE;
+    let mut tok = String::new();
+    for _ in 0..64 {
+        let kp = serve_transcript(
+            &env.ctx,
+            &local_caller,
+            TranscriptRequest {
+                session_id: "kimi:kimi-repeat-cid".into(),
+                tail: true,
+                until,
+                session_token: tok.clone(),
+                max_bytes: 8192,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        if tok.is_empty() {
+            tok = kp.session_token.clone();
+        }
+        for ev in &kp.events {
+            if ev["kind"] == "tool" {
+                k_tool_ids.push(ev["id"].as_str().unwrap().to_string());
+            }
+        }
+        if !kp.has_earlier {
+            break;
+        }
+        until = kp.first_at;
+    }
+    assert_eq!(k_tool_ids.len(), 3, "expected all 3 Kimi tool calls: {k_tool_ids:?}");
+    let unique_k: HashSet<&String> = k_tool_ids.iter().collect();
+    assert_eq!(
+        unique_k.len(),
+        3,
+        "Kimi repeated call_ids across backward pages must never collide: {k_tool_ids:?}"
+    );
+}
+
+/// M1 + M2:
+/// - Missing transcript files whose nearest existing parent is a symlink outside
+///   `session_dirs` (existing or dangling) are refused on `NotFound` (M1).
+/// - Unowned sessions with missing files never get `unwritten = true` (`can_wait`
+///   requires an owner in this host's store) (M1).
+/// - `open_regular_transcript_checked` enforces canonical containment + `O_NOFOLLOW`
+///   + `fstat (dev, ino)` verification (M1).
+/// - Only paths in THIS host's own store (`a.store == own_dir`) skip `session_dirs`
+///   containment; another binary's store listing an outside file is refused even
+///   locally, and other-store sessions are invisible remotely (M2 + P1).
+#[test]
+fn test_serve_transcript_m1_m2_containment_missing_parent_other_store_and_fstat() {
+    use std::os::unix::fs::symlink;
+
+    let (env, root, claude_dir, _agy_dir, _kimi_dir) = env_with_session_dirs();
+    let root_str = root.path().to_string_lossy().into_owned();
+    let proj_dir = claude_dir.join("-home-user-proj");
+    let outside_dir = temp_dir("agent-rpc-tx-m1m2-out-");
+    let outside_str = outside_dir.path().to_string_lossy().into_owned();
+    let other_store_dir = temp_dir("agent-rpc-tx-m1m2-otherstore-");
+    let other_store_str = other_store_dir.path().to_string_lossy().into_owned();
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let dirs = session_dirs(&env.ctx);
+    let roots = canonical_session_roots(&dirs);
+    let own_dir = env.ctx.data_dir();
+
+    // M1: Missing file under a symlinked parent dir pointing outside `session_dirs`.
+    let sym_proj = claude_dir.join("-home-user-sym-proj");
+    symlink(outside_dir.path(), &sym_proj).unwrap();
+    let missing_under_sym = sym_proj.join("nested").join("future.jsonl");
+    match verify_session_path_containment(
+        missing_under_sym.to_str().unwrap(),
+        &dirs,
+        &own_dir,
+        &[],
+        "session \"future\"",
+    ) {
+        Err(SessionResolveError::Refused(m)) => {
+            assert!(m.contains("outside configured session directories"), "{m}");
+            assert!(!m.contains(&root_str) && !m.contains(&outside_str), "{m}");
+        }
+        other => panic!("expected Refused for missing file under escaped parent symlink, got {other:?}"),
+    }
+
+    // M1: Missing file under a dangling parent symlink.
+    let dangling_proj = claude_dir.join("-home-user-dangling");
+    symlink(outside_dir.path().join("does-not-exist"), &dangling_proj).unwrap();
+    let missing_under_dangling = dangling_proj.join("future.jsonl");
+    match verify_session_path_containment(
+        missing_under_dangling.to_str().unwrap(),
+        &dirs,
+        &own_dir,
+        &[],
+        "session \"dangling\"",
+    ) {
+        Err(SessionResolveError::Refused(m)) => {
+            assert!(m.contains("outside configured session directories"), "{m}");
+        }
+        other => panic!("expected Refused for dangling parent symlink, got {other:?}"),
+    }
+
+    // M1: `open_regular_transcript_checked` enforces roots, symlink refusal, and fstat check.
+    let inside_file = proj_dir.join("inside-ok.jsonl");
+    write_test_file(&inside_file.to_string_lossy(), "{}\n");
+    let outside_file = outside_dir.path().join("secret-out.jsonl");
+    write_test_file(&outside_file.to_string_lossy(), "{}\n");
+    let sym_inside = proj_dir.join("sym-file.jsonl");
+    symlink(&inside_file, &sym_inside).unwrap();
+
+    assert!(
+        open_regular_transcript_checked("session \"ok\"", inside_file.to_str().unwrap(), Some(&roots))
+            .is_ok()
+    );
+    let err_out = format!(
+        "{:#}",
+        open_regular_transcript_checked("session \"out\"", outside_file.to_str().unwrap(), Some(&roots))
+            .unwrap_err()
+    );
+    assert!(err_out.contains("outside configured session directories"), "{err_out}");
+    let err_sym = format!(
+        "{:#}",
+        open_regular_transcript_checked("session \"sym\"", sym_inside.to_str().unwrap(), Some(&roots))
+            .unwrap_err()
+    );
+    assert!(err_sym.contains("not a regular file"), "{err_sym}");
+    let err_parent_sym = format!(
+        "{:#}",
+        open_regular_transcript_checked(
+            "session \"psym\"",
+            sym_proj.join("secret-out.jsonl").to_str().unwrap(),
+            Some(&roots),
+        )
+        .unwrap_err()
+    );
+    assert!(
+        err_parent_sym.contains("outside configured session directories"),
+        "{err_parent_sym}"
+    );
+
+    // M2: Another binary's store listing an outside file MUST NOT skip containment;
+    // only THIS host's own store (`a.store == own_dir`) may skip containment.
+    let own_outside_file = outside_dir.path().join("own-store-tx.jsonl");
+    write_test_file(&own_outside_file.to_string_lossy(), "{}\n");
+    let agents = vec![
+        DiscoveryAgent {
+            name: "foreign-agent".into(),
+            store: other_store_str.clone(),
+            transcript: outside_file.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+        DiscoveryAgent {
+            name: "own-agent".into(),
+            store: own_dir.clone(),
+            transcript: own_outside_file.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+    ];
+    match verify_session_path_containment(
+        outside_file.to_str().unwrap(),
+        &dirs,
+        &own_dir,
+        &agents,
+        "session \"foreign\"",
+    ) {
+        Err(SessionResolveError::Refused(m)) => {
+            assert!(m.contains("outside configured session directories"), "{m}");
+            assert!(!m.contains(&outside_str) && !m.contains(&other_store_str), "{m}");
+        }
+        other => panic!("other store MUST NOT skip session_dirs containment, got {other:?}"),
+    }
+    match verify_session_path_containment(
+        own_outside_file.to_str().unwrap(),
+        &dirs,
+        &own_dir,
+        &agents,
+        "session \"own\"",
+    ) {
+        Ok((false, None)) => {}
+        other => panic!("own store transcript should pass containment, got {other:?}"),
+    }
+}
+
+/// M3:
+/// - Backward and forward newline searches in `tail: true` are bounded at
+///   `max_line_bytes + TAIL_SCAN_CHUNK`; a huge line with NO newline emits a
+///   compact `omitted` marker and terminates cleanly with bounded `bytes_read`.
+/// - Streaming `TailPageDeque` produces the exact newest whole-line suffix
+///   fitting `max_bytes` and backward scrolling covers every event with zero
+///   gaps or duplicates.
+#[test]
+fn test_serve_transcript_m3_bounded_tail_scan_huge_no_newline_and_streaming_deque() {
+    let env = plain_env();
+    add_store_agent(&env, "worker", "claude");
+    let dir = temp_dir("agent-rpc-tx-m3-");
+
+    // 1. Huge single line with ZERO newlines (240 KiB > 64 KiB cap + 64 KiB chunk).
+    let huge_path = temp_path(&dir, "huge-no-nl.jsonl");
+    let huge_cap = 64 << 10;
+    let huge_len = 240 << 10;
+    let huge_body = format!("{{\"type\":\"user\",\"blob\":\"{}\"}}", "x".repeat(huge_len - 30));
+    assert!(!huge_body.contains('\n'));
+    write_test_file(&huge_path, &huge_body);
+    hook_transcript(&env, &huge_path);
+
+    let cache = Mutex::new(Vec::new());
+    let (p1, m1) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            tail: true,
+            max_bytes: 8 << 10,
+            ..Default::default()
+        },
+        huge_cap,
+        &cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )
+    .unwrap();
+    let max_expected_read = (huge_cap + 2 * TAIL_SCAN_CHUNK) as u64;
+    assert!(
+        m1.bytes_read <= max_expected_read,
+        "huge no-newline tail scan read {} bytes (must be <= {max_expected_read})",
+        m1.bytes_read
+    );
+    assert_eq!(p1.events.len(), 1, "expected 1 omitted marker: {:?}", p1.events);
+    assert_eq!(p1.events[0]["omitted"], true);
+    assert_eq!(p1.events[0]["kind"], "omitted");
+    assert!(p1.first_at > 0 && p1.has_earlier, "expected first_at > 0: {p1:?}");
+    assert_eq!(p1.next_from, p1.first_at);
+    assert_eq!(p1.size, huge_body.len() as i64);
+
+    // Backward scrolling terminates cleanly at byte 0 (`has_earlier == false`).
+    let mut until = p1.first_at;
+    let mut pages = 1;
+    while until > 0 {
+        let (prev, m_prev) = serve_transcript_inner(
+            &env.ctx,
+            &Context::background(),
+            TranscriptRequest {
+                agent: "worker".into(),
+                tail: true,
+                until,
+                session_token: p1.session_token.clone(),
+                max_bytes: 8 << 10,
+                ..Default::default()
+            },
+            huge_cap,
+            &cache,
+            MAX_CHECKPOINT_CACHE_BYTES,
+        )
+        .unwrap();
+        assert!(
+            m_prev.bytes_read <= max_expected_read,
+            "backward scan read {} bytes (cap {max_expected_read})",
+            m_prev.bytes_read
+        );
+        assert!(
+            prev.first_at >= 0 && prev.first_at < until,
+            "backward scroll must strictly decrease first_at: prev={} until={until}",
+            prev.first_at
+        );
+        assert!(!prev.events.is_empty());
+        assert_eq!(prev.events[0]["omitted"], true);
+        until = prev.first_at;
+        pages += 1;
+        assert!(pages <= 4, "backward scroll did not terminate");
+        if until == 0 {
+            assert!(!prev.has_earlier);
+        }
+    }
+
+    // 2. Huge 1 MiB no-newline line followed by a normal trailing line at EOF.
+    //    Tail read and every backward scroll page stay strictly bounded in `O(nl_scan_cap)`
+    //    and terminate cleanly at byte 0 with zero infinite loops.
+    let mixed_path = temp_path(&dir, "huge-then-normal.jsonl");
+    let big_no_nl = format!("{{\"type\":\"user\",\"blob\":\"{}\"}}", "y".repeat((1 << 20) - 30));
+    let normal_line = serde_json::json!({
+        "type": "user", "uuid": "u_last", "sessionId": "m3-mixed",
+        "cwd": "/home/user/proj", "timestamp": "2026-08-01T12:00:00Z",
+        "message": {"role": "user", "content": "final good line"}
+    })
+    .to_string();
+    let mixed_body = format!("{big_no_nl}\n{normal_line}\n");
+    write_test_file(&mixed_path, &mixed_body);
+    hook_transcript(&env, &mixed_path);
+
+    let bounded_mixed_cap = (4 * (huge_cap + TAIL_SCAN_CHUNK)) as u64;
+    let (t_last, m_last) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            tail: true,
+            max_bytes: 4096,
+            ..Default::default()
+        },
+        huge_cap,
+        &cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )
+    .unwrap();
+    assert!(
+        m_last.bytes_read <= bounded_mixed_cap && m_last.bytes_read < big_no_nl.len() as u64,
+        "tail read after 1 MiB line must stay bounded (read {} vs cap {bounded_mixed_cap})",
+        m_last.bytes_read
+    );
+    assert_eq!(t_last.events.len(), 2, "expected omitted tail marker + final line: {:?}", t_last.events);
+    assert_eq!(t_last.events[0]["omitted"], true);
+    assert_eq!(t_last.events[1]["prompt"]["text"], "final good line");
+    assert!(t_last.first_at > 0 && t_last.first_at < (big_no_nl.len() + 1) as i64);
+    assert!(t_last.has_earlier);
+    // Scrolling backward through the 1 MiB line stays bounded per page and reaches BOF.
+    let mut cur_until = t_last.first_at;
+    let mut steps = 0;
+    while cur_until > 0 {
+        let (bp, bm) = serve_transcript_inner(
+            &env.ctx,
+            &Context::background(),
+            TranscriptRequest {
+                agent: "worker".into(),
+                tail: true,
+                until: cur_until,
+                session_token: t_last.session_token.clone(),
+                max_bytes: 4096,
+                ..Default::default()
+            },
+            huge_cap,
+            &cache,
+            MAX_CHECKPOINT_CACHE_BYTES,
+        )
+        .unwrap();
+        assert!(
+            bm.bytes_read <= bounded_mixed_cap,
+            "backward scroll step {steps} read {} bytes (cap {bounded_mixed_cap})",
+            bm.bytes_read
+        );
+        assert!(bp.first_at >= 0 && bp.first_at < cur_until);
+        assert!(bp.events.iter().all(|e| e["omitted"] == true));
+        cur_until = bp.first_at;
+        steps += 1;
+        assert!(steps <= 12, "backward scroll through 1 MiB line did not terminate");
+    }
+
+    // 3. Streaming `TailPageDeque` exact suffix & lossless backward scroll over 40 lines.
+    let deque_path = temp_path(&dir, "deque-parity.jsonl");
+    let mut lines = Vec::new();
+    for i in 0..40 {
+        lines.push(
+            serde_json::json!({
+                "type": "user", "uuid": format!("dq-{i:02}"), "sessionId": "m3-deque",
+                "cwd": "/home/user/proj", "timestamp": format!("2026-08-01T12:00:{:02}Z", i % 60),
+                "message": {"role": "user", "content": format!("line-{i:02} {}", "q".repeat(700))}
+            })
+            .to_string(),
+        );
+    }
+    write_test_file(&deque_path, &(lines.join("\n") + "\n"));
+    hook_transcript(&env, &deque_path);
+
+    let mut pages_back: Vec<Vec<String>> = Vec::new();
+    let mut u = TRANSCRIPT_OFFSET_NONE;
+    let mut tok = String::new();
+    for _ in 0..32 {
+        let resp = serve_transcript(
+            &env.ctx,
+            &Context::background(),
+            TranscriptRequest {
+                agent: "worker".into(),
+                tail: true,
+                until: u,
+                session_token: tok.clone(),
+                max_bytes: 4096,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(serde_json::to_vec(&resp).unwrap().len() <= 4096);
+        if tok.is_empty() {
+            tok = resp.session_token.clone();
+        }
+        let ids: Vec<String> = resp
+            .events
+            .iter()
+            .map(|e| e["id"].as_str().unwrap().to_string())
+            .collect();
+        pages_back.push(ids);
+        if !resp.has_earlier {
+            assert_eq!(resp.first_at, 0);
+            break;
+        }
+        assert!(resp.first_at > 0);
+        u = resp.first_at;
+    }
+    pages_back.reverse();
+    let collected: Vec<String> = pages_back.into_iter().flatten().collect();
+    let expected: Vec<String> = (0..40).map(|i| format!("dq-{i:02}#0")).collect();
+    assert_eq!(collected, expected, "streaming deque backward scroll must be lossless");
 }

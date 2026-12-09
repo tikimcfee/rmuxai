@@ -1,6 +1,6 @@
 //! `agent transcript` (Go: internal/cli/transcript.go, and
 //! transcript_poll.go in transcript_poll.rs).
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufWriter, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
@@ -2459,12 +2459,46 @@ struct ServeMetrics {
 }
 
 /// Opens a transcript file without following a trailing symlink or blocking on
-/// a FIFO, requiring a regular file and formatting path-free errors with `label`
-/// (e.g. `"agent worker"` or `"session \"abc\""`).
-pub(crate) fn open_regular_transcript_labeled(
+/// a FIFO, requiring a regular file and verifying `(dev, ino)` on the opened fd
+/// against the checked path (and canonical containment under `containment_roots`
+/// when provided) to close check-then-open races (M1). Errors never include paths.
+pub(crate) fn open_regular_transcript_checked(
     label: &str,
     path: &str,
+    containment_roots: Option<&[PathBuf]>,
 ) -> anyhow::Result<(std::fs::File, std::fs::Metadata)> {
+    let lstat = std::fs::symlink_metadata(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            anyhow::anyhow!("{label}'s transcript file is not available")
+        }
+        _ => anyhow::anyhow!("can't stat transcript for {label}: {}", errno_text(&e)),
+    })?;
+    if !lstat.file_type().is_file() {
+        anyhow::bail!("{label}'s transcript is not a regular file");
+    }
+    let (expected_dev, expected_ino) = if let Some(roots) = containment_roots {
+        let canon = std::fs::canonicalize(path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                anyhow::anyhow!("{label}'s transcript file is not available")
+            }
+            _ => anyhow::anyhow!("{label}'s transcript is not a regular file"),
+        })?;
+        if !roots.iter().any(|r| canon.starts_with(r)) {
+            anyhow::bail!("{label}'s transcript is outside configured session directories");
+        }
+        let canon_md = std::fs::metadata(&canon).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                anyhow::anyhow!("{label}'s transcript file is not available")
+            }
+            _ => anyhow::anyhow!("can't stat transcript for {label}: {}", errno_text(&e)),
+        })?;
+        if !canon_md.is_file() {
+            anyhow::bail!("{label}'s transcript is not a regular file");
+        }
+        (canon_md.dev(), canon_md.ino())
+    } else {
+        (lstat.dev(), lstat.ino())
+    };
     let f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -2484,7 +2518,34 @@ pub(crate) fn open_regular_transcript_labeled(
     if !info.is_file() {
         anyhow::bail!("{label}'s transcript is not a regular file");
     }
+    if info.dev() != expected_dev || info.ino() != expected_ino {
+        anyhow::bail!("{label}'s transcript changed during open");
+    }
     Ok((f, info))
+}
+
+/// Generic `not_found` message returned to remote callers for any nonexistent,
+/// unowned, or mismatched session id so existence is never revealed (P1/L1).
+pub(crate) fn generic_session_not_found(session_id: &str, host: &str) -> String {
+    format!(
+        "no session named {} on host {host}",
+        strconv::quote(session_id)
+    )
+}
+
+/// Logs an internal/OS error detail locally and returns a fixed generic message
+/// to remote callers (L2); local callers receive the path-free detail directly.
+pub(crate) fn sanitize_remote_internal(
+    is_remote: bool,
+    context: &str,
+    detail: impl std::fmt::Display,
+) -> String {
+    if is_remote {
+        eprintln!("agent: transcript internal error ({context}): {detail}");
+        "internal error serving transcript".to_string()
+    } else {
+        detail.to_string()
+    }
 }
 
 /// Typed resolution error for session-id and agent transcript targets (maps
@@ -2494,25 +2555,42 @@ pub(crate) fn open_regular_transcript_labeled(
 pub(crate) enum SessionResolveError {
     BadRequest(String),
     NotFound(String),
+    AgentNotFound(anyhow::Error),
     Refused(String),
     Internal(anyhow::Error),
 }
 
 impl SessionResolveError {
-    pub(crate) fn into_anyhow(self) -> anyhow::Error {
+    pub(crate) fn into_anyhow_for(self, is_remote: bool, context: &str) -> anyhow::Error {
         match self {
             Self::BadRequest(m) | Self::NotFound(m) | Self::Refused(m) => anyhow::anyhow!("{m}"),
-            Self::Internal(e) => e,
+            Self::AgentNotFound(e) => e,
+            Self::Internal(e) => {
+                if is_remote {
+                    eprintln!("agent: transcript internal error ({context}): {e:#}");
+                    anyhow::anyhow!("internal error serving transcript")
+                } else {
+                    e
+                }
+            }
         }
     }
 
-    pub(crate) fn into_stream_error(self) -> agent_bus::StreamDialError {
+    pub(crate) fn into_stream_error_for(
+        self,
+        is_remote: bool,
+        context: &str,
+    ) -> agent_bus::StreamDialError {
         match self {
             Self::BadRequest(m) => agent_bus::StreamDialError::new(StreamErrorCode::BadRequest, m),
             Self::NotFound(m) => agent_bus::StreamDialError::new(StreamErrorCode::NotFound, m),
+            Self::AgentNotFound(e) => {
+                agent_bus::StreamDialError::new(StreamErrorCode::NotFound, format!("{e:#}"))
+            }
             Self::Refused(m) => agent_bus::StreamDialError::new(StreamErrorCode::Refused, m),
             Self::Internal(e) => {
-                agent_bus::StreamDialError::new(StreamErrorCode::Refused, format!("{e:#}"))
+                let msg = sanitize_remote_internal(is_remote, context, format!("{e:#}"));
+                agent_bus::StreamDialError::new(StreamErrorCode::Refused, msg)
             }
         }
     }
@@ -2538,6 +2616,9 @@ pub(crate) struct ResolvedRpcTarget {
     pub(crate) indexed_session: Option<Session>,
     /// True when the target is a live session whose transcript file is not on disk yet.
     pub(crate) unwritten: bool,
+    /// Canonical `session_dirs` roots enforced on every open (including after
+    /// Phase 1 wait when a missing file appears) to block symlink swaps (M1/M2).
+    pub(crate) containment_roots: Option<Vec<PathBuf>>,
 }
 
 fn split_harness_session_id(raw: &str) -> (Option<&str>, &str) {
@@ -2554,22 +2635,89 @@ fn split_harness_session_id(raw: &str) -> (Option<&str>, &str) {
     }
 }
 
-fn is_path_in_store_agents(path: &str, agents: &[DiscoveryAgent]) -> bool {
+/// Only paths registered by agents in THIS host's own store (`a.store == own_dir`)
+/// may skip `session_dirs` containment (M2); other binaries' stores never skip it.
+fn is_path_in_own_store(path: &str, own_dir: &str, agents: &[DiscoveryAgent]) -> bool {
     agents.iter().any(|a| {
-        (!a.transcript.is_empty() && same_path(&a.transcript, path))
-            || a.history.iter().any(|h| !h.is_empty() && same_path(h, path))
+        same_path(&a.store, own_dir)
+            && ((!a.transcript.is_empty() && same_path(&a.transcript, path))
+                || a.history.iter().any(|h| !h.is_empty() && same_path(h, path)))
     })
 }
 
+fn canonical_session_roots(dirs: &[discovery::Dir]) -> Vec<PathBuf> {
+    dirs.iter()
+        .filter_map(|d| std::fs::canonicalize(&d.path).ok())
+        .collect()
+}
+
+fn path_under_session_dirs(path: &str, dirs: &[discovery::Dir], roots: &[PathBuf]) -> bool {
+    let p = Path::new(path);
+    dirs.iter().any(|d| p.starts_with(Path::new(&d.path)))
+        || roots.iter().any(|r| p.starts_with(r))
+}
+
+/// Checks that the nearest existing ancestor directory of a missing transcript
+/// path resolves inside `roots` (M1: refuses missing files whose parent was
+/// swapped for a symlink pointing outside `session_dirs`).
+pub(crate) fn verify_missing_parent_containment(
+    path: &str,
+    roots: &[PathBuf],
+    label: &str,
+) -> Result<(), SessionResolveError> {
+    let mut cur = Path::new(path).parent();
+    while let Some(dir) = cur {
+        match std::fs::symlink_metadata(dir) {
+            Ok(_) => {
+                let Ok(canon_dir) = std::fs::canonicalize(dir) else {
+                    return Err(SessionResolveError::Refused(format!(
+                        "{label}'s transcript is outside configured session directories"
+                    )));
+                };
+                if !canon_dir.is_dir() || !roots.iter().any(|r| canon_dir.starts_with(r)) {
+                    return Err(SessionResolveError::Refused(format!(
+                        "{label}'s transcript is outside configured session directories"
+                    )));
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                cur = dir.parent();
+            }
+            Err(e) => {
+                return Err(SessionResolveError::Refused(format!(
+                    "can't stat transcript for {label}: {}",
+                    errno_text(&e)
+                )));
+            }
+        }
+    }
+    Err(SessionResolveError::Refused(format!(
+        "{label}'s transcript is outside configured session directories"
+    )))
+}
+
+/// Verifies transcript file type and canonical `session_dirs` containment (M1/M2).
+/// Returns `(is_missing, containment_roots_to_enforce_on_open)`.
 fn verify_session_path_containment(
     path: &str,
     dirs: &[discovery::Dir],
+    own_dir: &str,
     agents: &[DiscoveryAgent],
     label: &str,
-) -> Result<bool, SessionResolveError> {
+) -> Result<(bool, Option<Vec<PathBuf>>), SessionResolveError> {
+    let roots = canonical_session_roots(dirs);
+    let in_own_store = is_path_in_own_store(path, own_dir, agents);
+    let enforce_roots = !in_own_store || path_under_session_dirs(path, dirs, &roots);
+
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if enforce_roots {
+                verify_missing_parent_containment(path, &roots, label)?;
+            }
+            return Ok((true, enforce_roots.then_some(roots)));
+        }
         Err(e) => {
             return Err(SessionResolveError::Refused(format!(
                 "can't stat transcript for {label}: {}",
@@ -2582,89 +2730,190 @@ fn verify_session_path_containment(
             "{label}'s transcript is not a regular file"
         )));
     }
-    if is_path_in_store_agents(path, agents) {
-        return Ok(false);
+    if !enforce_roots {
+        return Ok((false, None));
     }
     let Ok(canon_file) = std::fs::canonicalize(path) else {
         return Err(SessionResolveError::Refused(format!(
             "{label}'s transcript is not a regular file"
         )));
     };
-    let in_root = dirs.iter().any(|d| {
-        std::fs::canonicalize(&d.path)
-            .is_ok_and(|canon_root| canon_file.starts_with(&canon_root))
-    });
-    if !in_root {
+    if !roots.iter().any(|r| canon_file.starts_with(r)) {
         return Err(SessionResolveError::Refused(format!(
             "{label}'s transcript is outside configured session directories"
         )));
     }
-    Ok(false)
+    Ok((false, Some(roots)))
+}
+
+/// Finds the owning agent name in THIS host's own store (`own_dir`) for `session`
+/// or any ancestor/continuation (`parent_session`, `continued_in`, or own-store
+/// agent transcript history). Returns `None` for unowned personal sessions and
+/// for sessions belonging only to another binary's store (P1/M2).
+fn find_own_store_owner(
+    ctx: &Ctx,
+    own_dir: &str,
+    own_agents: &[DiscoveryAgent],
+    index: &mut Index,
+    session: &Session,
+) -> Option<String> {
+    let direct_owner = |s: &Session| -> Option<String> {
+        if let Some(w) = &s.workgroup
+            && same_path(&w.store, own_dir)
+        {
+            return Some(w.name.clone());
+        }
+        if !s.path.is_empty() {
+            for a in own_agents {
+                if (!a.transcript.is_empty() && same_path(&a.transcript, &s.path))
+                    || a.history.iter().any(|h| !h.is_empty() && same_path(h, &s.path))
+                {
+                    return Some(a.name.clone());
+                }
+            }
+        }
+        None
+    };
+    if let Some(owner) = direct_owner(session) {
+        return Some(owner);
+    }
+
+    // Walk `continued_in` and `parent_session` links (cycle-guarded, bounded) so
+    // earlier sessions and subagents descended from an agent in THIS host's store
+    // resolve to their own-store owner.
+    let mut queue: VecDeque<String> = VecDeque::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    seen.insert(session.session_id.clone());
+    if !session.continued_in.is_empty() && seen.insert(session.continued_in.clone()) {
+        queue.push_back(session.continued_in.clone());
+    }
+    if let Some(ps) = &session.parent_session
+        && !ps.session_id.is_empty()
+        && seen.insert(ps.session_id.clone())
+    {
+        queue.push_back(ps.session_id.clone());
+    }
+    let live = live_for(ctx, &session.harness);
+    let all_stubs = index.sessions();
+    let mut steps = 0usize;
+    while let Some(cur_id) = queue.pop_front() {
+        if steps >= 24 {
+            break;
+        }
+        steps += 1;
+        let matching_stubs: Vec<Session> = all_stubs
+            .iter()
+            .filter(|s| s.harness == session.harness && s.session_id == cur_id)
+            .cloned()
+            .collect();
+        for stub in matching_stubs {
+            if let Some(owner) = direct_owner(&stub) {
+                return Some(owner);
+            }
+            let resolved = index.resolve(std::slice::from_ref(&stub), &live);
+            let next = if !stub.path.is_empty()
+                && let Some(i) = session_at(&resolved, &stub.path)
+            {
+                resolved[i].clone()
+            } else {
+                resolved
+                    .into_iter()
+                    .find(|s| s.harness == stub.harness && s.session_id == cur_id)
+                    .unwrap_or(stub)
+            };
+            if let Some(owner) = direct_owner(&next) {
+                return Some(owner);
+            }
+            if !next.continued_in.is_empty() && seen.insert(next.continued_in.clone()) {
+                queue.push_back(next.continued_in);
+            }
+            if let Some(ps) = next.parent_session
+                && !ps.session_id.is_empty()
+                && seen.insert(ps.session_id.clone())
+            {
+                queue.push_back(ps.session_id);
+            }
+        }
+    }
+
+    // Also check forward `continued_in` descendants starting from this host's own
+    // store agents (e.g. an owned session `S1` whose `continued_in == S2` where
+    // `S2` — or a subagent of `S2` — has not yet been recorded in `S1`'s agent
+    // transcript list). Only resolves stubs already owned by `own_agents`.
+    for a in own_agents {
+        let mut owned_stubs: Vec<Session> = all_stubs
+            .iter()
+            .filter(|s| {
+                s.harness == session.harness
+                    && !s.path.is_empty()
+                    && ((!a.transcript.is_empty() && same_path(&a.transcript, &s.path))
+                        || a.history.iter().any(|h| !h.is_empty() && same_path(h, &s.path)))
+            })
+            .cloned()
+            .collect();
+        let mut fwd_seen: HashSet<String> = HashSet::new();
+        let mut fwd_queue: VecDeque<String> = VecDeque::new();
+        for stub in owned_stubs.drain(..) {
+            let resolved = index.resolve(std::slice::from_ref(&stub), &live);
+            let cur = session_at(&resolved, &stub.path)
+                .map(|i| resolved[i].clone())
+                .unwrap_or(stub);
+            if !cur.continued_in.is_empty() && fwd_seen.insert(cur.continued_in.clone()) {
+                if seen.contains(&cur.continued_in) {
+                    return Some(a.name.clone());
+                }
+                fwd_queue.push_back(cur.continued_in);
+            }
+        }
+        let mut fwd_steps = 0usize;
+        while let Some(cur_id) = fwd_queue.pop_front() {
+            if fwd_steps >= 24 {
+                break;
+            }
+            fwd_steps += 1;
+            for stub in all_stubs
+                .iter()
+                .filter(|s| s.harness == session.harness && s.session_id == cur_id)
+                .cloned()
+                .collect::<Vec<_>>()
+            {
+                let resolved = index.resolve(std::slice::from_ref(&stub), &live);
+                let cur = if !stub.path.is_empty()
+                    && let Some(i) = session_at(&resolved, &stub.path)
+                {
+                    resolved[i].clone()
+                } else {
+                    resolved
+                        .into_iter()
+                        .find(|s| s.harness == stub.harness && s.session_id == cur_id)
+                        .unwrap_or(stub)
+                };
+                if !cur.continued_in.is_empty() && fwd_seen.insert(cur.continued_in.clone()) {
+                    if seen.contains(&cur.continued_in) {
+                        return Some(a.name.clone());
+                    }
+                    fwd_queue.push_back(cur.continued_in);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn session_belongs_to_agent(
-    ctx: &Ctx,
     svc: &agent_service::AgentService,
-    index: &mut Index,
     session: &Session,
+    own_store_owner: Option<&str>,
     want_agent: &str,
 ) -> bool {
-    let own_dir = ctx.data_dir();
-    let owned_by = |s: &Session| -> bool {
-        s.workgroup.as_ref().is_some_and(|w| {
-            w.name.eq_ignore_ascii_case(want_agent) && same_path(&w.store, &own_dir)
-        })
-    };
-    if owned_by(session) {
+    if own_store_owner.is_some_and(|o| o.eq_ignore_ascii_case(want_agent)) {
         return true;
     }
-    if !session.path.is_empty()
+    !session.path.is_empty()
         && svc
             .transcripts(want_agent)
             .iter()
             .any(|t| same_path(&t.path, &session.path))
-    {
-        return true;
-    }
-    // Follow `continued_in` links up to 16 hops (cycle-guarded) in case an
-    // agent's earlier session predates `<agent>.transcripts`.
-    let mut cur_id = session.continued_in.clone();
-    let mut seen = HashSet::new();
-    seen.insert(session.session_id.clone());
-    let live = live_for(ctx, &session.harness);
-    let all_stubs = index.sessions();
-    for _ in 0..16 {
-        if cur_id.is_empty() || !seen.insert(cur_id.clone()) {
-            break;
-        }
-        let Some(next_stub) = all_stubs
-            .iter()
-            .find(|s| s.harness == session.harness && s.session_id == cur_id)
-            .cloned()
-        else {
-            break;
-        };
-        if !next_stub.path.is_empty()
-            && svc
-                .transcripts(want_agent)
-                .iter()
-                .any(|t| same_path(&t.path, &next_stub.path))
-        {
-            return true;
-        }
-        let resolved = index.resolve(std::slice::from_ref(&next_stub), &live);
-        let Some(next) = resolved
-            .into_iter()
-            .find(|s| s.harness == session.harness && s.session_id == cur_id)
-        else {
-            break;
-        };
-        if owned_by(&next) {
-            return true;
-        }
-        cur_id = next.continued_in;
-    }
-    false
 }
 
 /// Validates and resolves an `OP_TRANSCRIPT` or `stream.sock` target named by
@@ -2674,14 +2923,18 @@ fn session_belongs_to_agent(
 ///   `svc.transcripts(agent)` (zero directory scans).
 /// - Session-id (`!session_id.is_empty()`): strict exact-match lookup in the
 ///   serving host's session index (`session_dirs` + `workgroup_agents`), never
-///   accepting prefixes or raw paths, verifying canonical containment under
-///   `session_dirs` (blocks intermediate symlink escapes), and verifying agent
-///   ownership when `agent` is also given.
+///   accepting prefixes or raw paths, refusing ambiguous matches (both across
+///   harnesses and within a single harness), enforcing P1 for remote callers
+///   (only sessions owned by or descended from an agent in THIS host's own
+///   store; unowned personal sessions stay local-only and return the same
+///   generic `not_found` as unknown ids), and enforcing canonical `session_dirs`
+///   containment (M1/M2).
 pub(crate) fn resolve_rpc_target(
     ctx: &Ctx,
     agent: &str,
     session_id: &str,
     allow_unwritten_live: bool,
+    is_remote: bool,
 ) -> Result<ResolvedRpcTarget, SessionResolveError> {
     if agent.is_empty() && session_id.is_empty() {
         return Err(SessionResolveError::BadRequest(
@@ -2703,13 +2956,9 @@ pub(crate) fn resolve_rpc_target(
                     "agent {agent} has no transcript yet"
                 ))),
                 Err(e) if e.downcast_ref::<agent_service::AgentNotFoundError>().is_some() => {
-                    Err(SessionResolveError::Internal(e))
+                    Err(SessionResolveError::AgentNotFound(e))
                 }
-                Err(_) => Err(SessionResolveError::NotFound(format!(
-                    "no agent named {} on host {}",
-                    strconv::quote(agent),
-                    ctx.cfg().host
-                ))),
+                Err(e) => Err(SessionResolveError::Internal(e)),
             };
         }
         let tref = refs.last().expect("non-empty refs");
@@ -2722,12 +2971,15 @@ pub(crate) fn resolve_rpc_target(
             allow_provisional: true,
             indexed_session: None,
             unwritten: false,
+            containment_roots: None,
         });
     }
 
     if let Err(e) = validate_transcript_session_id(session_id) {
         return Err(SessionResolveError::BadRequest(format!("{e}")));
     }
+    let host = ctx.cfg().host.clone();
+    let remote_nf = || SessionResolveError::NotFound(generic_session_not_found(session_id, &host));
     let label = format!("session {}", strconv::quote(session_id));
     let (want_harness, inner_id) = split_harness_session_id(session_id);
     if inner_id.is_empty() {
@@ -2741,50 +2993,82 @@ pub(crate) fn resolve_rpc_target(
         .filter(|d| want_harness.is_none_or(|h| d.harness == h))
         .collect();
     let agents = workgroup_agents(ctx).map_err(SessionResolveError::Internal)?;
+    let own_dir = ctx.data_dir();
+    let own_agents: Vec<DiscoveryAgent> = agents
+        .iter()
+        .filter(|a| same_path(&a.store, &own_dir))
+        .cloned()
+        .collect();
     let mut index = discovery::new_index(&dirs, &agents);
 
     // Exact match only (never prefix matching, never raw path lookup).
-    // Deduplicate per harness keeping the newest entry (index is newest-first).
-    let mut matched_by_harness: Vec<Session> = Vec::new();
+    // Deduplicate only identical file paths; keep distinct files within the same
+    // harness so within-harness collisions are refused rather than silently
+    // picking the newest (L6).
+    let mut matched: Vec<Session> = Vec::new();
     for s in index.sessions() {
-        if want_harness.is_some_and(|h| s.harness != h) {
+        if want_harness.is_some_and(|h| s.harness != h) || s.session_id != inner_id {
             continue;
         }
-        if s.session_id != inner_id {
+        if !s.path.is_empty()
+            && matched
+                .iter()
+                .any(|m| !m.path.is_empty() && same_path(&m.path, &s.path))
+        {
             continue;
         }
-        if !matched_by_harness.iter().any(|m| m.harness == s.harness) {
-            matched_by_harness.push(s);
+        matched.push(s);
+    }
+    if matched.is_empty() {
+        return Err(remote_nf());
+    }
+
+    // Resolve each matched stub and determine its owner in THIS host's store.
+    let mut candidates: Vec<(Session, Option<String>)> = Vec::with_capacity(matched.len());
+    for found in matched {
+        let live = live_for(ctx, &found.harness);
+        let resolved_list = index.resolve(std::slice::from_ref(&found), &live);
+        let session = if !found.path.is_empty()
+            && let Some(i) = session_at(&resolved_list, &found.path)
+        {
+            resolved_list[i].clone()
+        } else {
+            resolved_list
+                .into_iter()
+                .find(|s| s.harness == found.harness && s.session_id == found.session_id)
+                .unwrap_or(found)
+        };
+        let owner = find_own_store_owner(ctx, &own_dir, &own_agents, &mut index, &session);
+        // P1: remote callers may read only sessions owned by or descended from
+        // an agent in THIS host's own store; unowned and other-store sessions
+        // are invisible to remote callers (uniform `not_found`, never revealing
+        // existence or ambiguity against a person's own sessions).
+        if is_remote && owner.is_none() {
+            continue;
         }
+        candidates.push((session, owner));
     }
-    if matched_by_harness.is_empty() {
-        return Err(SessionResolveError::NotFound(format!(
-            "no session named {} on host {}",
-            strconv::quote(session_id),
-            ctx.cfg().host
-        )));
+
+    if candidates.is_empty() {
+        return Err(remote_nf());
     }
-    if matched_by_harness.len() > 1 {
+    if candidates.len() > 1 {
+        let mut harnesses: HashSet<&str> = HashSet::new();
+        for (s, _) in &candidates {
+            harnesses.insert(s.harness.as_str());
+        }
+        if harnesses.len() > 1 {
+            return Err(SessionResolveError::BadRequest(format!(
+                "session_id {} matches multiple harnesses; qualify as claude:<id>, agy:<id>, or kimi:<id>",
+                strconv::quote(session_id)
+            )));
+        }
         return Err(SessionResolveError::BadRequest(format!(
-            "session_id {} matches multiple harnesses; qualify as claude:<id>, agy:<id>, or kimi:<id>",
+            "session_id {} matches multiple sessions",
             strconv::quote(session_id)
         )));
     }
-    let found = matched_by_harness.remove(0);
-
-    // Resolve full metadata + status for this single session (and ancestors).
-    let live = live_for(ctx, &found.harness);
-    let resolved_list = index.resolve(std::slice::from_ref(&found), &live);
-    let session = if !found.path.is_empty()
-        && let Some(i) = session_at(&resolved_list, &found.path)
-    {
-        resolved_list[i].clone()
-    } else {
-        resolved_list
-            .into_iter()
-            .find(|s| s.harness == found.harness && s.session_id == found.session_id)
-            .unwrap_or(found)
-    };
+    let (session, own_store_owner) = candidates.remove(0);
 
     // Normalize owning agent if caller supplied `agent` too, and verify ownership.
     if !agent.is_empty() {
@@ -2801,21 +3085,24 @@ pub(crate) fn resolve_rpc_target(
                 })
                 .unwrap_or_else(|| agent.to_string()),
         };
-        if !session_belongs_to_agent(ctx, svc, &mut index, &session, &norm_agent) {
+        if !session_belongs_to_agent(svc, &session, own_store_owner.as_deref(), &norm_agent) {
+            if is_remote {
+                return Err(remote_nf());
+            }
             return Err(SessionResolveError::NotFound(format!(
-                "session {} does not belong to agent {} on host {}",
+                "session {} does not belong to agent {} on host {host}",
                 strconv::quote(session_id),
                 strconv::quote(agent),
-                ctx.cfg().host
             )));
         }
     }
 
-    let own_dir = ctx.data_dir();
-    let (store_owner, response_agent) = match &session.workgroup {
-        Some(w) if same_path(&w.store, &own_dir) => (w.name.clone(), w.name.clone()),
-        Some(w) => (String::new(), w.name.clone()),
-        None => (String::new(), String::new()),
+    let (store_owner, response_agent) = match own_store_owner {
+        Some(owner) => (owner.clone(), owner),
+        None => match &session.workgroup {
+            Some(w) => (String::new(), w.name.clone()),
+            None => (String::new(), String::new()),
+        },
     };
 
     if session.path.is_empty() {
@@ -2833,17 +3120,27 @@ pub(crate) fn resolve_rpc_target(
                 allow_provisional: false,
                 indexed_session: Some(session),
                 unwritten: true,
+                containment_roots: None,
             });
+        }
+        if is_remote {
+            return Err(remote_nf());
         }
         return Err(SessionResolveError::NotFound(format!(
             "{label} has no transcript yet"
         )));
     }
 
-    let missing = verify_session_path_containment(&session.path, &dirs, &agents, &label)?;
+    let (missing, containment_roots) =
+        verify_session_path_containment(&session.path, &dirs, &own_dir, &agents, &label)?;
     if missing {
-        let can_wait = allow_unwritten_live && session.status != discovery::STATUS_ENDED;
+        // M1: allow waiting for an unwritten transcript only when a store owner exists.
+        let can_wait =
+            allow_unwritten_live && !store_owner.is_empty() && session.status != discovery::STATUS_ENDED;
         if !can_wait {
+            if is_remote {
+                return Err(remote_nf());
+            }
             return Err(SessionResolveError::NotFound(format!(
                 "{label}'s transcript file is not available"
             )));
@@ -2866,6 +3163,7 @@ pub(crate) fn resolve_rpc_target(
         allow_provisional,
         indexed_session: Some(session),
         unwritten: missing,
+        containment_roots,
     })
 }
 
@@ -3012,11 +3310,28 @@ fn serve_transcript_inner(
         req.max_bytes.min(wire_cap)
     };
 
-    let svc = ctx.service()?;
-    let target = resolve_rpc_target(ctx, &req.agent, &req.session_id, false)
-        .map_err(SessionResolveError::into_anyhow)?;
+    let is_remote = c
+        .caller()
+        .is_some_and(|caller| !caller.host.eq_ignore_ascii_case(&ctx.cfg().host));
+    let svc = ctx
+        .service()
+        .map_err(|e| anyhow::anyhow!("{}", sanitize_remote_internal(is_remote, "service", format!("{e:#}"))))?;
+    let target = resolve_rpc_target(ctx, &req.agent, &req.session_id, false, is_remote)
+        .map_err(|e| e.into_anyhow_for(is_remote, "resolve"))?;
 
-    let (f, info) = open_regular_transcript_labeled(&target.label, &target.path)?;
+    let (f, info) = open_regular_transcript_checked(
+        &target.label,
+        &target.path,
+        target.containment_roots.as_deref(),
+    )
+    .map_err(|e| {
+        let msg = format!("{e:#}");
+        if msg.starts_with("can't ") {
+            anyhow::anyhow!("{}", sanitize_remote_internal(is_remote, &target.label, msg))
+        } else {
+            e
+        }
+    })?;
     let end = info.len() as i64;
     let dev = info.dev();
     let ino = info.ino();
@@ -3041,11 +3356,8 @@ fn serve_transcript_inner(
                 let mut head = vec![0u8; (end.max(0) as usize).min(TRANSCRIPT_HEAD)];
                 let (n, err) = read_at_full(&f, &mut head, 0);
                 if let Some(e) = err {
-                    anyhow::bail!(
-                        "can't read transcript for {}: {}",
-                        target.label,
-                        errno_text(&e)
-                    );
+                    let msg = format!("can't read transcript for {}: {}", target.label, errno_text(&e));
+                    anyhow::bail!("{}", sanitize_remote_internal(is_remote, &target.label, msg));
                 }
                 transcript::detect(&head[..n])
             }
@@ -3199,7 +3511,14 @@ fn serve_transcript_inner(
         let mut stop_at = Time::zero();
         let mut active_pending: Option<(String, String, PendingProvisional)> = None;
 
-        let base_token = format_session_token_at(&session_gen, origin_at, None);
+        // L6: backward pages (`until >= 0`) echo the caller's tail origin when
+        // valid so any page's token remains safe to follow with from the tail.
+        let token_origin = if req.until >= 0 && !req_gen.is_empty() && req_gen == session_gen && req_origin > 0 {
+            req_origin
+        } else {
+            origin_at
+        };
+        let base_token = format_session_token_at(&session_gen, token_origin, None);
         let committed_event_count: usize = committed.iter().map(|l| l.events.len()).sum();
         let used_event_bytes: usize = committed
             .iter()
@@ -3545,11 +3864,12 @@ fn serve_transcript_inner(
         let want = (buf.len() as i64).min(end - off) as usize;
         let (n, err) = read_at_full(&f, &mut buf[..want], off as u64);
         if let Some(e) = err {
-            anyhow::bail!(
+            let msg = format!(
                 "can't read transcript for {}: {}",
                 target.label,
                 errno_text(&e)
             );
+            anyhow::bail!("{}", sanitize_remote_internal(is_remote, &target.label, msg));
         }
         if n == 0 {
             break;
@@ -3925,14 +4245,26 @@ pub(crate) struct TailWindowResult {
     pub(crate) bytes_read: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackwardNewline {
+    Found(i64),
+    ReachedBof,
+    HitCap(i64),
+}
+
+/// Scans backwards from `limit` in `TAIL_SCAN_CHUNK` chunks for `\n`, capped at
+/// `max_scan_bytes` (`MAX_SERVE_LINE_BYTES + TAIL_SCAN_CHUNK` in production) so
+/// a huge newline-less line can never trigger an unbounded scan (M3).
 fn find_last_newline_before(
     f: &std::fs::File,
     limit: i64,
+    max_scan_bytes: usize,
     cancel: Option<&Context>,
     bytes_read: &mut u64,
     label: &str,
-) -> anyhow::Result<Option<i64>> {
+) -> anyhow::Result<BackwardNewline> {
     let mut pos = limit.max(0);
+    let mut scanned = 0usize;
     let mut buf = vec![0u8; TAIL_SCAN_CHUNK];
     while pos > 0 {
         if let Some(c) = cancel
@@ -3940,38 +4272,64 @@ fn find_last_newline_before(
         {
             return Err(err.into());
         }
-        let start = (pos - buf.len() as i64).max(0);
+        let rem_cap = max_scan_bytes.saturating_sub(scanned);
+        if rem_cap == 0 {
+            return Ok(BackwardNewline::HitCap(pos));
+        }
+        let step = buf.len().min(rem_cap) as i64;
+        let start = (pos - step).max(0);
         let want = (pos - start) as usize;
         let (n, err) = read_at_full(f, &mut buf[..want], start as u64);
         if let Some(e) = err {
             anyhow::bail!("can't read transcript for {label}: {}", errno_text(&e));
         }
         *bytes_read += n as u64;
+        scanned = scanned.saturating_add(n);
         if let Some(rel) = buf[..n].iter().rposition(|&b| b == b'\n') {
-            return Ok(Some(start + rel as i64));
+            return Ok(BackwardNewline::Found(start + rel as i64));
         }
         if n == 0 {
             break;
         }
         pos = start;
+        if pos > 0 && scanned >= max_scan_bytes {
+            return Ok(BackwardNewline::HitCap(pos));
+        }
     }
-    Ok(None)
+    Ok(BackwardNewline::ReachedBof)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TailScanEnd {
+    Empty,
+    Offset(i64),
+    /// A gigantic line without a newline exceeded `max_scan_bytes`; emit an
+    /// omitted marker covering `[start_at, end_at)` at `start_at` (M3).
+    UncappedLine { start_at: i64, end_at: i64 },
 }
 
 fn resolve_tail_scan_end(
     f: &std::fs::File,
     end: i64,
     until: i64,
+    max_line_bytes: usize,
     cancel: Option<&Context>,
     bytes_read: &mut u64,
     label: &str,
-) -> anyhow::Result<i64> {
+) -> anyhow::Result<TailScanEnd> {
+    let max_scan_bytes = max_line_bytes.saturating_add(TAIL_SCAN_CHUNK);
     if end <= 0 || until == 0 {
-        return Ok(0);
+        return Ok(TailScanEnd::Empty);
     }
     if until < 0 || until >= end {
-        return Ok(find_last_newline_before(f, end, cancel, bytes_read, label)?
-            .map_or(0, |nl| nl + 1));
+        return match find_last_newline_before(f, end, max_scan_bytes, cancel, bytes_read, label)? {
+            BackwardNewline::Found(nl) => Ok(TailScanEnd::Offset(nl + 1)),
+            BackwardNewline::ReachedBof => Ok(TailScanEnd::Empty),
+            BackwardNewline::HitCap(cap_at) => Ok(TailScanEnd::UncappedLine {
+                start_at: cap_at,
+                end_at: end,
+            }),
+        };
     }
     // Common case: `until` is a line-start offset (`byte[until - 1] == '\n'`).
     let mut prev = [0u8; 1];
@@ -3981,47 +4339,74 @@ fn resolve_tail_scan_end(
     }
     *bytes_read += n as u64;
     if n == 1 && prev[0] == b'\n' {
-        return Ok(until);
+        return Ok(TailScanEnd::Offset(until));
     }
-    // Mid-line `until`: scan forward to the end of the line starting `< until`
-    // so `tail: true, until` matches forward `e.at < until` semantics; if EOF
-    // has no `\n`, step back to the last complete line before `until`.
-    let mut off = until;
-    let mut buf = vec![0u8; TAIL_SCAN_CHUNK];
-    while off < end {
-        if let Some(c) = cancel
-            && let Some(err) = c.err()
-        {
-            return Err(err.into());
+    // Mid-line `until`: scan backward FIRST (capped at `max_scan_bytes`) to find
+    // the line start. Only if the line's prefix before `until` fits within
+    // `max_line_bytes` do we scan forward (capped at the remaining budget of
+    // `max_line_bytes`) to finish a normal line starting `< until`. If the line
+    // exceeds `max_line_bytes` (including a backward scroll continuing from an
+    // earlier `UncappedLine` split), never scan past `until` — emit an omitted
+    // marker covering `[start_at, until)` so `first_at` always strictly decreases
+    // and total I/O stays bounded by `max_scan_bytes` (M3).
+    let line_start =
+        match find_last_newline_before(f, until, max_scan_bytes, cancel, bytes_read, label)? {
+            BackwardNewline::Found(nl) => nl + 1,
+            BackwardNewline::ReachedBof => 0,
+            BackwardNewline::HitCap(cap_at) => {
+                return Ok(TailScanEnd::UncappedLine {
+                    start_at: cap_at,
+                    end_at: until,
+                });
+            }
+        };
+    let prefix_len = (until - line_start).max(0) as usize;
+    if prefix_len <= max_line_bytes {
+        let fwd_cap = max_line_bytes.saturating_sub(prefix_len);
+        let mut off = until;
+        let mut scanned = 0usize;
+        let mut buf = vec![0u8; TAIL_SCAN_CHUNK.min(fwd_cap.max(1))];
+        while off < end && scanned < fwd_cap {
+            if let Some(c) = cancel
+                && let Some(err) = c.err()
+            {
+                return Err(err.into());
+            }
+            let rem_cap = fwd_cap.saturating_sub(scanned);
+            let want = (buf.len().min(rem_cap) as i64).min(end - off) as usize;
+            let (k, err) = read_at_full(f, &mut buf[..want], off as u64);
+            if let Some(e) = err {
+                anyhow::bail!("can't read transcript for {label}: {}", errno_text(&e));
+            }
+            *bytes_read += k as u64;
+            scanned = scanned.saturating_add(k);
+            if let Some(rel) = buf[..k].iter().position(|&b| b == b'\n') {
+                return Ok(TailScanEnd::Offset(off + rel as i64 + 1));
+            }
+            if k == 0 {
+                break;
+            }
+            off += k as i64;
         }
-        let want = (buf.len() as i64).min(end - off) as usize;
-        let (k, err) = read_at_full(f, &mut buf[..want], off as u64);
-        if let Some(e) = err {
-            anyhow::bail!("can't read transcript for {label}: {}", errno_text(&e));
-        }
-        *bytes_read += k as u64;
-        if let Some(rel) = buf[..k].iter().position(|&b| b == b'\n') {
-            return Ok(off + rel as i64 + 1);
-        }
-        if k == 0 {
-            break;
-        }
-        off += k as i64;
     }
-    Ok(find_last_newline_before(f, until, cancel, bytes_read, label)?.map_or(0, |nl| nl + 1))
+    Ok(TailScanEnd::UncappedLine {
+        start_at: line_start,
+        end_at: until,
+    })
 }
 
 fn find_backward_window_start(
     f: &std::fs::File,
     scan_end: i64,
     target_raw_bytes: usize,
+    max_scan_bytes: usize,
     cancel: Option<&Context>,
     bytes_read: &mut u64,
     label: &str,
-) -> anyhow::Result<i64> {
+) -> anyhow::Result<(i64, bool)> {
     let desired = scan_end.saturating_sub(target_raw_bytes as i64).max(0);
     if desired == 0 {
-        return Ok(0);
+        return Ok((0, false));
     }
     let mut prev = [0u8; 1];
     let (n, err) = read_at_full(f, &mut prev, (desired - 1) as u64);
@@ -4030,107 +4415,155 @@ fn find_backward_window_start(
     }
     *bytes_read += n as u64;
     if n == 1 && prev[0] == b'\n' {
-        return Ok(desired);
+        return Ok((desired, false));
     }
-    Ok(find_last_newline_before(f, desired, cancel, bytes_read, label)?.map_or(0, |nl| nl + 1))
+    match find_last_newline_before(f, desired, max_scan_bytes, cancel, bytes_read, label)? {
+        BackwardNewline::Found(nl) => Ok((nl + 1, false)),
+        BackwardNewline::ReachedBof => Ok((0, false)),
+        BackwardNewline::HitCap(cap_at) => Ok((cap_at, true)),
+    }
 }
 
-/// Packs the largest suffix of complete source lines from `lines` whose
-/// serialized events fit within `event_budget` (or fits the sole final
-/// non-empty line with omitted markers so backward paging always progresses).
-/// Returns `(committed_in_forward_order, dropped_earlier_non_empty)`.
-fn pack_tail_lines(
-    lines: Vec<BufferedLine>,
+/// Streaming bounded deque packer for tail scans (M3): drops whole source lines
+/// from the front whenever pushing a new line exceeds `event_budget`, keeping
+/// in-memory events proportional to `event_budget` rather than window size.
+struct TailPageDeque {
+    lines: VecDeque<CommittedLine>,
+    /// Sum of `FittedEvent::len` across all queued events (excluding JSON commas).
+    event_bytes: usize,
+    event_count: usize,
+    dropped_earlier: bool,
     event_budget: usize,
-    cancel: &Context,
-) -> anyhow::Result<(Vec<CommittedLine>, bool)> {
-    let mut rev_committed: Vec<CommittedLine> = Vec::new();
-    let mut used_bytes: usize = 0;
-    let mut event_count: usize = 0;
-    let mut dropped_earlier = false;
+}
 
-    for bline in lines.into_iter().rev() {
+impl TailPageDeque {
+    fn new(event_budget: usize) -> Self {
+        Self {
+            lines: VecDeque::new(),
+            event_bytes: 0,
+            event_count: 0,
+            dropped_earlier: false,
+            event_budget,
+        }
+    }
+
+    fn serialized_bytes(event_bytes: usize, event_count: usize) -> usize {
+        event_bytes.saturating_add(event_count.saturating_sub(1))
+    }
+
+    fn pop_front_line(&mut self) {
+        if let Some(front) = self.lines.pop_front()
+            && !front.events.is_empty()
+        {
+            let rem_bytes: usize = front.events.iter().map(|e| e.len).sum();
+            self.event_bytes = self.event_bytes.saturating_sub(rem_bytes);
+            self.event_count = self.event_count.saturating_sub(front.events.len());
+            self.dropped_earlier = true;
+        }
+    }
+
+    fn strip_leading_empties_if_dropped(&mut self) {
+        if self.dropped_earlier {
+            while self.lines.front().is_some_and(|l| l.events.is_empty()) {
+                self.lines.pop_front();
+            }
+        }
+    }
+
+    fn push(&mut self, bline: BufferedLine, cancel: &Context) -> anyhow::Result<()> {
         if let Some(err) = cancel.err() {
             return Err(err.into());
         }
         if bline.events.is_empty() {
-            if !dropped_earlier {
-                rev_committed.push(CommittedLine {
+            // Collapse consecutive empty filtered lines so `lines` stays O(event_budget)
+            // even across 16 MiB of filtered-out records.
+            if self.lines.back().is_some_and(|l| l.events.is_empty()) {
+                if let Some(last) = self.lines.back_mut() {
+                    last.at = bline.at;
+                }
+            } else {
+                self.lines.push_back(CommittedLine {
                     at: bline.at,
                     events: Vec::new(),
                 });
             }
-            continue;
+            return Ok(());
         }
-        if dropped_earlier {
-            break;
-        }
+
         let any_oversized = bline.events.iter().any(BufferedEvent::is_oversized);
-        let commas = bline.events.len() - usize::from(event_count == 0);
         let raw_sum: usize = bline.events.iter().map(BufferedEvent::raw_bytes).sum();
-        let need = raw_sum.saturating_add(commas);
-        if !any_oversized && used_bytes.saturating_add(need) <= event_budget {
-            let fitted = bline
-                .events
-                .into_iter()
-                .map(|be| match be {
-                    BufferedEvent::Full {
-                        meta,
-                        val,
-                        raw_bytes,
-                    } => FittedEvent {
-                        meta,
-                        val,
-                        len: raw_bytes,
-                        raw_bytes,
-                        is_marker: false,
-                        collapsed_ids: Vec::new(),
-                    },
-                    BufferedEvent::Oversized { .. } | BufferedEvent::CollapsedLine { .. } => {
-                        unreachable!()
-                    }
-                })
-                .collect::<Vec<_>>();
-            used_bytes += need;
-            event_count += fitted.len();
-            rev_committed.push(CommittedLine {
+        let line_only_bytes = Self::serialized_bytes(raw_sum, bline.events.len());
+
+        if any_oversized || line_only_bytes > self.event_budget {
+            // This single line alone exceeds `event_budget`: drop all earlier
+            // lines and emit compact omitted markers so paging always progresses.
+            if self.event_count > 0 {
+                self.dropped_earlier = true;
+            }
+            self.lines.clear();
+            self.event_bytes = 0;
+            self.event_count = 0;
+            let (fitted, _) = fit_first_line(bline.events, self.event_budget, cancel)?;
+            self.event_bytes = fitted.iter().map(|e| e.len).sum();
+            self.event_count = fitted.len();
+            self.lines.push_back(CommittedLine {
                 at: bline.at,
                 events: fitted,
             });
-            continue;
+            return Ok(());
         }
-        if event_count > 0 {
-            dropped_earlier = true;
-            break;
+
+        while self.event_count > 0
+            && Self::serialized_bytes(
+                self.event_bytes.saturating_add(raw_sum),
+                self.event_count.saturating_add(bline.events.len()),
+            ) > self.event_budget
+        {
+            self.pop_front_line();
         }
-        // Very last non-empty line alone exceeds `event_budget`: emit omitted
-        // markers so backward paging always progresses past oversized lines.
-        let (fitted, bytes) = fit_first_line(bline.events, event_budget, cancel)?;
-        used_bytes += bytes;
-        event_count += fitted.len();
-        rev_committed.push(CommittedLine {
+        self.strip_leading_empties_if_dropped();
+
+        let fitted: Vec<FittedEvent> = bline
+            .events
+            .into_iter()
+            .map(|be| match be {
+                BufferedEvent::Full {
+                    meta,
+                    val,
+                    raw_bytes,
+                } => FittedEvent {
+                    meta,
+                    val,
+                    len: raw_bytes,
+                    raw_bytes,
+                    is_marker: false,
+                    collapsed_ids: Vec::new(),
+                },
+                BufferedEvent::Oversized { .. } | BufferedEvent::CollapsedLine { .. } => {
+                    unreachable!()
+                }
+            })
+            .collect();
+        self.event_bytes = self.event_bytes.saturating_add(raw_sum);
+        self.event_count = self.event_count.saturating_add(fitted.len());
+        self.lines.push_back(CommittedLine {
             at: bline.at,
             events: fitted,
         });
+        Ok(())
     }
 
-    rev_committed.reverse();
-    // If we dropped earlier non-empty lines, strip any leading empty filtered
-    // lines before the first kept non-empty line so `first_at` points right at
-    // the earliest kept event's source line.
-    if dropped_earlier
-        && let Some(first_non_empty) = rev_committed.iter().position(|l| !l.events.is_empty())
-        && first_non_empty > 0
-    {
-        rev_committed.drain(..first_non_empty);
+    fn finish(mut self) -> (Vec<CommittedLine>, bool) {
+        self.strip_leading_empties_if_dropped();
+        (self.lines.into_iter().collect(), self.dropped_earlier)
     }
-    Ok((rev_committed, dropped_earlier))
 }
 
 /// Scans backwards from `until` (or EOF when `until < 0`) in bounded 64 KiB
-/// chunks (geometric window expansion capped at `MAX_TAIL_SCAN_BYTES`), parses
+/// chunks (geometric window expansion capped at `MAX_TAIL_SCAN_BYTES`, newline
+/// searches capped at `max_line_bytes + TAIL_SCAN_CHUNK`), parses
 /// `[win_start, scan_end)` forward through `BoundedLineScanner` + `Shape`, and
-/// packs the last page of whole events fitting within `event_budget` without
+/// packs the last page of whole events on the fly in a bounded deque without
 /// ever reading from byte 0 unless the tail reaches byte 0.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn read_tail_window(
@@ -4147,30 +4580,67 @@ pub(crate) fn read_tail_window(
     cancel: Option<&Context>,
 ) -> anyhow::Result<TailWindowResult> {
     let mut bytes_read: u64 = 0;
-    let scan_end = resolve_tail_scan_end(f, end, until, cancel, &mut bytes_read, label)?;
-    if scan_end == 0 {
-        let mut popts = transcript::file_options(reader.harness(), path);
-        popts.requests = false;
-        popts.slim_rewind = true;
-        return Ok(TailWindowResult {
-            parser: reader.new_parser(popts),
-            finals: Finals::new(),
-            turn: None,
-            turn_at: None,
-            origin_at: 0,
-            first_at: if until == 0 {
-                0
-            } else {
-                TRANSCRIPT_OFFSET_NONE
-            },
-            has_earlier: false,
-            committed: Vec::new(),
-            bytes_read,
-        });
-    }
-
     let bg = Context::background();
     let eff_cancel = cancel.unwrap_or(&bg);
+    let nl_scan_cap = max_line_bytes.saturating_add(TAIL_SCAN_CHUNK);
+
+    let scan_end = match resolve_tail_scan_end(
+        f,
+        end,
+        until,
+        max_line_bytes,
+        cancel,
+        &mut bytes_read,
+        label,
+    )? {
+        TailScanEnd::Empty => {
+            let mut popts = transcript::file_options(reader.harness(), path);
+            popts.requests = false;
+            popts.slim_rewind = true;
+            return Ok(TailWindowResult {
+                parser: reader.new_parser(popts),
+                finals: Finals::new(),
+                turn: None,
+                turn_at: None,
+                origin_at: 0,
+                first_at: if until == 0 {
+                    0
+                } else {
+                    TRANSCRIPT_OFFSET_NONE
+                },
+                has_earlier: false,
+                committed: Vec::new(),
+                bytes_read,
+            });
+        }
+        TailScanEnd::UncappedLine { start_at, end_at } => {
+            let mut popts = transcript::file_options(reader.harness(), path);
+            popts.requests = false;
+            popts.slim_rewind = true;
+            popts.start_at = start_at;
+            let mut p = reader.new_parser(popts);
+            let span = (end_at - start_at).max(0) as usize;
+            let pos = p.skip_raw_line(span);
+            let bline = omitted_raw_line(pos, span, None, start_at > 0);
+            let mut deque = TailPageDeque::new(event_budget);
+            deque.push(bline, eff_cancel)?;
+            let (committed, _) = deque.finish();
+            return Ok(TailWindowResult {
+                parser: p,
+                finals: Finals::new(),
+                turn: None,
+                turn_at: None,
+                // Do not advertise a mid-line cap offset as a line-start `@origin`.
+                origin_at: 0,
+                first_at: start_at,
+                has_earlier: start_at > 0,
+                committed,
+                bytes_read,
+            });
+        }
+        TailScanEnd::Offset(off) => off,
+    };
+
     let mut target_raw = max_bytes.clamp(TAIL_SCAN_CHUNK, 512 << 10);
     let mut buf = vec![0u8; TAIL_SCAN_CHUNK];
 
@@ -4178,8 +4648,15 @@ pub(crate) fn read_tail_window(
         if let Some(err) = eff_cancel.err() {
             return Err(err.into());
         }
-        let win_start =
-            find_backward_window_start(f, scan_end, target_raw, cancel, &mut bytes_read, label)?;
+        let (win_start, hit_nl_cap) = find_backward_window_start(
+            f,
+            scan_end,
+            target_raw,
+            nl_scan_cap,
+            cancel,
+            &mut bytes_read,
+            label,
+        )?;
 
         let mut popts = transcript::file_options(reader.harness(), path);
         popts.requests = false;
@@ -4190,9 +4667,10 @@ pub(crate) fn read_tail_window(
         let mut turn: Option<TurnRef> = None;
         let mut turn_at: Option<DateTime<FixedOffset>> = None;
         let mut scanner = BoundedLineScanner::new(max_line_bytes);
-        let mut parsed_lines: Vec<BufferedLine> = Vec::new();
+        let mut deque = TailPageDeque::new(event_budget);
         let mut non_blank_lines: usize = 0;
         let mut saw_json_object = false;
+        let mut leading_capped_fragment = hit_nl_cap;
 
         let mut off = win_start;
         while off < scan_end {
@@ -4212,6 +4690,22 @@ pub(crate) fn read_tail_window(
 
             let mut slice = &buf[..n];
             while let Some(step) = scanner.next_step(&mut slice) {
+                if leading_capped_fragment {
+                    // `win_start` landed mid-line after hitting `nl_scan_cap`:
+                    // treat the first fragment up to its `\n` as an omitted
+                    // oversized raw line without tripping `saw_json_object`.
+                    leading_capped_fragment = false;
+                    let total_bytes = match step {
+                        ScannedLine::Oversized { total_bytes, .. } => total_bytes,
+                        ScannedLine::Line(raw_line) => raw_line.len(),
+                    };
+                    let pos = p.skip_raw_line(total_bytes);
+                    deque.push(
+                        omitted_raw_line(pos, total_bytes, turn.as_ref(), true),
+                        eff_cancel,
+                    )?;
+                    continue;
+                }
                 match step {
                     ScannedLine::Oversized {
                         total_bytes,
@@ -4222,12 +4716,10 @@ pub(crate) fn read_tail_window(
                             saw_json_object = true;
                         }
                         let pos = p.skip_raw_line(total_bytes);
-                        parsed_lines.push(omitted_raw_line(
-                            pos,
-                            total_bytes,
-                            turn.as_ref(),
-                            p.is_mid_file(),
-                        ));
+                        deque.push(
+                            omitted_raw_line(pos, total_bytes, turn.as_ref(), p.is_mid_file()),
+                            eff_cancel,
+                        )?;
                     }
                     ScannedLine::Line(raw_line) => {
                         let trimmed = raw_line.trim_ascii();
@@ -4247,10 +4739,13 @@ pub(crate) fn read_tail_window(
                                 line_events.push(BufferedEvent::from_event(ev, max_bytes)?);
                             }
                         }
-                        parsed_lines.push(BufferedLine {
-                            at: line_start_at,
-                            events: line_events,
-                        });
+                        deque.push(
+                            BufferedLine {
+                                at: line_start_at,
+                                events: line_events,
+                            },
+                            eff_cancel,
+                        )?;
                     }
                 }
             }
@@ -4262,9 +4757,10 @@ pub(crate) fn read_tail_window(
             );
         }
 
-        let (committed, dropped_earlier) = pack_tail_lines(parsed_lines, event_budget, eff_cancel)?;
+        let (committed, dropped_earlier) = deque.finish();
         let reached_bof = win_start == 0;
-        let hit_scan_cap = target_raw >= MAX_TAIL_SCAN_BYTES
+        let hit_scan_cap = hit_nl_cap
+            || target_raw >= MAX_TAIL_SCAN_BYTES
             || (scan_end - win_start) as usize >= MAX_TAIL_SCAN_BYTES;
 
         if dropped_earlier || reached_bof || hit_scan_cap {
@@ -4279,12 +4775,14 @@ pub(crate) fn read_tail_window(
                 win_start
             };
             let has_earlier = first_at > 0;
+            // Only advertise `@origin_at` when `win_start` is a true line boundary.
+            let origin_at = if hit_nl_cap { 0 } else { win_start };
             return Ok(TailWindowResult {
                 parser: p,
                 finals,
                 turn,
                 turn_at,
-                origin_at: win_start,
+                origin_at,
                 first_at,
                 has_earlier,
                 committed,

@@ -260,8 +260,11 @@ reserve) and commits source lines atomically so `next_from` is always a whole-li
 - **Tail opening and backward paging (`tail: true`):**
   - Setting `tail: true` (with `from: -1`, `from_seq: -1`; combining `tail: true` with non-negative
     `from` or `from_seq` is refused) scans backwards from EOF (or from `until` when `until >= 0`)
-    in bounded 64 KiB chunks (geometric expansion capped at 16 MiB), never reading from byte 0
-    unless the page reaches the start of the file.
+    in bounded 64 KiB chunks (geometric expansion capped at 16 MiB), bounding both backward and
+    forward newline searches at `MAX_SERVE_LINE_BYTES + 64 KiB` (emitting a compact `omitted`
+    marker if a single line without a newline exceeds that cap) and packing lines into a bounded
+    suffix deque so memory stays near `max_bytes` without ever reading from byte 0 unless the page
+    reaches the start of the file.
   - Each page returns whole source lines in forward order within `max_bytes`, setting `first_at`
     (the byte offset of the earliest source line covered by this page, or `-1` when empty) and
     `has_earlier` (`true` when `first_at > 0`). Clients scroll backwards by requesting
@@ -274,15 +277,18 @@ reserve) and commits source lines atomically so `next_from` is always a whole-li
     mid-line resume (`e.at < from || (e.at == from && e.seq <= from_seq)`).
   - For mid-file tail reads (`origin_at > 0`), `session_token` encodes
     `<file_gen>@<origin_hex>[;<prov>:<hmac64>]` and line-based fallback IDs switch to byte-offset
-    IDs (`B<at>#<i>` for UUID-less Claude records, `B<at>#0` / `<id>@B<at>` for Kimi, and
-    `line-at-<at>` for oversized raw lines) so backward pages never collide across windows. Forward
-    follow-up requests carrying `@<origin_hex>` validate `origin_at` as a line start and restart
-    parsing at `origin_at` (or hit the warm tail checkpoint keyed by `origin_at`) without reading
-    byte 0 — even after a bus restart invalidates the HMAC key on the provisional suffix.
+    IDs (`B<at>#<i>` for UUID-less Claude records, `B<at>#0` and `{call_id}@B<at>` for Kimi, and
+    `line-at-<at>` for oversized raw lines) so backward pages never collide across windows. **Follow
+    with the tail page's token:** when scrolling backward with `until >= 0`, the server echoes the
+    caller's tail `@<origin_hex>` in the backward page's `session_token` so any returned page's
+    token stays safe to hand directly to a live follow or forward poll. Forward follow-up requests
+    carrying `@<origin_hex>` validate `origin_at` as a line start and restart parsing at `origin_at`
+    (or hit the warm tail checkpoint keyed by `origin_at`) without reading byte 0 — even after a bus
+    restart invalidates the HMAC key on the provisional suffix.
   - `control.sock` `Hello` advertises `"transcript_tail"` and `"transcript_session"` in
     `capabilities`.
 
-- **Addressing by `session_id`:**
+- **Addressing by `session_id` and remote access policy:**
   - `OP_TRANSCRIPT` accepts `agent`, `session_id`, or both (at least one must be non-empty).
   - When `session_id` is empty, lookup remains the fast store-only path (`svc.transcripts(agent)`).
   - When `session_id` is non-empty, the serving host validates it strictly (`1..=96` bytes of
@@ -290,23 +296,39 @@ reserve) and commits source lines atomically so `next_from` is always a whole-li
     `.jsonl` suffix) and performs an **exact match only** against the serving host's session index
     (`session_dirs` + `workgroup_agents`, covering subagent sessions, earlier `continued_in`
     sessions, and unregistered terminal sessions). An optional `claude:`, `agy:`, or `kimi:` prefix
-    disambiguates multi-harness collisions (ambiguous bare IDs are refused).
-  - Prefixes, raw filesystem paths, unindexed IDs, trailing symlinks (`O_NOFOLLOW`), FIFOs
-    (`O_NONBLOCK`), and intermediate symlink escapes whose canonical path leaves `session_dirs`
-    are refused with path-free errors. When both `agent` and `session_id` are supplied, the server
-    verifies the session belongs to `agent` (current session, `<agent>.transcripts` history,
-    `continued_in` chain, or descendant subagent) before opening the file. Scrubbing is mandatory
-    on the serving host.
+    disambiguates multi-harness collisions; ambiguous IDs (both across harnesses and within a single
+    harness) are refused rather than silently picking one.
+  - **Local vs. remote policy:** local callers (through local `control.sock` and local
+    `stream.sock`) may read any exact indexed session on this host, including a person's own
+    unregistered terminal sessions. **Remote callers** (across the bus via `OP_TRANSCRIPT`,
+    `transcript-session/<id>`, or `transcript/<agent>` with `session_id`) may read **only** sessions
+    owned by, or descended from (`continued_in` / `parent_session` subagent tree), an agent in
+    **this host's own store**; a person's own unowned sessions and sessions from other binaries'
+    stores stay local-only. Remote callers receive one uniform generic `not_found` error
+    (`no session named "..." on host ...`) for nonexistent, unowned, other-store, or ownership-mismatched
+    IDs so existence is never revealed, and a fixed generic `"internal error serving transcript"`
+    for internal/OS failures (with full details logged locally).
+  - **Containment and open safety:** prefixes, raw filesystem paths, unindexed IDs, trailing
+    symlinks (`O_NOFOLLOW`), FIFOs (`O_NONBLOCK`), and intermediate symlink escapes whose canonical
+    path (or nearest existing parent directory when unwritten) leaves `session_dirs` are refused
+    with path-free errors. Only paths registered in **this host's own store** skip `session_dirs`
+    containment (paths from other binaries' stores never skip it), and every open verifies
+    `fstat(2)` `(dev, ino)` against the checked path to close check-then-open races. When both
+    `agent` and `session_id` are supplied, the server verifies the session belongs to `agent`
+    (current session, `<agent>.transcripts` history, `continued_in` chain, or descendant subagent)
+    before opening the file. Scrubbing is mandatory on the serving host.
 
 ### Live follow over `stream.sock` (`transcript/<agent>` and `transcript-session/<id>`)
 
 Displays (such as the wall) and `agent transcript name@host --follow` tail a transcript live over
 `<bus_dir>/stream.sock` using either `"transcript/<agent>"` (a store-registered agent's current
 session, or a session owned by `<agent>` when the start frame names `session_id`) or
-`"transcript-session/<id>"` (any exact indexed session `<id>` on the serving host, including
-subagents, earlier sessions, and unregistered terminal sessions; fail-fast validated at dial time
-and audited in `command_log`). Both services work locally on `stream.sock` and remotely across the
-bus (gated by `OP_TRANSCRIPT` in `--remote-ops`), and serve the exact same bounded,
+`"transcript-session/<id>"` (any exact indexed session `<id>` locally, or any session owned by or
+descended from an agent in this host's own store remotely; fail-fast validated at dial time and
+audited in `command_log`). Waiting for an unwritten transcript (`tail: true`) is permitted only for
+live sessions owned by an agent in this host's own store, re-checking canonical parent containment
+before parking and before the first read. Both services work locally on `stream.sock` and remotely
+across the bus (gated by `OP_TRANSCRIPT` in `--remote-ops`), and serve the exact same bounded,
 serving-host-scrubbed shape, path-free `TranscriptSession`, and authenticated `session_token` as
 `OP_TRANSCRIPT` (`crates/agent-wire/src/transcript.rs`):
 

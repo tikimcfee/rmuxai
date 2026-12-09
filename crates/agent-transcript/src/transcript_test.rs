@@ -1677,10 +1677,12 @@ fn test_parser_start_at_mid_file_offsets_and_ids() {
     let ke = pk.feed(kimi_data.as_bytes());
     assert_eq!(ke[0].at, kimi_start);
     assert_eq!(ke[0].id, format!("B{kimi_start}#0"));
-    let l3_at = kimi_start + (kimi_l1.len() + 1 + kimi_l2.len() + 1) as i64;
+    let l2_at = kimi_start + (kimi_l1.len() + 1) as i64;
+    let l3_at = l2_at + (kimi_l2.len() + 1) as i64;
     assert!(
-        ke.iter().any(|e| e.id == format!("c1@B{l3_at}")),
-        "expected byte-offset disambiguated kimi id c1@B{l3_at}, got: {:?}",
+        ke.iter().any(|e| e.id == format!("c1@B{l2_at}"))
+            && ke.iter().any(|e| e.id == format!("c1@B{l3_at}")),
+        "mid-file kimi call_ids must always include @B{{at}} for cross-page stability (want c1@B{l2_at} and c1@B{l3_at}), got: {:?}",
         ke.iter().map(|e| &e.id).collect::<Vec<_>>()
     );
 

@@ -4681,8 +4681,11 @@ fn session_stream_security_fail_fast_ownership_and_remote_gating_audit() {
         "test-build",
     ));
     create_live_agent(&hub_store, &hub_termd, "worker", "claude");
+    create_live_agent(&hub_store, &hub_termd, "other", "claude");
+    create_live_agent(&hub_store, &hub_termd, "agy_worker", "agy");
 
     let secret = make_fake_gh_token("RemoteSessionSecret0123456789abcdef012");
+    // Unowned personal terminal session (stays local-only under P1).
     let real_id = "11223344-5566-7788-99aa-bbccddeeff00";
     let term_path = proj_dir.join(format!("{real_id}.jsonl"));
     append_lines(
@@ -4690,13 +4693,52 @@ fn session_stream_security_fail_fast_ownership_and_remote_gating_audit() {
         &[serde_json::json!({
             "type": "user", "uuid": "u1", "sessionId": real_id,
             "cwd": "/home/user/sec", "timestamp": "2026-08-01T12:00:00Z",
-            "message": {"role": "user", "content": format!("remote session {secret}")}
+            "message": {"role": "user", "content": format!("personal local session {secret}")}
         })],
     );
 
-    // Multi-harness collision (`dupe-id` in Claude and agy).
+    // Owned agent `worker` main session + descendant subagent `agent-sub-remote` (remote-readable under P1).
+    let worker_id = "worker-main-11223344";
+    let worker_tx = proj_dir.join(format!("{worker_id}.jsonl"));
     append_lines(
-        &proj_dir.join("dupe-id.jsonl"),
+        &worker_tx,
+        &[serde_json::json!({
+            "type": "user", "uuid": "w1", "sessionId": worker_id,
+            "cwd": "/home/user/sec", "timestamp": "2026-08-01T12:00:01Z",
+            "message": {"role": "user", "content": "worker main"}
+        })],
+    );
+    let sub_dir = proj_dir.join(worker_id).join("subagents");
+    fs::create_dir_all(&sub_dir).unwrap();
+    let sub_id = "agent-sub-remote";
+    let sub_tx = sub_dir.join(format!("{sub_id}.jsonl"));
+    append_lines(
+        &sub_tx,
+        &[serde_json::json!({
+            "type": "user", "uuid": "s1", "sessionId": worker_id, "agentId": "sub-remote",
+            "isSidechain": true, "cwd": "/home/user/sec", "timestamp": "2026-08-01T12:00:02Z",
+            "message": {"role": "user", "content": format!("remote subagent {secret}")}
+        })],
+    );
+    let sub_meta = sub_dir.join(format!("{sub_id}.meta.json"));
+    fs::write(&sub_meta, r#"{"finished":true}"#).unwrap();
+
+    // Owned session for `other` (for ownership-mismatch check).
+    let other_id = "other-owned-55667788";
+    let other_tx = proj_dir.join(format!("{other_id}.jsonl"));
+    append_lines(
+        &other_tx,
+        &[serde_json::json!({
+            "type": "user", "uuid": "o0", "sessionId": other_id,
+            "cwd": "/home/user/sec", "timestamp": "2026-08-01T12:00:03Z",
+            "message": {"role": "user", "content": "other owned"}
+        })],
+    );
+
+    // Multi-harness collision (`dupe-id` owned by `worker` in Claude and `agy_worker` in agy).
+    let claude_dupe_tx = proj_dir.join("dupe-id.jsonl");
+    append_lines(
+        &claude_dupe_tx,
         &[serde_json::json!({
             "type": "user", "uuid": "d1", "sessionId": "dupe-id",
             "cwd": "/home/user/sec", "timestamp": "2026-08-01T12:00:00Z",
@@ -4708,10 +4750,17 @@ fn session_stream_security_fail_fast_ownership_and_remote_gating_audit() {
         .join(".system_generated")
         .join("logs");
     fs::create_dir_all(&agy_dupe).unwrap();
+    let agy_dupe_tx = agy_dupe.join("transcript_full.jsonl");
     append_lines(
-        &agy_dupe.join("transcript_full.jsonl"),
+        &agy_dupe_tx,
         &[serde_json::json!({"step_index": 0, "type": "USER_INPUT", "content": "agy dupe"})],
     );
+
+    // Register owned transcripts in hub store (`worker` owns `dupe-id` history + `worker_tx`).
+    register_transcript(&hub_svc, "worker", "claude", &claude_dupe_tx);
+    register_transcript(&hub_svc, "worker", "claude", &worker_tx);
+    register_transcript(&hub_svc, "other", "claude", &other_tx);
+    register_transcript(&hub_svc, "agy_worker", "agy", &agy_dupe_tx);
 
     // Outside symlink target.
     let outside = short_tempdir();
@@ -4744,6 +4793,7 @@ fn session_stream_security_fail_fast_ownership_and_remote_gating_audit() {
             .with_bus(hub_conn.clone())
             .with_serve_remote_transcript(true),
     );
+    let unowned_svc = format!("transcript-session/{real_id}");
     for (bad_svc, want_code) in [
         (
             "transcript-session/../etc/passwd",
@@ -4752,7 +4802,9 @@ fn session_stream_security_fail_fast_ownership_and_remote_gating_audit() {
         ("transcript-session/foo.jsonl", StreamErrorCode::BadRequest),
         ("transcript-session/11223344", StreamErrorCode::NotFound), // prefix refused
         ("transcript-session/no-such-id", StreamErrorCode::NotFound),
-        ("transcript-session/dupe-id", StreamErrorCode::BadRequest), // ambiguous
+        // P1: unowned personal session is invisible remotely with uniform NotFound.
+        (unowned_svc.as_str(), StreamErrorCode::NotFound),
+        ("transcript-session/dupe-id", StreamErrorCode::BadRequest), // ambiguous owned pair
     ] {
         let err = open_resolver
             .connect("leaf", bad_svc)
@@ -4761,13 +4813,44 @@ fn session_stream_security_fail_fast_ownership_and_remote_gating_audit() {
         assert_eq!(err.code, want_code, "{bad_svc}: {err:?}");
         assert!(!err.message.contains(&hub_root_str), "{err:?}");
         assert!(!err.message.contains(&outside_str), "{err:?}");
+        if bad_svc == "transcript-session/11223344" {
+            assert!(
+                !err.message.contains(real_id),
+                "prefix refusal leaked real id: {err:?}"
+            );
+        }
+        if bad_svc == unowned_svc {
+            assert_eq!(
+                err.message,
+                format!("no session named \"{real_id}\" on host hub"),
+                "remote unowned refusal must match generic not_found"
+            );
+        }
+    }
+
+    // P1: local caller (`"hub"`) CAN read the unowned personal session!
+    {
+        let res = open_resolver
+            .connect("hub", &unowned_svc)
+            .expect("local dial of unowned personal session must succeed");
+        let mut s = res.stream;
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(&start_line_bytes(&TranscriptStreamStart::default()))
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let frames = read_all_frames(&mut r);
+        res.on_close.unwrap()("eof", Duration::from_millis(1));
         assert!(
-            !err.message.contains(real_id),
-            "prefix refusal leaked real id: {err:?}"
+            frames.iter().any(|f| matches!(
+                f,
+                TranscriptStreamFrame::Event(m) if m["prompt"]["text"] == "personal local session [redacted: token]"
+            )),
+            "local personal session must stream scrubbed events: {frames:?}"
         );
     }
+
     let sym_err = open_resolver
-        .connect("leaf", "transcript-session/sym-link")
+        .connect("hub", "transcript-session/sym-link")
         .err()
         .expect("symlink must be refused");
     assert!(
@@ -4779,13 +4862,23 @@ fn session_stream_security_fail_fast_ownership_and_remote_gating_audit() {
     );
     assert!(!sym_err.message.contains(&hub_root_str) && !sym_err.message.contains(&outside_str));
 
-    // Ownership mismatch on `transcript/worker` + start.session_id -> terminal `not_found` frame.
-    {
-        let res = open_resolver.connect("leaf", "transcript/worker").unwrap();
+    // L1: Remote ownership mismatch on `transcript/worker` + start.session_id -> uniform
+    // generic `not_found` frame (never leaks `"does not belong"` remotely); local keeps detail.
+    for (caller, expect_msg) in [
+        (
+            "leaf",
+            format!("no session named \"{other_id}\" on host hub"),
+        ),
+        (
+            "hub",
+            format!("session \"{other_id}\" does not belong to agent \"worker\" on host hub"),
+        ),
+    ] {
+        let res = open_resolver.connect(caller, "transcript/worker").unwrap();
         let mut s = res.stream;
         s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
         s.write_all(&start_line_bytes(&TranscriptStreamStart {
-            session_id: real_id.into(),
+            session_id: other_id.into(),
             ..Default::default()
         }))
         .unwrap();
@@ -4795,16 +4888,16 @@ fn session_stream_security_fail_fast_ownership_and_remote_gating_audit() {
         assert!(
             matches!(
                 frames.as_slice(),
-                [TranscriptStreamFrame::Error(e)] if e.code == "not_found" && e.message.contains("does not belong")
+                [TranscriptStreamFrame::Error(e)] if e.code == "not_found" && e.message == expect_msg
             ),
-            "expected not_found ownership error, got: {frames:?}"
+            "caller {caller}: expected not_found {expect_msg:?}, got: {frames:?}"
         );
     }
 
     // Mismatched `start.session_id` on `transcript-session/<id>` -> terminal `bad_request` frame.
     {
         let res = open_resolver
-            .connect("leaf", &format!("transcript-session/{real_id}"))
+            .connect("leaf", &format!("transcript-session/{sub_id}"))
             .unwrap();
         let mut s = res.stream;
         s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
@@ -4826,7 +4919,7 @@ fn session_stream_security_fail_fast_ownership_and_remote_gating_audit() {
     }
 
     // (2) Remote gating: when `serve_remote_transcript: false` (OP_TRANSCRIPT omitted
-    //     from `--remote-ops`), remote `transcript-session/<id>` is refused while local works.
+    //     from `--remote-ops`), remote `transcript-session/<owned>` is refused while local works.
     {
         let gated_resolver = Arc::new(
             BusServiceResolver::new("hub".into(), false, Arc::clone(&hub_svc))
@@ -4835,22 +4928,24 @@ fn session_stream_security_fail_fast_ownership_and_remote_gating_audit() {
                 .with_serve_remote_transcript(false),
         );
         let err = gated_resolver
-            .connect("leaf", &format!("transcript-session/{real_id}"))
+            .connect("leaf", &format!("transcript-session/{sub_id}"))
             .err()
             .expect("remote transcript-session must be refused without OP_TRANSCRIPT");
         assert_eq!(err.code, StreamErrorCode::NotReady);
         assert!(err.message.contains("transcript"), "{err:?}");
 
-        // Local (`hub` -> `hub`) still succeeds even when remote is gated off!
-        let local_ok = gated_resolver
-            .connect("hub", &format!("transcript-session/{real_id}"))
-            .unwrap();
-        local_ok.on_close.unwrap()("peer_closed", Duration::from_millis(1));
+        // Local (`hub` -> `hub`) still succeeds for both owned and unowned sessions!
+        for svc_name in [format!("transcript-session/{sub_id}"), unowned_svc.clone()] {
+            let local_ok = gated_resolver.connect("hub", &svc_name).unwrap();
+            local_ok.on_close.unwrap()("peer_closed", Duration::from_millis(1));
+        }
     }
 
-    // (3) Real remote `leaf -> hub` dial over Zenoh bus (`transcript-session/<id>`
-    //     and `transcript-session/claude:dupe-id`): scrubs on serving host and writes
-    //     audit row to `hub_store`'s `command_log`!
+    // (3) Real remote `leaf -> hub` dial over Zenoh bus:
+    //     - unowned personal session `real_id` is refused remotely (P1);
+    //     - owned descendant subagent `agent-sub-remote` succeeds remotely, scrubs on
+    //       serving host, omits host paths, and audits in `hub_store`'s `command_log`;
+    //     - qualified owned `claude:dupe-id` succeeds remotely.
     let hub_resolver_dyn: Arc<dyn ServiceResolver> = open_resolver.clone();
     let mut hub_srv = StreamServer::start_with_lock(
         &hub_sock,
@@ -4889,13 +4984,27 @@ fn session_stream_security_fail_fast_ownership_and_remote_gating_audit() {
         "hub link up",
     );
 
-    let remote_svc = format!("transcript-session/{real_id}");
+    // Unowned personal session refused over real Zenoh bus.
+    let (rep_unowned, _) = dial_raw(
+        &leaf_sock,
+        "hub",
+        &unowned_svc,
+        &start_line_bytes(&TranscriptStreamStart::default()),
+    );
+    assert_eq!(
+        rep_unowned["ok"], false,
+        "unowned session must be refused remotely: {rep_unowned}"
+    );
+    assert_eq!(rep_unowned["code"], "not_found", "{rep_unowned}");
+
+    // Owned descendant subagent streams cleanly over real Zenoh bus with scrubbing & audit.
+    let remote_svc = format!("transcript-session/{sub_id}");
     let start = start_line_bytes(&TranscriptStreamStart {
         tail: true,
         ..Default::default()
     });
     let (rep, remote_s) = dial_raw(&leaf_sock, "hub", &remote_svc, &start);
-    assert_eq!(rep["ok"], true, "remote session dial failed: {rep}");
+    assert_eq!(rep["ok"], true, "remote owned subagent dial failed: {rep}");
     let mut remote_r = BufReader::new(remote_s);
     let frames = read_all_frames(&mut remote_r);
     let wire = serde_json::to_string(&frames).unwrap();
@@ -4907,16 +5016,16 @@ fn session_stream_security_fail_fast_ownership_and_remote_gating_audit() {
     assert!(
         frames.iter().any(|f| matches!(
             f,
-            TranscriptStreamFrame::Event(m) if m["prompt"]["text"] == "remote session [redacted: token]"
+            TranscriptStreamFrame::Event(m) if m["prompt"]["text"] == "remote subagent [redacted: token]"
         )),
-        "expected scrubbed remote session event: {frames:?}"
+        "expected scrubbed remote subagent event: {frames:?}"
     );
     assert!(
         matches!(frames.last(), Some(TranscriptStreamFrame::End(_))),
-        "already-ended remote session must emit End: {frames:?}"
+        "finished remote subagent must emit End: {frames:?}"
     );
 
-    // Qualified multi-harness disambiguation works remotely too.
+    // Qualified owned multi-harness disambiguation works remotely too.
     let (rep_q, q_s) = dial_raw(
         &leaf_sock,
         "hub",
@@ -4956,4 +5065,143 @@ fn session_stream_security_fail_fast_ownership_and_remote_gating_audit() {
     drop(_hub_alive);
     hub_conn.close();
     pair.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// 19. M1: directory swapped for a symlink while Phase 1 waits on an unwritten
+//     session fails closed immediately (both populated and empty symlink target)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn phase1_wait_directory_swapped_for_symlink_refuses_immediately() {
+    crate::require_termd!();
+    let _termd_guard = agent_termd::testing::setup();
+
+    for (case_name, agent_name, populate_outside_file) in [
+        ("populated_outside_target", "worker_pop", true),
+        ("empty_outside_target", "worker_empty", false),
+    ] {
+        let root = short_tempdir();
+        let outside = short_tempdir();
+        let agy_dir = root.path().join("agy").join("brain");
+        let sid = "swap-unwritten-1234";
+        let proj_dir = agy_dir.join(sid).join(".system_generated").join("logs");
+        fs::create_dir_all(&proj_dir).unwrap();
+
+        let cfg = agent_base::config::Config {
+            termd_namespace: "agents".into(),
+            database_path: root.path().join("rmuxai.db").to_string_lossy().into_owned(),
+            log_dir: root.path().join("logs").to_string_lossy().into_owned(),
+            state_dir: root.path().join("state").to_string_lossy().into_owned(),
+            session_prefix: "agent-".into(),
+            host: "hub".into(),
+            agy_brain_dir: Some(agy_dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        cfg.ensure_dirs().unwrap();
+        let store = Arc::new(Store::open(&cfg.database_path).unwrap());
+        let termd = Arc::new(
+            agent_termd::Client::new(agent_termd::Options {
+                namespace: "agents".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let svc = Arc::new(AgentService::new(
+            cfg.clone(),
+            Arc::clone(&store),
+            Arc::clone(&termd) as Arc<dyn agent_termd::Ops>,
+            Arc::new(agent_backend::new_registry()),
+            "test-build",
+        ));
+        create_live_agent(&store, &termd, agent_name, "agy");
+
+        let expected_tx = proj_dir.join("transcript_full.jsonl");
+        register_transcript(&svc, agent_name, "agy", &expected_tx);
+
+        if populate_outside_file {
+            append_lines(
+                &outside.path().join("transcript_full.jsonl"),
+                &[serde_json::json!({
+                    "step_index": 0,
+                    "type": "USER_INPUT",
+                    "content": "OUTSIDE_SECRET_DATA"
+                })],
+            );
+        }
+
+        let (ctx, _) = make_ctx(cfg.clone(), Some(Arc::clone(&store)));
+        ctx.set_termd(Arc::clone(&termd) as Arc<dyn agent_termd::Ops>);
+        ctx.set_service(Arc::clone(&svc));
+        let share = ctx.share().unwrap();
+
+        let (park_tx, park_rx) = mpsc::channel::<PathBuf>();
+        let park_tx = Mutex::new(Some(park_tx));
+        let hooks = TailerTestHooks {
+            on_phase1_park: Some(Arc::new(move |watched| {
+                if let Some(tx) = park_tx.lock().unwrap().take() {
+                    let _ = tx.send(watched.to_path_buf());
+                }
+            })),
+            ..Default::default()
+        };
+
+        let resolved = super::open_transcript_stream_target(
+            "hub".into(),
+            super::StreamTargetKind::Session(sid.into()),
+            true,
+            Arc::clone(&svc),
+            Some(share),
+            None,
+            super::super::transcript::MAX_SERVE_LINE_BYTES,
+            None,
+            hooks,
+        )
+        .unwrap_or_else(|e| panic!("{case_name}: expected unwritten wait open, got {e:?}"));
+        let mut s = resolved.stream;
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(&start_line_bytes(&TranscriptStreamStart {
+            tail: true,
+            ..Default::default()
+        }))
+        .unwrap();
+
+        // Wait deterministically for Phase 1 to arm its watch on `proj_dir`.
+        let watched = match park_rx.recv_timeout(TEST_TIMEOUT) {
+            Ok(w) => w,
+            Err(e) => {
+                let mut r = BufReader::new(s);
+                let frames = read_all_frames(&mut r);
+                panic!("{case_name}: Phase 1 never parked ({e:?}); received frames: {frames:?}");
+            }
+        };
+        assert_eq!(watched, proj_dir, "{case_name}");
+
+        // Swap the watched directory for a symlink pointing outside `agy_dir`.
+        let moved_dir = proj_dir.parent().unwrap().join("logs.moved");
+        fs::rename(&proj_dir, &moved_dir).unwrap();
+        symlink(outside.path(), &proj_dir).unwrap();
+
+        let mut r = BufReader::new(s);
+        let frames = read_all_frames(&mut r);
+        resolved.on_close.unwrap()("eof", Duration::from_millis(1));
+        let wire = serde_json::to_string(&frames).unwrap();
+        assert!(
+            !wire.contains("OUTSIDE_SECRET_DATA"),
+            "{case_name}: leaked outside data: {wire}"
+        );
+        assert!(
+            !wire.contains(&root.path().to_string_lossy().into_owned())
+                && !wire.contains(&outside.path().to_string_lossy().into_owned()),
+            "{case_name}: leaked host path: {wire}"
+        );
+        assert!(
+            matches!(
+                frames.as_slice(),
+                [TranscriptStreamFrame::Error(e)]
+                    if e.code == "refused" && e.message.contains("outside configured session directories")
+            ),
+            "{case_name}: expected immediate refused frame on directory symlink swap, got: {frames:?}"
+        );
+    }
 }

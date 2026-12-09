@@ -261,12 +261,12 @@ impl KimiLines {
             "tool.call" => {
                 self.sess.set_cwd(&ev.cwd, at);
                 let mut id = ev.call_id.clone();
-                if !id.is_empty() && self.seen_tool_ids.contains(&id) {
-                    id = if self.mid_file {
-                        format!("{id}@B{at}")
-                    } else {
-                        format!("{id}@L{n}")
-                    };
+                if !id.is_empty() {
+                    if self.mid_file {
+                        id = format!("{id}@B{at}");
+                    } else if self.seen_tool_ids.contains(&id) {
+                        id = format!("{id}@L{n}");
+                    }
                 }
                 let mut e = self.make_event(&id, KIND_TOOL, at, n, ts);
                 let input_bytes = ev.args.as_ref().map_or(&[][..], RawJson::as_bytes);

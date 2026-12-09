@@ -1485,6 +1485,7 @@ impl ServiceResolver for BusServiceResolver {
             let resolved = super::transcript_stream::open_transcript_stream_target(
                 self.own_host.clone(),
                 target_kind,
+                !is_local,
                 Arc::clone(&self.svc),
                 self.ctx_share.clone(),
                 self.bus.clone(),

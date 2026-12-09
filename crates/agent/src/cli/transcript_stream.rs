@@ -57,10 +57,11 @@ use super::transcript::{
     TRANSCRIPT_HEAD, TRANSCRIPT_HEAD_SAMPLE, TRANSCRIPT_TAIL, abandon_suffix_start,
     build_transcript_session_with_indexed, check_line_start_with, check_parseable,
     event_to_bounded_map, format_session_token_at, harness_reader, make_session_gen,
-    merge_and_track_turn, omitted_raw_line_marker, open_regular_transcript_labeled,
+    merge_and_track_turn, omitted_raw_line_marker, open_regular_transcript_checked,
     parse_session_token_full, provisional_event_for_store, read_at_full, read_tail_window,
-    resolve_rpc_target, same_path, seed_provisional_cursor_at, shape_parsed_event,
-    should_skip_event, store_agent_status, take_checkpoint_for_follow, time_to_unix_nanos,
+    resolve_rpc_target, same_path, sanitize_remote_internal, seed_provisional_cursor_at,
+    shape_parsed_event, should_skip_event, store_agent_status, take_checkpoint_for_follow,
+    time_to_unix_nanos, verify_missing_parent_containment,
 };
 use super::watch::nonblocking_pipe;
 
@@ -195,6 +196,7 @@ pub(crate) fn open_transcript_stream_with_line_cap(
     open_transcript_stream_target(
         own_host,
         StreamTargetKind::Agent(agent),
+        false,
         svc,
         None,
         bus,
@@ -208,6 +210,7 @@ pub(crate) fn open_transcript_stream_with_line_cap(
 pub(crate) fn open_transcript_stream_target(
     own_host: String,
     kind: StreamTargetKind,
+    is_remote: bool,
     svc: Arc<AgentService>,
     ctx_share: Option<CtxShare>,
     bus: Option<Conn>,
@@ -259,8 +262,8 @@ pub(crate) fn open_transcript_stream_target(
                 ));
             }
             let qctx = make_quiet_ctx(&ctx_share, &svc);
-            let target = resolve_rpc_target(&qctx, "", &session_id, true)
-                .map_err(SessionResolveError::into_stream_error)?;
+            let target = resolve_rpc_target(&qctx, "", &session_id, true, is_remote)
+                .map_err(|e| e.into_stream_error_for(is_remote, "resolve"))?;
             TailerInit::Session {
                 dialed_id: session_id,
                 target: Box::new(target),
@@ -315,6 +318,7 @@ pub(crate) fn open_transcript_stream_target(
                 stop_cl,
                 own_host,
                 init,
+                is_remote,
                 svc,
                 ctx_share,
                 bus,
@@ -493,11 +497,13 @@ fn send_protocol_error_and_close(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_watcher_error_and_close(
     sock: &UnixStream,
     out: &mut OutQueue,
     label: &str,
     err: &io::Error,
+    is_remote: bool,
     stop_rd: RawFd,
     stop: &AtomicBool,
 ) {
@@ -518,7 +524,11 @@ fn send_watcher_error_and_close(
     } else {
         (
             "io",
-            format!("can't watch transcript for {label}: {}", errno_text(err)),
+            sanitize_remote_internal(
+                is_remote,
+                label,
+                format!("can't watch transcript for {label}: {}", errno_text(err)),
+            ),
         )
     };
     send_terminal_and_close(
@@ -1588,6 +1598,7 @@ fn find_agy_subagent_json(path: &str, session_id: &str, parent_id: &str) -> Opti
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn quick_switch_frame(
     svc: &AgentService,
     store_owner: &str,
@@ -1595,6 +1606,7 @@ fn quick_switch_frame(
     path: &str,
     backend: &str,
     indexed: Option<&discovery::Session>,
+    containment_roots: Option<&[PathBuf]>,
     fallback_gen: Option<String>,
 ) -> TranscriptStreamFrame {
     let (status, end_reason, status_at, model) = if !store_owner.is_empty() {
@@ -1619,40 +1631,54 @@ fn quick_switch_frame(
             String::new(),
         )
     };
-    if let Ok((f, info)) = open_regular_transcript_labeled(label, path) {
-        let end = info.len() as i64;
-        let mtime = file_mtime(&info);
-        let session_gen = make_session_gen(info.dev(), info.ino(), path);
-        let mut boxed = None;
-        let harness = resolve_reader(svc, &mut boxed, backend, &f, end, label)
-            .map(|r| r.harness().to_string())
-            .unwrap_or_else(|_| backend.to_string());
-        return TranscriptStreamFrame::SessionChanged(TranscriptStreamSessionChanged {
-            session: TranscriptSession {
-                session_id: indexed
-                    .filter(|s| !s.session_id.is_empty())
-                    .map(|s| s.session_id.clone())
-                    .unwrap_or_else(|| transcript::session_id_from_path(path)),
-                harness,
-                size: end,
-                mtime,
-                model,
-                status,
-                end_reason,
-                status_at,
-                parent_session: indexed.and_then(|s| {
-                    s.parent_session.clone().map(|ps| TranscriptParentSession {
-                        session_id: ps.session_id,
-                        tool_id: ps.tool_id,
-                    })
-                }),
-                continued_in: indexed.map(|s| s.continued_in.clone()).unwrap_or_default(),
-                ..TranscriptSession::default()
-            },
-            session_token: session_gen,
-            from: TRANSCRIPT_OFFSET_NONE,
-            scrubbed: true,
-        });
+    match open_regular_transcript_checked(label, path, containment_roots) {
+        Ok((f, info)) => {
+            let end = info.len() as i64;
+            let mtime = file_mtime(&info);
+            let session_gen = make_session_gen(info.dev(), info.ino(), path);
+            let mut boxed = None;
+            let harness = resolve_reader(svc, &mut boxed, backend, &f, end, label)
+                .map(|r| r.harness().to_string())
+                .unwrap_or_else(|_| backend.to_string());
+            return TranscriptStreamFrame::SessionChanged(TranscriptStreamSessionChanged {
+                session: TranscriptSession {
+                    session_id: indexed
+                        .filter(|s| !s.session_id.is_empty())
+                        .map(|s| s.session_id.clone())
+                        .unwrap_or_else(|| transcript::session_id_from_path(path)),
+                    harness,
+                    size: end,
+                    mtime,
+                    model,
+                    status,
+                    end_reason,
+                    status_at,
+                    parent_session: indexed.and_then(|s| {
+                        s.parent_session.clone().map(|ps| TranscriptParentSession {
+                            session_id: ps.session_id,
+                            tool_id: ps.tool_id,
+                        })
+                    }),
+                    continued_in: indexed.map(|s| s.continued_in.clone()).unwrap_or_default(),
+                    ..TranscriptSession::default()
+                },
+                session_token: session_gen,
+                from: TRANSCRIPT_OFFSET_NONE,
+                scrubbed: true,
+            });
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            if msg.contains("outside configured session directories")
+                || msg.contains("not a regular file")
+                || msg.contains("changed during open")
+            {
+                return TranscriptStreamFrame::Error(TranscriptStreamError {
+                    code: "refused".into(),
+                    message: msg,
+                });
+            }
+        }
     }
     TranscriptStreamFrame::SessionChanged(TranscriptStreamSessionChanged {
         session: TranscriptSession {
@@ -2046,6 +2072,7 @@ fn run_transcript_tailer(
     stop: Arc<AtomicBool>,
     own_host: String,
     init: TailerInit,
+    is_remote: bool,
     svc: Arc<AgentService>,
     ctx_share: Option<CtxShare>,
     bus: Option<Conn>,
@@ -2258,7 +2285,7 @@ fn run_transcript_tailer(
         TailerInit::Agent { agent } => {
             if !start.session_id.is_empty() {
                 let qctx = make_quiet_ctx(&ctx_share, &svc);
-                match resolve_rpc_target(&qctx, &agent, &start.session_id, true) {
+                match resolve_rpc_target(&qctx, &agent, &start.session_id, true, is_remote) {
                     Ok(target) => (
                         true,
                         target.store_owner.clone(),
@@ -2271,8 +2298,18 @@ fn run_transcript_tailer(
                         let (code, message) = match e {
                             SessionResolveError::BadRequest(m) => ("bad_request", m),
                             SessionResolveError::NotFound(m) => ("not_found", m),
+                            SessionResolveError::AgentNotFound(err) => {
+                                ("not_found", format!("{err:#}"))
+                            }
                             SessionResolveError::Refused(m) => ("refused", m),
-                            SessionResolveError::Internal(err) => ("io", format!("{err:#}")),
+                            SessionResolveError::Internal(err) => (
+                                "io",
+                                sanitize_remote_internal(
+                                    is_remote,
+                                    &format!("agent {agent}"),
+                                    format!("{err:#}"),
+                                ),
+                            ),
                         };
                         send_terminal_and_close(
                             &svc_end,
@@ -2405,27 +2442,38 @@ fn run_transcript_tailer(
 
     let mut peer_read_eof = false;
 
+    let containment_roots: Option<Vec<PathBuf>> = initial_pinned_target
+        .as_ref()
+        .and_then(|t| t.containment_roots.clone());
+
     // 3. Phase 1: Wait event-driven until the target has a regular transcript
     //    file on disk (or ends before writing one).
     let (f, info, path, backend) = if let Some(target) = initial_pinned_target {
         if !target.unwritten {
-            match open_regular_transcript_labeled(&label, &target.path) {
+            match open_regular_transcript_checked(
+                &label,
+                &target.path,
+                containment_roots.as_deref(),
+            ) {
                 Ok((f, info)) => (f, info, target.path, target.backend),
                 Err(e) => {
                     let msg = format!("{e:#}");
-                    let code = if msg.contains("not a regular file") {
-                        "refused"
+                    let (code, message) = if msg.contains("not a regular file")
+                        || msg.contains("outside configured session directories")
+                        || msg.contains("changed during open")
+                    {
+                        ("refused", msg)
                     } else if msg.contains("not available") {
-                        "not_found"
+                        ("not_found", msg)
                     } else {
-                        "io"
+                        ("io", sanitize_remote_internal(is_remote, &label, msg))
                     };
                     send_terminal_and_close(
                         &svc_end,
                         &mut out,
                         TranscriptStreamFrame::Error(TranscriptStreamError {
                             code: code.into(),
-                            message: msg,
+                            message,
                         }),
                         stop_rd.as_raw_fd(),
                         &stop,
@@ -2455,90 +2503,125 @@ fn run_transcript_tailer(
                 };
 
                 if let Some((cand_path, cand_backend)) = candidate {
-                    match open_regular_transcript_labeled(&label, &cand_path) {
+                    let cand_roots = if !target.path.is_empty() {
+                        containment_roots.as_deref()
+                    } else {
+                        None
+                    };
+                    match open_regular_transcript_checked(&label, &cand_path, cand_roots) {
                         Ok((f, info)) => break (f, info, cand_path, cand_backend),
-                        Err(_)
-                            if matches!(
-                                std::fs::symlink_metadata(&cand_path),
-                                Err(e) if e.kind() == io::ErrorKind::NotFound
-                            ) =>
-                        {
-                            let (_, end_reason, _, _, is_ended) = resolve_live_status(
-                                &svc,
-                                true,
-                                is_subagent,
-                                allow_provisional,
-                                false,
-                                &store_owner,
-                                &cand_path,
-                                &cand_backend,
-                                None,
-                                agent_bus::Time::zero(),
-                                indexed_session.as_ref(),
-                                &status_ended,
-                                &lifecycle_removed,
-                                &parent_session_ended,
-                                &latest_session_ev,
-                            );
-                            if is_ended {
-                                let reason = if end_reason.is_empty() {
-                                    "ended".to_string()
-                                } else {
-                                    end_reason
-                                };
+                        Err(e) => {
+                            let msg = format!("{e:#}");
+                            if msg.contains("outside configured session directories")
+                                || msg.contains("not a regular file")
+                                || msg.contains("changed during open")
+                            {
                                 send_terminal_and_close(
                                     &svc_end,
                                     &mut out,
-                                    TranscriptStreamFrame::End(TranscriptStreamEnd { reason }),
+                                    TranscriptStreamFrame::Error(TranscriptStreamError {
+                                        code: "refused".into(),
+                                        message: msg,
+                                    }),
                                     stop_rd.as_raw_fd(),
                                     &stop,
                                 );
                                 return;
                             }
-                            let tpath = Path::new(&cand_path);
-                            let pdir = tpath.parent().unwrap_or_else(|| Path::new("/"));
-                            let watch_key = tpath.as_os_str().to_os_string();
-                            if pending_watcher
-                                .as_ref()
-                                .is_none_or(|(k, w)| *k != watch_key || w.needs_upgrade())
-                            {
-                                match TranscriptFileWatcher::watch_dir(pdir, tpath.file_name()) {
-                                    Ok(w) => {
-                                        pending_watcher = Some((watch_key, w));
-                                        continue;
-                                    }
-                                    Err(e) => {
-                                        send_watcher_error_and_close(
-                                            &svc_end,
-                                            &mut out,
-                                            &label,
-                                            &e,
-                                            stop_rd.as_raw_fd(),
-                                            &stop,
-                                        );
-                                        return;
+                            if matches!(
+                                std::fs::symlink_metadata(&cand_path),
+                                Err(se) if se.kind() == io::ErrorKind::NotFound
+                            ) {
+                                // M1: re-check parent containment while waiting so a
+                                // directory swapped for a symlink fails closed immediately.
+                                if let Some(roots) = cand_roots
+                                    && let Err(SessionResolveError::Refused(m)) =
+                                        verify_missing_parent_containment(&cand_path, roots, &label)
+                                {
+                                    send_terminal_and_close(
+                                        &svc_end,
+                                        &mut out,
+                                        TranscriptStreamFrame::Error(TranscriptStreamError {
+                                            code: "refused".into(),
+                                            message: m,
+                                        }),
+                                        stop_rd.as_raw_fd(),
+                                        &stop,
+                                    );
+                                    return;
+                                }
+                                let (_, end_reason, _, _, is_ended) = resolve_live_status(
+                                    &svc,
+                                    true,
+                                    is_subagent,
+                                    allow_provisional,
+                                    false,
+                                    &store_owner,
+                                    &cand_path,
+                                    &cand_backend,
+                                    None,
+                                    agent_bus::Time::zero(),
+                                    indexed_session.as_ref(),
+                                    &status_ended,
+                                    &lifecycle_removed,
+                                    &parent_session_ended,
+                                    &latest_session_ev,
+                                );
+                                if is_ended {
+                                    let reason = if end_reason.is_empty() {
+                                        "ended".to_string()
+                                    } else {
+                                        end_reason
+                                    };
+                                    send_terminal_and_close(
+                                        &svc_end,
+                                        &mut out,
+                                        TranscriptStreamFrame::End(TranscriptStreamEnd { reason }),
+                                        stop_rd.as_raw_fd(),
+                                        &stop,
+                                    );
+                                    return;
+                                }
+                                let tpath = Path::new(&cand_path);
+                                let pdir = tpath.parent().unwrap_or_else(|| Path::new("/"));
+                                let watch_key = tpath.as_os_str().to_os_string();
+                                if pending_watcher
+                                    .as_ref()
+                                    .is_none_or(|(k, w)| *k != watch_key || w.needs_upgrade())
+                                {
+                                    match TranscriptFileWatcher::watch_dir(pdir, tpath.file_name())
+                                    {
+                                        Ok(w) => {
+                                            pending_watcher = Some((watch_key, w));
+                                            continue;
+                                        }
+                                        Err(we) => {
+                                            send_watcher_error_and_close(
+                                                &svc_end,
+                                                &mut out,
+                                                &label,
+                                                &we,
+                                                is_remote,
+                                                stop_rd.as_raw_fd(),
+                                                &stop,
+                                            );
+                                            return;
+                                        }
                                     }
                                 }
-                            }
-                        }
-                        Err(e) => {
-                            let msg = format!("{e:#}");
-                            let code = if msg.contains("not a regular file") {
-                                "refused"
                             } else {
-                                "io"
-                            };
-                            send_terminal_and_close(
-                                &svc_end,
-                                &mut out,
-                                TranscriptStreamFrame::Error(TranscriptStreamError {
-                                    code: code.into(),
-                                    message: msg,
-                                }),
-                                stop_rd.as_raw_fd(),
-                                &stop,
-                            );
-                            return;
+                                send_terminal_and_close(
+                                    &svc_end,
+                                    &mut out,
+                                    TranscriptStreamFrame::Error(TranscriptStreamError {
+                                        code: "io".into(),
+                                        message: sanitize_remote_internal(is_remote, &label, msg),
+                                    }),
+                                    stop_rd.as_raw_fd(),
+                                    &stop,
+                                );
+                                return;
+                            }
                         }
                     }
                 } else {
@@ -2607,6 +2690,7 @@ fn run_transcript_tailer(
                                         &mut out,
                                         &label,
                                         &e,
+                                        is_remote,
                                         stop_rd.as_raw_fd(),
                                         &stop,
                                     );
@@ -2697,7 +2781,7 @@ fn run_transcript_tailer(
             }
             let refs = svc.transcripts(&store_owner);
             if let Some(tref) = refs.last().cloned() {
-                match open_regular_transcript_labeled(&label, &tref.path) {
+                match open_regular_transcript_checked(&label, &tref.path, None) {
                     Ok((f, info)) => break (f, info, tref.path, tref.backend),
                     Err(_)
                         if matches!(
@@ -2747,6 +2831,7 @@ fn run_transcript_tailer(
                                         &mut out,
                                         &label,
                                         &e,
+                                        is_remote,
                                         stop_rd.as_raw_fd(),
                                         &stop,
                                     );
@@ -2757,17 +2842,19 @@ fn run_transcript_tailer(
                     }
                     Err(e) => {
                         let msg = format!("{e:#}");
-                        let code = if msg.contains("not a regular file") {
-                            "refused"
+                        let (code, message) = if msg.contains("not a regular file")
+                            || msg.contains("changed during open")
+                        {
+                            ("refused", msg)
                         } else {
-                            "io"
+                            ("io", sanitize_remote_internal(is_remote, &label, msg))
                         };
                         send_terminal_and_close(
                             &svc_end,
                             &mut out,
                             TranscriptStreamFrame::Error(TranscriptStreamError {
                                 code: code.into(),
-                                message: msg,
+                                message,
                             }),
                             stop_rd.as_raw_fd(),
                             &stop,
@@ -2828,6 +2915,7 @@ fn run_transcript_tailer(
                                 &mut out,
                                 &label,
                                 &e,
+                                is_remote,
                                 stop_rd.as_raw_fd(),
                                 &stop,
                             );
@@ -2909,7 +2997,7 @@ fn run_transcript_tailer(
                 &mut out,
                 TranscriptStreamFrame::Error(TranscriptStreamError {
                     code: "io".into(),
-                    message: format!("{e:#}"),
+                    message: sanitize_remote_internal(is_remote, &label, format!("{e:#}")),
                 }),
                 stop_rd.as_raw_fd(),
                 &stop,
@@ -3025,6 +3113,7 @@ fn run_transcript_tailer(
                         &mut out,
                         &label,
                         &e,
+                        is_remote,
                         stop_rd.as_raw_fd(),
                         &stop,
                     );
@@ -3052,17 +3141,17 @@ fn run_transcript_tailer(
             Ok(tw) => tw,
             Err(e) => {
                 let msg = format!("{e:#}");
-                let code = if msg.contains("not parseable") {
-                    "bad_request"
+                let (code, message) = if msg.contains("not parseable") {
+                    ("bad_request", msg)
                 } else {
-                    "io"
+                    ("io", sanitize_remote_internal(is_remote, &label, msg))
                 };
                 send_terminal_and_close(
                     &svc_end,
                     &mut out,
                     TranscriptStreamFrame::Error(TranscriptStreamError {
                         code: code.into(),
-                        message: msg,
+                        message,
                     }),
                     stop_rd.as_raw_fd(),
                     &stop,
@@ -3134,6 +3223,7 @@ fn run_transcript_tailer(
                         &path,
                         &backend,
                         indexed_session.as_ref(),
+                        containment_roots.as_deref(),
                         Some(session_gen.clone()),
                     );
                     send_terminal_and_close(&svc_end, &mut out, frame, stop_rd.as_raw_fd(), &stop);
@@ -3182,6 +3272,7 @@ fn run_transcript_tailer(
                     &path,
                     &backend,
                     indexed_session.as_ref(),
+                    containment_roots.as_deref(),
                     Some(session_gen.clone()),
                 );
                 send_terminal_and_close(&svc_end, &mut out, frame, stop_rd.as_raw_fd(), &stop);
@@ -3211,6 +3302,7 @@ fn run_transcript_tailer(
                         &mut out,
                         &label,
                         &e,
+                        is_remote,
                         stop_rd.as_raw_fd(),
                         &stop,
                     );
@@ -3411,6 +3503,7 @@ fn run_transcript_tailer(
                         &latest_ref.backend,
                         None,
                         None,
+                        None,
                     );
                     send_terminal_and_close(&svc_end, &mut out, frame, stop_rd.as_raw_fd(), &stop);
                     return;
@@ -3455,9 +3548,10 @@ fn run_transcript_tailer(
                         &mut out,
                         TranscriptStreamFrame::Error(TranscriptStreamError {
                             code: "io".into(),
-                            message: format!(
-                                "can't stat transcript for {label}: {}",
-                                errno_text(&e)
+                            message: sanitize_remote_internal(
+                                is_remote,
+                                &label,
+                                format!("can't stat transcript for {label}: {}", errno_text(&e)),
                             ),
                         }),
                         stop_rd.as_raw_fd(),
@@ -3474,6 +3568,7 @@ fn run_transcript_tailer(
                     &path,
                     &backend,
                     indexed_session.as_ref(),
+                    containment_roots.as_deref(),
                     None,
                 );
                 send_terminal_and_close(&svc_end, &mut out, frame, stop_rd.as_raw_fd(), &stop);
@@ -3497,6 +3592,7 @@ fn run_transcript_tailer(
                             &mut out,
                             &label,
                             &e,
+                            is_remote,
                             stop_rd.as_raw_fd(),
                             &stop,
                         );
@@ -3518,6 +3614,7 @@ fn run_transcript_tailer(
                             &label,
                             &latest_ref.path,
                             &latest_ref.backend,
+                            None,
                             None,
                             None,
                         );
@@ -3553,6 +3650,7 @@ fn run_transcript_tailer(
                     &path,
                     &backend,
                     indexed_session.as_ref(),
+                    containment_roots.as_deref(),
                     Some(session_gen.clone()),
                 );
                 send_terminal_and_close(&svc_end, &mut out, frame, stop_rd.as_raw_fd(), &stop);
@@ -3572,9 +3670,10 @@ fn run_transcript_tailer(
                         &mut out,
                         TranscriptStreamFrame::Error(TranscriptStreamError {
                             code: "io".into(),
-                            message: format!(
-                                "can't read transcript for {label}: {}",
-                                errno_text(&e)
+                            message: sanitize_remote_internal(
+                                is_remote,
+                                &label,
+                                format!("can't read transcript for {label}: {}", errno_text(&e)),
                             ),
                         }),
                         stop_rd.as_raw_fd(),
