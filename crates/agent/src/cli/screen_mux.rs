@@ -1412,6 +1412,11 @@ struct ScreenOpState {
     /// `in_flight > 0 || parked > 0`, so arbitrary `list` host queries never
     /// grow this map after completion.
     hosts: HashMap<String, HostScreenOps>,
+    /// Per-host count of `finish_op_internal` calls currently running their
+    /// out-of-lock `notify_freed_slot` callback, so test barriers waiting for
+    /// a freed slot to settle do not race ahead of `notify_freed_slot`.
+    #[cfg(test)]
+    flushing: HashMap<String, usize>,
     next_waiter_id: u64,
     waiters: HashMap<u64, Arc<(Mutex<AsyncQueue>, Condvar)>>,
 }
@@ -1610,7 +1615,7 @@ impl ScreenOpHub {
             let entry = st.hosts.get_mut(host)?;
             entry.in_flight = entry.in_flight.saturating_sub(1);
 
-            if completed_non_busy {
+            let res = if completed_non_busy {
                 if entry.parked > 0 {
                     entry.done_gen = entry.done_gen.wrapping_add(1);
                     self.pull_cv.notify_all();
@@ -1662,7 +1667,12 @@ impl ScreenOpHub {
                 (Some(ticket), Vec::new())
             } else {
                 (None, Vec::new())
+            };
+            #[cfg(test)]
+            if freed_remote_slot {
+                *st.flushing.entry(host.to_string()).or_insert(0) += 1;
             }
+            res
         };
         // Lock order: `self.state` is dropped before acquiring each queue
         // mutex, avoiding inversion with `run_async_reqs` (which calls
@@ -1675,6 +1685,26 @@ impl ScreenOpHub {
             cv.notify_all();
         }
         if freed_remote_slot {
+            #[cfg(test)]
+            struct FlushingGuard<'a> {
+                hub: &'a ScreenOpHub,
+                host: &'a str,
+            }
+            #[cfg(test)]
+            impl Drop for FlushingGuard<'_> {
+                fn drop(&mut self) {
+                    let mut st = self.hub.state.lock().unwrap();
+                    if let Some(n) = st.flushing.get_mut(self.host) {
+                        *n = n.saturating_sub(1);
+                        if *n == 0 {
+                            st.flushing.remove(self.host);
+                        }
+                    }
+                    self.hub.pull_cv.notify_all();
+                }
+            }
+            #[cfg(test)]
+            let _flushing_guard = FlushingGuard { hub: self, host };
             self.notify_freed_slot(host);
         }
         ticket
@@ -1791,7 +1821,8 @@ impl ScreenOpHub {
         let mut st = self.state.lock().unwrap();
         loop {
             let cur = st.hosts.get(host).map_or(0, |e| e.in_flight);
-            if cur <= max_in_flight {
+            let flushing = st.flushing.get(host).copied().unwrap_or(0);
+            if cur <= max_in_flight && flushing == 0 {
                 return cur;
             }
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
