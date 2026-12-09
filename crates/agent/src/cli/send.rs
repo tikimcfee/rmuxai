@@ -131,7 +131,7 @@ pub struct Args {
     #[arg(
         short = 'f',
         long = "file",
-        value_name = "path",
+        value_name = "string",
         default_value = "",
         help = "Read the message from a file (\"-\" for stdin)",
     )]
