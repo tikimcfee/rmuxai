@@ -447,7 +447,7 @@ mod tests {
     #[test]
     fn arg_errors_show_usage_and_example() {
         let (_, _, err) = run_agent(&["send", "helper"]);
-        let want = "requires at least 2 arg(s), only received 1\nUsage: agent send <name>[@host] <message> [flags]\nExample: agent send researcher";
+        let want = "requires at least 2 arg(s), only received 1\nUsage: agent send <name>[@host] <message> | -f <path> | --stdin [flags]\nExample: agent send researcher";
         let err = err.unwrap_or_default();
         assert!(
             err.starts_with(want),
