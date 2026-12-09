@@ -1130,4 +1130,56 @@ fn run_show_displays_saved_output_log_and_json_fields() {
     let legacy_json: serde_json::Value =
         serde_json::from_str(&b.run(&["run", "--show", "1", "--json"]).stdout).unwrap();
     assert!(legacy_json.get("output_log").is_none());
+
+    // 4. Unreadable output.log (e.g. a directory at that path) degrades without hiding the record (F5).
+    std::fs::create_dir(&log_path).unwrap();
+    let degraded = b.run(&["run", "--show", "1"]);
+    assert_eq!(degraded.code, 0, "{}", degraded.stderr);
+    assert!(
+        degraded.stdout.contains("Job 1:") && degraded.stdout.contains("(unreadable:"),
+        "degraded --show:\n{}",
+        degraded.stdout
+    );
+    let degraded_json: serde_json::Value =
+        serde_json::from_str(&b.run(&["run", "--show", "1", "--json"]).stdout).unwrap();
+    assert!(degraded_json["output_error"].is_string(), "{degraded_json}");
+
+    // 5. F1 regression: stalled caller reading stdout slowly (~115 KB job with
+    //    a 1.5s paused reader) still receives 100% of bytes AND output.log keeps LAST LINE.
+    b.script(
+        "big_tail.sh",
+        "#!/bin/sh\ni=0\nwhile [ $i -lt 1500 ]; do\n  printf 'payload line %04d 0123456789abcdef0123456789abcdef0123456789abcdef\\n' \"$i\"\n  i=$((i+1))\ndone\necho 'LAST LINE'\n",
+        true,
+    );
+    let mut cmd = std::process::Command::new(&b.bin);
+    cmd.args(["run", "-q", "--no-protect", "big_tail.sh"])
+        .current_dir(b.work())
+        .env("AGENT_HOST", "hub")
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = cmd.spawn().expect("spawn stalled-reader probe");
+    // Hold stdout unread while the job runs and writes past the 64 KiB pipe buffer.
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    let out = child.wait_with_output().expect("drain stalled child");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr = {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let caller_stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        caller_stdout.ends_with("LAST LINE\n"),
+        "caller stdout lost tail (len={})",
+        caller_stdout.len()
+    );
+    let saved_log = std::fs::read_to_string(b.data_dir().join("jobs/3/output.log")).unwrap();
+    assert!(
+        saved_log.ends_with("LAST LINE\n"),
+        "output.log lost tail (len={})",
+        saved_log.len()
+    );
+    assert_eq!(saved_log.len(), caller_stdout.len());
 }

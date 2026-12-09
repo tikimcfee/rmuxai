@@ -12,8 +12,11 @@ record is what ran even if the file changes meanwhile. The script sees that
 copy as $0; AGENT_RUN_SCRIPT holds the original's path, and AGENT_JOB_ID
 the job's id. A script with a #! line runs with the interpreter it names,
 an executable binary as itself, anything else with sh. Combined stdout and
-stderr are streamed live and also saved to <data dir>/jobs/<id>/output.log
-(up to 4 MiB verbatim; larger outputs keep the start and tail).
+stderr are captured via pipes (so isatty is false, and stdout/stderr are
+interleaved in arrival order), streamed live, and saved to
+<data dir>/jobs/<id>/output.log (up to 4 MiB verbatim; larger outputs keep
+the start and tail once the job ends; output written later by a detached
+background child after the main job exits is not awaited).
 
 On Linux the job runs in its own systemd user scope
 (agent-job-<store>-<id>.scope, <store> naming this data dir) with
