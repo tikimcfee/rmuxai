@@ -422,13 +422,29 @@ fn agent_words(tok: &str) -> Option<Vec<&str>> {
     Some(out)
 }
 
-/// The command an `agent ...` token names, as its path, and a finding's why when
-/// a word that must be a subcommand is none. `Err(None)` is a token the check
+/// The most commands one `agent` token may stand for through `a|b` words.
+const MAX_ALTERNATIVES: usize = 16;
+
+/// The commands an `agent ...` token names, as their paths, and a finding's why
+/// when a word that must be a subcommand is none. A subcommand written `a|b`
+/// (`agent dream run|gather`) names each alternative, when every one is a
+/// subcommand there; anything else with a `|` there (`list|grep`, a shell
+/// pipe without spaces) can't be judged. `Err(None)` is a token the check
 /// can't judge.
-fn resolve_agent(words: &[&str], cmds: &AgentCommands) -> Result<String, Option<String>> {
-    let mut path = String::new();
-    let mut seen_word = false;
-    for w in words {
+fn resolve_agent(words: &[&str], cmds: &AgentCommands) -> Result<Vec<String>, Option<String>> {
+    let mut out = Vec::new();
+    resolve_from(words, String::new(), false, cmds, &mut out)?;
+    Ok(out)
+}
+
+fn resolve_from(
+    words: &[&str],
+    mut path: String,
+    mut seen_word: bool,
+    cmds: &AgentCommands,
+    out: &mut Vec<String>,
+) -> Result<(), Option<String>> {
+    for (i, w) in words.iter().enumerate() {
         if w.starts_with('-') {
             // A flag before the subcommand: only -q is a root flag that takes
             // no value, so anything else could swallow the next word.
@@ -441,20 +457,39 @@ fn resolve_agent(words: &[&str], cmds: &AgentCommands) -> Result<String, Option<
         let Some(cmd) = cmds.commands.get(&path) else {
             return Err(None);
         };
-        if cmd.subs.contains(*w) {
+        let sub_path = |sub: &str| {
             let next = if path.is_empty() {
-                (*w).to_string()
+                sub.to_string()
             } else {
-                format!("{path} {w}")
+                format!("{path} {sub}")
             };
             // An alias resolves to the command it names, keyed by its own path.
-            if !cmds.commands.contains_key(&next) {
-                return Err(None);
-            }
-            path = next;
+            cmds.commands.contains_key(&next).then_some(next)
+        };
+        if cmd.subs.contains(*w) {
+            path = sub_path(w).ok_or(None)?;
             continue;
         }
-        if cmd.needs_sub && is_word(w) {
+        if !cmd.subs.is_empty() && w.contains('|') {
+            let alts: Vec<&str> = w.split('|').collect();
+            if !alts.iter().all(|a| cmd.subs.contains(*a)) {
+                return Err(None);
+            }
+            for a in alts {
+                let next = sub_path(a).ok_or(None)?;
+                resolve_from(&words[i + 1..], next, true, cmds, out)?;
+                if out.len() > MAX_ALTERNATIVES {
+                    return Err(None);
+                }
+            }
+            return Ok(());
+        }
+        if cmd.needs_sub {
+            if !is_word(w) {
+                // A placeholder (`<cmd>`) or something malformed: which
+                // command it means is unknown, so its flags can't be judged.
+                return Err(None);
+            }
             let name = if path.is_empty() {
                 "agent".to_string()
             } else {
@@ -464,7 +499,10 @@ fn resolve_agent(words: &[&str], cmds: &AgentCommands) -> Result<String, Option<
         }
         break;
     }
-    Ok(path)
+    if !out.contains(&path) {
+        out.push(path);
+    }
+    Ok(())
 }
 
 /// The long flags in some words, without dashes or values.
@@ -481,61 +519,47 @@ fn long_flags<'a>(words: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
         .collect()
 }
 
-/// The word lists an `agent` token's words stand for: one, or one per
-/// alternative when a word before the first flag is written `a|b` (as in
-/// `agent dream run|gather --project DIR`), each alternative a plain word.
-fn alternatives<'a>(words: &[&'a str]) -> Vec<Vec<&'a str>> {
-    for (i, w) in words.iter().enumerate() {
-        if w.starts_with('-') {
-            break;
-        }
-        if !w.contains('|') {
-            continue;
-        }
-        let alts: Vec<&str> = w.split('|').collect();
-        if !alts.iter().all(|a| is_word(a)) {
-            break;
-        }
-        return alts
-            .into_iter()
-            .map(|a| {
-                let mut v = words.to_vec();
-                v[i] = a;
-                v
-            })
-            .collect();
-    }
-    vec![words.to_vec()]
+/// Whether a bare span (one word, or `a|b`) names an `agent` command or
+/// subcommand anywhere in the tree, other than `leaf` itself.
+fn names_another_command(span: &str, leaf: &str, cmds: &AgentCommands) -> bool {
+    span.split('|').any(|w| {
+        w != leaf
+            && cmds
+                .commands
+                .keys()
+                .any(|k| k.rsplit(' ').next() == Some(w))
+    })
 }
 
 /// Findings for `agent` tokens on one line: unknown subcommands, and flags the
 /// command doesn't take. A flag in its own backticks on the line counts when the
-/// line names exactly one `agent` command and nothing else that looks like a
-/// command: no other command line, and no bare word naming another top-level
-/// `agent` command (`send` in "send's `--now`").
+/// line names exactly one `agent` command and nothing else that might own it:
+/// no other command line, and no bare word naming another `agent` command or
+/// subcommand (`send` in "`send` takes `--now`"). That guess is left alone
+/// whenever it is unsure, so a plain word that happens to be a command's name
+/// (`state`, `list`) keeps the line's loose flags unchecked.
 fn stale_agent(line_spans: &[&str], cmds: &AgentCommands) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut resolved: Vec<String> = Vec::new();
     let mut other_commands = 0;
-    let mut bare_commands: Vec<&str> = Vec::new();
-    let top = cmds.commands.get("");
+    let mut bare: Vec<&str> = Vec::new();
     for s in line_spans {
         let Some(words) = agent_words(s) else {
             if s.contains(' ') && !s.starts_with('-') {
                 other_commands += 1;
-            } else if top.is_some_and(|t| t.subs.contains(*s)) {
-                bare_commands.push(s);
+            } else if !s.starts_with('-') {
+                bare.push(s);
             }
             continue;
         };
         if words.is_empty() {
             continue;
         }
-        for words in alternatives(&words) {
-            match resolve_agent(&words, cmds) {
-                Err(Some(why)) => out.push(((*s).to_string(), why)),
-                Err(None) => {}
-                Ok(path) => {
+        match resolve_agent(&words, cmds) {
+            Err(Some(why)) => out.push(((*s).to_string(), why)),
+            Err(None) => {}
+            Ok(paths) => {
+                for path in paths {
                     let cmd = &cmds.commands[&path];
                     for f in long_flags(words.iter().copied()) {
                         if !cmd.flags.contains(f) {
@@ -552,9 +576,9 @@ fn stale_agent(line_spans: &[&str], cmds: &AgentCommands) -> Vec<(String, String
     if let [path] = resolved.as_slice()
         && other_commands == 0
         && !path.is_empty()
-        && bare_commands
+        && !bare
             .iter()
-            .all(|b| path.split(' ').next() == Some(*b))
+            .any(|b| names_another_command(b, path.rsplit(' ').next().unwrap_or_default(), cmds))
     {
         let cmd = &cmds.commands[path];
         for s in line_spans {
