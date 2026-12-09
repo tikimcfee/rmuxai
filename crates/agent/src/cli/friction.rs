@@ -1589,9 +1589,9 @@ pub fn format_friction_export(
             }
             b.push_str(&format_export_links(links.get(&f.id)));
             if !f.practice_path.is_empty() {
-        let _ = writeln!(b, "Practice: {}", f.practice_path);
-    }
-    if let Some(c) = &f.command {
+                let _ = writeln!(b, "Practice: {}", f.practice_path);
+            }
+            if let Some(c) = &f.command {
                 let _ = writeln!(b, "\nCommand: {}", format_attached(c, Some(markdown_code)));
             }
             if !f.detail.is_empty() {

@@ -517,6 +517,7 @@ fn cli_practice_sync_pulls_once_is_idempotent_and_refuses_source_host() {
         &pair.hub_data,
         &HostPracticeConfig {
             source: store_src.display().to_string(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -652,6 +653,7 @@ fn cli_publish_emits_changed_practice_and_cli_sync_json_works() {
         &pair.hub_data,
         &HostPracticeConfig {
             source: store_src.display().to_string(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -875,6 +877,7 @@ fn rejected_first_sync_leaves_no_practice_dir_and_corrupt_config_fails_closed() 
         scratch.path(),
         &HostPracticeConfig {
             source: "/tmp/store".into(),
+            ..Default::default()
         },
     )
     .unwrap();

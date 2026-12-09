@@ -60,6 +60,10 @@ pub const OP_INDEX: &str = "index";
 /// configured practice store source (which also advertise
 /// `rmux/<host>/serves/practice`).
 pub const OP_PRACTICE: &str = "practice";
+
+/// Liveliness capability suffix (`rmux/<host>/serves/practice-view`) declared
+/// by a practice store host that supports `Slice::Practice` on `OP_MANAGE`.
+pub const SERVES_PRACTICE_VIEW: &str = "practice-view";
 /// Event-driven turn-boundary restart of a running or ended agent
 /// (`agent restart`): waits for turn end, optional handoff, graceful exit,
 /// optional practice apply, and revive with preserved launch spec.

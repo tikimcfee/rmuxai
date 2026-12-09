@@ -801,8 +801,8 @@ impl AgentService {
             TaskAction::PracticeProposalList {
                 include_closed,
                 limit_closed,
-            } => self.practice_proposal_list(include_closed, limit_closed),
-            TaskAction::PracticeProposalShow { id } => self.practice_proposal_show(id),
+            } => self.practice_proposal_list(caller, include_closed, limit_closed),
+            TaskAction::PracticeProposalShow { id } => self.practice_proposal_show(caller, id),
             TaskAction::PracticeProposalAnswer {
                 id,
                 answer_action,
@@ -4362,13 +4362,33 @@ pub fn practice_proposal_to_wire(rec: PracticeProposalRecord) -> PracticeProposa
     }
 }
 
+fn scrub_practice_proposal(p: &mut PracticeProposal) {
+    let scrub = |s: &mut String| {
+        if !s.is_empty() {
+            *s = agent_dream::scrub::redact(s);
+        }
+    };
+    scrub(&mut p.what);
+    scrub(&mut p.why);
+    scrub(&mut p.patch);
+    scrub(&mut p.proposed_by);
+    for note in &mut p.notes {
+        scrub(&mut note.by);
+        scrub(&mut note.text);
+    }
+}
+
 impl AgentService {
-    fn configured_practice_store_root(&self) -> Option<std::path::PathBuf> {
+    fn host_practice_config(&self) -> Option<agent_practice::snapshot::HostPracticeConfig> {
         let ddir = self.data_dir();
         if ddir.is_empty() {
             return None;
         }
-        let hcfg = agent_practice::snapshot::load_host_config(&ddir).ok()?;
+        agent_practice::snapshot::load_host_config(&ddir).ok()
+    }
+
+    fn configured_practice_store_root(&self) -> Option<std::path::PathBuf> {
+        let hcfg = self.host_practice_config()?;
         if hcfg.source.trim().is_empty() {
             return None;
         }
@@ -4378,12 +4398,36 @@ impl AgentService {
         Some(agent_practice::expand_home(&hcfg.source, &home))
     }
 
+    fn practice_store_host(&self) -> Result<String> {
+        if let Some(hcfg) = self.host_practice_config() {
+            let h = hcfg.store_host.trim();
+            if !h.is_empty() {
+                validate_host(h)?;
+                return Ok(h.to_string());
+            }
+        }
+        self.store_host()
+    }
+
+    fn is_local_task_caller(&self, caller: &TaskCaller) -> bool {
+        let Ok(local_host) = self.store_host() else {
+            return false;
+        };
+        caller
+            .verified_host
+            .as_deref()
+            .is_some_and(|h| h.eq_ignore_ascii_case(&local_host))
+    }
+
     fn practice_proposal_create(
         &self,
         caller: &TaskCaller,
         req: PracticeProposeRequest,
     ) -> Result<TaskReply> {
         let path = req.path.trim();
+        if !agent_practice::view::is_editable_store_path(path) {
+            bail!("path: {path:?} is not an editable practice store file");
+        }
         let ddir = std::path::PathBuf::from(self.data_dir());
         let store_root = self.configured_practice_store_root();
         agent_practice::view::validate_existing_store_path(store_root.as_deref(), &ddir, path)?;
@@ -4423,13 +4467,16 @@ impl AgentService {
             now: StoreTime::now(),
         })?;
         self.publish_changed_id(CHANGED_PRACTICE, &rec.id.to_string());
-        Ok(TaskReply::PracticeProposal(Box::new(
-            practice_proposal_to_wire(rec),
-        )))
+        let mut wire = practice_proposal_to_wire(rec);
+        if !self.is_local_task_caller(caller) {
+            scrub_practice_proposal(&mut wire);
+        }
+        Ok(TaskReply::PracticeProposal(Box::new(wire)))
     }
 
     fn practice_proposal_list(
         &self,
+        caller: &TaskCaller,
         include_closed: bool,
         limit_closed: usize,
     ) -> Result<TaskReply> {
@@ -4440,23 +4487,35 @@ impl AgentService {
         };
         let rows = self.storage.list_practice_proposals(include_closed, cap)?;
         let proposals_seq = self.storage.practice_proposals_seq()?;
-        let proposals = rows.into_iter().map(practice_proposal_to_wire).collect();
+        let scrub = !self.is_local_task_caller(caller);
+        let proposals = rows
+            .into_iter()
+            .map(|r| {
+                let mut w = practice_proposal_to_wire(r);
+                if scrub {
+                    scrub_practice_proposal(&mut w);
+                }
+                w
+            })
+            .collect();
         Ok(TaskReply::PracticeProposals(PracticeProposalsReply {
             proposals,
             proposals_seq,
         }))
     }
 
-    fn practice_proposal_show(&self, id: i64) -> Result<TaskReply> {
+    fn practice_proposal_show(&self, caller: &TaskCaller, id: i64) -> Result<TaskReply> {
         if id < 1 {
             bail!("invalid practice proposal id {id}: expected >= 1");
         }
         let Some(rec) = self.storage.get_practice_proposal(id)? else {
             bail!("practice proposal #{id} not found");
         };
-        Ok(TaskReply::PracticeProposal(Box::new(
-            practice_proposal_to_wire(rec),
-        )))
+        let mut wire = practice_proposal_to_wire(rec);
+        if !self.is_local_task_caller(caller) {
+            scrub_practice_proposal(&mut wire);
+        }
+        Ok(TaskReply::PracticeProposal(Box::new(wire)))
     }
 
     fn practice_proposal_answer(
@@ -4473,25 +4532,32 @@ impl AgentService {
         let action = action.trim();
         let by = vouch_actor(caller)?;
         let is_agent = !caller.agent.trim().is_empty();
-        let local_host = self.store_host()?;
-        let is_local_host = caller
+        let practice_host = self.practice_store_host()?;
+        let is_practice_store_host = caller
             .verified_host
             .as_deref()
-            .is_some_and(|h| h.eq_ignore_ascii_case(&local_host));
+            .is_some_and(|h| h.eq_ignore_ascii_case(&practice_host));
 
+        let mut verified_commit = String::new();
         match action {
             PRACTICE_PROPOSAL_ACTION_ACCEPT => {
                 if is_agent {
                     bail!("agent-caller: only a person may accept practice proposals");
                 }
-                if !is_local_host {
+                if !is_practice_store_host {
                     bail!(
-                        "not-store-host: accepting practice proposals is local-only on {local_host}"
+                        "not-store-host: accepting practice proposals is only allowed from the practice store host ({practice_host})"
                     );
                 }
-                if commit.trim().is_empty() {
-                    bail!("patch: accepting a practice proposal requires a committed edit SHA");
+                let sha = agent_source::check_revision_id(commit, "practice commit")
+                    .map_err(|e| anyhow::anyhow!("patch: accepting a practice proposal requires a valid 40-hex commit SHA ({e})"))?;
+                if let Some(root) = self.configured_practice_store_root() {
+                    let git = agent_source::GitSource::open(&root)?;
+                    if git.resolve_commit(&sha)?.is_none() {
+                        bail!("patch: commit {sha} does not exist in practice store");
+                    }
                 }
+                verified_commit = sha;
             }
             PRACTICE_PROPOSAL_ACTION_DECLINE => {
                 if is_agent {
@@ -4524,12 +4590,14 @@ impl AgentService {
             action,
             &by,
             note.trim(),
-            commit.trim(),
+            &verified_commit,
             StoreTime::now(),
         )?;
         self.publish_changed_id(CHANGED_PRACTICE, &rec.id.to_string());
-        Ok(TaskReply::PracticeProposal(Box::new(
-            practice_proposal_to_wire(rec),
-        )))
+        let mut wire = practice_proposal_to_wire(rec);
+        if !self.is_local_task_caller(caller) {
+            scrub_practice_proposal(&mut wire);
+        }
+        Ok(TaskReply::PracticeProposal(Box::new(wire)))
     }
 }

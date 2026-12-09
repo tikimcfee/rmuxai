@@ -381,6 +381,14 @@ pub struct PracticeEditResponse {
     pub head: String,
     #[serde(default, skip_serializing_if = "is_false")]
     pub loosens_boundary_candidate: bool,
+    /// Optional non-fatal warning after a commit landed (e.g., proposal link
+    /// failed or a concurrently-edited working-tree file was left untouched).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub warning: String,
 }
 
 /// Request payload for `OP_PRACTICE_PROPOSE`.
@@ -441,6 +449,14 @@ pub struct PracticeProposalAnswerResponse {
         skip_serializing_if = "String::is_empty"
     )]
     pub commit: String,
+    /// Optional non-fatal warning after a commit landed (e.g., proposal link
+    /// failed or a concurrently-edited working-tree file was left untouched).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub warning: String,
 }
 
 /// Reply payload for [`crate::TaskAction::PracticeProposalList`].
