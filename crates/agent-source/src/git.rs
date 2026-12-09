@@ -661,17 +661,25 @@ fn git_version(timeout: Duration) -> Result<(u32, u32, u32)> {
     Ok(*VERSION.get_or_init(|| v))
 }
 
-/// What git (exit 128, C-locale messages) says when a read needs an object
-/// a partial clone lacks and won't fetch it, as git 2.56.1 words it (checked
-/// on blobless and treeless clones): a blob it would have fetched, a tree it
-/// can't read, and the warning it gives when lazy fetching is off. git's
-/// words are the only signal it gives; `LC_MESSAGES=C` and the exit code
-/// make the match as exact as it can be.
+/// What git (C-locale messages) says when a read needs an object a partial
+/// clone lacks and won't fetch it: a blob it would have fetched (git 2.56+
+/// exits 128 with "from promisor remote"; Apple Git 2.54.0 `git grep` prints
+/// `error: '<rev>:<path>': unable to read <oid>` on stderr and exits 1 or 0),
+/// a tree it can't read, and the warning it gives when lazy fetching is off.
+/// git's words are the only signal it gives; `LC_MESSAGES=C` makes the match
+/// as exact as it can be.
 const MISSING_OBJECT_MESSAGES: &[&str] = &[
     "from promisor remote",
     "unable to read tree",
     "lazy fetching disabled",
 ];
+
+fn stderr_reports_missing_object(stderr: &str) -> bool {
+    MISSING_OBJECT_MESSAGES.iter().any(|m| stderr.contains(m))
+        || stderr
+            .lines()
+            .any(|l| l.starts_with("error: ") && l.contains("': unable to read "))
+}
 
 /// A read failed on an object the repository doesn't hold (a partial
 /// clone's, which reads never fetch): told from any other failure by
@@ -704,12 +712,29 @@ pub fn is_missing_object_err(err: &anyhow::Error) -> bool {
 fn read_failed(label: &str, dir: &Path, out: &Output) -> anyhow::Error {
     let stderr = String::from_utf8_lossy(&out.stderr);
     let msg = format!("{label} in {}: {}", dir.display(), stderr.trim());
-    let missing = out.status.code() == Some(128)
-        && MISSING_OBJECT_MESSAGES.iter().any(|m| stderr.contains(m));
+    let missing = out.status.code() == Some(128) && stderr_reports_missing_object(&stderr);
     if missing {
         anyhow::Error::new(MissingObject(msg))
     } else {
         anyhow::anyhow!(msg)
+    }
+}
+
+/// Parses `git grep` output. Under `GIT_NO_LAZY_FETCH=1`, newer git exits 128
+/// with "from promisor remote", while Apple Git 2.54.0 logs
+/// `error: '<rev>:<path>': unable to read <oid>` on stderr and exits 1 (no
+/// match) or 0 (matches in other files); both surface as [`MissingObject`] so
+/// a partial clone never silently reads as "no matches" or partial results.
+pub(crate) fn parse_grep_output(label: &str, dir: &Path, out: &Output) -> Result<Option<String>> {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    match out.status.code() {
+        Some(0) | Some(1) if stderr_reports_missing_object(&stderr) => {
+            let msg = format!("{label} in {}: {}", dir.display(), stderr.trim());
+            Err(anyhow::Error::new(MissingObject(msg)))
+        }
+        Some(0) => Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned())),
+        Some(1) => Ok(None),
+        _ => Err(read_failed(label, dir, out)),
     }
 }
 
@@ -1915,7 +1940,8 @@ impl GitSource {
         args.push("grep");
         args.push("--no-textconv");
         args.extend_from_slice(grep_args);
-        self.readonly_maybe(&args)
+        let (label, out) = self.run_capped(&args)?;
+        parse_grep_output(&label, &self.root, &out)
     }
 }
 

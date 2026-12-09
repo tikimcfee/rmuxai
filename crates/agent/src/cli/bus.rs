@@ -1638,7 +1638,6 @@ const BUS_START_NOTE_AFTER: Duration = Duration::from_secs(5);
 pub struct BusWaitTiming {
     pub timeout: Duration,
     pub note_after: Duration,
-    pub poll: Duration,
 }
 
 impl Default for BusWaitTiming {
@@ -1646,7 +1645,6 @@ impl Default for BusWaitTiming {
         BusWaitTiming {
             timeout: BUS_START_TIMEOUT,
             note_after: BUS_START_NOTE_AFTER,
-            poll: Duration::from_millis(100),
         }
     }
 }
@@ -1686,18 +1684,41 @@ pub enum BusProc {
     Unknown,
 }
 
-/// Waits for the bus to answer (answers), checking with look whether the
-/// bus command has exited in its session, and calling note once if the wait
-/// goes past timing.note_after. Only Done (an exit seen) ends the wait
+/// Waits for the bus to answer (`answers`), checking with `look` whether the
+/// bus command has exited in its session, and calling `note` once if the wait
+/// reaches `timing.note_after`. Only `Done` (an exit seen) ends the wait
 /// early: a command not seen running may not have started yet (a shell or a
-/// newly signed binary slow to start), so it waits to the timeout.
+/// newly signed binary slow to start), so it waits to the timeout. Between
+/// checks it parks in `wait_until(next_deadline)` on OS events rather than
+/// polling on a timer.
 pub fn wait_for_bus(
     timing: BusWaitTiming,
     answers: &dyn Fn() -> bool,
     look: &dyn Fn() -> BusProc,
     note: &mut dyn FnMut(),
+    wait_until: &mut dyn FnMut(Instant),
 ) -> BusWait {
     let start = Instant::now();
+    wait_for_bus_with_clock(
+        timing,
+        answers,
+        look,
+        note,
+        &|| start.elapsed(),
+        &mut |until| wait_until(start + until),
+    )
+}
+
+/// Testable core of [`wait_for_bus`] parameterized by a monotonic elapsed
+/// clock and event-wait callback (zero sleeps).
+pub(super) fn wait_for_bus_with_clock(
+    timing: BusWaitTiming,
+    answers: &dyn Fn() -> bool,
+    look: &dyn Fn() -> BusProc,
+    note: &mut dyn FnMut(),
+    elapsed: &dyn Fn() -> Duration,
+    wait_until: &mut dyn FnMut(Duration),
+) -> BusWait {
     let mut noted = false;
     loop {
         if answers() {
@@ -1711,18 +1732,24 @@ pub fn wait_for_bus(
             }
             return BusWait::Exited;
         }
-        if start.elapsed() >= timing.timeout {
+        let now = elapsed();
+        if now >= timing.timeout {
             return match found {
                 BusProc::Running => BusWait::StillStarting,
                 BusProc::NotSeen => BusWait::NotSeen,
                 _ => BusWait::NoAnswer,
             };
         }
-        if !noted && start.elapsed() >= timing.note_after {
+        if !noted && now >= timing.note_after {
             noted = true;
             note();
         }
-        std::thread::sleep(timing.poll);
+        let next = if !noted {
+            timing.note_after.min(timing.timeout)
+        } else {
+            timing.timeout
+        };
+        wait_until(next);
     }
 }
 
@@ -1781,15 +1808,27 @@ pub fn bus_runs_in(termd: &dyn agent_termd::Ops, session: &str) -> Option<bool> 
         return None;
     }
     let tree = agent_base::util::read_proc_tree().ok()?;
+    bus_runs_in_tree(&tree, pane.pid, agent_base::util::proc_args_state)
+}
+
+/// Pure core of [`bus_runs_in`]: inspects descendants of `root_pid` in `tree`
+/// using `read_args`. A descendant that has already exited (`ProcArgs::Gone`)
+/// between the tree snapshot and argument read is ignored rather than treated
+/// as unreadable.
+pub(super) fn bus_runs_in_tree(
+    tree: &agent_base::util::ProcTree,
+    root_pid: i32,
+    mut read_args: impl FnMut(i32) -> agent_base::util::ProcArgs,
+) -> Option<bool> {
     let mut unreadable = false;
     for &pid in tree.keys() {
-        if !tree.depth(pid, pane.pid).is_some_and(|d| d > 0) {
+        if !tree.depth(pid, root_pid).is_some_and(|d| d > 0) {
             continue;
         }
-        match agent_base::util::proc_args(pid) {
-            Some(args) if is_bus_run_args(&args) => return Some(true),
-            Some(_) => {}
-            None => unreadable = true,
+        match read_args(pid) {
+            agent_base::util::ProcArgs::Args(args) if is_bus_run_args(&args) => return Some(true),
+            agent_base::util::ProcArgs::Args(_) | agent_base::util::ProcArgs::Gone => {}
+            agent_base::util::ProcArgs::Unreadable => unreadable = true,
         }
     }
     (!unreadable).then_some(false)
@@ -1940,6 +1979,215 @@ pub fn run_bus_in(ctx: &Ctx, host: &str, run: &str, log: &BusLogMark) -> anyhow:
     run_bus_in_with(ctx, host, run, log, BusWaitTiming::default())
 }
 
+struct MatchWatchState {
+    watch: Option<agent_bus::QueryableMatchWatch>,
+    conn: Conn,
+    sock_ino: Option<(u64, u64)>,
+}
+
+impl Drop for MatchWatchState {
+    fn drop(&mut self) {
+        self.watch = None;
+        self.conn.close();
+    }
+}
+
+/// Event-driven waiter for [`run_bus_in_with`]: multiplexes `BusDirWatcher`
+/// (inotify/kqueue on `bus_dir`), a Zenoh `matching_listener` on
+/// `rmux/<host>/local/bus` once `bus.sock` accepts connections, `g3d-termd`
+/// session output/close activity, and an `ExitWatch` on the session shell PID
+/// inside a single `poll(2)` bounded by the request/note deadline.
+struct BusStartWaiter {
+    bus_dir: std::path::PathBuf,
+    host: String,
+    dir_watcher: super::bus_dir_watch::BusDirWatcher,
+    session_watch: Option<agent_termd::SessionActivityWatch>,
+    session_closed: bool,
+    pane_exit: Option<ExitWatch>,
+    pane_exited: bool,
+    match_pipe: Option<(OwnedFd, Arc<OwnedFd>)>,
+    match_pending: Arc<AtomicBool>,
+    match_watch: Option<MatchWatchState>,
+}
+
+impl BusStartWaiter {
+    fn open(ctx: &Ctx, host: &str, termd: &dyn agent_termd::Ops, session: &str) -> Self {
+        let bus_dir = std::path::PathBuf::from(ctx.cfg().bus_dir());
+        let dir_watcher = super::bus_dir_watch::BusDirWatcher::open(&bus_dir);
+        let session_watch = if termd.namespace().is_empty() {
+            None
+        } else {
+            agent_termd::watch_session_activity(termd.namespace(), session).ok()
+        };
+        let pane_exit = termd
+            .first_pane(session)
+            .ok()
+            .and_then(|p| ExitWatch::open(p.pid).ok().flatten());
+        Self {
+            bus_dir,
+            host: host.to_string(),
+            dir_watcher,
+            session_watch,
+            session_closed: false,
+            pane_exit,
+            pane_exited: false,
+            match_pipe: make_nonblocking_pipe()
+                .ok()
+                .map(|(rd, wr)| (rd, Arc::new(wr))),
+            match_pending: Arc::new(AtomicBool::new(false)),
+            match_watch: None,
+        }
+    }
+
+    fn bus_sock_ino(&self) -> Option<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let md = std::fs::metadata(self.bus_dir.join("bus.sock")).ok()?;
+        Some((md.dev(), md.ino()))
+    }
+
+    fn ensure_queryable_watch(&mut self, ctx: &Ctx) {
+        let Some((_, ref wake_wr)) = self.match_pipe else {
+            return;
+        };
+        let cur_ino = self.bus_sock_ino();
+        if let Some(mw) = &self.match_watch
+            && mw.sock_ino == cur_ino
+        {
+            return;
+        }
+        self.match_watch = None;
+        let Ok(nc) = connect_as(ctx, &self.host) else {
+            return;
+        };
+        let pending = Arc::clone(&self.match_pending);
+        let wr = Arc::clone(wake_wr);
+        let subject = agent_bus::subject_local(&self.host, "bus");
+        match nc.watch_queryable(&subject, move || {
+            if !pending.swap(true, Ordering::SeqCst) {
+                super::bus_sock::wake_fd(wr.as_raw_fd());
+            }
+        }) {
+            Ok(watch) => {
+                self.match_watch = Some(MatchWatchState {
+                    watch: Some(watch),
+                    conn: nc,
+                    sock_ino: cur_ino,
+                });
+            }
+            Err(_) => {
+                nc.close();
+            }
+        }
+    }
+
+    fn wait_until(&mut self, ctx: &Ctx, deadline: Instant) {
+        self.dir_watcher.refresh(&self.bus_dir);
+        self.ensure_queryable_watch(ctx);
+
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        let timeout_ms =
+            libc::c_int::try_from(left.as_micros().div_ceil(1000)).unwrap_or(libc::c_int::MAX);
+
+        let mut fds = [libc::pollfd {
+            fd: -1,
+            events: 0,
+            revents: 0,
+        }; 4];
+        let mut count = 0usize;
+
+        let dir_idx = self.dir_watcher.raw_fd().map(|fd| {
+            let idx = count;
+            fds[idx] = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            count += 1;
+            idx
+        });
+        let match_idx = self.match_pipe.as_ref().map(|(rd, _)| {
+            let idx = count;
+            fds[idx] = libc::pollfd {
+                fd: rd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            count += 1;
+            idx
+        });
+        let session_idx = if !self.session_closed {
+            self.session_watch.as_ref().map(|sw| {
+                let idx = count;
+                fds[idx] = libc::pollfd {
+                    fd: sw.raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                count += 1;
+                idx
+            })
+        } else {
+            None
+        };
+        let pane_idx = if !self.pane_exited {
+            self.pane_exit.as_ref().map(|ew| {
+                let idx = count;
+                fds[idx] = libc::pollfd {
+                    fd: ew.raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                count += 1;
+                idx
+            })
+        } else {
+            None
+        };
+
+        // SAFETY: `fds[..count]` holds valid open descriptors owned by `self`.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), count as libc::nfds_t, timeout_ms) };
+        if rc <= 0 {
+            return;
+        }
+        if let Some(idx) = dir_idx
+            && fds[idx].revents != 0
+        {
+            self.dir_watcher.drain_events(fds[idx].revents);
+        }
+        if let Some(idx) = match_idx
+            && fds[idx].revents != 0
+            && let Some((rd, _)) = &self.match_pipe
+        {
+            super::bus_sock::drain_fd(rd.as_raw_fd());
+            self.match_pending.store(false, Ordering::SeqCst);
+        }
+        if let Some(idx) = session_idx
+            && fds[idx].revents != 0
+        {
+            if let Some(sw) = &self.session_watch {
+                sw.drain();
+            }
+            if (fds[idx].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                self.session_closed = true;
+            }
+        }
+        if let Some(idx) = pane_idx
+            && fds[idx].revents != 0
+        {
+            self.pane_exited = true;
+        }
+    }
+}
+
+impl Drop for BusStartWaiter {
+    fn drop(&mut self) {
+        self.match_watch = None;
+    }
+}
+
 /// run_bus_in with its timing (tests shorten it).
 pub fn run_bus_in_with(
     ctx: &Ctx,
@@ -1951,6 +2199,7 @@ pub fn run_bus_in_with(
     let session = bus_session();
     let termd = ctx.termd()?;
     let before = bus_exited_markers(&termd.capture(&session, 0).unwrap_or_default());
+    let mut waiter = BusStartWaiter::open(ctx, host, termd.as_ref(), &session);
     termd.send_keys(&session, &format!("{run}{BUS_EXITED_ECHO}"))?;
     termd.send_special_key(&session, "Enter")?;
     let answers = || bus_answers(ctx, host);
@@ -1967,7 +2216,10 @@ pub fn run_bus_in_with(
         format!("session output:\n{screen}{}", log.report())
     };
     let secs = timing.timeout.as_secs();
-    match wait_for_bus(timing, &answers, &look, &mut note) {
+    let wait_res = wait_for_bus(timing, &answers, &look, &mut note, &mut |deadline| {
+        waiter.wait_until(ctx, deadline);
+    });
+    match wait_res {
         BusWait::Up => Ok(()),
         BusWait::Exited => anyhow::bail!(
             "the bus exited in session {session} without coming up; {}",

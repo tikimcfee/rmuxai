@@ -433,7 +433,53 @@ fn make_wake_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     Ok((rx, tx))
 }
 
-const WRITE_CHUNK_MAX: usize = 4096; // <= POSIX PIPE_BUF so POLLOUT writes don't block
+// Match the platform's POSIX PIPE_BUF (4096 on Linux, 512 on macOS) so a
+// POLLOUT-ready pipe write never exceeds the kernel's non-blocking guarantee.
+const WRITE_CHUNK_MAX: usize = libc::PIPE_BUF;
+
+/// Temporarily puts a pipe destination fd into `O_NONBLOCK` mode for the
+/// lifetime of the tee loop, restoring its previous flags on drop. Regular
+/// files and TTYs are left untouched so `agent run` never leaves `O_NONBLOCK`
+/// on a shared interactive terminal.
+struct PipeNonBlockGuard {
+    fd: RawFd,
+    prev_flags: libc::c_int,
+}
+
+impl PipeNonBlockGuard {
+    fn for_pipe(fd: RawFd) -> Option<Self> {
+        // SAFETY: `fstat` on an open standard/pipe file descriptor.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            return None;
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFIFO {
+            return None;
+        }
+        // SAFETY: `fcntl(F_GETFL)` on an open pipe descriptor.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || (flags & libc::O_NONBLOCK) != 0 {
+            return None;
+        }
+        // SAFETY: setting `O_NONBLOCK` on the pipe write fd; restored on Drop.
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } != 0 {
+            return None;
+        }
+        Some(Self {
+            fd,
+            prev_flags: flags,
+        })
+    }
+}
+
+impl Drop for PipeNonBlockGuard {
+    fn drop(&mut self) {
+        // SAFETY: restoring the previous file status flags on the same open fd.
+        unsafe {
+            let _ = libc::fcntl(self.fd, libc::F_SETFL, self.prev_flags);
+        }
+    }
+}
 
 /// Cloneable handle that lets `wait_for_job`'s signal handler abandon caller
 /// forwarding on SIGTERM/SIGHUP so a stalled caller cannot keep a stopped
@@ -576,13 +622,17 @@ enum StreamDest {
 }
 
 fn forward_chunk(dest: StreamDest, chunk: &[u8], forward_open: &mut bool, stop_rx: RawFd) {
-    if !*forward_open || chunk.is_empty() {
-        return;
-    }
     let dest_fd = match dest {
         StreamDest::Stdout => libc::STDOUT_FILENO,
         StreamDest::Stderr => libc::STDERR_FILENO,
     };
+    forward_chunk_to_fd(dest_fd, chunk, forward_open, stop_rx);
+}
+
+fn forward_chunk_to_fd(dest_fd: RawFd, chunk: &[u8], forward_open: &mut bool, stop_rx: RawFd) {
+    if !*forward_open || chunk.is_empty() {
+        return;
+    }
     let mut off = 0usize;
     while off < chunk.len() {
         let mut fds = [
@@ -597,7 +647,7 @@ fn forward_chunk(dest: StreamDest, chunk: &[u8], forward_open: &mut bool, stop_r
                 revents: 0,
             },
         ];
-        // SAFETY: both fds are open (standard fd + owned stop pipe).
+        // SAFETY: both fds are open (destination fd + owned stop pipe).
         let r = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
         if r < 0 {
             let e = std::io::Error::last_os_error();
@@ -622,7 +672,8 @@ fn forward_chunk(dest: StreamDest, chunk: &[u8], forward_open: &mut bool, stop_r
         }
         let end = (off + WRITE_CHUNK_MAX).min(chunk.len());
         let slice = &chunk[off..end];
-        // SAFETY: writing <= PIPE_BUF bytes to a POLLOUT-ready standard fd.
+        // SAFETY: writing <= PIPE_BUF bytes to a POLLOUT-ready (and for pipes,
+        // O_NONBLOCK) destination fd so `write` never blocks past `stop_rx`.
         let n = unsafe { libc::write(dest_fd, slice.as_ptr().cast(), slice.len()) };
         if n > 0 {
             off += n as usize;
@@ -695,6 +746,8 @@ fn run_tee_loop(
     stop_rx: OwnedFd,
     discard: Arc<AtomicBool>,
 ) {
+    let _stdout_nb = PipeNonBlockGuard::for_pipe(libc::STDOUT_FILENO);
+    let _stderr_nb = PipeNonBlockGuard::for_pipe(libc::STDERR_FILENO);
     let mut sink = LogSink::open(log_path);
     let mut stdout_open = true;
     let mut stderr_open = true;
@@ -911,5 +964,105 @@ mod tests {
             .unwrap();
         assert!(exact.truncated_for_display);
         assert_eq!(exact.text, "line 23\nline 24\nline 25\n");
+    }
+
+    #[test]
+    fn forward_chunk_abandons_promptly_on_partially_full_pipe_without_blocking() {
+        // Regression (t189): when a destination pipe has fewer free bytes than
+        // a 4096-byte chunk (e.g. macOS PIPE_BUF=512 where POLLOUT fires with
+        // 512..4095 bytes free), non-blocking writes + PIPE_BUF chunking must
+        // never block past `stop_tx.abandon_forwarding()` and must restore
+        // original pipe flags on drop.
+        let mut pipe_fds = [0 as RawFd; 2];
+        // SAFETY: valid 2-element fd array for pipe(2).
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        // SAFETY: freshly created owned pipe fds.
+        let rd = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
+        let wr = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
+        let orig_flags = unsafe { libc::fcntl(wr.as_raw_fd(), libc::F_GETFL) };
+        assert!(orig_flags >= 0 && (orig_flags & libc::O_NONBLOCK) == 0);
+
+        // Fill the pipe completely, then drain `PIPE_BUF + 100` bytes so
+        // `POLLOUT` is ready while free space is strictly smaller than the
+        // 8192-byte chunk (and on macOS, smaller than 4096 bytes).
+        {
+            let _nb = PipeNonBlockGuard::for_pipe(wr.as_raw_fd()).expect("pipe guard");
+            let cur_flags = unsafe { libc::fcntl(wr.as_raw_fd(), libc::F_GETFL) };
+            assert_ne!(cur_flags & libc::O_NONBLOCK, 0);
+
+            let filler = [b'a'; 4096];
+            loop {
+                let n =
+                    unsafe { libc::write(wr.as_raw_fd(), filler.as_ptr().cast(), filler.len()) };
+                if n <= 0 {
+                    break;
+                }
+            }
+            let partial_free = libc::PIPE_BUF + 100;
+            let mut drained = vec![0u8; partial_free];
+            let mut got = 0usize;
+            while got < partial_free {
+                let n = unsafe {
+                    libc::read(
+                        rd.as_raw_fd(),
+                        drained[got..].as_mut_ptr().cast(),
+                        partial_free - got,
+                    )
+                };
+                assert!(n > 0, "expected buffered bytes to drain");
+                got += n as usize;
+            }
+
+            let (stop_rx, stop_tx) = make_wake_pipe().unwrap();
+            let stop_handle = StopForwardHandle {
+                stop_tx: Arc::new(stop_tx),
+            };
+            let wr_fd = wr.as_raw_fd();
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let chunk = vec![b'z'; libc::PIPE_BUF * 2 + 4096];
+            let th = thread::spawn(move || {
+                let _ = entered_tx.send(());
+                let mut open = true;
+                forward_chunk_to_fd(wr_fd, &chunk, &mut open, stop_rx.as_raw_fd());
+                open
+            });
+            entered_rx.recv().unwrap();
+
+            // Wait until the pipe is full again (POLLOUT stops being ready on
+            // `wr` — proving `forward_chunk_to_fd` wrote the partial free
+            // bytes and is now parked in `poll`, never stuck in `write`).
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let mut pfd = libc::pollfd {
+                    fd: wr.as_raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+                if rc == 0 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "pipe never saturated during forward_chunk_to_fd"
+                );
+                thread::yield_now();
+            }
+
+            let started = std::time::Instant::now();
+            stop_handle.abandon_forwarding();
+            let open = th.join().unwrap();
+            assert!(!open, "forwarding must close once stop_rx fires");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(2),
+                "forward_chunk_to_fd hung after abandon_forwarding: {:?}",
+                started.elapsed()
+            );
+        }
+
+        // Guard drop restored blocking mode on `wr`.
+        let restored = unsafe { libc::fcntl(wr.as_raw_fd(), libc::F_GETFL) };
+        assert_eq!(restored & libc::O_NONBLOCK, 0);
+        drop(rd);
     }
 }

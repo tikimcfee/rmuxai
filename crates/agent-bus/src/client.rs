@@ -22,8 +22,9 @@ use agent_base::util::sanitize_terminal;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use zenoh::Wait;
+use zenoh::matching::MatchingListener;
 use zenoh::pubsub::Subscriber;
-use zenoh::query::{ConsolidationMode, Query, Queryable};
+use zenoh::query::{ConsolidationMode, Querier, Query, Queryable};
 use zenoh::sample::Sample;
 
 use crate::contract::{
@@ -432,6 +433,14 @@ enum Entity {
 enum Delivery {
     Msg(Box<Msg>),
     Stop,
+}
+
+/// Holds a Zenoh querier and matching listener returned by
+/// [`Conn::watch_queryable`]. Dropping it undeclares both cleanly.
+pub struct QueryableMatchWatch {
+    // Drop the listener before the querier it observes.
+    _listener: MatchingListener<()>,
+    _querier: Querier<'static>,
 }
 
 /// A subscription or served key whose messages go to a callback, on a thread
@@ -955,6 +964,40 @@ impl Conn {
     /// Serves `subject` (a queryable), handing each query to `cb` on a thread
     /// of its own; [`Msg::respond`] answers it. A query `cb` drops unanswered
     /// ends at once for its caller, with no answer.
+    /// Declares a Zenoh querier and matching listener on `subject`, invoking
+    /// `on_match` when a matching queryable appears (or immediately if one is
+    /// already matched). Keep the returned [`QueryableMatchWatch`] alive for
+    /// the duration of the wait.
+    pub fn watch_queryable(
+        &self,
+        subject: &str,
+        on_match: impl Fn() + Send + Sync + 'static,
+    ) -> anyhow::Result<QueryableMatchWatch> {
+        let querier = self
+            .session
+            .declare_querier(subject.to_string())
+            .wait()
+            .map_err(|e| anyhow::anyhow!("declaring querier on {subject}: {e}"))?;
+        let on_match = Arc::new(on_match);
+        let cb_match = Arc::clone(&on_match);
+        let listener = querier
+            .matching_listener()
+            .callback(move |status| {
+                if status.matching() {
+                    cb_match();
+                }
+            })
+            .wait()
+            .map_err(|e| anyhow::anyhow!("declaring matching listener on {subject}: {e}"))?;
+        if querier.matching_status().wait().is_ok_and(|s| s.matching()) {
+            on_match();
+        }
+        Ok(QueryableMatchWatch {
+            _listener: listener,
+            _querier: querier,
+        })
+    }
+
     pub fn serve(
         &self,
         subject: &str,

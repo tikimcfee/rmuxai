@@ -463,7 +463,6 @@ fn quick_timing() -> BusWaitTiming {
     BusWaitTiming {
         timeout: Duration::from_millis(600),
         note_after: Duration::from_millis(200),
-        poll: Duration::from_millis(10),
     }
 }
 
@@ -482,104 +481,214 @@ fn wait_for_bus_outcomes() {
         ..t
     };
 
-    // Up at once: no note.
+    // Up at once: no note, never parks in wait_until.
     let notes = Cell::new(0);
-    let got = wait_for_bus(t, &|| true, &|| BusProc::Running, &mut || {
-        notes.set(notes.get() + 1)
-    });
-    assert_eq!((got, notes.get()), (BusWait::Up, 0));
-
-    // Up after note_after: one note, however many polls pass after it.
-    let start = Instant::now();
-    let got = wait_for_bus(
-        BusWaitTiming {
-            timeout: Duration::from_secs(5),
-            ..t
-        },
-        &|| start.elapsed() > Duration::from_millis(450),
+    let waits = Cell::new(0);
+    let got = wait_for_bus_with_clock(
+        t,
+        &|| true,
         &|| BusProc::Running,
         &mut || notes.set(notes.get() + 1),
+        &|| Duration::ZERO,
+        &mut |_| waits.set(waits.get() + 1),
+    );
+    assert_eq!((got, notes.get(), waits.get()), (BusWait::Up, 0, 0));
+
+    // Up after note_after: one note, however many events arrive after it.
+    let now = Cell::new(Duration::ZERO);
+    let events = Cell::new(0);
+    let got = wait_for_bus_with_clock(
+        long,
+        &|| now.get() > Duration::from_millis(450),
+        &|| BusProc::Running,
+        &mut || notes.set(notes.get() + 1),
+        &|| now.get(),
+        &mut |next| {
+            let n = events.get();
+            events.set(n + 1);
+            // First wait parks until note_after (200ms); subsequent synthetic
+            // events advance by 100ms until answers() flips true past 450ms.
+            if n == 0 {
+                assert_eq!(next, t.note_after);
+                now.set(next);
+            } else {
+                assert_eq!(next, long.timeout);
+                now.set((now.get() + Duration::from_millis(100)).min(next));
+            }
+        },
     );
     assert_eq!((got, notes.get()), (BusWait::Up, 1));
-    assert!(
-        start.elapsed() < Duration::from_secs(1),
-        "{:?}",
-        start.elapsed()
-    );
 
     // Seen running, then not seen (a process list that couldn't be read
     // in time): not exited; it answers after, and that's up.
-    let polls = Cell::new(0);
-    let got = wait_for_bus(
+    let checks = Cell::new(0);
+    let now = Cell::new(Duration::ZERO);
+    let got = wait_for_bus_with_clock(
         long,
-        &|| polls.get() >= 30,
+        &|| checks.get() >= 30,
         &|| {
-            polls.set(polls.get() + 1);
-            if polls.get() < 3 {
+            checks.set(checks.get() + 1);
+            if checks.get() < 3 {
                 BusProc::Running
             } else {
                 BusProc::NotSeen
             }
         },
         &mut || {},
+        &|| now.get(),
+        &mut |next| {
+            now.set((now.get() + Duration::from_millis(10)).min(next));
+        },
     );
     assert_eq!(got, BusWait::Up);
 
     // Never seen running, but done (the shell printed the exit marker):
-    // exited, at once.
-    let polls = Cell::new(0);
-    let start = Instant::now();
-    let got = wait_for_bus(
+    // exited, at once without waiting for the deadline.
+    let checks = Cell::new(0);
+    let now = Cell::new(Duration::ZERO);
+    let got = wait_for_bus_with_clock(
         long,
         &|| false,
         &|| {
-            polls.set(polls.get() + 1);
-            if polls.get() < 3 {
+            checks.set(checks.get() + 1);
+            if checks.get() < 3 {
                 BusProc::NotSeen
             } else {
                 BusProc::Done
             }
         },
         &mut || {},
+        &|| now.get(),
+        &mut |next| {
+            now.set((now.get() + Duration::from_millis(10)).min(next));
+        },
     );
     assert_eq!(got, BusWait::Exited);
-    assert!(
-        start.elapsed() < Duration::from_millis(200),
-        "{:?}",
-        start.elapsed()
-    );
+    assert!(now.get() < Duration::from_millis(200), "{:?}", now.get());
 
-    // Never seen: waits the whole timeout, and says so.
-    let start = Instant::now();
-    let got = wait_for_bus(t, &|| false, &|| BusProc::NotSeen, &mut || {});
-    assert_eq!(got, BusWait::NotSeen);
-    assert!(start.elapsed() >= t.timeout, "{:?}", start.elapsed());
-
-    // Never seen for a while (a shell slow to read the command), then up.
-    let polls = Cell::new(0);
-    let got = wait_for_bus(
+    // Never seen: waits to note_after then timeout, and says so.
+    let now = Cell::new(Duration::ZERO);
+    let got = wait_for_bus_with_clock(
         t,
-        &|| polls.get() >= 30,
+        &|| false,
+        &|| BusProc::NotSeen,
+        &mut || {},
+        &|| now.get(),
+        &mut |next| now.set(next),
+    );
+    assert_eq!(got, BusWait::NotSeen);
+    assert!(now.get() >= t.timeout, "{:?}", now.get());
+
+    // Never seen for a while (a shell slow to read the command), then up
+    // before timeout across many events (must not depend on sleep jitter).
+    let checks = Cell::new(0);
+    let now = Cell::new(Duration::ZERO);
+    let got = wait_for_bus_with_clock(
+        t,
+        &|| checks.get() >= 30,
         &|| {
-            polls.set(polls.get() + 1);
+            checks.set(checks.get() + 1);
             BusProc::NotSeen
         },
         &mut || {},
+        &|| now.get(),
+        &mut |next| {
+            now.set((now.get() + Duration::from_millis(10)).min(next));
+        },
     );
     assert_eq!(got, BusWait::Up);
 
-    // Still running at the timeout: still starting, after one note.
+    // Still running at the timeout: still starting, after one note, parking
+    // only at note_after and timeout (zero polling wakeups).
     notes.set(0);
-    let start = Instant::now();
-    let got = wait_for_bus(t, &|| false, &|| BusProc::Running, &mut || {
-        notes.set(notes.get() + 1)
-    });
+    let now = Cell::new(Duration::ZERO);
+    let mut deadlines = Vec::new();
+    let got = wait_for_bus_with_clock(
+        t,
+        &|| false,
+        &|| BusProc::Running,
+        &mut || notes.set(notes.get() + 1),
+        &|| now.get(),
+        &mut |next| {
+            deadlines.push(next);
+            now.set(next);
+        },
+    );
     assert_eq!((got, notes.get()), (BusWait::StillStarting, 1));
-    assert!(start.elapsed() >= t.timeout);
+    assert_eq!(deadlines, vec![t.note_after, t.timeout]);
 
     // Can't tell: waits the whole timeout, and says it can't tell.
-    let got = wait_for_bus(t, &|| false, &|| BusProc::Unknown, &mut || {});
+    let now = Cell::new(Duration::ZERO);
+    let got = wait_for_bus_with_clock(
+        t,
+        &|| false,
+        &|| BusProc::Unknown,
+        &mut || {},
+        &|| now.get(),
+        &mut |next| now.set(next),
+    );
     assert_eq!(got, BusWait::NoAnswer);
+    assert!(now.get() >= t.timeout, "{:?}", now.get());
+}
+
+#[test]
+fn wait_for_bus_wakes_on_bus_dir_event_without_waiting_for_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus_dir = dir.path().join("bus");
+    std::fs::create_dir_all(&bus_dir).unwrap();
+    let ready_file = bus_dir.join("bus.ready");
+    let mut watcher = crate::cli::bus_dir_watch::BusDirWatcher::open(&bus_dir);
+
+    let (armed_tx, armed_rx) = std::sync::mpsc::channel();
+    let ready_bg = ready_file.clone();
+    let writer = std::thread::spawn(move || {
+        armed_rx.recv().unwrap();
+        std::fs::write(&ready_bg, "ready\n").unwrap();
+    });
+
+    let started = Instant::now();
+    let mut armed = Some(armed_tx);
+    let timing = BusWaitTiming {
+        timeout: Duration::from_secs(10),
+        note_after: Duration::from_secs(5),
+    };
+    let got = wait_for_bus(
+        timing,
+        &|| ready_file.exists(),
+        &|| BusProc::Running,
+        &mut || {},
+        &mut |deadline| {
+            watcher.refresh(&bus_dir);
+            if let Some(tx) = armed.take() {
+                let _ = tx.send(());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            if let Some(fd) = watcher.raw_fd() {
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ms = libc::c_int::try_from(left.as_micros().div_ceil(1000))
+                    .unwrap_or(libc::c_int::MAX);
+                // SAFETY: `pfd` points to watcher's owned open fd.
+                let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+                if rc > 0 && pfd.revents != 0 {
+                    watcher.drain_events(pfd.revents);
+                }
+            }
+        },
+    );
+    writer.join().unwrap();
+    assert_eq!(got, BusWait::Up);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "BusDirWatcher wake took {:?}",
+        started.elapsed()
+    );
 }
 
 // The exit marker counts only as a line of its own, as the shell prints it:
@@ -628,6 +737,48 @@ fn bus_run_args_match() {
     assert!(!is_bus_run_args(&words("/opt/agent bus status")));
     assert!(!is_bus_run_args(&words("-zsh")));
     assert!(!is_bus_run_args(&words("agent-busd --dir /x --host local")));
+}
+
+#[test]
+fn bus_runs_in_tree_ignores_gone_children_but_reports_unreadable() {
+    use agent_base::util::{ProcArgs, ProcTree};
+
+    let mut tree = ProcTree::default();
+    tree.insert(10, 1); // shell
+    tree.insert(20, 10); // short-lived shell startup child that exited
+    tree.insert(30, 10); // another live non-bus child
+
+    // A short-lived child that exited between read_proc_tree() and
+    // proc_args_state() returns Gone and must NOT make bus_runs_in return None.
+    assert_eq!(
+        bus_runs_in_tree(&tree, 10, |pid| match pid {
+            20 => ProcArgs::Gone,
+            30 => ProcArgs::Args(vec!["-zsh".into()]),
+            _ => unreachable!("unexpected pid {pid}"),
+        }),
+        Some(false)
+    );
+
+    // A genuinely unreadable live child still returns None.
+    assert_eq!(
+        bus_runs_in_tree(&tree, 10, |pid| match pid {
+            20 => ProcArgs::Unreadable,
+            30 => ProcArgs::Args(vec!["-zsh".into()]),
+            _ => unreachable!("unexpected pid {pid}"),
+        }),
+        None
+    );
+
+    // Finding a running `bus run` child returns Some(true) even if a sibling
+    // exited or was unreadable.
+    assert_eq!(
+        bus_runs_in_tree(&tree, 10, |pid| match pid {
+            20 => ProcArgs::Unreadable,
+            30 => ProcArgs::Args(vec!["/opt/agent".into(), "bus".into(), "run".into()]),
+            _ => unreachable!("unexpected pid {pid}"),
+        }),
+        Some(true)
+    );
 }
 
 // run_bus_in in a real termd session, with stand-ins for agent bus run (a
@@ -695,7 +846,6 @@ fn run_bus_in_tells_exited_from_still_starting() {
     let timing = BusWaitTiming {
         timeout: Duration::from_secs(3),
         note_after: Duration::from_secs(1),
-        ..BusWaitTiming::default()
     };
     // (": done" keeps sh from exec'ing sleep, which would drop "bus run".)
     let log = BusLogMark::now(&env.ctx);

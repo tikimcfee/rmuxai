@@ -596,13 +596,13 @@ impl StreamAbort {
                 *r = Some(why);
             }
         }
-        self.aborted.store(true, Ordering::Release);
+        self.aborted.store(true, Ordering::SeqCst);
         self.cancel.cancel();
         self.wake.wake();
     }
 
     fn is_aborted(&self) -> bool {
-        self.aborted.load(Ordering::Acquire)
+        self.aborted.load(Ordering::SeqCst)
     }
 
     fn reason(&self) -> &'static str {
@@ -1210,15 +1210,13 @@ impl LocalWaiter {
         }
         if !local_wr_shutdown {
             for ev in &events[..rc as usize] {
-                if ev.ident == self.local_fd as usize {
-                    if ev.filter == libc::EVFILT_WRITE && (ev.flags & libc::EV_EOF) != 0 {
-                        *local_peer_closed = true;
-                    } else if ev.filter == libc::EVFILT_READ
-                        && (ev.flags & libc::EV_EOF) != 0
-                        && self.check_peer_write_closed(local_sock)
-                    {
-                        *local_peer_closed = true;
-                    }
+                if ev.ident == self.local_fd as usize
+                    && (ev.flags & libc::EV_EOF) != 0
+                    && (ev.filter == libc::EVFILT_WRITE
+                        || (ev.filter == libc::EVFILT_READ
+                            && self.check_peer_write_closed(local_sock)))
+                {
+                    *local_peer_closed = true;
                 }
             }
         }
@@ -1280,6 +1278,8 @@ struct PumpParts {
     rx_window_limit: u32,
     #[cfg(test)]
     loop_iters: Option<Arc<AtomicU64>>,
+    #[cfg(test)]
+    on_drain_mid: Option<Box<dyn FnMut() + Send>>,
     #[cfg(any(test, feature = "test-seams"))]
     suppress_rst: Option<Arc<AtomicBool>>,
 }
@@ -1341,15 +1341,32 @@ fn run_stream_pump(
             c.fetch_add(1, Ordering::Relaxed);
         }
 
-        if parts.abort.is_aborted() || parts.abort_ctx.is_done() {
-            break 'pump parts.abort.reason();
+        // 1. Drain wake pipe BEFORE clearing pending (M1), then check abort
+        //    and collect inbound Zenoh state. Checking abort strictly AFTER
+        //    `drain_and_clear` (paired with `SeqCst` on `aborted` and
+        //    `pending`) guarantees a concurrent `StreamAbort::trigger` that
+        //    coalesced into an already-pending wake cannot be lost before we
+        //    park in `LocalWaiter::wait`.
+        #[cfg(test)]
+        if let Some(hook) = parts.on_drain_mid.as_mut() {
+            parts
+                .rx_state
+                .wake
+                .drain_and_clear_with_hook(parts.wake_rd.as_raw_fd(), hook);
+        } else {
+            parts
+                .rx_state
+                .wake
+                .drain_and_clear(parts.wake_rd.as_raw_fd());
         }
-
-        // 1. Drain wake pipe BEFORE clearing pending (M1), then collect inbound Zenoh state.
+        #[cfg(not(test))]
         parts
             .rx_state
             .wake
             .drain_and_clear(parts.wake_rd.as_raw_fd());
+        if parts.abort.is_aborted() || parts.abort_ctx.is_done() {
+            break 'pump parts.abort.reason();
+        }
         {
             let mut st = parts
                 .rx_state
@@ -1647,7 +1664,10 @@ fn run_stream_pump(
         if chunks_this_turn >= MAX_READ_CHUNKS_PER_TURN && !local_rd_eof && send_credit > 0 {
             continue;
         }
-        // Re-check pending wake before parking so no event is missed (M1).
+        // Re-check abort and pending wake before parking so no event is missed (M1).
+        if parts.abort.is_aborted() || parts.abort_ctx.is_done() {
+            break 'pump parts.abort.reason();
+        }
         if parts.rx_state.wake.is_pending() {
             continue;
         }
@@ -2478,6 +2498,8 @@ fn run_target_stream(
             rx_window_limit: shared.cfg.window,
             #[cfg(test)]
             loop_iters: None,
+            #[cfg(test)]
+            on_drain_mid: None,
             #[cfg(feature = "test-seams")]
             suppress_rst: Some(Arc::clone(&shared.suppress_rst)),
             #[cfg(all(test, not(feature = "test-seams")))]
@@ -3773,6 +3795,8 @@ impl LinkTracker {
                 rx_window_limit: self.window,
                 #[cfg(test)]
                 loop_iters: None,
+                #[cfg(test)]
+                on_drain_mid: None,
                 #[cfg(any(test, feature = "test-seams"))]
                 suppress_rst: None,
             },
@@ -4006,6 +4030,7 @@ mod wire_tests {
             peer_init_window: window,
             rx_window_limit: window,
             loop_iters,
+            on_drain_mid: None,
             suppress_rst: None,
         };
         (parts, rx_state, abort)
@@ -4764,6 +4789,51 @@ mod wire_tests {
             );
             assert_eq!(c_th.join().unwrap(), "alive_delete");
         }
+    }
+
+    /// Regression (t189): a `StreamAbort::trigger("alive_delete")` firing
+    /// inside the `drain_and_clear` window while `wake.pending == true`
+    /// coalesces its pipe write and has `pending` cleared to `false`; checking
+    /// `abort` strictly after `drain_and_clear` (with `SeqCst`) ensures the
+    /// pump exits immediately rather than parking forever.
+    #[test]
+    fn pump_abort_triggered_during_drain_and_clear_does_not_park() {
+        let session = in_process_zenoh_session();
+        let c2s = "rmux/unit/s/abort-drain-race/c2s";
+        let s2c = "rmux/unit/s/abort-drain-race/s2c";
+        let (mut c_parts, c_rx, c_abort) =
+            make_pump_parts(&session, PumpRole::Caller, c2s, s2c, STREAM_WINDOW, None);
+
+        // Pre-arm `wake.pending = true` with a byte in the wake pipe, simulating
+        // a concurrent wake (such as `PubMatch` peer_gone after `target.stop()`)
+        // right as `alive_delete` arrives.
+        c_rx.wake.wake();
+
+        let abort_in_hook = c_abort.clone();
+        let mut fired = false;
+        c_parts.on_drain_mid = Some(Box::new(move || {
+            if !fired {
+                fired = true;
+                // Fires after `drain_pipe` and before `pending.store(false)`:
+                // `pending` is still `true`, so `trigger` writes no byte to the
+                // wake pipe and `drain_and_clear` immediately clears `pending`.
+                abort_in_hook.trigger("alive_delete");
+            }
+        }));
+
+        let (mut client_sock, c_bus) = UnixStream::pair().unwrap();
+        client_sock
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let c_th = std::thread::spawn(move || run_stream_pump(c_parts, c_bus, Vec::new()));
+
+        let mut buf = [0u8; 16];
+        assert_eq!(
+            client_sock.read(&mut buf).unwrap(),
+            0,
+            "caller must receive immediate EOF when alive_delete races drain_and_clear"
+        );
+        assert_eq!(c_th.join().unwrap(), "alive_delete");
     }
 
     /// Deterministic unit test for `LinkState` probe-generation isolation,

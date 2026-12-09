@@ -1601,6 +1601,58 @@ fn missing_objects_are_told_from_other_failures() {
     assert!(!is_missing_object_err(&err), "another fatal: {err:#}");
 }
 
+/// Regression (t189): Apple Git 2.54.0 under `GIT_NO_LAZY_FETCH=1` does not
+/// lazy-fetch, but `git grep` logs `error: '<rev>:<path>': unable to read <oid>`
+/// on stderr and exits 1 (or 0 if another blob matched) instead of 128.
+/// `parse_grep_output` must classify both as missing-object errors on every
+/// platform while keeping plain exit 1 ("no match") as `Ok(None)`.
+#[test]
+fn grep_missing_object_on_exit_1_or_0_is_reported() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{ExitStatus, Output};
+
+    use crate::git::parse_grep_output;
+    use crate::is_missing_object_err;
+
+    let captured_stderr = b"error: '77738ec3065857e3eefcd297e1d0fcf4545e3b1b:f2.txt': unable to read 39bb6432f07f4dae0e18fff993b85cf341c9d24b\n";
+    let dir = Path::new("/tmp/repo");
+
+    let mk = |code: i32, stdout: &[u8], stderr: &[u8]| Output {
+        status: ExitStatus::from_raw(code << 8),
+        stdout: stdout.to_vec(),
+        stderr: stderr.to_vec(),
+    };
+
+    // Exit 1 with Apple Git's missing-blob stderr -> MissingObject error.
+    let err1 = parse_grep_output("git grep", dir, &mk(1, b"", captured_stderr)).unwrap_err();
+    assert!(
+        is_missing_object_err(&err1),
+        "exit 1 missing blob: {err1:#}"
+    );
+
+    // Exit 0 (matched another file) with missing-blob stderr -> MissingObject error.
+    let err0 =
+        parse_grep_output("git grep", dir, &mk(0, b"f1.txt:1:hit\n", captured_stderr)).unwrap_err();
+    assert!(is_missing_object_err(&err0), "exit 0 partial hit: {err0:#}");
+
+    // Plain exit 1 with empty stderr -> Ok(None) (normal "no match").
+    assert_eq!(
+        parse_grep_output("git grep", dir, &mk(1, b"", b"")).unwrap(),
+        None
+    );
+
+    // Plain exit 0 with empty stderr -> Ok(Some(stdout)).
+    assert_eq!(
+        parse_grep_output("git grep", dir, &mk(0, b"f1.txt:1:hit\n", b"")).unwrap(),
+        Some("f1.txt:1:hit\n".to_string())
+    );
+
+    // Exit 128 with unrelated fatal stderr -> plain Err, not MissingObject.
+    let other =
+        parse_grep_output("git grep", dir, &mk(128, b"", b"fatal: bad revision\n")).unwrap_err();
+    assert!(!is_missing_object_err(&other), "unrelated 128: {other:#}");
+}
+
 /// On a partial clone, status reads no blobs: a staged delete of a file the
 /// sparse clone never fetched, with a like file added, would send rename
 /// detection after the missing blob. It still counts as local changes, so a

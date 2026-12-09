@@ -171,6 +171,24 @@ impl BusDirWatcher {
         }
     }
 
+    pub(crate) fn raw_fd(&self) -> Option<RawFd> {
+        self.inotify_fd.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
+    pub(crate) fn drain_events(&mut self, revents: libc::c_short) {
+        if revents == 0 {
+            return;
+        }
+        let Some(inotify_fd) = self.inotify_fd.as_ref() else {
+            return;
+        };
+        if (revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+            || drain_inotify_events(inotify_fd.as_raw_fd())
+        {
+            self.watch_dead = true;
+        }
+    }
+
     pub(crate) fn wait_or_wake(&mut self, wake_fd: RawFd, stop: &AtomicBool) {
         self.wait_or_wake_inner(wake_fd, stop, true);
     }
@@ -208,11 +226,8 @@ impl BusDirWatcher {
         ];
         // SAFETY: valid 2-element pollfd array.
         let _ = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
-        if fds[0].revents != 0
-            && ((fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
-                || drain_inotify_events(inotify_fd.as_raw_fd()))
-        {
-            self.watch_dead = true;
+        if fds[0].revents != 0 {
+            self.drain_events(fds[0].revents);
         }
         if drain_wake && fds[1].revents != 0 {
             drain_fd(wake_fd);
@@ -335,6 +350,42 @@ impl BusDirWatcher {
         }
     }
 
+    pub(crate) fn raw_fd(&self) -> Option<RawFd> {
+        self.kq_fd.as_ref().map(AsRawFd::as_raw_fd)
+    }
+
+    pub(crate) fn drain_events(&mut self, revents: libc::c_short) {
+        if revents == 0 {
+            return;
+        }
+        if (revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            self.watch_dead = true;
+            return;
+        }
+        let Some(kq_fd) = self.kq_fd.as_ref() else {
+            return;
+        };
+        let mut ev = libc::kevent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let zero = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let rc = unsafe { libc::kevent(kq_fd.as_raw_fd(), std::ptr::null(), 0, &mut ev, 1, &zero) };
+        if rc < 0
+            || (rc > 0
+                && (ev.fflags & (libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE)) != 0)
+        {
+            self.watch_dead = true;
+        }
+    }
+
     pub(crate) fn wait_or_wake(&mut self, wake_fd: RawFd, stop: &AtomicBool) {
         self.wait_or_wake_inner(wake_fd, stop, true);
     }
@@ -369,27 +420,7 @@ impl BusDirWatcher {
         ];
         let _ = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
         if fds[0].revents != 0 {
-            let mut ev = libc::kevent {
-                ident: 0,
-                filter: 0,
-                flags: 0,
-                fflags: 0,
-                data: 0,
-                udata: std::ptr::null_mut(),
-            };
-            let zero = libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
-            let rc =
-                unsafe { libc::kevent(kq_fd.as_raw_fd(), std::ptr::null(), 0, &mut ev, 1, &zero) };
-            if rc < 0
-                || (rc > 0
-                    && (ev.fflags & (libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE))
-                        != 0)
-            {
-                self.watch_dead = true;
-            }
+            self.drain_events(fds[0].revents);
         }
         if drain_wake && fds[1].revents != 0 {
             drain_fd(wake_fd);
@@ -406,6 +437,10 @@ impl BusDirWatcher {
         Self
     }
     pub(crate) fn refresh(&mut self, _bus_dir: &Path) {}
+    pub(crate) fn raw_fd(&self) -> Option<RawFd> {
+        None
+    }
+    pub(crate) fn drain_events(&mut self, _revents: libc::c_short) {}
     pub(crate) fn wait_or_wake(&mut self, wake_fd: RawFd, stop: &AtomicBool) {
         if stop.load(Ordering::SeqCst) {
             return;

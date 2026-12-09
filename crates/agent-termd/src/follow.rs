@@ -4,7 +4,11 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::net::Shutdown;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -177,4 +181,143 @@ impl TerminalsFollow {
         self.client.set_read_timeout(None)?;
         Ok(ids(set?))
     }
+}
+
+/// Event-driven activity watch on a single `g3d-termd` terminal session: opens
+/// a read-only `Role::Watch` `Mode::Raw` subscription and raises a coalesced
+/// non-blocking wake pipe whenever output, repaint, terminal events, or
+/// session/daemon close arrive.
+pub struct SessionActivityWatch {
+    wake_rd: OwnedFd,
+    pending: Arc<AtomicBool>,
+    stopper: UnixStream,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl SessionActivityWatch {
+    /// Underlying non-blocking wake pipe fd, pollable with `POLLIN`.
+    pub fn raw_fd(&self) -> RawFd {
+        self.wake_rd.as_raw_fd()
+    }
+
+    /// Drains queued wake bytes BEFORE clearing `pending` so no concurrent
+    /// wakeup from the reader thread can be lost.
+    pub fn drain(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            // SAFETY: non-blocking read from our owned wake pipe.
+            let n =
+                unsafe { libc::read(self.wake_rd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+        self.pending.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Drop for SessionActivityWatch {
+    fn drop(&mut self) {
+        let _ = self.stopper.shutdown(Shutdown::Both);
+        if let Some(th) = self.thread.take() {
+            let _ = th.join();
+        }
+    }
+}
+
+/// Subscribes read-only to `session` in namespace `ns` and returns a
+/// [`SessionActivityWatch`] whose [`raw_fd`](SessionActivityWatch::raw_fd)
+/// wakes on terminal output or session close.
+pub fn watch_session_activity(ns: &str, session: &str) -> Result<SessionActivityWatch> {
+    let mut fds = [0 as RawFd; 2];
+    // SAFETY: valid 2-element fd array for pipe(2).
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error()).context("creating session activity wake pipe");
+    }
+    // SAFETY: freshly created owned pipe fds.
+    let wake_rd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let wake_wr = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    for fd in [wake_rd.as_raw_fd(), wake_wr.as_raw_fd()] {
+        // SAFETY: setting FD_CLOEXEC and O_NONBLOCK on our owned pipe fds.
+        unsafe {
+            let fl = libc::fcntl(fd, libc::F_GETFD);
+            if fl >= 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFD, fl | libc::FD_CLOEXEC);
+            }
+            let st = libc::fcntl(fd, libc::F_GETFL);
+            if st >= 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFL, st | libc::O_NONBLOCK);
+            }
+        }
+    }
+
+    let mut client = dial_namespace(ns)?;
+    client.set_read_timeout(Some(REPLY_TIMEOUT))?;
+    let sub: g3d_wire::SubscribeReply = client
+        .request(g3d_wire::Op::Subscribe(g3d_wire::Subscribe {
+            id: session.to_owned(),
+            mode: g3d_wire::Mode::Raw,
+            role: g3d_wire::Role::Watch,
+            history_rows: Some(0),
+            flow: Some(g3d_wire::Flow::Lossy),
+            cols: None,
+            rows: None,
+            if_vacant: None,
+            transient: None,
+            lease: None,
+            viewport: None,
+            state_events: None,
+            suspended: None,
+            last_created_at: None,
+        }))
+        .context("subscribing to session activity")?;
+    let stopper = client
+        .try_clone_stream()
+        .context("cloning session activity socket")?;
+    client.set_read_timeout(None)?;
+
+    let pending = Arc::new(AtomicBool::new(false));
+    let pending_bg = Arc::clone(&pending);
+    let handle = sub.handle;
+    let thread = thread::Builder::new()
+        .name("termd-session-watch".into())
+        .spawn(move || {
+            let poke = || {
+                if !pending_bg.swap(true, Ordering::SeqCst) {
+                    let b = [1u8];
+                    // SAFETY: non-blocking 1-byte write to owned wake pipe.
+                    unsafe {
+                        let _ = libc::write(wake_wr.as_raw_fd(), b.as_ptr().cast(), 1);
+                    }
+                }
+            };
+            loop {
+                match client.read_frame() {
+                    Ok(f)
+                        if f.stream == handle
+                            && matches!(
+                                f.ty,
+                                g3d_wire::frame::ty::OUTPUT
+                                    | g3d_wire::frame::ty::REPAINT
+                                    | g3d_wire::frame::ty::EVENT
+                            ) =>
+                    {
+                        poke();
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        poke();
+                        break;
+                    }
+                }
+            }
+        })
+        .context("spawning session activity watcher")?;
+
+    Ok(SessionActivityWatch {
+        wake_rd,
+        pending,
+        stopper,
+        thread: Some(thread),
+    })
 }
