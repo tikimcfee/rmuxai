@@ -7,11 +7,14 @@ use agent_manage::{AgentRow, SessionState, View, validate_stage_text};
 use agent_wire::{
     CleanupRequest, ControlOp, FrictionResolveRequest, LogsRequest, ManageBackupRequest,
     ManagePruneRequest, ManageTrackRequest, ManageUntrackRequest, OP_CLEANUP, OP_FRICTION_RESOLVE,
-    OP_LOGS, OP_MANAGE_BACKUP, OP_MANAGE_PRUNE, OP_MANAGE_TRACK, OP_MANAGE_UNTRACK, OP_RESPOND,
-    OP_RESUME, OP_REVIVE, OP_STAGE, OP_TASKS, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS,
-    RESPONSE_DELIVER, RESPONSE_DENY, RespondRequest, ResumeRequest, ReviveRequest, STAGE_STAGE,
-    StageRequest, TaskAction, TaskBlockRequest, TaskClaimRequest, TaskDoneRequest, TaskRequest,
-    TaskState, TaskUpdateRequest, validate_host,
+    OP_LOGS, OP_MANAGE_BACKUP, OP_MANAGE_PRUNE, OP_MANAGE_TRACK, OP_MANAGE_UNTRACK,
+    OP_PRACTICE_EDIT, OP_PRACTICE_PROPOSAL_ANSWER, OP_PRACTICE_PROPOSE, OP_RESPOND, OP_RESUME,
+    OP_REVIVE, OP_STAGE, OP_TASKS, PROPOSAL_ACTION_ACCEPT, PROPOSAL_ACTION_COMMENT,
+    PROPOSAL_ACTION_DECLINE, PROPOSAL_ACTION_WITHDRAW, PracticeEditRequest,
+    PracticeProposalAnswerRequest, PracticeProposeRequest, RESPONSE_APPROVE,
+    RESPONSE_APPROVE_ALWAYS, RESPONSE_DELIVER, RESPONSE_DENY, RespondRequest, ResumeRequest,
+    ReviveRequest, STAGE_STAGE, StageRequest, TaskAction, TaskBlockRequest, TaskClaimRequest,
+    TaskDoneRequest, TaskRequest, TaskState, TaskUpdateRequest, validate_host,
 };
 
 use crate::decisions;
@@ -182,6 +185,28 @@ pub enum Action {
         id: String,
         option: Option<String>,
         text: String,
+    },
+    /// Local `practice_edit` op on the practice store host (person-only).
+    PracticeEdit {
+        path: String,
+        content: String,
+        why: String,
+        base_blob: String,
+        proposal: i64,
+    },
+    /// Local `practice_propose` op (routed to hub task DB).
+    PracticePropose {
+        path: String,
+        what: String,
+        why: String,
+        patch: String,
+        base_blob: String,
+    },
+    /// Local `practice_proposal_answer` op (`accept | decline | comment | withdraw`).
+    PracticeProposalAnswer {
+        id: i64,
+        action: String,
+        note: String,
     },
 }
 
@@ -358,6 +383,53 @@ impl Action {
                     .to_args(),
                 );
                 vec!["stage".to_string(), "--".to_string(), inner_line]
+            }
+            Action::PracticeEdit {
+                path,
+                why,
+                base_blob,
+                proposal,
+                ..
+            } => {
+                let mut args = vec![
+                    "practice".to_string(),
+                    "edit".to_string(),
+                    path.clone(),
+                    "--base".to_string(),
+                    base_blob.clone(),
+                    "--why".to_string(),
+                    why.clone(),
+                ];
+                if *proposal > 0 {
+                    args.push("--proposal".to_string());
+                    args.push(proposal.to_string());
+                }
+                args
+            }
+            Action::PracticePropose {
+                path, what, why, ..
+            } => {
+                let mut args = vec!["practice".to_string(), "propose".to_string(), path.clone()];
+                if !what.is_empty() {
+                    args.push("--what".to_string());
+                    args.push(what.clone());
+                }
+                args.push("--why".to_string());
+                args.push(why.clone());
+                args
+            }
+            Action::PracticeProposalAnswer { id, action, note } => {
+                let mut args = vec![
+                    "practice".to_string(),
+                    "proposals".to_string(),
+                    action.clone(),
+                    id.to_string(),
+                ];
+                if !note.trim().is_empty() {
+                    args.push("--note".to_string());
+                    args.push(note.clone());
+                }
+                args
             }
         }
     }
@@ -697,6 +769,118 @@ impl Action {
                             force: *force,
                             dry_run: false,
                             ..Default::default()
+                        },
+                    )?,
+                })
+            }
+            Action::PracticeEdit {
+                path,
+                content,
+                why,
+                base_blob,
+                proposal,
+            } => {
+                let path = validate_practice_rel_path(path)?;
+                let why = validate_practice_why(why)?;
+                let base_blob = base_blob.trim();
+                if base_blob.is_empty() {
+                    return Err(ActionRpcError::InvalidField(
+                        "practice edit requires non-empty base_blob".to_string(),
+                    ));
+                }
+                if *proposal < 0 {
+                    return Err(ActionRpcError::InvalidField(format!(
+                        "invalid proposal id {proposal}: expected >= 0"
+                    )));
+                }
+                Ok(ActionRpc {
+                    op: OP_PRACTICE_EDIT,
+                    target: RpcTarget::Local,
+                    payload: encode_payload(
+                        OP_PRACTICE_EDIT,
+                        &PracticeEditRequest {
+                            path: path.to_string(),
+                            content: content.clone(),
+                            why: why.to_string(),
+                            base_blob: base_blob.to_string(),
+                            proposal: *proposal,
+                        },
+                    )?,
+                })
+            }
+            Action::PracticePropose {
+                path,
+                what,
+                why,
+                patch,
+                base_blob,
+            } => {
+                let path = validate_practice_rel_path(path)?;
+                let what = what.trim();
+                if what.is_empty() {
+                    return Err(ActionRpcError::InvalidField(
+                        "practice proposal requires a non-empty summary (what)".to_string(),
+                    ));
+                }
+                if what.contains('\n') || what.contains('\r') {
+                    return Err(ActionRpcError::InvalidField(
+                        "practice proposal summary (what) must be one line".to_string(),
+                    ));
+                }
+                let why = why.trim();
+                if why.is_empty() {
+                    return Err(ActionRpcError::InvalidField(
+                        "practice proposal requires a non-empty why".to_string(),
+                    ));
+                }
+                Ok(ActionRpc {
+                    op: OP_PRACTICE_PROPOSE,
+                    target: RpcTarget::Local,
+                    payload: encode_payload(
+                        OP_PRACTICE_PROPOSE,
+                        &PracticeProposeRequest {
+                            path: path.to_string(),
+                            what: what.to_string(),
+                            why: why.to_string(),
+                            patch: patch.clone(),
+                            base_blob: base_blob.trim().to_string(),
+                        },
+                    )?,
+                })
+            }
+            Action::PracticeProposalAnswer { id, action, note } => {
+                if *id < 1 {
+                    return Err(ActionRpcError::InvalidField(format!(
+                        "invalid practice proposal id {id}: expected >= 1"
+                    )));
+                }
+                let action = action.trim();
+                if !matches!(
+                    action,
+                    PROPOSAL_ACTION_ACCEPT
+                        | PROPOSAL_ACTION_DECLINE
+                        | PROPOSAL_ACTION_COMMENT
+                        | PROPOSAL_ACTION_WITHDRAW
+                ) {
+                    return Err(ActionRpcError::InvalidField(format!(
+                        "invalid practice proposal action {action:?}: expected accept, decline, comment, or withdraw"
+                    )));
+                }
+                let note = note.trim();
+                if action == PROPOSAL_ACTION_COMMENT && note.is_empty() {
+                    return Err(ActionRpcError::InvalidField(
+                        "practice proposal comment requires a non-empty note".to_string(),
+                    ));
+                }
+                Ok(ActionRpc {
+                    op: OP_PRACTICE_PROPOSAL_ANSWER,
+                    target: RpcTarget::Local,
+                    payload: encode_payload(
+                        OP_PRACTICE_PROPOSAL_ANSWER,
+                        &PracticeProposalAnswerRequest {
+                            id: *id,
+                            action: action.to_string(),
+                            note: note.to_string(),
                         },
                     )?,
                 })
@@ -1239,6 +1423,127 @@ pub fn prune_confirm(view: &View, days: u32, dry_run_output: &str) -> Confirm {
         yes: "Prune".to_string(),
         command: prune(days),
     }
+}
+
+// --- practice ------------------------------------------------------------------------
+
+fn validate_practice_rel_path(raw: &str) -> Result<&str, ActionRpcError> {
+    let p = raw.trim();
+    if p.is_empty()
+        || p.starts_with('/')
+        || p.starts_with('~')
+        || p.contains('\\')
+        || p.contains('\0')
+        || p.split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(ActionRpcError::InvalidField(format!(
+            "invalid practice store path {raw:?}: expected a clean relative path inside the store"
+        )));
+    }
+    Ok(p)
+}
+
+fn validate_practice_why(raw: &str) -> Result<&str, ActionRpcError> {
+    let why = raw.trim();
+    if why.is_empty() {
+        return Err(ActionRpcError::InvalidField(
+            "practice edit requires a non-empty one-line why".to_string(),
+        ));
+    }
+    if why.contains('\n') || why.contains('\r') {
+        return Err(ActionRpcError::InvalidField(
+            "practice edit why must be a single line".to_string(),
+        ));
+    }
+    Ok(why)
+}
+
+/// Builds a typed `practice_edit` action (`OP_PRACTICE_EDIT`), validating the
+/// path, one-line why, and non-empty `base_blob`.
+pub fn practice_edit(
+    path: &str,
+    content: &str,
+    why: &str,
+    base_blob: &str,
+    proposal: i64,
+) -> Offer {
+    let path = match validate_practice_rel_path(path) {
+        Ok(p) => p,
+        Err(e) => return Offer::Off(e.to_string()),
+    };
+    let why = match validate_practice_why(why) {
+        Ok(w) => w,
+        Err(e) => return Offer::Off(e.to_string()),
+    };
+    let base_blob = base_blob.trim();
+    if base_blob.is_empty() {
+        return Offer::Off("edit requires the file's base blob sha".to_string());
+    }
+    if proposal < 0 {
+        return Offer::Off(format!("invalid proposal id {proposal}"));
+    }
+    Offer::Ready(Command::from_action(Action::PracticeEdit {
+        path: path.to_string(),
+        content: content.to_string(),
+        why: why.to_string(),
+        base_blob: base_blob.to_string(),
+        proposal,
+    }))
+}
+
+/// Builds a typed `practice_propose` action (`OP_PRACTICE_PROPOSE`).
+pub fn practice_propose(path: &str, what: &str, why: &str, patch: &str, base_blob: &str) -> Offer {
+    let path = match validate_practice_rel_path(path) {
+        Ok(p) => p,
+        Err(e) => return Offer::Off(e.to_string()),
+    };
+    let what = what.trim();
+    if what.is_empty() {
+        return Offer::Off("write a one-line summary of the proposal".to_string());
+    }
+    if what.contains('\n') || what.contains('\r') {
+        return Offer::Off("proposal summary must be a single line".to_string());
+    }
+    let why = why.trim();
+    if why.is_empty() {
+        return Offer::Off("write why this change is proposed".to_string());
+    }
+    Offer::Ready(Command::from_action(Action::PracticePropose {
+        path: path.to_string(),
+        what: what.to_string(),
+        why: why.to_string(),
+        patch: patch.to_string(),
+        base_blob: base_blob.trim().to_string(),
+    }))
+}
+
+/// Builds a typed `practice_proposal_answer` action (`OP_PRACTICE_PROPOSAL_ANSWER`).
+pub fn practice_proposal_answer(id: i64, action: &str, note: &str) -> Offer {
+    if id < 1 {
+        return Offer::Off(format!("invalid proposal id {id}"));
+    }
+    let action = action.trim();
+    if !matches!(
+        action,
+        PROPOSAL_ACTION_ACCEPT
+            | PROPOSAL_ACTION_DECLINE
+            | PROPOSAL_ACTION_COMMENT
+            | PROPOSAL_ACTION_WITHDRAW
+    ) {
+        return Offer::Off(format!(
+            "invalid proposal action {action:?}: expected accept, decline, comment, or withdraw"
+        ));
+    }
+    let note = note.trim();
+    if action == PROPOSAL_ACTION_COMMENT && note.is_empty() {
+        return Offer::Off("write a comment".to_string());
+    }
+    Offer::Ready(Command::from_action(Action::PracticeProposalAnswer {
+        id,
+        action: action.to_string(),
+        note: note.to_string(),
+    }))
 }
 
 // --- tasks & decisions ---------------------------------------------------------------
@@ -2898,6 +3203,70 @@ mod tests {
                             dry_run: *dry_run,
                             logs: false,
                             no_backup: false,
+                        }
+                    );
+                }
+                Action::PracticeEdit {
+                    path,
+                    content,
+                    why,
+                    base_blob,
+                    proposal,
+                } => {
+                    let rpc = action.to_rpc().unwrap();
+                    assert_eq!(rpc.op, OP_PRACTICE_EDIT);
+                    assert_eq!(rpc.target, RpcTarget::Local);
+                    let decoded: PracticeEditRequest = serde_json::from_value(rpc.payload).unwrap();
+                    assert_eq!(
+                        decoded,
+                        PracticeEditRequest {
+                            path: path.clone(),
+                            content: content.clone(),
+                            why: why.clone(),
+                            base_blob: base_blob.clone(),
+                            proposal: *proposal,
+                        }
+                    );
+                }
+                Action::PracticePropose {
+                    path,
+                    what,
+                    why,
+                    patch,
+                    base_blob,
+                } => {
+                    let rpc = action.to_rpc().unwrap();
+                    assert_eq!(rpc.op, OP_PRACTICE_PROPOSE);
+                    assert_eq!(rpc.target, RpcTarget::Local);
+                    let decoded: PracticeProposeRequest =
+                        serde_json::from_value(rpc.payload).unwrap();
+                    assert_eq!(
+                        decoded,
+                        PracticeProposeRequest {
+                            path: path.clone(),
+                            what: what.clone(),
+                            why: why.clone(),
+                            patch: patch.clone(),
+                            base_blob: base_blob.clone(),
+                        }
+                    );
+                }
+                Action::PracticeProposalAnswer {
+                    id,
+                    action: ans_action,
+                    note,
+                } => {
+                    let rpc = action.to_rpc().unwrap();
+                    assert_eq!(rpc.op, OP_PRACTICE_PROPOSAL_ANSWER);
+                    assert_eq!(rpc.target, RpcTarget::Local);
+                    let decoded: PracticeProposalAnswerRequest =
+                        serde_json::from_value(rpc.payload).unwrap();
+                    assert_eq!(
+                        decoded,
+                        PracticeProposalAnswerRequest {
+                            id: *id,
+                            action: ans_action.clone(),
+                            note: note.clone(),
                         }
                     );
                 }

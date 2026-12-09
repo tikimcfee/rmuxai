@@ -480,6 +480,8 @@ fn task_reply_kind(reply: &TaskReply) -> &'static str {
         TaskReply::DecisionAnswered(_) => "decision_answered",
         TaskReply::DecisionRecorded(_) => "decision_recorded",
         TaskReply::DecisionNote(_) => "decision_note",
+        TaskReply::PracticeProposal(_) => "practice_proposal",
+        TaskReply::PracticeProposals(_) => "practice_proposals",
     }
 }
 

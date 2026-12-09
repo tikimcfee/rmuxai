@@ -791,6 +791,12 @@ impl AgentService {
             TaskAction::DecideNote(dn) => self.decide_note(caller, dn),
             TaskAction::DecideList(dl) => self.decide_list(dl),
             TaskAction::DecideShow { id } => self.decide_show(&id),
+            TaskAction::PracticeProposalCreate(_)
+            | TaskAction::PracticeProposalList { .. }
+            | TaskAction::PracticeProposalShow { .. }
+            | TaskAction::PracticeProposalAnswer { .. } => {
+                bail!("practice proposals store handler not yet implemented")
+            }
         }
     }
 

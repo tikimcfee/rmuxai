@@ -218,6 +218,7 @@ impl CanonicalHost {
             practice_ver: self.practice_ver,
             practice_applied_ver: self.practice_applied_ver,
             practice_drift: self.practice_drift,
+            practice: None,
         }
     }
 }
@@ -743,6 +744,7 @@ fn collect_friction_rows(store: &Store) -> Result<Vec<FrictionRow>> {
             votes: f.votes,
             links: links.remove(&f.id).unwrap_or_default(),
             resolution: f.resolution,
+            practice_path: String::new(),
         })
         .collect())
 }

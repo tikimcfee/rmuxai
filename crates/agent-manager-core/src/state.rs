@@ -318,11 +318,17 @@ fn merge_host_slices(
             Slice::History => slot.history = hv.history.clone(),
             Slice::Data => slot.data = hv.data.clone(),
             Slice::Usage => slot.llm_usage = hv.llm_usage.clone(),
+            Slice::Practice => slot.practice = hv.practice.clone(),
             Slice::Tasks | Slice::Decisions => {}
         }
     }
     slot.reachable = hv.reachable;
     slot.error = hv.error;
+    if hv.reachable {
+        slot.practice_ver = hv.practice_ver;
+        slot.practice_applied_ver = hv.practice_applied_ver;
+        slot.practice_drift = hv.practice_drift;
+    }
     if !hv.build.is_empty() {
         slot.build = hv.build;
     }
@@ -333,7 +339,9 @@ fn merge_host_slices(
         slot.bus_instance = hv.bus_instance;
         slot.host_ver = hv.host_ver;
     }
-    slot.slices = if merged.len() == Slice::HOST_ALL.len() {
+    slot.slices = if merged.len() == Slice::HOST_ALL.len()
+        && Slice::HOST_ALL.iter().all(|s| merged.contains(s))
+    {
         Vec::new()
     } else {
         merged.into_iter().collect()
@@ -1987,7 +1995,10 @@ impl Model {
                             Slice::Agents | Slice::Sessions | Slice::Data | Slice::Usage
                         )
                     }) {
-                        let wanted = host_slices(&self.wanted_slices_vec());
+                        let wanted: Vec<Slice> = host_slices(&self.wanted_slices_vec())
+                            .into_iter()
+                            .filter(|s| *s != Slice::Practice)
+                            .collect();
                         return self.read_host(&e.host, &wanted);
                     }
                     return Effect::None;
@@ -2153,7 +2164,47 @@ impl Model {
                     self.read_host_versioned(host, &[Slice::Sessions], bus_instance, host_ver)
                 }
                 "friction" => {
-                    self.read_host_versioned(host, &[Slice::Friction], bus_instance, host_ver)
+                    if self.wanted_slices.contains(&Slice::Practice) {
+                        let store_host = self
+                            .view
+                            .hosts
+                            .iter()
+                            .find(|h| h.practice.is_some())
+                            .map(|h| h.host.clone());
+                        if let Some(sh) = store_host
+                            && sh != *host
+                        {
+                            let mut reads = Vec::new();
+                            if let Effect::ReadHosts(r) = self.read_host_versioned(
+                                host,
+                                &[Slice::Friction],
+                                bus_instance,
+                                host_ver,
+                            ) {
+                                reads.extend(r);
+                            }
+                            if let Effect::ReadHosts(r) = self.read_host(&sh, &[Slice::Practice]) {
+                                reads.extend(r);
+                            }
+                            if reads.is_empty() {
+                                Effect::None
+                            } else {
+                                Effect::ReadHosts(reads)
+                            }
+                        } else {
+                            self.read_host_versioned(
+                                host,
+                                &[Slice::Friction, Slice::Practice],
+                                bus_instance,
+                                host_ver,
+                            )
+                        }
+                    } else {
+                        self.read_host_versioned(host, &[Slice::Friction], bus_instance, host_ver)
+                    }
+                }
+                "practice" => {
+                    self.read_host_versioned(host, &[Slice::Practice], bus_instance, host_ver)
                 }
                 "history" => self.read_host(host, &[Slice::History]),
                 // llm-exp's usage widget rewrote that host's snapshot (`agent bus announce

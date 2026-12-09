@@ -9,6 +9,7 @@ pub mod control;
 pub mod events;
 pub mod fleet;
 pub mod local_ops;
+pub mod practice_view;
 pub mod rpc;
 mod serde_helpers;
 pub mod tasks;
@@ -30,9 +31,9 @@ pub use actions::{
     StagedTerminalInfo,
 };
 pub use control::{
-    CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_CLOSE_TOO_MANY_CONNECTIONS, CONTROL_EV_BUS,
-    CONTROL_EV_CLOSING, ControlClosingEvent, ControlEvent, ControlHelloData, ControlHostResult,
-    ControlOp, ControlRequest, ControlResponse,
+    CAP_PRACTICE, CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_CLOSE_TOO_MANY_CONNECTIONS,
+    CONTROL_EV_BUS, CONTROL_EV_CLOSING, ControlClosingEvent, ControlEvent, ControlHelloData,
+    ControlHostResult, ControlOp, ControlRequest, ControlResponse,
 };
 pub use events::{
     AGENT_CHANGE_REASON_CLEANUP, AGENT_CHANGE_REASON_FAILED_SPAWN, AGENT_CHANGE_REASON_REPLACED,
@@ -61,6 +62,17 @@ pub use local_ops::{
     ManageBackupRequest, ManageBackupResponse, ManagePruneRequest, ManagePruneResponse,
     ManageTrackRequest, ManageTrackResponse, ManageUntrackRequest, ManageUntrackResponse,
     OP_FRICTION_RESOLVE, OP_MANAGE_BACKUP, OP_MANAGE_PRUNE, OP_MANAGE_TRACK, OP_MANAGE_UNTRACK,
+    OP_PRACTICE_EDIT, OP_PRACTICE_PROPOSAL_ANSWER, OP_PRACTICE_PROPOSE,
+};
+pub use practice_view::{
+    ChangelogEntry, FrictionCite, PROPOSAL_ACTION_ACCEPT, PROPOSAL_ACTION_COMMENT,
+    PROPOSAL_ACTION_DECLINE, PROPOSAL_ACTION_WITHDRAW, PROPOSAL_NOTE_ACCEPT, PROPOSAL_NOTE_COMMENT,
+    PROPOSAL_NOTE_DECLINE, PROPOSAL_NOTE_WITHDRAW, PROPOSAL_STATUS_ACCEPTED,
+    PROPOSAL_STATUS_DECLINED, PROPOSAL_STATUS_OPEN, PROPOSAL_STATUS_WITHDRAWN, PracticeBaseline,
+    PracticeEditRequest, PracticeEditResponse, PracticeItem, PracticeProposal,
+    PracticeProposalAnswerRequest, PracticeProposalAnswerResponse, PracticeProposalsReply,
+    PracticeProposeRequest, PracticeProposeResponse, PracticeRubbing, PracticeView, ProposalNote,
+    RenderedSet, StoreCommit,
 };
 pub use rpc::RPCResponse;
 pub use tasks::{

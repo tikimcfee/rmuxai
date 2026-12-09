@@ -458,6 +458,7 @@ fn friction(now: DateTime<Utc>) -> Vec<FrictionRow> {
         votes,
         links: Vec::new(),
         resolution: String::new(),
+        practice_path: String::new(),
     };
     let mut out = vec![
         FrictionRow {

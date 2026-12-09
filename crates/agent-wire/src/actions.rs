@@ -459,6 +459,13 @@ pub struct FrictionEntry {
     /// When it was filed; zero from older hosts.
     #[serde(default, skip_serializing_if = "Time::is_zero")]
     pub created_at: Time,
+    /// Optional store-relative practice file cited by this friction entry.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub practice_path: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

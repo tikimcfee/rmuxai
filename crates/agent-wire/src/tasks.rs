@@ -12,6 +12,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::practice_view::{PracticeProposal, PracticeProposalsReply, PracticeProposeRequest};
 use crate::serde_helpers::{
     default_task_priority, default_task_version, is_false, is_zero_i64, null_default,
 };
@@ -1961,6 +1962,41 @@ pub enum TaskAction {
         #[serde(default, deserialize_with = "null_default")]
         id: String,
     },
+    /// Create a practice change proposal in the hub task DB.
+    PracticeProposalCreate(PracticeProposeRequest),
+    /// List practice change proposals (open plus up to `limit_closed` newest closed).
+    PracticeProposalList {
+        #[serde(default, skip_serializing_if = "is_false")]
+        include_closed: bool,
+        #[serde(default)]
+        limit_closed: usize,
+    },
+    /// Fetch one practice change proposal by ID.
+    PracticeProposalShow {
+        #[serde(default)]
+        id: i64,
+    },
+    /// Answer (decline / comment / withdraw, or local-store-host accept with `commit`)
+    /// a practice change proposal.
+    PracticeProposalAnswer {
+        #[serde(default)]
+        id: i64,
+        #[serde(default, deserialize_with = "null_default")]
+        answer_action: String,
+        #[serde(
+            default,
+            deserialize_with = "null_default",
+            skip_serializing_if = "String::is_empty"
+        )]
+        note: String,
+        /// Populated only by the local practice store host after committing an edit.
+        #[serde(
+            default,
+            deserialize_with = "null_default",
+            skip_serializing_if = "String::is_empty"
+        )]
+        commit: String,
+    },
 }
 
 impl TaskAction {
@@ -1979,6 +2015,8 @@ impl TaskAction {
                 | Self::ConfigCheckScript { .. }
                 | Self::DecideList(_)
                 | Self::DecideShow { .. }
+                | Self::PracticeProposalList { .. }
+                | Self::PracticeProposalShow { .. }
         )
     }
 }
@@ -2339,4 +2377,6 @@ pub enum TaskReply {
     DecisionAnswered(DecisionAnswerReply),
     DecisionRecorded(DecisionRecordReply),
     DecisionNote(DecisionNote),
+    PracticeProposal(Box<PracticeProposal>),
+    PracticeProposals(PracticeProposalsReply),
 }

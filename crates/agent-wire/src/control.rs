@@ -170,6 +170,10 @@ pub struct ControlHostResult {
 /// Event marker for pushed [`ControlEvent`] frames on `control.sock`.
 pub const CONTROL_EV_BUS: &str = "bus";
 
+/// Capability advertised in [`ControlHelloData::capabilities`] when this host
+/// supports `Slice::Practice` reads and the local practice write ops.
+pub const CAP_PRACTICE: &str = "practice";
+
 /// Event marker for a terminal [`ControlClosingEvent`] frame pushed right
 /// before `control.sock` closes a connection.
 pub const CONTROL_EV_CLOSING: &str = "closing";

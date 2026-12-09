@@ -13,13 +13,15 @@ pub use agent_base::util::{
     is_disallowed_identity_char, sanitize_terminal, strip_terminal_escapes,
 };
 pub use agent_wire::{
-    AgentRow, Backup, DEFAULT_HISTORY, DEFAULT_STALE_DAYS, DEFAULT_VIEW_SESSIONS,
+    AgentRow, Backup, ChangelogEntry, DEFAULT_HISTORY, DEFAULT_STALE_DAYS, DEFAULT_VIEW_SESSIONS,
     DEFAULT_VIEW_USAGE_BUDGET_MS, DEPARTED_LIMIT, DataReport, DecisionDetail, DecisionNoteRow,
-    DecisionOptionRow, DecisionRow, Footprint, FrictionRow, HistoryRow, HostView, LlmUsage,
-    MESSAGE_LINES_KEPT, ManageRequest as Request, ManageView as View, ManageViewRequest,
-    MessageLine, OP_VIEW, SessionRow, SessionState, Slice, TaskArtifactRow, TaskDepRow, TaskDetail,
-    TaskInstallRow, TaskNoteRow, TaskRefRow, TaskRegisteredCheckRow, TaskRow, Time, Tokens, Usage,
-    canonical_slices, host_slices, is_all_host_slices, is_all_slices, parse_slices,
+    DecisionOptionRow, DecisionRow, Footprint, FrictionCite, FrictionRow, HistoryRow, HostView,
+    LlmUsage, MESSAGE_LINES_KEPT, ManageRequest as Request, ManageView as View, ManageViewRequest,
+    MessageLine, OP_VIEW, PracticeBaseline, PracticeItem, PracticeProposal, PracticeRubbing,
+    PracticeView, ProposalNote, RenderedSet, SessionRow, SessionState, Slice, StoreCommit,
+    TaskArtifactRow, TaskDepRow, TaskDetail, TaskInstallRow, TaskNoteRow, TaskRefRow,
+    TaskRegisteredCheckRow, TaskRow, Time, Tokens, Usage, canonical_slices, host_slices,
+    is_all_host_slices, is_all_slices, parse_slices,
 };
 
 pub mod llm_usage;

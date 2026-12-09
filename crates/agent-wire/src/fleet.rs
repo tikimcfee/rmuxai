@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::events::{ClientFocus, FocusEvent, MessageLine};
+use crate::practice_view::PracticeView;
 use crate::serde_helpers::{
     default_task_priority, default_task_version, default_true, is_false, is_true, is_zero_i64,
     is_zero_u64, null_default,
@@ -68,11 +69,14 @@ pub enum Slice {
     History,
     Data,
     Usage,
+    Practice,
     Tasks,
     Decisions,
 }
 
 impl Slice {
+    /// All default slices (`HOST_ALL` + `FLEET_ALL`), excluding opt-in
+    /// [`Slice::Practice`].
     pub const ALL: [Slice; 8] = [
         Slice::Agents,
         Slice::Sessions,
@@ -84,7 +88,8 @@ impl Slice {
         Slice::Decisions,
     ];
 
-    /// Slices that belong to each host's [`HostView`] (`OP_MANAGE`).
+    /// Default host slices included when `only` is empty (`OP_MANAGE`).
+    /// [`Slice::Practice`] is intentionally opt-in (requested explicitly via `only`).
     pub const HOST_ALL: [Slice; 6] = [
         Slice::Agents,
         Slice::Sessions,
@@ -113,6 +118,7 @@ impl Slice {
             Slice::History => "history",
             Slice::Data => "data",
             Slice::Usage => "usage",
+            Slice::Practice => "practice",
             Slice::Tasks => "tasks",
             Slice::Decisions => "decisions",
         }
@@ -126,6 +132,7 @@ impl Slice {
             "history" => Slice::History,
             "data" => Slice::Data,
             "usage" => Slice::Usage,
+            "practice" => Slice::Practice,
             "tasks" => Slice::Tasks,
             "decisions" => Slice::Decisions,
             _ => return None,
@@ -141,14 +148,23 @@ pub fn canonical_slices(slices: impl IntoIterator<Item = Slice>) -> Vec<Slice> {
     out
 }
 
-/// Whether `slices` covers every slice (empty means all slices).
+/// Whether `slices` covers every default slice (empty means all default slices).
+/// Returns `false` when opt-in [`Slice::Practice`] is present so callers do not
+/// collapse an explicit practice request to `only: []`.
 pub fn is_all_slices(slices: &[Slice]) -> bool {
-    slices.is_empty() || Slice::ALL.iter().all(|s| slices.contains(s))
+    slices.is_empty()
+        || (Slice::HOST_ALL.iter().all(|s| slices.contains(s))
+            && Slice::FLEET_ALL.iter().all(|s| slices.contains(s))
+            && !slices.contains(&Slice::Practice))
 }
 
-/// Whether `slices` covers every host-level slice (`Slice::HOST_ALL`, or empty).
+/// Whether `slices` covers every default host-level slice (`Slice::HOST_ALL`, or empty).
+/// Returns `false` when opt-in [`Slice::Practice`] is present so explicit
+/// practice requests never collapse to `only: []`.
 pub fn is_all_host_slices(slices: &[Slice]) -> bool {
-    slices.is_empty() || Slice::HOST_ALL.iter().all(|s| slices.contains(s))
+    slices.is_empty()
+        || (Slice::HOST_ALL.iter().all(|s| slices.contains(s))
+            && !slices.contains(&Slice::Practice))
 }
 
 /// Filters `slices` down to host-level slices in canonical order.
@@ -1068,7 +1084,11 @@ pub struct ManageRequest {
 impl ManageRequest {
     /// Whether this request asks for `slice`.
     pub fn wants(&self, slice: Slice) -> bool {
-        self.only.is_empty() || self.only.contains(&slice)
+        if slice == Slice::Practice {
+            self.only.contains(&Slice::Practice)
+        } else {
+            self.only.is_empty() || self.only.contains(&slice)
+        }
     }
 }
 
@@ -1233,6 +1253,10 @@ pub struct HostView {
     /// True when `practice_ver > 0` and `practice_applied_ver != practice_ver`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub practice_drift: bool,
+    /// Practice store view (`Slice::Practice`), filled only by the store host
+    /// and only when `only` explicitly asks for `practice`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub practice: Option<PracticeView>,
 }
 
 impl HostView {
@@ -1246,9 +1270,13 @@ impl HostView {
         self.agents.iter().filter(|a| !a.live)
     }
 
-    /// Whether this host view includes `slice` (empty [`Self::slices`] means a full view).
+    /// Whether this host view includes `slice` (empty [`Self::slices`] means a full default view).
     pub fn has_slice(&self, slice: Slice) -> bool {
-        self.slices.is_empty() || self.slices.contains(&slice)
+        if slice == Slice::Practice {
+            self.slices.contains(&Slice::Practice)
+        } else {
+            self.slices.is_empty() || self.slices.contains(&slice)
+        }
     }
 
     /// Drops every host slice not listed in `only` and records the kept host
@@ -1281,6 +1309,9 @@ impl HostView {
         }
         if !kept.contains(&Slice::Usage) {
             self.llm_usage = None;
+        }
+        if !kept.contains(&Slice::Practice) {
+            self.practice = None;
         }
         self.slices = if is_all_host_slices(&kept) && !kept.is_empty() {
             Vec::new()
@@ -1564,6 +1595,13 @@ pub struct FrictionRow {
     pub links: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub resolution: String,
+    /// Optional store-relative practice file cited by this friction entry.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub practice_path: String,
 }
 
 /// One run of the `agent` command.

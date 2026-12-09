@@ -31,6 +31,17 @@ pub const OP_MANAGE_UNTRACK: &str = "manage_untrack";
 /// linked peer entries unless `only` is true).
 pub const OP_FRICTION_RESOLVE: &str = "friction_resolve";
 
+/// Local-only `control.sock` op: validate, commit an inline practice file edit
+/// plus CHANGELOG stub on the practice store host (person-only).
+pub const OP_PRACTICE_EDIT: &str = "practice_edit";
+
+/// Local `control.sock` op: record a practice change proposal in the hub task DB.
+pub const OP_PRACTICE_PROPOSE: &str = "practice_propose";
+
+/// Local `control.sock` op: accept (with patch on store host, person-only),
+/// decline, comment on, or withdraw a practice proposal.
+pub const OP_PRACTICE_PROPOSAL_ANSWER: &str = "practice_proposal_answer";
+
 /// Request payload for local-only `control.sock` op [`OP_MANAGE_BACKUP`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManageBackupRequest {
