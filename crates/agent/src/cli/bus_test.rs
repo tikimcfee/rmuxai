@@ -356,6 +356,77 @@ fn bus_run_command_line() {
     );
 }
 
+#[test]
+fn bus_start_and_run_reject_overlong_socket_dir_up_front() {
+    let base = tempfile::Builder::new()
+        .prefix("bus-sunlen-")
+        .tempdir()
+        .unwrap();
+    let long_data_dir = base
+        .path()
+        .join("d".repeat(agent_bus::max_socket_path_len()));
+    let cfg = agent_base::config::Config {
+        host: "local".into(),
+        database_path: long_data_dir
+            .join("rmuxai.db")
+            .to_string_lossy()
+            .into_owned(),
+        agent_binary: "/opt/my agent/agent".into(),
+        ..Default::default()
+    };
+    let ctx = Ctx::new(Box::new(std::io::sink()), Box::new(std::io::sink()));
+    ctx.set_cfg(cfg.clone());
+    let s = BusSettings {
+        listen: String::new(),
+        remote_ops: vec!["list".into()],
+        task_store: None,
+        non_agent_namespaces: None,
+    };
+
+    // `bus_run_command` (used by `bus start`, `bus restart`, `bus rename`) fails
+    // immediately before launching a session or systemd unit.
+    let err = bus_run_command(&ctx, "local", &s).expect_err("overlong bus_dir must fail");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("bus.sock")
+            && msg.contains("Unix socket limit")
+            && msg.contains("108 on Linux")
+            && msg.contains("104 on macOS"),
+        "bus_run_command err = {msg}"
+    );
+
+    // `serve_bus` (`agent bus run`) also fails up front before starting agent-busd.
+    let stop = BusStop::new().unwrap();
+    let run_args = BusRunArgs {
+        listen: String::new(),
+        remote_ops: vec!["list".into()],
+        saved: false,
+        task_store: String::new(),
+        non_agent_namespaces: String::new(),
+        args: Vec::new(),
+    };
+    let err = serve_bus(&ctx, &run_args, None, &stop).expect_err("overlong serve_bus must fail");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("bus.sock") && msg.contains("Unix socket limit"),
+        "serve_bus err = {msg}"
+    );
+
+    // `agent_bus::start_daemon` fails up front before searching for or spawning agent-busd.
+    let err = agent_bus::start_daemon(agent_bus::DaemonConfig {
+        dir: std::path::PathBuf::from(cfg.bus_dir()),
+        host: "local".into(),
+        ..Default::default()
+    })
+    .err()
+    .expect("overlong start_daemon must fail");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("bus.sock") && msg.contains("Unix socket limit"),
+        "start_daemon err = {msg}"
+    );
+}
+
 /// Short timing for wait_for_bus's own tests.
 fn quick_timing() -> BusWaitTiming {
     BusWaitTiming {

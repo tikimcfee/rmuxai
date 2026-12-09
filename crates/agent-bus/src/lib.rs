@@ -74,3 +74,7 @@ pub use tasks_client::task_store_hosts;
 pub use version::{
     BumpHook, FunnelStatus, HostVersionFunnel, HostVersionState, VersionBump, own_host_version_keys,
 };
+pub use zconfig::{
+    BUS_SOCKET_FILE, check_bus_socket_path_len, check_socket_path_len, max_socket_path_len,
+    sun_path_size,
+};
