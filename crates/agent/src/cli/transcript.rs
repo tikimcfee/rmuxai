@@ -3213,6 +3213,24 @@ fn find_own_store_owner(
                 .cloned()
                 .collect();
             if stubs.is_empty() {
+                // Missing parent/continuation transcript on disk: attribute if
+                // a live own-store agent claims `cur_id`, block if another store
+                // claims it, otherwise keep `cur_id` in `target_ids` so a forward
+                // `continued_in` walk from an own-store root can still match a
+                // subagent whose parent transcript was deleted.
+                if let Some((_, _, owner)) = own_index
+                    .owned_session_ids
+                    .iter()
+                    .find(|(h, sid, _)| h == &session.harness && sid == &cur_id)
+                {
+                    return Some(owner.clone());
+                }
+                if !own_index
+                    .other_store_session_ids
+                    .contains(&(session.harness.clone(), cur_id.clone()))
+                {
+                    target_ids.insert(cur_id);
+                }
                 continue;
             }
             let mut crosses_other_store = false;

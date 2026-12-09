@@ -1389,6 +1389,9 @@ impl AgentService {
         message: &str,
         opts: SendOptions,
     ) -> Result<SendResult> {
+        if let Some(err) = ctx.err() {
+            return Err(err.into());
+        }
         let agent = self.get_agent(name)?;
         let urgency = opts.effective_urgency();
         if urgency == agent_store::URGENCY_INTERRUPT {
@@ -1585,6 +1588,9 @@ impl AgentService {
         dialogs: bool,
         client: &str,
     ) -> Result<String> {
+        if let Some(err) = ctx.err() {
+            return Err(err.into());
+        }
         let agent = self.get_agent(name)?;
 
         // Check session exists

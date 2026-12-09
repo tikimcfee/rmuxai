@@ -452,3 +452,41 @@ fn test_submit_starting_clis_dialog_stops_the_send() {
         "typed into the dialog: box {boxed:?}, unread {unread:?}"
     );
 }
+
+#[test]
+fn test_send_checks_canceled_context_before_typing() {
+    let term = ClaudeTerminal::new(|_| {});
+    let ce = setup_claude_terminal(&term, SUBMIT_TEST_WAIT);
+    let (ctx, cancel) = agent_bus::Context::with_cancel(&bg());
+    cancel.cancel();
+
+    let err = ce
+        .svc
+        .send(
+            &ctx,
+            "worker",
+            "[from lead@hub] handoff prompt",
+            SendOptions::default(),
+        )
+        .unwrap_err();
+    assert!(
+        agent_bus::is_canceled(&err),
+        "expected canceled error from send, got: {err:#}"
+    );
+
+    let err_unchecked = ce
+        .svc
+        .send_unchecked(&ctx, "worker", "[from lead@hub] unchecked prompt")
+        .unwrap_err();
+    assert!(
+        agent_bus::is_canceled(&err_unchecked),
+        "expected canceled error from send_unchecked, got: {err_unchecked:#}"
+    );
+
+    let (enters, submitted, boxed) = term.state();
+    let unread = term.mu.lock().unwrap().unread.clone();
+    assert!(
+        enters == 0 && submitted.is_empty() && boxed.is_empty() && unread.is_empty(),
+        "canceled send must not type anything: enters={enters}, submitted={submitted:?}, box={boxed:?}, unread={unread:?}"
+    );
+}

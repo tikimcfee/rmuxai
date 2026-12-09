@@ -7063,3 +7063,84 @@ fn test_continued_in_cache_evicts_oldest_half_and_keeps_recently_used() {
     assert!(!map.contains_key("k2"), "oldest k2 must be evicted");
     assert!(!map.contains_key("k3"), "second-oldest k3 must be evicted");
 }
+
+#[test]
+fn test_find_own_store_owner_subagent_with_missing_parent_via_continued_in() {
+    let (env, root, claude_dir, _agy_dir, _kimi_dir) = env_with_session_dirs();
+    let proj_dir = claude_dir.join("-home-user-missing-parent");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+
+    // Own-store agent `worker` owns `mp1` (`mp1.continued_in == "mp2"`).
+    // `mp2.jsonl` does NOT exist on disk (deleted/missing parent transcript),
+    // while `mp2/subagents/agent-sub-mp2.jsonl` DOES exist.
+    let mp1 = proj_dir.join("mp1.jsonl");
+    write_test_file(
+        mp1.to_str().unwrap(),
+        "{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"mp1\",\"cwd\":\"/home/user/missing-parent\",\"timestamp\":\"2026-08-01T12:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"mp1\"}}\n\
+         {\"type\":\"continued-in\",\"continuedInSessionId\":\"mp2\",\"sessionId\":\"mp1\",\"timestamp\":\"2026-08-01T12:00:05Z\"}\n",
+    );
+    let sub_dir = proj_dir.join("mp2").join("subagents");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    write_test_file(
+        sub_dir.join("agent-sub-mp2.jsonl").to_str().unwrap(),
+        "{\"type\":\"user\",\"uuid\":\"su2\",\"sessionId\":\"mp2\",\"cwd\":\"/home/user/missing-parent\",\"timestamp\":\"2026-08-01T12:01:00Z\",\"message\":{\"role\":\"user\",\"content\":\"sub work\"}}\n",
+    );
+    write_test_file(
+        sub_dir.join("agent-sub-mp2.meta.json").to_str().unwrap(),
+        r#"{"agentType":"Explore","description":"Orphan sub","toolUseId":"toolu_mp2","finished":true}"#,
+    );
+
+    let own_agents = vec![agent_discovery::Agent {
+        name: "worker".into(),
+        store: env.ctx.data_dir(),
+        backend: "claude".into(),
+        live: true,
+        transcript: mp1.to_string_lossy().into_owned(),
+        ..Default::default()
+    }];
+    let own_index = OwnStoreIndex::build(&env.ctx.data_dir(), &own_agents);
+    let dirs = session_dirs(&env.ctx);
+    let mut idx = discovery::new_index(&dirs, &own_agents);
+    assert!(
+        idx.get_by_id("claude", "mp2").is_none(),
+        "test precondition: parent mp2 must be missing from index"
+    );
+    let sub_stub = idx.get_by_id("claude", "agent-sub-mp2").cloned().unwrap();
+    assert_eq!(
+        find_own_store_owner(&env.ctx, &own_index, &mut idx, &sub_stub, None).as_deref(),
+        Some("worker"),
+        "subagent with missing parent reached via own continued_in must attribute to worker (unhinted)"
+    );
+    assert_eq!(
+        find_own_store_owner(&env.ctx, &own_index, &mut idx, &sub_stub, Some("worker")).as_deref(),
+        Some("worker"),
+        "subagent with missing parent reached via own continued_in must attribute to worker (hinted)"
+    );
+
+    // If a live foreign-store agent claims `session_id == "mp2"` (with no
+    // transcript file on disk), attribution MUST still stop at the foreign boundary.
+    let foreign_store = root.path().join("foreign-mp");
+    std::fs::create_dir_all(&foreign_store).unwrap();
+    let mixed_agents = vec![
+        own_agents[0].clone(),
+        agent_discovery::Agent {
+            name: "foreign".into(),
+            store: foreign_store.to_string_lossy().into_owned(),
+            backend: "claude".into(),
+            live: true,
+            session_id: "mp2".into(),
+            ..Default::default()
+        },
+    ];
+    let mixed_own_index = OwnStoreIndex::build(&env.ctx.data_dir(), &mixed_agents);
+    let mut mixed_idx = discovery::new_index(&dirs, &mixed_agents);
+    let mixed_sub = mixed_idx
+        .get_by_id("claude", "agent-sub-mp2")
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        find_own_store_owner(&env.ctx, &mixed_own_index, &mut mixed_idx, &mixed_sub, None),
+        None,
+        "missing parent claimed by foreign live session_id must still return None"
+    );
+}

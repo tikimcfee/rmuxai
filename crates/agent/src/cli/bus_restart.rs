@@ -194,6 +194,31 @@ pub struct RestartController {
     log: Log,
 }
 
+struct CancelOnDrop(CancelFn);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+struct WakeAndCancelGuard<'a> {
+    write_fd: RawFd,
+    cancel: &'a CancelFn,
+}
+
+impl Drop for WakeAndCancelGuard<'_> {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        let byte: u8 = 1;
+        // SAFETY: `write_fd` is an open non-blocking pipe write end owned by
+        // the enclosing frame (which outlives `std::thread::scope`); writing
+        // here guarantees the scoped `poll(2)` thread wakes and joins cleanly
+        // on both normal exit and panic unwind.
+        let _ = unsafe { libc::write(self.write_fd, (&raw const byte).cast(), 1) };
+    }
+}
+
 struct InFlightGuard {
     ctrl: Arc<RestartController>,
     agent: String,
@@ -202,6 +227,9 @@ struct InFlightGuard {
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
+        // Cancel this generation's context on exit so no child context or
+        // timeout task stays parked once the generation finishes.
+        self.slot.cancel.cancel();
         // Remove from `in_flight` BEFORE waking waiters on `slot.done` so a
         // superseding `--now` caller sees an empty map slot immediately on wake.
         {
@@ -508,11 +536,10 @@ impl RestartController {
             let old_cli_cl = old_cli_version.clone();
             let name_cl = name.clone();
             let slot_cl = Arc::clone(&slot);
-            let handle = std::thread::Builder::new()
+            let handle = match std::thread::Builder::new()
                 .name(format!("restart-{name}"))
                 .spawn(move || {
-                    let _guard = guard;
-                    match ctrl.drive_restart(
+                    let outcome = ctrl.drive_restart(
                         &gen_ctx,
                         None,
                         &slot_cl,
@@ -523,7 +550,12 @@ impl RestartController {
                         old_practice_ver,
                         old_cli_cl,
                         explicit_timeout,
-                    ) {
+                    );
+                    // Release the in-flight slot and wake any `--cancel`/`--now`
+                    // waiter BEFORE notifying `requested_by`, so a slow remote
+                    // notification RPC never stalls cancellation or supersede.
+                    drop(guard);
+                    match outcome {
                         Ok(resp) => {
                             let summary = if resp.skipped {
                                 format!(
@@ -548,9 +580,16 @@ impl RestartController {
                             if is_canceled(&e) {
                                 match slot_cl.disposition() {
                                     Some(CancelDisposition::Superseded) => {
-                                        (ctrl.log)(&format!(
+                                        let summary = format!(
                                             "restart {name_cl} (gen {generation}) superseded by a newer --now request"
-                                        ));
+                                        );
+                                        (ctrl.log)(&summary);
+                                        ctrl.notify_requester(
+                                            &req_cl.requested_by,
+                                            &name_cl,
+                                            &summary,
+                                            false,
+                                        );
                                     }
                                     Some(CancelDisposition::UserCancelled) => {
                                         let summary = format!(
@@ -583,7 +622,15 @@ impl RestartController {
                             }
                         }
                     }
-                })?;
+                }) {
+                Ok(h) => h,
+                Err(e) => {
+                    let reason = one_line(&format!("spawning restart worker: {e}"));
+                    let _ = svc.set_restart_error(&name, &reason);
+                    self.set_phase(svc, &name, "failed");
+                    return Err(e.into());
+                }
+            };
             // Reap finished worker handles opportunistically so the vec stays bounded.
             let mut w = self.workers.lock().unwrap();
             let mut kept = Vec::with_capacity(w.len() + 1);
@@ -716,7 +763,7 @@ impl RestartController {
             let bound = explicit_timeout.unwrap_or(DEFAULT_RESTART_TIMEOUT);
             let pair = Context::with_timeout(parent_ctx, bound);
             bounded_ctx = pair.0;
-            _cancel = pair.1;
+            _cancel = CancelOnDrop(pair.1);
             &bounded_ctx
         };
 
@@ -738,9 +785,14 @@ impl RestartController {
             if is_canceled(e) {
                 match slot.disposition() {
                     Some(CancelDisposition::Superseded) => {
-                        // A newer `--now` generation is taking over immediately;
-                        // leave `_restart_state` / `_restart_error` to it.
+                        // Mark terminal BEFORE releasing `InFlightGuard` (the
+                        // superseding `--now` caller waits on `slot.done` before
+                        // claiming the slot or mutating state, so this cannot
+                        // overwrite the new generation and guarantees no phantom
+                        // non-terminal phase remains if the new request bails).
                         slot.mark_aborted_by_cancel();
+                        let _ = svc.set_restart_error(name, "");
+                        self.set_phase(svc, name, "cancelled");
                     }
                     Some(CancelDisposition::UserCancelled) => {
                         slot.mark_aborted_by_cancel();
@@ -903,10 +955,14 @@ impl RestartController {
             // 2b. Optional unattended handoff turn once idle (or `--now`).
             // Always bounded even when the prior detached turn-end wait was unbounded.
             if !handoff_done {
+                if let Some(err) = parent_ctx.err() {
+                    return Err(err.into());
+                }
                 self.set_phase(svc, name, "handoff");
                 let handoff_bound = explicit_timeout.unwrap_or(DEFAULT_RESTART_TIMEOUT);
-                let (handoff_ctx, _handoff_cancel) =
+                let (handoff_ctx, handoff_cancel) =
                     Context::with_timeout(parent_ctx, handoff_bound);
+                let _handoff_cancel = CancelOnDrop(handoff_cancel);
                 let handoff_path =
                     resolve_handoff_target(qctx, name, explicit_handoff.as_deref().unwrap_or(""))?;
                 let handoff_str = handoff_path.to_string_lossy().into_owned();
@@ -983,8 +1039,9 @@ impl RestartController {
                 let exit_bound = explicit_timeout.map_or(EXIT_WAIT_TIMEOUT, |t| {
                     EXIT_WAIT_TIMEOUT.min(t.max(Duration::from_secs(1)))
                 });
-                let (exit_ctx, _exit_cancel) =
+                let (exit_ctx, exit_cancel) =
                     Context::with_timeout(&Context::background(), exit_bound);
+                let _exit_cancel = CancelOnDrop(exit_cancel);
                 match wait_for_ended(sub, &exit_ctx, name) {
                     Ok(()) => {}
                     Err(e) => {
@@ -1050,8 +1107,9 @@ impl RestartController {
         // spawn-bounded context so a turn-wait deadline or concurrent bus stop
         // never strands an agent we just asked to exit.
         self.set_phase(svc, name, "restarting");
-        let (relaunch_ctx, _relaunch_cancel) =
+        let (relaunch_ctx, relaunch_cancel) =
             Context::with_timeout(&Context::background(), SPAWN_TIMEOUT);
+        let _relaunch_cancel = CancelOnDrop(relaunch_cancel);
         let revive_resp = if stopped_by_controller || !already_ended {
             resume_and_rebrief_after_stop(
                 qctx,
@@ -1429,16 +1487,15 @@ fn wait_for_background_clear(
             }
         });
 
-        let res = match wait_for_background_events(sub, &wait_ctx, name, guard_at, log) {
+        let _wake_guard = WakeAndCancelGuard {
+            write_fd: write_fd.as_raw_fd(),
+            cancel: &wait_cancel,
+        };
+        match wait_for_background_events(sub, &wait_ctx, name, guard_at, log) {
             Ok(ended) => Ok(ended),
             Err(_) if pid_exited.load(Ordering::Acquire) && !ctx.is_done() => Ok(false),
             Err(e) => Err(e),
-        };
-        let byte: u8 = 1;
-        // SAFETY: `write_fd` is an open non-blocking pipe write end; waking
-        // `poll(2)` ensures the scoped thread exits immediately before join.
-        let _ = unsafe { libc::write(write_fd.as_raw_fd(), (&raw const byte).cast(), 1) };
-        res
+        }
     })
 }
 
@@ -1642,4 +1699,49 @@ fn apply_active_practice_if_needed(ctx: &Ctx, backend: &str) -> anyhow::Result<(
         &format!("v{}", plan.practice_ver),
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn wake_and_cancel_guard_unwinds_cleanly_on_panic_without_hanging() {
+        let (read_fd, write_fd) = make_wake_pipe().unwrap();
+        let read_raw = read_fd.as_raw_fd();
+        let (wait_ctx, wait_cancel) = Context::with_cancel(&Context::background());
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    let mut pfd = libc::pollfd {
+                        fd: read_raw,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    loop {
+                        // SAFETY: `read_fd` outlives `std::thread::scope`.
+                        let rc = unsafe { libc::poll(&raw mut pfd, 1, -1) };
+                        if rc < 0
+                            && std::io::Error::last_os_error().kind()
+                                == std::io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        }
+                        break;
+                    }
+                });
+                let _guard = WakeAndCancelGuard {
+                    write_fd: write_fd.as_raw_fd(),
+                    cancel: &wait_cancel,
+                };
+                panic!("simulated panic in background waiter");
+            });
+        }));
+        assert!(panicked.is_err(), "expected inner panic to propagate");
+        assert!(
+            wait_ctx.is_done(),
+            "WakeAndCancelGuard must cancel wait_ctx on unwind"
+        );
+    }
 }

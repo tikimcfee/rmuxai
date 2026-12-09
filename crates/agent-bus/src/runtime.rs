@@ -56,6 +56,9 @@ struct DoneState {
     reason: Option<ContextError>,
     next_id: u64,
     callbacks: HashMap<u64, DoneCallback>,
+    /// Unregisters a child `with_cancel` context from its parent on `finish`
+    /// or drop without spawning a parked Tokio task.
+    parent_guard: Option<DoneGuard>,
 }
 
 impl DoneState {
@@ -64,6 +67,7 @@ impl DoneState {
             reason,
             next_id: 0,
             callbacks: HashMap::new(),
+            parent_guard: None,
         }
     }
 }
@@ -77,14 +81,18 @@ struct ContextInner {
 
 impl ContextInner {
     fn finish(&self, reason: ContextError) {
-        let callbacks = {
+        let (callbacks, parent_guard) = {
             let mut guard = self.state.lock().unwrap();
             if guard.reason.is_some() {
                 return;
             }
             guard.reason = Some(reason);
-            std::mem::take(&mut guard.callbacks)
+            (
+                std::mem::take(&mut guard.callbacks),
+                guard.parent_guard.take(),
+            )
         };
+        drop(parent_guard);
         self.cond.notify_all();
         self.notify.notify_waiters();
         for (_, cb) in callbacks {
@@ -162,19 +170,38 @@ impl Context {
     /// Go's `context.WithCancel(parent)`.
     pub fn with_cancel(parent: &Context) -> (Self, CancelFn) {
         let deadline = parent.deadline();
+        let initial = parent.err();
         let inner = Arc::new(ContextInner {
-            state: Mutex::new(DoneState::new(parent.err())),
+            state: Mutex::new(DoneState::new(initial)),
             cond: Condvar::new(),
             notify: tokio::sync::Notify::new(),
             deadline,
         });
-        if let Some(p) = &parent.inner {
-            let p = Arc::clone(p);
-            let child = Arc::clone(&inner);
-            handle().spawn(async move {
-                let err = wait_inner_async(&p).await;
-                child.finish(err);
+        if initial.is_none()
+            && let Some(p) = &parent.inner
+        {
+            let p_for_cb = Arc::clone(p);
+            let child_weak = Arc::downgrade(&inner);
+            let guard = parent.on_done(move || {
+                if let Some(child) = child_weak.upgrade() {
+                    let err = p_for_cb
+                        .state
+                        .lock()
+                        .unwrap()
+                        .reason
+                        .unwrap_or(ContextError::Canceled);
+                    child.finish(err);
+                }
             });
+            if let Some(g) = guard {
+                let mut st = inner.state.lock().unwrap();
+                if st.reason.is_some() {
+                    drop(st);
+                    drop(g);
+                } else {
+                    st.parent_guard = Some(g);
+                }
+            }
         }
         let cancel = CancelFn {
             inner: Arc::clone(&inner),
@@ -476,5 +503,42 @@ mod tests {
         let other = anyhow::anyhow!("unrelated failure");
         assert!(!is_canceled(&other));
         assert!(!is_deadline_exceeded(&other));
+    }
+
+    #[test]
+    fn with_cancel_unregisters_from_parent_on_cancel_and_on_drop() {
+        let (parent, parent_cancel) = Context::with_cancel(&Context::background());
+        let parent_inner = parent.inner.as_ref().unwrap();
+        assert_eq!(parent_inner.state.lock().unwrap().callbacks.len(), 0);
+
+        // Cancelling a child unregisters its callback from the parent immediately.
+        let mut live_children = Vec::new();
+        for _ in 0..25 {
+            let (child, child_cancel) = Context::with_cancel(&parent);
+            child_cancel.cancel();
+            assert_eq!(child.err(), Some(ContextError::Canceled));
+            assert_eq!(parent_inner.state.lock().unwrap().callbacks.len(), 0);
+        }
+
+        // Dropping a child without explicitly calling `cancel()` also unregisters
+        // it once all strong references drop (zero leaked callbacks or tasks).
+        for _ in 0..25 {
+            let (child, child_cancel) = Context::with_cancel(&parent);
+            assert_eq!(parent_inner.state.lock().unwrap().callbacks.len(), 1);
+            drop(child);
+            drop(child_cancel);
+            assert_eq!(parent_inner.state.lock().unwrap().callbacks.len(), 0);
+        }
+
+        // Parent cancellation propagates synchronously to still-live children.
+        for _ in 0..3 {
+            live_children.push(Context::with_cancel(&parent));
+        }
+        assert_eq!(parent_inner.state.lock().unwrap().callbacks.len(), 3);
+        parent_cancel.cancel();
+        assert_eq!(parent_inner.state.lock().unwrap().callbacks.len(), 0);
+        for (child, _) in &live_children {
+            assert_eq!(child.err(), Some(ContextError::Canceled));
+        }
     }
 }

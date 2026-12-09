@@ -79,14 +79,11 @@ pub fn restart_rpc_timeout(req: &RestartRequest) -> Duration {
     }
     let explicit = (req.timeout_ms > 0).then(|| Duration::from_millis(req.timeout_ms));
     let wait_bound = explicit.unwrap_or(DEFAULT_RESTART_TIMEOUT);
-    // Turn/job wait only runs synchronously when neither `--now` nor
-    // `detach_if_busy` is set (under `detach_if_busy`, a busy agent detaches
-    // immediately on the controller).
-    let turn_wait = if req.now || req.detach_if_busy {
-        Duration::ZERO
-    } else {
-        wait_bound
-    };
+    // Turn/job wait can run synchronously whenever `!req.now`, including under
+    // `detach_if_busy` if a new turn or job begins right after the controller's
+    // initial busy check (so the client never aborts early at ~200s while the
+    // server's wait is still bounded by `wait_bound`).
+    let turn_wait = if req.now { Duration::ZERO } else { wait_bound };
     let handoff_wait = if req.with_handoff {
         wait_bound
     } else {
@@ -2489,14 +2486,28 @@ mod tests {
                 + Duration::from_secs(15)
         );
 
-        // Bulk detach_if_busy skips turn wait (busy agents detach immediately)
-        // while covering synchronous /exit + reap + spawn for idle agents.
+        // Bulk detach_if_busy still budgets turn wait in case a turn starts
+        // right after the controller's initial busy check, while `--now` skips
+        // turn wait.
         let bulk = RestartRequest {
             detach_if_busy: true,
             ..Default::default()
         };
         assert_eq!(
             restart_rpc_timeout(&bulk),
+            DEFAULT_RESTART_TIMEOUT
+                + RESTART_EXIT_WAIT_TIMEOUT
+                + RESTART_PID_REAP_TIMEOUT
+                + SPAWN_TIMEOUT
+                + Duration::from_secs(15)
+        );
+
+        let now_req = RestartRequest {
+            now: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            restart_rpc_timeout(&now_req),
             RESTART_EXIT_WAIT_TIMEOUT
                 + RESTART_PID_REAP_TIMEOUT
                 + SPAWN_TIMEOUT
