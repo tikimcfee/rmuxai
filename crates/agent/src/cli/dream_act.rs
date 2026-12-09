@@ -527,6 +527,7 @@ fn spawn_actor(
                 session_name: format!("rpc-cli-{}", r.agent),
                 backend: "shell".into(),
                 spawned_by: r.started_by.clone(),
+                namespace: ctx.cfg().termd_namespace.clone(),
                 created_at: Time::now(),
                 ..Default::default()
             })?;

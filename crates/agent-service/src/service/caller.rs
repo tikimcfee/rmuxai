@@ -43,7 +43,7 @@ impl AgentService {
     /// AGENT_NAME its process inherited from the CLI that started the daemon.
     pub fn caller_agent(&self, chain: &[i32]) -> Result<(String, bool)> {
         let me = chain.first().copied().unwrap_or(0);
-        self.caller_in(me, chain, &self.tmux.pane_pids()?, &termd_cgroup_leaf)
+        self.caller_in(me, chain, &self.pane_pids_for_agents()?, &termd_cgroup_leaf)
     }
 
     /// caller_agent for process `me`, whose ancestors are `chain` (whether

@@ -484,6 +484,7 @@ impl<'de> Deserialize<'de> for Line {
 }
 
 pub type SessionsFn = Box<dyn FnMut() -> anyhow::Result<Vec<String>>>;
+pub type SessionsInFn = Box<dyn FnMut(&str) -> anyhow::Result<Vec<String>>>;
 pub type SessionStoreFn = Box<dyn FnMut(&str) -> String>;
 pub type ListHostFn = Box<dyn FnMut(&Context, &str) -> anyhow::Result<ListResponse>>;
 
@@ -520,6 +521,9 @@ pub struct Deps {
     pub session_prefix: String,
     /// Lists the `termd` namespace's terminal ids.
     pub sessions: Option<SessionsFn>,
+    /// Lists terminal ids in a named `termd` namespace (for agents recorded in
+    /// namespaces other than [`Self::namespace`]).
+    pub sessions_in: Option<SessionsInFn>,
     /// Returns the data dir of the binary that started a session (from the
     /// `PATH` it was given), or `""`.
     pub session_store: Option<SessionStoreFn>,
@@ -577,8 +581,11 @@ pub struct Tree {
     stores: Vec<StoreState>,
     hosts: Vec<String>,
 
-    /// Live terminal sessions.
+    /// Live terminal sessions in `self.d.namespace`.
     sessions: BTreeSet<String>,
+    /// Live terminal sessions per namespace (populated on `refresh_sessions` /
+    /// lazily via `d.sessions_in`).
+    sessions_by_ns: HashMap<String, BTreeSet<String>>,
     /// `session -> session_store`'s answer, asked once.
     sess_store: HashMap<String, String>,
     unrecorded: Vec<Session>,
@@ -619,6 +626,7 @@ impl Tree {
             stores: Vec::new(),
             hosts: hosts.to_vec(),
             sessions: BTreeSet::new(),
+            sessions_by_ns: HashMap::new(),
             sess_store: HashMap::new(),
             unrecorded: Vec::new(),
             remote: HashMap::new(),
@@ -875,7 +883,13 @@ impl Tree {
             let db = s.db.as_ref();
             let spawn_models = &mut s.spawn_models;
             for a in s.live.values_mut() {
-                let attached = self.sessions.contains(&a.session);
+                let attached = sessions_has(
+                    &self.sessions,
+                    &self.sessions_by_ns,
+                    &self.d.namespace,
+                    &a.namespace,
+                    &a.session,
+                );
                 if a.attached != Some(attached) {
                     a.attached = Some(attached);
                     set_resumable(a);
@@ -1028,6 +1042,11 @@ impl Tree {
                 a.live = true;
                 if let Ok(Some(rec)) = self.stores[idx].db.as_ref()?.get_agent(&a.name) {
                     a.adopted = rec.adopted;
+                    a.namespace = if rec.namespace.is_empty() {
+                        DEFAULT_NAMESPACE.to_string()
+                    } else {
+                        rec.namespace
+                    };
                 }
                 let spawn_model = {
                     let s = &mut self.stores[idx];
@@ -1058,7 +1077,14 @@ impl Tree {
                 }
                 // The session was created just before the record.
                 self.refresh_sessions();
-                let attached = self.sessions.contains(&a.session);
+                self.ensure_ns_sessions(&a.namespace);
+                let attached = sessions_has(
+                    &self.sessions,
+                    &self.sessions_by_ns,
+                    &self.d.namespace,
+                    &a.namespace,
+                    &a.session,
+                );
                 a.attached = Some(attached);
                 set_resumable(&mut a);
                 self.stores[idx].live.insert(a.name.clone(), a.clone());
@@ -1164,7 +1190,11 @@ impl Tree {
                 parent: rec.spawned_by.clone(),
                 backend: rec.backend.clone(),
                 session: rec.session_name.clone(),
-                namespace: self.d.namespace.clone(),
+                namespace: if rec.namespace.is_empty() {
+                    DEFAULT_NAMESPACE.to_string()
+                } else {
+                    rec.namespace.clone()
+                },
                 store: dir.clone(),
                 cwd: rec.cwd.clone(),
                 created_at: rec.created_at.utc(),
@@ -1178,7 +1208,14 @@ impl Tree {
                     a.cwd = run.cwd.clone();
                 }
             }
-            let attached = self.sessions.contains(&a.session);
+            self.ensure_ns_sessions(&a.namespace);
+            let attached = sessions_has(
+                &self.sessions,
+                &self.sessions_by_ns,
+                &self.d.namespace,
+                &a.namespace,
+                &a.session,
+            );
             a.attached = Some(attached);
             let keys = state.get(rec.name.as_str());
             let value = |k: &str| -> String {
@@ -1239,17 +1276,46 @@ impl Tree {
         )
     }
 
-    /// Re-lists the terminal sessions. A failure (no server) is no sessions.
+    /// Re-lists the terminal sessions for `self.d.namespace` and every known
+    /// live agent namespace. A failure (no server) is no sessions.
     fn refresh_sessions(&mut self) {
         self.sessions.clear();
-        let Some(sessions_fn) = &mut self.d.sessions else {
-            return;
-        };
-        if let Ok(names) = sessions_fn() {
+        self.sessions_by_ns.clear();
+        if let Some(sessions_fn) = &mut self.d.sessions
+            && let Ok(names) = sessions_fn()
+        {
             for n in names {
                 self.sessions.insert(n);
             }
         }
+        self.sessions_by_ns
+            .insert(self.d.namespace.clone(), self.sessions.clone());
+        let known_ns: Vec<String> = self
+            .stores
+            .iter()
+            .flat_map(|s| s.live.values().map(|a| a.namespace.clone()))
+            .collect();
+        for ns in known_ns {
+            self.ensure_ns_sessions(&ns);
+        }
+    }
+
+    fn ensure_ns_sessions(&mut self, ns: &str) {
+        let eff = if ns.is_empty() { DEFAULT_NAMESPACE } else { ns };
+        if self.sessions_by_ns.contains_key(eff) {
+            return;
+        }
+        let mut set = BTreeSet::new();
+        if eff == self.d.namespace {
+            set = self.sessions.clone();
+        } else if let Some(f) = &mut self.d.sessions_in
+            && let Ok(names) = f(eff)
+        {
+            for n in names {
+                set.insert(n);
+            }
+        }
+        self.sessions_by_ns.insert(eff.to_string(), set);
     }
 
     /// Looks at each agent session no store records, adds and reads the store
@@ -1295,9 +1361,11 @@ impl Tree {
     }
 
     fn recorded(&self, session: &str) -> bool {
-        self.stores
-            .iter()
-            .any(|s| s.live.values().any(|a| a.session == session))
+        self.stores.iter().any(|s| {
+            s.live
+                .values()
+                .any(|a| a.session == session && a.namespace == self.d.namespace)
+        })
     }
 
     /// Lists `host`'s agents over the bus.
@@ -1639,4 +1707,18 @@ fn last_transcript(list_path: &str) -> String {
         }
     }
     last
+}
+
+fn sessions_has(
+    default_sessions: &BTreeSet<String>,
+    by_ns: &HashMap<String, BTreeSet<String>>,
+    default_ns: &str,
+    ns: &str,
+    session: &str,
+) -> bool {
+    let eff = if ns.is_empty() { DEFAULT_NAMESPACE } else { ns };
+    if let Some(set) = by_ns.get(eff) {
+        return set.contains(session);
+    }
+    eff == default_ns && default_sessions.contains(session)
 }

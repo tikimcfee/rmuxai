@@ -451,15 +451,23 @@ fn collect_canonical_agents_from_tree(
         }
     }
 
-    let namespace = service.agent_namespace().to_string();
-    let live_sessions: Option<HashSet<String>> = service
-        .tmux()
-        .list_sessions()
-        .ok()
-        .map(|ss| ss.into_iter().map(|s| s.name).collect());
+    let mut live_by_ns: HashMap<String, Option<HashSet<String>>> = HashMap::new();
+    for a in &tree_state.agents {
+        let ns = service.agent_namespace_for(a);
+        if !live_by_ns.contains_key(ns) {
+            let live_sessions = service
+                .ops_for_ns(ns)
+                .ok()
+                .and_then(|ops| ops.list_sessions().ok())
+                .map(|ss| ss.into_iter().map(|s| s.name).collect());
+            live_by_ns.insert(ns.to_string(), live_sessions);
+        }
+    }
 
     let mut out = Vec::with_capacity(tree_state.agents.len());
     for a in &tree_state.agents {
+        let ns = service.agent_namespace_for(a);
+        let live_sessions = live_by_ns.get(ns).and_then(|v| v.as_ref());
         let fa = build_live_fleet_agent(
             service,
             store,
@@ -467,8 +475,8 @@ fn collect_canonical_agents_from_tree(
             a,
             now,
             session_name_fn,
-            &namespace,
-            live_sessions.as_ref(),
+            ns,
+            live_sessions,
             run_by_agent.get(&a.name).copied().unwrap_or(0),
             events_by_agent
                 .get(&a.name)

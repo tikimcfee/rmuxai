@@ -561,7 +561,13 @@ fn spawn_as(ctx: &Ctx, args: &Args, backend: &str) -> anyhow::Result<()> {
     }
     ctx.write_out(&out)?;
     if args.attach {
-        return attach_session(ctx, &name, &agent.session_name, agent_termd::AttachMode::Durable);
+        return attach_session(
+            ctx,
+            &name,
+            svc.agent_namespace_for(&agent),
+            &agent.session_name,
+            agent_termd::AttachMode::Durable,
+        );
     }
     if let Some(why) = sign_in_needed {
         let cli = trust_backend_name(&agent.backend);

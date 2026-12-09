@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -143,6 +143,10 @@ pub struct AgentService {
     pub(crate) cfg: Config,
     pub(crate) storage: Arc<Store>,
     pub(crate) tmux: Arc<dyn Ops>,
+    /// Cached per-namespace `g3d-termd` clients for agents recorded in a
+    /// non-default `--termd-ns` namespace. Resolved exclusively through
+    /// [`AgentService::ops_for_ns`] / [`AgentService::ops_for`].
+    pub(crate) ns_ops: Mutex<HashMap<String, Arc<dyn Ops>>>,
     pub(crate) backends: Arc<Registry>,
     /// None: no bus
     pub(crate) events: Option<Arc<dyn EventPublisher>>,
@@ -313,6 +317,7 @@ impl AgentService {
             cfg,
             storage: store,
             tmux: mux_client,
+            ns_ops: Mutex::new(HashMap::new()),
             backends,
             events: None,
             deliverer: None,
@@ -365,9 +370,140 @@ impl AgentService {
         &self.storage
     }
 
-    /// The terminal multiplexer the service drives.
+    /// The terminal multiplexer the service drives for its configured default
+    /// namespace. Per-agent operations must go through [`Self::ops_for`] /
+    /// [`Self::ops_for_ns`].
     pub fn tmux(&self) -> &Arc<dyn Ops> {
         &self.tmux
+    }
+
+    /// Effective termd namespace for `agent`: its recorded `agent.namespace`
+    /// when non-empty, else [`agent_base::config::DEFAULT_TERMD_NAMESPACE`]
+    /// (`"agents"`) so legacy rows with an empty column never resolve to a
+    /// caller's `--termd-ns` / `RMUXAI_TERMD_NS` override.
+    pub fn agent_namespace_for<'a>(&self, agent: &'a Agent) -> &'a str {
+        if !agent.namespace.is_empty() {
+            &agent.namespace
+        } else {
+            agent_base::config::DEFAULT_TERMD_NAMESPACE
+        }
+    }
+
+    /// Single resolver returning the `Ops` client for `ns`. Empty `ns` means
+    /// [`agent_base::config::DEFAULT_TERMD_NAMESPACE`] (`"agents"`). When the
+    /// resolved namespace matches [`Self::agent_namespace`] it returns the
+    /// service's primary client (preserving mock `Ops` in unit tests); any
+    /// other namespace lazily builds and caches a `g3d-termd` client for `ns`
+    /// (validating via `agent_termd::Client::new`, which refuses `"default"`
+    /// and `"wall"`).
+    pub fn ops_for_ns(&self, ns: &str) -> Result<Arc<dyn Ops>> {
+        let eff = if ns.is_empty() {
+            agent_base::config::DEFAULT_TERMD_NAMESPACE
+        } else {
+            ns
+        };
+        if eff == self.agent_namespace() {
+            return Ok(Arc::clone(&self.tmux));
+        }
+        let mut cache = self.ns_ops.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ops) = cache.get(eff) {
+            return Ok(Arc::clone(ops));
+        }
+        let client = agent_termd::Client::new(agent_termd::Options {
+            namespace: eff.to_string(),
+            daemon_bin: self.cfg.termd_binary.clone(),
+            attach_bin: self.cfg.g3d_binary.clone(),
+            ..Default::default()
+        })?;
+        let ops: Arc<dyn Ops> = Arc::new(client);
+        cache.insert(eff.to_string(), Arc::clone(&ops));
+        Ok(ops)
+    }
+
+    /// Single resolver returning the `Ops` client for `agent`'s recorded termd
+    /// namespace (defaulting to `"agents"` for legacy records).
+    pub fn ops_for(&self, agent: &Agent) -> Result<Arc<dyn Ops>> {
+        self.ops_for_ns(self.agent_namespace_for(agent))
+    }
+
+    /// Like [`Self::ops_for`], tagging input writes with `client`.
+    pub fn ops_for_as(&self, agent: &Agent, client: &str) -> Result<Arc<dyn Ops>> {
+        let ops = self.ops_for(agent)?;
+        Ok(agent_termd::ops_as(&ops, client))
+    }
+
+    /// Reports whether `ns` is served when `--non-agent-namespaces` is off:
+    ///
+    /// 1. Empty `ns` resolves to [`agent_base::config::DEFAULT_TERMD_NAMESPACE`]
+    ///    (`"agents"`).
+    /// 2. [`agent_base::config::validate_termd_namespace`] must pass (so
+    ///    `"default"` and `"wall"` are always refused, even if configured as
+    ///    the primary namespace).
+    /// 3. The host's own configured [`Self::agent_namespace`] is always allowed
+    ///    with no stored-agent requirement; any other validated namespace is
+    ///    allowed iff at least one stored agent currently lives in it.
+    ///
+    /// Fails closed (`false`) if the store cannot be read.
+    pub fn is_allowed_agent_namespace(&self, ns: &str) -> bool {
+        let eff = if ns.is_empty() {
+            agent_base::config::DEFAULT_TERMD_NAMESPACE
+        } else {
+            ns
+        };
+        if agent_base::config::validate_termd_namespace(eff).is_err() {
+            return false;
+        }
+        if eff == self.agent_namespace() {
+            return true;
+        }
+        self.storage
+            .list_agents()
+            .ok()
+            .is_some_and(|agents| agents.iter().any(|a| self.agent_namespace_for(a) == eff))
+    }
+
+    /// Distinct validated agent namespaces currently in use:
+    /// [`Self::agent_namespace`] (when valid) plus every validated namespace of
+    /// a stored agent (including `"agents"` when any legacy row has an empty
+    /// namespace).
+    pub fn active_agent_namespaces(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let primary = self.agent_namespace();
+        if agent_base::config::validate_termd_namespace(primary).is_ok() {
+            out.push(primary.to_string());
+        }
+        if let Ok(agents) = self.storage.list_agents() {
+            for a in &agents {
+                let ns = self.agent_namespace_for(a);
+                if agent_base::config::validate_termd_namespace(ns).is_ok()
+                    && !out.iter().any(|n| n == ns)
+                {
+                    out.push(ns.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    /// Collects `pane_pid -> session_name` across the service's configured
+    /// namespace plus every distinct resolved namespace among managed agents
+    /// (including `"agents"` for legacy rows with an empty namespace).
+    pub(crate) fn pane_pids_for_agents(&self) -> Result<HashMap<i32, String>> {
+        let mut panes = self.tmux.pane_pids()?;
+        if let Ok(agents) = self.storage.list_agents() {
+            let mut seen = std::collections::HashSet::new();
+            seen.insert(self.agent_namespace().to_string());
+            for a in &agents {
+                let ns = self.agent_namespace_for(a);
+                if seen.insert(ns.to_string())
+                    && let Ok(ops) = self.ops_for_ns(ns)
+                    && let Ok(extra) = ops.pane_pids()
+                {
+                    panes.extend(extra);
+                }
+            }
+        }
+        Ok(panes)
     }
 
     /// The backends the service knows.
@@ -505,10 +641,17 @@ impl AgentService {
         resolved_practice: Option<&super::instructions::ResolvedPractice>,
     ) -> Result<Agent> {
         let eff_practice_ver = resolved_practice.map(|r| r.effective_ver);
+        let target_ns = internal
+            .replacing
+            .as_ref()
+            .map(|r| self.agent_namespace_for(r))
+            .unwrap_or_else(|| self.agent_namespace())
+            .to_string();
+        let ops = self.ops_for_ns(&target_ns)?;
         let session_name = if internal.replacing.is_some() {
-            self.create_session_with_practice(&opts.name, &opts.cwd, eff_practice_ver)?
+            self.create_session_in_ns(&ops, &target_ns, &opts.name, &opts.cwd, eff_practice_ver)?
         } else {
-            self.new_session(&opts.name, &opts.cwd, eff_practice_ver)?
+            self.new_session_in_ns(&ops, &target_ns, &opts.name, &opts.cwd, eff_practice_ver)?
         };
 
         // Create the agent record before launching: backend hooks report status
@@ -518,18 +661,19 @@ impl AgentService {
             Err(e) => {
                 // The session was made for this spawn; it goes with it (a ctx
                 // canceled mid-spawn, say, fails here as well as later).
-                let _ = self.tmux.kill_session(&session_name);
+                let _ = ops.kill_session(&session_name);
                 return Err(e);
             }
         };
         let abort = |err: anyhow::Error| -> Result<Agent> {
-            let _ = self.tmux.kill_session(&session_name);
+            let _ = ops.kill_session(&session_name);
             if internal.replacing.is_none() {
                 // Even when ctx is why it failed (a bus stopping mid-spawn
                 // cancels its requests), the record must go with the session.
                 if self.storage.delete_agent(&opts.name).is_ok() {
                     self.publish_agent_change_reason(
                         &opts.name,
+                        &target_ns,
                         &session_name,
                         agent_bus::AGENT_CHANGE_REMOVED,
                         agent_bus::AGENT_CHANGE_REASON_FAILED_SPAWN,
@@ -554,7 +698,7 @@ impl AgentService {
             if prompt_in_launch {
                 self.mark_sent(&opts.name);
             }
-            if let Err(e) = self.send_line(&session_name, &run_cmd) {
+            if let Err(e) = send_line_ops(ops.as_ref(), &session_name, &run_cmd) {
                 return abort(e.context("launching backend"));
             }
             if let Err(e) = self.wait_for_startup(ctx) {
@@ -566,7 +710,7 @@ impl AgentService {
             if let Some(tp) = provider.as_trust_prompter()
                 && opts.trust_workspace
             {
-                if let Err(e) = self.confirm_trust(ctx, &session_name, &agent.cwd, tp) {
+                if let Err(e) = self.confirm_trust(ctx, &ops, &session_name, &agent.cwd, tp) {
                     return abort(e);
                 }
                 if let Err(e) = self.wait_for_startup(ctx) {
@@ -605,10 +749,10 @@ impl AgentService {
             Err(_) => false,
         };
         if !paste {
-            return self.paste_line(&agent.session_name, msg);
+            return self.paste_line(agent, msg);
         }
         if !self.await_hooked(ctx, agent) {
-            return self.paste_line(&agent.session_name, msg);
+            return self.paste_line(agent, msg);
         }
         // Typed by spawn, never stored as a message of its own.
         match self.type_handover(ctx, agent, msg, 0, true) {
@@ -746,9 +890,12 @@ impl AgentService {
         resolved_practice: Option<&super::instructions::ResolvedPractice>,
     ) -> Result<Agent> {
         let eff_practice_ver = resolved_practice.map(|r| r.effective_ver);
-        let session_name = self.new_session(&opts.name, &opts.cwd, eff_practice_ver)?;
+        let target_ns = self.agent_namespace().to_string();
+        let ops = self.ops_for_ns(&target_ns)?;
+        let session_name =
+            self.new_session_in_ns(&ops, &target_ns, &opts.name, &opts.cwd, eff_practice_ver)?;
         let abort = |err: anyhow::Error| -> Result<Agent> {
-            let _ = self.tmux.kill_session(&session_name);
+            let _ = ops.kill_session(&session_name);
             Err(err)
         };
 
@@ -771,7 +918,7 @@ impl AgentService {
             }
         }
 
-        if let Err(e) = self.send_line(&session_name, &launch_cmd) {
+        if let Err(e) = send_line_ops(ops.as_ref(), &session_name, &launch_cmd) {
             return abort(e.context("launching backend"));
         }
         if let Err(e) = self.wait_for_startup(ctx) {
@@ -779,7 +926,7 @@ impl AgentService {
         }
         let init_msg = init_message(opts, |f| be.init_message(f));
         if !init_msg.is_empty()
-            && let Err(e) = self.paste_line(&session_name, &init_msg)
+            && let Err(e) = paste_line_ops(&ops, &session_name, &init_msg, "rmuxai-auto/send")
         {
             return abort(e.context("sending init message"));
         }
@@ -794,17 +941,24 @@ impl AgentService {
         Ok(agent)
     }
 
-    /// newSession creates a new agent's session, in dir ("" for this process's
-    /// working directory), once the name is known to be free.
-    fn new_session(&self, name: &str, dir: &str, practice_ver: Option<u64>) -> Result<String> {
+    /// newSession creates a new agent's session in `target_ns`, once the name is
+    /// known to be free.
+    fn new_session_in_ns(
+        &self,
+        ops: &Arc<dyn Ops>,
+        target_ns: &str,
+        name: &str,
+        dir: &str,
+        practice_ver: Option<u64>,
+    ) -> Result<String> {
         self.check_agent_name_free(name)?;
         let session = self.cfg.session_name(name);
-        if self.tmux.session_exists(&session).unwrap_or(false) {
+        if ops.session_exists(&session).unwrap_or(false) {
             bail!(
                 "session {session} already exists, but no agent {name} does (a leftover session?): pick another name, or agent session kill {session} first"
             );
         }
-        self.create_session_with_practice(name, dir, practice_ver)
+        self.create_session_in_ns(ops, target_ns, name, dir, practice_ver)
     }
 
     pub(crate) fn check_agent_name_free(&self, name: &str) -> Result<()> {
@@ -832,8 +986,9 @@ impl AgentService {
     /// both free to adopt.
     pub(crate) fn prepare_existing_session(&self, name: &str, session_name: &str) -> Result<()> {
         self.check_agent_name_free(name)?;
-        let exists = self
-            .tmux
+        let target_ns = self.agent_namespace();
+        let ops = self.ops_for_ns(target_ns)?;
+        let exists = ops
             .session_exists(session_name)
             .with_context(|| format!("checking session {}", strconv::quote(session_name)))?;
         if !exists {
@@ -841,7 +996,7 @@ impl AgentService {
         }
         let agents = self.storage.list_agents().context("listing agents")?;
         for a in &agents {
-            if a.session_name == session_name {
+            if a.session_name == session_name && self.agent_namespace_for(a) == target_ns {
                 bail!(
                     "session {session_name} is already registered as agent {}",
                     a.name
@@ -851,19 +1006,22 @@ impl AgentService {
         Ok(())
     }
 
-    /// createSession creates an agent's session in dir ("" for this process's
-    /// working directory), exposing `RMUXAI_PRACTICE_DIR` and `RMUXAI_PRACTICE_VER`
-    /// from the spawn's single loaded snapshot when active.
-    pub(crate) fn create_session_with_practice(
+    /// Creates an agent's session in `target_ns` and `dir` ("" for this
+    /// process's working directory), exposing `RMUXAI_TERMD_NS`,
+    /// `RMUXAI_PRACTICE_DIR`, and `RMUXAI_PRACTICE_VER` when active.
+    pub(crate) fn create_session_in_ns(
         &self,
+        ops: &Arc<dyn Ops>,
+        target_ns: &str,
         name: &str,
         dir: &str,
         practice_ver: Option<u64>,
     ) -> Result<String> {
-        let mut ns = self.cfg.termd_namespace.clone();
-        if ns.is_empty() {
-            ns = config::DEFAULT_TERMD_NAMESPACE.to_string();
-        }
+        let ns = if target_ns.is_empty() {
+            config::DEFAULT_TERMD_NAMESPACE.to_string()
+        } else {
+            target_ns.to_string()
+        };
         let mut env: HashMap<String, String> = HashMap::from([
             ("AGENT_NAME".to_string(), name.to_string()),
             // Hooks publish status events under this host; without it they'd
@@ -907,8 +1065,7 @@ impl AgentService {
             env.insert("RMUXAI_PRACTICE_VER".into(), format!("v{ver}"));
         }
         let session_name = self.cfg.session_name(name);
-        self.tmux
-            .create_session_in(&session_name, dir, &env)
+        ops.create_session_in(&session_name, dir, &env)
             .context("creating session")?;
         // Clear any snapshot log from an earlier cleaned-up run of the same name
         // so `agent logs --terminal` reads live scrollback while this session runs.
@@ -930,6 +1087,12 @@ impl AgentService {
         if cwd.is_empty() {
             cwd = goos::getwd().unwrap_or_default();
         }
+        let namespace = internal
+            .replacing
+            .as_ref()
+            .map(|r| self.agent_namespace_for(r))
+            .unwrap_or_else(|| self.agent_namespace())
+            .to_string();
         let mut agent = Agent {
             cwd,
             name: opts.name.clone(),
@@ -939,6 +1102,7 @@ impl AgentService {
             log_file: self.cfg.log_path(&opts.name),
             spawned_by: opts.spawned_by.clone(),
             adopted: !internal.existing_session.is_empty(),
+            namespace,
             created_at: Time::now(),
         };
         let res = match &internal.replacing {
@@ -949,14 +1113,18 @@ impl AgentService {
             None => self.storage.create_agent(&agent),
         };
         if let Err(e) = res {
-            if internal.existing_session.is_empty() {
-                let _ = self.tmux.kill_session(session_name);
+            if internal.existing_session.is_empty()
+                && let Ok(ops) = self.ops_for(&agent)
+            {
+                let _ = ops.kill_session(session_name);
             }
             return Err(e.context("storing agent"));
         }
         let rollback = |err: anyhow::Error| -> Result<Agent> {
-            if internal.existing_session.is_empty() {
-                let _ = self.tmux.kill_session(session_name);
+            if internal.existing_session.is_empty()
+                && let Ok(ops) = self.ops_for(&agent)
+            {
+                let _ = ops.kill_session(session_name);
             }
             if internal.replacing.is_none() {
                 let _ = self.storage.delete_agent(&opts.name);
@@ -988,13 +1156,9 @@ impl AgentService {
             self.publish_changed_id(agent_bus::CHANGED_STATE, &opts.name);
         }
         if internal.replacing.is_some() {
-            self.publish_run_replaced(&opts.name, &agent.session_name);
+            self.publish_run_replaced(&agent);
         } else {
-            self.publish_agent_change(
-                &opts.name,
-                &agent.session_name,
-                agent_bus::AGENT_CHANGE_SPAWNED,
-            );
+            self.publish_agent_change(&agent, agent_bus::AGENT_CHANGE_SPAWNED);
         }
         Ok(agent)
     }
@@ -1128,6 +1292,7 @@ impl AgentService {
     fn confirm_trust(
         &self,
         ctx: &Ctx,
+        ops: &Arc<dyn Ops>,
         session_name: &str,
         dir: &str,
         tp: &dyn TrustPrompter,
@@ -1138,7 +1303,7 @@ impl AgentService {
         let mut polls_left = TRUST_PROMPT_ATTEMPTS;
         while polls_left > 0 {
             polls_left -= 1;
-            if let Ok(screen) = self.tmux.capture(session_name, 0)
+            if let Ok(screen) = ops.capture(session_name, 0)
                 && let Some(folder) = tp.trust_prompt(&screen)
                 && let Some(keys) = tp.trust_keys(&screen)
             {
@@ -1157,9 +1322,10 @@ impl AgentService {
                     if !ours {
                         return Ok(());
                     }
-                    let ops = agent_termd::ops_as(&self.tmux, "rmuxai-auto/approve");
+                    let approve_ops = agent_termd::ops_as(ops, "rmuxai-auto/approve");
                     for key in &keys {
-                        ops.send_special_key(session_name, key)
+                        approve_ops
+                            .send_special_key(session_name, key)
                             .context("confirming workspace trust")?;
                     }
                     answered.push(folder);
@@ -1185,23 +1351,22 @@ impl AgentService {
         Ok(())
     }
 
-    /// sendLine types text into a session and presses Enter: a command line
-    /// for its shell, or a CLI's exit command.
-    pub(crate) fn send_line(&self, session_name: &str, text: &str) -> Result<()> {
-        self.tmux.send_keys(session_name, text)?;
-        self.tmux.send_special_key(session_name, "Enter")
+    /// sendLine types text into an agent's session and presses Enter: a command
+    /// line for its shell, or a CLI's exit command.
+    pub(crate) fn send_line(&self, agent: &Agent, text: &str) -> Result<()> {
+        let ops = self.ops_for(agent)?;
+        send_line_ops(ops.as_ref(), &agent.session_name, text)
     }
 
-    /// pasteLine types a message into a session as a paste (see
+    /// pasteLine types a message into an agent's session as a paste (see
     /// Client::paste_text), so a long one arrives whole, and presses Enter.
-    pub(crate) fn paste_line(&self, session_name: &str, text: &str) -> Result<()> {
-        self.paste_line_as(session_name, text, "rmuxai-auto/send")
+    pub(crate) fn paste_line(&self, agent: &Agent, text: &str) -> Result<()> {
+        self.paste_line_as(agent, text, "rmuxai-auto/send")
     }
 
-    pub(crate) fn paste_line_as(&self, session_name: &str, text: &str, client: &str) -> Result<()> {
-        let ops = agent_termd::ops_as(&self.tmux, client);
-        ops.paste_text(session_name, text)?;
-        ops.send_special_key(session_name, "Enter")
+    pub(crate) fn paste_line_as(&self, agent: &Agent, text: &str, client: &str) -> Result<()> {
+        let ops = self.ops_for(agent)?;
+        paste_line_ops(&ops, &agent.session_name, text, client)
     }
 
     /// Send delivers a message to an agent. An agent that holds messages
@@ -1333,7 +1498,10 @@ impl AgentService {
         let Ok(provider) = self.provider(agent) else {
             return Ok(()); // custom backend: nothing to recognize dialogs with
         };
-        let Ok(screen) = self.tmux.capture(&agent.session_name, 0) else {
+        let Ok(ops) = self.ops_for(agent) else {
+            return Ok(());
+        };
+        let Ok(screen) = ops.capture(&agent.session_name, 0) else {
             return Ok(()); // send_unchecked reports a missing session
         };
         if provider
@@ -1421,7 +1589,7 @@ impl AgentService {
 
         // Check session exists
         let exists = self
-            .tmux
+            .ops_for(&agent)?
             .session_exists(&agent.session_name)
             .context("checking session")?;
         if !exists {
@@ -1459,8 +1627,9 @@ impl AgentService {
     /// Capture captures the current output from an agent's session.
     pub fn capture(&self, name: &str, lines: i32, raw: bool) -> Result<String> {
         let agent = self.get_agent(name)?;
+        let ops = self.ops_for(&agent)?;
 
-        if let Ok(false) = self.tmux.session_exists(&agent.session_name) {
+        if let Ok(false) = ops.session_exists(&agent.session_name) {
             return Err(self.session_gone_err(&agent));
         }
         let mut lines = lines;
@@ -1470,10 +1639,10 @@ impl AgentService {
 
         // Plain text by default. Raw keeps the colors and styling, drawn here from termd's cells
         // (its `grid` capture); a termd that predates it gives plain text, styled no other way.
-        if raw && let Some(g) = self.tmux.capture_grid(&agent.session_name, lines)? {
+        if raw && let Some(g) = ops.capture_grid(&agent.session_name, lines)? {
             return Ok(agent_base::util::grid_styled(&g));
         }
-        self.tmux.capture(&agent.session_name, lines)
+        ops.capture(&agent.session_name, lines)
     }
 
     /// The agent's screen and up to `lines` rows of scrollback as termd's cells
@@ -1484,7 +1653,8 @@ impl AgentService {
         lines: i32,
     ) -> Result<Option<g3d_wire::CaptureGridReply>> {
         let agent = self.get_agent(name)?;
-        if let Ok(false) = self.tmux.session_exists(&agent.session_name) {
+        let ops = self.ops_for(&agent)?;
+        if let Ok(false) = ops.session_exists(&agent.session_name) {
             return Err(self.session_gone_err(&agent));
         }
         let lines = if lines <= 0 {
@@ -1492,21 +1662,24 @@ impl AgentService {
         } else {
             lines
         };
-        self.tmux.capture_grid(&agent.session_name, lines)
+        ops.capture_grid(&agent.session_name, lines)
     }
 
     /// The termd namespace and terminal id of agent `name`'s session, for a
     /// live view of it (`agent screen`, the bus's `screen` op).
     pub fn screen_target(&self, name: &str) -> Result<(String, String)> {
         let agent = self.get_agent(name)?;
-        if let Ok(false) = self.tmux.session_exists(&agent.session_name) {
+        let ops = self.ops_for(&agent)?;
+        if let Ok(false) = ops.session_exists(&agent.session_name) {
             return Err(self.session_gone_err(&agent));
         }
-        let ns = self.tmux.namespace();
-        if ns.is_empty() {
+        if ops.namespace().is_empty() && agent.namespace.is_empty() {
             bail!("this host's terminals have no termd namespace to watch them in");
         }
-        Ok((ns.to_owned(), agent.session_name))
+        Ok((
+            self.agent_namespace_for(&agent).to_owned(),
+            agent.session_name,
+        ))
     }
 
     /// List returns all managed agents.
@@ -1518,12 +1691,13 @@ impl AgentService {
     /// Returns a CleanupError if any non-fatal errors occurred during cleanup.
     pub fn cleanup(&self, name: &str) -> Result<()> {
         let agent = self.get_agent(name)?;
+        let ops = self.ops_for(&agent)?;
 
         // G3D_TERMD_DIR naming a dir with no daemon hides its terminal: it may
         // well run where this user's termd is, and removing the record would
         // leave it running untracked.
-        if let Ok(false) = self.tmux.session_exists(&agent.session_name)
-            && let Some(hint) = self.tmux.env_dir_without_daemon()
+        if let Ok(false) = ops.session_exists(&agent.session_name)
+            && let Some(hint) = ops.env_dir_without_daemon()
         {
             bail!("{hint}");
         }
@@ -1535,9 +1709,9 @@ impl AgentService {
         // exit command below can end the pane, and the session with it, before
         // a later snapshot. (The Go took it after the exit, and so saved no log
         // for an idle agent whose CLI quit.)
-        if !agent.adopted && matches!(self.tmux.session_exists(&agent.session_name), Ok(true)) {
+        if !agent.adopted && matches!(ops.session_exists(&agent.session_name), Ok(true)) {
             let lines = self.cfg.default_scrollback.max(2000) as i32;
-            if let Ok(out) = self.tmux.capture(&agent.session_name, lines)
+            if let Ok(out) = ops.capture(&agent.session_name, lines)
                 && !out.is_empty()
                 && goos::mkdir_all(&self.cfg.log_dir, 0o700).is_ok()
             {
@@ -1555,18 +1729,18 @@ impl AgentService {
             && info.status == AGENT_STATUS_IDLE
             && let Ok(p) = self.provider(&agent)
             && !p.exit_command().is_empty()
-            && self
-                .send_line(&agent.session_name, &p.exit_command())
-                .is_ok()
+            && self.send_line(&agent, &p.exit_command()).is_ok()
         {
             std::thread::sleep(CLEANUP_EXIT_GRACE);
         }
 
-        // (Unless adopted) kill the session, unless it's already gone
-        match self.tmux.session_exists(&agent.session_name) {
+        // (Unless adopted) kill the session in the agent's recorded namespace,
+        // leaving the namespace daemon itself running (other terminals may live
+        // there, and termd idle-exit owns daemon lifetime).
+        match ops.session_exists(&agent.session_name) {
             Err(e) => cleanup_errs.add(e.context("checking session exists")),
             Ok(true) if !agent.adopted => {
-                if let Err(e) = self.tmux.kill_session(&agent.session_name) {
+                if let Err(e) = ops.kill_session(&agent.session_name) {
                     cleanup_errs.add(e.context("killing session"));
                 }
             }
@@ -1592,6 +1766,7 @@ impl AgentService {
             .context("deleting agent record")?;
         self.publish_agent_change_reason(
             name,
+            self.agent_namespace_for(&agent),
             &agent.session_name,
             agent_bus::AGENT_CHANGE_REMOVED,
             agent_bus::AGENT_CHANGE_REASON_CLEANUP,
@@ -1621,7 +1796,7 @@ impl AgentService {
                 agent.backend
             );
         }
-        self.send_line(&agent.session_name, &cmd)
+        self.send_line(&agent, &cmd)
             .with_context(|| format!("sending {cmd} to agent {name}"))?;
         Ok(cmd)
     }
@@ -1634,9 +1809,9 @@ impl AgentService {
         if agent.adopted {
             return Err(self.adopted_resume_error(&agent));
         }
-        if self.tmux.session_exists(&agent.session_name)? {
-            self.tmux
-                .kill_session(&agent.session_name)
+        let ops = self.ops_for(&agent)?;
+        if ops.session_exists(&agent.session_name)? {
+            ops.kill_session(&agent.session_name)
                 .with_context(|| format!("stopping session for agent {name}"))?;
         }
         Ok(())
@@ -1651,7 +1826,10 @@ impl AgentService {
         let Ok(agent) = self.agent(name) else {
             return Vec::new();
         };
-        let Ok(panes) = self.tmux.pane_pids() else {
+        let Ok(ops) = self.ops_for(&agent) else {
+            return Vec::new();
+        };
+        let Ok(panes) = ops.pane_pids() else {
             return Vec::new();
         };
         let pane_pids: Vec<i32> = panes
@@ -1789,11 +1967,26 @@ impl AgentService {
     /// or, when G3D_TERMD_DIR points at a dir with no daemon, that hint (the
     /// session may well run where this user's termd is).
     pub(crate) fn session_gone_err(&self, agent: &Agent) -> anyhow::Error {
-        match self.tmux.env_dir_without_daemon() {
+        let hint = self
+            .ops_for(agent)
+            .ok()
+            .and_then(|ops| ops.env_dir_without_daemon());
+        match hint {
             Some(hint) => anyhow!("{hint}"),
             None => session_gone(agent),
         }
     }
+}
+
+fn send_line_ops(ops: &dyn Ops, session_name: &str, text: &str) -> Result<()> {
+    ops.send_keys(session_name, text)?;
+    ops.send_special_key(session_name, "Enter")
+}
+
+fn paste_line_ops(ops: &Arc<dyn Ops>, session_name: &str, text: &str, client: &str) -> Result<()> {
+    let tagged = agent_termd::ops_as(ops, client);
+    tagged.paste_text(session_name, text)?;
+    tagged.send_special_key(session_name, "Enter")
 }
 
 /// sessionGone is the error for an agent whose terminal session no longer exists.

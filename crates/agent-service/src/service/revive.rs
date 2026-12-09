@@ -182,7 +182,7 @@ impl AgentService {
     /// couldn't tell (termd or the process table didn't answer).
     fn inspect_pane(&self, agent: &Agent) -> Result<Pane> {
         let exists = self
-            .tmux
+            .ops_for(agent)?
             .session_exists(&agent.session_name)
             .with_context(|| {
                 format!("checking whether its session {} exists", agent.session_name)
@@ -190,9 +190,7 @@ impl AgentService {
         if !exists {
             return Ok(Pane::Gone);
         }
-        let pane_pid = self
-            .pane_pid(&agent.session_name)
-            .context("finding its pane's process")?;
+        let pane_pid = self.pane_pid(agent).context("finding its pane's process")?;
         if pane_pid == 0 {
             bail!("its session {} shows no pane process", agent.session_name);
         }
@@ -426,7 +424,7 @@ impl AgentService {
         self.storage
             .replace_agent_with(&revived, &before, &after)
             .context("recording the take-over")?;
-        self.publish_run_replaced(name, &revived.session_name);
+        self.publish_run_replaced(&revived);
         if let Some(r) = &report {
             self.publish_status(name, r, &now);
         }
@@ -442,7 +440,7 @@ impl AgentService {
     /// checkStillRuns fails unless cli is still the process inspect_pane
     /// found: the same pid with the same start time, under the same pane.
     fn check_still_runs(&self, agent: &Agent, cli: &PaneCli) -> Result<()> {
-        let pane_pid = self.pane_pid(&agent.session_name).unwrap_or(0);
+        let pane_pid = self.pane_pid(agent).unwrap_or(0);
         let tree = util::read_proc_tree().unwrap_or_default();
         let same = pane_pid == cli.pane_pid
             && util::proc_stat(cli.pid).is_some_and(|(_, start)| start == cli.start)

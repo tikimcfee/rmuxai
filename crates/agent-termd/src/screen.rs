@@ -1532,15 +1532,27 @@ pub fn list_terminals(
     allow_non_agent: bool,
     agents_ns: &str,
 ) -> Result<Vec<TerminalInfo>> {
-    check_test_server()?;
     let agents_ns = if agents_ns.is_empty() {
         crate::client::DEFAULT_NAMESPACE
     } else {
         agents_ns
     };
+    list_terminals_with_filter(ns, |cand| {
+        allow_non_agent
+            || (agent_base::config::validate_termd_namespace(cand).is_ok() && cand == agents_ns)
+    })
+}
+
+/// Lists terminals in `ns` (or all running namespaces when `ns == "*"`),
+/// keeping only namespaces for which `is_allowed(ns)` returns `true`.
+pub fn list_terminals_with_filter(
+    ns: &str,
+    is_allowed: impl Fn(&str) -> bool,
+) -> Result<Vec<TerminalInfo>> {
+    check_test_server()?;
     if ns != "*" {
         validate_termd_name("termd namespace", ns)?;
-        if !allow_non_agent && ns != agents_ns {
+        if !is_allowed(ns) {
             bail!(
                 "refused: this host doesn't serve non-agent namespace {} over the bus (enable with: agent bus restart --non-agent-namespaces on)",
                 quote(ns)
@@ -1578,7 +1590,7 @@ pub fn list_terminals(
         if validate_termd_name("termd namespace", ns_name).is_err() {
             continue;
         }
-        if !allow_non_agent && ns_name != agents_ns {
+        if !is_allowed(ns_name) {
             continue;
         }
         namespaces.push(ns_name.to_owned());

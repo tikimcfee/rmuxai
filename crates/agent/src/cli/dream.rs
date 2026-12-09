@@ -1823,6 +1823,7 @@ pub(crate) fn spawn_worker(
                 session_name: format!("rpc-cli-{}", w.agent),
                 backend: "shell".into(),
                 spawned_by: spawned_by.to_string(),
+                namespace: ctx.cfg().termd_namespace.clone(),
                 created_at: Time::now(),
                 ..Default::default()
             })?;

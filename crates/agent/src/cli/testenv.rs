@@ -528,8 +528,12 @@ impl TestEnv {
         self.termd_ops()
             .create_session(&agent.session_name, &HashMap::new())
             .expect("creating the agent's session");
+        let mut agent = agent.clone();
+        if agent.namespace.is_empty() {
+            agent.namespace = self.cfg.termd_namespace.clone();
+        }
         self.store()
-            .create_agent(agent)
+            .create_agent(&agent)
             .expect("recording the agent");
     }
 

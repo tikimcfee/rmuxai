@@ -165,7 +165,7 @@ impl AgentService {
                 .is_some_and(|p| p.verdict == Verdict::Live || p.verdict == Verdict::Unproven))
         };
         let panes = || -> Result<Panes> {
-            let panes = self.tmux.pane_pids()?;
+            let panes = self.pane_pids_for_agents()?;
             let agents = self.storage.list_agents()?;
             let by_session = agents
                 .into_iter()

@@ -432,6 +432,7 @@ fn test_attach_session_owned_precheck_and_note_with_mock_ops() {
     let err = attach::attach_session(
         &env.ctx,
         "worker",
+        "",
         "agent-worker",
         AttachMode::Transient { force: false },
     )
@@ -477,6 +478,7 @@ fn test_attach_session_owned_precheck_and_note_with_mock_ops() {
     let err_old = attach::attach_session(
         &env_old.ctx,
         "worker",
+        "",
         "agent-worker",
         AttachMode::Transient { force: false },
     )
@@ -557,6 +559,7 @@ fn test_attach_session_owned_precheck_and_note_with_mock_ops() {
     attach::attach_session(
         &env2.ctx,
         "worker",
+        "",
         "agent-worker",
         AttachMode::Transient { force: false },
     )
@@ -622,6 +625,7 @@ fn test_attach_local_modes_and_durable_spawn() {
     attach::attach_session(
         &env.ctx,
         "worker",
+        "",
         "rpc-cli-worker",
         agent_termd::AttachMode::Durable,
     )

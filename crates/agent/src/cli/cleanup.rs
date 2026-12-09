@@ -19,12 +19,15 @@ pub const DOC: Doc = Doc {
     use_line: "cleanup <name> [<name>...] | --ended [--dry-run]",
     short: "Stop agents and delete their records",
     long: r#"Cleanup removes the named agents: for a spawned agent it asks an idle CLI to
-exit, snapshots its scrollback, and kills its session; for an adopted session
-(agent adopt) it leaves the pre-existing session running. In both cases it
-deletes the agent's record, queued messages, state, and files while keeping its
-log file and list of transcripts, for agent logs, and marks any matching task
-agent artifact cleaned (best effort, never failing if the store is down). It prints one line per name ("cleaned up",
-"refused", or "failed"), and exits 1 if any of them wasn't cleaned up.
+exit, snapshots its scrollback, and kills its session in the agent's recorded
+termd namespace (leaving the namespace daemon itself running, since other
+sessions may live there and g3d-termd idle-exit owns stopping empty daemons);
+for an adopted session (agent adopt) it leaves the pre-existing session running.
+In both cases it deletes the agent's record, queued messages, state, and files
+while keeping its log file and list of transcripts, for agent logs, and marks
+any matching task agent artifact cleaned (best effort, never failing if the
+store is down). It prints one line per name ("cleaned up", "refused", or
+"failed"), and exits 1 if any of them wasn't cleaned up.
 
 Anyone may clean up any agent, with one exception: inside an agent
 (AGENT_NAME set), you can't clean up yourself, since your session would be
@@ -307,7 +310,8 @@ fn cleanup_one(
 ) -> anyhow::Result<bool> {
     let agent = t.agents[name].clone();
     let killed = ctx
-        .termd()?
+        .service()?
+        .ops_for(&agent)?
         .session_exists(&agent.session_name)
         .unwrap_or(false);
     let res = ctx.service()?.cleanup(name);
@@ -367,13 +371,27 @@ fn cleanup_one(
 /// resolved status is ended, but the caller (Go: runCleanupEnded).
 fn run_cleanup_ended(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let dry_run = args.dry_run;
-    // G3D_TERMD_DIR naming a dir with no daemon hides every terminal: no
-    // agent's status says whether it ended, so there is nothing to pick.
-    if let Some(hint) = ctx.termd()?.env_dir_without_daemon() {
-        anyhow::bail!("{hint}");
-    }
     let svc = ctx.service()?;
     let list = svc.list()?;
+    // G3D_TERMD_DIR naming a dir with no daemon hides every terminal in that
+    // namespace: no agent's status there says whether it ended, so bail before
+    // picking anything. Check every namespace recorded among listed agents (or
+    // the configured namespace when no agents are stored).
+    if list.is_empty() {
+        if let Some(hint) = ctx.termd()?.env_dir_without_daemon() {
+            anyhow::bail!("{hint}");
+        }
+    } else {
+        let mut checked = HashSet::new();
+        for a in &list {
+            let ns = svc.agent_namespace_for(a);
+            if checked.insert(ns)
+                && let Some(hint) = svc.ops_for_ns(ns)?.env_dir_without_daemon()
+            {
+                anyhow::bail!("{hint}");
+            }
+        }
+    }
     let mut t = Teams::new(list.clone());
     let caller = ctx.caller_agent();
 
@@ -501,7 +519,8 @@ fn ended_why(info: &StatusInfo) -> String {
 
 /// Says what cleanup would do to agent's termd session (Go: sessionFate).
 fn session_fate(ctx: &Ctx, agent: &Agent) -> anyhow::Result<String> {
-    Ok(match ctx.termd()?.session_exists(&agent.session_name) {
+    let ops = ctx.service()?.ops_for(agent)?;
+    Ok(match ops.session_exists(&agent.session_name) {
         Err(e) => format!(
             "its session {} couldn't be checked: {e:#}",
             agent.session_name

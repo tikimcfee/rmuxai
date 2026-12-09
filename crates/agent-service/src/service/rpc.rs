@@ -465,12 +465,8 @@ impl RpcHandler {
         self.x.non_agent_namespaces.unwrap_or(true)
     }
 
-    fn agents_namespace(&self) -> &str {
-        self.s.agent_namespace()
-    }
-
     fn check_namespace_allowed(&self, ns: &str) -> Result<()> {
-        if self.serve_non_agent_namespaces() || ns == self.agents_namespace() {
+        if self.serve_non_agent_namespaces() || self.s.is_allowed_agent_namespace(ns) {
             return Ok(());
         }
         bail!(
@@ -860,11 +856,10 @@ impl Handler for RpcHandler {
     }
 
     fn screen_list(&self, _ctx: &Context, req: ScreenRequest) -> Result<ScreenList> {
-        let items = agent_termd::screen::list_terminals(
-            &req.ns,
-            self.serve_non_agent_namespaces(),
-            self.agents_namespace(),
-        )?;
+        let allow_non_agent = self.serve_non_agent_namespaces();
+        let items = agent_termd::screen::list_terminals_with_filter(&req.ns, |cand| {
+            allow_non_agent || self.s.is_allowed_agent_namespace(cand)
+        })?;
         Ok(ScreenList {
             terminals: items
                 .into_iter()
@@ -1490,7 +1485,7 @@ impl AgentService {
         let staleness = self.agent_staleness(a, status == AGENT_STATUS_ENDED);
         let mut info = AgentInfo {
             name: a.name.clone(),
-            namespace: self.agent_namespace().to_string(),
+            namespace: self.agent_namespace_for(a).to_string(),
             session: a.session_name.clone(),
             backend: a.backend.clone(),
             model,
@@ -1508,7 +1503,9 @@ impl AgentService {
             cli_stale: staleness.cli_stale,
             ..Default::default()
         };
-        if let Ok(exists) = self.tmux.session_exists(&a.session_name) {
+        if let Ok(ops) = self.ops_for(a)
+            && let Ok(exists) = ops.session_exists(&a.session_name)
+        {
             info.attached = Some(exists);
         }
         info.resumable = Some(resumable(
@@ -1524,7 +1521,7 @@ impl AgentService {
     /// empty. Unlike `agent keys <session>`, it only reaches managed agents.
     pub fn keys(&self, name: &str, text: &str, key: &str) -> Result<()> {
         let agent = self.get_agent(name)?;
-        let ops = agent_termd::ops_as(&self.tmux, "rmuxai-auto/keys");
+        let ops = self.ops_for_as(&agent, "rmuxai-auto/keys")?;
         if !text.is_empty() {
             ops.send_keys(&agent.session_name, text)?;
         }

@@ -182,13 +182,26 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     }
     ctx.write_out(&out)?;
     // Unknown because G3D_TERMD_DIR names a dir with no daemon: say so once.
-    let unknown = agents
-        .iter()
-        .any(|a| a.status == AGENT_STATUS_UNKNOWN.as_str());
-    if unknown
-        && !is_remote_host(ctx, &list_host)
-        && let Some(hint) = ctx.termd().ok().and_then(|t| t.env_dir_without_daemon())
-    {
+    let env_dir_hint = if !is_remote_host(ctx, &list_host) {
+        let svc = ctx.service().ok();
+        agents
+            .iter()
+            .filter(|a| a.status == AGENT_STATUS_UNKNOWN.as_str())
+            .find_map(|a| {
+                svc.and_then(|s| s.ops_for_ns(&a.namespace).ok())
+                    .and_then(|ops| ops.env_dir_without_daemon())
+            })
+            .or_else(|| {
+                agents
+                    .iter()
+                    .any(|a| a.status == AGENT_STATUS_UNKNOWN.as_str())
+                    .then(|| ctx.termd().ok().and_then(|t| t.env_dir_without_daemon()))
+                    .flatten()
+            })
+    } else {
+        None
+    };
+    if let Some(hint) = env_dir_hint {
         ctx.hint(hint);
     } else if waiting > 0 {
         ctx.hint(format!(

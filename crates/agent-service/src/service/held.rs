@@ -781,7 +781,10 @@ impl AgentService {
         let Some(ir) = p.as_input_reader() else {
             return String::new();
         };
-        let Ok(screen) = self.tmux.capture_styled(&agent.session_name, 0) else {
+        let Ok(ops) = self.ops_for(agent) else {
+            return String::new();
+        };
+        let Ok(screen) = ops.capture_styled(&agent.session_name, 0) else {
             return String::new(); // send_unchecked reports a missing session
         };
         match ir.input_text(&screen) {

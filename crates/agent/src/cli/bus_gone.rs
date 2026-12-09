@@ -12,8 +12,9 @@
 //! `terminal_closed` (the reboot case). A termd before 1.8 is said once and dialed again
 //! only on a spawn (a new termd may have started); there is no fallback to status_follow.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -243,7 +244,7 @@ impl Inner {
             }
         }
         if reconcile {
-            let (gone, errs) = self.svc.reconcile_terminals(&start_set);
+            let (gone, errs) = self.svc.reconcile_terminals_in(&self.ns, &start_set);
             for name in gone {
                 (self.log)(&format!(
                     "agent bus: {name}'s terminal is gone: ended (gone)"
@@ -315,7 +316,7 @@ impl Inner {
 
     fn closed(&self, id: &str) {
         let _held = self.closing.lock().unwrap();
-        match self.svc.terminal_closed(id) {
+        match self.svc.terminal_closed_in(&self.ns, id) {
             Ok(Some(agent)) => (self.log)(&format!(
                 "agent bus: {agent}'s terminal {id} closed: ended (gone)"
             )),
@@ -332,4 +333,197 @@ pub fn stderr_log() -> Log {
     Arc::new(|line: &str| {
         let _ = writeln!(super::output::GoStdio::Stderr, "{line}");
     })
+}
+
+/// Manages one event-driven [`GoneWatcher`] per active termd namespace on this
+/// host: seeded at `bus run` startup from the configured default namespace plus
+/// every stored agent namespace, extended on demand when an agent spawns or
+/// reports in a validated namespace, and pruned when a non-default namespace no
+/// longer holds any stored agent.
+#[derive(Clone)]
+pub struct GoneWatchers {
+    inner: Arc<WatchersInner>,
+}
+
+struct WatchersInner {
+    default_ns: String,
+    svc: Arc<AgentService>,
+    log: Log,
+    reply_timeout: Duration,
+    watchers: Mutex<BTreeMap<String, GoneWatcher>>,
+    stopped: AtomicBool,
+}
+
+fn effective_ns(ns: &str) -> &str {
+    if ns.is_empty() {
+        agent_base::config::DEFAULT_TERMD_NAMESPACE
+    } else {
+        ns
+    }
+}
+
+impl GoneWatchers {
+    pub fn new(default_ns: &str, svc: Arc<AgentService>, log: Log) -> Self {
+        Self::with_reply_timeout(default_ns, svc, log, agent_termd::wire::REPLY_TIMEOUT)
+    }
+
+    /// [`GoneWatchers::new`] whose follows wait `reply_timeout` for a reply (tests).
+    pub fn with_reply_timeout(
+        default_ns: &str,
+        svc: Arc<AgentService>,
+        log: Log,
+        reply_timeout: Duration,
+    ) -> Self {
+        let default_ns = effective_ns(default_ns).to_string();
+        let gw = Self {
+            inner: Arc::new(WatchersInner {
+                default_ns,
+                svc,
+                log,
+                reply_timeout,
+                watchers: Mutex::new(BTreeMap::new()),
+                stopped: AtomicBool::new(false),
+            }),
+        };
+        let initial = gw.inner.svc.active_agent_namespaces();
+        for ns in initial {
+            let _ = gw.watcher_for(&ns);
+        }
+        gw
+    }
+
+    fn watcher_for(&self, ns: &str) -> Option<GoneWatcher> {
+        if self.inner.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        let eff = effective_ns(ns);
+        if agent_base::config::validate_termd_namespace(eff).is_err() {
+            return None;
+        }
+        let mut map = self.inner.watchers.lock().unwrap();
+        if self.inner.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        let w = map
+            .entry(eff.to_string())
+            .or_insert_with(|| {
+                GoneWatcher::with_reply_timeout(
+                    eff,
+                    Arc::clone(&self.inner.svc),
+                    Arc::clone(&self.inner.log),
+                    self.inner.reply_timeout,
+                )
+            })
+            .clone();
+        Some(w)
+    }
+
+    /// Dispatches a host lifecycle event: spawns start/redial the namespace's
+    /// watcher, removals prune unused non-default watchers without ever
+    /// starting a watcher on the removed agent's namespace, and other changes
+    /// ensure the namespace is watched.
+    pub fn handle_agent_change(&self, ev: &agent_bus::AgentChangeEvent) {
+        if ev.change == agent_bus::AGENT_CHANGE_SPAWNED {
+            self.ensure_spawned_ns(&ev.namespace);
+        } else if ev.change == agent_bus::AGENT_CHANGE_REMOVED {
+            self.prune_ns(&ev.namespace);
+        } else {
+            self.ensure_ns(&ev.namespace);
+        }
+    }
+
+    /// Removes and stops the watcher for `ns` when `ns` is not the host's
+    /// default namespace and no stored agent currently lives in `ns`. Never
+    /// starts a watcher; stops any removed watcher outside the map lock.
+    pub fn prune_ns(&self, ns: &str) -> bool {
+        let eff = effective_ns(ns);
+        if eff == self.inner.default_ns {
+            return false;
+        }
+        let removed = {
+            let mut map = self.inner.watchers.lock().unwrap();
+            if !map.contains_key(eff) {
+                return false;
+            }
+            let Ok(agents) = self.inner.svc.storage().list_agents() else {
+                return false;
+            };
+            if agents
+                .iter()
+                .any(|a| self.inner.svc.agent_namespace_for(a) == eff)
+            {
+                return false;
+            }
+            map.remove(eff)
+        };
+        if let Some(w) = removed {
+            w.stop();
+            return true;
+        }
+        false
+    }
+
+    /// Whether a watcher entry currently exists for `ns` (tests).
+    pub fn has_watcher(&self, ns: &str) -> bool {
+        let eff = effective_ns(ns);
+        self.inner.watchers.lock().unwrap().contains_key(eff)
+    }
+
+    /// Whether `ns` currently has an active follow thread (tests).
+    pub fn following_ns(&self, ns: &str) -> bool {
+        let eff = effective_ns(ns);
+        let w = self.inner.watchers.lock().unwrap().get(eff).cloned();
+        w.is_some_and(|w| w.following())
+    }
+
+    /// Ensures every known active namespace (including any newly stored agent
+    /// namespaces) is being followed.
+    pub fn ensure_all(&self) {
+        let active = self.inner.svc.active_agent_namespaces();
+        for ns in active {
+            if let Some(w) = self.watcher_for(&ns) {
+                w.ensure();
+            }
+        }
+    }
+
+    /// Ensures `ns` is followed (empty resolves to
+    /// [`agent_base::config::DEFAULT_TERMD_NAMESPACE`]).
+    pub fn ensure_ns(&self, ns: &str) {
+        if let Some(w) = self.watcher_for(ns) {
+            w.ensure();
+        }
+    }
+
+    /// Ensures `ns` is followed after a spawn lifecycle event (re-dialing even
+    /// if a previous termd in `ns` predated `terminals_follow`).
+    pub fn ensure_spawned_ns(&self, ns: &str) {
+        if let Some(w) = self.watcher_for(ns) {
+            w.ensure_spawned();
+        }
+    }
+
+    /// Ensures the namespace of `agent_name` (from the store) is followed,
+    /// falling back to `ensure_all` if the agent record isn't found.
+    pub fn ensure_agent(&self, agent_name: &str) {
+        if !agent_name.is_empty()
+            && let Ok(agent) = self.inner.svc.agent(agent_name)
+        {
+            self.ensure_ns(self.inner.svc.agent_namespace_for(&agent));
+            return;
+        }
+        self.ensure_all();
+    }
+
+    /// Stops every namespace watcher.
+    pub fn stop(&self) {
+        self.inner.stopped.store(true, Ordering::Release);
+        let all: Vec<GoneWatcher> = {
+            let mut map = self.inner.watchers.lock().unwrap();
+            std::mem::take(&mut *map).into_values().collect()
+        };
+        for w in all {
+            w.stop();
+        }
+    }
 }

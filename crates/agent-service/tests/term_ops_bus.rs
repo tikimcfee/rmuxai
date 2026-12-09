@@ -350,6 +350,7 @@ fn generic_term_ops_reaping_isolation_policy_and_caps() {
             session_name: "agent-worker".into(),
             backend: "shell".into(),
             cwd: "/tmp".into(),
+            namespace: agents_ns.into(),
             ..Default::default()
         })
         .unwrap();
@@ -1084,6 +1085,78 @@ fn generic_term_ops_reaping_isolation_policy_and_caps() {
         .input_open_terminal(&ctx, "hub", agents_ns, "agent-worker", "v@leaf-a", "")
         .unwrap();
     client_a.input_close(&ctx, "hub", &ag_in.session).unwrap();
+
+    // A non-default validated namespace (`wall_ns`) becomes allowed across
+    // `screen_list` and `screen_open` while a stored agent lives in it, and
+    // immediately returns to refused once that agent is removed. Reserved
+    // namespaces (`default`, `wall`) remain unconditionally refused.
+    svc.storage()
+        .create_agent(&agent_store::Agent {
+            name: "alt-w".into(),
+            session_name: "plain1".into(),
+            backend: "shell".into(),
+            cwd: "/tmp".into(),
+            namespace: wall_ns.into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let list_with_alt = client_a.screen_list(&ctx, "hub", "*").unwrap();
+    assert!(
+        list_with_alt
+            .terminals
+            .iter()
+            .any(|t| t.ns == wall_ns && t.id == "plain1"),
+        "expected {wall_ns}/plain1 while agent stored: {list_with_alt:?}"
+    );
+    let list_alt_only = client_a.screen_list(&ctx, "hub", wall_ns).unwrap();
+    assert!(
+        list_alt_only.terminals.iter().any(|t| t.id == "plain1"),
+        "{list_alt_only:?}"
+    );
+    let alt_open = client_a
+        .screen_open_terminal(&ctx, "hub", wall_ns, "plain1", 0, "")
+        .unwrap();
+    client_a
+        .screen_close(&ctx, "hub", &alt_open.stream)
+        .unwrap();
+
+    for reserved in ["default", "wall"] {
+        let err = client_a.screen_list(&ctx, "hub", reserved).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("doesn't serve non-agent namespace"),
+            "{reserved}: {err:#}"
+        );
+        let err = client_a
+            .screen_open_terminal(&ctx, "hub", reserved, "any", 0, "")
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("doesn't serve non-agent namespace"),
+            "{reserved}: {err:#}"
+        );
+    }
+
+    svc.storage().delete_agent("alt-w").unwrap();
+    let err = client_a.screen_list(&ctx, "hub", wall_ns).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("doesn't serve non-agent namespace"),
+        "post-delete screen_list should refuse: {err:#}"
+    );
+    let err = client_a
+        .screen_open_terminal(&ctx, "hub", wall_ns, "plain1", 0, "")
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("doesn't serve non-agent namespace"),
+        "post-delete screen_open should refuse: {err:#}"
+    );
+    let list_after_del = client_a.screen_list(&ctx, "hub", "*").unwrap();
+    assert!(
+        !list_after_del.terminals.iter().any(|t| t.ns == wall_ns),
+        "post-delete screen_list '*' leaked {wall_ns}: {list_after_del:?}"
+    );
 
     srv_off.stop();
     handler_off.stop();
