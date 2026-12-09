@@ -956,6 +956,7 @@ pub fn serve_bus(
             serve_non_agent_namespaces,
             Arc::clone(&stream_svc),
         )
+        .with_ctx_share(ctx.share()?)
         .with_serve_remote_transcript(serve_remote_transcript)
         .with_bus(nc.clone())
         .with_on_history(Arc::new(move || {

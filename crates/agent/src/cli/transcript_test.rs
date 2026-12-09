@@ -3737,6 +3737,7 @@ fn test_serve_transcript_b_v2_2_forged_token_overflow_poisoning_and_tampered_tag
     cache.lock().unwrap().clear();
     let signed_poison = format_session_token_with_key(
         &gen_prefix,
+        0,
         Some(&ProvisionalCursor {
             pending: Some(PendingProvisional {
                 pos_at: 1,
@@ -3843,4 +3844,1249 @@ fn test_serve_transcript_b_v2_1_and_percent_uri_end_to_end() {
     assert!(!wire.contains(pct_b64), "M-v2-1: serve_transcript leaked percent-encoded data URI");
     assert!(wire.contains("[redacted: image, base64, 36000 bytes of base64]"), "{wire}");
     assert!(wire.contains("[redacted: image, image/png,"), "{wire}");
+}
+
+/// Builds a `TestEnv` with isolated per-harness session directories in `Config`
+/// (zero `termd`, zero process-global `HOME` mutation).
+fn env_with_session_dirs() -> (TestEnv, tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+    let mut env = plain_env();
+    env.ctx.set_termd(Arc::new(
+        crate::cli::friction_links::friction_links_test::NoTerm,
+    ));
+    let root = temp_dir("agent-rpc-sdirs-");
+    let claude_dir = root.path().join("claude-projects");
+    let agy_dir = root.path().join("agy").join("brain");
+    let kimi_dir = root.path().join("kimi-sessions");
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    std::fs::create_dir_all(&agy_dir).unwrap();
+    std::fs::create_dir_all(&kimi_dir).unwrap();
+    std::fs::create_dir_all(&env.cfg.log_dir).unwrap();
+    env.cfg.claude_projects_dir = Some(claude_dir.to_string_lossy().into_owned());
+    env.cfg.agy_brain_dir = Some(agy_dir.to_string_lossy().into_owned());
+    env.cfg.kimi_sessions_dir = Some(kimi_dir.to_string_lossy().into_owned());
+    env.ctx.replace_cfg(env.cfg.clone());
+    (env, root, claude_dir, agy_dir, kimi_dir)
+}
+
+/// Appends a transcript entry to `<log_dir>/<name>.transcripts` and updates
+/// `STATE_KEY_TRANSCRIPT` (mirrors `AgentService::record_transcript` for any harness).
+fn record_agent_transcript(env: &TestEnv, name: &str, backend: &str, path: &str) {
+    use std::io::Write;
+    let list_path = env.cfg.transcripts_path(name);
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&list_path)
+        .unwrap();
+    writeln!(f, "{backend}\t{path}").unwrap();
+    env.store()
+        .set_state(&agent_store::StateEntry {
+            agent_name: name.into(),
+            key: STATE_KEY_TRANSCRIPT.into(),
+            value: path.into(),
+            updated_at: Time::now(),
+        })
+        .unwrap();
+}
+
+/// Dynamic fake secret builder (never embeds a literal token string in source).
+fn fake_secret_token() -> String {
+    let prefix = ["gh", "p_"].concat();
+    format!("{prefix}{}", "AbCdEf0123456789".repeat(3))
+}
+
+/// t206 §5.1: A >4 MiB transcript opened with `tail: true, max_bytes: 64 KiB`
+/// scans backwards in bounded chunks without reading from byte 0, scrubs
+/// secrets and caps tool outputs in the tail, returns exact `(first_at,
+/// has_earlier, next_from, next_seq)` + `@<origin_hex>`, and warms the
+/// checkpoint cache for an immediate forward poll (`bytes_read == 0`).
+#[test]
+fn test_serve_transcript_tail_large_bounded_scan_scrub_and_warm_checkpoint() {
+    let env = plain_env();
+    add_store_agent(&env, "worker", "claude");
+    let dir = temp_dir("agent-rpc-tx-tail4m-");
+    let path = temp_path(&dir, "large-tail.jsonl");
+
+    let mut content = String::with_capacity(4_500_000);
+    content.push_str(
+        "{\"type\":\"user\",\"uuid\":\"u0\",\"sessionId\":\"large-tail\",\"cwd\":\"/home/user/proj\",\"timestamp\":\"2026-08-01T10:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"opening prompt\"}}\n",
+    );
+    let pad = "a".repeat(2000);
+    for i in 1..=2100usize {
+        content.push_str(&format!(
+            "{{\"type\":\"assistant\",\"uuid\":\"a{i}\",\"timestamp\":\"2026-08-01T10:00:01Z\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"msg {i} {pad}\"}}]}}}}\n"
+        ));
+    }
+    let secret = fake_secret_token();
+    let big_out = "Z".repeat(20_000);
+    let tool_call_line = serde_json::json!({
+        "type": "assistant",
+        "uuid": "a-tail-call",
+        "timestamp": "2026-08-01T10:05:00Z",
+        "message": {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "toolu_tail", "name": "Bash", "input": {"command": format!("echo {secret}")}}]
+        }
+    })
+    .to_string()
+        + "\n";
+    let tool_res_line = serde_json::json!({
+        "type": "user",
+        "uuid": "u-tail-res",
+        "timestamp": "2026-08-01T10:05:01Z",
+        "message": {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "toolu_tail", "content": format!("{secret} {big_out}")}]
+        },
+        "toolUseResult": {"stdout": big_out, "stderr": ""}
+    })
+    .to_string()
+        + "\n";
+    let last_say_at = (content.len() + tool_call_line.len() + tool_res_line.len()) as i64;
+    let last_say_line = serde_json::json!({
+        "type": "assistant",
+        "uuid": "a-last",
+        "timestamp": "2026-08-01T10:05:02Z",
+        "message": {
+            "role": "assistant",
+            "content": [{"type": "text", "text": format!("final tail reply with {secret}")}]
+        }
+    })
+    .to_string()
+        + "\n";
+    content.push_str(&tool_call_line);
+    content.push_str(&tool_res_line);
+    content.push_str(&last_say_line);
+    assert!(content.len() > 4 * 1024 * 1024, "size={}", content.len());
+    write_test_file(&path, &content);
+    hook_transcript(&env, &path);
+
+    let cache: Mutex<Vec<TranscriptCheckpoint>> = Mutex::new(Vec::new());
+    let (resp, m) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            tail: true,
+            max_bytes: 64 << 10,
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )
+    .unwrap();
+
+    assert!(
+        m.bytes_read < 512 * 1024,
+        "tail scan must stay bounded without reading byte 0; read {} bytes of {}",
+        m.bytes_read,
+        content.len()
+    );
+    assert!(resp.eof, "tail open with until=-1 must set eof=true");
+    assert!(resp.has_earlier, "4 MiB file tail must set has_earlier=true");
+    assert!(resp.first_at > 0, "first_at={}", resp.first_at);
+    assert!(resp.scrubbed);
+    assert_eq!(resp.next_from, last_say_at);
+    assert_eq!(resp.next_seq, resp.events.last().unwrap()["seq"].as_i64().unwrap());
+    assert!(
+        resp.session_token.contains('@'),
+        "mid-file tail token must carry @<origin_hex>: {}",
+        resp.session_token
+    );
+    let wire = serde_json::to_string(&resp).unwrap();
+    assert!(wire.len() <= 64 << 10, "wire len {} > 64 KiB", wire.len());
+    assert!(!wire.contains(&secret), "secret leaked in tail reply!");
+    assert!(
+        !wire.contains(&big_out),
+        "oversized tool output was not capped at 8 KiB"
+    );
+    assert!(
+        !wire.contains("\"structured\""),
+        "tool.result.structured must be dropped on RPC path"
+    );
+    assert!(wire.contains("final tail reply with [redacted: token]"), "{wire}");
+
+    // Immediate warm forward poll from `resp.next_from` reuses the tail checkpoint
+    // keyed on `origin_at` with zero bytes read!
+    let (poll_resp, poll_m) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: resp.next_from,
+            max_bytes: 64 << 10,
+            session_token: resp.session_token.clone(),
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )
+    .unwrap();
+    assert!(poll_m.used_checkpoint, "expected warm tail checkpoint hit");
+    assert_eq!(poll_m.bytes_read, 0, "checkpoint hit must read 0 bytes");
+    assert!(poll_resp.events.is_empty());
+    assert!(poll_resp.eof);
+    assert!(!poll_resp.session_changed);
+}
+
+/// t206 §5.2: Backward paging (`until = first_at`) walks to `first_at == 0,
+/// has_earlier == false` with zero gaps or duplicates across Claude (including
+/// multi-event lines, UUID-less lines, and `talk: true`), agy, and Kimi (zero
+/// ID collisions via `B{at}#0`/`{id}@B{at}`), handles `until == 0`, oversized
+/// tail markers, front-pop exact-envelope refit, and `session_changed` when the
+/// file switches or shrinks past `until`.
+#[test]
+fn test_serve_transcript_backward_paging_all_harnesses_markers_and_session_changed() {
+    let env = plain_env();
+    add_store_agent(&env, "w-claude", "claude");
+    add_store_agent(&env, "w-agy", "agy");
+    add_store_agent(&env, "w-kimi", "kimi");
+    let dir = temp_dir("agent-rpc-tx-back-");
+
+    // 1. Claude: mix of prompt, multi-event assistant lines, and UUID-less lines.
+    let claude_path = temp_path(&dir, "claude-back.jsonl");
+    let mut claude_buf = String::new();
+    for i in 0..18usize {
+        // UUID-less user prompt on even turns; multi-block assistant on every turn.
+        let user_line = if i % 2 == 0 {
+            serde_json::json!({
+                "type": "user",
+                "sessionId": "claude-back",
+                "cwd": "/home/user/proj",
+                "timestamp": format!("2026-08-01T10:{i:02}:00Z"),
+                "message": {"role": "user", "content": format!("prompt-{i} {}", "p".repeat(300))}
+            })
+        } else {
+            serde_json::json!({
+                "type": "user",
+                "uuid": format!("u-{i}"),
+                "sessionId": "claude-back",
+                "cwd": "/home/user/proj",
+                "timestamp": format!("2026-08-01T10:{i:02}:00Z"),
+                "message": {"role": "user", "content": format!("prompt-{i} {}", "p".repeat(300))}
+            })
+        };
+        claude_buf.push_str(&user_line.to_string());
+        claude_buf.push('\n');
+        let asst_line = serde_json::json!({
+            "type": "assistant",
+            "uuid": format!("a-{i}"),
+            "timestamp": format!("2026-08-01T10:{i:02}:01Z"),
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": format!("think-{i} {}", "t".repeat(250))},
+                    {"type": "text", "text": format!("say-{i} {}", "s".repeat(300))}
+                ]
+            }
+        });
+        claude_buf.push_str(&asst_line.to_string());
+        claude_buf.push('\n');
+    }
+    write_test_file(&claude_path, &claude_buf);
+    record_agent_transcript(&env, "w-claude", "claude", &claude_path);
+
+    // Walk backward with tight page budget (both full and `talk: true`).
+    for talk in [false, true] {
+        let full = serve_transcript(
+            &env.ctx,
+            &Context::background(),
+            TranscriptRequest {
+                agent: "w-claude".into(),
+                talk,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut pages: Vec<Vec<serde_json::Value>> = Vec::new();
+        let mut until = TRANSCRIPT_OFFSET_NONE;
+        let mut tok = String::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        loop {
+            let p = serve_transcript(
+                &env.ctx,
+                &Context::background(),
+                TranscriptRequest {
+                    agent: "w-claude".into(),
+                    tail: true,
+                    until,
+                    max_bytes: 3200,
+                    talk,
+                    session_token: tok.clone(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(!p.session_changed);
+            let wire = serde_json::to_vec(&p).unwrap();
+            assert!(wire.len() <= 3200, "page exceeded max_bytes: {}", wire.len());
+            if until < 0 {
+                assert!(p.eof);
+            } else {
+                assert!(!p.eof);
+            }
+            for ev in &p.events {
+                let id = ev["id"].as_str().unwrap().to_string();
+                assert!(
+                    seen_ids.insert(id.clone()),
+                    "duplicate event id across backward pages (talk={talk}): {id}"
+                );
+            }
+            pages.push(p.events);
+            tok = p.session_token;
+            if !p.has_earlier {
+                assert_eq!(p.first_at, 0);
+                break;
+            }
+            assert!(p.first_at > 0);
+            if until >= 0 {
+                assert!(p.first_at < until, "backward paging stalled: {} >= {until}", p.first_at);
+            }
+            until = p.first_at;
+        }
+        assert!(pages.len() >= 3, "expected multiple backward pages, got {}", pages.len());
+        pages.reverse();
+        let stitched: Vec<serde_json::Value> = pages.into_iter().flatten().collect();
+        let full_keys: Vec<(i64, String, String)> = full
+            .events
+            .iter()
+            .map(|e| {
+                (
+                    e["at"].as_i64().unwrap(),
+                    e["kind"].as_str().unwrap().to_string(),
+                    e["prompt"]["text"]
+                        .as_str()
+                        .or_else(|| e["say"]["text"].as_str())
+                        .or_else(|| e["think"]["text"].as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                )
+            })
+            .collect();
+        let stitched_keys: Vec<(i64, String, String)> = stitched
+            .iter()
+            .map(|e| {
+                (
+                    e["at"].as_i64().unwrap(),
+                    e["kind"].as_str().unwrap().to_string(),
+                    e["prompt"]["text"]
+                        .as_str()
+                        .or_else(|| e["say"]["text"].as_str())
+                        .or_else(|| e["think"]["text"].as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            stitched_keys, full_keys,
+            "stitched backward pages must match byte-0 forward read (talk={talk})"
+        );
+
+        // `until == 0` returns an empty page cleanly.
+        let zero = serve_transcript(
+            &env.ctx,
+            &Context::background(),
+            TranscriptRequest {
+                agent: "w-claude".into(),
+                tail: true,
+                until: 0,
+                talk,
+                session_token: tok.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(zero.events.is_empty());
+        assert_eq!(zero.first_at, 0);
+        assert!(!zero.has_earlier);
+        assert!(!zero.eof);
+    }
+
+    // 2. Agy backward paging.
+    let agy_path = temp_path(&dir, "agy-back.jsonl");
+    let mut agy_buf = String::new();
+    for i in 0..14usize {
+        let l = serde_json::json!({
+            "step_index": i,
+            "type": if i % 2 == 0 { "USER_INPUT" } else { "PLANNER_RESPONSE" },
+            "content": format!("agy-step-{i} {}", "q".repeat(350)),
+            "response": format!("agy-resp-{i} {}", "r".repeat(350)),
+        });
+        agy_buf.push_str(&l.to_string());
+        agy_buf.push('\n');
+    }
+    write_test_file(&agy_path, &agy_buf);
+    record_agent_transcript(&env, "w-agy", "agy", &agy_path);
+    let agy_full = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "w-agy".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut agy_pages = Vec::new();
+    let mut until = TRANSCRIPT_OFFSET_NONE;
+    loop {
+        let p = serve_transcript(
+            &env.ctx,
+            &Context::background(),
+            TranscriptRequest {
+                agent: "w-agy".into(),
+                tail: true,
+                until,
+                max_bytes: 2600,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        agy_pages.push(p.events);
+        if !p.has_earlier {
+            assert_eq!(p.first_at, 0);
+            break;
+        }
+        until = p.first_at;
+    }
+    agy_pages.reverse();
+    let agy_stitched: Vec<i64> = agy_pages
+        .into_iter()
+        .flatten()
+        .map(|e| e["at"].as_i64().unwrap())
+        .collect();
+    let agy_want: Vec<i64> = agy_full
+        .events
+        .iter()
+        .map(|e| e["at"].as_i64().unwrap())
+        .collect();
+    assert_eq!(agy_stitched, agy_want, "agy backward paging mismatch");
+
+    // 3. Kimi backward paging: verifies zero ID collisions across backward pages
+    //    (mid-file Kimi records use `B{at}#0` / `{id}@B{at}` instead of `L0#0`).
+    let kimi_path = temp_path(&dir, "kimi-back.jsonl");
+    let mut kimi_buf = String::new();
+    for i in 0..14usize {
+        let l = serde_json::json!({
+            "type": "turn.prompt",
+            "time": 1_700_000_000_000.0 + (i as f64) * 1000.0,
+            "input": format!("kimi-turn-{i} {}", "k".repeat(350))
+        });
+        kimi_buf.push_str(&l.to_string());
+        kimi_buf.push('\n');
+    }
+    write_test_file(&kimi_path, &kimi_buf);
+    record_agent_transcript(&env, "w-kimi", "kimi", &kimi_path);
+    let mut kimi_ids = HashSet::new();
+    let mut kimi_ats = Vec::new();
+    let mut until = TRANSCRIPT_OFFSET_NONE;
+    let mut kimi_pages = 0usize;
+    loop {
+        let p = serve_transcript(
+            &env.ctx,
+            &Context::background(),
+            TranscriptRequest {
+                agent: "w-kimi".into(),
+                tail: true,
+                until,
+                max_bytes: 2400,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        kimi_pages += 1;
+        for ev in &p.events {
+            let id = ev["id"].as_str().unwrap().to_string();
+            assert!(
+                kimi_ids.insert(id.clone()),
+                "Kimi backward paging collided on event id {id:?}"
+            );
+            kimi_ats.push(ev["at"].as_i64().unwrap());
+        }
+        if !p.has_earlier {
+            assert_eq!(p.first_at, 0);
+            break;
+        }
+        until = p.first_at;
+    }
+    assert!(kimi_pages >= 3);
+    assert_eq!(kimi_ats.len(), 14);
+
+    // 4. Oversized raw line at the tail emits a `line-at-{at}` marker and
+    //    backward paging steps cleanly past it. Make `l0` ~1200 B so with
+    //    `max_bytes: 1200`, `l1`'s marker is returned alone (`first_at == l1_at`)
+    //    and the next backward page retrieves `l0`.
+    let ov_path = temp_path(&dir, "oversized-tail.jsonl");
+    let l0 = format!(
+        "{{\"type\":\"user\",\"uuid\":\"u0\",\"timestamp\":\"2026-08-01T10:00:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"normal earlier {}\"}}}}\n",
+        "e".repeat(900)
+    );
+    let l1_at = l0.len() as i64;
+    let l1 = format!(
+        "{{\"type\":\"assistant\",\"uuid\":\"huge\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}]}}}}\n",
+        "X".repeat(8000)
+    );
+    write_test_file(&ov_path, &format!("{l0}{l1}"));
+    record_agent_transcript(&env, "w-claude", "claude", &ov_path);
+    let tail_ov = serve_transcript_with_line_cap(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "w-claude".into(),
+            tail: true,
+            max_bytes: 1200,
+            ..Default::default()
+        },
+        1500, // > l0.len(), < l1.len()
+    )
+    .unwrap();
+    assert_eq!(tail_ov.events.len(), 1);
+    assert_eq!(tail_ov.events[0]["omitted"], true);
+    assert_eq!(tail_ov.events[0]["kind"], "omitted");
+    assert_eq!(tail_ov.events[0]["at"], l1_at);
+    assert_eq!(tail_ov.first_at, l1_at);
+    assert!(tail_ov.has_earlier);
+
+    // Next backward page before the oversized line gets l0 cleanly.
+    let prev_ov = serve_transcript_with_line_cap(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "w-claude".into(),
+            tail: true,
+            until: tail_ov.first_at,
+            max_bytes: 2048,
+            session_token: tail_ov.session_token.clone(),
+            ..Default::default()
+        },
+        1500,
+    )
+    .unwrap();
+    assert_eq!(prev_ov.events.len(), 1);
+    assert!(
+        prev_ov.events[0]["prompt"]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("normal earlier ")
+    );
+    assert_eq!(prev_ov.first_at, 0);
+    assert!(!prev_ov.has_earlier);
+
+    // 5. `session_changed` when file shrinks past `until` or switches mid-paging.
+    let stale_tok = tail_ov.session_token.clone();
+    write_test_file(&ov_path, &l0); // file shrank: old `l1_at` is now == end, ask `until = l1_at + 100`
+    let shrank = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "w-claude".into(),
+            tail: true,
+            until: l1_at + 100,
+            session_token: stale_tok.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(shrank.session_changed, "shrinking past until must return session_changed");
+    assert!(shrank.events.is_empty());
+
+    let switched_path = temp_path(&dir, "switched.jsonl");
+    write_test_file(&switched_path, &l0);
+    record_agent_transcript(&env, "w-claude", "claude", &switched_path);
+    let switched = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "w-claude".into(),
+            tail: true,
+            until: l1_at,
+            session_token: stale_tok,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(switched.session_changed, "file switch during backward paging must return session_changed");
+}
+
+/// t206 §5.3: Exact mid-line `(from, from_seq)` resume with `@<origin_hex>`
+/// restarts at `origin_at` without reading byte 0, and continues working even
+/// when the provisional HMAC tag is invalidated (simulating a bus restart).
+#[test]
+fn test_serve_transcript_midline_from_seq_and_origin_survives_hmac_rotation() {
+    let env = plain_env();
+    add_store_agent(&env, "worker", "claude");
+    let dir = temp_dir("agent-rpc-tx-midseq-");
+    let path = temp_path(&dir, "midseq.jsonl");
+
+    let mut content = String::new();
+    let pad = "m".repeat(1500);
+    for i in 0..220usize {
+        content.push_str(&format!(
+            "{{\"type\":\"assistant\",\"uuid\":\"pre-{i}\",\"timestamp\":\"2026-08-01T10:00:00Z\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"pre-{i} {pad}\"}}]}}}}\n"
+        ));
+    }
+    let multi_at = content.len() as i64;
+    let multi_line = serde_json::json!({
+        "type": "assistant",
+        "uuid": "multi-u",
+        "timestamp": "2026-08-01T10:01:00Z",
+        "message": {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "step 0"},
+                {"type": "text", "text": "step 1"},
+                {"type": "tool_use", "id": "toolu_m", "name": "Bash", "input": {"command": "echo step 2"}}
+            ]
+        }
+    })
+    .to_string()
+        + "\n";
+    let after_line = serde_json::json!({
+        "type": "assistant",
+        "uuid": "after-u",
+        "timestamp": "2026-08-01T10:01:05Z",
+        "message": {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "after multi"}]
+        }
+    })
+    .to_string()
+        + "\n";
+    content.push_str(&multi_line);
+    content.push_str(&after_line);
+    write_test_file(&path, &content);
+    hook_transcript(&env, &path);
+
+    let cache: Mutex<Vec<TranscriptCheckpoint>> = Mutex::new(Vec::new());
+    let (tail_resp, _) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            tail: true,
+            max_bytes: 32 << 10,
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )
+    .unwrap();
+    let parsed = parse_session_token_full(&tail_resp.session_token).unwrap();
+    assert!(parsed.origin_at > 0 && parsed.origin_at <= multi_at);
+
+    // Find the first event (seq 0) of `multi_line`.
+    let multi_evs: Vec<&serde_json::Value> = tail_resp
+        .events
+        .iter()
+        .filter(|e| e["at"].as_i64() == Some(multi_at))
+        .collect();
+    assert_eq!(multi_evs.len(), 3, "expected 3 events from multi_line");
+    let seq0 = multi_evs[0]["seq"].as_i64().unwrap();
+    let seq1 = multi_evs[1]["seq"].as_i64().unwrap();
+    let seq2 = multi_evs[2]["seq"].as_i64().unwrap();
+
+    // Resume mid-line from `(multi_at, seq0)` with `@<origin_hex>` PLUS a
+    // wrong-key HMAC provisional suffix (simulating bus restart key rotation).
+    let wrong_key = [0x5Au8; 32];
+    let rotated_tok = format_session_token_with_key(
+        parsed.file_gen,
+        parsed.origin_at,
+        Some(&ProvisionalCursor {
+            pending: None,
+            stop_ns: 1_700_000_000_000_000_000,
+        }),
+        &wrong_key,
+    );
+    let reparsed = parse_session_token_full(&rotated_tok).unwrap();
+    assert_eq!(reparsed.file_gen, parsed.file_gen);
+    assert_eq!(reparsed.origin_at, parsed.origin_at, "@origin must survive HMAC rotation");
+    assert!(reparsed.prov.is_none(), "wrong-key provisional cursor must be dropped");
+
+    let (resumed, rm) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: multi_at,
+            from_seq: seq0,
+            session_token: rotated_tok,
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )
+    .unwrap();
+    assert!(
+        rm.bytes_read < 128 * 1024,
+        "mid-line resume must start at origin_at, not byte 0; read {} of {}",
+        rm.bytes_read,
+        content.len()
+    );
+    assert_eq!(resumed.events.len(), 3, "expected seq1, seq2, and after-u");
+    assert_eq!(resumed.events[0]["seq"].as_i64(), Some(seq1));
+    assert_eq!(resumed.events[1]["seq"].as_i64(), Some(seq2));
+    assert_eq!(resumed.events[2]["say"]["text"], "after multi");
+
+    // Forged `origin_at > from` is rejected cleanly.
+    let bad_tok = format_session_token_at(parsed.file_gen, multi_at + 100, None);
+    let err = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: multi_at,
+            from_seq: seq0,
+            session_token: bad_tok,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("origin is past from"), "{err:#}");
+}
+
+/// t206 §5.4: Session-id addressing over `OP_TRANSCRIPT` covers:
+/// - agent current session (by `session_id` alone and with matching `agent`),
+/// - ownership mismatch refusal (`agent` + another session's `session_id`),
+/// - earlier session of an agent (`<agent>.transcripts` / `continued_in`),
+/// - Claude subagent, agy subagent, Kimi session,
+/// - unregistered terminal session (`resp.agent == ""`),
+///
+/// all scrubbed and strictly path-free.
+#[test]
+fn test_serve_transcript_session_id_addressing_agents_history_subagents_and_unregistered() {
+    let (env, _root, claude_dir, agy_dir, kimi_dir) = env_with_session_dirs();
+    let secret = fake_secret_token();
+
+    // 1. Registered agent "worker" with an earlier session (`sess-old`, continued_in `sess-cur`)
+    //    and a current session (`sess-cur`) plus a Claude subagent (`agent-sub1`).
+    let proj_dir = claude_dir.join("-home-user-shop");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let old_path = proj_dir.join("sess-old.jsonl");
+    let cur_path = proj_dir.join("sess-cur.jsonl");
+    write_test_file(
+        old_path.to_str().unwrap(),
+        &format!(
+            "{{\"type\":\"user\",\"uuid\":\"o1\",\"sessionId\":\"sess-old\",\"cwd\":\"/home/user/shop\",\"timestamp\":\"2026-08-01T10:00:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"earlier prompt {secret}\"}}}}\n"
+        ),
+    );
+    write_test_file(
+        cur_path.to_str().unwrap(),
+        &format!(
+            "{{\"type\":\"user\",\"uuid\":\"c1\",\"sessionId\":\"sess-cur\",\"cwd\":\"/home/user/shop\",\"timestamp\":\"2026-08-01T10:10:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"current prompt\"}}}}\n\
+             {{\"type\":\"assistant\",\"uuid\":\"c2\",\"timestamp\":\"2026-08-01T10:10:01Z\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"current reply {secret}\"}}]}}}}\n"
+        ),
+    );
+    env.store()
+        .create_agent(&agent_store::Agent {
+            name: "worker".into(),
+            session_name: "agent-worker".into(),
+            backend: "claude".into(),
+            cwd: "/home/user/shop".into(),
+            created_at: Time::now(),
+            ..Default::default()
+        })
+        .unwrap();
+    record_agent_transcript(&env, "worker", "claude", old_path.to_str().unwrap());
+    record_agent_transcript(&env, "worker", "claude", cur_path.to_str().unwrap());
+
+    // Claude subagent under `sess-cur`: `<proj>/sess-cur/subagents/agent-sub1.jsonl` + `.meta.json`.
+    let sub_dir = proj_dir.join("sess-cur").join("subagents");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let sub_path = sub_dir.join("agent-sub1.jsonl");
+    write_test_file(
+        sub_path.to_str().unwrap(),
+        &format!(
+            "{{\"type\":\"user\",\"uuid\":\"s1\",\"sessionId\":\"sess-cur\",\"cwd\":\"/home/user/shop\",\"timestamp\":\"2026-08-01T10:11:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"subagent task {secret}\"}}}}\n"
+        ),
+    );
+    write_test_file(
+        sub_dir.join("agent-sub1.meta.json").to_str().unwrap(),
+        r#"{"agentType":"Explore","description":"Inspect code","toolUseId":"toolu_sub1","finished":true}"#,
+    );
+
+    // 2. Unregistered Claude terminal session (`sess-term`, no store agent).
+    let term_path = proj_dir.join("sess-term.jsonl");
+    write_test_file(
+        term_path.to_str().unwrap(),
+        &format!(
+            "{{\"type\":\"user\",\"uuid\":\"t1\",\"sessionId\":\"sess-term\",\"cwd\":\"/home/user/shop\",\"timestamp\":\"2026-08-01T10:15:00Z\",\"message\":{{\"role\":\"user\",\"content\":\"standalone terminal {secret}\"}}}}\n"
+        ),
+    );
+
+    // 3. Agy parent + subagent under `agy_dir`.
+    let agy_parent_sub = agy_dir
+        .join("agy-parent")
+        .join(".system_generated")
+        .join("subagents");
+    let agy_sub_logs = agy_dir
+        .join("agy-sub1")
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&agy_parent_sub).unwrap();
+    std::fs::create_dir_all(&agy_sub_logs).unwrap();
+    write_test_file(
+        agy_parent_sub.join("agy-sub1.json").to_str().unwrap(),
+        r#"{"conversationId":"agy-sub1","subagentDescriptor":{"typeName":"x","role":"Researcher"},"state":"SUBAGENT_STATE_ALIVE","workspaceUris":["file:///home/user/shop"]}"#,
+    );
+    write_test_file(
+        agy_sub_logs.join("transcript_full.jsonl").to_str().unwrap(),
+        &format!(
+            "{{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"agy subagent prompt {secret}\"}}\n"
+        ),
+    );
+
+    // 4. Kimi indexed session + Kimi subagent under `kimi_dir`.
+    let kimi_wire_dir = kimi_dir
+        .join("ws1")
+        .join("session_kimi-sess-1")
+        .join("agents")
+        .join("main");
+    let kimi_sub_dir = kimi_dir
+        .join("ws1")
+        .join("session_kimi-sess-1")
+        .join("agents")
+        .join("scout");
+    std::fs::create_dir_all(&kimi_wire_dir).unwrap();
+    std::fs::create_dir_all(&kimi_sub_dir).unwrap();
+    write_test_file(
+        kimi_wire_dir.join("wire.jsonl").to_str().unwrap(),
+        &format!(
+            "{{\"type\":\"turn.prompt\",\"time\":1700000000000.0,\"input\":\"kimi prompt {secret}\"}}\n"
+        ),
+    );
+    write_test_file(
+        kimi_sub_dir.join("wire.jsonl").to_str().unwrap(),
+        &format!(
+            "{{\"type\":\"turn.prompt\",\"time\":1700000001000.0,\"input\":\"kimi subagent {secret}\"}}\n"
+        ),
+    );
+
+    let root_str = _root.path().to_string_lossy().into_owned();
+    let assert_clean_wire = |resp: &TranscriptResponse| {
+        let wire = serde_json::to_string(resp).unwrap();
+        assert!(resp.scrubbed);
+        assert!(!wire.contains(&secret), "secret leaked: {wire}");
+        assert!(!wire.contains(&root_str), "host path leaked: {wire}");
+        assert!(!wire.contains("/home/user/shop"), "cwd leaked in session: {wire}");
+    };
+
+    // (a) Agent current session by `session_id` alone.
+    let cur = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            session_id: "sess-cur".into(),
+            tail: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_clean_wire(&cur);
+    assert_eq!(cur.agent, "worker");
+    assert_eq!(cur.session.session_id, "sess-cur");
+    assert_eq!(cur.events.len(), 2);
+
+    // (b) Agent + matching `session_id` (both current and earlier history).
+    let old_owned = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            session_id: "sess-old".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_clean_wire(&old_owned);
+    assert_eq!(old_owned.agent, "worker");
+    assert_eq!(old_owned.session.session_id, "sess-old");
+    assert_eq!(old_owned.events[0]["prompt"]["text"], "earlier prompt [redacted: token]");
+
+    // (c) Agent + non-owned `session_id` is refused (path-free).
+    let mismatch = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            session_id: "sess-term".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    let mm_msg = format!("{mismatch:#}");
+    assert!(mm_msg.contains("does not belong to agent"), "{mm_msg}");
+    assert!(!mm_msg.contains(&root_str), "{mm_msg}");
+
+    // (d) Claude subagent session by id (`agent-sub1`) and with owning `agent: "worker"`.
+    let csub = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            session_id: "agent-sub1".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_clean_wire(&csub);
+    assert_eq!(csub.session.session_id, "agent-sub1");
+    assert_eq!(csub.session.status, "ended");
+    assert_eq!(csub.session.end_reason, "finished");
+    let ps = csub.session.parent_session.as_ref().expect("parent_session");
+    assert_eq!(ps.session_id, "sess-cur");
+    assert_eq!(ps.tool_id, "toolu_sub1");
+
+    // (e) Unregistered terminal session (`agent == ""`).
+    let term = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            session_id: "sess-term".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_clean_wire(&term);
+    assert!(term.agent.is_empty(), "unregistered session must have empty agent");
+    assert_eq!(term.session.session_id, "sess-term");
+    assert_eq!(term.events[0]["prompt"]["text"], "standalone terminal [redacted: token]");
+
+    // (f) Agy subagent session.
+    let asub = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            session_id: "agy-sub1".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_clean_wire(&asub);
+    assert_eq!(asub.session.harness, "agy");
+    assert_eq!(asub.session.session_id, "agy-sub1");
+    assert_eq!(
+        asub.session.parent_session.as_ref().map(|p| p.session_id.as_str()),
+        Some("agy-parent")
+    );
+    assert_eq!(asub.events[0]["prompt"]["text"], "agy subagent prompt [redacted: token]");
+
+    // (g) Kimi indexed session + Kimi subagent (`kimi:<id>:<agent>`).
+    let ks = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            session_id: "kimi:kimi-sess-1".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_clean_wire(&ks);
+    assert_eq!(ks.session.harness, "kimi");
+    assert_eq!(ks.session.session_id, "kimi-sess-1");
+    assert_eq!(ks.events[0]["prompt"]["text"], "kimi prompt [redacted: token]");
+
+    let ksub = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            session_id: "kimi:kimi-sess-1:scout".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_clean_wire(&ksub);
+    assert_eq!(ksub.session.harness, "kimi");
+    assert_eq!(
+        ksub.session.parent_session.as_ref().map(|p| p.session_id.as_str()),
+        Some("kimi-sess-1")
+    );
+    assert_eq!(ksub.events[0]["prompt"]["text"], "kimi subagent [redacted: token]");
+}
+
+/// t206 §5.5: Security and refusal matrix for `session_id` and `tail` on
+/// `OP_TRANSCRIPT`: rejects bad syntax, prefix-only IDs (never leaking real
+/// IDs), raw paths, unindexed IDs, multi-harness collisions (resolved by
+/// `<harness>:<id>`), trailing symlinks (`O_NOFOLLOW`), intermediate symlink
+/// directory escapes outside `session_dirs`, FIFOs (`O_NONBLOCK`), unparseable
+/// files, `tail + from`, and `requests: true` — all with strictly path-free errors.
+#[test]
+fn test_serve_transcript_session_id_security_refusals_and_path_free_errors() {
+    use std::os::unix::fs::symlink;
+
+    let (env, root, claude_dir, agy_dir, _kimi_dir) = env_with_session_dirs();
+    let root_str = root.path().to_string_lossy().into_owned();
+    let proj_dir = claude_dir.join("-home-user-sec");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+
+    // Real indexed session whose prefix we'll probe.
+    let real_id = "abcdef12-3456-7890-abcd-ef1234567890";
+    write_test_file(
+        proj_dir.join(format!("{real_id}.jsonl")).to_str().unwrap(),
+        "{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"abcdef12-3456-7890-abcd-ef1234567890\",\"message\":{\"role\":\"user\",\"content\":\"ok\"}}\n",
+    );
+
+    // Multi-harness collision: same ID `shared-id-99` in Claude AND agy.
+    write_test_file(
+        proj_dir.join("shared-id-99.jsonl").to_str().unwrap(),
+        "{\"type\":\"user\",\"uuid\":\"c1\",\"sessionId\":\"shared-id-99\",\"message\":{\"role\":\"user\",\"content\":\"from claude\"}}\n",
+    );
+    let agy_shared_logs = agy_dir
+        .join("shared-id-99")
+        .join(".system_generated")
+        .join("logs");
+    std::fs::create_dir_all(&agy_shared_logs).unwrap();
+    write_test_file(
+        agy_shared_logs.join("transcript_full.jsonl").to_str().unwrap(),
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"from agy\"}\n",
+    );
+
+    // Outside directory holding sensitive target for symlink escape tests.
+    let outside = temp_dir("agent-rpc-outside-");
+    let outside_str = outside.path().to_string_lossy().into_owned();
+    let outside_secret = outside.path().join("escape.jsonl");
+    write_test_file(
+        outside_secret.to_str().unwrap(),
+        "{\"type\":\"user\",\"uuid\":\"e1\",\"message\":{\"role\":\"user\",\"content\":\"OUTSIDE_SECRET_DATA\"}}\n",
+    );
+
+    // (1) Trailing symlink inside session_dir.
+    symlink(&outside_secret, proj_dir.join("sym-trail.jsonl")).unwrap();
+
+    // (2) Intermediate symlink directory escape: `<proj>/<parent>/subagents -> outside`.
+    let esc_parent_dir = proj_dir.join(real_id);
+    std::fs::create_dir_all(&esc_parent_dir).unwrap();
+    let outside_sub = outside.path().join("sub");
+    std::fs::create_dir_all(&outside_sub).unwrap();
+    write_test_file(
+        outside_sub.join("agent-esc1.jsonl").to_str().unwrap(),
+        "{\"type\":\"user\",\"uuid\":\"e2\",\"message\":{\"role\":\"user\",\"content\":\"ESCAPED_SUBAGENT_SECRET\"}}\n",
+    );
+    symlink(&outside_sub, esc_parent_dir.join("subagents")).unwrap();
+
+    // (3) FIFO inside session_dir.
+    let fifo_path = proj_dir.join("fifo-sess.jsonl");
+    let c_fifo = std::ffi::CString::new(fifo_path.to_str().unwrap()).unwrap();
+    // SAFETY: valid NUL-terminated path and mode for mkfifo.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+    // (4) Unparseable non-JSON file inside session_dir.
+    write_test_file(
+        proj_dir.join("bad-json.jsonl").to_str().unwrap(),
+        "not json line 1\nnot json line 2\n",
+    );
+
+    let assert_refused = |req: TranscriptRequest, expect_substr: &str| {
+        let err = serve_transcript(&env.ctx, &Context::background(), req).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(expect_substr),
+            "expected {expect_substr:?} in error, got: {msg}"
+        );
+        assert!(!msg.contains(&root_str), "leaked root path: {msg}");
+        assert!(!msg.contains(&outside_str), "leaked outside path: {msg}");
+        assert!(!msg.contains("OUTSIDE_SECRET_DATA"), "{msg}");
+        assert!(!msg.contains("ESCAPED_SUBAGENT_SECRET"), "{msg}");
+    };
+
+    // Empty agent + empty session_id.
+    assert_refused(TranscriptRequest::default(), "must name an agent or session_id");
+
+    // Syntax refusals.
+    for bad in [
+        "../etc/passwd",
+        "/etc/passwd",
+        "a/b",
+        "sess.jsonl",
+        "sess.JSONL",
+        &"x".repeat(97),
+        "bad\nid",
+        "claude:",
+    ] {
+        assert_refused(
+            TranscriptRequest {
+                session_id: bad.into(),
+                ..Default::default()
+            },
+            "invalid session_id",
+        );
+    }
+
+    // Prefix-only refusal must NOT leak real_id!
+    let pref_err = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            session_id: "abcdef12".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    let pref_msg = format!("{pref_err:#}");
+    assert!(pref_msg.contains("no session named"), "{pref_msg}");
+    assert!(
+        !pref_msg.contains(real_id),
+        "prefix refusal must not leak full indexed session id: {pref_msg}"
+    );
+
+    // Unindexed ID refusal.
+    assert_refused(
+        TranscriptRequest {
+            session_id: "does-not-exist-999".into(),
+            ..Default::default()
+        },
+        "no session named",
+    );
+
+    // Multi-harness collision refused bare, resolved cleanly when qualified.
+    assert_refused(
+        TranscriptRequest {
+            session_id: "shared-id-99".into(),
+            ..Default::default()
+        },
+        "matches multiple harnesses",
+    );
+    let cl_resp = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            session_id: "claude:shared-id-99".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(cl_resp.session.harness, "claude");
+    assert_eq!(cl_resp.events[0]["prompt"]["text"], "from claude");
+
+    let ag_resp = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            session_id: "agy:shared-id-99".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ag_resp.session.harness, "agy");
+    assert_eq!(ag_resp.events[0]["prompt"]["text"], "from agy");
+
+    // Trailing symlink refused (`O_NOFOLLOW` or containment).
+    let sym_err = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            session_id: "sym-trail".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    let sym_msg = format!("{sym_err:#}");
+    assert!(
+        sym_msg.contains("not a regular file") || sym_msg.contains("no session named"),
+        "expected symlink refusal, got: {sym_msg}"
+    );
+    assert!(!sym_msg.contains(&root_str) && !sym_msg.contains(&outside_str), "{sym_msg}");
+
+    // Intermediate symlink escape refused (`outside configured session directories` or not indexed).
+    let esc_err = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            session_id: "agent-esc1".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    let esc_msg = format!("{esc_err:#}");
+    assert!(
+        esc_msg.contains("outside configured session directories")
+            || esc_msg.contains("no session named"),
+        "expected symlink dir escape refusal, got: {esc_msg}"
+    );
+    assert!(!esc_msg.contains(&root_str) && !esc_msg.contains(&outside_str), "{esc_msg}");
+
+    // FIFO refused immediately without blocking.
+    let fifo_err = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            session_id: "fifo-sess".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    let fifo_msg = format!("{fifo_err:#}");
+    assert!(
+        fifo_msg.contains("not a regular file") || fifo_msg.contains("no session named"),
+        "expected FIFO refusal, got: {fifo_msg}"
+    );
+    assert!(!fifo_msg.contains(&root_str), "{fifo_msg}");
+
+    // Unparseable file with `tail: true` refused cleanly.
+    assert_refused(
+        TranscriptRequest {
+            session_id: "bad-json".into(),
+            tail: true,
+            ..Default::default()
+        },
+        "not parseable",
+    );
+
+    // `tail: true` + `from: 0` refused; `requests: true` refused.
+    assert_refused(
+        TranscriptRequest {
+            session_id: real_id.into(),
+            tail: true,
+            from: 0,
+            ..Default::default()
+        },
+        "cannot set both tail and from",
+    );
+    assert_refused(
+        TranscriptRequest {
+            session_id: real_id.into(),
+            tail: true,
+            requests: true,
+            ..Default::default()
+        },
+        "does not serve request blobs",
+    );
+
+    // Direct defense-in-depth verification of `verify_session_path_containment`:
+    // even if a directory walker ever surfaces an entry behind an intermediate
+    // symlink directory, trailing symlink, or FIFO, containment rejects it
+    // deterministically with a path-free error.
+    let dirs = session_dirs(&env.ctx);
+    let esc_file = esc_parent_dir.join("subagents").join("agent-esc1.jsonl");
+    match verify_session_path_containment(esc_file.to_str().unwrap(), &dirs, &[], "session \"esc\"")
+    {
+        Err(SessionResolveError::Refused(m)) => {
+            assert!(m.contains("outside configured session directories"), "{m}");
+            assert!(!m.contains(&root_str) && !m.contains(&outside_str), "{m}");
+        }
+        other => panic!("expected Refused containment error for symlink dir escape, got {other:?}"),
+    }
+    match verify_session_path_containment(
+        proj_dir.join("sym-trail.jsonl").to_str().unwrap(),
+        &dirs,
+        &[],
+        "session \"sym\"",
+    ) {
+        Err(SessionResolveError::Refused(m)) => {
+            assert!(m.contains("not a regular file"), "{m}");
+            assert!(!m.contains(&root_str) && !m.contains(&outside_str), "{m}");
+        }
+        other => panic!("expected Refused for trailing symlink, got {other:?}"),
+    }
+    match verify_session_path_containment(fifo_path.to_str().unwrap(), &dirs, &[], "session \"fifo\"")
+    {
+        Err(SessionResolveError::Refused(m)) => {
+            assert!(m.contains("not a regular file"), "{m}");
+            assert!(!m.contains(&root_str), "{m}");
+        }
+        other => panic!("expected Refused for FIFO, got {other:?}"),
+    }
 }

@@ -149,6 +149,8 @@ const CONTROL_CAPABILITIES: &[&str] = &[
     "view",
     "manage_ops",
     "events_unsubscribe",
+    "transcript_tail",
+    "transcript_session",
 ];
 
 /// Terminal frame written via the `/dev/null` reserve FD under `EMFILE`.
@@ -3630,7 +3632,9 @@ mod tests {
                 "transcript",
                 "view",
                 "manage_ops",
-                "events_unsubscribe"
+                "events_unsubscribe",
+                "transcript_tail",
+                "transcript_session",
             ]
         );
         drop(w);

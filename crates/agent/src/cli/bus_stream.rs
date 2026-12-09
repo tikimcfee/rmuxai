@@ -756,7 +756,8 @@ fn handle_stream_conn(
             if !host.is_empty()
                 && agent_bus::canonical_host(bus_dir, own_host, &host)
                     .eq_ignore_ascii_case(own_host)
-                && service.starts_with("transcript/") =>
+                && (service.starts_with("transcript/")
+                    || service.starts_with(agent_bus::TRANSCRIPT_SESSION_SERVICE_PREFIX)) =>
         {
             if let Err(e) = agent_bus::validate_stream_service(&service) {
                 write_err_line(
@@ -1249,24 +1250,28 @@ fn splice_local_stream(
     }
 }
 
-/// Target service resolver allowlisting strictly two local stream services:
+/// Target service resolver allowlisting strictly three local stream services:
 /// - `termd/<ns>`: local `g3d-termd` Unix socket for `<ns>`;
 /// - `transcript/<agent>`: event-driven serving-host-scrubbed live transcript
 ///   tailer resolved strictly through the local store (`svc.transcripts` /
-///   `svc.agent`).
+///   `svc.agent`), with optional start-frame `session_id` ownership check;
+/// - `transcript-session/<id>`: event-driven serving-host-scrubbed live
+///   transcript tailer for an exact indexed `session_id` validated against the
+///   serving host's session index (never paths or prefixes, with canonical
+///   session-dir containment).
 ///
 /// Security invariants:
-/// - Static allowlist: only `termd/<ns>` and `transcript/<agent>` are served;
-///   any other service returns `not_found`.
+/// - Static allowlist: only `termd/<ns>`, `transcript/<agent>`, and
+///   `transcript-session/<id>` are served; any other service returns `not_found`.
 /// - `termd/<ns>`: `<ns>` must pass `validate_termd_name` (1..=64 bytes of
 ///   `[A-Za-z0-9._-]`) and not be `.` or `..`; `--non-agent-namespaces` gates
 ///   non-agent namespaces; delegates to [`agent_termd::dial_raw_socket`]
 ///   (`O_NOFOLLOW`, `0700` dir, peer UID verification).
-/// - `transcript/<agent>`: `<agent>` must pass `validate_agent_name` and exist
-///   in the local store (never raw paths or arbitrary session IDs); opens
-///   transcript files with `O_NOFOLLOW | O_NONBLOCK` + `is_file()`; scrubs and
-///   bounds every event on the serving host using the exact `OP_TRANSCRIPT`
-///   shape before any byte leaves; never leaks host paths in errors.
+/// - `transcript/<agent>` and `transcript-session/<id>`: validate agent name or
+///   exact indexed `session_id` (never raw paths or prefixes); open transcript
+///   files with `O_NOFOLLOW | O_NONBLOCK` + `is_file()`; scrub and bound every
+///   event on the serving host using the exact `OP_TRANSCRIPT` shape before any
+///   byte leaves; never leak host paths in errors.
 /// - Audit: records stream open and close (verified caller, service, close
 ///   reason, duration) in `command_log` (best effort), never stream bytes.
 #[cfg(test)]
@@ -1277,6 +1282,7 @@ pub(crate) struct BusServiceResolver {
     serve_non_agent_namespaces: bool,
     serve_remote_transcript: bool,
     svc: Arc<agent_service::AgentService>,
+    ctx_share: Option<super::root::CtxShare>,
     bus: Option<Conn>,
     build_id: String,
     on_history: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -1300,6 +1306,7 @@ impl BusServiceResolver {
             serve_non_agent_namespaces,
             serve_remote_transcript: false,
             svc,
+            ctx_share: None,
             bus: None,
             build_id,
             on_history: None,
@@ -1310,6 +1317,11 @@ impl BusServiceResolver {
             #[cfg(test)]
             tailer_hooks: super::transcript_stream::TailerTestHooks::default(),
         }
+    }
+
+    pub(crate) fn with_ctx_share(mut self, share: super::root::CtxShare) -> Self {
+        self.ctx_share = Some(share);
+        self
     }
 
     /// Controls whether remote callers (verified peer hosts other than
@@ -1434,7 +1446,16 @@ impl BusServiceResolver {
 
 impl ServiceResolver for BusServiceResolver {
     fn connect(&self, caller: &str, service: &str) -> Result<ResolvedService, StreamDialError> {
-        if let Some(agent) = service.strip_prefix("transcript/") {
+        let tx_target = if let Some(agent) = service.strip_prefix("transcript/") {
+            Some(super::transcript_stream::StreamTargetKind::Agent(
+                agent.to_owned(),
+            ))
+        } else {
+            service
+                .strip_prefix(agent_bus::TRANSCRIPT_SESSION_SERVICE_PREFIX)
+                .map(|sid| super::transcript_stream::StreamTargetKind::Session(sid.to_owned()))
+        };
+        if let Some(target_kind) = tx_target {
             let is_local = caller.eq_ignore_ascii_case(&self.own_host);
             if !is_local && !self.serve_remote_transcript {
                 return Err(StreamDialError::new(
@@ -1461,10 +1482,11 @@ impl ServiceResolver for BusServiceResolver {
             let line_cap = self.max_transcript_line_bytes;
             #[cfg(not(test))]
             let line_cap = super::transcript::MAX_SERVE_LINE_BYTES;
-            let resolved = super::transcript_stream::open_transcript_stream_with_line_cap(
+            let resolved = super::transcript_stream::open_transcript_stream_target(
                 self.own_host.clone(),
-                agent.to_owned(),
+                target_kind,
                 Arc::clone(&self.svc),
+                self.ctx_share.clone(),
                 self.bus.clone(),
                 line_cap,
                 Some(audit_close),
@@ -1479,7 +1501,7 @@ impl ServiceResolver for BusServiceResolver {
             return Err(StreamDialError::new(
                 StreamErrorCode::NotFound,
                 format!(
-                    "unknown stream service {service:?} (only termd/<ns> and transcript/<agent> are served)"
+                    "unknown stream service {service:?} (only termd/<ns>, transcript/<agent>, and transcript-session/<id> are served)"
                 ),
             ));
         };

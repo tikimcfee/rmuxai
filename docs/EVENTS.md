@@ -247,8 +247,8 @@ reserve) and commits source lines atomically so `next_from` is always a whole-li
     "omitted_bytes": 1234567,
     "omitted_reason": "omitted: too large for one page" }
   ```
-  - An unparsed raw line discarded over the 8 MiB cap uses `"id": "line-<line>"`, `"op": "add"`,
-    and `"kind": "omitted"`.
+  - An unparsed raw line discarded over the 8 MiB cap uses `"id": "line-<line>"` on byte-0 reads
+    (or `"id": "line-at-<at>"` on mid-file tail reads), `"op": "add"`, and `"kind": "omitted"`.
   - When one source line emits more events than fit even as per-event markers, the line collapses to
     one marker carrying `"omitted_events": N` plus either `"omitted_ids": ["…", …]` (up to 32 ids
     when they fit in the page budget) or `"omitted_first_id"` and `"omitted_last_id"`.
@@ -257,49 +257,106 @@ reserve) and commits source lines atomically so `next_from` is always a whole-li
     with the same `id` — keep the earlier event's payload (recording that a larger update was
     omitted) rather than blanking it.
 
-### Live follow over `stream.sock` (`transcript/<agent>`)
+- **Tail opening and backward paging (`tail: true`):**
+  - Setting `tail: true` (with `from: -1`, `from_seq: -1`; combining `tail: true` with non-negative
+    `from` or `from_seq` is refused) scans backwards from EOF (or from `until` when `until >= 0`)
+    in bounded 64 KiB chunks (geometric expansion capped at 16 MiB), never reading from byte 0
+    unless the page reaches the start of the file.
+  - Each page returns whole source lines in forward order within `max_bytes`, setting `first_at`
+    (the byte offset of the earliest source line covered by this page, or `-1` when empty) and
+    `has_earlier` (`true` when `first_at > 0`). Clients scroll backwards by requesting
+    `{ tail: true, until: prev.first_at, session_token: prev.session_token }` until
+    `has_earlier == false` (requesting `tail: true, until: 0` returns an empty page with
+    `first_at: 0, has_earlier: false`). If the file switches or shrinks past `until`, the server
+    answers `session_changed: true`.
+  - Forward reads and tail responses also carry `next_seq` (the highest `seq` on the last line,
+    `-1` when empty) and accept `from_seq` (`>= 0` requires `from >= 0`) for exact `(at, seq)`
+    mid-line resume (`e.at < from || (e.at == from && e.seq <= from_seq)`).
+  - For mid-file tail reads (`origin_at > 0`), `session_token` encodes
+    `<file_gen>@<origin_hex>[;<prov>:<hmac64>]` and line-based fallback IDs switch to byte-offset
+    IDs (`B<at>#<i>` for UUID-less Claude records, `B<at>#0` / `<id>@B<at>` for Kimi, and
+    `line-at-<at>` for oversized raw lines) so backward pages never collide across windows. Forward
+    follow-up requests carrying `@<origin_hex>` validate `origin_at` as a line start and restart
+    parsing at `origin_at` (or hit the warm tail checkpoint keyed by `origin_at`) without reading
+    byte 0 — even after a bus restart invalidates the HMAC key on the provisional suffix.
+  - `control.sock` `Hello` advertises `"transcript_tail"` and `"transcript_session"` in
+    `capabilities`.
 
-Displays (such as the wall) and `agent transcript name@host --follow` tail an agent's transcript
-live over `<bus_dir>/stream.sock` using service `"transcript/<agent>"` (both locally in-process on
-the host's own `stream.sock` and remotely across the bus via Zenoh `StreamTarget`). It serves the
-exact same bounded, serving-host-scrubbed shape, path-free `TranscriptSession`, and HMAC-SHA256
-authenticated `session_token` as `OP_TRANSCRIPT` (`crates/agent-wire/src/transcript.rs`):
+- **Addressing by `session_id`:**
+  - `OP_TRANSCRIPT` accepts `agent`, `session_id`, or both (at least one must be non-empty).
+  - When `session_id` is empty, lookup remains the fast store-only path (`svc.transcripts(agent)`).
+  - When `session_id` is non-empty, the serving host validates it strictly (`1..=96` bytes of
+    `[A-Za-z0-9._:-]`, 1..=3 `:`-separated segments each starting with `[A-Za-z0-9]`, no `..`, no
+    `.jsonl` suffix) and performs an **exact match only** against the serving host's session index
+    (`session_dirs` + `workgroup_agents`, covering subagent sessions, earlier `continued_in`
+    sessions, and unregistered terminal sessions). An optional `claude:`, `agy:`, or `kimi:` prefix
+    disambiguates multi-harness collisions (ambiguous bare IDs are refused).
+  - Prefixes, raw filesystem paths, unindexed IDs, trailing symlinks (`O_NOFOLLOW`), FIFOs
+    (`O_NONBLOCK`), and intermediate symlink escapes whose canonical path leaves `session_dirs`
+    are refused with path-free errors. When both `agent` and `session_id` are supplied, the server
+    verifies the session belongs to `agent` (current session, `<agent>.transcripts` history,
+    `continued_in` chain, or descendant subagent) before opening the file. Scrubbing is mandatory
+    on the serving host.
 
-- **Start frame (`TranscriptStreamStart`):** immediately after `{"op":"dial","host":"H","service":"transcript/<agent>"}\n`
+### Live follow over `stream.sock` (`transcript/<agent>` and `transcript-session/<id>`)
+
+Displays (such as the wall) and `agent transcript name@host --follow` tail a transcript live over
+`<bus_dir>/stream.sock` using either `"transcript/<agent>"` (a store-registered agent's current
+session, or a session owned by `<agent>` when the start frame names `session_id`) or
+`"transcript-session/<id>"` (any exact indexed session `<id>` on the serving host, including
+subagents, earlier sessions, and unregistered terminal sessions; fail-fast validated at dial time
+and audited in `command_log`). Both services work locally on `stream.sock` and remotely across the
+bus (gated by `OP_TRANSCRIPT` in `--remote-ops`), and serve the exact same bounded,
+serving-host-scrubbed shape, path-free `TranscriptSession`, and authenticated `session_token` as
+`OP_TRANSCRIPT` (`crates/agent-wire/src/transcript.rs`):
+
+- **Start frame (`TranscriptStreamStart`):** immediately after
+  `{"op":"dial","host":"H","service":"transcript/<agent>|transcript-session/<id>"}\n`
   (pipelinable in the same write with zero extra round trip), the follower sends one bounded
   (`<= 4096` B) JSON line (unknown fields rejected via `deny_unknown_fields`):
   ```jsonc
-  { "from": -1, "from_seq": -1, "session_token": "", "talk": false, "results": "whole" }
+  { "from": -1, "from_seq": -1, "tail": false, "max_bytes": 0, "session_id": "", "session_token": "", "talk": false, "results": "whole" }
   ```
   `from_seq` defaults to `-1` (omitted when `-1`) and requires `from >= 0` when non-negative:
   with `from_seq == -1` (matching `OP_TRANSCRIPT`'s `next_from` handoff), the server skips whole
   lines (`e.at <= from`); with `from_seq >= 0`, the server skips exactly
   `e.at < from || (e.at == from && e.seq <= from_seq)` so a drop between two events from one source
-  line resumes mid-line with zero loss or duplication. `requests: true` is refused with a terminal
-  `"error"` frame, and any further client bytes after the 1-line start frame are a protocol error
-  (`"bad_request"`) that closes the stream. A malformed `session_token` fails with `"error"`; a
-  valid-syntax bad or stale HMAC tag ignores only the provisional suffix and resumes from
-  `(from, from_seq)` (preserving `file_gen` switch detection).
+  line resumes mid-line with zero loss or duplication. Setting `tail: true` (with `from: -1,
+  from_seq: -1`) opens at the bounded tail window (default 256 KiB, capped by `max_bytes` and the
+  wire reply cap) via the same 64 KiB backward scan as `OP_TRANSCRIPT`, returning `first_at`,
+  `has_earlier`, and an `@<origin_hex>` `session_token` in the opening `"session"` frame, streaming
+  the tail events under backpressure, and continuing live; for a live unwritten transcript,
+  `tail: true` waits event-driven until the file appears. Setting `session_id` on
+  `transcript/<agent>` pins and ownership-checks that session; setting a mismatched `session_id` on
+  `transcript-session/<id>` is refused. `requests: true` is refused with a terminal `"error"` frame,
+  and any further client bytes after the 1-line start frame are a protocol error (`"bad_request"`)
+  that closes the stream. A malformed `session_token` fails with `"error"`; a valid-syntax bad or
+  stale HMAC tag ignores only the provisional suffix while preserving `file_gen` switch detection
+  and `@<origin_hex>` mid-file resume.
 - **Server NDJSON frames (`TranscriptStreamFrame`):**
-  - `{"type":"session", ...TranscriptSession..., "session_token":"…", "scrubbed":true}` — always
-    emitted first before any `"event"` line, and again whenever session metadata or `session_token`
-    changes (always enqueued *after* a provisional `#final` `"event"` so a mid-write drop is
-    at-least-once).
+  - `{"type":"session", ...TranscriptSession..., "session_token":"…", "first_at":0, "has_earlier":false, "scrubbed":true}` — always
+    emitted first before any `"event"` line (`first_at` omitted when `-1`, `has_earlier` omitted
+    when `false`), and again whenever session metadata or `session_token` changes (always enqueued
+    *after* a provisional `#final` `"event"` so a mid-write drop is at-least-once).
   - `{"type":"event", ...}` — exact same bounded scrubbed `Event` or omitted marker as `OP_TRANSCRIPT`.
   - `{"type":"session_changed", "session":{…}, "session_token":"<new>", "from":-1, "scrubbed":true}`
-    followed by clean EOF — emitted on stale `file_gen`, transcript switch (`/clear`, respawn), or
-    in-place truncation/rewrite.
-  - `{"type":"end", "reason":"ended|closed|removed|…"}` followed by clean EOF (`StreamFrame::Fin`)
-    — emitted after flushing any final records when the agent ends or is removed, distinguishing a
-    clean agent end from a bare transport EOF (link drop / bus restart).
+    followed by clean EOF — emitted on stale `file_gen`, unpinned agent transcript switch
+    (`/clear`, respawn), or in-place truncation/rewrite.
+  - `{"type":"end", "reason":"ended|closed|removed|finished|parent|replaced|…"}` followed by clean
+    EOF (`StreamFrame::Fin`) — emitted after flushing any final records when the agent or pinned
+    session ends (`replaced` when a pinned agent session's owner switches to a new transcript;
+    `finished`/`parent` for subagents driven by `<subagent>.meta.json`, agy subagent descriptors,
+    or `rmux/<host>/session` events), distinguishing a clean end from a bare transport EOF (link
+    drop / bus restart).
   - `{"type":"error", "code":"bad_request|not_found|refused|io", "message":"<path-free>"}`
     followed by clean EOF — terminal protocol, validation, or I/O failure.
 - **Reconnect resume:** followers track `(last_at, last_seq)` (the highest `(at, seq)` of
   non-provisional `"event"` lines) and `session_token` (from `"session"` lines). On bare EOF
-  without `"end"`, followers wait event-driven on `watch_links` and redial `transcript/<agent>`
+  without `"end"`, followers wait event-driven on `watch_links` and redial the same service
   with `{from: last_at, from_seq: last_seq, session_token}` to resume cleanly mid-line without
-  duplicating pending Claude Stop provisional replies. Immediate reconnect bounds count progress
-  only when `(last_at, last_seq)` or `session_token` advances.
+  reading from byte 0 (when `session_token` carries `@<origin_hex>`) and without duplicating
+  pending Claude Stop provisional replies. Immediate reconnect bounds count progress only when
+  `(last_at, last_seq)` or `session_token` advances.
 - **Slim abandon-only updates:** on a Claude rewind line, the trailing abandon-only updates
   (`"op": "update"`, `"abandoned": true`) omit their unchanged `<kind>` payload fields on bounded
   RPC pages so a large abandoned branch stays compact. Readers apply `"abandoned": true` to the

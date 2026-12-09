@@ -13,10 +13,10 @@ use std::time::{Duration, Instant};
 use agent_base::gostd::os::{PathError, errno_text};
 use agent_base::gostd::{filepath, strconv};
 use agent_bus::{
-    AgentRef, Context, MAX_TRANSCRIPT_REPLY, StreamErrorCode, TRANSCRIPT_OFFSET_NONE,
-    TRANSCRIPT_OMITTED_REASON, TranscriptParentSession, TranscriptRequest, TranscriptResponse,
-    TranscriptSession, TranscriptStreamFrame, TranscriptStreamSession, TranscriptStreamStart,
-    clean_transcript_stream_frame,
+    AgentRef, Context, MAX_TRANSCRIPT_REPLY, MAX_TRANSCRIPT_SESSION_TOKEN, StreamErrorCode,
+    TRANSCRIPT_OFFSET_NONE, TRANSCRIPT_OMITTED_REASON, TranscriptParentSession, TranscriptRequest,
+    TranscriptResponse, TranscriptSession, TranscriptStreamFrame, TranscriptStreamSession,
+    TranscriptStreamStart, clean_transcript_stream_frame, validate_transcript_session_id,
 };
 use agent_discovery::{self as discovery, Agent as DiscoveryAgent, Index, Live, Report, Session};
 use agent_service::{STATE_KEY_EVENT, STATE_KEY_RESULT, STATE_KEY_SESSION_ID, STATE_KEY_STATUS, STATE_KEY_TRANSCRIPT};
@@ -1612,6 +1612,19 @@ pub(crate) const RPC_WRAPPER_RESERVE: usize = 256;
 /// buffering or parsing and replaced by a byte-count marker at that `at`.
 pub(crate) const MAX_SERVE_LINE_BYTES: usize = 8 << 20;
 
+/// Chunk size (64 KiB) used for bounded backward scanning on `tail: true`
+/// transcript reads and streams (never reading from byte 0 to find the tail).
+pub(crate) const TAIL_SCAN_CHUNK: usize = 64 << 10;
+
+/// Maximum raw bytes scanned backwards in a single `tail: true` request before
+/// returning a bounded page with `has_earlier: true` so backward paging always
+/// makes progress without unbounded I/O (e.g. multi-MB filtered regions).
+pub(crate) const MAX_TAIL_SCAN_BYTES: usize = 16 << 20;
+
+/// Default initial tail budget (`256 KiB`) for `stream.sock` `tail: true`
+/// when `TranscriptStreamStart::max_bytes` is `0`.
+pub(crate) const DEFAULT_STREAM_TAIL_BYTES: usize = 256 << 10;
+
 /// Maximum number of parser checkpoints kept in memory across active
 /// `OP_TRANSCRIPT` readers (LRU eviction; lock never held across I/O; no idle
 /// TTL / no timers).
@@ -1876,6 +1889,7 @@ pub(crate) struct ProvisionalCursor {
 struct CheckpointKey {
     dev: u64,
     ino: u64,
+    origin_at: i64,
     from: i64,
     talk: bool,
     results: Results,
@@ -1886,10 +1900,11 @@ struct CheckpointKey {
 /// Cached parser state for sequential paging of an append-only transcript.
 ///
 /// Assumes append-only harness logs: validity on resume is verified via
-/// `(dev, ino)`, file size (`end >= after_pos_at`), a 64-byte `head` sample,
+/// `(dev, ino)`, file size (`end >= after_pos_at`), a 64-byte sample starting
+/// at `origin_at` (`head`, never reading byte 0 for mid-file tail checkpoints),
 /// and a 64-byte `tail` sample ending at `after_pos_at`. An in-place rewrite
-/// that preserves file identity, size, head, and tail can serve stale cached
-/// state; that trade-off is acceptable for append-only harness transcripts.
+/// that preserves file identity, size, origin sample, and tail can serve stale
+/// cached state; that trade-off is acceptable for append-only harness transcripts.
 struct TranscriptCheckpoint {
     key: CheckpointKey,
     parser: Parser,
@@ -1901,8 +1916,8 @@ struct TranscriptCheckpoint {
     /// Complete source line that triggered page overflow on the previous page,
     /// already parsed by `parser` and ready to be emitted first on resume.
     overflow_line: Option<BufferedLine>,
-    /// File offset `parser.pos().at` is positioned at, plus head and tail byte
-    /// samples for append-only integrity checks.
+    /// File offset `parser.pos().at` is positioned at, plus origin and tail
+    /// byte samples for append-only integrity checks.
     after_pos_at: i64,
     head: Vec<u8>,
     tail: Vec<u8>,
@@ -1936,21 +1951,24 @@ pub(crate) struct FollowCheckpoint {
     pub(crate) turn_at: Option<DateTime<FixedOffset>>,
     pub(crate) stop_at: Time,
     pub(crate) active_pending: Option<(String, String, PendingProvisional)>,
+    pub(crate) origin_at: i64,
     pub(crate) after_pos_at: i64,
     pub(crate) head: Vec<u8>,
     pub(crate) tail: Vec<u8>,
 }
 
 fn verify_checkpoint_samples(cp: &TranscriptCheckpoint, f: &std::fs::File, end: i64) -> bool {
+    let origin = cp.key.origin_at.max(0);
     if cp.after_pos_at > end
-        || cp.after_pos_at < cp.tail.len() as i64
-        || (cp.head.len() as i64) > end
+        || origin > cp.after_pos_at
+        || cp.after_pos_at - origin < cp.tail.len() as i64
+        || origin.saturating_add(cp.head.len() as i64) > end
     {
         return false;
     }
     if !cp.head.is_empty() {
         let mut got_head = vec![0u8; cp.head.len()];
-        let (n, err) = read_at_full(f, &mut got_head, 0);
+        let (n, err) = read_at_full(f, &mut got_head, origin as u64);
         if err.is_some() || n != got_head.len() || got_head != cp.head {
             return false;
         }
@@ -1982,11 +2000,12 @@ fn take_checkpoint(
 
 /// Takes a warm EOF (`overflow_line.is_none()`) parser checkpoint from the
 /// shared `OP_TRANSCRIPT` cache when a live follower transitions directly from
-/// `OP_TRANSCRIPT` paging to `stream.sock` `transcript/<agent>` at `from`.
+/// `OP_TRANSCRIPT` paging to `stream.sock` at `(origin_at, from)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn take_checkpoint_for_follow(
     dev: u64,
     ino: u64,
+    origin_at: i64,
     from: i64,
     talk: bool,
     results: Results,
@@ -2000,6 +2019,7 @@ pub(crate) fn take_checkpoint_for_follow(
             c.overflow_line.is_none()
                 && c.key.dev == dev
                 && c.key.ino == ino
+                && c.key.origin_at == origin_at
                 && c.key.from == from
                 && c.key.talk == talk
                 && c.key.results == results
@@ -2017,6 +2037,7 @@ pub(crate) fn take_checkpoint_for_follow(
         turn_at: cp.turn_at,
         stop_at: cp.stop_at,
         active_pending: cp.active_pending,
+        origin_at: cp.key.origin_at,
         after_pos_at: cp.after_pos_at,
         head: cp.head,
         tail: cp.tail,
@@ -2080,34 +2101,60 @@ pub(crate) fn make_session_gen(dev: u64, ino: u64, path: &str) -> String {
     format!("{dev:x}:{ino:x}:{h:016x}")
 }
 
+/// Parsed components of an incoming `session_token`:
+/// `<file_gen>[@<origin_hex>][;<prov_body>:<hmac64>]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ParsedSessionToken<'a> {
+    pub(crate) file_gen: &'a str,
+    pub(crate) origin_at: i64,
+    pub(crate) prov: Option<ProvisionalCursor>,
+}
+
+/// Encodes `file_gen`, optional mid-file tail `origin_at > 0` (`@<hex>`), and
+/// optional authenticated per-reader provisional cursor state into an
+/// ASCII-graphic token (`<= MAX_TRANSCRIPT_SESSION_TOKEN`).
+pub(crate) fn format_session_token_at(
+    file_gen: &str,
+    origin_at: i64,
+    prov: Option<&ProvisionalCursor>,
+) -> String {
+    format_session_token_with_key(file_gen, origin_at, prov, &CURSOR_MAC_KEY)
+}
+
 /// Encodes `file_gen` plus optional authenticated per-reader provisional cursor
-/// state into an ASCII-graphic token (`<= 125` bytes on 64-bit, within the
-/// 128-byte bus wire cap).
+/// state (for byte-0 reads with `origin_at == 0`).
+#[allow(dead_code)]
 pub(crate) fn format_session_token(file_gen: &str, prov: Option<&ProvisionalCursor>) -> String {
-    format_session_token_with_key(file_gen, prov, &CURSOR_MAC_KEY)
+    format_session_token_at(file_gen, 0, prov)
 }
 
 fn format_session_token_with_key(
     file_gen: &str,
+    origin_at: i64,
     prov: Option<&ProvisionalCursor>,
     key: &[u8; 32],
 ) -> String {
+    let base = if origin_at > 0 {
+        format!("{file_gen}@{:x}", origin_at as u64)
+    } else {
+        file_gen.to_string()
+    };
     let Some(prov) = prov else {
-        return file_gen.to_string();
+        return base;
     };
     if prov.stop_ns <= 0 {
-        return file_gen.to_string();
+        return base;
     }
     let body = match &prov.pending {
         Some(p) if p.pos_at >= 0 && p.n <= MAX_PROVISIONAL_STOP_INDEX => format!(
             "p={:x}:{:x}:{:x}:{:x}",
             p.pos_at as u64, prov.stop_ns as u64, p.n, p.text_hash
         ),
-        Some(_) => return file_gen.to_string(),
+        Some(_) => return base,
         None => format!("s={:x}", prov.stop_ns as u64),
     };
-    let tag = hmac_sha256_tag64(key, file_gen, &body);
-    format!("{file_gen};{body}:{tag:016x}")
+    let tag = hmac_sha256_tag64(key, &base, &body);
+    format!("{base};{body}:{tag:016x}")
 }
 
 fn parse_strict_hex_u64(s: &str) -> anyhow::Result<u64> {
@@ -2127,34 +2174,65 @@ fn parse_strict_tag_u64(s: &str) -> anyhow::Result<u64> {
 }
 
 /// Parses and authenticates an incoming `session_token` into
-/// `(generation_prefix, provisional_cursor)`.
+/// `(file_gen, origin_at, provisional_cursor)`.
 ///
-/// Rejects malformed tokens (non-graphic chars, > 128 bytes, empty `file_gen`,
-/// leading `+`, negative `pos_at`, `stop_ns <= 0`, `n > 10_000`, or missing
-/// 16-hex-char tag). If the syntax is valid but the HMAC tag does not match
-/// this process's ephemeral key (forged token or bus restart), the provisional
-/// part is ignored and treated as a fresh read from `from` with no seeded state
-/// while preserving `file_gen` transcript-switch detection.
-pub(crate) fn parse_session_token(tok: &str) -> anyhow::Result<(&str, Option<ProvisionalCursor>)> {
-    parse_session_token_with_key(tok, &CURSOR_MAC_KEY)
+/// Rejects malformed tokens (non-graphic chars, > 192 bytes, empty `file_gen`,
+/// non-positive `origin_at`, leading `+`, negative `pos_at`, `stop_ns <= 0`,
+/// `n > 10_000`, or missing 16-hex-char tag). If the syntax is valid but the
+/// HMAC tag does not match this process's ephemeral key (forged token or bus
+/// restart), ONLY the provisional part is dropped (`prov = None`), while
+/// `file_gen` (switch detection) and `origin_at` (file-validated via
+/// `check_line_start_with`) are preserved so tail mid-line `(at, seq)` resume
+/// survives bus restarts without reading from byte 0.
+pub(crate) fn parse_session_token_full(tok: &str) -> anyhow::Result<ParsedSessionToken<'_>> {
+    parse_session_token_full_with_key(tok, &CURSOR_MAC_KEY)
 }
 
-fn parse_session_token_with_key<'a>(
+pub(crate) fn parse_session_token_full_with_key<'a>(
     tok: &'a str,
     key: &[u8; 32],
-) -> anyhow::Result<(&'a str, Option<ProvisionalCursor>)> {
+) -> anyhow::Result<ParsedSessionToken<'a>> {
     if tok.is_empty() {
-        return Ok(("", None));
+        return Ok(ParsedSessionToken {
+            file_gen: "",
+            origin_at: 0,
+            prov: None,
+        });
     }
-    if tok.len() > 128 || !tok.bytes().all(|b| b.is_ascii_graphic()) {
+    if tok.len() > MAX_TRANSCRIPT_SESSION_TOKEN || !tok.bytes().all(|b| b.is_ascii_graphic()) {
         anyhow::bail!("transcript request's session_token is invalid");
     }
-    let Some((file_gen, rest)) = tok.split_once(';') else {
-        return Ok((tok, None));
+    let (base, rest_opt) = match tok.split_once(';') {
+        Some((b, r)) => (b, Some(r)),
+        None => (tok, None),
     };
-    if file_gen.is_empty() {
-        anyhow::bail!("transcript request's session_token is invalid");
-    }
+    let (file_gen, origin_at) = match base.split_once('@') {
+        Some((g, orig_hex)) => {
+            if g.is_empty() || orig_hex.contains('@') {
+                anyhow::bail!("transcript request's session_token is invalid");
+            }
+            let orig_u64 = parse_strict_hex_u64(orig_hex)?;
+            let orig_i64 = i64::try_from(orig_u64)
+                .map_err(|_| anyhow::anyhow!("transcript request's session_token is invalid"))?;
+            if orig_i64 <= 0 {
+                anyhow::bail!("transcript request's session_token is invalid");
+            }
+            (g, orig_i64)
+        }
+        None => {
+            if base.is_empty() {
+                anyhow::bail!("transcript request's session_token is invalid");
+            }
+            (base, 0)
+        }
+    };
+    let Some(rest) = rest_opt else {
+        return Ok(ParsedSessionToken {
+            file_gen,
+            origin_at,
+            prov: None,
+        });
+    };
     let (cursor_body, tag_hex) = rest
         .rsplit_once(':')
         .ok_or_else(|| anyhow::anyhow!("transcript request's session_token is invalid"))?;
@@ -2206,11 +2284,19 @@ fn parse_session_token_with_key<'a>(
         anyhow::bail!("transcript request's session_token is invalid");
     };
 
-    let expected_tag = hmac_sha256_tag64(key, file_gen, cursor_body);
+    let expected_tag = hmac_sha256_tag64(key, base, cursor_body);
     if (got_tag ^ expected_tag) != 0 {
-        return Ok((file_gen, None));
+        return Ok(ParsedSessionToken {
+            file_gen,
+            origin_at,
+            prov: None,
+        });
     }
-    Ok((file_gen, Some(cursor)))
+    Ok(ParsedSessionToken {
+        file_gen,
+        origin_at,
+        prov: Some(cursor),
+    })
 }
 
 /// Reads an agent's current store status (`status`, `end_reason`, `status_at`,
@@ -2246,10 +2332,28 @@ pub(crate) fn store_agent_status(
     }
 }
 
+fn safe_project_name(project: &str, cwd: &str) -> String {
+    if !project.is_empty() && !project.contains('/') {
+        return project.to_string();
+    }
+    if !cwd.is_empty() {
+        let base = filepath::base(cwd);
+        if base != "/" && base != "." && !base.contains('/') {
+            return base;
+        }
+    }
+    String::new()
+}
+
 /// Builds a path-free, scrubbed [`TranscriptSession`] shared by both
-/// `OP_TRANSCRIPT` and `stream.sock` `transcript/<agent>`.
+/// `OP_TRANSCRIPT` and `stream.sock` (`transcript/<agent>` and
+/// `transcript-session/<id>`), merging optional resolved `discovery::Session`
+/// metadata beneath `p.session()` so bounded mid-file tail reads preserve
+/// `project`, `title`, `model`, `version`, `git_branch`, `parent_session`, and
+/// `continued_in` without reading byte 0 or exposing any host filesystem path.
+/// host filesystem path (`path`, `cwd`, `workgroup.store`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_transcript_session(
+pub(crate) fn build_transcript_session_with_indexed(
     p: &Parser,
     path: &str,
     reader_harness: &str,
@@ -2259,34 +2363,73 @@ pub(crate) fn build_transcript_session(
     store_end_reason: &str,
     store_status_at: agent_bus::Time,
     store_model: &str,
+    indexed: Option<&Session>,
 ) -> TranscriptSession {
     let m = p.session();
-    let session_id = if !m.session_id.is_empty() {
+    let pick = |parsed: String, fallback: Option<&str>| -> String {
+        if !parsed.is_empty() {
+            parsed
+        } else {
+            fallback.unwrap_or_default().to_string()
+        }
+    };
+    let session_id = if let Some(s) = indexed
+        && !s.session_id.is_empty()
+    {
+        s.session_id.clone()
+    } else if !m.session_id.is_empty() {
         m.session_id
     } else {
         transcript::session_id_from_path(path)
     };
     let harness = if !m.harness.is_empty() {
         m.harness
+    } else if let Some(s) = indexed
+        && !s.harness.is_empty()
+    {
+        s.harness.clone()
     } else {
         reader_harness.to_string()
     };
-    let project = if !m.project.is_empty() && !m.project.contains('/') {
-        m.project
-    } else if !m.cwd.is_empty() {
-        let base = filepath::base(&m.cwd);
-        if base == "/" || base == "." {
-            String::new()
-        } else {
-            base
-        }
-    } else {
-        String::new()
-    };
+    let mut project = safe_project_name(&m.project, &m.cwd);
+    if project.is_empty()
+        && let Some(s) = indexed
+    {
+        project = safe_project_name(&s.project, &s.cwd);
+    }
     let model = if !m.model.is_empty() {
         m.model
-    } else {
+    } else if !store_model.is_empty() {
         store_model.to_string()
+    } else {
+        indexed.map(|s| s.model.clone()).unwrap_or_default()
+    };
+    let title = pick(m.title, indexed.map(|s| s.title.as_str()));
+    let agent_name = pick(m.agent_name, indexed.map(|s| s.agent_name.as_str()));
+    let version = pick(m.version, indexed.map(|s| s.version.as_str()));
+    let git_branch = pick(m.git_branch, indexed.map(|s| s.git_branch.as_str()));
+    let continued_in = pick(m.continued_in, indexed.map(|s| s.continued_in.as_str()));
+    let parent_session = match (
+        m.parent_session,
+        indexed.and_then(|s| s.parent_session.clone()),
+    ) {
+        (Some(mut mp), Some(ip)) => {
+            if mp.session_id.is_empty() {
+                mp.session_id = ip.session_id;
+            }
+            if mp.tool_id.is_empty() {
+                mp.tool_id = ip.tool_id;
+            }
+            Some(TranscriptParentSession {
+                session_id: mp.session_id,
+                tool_id: mp.tool_id,
+            })
+        }
+        (Some(p), None) | (None, Some(p)) => Some(TranscriptParentSession {
+            session_id: p.session_id,
+            tool_id: p.tool_id,
+        }),
+        (None, None) => None,
     };
     TranscriptSession {
         session_id,
@@ -2294,19 +2437,16 @@ pub(crate) fn build_transcript_session(
         size: end,
         mtime,
         project,
-        title: super::logs::redact_line(&m.title),
-        agent_name: super::logs::redact_line(&m.agent_name),
+        title: super::logs::redact_line(&title),
+        agent_name: super::logs::redact_line(&agent_name),
         model,
-        version: m.version,
-        git_branch: m.git_branch,
+        version,
+        git_branch,
         status: store_status.to_string(),
         end_reason: store_end_reason.to_string(),
         status_at: store_status_at,
-        parent_session: m.parent_session.map(|ps| TranscriptParentSession {
-            session_id: ps.session_id,
-            tool_id: ps.tool_id,
-        }),
-        continued_in: m.continued_in,
+        parent_session,
+        continued_in,
     }
 }
 
@@ -2319,9 +2459,10 @@ struct ServeMetrics {
 }
 
 /// Opens a transcript file without following a trailing symlink or blocking on
-/// a FIFO, and requires it to be a regular file. Errors never include paths.
-pub(crate) fn open_regular_transcript(
-    agent: &str,
+/// a FIFO, requiring a regular file and formatting path-free errors with `label`
+/// (e.g. `"agent worker"` or `"session \"abc\""`).
+pub(crate) fn open_regular_transcript_labeled(
+    label: &str,
     path: &str,
 ) -> anyhow::Result<(std::fs::File, std::fs::Metadata)> {
     let f = std::fs::OpenOptions::new()
@@ -2330,20 +2471,402 @@ pub(crate) fn open_regular_transcript(
         .open(path)
         .map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => {
-                anyhow::anyhow!("agent {agent}'s transcript file is not available")
+                anyhow::anyhow!("{label}'s transcript file is not available")
             }
             _ if e.raw_os_error() == Some(libc::ELOOP) => {
-                anyhow::anyhow!("agent {agent}'s transcript is not a regular file")
+                anyhow::anyhow!("{label}'s transcript is not a regular file")
             }
-            _ => anyhow::anyhow!("can't read transcript for agent {agent}: {}", errno_text(&e)),
+            _ => anyhow::anyhow!("can't read transcript for {label}: {}", errno_text(&e)),
         })?;
     let info = f.metadata().map_err(|e| {
-        anyhow::anyhow!("can't stat transcript for agent {agent}: {}", errno_text(&e))
+        anyhow::anyhow!("can't stat transcript for {label}: {}", errno_text(&e))
     })?;
     if !info.is_file() {
-        anyhow::bail!("agent {agent}'s transcript is not a regular file");
+        anyhow::bail!("{label}'s transcript is not a regular file");
     }
     Ok((f, info))
+}
+
+/// Typed resolution error for session-id and agent transcript targets (maps
+/// cleanly to `StreamDialError` codes on `stream.sock` and path-free RPC errors
+/// on `OP_TRANSCRIPT`).
+#[derive(Debug)]
+pub(crate) enum SessionResolveError {
+    BadRequest(String),
+    NotFound(String),
+    Refused(String),
+    Internal(anyhow::Error),
+}
+
+impl SessionResolveError {
+    pub(crate) fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::BadRequest(m) | Self::NotFound(m) | Self::Refused(m) => anyhow::anyhow!("{m}"),
+            Self::Internal(e) => e,
+        }
+    }
+
+    pub(crate) fn into_stream_error(self) -> agent_bus::StreamDialError {
+        match self {
+            Self::BadRequest(m) => agent_bus::StreamDialError::new(StreamErrorCode::BadRequest, m),
+            Self::NotFound(m) => agent_bus::StreamDialError::new(StreamErrorCode::NotFound, m),
+            Self::Refused(m) => agent_bus::StreamDialError::new(StreamErrorCode::Refused, m),
+            Self::Internal(e) => {
+                agent_bus::StreamDialError::new(StreamErrorCode::Refused, format!("{e:#}"))
+            }
+        }
+    }
+}
+
+/// Resolved transcript target shared between `OP_TRANSCRIPT` and `stream.sock`.
+#[derive(Clone)]
+pub(crate) struct ResolvedRpcTarget {
+    /// Host-internal transcript file path (never serialized or returned in errors).
+    pub(crate) path: String,
+    /// Harness / backend name (`"claude"`, `"agy"`, `"kimi"`, or store backend).
+    pub(crate) backend: String,
+    /// Normalized agent name in THIS host's store if owned by one, else `""`.
+    pub(crate) store_owner: String,
+    /// Agent name placed in `TranscriptResponse::agent` (owning workgroup agent
+    /// name, or `""` for unregistered terminal sessions).
+    pub(crate) response_agent: String,
+    /// Human-readable, path-free label for errors (`"agent foo"` or `"session \"bar\""`).
+    pub(crate) label: String,
+    /// True iff `store_owner` is non-empty and this is that agent's current transcript.
+    pub(crate) allow_provisional: bool,
+    /// Resolved `discovery::Session` metadata when resolved via the session index.
+    pub(crate) indexed_session: Option<Session>,
+    /// True when the target is a live session whose transcript file is not on disk yet.
+    pub(crate) unwritten: bool,
+}
+
+fn split_harness_session_id(raw: &str) -> (Option<&str>, &str) {
+    match raw.split_once(':') {
+        Some((h, id))
+            if matches!(
+                h,
+                discovery::HARNESS_CLAUDE | discovery::HARNESS_AGY | discovery::HARNESS_KIMI
+            ) =>
+        {
+            (Some(h), id)
+        }
+        _ => (None, raw),
+    }
+}
+
+fn is_path_in_store_agents(path: &str, agents: &[DiscoveryAgent]) -> bool {
+    agents.iter().any(|a| {
+        (!a.transcript.is_empty() && same_path(&a.transcript, path))
+            || a.history.iter().any(|h| !h.is_empty() && same_path(h, path))
+    })
+}
+
+fn verify_session_path_containment(
+    path: &str,
+    dirs: &[discovery::Dir],
+    agents: &[DiscoveryAgent],
+    label: &str,
+) -> Result<bool, SessionResolveError> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => {
+            return Err(SessionResolveError::Refused(format!(
+                "can't stat transcript for {label}: {}",
+                errno_text(&e)
+            )));
+        }
+    };
+    if !meta.file_type().is_file() {
+        return Err(SessionResolveError::Refused(format!(
+            "{label}'s transcript is not a regular file"
+        )));
+    }
+    if is_path_in_store_agents(path, agents) {
+        return Ok(false);
+    }
+    let Ok(canon_file) = std::fs::canonicalize(path) else {
+        return Err(SessionResolveError::Refused(format!(
+            "{label}'s transcript is not a regular file"
+        )));
+    };
+    let in_root = dirs.iter().any(|d| {
+        std::fs::canonicalize(&d.path)
+            .is_ok_and(|canon_root| canon_file.starts_with(&canon_root))
+    });
+    if !in_root {
+        return Err(SessionResolveError::Refused(format!(
+            "{label}'s transcript is outside configured session directories"
+        )));
+    }
+    Ok(false)
+}
+
+fn session_belongs_to_agent(
+    ctx: &Ctx,
+    svc: &agent_service::AgentService,
+    index: &mut Index,
+    session: &Session,
+    want_agent: &str,
+) -> bool {
+    let own_dir = ctx.data_dir();
+    let owned_by = |s: &Session| -> bool {
+        s.workgroup.as_ref().is_some_and(|w| {
+            w.name.eq_ignore_ascii_case(want_agent) && same_path(&w.store, &own_dir)
+        })
+    };
+    if owned_by(session) {
+        return true;
+    }
+    if !session.path.is_empty()
+        && svc
+            .transcripts(want_agent)
+            .iter()
+            .any(|t| same_path(&t.path, &session.path))
+    {
+        return true;
+    }
+    // Follow `continued_in` links up to 16 hops (cycle-guarded) in case an
+    // agent's earlier session predates `<agent>.transcripts`.
+    let mut cur_id = session.continued_in.clone();
+    let mut seen = HashSet::new();
+    seen.insert(session.session_id.clone());
+    let live = live_for(ctx, &session.harness);
+    let all_stubs = index.sessions();
+    for _ in 0..16 {
+        if cur_id.is_empty() || !seen.insert(cur_id.clone()) {
+            break;
+        }
+        let Some(next_stub) = all_stubs
+            .iter()
+            .find(|s| s.harness == session.harness && s.session_id == cur_id)
+            .cloned()
+        else {
+            break;
+        };
+        if !next_stub.path.is_empty()
+            && svc
+                .transcripts(want_agent)
+                .iter()
+                .any(|t| same_path(&t.path, &next_stub.path))
+        {
+            return true;
+        }
+        let resolved = index.resolve(std::slice::from_ref(&next_stub), &live);
+        let Some(next) = resolved
+            .into_iter()
+            .find(|s| s.harness == session.harness && s.session_id == cur_id)
+        else {
+            break;
+        };
+        if owned_by(&next) {
+            return true;
+        }
+        cur_id = next.continued_in;
+    }
+    false
+}
+
+/// Validates and resolves an `OP_TRANSCRIPT` or `stream.sock` target named by
+/// `agent`, `session_id`, or both.
+///
+/// - Agent-only (`session_id.is_empty()`): fast store-only lookup via
+///   `svc.transcripts(agent)` (zero directory scans).
+/// - Session-id (`!session_id.is_empty()`): strict exact-match lookup in the
+///   serving host's session index (`session_dirs` + `workgroup_agents`), never
+///   accepting prefixes or raw paths, verifying canonical containment under
+///   `session_dirs` (blocks intermediate symlink escapes), and verifying agent
+///   ownership when `agent` is also given.
+pub(crate) fn resolve_rpc_target(
+    ctx: &Ctx,
+    agent: &str,
+    session_id: &str,
+    allow_unwritten_live: bool,
+) -> Result<ResolvedRpcTarget, SessionResolveError> {
+    if agent.is_empty() && session_id.is_empty() {
+        return Err(SessionResolveError::BadRequest(
+            "transcript request must name an agent or session_id".into(),
+        ));
+    }
+    if !agent.is_empty()
+        && let Err(e) = agent_service::validate_agent_name(agent)
+    {
+        return Err(SessionResolveError::BadRequest(format!("{e:#}")));
+    }
+    let svc = ctx.service().map_err(SessionResolveError::Internal)?;
+
+    if session_id.is_empty() {
+        let refs = svc.transcripts(agent);
+        if refs.is_empty() {
+            return match svc.agent(agent) {
+                Ok(_) => Err(SessionResolveError::NotFound(format!(
+                    "agent {agent} has no transcript yet"
+                ))),
+                Err(e) if e.downcast_ref::<agent_service::AgentNotFoundError>().is_some() => {
+                    Err(SessionResolveError::Internal(e))
+                }
+                Err(_) => Err(SessionResolveError::NotFound(format!(
+                    "no agent named {} on host {}",
+                    strconv::quote(agent),
+                    ctx.cfg().host
+                ))),
+            };
+        }
+        let tref = refs.last().expect("non-empty refs");
+        return Ok(ResolvedRpcTarget {
+            path: tref.path.clone(),
+            backend: tref.backend.clone(),
+            store_owner: agent.to_string(),
+            response_agent: agent.to_string(),
+            label: format!("agent {agent}"),
+            allow_provisional: true,
+            indexed_session: None,
+            unwritten: false,
+        });
+    }
+
+    if let Err(e) = validate_transcript_session_id(session_id) {
+        return Err(SessionResolveError::BadRequest(format!("{e}")));
+    }
+    let label = format!("session {}", strconv::quote(session_id));
+    let (want_harness, inner_id) = split_harness_session_id(session_id);
+    if inner_id.is_empty() {
+        return Err(SessionResolveError::BadRequest(format!(
+            "invalid session_id {}",
+            strconv::quote(session_id)
+        )));
+    }
+    let dirs: Vec<discovery::Dir> = session_dirs(ctx)
+        .into_iter()
+        .filter(|d| want_harness.is_none_or(|h| d.harness == h))
+        .collect();
+    let agents = workgroup_agents(ctx).map_err(SessionResolveError::Internal)?;
+    let mut index = discovery::new_index(&dirs, &agents);
+
+    // Exact match only (never prefix matching, never raw path lookup).
+    // Deduplicate per harness keeping the newest entry (index is newest-first).
+    let mut matched_by_harness: Vec<Session> = Vec::new();
+    for s in index.sessions() {
+        if want_harness.is_some_and(|h| s.harness != h) {
+            continue;
+        }
+        if s.session_id != inner_id {
+            continue;
+        }
+        if !matched_by_harness.iter().any(|m| m.harness == s.harness) {
+            matched_by_harness.push(s);
+        }
+    }
+    if matched_by_harness.is_empty() {
+        return Err(SessionResolveError::NotFound(format!(
+            "no session named {} on host {}",
+            strconv::quote(session_id),
+            ctx.cfg().host
+        )));
+    }
+    if matched_by_harness.len() > 1 {
+        return Err(SessionResolveError::BadRequest(format!(
+            "session_id {} matches multiple harnesses; qualify as claude:<id>, agy:<id>, or kimi:<id>",
+            strconv::quote(session_id)
+        )));
+    }
+    let found = matched_by_harness.remove(0);
+
+    // Resolve full metadata + status for this single session (and ancestors).
+    let live = live_for(ctx, &found.harness);
+    let resolved_list = index.resolve(std::slice::from_ref(&found), &live);
+    let session = if !found.path.is_empty()
+        && let Some(i) = session_at(&resolved_list, &found.path)
+    {
+        resolved_list[i].clone()
+    } else {
+        resolved_list
+            .into_iter()
+            .find(|s| s.harness == found.harness && s.session_id == found.session_id)
+            .unwrap_or(found)
+    };
+
+    // Normalize owning agent if caller supplied `agent` too, and verify ownership.
+    if !agent.is_empty() {
+        let norm_agent = match svc.agent(agent) {
+            Ok(a) => a.name,
+            Err(_) => svc
+                .storage()
+                .list_agents()
+                .ok()
+                .and_then(|all| {
+                    all.into_iter()
+                        .find(|a| a.name.eq_ignore_ascii_case(agent))
+                        .map(|a| a.name)
+                })
+                .unwrap_or_else(|| agent.to_string()),
+        };
+        if !session_belongs_to_agent(ctx, svc, &mut index, &session, &norm_agent) {
+            return Err(SessionResolveError::NotFound(format!(
+                "session {} does not belong to agent {} on host {}",
+                strconv::quote(session_id),
+                strconv::quote(agent),
+                ctx.cfg().host
+            )));
+        }
+    }
+
+    let own_dir = ctx.data_dir();
+    let (store_owner, response_agent) = match &session.workgroup {
+        Some(w) if same_path(&w.store, &own_dir) => (w.name.clone(), w.name.clone()),
+        Some(w) => (String::new(), w.name.clone()),
+        None => (String::new(), String::new()),
+    };
+
+    if session.path.is_empty() {
+        let can_wait = allow_unwritten_live
+            && !store_owner.is_empty()
+            && session.status != discovery::STATUS_ENDED
+            && !matches!(session.harness.as_str(), "aider" | "shell");
+        if can_wait {
+            return Ok(ResolvedRpcTarget {
+                path: String::new(),
+                backend: session.harness.clone(),
+                store_owner,
+                response_agent,
+                label,
+                allow_provisional: false,
+                indexed_session: Some(session),
+                unwritten: true,
+            });
+        }
+        return Err(SessionResolveError::NotFound(format!(
+            "{label} has no transcript yet"
+        )));
+    }
+
+    let missing = verify_session_path_containment(&session.path, &dirs, &agents, &label)?;
+    if missing {
+        let can_wait = allow_unwritten_live && session.status != discovery::STATUS_ENDED;
+        if !can_wait {
+            return Err(SessionResolveError::NotFound(format!(
+                "{label}'s transcript file is not available"
+            )));
+        }
+    }
+
+    let allow_provisional = !store_owner.is_empty()
+        && session.parent_session.is_none()
+        && svc
+            .transcripts(&store_owner)
+            .last()
+            .is_some_and(|t| same_path(&t.path, &session.path));
+
+    Ok(ResolvedRpcTarget {
+        path: session.path.clone(),
+        backend: session.harness.clone(),
+        store_owner,
+        response_agent,
+        label,
+        allow_provisional,
+        indexed_session: Some(session),
+        unwritten: missing,
+    })
 }
 
 /// Serves `OP_TRANSCRIPT`: returns one bounded, serving-host-scrubbed page of
@@ -2432,14 +2955,34 @@ fn serve_transcript_inner(
     if let Some(err) = c.err() {
         return Err(err.into());
     }
-    agent_service::validate_agent_name(&req.agent)?;
+    if req.agent.is_empty() && req.session_id.is_empty() {
+        anyhow::bail!("transcript request must name an agent or session_id");
+    }
+    if !req.agent.is_empty() {
+        agent_service::validate_agent_name(&req.agent)?;
+    }
+    if !req.session_id.is_empty() {
+        validate_transcript_session_id(&req.session_id)?;
+    }
     if req.from < -1 {
         anyhow::bail!("transcript request's from ({}) must be -1 or more", req.from);
+    }
+    if req.from_seq < -1 {
+        anyhow::bail!(
+            "transcript request's from_seq ({}) must be -1 or more",
+            req.from_seq
+        );
+    }
+    if req.from < 0 && req.from_seq >= 0 {
+        anyhow::bail!("transcript request's from_seq requires a non-negative from offset");
     }
     if req.until < -1 {
         anyhow::bail!("transcript request's until ({}) must be -1 or more", req.until);
     }
-    if req.until >= 0 && req.until <= req.from {
+    if req.tail && (req.from >= 0 || req.from_seq >= 0) {
+        anyhow::bail!("transcript request cannot set both tail and from");
+    }
+    if !req.tail && req.until >= 0 && req.until <= req.from {
         anyhow::bail!(
             "transcript request's until ({}) must be greater than from ({})",
             req.until,
@@ -2470,26 +3013,18 @@ fn serve_transcript_inner(
     };
 
     let svc = ctx.service()?;
-    let refs = svc.transcripts(&req.agent);
-    if refs.is_empty() {
-        return match svc.agent(&req.agent) {
-            Ok(_) => anyhow::bail!("agent {} has no transcript yet", req.agent),
-            Err(e) if e.downcast_ref::<agent_service::AgentNotFoundError>().is_some() => Err(e),
-            Err(_) => anyhow::bail!(
-                "no agent named {} on host {}",
-                strconv::quote(&req.agent),
-                ctx.cfg().host
-            ),
-        };
-    }
-    let tref = refs.last().expect("non-empty refs");
+    let target = resolve_rpc_target(ctx, &req.agent, &req.session_id, false)
+        .map_err(SessionResolveError::into_anyhow)?;
 
-    let (f, info) = open_regular_transcript(&req.agent, &tref.path)?;
+    let (f, info) = open_regular_transcript_labeled(&target.label, &target.path)?;
     let end = info.len() as i64;
     let dev = info.dev();
     let ino = info.ino();
-    let session_gen = make_session_gen(dev, ino, &tref.path);
-    let (req_gen, req_prov) = parse_session_token(&req.session_token)?;
+    let session_gen = make_session_gen(dev, ino, &target.path);
+    let parsed_tok = parse_session_token_full(&req.session_token)?;
+    let req_gen = parsed_tok.file_gen;
+    let req_origin = parsed_tok.origin_at;
+    let req_prov = parsed_tok.prov;
     let mtime = info
         .modified()
         .ok()
@@ -2497,33 +3032,76 @@ fn serve_transcript_inner(
         .map(|dt| agent_bus::Time(dt.fixed_offset()))
         .unwrap_or_else(agent_bus::Time::zero);
 
-    let boxed_reader = svc.transcript_reader(&tref.backend);
+    let boxed_reader = svc.transcript_reader(&target.backend);
     let reader: &dyn Reader = match boxed_reader.as_deref() {
         Some(r) => r,
-        None => match harness_reader(&tref.backend) {
+        None => match harness_reader(&target.backend) {
             Some(r) => r,
             None => {
                 let mut head = vec![0u8; (end.max(0) as usize).min(TRANSCRIPT_HEAD)];
                 let (n, err) = read_at_full(&f, &mut head, 0);
                 if let Some(e) = err {
-                    anyhow::bail!("can't read transcript for agent {}: {}", req.agent, errno_text(&e));
+                    anyhow::bail!(
+                        "can't read transcript for {}: {}",
+                        target.label,
+                        errno_text(&e)
+                    );
                 }
                 transcript::detect(&head[..n])
             }
         },
     };
 
-    // Store status for this agent only (never scans session directories).
-    let (store_status, store_end_reason, store_status_at, store_model, _) =
-        store_agent_status(svc, &req.agent);
+    // Status metadata: from resolved discovery::Session on session-id path, or
+    // directly from the store (zero directory scan) on the agent-only fast path.
+    let (store_status, store_end_reason, store_status_at, store_model) =
+        if let Some(ref idx_sess) = target.indexed_session {
+            let st_at = idx_sess
+                .status_at
+                .map(|dt| agent_bus::Time(dt.fixed_offset()))
+                .unwrap_or_else(agent_bus::Time::zero);
+            (
+                idx_sess.status.clone(),
+                idx_sess.end_reason.clone(),
+                st_at,
+                idx_sess.model.clone(),
+            )
+        } else {
+            let (st, er, st_at, model, _) = store_agent_status(svc, &target.store_owner);
+            (st, er, st_at, model)
+        };
 
-    // Detect transcript switch before validating `req.from` against the new file,
-    // so callers get a typed `session_changed: true` signal to restart at -1.
-    if !req_gen.is_empty() && req_gen != session_gen {
-        let resp = TranscriptResponse {
-            agent: req.agent,
-            session: TranscriptSession {
-                session_id: transcript::session_id_from_path(&tref.path),
+    // Detect transcript switch (or file shrink past `until` on backward paging)
+    // before validating cursors so callers get a typed `session_changed: true`.
+    if !req_gen.is_empty() && (req_gen != session_gen || (req.tail && req.until > end)) {
+        let switched_sess = if let Some(ref s) = target.indexed_session {
+            TranscriptSession {
+                session_id: if !s.session_id.is_empty() {
+                    s.session_id.clone()
+                } else {
+                    transcript::session_id_from_path(&target.path)
+                },
+                harness: reader.harness().to_string(),
+                size: end,
+                mtime,
+                project: safe_project_name(&s.project, &s.cwd),
+                title: super::logs::redact_line(&s.title),
+                agent_name: super::logs::redact_line(&s.agent_name),
+                model: store_model,
+                version: s.version.clone(),
+                git_branch: s.git_branch.clone(),
+                status: store_status,
+                end_reason: store_end_reason,
+                status_at: store_status_at,
+                parent_session: s.parent_session.clone().map(|ps| TranscriptParentSession {
+                    session_id: ps.session_id,
+                    tool_id: ps.tool_id,
+                }),
+                continued_in: s.continued_in.clone(),
+            }
+        } else {
+            TranscriptSession {
+                session_id: transcript::session_id_from_path(&target.path),
                 harness: reader.harness().to_string(),
                 size: end,
                 mtime,
@@ -2532,10 +3110,17 @@ fn serve_transcript_inner(
                 end_reason: store_end_reason,
                 status_at: store_status_at,
                 ..TranscriptSession::default()
-            },
+            }
+        };
+        let resp = TranscriptResponse {
+            agent: target.response_agent,
+            session: switched_sess,
             events: Vec::new(),
             from: TRANSCRIPT_OFFSET_NONE,
+            first_at: TRANSCRIPT_OFFSET_NONE,
+            has_earlier: false,
             next_from: TRANSCRIPT_OFFSET_NONE,
+            next_seq: TRANSCRIPT_OFFSET_NONE,
             size: end,
             truncated: false,
             eof: false,
@@ -2552,15 +3137,10 @@ fn serve_transcript_inner(
         return Ok((resp, ServeMetrics::default()));
     }
 
-    check_parseable(&f, end).map_err(|e| {
-        anyhow::anyhow!("agent {}'s transcript is not parseable: {e:#}", req.agent)
-    })?;
-    check_line_start_with(&f, req.from, end, "from", Some(c))?;
-
     let build_session = |p: &Parser| -> TranscriptSession {
-        build_transcript_session(
+        build_transcript_session_with_indexed(
             p,
-            &tref.path,
+            &target.path,
             reader.harness(),
             end,
             mtime,
@@ -2568,23 +3148,248 @@ fn serve_transcript_inner(
             &store_end_reason,
             store_status_at,
             &store_model,
+            target.indexed_session.as_ref(),
         )
     };
+
+    // Tail / backward paging path: scan backwards in bounded 64 KiB chunks,
+    // never reading from byte 0 unless the tail reaches byte 0.
+    if req.tail {
+        let mut init_popts = transcript::file_options(reader.harness(), &target.path);
+        init_popts.requests = false;
+        init_popts.slim_rewind = true;
+        let probe_parser = reader.new_parser(init_popts);
+        let probe_token = format_session_token_at(&session_gen, end.max(1), None);
+        let initial_envelope = empty_transcript_envelope(
+            &target.response_agent,
+            build_session(&probe_parser),
+            TRANSCRIPT_OFFSET_NONE,
+            end,
+            &probe_token,
+        )?;
+        if initial_envelope > max_bytes {
+            anyhow::bail!(
+                "transcript request's max_bytes ({max_bytes}) is too small for the response envelope ({initial_envelope} bytes)"
+            );
+        }
+        let working_event_budget = max_bytes.saturating_sub(initial_envelope);
+
+        let tw = read_tail_window(
+            &f,
+            end,
+            req.until,
+            reader,
+            &target.path,
+            &target.label,
+            &shape,
+            max_bytes,
+            working_event_budget,
+            max_line_bytes,
+            Some(c),
+        )?;
+        let p = tw.parser;
+        let mut finals = tw.finals;
+        let turn = tw.turn;
+        let turn_at = tw.turn_at;
+        let origin_at = tw.origin_at;
+        let committed = tw.committed;
+        let bytes_read = tw.bytes_read;
+        let first_at = tw.first_at;
+        let has_earlier = tw.has_earlier;
+        let mut stop_at = Time::zero();
+        let mut active_pending: Option<(String, String, PendingProvisional)> = None;
+
+        let base_token = format_session_token_at(&session_gen, origin_at, None);
+        let committed_event_count: usize = committed.iter().map(|l| l.events.len()).sum();
+        let used_event_bytes: usize = committed
+            .iter()
+            .flat_map(|l| l.events.iter().map(|e| e.len))
+            .sum::<usize>()
+            .saturating_add(committed_event_count.saturating_sub(1));
+
+        let mut provisional_ev: Option<BufferedEvent> = None;
+        let mut pending_provisional: Option<PendingProvisionalCommit> = None;
+        let mut prov_token: Option<String> = None;
+        if req.until < 0
+            && target.allow_provisional
+            && !target.store_owner.is_empty()
+            && reader.harness() == discovery::HARNESS_CLAUDE
+        {
+            let mut trial_finals = finals.clone();
+            let mut trial_stop_at = stop_at;
+            if let Some((prov, raw_text, prompt_id, updated_at)) = provisional_event_for_agent(
+                ctx,
+                &target.store_owner,
+                &target.path,
+                &mut trial_finals,
+                &p,
+                turn.as_ref(),
+                turn_at,
+                &mut trial_stop_at,
+            ) {
+                let prov_id = prov.id.clone();
+                let prov_pos_at = prov.at;
+                let n = transcript::final_id_index(&prov_id).unwrap_or(0);
+                let text_hash = transcript::provisional_text_hash(&raw_text);
+                let pend = PendingProvisional {
+                    pos_at: prov_pos_at,
+                    n,
+                    text_hash,
+                };
+                let cursor = ProvisionalCursor {
+                    pending: Some(pend.clone()),
+                    stop_ns: time_to_unix_nanos(updated_at),
+                };
+                if let Some(shaped) = shape.apply(prov) {
+                    let be = BufferedEvent::from_event(shaped, max_bytes)?;
+                    let need = be.raw_bytes() + usize::from(committed_event_count > 0);
+                    if (!be.is_oversized() && used_event_bytes + need <= working_event_budget)
+                        || committed_event_count == 0
+                    {
+                        prov_token = Some(format_session_token_at(
+                            &session_gen,
+                            origin_at,
+                            Some(&cursor),
+                        ));
+                        provisional_ev = Some(be);
+                        pending_provisional = Some(PendingProvisionalCommit {
+                            finals: trial_finals,
+                            stop_at: trial_stop_at,
+                            active_pending: (prompt_id, prov_id, pend),
+                            cursor,
+                        });
+                    }
+                }
+            }
+        }
+
+        let session = build_session(&p);
+        let (resp, emitted_provisional, popped_lines) = finalize_transcript_page(
+            &target.response_agent,
+            session,
+            &base_token,
+            prov_token.as_deref(),
+            TRANSCRIPT_OFFSET_NONE,
+            TRANSCRIPT_OFFSET_NONE,
+            req.until,
+            end,
+            max_bytes,
+            c,
+            committed,
+            provisional_ev,
+            has_earlier,
+            true,
+            first_at,
+            has_earlier,
+        )?;
+
+        let out_prov = if emitted_provisional
+            && let Some(commit) = pending_provisional
+        {
+            finals = commit.finals;
+            stop_at = commit.stop_at;
+            active_pending = Some(commit.active_pending);
+            Some(commit.cursor)
+        } else {
+            None
+        };
+
+        if req.until < 0 && !popped_lines && resp.next_from >= 0 {
+            let after_pos_at = p.pos().at;
+            let avail = (after_pos_at - origin_at).max(0) as usize;
+            let head_len = avail.min(TRANSCRIPT_HEAD_SAMPLE);
+            let mut head = vec![0u8; head_len];
+            let head_ok = if head_len == 0 {
+                true
+            } else {
+                let (n, err) = read_at_full(&f, &mut head, origin_at.max(0) as u64);
+                err.is_none() && n == head_len
+            };
+            let tail_len = avail.min(TRANSCRIPT_TAIL);
+            let mut tail = vec![0u8; tail_len];
+            let tail_ok = if tail_len == 0 {
+                true
+            } else {
+                let (n, err) = read_at_full(&f, &mut tail, (after_pos_at - tail_len as i64) as u64);
+                err.is_none() && n == tail_len
+            };
+            if head_ok && tail_ok {
+                put_checkpoint(
+                    checkpoints,
+                    TranscriptCheckpoint {
+                        key: CheckpointKey {
+                            dev,
+                            ino,
+                            origin_at,
+                            from: resp.next_from,
+                            talk: req.talk,
+                            results,
+                            max_bytes,
+                            prov: out_prov,
+                        },
+                        parser: p,
+                        finals,
+                        turn,
+                        turn_at,
+                        stop_at,
+                        active_pending,
+                        overflow_line: None,
+                        after_pos_at,
+                        head,
+                        tail,
+                        approx_bytes: 0,
+                    },
+                    max_cache_bytes,
+                );
+            }
+        }
+
+        return Ok((
+            resp,
+            ServeMetrics {
+                used_checkpoint: false,
+                bytes_read,
+            },
+        ));
+    }
+
+    // Forward paging path: validate optional `@<origin_hex>` from a prior tail
+    // token so forward polls after a tail open never re-read before `origin_at`.
+    let effective_origin = if req.from >= 0 && req_origin > 0 {
+        if req_origin > req.from {
+            anyhow::bail!("transcript request's session_token origin is past from");
+        }
+        check_line_start_with(&f, req_origin, end, "session_token origin", Some(c))?;
+        req_origin
+    } else {
+        0
+    };
+
+    if effective_origin == 0 {
+        check_parseable(&f, end).map_err(|e| {
+            anyhow::anyhow!("{}'s transcript is not parseable: {e:#}", target.label)
+        })?;
+    }
+    check_line_start_with(&f, req.from, end, "from", Some(c))?;
 
     // Only Claude transcripts support prompt rewinds (`docs/EVENTS.md`); agy and
     // Kimi `until` windows stop as soon as `p.pos().at >= req.until`.
     let needs_rewind_scan = req.until >= 0 && reader.harness() == discovery::HARNESS_CLAUDE;
     // A reader restarting from `-1` drops its old provisional state.
-    let reader_prov = if req.from >= 0 && reader.harness() == discovery::HARNESS_CLAUDE {
+    let reader_prov = if req.from >= 0
+        && target.allow_provisional
+        && reader.harness() == discovery::HARNESS_CLAUDE
+    {
         req_prov
     } else {
         None
     };
-    let use_checkpoint = !req.requests && req.until < 0 && req.from >= 0;
+    let use_checkpoint = !req.requests && req.until < 0 && req.from >= 0 && req.from_seq < 0;
     let checkpoint = if use_checkpoint {
         let key = CheckpointKey {
             dev,
             ino,
+            origin_at: effective_origin,
             from: req.from,
             talk: req.talk,
             results,
@@ -2618,9 +3423,10 @@ fn serve_transcript_inner(
             cp.overflow_line,
         ),
         None => {
-            let mut popts = transcript::file_options(reader.harness(), &tref.path);
+            let mut popts = transcript::file_options(reader.harness(), &target.path);
             popts.requests = false;
             popts.slim_rewind = true;
+            popts.start_at = effective_origin;
             (
                 reader.new_parser(popts),
                 Finals::new(),
@@ -2628,7 +3434,7 @@ fn serve_transcript_inner(
                 None,
                 Time::zero(),
                 None,
-                0i64,
+                effective_origin,
                 None,
             )
         }
@@ -2640,9 +3446,14 @@ fn serve_transcript_inner(
     // Measure initial empty response envelope to derive our working event budget.
     // Final exact verification after parsing re-checks against `max_bytes` with
     // the exact outgoing session_token and session metadata.
-    let probe_token = format_session_token(&session_gen, reader_prov.as_ref());
-    let initial_envelope =
-        empty_transcript_envelope(&req.agent, build_session(&p), req.from, end, &probe_token)?;
+    let probe_token = format_session_token_at(&session_gen, effective_origin, reader_prov.as_ref());
+    let initial_envelope = empty_transcript_envelope(
+        &target.response_agent,
+        build_session(&p),
+        req.from,
+        end,
+        &probe_token,
+    )?;
     if initial_envelope > max_bytes {
         anyhow::bail!(
             "transcript request's max_bytes ({max_bytes}) is too small for the response envelope ({initial_envelope} bytes)"
@@ -2734,7 +3545,11 @@ fn serve_transcript_inner(
         let want = (buf.len() as i64).min(end - off) as usize;
         let (n, err) = read_at_full(&f, &mut buf[..want], off as u64);
         if let Some(e) = err {
-            anyhow::bail!("can't read transcript for agent {}: {}", req.agent, errno_text(&e));
+            anyhow::bail!(
+                "can't read transcript for {}: {}",
+                target.label,
+                errno_text(&e)
+            );
         }
         if n == 0 {
             break;
@@ -2758,12 +3573,13 @@ fn serve_transcript_inner(
                 break;
             };
             match step {
-                ScannedLine::Oversized(total_bytes) => {
+                ScannedLine::Oversized { total_bytes, .. } => {
                     let pos = p.skip_raw_line(total_bytes);
-                    let in_window = (req.from < 0 || pos.at > req.from)
+                    let in_window = !should_skip_event(req.from, req.from_seq, pos.at, pos.seq)
                         && (req.until < 0 || pos.at < req.until);
                     if in_window && !(needs_rewind_scan && window_overflowed) {
-                        let bline = omitted_raw_line(pos, total_bytes, turn.as_ref());
+                        let bline =
+                            omitted_raw_line(pos, total_bytes, turn.as_ref(), p.is_mid_file());
                         accept_line(
                             bline,
                             &mut window_overflowed,
@@ -2799,7 +3615,7 @@ fn serve_transcript_inner(
                         {
                             d.insert(e.id.clone());
                         }
-                        if (req.from >= 0 && e.at <= req.from)
+                        if should_skip_event(req.from, req.from_seq, e.at, e.seq)
                             || (req.until >= 0 && e.at >= req.until)
                         {
                             continue;
@@ -2901,7 +3717,7 @@ fn serve_transcript_inner(
     } else {
         None
     };
-    let base_token = format_session_token(&session_gen, base_prov.as_ref());
+    let base_token = format_session_token_at(&session_gen, effective_origin, base_prov.as_ref());
 
     // Include Claude Stop-hook provisional reply at EOF when reading without `until`.
     let mut provisional_ev: Option<BufferedEvent> = None;
@@ -2909,14 +3725,16 @@ fn serve_transcript_inner(
     let mut prov_token: Option<String> = None;
     if req.until < 0
         && !truncated
+        && target.allow_provisional
+        && !target.store_owner.is_empty()
         && reader.harness() == discovery::HARNESS_CLAUDE
     {
         let mut trial_finals = finals.clone();
         let mut trial_stop_at = stop_at;
         if let Some((prov, raw_text, prompt_id, updated_at)) = provisional_event_for_agent(
             ctx,
-            &req.agent,
-            &tref.path,
+            &target.store_owner,
+            &target.path,
             &mut trial_finals,
             &p,
             turn.as_ref(),
@@ -2942,7 +3760,11 @@ fn serve_transcript_inner(
                 if (!be.is_oversized() && used_event_bytes + need <= working_event_budget)
                     || committed_event_count == 0
                 {
-                    prov_token = Some(format_session_token(&session_gen, Some(&cursor)));
+                    prov_token = Some(format_session_token_at(
+                        &session_gen,
+                        effective_origin,
+                        Some(&cursor),
+                    ));
                     provisional_ev = Some(be);
                     pending_provisional = Some(PendingProvisionalCommit {
                         finals: trial_finals,
@@ -2958,13 +3780,32 @@ fn serve_transcript_inner(
         }
     }
 
+    let fwd_first_at = if req.from < 0 {
+        if committed.is_empty() {
+            TRANSCRIPT_OFFSET_NONE
+        } else {
+            0
+        }
+    } else {
+        committed
+            .first()
+            .map(|l| l.at)
+            .unwrap_or(TRANSCRIPT_OFFSET_NONE)
+    };
+    let fwd_has_earlier = if fwd_first_at >= 0 {
+        fwd_first_at > 0
+    } else {
+        req.from >= 0 && end > 0
+    };
+
     let session = build_session(&p);
     let (resp, emitted_provisional, popped_lines) = finalize_transcript_page(
-        &req.agent,
+        &target.response_agent,
         session,
         &base_token,
         prov_token.as_deref(),
         req.from,
+        req.from_seq,
         req.until,
         end,
         max_bytes,
@@ -2972,6 +3813,9 @@ fn serve_transcript_inner(
         committed,
         provisional_ev,
         truncated,
+        false,
+        fwd_first_at,
+        fwd_has_earlier,
     )?;
 
     let out_prov = if emitted_provisional
@@ -2995,15 +3839,16 @@ fn serve_transcript_inner(
         });
         if overflow_bytes_ok {
             let after_pos_at = p.pos().at;
-            let head_len = (after_pos_at.max(0) as usize).min(TRANSCRIPT_HEAD_SAMPLE);
+            let avail = (after_pos_at - effective_origin).max(0) as usize;
+            let head_len = avail.min(TRANSCRIPT_HEAD_SAMPLE);
             let mut head = vec![0u8; head_len];
             let head_ok = if head_len == 0 {
                 true
             } else {
-                let (n, err) = read_at_full(&f, &mut head, 0);
+                let (n, err) = read_at_full(&f, &mut head, effective_origin.max(0) as u64);
                 err.is_none() && n == head_len
             };
-            let tail_len = (after_pos_at.max(0) as usize).min(TRANSCRIPT_TAIL);
+            let tail_len = avail.min(TRANSCRIPT_TAIL);
             let mut tail = vec![0u8; tail_len];
             let tail_ok = if tail_len == 0 {
                 true
@@ -3018,6 +3863,7 @@ fn serve_transcript_inner(
                         key: CheckpointKey {
                             dev,
                             ino,
+                            origin_at: effective_origin,
                             from: resp.next_from,
                             talk: req.talk,
                             results,
@@ -3051,19 +3897,430 @@ fn serve_transcript_inner(
     ))
 }
 
+/// Exact `(at, seq)` skip predicate shared by `OP_TRANSCRIPT` and `stream.sock`:
+/// - `from < 0`: emit everything.
+/// - `from >= 0 && from_seq < 0`: whole-line skip (`at <= from`).
+/// - `from >= 0 && from_seq >= 0`: exact event skip (`at < from || (at == from && seq <= from_seq)`).
+pub(crate) fn should_skip_event(from: i64, from_seq: i64, at: i64, seq: usize) -> bool {
+    if from < 0 {
+        return false;
+    }
+    if from_seq < 0 {
+        return at <= from;
+    }
+    at < from || (at == from && (seq as i64) <= from_seq)
+}
+
+/// Result of a bounded backward tail scan and forward parse over `[origin_at, scan_end)`,
+/// shared by both `OP_TRANSCRIPT { tail: true }` and `stream.sock { tail: true }`.
+pub(crate) struct TailWindowResult {
+    pub(crate) parser: Parser,
+    pub(crate) finals: Finals,
+    pub(crate) turn: Option<TurnRef>,
+    pub(crate) turn_at: Option<DateTime<FixedOffset>>,
+    pub(crate) origin_at: i64,
+    pub(crate) first_at: i64,
+    pub(crate) has_earlier: bool,
+    pub(crate) committed: Vec<CommittedLine>,
+    pub(crate) bytes_read: u64,
+}
+
+fn find_last_newline_before(
+    f: &std::fs::File,
+    limit: i64,
+    cancel: Option<&Context>,
+    bytes_read: &mut u64,
+    label: &str,
+) -> anyhow::Result<Option<i64>> {
+    let mut pos = limit.max(0);
+    let mut buf = vec![0u8; TAIL_SCAN_CHUNK];
+    while pos > 0 {
+        if let Some(c) = cancel
+            && let Some(err) = c.err()
+        {
+            return Err(err.into());
+        }
+        let start = (pos - buf.len() as i64).max(0);
+        let want = (pos - start) as usize;
+        let (n, err) = read_at_full(f, &mut buf[..want], start as u64);
+        if let Some(e) = err {
+            anyhow::bail!("can't read transcript for {label}: {}", errno_text(&e));
+        }
+        *bytes_read += n as u64;
+        if let Some(rel) = buf[..n].iter().rposition(|&b| b == b'\n') {
+            return Ok(Some(start + rel as i64));
+        }
+        if n == 0 {
+            break;
+        }
+        pos = start;
+    }
+    Ok(None)
+}
+
+fn resolve_tail_scan_end(
+    f: &std::fs::File,
+    end: i64,
+    until: i64,
+    cancel: Option<&Context>,
+    bytes_read: &mut u64,
+    label: &str,
+) -> anyhow::Result<i64> {
+    if end <= 0 || until == 0 {
+        return Ok(0);
+    }
+    if until < 0 || until >= end {
+        return Ok(find_last_newline_before(f, end, cancel, bytes_read, label)?
+            .map_or(0, |nl| nl + 1));
+    }
+    // Common case: `until` is a line-start offset (`byte[until - 1] == '\n'`).
+    let mut prev = [0u8; 1];
+    let (n, err) = read_at_full(f, &mut prev, (until - 1) as u64);
+    if let Some(e) = err {
+        anyhow::bail!("can't read transcript for {label}: {}", errno_text(&e));
+    }
+    *bytes_read += n as u64;
+    if n == 1 && prev[0] == b'\n' {
+        return Ok(until);
+    }
+    // Mid-line `until`: scan forward to the end of the line starting `< until`
+    // so `tail: true, until` matches forward `e.at < until` semantics; if EOF
+    // has no `\n`, step back to the last complete line before `until`.
+    let mut off = until;
+    let mut buf = vec![0u8; TAIL_SCAN_CHUNK];
+    while off < end {
+        if let Some(c) = cancel
+            && let Some(err) = c.err()
+        {
+            return Err(err.into());
+        }
+        let want = (buf.len() as i64).min(end - off) as usize;
+        let (k, err) = read_at_full(f, &mut buf[..want], off as u64);
+        if let Some(e) = err {
+            anyhow::bail!("can't read transcript for {label}: {}", errno_text(&e));
+        }
+        *bytes_read += k as u64;
+        if let Some(rel) = buf[..k].iter().position(|&b| b == b'\n') {
+            return Ok(off + rel as i64 + 1);
+        }
+        if k == 0 {
+            break;
+        }
+        off += k as i64;
+    }
+    Ok(find_last_newline_before(f, until, cancel, bytes_read, label)?.map_or(0, |nl| nl + 1))
+}
+
+fn find_backward_window_start(
+    f: &std::fs::File,
+    scan_end: i64,
+    target_raw_bytes: usize,
+    cancel: Option<&Context>,
+    bytes_read: &mut u64,
+    label: &str,
+) -> anyhow::Result<i64> {
+    let desired = scan_end.saturating_sub(target_raw_bytes as i64).max(0);
+    if desired == 0 {
+        return Ok(0);
+    }
+    let mut prev = [0u8; 1];
+    let (n, err) = read_at_full(f, &mut prev, (desired - 1) as u64);
+    if let Some(e) = err {
+        anyhow::bail!("can't read transcript for {label}: {}", errno_text(&e));
+    }
+    *bytes_read += n as u64;
+    if n == 1 && prev[0] == b'\n' {
+        return Ok(desired);
+    }
+    Ok(find_last_newline_before(f, desired, cancel, bytes_read, label)?.map_or(0, |nl| nl + 1))
+}
+
+/// Packs the largest suffix of complete source lines from `lines` whose
+/// serialized events fit within `event_budget` (or fits the sole final
+/// non-empty line with omitted markers so backward paging always progresses).
+/// Returns `(committed_in_forward_order, dropped_earlier_non_empty)`.
+fn pack_tail_lines(
+    lines: Vec<BufferedLine>,
+    event_budget: usize,
+    cancel: &Context,
+) -> anyhow::Result<(Vec<CommittedLine>, bool)> {
+    let mut rev_committed: Vec<CommittedLine> = Vec::new();
+    let mut used_bytes: usize = 0;
+    let mut event_count: usize = 0;
+    let mut dropped_earlier = false;
+
+    for bline in lines.into_iter().rev() {
+        if let Some(err) = cancel.err() {
+            return Err(err.into());
+        }
+        if bline.events.is_empty() {
+            if !dropped_earlier {
+                rev_committed.push(CommittedLine {
+                    at: bline.at,
+                    events: Vec::new(),
+                });
+            }
+            continue;
+        }
+        if dropped_earlier {
+            break;
+        }
+        let any_oversized = bline.events.iter().any(BufferedEvent::is_oversized);
+        let commas = bline.events.len() - usize::from(event_count == 0);
+        let raw_sum: usize = bline.events.iter().map(BufferedEvent::raw_bytes).sum();
+        let need = raw_sum.saturating_add(commas);
+        if !any_oversized && used_bytes.saturating_add(need) <= event_budget {
+            let fitted = bline
+                .events
+                .into_iter()
+                .map(|be| match be {
+                    BufferedEvent::Full {
+                        meta,
+                        val,
+                        raw_bytes,
+                    } => FittedEvent {
+                        meta,
+                        val,
+                        len: raw_bytes,
+                        raw_bytes,
+                        is_marker: false,
+                        collapsed_ids: Vec::new(),
+                    },
+                    BufferedEvent::Oversized { .. } | BufferedEvent::CollapsedLine { .. } => {
+                        unreachable!()
+                    }
+                })
+                .collect::<Vec<_>>();
+            used_bytes += need;
+            event_count += fitted.len();
+            rev_committed.push(CommittedLine {
+                at: bline.at,
+                events: fitted,
+            });
+            continue;
+        }
+        if event_count > 0 {
+            dropped_earlier = true;
+            break;
+        }
+        // Very last non-empty line alone exceeds `event_budget`: emit omitted
+        // markers so backward paging always progresses past oversized lines.
+        let (fitted, bytes) = fit_first_line(bline.events, event_budget, cancel)?;
+        used_bytes += bytes;
+        event_count += fitted.len();
+        rev_committed.push(CommittedLine {
+            at: bline.at,
+            events: fitted,
+        });
+    }
+
+    rev_committed.reverse();
+    // If we dropped earlier non-empty lines, strip any leading empty filtered
+    // lines before the first kept non-empty line so `first_at` points right at
+    // the earliest kept event's source line.
+    if dropped_earlier
+        && let Some(first_non_empty) = rev_committed.iter().position(|l| !l.events.is_empty())
+        && first_non_empty > 0
+    {
+        rev_committed.drain(..first_non_empty);
+    }
+    Ok((rev_committed, dropped_earlier))
+}
+
+/// Scans backwards from `until` (or EOF when `until < 0`) in bounded 64 KiB
+/// chunks (geometric window expansion capped at `MAX_TAIL_SCAN_BYTES`), parses
+/// `[win_start, scan_end)` forward through `BoundedLineScanner` + `Shape`, and
+/// packs the last page of whole events fitting within `event_budget` without
+/// ever reading from byte 0 unless the tail reaches byte 0.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_tail_window(
+    f: &std::fs::File,
+    end: i64,
+    until: i64,
+    reader: &dyn Reader,
+    path: &str,
+    label: &str,
+    shape: &Shape,
+    max_bytes: usize,
+    event_budget: usize,
+    max_line_bytes: usize,
+    cancel: Option<&Context>,
+) -> anyhow::Result<TailWindowResult> {
+    let mut bytes_read: u64 = 0;
+    let scan_end = resolve_tail_scan_end(f, end, until, cancel, &mut bytes_read, label)?;
+    if scan_end == 0 {
+        let mut popts = transcript::file_options(reader.harness(), path);
+        popts.requests = false;
+        popts.slim_rewind = true;
+        return Ok(TailWindowResult {
+            parser: reader.new_parser(popts),
+            finals: Finals::new(),
+            turn: None,
+            turn_at: None,
+            origin_at: 0,
+            first_at: if until == 0 {
+                0
+            } else {
+                TRANSCRIPT_OFFSET_NONE
+            },
+            has_earlier: false,
+            committed: Vec::new(),
+            bytes_read,
+        });
+    }
+
+    let bg = Context::background();
+    let eff_cancel = cancel.unwrap_or(&bg);
+    let mut target_raw = max_bytes.clamp(TAIL_SCAN_CHUNK, 512 << 10);
+    let mut buf = vec![0u8; TAIL_SCAN_CHUNK];
+
+    loop {
+        if let Some(err) = eff_cancel.err() {
+            return Err(err.into());
+        }
+        let win_start =
+            find_backward_window_start(f, scan_end, target_raw, cancel, &mut bytes_read, label)?;
+
+        let mut popts = transcript::file_options(reader.harness(), path);
+        popts.requests = false;
+        popts.slim_rewind = true;
+        popts.start_at = win_start;
+        let mut p = reader.new_parser(popts);
+        let mut finals = Finals::new();
+        let mut turn: Option<TurnRef> = None;
+        let mut turn_at: Option<DateTime<FixedOffset>> = None;
+        let mut scanner = BoundedLineScanner::new(max_line_bytes);
+        let mut parsed_lines: Vec<BufferedLine> = Vec::new();
+        let mut non_blank_lines: usize = 0;
+        let mut saw_json_object = false;
+
+        let mut off = win_start;
+        while off < scan_end {
+            if let Some(err) = eff_cancel.err() {
+                return Err(err.into());
+            }
+            let want = (buf.len() as i64).min(scan_end - off) as usize;
+            let (n, err) = read_at_full(f, &mut buf[..want], off as u64);
+            if let Some(e) = err {
+                anyhow::bail!("can't read transcript for {label}: {}", errno_text(&e));
+            }
+            if n == 0 {
+                break;
+            }
+            off += n as i64;
+            bytes_read += n as u64;
+
+            let mut slice = &buf[..n];
+            while let Some(step) = scanner.next_step(&mut slice) {
+                match step {
+                    ScannedLine::Oversized {
+                        total_bytes,
+                        starts_with_brace,
+                    } => {
+                        non_blank_lines += 1;
+                        if starts_with_brace {
+                            saw_json_object = true;
+                        }
+                        let pos = p.skip_raw_line(total_bytes);
+                        parsed_lines.push(omitted_raw_line(
+                            pos,
+                            total_bytes,
+                            turn.as_ref(),
+                            p.is_mid_file(),
+                        ));
+                    }
+                    ScannedLine::Line(raw_line) => {
+                        let trimmed = raw_line.trim_ascii();
+                        if !trimmed.is_empty() {
+                            non_blank_lines += 1;
+                            if trimmed[0] == b'{' {
+                                saw_json_object = true;
+                            }
+                        }
+                        let line_start_at = p.pos().at;
+                        let events = p.feed(&raw_line);
+                        let abandon_suffix = abandon_suffix_start(&events);
+                        let mut line_events: Vec<BufferedEvent> = Vec::new();
+                        for (idx, raw) in events.into_iter().enumerate() {
+                            let e = merge_and_track_turn(&mut finals, raw, &mut turn, &mut turn_at);
+                            if let Some(ev) = shape_parsed_event(e, idx, abandon_suffix, shape) {
+                                line_events.push(BufferedEvent::from_event(ev, max_bytes)?);
+                            }
+                        }
+                        parsed_lines.push(BufferedLine {
+                            at: line_start_at,
+                            events: line_events,
+                        });
+                    }
+                }
+            }
+        }
+
+        if non_blank_lines > 0 && !saw_json_object {
+            anyhow::bail!(
+                "{label}'s transcript is not parseable: none of its {non_blank_lines} lines is a JSON object"
+            );
+        }
+
+        let (committed, dropped_earlier) = pack_tail_lines(parsed_lines, event_budget, eff_cancel)?;
+        let reached_bof = win_start == 0;
+        let hit_scan_cap = target_raw >= MAX_TAIL_SCAN_BYTES
+            || (scan_end - win_start) as usize >= MAX_TAIL_SCAN_BYTES;
+
+        if dropped_earlier || reached_bof || hit_scan_cap {
+            let first_at = if dropped_earlier {
+                committed
+                    .first()
+                    .map(|l| l.at)
+                    .unwrap_or(win_start)
+            } else if reached_bof {
+                0
+            } else {
+                win_start
+            };
+            let has_earlier = first_at > 0;
+            return Ok(TailWindowResult {
+                parser: p,
+                finals,
+                turn,
+                turn_at,
+                origin_at: win_start,
+                first_at,
+                has_earlier,
+                committed,
+                bytes_read,
+            });
+        }
+
+        target_raw = target_raw.saturating_mul(2).min(MAX_TAIL_SCAN_BYTES);
+    }
+}
+
 /// Bounded line scanner shared between `OP_TRANSCRIPT` (`serve_transcript_inner`)
 /// and live `stream.sock` tailing (`transcript_stream.rs`). Buffers partial
 /// lines up to `max_line_bytes` and discards longer lines without growing memory,
 /// reporting their exact raw byte length once `\n` lands.
 pub(crate) struct BoundedLineScanner {
     pending: Vec<u8>,
-    discarding: Option<usize>,
+    discarding: Option<(usize, bool)>,
     max_line_bytes: usize,
 }
 
 pub(crate) enum ScannedLine<'a> {
     Line(std::borrow::Cow<'a, [u8]>),
-    Oversized(usize),
+    Oversized {
+        total_bytes: usize,
+        starts_with_brace: bool,
+    },
+}
+
+fn first_non_ws_is_brace(first: &[u8], second: &[u8]) -> bool {
+    for &b in first.iter().chain(second.iter()) {
+        if !b.is_ascii_whitespace() {
+            return b == b'{';
+        }
+    }
+    false
 }
 
 impl BoundedLineScanner {
@@ -3082,7 +4339,7 @@ impl BoundedLineScanner {
     pub(crate) fn buffered_bytes(&self) -> usize {
         self.pending
             .len()
-            .saturating_add(self.discarding.unwrap_or(0))
+            .saturating_add(self.discarding.map_or(0, |(n, _)| n))
     }
 
     /// Consumes bytes from `*slice` until either one complete line (or finished
@@ -3091,7 +4348,7 @@ impl BoundedLineScanner {
         if slice.is_empty() {
             return None;
         }
-        if let Some(total) = &mut self.discarding {
+        if let Some((total, starts_with_brace)) = &mut self.discarding {
             return match slice.iter().position(|&b| b == b'\n') {
                 None => {
                     *total = total.saturating_add(slice.len());
@@ -3101,9 +4358,13 @@ impl BoundedLineScanner {
                 Some(nl) => {
                     let consume = nl + 1;
                     let finished = total.saturating_add(consume);
+                    let brace = *starts_with_brace;
                     *slice = &slice[consume..];
                     self.discarding = None;
-                    Some(ScannedLine::Oversized(finished))
+                    Some(ScannedLine::Oversized {
+                        total_bytes: finished,
+                        starts_with_brace: brace,
+                    })
                 }
             };
         }
@@ -3111,9 +4372,10 @@ impl BoundedLineScanner {
             None => {
                 let next_len = self.pending.len().saturating_add(slice.len());
                 if next_len > self.max_line_bytes {
+                    let brace = first_non_ws_is_brace(&self.pending, slice);
                     self.pending.clear();
                     self.pending.shrink_to_fit();
-                    self.discarding = Some(next_len);
+                    self.discarding = Some((next_len, brace));
                 } else {
                     self.pending.extend_from_slice(slice);
                 }
@@ -3124,10 +4386,14 @@ impl BoundedLineScanner {
                 let consume = nl + 1;
                 let line_len = self.pending.len().saturating_add(consume);
                 if line_len > self.max_line_bytes {
+                    let brace = first_non_ws_is_brace(&self.pending, &slice[..consume]);
                     self.pending.clear();
                     self.pending.shrink_to_fit();
                     *slice = &slice[consume..];
-                    return Some(ScannedLine::Oversized(line_len));
+                    return Some(ScannedLine::Oversized {
+                        total_bytes: line_len,
+                        starts_with_brace: brace,
+                    });
                 }
                 let raw = if self.pending.is_empty() {
                     std::borrow::Cow::Borrowed(&slice[..consume])
@@ -3243,9 +4509,15 @@ pub(crate) fn omitted_raw_line_marker(
     pos: transcript::Pos,
     raw_bytes: usize,
     turn: Option<&TurnRef>,
+    mid_file: bool,
 ) -> serde_json::Map<String, serde_json::Value> {
+    let id = if mid_file {
+        format!("line-at-{}", pos.at)
+    } else {
+        format!("line-{}", pos.line)
+    };
     let meta = EventMeta {
-        id: format!("line-{}", pos.line),
+        id,
         op: transcript::OP_ADD.to_string(),
         seq: pos.seq,
         at: pos.at,
@@ -3263,9 +4535,19 @@ pub(crate) fn omitted_raw_line_marker(
     }
 }
 
-fn omitted_raw_line(pos: transcript::Pos, raw_bytes: usize, turn: Option<&TurnRef>) -> BufferedLine {
+fn omitted_raw_line(
+    pos: transcript::Pos,
+    raw_bytes: usize,
+    turn: Option<&TurnRef>,
+    mid_file: bool,
+) -> BufferedLine {
+    let id = if mid_file {
+        format!("line-at-{}", pos.at)
+    } else {
+        format!("line-{}", pos.line)
+    };
     let meta = EventMeta {
-        id: format!("line-{}", pos.line),
+        id,
         op: transcript::OP_ADD.to_string(),
         seq: pos.seq,
         at: pos.at,
@@ -3544,20 +4826,20 @@ struct BufferedLine {
     events: Vec<BufferedEvent>,
 }
 
-struct FittedEvent {
+pub(crate) struct FittedEvent {
     meta: EventMeta,
-    val: serde_json::Value,
+    pub(crate) val: serde_json::Value,
     len: usize,
     raw_bytes: usize,
     is_marker: bool,
     collapsed_ids: Vec<String>,
 }
 
-struct CommittedLine {
-    at: i64,
+pub(crate) struct CommittedLine {
+    pub(crate) at: i64,
     /// Events committed for this source line (may be empty if filtered out by
     /// `Shape::apply`; `at` still advances `next_from`).
-    events: Vec<FittedEvent>,
+    pub(crate) events: Vec<FittedEvent>,
 }
 
 fn push_window_line(
@@ -3778,7 +5060,10 @@ fn empty_transcript_envelope(
         session,
         events: Vec::new(),
         from,
+        first_at: size.max(from).max(0),
+        has_earlier: true,
         next_from: size.max(from),
+        next_seq: 1_000_000_000,
         size,
         truncated: true,
         eof: true,
@@ -3796,6 +5081,7 @@ fn finalize_transcript_page(
     base_token: &str,
     prov_token: Option<&str>,
     from: i64,
+    from_seq: i64,
     until: i64,
     end: i64,
     max_bytes: usize,
@@ -3803,10 +5089,15 @@ fn finalize_transcript_page(
     mut committed: Vec<CommittedLine>,
     mut provisional_ev: Option<BufferedEvent>,
     mut truncated: bool,
+    tail_mode: bool,
+    mut first_at: i64,
+    mut has_earlier: bool,
 ) -> anyhow::Result<(TranscriptResponse, bool, bool)> {
     let build_resp = |committed: &[CommittedLine],
                       prov: Option<&serde_json::Value>,
-                      truncated: bool|
+                      truncated: bool,
+                      first_at: i64,
+                      has_earlier: bool|
      -> TranscriptResponse {
         let mut events: Vec<serde_json::Value> = committed
             .iter()
@@ -3816,7 +5107,25 @@ fn finalize_transcript_page(
             events.push(p.clone());
         }
         let next_from = committed.last().map(|l| l.at).unwrap_or(from);
-        let eof = !truncated && (until < 0 || until >= end);
+        let next_seq = match committed.last() {
+            Some(last) => last
+                .events
+                .last()
+                .map(|e| e.meta.seq as i64)
+                .unwrap_or(TRANSCRIPT_OFFSET_NONE),
+            None => {
+                if tail_mode {
+                    TRANSCRIPT_OFFSET_NONE
+                } else {
+                    from_seq
+                }
+            }
+        };
+        let eof = if tail_mode {
+            until < 0 || until >= end
+        } else {
+            !truncated && (until < 0 || until >= end)
+        };
         let tok = if prov.is_some() {
             prov_token.unwrap_or(base_token)
         } else {
@@ -3827,7 +5136,10 @@ fn finalize_transcript_page(
             session: session.clone(),
             events,
             from,
+            first_at,
+            has_earlier,
             next_from,
+            next_seq,
             size: end,
             truncated,
             eof,
@@ -3856,7 +5168,9 @@ fn finalize_transcript_page(
             if raw_bytes <= exact_event_budget {
                 Some(val)
             } else if committed.iter().any(|l| !l.events.is_empty()) {
-                truncated = true;
+                if !tail_mode {
+                    truncated = true;
+                }
                 None
             } else {
                 let (marker, mlen) = meta.to_omitted_marker(raw_bytes);
@@ -3870,7 +5184,9 @@ fn finalize_transcript_page(
         }
         Some(BufferedEvent::Oversized { meta, raw_bytes }) => {
             if committed.iter().any(|l| !l.events.is_empty()) {
-                truncated = true;
+                if !tail_mode {
+                    truncated = true;
+                }
                 None
             } else {
                 let (marker, mlen) = meta.to_omitted_marker(raw_bytes);
@@ -3886,12 +5202,12 @@ fn finalize_transcript_page(
     };
 
     // Exact serialized length check: if session metadata grew during parsing,
-    // pop trailing whole lines (or re-fit the sole remaining line once) until
-    // the encoded reply is strictly `<= max_bytes`.
+    // pop trailing whole lines (forward mode) or leading oldest lines (tail
+    // mode) — or re-fit the sole remaining line once — until strictly `<= max_bytes`.
     let mut refitted_single = false;
     let mut popped_lines = false;
     loop {
-        let resp = build_resp(&committed, prov_val.as_ref(), truncated);
+        let resp = build_resp(&committed, prov_val.as_ref(), truncated, first_at, has_earlier);
         let actual_len = serde_json::to_vec(&resp)?.len();
         if actual_len <= max_bytes {
             return Ok((resp, prov_val.is_some(), popped_lines));
@@ -3899,14 +5215,29 @@ fn finalize_transcript_page(
         let non_empty_count = committed.iter().filter(|l| !l.events.is_empty()).count();
         if prov_val.is_some() && non_empty_count > 0 {
             prov_val = None;
-            truncated = true;
+            if !tail_mode {
+                truncated = true;
+            }
             continue;
         }
         if non_empty_count > 1 {
             popped_lines = true;
-            while let Some(popped) = committed.pop() {
-                if !popped.events.is_empty() {
-                    break;
+            if tail_mode {
+                if let Some(first_idx) = committed.iter().position(|l| !l.events.is_empty()) {
+                    committed.drain(..=first_idx);
+                }
+                if let Some(next_idx) = committed.iter().position(|l| !l.events.is_empty()) {
+                    if next_idx > 0 {
+                        committed.drain(..next_idx);
+                    }
+                    first_at = committed[0].at;
+                    has_earlier = first_at > 0;
+                }
+            } else {
+                while let Some(popped) = committed.pop() {
+                    if !popped.events.is_empty() {
+                        break;
+                    }
                 }
             }
             truncated = true;
@@ -4122,6 +5453,7 @@ fn run_remote_transcript_paged(
                 requests: false,
                 session_token: session_token.clone(),
                 max_bytes: 0,
+                ..TranscriptRequest::default()
             };
             let resp = client.transcript(bctx, r, req)?;
             if resp.session_changed {
@@ -4133,6 +5465,7 @@ fn run_remote_transcript_paged(
                 session: resp.session,
                 session_token: resp.session_token.clone(),
                 scrubbed: resp.scrubbed,
+                ..TranscriptStreamSession::default()
             };
             if last_session.as_ref() != Some(&session_frame) {
                 let line = typed_json_line("session", &session_frame)?;
@@ -4179,6 +5512,7 @@ fn encode_transcript_stream_start(
         talk: opts.shape.talk,
         results: opts.shape.results.as_str().to_string(),
         requests: false,
+        ..TranscriptStreamStart::default()
     };
     let mut line = serde_json::to_vec(&start)?;
     line.push(b'\n');

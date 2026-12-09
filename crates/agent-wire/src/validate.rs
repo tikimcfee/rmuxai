@@ -117,3 +117,39 @@ pub fn validate_terminal(name: &str, what: &str) -> Result<(), WireError> {
     }
     Ok(())
 }
+
+/// Validates a transcript `session_id` (bare or `<harness>:<id>`, e.g. a
+/// Claude/agy/Kimi UUID, Claude `agent-<id>`, or Kimi `<uuid>:<agent>`).
+///
+/// Enforces `1..=MAX_TRANSCRIPT_SESSION_ID` bytes of `[A-Za-z0-9._:-]` with
+/// 1..=3 non-empty `:`-separated segments each starting with `[A-Za-z0-9]`,
+/// no `..`, and no `.jsonl` filename suffix.
+pub fn validate_transcript_session_id(id: &str) -> Result<(), WireError> {
+    let max_len = crate::transcript::MAX_TRANSCRIPT_SESSION_ID;
+    let chars_ok = !id.is_empty()
+        && id.len() <= max_len
+        && !id.contains("..")
+        && !(id.len() >= 6 && id[id.len() - 6..].eq_ignore_ascii_case(".jsonl"))
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'));
+    let segs_ok = chars_ok && {
+        let mut count = 0usize;
+        let mut ok = true;
+        for seg in id.split(':') {
+            count += 1;
+            if count > 3 || seg.is_empty() || !seg.as_bytes()[0].is_ascii_alphanumeric() {
+                ok = false;
+                break;
+            }
+        }
+        ok && count >= 1
+    };
+    if !segs_ok {
+        return Err(WireError(format!(
+            "invalid session_id {}: use 1 to {max_len} letters, digits, '.', '_', '-' or ':' (no paths)",
+            quote_wire(id)
+        )));
+    }
+    Ok(())
+}

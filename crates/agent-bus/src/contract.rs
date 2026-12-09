@@ -17,12 +17,14 @@ pub use agent_wire::{
     CHANGED_JOBS, CHANGED_PRACTICE, CHANGED_RESTART, CHANGED_ROSTER, CHANGED_SESSIONS,
     CHANGED_STATE, CHANGED_STORE, CHANGED_TASKS, CHANGED_USAGE, ChangedEvent, FleetAgent,
     FleetFinding, FleetFriction, FleetHandoff, FleetHost, FleetJob, FleetLongSession, FleetReport,
-    FleetRequest, FleetView, FocusEvent, LINE_MESSAGE, MESSAGE_DELIVERED, MESSAGE_HELD,
-    MESSAGE_LINES_KEPT, MESSAGE_PREVIEW_CHARS, MESSAGE_TYPED, MESSAGE_UNSENT, MessageLine,
-    RPCResponse, SessionEvent, StatusEvent, TRANSCRIPT_OFFSET_NONE, TRANSCRIPT_OMITTED_REASON,
-    TranscriptParentSession, TranscriptRequest, TranscriptResponse, TranscriptSession,
-    TranscriptStreamEnd, TranscriptStreamError, TranscriptStreamFrame, TranscriptStreamSession,
-    TranscriptStreamSessionChanged, TranscriptStreamStart, VIA_BUS, VIA_LOCAL,
+    FleetRequest, FleetView, FocusEvent, LINE_MESSAGE, MAX_TRANSCRIPT_SESSION_ID,
+    MAX_TRANSCRIPT_SESSION_TOKEN, MESSAGE_DELIVERED, MESSAGE_HELD, MESSAGE_LINES_KEPT,
+    MESSAGE_PREVIEW_CHARS, MESSAGE_TYPED, MESSAGE_UNSENT, MessageLine, RPCResponse, SessionEvent,
+    StatusEvent, TRANSCRIPT_OFFSET_NONE, TRANSCRIPT_OMITTED_REASON,
+    TRANSCRIPT_SESSION_SERVICE_PREFIX, TranscriptParentSession, TranscriptRequest,
+    TranscriptResponse, TranscriptSession, TranscriptStreamEnd, TranscriptStreamError,
+    TranscriptStreamFrame, TranscriptStreamSession, TranscriptStreamSessionChanged,
+    TranscriptStreamStart, VIA_BUS, VIA_LOCAL, validate_transcript_session_id,
 };
 
 use crate::gotime::Time;

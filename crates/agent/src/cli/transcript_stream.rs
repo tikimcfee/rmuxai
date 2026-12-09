@@ -22,21 +22,23 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use agent_base::gostd::os::errno_text;
-use agent_base::gostd::strconv;
+use agent_base::gostd::{filepath, strconv};
+use agent_base::types::{END_FINISHED, END_PARENT};
 use agent_bus::stream::StreamCloseHook;
 use agent_bus::{
-    AGENT_CHANGE_REMOVED, Conn, MAX_TRANSCRIPT_REPLY, ResolvedService, StreamDialError,
-    StreamErrorCode, TRANSCRIPT_OFFSET_NONE, TranscriptSession, TranscriptStreamEnd,
-    TranscriptStreamError, TranscriptStreamFrame, TranscriptStreamSession,
-    TranscriptStreamSessionChanged, TranscriptStreamStart, decode_agent_change,
-    decode_status_event, subject_lifecycle, subject_status,
+    AGENT_CHANGE_REMOVED, Conn, MAX_TRANSCRIPT_REPLY, ResolvedService, SessionEvent,
+    StreamDialError, StreamErrorCode, TRANSCRIPT_OFFSET_NONE, TranscriptParentSession,
+    TranscriptSession, TranscriptStreamEnd, TranscriptStreamError, TranscriptStreamFrame,
+    TranscriptStreamSession, TranscriptStreamSessionChanged, TranscriptStreamStart,
+    decode_agent_change, decode_session_event, decode_status_event, subject_lifecycle,
+    subject_session, subject_status, validate_transcript_session_id,
 };
 use agent_discovery as discovery;
 use agent_service::AgentService;
@@ -48,14 +50,17 @@ use super::bus_sock::{
     HeaderRead, configure_nosigpipe, drain_fd, is_peer_write_closed, read_header_line,
     send_nosigpipe, wake_fd,
 };
+use super::root::{Ctx, CtxShare};
 use super::transcript::{
-    BoundedLineScanner, PendingProvisional, ProvisionalCursor, RPC_WRAPPER_RESERVE, Results,
-    ScannedLine, Shape, TRANSCRIPT_HEAD, TRANSCRIPT_HEAD_SAMPLE, TRANSCRIPT_TAIL,
-    abandon_suffix_start, build_transcript_session, check_line_start_with, check_parseable,
-    event_to_bounded_map, format_session_token, harness_reader, make_session_gen,
-    merge_and_track_turn, omitted_raw_line_marker, open_regular_transcript, parse_session_token,
-    provisional_event_for_store, read_at_full, seed_provisional_cursor_at, shape_parsed_event,
-    store_agent_status, take_checkpoint_for_follow, time_to_unix_nanos,
+    BoundedLineScanner, DEFAULT_STREAM_TAIL_BYTES, PendingProvisional, ProvisionalCursor,
+    RPC_WRAPPER_RESERVE, ResolvedRpcTarget, Results, ScannedLine, SessionResolveError, Shape,
+    TRANSCRIPT_HEAD, TRANSCRIPT_HEAD_SAMPLE, TRANSCRIPT_TAIL, abandon_suffix_start,
+    build_transcript_session_with_indexed, check_line_start_with, check_parseable,
+    event_to_bounded_map, format_session_token_at, harness_reader, make_session_gen,
+    merge_and_track_turn, omitted_raw_line_marker, open_regular_transcript_labeled,
+    parse_session_token_full, provisional_event_for_store, read_at_full, read_tail_window,
+    resolve_rpc_target, same_path, seed_provisional_cursor_at, shape_parsed_event,
+    should_skip_event, store_agent_status, take_checkpoint_for_follow, time_to_unix_nanos,
 };
 use super::watch::nonblocking_pipe;
 
@@ -150,6 +155,34 @@ impl Drop for TailerGuard {
     }
 }
 
+/// Which stream service target was dialed on `stream.sock`.
+pub(crate) enum StreamTargetKind {
+    /// `transcript/<agent>`: store-registered agent's current session (or a
+    /// session owned by `<agent>` when `TranscriptStreamStart::session_id` is set).
+    Agent(String),
+    /// `transcript-session/<id>`: exact indexed session `<id>` on this host.
+    Session(String),
+}
+
+enum TailerInit {
+    Agent {
+        agent: String,
+    },
+    Session {
+        dialed_id: String,
+        target: Box<ResolvedRpcTarget>,
+    },
+}
+
+fn make_quiet_ctx(ctx_share: &Option<CtxShare>, svc: &Arc<AgentService>) -> Ctx {
+    match ctx_share {
+        Some(share) => share.quiet_ctx_with_service(Arc::clone(svc)),
+        None => Ctx::quiet_from_service(Arc::clone(svc)),
+    }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn open_transcript_stream_with_line_cap(
     own_host: String,
     agent: String,
@@ -157,41 +190,83 @@ pub(crate) fn open_transcript_stream_with_line_cap(
     bus: Option<Conn>,
     max_line_bytes: usize,
     audit_on_close: Option<StreamCloseHook>,
+    hooks: TailerTestHooks,
+) -> Result<ResolvedService, StreamDialError> {
+    open_transcript_stream_target(
+        own_host,
+        StreamTargetKind::Agent(agent),
+        svc,
+        None,
+        bus,
+        max_line_bytes,
+        audit_on_close,
+        hooks,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_transcript_stream_target(
+    own_host: String,
+    kind: StreamTargetKind,
+    svc: Arc<AgentService>,
+    ctx_share: Option<CtxShare>,
+    bus: Option<Conn>,
+    max_line_bytes: usize,
+    audit_on_close: Option<StreamCloseHook>,
     #[cfg(test)] hooks: TailerTestHooks,
 ) -> Result<ResolvedService, StreamDialError> {
-    if let Err(e) = agent_service::validate_agent_name(&agent) {
-        return Err(StreamDialError::new(
-            StreamErrorCode::Refused,
-            format!("{e:#}"),
-        ));
-    }
-
-    // Store-only lookup: normalize the agent name to its stored case before bus
-    // subjects and state lookups (on case-insensitive filesystems,
-    // `<log_dir>/<AGENT>.transcripts` can resolve a differently cased agent
-    // while SQLite and bus subjects are case-sensitive). Accept both live agents
-    // (even before their first prompt writes a transcript) and cleaned-up agents
-    // whose registered transcripts remain in `<name>.transcripts`.
-    let (agent, live_agent) = match svc.agent(&agent) {
-        Ok(a) => (a.name, true),
-        Err(_) => match svc.storage().list_agents().ok().and_then(|all| {
-            all.into_iter()
-                .find(|a| a.name.eq_ignore_ascii_case(&agent))
-        }) {
-            Some(a) => (a.name, true),
-            None => (agent, false),
-        },
+    let init = match kind {
+        StreamTargetKind::Agent(agent) => {
+            if let Err(e) = agent_service::validate_agent_name(&agent) {
+                return Err(StreamDialError::new(
+                    StreamErrorCode::Refused,
+                    format!("{e:#}"),
+                ));
+            }
+            // Store-only lookup: normalize the agent name to its stored case before bus
+            // subjects and state lookups (on case-insensitive filesystems,
+            // `<log_dir>/<AGENT>.transcripts` can resolve a differently cased agent
+            // while SQLite and bus subjects are case-sensitive). Accept both live agents
+            // (even before their first prompt writes a transcript) and cleaned-up agents
+            // whose registered transcripts remain in `<name>.transcripts`.
+            let (agent, live_agent) = match svc.agent(&agent) {
+                Ok(a) => (a.name, true),
+                Err(_) => match svc.storage().list_agents().ok().and_then(|all| {
+                    all.into_iter()
+                        .find(|a| a.name.eq_ignore_ascii_case(&agent))
+                }) {
+                    Some(a) => (a.name, true),
+                    None => (agent, false),
+                },
+            };
+            let has_refs = !svc.transcripts(&agent).is_empty();
+            if !has_refs && !live_agent {
+                return Err(StreamDialError::new(
+                    StreamErrorCode::NotFound,
+                    format!(
+                        "no agent named {} on host {own_host}",
+                        strconv::quote(&agent)
+                    ),
+                ));
+            }
+            TailerInit::Agent { agent }
+        }
+        StreamTargetKind::Session(session_id) => {
+            if let Err(e) = validate_transcript_session_id(&session_id) {
+                return Err(StreamDialError::new(
+                    StreamErrorCode::BadRequest,
+                    format!("{e}"),
+                ));
+            }
+            let qctx = make_quiet_ctx(&ctx_share, &svc);
+            let target = resolve_rpc_target(&qctx, "", &session_id, true)
+                .map_err(SessionResolveError::into_stream_error)?;
+            TailerInit::Session {
+                dialed_id: session_id,
+                target: Box::new(target),
+            }
+        }
     };
-    let has_refs = !svc.transcripts(&agent).is_empty();
-    if !has_refs && !live_agent {
-        return Err(StreamDialError::new(
-            StreamErrorCode::NotFound,
-            format!(
-                "no agent named {} on host {own_host}",
-                strconv::quote(&agent)
-            ),
-        ));
-    }
 
     let (bus_end, svc_end) = UnixStream::pair().map_err(|e| {
         StreamDialError::new(
@@ -239,8 +314,9 @@ pub(crate) fn open_transcript_stream_with_line_cap(
                 stop_rd,
                 stop_cl,
                 own_host,
-                agent,
+                init,
                 svc,
+                ctx_share,
                 bus,
                 max_line_bytes,
                 #[cfg(test)]
@@ -420,32 +496,29 @@ fn send_protocol_error_and_close(
 fn send_watcher_error_and_close(
     sock: &UnixStream,
     out: &mut OutQueue,
-    agent: &str,
+    label: &str,
     err: &io::Error,
     stop_rd: RawFd,
     stop: &AtomicBool,
 ) {
     eprintln!(
-        "agent bus: transcript stream watcher failed for agent {agent}: {}",
+        "agent bus: transcript stream watcher failed for {label}: {}",
         errno_text(err)
     );
     let (code, message) = if err.raw_os_error() == Some(libc::ELOOP) {
         (
             "refused",
-            format!("transcript for agent {agent} is not a regular file"),
+            format!("transcript for {label} is not a regular file"),
         )
     } else if err.kind() == io::ErrorKind::NotFound {
         (
             "not_found",
-            format!("agent {agent}'s transcript file is not available"),
+            format!("{label}'s transcript file is not available"),
         )
     } else {
         (
             "io",
-            format!(
-                "can't watch transcript for agent {agent}: {}",
-                errno_text(err)
-            ),
+            format!("can't watch transcript for {label}: {}", errno_text(err)),
         )
     };
     send_terminal_and_close(
@@ -909,7 +982,7 @@ mod linux_inotify {
         pub(super) fn watch_file(
             path: &Path,
             _open_file: &std::fs::File,
-            list_path: &Path,
+            aux_path: Option<&Path>,
         ) -> io::Result<Self> {
             let mut w = Self::new_empty()?;
             // L9: watch the transcript path with `IN_DONT_FOLLOW` so the kernel
@@ -939,15 +1012,16 @@ mod linux_inotify {
                     false,
                 )?;
             }
-            // Also watch `<log_dir>/<agent>.transcripts` (filtered to this
-            // agent's exact filename) so mid-stream `/clear` or respawn
-            // switches wake immediately without waking on unrelated log writes.
-            // If `<log_dir>` does not exist yet, watch its nearest existing
-            // ancestor with `upgrade_on_match = true` so the watcher upgrades
-            // onto `<log_dir>` as soon as it is created.
-            if let Some(list_dir) = list_path.parent() {
+            // Optional auxiliary file watch (`<log_dir>/<agent>.transcripts`,
+            // Claude `<subagent>.meta.json`, or agy subagent descriptor),
+            // filtered to the exact filename so unrelated sibling writes never
+            // wake parked tailers. If the parent directory does not exist yet,
+            // watch its nearest existing ancestor with `upgrade_on_match = true`.
+            if let Some(aux_path) = aux_path
+                && let Some(aux_dir) = aux_path.parent()
+            {
                 let (watch_dir, filter_name, fallback_child) =
-                    resolve_watch_dir(list_dir, list_path.file_name());
+                    resolve_watch_dir(aux_dir, aux_path.file_name());
                 let is_fallback = fallback_child.is_some();
                 w.fallback_child = fallback_child;
                 w.add(
@@ -1146,7 +1220,11 @@ impl TranscriptFileWatcher {
         })
     }
 
-    fn watch_file(path: &Path, open_file: &std::fs::File, list_path: &Path) -> io::Result<Self> {
+    fn watch_file(
+        path: &Path,
+        open_file: &std::fs::File,
+        aux_path: Option<&Path>,
+    ) -> io::Result<Self> {
         // L9: open the transcript path with `O_NOFOLLOW` so symlink swaps fail
         // with `ELOOP` (`refused`).
         let file_fd = Self::open_evtonly(path, true)?;
@@ -1160,27 +1238,31 @@ impl TranscriptFileWatcher {
             }
             None => None,
         };
-        // When `<agent>.transcripts` already exists, watch only its own vnode
-        // so unrelated writes in `<log_dir>` do not fire `list_dir_fd` wakes.
+        // Optional auxiliary file watch (`<agent>.transcripts`, Claude
+        // `<subagent>.meta.json`, or agy subagent descriptor). When it exists,
+        // watch its own vnode so unrelated sibling writes never fire wakes.
         let (list_fd, list_dir_fd, pending_target, upgrade_on_appear, fallback_child) =
-            match Self::open_evtonly(list_path, false) {
-                Ok(lfd) => {
-                    Self::register_vnode(kq_fd.as_raw_fd(), lfd.as_raw_fd())?;
-                    (Some(lfd), None, None, false, None)
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    if let Some(list_dir) = list_path.parent() {
-                        let (watch_dir, filter_name, fb) =
-                            resolve_watch_dir(list_dir, list_path.file_name());
-                        let ldfd = Self::open_evtonly(watch_dir, false)?;
-                        Self::register_vnode(kq_fd.as_raw_fd(), ldfd.as_raw_fd())?;
-                        let target = filter_name.map(|n| watch_dir.join(n));
-                        (None, Some(ldfd), target, true, fb)
-                    } else {
-                        (None, None, None, false, None)
+            match aux_path {
+                Some(aux_path) => match Self::open_evtonly(aux_path, false) {
+                    Ok(lfd) => {
+                        Self::register_vnode(kq_fd.as_raw_fd(), lfd.as_raw_fd())?;
+                        (Some(lfd), None, None, false, None)
                     }
-                }
-                Err(e) => return Err(e),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        if let Some(aux_dir) = aux_path.parent() {
+                            let (watch_dir, filter_name, fb) =
+                                resolve_watch_dir(aux_dir, aux_path.file_name());
+                            let ldfd = Self::open_evtonly(watch_dir, false)?;
+                            Self::register_vnode(kq_fd.as_raw_fd(), ldfd.as_raw_fd())?;
+                            let target = filter_name.map(|n| watch_dir.join(n));
+                            (None, Some(ldfd), target, true, fb)
+                        } else {
+                            (None, None, None, false, None)
+                        }
+                    }
+                    Err(e) => return Err(e),
+                },
+                None => (None, None, None, false, None),
             };
         let file_identity = open_file
             .metadata()
@@ -1350,7 +1432,11 @@ impl TranscriptFileWatcher {
             "filesystem watching is not supported on this platform",
         ))
     }
-    fn watch_file(_path: &Path, _open_file: &std::fs::File, _list_path: &Path) -> io::Result<Self> {
+    fn watch_file(
+        _path: &Path,
+        _open_file: &std::fs::File,
+        _aux_path: Option<&Path>,
+    ) -> io::Result<Self> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "filesystem watching is not supported on this platform",
@@ -1375,22 +1461,6 @@ impl TranscriptFileWatcher {
 // Serving tailer loop
 // ---------------------------------------------------------------------------
 
-/// Exact `(at, seq)` skip predicate for live stream resume:
-/// - `from < 0`: emit everything.
-/// - `from >= 0 && from_seq < 0`: whole-line skip (`at <= from`), preserving
-///   `OP_TRANSCRIPT` `next_from` handoff semantics.
-/// - `from >= 0 && from_seq >= 0`: exact event skip (`at < from || (at == from
-///   && seq <= from_seq)`), resuming mid-line with zero loss or duplication.
-fn should_skip_event(from: i64, from_seq: i64, at: i64, seq: usize) -> bool {
-    if from < 0 {
-        return false;
-    }
-    if from_seq < 0 {
-        return at <= from;
-    }
-    at < from || (at == from && (seq as i64) <= from_seq)
-}
-
 fn file_mtime(info: &std::fs::Metadata) -> agent_bus::Time {
     info.modified()
         .ok()
@@ -1405,7 +1475,7 @@ fn resolve_reader<'a>(
     backend: &str,
     f: &std::fs::File,
     end: i64,
-    agent: &str,
+    label: &str,
 ) -> anyhow::Result<&'a dyn Reader> {
     *boxed_out = svc.transcript_reader(backend);
     if let Some(r) = boxed_out.as_deref() {
@@ -1417,10 +1487,7 @@ fn resolve_reader<'a>(
     let mut head = vec![0u8; (end.max(0) as usize).min(TRANSCRIPT_HEAD)];
     let (n, err) = read_at_full(f, &mut head, 0);
     if let Some(e) = err {
-        anyhow::bail!(
-            "can't read transcript for agent {agent}: {}",
-            errno_text(&e)
-        );
+        anyhow::bail!("can't read transcript for {label}: {}", errno_text(&e));
     }
     Ok(transcript::detect(&head[..n]))
 }
@@ -1441,19 +1508,21 @@ fn session_dedup_key(s: &TranscriptSession, token: &str) -> String {
 
 fn head_tail_mutated(
     f: &std::fs::File,
+    origin_at: i64,
     head_sample: &[u8],
     tail_sample: &[u8],
     tail_end_at: i64,
 ) -> bool {
+    let origin = origin_at.max(0);
     if !head_sample.is_empty() {
         let mut got = vec![0u8; head_sample.len()];
-        let (n, err) = read_at_full(f, &mut got, 0);
+        let (n, err) = read_at_full(f, &mut got, origin as u64);
         if err.is_some() || n != got.len() || got != head_sample {
             return true;
         }
     }
     if !tail_sample.is_empty() {
-        if tail_end_at < tail_sample.len() as i64 {
+        if tail_end_at < origin.saturating_add(tail_sample.len() as i64) {
             return true;
         }
         let mut got = vec![0u8; tail_sample.len()];
@@ -1468,21 +1537,24 @@ fn head_tail_mutated(
 
 fn refresh_head_tail(
     f: &std::fs::File,
+    origin_at: i64,
     up_to: i64,
     head_sample: &mut Vec<u8>,
     tail_sample: &mut Vec<u8>,
     tail_end_at: &mut i64,
 ) {
-    let up_to = up_to.max(0);
-    let want_head = (up_to as usize).min(TRANSCRIPT_HEAD_SAMPLE);
+    let origin = origin_at.max(0);
+    let up_to = up_to.max(origin);
+    let avail = (up_to - origin) as usize;
+    let want_head = avail.min(TRANSCRIPT_HEAD_SAMPLE);
     if head_sample.len() < want_head {
         let mut buf = vec![0u8; want_head];
-        let (n, err) = read_at_full(f, &mut buf, 0);
+        let (n, err) = read_at_full(f, &mut buf, origin as u64);
         if err.is_none() && n == want_head {
             *head_sample = buf;
         }
     }
-    let want_tail = (up_to as usize).min(TRANSCRIPT_TAIL);
+    let want_tail = avail.min(TRANSCRIPT_TAIL);
     if want_tail > 0 {
         let mut buf = vec![0u8; want_tail];
         let (n, err) = read_at_full(f, &mut buf, (up_to - want_tail as i64) as u64);
@@ -1493,25 +1565,74 @@ fn refresh_head_tail(
     }
 }
 
+fn find_agy_subagent_json(path: &str, session_id: &str, parent_id: &str) -> Option<PathBuf> {
+    let conv = transcript::agy_conversation_dir(path);
+    if conv.is_empty() || parent_id.is_empty() {
+        return None;
+    }
+    let brain = filepath::dir(&conv);
+    let sub_dir = filepath::join(&[&brain, parent_id, ".system_generated", "subagents"]);
+    let entries = std::fs::read_dir(&sub_dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(OsStr::to_str) != Some("json") {
+            continue;
+        }
+        let p_str = p.to_string_lossy();
+        if transcript::read_agy_subagent(&p_str)
+            .is_some_and(|sub| sub.conversation_id == session_id)
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
 fn quick_switch_frame(
     svc: &AgentService,
-    agent: &str,
+    store_owner: &str,
+    label: &str,
     path: &str,
     backend: &str,
+    indexed: Option<&discovery::Session>,
     fallback_gen: Option<String>,
 ) -> TranscriptStreamFrame {
-    let (status, end_reason, status_at, model, _) = store_agent_status(svc, agent);
-    if let Ok((f, info)) = open_regular_transcript(agent, path) {
+    let (status, end_reason, status_at, model) = if !store_owner.is_empty() {
+        let (st, er, st_at, m, _) = store_agent_status(svc, store_owner);
+        (st, er, st_at, m)
+    } else if let Some(s) = indexed {
+        let st_at = s
+            .status_at
+            .map(|dt| agent_bus::Time(dt.fixed_offset()))
+            .unwrap_or_else(agent_bus::Time::zero);
+        (
+            s.status.clone(),
+            s.end_reason.clone(),
+            st_at,
+            s.model.clone(),
+        )
+    } else {
+        (
+            discovery::STATUS_UNKNOWN.to_string(),
+            String::new(),
+            agent_bus::Time::zero(),
+            String::new(),
+        )
+    };
+    if let Ok((f, info)) = open_regular_transcript_labeled(label, path) {
         let end = info.len() as i64;
         let mtime = file_mtime(&info);
         let session_gen = make_session_gen(info.dev(), info.ino(), path);
         let mut boxed = None;
-        let harness = resolve_reader(svc, &mut boxed, backend, &f, end, agent)
+        let harness = resolve_reader(svc, &mut boxed, backend, &f, end, label)
             .map(|r| r.harness().to_string())
             .unwrap_or_else(|_| backend.to_string());
         return TranscriptStreamFrame::SessionChanged(TranscriptStreamSessionChanged {
             session: TranscriptSession {
-                session_id: transcript::session_id_from_path(path),
+                session_id: indexed
+                    .filter(|s| !s.session_id.is_empty())
+                    .map(|s| s.session_id.clone())
+                    .unwrap_or_else(|| transcript::session_id_from_path(path)),
                 harness,
                 size: end,
                 mtime,
@@ -1519,6 +1640,13 @@ fn quick_switch_frame(
                 status,
                 end_reason,
                 status_at,
+                parent_session: indexed.and_then(|s| {
+                    s.parent_session.clone().map(|ps| TranscriptParentSession {
+                        session_id: ps.session_id,
+                        tool_id: ps.tool_id,
+                    })
+                }),
+                continued_in: indexed.map(|s| s.continued_in.clone()).unwrap_or_default(),
                 ..TranscriptSession::default()
             },
             session_token: session_gen,
@@ -1528,7 +1656,10 @@ fn quick_switch_frame(
     }
     TranscriptStreamFrame::SessionChanged(TranscriptStreamSessionChanged {
         session: TranscriptSession {
-            session_id: transcript::session_id_from_path(path),
+            session_id: indexed
+                .filter(|s| !s.session_id.is_empty())
+                .map(|s| s.session_id.clone())
+                .unwrap_or_else(|| transcript::session_id_from_path(path)),
             harness: backend.to_string(),
             model,
             status,
@@ -1656,13 +1787,267 @@ enum PollWake {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn resolve_live_status(
+    svc: &AgentService,
+    pinned_session: bool,
+    is_subagent: bool,
+    allow_provisional: bool,
+    replaced: bool,
+    store_owner: &str,
+    path: &str,
+    harness: &str,
+    aux_path: Option<&Path>,
+    mtime: agent_bus::Time,
+    indexed_session: Option<&discovery::Session>,
+    status_ended: &AtomicBool,
+    lifecycle_removed: &AtomicBool,
+    parent_session_ended: &AtomicBool,
+    latest_session_ev: &Mutex<Option<SessionEvent>>,
+) -> (String, String, agent_bus::Time, String, bool) {
+    if !pinned_session {
+        let (store_status, store_end_reason, store_status_at, store_model, store_ended) =
+            store_agent_status(svc, store_owner);
+        let is_ended = store_ended
+            || status_ended.load(Ordering::SeqCst)
+            || lifecycle_removed.load(Ordering::SeqCst);
+        let eff_status = if is_ended {
+            discovery::STATUS_ENDED.to_string()
+        } else {
+            store_status
+        };
+        let eff_end_reason = if lifecycle_removed.load(Ordering::SeqCst) {
+            "removed".to_string()
+        } else if is_ended && store_end_reason.is_empty() {
+            "ended".to_string()
+        } else {
+            store_end_reason
+        };
+        return (
+            eff_status,
+            eff_end_reason,
+            store_status_at,
+            store_model,
+            is_ended,
+        );
+    }
+
+    let (base_status, base_end_reason, base_status_at, base_model) = match indexed_session {
+        Some(s) => {
+            let st_at = s
+                .status_at
+                .map(|dt| agent_bus::Time(dt.fixed_offset()))
+                .unwrap_or_else(agent_bus::Time::zero);
+            (
+                if s.status.is_empty() {
+                    discovery::STATUS_UNKNOWN.to_string()
+                } else {
+                    s.status.clone()
+                },
+                s.end_reason.clone(),
+                st_at,
+                s.model.clone(),
+            )
+        }
+        None => (
+            discovery::STATUS_UNKNOWN.to_string(),
+            String::new(),
+            agent_bus::Time::zero(),
+            String::new(),
+        ),
+    };
+
+    if replaced {
+        return (
+            discovery::STATUS_ENDED.to_string(),
+            "replaced".to_string(),
+            mtime,
+            base_model,
+            true,
+        );
+    }
+
+    let sess_ev = latest_session_ev.lock().ok().and_then(|g| g.clone());
+
+    if is_subagent {
+        if harness == discovery::HARNESS_CLAUDE
+            && transcript::read_claude_subagent_meta(path).is_some_and(|m| m.finished == Some(true))
+        {
+            return (
+                discovery::STATUS_ENDED.to_string(),
+                END_FINISHED.as_str().to_string(),
+                mtime,
+                base_model,
+                true,
+            );
+        }
+        if harness == discovery::HARNESS_AGY
+            && let Some(ap) = aux_path
+            && let Some(sub) = transcript::read_agy_subagent(&ap.to_string_lossy())
+            && !sub.state.is_empty()
+            && sub.state != "SUBAGENT_STATE_ALIVE"
+        {
+            return (
+                discovery::STATUS_ENDED.to_string(),
+                END_FINISHED.as_str().to_string(),
+                mtime,
+                base_model,
+                true,
+            );
+        }
+        if let Some(ref ev) = sess_ev
+            && (ev.status == discovery::STATUS_ENDED || ev.event == "SubagentStop")
+        {
+            let reason = if ev.event == "SubagentStop" {
+                END_FINISHED.as_str().to_string()
+            } else {
+                "ended".to_string()
+            };
+            return (
+                discovery::STATUS_ENDED.to_string(),
+                reason,
+                ev.at,
+                base_model,
+                true,
+            );
+        }
+        if base_status == discovery::STATUS_ENDED {
+            let reason = if base_end_reason.is_empty() {
+                "ended".to_string()
+            } else {
+                base_end_reason
+            };
+            return (
+                discovery::STATUS_ENDED.to_string(),
+                reason,
+                base_status_at,
+                base_model,
+                true,
+            );
+        }
+        let owner_ended = !store_owner.is_empty()
+            && (store_agent_status(svc, store_owner).4
+                || status_ended.load(Ordering::SeqCst)
+                || lifecycle_removed.load(Ordering::SeqCst));
+        if parent_session_ended.load(Ordering::SeqCst) || owner_ended {
+            return (
+                discovery::STATUS_ENDED.to_string(),
+                END_PARENT.as_str().to_string(),
+                mtime,
+                base_model,
+                true,
+            );
+        }
+        if let Some(ev) = sess_ev
+            && !ev.status.is_empty()
+        {
+            return (ev.status, String::new(), ev.at, base_model, false);
+        }
+        return (
+            base_status,
+            base_end_reason,
+            base_status_at,
+            base_model,
+            false,
+        );
+    }
+
+    // Pinned top-level session owned by a registered agent on this host.
+    if !store_owner.is_empty() {
+        if allow_provisional {
+            let (store_status, store_end_reason, store_status_at, store_model, store_ended) =
+                store_agent_status(svc, store_owner);
+            let is_ended = store_ended
+                || status_ended.load(Ordering::SeqCst)
+                || lifecycle_removed.load(Ordering::SeqCst);
+            let eff_status = if is_ended {
+                discovery::STATUS_ENDED.to_string()
+            } else {
+                store_status
+            };
+            let eff_end_reason = if lifecycle_removed.load(Ordering::SeqCst) {
+                "removed".to_string()
+            } else if is_ended && store_end_reason.is_empty() {
+                "ended".to_string()
+            } else {
+                store_end_reason
+            };
+            let eff_model = if store_model.is_empty() {
+                base_model
+            } else {
+                store_model
+            };
+            return (
+                eff_status,
+                eff_end_reason,
+                store_status_at,
+                eff_model,
+                is_ended,
+            );
+        }
+        // Historical (non-current) session of a registered agent.
+        let reason = if !base_end_reason.is_empty() {
+            base_end_reason
+        } else {
+            "replaced".to_string()
+        };
+        let is_ended = base_status == discovery::STATUS_ENDED
+            || svc
+                .transcripts(store_owner)
+                .last()
+                .is_some_and(|r| !same_path(&r.path, path));
+        let eff_status = if is_ended {
+            discovery::STATUS_ENDED.to_string()
+        } else {
+            base_status
+        };
+        return (
+            eff_status,
+            if is_ended { reason } else { String::new() },
+            base_status_at,
+            base_model,
+            is_ended,
+        );
+    }
+
+    // Unregistered terminal session: prefer live `SessionEvent` updates on the bus.
+    if let Some(ev) = sess_ev {
+        if ev.status == discovery::STATUS_ENDED || ev.event == "SessionEnd" {
+            return (
+                discovery::STATUS_ENDED.to_string(),
+                "ended".to_string(),
+                ev.at,
+                base_model,
+                true,
+            );
+        }
+        if !ev.status.is_empty() {
+            return (ev.status, String::new(), ev.at, base_model, false);
+        }
+    }
+    let is_ended = base_status == discovery::STATUS_ENDED;
+    let eff_end_reason = if is_ended && base_end_reason.is_empty() {
+        "ended".to_string()
+    } else {
+        base_end_reason
+    };
+    (
+        base_status,
+        eff_end_reason,
+        base_status_at,
+        base_model,
+        is_ended,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_transcript_tailer(
     svc_end: UnixStream,
     stop_rd: OwnedFd,
     stop: Arc<AtomicBool>,
     own_host: String,
-    agent: String,
+    init: TailerInit,
     svc: Arc<AgentService>,
+    ctx_share: Option<CtxShare>,
     bus: Option<Conn>,
     max_line_bytes: usize,
     #[cfg(test)] hooks: TailerTestHooks,
@@ -1756,6 +2141,19 @@ fn run_transcript_tailer(
         );
         return;
     }
+    if start.tail && (start.from >= 0 || start.from_seq >= 0) {
+        send_terminal_and_close(
+            &svc_end,
+            &mut out,
+            TranscriptStreamFrame::Error(TranscriptStreamError {
+                code: "bad_request".into(),
+                message: "transcript stream cannot set both tail and from".into(),
+            }),
+            stop_rd.as_raw_fd(),
+            &stop,
+        );
+        return;
+    }
     if start.requests {
         send_terminal_and_close(
             &svc_end,
@@ -1763,6 +2161,21 @@ fn run_transcript_tailer(
             TranscriptStreamFrame::Error(TranscriptStreamError {
                 code: "bad_request".into(),
                 message: "transcript stream does not serve request blobs; use local agent transcript --requests".into(),
+            }),
+            stop_rd.as_raw_fd(),
+            &stop,
+        );
+        return;
+    }
+    if !start.session_id.is_empty()
+        && let Err(e) = validate_transcript_session_id(&start.session_id)
+    {
+        send_terminal_and_close(
+            &svc_end,
+            &mut out,
+            TranscriptStreamFrame::Error(TranscriptStreamError {
+                code: "bad_request".into(),
+                message: format!("{e}"),
             }),
             stop_rd.as_raw_fd(),
             &stop,
@@ -1793,8 +2206,8 @@ fn run_transcript_tailer(
             return;
         }
     };
-    let (req_gen, req_prov) = match parse_session_token(&start.session_token) {
-        Ok((g, p)) => (g.to_string(), p),
+    let (req_gen, req_origin, req_prov) = match parse_session_token_full(&start.session_token) {
+        Ok(parsed) => (parsed.file_gen.to_string(), parsed.origin_at, parsed.prov),
         Err(e) => {
             send_terminal_and_close(
                 &svc_end,
@@ -1809,6 +2222,104 @@ fn run_transcript_tailer(
             return;
         }
     };
+
+    // Resolve `TailerInit` + optional `start.session_id` pin.
+    let (
+        pinned_session,
+        store_owner,
+        label,
+        mut allow_provisional,
+        indexed_session,
+        initial_pinned_target,
+    ) = match init {
+        TailerInit::Session { dialed_id, target } => {
+            if !start.session_id.is_empty() && start.session_id != dialed_id {
+                send_terminal_and_close(
+                    &svc_end,
+                    &mut out,
+                    TranscriptStreamFrame::Error(TranscriptStreamError {
+                        code: "bad_request".into(),
+                        message: "transcript stream start frame's session_id does not match dialed session".into(),
+                    }),
+                    stop_rd.as_raw_fd(),
+                    &stop,
+                );
+                return;
+            }
+            (
+                true,
+                target.store_owner.clone(),
+                target.label.clone(),
+                target.allow_provisional,
+                target.indexed_session.clone(),
+                Some(*target),
+            )
+        }
+        TailerInit::Agent { agent } => {
+            if !start.session_id.is_empty() {
+                let qctx = make_quiet_ctx(&ctx_share, &svc);
+                match resolve_rpc_target(&qctx, &agent, &start.session_id, true) {
+                    Ok(target) => (
+                        true,
+                        target.store_owner.clone(),
+                        target.label.clone(),
+                        target.allow_provisional,
+                        target.indexed_session.clone(),
+                        Some(target),
+                    ),
+                    Err(e) => {
+                        let (code, message) = match e {
+                            SessionResolveError::BadRequest(m) => ("bad_request", m),
+                            SessionResolveError::NotFound(m) => ("not_found", m),
+                            SessionResolveError::Refused(m) => ("refused", m),
+                            SessionResolveError::Internal(err) => ("io", format!("{err:#}")),
+                        };
+                        send_terminal_and_close(
+                            &svc_end,
+                            &mut out,
+                            TranscriptStreamFrame::Error(TranscriptStreamError {
+                                code: code.into(),
+                                message,
+                            }),
+                            stop_rd.as_raw_fd(),
+                            &stop,
+                        );
+                        return;
+                    }
+                }
+            } else {
+                (
+                    false,
+                    agent.clone(),
+                    format!("agent {agent}"),
+                    true,
+                    None,
+                    None,
+                )
+            }
+        }
+    };
+
+    let is_subagent = indexed_session
+        .as_ref()
+        .is_some_and(|s| s.parent_session.is_some());
+    let target_session_id = indexed_session
+        .as_ref()
+        .filter(|s| !s.session_id.is_empty())
+        .map(|s| s.session_id.clone())
+        .or_else(|| {
+            initial_pinned_target
+                .as_ref()
+                .filter(|t| !t.path.is_empty())
+                .map(|t| transcript::session_id_from_path(&t.path))
+        })
+        .unwrap_or_default();
+    let parent_session_id = indexed_session
+        .as_ref()
+        .and_then(|s| s.parent_session.as_ref())
+        .map(|p| p.session_id.clone())
+        .unwrap_or_default();
+
     let shape = Shape {
         talk: start.talk,
         results,
@@ -1817,49 +2328,364 @@ fn run_transcript_tailer(
     };
     let event_cap = MAX_TRANSCRIPT_REPLY.saturating_sub(RPC_WRAPPER_RESERVE);
 
-    // 2. Arm bus status + lifecycle wake subscriptions BEFORE inspecting store
-    //    or opening the transcript file so no Stop hook, transcript switch, or
-    //    agent-end transition can race setup.
+    // 2. Arm bus status + lifecycle + session wake subscriptions BEFORE
+    //    inspecting store or opening the transcript file so no Stop hook,
+    //    transcript switch, SessionEnd, or agent-end transition can race setup.
     let Ok((bus_wake_rd, bus_wake_wr)) = nonblocking_pipe() else {
         return;
     };
     let bus_wake_wr = Arc::new(bus_wake_wr);
     let status_ended = Arc::new(AtomicBool::new(false));
     let lifecycle_removed = Arc::new(AtomicBool::new(false));
+    let parent_session_ended = Arc::new(AtomicBool::new(false));
+    let latest_session_ev: Arc<Mutex<Option<SessionEvent>>> = Arc::new(Mutex::new(None));
     let mut _subs = Vec::new();
     if let Some(nc) = &bus {
-        let wr = Arc::clone(&bus_wake_wr);
-        let ended = Arc::clone(&status_ended);
-        if let Ok(sub) = nc.subscribe_callback(&subject_status(&own_host, &agent), move |m| {
-            if let Ok(ev) = decode_status_event(&m)
-                && ev.status == discovery::STATUS_ENDED
+        if !store_owner.is_empty() {
+            let wr = Arc::clone(&bus_wake_wr);
+            let ended = Arc::clone(&status_ended);
+            if let Ok(sub) =
+                nc.subscribe_callback(&subject_status(&own_host, &store_owner), move |m| {
+                    if let Ok(ev) = decode_status_event(&m)
+                        && ev.status == discovery::STATUS_ENDED
+                    {
+                        ended.store(true, Ordering::SeqCst);
+                    }
+                    wake_fd(wr.as_raw_fd());
+                })
             {
-                ended.store(true, Ordering::SeqCst);
+                _subs.push(sub);
             }
-            wake_fd(wr.as_raw_fd());
-        }) {
-            _subs.push(sub);
+            let wr = Arc::clone(&bus_wake_wr);
+            let removed = Arc::clone(&lifecycle_removed);
+            if let Ok(sub) =
+                nc.subscribe_callback(&subject_lifecycle(&own_host, &store_owner), move |m| {
+                    if let Ok(ev) = decode_agent_change(&m)
+                        && ev.change == AGENT_CHANGE_REMOVED
+                    {
+                        removed.store(true, Ordering::SeqCst);
+                    }
+                    wake_fd(wr.as_raw_fd());
+                })
+            {
+                _subs.push(sub);
+            }
         }
-        let wr = Arc::clone(&bus_wake_wr);
-        let removed = Arc::clone(&lifecycle_removed);
-        if let Ok(sub) = nc.subscribe_callback(&subject_lifecycle(&own_host, &agent), move |m| {
-            if let Ok(ev) = decode_agent_change(&m)
-                && ev.change == AGENT_CHANGE_REMOVED
-            {
-                removed.store(true, Ordering::SeqCst);
+        let watch_session_bus = pinned_session
+            && indexed_session
+                .as_ref()
+                .is_none_or(|s| s.harness.is_empty() || s.harness == discovery::HARNESS_CLAUDE);
+        if watch_session_bus && (!target_session_id.is_empty() || !parent_session_id.is_empty()) {
+            let wr = Arc::clone(&bus_wake_wr);
+            let want_sid = target_session_id.clone();
+            let want_pid = parent_session_id.clone();
+            let latest_cl = Arc::clone(&latest_session_ev);
+            let parent_end_cl = Arc::clone(&parent_session_ended);
+            if let Ok(sub) = nc.subscribe_callback(&subject_session(&own_host), move |m| {
+                let Ok(ev) = decode_session_event(&m) else {
+                    return;
+                };
+                if !want_sid.is_empty() && ev.session_id == want_sid {
+                    if let Ok(mut guard) = latest_cl.lock() {
+                        *guard = Some(ev);
+                    }
+                    wake_fd(wr.as_raw_fd());
+                } else if !want_pid.is_empty()
+                    && ev.session_id == want_pid
+                    && (ev.status == discovery::STATUS_ENDED || ev.event == "SessionEnd")
+                {
+                    parent_end_cl.store(true, Ordering::SeqCst);
+                    wake_fd(wr.as_raw_fd());
+                }
+            }) {
+                _subs.push(sub);
             }
-            wake_fd(wr.as_raw_fd());
-        }) {
-            _subs.push(sub);
         }
     }
 
     let mut peer_read_eof = false;
 
-    // 3. Phase 1: Wait event-driven until the agent has a regular transcript
+    // 3. Phase 1: Wait event-driven until the target has a regular transcript
     //    file on disk (or ends before writing one).
-    let (f, info, tref) = {
-        let transcripts_list_path = svc.config().transcripts_path(&agent);
+    let (f, info, path, backend) = if let Some(target) = initial_pinned_target {
+        if !target.unwritten {
+            match open_regular_transcript_labeled(&label, &target.path) {
+                Ok((f, info)) => (f, info, target.path, target.backend),
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    let code = if msg.contains("not a regular file") {
+                        "refused"
+                    } else if msg.contains("not available") {
+                        "not_found"
+                    } else {
+                        "io"
+                    };
+                    send_terminal_and_close(
+                        &svc_end,
+                        &mut out,
+                        TranscriptStreamFrame::Error(TranscriptStreamError {
+                            code: code.into(),
+                            message: msg,
+                        }),
+                        stop_rd.as_raw_fd(),
+                        &stop,
+                    );
+                    return;
+                }
+            }
+        } else {
+            let transcripts_list_path = if !store_owner.is_empty() {
+                Some(svc.config().transcripts_path(&store_owner))
+            } else {
+                None
+            };
+            let mut pending_watcher: Option<(OsString, TranscriptFileWatcher)> = None;
+            loop {
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                let candidate: Option<(String, String)> = if !target.path.is_empty() {
+                    Some((target.path.clone(), target.backend.clone()))
+                } else if !store_owner.is_empty() {
+                    svc.transcripts(&store_owner)
+                        .last()
+                        .map(|r| (r.path.clone(), r.backend.clone()))
+                } else {
+                    None
+                };
+
+                if let Some((cand_path, cand_backend)) = candidate {
+                    match open_regular_transcript_labeled(&label, &cand_path) {
+                        Ok((f, info)) => break (f, info, cand_path, cand_backend),
+                        Err(_)
+                            if matches!(
+                                std::fs::symlink_metadata(&cand_path),
+                                Err(e) if e.kind() == io::ErrorKind::NotFound
+                            ) =>
+                        {
+                            let (_, end_reason, _, _, is_ended) = resolve_live_status(
+                                &svc,
+                                true,
+                                is_subagent,
+                                allow_provisional,
+                                false,
+                                &store_owner,
+                                &cand_path,
+                                &cand_backend,
+                                None,
+                                agent_bus::Time::zero(),
+                                indexed_session.as_ref(),
+                                &status_ended,
+                                &lifecycle_removed,
+                                &parent_session_ended,
+                                &latest_session_ev,
+                            );
+                            if is_ended {
+                                let reason = if end_reason.is_empty() {
+                                    "ended".to_string()
+                                } else {
+                                    end_reason
+                                };
+                                send_terminal_and_close(
+                                    &svc_end,
+                                    &mut out,
+                                    TranscriptStreamFrame::End(TranscriptStreamEnd { reason }),
+                                    stop_rd.as_raw_fd(),
+                                    &stop,
+                                );
+                                return;
+                            }
+                            let tpath = Path::new(&cand_path);
+                            let pdir = tpath.parent().unwrap_or_else(|| Path::new("/"));
+                            let watch_key = tpath.as_os_str().to_os_string();
+                            if pending_watcher
+                                .as_ref()
+                                .is_none_or(|(k, w)| *k != watch_key || w.needs_upgrade())
+                            {
+                                match TranscriptFileWatcher::watch_dir(pdir, tpath.file_name()) {
+                                    Ok(w) => {
+                                        pending_watcher = Some((watch_key, w));
+                                        continue;
+                                    }
+                                    Err(e) => {
+                                        send_watcher_error_and_close(
+                                            &svc_end,
+                                            &mut out,
+                                            &label,
+                                            &e,
+                                            stop_rd.as_raw_fd(),
+                                            &stop,
+                                        );
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("{e:#}");
+                            let code = if msg.contains("not a regular file") {
+                                "refused"
+                            } else {
+                                "io"
+                            };
+                            send_terminal_and_close(
+                                &svc_end,
+                                &mut out,
+                                TranscriptStreamFrame::Error(TranscriptStreamError {
+                                    code: code.into(),
+                                    message: msg,
+                                }),
+                                stop_rd.as_raw_fd(),
+                                &stop,
+                            );
+                            return;
+                        }
+                    }
+                } else {
+                    if start.from >= 0 {
+                        send_terminal_and_close(
+                            &svc_end,
+                            &mut out,
+                            TranscriptStreamFrame::Error(TranscriptStreamError {
+                                code: "bad_request".into(),
+                                message: format!("{label} has no transcript yet; start from -1"),
+                            }),
+                            stop_rd.as_raw_fd(),
+                            &stop,
+                        );
+                        return;
+                    }
+                    let (_, end_reason, _, _, is_ended) = resolve_live_status(
+                        &svc,
+                        true,
+                        is_subagent,
+                        allow_provisional,
+                        false,
+                        &store_owner,
+                        "",
+                        &target.backend,
+                        None,
+                        agent_bus::Time::zero(),
+                        indexed_session.as_ref(),
+                        &status_ended,
+                        &lifecycle_removed,
+                        &parent_session_ended,
+                        &latest_session_ev,
+                    );
+                    if is_ended {
+                        let reason = if end_reason.is_empty() {
+                            "ended".to_string()
+                        } else {
+                            end_reason
+                        };
+                        send_terminal_and_close(
+                            &svc_end,
+                            &mut out,
+                            TranscriptStreamFrame::End(TranscriptStreamEnd { reason }),
+                            stop_rd.as_raw_fd(),
+                            &stop,
+                        );
+                        return;
+                    }
+                    if let Some(ref lp) = transcripts_list_path {
+                        let list_path_ref = Path::new(lp);
+                        let list_dir = list_path_ref.parent().unwrap_or_else(|| Path::new("."));
+                        let list_name = list_path_ref.file_name();
+                        let watch_key = OsString::from(lp);
+                        if pending_watcher
+                            .as_ref()
+                            .is_none_or(|(k, w)| *k != watch_key || w.needs_upgrade())
+                        {
+                            match TranscriptFileWatcher::watch_dir(list_dir, list_name) {
+                                Ok(w) => {
+                                    pending_watcher = Some((watch_key, w));
+                                    continue;
+                                }
+                                Err(e) => {
+                                    send_watcher_error_and_close(
+                                        &svc_end,
+                                        &mut out,
+                                        &label,
+                                        &e,
+                                        stop_rd.as_raw_fd(),
+                                        &stop,
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                    } else {
+                        send_terminal_and_close(
+                            &svc_end,
+                            &mut out,
+                            TranscriptStreamFrame::Error(TranscriptStreamError {
+                                code: "not_found".into(),
+                                message: format!("{label} has no transcript yet"),
+                            }),
+                            stop_rd.as_raw_fd(),
+                            &stop,
+                        );
+                        return;
+                    }
+                }
+
+                #[cfg(test)]
+                if let Some(ref cb) = hooks.on_phase1_park
+                    && let Some((_, ref w)) = pending_watcher
+                {
+                    cb(w.watched_dir());
+                }
+                loop {
+                    let fs_fd = pending_watcher.as_ref().map_or(-1, |(_, w)| w.raw_fd());
+                    match poll_peer_or_wake(
+                        &svc_end,
+                        &mut peer_read_eof,
+                        true,
+                        false,
+                        fs_fd,
+                        bus_wake_rd.as_raw_fd(),
+                        stop_rd.as_raw_fd(),
+                        &stop,
+                    ) {
+                        PollWake::Stop => return,
+                        PollWake::ProtocolError => {
+                            send_protocol_error_and_close(
+                                &svc_end,
+                                &mut out,
+                                stop_rd.as_raw_fd(),
+                                &stop,
+                            );
+                            return;
+                        }
+                        PollWake::Continue => {}
+                        PollWake::Events {
+                            fs_ready,
+                            bus_ready,
+                        } => {
+                            let mut wake_check = false;
+                            if fs_ready && let Some((_, w)) = pending_watcher.as_mut() {
+                                let (relevant, dead) = w.drain();
+                                if dead {
+                                    pending_watcher = None;
+                                    wake_check = true;
+                                } else if relevant {
+                                    wake_check = true;
+                                }
+                            }
+                            if bus_ready {
+                                drain_fd(bus_wake_rd.as_raw_fd());
+                                wake_check = true;
+                            }
+                            if wake_check {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        let transcripts_list_path = svc.config().transcripts_path(&store_owner);
         let list_path_ref = Path::new(&transcripts_list_path);
         let list_dir = list_path_ref.parent().unwrap_or_else(|| Path::new("."));
         let list_name = list_path_ref.file_name();
@@ -1869,17 +2695,18 @@ fn run_transcript_tailer(
             if stop.load(Ordering::SeqCst) {
                 return;
             }
-            let refs = svc.transcripts(&agent);
+            let refs = svc.transcripts(&store_owner);
             if let Some(tref) = refs.last().cloned() {
-                match open_regular_transcript(&agent, &tref.path) {
-                    Ok((f, info)) => break (f, info, tref),
+                match open_regular_transcript_labeled(&label, &tref.path) {
+                    Ok((f, info)) => break (f, info, tref.path, tref.backend),
                     Err(_)
                         if matches!(
                             std::fs::symlink_metadata(&tref.path),
                             Err(e) if e.kind() == io::ErrorKind::NotFound
                         ) =>
                     {
-                        let (_, end_reason, _, _, is_ended) = store_agent_status(&svc, &agent);
+                        let (_, end_reason, _, _, is_ended) =
+                            store_agent_status(&svc, &store_owner);
                         if is_ended
                             || status_ended.load(Ordering::SeqCst)
                             || lifecycle_removed.load(Ordering::SeqCst)
@@ -1918,7 +2745,7 @@ fn run_transcript_tailer(
                                     send_watcher_error_and_close(
                                         &svc_end,
                                         &mut out,
-                                        &agent,
+                                        &label,
                                         &e,
                                         stop_rd.as_raw_fd(),
                                         &stop,
@@ -1955,14 +2782,14 @@ fn run_transcript_tailer(
                         &mut out,
                         TranscriptStreamFrame::Error(TranscriptStreamError {
                             code: "bad_request".into(),
-                            message: format!("agent {agent} has no transcript yet; start from -1"),
+                            message: format!("{label} has no transcript yet; start from -1"),
                         }),
                         stop_rd.as_raw_fd(),
                         &stop,
                     );
                     return;
                 }
-                let (_, end_reason, _, _, is_ended) = store_agent_status(&svc, &agent);
+                let (_, end_reason, _, _, is_ended) = store_agent_status(&svc, &store_owner);
                 if is_ended
                     || status_ended.load(Ordering::SeqCst)
                     || lifecycle_removed.load(Ordering::SeqCst)
@@ -1999,7 +2826,7 @@ fn run_transcript_tailer(
                             send_watcher_error_and_close(
                                 &svc_end,
                                 &mut out,
-                                &agent,
+                                &label,
                                 &e,
                                 stop_rd.as_raw_fd(),
                                 &stop,
@@ -2071,10 +2898,10 @@ fn run_transcript_tailer(
     let ino = info.ino();
     let end = info.len() as i64;
     let mut mtime = file_mtime(&info);
-    let session_gen = make_session_gen(dev, ino, &tref.path);
+    let session_gen = make_session_gen(dev, ino, &path);
 
     let mut boxed_reader = None;
-    let reader = match resolve_reader(&svc, &mut boxed_reader, &tref.backend, &f, end, &agent) {
+    let reader = match resolve_reader(&svc, &mut boxed_reader, &backend, &f, end, &label) {
         Ok(r) => r,
         Err(e) => {
             send_terminal_and_close(
@@ -2091,23 +2918,71 @@ fn run_transcript_tailer(
         }
     };
 
+    let aux_path: Option<PathBuf> = if !pinned_session {
+        Some(PathBuf::from(svc.config().transcripts_path(&store_owner)))
+    } else if is_subagent {
+        if reader.harness() == discovery::HARNESS_CLAUDE {
+            Some(PathBuf::from(format!(
+                "{}.meta.json",
+                path.strip_suffix(".jsonl").unwrap_or(&path)
+            )))
+        } else if reader.harness() == discovery::HARNESS_AGY {
+            find_agy_subagent_json(&path, &target_session_id, &parent_session_id)
+        } else {
+            None
+        }
+    } else if !store_owner.is_empty() {
+        Some(PathBuf::from(svc.config().transcripts_path(&store_owner)))
+    } else {
+        None
+    };
+
     // Detect transcript switch BEFORE validating `start.from` against the new file.
     if !req_gen.is_empty() && req_gen != session_gen {
-        let (store_status, store_end_reason, store_status_at, store_model, _) =
-            store_agent_status(&svc, &agent);
+        let (st, er, st_at, model, _) = resolve_live_status(
+            &svc,
+            pinned_session,
+            is_subagent,
+            allow_provisional,
+            false,
+            &store_owner,
+            &path,
+            reader.harness(),
+            aux_path.as_deref(),
+            mtime,
+            indexed_session.as_ref(),
+            &status_ended,
+            &lifecycle_removed,
+            &parent_session_ended,
+            &latest_session_ev,
+        );
         send_terminal_and_close(
             &svc_end,
             &mut out,
             TranscriptStreamFrame::SessionChanged(TranscriptStreamSessionChanged {
                 session: TranscriptSession {
-                    session_id: transcript::session_id_from_path(&tref.path),
+                    session_id: indexed_session
+                        .as_ref()
+                        .filter(|s| !s.session_id.is_empty())
+                        .map(|s| s.session_id.clone())
+                        .unwrap_or_else(|| transcript::session_id_from_path(&path)),
                     harness: reader.harness().to_string(),
                     size: end,
                     mtime,
-                    model: store_model,
-                    status: store_status,
-                    end_reason: store_end_reason,
-                    status_at: store_status_at,
+                    model,
+                    status: st,
+                    end_reason: er,
+                    status_at: st_at,
+                    parent_session: indexed_session.as_ref().and_then(|s| {
+                        s.parent_session.clone().map(|ps| TranscriptParentSession {
+                            session_id: ps.session_id,
+                            tool_id: ps.tool_id,
+                        })
+                    }),
+                    continued_in: indexed_session
+                        .as_ref()
+                        .map(|s| s.continued_in.clone())
+                        .unwrap_or_default(),
                     ..TranscriptSession::default()
                 },
                 session_token: session_gen,
@@ -2120,91 +2995,8 @@ fn run_transcript_tailer(
         return;
     }
 
-    if let Err(e) = check_parseable(&f, end) {
-        send_terminal_and_close(
-            &svc_end,
-            &mut out,
-            TranscriptStreamFrame::Error(TranscriptStreamError {
-                code: "bad_request".into(),
-                message: format!("agent {agent}'s transcript is not parseable: {e:#}"),
-            }),
-            stop_rd.as_raw_fd(),
-            &stop,
-        );
-        return;
-    }
-    if let Err(e) = check_line_start_with(&f, start.from, end, "from", None) {
-        // If the caller holds a matching `session_token` and the file shrank
-        // past `from`, report `session_changed` so the follower restarts cleanly.
-        if !req_gen.is_empty() && start.from >= end {
-            let (store_status, store_end_reason, store_status_at, store_model, _) =
-                store_agent_status(&svc, &agent);
-            send_terminal_and_close(
-                &svc_end,
-                &mut out,
-                TranscriptStreamFrame::SessionChanged(TranscriptStreamSessionChanged {
-                    session: TranscriptSession {
-                        session_id: transcript::session_id_from_path(&tref.path),
-                        harness: reader.harness().to_string(),
-                        size: end,
-                        mtime,
-                        model: store_model,
-                        status: store_status,
-                        end_reason: store_end_reason,
-                        status_at: store_status_at,
-                        ..TranscriptSession::default()
-                    },
-                    session_token: session_gen,
-                    from: TRANSCRIPT_OFFSET_NONE,
-                    scrubbed: true,
-                }),
-                stop_rd.as_raw_fd(),
-                &stop,
-            );
-            return;
-        }
-        send_terminal_and_close(
-            &svc_end,
-            &mut out,
-            TranscriptStreamFrame::Error(TranscriptStreamError {
-                code: "bad_request".into(),
-                message: format!("{e:#}"),
-            }),
-            stop_rd.as_raw_fd(),
-            &stop,
-        );
-        return;
-    }
-
-    // Arm the file watcher BEFORE reading so no append or `/clear` switch can
-    // slip past catch-up. Fail loudly on watcher setup errors (L2).
-    let list_path_buf = std::path::PathBuf::from(svc.config().transcripts_path(&agent));
-    let mut watcher =
-        match TranscriptFileWatcher::watch_file(Path::new(&tref.path), &f, &list_path_buf) {
-            Ok(w) => w,
-            Err(e) => {
-                send_watcher_error_and_close(
-                    &svc_end,
-                    &mut out,
-                    &agent,
-                    &e,
-                    stop_rd.as_raw_fd(),
-                    &stop,
-                );
-                return;
-            }
-        };
-
-    let reader_prov = if start.from >= 0 && reader.harness() == discovery::HARNESS_CLAUDE {
-        req_prov
-    } else {
-        None
-    };
-
-    // Only reuse an `OP_TRANSCRIPT` checkpoint when resuming on a whole-line
-    // boundary (`from_seq < 0`); mid-line `(at, seq)` resume must re-parse the
-    // line at `start.from` so its remaining events (`seq > from_seq`) emit cleanly.
     let (
+        mut watcher,
         mut p,
         mut finals,
         mut turn,
@@ -2212,57 +3004,294 @@ fn run_transcript_tailer(
         mut stop_at,
         mut active_pending,
         mut off,
+        origin_at,
         mut head_sample,
         mut tail_sample,
         mut tail_end_at,
         mut seeded_cursor,
-    ) = match if start.from >= 0 && start.from_seq < 0 {
-        take_checkpoint_for_follow(
-            dev,
-            ino,
-            start.from,
-            start.talk,
-            results,
-            &reader_prov,
+        reader_prov,
+        mut initial_tail,
+        opening_first_at,
+        opening_has_earlier,
+    ) = if start.tail {
+        // Arm the file watcher BEFORE reading the tail window so no append or
+        // switch between `read_tail_window` and the live loop can slip past.
+        let watcher =
+            match TranscriptFileWatcher::watch_file(Path::new(&path), &f, aux_path.as_deref()) {
+                Ok(w) => w,
+                Err(e) => {
+                    send_watcher_error_and_close(
+                        &svc_end,
+                        &mut out,
+                        &label,
+                        &e,
+                        stop_rd.as_raw_fd(),
+                        &stop,
+                    );
+                    return;
+                }
+            };
+        let tail_budget = if start.max_bytes == 0 {
+            DEFAULT_STREAM_TAIL_BYTES.min(event_cap)
+        } else {
+            start.max_bytes.min(event_cap)
+        };
+        let tw = match read_tail_window(
             &f,
             end,
+            TRANSCRIPT_OFFSET_NONE,
+            reader,
+            &path,
+            &label,
+            &shape,
+            tail_budget,
+            tail_budget,
+            max_line_bytes,
+            None,
+        ) {
+            Ok(tw) => tw,
+            Err(e) => {
+                let msg = format!("{e:#}");
+                let code = if msg.contains("not parseable") {
+                    "bad_request"
+                } else {
+                    "io"
+                };
+                send_terminal_and_close(
+                    &svc_end,
+                    &mut out,
+                    TranscriptStreamFrame::Error(TranscriptStreamError {
+                        code: code.into(),
+                        message: msg,
+                    }),
+                    stop_rd.as_raw_fd(),
+                    &stop,
+                );
+                return;
+            }
+        };
+        let mut head_sample = Vec::new();
+        let mut tail_sample = Vec::new();
+        let mut tail_end_at = tw.origin_at;
+        refresh_head_tail(
+            &f,
+            tw.origin_at,
+            tw.parser.pos().at,
+            &mut head_sample,
+            &mut tail_sample,
+            &mut tail_end_at,
+        );
+        let mut initial_tail = VecDeque::new();
+        for line in tw.committed {
+            for ev in line.events {
+                if let serde_json::Value::Object(map) = ev.val {
+                    initial_tail.push_back(TranscriptStreamFrame::Event(map));
+                }
+            }
+        }
+        let off = tw.parser.pos().at;
+        (
+            watcher,
+            tw.parser,
+            tw.finals,
+            tw.turn,
+            tw.turn_at,
+            Time::zero(),
+            None,
+            off,
+            tw.origin_at,
+            head_sample,
+            tail_sample,
+            tail_end_at,
+            true,
+            None,
+            initial_tail,
+            tw.first_at,
+            tw.has_earlier,
         )
     } else {
-        None
-    } {
-        Some(cp) => {
-            let after = cp.after_pos_at;
-            (
-                cp.parser,
-                cp.finals,
-                cp.turn,
-                cp.turn_at,
-                cp.stop_at,
-                cp.active_pending,
-                after,
-                cp.head,
-                cp.tail,
-                after,
-                true,
-            )
+        let effective_origin = if start.from >= 0 && req_origin > 0 {
+            if req_origin > start.from {
+                send_terminal_and_close(
+                    &svc_end,
+                    &mut out,
+                    TranscriptStreamFrame::Error(TranscriptStreamError {
+                        code: "bad_request".into(),
+                        message: "transcript stream's session_token origin is past from".into(),
+                    }),
+                    stop_rd.as_raw_fd(),
+                    &stop,
+                );
+                return;
+            }
+            if let Err(e) = check_line_start_with(&f, req_origin, end, "session_token origin", None)
+            {
+                if !req_gen.is_empty() && req_origin >= end {
+                    let frame = quick_switch_frame(
+                        &svc,
+                        &store_owner,
+                        &label,
+                        &path,
+                        &backend,
+                        indexed_session.as_ref(),
+                        Some(session_gen.clone()),
+                    );
+                    send_terminal_and_close(&svc_end, &mut out, frame, stop_rd.as_raw_fd(), &stop);
+                    return;
+                }
+                send_terminal_and_close(
+                    &svc_end,
+                    &mut out,
+                    TranscriptStreamFrame::Error(TranscriptStreamError {
+                        code: "bad_request".into(),
+                        message: format!("{e:#}"),
+                    }),
+                    stop_rd.as_raw_fd(),
+                    &stop,
+                );
+                return;
+            }
+            req_origin
+        } else {
+            0
+        };
+
+        if effective_origin == 0
+            && let Err(e) = check_parseable(&f, end)
+        {
+            send_terminal_and_close(
+                &svc_end,
+                &mut out,
+                TranscriptStreamFrame::Error(TranscriptStreamError {
+                    code: "bad_request".into(),
+                    message: format!("{label}'s transcript is not parseable: {e:#}"),
+                }),
+                stop_rd.as_raw_fd(),
+                &stop,
+            );
+            return;
         }
-        None => {
-            let mut popts = transcript::file_options(reader.harness(), &tref.path);
-            popts.requests = false;
-            popts.slim_rewind = true;
-            (
-                reader.new_parser(popts),
-                Finals::new(),
-                None,
-                None,
-                Time::zero(),
-                None,
-                0i64,
-                Vec::new(),
-                Vec::new(),
-                0i64,
-                false,
+        if let Err(e) = check_line_start_with(&f, start.from, end, "from", None) {
+            // If the caller holds a matching `session_token` and the file shrank
+            // past `from`, report `session_changed` so the follower restarts cleanly.
+            if !req_gen.is_empty() && start.from >= end {
+                let frame = quick_switch_frame(
+                    &svc,
+                    &store_owner,
+                    &label,
+                    &path,
+                    &backend,
+                    indexed_session.as_ref(),
+                    Some(session_gen.clone()),
+                );
+                send_terminal_and_close(&svc_end, &mut out, frame, stop_rd.as_raw_fd(), &stop);
+                return;
+            }
+            send_terminal_and_close(
+                &svc_end,
+                &mut out,
+                TranscriptStreamFrame::Error(TranscriptStreamError {
+                    code: "bad_request".into(),
+                    message: format!("{e:#}"),
+                }),
+                stop_rd.as_raw_fd(),
+                &stop,
+            );
+            return;
+        }
+
+        // Arm the file watcher BEFORE reading so no append or `/clear` switch can
+        // slip past catch-up. Fail loudly on watcher setup errors (L2).
+        let watcher =
+            match TranscriptFileWatcher::watch_file(Path::new(&path), &f, aux_path.as_deref()) {
+                Ok(w) => w,
+                Err(e) => {
+                    send_watcher_error_and_close(
+                        &svc_end,
+                        &mut out,
+                        &label,
+                        &e,
+                        stop_rd.as_raw_fd(),
+                        &stop,
+                    );
+                    return;
+                }
+            };
+
+        let reader_prov = if start.from >= 0
+            && allow_provisional
+            && reader.harness() == discovery::HARNESS_CLAUDE
+        {
+            req_prov
+        } else {
+            None
+        };
+
+        // Only reuse an `OP_TRANSCRIPT` checkpoint when resuming on a whole-line
+        // boundary (`from_seq < 0`); mid-line `(at, seq)` resume must re-parse the
+        // line at `start.from` so its remaining events (`seq > from_seq`) emit cleanly.
+        match if start.from >= 0 && start.from_seq < 0 {
+            take_checkpoint_for_follow(
+                dev,
+                ino,
+                effective_origin,
+                start.from,
+                start.talk,
+                results,
+                &reader_prov,
+                &f,
+                end,
             )
+        } else {
+            None
+        } {
+            Some(cp) => {
+                let after = cp.after_pos_at;
+                (
+                    watcher,
+                    cp.parser,
+                    cp.finals,
+                    cp.turn,
+                    cp.turn_at,
+                    cp.stop_at,
+                    cp.active_pending,
+                    after,
+                    cp.origin_at,
+                    cp.head,
+                    cp.tail,
+                    after,
+                    true,
+                    reader_prov,
+                    VecDeque::new(),
+                    TRANSCRIPT_OFFSET_NONE,
+                    false,
+                )
+            }
+            None => {
+                let mut popts = transcript::file_options(reader.harness(), &path);
+                popts.requests = false;
+                popts.slim_rewind = true;
+                popts.start_at = effective_origin;
+                (
+                    watcher,
+                    reader.new_parser(popts),
+                    Finals::new(),
+                    None,
+                    None,
+                    Time::zero(),
+                    None,
+                    effective_origin,
+                    effective_origin,
+                    Vec::new(),
+                    Vec::new(),
+                    effective_origin,
+                    false,
+                    reader_prov,
+                    VecDeque::new(),
+                    TRANSCRIPT_OFFSET_NONE,
+                    false,
+                )
+            }
         }
     };
 
@@ -2281,30 +3310,50 @@ fn run_transcript_tailer(
             } else {
                 None
             };
-            format_session_token(&session_gen, cur.as_ref())
+            format_session_token_at(&session_gen, origin_at, cur.as_ref())
         };
+
+    let mut replaced = false;
 
     // Emit the opening `"session"` line FIRST before any `"event"` line (required
     // by `docs/EVENTS.md` and `glyph3d-rs` `AgentSession::apply_line`).
     let mut last_session_key = {
-        let (store_status, store_end_reason, store_status_at, store_model, _) =
-            store_agent_status(&svc, &agent);
-        let opening_session = build_transcript_session(
+        let (st, er, st_at, model, _) = resolve_live_status(
+            &svc,
+            pinned_session,
+            is_subagent,
+            allow_provisional,
+            replaced,
+            &store_owner,
+            &path,
+            reader.harness(),
+            aux_path.as_deref(),
+            mtime,
+            indexed_session.as_ref(),
+            &status_ended,
+            &lifecycle_removed,
+            &parent_session_ended,
+            &latest_session_ev,
+        );
+        let opening_session = build_transcript_session_with_indexed(
             &p,
-            &tref.path,
+            &path,
             reader.harness(),
             end,
             mtime,
-            &store_status,
-            &store_end_reason,
-            store_status_at,
-            &store_model,
+            &st,
+            &er,
+            st_at,
+            &model,
+            indexed_session.as_ref(),
         );
-        let tok = format_session_token(&session_gen, reader_prov.as_ref());
+        let tok = format_session_token_at(&session_gen, origin_at, reader_prov.as_ref());
         let key = session_dedup_key(&opening_session, &tok);
         out.push_frame(&TranscriptStreamFrame::Session(TranscriptStreamSession {
             session: opening_session,
             session_token: tok,
+            first_at: opening_first_at,
+            has_earlier: opening_has_earlier,
             scrubbed: true,
         }));
         key
@@ -2326,8 +3375,17 @@ fn run_transcript_tailer(
             return;
         }
 
-        let mut more_disk_work = false;
-        if need_disk_check && out.total_bytes < OUT_HIGH_WATER {
+        // Drain initial tail-window frames under `OUT_HIGH_WATER` backpressure
+        // before running live disk checks or terminal `End` emission.
+        while out.total_bytes < OUT_HIGH_WATER {
+            let Some(frame) = initial_tail.pop_front() else {
+                break;
+            };
+            out.push_frame(&frame);
+        }
+
+        let mut more_disk_work = !initial_tail.is_empty();
+        if initial_tail.is_empty() && need_disk_check && out.total_bytes < OUT_HIGH_WATER {
             need_disk_check = false;
             #[cfg(test)]
             {
@@ -2339,25 +3397,38 @@ fn run_transcript_tailer(
             }
 
             // 5a. Check for transcript switch via store.
-            if let Some(latest_ref) = svc.transcripts(&agent).last()
-                && latest_ref.path != tref.path
+            if !store_owner.is_empty()
+                && !is_subagent
+                && let Some(latest_ref) = svc.transcripts(&store_owner).last()
+                && !same_path(&latest_ref.path, &path)
             {
-                let frame =
-                    quick_switch_frame(&svc, &agent, &latest_ref.path, &latest_ref.backend, None);
-                send_terminal_and_close(&svc_end, &mut out, frame, stop_rd.as_raw_fd(), &stop);
-                return;
+                if !pinned_session {
+                    let frame = quick_switch_frame(
+                        &svc,
+                        &store_owner,
+                        &label,
+                        &latest_ref.path,
+                        &latest_ref.backend,
+                        None,
+                        None,
+                    );
+                    send_terminal_and_close(&svc_end, &mut out, frame, stop_rd.as_raw_fd(), &stop);
+                    return;
+                }
+                replaced = true;
+                allow_provisional = false;
             }
 
             // 5b. Check file existence, regular-file type (no symlinks),
             //     identity `(dev, ino)`, size, and head/tail integrity.
-            let md = match std::fs::symlink_metadata(&tref.path) {
+            let md = match std::fs::symlink_metadata(&path) {
                 Ok(m) if !m.file_type().is_file() => {
                     send_terminal_and_close(
                         &svc_end,
                         &mut out,
                         TranscriptStreamFrame::Error(TranscriptStreamError {
                             code: "refused".into(),
-                            message: format!("transcript for agent {agent} is not a regular file"),
+                            message: format!("transcript for {label} is not a regular file"),
                         }),
                         stop_rd.as_raw_fd(),
                         &stop,
@@ -2371,7 +3442,7 @@ fn run_transcript_tailer(
                         &mut out,
                         TranscriptStreamFrame::Error(TranscriptStreamError {
                             code: "not_found".into(),
-                            message: format!("agent {agent}'s transcript file was removed"),
+                            message: format!("{label}'s transcript file was removed"),
                         }),
                         stop_rd.as_raw_fd(),
                         &stop,
@@ -2385,7 +3456,7 @@ fn run_transcript_tailer(
                         TranscriptStreamFrame::Error(TranscriptStreamError {
                             code: "io".into(),
                             message: format!(
-                                "can't stat transcript for agent {agent}: {}",
+                                "can't stat transcript for {label}: {}",
                                 errno_text(&e)
                             ),
                         }),
@@ -2396,14 +3467,22 @@ fn run_transcript_tailer(
                 }
             };
             if md.dev() != dev || md.ino() != ino {
-                let frame = quick_switch_frame(&svc, &agent, &tref.path, &tref.backend, None);
+                let frame = quick_switch_frame(
+                    &svc,
+                    &store_owner,
+                    &label,
+                    &path,
+                    &backend,
+                    indexed_session.as_ref(),
+                    None,
+                );
                 send_terminal_and_close(&svc_end, &mut out, frame, stop_rd.as_raw_fd(), &stop);
                 return;
             }
             let mut cur_len = md.len() as i64;
             mtime = file_mtime(&md);
             if need_rearm_watch {
-                match TranscriptFileWatcher::watch_file(Path::new(&tref.path), &f, &list_path_buf) {
+                match TranscriptFileWatcher::watch_file(Path::new(&path), &f, aux_path.as_deref()) {
                     Ok(w) => {
                         let still_needs_upgrade = w.needs_upgrade();
                         watcher = w;
@@ -2416,7 +3495,7 @@ fn run_transcript_tailer(
                         send_watcher_error_and_close(
                             &svc_end,
                             &mut out,
-                            &agent,
+                            &label,
                             &e,
                             stop_rd.as_raw_fd(),
                             &stop,
@@ -2427,18 +3506,32 @@ fn run_transcript_tailer(
                 // Re-check store transcript list and file size after arming the
                 // replacement watch so no switch or write between `5a`/`5b` and
                 // re-arm can slip past.
-                if let Some(latest_ref) = svc.transcripts(&agent).last()
-                    && latest_ref.path != tref.path
+                if !store_owner.is_empty()
+                    && !is_subagent
+                    && let Some(latest_ref) = svc.transcripts(&store_owner).last()
+                    && !same_path(&latest_ref.path, &path)
                 {
-                    let frame = quick_switch_frame(
-                        &svc,
-                        &agent,
-                        &latest_ref.path,
-                        &latest_ref.backend,
-                        None,
-                    );
-                    send_terminal_and_close(&svc_end, &mut out, frame, stop_rd.as_raw_fd(), &stop);
-                    return;
+                    if !pinned_session {
+                        let frame = quick_switch_frame(
+                            &svc,
+                            &store_owner,
+                            &label,
+                            &latest_ref.path,
+                            &latest_ref.backend,
+                            None,
+                            None,
+                        );
+                        send_terminal_and_close(
+                            &svc_end,
+                            &mut out,
+                            frame,
+                            stop_rd.as_raw_fd(),
+                            &stop,
+                        );
+                        return;
+                    }
+                    replaced = true;
+                    allow_provisional = false;
                 }
                 if let Ok(md2) = f.metadata() {
                     cur_len = md2.len() as i64;
@@ -2450,12 +3543,16 @@ fn run_transcript_tailer(
                 }
             }
             let read_to = p.pos().at + scanner.buffered_bytes() as i64;
-            if cur_len < read_to || head_tail_mutated(&f, &head_sample, &tail_sample, tail_end_at) {
+            if cur_len < read_to
+                || head_tail_mutated(&f, origin_at, &head_sample, &tail_sample, tail_end_at)
+            {
                 let frame = quick_switch_frame(
                     &svc,
-                    &agent,
-                    &tref.path,
-                    &tref.backend,
+                    &store_owner,
+                    &label,
+                    &path,
+                    &backend,
+                    indexed_session.as_ref(),
                     Some(session_gen.clone()),
                 );
                 send_terminal_and_close(&svc_end, &mut out, frame, stop_rd.as_raw_fd(), &stop);
@@ -2476,7 +3573,7 @@ fn run_transcript_tailer(
                         TranscriptStreamFrame::Error(TranscriptStreamError {
                             code: "io".into(),
                             message: format!(
-                                "can't read transcript for agent {agent}: {}",
+                                "can't read transcript for {label}: {}",
                                 errno_text(&e)
                             ),
                         }),
@@ -2493,17 +3590,23 @@ fn run_transcript_tailer(
                 let mut slice = &read_buf[..n];
                 while let Some(step) = scanner.next_step(&mut slice) {
                     match step {
-                        ScannedLine::Oversized(line_len) => {
-                            let pos = p.skip_raw_line(line_len);
+                        ScannedLine::Oversized { total_bytes, .. } => {
+                            let pos = p.skip_raw_line(total_bytes);
                             refresh_head_tail(
                                 &f,
+                                origin_at,
                                 p.pos().at,
                                 &mut head_sample,
                                 &mut tail_sample,
                                 &mut tail_end_at,
                             );
                             if !should_skip_event(start.from, start.from_seq, pos.at, pos.seq) {
-                                let map = omitted_raw_line_marker(pos, line_len, turn.as_ref());
+                                let map = omitted_raw_line_marker(
+                                    pos,
+                                    total_bytes,
+                                    turn.as_ref(),
+                                    p.is_mid_file(),
+                                );
                                 out.push_frame(&TranscriptStreamFrame::Event(map));
                             }
                         }
@@ -2521,6 +3624,7 @@ fn run_transcript_tailer(
                             let events = p.feed(&raw_line);
                             refresh_head_tail(
                                 &f,
+                                origin_at,
                                 p.pos().at,
                                 &mut head_sample,
                                 &mut tail_sample,
@@ -2567,12 +3671,15 @@ fn run_transcript_tailer(
 
                 // Check Claude Stop-hook provisional reply (emits event FIRST,
                 // then updated session with new HMAC `session_token` IMMEDIATELY AFTER).
-                if reader.harness() == discovery::HARNESS_CLAUDE
+                if allow_provisional
+                    && !store_owner.is_empty()
+                    && !replaced
+                    && reader.harness() == discovery::HARNESS_CLAUDE
                     && let Some((prov, raw_text, prompt_id, updated_at)) =
                         provisional_event_for_store(
                             svc.storage(),
-                            &agent,
-                            &tref.path,
+                            &store_owner,
+                            &path,
                             &mut finals,
                             &p,
                             turn.as_ref(),
@@ -2602,33 +3709,35 @@ fn run_transcript_tailer(
 
                 // Emit updated `"session"` frame whenever session metadata or
                 // `session_token` changed.
-                let (store_status, store_end_reason, store_status_at, store_model, store_ended) =
-                    store_agent_status(&svc, &agent);
-                let is_ended = store_ended
-                    || status_ended.load(Ordering::SeqCst)
-                    || lifecycle_removed.load(Ordering::SeqCst);
-                let eff_status = if is_ended {
-                    discovery::STATUS_ENDED.to_string()
-                } else {
-                    store_status
-                };
-                let eff_end_reason = if lifecycle_removed.load(Ordering::SeqCst) {
-                    "removed".to_string()
-                } else if is_ended && store_end_reason.is_empty() {
-                    "ended".to_string()
-                } else {
-                    store_end_reason
-                };
-                let cur_session = build_transcript_session(
+                let (eff_status, eff_end_reason, eff_status_at, eff_model, is_ended) =
+                    resolve_live_status(
+                        &svc,
+                        pinned_session,
+                        is_subagent,
+                        allow_provisional,
+                        replaced,
+                        &store_owner,
+                        &path,
+                        reader.harness(),
+                        aux_path.as_deref(),
+                        mtime,
+                        indexed_session.as_ref(),
+                        &status_ended,
+                        &lifecycle_removed,
+                        &parent_session_ended,
+                        &latest_session_ev,
+                    );
+                let cur_session = build_transcript_session_with_indexed(
                     &p,
-                    &tref.path,
+                    &path,
                     reader.harness(),
                     cur_len,
                     mtime,
                     &eff_status,
                     &eff_end_reason,
-                    store_status_at,
-                    &store_model,
+                    eff_status_at,
+                    &eff_model,
+                    indexed_session.as_ref(),
                 );
                 let tok = current_token(&active_pending, stop_at);
                 let key = session_dedup_key(&cur_session, &tok);
@@ -2637,15 +3746,18 @@ fn run_transcript_tailer(
                     out.push_frame(&TranscriptStreamFrame::Session(TranscriptStreamSession {
                         session: cur_session,
                         session_token: tok,
+                        first_at: TRANSCRIPT_OFFSET_NONE,
+                        has_earlier: false,
                         scrubbed: true,
                     }));
                 }
 
-                // If the agent ended or was removed, double-check file length
-                // once so a concurrent final write is never clipped, then emit
-                // explicit `{"type":"end"}` and flush cleanly to EOF (`FIN`).
+                // If the session/agent ended, was removed, or was replaced,
+                // double-check file length once so a concurrent final write is
+                // never clipped, then emit explicit `{"type":"end"}` and flush
+                // cleanly to EOF (`FIN`).
                 if is_ended {
-                    let grew = std::fs::symlink_metadata(&tref.path).is_ok_and(|m| {
+                    let grew = std::fs::symlink_metadata(&path).is_ok_and(|m| {
                         m.file_type().is_file()
                             && m.dev() == dev
                             && m.ino() == ino

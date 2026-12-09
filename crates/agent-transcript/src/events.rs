@@ -646,6 +646,12 @@ pub struct Options {
     /// bounding per-request and cached parser memory for callers (such as
     /// `OP_TRANSCRIPT`) that emit slim abandon-only updates.
     pub slim_rewind: bool,
+    /// Optional non-zero starting byte offset for bounded mid-file tail reads.
+    /// When `> 0`, `Parser::pos().at` starts at `start_at`, `pos.seq` counts
+    /// monotonically from `0` relative to `start_at`, and UUID-less fallback
+    /// event IDs anchor on byte offset (`B{at}#...`) instead of line index so
+    /// backward pages never collide.
+    pub start_at: i64,
 }
 
 impl fmt::Debug for Options {
@@ -656,6 +662,7 @@ impl fmt::Debug for Options {
             .field("session", &self.session)
             .field("turn", &self.turn)
             .field("slim_rewind", &self.slim_rewind)
+            .field("start_at", &self.start_at)
             .finish()
     }
 }
@@ -766,6 +773,7 @@ pub struct Parser {
     harness: &'static str,
     lines_reader: Box<dyn LineReader>,
     pos: Pos,
+    start_at: i64,
     /// Counts the non-blank lines read; `skipped`, those that weren't records
     /// of the format.
     pub lines: usize,
@@ -777,11 +785,20 @@ pub struct Parser {
     scanned: usize,
 }
 
-pub(crate) fn new_parser(harness: &'static str, lines: Box<dyn LineReader>) -> Parser {
+pub(crate) fn new_parser(
+    harness: &'static str,
+    lines: Box<dyn LineReader>,
+    start_at: i64,
+) -> Parser {
+    let start_at = start_at.max(0);
     Parser {
         harness,
         lines_reader: lines,
-        pos: Pos::default(),
+        pos: Pos {
+            at: start_at,
+            ..Pos::default()
+        },
+        start_at,
         lines: 0,
         skipped: 0,
         scanned: 0,
@@ -908,6 +925,17 @@ impl Parser {
     /// read.
     pub fn pos(&self) -> Pos {
         self.pos
+    }
+
+    /// Byte offset where this parser started (`0` for whole-file parses, `> 0`
+    /// for bounded mid-file tail parses).
+    pub fn start_at(&self) -> i64 {
+        self.start_at
+    }
+
+    /// Whether this parser started at a non-zero mid-file byte offset.
+    pub fn is_mid_file(&self) -> bool {
+        self.start_at > 0
     }
 
     /// Returns what the lines read so far say about the session.

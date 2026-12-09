@@ -18,16 +18,17 @@ use crate::contract::{
     CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse, DeliverResponse,
     FRICTION_ACTIONS, FRICTION_GET, FRICTION_LIST, FRICTION_LIST_STATUSES, FRICTION_RESOLVE,
     FleetHost, FleetRequest, FrictionRequest, FrictionResponse, KeysRequest, KeysResponse,
-    ListRequest, ListResponse, LogsRequest, LogsResponse, MAX_TRANSCRIPT_REPLY, OP_CAPTURE,
-    OP_CLEANUP, OP_FLEET, OP_FRICTION, OP_INDEX, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_PRACTICE,
-    OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE, OP_ROSTER, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE,
-    OP_STATUS, OP_STREAM, OP_TASKS, OP_TEMPLATE, OP_TRANSCRIPT, PracticeReply, PracticeRequest,
-    RESPONSE_DELIVER, RPCResponse, RespondRequest, RestartRequest, RestartResponse, ResumeRequest,
-    ResumeResponse, ReviveRequest, ReviveResponse, STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST,
-    STAGE_STAGE, SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageRequest,
-    StageResponse, StateRequest, StateResponse, StatusRequest, StatusResponse, TEMPLATE_ACTIONS,
-    TEMPLATE_LIST, TaskReply, TaskRequest, TemplateRequest, TemplateResponse, TranscriptRequest,
-    TranscriptResponse, parse_agent_ref, validate_agent, validate_host,
+    ListRequest, ListResponse, LogsRequest, LogsResponse, MAX_TRANSCRIPT_REPLY,
+    MAX_TRANSCRIPT_SESSION_TOKEN, OP_CAPTURE, OP_CLEANUP, OP_FLEET, OP_FRICTION, OP_INDEX, OP_KEYS,
+    OP_LIST, OP_LOGS, OP_MANAGE, OP_PRACTICE, OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE,
+    OP_ROSTER, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_STREAM, OP_TASKS, OP_TEMPLATE,
+    OP_TRANSCRIPT, PracticeReply, PracticeRequest, RESPONSE_DELIVER, RPCResponse, RespondRequest,
+    RestartRequest, RestartResponse, ResumeRequest, ResumeResponse, ReviveRequest, ReviveResponse,
+    STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, SendRequest, SendResponse, SpawnRequest,
+    SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest,
+    StatusResponse, TEMPLATE_ACTIONS, TEMPLATE_LIST, TaskReply, TaskRequest, TemplateRequest,
+    TemplateResponse, TranscriptRequest, TranscriptResponse, parse_agent_ref, validate_agent,
+    validate_host, validate_transcript_session_id,
 };
 use crate::runtime::{CancelFn, Context};
 
@@ -494,12 +495,29 @@ fn run_transcript(
     data: &[u8],
 ) -> anyhow::Result<Option<Box<RawValue>>> {
     let mut req: TranscriptRequest = decode(OP_TRANSCRIPT, data)?;
-    validate_agent(&req.agent)?;
+    if req.agent.is_empty() && req.session_id.is_empty() {
+        anyhow::bail!("transcript request must name an agent or session_id");
+    }
+    if !req.agent.is_empty() {
+        validate_agent(&req.agent)?;
+    }
+    if !req.session_id.is_empty() {
+        validate_transcript_session_id(&req.session_id)?;
+    }
     if req.from < -1 {
         anyhow::bail!(
             "transcript request's from ({}) must be -1 or more",
             req.from
         );
+    }
+    if req.from_seq < -1 {
+        anyhow::bail!(
+            "transcript request's from_seq ({}) must be -1 or more",
+            req.from_seq
+        );
+    }
+    if req.from < 0 && req.from_seq >= 0 {
+        anyhow::bail!("transcript request's from_seq requires a non-negative from offset");
     }
     if req.until < -1 {
         anyhow::bail!(
@@ -507,7 +525,10 @@ fn run_transcript(
             req.until
         );
     }
-    if req.until >= 0 && req.until <= req.from {
+    if req.tail && (req.from >= 0 || req.from_seq >= 0) {
+        anyhow::bail!("transcript request cannot set both tail and from");
+    }
+    if !req.tail && req.until >= 0 && req.until <= req.from {
         anyhow::bail!(
             "transcript request's until ({}) must be greater than from ({})",
             req.until,
@@ -525,7 +546,9 @@ fn run_transcript(
             quote(&req.results)
         );
     }
-    if req.session_token.len() > 128 || !req.session_token.bytes().all(|b| b.is_ascii_graphic()) {
+    if req.session_token.len() > MAX_TRANSCRIPT_SESSION_TOKEN
+        || !req.session_token.bytes().all(|b| b.is_ascii_graphic())
+    {
         anyhow::bail!("transcript request's session_token is invalid");
     }
     req.max_bytes = if req.max_bytes == 0 {
@@ -1686,18 +1709,25 @@ mod tests {
             );
         }
 
-        // Invalid offsets, results modes, and session tokens are rejected.
+        // Invalid offsets, results modes, session IDs, and session tokens are rejected.
         let long_tok = format!(
             r#"{{"agent":"worker","session_token":"{}"}}"#,
-            "a".repeat(129)
+            "a".repeat(MAX_TRANSCRIPT_SESSION_TOKEN + 1)
         );
         for bad in [
-            br#"{"agent":"worker","from":-2}"#.as_slice(),
+            br#"{}"#.as_slice(),
+            br#"{"agent":"worker","from":-2}"#,
+            br#"{"agent":"worker","from_seq":-2}"#,
+            br#"{"agent":"worker","from":-1,"from_seq":0}"#,
             br#"{"agent":"worker","until":-2}"#,
+            br#"{"agent":"worker","tail":true,"from":0}"#,
+            br#"{"agent":"worker","tail":true,"from_seq":0}"#,
             br#"{"agent":"worker","from":100,"until":100}"#,
             br#"{"agent":"worker","from":100,"until":50}"#,
             br#"{"agent":"worker","results":"bogus"}"#,
             br#"{"agent":"worker","requests":true}"#,
+            br#"{"session_id":"../etc/passwd"}"#,
+            br#"{"session_id":"foo.jsonl"}"#,
             br#"{"agent":"worker","session_token":"has space"}"#,
             br#"{"agent":"worker","session_token":"bad\ntok"}"#,
             long_tok.as_bytes(),
@@ -1708,6 +1738,19 @@ mod tests {
                 String::from_utf8_lossy(bad)
             );
         }
+
+        // Session-only tail request is accepted cleanly.
+        run_transcript(
+            &ctx,
+            &h,
+            br#"{"session_id":"claude:sess-1","tail":true,"until":4096}"#,
+        )
+        .unwrap();
+        let got_sess = h.0.lock().unwrap().take().unwrap();
+        assert!(got_sess.agent.is_empty());
+        assert_eq!(got_sess.session_id, "claude:sess-1");
+        assert!(got_sess.tail);
+        assert_eq!(got_sess.until, 4096);
 
         // Omitted from/until default to -1; max_bytes 0 and > MAX_TRANSCRIPT_REPLY clamp.
         run_transcript(&ctx, &h, br#"{"agent":"worker"}"#).unwrap();

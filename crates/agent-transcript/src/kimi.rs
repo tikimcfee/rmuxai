@@ -33,17 +33,19 @@ impl Reader for Kimi {
         } else {
             String::new()
         };
+        let start_at = opts.start_at;
         let k = KimiLines {
             sess: opts.session,
             agent,
             turn: opts.turn,
             turns: 0,
+            mid_file: start_at > 0,
             tools: HashMap::new(),
             seen_tool_ids: HashSet::new(),
             calls: HashMap::new(),
             early: HashMap::new(),
         };
-        new_parser("kimi", Box::new(k))
+        new_parser("kimi", Box::new(k), start_at)
     }
 }
 
@@ -114,6 +116,7 @@ struct KimiLines {
     agent: String,
     turn: Option<TurnRef>,
     turns: usize,
+    mid_file: bool,
     tools: HashMap<String, Event>,
     /// Tool event IDs emitted so far, kept without payloads so duplicate
     /// `call_id`s still disambiguate after settled calls are pruned from `tools`.
@@ -210,7 +213,11 @@ impl LineReader for KimiLines {
 impl KimiLines {
     fn make_event(&self, id: &str, kind: &str, at: i64, n: usize, ts: &str) -> Event {
         let id = if id.is_empty() {
-            format!("L{n}#0")
+            if self.mid_file {
+                format!("B{at}#0")
+            } else {
+                format!("L{n}#0")
+            }
         } else {
             id.to_string()
         };
@@ -255,7 +262,11 @@ impl KimiLines {
                 self.sess.set_cwd(&ev.cwd, at);
                 let mut id = ev.call_id.clone();
                 if !id.is_empty() && self.seen_tool_ids.contains(&id) {
-                    id = format!("{id}@L{n}");
+                    id = if self.mid_file {
+                        format!("{id}@B{at}")
+                    } else {
+                        format!("{id}@L{n}")
+                    };
                 }
                 let mut e = self.make_event(&id, KIND_TOOL, at, n, ts);
                 let input_bytes = ev.args.as_ref().map_or(&[][..], RawJson::as_bytes);

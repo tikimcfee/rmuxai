@@ -1706,8 +1706,11 @@ fn test_rpc_transcript_round_trip_sanitization_and_narrowed_ops() {
             &w,
             TranscriptRequest {
                 agent: "ignored".into(),
+                session_id: String::new(),
                 from: -1,
+                from_seq: -1,
                 until: -1,
+                tail: false,
                 max_bytes: 0,
                 talk: true,
                 results: "none".into(),
@@ -1720,8 +1723,11 @@ fn test_rpc_transcript_round_trip_sanitization_and_narrowed_ops() {
         fake.last(),
         Some(RecordedReq::Transcript(TranscriptRequest {
             agent: "worker".into(),
+            session_id: String::new(),
             from: -1,
+            from_seq: -1,
             until: -1,
+            tail: false,
             max_bytes: MAX_TRANSCRIPT_REPLY,
             talk: true,
             results: "none".into(),
@@ -1764,6 +1770,70 @@ fn test_rpc_transcript_round_trip_sanitization_and_narrowed_ops() {
         )
         .unwrap_err();
     assert!(format!("{err:#}").contains("greater than from"), "{err:#}");
+
+    // `tail` + `from` rejected before handler runs.
+    let err = client
+        .transcript(
+            &ctx,
+            &w,
+            TranscriptRequest {
+                tail: true,
+                from: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("tail"), "{err:#}");
+
+    // `from_seq` without non-negative `from` rejected before handler runs.
+    let err = client
+        .transcript(
+            &ctx,
+            &w,
+            TranscriptRequest {
+                from: -1,
+                from_seq: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("from_seq"), "{err:#}");
+
+    // Bad `session_id` (path traversal) rejected before handler runs.
+    let err = client
+        .transcript_on_host(
+            &ctx,
+            &w.host,
+            TranscriptRequest {
+                session_id: "../etc/passwd".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("session_id"), "{err:#}");
+
+    // Session-only request via `transcript_on_host` delivers empty agent + session_id.
+    let _ = client
+        .transcript_on_host(
+            &ctx,
+            &w.host,
+            TranscriptRequest {
+                session_id: "claude:sess-42".into(),
+                tail: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        fake.last(),
+        Some(RecordedReq::Transcript(TranscriptRequest {
+            agent: String::new(),
+            session_id: "claude:sess-42".into(),
+            tail: true,
+            max_bytes: MAX_TRANSCRIPT_REPLY,
+            ..Default::default()
+        }))
+    );
 
     // Narrowed server omitting OP_TRANSCRIPT answers NoRespondersError.
     let without: Vec<&str> = DEFAULT_REMOTE_OPS

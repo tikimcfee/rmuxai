@@ -1621,3 +1621,81 @@ fn test_parser_memory_bounded_slim_rewind_and_settled_tools() {
         kimi_events.iter().map(|e| &e.id).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn test_parser_start_at_mid_file_offsets_and_ids() {
+    // 1. Claude: start_at > 0 preserves real byte offsets and switches UUID-less
+    //    records from L{line}#{i} to B{at}#{i} while keeping UUID'd ids unchanged.
+    let claude_l1 = r#"{"type":"user","timestamp":"2026-08-01T10:00:00Z","message":{"role":"user","content":"no uuid prompt"}}"#;
+    let claude_l2 = r#"{"type":"assistant","uuid":"a-uuid","timestamp":"2026-08-01T10:00:01Z","message":{"role":"assistant","content":[{"type":"text","text":"has uuid"}]}}"#;
+    let claude_data = format!("{claude_l1}\n{claude_l2}\n");
+    let start_at = 4096i64;
+    let mut p_mid = Claude.new_parser(Options {
+        start_at,
+        ..Options::default()
+    });
+    assert!(p_mid.is_mid_file());
+    assert_eq!(p_mid.start_at(), start_at);
+    assert_eq!(p_mid.pos().at, start_at);
+    let mid_ev = p_mid.feed(claude_data.as_bytes());
+    assert_eq!(mid_ev.len(), 2);
+    assert_eq!(mid_ev[0].at, start_at);
+    assert_eq!(mid_ev[0].id, format!("B{start_at}#0"));
+    assert_eq!(mid_ev[1].at, start_at + (claude_l1.len() + 1) as i64);
+    assert_eq!(mid_ev[1].id, "a-uuid#0");
+    assert_eq!(p_mid.pos().at, start_at + claude_data.len() as i64);
+
+    // Byte-0 parser preserves historical L{line}#{i} ids.
+    let mut p_zero = Claude.new_parser(Options::default());
+    assert!(!p_zero.is_mid_file());
+    let zero_ev = p_zero.feed(claude_data.as_bytes());
+    assert_eq!(zero_ev[0].id, "L0#0");
+
+    // 2. Kimi: start_at > 0 switches line-based ids to B{at}#0 and {id}@B{at}
+    //    so two backward tail windows never collide on L0#0 / c1@L1.
+    let kimi_l1 = serde_json::json!({
+        "type": "turn.prompt", "time": 1700000000000.0,
+        "input": "hi",
+    })
+    .to_string();
+    let kimi_l2 = serde_json::json!({
+        "type": "context.append_loop_event", "time": 1700000001000.0,
+        "event": {"type": "tool.call", "toolCallId": "c1", "name": "Shell", "args": {"command": "echo 1"}},
+    })
+    .to_string();
+    let kimi_l3 = serde_json::json!({
+        "type": "context.append_loop_event", "time": 1700000002000.0,
+        "event": {"type": "tool.call", "toolCallId": "c1", "name": "Shell", "args": {"command": "echo 2"}},
+    })
+    .to_string();
+    let kimi_data = format!("{kimi_l1}\n{kimi_l2}\n{kimi_l3}\n");
+    let kimi_start = 8192i64;
+    let mut pk = Kimi.new_parser(Options {
+        start_at: kimi_start,
+        ..Options::default()
+    });
+    let ke = pk.feed(kimi_data.as_bytes());
+    assert_eq!(ke[0].at, kimi_start);
+    assert_eq!(ke[0].id, format!("B{kimi_start}#0"));
+    let l3_at = kimi_start + (kimi_l1.len() + 1 + kimi_l2.len() + 1) as i64;
+    assert!(
+        ke.iter().any(|e| e.id == format!("c1@B{l3_at}")),
+        "expected byte-offset disambiguated kimi id c1@B{l3_at}, got: {:?}",
+        ke.iter().map(|e| &e.id).collect::<Vec<_>>()
+    );
+
+    // 3. Agy: start_at > 0 initializes byte offset accurately.
+    let agy_line = serde_json::json!({
+        "step_index": 7, "type": "USER_INPUT", "content": "check tail",
+    })
+    .to_string()
+        + "\n";
+    let mut pa = Agy.new_parser(Options {
+        start_at: 2048,
+        ..Options::default()
+    });
+    let ae = pa.feed(agy_line.as_bytes());
+    assert_eq!(ae.len(), 1);
+    assert_eq!(ae[0].at, 2048);
+    assert_eq!(pa.pos().at, 2048 + agy_line.len() as i64);
+}

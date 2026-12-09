@@ -32,6 +32,7 @@ impl Reader for Claude {
 
     fn new_parser(&self, opts: Options) -> Parser {
         let requests = opts.requests;
+        let start_at = opts.start_at;
         let c = ClaudeLines {
             opts,
             sess: Session::default(),
@@ -48,7 +49,7 @@ impl Reader for Claude {
             latest: HashMap::new(),
             abandoned: HashMap::new(),
         };
-        new_parser("claude", Box::new(c))
+        new_parser("claude", Box::new(c), start_at)
     }
 }
 
@@ -490,6 +491,14 @@ static CLAUDE_DELIVERED: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 impl ClaudeLine<'_> {
+    fn block_id(&self, i: usize) -> String {
+        if self.r.uuid.is_empty() && self.c.opts.start_at > 0 {
+            format!("B{}#{i}", self.at)
+        } else {
+            self.r.block_id(self.n, i)
+        }
+    }
+
     fn event(&self, id: String, kind: &str) -> Event {
         Event {
             id,
@@ -547,7 +556,7 @@ impl ClaudeLine<'_> {
 
     fn user_content(&mut self, content: ClaudeContent) -> bool {
         let r = self.r;
-        let id = r.block_id(self.n, content.block);
+        let id = self.block_id(content.block);
         let text = content.text.trim().to_string();
         if text.is_empty() && content.images.is_empty() {
             return false;
@@ -820,7 +829,7 @@ impl ClaudeLine<'_> {
         // More from the model: the last reply didn't close its turn.
         self.c.closing = None;
         if r.is_api_error_message {
-            let mut e = self.event(r.block_id(self.n, 0), KIND_SYSTEM);
+            let mut e = self.event(self.block_id(0), KIND_SYSTEM);
             let data = object_fields(self.raw, |key| key == "error" || key == "apiErrorStatus");
             e.system = Some(SystemEvent {
                 subtype: "api_error".to_string(),
@@ -842,7 +851,7 @@ impl ClaudeLine<'_> {
         for (i, b) in blocks.iter().enumerate() {
             match b.r#type.as_str() {
                 "thinking" | "redacted_thinking" => {
-                    let mut e = self.event(r.block_id(self.n, i), KIND_THINK);
+                    let mut e = self.event(self.block_id(i), KIND_THINK);
                     let redacted = b.thinking.is_empty();
                     e.think = Some(ThinkEvent {
                         text: b.thinking.clone(),
@@ -854,7 +863,7 @@ impl ClaudeLine<'_> {
                     if b.text.trim().is_empty() {
                         continue;
                     }
-                    let mut e = self.event(r.block_id(self.n, i), KIND_SAY);
+                    let mut e = self.event(self.block_id(i), KIND_SAY);
                     let stop = msg.stop_reason.as_str();
                     let is_final =
                         last_text == Some(i) && (stop == "end_turn" || stop == "stop_sequence");
@@ -873,7 +882,7 @@ impl ClaudeLine<'_> {
                     self.add(e);
                 }
                 "fallback" => {
-                    let mut e = self.event(r.block_id(self.n, i), KIND_SYSTEM);
+                    let mut e = self.event(self.block_id(i), KIND_SYSTEM);
                     e.system = Some(SystemEvent {
                         subtype: "model_fallback".to_string(),
                         text: String::new(),
@@ -907,7 +916,7 @@ impl ClaudeLine<'_> {
 
     fn attachment(&mut self) {
         let a = self.r.attachment.as_ref().unwrap();
-        let id = self.r.block_id(self.n, 0);
+        let id = self.block_id(0);
         let mut p = PromptEvent::default();
         match a.r#type.as_str() {
             "queued_command" => {
@@ -960,7 +969,7 @@ impl ClaudeLine<'_> {
     }
 
     fn system(&mut self) {
-        let mut e = self.event(self.r.block_id(self.n, 0), KIND_SYSTEM);
+        let mut e = self.event(self.block_id(0), KIND_SYSTEM);
         let text = self
             .r
             .content

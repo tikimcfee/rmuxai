@@ -72,6 +72,7 @@ impl Reader for Agy {
         };
         let mut sess = opts.session;
         sess.path.clear();
+        let start_at = opts.start_at;
         let a = AgyLines {
             sess,
             agent,
@@ -86,7 +87,7 @@ impl Reader for Agy {
             calls: Vec::new(),
             running: Vec::new(),
         };
-        new_parser("agy", Box::new(a))
+        new_parser("agy", Box::new(a), start_at)
     }
 }
 

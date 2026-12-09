@@ -15,9 +15,10 @@ use std::time::{Duration, Instant};
 
 use agent_bus::{
     AGENT_CHANGE_REMOVED, AgentChangeEvent, AgentRef, Context, DaemonConfig, MAX_STREAMS_PER_HOST,
-    OP_TRANSCRIPT, ServiceResolver, StatusEvent, StreamErrorCode, TranscriptRequest,
+    OP_TRANSCRIPT, ServiceResolver, SessionEvent, StatusEvent, StreamErrorCode, TranscriptRequest,
     TranscriptStreamFrame, TranscriptStreamStart, connect_local, init_identity, installed_busd,
-    publish_agent_change, publish_status, serve_rpc, subject_alive, subject_serves, trust_peer,
+    publish_agent_change, publish_session, publish_status, serve_rpc, subject_alive,
+    subject_serves, trust_peer,
 };
 use agent_service::{AgentService, STATE_KEY_RESULT, STATE_KEY_STATUS, STATE_KEY_TRANSCRIPT};
 use agent_store::{Agent, CommandFilter, StateEntry, Store, Time as StoreTime};
@@ -30,9 +31,11 @@ use super::super::bus_stream::{
 };
 use super::super::remote_ops::bus_handler_with;
 use super::super::root::Ctx;
+use super::super::sessions::set_claude_sessions;
 use super::super::transcript::{
     Args as TranscriptArgs, Intervals, MAX_RPC_TOOL_BYTES, Results, Shape, StreamOptions,
-    run_remote_transcript_follow_on_sock, run_transcript, serve_transcript_with_line_cap,
+    format_session_token_at, parse_session_token_full, run_remote_transcript_follow_on_sock,
+    run_transcript, serve_transcript, serve_transcript_with_line_cap,
 };
 use super::{TailerTestHooks, TranscriptFileWatcher};
 
@@ -3422,10 +3425,11 @@ fn protocol_errors_unknown_fields_in_dont_follow_and_case_normalization() {
     symlink(&tx_path, &link_path).unwrap();
     let open_target = fs::File::open(&tx_path).unwrap();
     let list_path = PathBuf::from(svc.config().transcripts_path("MixedCase"));
-    let watch_err = match TranscriptFileWatcher::watch_file(&link_path, &open_target, &list_path) {
-        Ok(_) => panic!("watch_file must refuse symlink path via IN_DONT_FOLLOW / O_NOFOLLOW"),
-        Err(e) => e,
-    };
+    let watch_err =
+        match TranscriptFileWatcher::watch_file(&link_path, &open_target, Some(&list_path)) {
+            Ok(_) => panic!("watch_file must refuse symlink path via IN_DONT_FOLLOW / O_NOFOLLOW"),
+            Err(e) => e,
+        };
     assert_eq!(
         watch_err.raw_os_error(),
         Some(libc::ELOOP),
@@ -3830,4 +3834,1126 @@ fn missing_parent_dir_upgrades_watch_in_phase1_and_phase2() {
             "upgraded Phase 2 list_dir watch must emit SessionChanged on new transcript: {rest:?}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// 16. t206: `stream.sock` tail opening, warm OP_TRANSCRIPT handoff, mid-line
+//     `@<origin_hex>` reconnect across HMAC rotation, and unwritten tail wait
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tail_stream_bounded_open_warm_handoff_unwritten_wait_and_midline_origin_reconnect() {
+    crate::require_termd!();
+    let _termd_guard = agent_termd::testing::setup();
+    let dir = short_tempdir();
+    let (cfg, store, termd, svc) = make_svc(dir.path(), "hub");
+    create_live_agent(&store, &termd, "worker", "claude");
+    create_live_agent(&store, &termd, "pending", "claude");
+
+    // Build a >512 KiB transcript with a secret in the tail and a 3-event tail line.
+    let tx_path = dir.path().join("tail-stream.jsonl");
+    let pad = "t".repeat(1800);
+    let mut initial_lines = Vec::new();
+    for i in 0..320usize {
+        initial_lines.push(claude_assistant_line(
+            &format!("pre-{i}"),
+            "",
+            &format!("pre-{i} {pad}"),
+            "2026-08-01T12:00:00Z",
+        ));
+    }
+    let secret = make_fake_gh_token("TailStreamSecret0123456789abcdef012345");
+    initial_lines.push(claude_assistant_line(
+        "tail-secret",
+        "",
+        &format!("tail with {secret}"),
+        "2026-08-01T12:01:00Z",
+    ));
+    append_lines(&tx_path, &initial_lines);
+    register_transcript(&svc, "worker", "claude", &tx_path);
+
+    let (ctx, _) = make_ctx(cfg.clone(), Some(Arc::clone(&store)));
+    ctx.set_termd(Arc::clone(&termd) as Arc<dyn agent_termd::Ops>);
+    ctx.set_service(Arc::clone(&svc));
+    let resolver = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc))
+        .with_serve_remote_transcript(true);
+
+    // Part A: `OP_TRANSCRIPT { tail: true }` -> warm checkpoint handoff to `stream.sock`.
+    {
+        let page = serve_transcript(
+            &ctx,
+            &Context::background(),
+            TranscriptRequest {
+                agent: "worker".into(),
+                tail: true,
+                max_bytes: 32 << 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(page.has_earlier && page.first_at > 0);
+        assert!(page.session_token.contains('@'), "{}", page.session_token);
+
+        let res = resolver.connect("leaf", "transcript/worker").unwrap();
+        let mut s = res.stream;
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(&start_line_bytes(&TranscriptStreamStart {
+            from: page.next_from,
+            session_token: page.session_token.clone(),
+            ..Default::default()
+        }))
+        .unwrap();
+        let mut r = BufReader::new(s);
+        let first_frame = read_frame(&mut r).expect("opening session");
+        let TranscriptStreamFrame::Session(sess) = first_frame else {
+            panic!("expected opening Session frame, got {first_frame:?}");
+        };
+        assert!(
+            sess.session_token.contains('@'),
+            "handoff session token must keep @origin: {}",
+            sess.session_token
+        );
+
+        // Append a new line live -> MUST arrive without re-emitting any prior tail line!
+        append_lines(
+            &tx_path,
+            &[claude_assistant_line(
+                "after-handoff",
+                "",
+                "live after warm handoff",
+                "2026-08-01T12:02:00Z",
+            )],
+        );
+        let ev = loop {
+            match read_frame(&mut r).expect("live event after handoff") {
+                TranscriptStreamFrame::Event(m) => break m,
+                TranscriptStreamFrame::Session(_) => continue,
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        };
+        assert_eq!(ev["say"]["text"], "live after warm handoff");
+        drop(r);
+        res.on_close.unwrap()("peer_closed", Duration::from_millis(1));
+    }
+
+    // Part B: Direct `stream.sock { tail: true, max_bytes: 16384 }`, scrubbing,
+    // live multi-event append, mid-line drop, and exact `(from, from_seq)` reconnect
+    // with `@<origin_hex>` + invalidated HMAC (simulating bus restart!).
+    {
+        let res = resolver.connect("leaf", "transcript/worker").unwrap();
+        let mut s = res.stream;
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(&start_line_bytes(&TranscriptStreamStart {
+            tail: true,
+            max_bytes: 16 << 10,
+            ..Default::default()
+        }))
+        .unwrap();
+        let mut r = BufReader::new(s);
+        let TranscriptStreamFrame::Session(open_sess) =
+            read_frame(&mut r).expect("opening tail session")
+        else {
+            panic!("expected opening Session frame");
+        };
+        assert!(open_sess.scrubbed);
+        assert!(
+            open_sess.has_earlier,
+            "large file tail must report has_earlier=true"
+        );
+        assert!(open_sess.first_at > 0, "first_at={}", open_sess.first_at);
+        assert!(
+            open_sess.session_token.contains('@'),
+            "opening tail token must carry @<origin_hex>: {}",
+            open_sess.session_token
+        );
+        let parsed_tok = parse_session_token_full(&open_sess.session_token).unwrap();
+        assert!(parsed_tok.origin_at > 0);
+
+        // Drain initial tail events until we see "live after warm handoff" and verify
+        // secrets were scrubbed on the serving host.
+        let mut saw_scrubbed_secret = false;
+        loop {
+            match read_frame(&mut r).expect("tail event") {
+                TranscriptStreamFrame::Event(m) => {
+                    let wire = serde_json::to_string(&m).unwrap();
+                    assert!(
+                        !wire.contains(&secret),
+                        "secret leaked over tail stream: {wire}"
+                    );
+                    if wire.contains("tail with [redacted: token]") {
+                        saw_scrubbed_secret = true;
+                    }
+                    if m["say"]["text"] == "live after warm handoff" {
+                        break;
+                    }
+                }
+                TranscriptStreamFrame::Session(_) => continue,
+                other => panic!("unexpected tail frame: {other:?}"),
+            }
+        }
+        assert!(saw_scrubbed_secret, "expected scrubbed tail secret event");
+
+        // Append a 3-event multi-block line live, read ONLY seq 0, then disconnect!
+        let multi_line = serde_json::json!({
+            "type": "assistant",
+            "uuid": "multi-stream",
+            "timestamp": "2026-08-01T12:03:00Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "part-0"},
+                    {"type": "text", "text": "part-1"},
+                    {"type": "tool_use", "id": "toolu_ms", "name": "Bash", "input": {"command": "echo part-2"}}
+                ]
+            }
+        });
+        append_lines(&tx_path, &[multi_line]);
+        let ev0 = loop {
+            match read_frame(&mut r).expect("multi seq 0") {
+                TranscriptStreamFrame::Event(m) => break m,
+                TranscriptStreamFrame::Session(_) => continue,
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        };
+        assert_eq!(ev0["kind"], "think");
+        let drop_at = ev0["at"].as_i64().unwrap();
+        let drop_seq = ev0["seq"].as_i64().unwrap();
+        drop(r);
+        res.on_close.unwrap()("peer_closed", Duration::from_millis(1));
+
+        // Reconnect with `(drop_at, drop_seq)` and `@<origin_hex>` PLUS a bogus
+        // HMAC tag (simulating bus restart key rotation): must resume at exact
+        // `part-1` and `part-2` without reading byte 0 or duplicating `part-0`!
+        let rotated_tok = format!(
+            "{};s=1:deadbeefcafebabe",
+            format_session_token_at(parsed_tok.file_gen, parsed_tok.origin_at, None)
+        );
+        let res2 = resolver.connect("leaf", "transcript/worker").unwrap();
+        let mut s2 = res2.stream;
+        s2.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s2.write_all(&start_line_bytes(&TranscriptStreamStart {
+            from: drop_at,
+            from_seq: drop_seq,
+            session_token: rotated_tok,
+            ..Default::default()
+        }))
+        .unwrap();
+        let mut r2 = BufReader::new(s2);
+        let TranscriptStreamFrame::Session(resumed_sess) =
+            read_frame(&mut r2).expect("resumed session")
+        else {
+            panic!("expected Session frame on reconnect");
+        };
+        assert!(
+            resumed_sess.session_token.contains('@'),
+            "resumed session token must retain @origin: {}",
+            resumed_sess.session_token
+        );
+        let mut got = Vec::new();
+        while got.len() < 2 {
+            match read_frame(&mut r2).expect("resumed event") {
+                TranscriptStreamFrame::Event(m) => got.push(m),
+                TranscriptStreamFrame::Session(_) => continue,
+                other => panic!("unexpected resumed frame: {other:?}"),
+            }
+        }
+        assert_eq!(got[0]["kind"], "say");
+        assert_eq!(got[0]["say"]["text"], "part-1");
+        assert_eq!(got[0]["at"].as_i64(), Some(drop_at));
+        assert_eq!(got[1]["kind"], "tool");
+        assert_eq!(got[1]["at"].as_i64(), Some(drop_at));
+        drop(r2);
+        res2.on_close.unwrap()("peer_closed", Duration::from_millis(1));
+    }
+
+    // Part C: `tail: true` + `from: 0` returns `bad_request`; `tail: true` on a
+    // live unwritten agent parks in Phase 1 and wakes event-driven on creation.
+    {
+        let res = resolver.connect("leaf", "transcript/worker").unwrap();
+        let mut s = res.stream;
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(&start_line_bytes(&TranscriptStreamStart {
+            tail: true,
+            from: 0,
+            ..Default::default()
+        }))
+        .unwrap();
+        let mut r = BufReader::new(s);
+        let frames = read_all_frames(&mut r);
+        res.on_close.unwrap()("eof", Duration::from_millis(1));
+        assert!(
+            matches!(
+                frames.as_slice(),
+                [TranscriptStreamFrame::Error(e)] if e.code == "bad_request" && e.message.contains("tail")
+            ),
+            "expected bad_request for tail+from, got: {frames:?}"
+        );
+
+        let (park_tx, park_rx) = mpsc::channel::<PathBuf>();
+        let pending_resolver = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc))
+            .with_serve_remote_transcript(true)
+            .with_tailer_hooks(TailerTestHooks {
+                on_phase1_park: Some(Arc::new(move |p| {
+                    let _ = park_tx.send(p.to_path_buf());
+                })),
+                ..Default::default()
+            });
+        let res_p = pending_resolver
+            .connect("leaf", "transcript/pending")
+            .unwrap();
+        let mut sp = res_p.stream;
+        sp.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        sp.write_all(&start_line_bytes(&TranscriptStreamStart {
+            tail: true,
+            ..Default::default()
+        }))
+        .unwrap();
+        park_rx
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("tail:true on unwritten agent must park event-driven in Phase 1");
+
+        let pending_tx = dir.path().join("pending-new.jsonl");
+        append_lines(
+            &pending_tx,
+            &[claude_user_line("u-p", "born live", "2026-08-01T12:04:00Z")],
+        );
+        register_transcript(&svc, "pending", "claude", &pending_tx);
+
+        let mut rp = BufReader::new(sp);
+        assert!(matches!(
+            read_frame(&mut rp),
+            Some(TranscriptStreamFrame::Session(_))
+        ));
+        let ev = loop {
+            match read_frame(&mut rp).expect("pending event") {
+                TranscriptStreamFrame::Event(m) => break m,
+                TranscriptStreamFrame::Session(_) => continue,
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        };
+        assert_eq!(ev["prompt"]["text"], "born live");
+        drop(rp);
+        res_p.on_close.unwrap()("peer_closed", Duration::from_millis(1));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 17. t206: `transcript-session/<id>` live follow for Claude/agy subagents,
+//     unregistered Claude terminal sessions (`subject_session`), pinned agent
+//     session `end (replaced)`, and already-ended sessions (zero sleeps)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn session_stream_subagents_unregistered_session_bus_and_pinned_replaced() {
+    crate::require_termd!();
+    let _termd_guard = agent_termd::testing::setup();
+    let Some(busd_bin) = installed_busd() else {
+        return;
+    };
+
+    let dir = short_tempdir();
+    let claude_dir = dir.path().join("claude-projects");
+    let agy_dir = dir.path().join("agy").join("brain");
+    let kimi_dir = dir.path().join("kimi-sessions");
+    let proj_dir = claude_dir.join("-home-user-live");
+    fs::create_dir_all(&proj_dir).unwrap();
+    fs::create_dir_all(&agy_dir).unwrap();
+    fs::create_dir_all(&kimi_dir).unwrap();
+
+    let cfg = agent_base::config::Config {
+        termd_namespace: "agents".into(),
+        database_path: dir.path().join("rmuxai.db").to_string_lossy().into_owned(),
+        log_dir: dir.path().join("logs").to_string_lossy().into_owned(),
+        state_dir: dir.path().join("state").to_string_lossy().into_owned(),
+        session_prefix: "agent-".into(),
+        host: "hub".into(),
+        claude_projects_dir: Some(claude_dir.to_string_lossy().into_owned()),
+        agy_brain_dir: Some(agy_dir.to_string_lossy().into_owned()),
+        kimi_sessions_dir: Some(kimi_dir.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    cfg.ensure_dirs().unwrap();
+    let store = Arc::new(Store::open(&cfg.database_path).unwrap());
+    let termd = Arc::new(
+        agent_termd::Client::new(agent_termd::Options {
+            namespace: "agents".into(),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let svc = Arc::new(AgentService::new(
+        cfg.clone(),
+        Arc::clone(&store),
+        Arc::clone(&termd) as Arc<dyn agent_termd::Ops>,
+        Arc::new(agent_backend::new_registry()),
+        "test-build",
+    ));
+    create_live_agent(&store, &termd, "worker", "claude");
+
+    // Register `term-live-1` and `sess-pin-1` as live Claude Code sessions in claude_sessions.
+    set_claude_sessions(
+        &cfg.database_path,
+        Arc::new(|| {
+            Ok(std::collections::HashMap::from([
+                ("term-live-1".to_string(), agent_base::types::Status::Idle),
+                (
+                    "sess-pin-1".to_string(),
+                    agent_base::types::Status::Processing,
+                ),
+            ]))
+        }),
+    );
+
+    // Local bus for `subject_session` live status/SessionEnd delivery.
+    let bus_dir = short_tempdir();
+    init_identity(bus_dir.path(), "hub").unwrap();
+    let daemon = agent_bus::start_daemon(DaemonConfig {
+        dir: bus_dir.path().to_path_buf(),
+        host: "hub".into(),
+        leaf_listen: String::new(),
+        remote_ops: None,
+        busd_path: Some(busd_bin),
+    })
+    .unwrap();
+    let nc = connect_local(bus_dir.path(), "hub").unwrap();
+
+    let (ctx, _) = make_ctx(cfg.clone(), Some(Arc::clone(&store)));
+    ctx.set_termd(Arc::clone(&termd) as Arc<dyn agent_termd::Ops>);
+    ctx.set_service(Arc::clone(&svc));
+    let resolver = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc))
+        .with_ctx_share(ctx.share().unwrap())
+        .with_bus(nc.clone())
+        .with_serve_remote_transcript(true);
+
+    // (1) Registered agent "worker" current session `sess-pin-1` + live Claude subagent `agent-sub1`
+    //     + already-ended Claude subagent `agent-sub-done`.
+    let pin1_path = proj_dir.join("sess-pin-1.jsonl");
+    append_lines(
+        &pin1_path,
+        &[serde_json::json!({
+            "type": "user", "uuid": "p1", "sessionId": "sess-pin-1",
+            "cwd": "/home/user/live", "timestamp": "2026-08-01T12:00:00Z",
+            "message": {"role": "user", "content": "pinned start"}
+        })],
+    );
+    register_transcript(&svc, "worker", "claude", &pin1_path);
+
+    let sub_dir = proj_dir.join("sess-pin-1").join("subagents");
+    fs::create_dir_all(&sub_dir).unwrap();
+    let csub_path = sub_dir.join("agent-sub1.jsonl");
+    let csub_meta = sub_dir.join("agent-sub1.meta.json");
+    append_lines(
+        &csub_path,
+        &[serde_json::json!({
+            "type": "user", "uuid": "cs1", "sessionId": "sess-pin-1", "agentId": "sub1",
+            "cwd": "/home/user/live", "timestamp": "2026-08-01T12:00:01Z",
+            "message": {"role": "user", "content": "claude sub start"}
+        })],
+    );
+    fs::write(
+        &csub_meta,
+        r#"{"agentType":"Explore","description":"Scan","toolUseId":"toolu_s1","finished":false}"#,
+    )
+    .unwrap();
+
+    let done_sub_path = sub_dir.join("agent-sub-done.jsonl");
+    append_lines(
+        &done_sub_path,
+        &[serde_json::json!({
+            "type": "user", "uuid": "cd1", "sessionId": "sess-pin-1", "agentId": "sub-done",
+            "cwd": "/home/user/live", "timestamp": "2026-08-01T12:00:02Z",
+            "message": {"role": "user", "content": "already finished"}
+        })],
+    );
+    fs::write(
+        sub_dir.join("agent-sub-done.meta.json"),
+        r#"{"agentType":"Explore","description":"Done","toolUseId":"toolu_d1","finished":true}"#,
+    )
+    .unwrap();
+
+    // (2) Live Claude subagent: append live line, then mark `.meta.json` `finished: true` ->
+    //     OS watch wakes tailer event-driven and closes with `End { reason: "finished" }`!
+    {
+        let res = resolver
+            .connect("hub", "transcript-session/agent-sub1")
+            .unwrap();
+        let mut s = res.stream;
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(&start_line_bytes(&TranscriptStreamStart {
+            tail: true,
+            ..Default::default()
+        }))
+        .unwrap();
+        let mut r = BufReader::new(s);
+        let TranscriptStreamFrame::Session(open_s) = read_frame(&mut r).expect("csub session")
+        else {
+            panic!("expected opening session");
+        };
+        assert_eq!(open_s.session.session_id, "agent-sub1");
+        assert_eq!(
+            open_s
+                .session
+                .parent_session
+                .as_ref()
+                .map(|p| (p.session_id.as_str(), p.tool_id.as_str())),
+            Some(("sess-pin-1", "toolu_s1"))
+        );
+        let ev1 = loop {
+            match read_frame(&mut r).expect("csub ev1") {
+                TranscriptStreamFrame::Event(m) => break m,
+                TranscriptStreamFrame::Session(_) => continue,
+                other => panic!("unexpected: {other:?}"),
+            }
+        };
+        assert_eq!(ev1["prompt"]["text"], "claude sub start");
+
+        // Live append + finish via `.meta.json` update (zero sleep!).
+        append_lines(
+            &csub_path,
+            &[serde_json::json!({
+                "type": "assistant", "uuid": "cs2", "sessionId": "sess-pin-1", "agentId": "sub1",
+                "timestamp": "2026-08-01T12:00:05Z",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "claude sub done"}]}
+            })],
+        );
+        fs::write(
+            &csub_meta,
+            r#"{"agentType":"Explore","description":"Scan","toolUseId":"toolu_s1","finished":true}"#,
+        )
+        .unwrap();
+
+        let rest = read_all_frames(&mut r);
+        res.on_close.unwrap()("eof", Duration::from_millis(1));
+        assert!(
+            rest.iter().any(|f| matches!(
+                f,
+                TranscriptStreamFrame::Event(m) if m["say"]["text"] == "claude sub done"
+            )),
+            "missing final live subagent event before end: {rest:?}"
+        );
+        assert!(
+            matches!(
+                rest.last(),
+                Some(TranscriptStreamFrame::End(e)) if e.reason == "finished"
+            ),
+            "expected End(finished) after .meta.json update: {rest:?}"
+        );
+    }
+
+    // (3) Already-ended subagent emits Session + Event + End(finished) cleanly.
+    {
+        let res = resolver
+            .connect("hub", "transcript-session/agent-sub-done")
+            .unwrap();
+        let mut s = res.stream;
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(&start_line_bytes(&TranscriptStreamStart::default()))
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let frames = read_all_frames(&mut r);
+        res.on_close.unwrap()("eof", Duration::from_millis(1));
+        assert!(matches!(
+            frames.first(),
+            Some(TranscriptStreamFrame::Session(_))
+        ));
+        assert!(frames.iter().any(|f| matches!(
+            f,
+            TranscriptStreamFrame::Event(m) if m["prompt"]["text"] == "already finished"
+        )));
+        assert!(matches!(
+            frames.last(),
+            Some(TranscriptStreamFrame::End(e)) if e.reason == "finished"
+        ));
+    }
+
+    // (4) Agy subagent: live descriptor update `SUBAGENT_STATE_ALIVE` -> `SUBAGENT_STATE_COMPLETED`
+    //     wakes tailer via OS watch and emits `End { reason: "finished" }`!
+    {
+        let agy_sub_dir = agy_dir
+            .join("agy-parent")
+            .join(".system_generated")
+            .join("subagents");
+        let agy_sub_logs = agy_dir
+            .join("agy-sub1")
+            .join(".system_generated")
+            .join("logs");
+        fs::create_dir_all(&agy_sub_dir).unwrap();
+        fs::create_dir_all(&agy_sub_logs).unwrap();
+        let agy_desc = agy_sub_dir.join("agy-sub1.json");
+        let agy_tx = agy_sub_logs.join("transcript_full.jsonl");
+        fs::write(
+            &agy_desc,
+            r#"{"conversationId":"agy-sub1","subagentDescriptor":{"typeName":"x","role":"Scout"},"state":"SUBAGENT_STATE_ALIVE","workspaceUris":["file:///home/user/live"]}"#,
+        )
+        .unwrap();
+        append_lines(
+            &agy_tx,
+            &[serde_json::json!({"step_index": 0, "type": "USER_INPUT", "content": "agy sub go"})],
+        );
+
+        let res = resolver
+            .connect("hub", "transcript-session/agy-sub1")
+            .unwrap();
+        let mut s = res.stream;
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(&start_line_bytes(&TranscriptStreamStart::default()))
+            .unwrap();
+        let mut r = BufReader::new(s);
+        assert!(matches!(
+            read_frame(&mut r),
+            Some(TranscriptStreamFrame::Session(_))
+        ));
+        let ev1 = loop {
+            match read_frame(&mut r).expect("agy sub ev1") {
+                TranscriptStreamFrame::Event(m) => break m,
+                TranscriptStreamFrame::Session(_) => continue,
+                other => panic!("unexpected: {other:?}"),
+            }
+        };
+        assert_eq!(ev1["prompt"]["text"], "agy sub go");
+
+        fs::write(
+            &agy_desc,
+            r#"{"conversationId":"agy-sub1","subagentDescriptor":{"typeName":"x","role":"Scout"},"state":"SUBAGENT_STATE_COMPLETED","workspaceUris":["file:///home/user/live"]}"#,
+        )
+        .unwrap();
+        let rest = read_all_frames(&mut r);
+        res.on_close.unwrap()("eof", Duration::from_millis(1));
+        assert!(
+            matches!(
+                rest.last(),
+                Some(TranscriptStreamFrame::End(e)) if e.reason == "finished"
+            ),
+            "expected End(finished) after agy subagent descriptor update: {rest:?}"
+        );
+    }
+
+    // (5) Unregistered Claude terminal session: status transitions and `SessionEnd`
+    //     arrive event-driven over `subject_session("hub")`!
+    {
+        let term_path = proj_dir.join("term-live-1.jsonl");
+        append_lines(
+            &term_path,
+            &[serde_json::json!({
+                "type": "user", "uuid": "tl1", "sessionId": "term-live-1",
+                "cwd": "/home/user/live", "timestamp": "2026-08-01T12:10:00Z",
+                "message": {"role": "user", "content": "terminal prompt"}
+            })],
+        );
+        let res = resolver
+            .connect("hub", "transcript-session/term-live-1")
+            .unwrap();
+        let mut s = res.stream;
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(&start_line_bytes(&TranscriptStreamStart::default()))
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let TranscriptStreamFrame::Session(open_s) = read_frame(&mut r).expect("term session")
+        else {
+            panic!("expected opening session");
+        };
+        assert_eq!(open_s.session.session_id, "term-live-1");
+        assert_eq!(open_s.session.status, "idle");
+        let ev1 = loop {
+            match read_frame(&mut r).expect("term ev1") {
+                TranscriptStreamFrame::Event(m) => break m,
+                TranscriptStreamFrame::Session(_) => continue,
+                other => panic!("unexpected: {other:?}"),
+            }
+        };
+        assert_eq!(ev1["prompt"]["text"], "terminal prompt");
+
+        // Publish `processing` on `subject_session("hub")` -> updated `"session"` frame!
+        publish_session(
+            &nc,
+            &SessionEvent {
+                host: "hub".into(),
+                harness: "claude".into(),
+                session_id: "term-live-1".into(),
+                event: "UserPromptSubmit".into(),
+                status: "processing".into(),
+                agent: String::new(),
+                at: agent_bus::time_now(),
+            },
+        )
+        .unwrap();
+        loop {
+            match read_frame(&mut r).expect("processing session update") {
+                TranscriptStreamFrame::Session(s) if s.session.status == "processing" => break,
+                TranscriptStreamFrame::Session(_) => continue,
+                other => panic!("unexpected while waiting for processing: {other:?}"),
+            }
+        }
+
+        // Append final reply + publish `SessionEnd` -> flushes final reply and ends cleanly!
+        append_lines(
+            &term_path,
+            &[serde_json::json!({
+                "type": "assistant", "uuid": "tl2", "sessionId": "term-live-1",
+                "timestamp": "2026-08-01T12:10:05Z",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "terminal bye"}]}
+            })],
+        );
+        publish_session(
+            &nc,
+            &SessionEvent {
+                host: "hub".into(),
+                harness: "claude".into(),
+                session_id: "term-live-1".into(),
+                event: "SessionEnd".into(),
+                status: "ended".into(),
+                agent: String::new(),
+                at: agent_bus::time_now(),
+            },
+        )
+        .unwrap();
+        let rest = read_all_frames(&mut r);
+        res.on_close.unwrap()("eof", Duration::from_millis(1));
+        assert!(
+            rest.iter().any(|f| matches!(
+                f,
+                TranscriptStreamFrame::Event(m) if m["say"]["text"] == "terminal bye"
+            )),
+            "missing final reply before SessionEnd: {rest:?}"
+        );
+        assert!(
+            matches!(
+                rest.last(),
+                Some(TranscriptStreamFrame::End(e)) if e.reason == "ended"
+            ),
+            "expected End(ended) after SessionEnd: {rest:?}"
+        );
+    }
+
+    // (6) Pinned agent session via BOTH `transcript/worker` (+ start.session_id) AND
+    //     `transcript-session/sess-pin-1`: when `worker` switches to `sess-pin-2`,
+    //     both pinned followers flush remaining bytes and emit `End { reason: "replaced" }`
+    //     (NOT `SessionChanged`)!
+    {
+        let res_agent_pin = resolver.connect("hub", "transcript/worker").unwrap();
+        let mut s_ap = res_agent_pin.stream;
+        s_ap.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s_ap.write_all(&start_line_bytes(&TranscriptStreamStart {
+            session_id: "sess-pin-1".into(),
+            ..Default::default()
+        }))
+        .unwrap();
+        let mut r_ap = BufReader::new(s_ap);
+        assert!(matches!(
+            read_frame(&mut r_ap),
+            Some(TranscriptStreamFrame::Session(_))
+        ));
+        assert!(matches!(
+            read_frame(&mut r_ap),
+            Some(TranscriptStreamFrame::Event(_))
+        ));
+
+        let res_sess_pin = resolver
+            .connect("hub", "transcript-session/sess-pin-1")
+            .unwrap();
+        let mut s_sp = res_sess_pin.stream;
+        s_sp.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s_sp.write_all(&start_line_bytes(&TranscriptStreamStart::default()))
+            .unwrap();
+        let mut r_sp = BufReader::new(s_sp);
+        assert!(matches!(
+            read_frame(&mut r_sp),
+            Some(TranscriptStreamFrame::Session(_))
+        ));
+        assert!(matches!(
+            read_frame(&mut r_sp),
+            Some(TranscriptStreamFrame::Event(_))
+        ));
+
+        // Append one final line to `sess-pin-1` and switch `worker` to `sess-pin-2`.
+        append_lines(
+            &pin1_path,
+            &[serde_json::json!({
+                "type": "assistant", "uuid": "p2", "sessionId": "sess-pin-1",
+                "timestamp": "2026-08-01T12:20:00Z",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "last before clear"}]}
+            })],
+        );
+        let pin2_path = proj_dir.join("sess-pin-2.jsonl");
+        append_lines(
+            &pin2_path,
+            &[serde_json::json!({
+                "type": "user", "uuid": "q1", "sessionId": "sess-pin-2",
+                "cwd": "/home/user/live", "timestamp": "2026-08-01T12:20:01Z",
+                "message": {"role": "user", "content": "new session"}
+            })],
+        );
+        register_transcript(&svc, "worker", "claude", &pin2_path);
+
+        for (label, frames, on_close) in [
+            (
+                "transcript/worker+session_id",
+                read_all_frames(&mut r_ap),
+                res_agent_pin.on_close.unwrap(),
+            ),
+            (
+                "transcript-session/sess-pin-1",
+                read_all_frames(&mut r_sp),
+                res_sess_pin.on_close.unwrap(),
+            ),
+        ] {
+            on_close("eof", Duration::from_millis(1));
+            assert!(
+                !frames
+                    .iter()
+                    .any(|f| matches!(f, TranscriptStreamFrame::SessionChanged(_))),
+                "{label}: pinned stream must not emit SessionChanged on owner switch: {frames:?}"
+            );
+            assert!(
+                frames.iter().any(|f| matches!(
+                    f,
+                    TranscriptStreamFrame::Event(m) if m["say"]["text"] == "last before clear"
+                )),
+                "{label}: pinned stream must flush remaining bytes before replaced end: {frames:?}"
+            );
+            assert!(
+                matches!(
+                    frames.last(),
+                    Some(TranscriptStreamFrame::End(e)) if e.reason == "replaced"
+                ),
+                "{label}: expected End(replaced), got: {frames:?}"
+            );
+        }
+    }
+
+    nc.close();
+    daemon.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// 18. t206: `transcript-session/<id>` fail-fast dial security refusals,
+//     ownership/mismatch errors, remote `OP_TRANSCRIPT` gating, serving-host
+//     scrubbing, and `command_log` audit over real hub+leaf bus
+// ---------------------------------------------------------------------------
+
+#[test]
+fn session_stream_security_fail_fast_ownership_and_remote_gating_audit() {
+    crate::require_termd!();
+    let _termd_guard = agent_termd::testing::setup();
+    let Some(pair) = start_bus_pair() else {
+        return;
+    };
+
+    let hub_data = short_tempdir();
+    let claude_dir = hub_data.path().join("claude-projects");
+    let agy_dir = hub_data.path().join("agy").join("brain");
+    let kimi_dir = hub_data.path().join("kimi-sessions");
+    let proj_dir = claude_dir.join("-home-user-sec");
+    fs::create_dir_all(&proj_dir).unwrap();
+    fs::create_dir_all(&agy_dir).unwrap();
+    fs::create_dir_all(&kimi_dir).unwrap();
+
+    let hub_cfg = agent_base::config::Config {
+        termd_namespace: "agents".into(),
+        database_path: hub_data
+            .path()
+            .join("rmuxai.db")
+            .to_string_lossy()
+            .into_owned(),
+        log_dir: hub_data.path().join("logs").to_string_lossy().into_owned(),
+        state_dir: hub_data.path().join("state").to_string_lossy().into_owned(),
+        session_prefix: "agent-".into(),
+        host: "hub".into(),
+        claude_projects_dir: Some(claude_dir.to_string_lossy().into_owned()),
+        agy_brain_dir: Some(agy_dir.to_string_lossy().into_owned()),
+        kimi_sessions_dir: Some(kimi_dir.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    hub_cfg.ensure_dirs().unwrap();
+    let hub_store = Arc::new(Store::open(&hub_cfg.database_path).unwrap());
+    let hub_termd = Arc::new(
+        agent_termd::Client::new(agent_termd::Options {
+            namespace: "agents".into(),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let hub_svc = Arc::new(AgentService::new(
+        hub_cfg.clone(),
+        Arc::clone(&hub_store),
+        Arc::clone(&hub_termd) as Arc<dyn agent_termd::Ops>,
+        Arc::new(agent_backend::new_registry()),
+        "test-build",
+    ));
+    create_live_agent(&hub_store, &hub_termd, "worker", "claude");
+
+    let secret = make_fake_gh_token("RemoteSessionSecret0123456789abcdef012");
+    let real_id = "11223344-5566-7788-99aa-bbccddeeff00";
+    let term_path = proj_dir.join(format!("{real_id}.jsonl"));
+    append_lines(
+        &term_path,
+        &[serde_json::json!({
+            "type": "user", "uuid": "u1", "sessionId": real_id,
+            "cwd": "/home/user/sec", "timestamp": "2026-08-01T12:00:00Z",
+            "message": {"role": "user", "content": format!("remote session {secret}")}
+        })],
+    );
+
+    // Multi-harness collision (`dupe-id` in Claude and agy).
+    append_lines(
+        &proj_dir.join("dupe-id.jsonl"),
+        &[serde_json::json!({
+            "type": "user", "uuid": "d1", "sessionId": "dupe-id",
+            "cwd": "/home/user/sec", "timestamp": "2026-08-01T12:00:00Z",
+            "message": {"role": "user", "content": "claude dupe"}
+        })],
+    );
+    let agy_dupe = agy_dir
+        .join("dupe-id")
+        .join(".system_generated")
+        .join("logs");
+    fs::create_dir_all(&agy_dupe).unwrap();
+    append_lines(
+        &agy_dupe.join("transcript_full.jsonl"),
+        &[serde_json::json!({"step_index": 0, "type": "USER_INPUT", "content": "agy dupe"})],
+    );
+
+    // Outside symlink target.
+    let outside = short_tempdir();
+    let outside_tx = outside.path().join("outside.jsonl");
+    append_lines(
+        &outside_tx,
+        &[serde_json::json!({
+            "type": "user", "uuid": "o1",
+            "message": {"role": "user", "content": "OUTSIDE_LEAK"}
+        })],
+    );
+    symlink(&outside_tx, proj_dir.join("sym-link.jsonl")).unwrap();
+
+    let (hub_ctx, _) = make_ctx(hub_cfg.clone(), Some(Arc::clone(&hub_store)));
+    hub_ctx.set_termd(Arc::clone(&hub_termd) as Arc<dyn agent_termd::Ops>);
+    hub_ctx.set_service(Arc::clone(&hub_svc));
+    let hub_share = hub_ctx.share().unwrap();
+    let hub_root_str = hub_data.path().to_string_lossy().into_owned();
+    let outside_str = outside.path().to_string_lossy().into_owned();
+
+    let hub_conn = connect_local(&pair.hub_dir, "hub").unwrap();
+    let _hub_alive = hub_conn.declare_alive(&subject_alive("hub")).unwrap();
+    let hub_sock = stream_socket_path(&pair.hub_dir);
+    let leaf_sock = stream_socket_path(&pair.leaf_dir);
+
+    // (1) Direct fail-fast dial checks on `BusServiceResolver` (with `serve_remote_transcript: true`).
+    let open_resolver = Arc::new(
+        BusServiceResolver::new("hub".into(), false, Arc::clone(&hub_svc))
+            .with_ctx_share(hub_share.clone())
+            .with_bus(hub_conn.clone())
+            .with_serve_remote_transcript(true),
+    );
+    for (bad_svc, want_code) in [
+        (
+            "transcript-session/../etc/passwd",
+            StreamErrorCode::BadRequest,
+        ),
+        ("transcript-session/foo.jsonl", StreamErrorCode::BadRequest),
+        ("transcript-session/11223344", StreamErrorCode::NotFound), // prefix refused
+        ("transcript-session/no-such-id", StreamErrorCode::NotFound),
+        ("transcript-session/dupe-id", StreamErrorCode::BadRequest), // ambiguous
+    ] {
+        let err = open_resolver
+            .connect("leaf", bad_svc)
+            .err()
+            .unwrap_or_else(|| panic!("expected dial refusal for {bad_svc}"));
+        assert_eq!(err.code, want_code, "{bad_svc}: {err:?}");
+        assert!(!err.message.contains(&hub_root_str), "{err:?}");
+        assert!(!err.message.contains(&outside_str), "{err:?}");
+        assert!(
+            !err.message.contains(real_id),
+            "prefix refusal leaked real id: {err:?}"
+        );
+    }
+    let sym_err = open_resolver
+        .connect("leaf", "transcript-session/sym-link")
+        .err()
+        .expect("symlink must be refused");
+    assert!(
+        matches!(
+            sym_err.code,
+            StreamErrorCode::Refused | StreamErrorCode::NotFound
+        ),
+        "{sym_err:?}"
+    );
+    assert!(!sym_err.message.contains(&hub_root_str) && !sym_err.message.contains(&outside_str));
+
+    // Ownership mismatch on `transcript/worker` + start.session_id -> terminal `not_found` frame.
+    {
+        let res = open_resolver.connect("leaf", "transcript/worker").unwrap();
+        let mut s = res.stream;
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(&start_line_bytes(&TranscriptStreamStart {
+            session_id: real_id.into(),
+            ..Default::default()
+        }))
+        .unwrap();
+        let mut r = BufReader::new(s);
+        let frames = read_all_frames(&mut r);
+        res.on_close.unwrap()("eof", Duration::from_millis(1));
+        assert!(
+            matches!(
+                frames.as_slice(),
+                [TranscriptStreamFrame::Error(e)] if e.code == "not_found" && e.message.contains("does not belong")
+            ),
+            "expected not_found ownership error, got: {frames:?}"
+        );
+    }
+
+    // Mismatched `start.session_id` on `transcript-session/<id>` -> terminal `bad_request` frame.
+    {
+        let res = open_resolver
+            .connect("leaf", &format!("transcript-session/{real_id}"))
+            .unwrap();
+        let mut s = res.stream;
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(&start_line_bytes(&TranscriptStreamStart {
+            session_id: "claude:dupe-id".into(),
+            ..Default::default()
+        }))
+        .unwrap();
+        let mut r = BufReader::new(s);
+        let frames = read_all_frames(&mut r);
+        res.on_close.unwrap()("eof", Duration::from_millis(1));
+        assert!(
+            matches!(
+                frames.as_slice(),
+                [TranscriptStreamFrame::Error(e)] if e.code == "bad_request" && e.message.contains("does not match")
+            ),
+            "expected bad_request mismatch error, got: {frames:?}"
+        );
+    }
+
+    // (2) Remote gating: when `serve_remote_transcript: false` (OP_TRANSCRIPT omitted
+    //     from `--remote-ops`), remote `transcript-session/<id>` is refused while local works.
+    {
+        let gated_resolver = Arc::new(
+            BusServiceResolver::new("hub".into(), false, Arc::clone(&hub_svc))
+                .with_ctx_share(hub_share.clone())
+                .with_bus(hub_conn.clone())
+                .with_serve_remote_transcript(false),
+        );
+        let err = gated_resolver
+            .connect("leaf", &format!("transcript-session/{real_id}"))
+            .err()
+            .expect("remote transcript-session must be refused without OP_TRANSCRIPT");
+        assert_eq!(err.code, StreamErrorCode::NotReady);
+        assert!(err.message.contains("transcript"), "{err:?}");
+
+        // Local (`hub` -> `hub`) still succeeds even when remote is gated off!
+        let local_ok = gated_resolver
+            .connect("hub", &format!("transcript-session/{real_id}"))
+            .unwrap();
+        local_ok.on_close.unwrap()("peer_closed", Duration::from_millis(1));
+    }
+
+    // (3) Real remote `leaf -> hub` dial over Zenoh bus (`transcript-session/<id>`
+    //     and `transcript-session/claude:dupe-id`): scrubs on serving host and writes
+    //     audit row to `hub_store`'s `command_log`!
+    let hub_resolver_dyn: Arc<dyn ServiceResolver> = open_resolver.clone();
+    let mut hub_srv = StreamServer::start_with_lock(
+        &hub_sock,
+        None,
+        StreamServerConfig {
+            own_host: "hub".into(),
+            bus_dir: pair.hub_dir.clone(),
+            connect: make_connector(pair.hub_dir.clone(), "hub".into()),
+            serve_target: true,
+            resolver: Some(hub_resolver_dyn),
+            open_timeout: DEFAULT_STREAM_OPEN_TIMEOUT,
+        },
+    )
+    .unwrap();
+    let mut leaf_srv = StreamServer::start_with_lock(
+        &leaf_sock,
+        None,
+        StreamServerConfig {
+            own_host: "leaf".into(),
+            bus_dir: pair.leaf_dir.clone(),
+            connect: make_connector(pair.leaf_dir.clone(), "leaf".into()),
+            serve_target: false,
+            resolver: None,
+            open_timeout: DEFAULT_STREAM_OPEN_TIMEOUT,
+        },
+    )
+    .unwrap();
+
+    let mut watch_s = UnixStream::connect(&leaf_sock).unwrap();
+    watch_s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    watch_s.write_all(b"{\"op\":\"watch_links\"}\n").unwrap();
+    let mut watch_r = BufReader::new(watch_s);
+    wait_watch_event(
+        &mut watch_r,
+        |v| v["ev"] == "link" && v["host"] == "hub" && v["up"] == true,
+        "hub link up",
+    );
+
+    let remote_svc = format!("transcript-session/{real_id}");
+    let start = start_line_bytes(&TranscriptStreamStart {
+        tail: true,
+        ..Default::default()
+    });
+    let (rep, remote_s) = dial_raw(&leaf_sock, "hub", &remote_svc, &start);
+    assert_eq!(rep["ok"], true, "remote session dial failed: {rep}");
+    let mut remote_r = BufReader::new(remote_s);
+    let frames = read_all_frames(&mut remote_r);
+    let wire = serde_json::to_string(&frames).unwrap();
+    assert!(!wire.contains(&secret), "secret leaked across bus: {wire}");
+    assert!(
+        !wire.contains(&hub_root_str),
+        "host path leaked across bus: {wire}"
+    );
+    assert!(
+        frames.iter().any(|f| matches!(
+            f,
+            TranscriptStreamFrame::Event(m) if m["prompt"]["text"] == "remote session [redacted: token]"
+        )),
+        "expected scrubbed remote session event: {frames:?}"
+    );
+    assert!(
+        matches!(frames.last(), Some(TranscriptStreamFrame::End(_))),
+        "already-ended remote session must emit End: {frames:?}"
+    );
+
+    // Qualified multi-harness disambiguation works remotely too.
+    let (rep_q, q_s) = dial_raw(
+        &leaf_sock,
+        "hub",
+        "transcript-session/claude:dupe-id",
+        &start_line_bytes(&TranscriptStreamStart::default()),
+    );
+    assert_eq!(rep_q["ok"], true, "qualified remote dial failed: {rep_q}");
+    let mut q_r = BufReader::new(q_s);
+    let q_frames = read_all_frames(&mut q_r);
+    assert!(q_frames.iter().any(|f| matches!(
+        f,
+        TranscriptStreamFrame::Event(m) if m["prompt"]["text"] == "claude dupe"
+    )));
+
+    // Verify `command_log` on hub audited the remote `transcript-session/<id>` dial.
+    let logs = hub_store
+        .list_commands(&CommandFilter {
+            limit: 50,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        logs.iter().any(|r| {
+            r.host == "hub" && r.args == ["stream", "open", remote_svc.as_str(), "--from", "leaf"]
+        }),
+        "expected hub command_log audit entry for {remote_svc}, got: {logs:?}"
+    );
+    assert!(
+        logs.iter()
+            .all(|r| !r.args.iter().any(|a| a.contains(&secret))),
+        "command_log must not log payload/secret: {logs:?}"
+    );
+
+    drop(watch_r);
+    leaf_srv.stop();
+    hub_srv.stop();
+    drop(_hub_alive);
+    hub_conn.close();
+    pair.shutdown();
 }

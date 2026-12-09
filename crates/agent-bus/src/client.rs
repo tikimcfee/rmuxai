@@ -1581,8 +1581,27 @@ impl RpcClient {
         ref_: &AgentRef,
         mut req: TranscriptRequest,
     ) -> anyhow::Result<TranscriptResponse> {
-        req.agent = ref_.name.clone();
+        if !ref_.name.is_empty() {
+            req.agent = ref_.name.clone();
+        }
         let mut resp: TranscriptResponse = self.call_agent(ctx, ref_, OP_TRANSCRIPT, &req)?;
+        clean_transcript_response(&mut resp);
+        Ok(resp)
+    }
+
+    /// Reads one bounded, serving-host-scrubbed transcript page from `host`
+    /// (`OP_TRANSCRIPT`, addressed by `req.agent` and/or `req.session_id`),
+    /// sanitizing every string in the reply.
+    pub fn transcript_on_host(
+        &self,
+        ctx: &Context,
+        host: &str,
+        req: TranscriptRequest,
+    ) -> anyhow::Result<TranscriptResponse> {
+        if host.is_empty() {
+            anyhow::bail!("{OP_TRANSCRIPT}: no host given");
+        }
+        let mut resp: TranscriptResponse = self.call(ctx, host, OP_TRANSCRIPT, &req)?;
         clean_transcript_response(&mut resp);
         Ok(resp)
     }

@@ -573,6 +573,23 @@ impl CtxShare {
     }
 }
 
+impl Ctx {
+    /// Builds a quiet `Ctx` directly from an `AgentService` when no `CtxShare`
+    /// is available (e.g. unit-test `BusServiceResolver` instances).
+    pub(crate) fn quiet_from_service(svc: Arc<AgentService>) -> Ctx {
+        let cfg = svc.config().clone();
+        let mut ctx = Ctx::new(Box::new(std::io::sink()), Box::new(std::io::sink()));
+        ctx.base_cfg = Some(cfg.clone());
+        ctx.set_cfg(cfg);
+        ctx.set_store(Arc::clone(svc.storage()));
+        ctx.set_termd(Arc::clone(svc.tmux()));
+        ctx.set_backends(Arc::clone(svc.backends()));
+        ctx.set_service(svc);
+        ctx.run_recorded.store(true, Ordering::Relaxed);
+        ctx
+    }
+}
+
 /// What opens a connection to the bus (Go: busConnect's type,
 /// natsbus.LocalConnector), shareable with the publisher.
 pub type BusConnector = Arc<dyn Fn() -> anyhow::Result<Conn> + Send + Sync>;

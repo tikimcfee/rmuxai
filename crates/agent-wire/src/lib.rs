@@ -81,14 +81,15 @@ pub use tasks::{
 };
 pub use time::Time;
 pub use transcript::{
-    TRANSCRIPT_OFFSET_NONE, TRANSCRIPT_OMITTED_REASON, TranscriptParentSession, TranscriptRequest,
-    TranscriptResponse, TranscriptSession, TranscriptStreamEnd, TranscriptStreamError,
-    TranscriptStreamFrame, TranscriptStreamSession, TranscriptStreamSessionChanged,
-    TranscriptStreamStart,
+    MAX_TRANSCRIPT_SESSION_ID, MAX_TRANSCRIPT_SESSION_TOKEN, TRANSCRIPT_OFFSET_NONE,
+    TRANSCRIPT_OMITTED_REASON, TRANSCRIPT_SESSION_SERVICE_PREFIX, TranscriptParentSession,
+    TranscriptRequest, TranscriptResponse, TranscriptSession, TranscriptStreamEnd,
+    TranscriptStreamError, TranscriptStreamFrame, TranscriptStreamSession,
+    TranscriptStreamSessionChanged, TranscriptStreamStart,
 };
 pub use validate::{
     WireError, is_valid_name, validate_agent, validate_bot, validate_client, validate_host,
-    validate_terminal,
+    validate_terminal, validate_transcript_session_id,
 };
 
 #[cfg(test)]
@@ -629,17 +630,28 @@ mod tests {
 
         let full_req = TranscriptRequest {
             agent: "lead".into(),
+            session_id: "claude:abc-123".into(),
             from: 1024,
+            from_seq: 3,
             until: 4096,
+            tail: true,
             max_bytes: 32768,
             talk: true,
             results: "once".into(),
             requests: true,
-            session_token: "fd01:1234abcd".into(),
+            session_token: "fd01:1234abcd@400".into(),
         };
         let raw_req = serde_json::to_string(&full_req).unwrap();
         let back_req: TranscriptRequest = serde_json::from_str(&raw_req).unwrap();
         assert_eq!(back_req, full_req);
+        // Defaults are omitted on wire for backward compatibility with older peers.
+        let min_json = serde_json::to_string(&minimal).unwrap();
+        for omitted in ["session_id", "from_seq", "tail"] {
+            assert!(
+                !min_json.contains(omitted),
+                "minimal TranscriptRequest must omit {omitted}: {min_json}"
+            );
+        }
 
         let at = Time::date_utc(2026, 12, 9, 1, 0, 0, 0);
         let resp = TranscriptResponse {
@@ -666,12 +678,15 @@ mod tests {
             },
             events: vec![serde_json::json!({"id":"e1","op":"add","kind":"say","at":0})],
             from: -1,
-            next_from: 0,
+            first_at: 2048,
+            has_earlier: true,
+            next_from: 4096,
+            next_seq: 2,
             size: 8192,
             truncated: false,
             eof: true,
             scrubbed: true,
-            session_token: "fd01:1234abcd".into(),
+            session_token: "fd01:1234abcd@800".into(),
             session_changed: false,
         };
         let raw_resp = serde_json::to_string(&resp).unwrap();
@@ -692,7 +707,7 @@ mod tests {
         assert_eq!(empty_start, TranscriptStreamStart::default());
         assert_eq!(serde_json::to_string(&empty_start).unwrap(), "{}");
         let null_start: TranscriptStreamStart = serde_json::from_str(
-            r#"{"from":null,"from_seq":null,"session_token":null,"results":null}"#,
+            r#"{"from":null,"from_seq":null,"session_token":null,"results":null,"session_id":null}"#,
         )
         .unwrap();
         assert_eq!(null_start, empty_start);
@@ -703,7 +718,10 @@ mod tests {
         let full_start = TranscriptStreamStart {
             from: 4096,
             from_seq: 17,
-            session_token: "1:2:abcdef0123456789;p=1:2:0:3:0123456789abcdef".into(),
+            tail: true,
+            max_bytes: 65536,
+            session_id: "claude:sess-1".into(),
+            session_token: "1:2:abcdef0123456789@1000;p=1:2:0:3:0123456789abcdef".into(),
             talk: true,
             results: "none".into(),
             requests: false,
@@ -720,7 +738,9 @@ mod tests {
         let frames = [
             TranscriptStreamFrame::Session(TranscriptStreamSession {
                 session: resp.session.clone(),
-                session_token: "tok-1".into(),
+                session_token: "tok-1@800".into(),
+                first_at: 2048,
+                has_earlier: true,
                 scrubbed: true,
             }),
             TranscriptStreamFrame::Event(
@@ -1447,5 +1467,49 @@ mod tests {
         assert_eq!(zero_dec.answered_at, "");
         assert_eq!(zero_dec.relayed_msg_at, "");
         assert_eq!(zero_dec.proof_kind, "");
+    }
+
+    #[test]
+    fn validate_transcript_session_id_rules() {
+        for ok in [
+            "abc123",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "agent-a1b2c3",
+            "claude:550e8400-e29b-41d4-a716-446655440000",
+            "agy:conv-sub-1",
+            "kimi:sess_1.2",
+            "parent:sub:1",
+        ] {
+            assert!(
+                validate_transcript_session_id(ok).is_ok(),
+                "expected valid session_id: {ok:?}"
+            );
+        }
+        let too_long = "a".repeat(MAX_TRANSCRIPT_SESSION_ID + 1);
+        for bad in [
+            "",
+            too_long.as_str(),
+            "../etc/passwd",
+            "a/b",
+            "a\\b",
+            ".hidden",
+            "-dash",
+            "a..b",
+            "sess.jsonl",
+            "sess.JSONL",
+            "claude:",
+            ":sess",
+            "claude::sess",
+            "a:b:c:d",
+            "claude:-bad",
+            "sess with space",
+            "sess\nnewline",
+            "sess\0nul",
+        ] {
+            assert!(
+                validate_transcript_session_id(bad).is_err(),
+                "expected invalid session_id: {bad:?}"
+            );
+        }
     }
 }
