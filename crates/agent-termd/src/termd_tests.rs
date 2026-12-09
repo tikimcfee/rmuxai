@@ -264,8 +264,37 @@ fn test_caller_env() {
     let entries: Vec<&OsStr> = vec![
         OsStr::new("FOO=bar=baz"),
         OsStr::new("EMPTY="),
+        OsStr::new("HTTPS_PROXY=http://127.0.0.1:8080"),
+        OsStr::new("CLAUDE_CONFIG_DIR=/tmp/user-claude-cfg"),
+        OsStr::new("ANTIGRAVITY_APP_DATA_DIR=/tmp/agy-data"),
+        OsStr::new("RMUXAI_UNIT_PREFIX=custom-rmux"),
+        OsStr::new("RMUXAI_TEST_TERMD_DIR=/tmp/test-termd"),
+        OsStr::new("RMUXAI_TEST_OWN_TERMD_DIR=/tmp/test-own-termd"),
         OsStr::new("G3D_BIN=/usr/local/bin/g3d"),
+        OsStr::new("G3D_TERMD_BIN=/usr/local/bin/g3d-termd"),
+        OsStr::new("G3D_SESSION=old-session"),
+        OsStr::new("GOMUXAI_TERMD_NS=stale-ns"),
+        OsStr::new("GOMUXAI_DATA_DIR=/tmp/old-gomuxai"),
         OsStr::new("RMUXAI_TERMD_NS=agents"),
+        OsStr::new("RMUXAI_DISPLAY_NS=stale-display"),
+        OsStr::new("RMUXAI_X=stale-rmuxai"),
+        OsStr::new("RMUXAI_PRACTICE_VER=v99"),
+        OsStr::new("AGENT_NAME=parent"),
+        OsStr::new("AGENT_HOST=old-host"),
+        OsStr::new("AI_AGENT=claude"),
+        OsStr::new("CLAUDECODE=1"),
+        OsStr::new("CLAUDE_PID=12345"),
+        OsStr::new("CLAUDE_EFFORT=high"),
+        OsStr::new("CLAUDE_CODE_SESSION_ID=sess-1"),
+        OsStr::new("CLAUDE_CODE_EXECPATH=/opt/claude"),
+        OsStr::new("CLAUDE_CODE_CHILD_SESSION=1"),
+        OsStr::new("CLAUDE_CODE_CHILD_NOTES_DIR=/tmp/notes"),
+        OsStr::new("CLAUDE_CODE_SESSION_ATTENDED=1"),
+        OsStr::new("CLAUDE_CODE_MESSAGING_TOKEN=secret-msg-token"),
+        OsStr::new("CLAUDE_CODE_MESSAGING_SOCKET=/tmp/msg.sock"),
+        OsStr::new("ANTIGRAVITY_CSRF_TOKEN=tok"),
+        OsStr::new("ANTIGRAVITY_FUTURE_SESSION=future"),
+        OsStr::new("AGY_SESSION_ID=agy-1"),
         OsStr::new("BASH_FUNC_fn%%=() { :; }"),
         OsStr::new("BAD-NAME=1"),
         OsStr::from_bytes(b"INVALID_UTF8=\xff"),
@@ -289,12 +318,28 @@ fn test_caller_env() {
     assert_eq!(got.get("FOO").map(String::as_str), Some("bar=baz"));
     assert_eq!(got.get("EMPTY").map(String::as_str), Some(""));
     assert_eq!(
-        got.get("G3D_BIN").map(String::as_str),
-        Some("/usr/local/bin/g3d")
+        got.get("HTTPS_PROXY").map(String::as_str),
+        Some("http://127.0.0.1:8080")
     );
     assert_eq!(
-        got.get("RMUXAI_TERMD_NS").map(String::as_str),
-        Some("agents")
+        got.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+        Some("/tmp/user-claude-cfg")
+    );
+    assert_eq!(
+        got.get("ANTIGRAVITY_APP_DATA_DIR").map(String::as_str),
+        Some("/tmp/agy-data")
+    );
+    assert_eq!(
+        got.get("RMUXAI_UNIT_PREFIX").map(String::as_str),
+        Some("custom-rmux")
+    );
+    assert_eq!(
+        got.get("RMUXAI_TEST_TERMD_DIR").map(String::as_str),
+        Some("/tmp/test-termd")
+    );
+    assert_eq!(
+        got.get("RMUXAI_TEST_OWN_TERMD_DIR").map(String::as_str),
+        Some("/tmp/test-own-termd")
     );
 
     for rejected in [
@@ -303,6 +348,9 @@ fn test_caller_env() {
         "INVALID_UTF8",
         "NUL_VAL",
         "HUGE",
+        "G3D_BIN",
+        "G3D_TERMD_BIN",
+        "G3D_SESSION",
         "G3D_RELAY_TOKEN",
         "G3D_RELAY_TOKEN_DIR",
         "G3D_RELAY_PORT",
@@ -310,6 +358,28 @@ fn test_caller_env() {
         "G3D_TERMD_SOCKET",
         "G3D_TERMD_ID",
         "G3D_TERMD_CONFIG",
+        "GOMUXAI_TERMD_NS",
+        "GOMUXAI_DATA_DIR",
+        "RMUXAI_TERMD_NS",
+        "RMUXAI_DISPLAY_NS",
+        "RMUXAI_X",
+        "RMUXAI_PRACTICE_VER",
+        "AGENT_NAME",
+        "AGENT_HOST",
+        "AI_AGENT",
+        "CLAUDECODE",
+        "CLAUDE_PID",
+        "CLAUDE_EFFORT",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_CODE_EXECPATH",
+        "CLAUDE_CODE_CHILD_SESSION",
+        "CLAUDE_CODE_CHILD_NOTES_DIR",
+        "CLAUDE_CODE_SESSION_ATTENDED",
+        "CLAUDE_CODE_MESSAGING_TOKEN",
+        "CLAUDE_CODE_MESSAGING_SOCKET",
+        "ANTIGRAVITY_CSRF_TOKEN",
+        "ANTIGRAVITY_FUTURE_SESSION",
+        "AGY_SESSION_ID",
         "SHLVL",
         "OLDPWD",
         "PWD",
@@ -382,13 +452,18 @@ fn test_create_session_scrubs_relay_and_termd_vars_from_wire() {
     env.set("G3D_RELAY_TOKEN_DIR", "/var/tmp/secret-token-dir");
     env.set("SHLVL", "4");
     env.set("OLDPWD", "/var/tmp/old");
-    // Friction #72: stale parent-agent and harness session vars must never
-    // propagate into child env_base, while host/namespace and user config vars
-    // stay intact.
-    env.set("RMUXAI_TERMD_NS", "agents");
+    // Friction #72: stale tool-namespace (GOMUXAI_*, RMUXAI_*, G3D_*) and
+    // parent-agent / harness session vars must never propagate into child
+    // env_base, while explicit create.env values and user config vars stay intact.
+    env.set("GOMUXAI_TERMD_NS", "stale-gomuxai-ns");
+    env.set("RMUXAI_TERMD_NS", "stale-caller-ns");
+    env.set("RMUXAI_X", "stale-rmuxai-x");
     env.set("RMUXAI_PRACTICE_DIR", "/tmp/old-practice");
     env.set("RMUXAI_PRACTICE_VER", "v99");
+    env.set("G3D_SESSION", "stale-g3d-session");
+    env.set("G3D_BIN", "/stale/g3d");
     env.set("AGENT_NAME", "parent-agent");
+    env.set("AGENT_HOST", "stale-host");
     env.set("AI_AGENT", "claude");
     env.set("CLAUDECODE", "1");
     env.set("CLAUDE_CODE_SESSION_ID", "parent-claude-sess");
@@ -407,6 +482,10 @@ fn test_create_session_scrubs_relay_and_termd_vars_from_wire() {
 
     let req_env = HashMap::from([
         ("AGENT_NAME".to_owned(), "worker".to_owned()),
+        ("AGENT_HOST".to_owned(), "live-host".to_owned()),
+        ("RMUXAI_TERMD_NS".to_owned(), "agents".to_owned()),
+        ("G3D_TERMD_BIN".to_owned(), "/opt/bin/g3d-termd".to_owned()),
+        ("G3D_BIN".to_owned(), "/opt/bin/g3d".to_owned()),
         ("G3D_RELAY_TOKEN".to_owned(), "req-leak".to_owned()),
         ("G3D_RELAY_TOKEN_DIR".to_owned(), "/req-leak".to_owned()),
         ("G3D_TERMD_DIR".to_owned(), "/req-leak".to_owned()),
@@ -425,13 +504,19 @@ fn test_create_session_scrubs_relay_and_termd_vars_from_wire() {
         "G3D_TERMD_DIR",
         "G3D_TERMD_SOCKET",
         "G3D_TERMD_ID",
+        "G3D_SESSION",
+        "G3D_BIN",
         "SHLVL",
         "OLDPWD",
         "PWD",
         "_",
+        "GOMUXAI_TERMD_NS",
+        "RMUXAI_TERMD_NS",
+        "RMUXAI_X",
         "RMUXAI_PRACTICE_DIR",
         "RMUXAI_PRACTICE_VER",
         "AGENT_NAME",
+        "AGENT_HOST",
         "AI_AGENT",
         "CLAUDECODE",
         "CLAUDE_CODE_SESSION_ID",
@@ -444,10 +529,6 @@ fn test_create_session_scrubs_relay_and_termd_vars_from_wire() {
             "create.env_base leaked {forbidden}"
         );
     }
-    assert_eq!(
-        env_base.get("RMUXAI_TERMD_NS").and_then(Value::as_str),
-        Some("agents")
-    );
     assert_eq!(
         env_base.get("CLAUDE_CONFIG_DIR").and_then(Value::as_str),
         Some("/tmp/user-claude-cfg")
@@ -463,6 +544,22 @@ fn test_create_session_scrubs_relay_and_termd_vars_from_wire() {
     assert_eq!(
         sent_env.get("AGENT_NAME").and_then(Value::as_str),
         Some("worker")
+    );
+    assert_eq!(
+        sent_env.get("AGENT_HOST").and_then(Value::as_str),
+        Some("live-host")
+    );
+    assert_eq!(
+        sent_env.get("RMUXAI_TERMD_NS").and_then(Value::as_str),
+        Some("agents")
+    );
+    assert_eq!(
+        sent_env.get("G3D_TERMD_BIN").and_then(Value::as_str),
+        Some("/opt/bin/g3d-termd")
+    );
+    assert_eq!(
+        sent_env.get("G3D_BIN").and_then(Value::as_str),
+        Some("/opt/bin/g3d")
     );
     for forbidden in [
         "G3D_RELAY_TOKEN",

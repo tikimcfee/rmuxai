@@ -17,7 +17,10 @@ pub mod wire;
 #[cfg(test)]
 mod termd_tests;
 
-pub use chord::{KeyEvent, caller_env, caller_env_os, parse_special_key};
+pub use chord::{
+    KeyEvent, PRESERVED_CALLER_VARS, SCRUBBED_CALLER_PREFIXES, SCRUBBED_CALLER_VARS, caller_env,
+    caller_env_os, is_scrubbed_caller_var, parse_special_key,
+};
 pub use client::{
     Client, DEFAULT_NAMESPACE, DaemonStatus, OWN_DIR_TEST_ENV, Options, StatusDoc,
     SubscriberStatus, TEST_SERVER_ENV, TerminalStatus, build_attach_plan, env_dir_hint, new_client,

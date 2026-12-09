@@ -13,7 +13,10 @@ use std::sync::Arc;
 use agent_backend::InputReader;
 use agent_base::await_;
 use agent_base::config::Config;
-use agent_service::{AdoptOptions, AgentService, Context, SendOptions, SpawnOptions};
+use agent_service::{
+    AGENT_STATUS_ENDED, AdoptOptions, AgentService, Context, ResumeOptions, STATE_KEY_SESSION_ID,
+    STATE_KEY_STATUS, SendOptions, SpawnOptions,
+};
 use agent_store::Store;
 use agent_termd::Ops;
 use agent_termd::testing;
@@ -247,4 +250,240 @@ fn test_capture_styled_claude_backend_input_text() {
         "ClaudeBackend input_text on a dim placeholder; screen:\n{:?}",
         &styled[..idx]
     );
+}
+
+/// Friction #72: stale caller tool-namespace vars (`GOMUXAI_*`, `RMUXAI_*`,
+/// `G3D_*`, `ANTIGRAVITY_*`, parent `AGENT_*`/harness vars) must never leak
+/// into a child across `spawn` or `resume` (and therefore `revive`/`restart`),
+/// while explicit per-session values and normal user env stay intact.
+#[test]
+fn test_spawn_and_resume_scrub_tool_namespace_env_from_caller() {
+    require_termd!();
+    let mut srv = testing::setup();
+    let ns = "agents-scrub";
+    let tc = Arc::new(srv.new_client(ns).unwrap());
+    let ctx = Context::background();
+
+    let root = tempdir();
+    let bin_dir = root.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let write_exec = |name: &str, body: &str| {
+        use std::os::unix::fs::PermissionsExt;
+        let p = bin_dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        p
+    };
+    let fake_agent_bin = write_exec("agent", "#!/bin/sh\nexit 0\n");
+    let fake_termd_bin = write_exec("fake-termd-marker", "#!/bin/sh\nexit 0\n");
+    let fake_g3d_bin = write_exec("fake-g3d-marker", "#!/bin/sh\nexit 0\n");
+    let _fake_agy_bin = write_exec(
+        "agy",
+        "#!/bin/sh\nprintf '────────────────────\\n> \\n────────────────────\\n? for shortcuts\\n'\nexec cat\n",
+    );
+
+    let real_termd_bin = agent_termd::daemon_binary("")
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    srv.env()
+        .set("PATH", format!("{}:{orig_path}", bin_dir.display()));
+    srv.env().set("MY_USER_PROXY", "http://127.0.0.1:8888");
+    srv.env().set("CLAUDE_CONFIG_DIR", "/tmp/user-claude-cfg");
+    srv.env()
+        .set("ANTIGRAVITY_APP_DATA_DIR", "/tmp/user-agy-data");
+    srv.env().set("RMUXAI_UNIT_PREFIX", "custom-rmux");
+    srv.env().set("GOMUXAI_TERMD_NS", "stale-gomuxai-ns");
+    srv.env().set("GOMUXAI_DATA_DIR", "/stale/gomuxai");
+    srv.env().set("RMUXAI_X", "stale-rmuxai-x");
+    srv.env().set("RMUXAI_TERMD_NS", "stale-caller-ns");
+    srv.env().set("RMUXAI_DISPLAY_NS", "stale-display-ns");
+    srv.env().set("RMUXAI_PRACTICE_VER", "v999");
+    srv.env().set("G3D_SESSION", "stale-g3d-session");
+    srv.env().set("G3D_BIN", "/stale/g3d");
+    srv.env().set("G3D_TERMD_BIN", "/stale/g3d-termd");
+    srv.env().set("AGENT_NAME", "stale-parent");
+    srv.env().set("AGENT_HOST", "stale-host");
+    srv.env().set("AI_AGENT", "claude");
+    srv.env().set("CLAUDECODE", "1");
+    srv.env().set("CLAUDE_PID", "99999");
+    srv.env().set("CLAUDE_EFFORT", "high");
+    srv.env().set("CLAUDE_CODE_SESSION_ID", "stale-claude-sess");
+    srv.env()
+        .set("CLAUDE_CODE_MESSAGING_TOKEN", "stale-msg-token");
+    srv.env()
+        .set("CLAUDE_CODE_MESSAGING_SOCKET", "/tmp/stale-msg.sock");
+    srv.env().set("CLAUDE_CODE_CHILD_SESSION", "1");
+    srv.env().set("ANTIGRAVITY_CSRF_TOKEN", "stale-csrf");
+    srv.env().set("ANTIGRAVITY_FUTURE_VAR", "stale-future");
+    srv.env().set("AGY_SESSION_ID", "stale-agy-sess");
+
+    let data = root.path().join(".rmuxai");
+    let p = |s: &str| data.join(s).to_string_lossy().into_owned();
+    let cfg_termd_bin = fake_termd_bin.to_string_lossy().into_owned();
+    let cfg_g3d_bin = fake_g3d_bin.to_string_lossy().into_owned();
+    let cfg = Config {
+        backend: "agy".into(),
+        termd_namespace: ns.into(),
+        display_namespace: "display-live".into(),
+        database_path: p("rmuxai.db"),
+        log_dir: p("logs"),
+        state_dir: p("state"),
+        session_prefix: "agent-".into(),
+        default_scrollback: 200,
+        startup_delay: std::time::Duration::ZERO,
+        submit_wait: std::time::Duration::ZERO,
+        agent_binary: fake_agent_bin.to_string_lossy().into_owned(),
+        termd_binary: cfg_termd_bin.clone(),
+        g3d_binary: cfg_g3d_bin.clone(),
+        host: "live-host".into(),
+        ..Default::default()
+    };
+    cfg.ensure_dirs().unwrap();
+    let store = Arc::new(Store::open(&cfg.database_path).unwrap());
+    let client = agent_termd::Client::new(agent_termd::Options {
+        namespace: ns.into(),
+        daemon_bin: real_termd_bin,
+        ..Default::default()
+    })
+    .unwrap();
+    let svc = AgentService::new(
+        cfg,
+        Arc::clone(&store),
+        Arc::new(client) as Arc<dyn Ops>,
+        Arc::new(agent_backend::new_registry()),
+        "",
+    );
+
+    let work_dir = tempdir();
+    let cwd = work_dir.path().to_string_lossy().into_owned();
+    let spawned = svc
+        .spawn(
+            &ctx,
+            SpawnOptions {
+                name: "worker".into(),
+                backend: "agy".into(),
+                cwd: cwd.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("spawn on termd: {e:#}"));
+
+    let assert_clean_child_env = |session_name: &str, phase: &str| {
+        for forbidden in [
+            "GOMUXAI_TERMD_NS",
+            "GOMUXAI_DATA_DIR",
+            "RMUXAI_X",
+            "RMUXAI_PRACTICE_VER",
+            "G3D_SESSION",
+            "AI_AGENT",
+            "CLAUDECODE",
+            "CLAUDE_PID",
+            "CLAUDE_EFFORT",
+            "CLAUDE_CODE_SESSION_ID",
+            "CLAUDE_CODE_MESSAGING_TOKEN",
+            "CLAUDE_CODE_MESSAGING_SOCKET",
+            "CLAUDE_CODE_CHILD_SESSION",
+            "ANTIGRAVITY_CSRF_TOKEN",
+            "ANTIGRAVITY_FUTURE_VAR",
+            "AGY_SESSION_ID",
+        ] {
+            assert_eq!(
+                tc.session_env(session_name, forbidden),
+                "",
+                "{phase}: stale {forbidden} leaked into child"
+            );
+        }
+        assert_eq!(
+            tc.session_env(session_name, "RMUXAI_TERMD_NS"),
+            ns,
+            "{phase}: RMUXAI_TERMD_NS should come from service config, not caller"
+        );
+        assert_eq!(
+            tc.session_env(session_name, "RMUXAI_DISPLAY_NS"),
+            "display-live",
+            "{phase}: RMUXAI_DISPLAY_NS should come from service config, not caller"
+        );
+        assert_eq!(
+            tc.session_env(session_name, "G3D_TERMD_BIN"),
+            cfg_termd_bin,
+            "{phase}: G3D_TERMD_BIN should come from service config, not caller"
+        );
+        assert_eq!(
+            tc.session_env(session_name, "G3D_BIN"),
+            cfg_g3d_bin,
+            "{phase}: G3D_BIN should come from service config, not caller"
+        );
+        assert_eq!(
+            tc.session_env(session_name, "AGENT_NAME"),
+            "worker",
+            "{phase}: AGENT_NAME should be child's own name"
+        );
+        assert_eq!(
+            tc.session_env(session_name, "AGENT_HOST"),
+            "live-host",
+            "{phase}: AGENT_HOST should come from service config, not caller"
+        );
+        assert_eq!(
+            tc.session_env(session_name, "MY_USER_PROXY"),
+            "http://127.0.0.1:8888",
+            "{phase}: normal user env must be preserved"
+        );
+        assert_eq!(
+            tc.session_env(session_name, "CLAUDE_CONFIG_DIR"),
+            "/tmp/user-claude-cfg",
+            "{phase}: user CLAUDE_CONFIG_DIR must be preserved"
+        );
+        assert_eq!(
+            tc.session_env(session_name, "ANTIGRAVITY_APP_DATA_DIR"),
+            "/tmp/user-agy-data",
+            "{phase}: user ANTIGRAVITY_APP_DATA_DIR must be preserved"
+        );
+        assert_eq!(
+            tc.session_env(session_name, "RMUXAI_UNIT_PREFIX"),
+            "custom-rmux",
+            "{phase}: RMUXAI_UNIT_PREFIX must be preserved"
+        );
+    };
+
+    assert_clean_child_env(&spawned.session_name, "spawn");
+
+    // End the spawned session and resume it under a fresh set of stale caller vars.
+    tc.kill_session(&spawned.session_name).unwrap();
+    let sess_id = "11111111-2222-4333-8444-123456789abc";
+    store
+        .set_state(&agent_store::StateEntry {
+            agent_name: "worker".into(),
+            key: STATE_KEY_SESSION_ID.into(),
+            value: sess_id.into(),
+            updated_at: agent_store::Time::now(),
+        })
+        .unwrap();
+    store
+        .set_state(&agent_store::StateEntry {
+            agent_name: "worker".into(),
+            key: STATE_KEY_STATUS.into(),
+            value: AGENT_STATUS_ENDED.as_str().into(),
+            updated_at: agent_store::Time::now(),
+        })
+        .unwrap();
+    srv.env().set("GOMUXAI_TERMD_NS", "stale-resume-gomuxai-ns");
+    srv.env().set("RMUXAI_X", "stale-resume-rmuxai-x");
+
+    let resumed = svc
+        .resume(
+            &ctx,
+            ResumeOptions {
+                name: "worker".into(),
+                session_id: sess_id.into(),
+                cwd,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("resume on termd: {e:#}"));
+
+    assert_clean_child_env(&resumed.session_name, "resume");
+
+    svc.cleanup("worker").unwrap();
 }

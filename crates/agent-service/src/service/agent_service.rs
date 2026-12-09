@@ -894,6 +894,12 @@ impl AgentService {
             ("AGENT_HOST".to_string(), self.cfg.host.clone()),
             ("RMUXAI_TERMD_NS".to_string(), ns),
         ]);
+        if !self.cfg.display_namespace.is_empty() {
+            env.insert(
+                "RMUXAI_DISPLAY_NS".into(),
+                self.cfg.display_namespace.clone(),
+            );
+        }
         if !self.cfg.termd_binary.is_empty() {
             env.insert("G3D_TERMD_BIN".into(), self.cfg.termd_binary.clone());
         }
