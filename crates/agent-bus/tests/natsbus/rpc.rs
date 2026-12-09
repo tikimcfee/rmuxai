@@ -322,9 +322,29 @@ fn test_rpc_all_ops_round_trip() {
     );
     assert_eq!(fr.missing, vec![35]);
     assert!(!fr.entries[0].summary.contains('\x1b'));
+    assert!(!fr.entries[0].filed_by.contains('\x1b'));
     assert_eq!(
         fake.last(),
         Some(RecordedReq::Friction(FRICTION_RESOLVE.to_string()))
+    );
+
+    // A list (friction #93) is a read: no entry it comes from, no vouched by.
+    let fr = client
+        .friction(
+            &ctx,
+            "h1",
+            FrictionRequest {
+                action: agent_bus::FRICTION_LIST.to_string(),
+                status: "all".to_string(),
+                kind: "bug".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(fr.entries[0].filed_by, "le]0;evilad");
+    assert_eq!(
+        fake.last(),
+        Some(RecordedReq::Friction(agent_bus::FRICTION_LIST.to_string()))
     );
 }
 

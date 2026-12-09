@@ -2088,6 +2088,7 @@ impl RpcClient {
             e.summary = clean(&e.summary);
             e.resolved_by = clean(&e.resolved_by);
             e.resolution = clean(&e.resolution);
+            e.filed_by = clean(&e.filed_by);
             if let Some(ref mut req_ref) = e.requested {
                 req_ref.host = clean(&req_ref.host);
                 req_ref.uid = clean(&req_ref.uid);

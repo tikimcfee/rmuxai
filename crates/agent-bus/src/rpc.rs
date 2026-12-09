@@ -18,10 +18,10 @@ use crate::contract::{
 };
 use crate::contract::{
     CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse, DeliverResponse,
-    FRICTION_ACTIONS, FRICTION_GET, FRICTION_RESOLVE, FleetHost, FleetRequest, FrictionRequest,
-    FrictionResponse, INPUT_ACTIONS, INPUT_CLOSE, INPUT_OPEN, INPUT_RELEASE, INPUT_RESIZE,
-    INPUT_SEND, INPUT_TAKE, INPUT_VIEWPORT, InputOpened, InputRequest, InputSent, InputSize,
-    KeysRequest, KeysResponse, ListRequest, ListResponse, LogsRequest, LogsResponse,
+    FRICTION_ACTIONS, FRICTION_GET, FRICTION_LIST, FRICTION_RESOLVE, FleetHost, FleetRequest,
+    FrictionRequest, FrictionResponse, INPUT_ACTIONS, INPUT_CLOSE, INPUT_OPEN, INPUT_RELEASE,
+    INPUT_RESIZE, INPUT_SEND, INPUT_TAKE, INPUT_VIEWPORT, InputOpened, InputRequest, InputSent,
+    InputSize, KeysRequest, KeysResponse, ListRequest, ListResponse, LogsRequest, LogsResponse,
     MAX_INPUT_BATCH, MAX_INPUT_DIM, MAX_INPUT_ITEMS, MAX_INPUT_LEASE_BYTES, OP_CAPTURE, OP_CLEANUP,
     OP_FLEET, OP_FRICTION, OP_INDEX, OP_INPUT, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_PRACTICE,
     OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE, OP_ROSTER, OP_SCREEN, OP_SEND, OP_SPAWN,
@@ -679,14 +679,16 @@ fn run_friction(
 ) -> anyhow::Result<Option<Box<RawValue>>> {
     let mut req: FrictionRequest = decode(OP_FRICTION, data)?;
     check_friction_request(&req)?;
+    // Get and list only read.
+    let reads = req.action == FRICTION_GET || req.action == FRICTION_LIST;
     // Who links, unlinks or resolves (the entry's `linked_by`, `resolved_by`).
-    if req.action != FRICTION_GET {
+    if !reads {
         req.by = vouch_shown(ctx, OP_FRICTION, "by", &req.by)?;
     }
     // The entry a link or unlink comes from is the caller's own. A resolve's
     // may be another host's: it follows links, and the serving host closes
     // only an entry its own links tie to that one.
-    if req.action != FRICTION_GET
+    if !reads
         && req.action != FRICTION_RESOLVE
         && let Some(verified) = verified_host(ctx)
         && let Some(from) = &req.from
@@ -1207,6 +1209,9 @@ fn check_friction_request(req: &FrictionRequest) -> anyhow::Result<()> {
         if req.ids.is_empty() {
             anyhow::bail!("friction get request names no ids");
         }
+        return Ok(());
+    }
+    if req.action == FRICTION_LIST {
         return Ok(());
     }
     if req.id < 1 {

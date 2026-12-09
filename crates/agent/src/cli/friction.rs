@@ -26,6 +26,8 @@ use super::root::{self, Ctx};
 
 #[path = "friction_similar.rs"]
 pub mod friction_similar;
+#[path = "friction_remote.rs"]
+pub mod friction_remote;
 use friction_similar::similar_friction;
 
 /// The kinds an entry can have; the first is the default for none given.
@@ -419,10 +421,15 @@ checked over the bus: [= #34@workstation], and a stale one is flagged, e.g.
 [= #34@workstation !out of step] (agent friction show says what to run).
 
 --status takes open, accepted, resolved, wontfix, duplicate, or all, or
-several separated by commas."#,
+several separated by commas.
+
+--host lists another host's entries, read over the bus, with the same
+filters; their links are what that host records, not checked from here.
+A host whose agent predates it says so."#,
     example: r#"  agent friction list
   agent friction list --status all --kind help
-  agent friction list --by lead --json"#,
+  agent friction list --by lead --json
+  agent friction list --host laptop-2"#,
     args: ArgRule::None,
     ..Doc::DEFAULT
 };
@@ -437,6 +444,13 @@ pub struct FrictionListArgs {
         help = "Only entries filed by this agent (\"user\" for people)",
     )]
     pub by: String,
+    #[arg(
+        long = "host",
+        value_name = "string",
+        default_value = "",
+        help = "List another host's entries, over the bus"
+    )]
+    pub host: String,
     #[arg(long = "json", help = "Print as JSON")]
     pub json: bool,
     #[arg(long = "kind", value_name = "string", default_value = "", help = "Only this kind")]
@@ -495,6 +509,21 @@ pub fn run_friction_list(ctx: &Ctx, args: &FrictionListArgs) -> anyhow::Result<(
         kind: &args.kind,
         by: &args.by,
     };
+    if !args.host.is_empty()
+        && let Some(host) = friction_remote::other_host(ctx, &args.host)
+    {
+        // Checked here, so a typo gets this host's suggestions.
+        parse_friction_statuses(status)?;
+        if !args.kind.is_empty() && !FRICTION_KINDS.contains(&args.kind.as_str()) {
+            return Err(unknown_choice("kind", &args.kind, FRICTION_KINDS));
+        }
+        let remote = friction_remote::RemoteListFilter {
+            status,
+            kind: &args.kind,
+            by: &args.by,
+        };
+        return friction_remote::run_remote_list(ctx, &host, &remote, args.json);
+    }
     let entries = list_friction(ctx, &filter, Some(&[FRICTION_OPEN, FRICTION_ACCEPTED]))?;
     let links = links_of(ctx, &entries)?;
     if args.json {
@@ -629,6 +658,15 @@ pub fn format_friction_list(
     links: &HashMap<i64, Vec<LinkView>>,
     now: &Time,
 ) -> String {
+    format_friction_rows(entries, |f| format_link_marker(links.get(&f.id)), now)
+}
+
+/// format_friction_list's table, with each entry's link marker from `marker`.
+pub fn format_friction_rows(
+    entries: &[Friction],
+    marker: impl Fn(&Friction) -> String,
+    now: &Time,
+) -> String {
     let mut id_w = "ID".len();
     let mut by_w = "BY".len();
     let mut show_status = false;
@@ -648,7 +686,7 @@ pub fn format_friction_list(
     row("ID", "STATUS", "KIND", "VOTES", "AGE", "BY", "SUMMARY");
     for f in entries {
         let status = if f.status == FRICTION_OPEN { "" } else { f.status.as_str() };
-        let summary = clip(&f.summary, 100) + &format_link_marker(links.get(&f.id));
+        let summary = clip(&f.summary, 100) + &marker(f);
         row(
             &format!("#{}", f.id),
             status,
@@ -689,9 +727,14 @@ listed with that entry's kind (in parentheses), status and votes there, e.g.
 flagged with "!" and what to run: out of step (one end closed, the other
 open), one-sided (the other host has no link back), not found (no such
 entry there, or a different one under its id), or unreachable (what was
-last seen)."##,
+last seen).
+
+An id written N@HOST shows another host's entry #N, read over the bus: its
+summary, status, vote count, filer, resolution and links there (its
+detail, attached command and who voted stay on that host)."##,
     example: r#"  agent friction show 12
-  agent friction show 12 --json"#,
+  agent friction show 12 --json
+  agent friction show 34@laptop-2"#,
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT
 };
@@ -722,7 +765,15 @@ pub struct FrictionDetails {
 }
 
 pub fn run_friction_show(ctx: &Ctx, args: &FrictionShowArgs) -> anyhow::Result<()> {
-    let f = get_friction(ctx, &args.args[0])?;
+    let mut arg = args.args[0].as_str();
+    if let Some((id, host)) = friction_remote::split_remote_id(arg)? {
+        match friction_remote::other_host(ctx, host) {
+            Some(host) => return friction_remote::run_remote_show(ctx, id, &host, args.json),
+            // This host's own entry, written N@HOST.
+            None => arg = arg.split_once('@').map_or(arg, |(n, _)| n),
+        }
+    }
+    let f = get_friction(ctx, arg)?;
     let store = ctx.store()?;
     let vote_list = store.list_friction_votes(f.id)?;
     let duplicates = store.list_friction(&FrictionFilter {

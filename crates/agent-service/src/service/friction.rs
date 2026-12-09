@@ -8,11 +8,12 @@
 use anyhow::{Result, anyhow, bail};
 
 use agent_bus::{
-    FRICTION_GET, FRICTION_LINK, FRICTION_RESOLVE, FRICTION_UNLINK, FrictionEntry, FrictionRef,
-    FrictionRequest, FrictionResponse,
+    FRICTION_GET, FRICTION_LINK, FRICTION_LIST, FRICTION_RESOLVE, FRICTION_UNLINK, FrictionEntry,
+    FrictionRef, FrictionRequest, FrictionResponse, MAX_FRICTION_LIST,
 };
 use agent_store::{
-    FRICTION_ACCEPTED, FRICTION_DUPLICATE, FRICTION_OPEN, Friction, FrictionLink, Store, Time,
+    FRICTION_ACCEPTED, FRICTION_DUPLICATE, FRICTION_OPEN, Friction, FrictionFilter, FrictionLink,
+    Store, Time,
 };
 
 use super::agent_service::AgentService;
@@ -21,6 +22,23 @@ use super::events::bus_time;
 /// Reports whether an entry with status is still to be fixed.
 pub fn friction_is_open(status: &str) -> bool {
     status == FRICTION_OPEN || status == FRICTION_ACCEPTED
+}
+
+/// The statuses a friction list request's comma-separated `status` selects:
+/// open and accepted when it is empty, every status (none) for "all".
+fn list_statuses(status: &str) -> Vec<String> {
+    let parts: Vec<&str> = status
+        .split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return vec![FRICTION_OPEN.to_string(), FRICTION_ACCEPTED.to_string()];
+    }
+    if parts.contains(&"all") {
+        return Vec::new();
+    }
+    parts.into_iter().map(str::to_string).collect()
 }
 
 /// OriginalFriction returns entry id, and the entry that stands for it: its
@@ -53,6 +71,8 @@ pub fn friction_entry_of(store: &Store, host: &str, f: &Friction) -> Result<Fric
         resolved_by: f.resolved_by.clone(),
         resolved_at: bus_time(&f.resolved_at),
         resolution: f.resolution.clone(),
+        filed_by: f.filed_by.clone(),
+        created_at: bus_time(&f.created_at),
         ..Default::default()
     };
     for l in store.list_friction_links(f.id)? {
@@ -119,6 +139,20 @@ impl AgentService {
                     continue;
                 };
                 resp.entries.push(self.friction_entry(&asked, &f)?);
+            }
+            return Ok(resp);
+        }
+        if req.action == FRICTION_LIST {
+            let listed = self.storage.list_friction(&FrictionFilter {
+                statuses: list_statuses(&req.status),
+                kind: req.kind.clone(),
+                filed_by: req.filed_by.clone(),
+                ..Default::default()
+            })?;
+            resp.more = listed.len().saturating_sub(MAX_FRICTION_LIST) as i64;
+            for f in listed.iter().take(MAX_FRICTION_LIST) {
+                resp.entries
+                    .push(friction_entry_of(&self.storage, &self.cfg.host, f)?);
             }
             return Ok(resp);
         }

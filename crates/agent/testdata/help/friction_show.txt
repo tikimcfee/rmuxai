@@ -9,12 +9,17 @@ open), one-sided (the other host has no link back), not found (no such
 entry there, or a different one under its id), or unreachable (what was
 last seen).
 
+An id written N@HOST shows another host's entry #N, read over the bus: its
+summary, status, vote count, filer, resolution and links there (its
+detail, attached command and who voted stay on that host).
+
 Usage:
   agent friction show <id> [flags]
 
 Examples:
   agent friction show 12
   agent friction show 12 --json
+  agent friction show 34@laptop-2
 
 Flags:
   -h, --help   help for show

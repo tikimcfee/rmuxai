@@ -223,6 +223,27 @@ impl FrictionBus {
     }
 }
 
+/// Sends one read (get or list) to host's friction op and returns its answer.
+/// A host whose agent predates the action says "unknown friction action";
+/// that comes back as an error saying the host is older.
+pub fn remote_friction(
+    ctx: &Ctx,
+    host: &str,
+    req: FrictionRequest,
+) -> anyhow::Result<FrictionResponse> {
+    let action = req.action.clone();
+    let bus = open_friction_bus(ctx, Duration::ZERO);
+    bus.call(host, req).map_err(|e| {
+        if is_refusal(&e) && format!("{e:#}").contains("unknown friction action") {
+            anyhow::anyhow!(
+                "{host} doesn't serve friction {action}: its agent is older than this one (agent fleet shows each host's build)"
+            )
+        } else {
+            e.context(format!("reading friction on {host}"))
+        }
+    })
+}
+
 /// Whether err is the other host's answer (it refused), rather than no answer
 /// at all.
 fn is_refusal(err: &anyhow::Error) -> bool {
