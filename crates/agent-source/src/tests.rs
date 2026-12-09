@@ -4,7 +4,10 @@ use std::sync::Mutex;
 
 use tempfile::TempDir;
 
-use crate::{BackendKind, GitSource, LOCAL_OP_TIMEOUT, PersonOnly, Source, normalize_remote, open};
+use crate::{
+    BackendKind, GitSource, LOCAL_OP_TIMEOUT, PersonOnly, Source, normalize_remote, open,
+    open_if_present,
+};
 
 static ENV_LOCK: Mutex<()> = Mutex::new(());
 
@@ -1794,4 +1797,73 @@ fn merge_base_range_commits_and_patch_id_helpers_handle_cherry_pick_squash_empty
         .with_timeout(std::time::Duration::from_nanos(1));
     assert!(timed.patch_ids_for_revisions(&[c1]).is_err());
     assert!(timed.cumulative_patch_id(&base, &c2).is_err());
+}
+
+#[test]
+fn open_if_present_distinguishes_plain_dir_from_broken_git_repo() {
+    let tmp = TempDir::new().unwrap();
+
+    // Plain directory outside any git repo -> Ok(None).
+    let plain = tmp.path().join("plain");
+    let plain_sub = plain.join("nested");
+    std::fs::create_dir_all(&plain_sub).unwrap();
+    assert!(open_if_present(&plain).unwrap().is_none());
+    assert!(open_if_present(&plain_sub).unwrap().is_none());
+
+    // Nonexistent path and regular file -> Err.
+    assert!(open_if_present(&tmp.path().join("missing")).is_err());
+    let file = tmp.path().join("not-a-dir");
+    std::fs::write(&file, "x").unwrap();
+    assert!(open_if_present(&file).is_err());
+
+    // Real repo root, subdirectory, and linked worktree -> Ok(Some(_)).
+    let repo = tmp.path().join("repo");
+    let sub = repo.join("a/b");
+    std::fs::create_dir_all(&sub).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "test"]);
+    run_git(&repo, &["config", "user.name", "Test User"]);
+    commit_file(&repo, "f.txt", "hello\n");
+    let wt = tmp.path().join("wt-linked");
+    run_git(
+        &repo,
+        &["worktree", "add", "-b", "wt", wt.to_str().unwrap()],
+    );
+    let canon_repo = std::fs::canonicalize(&repo).unwrap();
+    let canon_wt = std::fs::canonicalize(&wt).unwrap();
+    assert_eq!(
+        std::fs::canonicalize(open_if_present(&repo).unwrap().unwrap().root()).unwrap(),
+        canon_repo
+    );
+    assert_eq!(
+        std::fs::canonicalize(open_if_present(&sub).unwrap().unwrap().root()).unwrap(),
+        canon_repo
+    );
+    assert_eq!(
+        std::fs::canonicalize(open_if_present(&wt).unwrap().unwrap().root()).unwrap(),
+        canon_wt
+    );
+
+    // Broken `.git` pointer file -> Err (never read as "not a repo").
+    let broken_ptr = tmp.path().join("broken-ptr");
+    std::fs::create_dir_all(&broken_ptr).unwrap();
+    std::fs::write(broken_ptr.join(".git"), "gitdir: /nonexistent/gitdir\n").unwrap();
+    assert!(open_if_present(&broken_ptr).is_err());
+
+    // Corrupt `.git/config` -> Err (never read as "not a repo").
+    let broken_cfg = tmp.path().join("broken-cfg");
+    std::fs::create_dir_all(&broken_cfg).unwrap();
+    run_git(&broken_cfg, &["init", "-b", "main"]);
+    std::fs::write(broken_cfg.join(".git/config"), "[core\n\tbroken =\n").unwrap();
+    assert!(open_if_present(&broken_cfg).is_err());
+
+    // Dangling `.git` symlink -> Err (never read as "not a repo").
+    #[cfg(unix)]
+    {
+        let dangling = tmp.path().join("dangling-git");
+        std::fs::create_dir_all(&dangling).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("no-such-target"), dangling.join(".git"))
+            .unwrap();
+        assert!(open_if_present(&dangling).is_err());
+    }
 }

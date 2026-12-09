@@ -11,13 +11,14 @@
 //!   are pruned automatically on the next apply.
 //! - **Worktree-safe `.git/info/exclude`:** when bridging skills inside a git
 //!   repository (`--repo`), anchors each created link in `.git/info/exclude` via
-//!   `git rev-parse --show-prefix` + `--git-path info/exclude`.
+//!   `agent-source` (`GitSource::git_path("info/exclude")`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+
+use agent_source::Source as _;
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
@@ -1436,6 +1437,7 @@ fn plan_repo_skill_bridges(
     let agy_dir = canon_repo.join(".agents/skills");
     let claude_dir = canon_repo.join(".claude/skills");
 
+    let mut exclude_root: Option<Option<(PathBuf, PathBuf)>> = None;
     let pairs = [
         (&agy_dir, &claude_dir, "claude"),
         (&claude_dir, &agy_dir, "agy"),
@@ -1474,8 +1476,17 @@ fn plan_repo_skill_bridges(
                 None,
                 actions,
             );
-            if let Some((exclude_file, pattern)) = git_exclude_for_target(&canon_repo, &dst)
-                && !git_exclude_has(&exclude_file, &pattern)
+            let resolved = match &exclude_root {
+                Some(cached) => cached.as_ref(),
+                None => {
+                    exclude_root = Some(resolve_git_exclude_root(&canon_repo)?);
+                    exclude_root.as_ref().and_then(Option::as_ref)
+                }
+            };
+            if let Some((toplevel, exclude_file)) = resolved
+                && let Some(pattern) =
+                    format_git_exclude_pattern(&canon_repo, &canon_repo, toplevel, &dst)
+                && !git_exclude_has(exclude_file, &pattern)
             {
                 actions.push(PlanAction::AddGitExclude {
                     exclude_file: exclude_file.to_string_lossy().into_owned(),
@@ -1489,22 +1500,41 @@ fn plan_repo_skill_bridges(
 
 /// Computes `(<git_dir>/info/exclude, "/<repo-relative-path>")` for `target`
 /// inside a git repository or worktree (symlink-safe).
-pub fn git_exclude_for_target(repo_dir: &Path, target: &Path) -> Option<(PathBuf, String)> {
+///
+/// Returns `Ok(None)` when `repo_dir` is not inside a git work tree or
+/// `target` lies outside (or equals) the repository top-level directory;
+/// returns `Err` when git metadata is present but reading it fails or times
+/// out.
+pub fn git_exclude_for_target(repo_dir: &Path, target: &Path) -> Result<Option<(PathBuf, String)>> {
     let canon_repo = fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
-    let top_out = Command::new("git")
-        .args([
-            "-C",
-            &canon_repo.to_string_lossy(),
-            "rev-parse",
-            "--show-toplevel",
-        ])
-        .output()
-        .ok()?;
-    if !top_out.status.success() {
-        return None;
-    }
-    let raw_top = PathBuf::from(String::from_utf8_lossy(&top_out.stdout).trim());
-    let toplevel = fs::canonicalize(&raw_top).unwrap_or(raw_top);
+    let Some((toplevel, exclude_file)) = resolve_git_exclude_root(&canon_repo)? else {
+        return Ok(None);
+    };
+    let Some(pattern) = format_git_exclude_pattern(repo_dir, &canon_repo, &toplevel, target) else {
+        return Ok(None);
+    };
+    Ok(Some((exclude_file, pattern)))
+}
+
+fn resolve_git_exclude_root(canon_repo: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
+    let Some(src) = agent_source::GitSource::open_if_present(canon_repo)
+        .with_context(|| format!("inspecting git repository at {}", canon_repo.display()))?
+    else {
+        return Ok(None);
+    };
+    let toplevel = fs::canonicalize(src.root()).unwrap_or_else(|_| src.root().to_path_buf());
+    let exclude_file = src
+        .git_path("info/exclude")
+        .with_context(|| format!("resolving git exclude path for {}", canon_repo.display()))?;
+    Ok(Some((toplevel, exclude_file)))
+}
+
+fn format_git_exclude_pattern(
+    repo_dir: &Path,
+    canon_repo: &Path,
+    toplevel: &Path,
+    target: &Path,
+) -> Option<String> {
     let abs_target = if target.is_absolute() {
         if let Ok(rel_to_input) = target.strip_prefix(repo_dir) {
             canon_repo.join(rel_to_input)
@@ -1514,32 +1544,12 @@ pub fn git_exclude_for_target(repo_dir: &Path, target: &Path) -> Option<(PathBuf
     } else {
         canon_repo.join(target)
     };
-    let rel = abs_target.strip_prefix(&toplevel).ok()?;
+    let rel = abs_target.strip_prefix(toplevel).ok()?;
     let rel_str = rel.to_string_lossy().replace('\\', "/");
     if rel_str.is_empty() {
         return None;
     }
-
-    let excl_out = Command::new("git")
-        .args([
-            "-C",
-            &canon_repo.to_string_lossy(),
-            "rev-parse",
-            "--git-path",
-            "info/exclude",
-        ])
-        .output()
-        .ok()?;
-    if !excl_out.status.success() {
-        return None;
-    }
-    let raw_excl = PathBuf::from(String::from_utf8_lossy(&excl_out.stdout).trim());
-    let exclude_file = if raw_excl.is_absolute() {
-        raw_excl
-    } else {
-        canon_repo.join(raw_excl)
-    };
-    Some((exclude_file, format!("/{rel_str}")))
+    Some(format!("/{rel_str}"))
 }
 
 fn git_exclude_has(exclude_file: &Path, pattern: &str) -> bool {

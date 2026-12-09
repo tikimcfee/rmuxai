@@ -11,7 +11,6 @@ use std::fs::{self, File};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
@@ -325,7 +324,7 @@ pub fn publish(
             source_dir.display()
         );
     }
-    let git_rev = git_head_short(source_dir).unwrap_or_default();
+    let git_rev = git_head_short(source_dir)?;
 
     let prev = load_active_meta(data_dir);
     if !force
@@ -695,27 +694,35 @@ fn next_snapshot_ver(data_dir: &Path, prev: Option<&SnapshotMeta>) -> Result<u64
     Ok(max_ver + 1)
 }
 
-fn git_head_short(dir: &Path) -> Option<String> {
-    let out = Command::new("git")
-        .args(["-C", &dir.to_string_lossy(), "rev-parse", "--short", "HEAD"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+fn git_head_short(dir: &Path) -> Result<String> {
+    let Some(src) = agent_source::GitSource::open_if_present(dir)
+        .with_context(|| format!("opening git practice store at {}", dir.display()))?
+    else {
+        return Ok(String::new());
+    };
+    let Some(head_full) = src
+        .head()
+        .with_context(|| format!("reading HEAD revision of {}", dir.display()))?
+    else {
+        // Unborn HEAD (fresh `git init` with no commits yet).
+        return Ok(String::new());
+    };
+    let mut short = src
+        .short_revision(&head_full)
+        .with_context(|| format!("abbreviating HEAD revision of {}", dir.display()))?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "HEAD revision {head_full} could not be abbreviated in {}",
+                dir.display()
+            )
+        })?;
+    let status = src
+        .status_porcelain()
+        .with_context(|| format!("checking working-tree status of {}", dir.display()))?;
+    if !status.is_empty() {
+        short.push_str("-dirty");
     }
-    let mut s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() {
-        return None;
-    }
-    if let Ok(st) = Command::new("git")
-        .args(["-C", &dir.to_string_lossy(), "status", "--porcelain"])
-        .output()
-        && st.status.success()
-        && !st.stdout.is_empty()
-    {
-        s.push_str("-dirty");
-    }
-    Some(s)
+    Ok(short)
 }
 
 pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
