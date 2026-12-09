@@ -96,12 +96,26 @@ pub struct ApplyOptions {
     pub agent_skill_markdown: Option<String>,
     /// Explicit harness filter (`claude`, `agy`, `aider`); empty means all detected.
     pub harnesses: Vec<String>,
-    /// Optional git repository to bridge `.agents/skills` <-> `.claude/skills`.
+    /// Optional git repository to materialize repo/place overlays and skill bridges.
+    /// When set, only this repository is touched unless [`Self::include_global`] is also true.
     pub repo_dir: Option<PathBuf>,
+    /// When [`Self::repo_dir`] is set, also materialize global harness config files
+    /// (`~/.claude/CLAUDE.md`, global skills, roles, agy plugin, aider conventions).
+    /// Ignored when `repo_dir` is `None` (which always applies globally).
+    pub include_global: bool,
     /// Allow replacing existing unmanaged files (e.g. initial migration of `~/.claude/CLAUDE.md`).
     pub adopt_existing: bool,
     /// Allow replacing conflicting foreign symlinks as well.
     pub force: bool,
+}
+
+impl ApplyOptions {
+    /// Returns whether global harness materialization runs for this apply call:
+    /// true whenever `repo_dir` is `None`, or when `include_global` (`--global`)
+    /// is explicitly set alongside `repo_dir`.
+    pub fn applies_global(&self) -> bool {
+        self.repo_dir.is_none() || self.include_global
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -416,38 +430,43 @@ pub fn plan_apply(
     let prev = load_applied_manifest_checked(data_dir)?.unwrap_or_default();
 
     let harnesses = resolve_harnesses(opts);
+    for harness in &harnesses {
+        if !matches!(harness.as_str(), "claude" | "agy" | "aider") {
+            bail!("unsupported practice apply harness {harness:?} (use claude, agy, or aider)");
+        }
+    }
     let mut actions = Vec::new();
     let mut desired_files = BTreeSet::new();
     let mut desired_symlinks = BTreeSet::new();
 
-    for harness in &harnesses {
-        match harness.as_str() {
-            "claude" => plan_claude(
-                active,
-                opts,
-                &prev,
-                &mut desired_files,
-                &mut desired_symlinks,
-                &mut actions,
-            )?,
-            "agy" => plan_agy(
-                active,
-                opts,
-                &prev,
-                &mut desired_files,
-                &mut desired_symlinks,
-                &mut actions,
-            )?,
-            "aider" => plan_aider(
-                active,
-                data_dir,
-                opts,
-                &prev,
-                &mut desired_files,
-                &mut actions,
-            ),
-            other => {
-                bail!("unsupported practice apply harness {other:?} (use claude, agy, or aider)")
+    if opts.applies_global() {
+        for harness in &harnesses {
+            match harness.as_str() {
+                "claude" => plan_claude(
+                    active,
+                    opts,
+                    &prev,
+                    &mut desired_files,
+                    &mut desired_symlinks,
+                    &mut actions,
+                )?,
+                "agy" => plan_agy(
+                    active,
+                    opts,
+                    &prev,
+                    &mut desired_files,
+                    &mut desired_symlinks,
+                    &mut actions,
+                )?,
+                "aider" => plan_aider(
+                    active,
+                    data_dir,
+                    opts,
+                    &prev,
+                    &mut desired_files,
+                    &mut actions,
+                ),
+                _ => unreachable!("validated above"),
             }
         }
     }
@@ -457,10 +476,10 @@ pub fn plan_apply(
         plan_repo_skill_bridges(repo_dir, opts, &prev, &mut actions)?;
     }
 
-    // Only prune stale global items when doing a full (unfiltered) apply so
-    // `--harness claude` does not prune agy's managed files, and never prune
+    // Only prune stale global items when doing a full (unfiltered) global apply
+    // so `--harness claude` does not prune agy's managed files, and never prune
     // repo-local skill bridges or overlays tracked separately.
-    if opts.harnesses.is_empty() && opts.repo_dir.is_none() {
+    if opts.applies_global() && opts.harnesses.is_empty() && opts.repo_dir.is_none() {
         for old_file in &prev.managed_files {
             if !desired_files.contains(old_file)
                 && !prev.is_repo_overlay(old_file)
@@ -522,14 +541,16 @@ pub fn execute_apply(
     }
 
     let mut manifest = load_applied_manifest_checked(data_dir)?.unwrap_or_default();
-    manifest.store_id = active.meta.store_id.clone();
-    manifest.practice_ver = active.meta.practice_ver;
-    manifest.content_sha256 = active.meta.content_sha256.clone();
-    manifest.applied_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    for h in &plan.harnesses {
-        manifest
-            .harnesses
-            .insert(h.clone(), active.meta.practice_ver);
+    if opts.applies_global() {
+        manifest.store_id = active.meta.store_id.clone();
+        manifest.practice_ver = active.meta.practice_ver;
+        manifest.content_sha256 = active.meta.content_sha256.clone();
+        manifest.applied_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        for h in &plan.harnesses {
+            manifest
+                .harnesses
+                .insert(h.clone(), active.meta.practice_ver);
+        }
     }
 
     let mut backup_root: Option<PathBuf> = None;
@@ -713,8 +734,10 @@ pub fn execute_apply(
         }
     }
 
-    let bytes = serde_json::to_vec_pretty(&manifest)?;
-    write_file_atomic(&applied_manifest_path(data_dir), &bytes, 0o600)?;
+    if opts.applies_global() || !plan.actions.is_empty() {
+        let bytes = serde_json::to_vec_pretty(&manifest)?;
+        write_file_atomic(&applied_manifest_path(data_dir), &bytes, 0o600)?;
+    }
     Ok(plan)
 }
 

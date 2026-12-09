@@ -372,6 +372,7 @@ fn materialize_blocks_unmanaged_then_adopts_and_prunes_removed_skills() {
         ),
         harnesses: vec!["claude".into(), "agy".into(), "aider".into()],
         repo_dir: None,
+        include_global: false,
         adopt_existing: false,
         force: false,
     };
@@ -503,6 +504,7 @@ fn repo_check_and_skill_bridge_with_git_exclude() {
         agent_skill_markdown: None,
         harnesses: vec!["aider".into()],
         repo_dir: Some(repo.clone()),
+        include_global: false,
         adopt_existing: true,
         force: false,
     };
@@ -523,6 +525,7 @@ fn repo_check_and_skill_bridge_with_git_exclude() {
         agent_skill_markdown: None,
         harnesses: Vec::new(),
         repo_dir: None,
+        include_global: false,
         adopt_existing: true,
         force: false,
     };
@@ -711,6 +714,7 @@ repos = ["alpha-core", "beta-ui"]
         agent_skill_markdown: None,
         harnesses: vec!["claude".into(), "agy".into()],
         repo_dir: Some(wt.clone()),
+        include_global: true,
         adopt_existing: false,
         force: false,
     };
@@ -928,4 +932,227 @@ fn guard_warn_and_ask_emit_structured_outputs_and_deny_wins() {
     let out = evaluate_pre_tool_use_with_policies(&policies, "agy", agy_pip).unwrap();
     let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(v["decision"], "ask");
+}
+
+#[test]
+fn apply_repo_only_leaves_global_paths_and_manifest_untouched() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("store");
+    let data = tmp.path().join("data");
+    let home = tmp.path().join("home");
+
+    write(
+        &src,
+        "practice.toml",
+        r#"schema_version = 1
+store_id = "repo-only-store"
+
+[harnesses.agy]
+plugin_name = "rmuxai-practice"
+replaces_plugins = ["legacy-local"]
+
+[places.ui-stack]
+repos = ["widget-app"]
+"#,
+    );
+    write(
+        &src,
+        "rules/10-core.md",
+        "---\nid: 10-core\nscope: global\ntrigger: always\nharnesses: [claude, agy, aider]\npriority: 10\n---\n\n# Global Rule v1\n",
+    );
+    write(
+        &src,
+        "places/ui-stack.md",
+        "---\nid: place-ui-stack\nscope: place:ui-stack\ntrigger: always\nharnesses: [claude, agy]\npriority: 40\n---\n\n# UI Stack Overlay v1\n",
+    );
+    write(
+        &src,
+        "skills/global-skill/SKILL.md",
+        "---\nname: global-skill\ndescription: Global skill\nscope: global\n---\n# Global\n",
+    );
+    write(
+        &src,
+        "skills/ui-skill/SKILL.md",
+        "---\nname: ui-skill\ndescription: UI skill\nscope: place:ui-stack\n---\n# UI\n",
+    );
+    write(
+        &src,
+        "roles/reviewer.md",
+        "---\nname: reviewer\ndescription: Reviewer\n---\n# Reviewer\n",
+    );
+    write(
+        &src,
+        "INDEX.md",
+        "# Index\n- rules/10-core.md\n- places/ui-stack.md\n- skills/global-skill/SKILL.md\n- skills/ui-skill/SKILL.md\n- roles/reviewer.md\n",
+    );
+
+    publish(&src, &data, false).unwrap();
+
+    // Seed unmanaged global files (Claude CLAUDE.md + legacy agy plugin) that a
+    // global apply without --adopt-existing would block on or overwrite.
+    let sentinel_claude = "# Person's unmanaged CLAUDE.md — must stay untouched\n";
+    let sentinel_legacy = "# Legacy plugin — must stay untouched\n";
+    write(&home, ".claude/CLAUDE.md", sentinel_claude);
+    write(
+        &home,
+        ".gemini/config/plugins/legacy-local/rules/AGENTS.md",
+        sentinel_legacy,
+    );
+
+    // Create a git repo + linked worktree matching `widget-app`.
+    let repo = tmp.path().join("widget-app");
+    fs::create_dir_all(&repo).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["config", "user.email", "test.local"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["config", "user.name", "Test"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    write(&repo, "README.md", "# widget-app\n");
+    assert!(
+        Command::new("git")
+            .args(["add", "README.md"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let wt = tmp.path().join("wt-feature");
+    assert!(
+        Command::new("git")
+            .args(["worktree", "add", "-q", "-b", "feat", wt.to_str().unwrap(),])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // Repo-only apply (`repo_dir: Some(wt)`, `include_global: false`) must NOT
+    // block on unmanaged global files and must leave every global path untouched.
+    let active_v1 = load_active(&data).unwrap().unwrap();
+    let repo_opts = ApplyOptions {
+        host: "hub".into(),
+        home: home.clone(),
+        claude_config_dir: None,
+        agent_binary: "/usr/local/bin/agent".into(),
+        agent_skill_markdown: Some("---\nname: agent\ndescription: Agent\n---\n".into()),
+        harnesses: vec!["claude".into(), "agy".into(), "aider".into()],
+        repo_dir: Some(wt.clone()),
+        include_global: false,
+        adopt_existing: false,
+        force: false,
+    };
+    let plan = execute_apply(&active_v1, &data, &repo_opts).unwrap();
+    assert!(
+        !plan.has_blocked(),
+        "repo-only must not block on global files"
+    );
+
+    // Worktree repo overlays & scoped skills ARE materialized.
+    assert!(
+        fs::read_to_string(wt.join(".claude/rules/99-rmuxai-practice.md"))
+            .unwrap()
+            .contains("UI Stack Overlay v1")
+    );
+    assert!(wt.join(".claude/skills/ui-skill/SKILL.md").is_file());
+    assert!(
+        fs::read_to_string(wt.join(".agents/plugins/rmuxai-practice-repo/rules/AGENTS.md"))
+            .unwrap()
+            .contains("UI Stack Overlay v1")
+    );
+
+    // EVERY global path is 100% untouched.
+    assert_eq!(
+        fs::read_to_string(home.join(".claude/CLAUDE.md")).unwrap(),
+        sentinel_claude
+    );
+    assert!(!home.join(".claude/skills").exists());
+    assert!(!home.join(".claude/agents").exists());
+    assert!(!home.join(".gemini/config/plugins/rmuxai-practice").exists());
+    assert!(!home.join(".gemini/config/skills").exists());
+    assert_eq!(
+        fs::read_to_string(home.join(".gemini/config/plugins/legacy-local/rules/AGENTS.md"))
+            .unwrap(),
+        sentinel_legacy
+    );
+    assert!(!data.join("practice/rendered/aider-conventions.md").exists());
+
+    // Manifest did NOT mark the host as globally applied!
+    let manifest = agent_practice::materialize::load_applied_manifest(&data).unwrap();
+    assert_eq!(manifest.practice_ver, 0);
+    assert!(manifest.harnesses.is_empty());
+    assert!(manifest.managed_files.is_empty());
+    assert!(manifest.managed_symlinks.is_empty());
+    assert!(!manifest.repo_overlays.is_empty());
+
+    // Now apply globally at v1, publish v2, and re-run repo-only at v2:
+    // global files and applied manifest's global version MUST stay at v1!
+    let global_v1_opts = ApplyOptions {
+        repo_dir: None,
+        adopt_existing: true,
+        ..repo_opts.clone()
+    };
+    execute_apply(&active_v1, &data, &global_v1_opts).unwrap();
+    let claude_v1 = fs::read_to_string(home.join(".claude/CLAUDE.md")).unwrap();
+    assert!(claude_v1.contains("Global Rule v1"));
+    let manifest_v1 = agent_practice::materialize::load_applied_manifest(&data).unwrap();
+    assert_eq!(manifest_v1.practice_ver, 1);
+
+    write(
+        &src,
+        "rules/10-core.md",
+        "---\nid: 10-core\nscope: global\ntrigger: always\nharnesses: [claude, agy, aider]\npriority: 10\n---\n\n# Global Rule v2\n",
+    );
+    write(
+        &src,
+        "places/ui-stack.md",
+        "---\nid: place-ui-stack\nscope: place:ui-stack\ntrigger: always\nharnesses: [claude, agy]\npriority: 40\n---\n\n# UI Stack Overlay v2\n",
+    );
+    publish(&src, &data, false).unwrap();
+    let active_v2 = load_active(&data).unwrap().unwrap();
+    assert_eq!(active_v2.meta.practice_ver, 2);
+
+    execute_apply(&active_v2, &data, &repo_opts).unwrap();
+    assert!(
+        fs::read_to_string(wt.join(".claude/rules/99-rmuxai-practice.md"))
+            .unwrap()
+            .contains("UI Stack Overlay v2")
+    );
+    assert_eq!(
+        fs::read_to_string(home.join(".claude/CLAUDE.md")).unwrap(),
+        claude_v1,
+        "repo-only apply at v2 must not rewrite global CLAUDE.md from v1"
+    );
+    let manifest_after = agent_practice::materialize::load_applied_manifest(&data).unwrap();
+    assert_eq!(
+        manifest_after.practice_ver, 1,
+        "repo-only apply must not bump applied manifest's global practice_ver"
+    );
+    assert_eq!(manifest_after.harnesses, manifest_v1.harnesses);
 }

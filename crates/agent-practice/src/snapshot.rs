@@ -133,6 +133,20 @@ pub fn save_host_config(data_dir: impl AsRef<Path>, cfg: &HostPracticeConfig) ->
     write_file_atomic(&config_path(&data_dir), &bytes, 0o600)
 }
 
+fn load_snapshot_dir(snap_dir: PathBuf) -> Result<ActivePractice> {
+    let meta_path = snap_dir.join("meta.json");
+    let meta_bytes =
+        fs::read(&meta_path).with_context(|| format!("reading {}", meta_path.display()))?;
+    let meta: SnapshotMeta = serde_json::from_slice(&meta_bytes)
+        .with_context(|| format!("parsing {}", meta_path.display()))?;
+    let store = PracticeStore::load(&snap_dir)?;
+    Ok(ActivePractice {
+        meta,
+        store,
+        snapshot_dir: snap_dir,
+    })
+}
+
 /// Loads the active published or cached snapshot from `<data_dir>/practice/current`.
 /// Returns `Ok(None)` when no practice snapshot has been published or synced yet.
 pub fn load_active(data_dir: impl AsRef<Path>) -> Result<Option<ActivePractice>> {
@@ -142,17 +156,70 @@ pub fn load_active(data_dir: impl AsRef<Path>) -> Result<Option<ActivePractice>>
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("resolving {}", link.display())),
     };
-    let meta_path = snap_dir.join("meta.json");
-    let meta_bytes =
-        fs::read(&meta_path).with_context(|| format!("reading {}", meta_path.display()))?;
-    let meta: SnapshotMeta = serde_json::from_slice(&meta_bytes)
-        .with_context(|| format!("parsing {}", meta_path.display()))?;
-    let store = PracticeStore::load(&snap_dir)?;
-    Ok(Some(ActivePractice {
-        meta,
-        store,
-        snapshot_dir: snap_dir,
-    }))
+    load_snapshot_dir(snap_dir).map(Some)
+}
+
+/// Loads a specific immutable snapshot version (`<data_dir>/practice/snapshots/v<ver>-<sha>`)
+/// if present on disk. When `content_sha256` is non-empty, looks up the exact
+/// content-addressed directory and verifies its full digest; otherwise scans
+/// `snapshots/` for a directory matching `practice_ver == ver`. Returns `Ok(None)`
+/// when `ver == 0` or no matching snapshot exists on disk.
+pub fn load_snapshot_version(
+    data_dir: impl AsRef<Path>,
+    ver: u64,
+    content_sha256: &str,
+) -> Result<Option<ActivePractice>> {
+    if ver == 0 {
+        return Ok(None);
+    }
+    let sdir = snapshots_dir(&data_dir);
+    let short_sha = &content_sha256[..content_sha256.len().min(12)];
+    let exact = sdir.join(snapshot_dir_name(ver, short_sha));
+    let candidate = match fs::canonicalize(&exact) {
+        Ok(p) => Some(p),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !content_sha256.is_empty() {
+                None
+            } else {
+                let prefix = format!("v{ver}-");
+                let mut found = None;
+                if let Ok(rd) = fs::read_dir(&sdir) {
+                    for entry in rd.flatten() {
+                        let name = entry.file_name();
+                        let name_s = name.to_string_lossy();
+                        if (name_s == format!("v{ver}") || name_s.starts_with(&prefix))
+                            && entry.path().is_dir()
+                        {
+                            found = fs::canonicalize(entry.path()).ok();
+                            break;
+                        }
+                    }
+                }
+                found
+            }
+        }
+        Err(e) => return Err(e).with_context(|| format!("resolving {}", exact.display())),
+    };
+    let Some(snap_dir) = candidate else {
+        return Ok(None);
+    };
+    let snap = load_snapshot_dir(snap_dir)?;
+    if snap.meta.practice_ver != ver {
+        bail!(
+            "practice snapshot {} records practice_ver v{}, expected v{ver}",
+            snap.snapshot_dir.display(),
+            snap.meta.practice_ver
+        );
+    }
+    if !content_sha256.is_empty() && snap.meta.content_sha256 != content_sha256 {
+        bail!(
+            "practice snapshot {} sha {} does not match applied sha {}",
+            snap.snapshot_dir.display(),
+            snap.meta.content_sha256,
+            content_sha256
+        );
+    }
+    Ok(Some(snap))
 }
 
 /// Reads only the active snapshot metadata (cheap hot path for `list`/`fleet`).
