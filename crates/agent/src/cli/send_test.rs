@@ -234,3 +234,123 @@ fn test_service_tag_by_what_the_socket_dir_holds() {
     );
     assert_eq!(tagged, "[from an unverified caller on h1] hi");
 }
+
+#[test]
+fn test_cli_send_from_file_and_stdin() {
+    crate::require_termd!();
+    let mut env = TestEnv::setup_cli_private();
+    let session = env.ctx.cfg().session_name("file-worker");
+    env.create_live_agent(&Agent {
+        name: "file-worker".into(),
+        session_name: session.clone(),
+        backend: "agy".into(),
+        created_at: Time::now(),
+        ..Default::default()
+    });
+    env.store()
+        .set_state(&agent_store::StateEntry {
+            agent_name: "file-worker".into(),
+            key: "_spawn_id".into(),
+            value: "sp-f71".into(),
+            updated_at: Time::now(),
+        })
+        .unwrap();
+    let svc = env.ctx.service().unwrap();
+    svc.report(
+        "file-worker",
+        agent_service::StatusReport {
+            status: agent_service::AGENT_STATUS_PROCESSING,
+            event: "PreInvocation".into(),
+            detail: "working".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    stand_under(&env, Some(1));
+    env.set_env("AGENT_NAME", "lead");
+
+    // 1. Send multi-line file contents via `-f` (strips single trailing newline).
+    let dir = crate::cli::testenv::temp_dir("send-file-");
+    let msg_path = dir.path().join("note.md");
+    std::fs::write(&msg_path, "line one\nline two\n").unwrap();
+    let msg_path_str = msg_path.to_string_lossy().into_owned();
+    let (out, res) = env.run(&["send", "file-worker", "-f", &msg_path_str]);
+    res.expect("send -f");
+    assert!(out.contains("Held for file-worker"), "out = {out}");
+    let pending = env.store().get_pending_messages("file-worker", 10).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(
+        pending[0].content.ends_with("] line one\nline two"),
+        "stored = {:?}",
+        pending[0].content
+    );
+
+    // 2. Send from stdin via `-f -`.
+    env.ctx.set_stdin(std::io::Cursor::new(b"from dash stdin\r\n".to_vec()));
+    let (_, res) = env.run(&["send", "file-worker", "-f", "-"]);
+    res.expect("send -f -");
+    let pending = env.store().get_pending_messages("file-worker", 10).unwrap();
+    assert_eq!(pending.len(), 2);
+    assert!(
+        pending[1].content.ends_with("] from dash stdin"),
+        "stored = {:?}",
+        pending[1].content
+    );
+
+    // 3. Send from stdin via `--stdin`.
+    env.ctx.set_stdin(std::io::Cursor::new(b"from --stdin flag\n".to_vec()));
+    let (_, res) = env.run(&["send", "file-worker", "--stdin"]);
+    res.expect("send --stdin");
+    let pending = env.store().get_pending_messages("file-worker", 10).unwrap();
+    assert_eq!(pending.len(), 3);
+    assert!(
+        pending[2].content.ends_with("] from --stdin flag"),
+        "stored = {:?}",
+        pending[2].content
+    );
+
+    // 4. Error cases: combining flags / positional, empty file, missing file, NUL, non-UTF-8.
+    let (_, res) = env.run(&["send", "file-worker", "-f", &msg_path_str, "extra"]);
+    assert!(format!("{:#}", res.unwrap_err()).contains("both a positional message and --file"));
+    let (_, res) = env.run(&["send", "file-worker", "--stdin", "extra"]);
+    assert!(format!("{:#}", res.unwrap_err()).contains("both a positional message and --stdin"));
+    let (_, res) = env.run(&["send", "file-worker", "-f", &msg_path_str, "--stdin"]);
+    assert!(format!("{:#}", res.unwrap_err()).contains("cannot combine --file and --stdin"));
+    let (_, res) = env.run(&["send", "file-worker", "-f", ""]);
+    assert!(format!("{:#}", res.unwrap_err()).contains("--file requires a non-empty path"));
+
+    let empty = dir.path().join("empty.txt");
+    std::fs::write(&empty, "  \n\t\n").unwrap();
+    let (_, res) = env.run(&["send", "file-worker", "-f", &empty.to_string_lossy()]);
+    assert!(format!("{:#}", res.unwrap_err()).contains("is empty"));
+
+    let nul = dir.path().join("nul.bin");
+    std::fs::write(&nul, b"abc\0def").unwrap();
+    let (_, res) = env.run(&["send", "file-worker", "-f", &nul.to_string_lossy()]);
+    assert!(format!("{:#}", res.unwrap_err()).contains("NUL byte"));
+
+    let bad_utf8 = dir.path().join("bad.bin");
+    std::fs::write(&bad_utf8, b"\xff\xfe").unwrap();
+    let (_, res) = env.run(&["send", "file-worker", "-f", &bad_utf8.to_string_lossy()]);
+    assert!(format!("{:#}", res.unwrap_err()).contains("not valid UTF-8"));
+
+    let missing = dir.path().join("nope.txt");
+    let (_, res) = env.run(&["send", "file-worker", "-f", &missing.to_string_lossy()]);
+    assert!(res.is_err());
+
+    // 5. Pre-allow hook (agent-allowcmd) allows `agent send worker -f <path>` without prompting.
+    let fake_bin = dir.path().join("agent");
+    std::fs::write(&fake_bin, "#!/bin/sh\n").unwrap();
+    let fake_bin_s = fake_bin.to_string_lossy().into_owned();
+    let checker = agent_allowcmd::Checker::new(&fake_bin_s, agent_service::AGENT_SAFE_COMMANDS);
+    checker
+        .check(&format!("{fake_bin_s} send file-worker -f /tmp/note.md"), "/tmp")
+        .expect("send -f should be pre-allowed");
+    checker
+        .check(
+            &format!("{fake_bin_s} send file-worker --file /tmp/note.md"),
+            "/tmp",
+        )
+        .expect("send --file should be pre-allowed");
+    env.set_env("AGENT_NAME", "");
+}
