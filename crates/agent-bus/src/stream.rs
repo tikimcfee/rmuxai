@@ -2076,6 +2076,26 @@ impl StreamTarget {
         (reg.total, reg.by_caller.clone())
     }
 
+    /// Waits on `workers_cv` until all active incoming stream workers have
+    /// exited and released their cap slots, or until `timeout` elapses.
+    pub fn wait_idle(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut reg = self.shared.reg.lock().unwrap_or_else(|e| e.into_inner());
+        while reg.active_workers > 0 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let (g, _) = self
+                .shared
+                .workers_cv
+                .wait_timeout(reg, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            reg = g;
+        }
+        true
+    }
+
     /// Suppresses epilogue `0x04 RST` frames on target stream exits (`test-seams`
     /// hook verifying that `is_peer_gone()` alone does not close the caller and
     /// that a lost `RST` closes on `alive` / stream-token `DELETE`).

@@ -17,7 +17,9 @@
 //! Zero poll intervals, zero timers, zero `thread::sleep`.
 
 use std::collections::VecDeque;
-use std::ffi::{OsStr, OsString};
+#[cfg(not(target_os = "linux"))]
+use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
@@ -41,7 +43,7 @@ use agent_bus::{
 use agent_discovery as discovery;
 use agent_service::AgentService;
 use agent_store::Time;
-use agent_transcript::{self as transcript, Finals, Reader, TurnRef};
+use agent_transcript::{self as transcript, Finals, Reader};
 use chrono::{DateTime, Utc};
 
 use super::bus_sock::{
@@ -49,14 +51,29 @@ use super::bus_sock::{
     send_nosigpipe, wake_fd,
 };
 use super::transcript::{
-    PendingProvisional, ProvisionalCursor, RPC_WRAPPER_RESERVE, Results, Shape, TRANSCRIPT_HEAD,
-    TRANSCRIPT_HEAD_SAMPLE, TRANSCRIPT_TAIL, build_transcript_session, check_line_start_with,
-    check_parseable, event_to_bounded_map, format_session_token, harness_reader, make_session_gen,
-    omitted_raw_line_marker, open_regular_transcript, parse_session_token,
-    provisional_event_for_store, read_at_full, slim_abandon_event, store_agent_status,
-    take_checkpoint_for_follow, time_from_unix_nanos, time_to_unix_nanos,
+    BoundedLineScanner, PendingProvisional, ProvisionalCursor, RPC_WRAPPER_RESERVE, Results,
+    ScannedLine, Shape, TRANSCRIPT_HEAD, TRANSCRIPT_HEAD_SAMPLE, TRANSCRIPT_TAIL,
+    abandon_suffix_start, build_transcript_session, check_line_start_with, check_parseable,
+    event_to_bounded_map, format_session_token, harness_reader, make_session_gen,
+    merge_and_track_turn, omitted_raw_line_marker, open_regular_transcript, parse_session_token,
+    provisional_event_for_store, read_at_full, seed_provisional_cursor_at, shape_parsed_event,
+    store_agent_status, take_checkpoint_for_follow, time_to_unix_nanos,
 };
 use super::watch::nonblocking_pipe;
+
+/// Test-only observation hooks for deterministic synchronization (zero sleeps,
+/// zero `yield_now` polling loops).
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct TailerTestHooks {
+    /// Fired when the tailer parks with `out.total_bytes >= OUT_HIGH_WATER`.
+    pub(crate) on_backpressure: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Incremented once per Phase 2 store/stat/read cycle (verifying unrelated
+    /// `<log_dir>` writes do not wake a full cycle).
+    pub(crate) disk_cycles: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    /// Fired after `run_transcript_tailer` drops `svc_end` and exits.
+    pub(crate) on_exit: Option<Arc<dyn Fn() + Send + Sync>>,
+}
 
 /// Maximum byte length of the 1-line JSON `TranscriptStreamStart` frame.
 const MAX_START_LINE: usize = 4096;
@@ -98,6 +115,7 @@ pub(crate) fn open_transcript_stream_with_line_cap(
     bus: Option<Conn>,
     max_line_bytes: usize,
     audit_on_close: Option<StreamCloseHook>,
+    #[cfg(test)] hooks: TailerTestHooks,
 ) -> Result<ResolvedService, StreamDialError> {
     if let Err(e) = agent_service::validate_agent_name(&agent) {
         return Err(StreamDialError::new(
@@ -106,11 +124,23 @@ pub(crate) fn open_transcript_stream_with_line_cap(
         ));
     }
 
-    // Store-only lookup: accept live agents (even before their first prompt
-    // writes a transcript) and cleaned-up agents whose registered transcripts
-    // remain in `<name>.transcripts` (consistent with `OP_LOGS` / `OP_TRANSCRIPT`).
+    // Store-only lookup: normalize the agent name to its stored case before bus
+    // subjects and state lookups (on case-insensitive filesystems,
+    // `<log_dir>/<AGENT>.transcripts` can resolve a differently cased agent
+    // while SQLite and bus subjects are case-sensitive). Accept both live agents
+    // (even before their first prompt writes a transcript) and cleaned-up agents
+    // whose registered transcripts remain in `<name>.transcripts`.
+    let (agent, live_agent) = match svc.agent(&agent) {
+        Ok(a) => (a.name, true),
+        Err(_) => match svc.storage().list_agents().ok().and_then(|all| {
+            all.into_iter()
+                .find(|a| a.name.eq_ignore_ascii_case(&agent))
+        }) {
+            Some(a) => (a.name, true),
+            None => (agent, false),
+        },
+    };
     let has_refs = !svc.transcripts(&agent).is_empty();
-    let live_agent = svc.agent(&agent).is_ok();
     if !has_refs && !live_agent {
         return Err(StreamDialError::new(
             StreamErrorCode::NotFound,
@@ -145,6 +175,8 @@ pub(crate) fn open_transcript_stream_with_line_cap(
     let handle = std::thread::Builder::new()
         .name("bus-tx-tail".into())
         .spawn(move || {
+            #[cfg(test)]
+            let on_exit = hooks.on_exit.clone();
             run_transcript_tailer(
                 svc_end,
                 stop_rd,
@@ -154,7 +186,13 @@ pub(crate) fn open_transcript_stream_with_line_cap(
                 svc,
                 bus,
                 max_line_bytes,
+                #[cfg(test)]
+                hooks,
             );
+            #[cfg(test)]
+            if let Some(cb) = on_exit {
+                cb();
+            }
         })
         .map_err(|e| {
             StreamDialError::new(
@@ -243,7 +281,7 @@ fn drain_and_close(sock: &UnixStream, out: &mut OutQueue, stop_rd: RawFd, stop: 
             return;
         }
         if out.is_empty() {
-            return;
+            break;
         }
         let mut fds = [
             libc::pollfd {
@@ -272,6 +310,25 @@ fn drain_and_close(sock: &UnixStream, out: &mut OutQueue, stop_rd: RawFd, stop: 
             return;
         }
     }
+    // Cleanly half-close our write side and discard a bounded amount of any
+    // unread client bytes already buffered on `sock` so `close(2)` never
+    // delivers ECONNRESET and discards the terminal frame on the peer.
+    let _ = sock.shutdown(std::net::Shutdown::Write);
+    let mut scratch = [0u8; 4096];
+    for _ in 0..16 {
+        // SAFETY: non-blocking drain of owned socket fd into stack buffer.
+        let n = unsafe {
+            libc::recv(
+                sock.as_raw_fd(),
+                scratch.as_mut_ptr().cast(),
+                scratch.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if n <= 0 {
+            break;
+        }
+    }
 }
 
 fn send_terminal_and_close(
@@ -285,289 +342,533 @@ fn send_terminal_and_close(
     drain_and_close(sock, out, stop_rd, stop);
 }
 
-// ---------------------------------------------------------------------------
-// OS filesystem watcher (Linux inotify / macOS kqueue, zero timers)
-// ---------------------------------------------------------------------------
-
-#[cfg(target_os = "linux")]
-struct TranscriptFileWatcher {
-    inotify_fd: Option<OwnedFd>,
-    file_wd: libc::c_int,
-    dir_wd: libc::c_int,
-    target_name: Option<OsString>,
-    list_dir_wd: libc::c_int,
-    list_name: Option<OsString>,
-    watch_dead: bool,
+fn send_protocol_error_and_close(
+    sock: &UnixStream,
+    out: &mut OutQueue,
+    stop_rd: RawFd,
+    stop: &AtomicBool,
+) {
+    send_terminal_and_close(
+        sock,
+        out,
+        TranscriptStreamFrame::Error(TranscriptStreamError {
+            code: "bad_request".into(),
+            message: "unexpected bytes after transcript stream start frame".into(),
+        }),
+        stop_rd,
+        stop,
+    );
 }
 
+fn send_watcher_error_and_close(
+    sock: &UnixStream,
+    out: &mut OutQueue,
+    agent: &str,
+    err: &io::Error,
+    stop_rd: RawFd,
+    stop: &AtomicBool,
+) {
+    eprintln!(
+        "agent bus: transcript stream watcher failed for agent {agent}: {}",
+        errno_text(err)
+    );
+    let (code, message) = if err.raw_os_error() == Some(libc::ELOOP) {
+        (
+            "refused",
+            format!("transcript for agent {agent} is not a regular file"),
+        )
+    } else if err.kind() == io::ErrorKind::NotFound {
+        (
+            "not_found",
+            format!("agent {agent}'s transcript file is not available"),
+        )
+    } else {
+        (
+            "io",
+            format!(
+                "can't watch transcript for agent {agent}: {}",
+                errno_text(err)
+            ),
+        )
+    };
+    send_terminal_and_close(
+        sock,
+        out,
+        TranscriptStreamFrame::Error(TranscriptStreamError {
+            code: code.into(),
+            message,
+        }),
+        stop_rd,
+        stop,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// OS filesystem watcher (shared Linux inotify / macOS kqueue, zero timers)
+// ---------------------------------------------------------------------------
+
+/// Process-wide shared Linux `inotify` demultiplexer:
+/// - Uses ONE `inotify` instance across all active transcript tailers so up to
+///   128+ concurrent tailers never exhaust `fs.inotify.max_user_instances`
+///   (Linux default: 128).
+/// - Filters directory events by target filename BEFORE waking any tailer pipe,
+///   so unrelated writes in `<log_dir>` (~765 entries on a busy hub) never wake
+///   parked tailers at all.
+/// - Watches transcript file paths with `IN_DONT_FOLLOW` so symlink swaps fail
+///   with `ELOOP` (`refused`).
 #[cfg(target_os = "linux")]
-impl TranscriptFileWatcher {
-    fn none() -> Self {
-        Self {
-            inotify_fd: None,
-            file_wd: -1,
-            dir_wd: -1,
-            target_name: None,
-            list_dir_wd: -1,
-            list_name: None,
-            watch_dead: true,
+mod linux_inotify {
+    use std::collections::HashMap;
+    use std::ffi::{CString, OsStr, OsString};
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use super::super::bus_sock::{drain_fd, wake_fd};
+    use super::super::watch::nonblocking_pipe;
+
+    const FLAG_RELEVANT: u8 = 1;
+    const FLAG_DEAD: u8 = 2;
+
+    struct WatchSub {
+        id: u64,
+        filter_name: Option<OsString>,
+        wake_wr: Arc<OwnedFd>,
+        flags: Arc<AtomicU8>,
+    }
+
+    struct WatchSlot {
+        subs: Vec<WatchSub>,
+    }
+
+    struct SharedInotify {
+        fd: OwnedFd,
+        next_id: AtomicU64,
+        dead: AtomicBool,
+        table: Mutex<HashMap<libc::c_int, WatchSlot>>,
+    }
+
+    static SHARED: Mutex<Option<Arc<SharedInotify>>> = Mutex::new(None);
+
+    impl SharedInotify {
+        fn get() -> io::Result<Arc<Self>> {
+            let mut guard = SHARED
+                .lock()
+                .map_err(|_| io::Error::other("shared inotify lock poisoned"))?;
+            if let Some(existing) = guard.as_ref()
+                && !existing.dead.load(Ordering::Acquire)
+            {
+                return Ok(Arc::clone(existing));
+            }
+            // SAFETY: Linux inotify_init1 with valid flags.
+            let raw = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+            if raw < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: fresh fd from inotify_init1.
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            let shared = Arc::new(Self {
+                fd,
+                next_id: AtomicU64::new(1),
+                dead: AtomicBool::new(false),
+                table: Mutex::new(HashMap::new()),
+            });
+            let bg = Arc::clone(&shared);
+            std::thread::Builder::new()
+                .name("bus-tx-inotify".into())
+                .spawn(move || demux_loop(bg))?;
+            *guard = Some(Arc::clone(&shared));
+            Ok(shared)
+        }
+
+        fn add_watch(
+            &self,
+            path: &Path,
+            mask: u32,
+            filter_name: Option<OsString>,
+            wake_wr: Arc<OwnedFd>,
+            flags: Arc<AtomicU8>,
+        ) -> io::Result<(libc::c_int, u64)> {
+            let cpath = CString::new(path.as_os_str().as_bytes())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+            let mut table = self
+                .table
+                .lock()
+                .map_err(|_| io::Error::other("inotify table lock poisoned"))?;
+            if self.dead.load(Ordering::Acquire) {
+                return Err(io::Error::other("shared inotify watcher stopped"));
+            }
+            // SAFETY: valid open inotify fd and NUL-terminated path; IN_MASK_ADD
+            // preserves existing subscribers' bits when two watchers share a wd.
+            let wd = unsafe {
+                libc::inotify_add_watch(
+                    self.fd.as_raw_fd(),
+                    cpath.as_ptr(),
+                    mask | libc::IN_MASK_ADD,
+                )
+            };
+            if wd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let slot = table
+                .entry(wd)
+                .or_insert_with(|| WatchSlot { subs: Vec::new() });
+            slot.subs.push(WatchSub {
+                id,
+                filter_name,
+                wake_wr,
+                flags,
+            });
+            Ok((wd, id))
+        }
+
+        fn remove_watch(&self, wd: libc::c_int, id: u64) {
+            let Ok(mut table) = self.table.lock() else {
+                return;
+            };
+            let remove_wd = if let Some(slot) = table.get_mut(&wd) {
+                slot.subs.retain(|s| s.id != id);
+                slot.subs.is_empty()
+            } else {
+                false
+            };
+            if remove_wd {
+                table.remove(&wd);
+                // SAFETY: valid open inotify fd and watch descriptor.
+                unsafe {
+                    libc::inotify_rm_watch(self.fd.as_raw_fd(), wd);
+                }
+            }
+        }
+
+        fn fail_all_dead(&self) {
+            self.dead.store(true, Ordering::Release);
+            let Ok(mut table) = self.table.lock() else {
+                return;
+            };
+            for slot in table.values() {
+                for sub in &slot.subs {
+                    let prev = sub
+                        .flags
+                        .fetch_or(FLAG_RELEVANT | FLAG_DEAD, Ordering::SeqCst);
+                    if prev == 0 {
+                        wake_fd(sub.wake_wr.as_raw_fd());
+                    }
+                }
+            }
+            table.clear();
+        }
+
+        fn dispatch_chunk(&self, buf: &[u8], hdr_size: usize) {
+            const WATCH_DEAD_MASK: u32 =
+                libc::IN_IGNORED | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF;
+            let Ok(mut table) = self.table.lock() else {
+                return;
+            };
+            let mut off = 0usize;
+            while off + hdr_size <= buf.len() {
+                // SAFETY: `off + hdr_size <= buf.len()`; `read_unaligned` avoids alignment UB.
+                let ev = unsafe {
+                    std::ptr::read_unaligned(buf.as_ptr().add(off).cast::<libc::inotify_event>())
+                };
+                let Some(step) = hdr_size.checked_add(ev.len as usize) else {
+                    break;
+                };
+                if step == 0 || off + step > buf.len() {
+                    break;
+                }
+                if (ev.mask & libc::IN_Q_OVERFLOW) != 0 {
+                    for slot in table.values() {
+                        for sub in &slot.subs {
+                            let prev = sub
+                                .flags
+                                .fetch_or(FLAG_RELEVANT | FLAG_DEAD, Ordering::SeqCst);
+                            if prev == 0 {
+                                wake_fd(sub.wake_wr.as_raw_fd());
+                            }
+                        }
+                    }
+                    off += step;
+                    continue;
+                }
+                let name_slice = &buf[off + hdr_size..off + step];
+                let end = name_slice
+                    .iter()
+                    .position(|&b| b == 0)
+                    .unwrap_or(name_slice.len());
+                let ev_name = &name_slice[..end];
+
+                let is_dead = (ev.mask & WATCH_DEAD_MASK) != 0;
+                if let Some(slot) = table.get(&ev.wd) {
+                    for sub in &slot.subs {
+                        let matched = is_dead
+                            || sub
+                                .filter_name
+                                .as_ref()
+                                .is_none_or(|want| ev_name == want.as_bytes());
+                        if matched {
+                            let bits = if is_dead {
+                                FLAG_RELEVANT | FLAG_DEAD
+                            } else {
+                                FLAG_RELEVANT
+                            };
+                            let prev = sub.flags.fetch_or(bits, Ordering::SeqCst);
+                            if prev == 0 {
+                                wake_fd(sub.wake_wr.as_raw_fd());
+                            }
+                        }
+                    }
+                }
+                if (ev.mask & libc::IN_IGNORED) != 0 {
+                    table.remove(&ev.wd);
+                }
+                off += step;
+            }
         }
     }
 
-    fn watch_dir(dir: &Path, target_name: Option<&OsStr>) -> Self {
-        use std::ffi::CString;
-        use std::os::fd::FromRawFd;
-        use std::os::unix::ffi::OsStrExt;
-
-        let (watch_dir, filter_name) = if dir.is_dir() {
-            (dir, target_name.map(OsStr::to_os_string))
-        } else {
-            let parent = dir.parent().unwrap_or_else(|| Path::new("/"));
-            (parent, dir.file_name().map(OsStr::to_os_string))
-        };
-        // SAFETY: Linux inotify_init1 with valid flags.
-        let ifd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
-        if ifd < 0 {
-            return Self::none();
+    fn demux_loop(shared: Arc<SharedInotify>) {
+        let fd = shared.fd.as_raw_fd();
+        let hdr_size = std::mem::size_of::<libc::inotify_event>();
+        let mut buf = [0u8; 8192];
+        loop {
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: valid 1-element pollfd on process-lifetime inotify fd.
+            let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+            if rc < 0 {
+                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                shared.fail_all_dead();
+                return;
+            }
+            if (pfd.revents & (libc::POLLERR | libc::POLLNVAL | libc::POLLHUP)) != 0 {
+                shared.fail_all_dead();
+                return;
+            }
+            loop {
+                // SAFETY: non-blocking read into stack buffer from owned inotify fd.
+                let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+                if n < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if err.kind() == io::ErrorKind::WouldBlock {
+                        break;
+                    }
+                    shared.fail_all_dead();
+                    return;
+                }
+                if n == 0 {
+                    break;
+                }
+                shared.dispatch_chunk(&buf[..n as usize], hdr_size);
+            }
         }
-        // SAFETY: fresh fd from inotify_init1.
-        let inotify_fd = unsafe { OwnedFd::from_raw_fd(ifd) };
-        let Ok(cpath) = CString::new(watch_dir.as_os_str().as_bytes()) else {
-            return Self::none();
-        };
-        // SAFETY: valid open inotify fd and NUL-terminated path.
-        let dir_wd = unsafe {
-            libc::inotify_add_watch(
-                inotify_fd.as_raw_fd(),
-                cpath.as_ptr(),
+    }
+
+    pub(super) struct TranscriptFileWatcher {
+        shared: Arc<SharedInotify>,
+        wake_rd: OwnedFd,
+        wake_wr: Arc<OwnedFd>,
+        flags: Arc<AtomicU8>,
+        handles: Vec<(libc::c_int, u64)>,
+        watch_dead: bool,
+    }
+
+    impl TranscriptFileWatcher {
+        fn new_empty() -> io::Result<Self> {
+            let shared = SharedInotify::get()?;
+            let (wake_rd, wake_wr) = nonblocking_pipe()?;
+            Ok(Self {
+                shared,
+                wake_rd,
+                wake_wr: Arc::new(wake_wr),
+                flags: Arc::new(AtomicU8::new(0)),
+                handles: Vec::new(),
+                watch_dead: false,
+            })
+        }
+
+        fn add(&mut self, path: &Path, mask: u32, filter_name: Option<OsString>) -> io::Result<()> {
+            let h = self.shared.add_watch(
+                path,
+                mask,
+                filter_name,
+                Arc::clone(&self.wake_wr),
+                Arc::clone(&self.flags),
+            )?;
+            self.handles.push(h);
+            Ok(())
+        }
+
+        pub(super) fn watch_dir(dir: &Path, target_name: Option<&OsStr>) -> io::Result<Self> {
+            let (watch_dir, filter_name) = if dir.is_dir() {
+                (dir, target_name.map(OsStr::to_os_string))
+            } else {
+                let parent = dir.parent().unwrap_or_else(|| Path::new("/"));
+                (parent, dir.file_name().map(OsStr::to_os_string))
+            };
+            let mut w = Self::new_empty()?;
+            w.add(
+                watch_dir,
                 libc::IN_CREATE
                     | libc::IN_MOVED_TO
                     | libc::IN_MODIFY
                     | libc::IN_CLOSE_WRITE
                     | libc::IN_DELETE_SELF
                     | libc::IN_MOVE_SELF,
-            )
-        };
-        if dir_wd < 0 {
-            return Self::none();
+                filter_name,
+            )?;
+            Ok(w)
         }
-        Self {
-            inotify_fd: Some(inotify_fd),
-            file_wd: -1,
-            dir_wd,
-            target_name: filter_name,
-            list_dir_wd: -1,
-            list_name: None,
-            watch_dead: false,
-        }
-    }
 
-    fn watch_file(path: &Path, _open_file: &std::fs::File, list_path: &Path) -> Self {
-        use std::ffi::CString;
-        use std::os::fd::FromRawFd;
-        use std::os::unix::ffi::OsStrExt;
-
-        // SAFETY: Linux inotify_init1 with valid flags.
-        let ifd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
-        if ifd < 0 {
-            return Self::none();
-        }
-        // SAFETY: fresh fd from inotify_init1.
-        let inotify_fd = unsafe { OwnedFd::from_raw_fd(ifd) };
-        let Ok(cfile) = CString::new(path.as_os_str().as_bytes()) else {
-            return Self::none();
-        };
-        // SAFETY: valid open inotify fd and NUL-terminated path.
-        let file_wd = unsafe {
-            libc::inotify_add_watch(
-                inotify_fd.as_raw_fd(),
-                cfile.as_ptr(),
-                libc::IN_MODIFY | libc::IN_ATTRIB | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF,
-            )
-        };
-        if file_wd < 0 {
-            return Self::none();
-        }
-        let dir_wd = path
-            .parent()
-            .and_then(|p| CString::new(p.as_os_str().as_bytes()).ok())
-            .map_or(-1, |cdir| {
-                // SAFETY: valid open inotify fd and NUL-terminated parent dir path.
-                unsafe {
-                    libc::inotify_add_watch(
-                        inotify_fd.as_raw_fd(),
-                        cdir.as_ptr(),
-                        libc::IN_CREATE | libc::IN_MOVED_TO,
-                    )
-                }
-            });
-        // Also watch `<log_dir>/<agent>.transcripts` so mid-stream `/clear` or
-        // respawn transcript switches wake immediately even without bus traffic.
-        let list_dir_wd = list_path
-            .parent()
-            .filter(|p| p.is_dir())
-            .and_then(|p| CString::new(p.as_os_str().as_bytes()).ok())
-            .map_or(-1, |cdir| {
-                // SAFETY: valid open inotify fd and NUL-terminated list dir path.
-                unsafe {
-                    libc::inotify_add_watch(
-                        inotify_fd.as_raw_fd(),
-                        cdir.as_ptr(),
+        pub(super) fn watch_file(
+            path: &Path,
+            _open_file: &std::fs::File,
+            list_path: &Path,
+        ) -> io::Result<Self> {
+            let mut w = Self::new_empty()?;
+            // L9: watch the transcript path with `IN_DONT_FOLLOW` so the kernel
+            // never dereferences a symlink target; then verify via `lstat` that
+            // the watched entry itself is a regular file (Linux `IN_DONT_FOLLOW`
+            // watches the symlink inode instead of failing with `ELOOP`, so we
+            // reject symlinks here to match macOS `O_NOFOLLOW`).
+            w.add(
+                path,
+                libc::IN_MODIFY
+                    | libc::IN_ATTRIB
+                    | libc::IN_DELETE_SELF
+                    | libc::IN_MOVE_SELF
+                    | libc::IN_DONT_FOLLOW,
+                None,
+            )?;
+            let md = std::fs::symlink_metadata(path)?;
+            if !md.file_type().is_file() {
+                return Err(io::Error::from_raw_os_error(libc::ELOOP));
+            }
+            if let Some(parent) = path.parent() {
+                w.add(
+                    parent,
+                    libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF,
+                    path.file_name().map(OsStr::to_os_string),
+                )?;
+            }
+            // Also watch `<log_dir>/<agent>.transcripts` (filtered to this
+            // agent's exact filename) so mid-stream `/clear` or respawn
+            // switches wake immediately without waking on unrelated log writes.
+            if let Some(list_dir) = list_path.parent() {
+                if list_dir.is_dir() {
+                    w.add(
+                        list_dir,
                         libc::IN_CREATE
                             | libc::IN_MOVED_TO
                             | libc::IN_MODIFY
                             | libc::IN_CLOSE_WRITE
-                            | libc::IN_MASK_ADD,
-                    )
+                            | libc::IN_DELETE_SELF
+                            | libc::IN_MOVE_SELF,
+                        list_path.file_name().map(OsStr::to_os_string),
+                    )?;
+                } else if let Some(gp) = list_dir.parent().filter(|p| p.is_dir()) {
+                    w.add(
+                        gp,
+                        libc::IN_CREATE
+                            | libc::IN_MOVED_TO
+                            | libc::IN_DELETE_SELF
+                            | libc::IN_MOVE_SELF,
+                        list_dir.file_name().map(OsStr::to_os_string),
+                    )?;
                 }
-            });
-        Self {
-            inotify_fd: Some(inotify_fd),
-            file_wd,
-            dir_wd,
-            target_name: path.file_name().map(OsStr::to_os_string),
-            list_dir_wd,
-            list_name: list_path.file_name().map(OsStr::to_os_string),
-            watch_dead: false,
+            }
+            Ok(w)
+        }
+
+        pub(super) fn raw_fd(&self) -> RawFd {
+            self.wake_rd.as_raw_fd()
+        }
+
+        /// Drains pending wake notifications. Returns `(relevant, watch_dead)`.
+        /// Drains the wake pipe BEFORE swapping `flags` to 0 so concurrent
+        /// demux wakes can never be lost.
+        pub(super) fn drain(&mut self) -> (bool, bool) {
+            drain_fd(self.wake_rd.as_raw_fd());
+            let bits = self.flags.swap(0, Ordering::SeqCst);
+            if (bits & FLAG_DEAD) != 0 || self.shared.dead.load(Ordering::Acquire) {
+                self.watch_dead = true;
+            }
+            let relevant = (bits & FLAG_RELEVANT) != 0 || self.watch_dead;
+            (relevant, self.watch_dead)
         }
     }
 
-    fn raw_fd(&self) -> RawFd {
-        self.inotify_fd.as_ref().map_or(-1, AsRawFd::as_raw_fd)
-    }
-
-    /// Drains queued inotify events. Returns `(relevant, watch_dead)` where
-    /// `relevant` is false when only unrelated sibling filenames fired on the
-    /// parent directory watch.
-    fn drain(&mut self) -> (bool, bool) {
-        use std::os::unix::ffi::OsStrExt;
-
-        let Some(fd) = self.inotify_fd.as_ref().map(AsRawFd::as_raw_fd) else {
-            return (false, true);
-        };
-        const WATCH_DEAD_MASK: u32 =
-            libc::IN_IGNORED | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_Q_OVERFLOW;
-        let mut buf = [0u8; 4096];
-        let hdr_size = std::mem::size_of::<libc::inotify_event>();
-        let mut relevant = false;
-        loop {
-            // SAFETY: non-blocking read into stack buffer from owned inotify fd.
-            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-            if n < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                if err.kind() != io::ErrorKind::WouldBlock {
-                    self.watch_dead = true;
-                    relevant = true;
-                }
-                break;
-            }
-            if n == 0 {
-                break;
-            }
-            let n = n as usize;
-            let mut off = 0usize;
-            while off + hdr_size <= n {
-                // SAFETY: `off + hdr_size <= n <= buf.len()`; `read_unaligned` avoids alignment UB.
-                let ev = unsafe {
-                    std::ptr::read_unaligned(buf.as_ptr().add(off).cast::<libc::inotify_event>())
-                };
-                let Some(step) = hdr_size.checked_add(ev.len as usize) else {
-                    self.watch_dead = true;
-                    relevant = true;
-                    break;
-                };
-                if step == 0 || off + step > n {
-                    break;
-                }
-                if (ev.mask & WATCH_DEAD_MASK) != 0 {
-                    self.watch_dead = true;
-                    relevant = true;
-                } else if ev.wd == self.file_wd {
-                    relevant = true;
-                } else {
-                    let name_slice = &buf[off + hdr_size..off + step];
-                    let end = name_slice
-                        .iter()
-                        .position(|&b| b == 0)
-                        .unwrap_or(name_slice.len());
-                    let ev_name = &name_slice[..end];
-                    if ev.wd == self.dir_wd
-                        && self
-                            .target_name
-                            .as_ref()
-                            .is_none_or(|want| ev_name == want.as_bytes())
-                    {
-                        relevant = true;
-                    }
-                    if ev.wd == self.list_dir_wd
-                        && self
-                            .list_name
-                            .as_ref()
-                            .is_none_or(|want| ev_name == want.as_bytes())
-                    {
-                        relevant = true;
-                    }
-                }
-                off += step;
+    impl Drop for TranscriptFileWatcher {
+        fn drop(&mut self) {
+            for (wd, id) in self.handles.drain(..) {
+                self.shared.remove_watch(wd, id);
             }
         }
-        (relevant, self.watch_dead)
     }
 }
 
+#[cfg(target_os = "linux")]
+use linux_inotify::TranscriptFileWatcher;
+
 #[cfg(target_os = "macos")]
 struct TranscriptFileWatcher {
-    _file_fd: Option<OwnedFd>,
-    _dir_fd: Option<OwnedFd>,
-    _list_fd: Option<OwnedFd>,
-    _list_dir_fd: Option<OwnedFd>,
-    kq_fd: Option<OwnedFd>,
+    file_fd: Option<OwnedFd>,
+    dir_fd: Option<OwnedFd>,
+    list_fd: Option<OwnedFd>,
+    list_dir_fd: Option<OwnedFd>,
+    kq_fd: OwnedFd,
+    /// Watched transcript path + `(dev, ino)` to ignore unrelated sibling
+    /// writes on `dir_fd`.
+    file_identity: Option<(std::path::PathBuf, u64, u64)>,
+    /// Target path watched via directory `watch_dir` (or missing `list_path`
+    /// watched via `list_dir_fd`) so unrelated writes in `<log_dir>` do not
+    /// trigger a full cycle.
+    pending_target: Option<std::path::PathBuf>,
+    upgrade_list_on_appear: bool,
     watch_dead: bool,
 }
 
 #[cfg(target_os = "macos")]
 impl TranscriptFileWatcher {
-    fn none() -> Self {
-        Self {
-            _file_fd: None,
-            _dir_fd: None,
-            _list_fd: None,
-            _list_dir_fd: None,
-            kq_fd: None,
-            watch_dead: true,
-        }
-    }
-
-    fn open_evtonly(path: &Path) -> Option<OwnedFd> {
+    fn open_evtonly(path: &Path, nofollow: bool) -> io::Result<OwnedFd> {
         use std::ffi::CString;
         use std::os::fd::FromRawFd;
         use std::os::unix::ffi::OsStrExt;
 
-        let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
-        // SAFETY: open path with O_RDONLY | O_EVTONLY | O_CLOEXEC on macOS.
-        let fd = unsafe {
-            libc::open(
-                cpath.as_ptr(),
-                libc::O_RDONLY | libc::O_EVTONLY | libc::O_CLOEXEC,
-            )
-        };
+        let cpath = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+        let mut flags = libc::O_RDONLY | libc::O_EVTONLY | libc::O_CLOEXEC;
+        if nofollow {
+            flags |= libc::O_NOFOLLOW;
+        }
+        // SAFETY: open path with O_RDONLY | O_EVTONLY | O_CLOEXEC (| O_NOFOLLOW) on macOS.
+        let fd = unsafe { libc::open(cpath.as_ptr(), flags) };
         if fd < 0 {
-            None
+            Err(io::Error::last_os_error())
         } else {
             // SAFETY: fresh fd from open(2).
-            Some(unsafe { OwnedFd::from_raw_fd(fd) })
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
         }
     }
 
-    fn make_kqueue() -> Option<OwnedFd> {
+    fn make_kqueue() -> io::Result<OwnedFd> {
         use std::os::fd::FromRawFd;
         // SAFETY: kqueue(2).
         let kq = unsafe { libc::kqueue() };
         if kq < 0 {
-            return None;
+            return Err(io::Error::last_os_error());
         }
         // SAFETY: fresh fd from kqueue(2).
         let kq_fd = unsafe { OwnedFd::from_raw_fd(kq) };
@@ -576,10 +877,10 @@ impl TranscriptFileWatcher {
             let _ =
                 unsafe { libc::fcntl(kq_fd.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) };
         }
-        Some(kq_fd)
+        Ok(kq_fd)
     }
 
-    fn register_vnode(kq: RawFd, fd: RawFd) -> bool {
+    fn register_vnode(kq: RawFd, fd: RawFd) -> io::Result<()> {
         let kev = libc::kevent {
             ident: fd as usize,
             filter: libc::EVFILT_VNODE,
@@ -594,74 +895,105 @@ impl TranscriptFileWatcher {
             udata: std::ptr::null_mut(),
         };
         // SAFETY: valid kevent registration on owned open kq and target fd.
-        unsafe { libc::kevent(kq, &kev, 1, std::ptr::null_mut(), 0, std::ptr::null()) >= 0 }
-    }
-
-    fn watch_dir(dir: &Path, _target_name: Option<&OsStr>) -> Self {
-        let watch_dir = if dir.is_dir() {
-            dir
+        if unsafe { libc::kevent(kq, &kev, 1, std::ptr::null_mut(), 0, std::ptr::null()) } < 0 {
+            Err(io::Error::last_os_error())
         } else {
-            dir.parent().unwrap_or_else(|| Path::new("/"))
-        };
-        let Some(dir_fd) = Self::open_evtonly(watch_dir) else {
-            return Self::none();
-        };
-        let Some(kq_fd) = Self::make_kqueue() else {
-            return Self::none();
-        };
-        if !Self::register_vnode(kq_fd.as_raw_fd(), dir_fd.as_raw_fd()) {
-            return Self::none();
-        }
-        Self {
-            _file_fd: None,
-            _dir_fd: Some(dir_fd),
-            _list_fd: None,
-            _list_dir_fd: None,
-            kq_fd: Some(kq_fd),
-            watch_dead: false,
+            Ok(())
         }
     }
 
-    fn watch_file(path: &Path, _open_file: &std::fs::File, list_path: &Path) -> Self {
-        let Some(file_fd) = Self::open_evtonly(path) else {
-            return Self::none();
+    fn watch_dir(dir: &Path, target_name: Option<&OsStr>) -> io::Result<Self> {
+        let (watch_dir, pending_target) = if dir.is_dir() {
+            (dir, target_name.map(|n| dir.join(n)))
+        } else {
+            (
+                dir.parent().unwrap_or_else(|| Path::new("/")),
+                Some(dir.to_path_buf()),
+            )
         };
-        let Some(kq_fd) = Self::make_kqueue() else {
-            return Self::none();
-        };
-        if !Self::register_vnode(kq_fd.as_raw_fd(), file_fd.as_raw_fd()) {
-            return Self::none();
-        }
-        let dir_fd = path.parent().and_then(Self::open_evtonly);
-        if let Some(ref dfd) = dir_fd {
-            let _ = Self::register_vnode(kq_fd.as_raw_fd(), dfd.as_raw_fd());
-        }
-        let list_fd = Self::open_evtonly(list_path);
-        if let Some(ref lfd) = list_fd {
-            let _ = Self::register_vnode(kq_fd.as_raw_fd(), lfd.as_raw_fd());
-        }
-        let list_dir_fd = list_path.parent().and_then(Self::open_evtonly);
-        if let Some(ref ldfd) = list_dir_fd {
-            let _ = Self::register_vnode(kq_fd.as_raw_fd(), ldfd.as_raw_fd());
-        }
-        Self {
-            _file_fd: Some(file_fd),
-            _dir_fd: dir_fd,
-            _list_fd: list_fd,
-            _list_dir_fd: list_dir_fd,
-            kq_fd: Some(kq_fd),
+        let dir_fd = Self::open_evtonly(watch_dir, false)?;
+        let kq_fd = Self::make_kqueue()?;
+        Self::register_vnode(kq_fd.as_raw_fd(), dir_fd.as_raw_fd())?;
+        Ok(Self {
+            file_fd: None,
+            dir_fd: Some(dir_fd),
+            list_fd: None,
+            list_dir_fd: None,
+            kq_fd,
+            file_identity: None,
+            pending_target,
+            upgrade_list_on_appear: false,
             watch_dead: false,
-        }
+        })
+    }
+
+    fn watch_file(path: &Path, open_file: &std::fs::File, list_path: &Path) -> io::Result<Self> {
+        // L9: open the transcript path with `O_NOFOLLOW` so symlink swaps fail
+        // with `ELOOP` (`refused`).
+        let file_fd = Self::open_evtonly(path, true)?;
+        let kq_fd = Self::make_kqueue()?;
+        Self::register_vnode(kq_fd.as_raw_fd(), file_fd.as_raw_fd())?;
+        let dir_fd = match path.parent() {
+            Some(parent) => {
+                let dfd = Self::open_evtonly(parent, false)?;
+                Self::register_vnode(kq_fd.as_raw_fd(), dfd.as_raw_fd())?;
+                Some(dfd)
+            }
+            None => None,
+        };
+        // When `<agent>.transcripts` already exists, watch only its own vnode
+        // so unrelated writes in `<log_dir>` do not fire `list_dir_fd` wakes.
+        let (list_fd, list_dir_fd, pending_target, upgrade_list_on_appear) =
+            match Self::open_evtonly(list_path, false) {
+                Ok(lfd) => {
+                    Self::register_vnode(kq_fd.as_raw_fd(), lfd.as_raw_fd())?;
+                    (Some(lfd), None, None, false)
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let watch_parent = list_path.parent().and_then(|p| {
+                        if p.is_dir() {
+                            Some(p)
+                        } else {
+                            p.parent().filter(|gp| gp.is_dir())
+                        }
+                    });
+                    if let Some(p) = watch_parent {
+                        let ldfd = Self::open_evtonly(p, false)?;
+                        Self::register_vnode(kq_fd.as_raw_fd(), ldfd.as_raw_fd())?;
+                        (None, Some(ldfd), Some(list_path.to_path_buf()), true)
+                    } else {
+                        (None, None, None, false)
+                    }
+                }
+                Err(e) => return Err(e),
+            };
+        let file_identity = open_file
+            .metadata()
+            .ok()
+            .map(|md| (path.to_path_buf(), md.dev(), md.ino()));
+        Ok(Self {
+            file_fd: Some(file_fd),
+            dir_fd,
+            list_fd,
+            list_dir_fd,
+            kq_fd,
+            file_identity,
+            pending_target,
+            upgrade_list_on_appear,
+            watch_dead: false,
+        })
     }
 
     fn raw_fd(&self) -> RawFd {
-        self.kq_fd.as_ref().map_or(-1, AsRawFd::as_raw_fd)
+        self.kq_fd.as_raw_fd()
     }
 
     fn drain(&mut self) -> (bool, bool) {
-        let Some(kq) = self.kq_fd.as_ref().map(AsRawFd::as_raw_fd) else {
-            return (false, true);
-        };
+        let kq = self.kq_fd.as_raw_fd();
+        let file_ident = self.file_fd.as_ref().map(|f| f.as_raw_fd() as usize);
+        let dir_ident = self.dir_fd.as_ref().map(|f| f.as_raw_fd() as usize);
+        let list_ident = self.list_fd.as_ref().map(|f| f.as_raw_fd() as usize);
+        let list_dir_ident = self.list_dir_fd.as_ref().map(|f| f.as_raw_fd() as usize);
         let zero = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
@@ -698,10 +1030,52 @@ impl TranscriptFileWatcher {
             if rc == 0 {
                 break;
             }
-            relevant = true;
             for ev in &evs[..rc as usize] {
                 if (ev.fflags & (libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE)) != 0 {
                     self.watch_dead = true;
+                    relevant = true;
+                    continue;
+                }
+                if Some(ev.ident) == file_ident || Some(ev.ident) == list_ident {
+                    relevant = true;
+                } else if Some(ev.ident) == dir_ident {
+                    if let Some((ref path, dev, ino)) = self.file_identity {
+                        // In file-watch mode, ignore unrelated sibling writes in
+                        // `path.parent()` unless `path` itself changed identity
+                        // or stopped being a regular file.
+                        let changed = match std::fs::symlink_metadata(path) {
+                            Ok(md) => {
+                                !md.file_type().is_file() || md.dev() != dev || md.ino() != ino
+                            }
+                            Err(_) => true,
+                        };
+                        if changed {
+                            relevant = true;
+                        }
+                    } else {
+                        match self.pending_target.as_deref() {
+                            Some(target) => {
+                                if std::fs::symlink_metadata(target).is_ok() {
+                                    relevant = true;
+                                }
+                            }
+                            None => relevant = true,
+                        }
+                    }
+                } else if Some(ev.ident) == list_dir_ident {
+                    match self.pending_target.as_deref() {
+                        Some(target) => {
+                            if std::fs::symlink_metadata(target).is_ok() {
+                                relevant = true;
+                                if self.upgrade_list_on_appear {
+                                    self.watch_dead = true;
+                                }
+                            }
+                        }
+                        None => relevant = true,
+                    }
+                } else {
+                    relevant = true;
                 }
             }
             if (rc as usize) < evs.len() {
@@ -717,11 +1091,17 @@ struct TranscriptFileWatcher;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 impl TranscriptFileWatcher {
-    fn watch_dir(_dir: &Path, _target_name: Option<&OsStr>) -> Self {
-        Self
+    fn watch_dir(_dir: &Path, _target_name: Option<&OsStr>) -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "filesystem watching is not supported on this platform",
+        ))
     }
-    fn watch_file(_path: &Path, _open_file: &std::fs::File, _list_path: &Path) -> Self {
-        Self
+    fn watch_file(_path: &Path, _open_file: &std::fs::File, _list_path: &Path) -> io::Result<Self> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "filesystem watching is not supported on this platform",
+        ))
     }
     fn raw_fd(&self) -> RawFd {
         -1
@@ -735,8 +1115,20 @@ impl TranscriptFileWatcher {
 // Serving tailer loop
 // ---------------------------------------------------------------------------
 
-struct DiscardingLine {
-    total_bytes: usize,
+/// Exact `(at, seq)` skip predicate for live stream resume:
+/// - `from < 0`: emit everything.
+/// - `from >= 0 && from_seq < 0`: whole-line skip (`at <= from`), preserving
+///   `OP_TRANSCRIPT` `next_from` handoff semantics.
+/// - `from >= 0 && from_seq >= 0`: exact event skip (`at < from || (at == from
+///   && seq <= from_seq)`), resuming mid-line with zero loss or duplication.
+fn should_skip_event(from: i64, from_seq: i64, at: i64, seq: usize) -> bool {
+    if from < 0 {
+        return false;
+    }
+    if from_seq < 0 {
+        return at <= from;
+    }
+    at < from || (at == from && (seq as i64) <= from_seq)
 }
 
 fn file_mtime(info: &std::fs::Metadata) -> agent_bus::Time {
@@ -965,22 +1357,25 @@ fn poll_peer_or_wake(
         *peer_read_eof = true;
     }
     if !*peer_read_eof && (fds[0].revents & libc::POLLIN) != 0 {
-        let mut scratch = [0u8; 64];
-        // SAFETY: non-blocking recv on owned socket fd.
+        let mut byte = [0u8; 1];
+        // SAFETY: non-blocking 1-byte probe on owned socket fd. After the 1-line
+        // start frame, any further client bytes are a protocol error (L3).
         let n = unsafe {
             libc::recv(
                 svc_end.as_raw_fd(),
-                scratch.as_mut_ptr().cast(),
-                scratch.len(),
+                byte.as_mut_ptr().cast(),
+                byte.len(),
                 libc::MSG_DONTWAIT,
             )
         };
-        if n == 0 {
+        if n > 0 {
+            return PollWake::ProtocolError;
+        } else if n == 0 {
             if is_peer_write_closed(svc_end) {
                 return PollWake::Stop;
             }
             *peer_read_eof = true;
-        } else if n < 0 {
+        } else {
             let e = io::Error::last_os_error();
             if e.kind() != io::ErrorKind::WouldBlock && e.kind() != io::ErrorKind::Interrupted {
                 return PollWake::Stop;
@@ -995,6 +1390,7 @@ fn poll_peer_or_wake(
 
 enum PollWake {
     Stop,
+    ProtocolError,
     Continue,
     Events { fs_ready: bool, bus_ready: bool },
 }
@@ -1009,12 +1405,19 @@ fn run_transcript_tailer(
     svc: Arc<AgentService>,
     bus: Option<Conn>,
     max_line_bytes: usize,
+    #[cfg(test)] hooks: TailerTestHooks,
 ) {
     let mut out = OutQueue::default();
 
     // 1. Read and validate the 1-line JSON `TranscriptStreamStart` frame.
     let start_line = match read_header_line(&svc_end, MAX_START_LINE, stop_rd.as_raw_fd(), &stop) {
-        HeaderRead::Line { line, .. } => line,
+        HeaderRead::Line { line, leftover } => {
+            if !leftover.is_empty() {
+                send_protocol_error_and_close(&svc_end, &mut out, stop_rd.as_raw_fd(), &stop);
+                return;
+            }
+            line
+        }
         HeaderRead::TooLong => {
             send_terminal_and_close(
                 &svc_end,
@@ -1058,6 +1461,35 @@ fn run_transcript_tailer(
                     "transcript stream's from ({}) must be -1 or more",
                     start.from
                 ),
+            }),
+            stop_rd.as_raw_fd(),
+            &stop,
+        );
+        return;
+    }
+    if start.from_seq < -1 {
+        send_terminal_and_close(
+            &svc_end,
+            &mut out,
+            TranscriptStreamFrame::Error(TranscriptStreamError {
+                code: "bad_request".into(),
+                message: format!(
+                    "transcript stream's from_seq ({}) must be -1 or more",
+                    start.from_seq
+                ),
+            }),
+            stop_rd.as_raw_fd(),
+            &stop,
+        );
+        return;
+    }
+    if start.from < 0 && start.from_seq >= 0 {
+        send_terminal_and_close(
+            &svc_end,
+            &mut out,
+            TranscriptStreamFrame::Error(TranscriptStreamError {
+                code: "bad_request".into(),
+                message: "transcript stream's from_seq requires a non-negative from offset".into(),
             }),
             stop_rd.as_raw_fd(),
             &stop,
@@ -1215,10 +1647,25 @@ fn run_transcript_tailer(
                             .as_ref()
                             .is_none_or(|(k, _)| *k != watch_key)
                         {
-                            pending_watcher = Some((
-                                watch_key,
-                                TranscriptFileWatcher::watch_dir(pdir, tpath.file_name()),
-                            ));
+                            match TranscriptFileWatcher::watch_dir(pdir, tpath.file_name()) {
+                                Ok(w) => {
+                                    pending_watcher = Some((watch_key, w));
+                                    // L1: re-check immediately after installing a new
+                                    // watcher to close the arm-after-check race.
+                                    continue;
+                                }
+                                Err(e) => {
+                                    send_watcher_error_and_close(
+                                        &svc_end,
+                                        &mut out,
+                                        &agent,
+                                        &e,
+                                        stop_rd.as_raw_fd(),
+                                        &stop,
+                                    );
+                                    return;
+                                }
+                            }
                         }
                     }
                     Err(e) => {
@@ -1281,38 +1728,72 @@ fn run_transcript_tailer(
                     .as_ref()
                     .is_none_or(|(k, _)| *k != watch_key)
                 {
-                    pending_watcher = Some((
-                        watch_key,
-                        TranscriptFileWatcher::watch_dir(list_dir, list_name),
-                    ));
+                    match TranscriptFileWatcher::watch_dir(list_dir, list_name) {
+                        Ok(w) => {
+                            pending_watcher = Some((watch_key, w));
+                            // L1: re-check immediately after installing a new
+                            // watcher to close the arm-after-check race.
+                            continue;
+                        }
+                        Err(e) => {
+                            send_watcher_error_and_close(
+                                &svc_end,
+                                &mut out,
+                                &agent,
+                                &e,
+                                stop_rd.as_raw_fd(),
+                                &stop,
+                            );
+                            return;
+                        }
+                    }
                 }
             }
 
-            let fs_fd = pending_watcher.as_ref().map_or(-1, |(_, w)| w.raw_fd());
-            match poll_peer_or_wake(
-                &svc_end,
-                &mut peer_read_eof,
-                true,
-                false,
-                fs_fd,
-                bus_wake_rd.as_raw_fd(),
-                stop_rd.as_raw_fd(),
-                &stop,
-            ) {
-                PollWake::Stop => return,
-                PollWake::Continue => {}
-                PollWake::Events {
-                    fs_ready,
-                    bus_ready,
-                } => {
-                    if fs_ready
-                        && let Some((_, w)) = pending_watcher.as_mut()
-                        && w.drain().1
-                    {
-                        pending_watcher = None;
+            loop {
+                let fs_fd = pending_watcher.as_ref().map_or(-1, |(_, w)| w.raw_fd());
+                match poll_peer_or_wake(
+                    &svc_end,
+                    &mut peer_read_eof,
+                    true,
+                    false,
+                    fs_fd,
+                    bus_wake_rd.as_raw_fd(),
+                    stop_rd.as_raw_fd(),
+                    &stop,
+                ) {
+                    PollWake::Stop => return,
+                    PollWake::ProtocolError => {
+                        send_protocol_error_and_close(
+                            &svc_end,
+                            &mut out,
+                            stop_rd.as_raw_fd(),
+                            &stop,
+                        );
+                        return;
                     }
-                    if bus_ready {
-                        drain_fd(bus_wake_rd.as_raw_fd());
+                    PollWake::Continue => {}
+                    PollWake::Events {
+                        fs_ready,
+                        bus_ready,
+                    } => {
+                        let mut wake_check = false;
+                        if fs_ready && let Some((_, w)) = pending_watcher.as_mut() {
+                            let (relevant, dead) = w.drain();
+                            if dead {
+                                pending_watcher = None;
+                                wake_check = true;
+                            } else if relevant {
+                                wake_check = true;
+                            }
+                        }
+                        if bus_ready {
+                            drain_fd(bus_wake_rd.as_raw_fd());
+                            wake_check = true;
+                        }
+                        if wake_check {
+                            break;
+                        }
                     }
                 }
             }
@@ -1430,9 +1911,23 @@ fn run_transcript_tailer(
     }
 
     // Arm the file watcher BEFORE reading so no append or `/clear` switch can
-    // slip past catch-up.
+    // slip past catch-up. Fail loudly on watcher setup errors (L2).
     let list_path_buf = std::path::PathBuf::from(svc.config().transcripts_path(&agent));
-    let mut watcher = TranscriptFileWatcher::watch_file(Path::new(&tref.path), &f, &list_path_buf);
+    let mut watcher =
+        match TranscriptFileWatcher::watch_file(Path::new(&tref.path), &f, &list_path_buf) {
+            Ok(w) => w,
+            Err(e) => {
+                send_watcher_error_and_close(
+                    &svc_end,
+                    &mut out,
+                    &agent,
+                    &e,
+                    stop_rd.as_raw_fd(),
+                    &stop,
+                );
+                return;
+            }
+        };
 
     let reader_prov = if start.from >= 0 && reader.harness() == discovery::HARNESS_CLAUDE {
         req_prov
@@ -1440,6 +1935,9 @@ fn run_transcript_tailer(
         None
     };
 
+    // Only reuse an `OP_TRANSCRIPT` checkpoint when resuming on a whole-line
+    // boundary (`from_seq < 0`); mid-line `(at, seq)` resume must re-parse the
+    // line at `start.from` so its remaining events (`seq > from_seq`) emit cleanly.
     let (
         mut p,
         mut finals,
@@ -1452,7 +1950,7 @@ fn run_transcript_tailer(
         mut tail_sample,
         mut tail_end_at,
         mut seeded_cursor,
-    ) = match if start.from >= 0 {
+    ) = match if start.from >= 0 && start.from_seq < 0 {
         take_checkpoint_for_follow(
             dev,
             ino,
@@ -1502,45 +2000,6 @@ fn run_transcript_tailer(
         }
     };
 
-    let mut seed_cursor_at =
-        |pos_at: i64,
-         turn: Option<&TurnRef>,
-         finals: &mut Finals,
-         stop_at: &mut Time,
-         active_pending: &mut Option<(String, String, PendingProvisional)>| {
-            if seeded_cursor {
-                return;
-            }
-            let Some(ref rp) = reader_prov else {
-                seeded_cursor = true;
-                return;
-            };
-            match &rp.pending {
-                Some(pend) => {
-                    if pos_at < pend.pos_at {
-                        return;
-                    }
-                    seeded_cursor = true;
-                    if let Some(t) = turn
-                        && let Some(id) = finals.seed_waiting_hash(&t.id, pend.n, pend.text_hash)
-                    {
-                        *active_pending = Some((t.id.clone(), id, pend.clone()));
-                    }
-                    let t_stop = time_from_unix_nanos(rp.stop_ns);
-                    if t_stop.after(stop_at) {
-                        *stop_at = t_stop;
-                    }
-                }
-                None => {
-                    seeded_cursor = true;
-                    let t_stop = time_from_unix_nanos(rp.stop_ns);
-                    if t_stop.after(stop_at) {
-                        *stop_at = t_stop;
-                    }
-                }
-            }
-        };
-
     let current_token =
         |active_pending: &Option<(String, String, PendingProvisional)>, stop_at: Time| -> String {
             let cur = if let Some((_, _, ref pend)) = *active_pending {
@@ -1586,8 +2045,11 @@ fn run_transcript_tailer(
     };
 
     let mut read_buf = vec![0u8; 64 << 10];
-    let mut pending: Vec<u8> = Vec::new();
-    let mut discarding: Option<DiscardingLine> = None;
+    let mut scanner = BoundedLineScanner::new(max_line_bytes);
+    let mut need_disk_check = true;
+    let mut need_rearm_watch = false;
+    #[cfg(test)]
+    let mut backpressured_reported = false;
 
     // 5. Event-driven tail loop (zero poll intervals, zero sleeps).
     loop {
@@ -1599,7 +2061,17 @@ fn run_transcript_tailer(
         }
 
         let mut more_disk_work = false;
-        if out.total_bytes < OUT_HIGH_WATER {
+        if need_disk_check && out.total_bytes < OUT_HIGH_WATER {
+            need_disk_check = false;
+            #[cfg(test)]
+            {
+                backpressured_reported = false;
+            }
+            #[cfg(test)]
+            if let Some(ref cycles) = hooks.disk_cycles {
+                cycles.fetch_add(1, Ordering::Relaxed);
+            }
+
             // 5a. Check for transcript switch via store.
             if let Some(latest_ref) = svc.transcripts(&agent).last()
                 && latest_ref.path != tref.path
@@ -1662,11 +2134,34 @@ fn run_transcript_tailer(
                 send_terminal_and_close(&svc_end, &mut out, frame, stop_rd.as_raw_fd(), &stop);
                 return;
             }
-            let cur_len = md.len() as i64;
+            let mut cur_len = md.len() as i64;
             mtime = file_mtime(&md);
-            let read_to = p.pos().at
-                + pending.len() as i64
-                + discarding.as_ref().map_or(0, |d| d.total_bytes as i64);
+            if need_rearm_watch {
+                match TranscriptFileWatcher::watch_file(Path::new(&tref.path), &f, &list_path_buf) {
+                    Ok(w) => {
+                        watcher = w;
+                        need_rearm_watch = false;
+                    }
+                    Err(e) => {
+                        send_watcher_error_and_close(
+                            &svc_end,
+                            &mut out,
+                            &agent,
+                            &e,
+                            stop_rd.as_raw_fd(),
+                            &stop,
+                        );
+                        return;
+                    }
+                }
+                // Refresh size/mtime after arming the replacement watch so no
+                // write between `symlink_metadata` and re-arm can slip past.
+                if let Ok(md2) = f.metadata() {
+                    cur_len = md2.len() as i64;
+                    mtime = file_mtime(&md2);
+                }
+            }
+            let read_to = p.pos().at + scanner.buffered_bytes() as i64;
             if cur_len < read_to || head_tail_mutated(&f, &head_sample, &tail_sample, tail_end_at) {
                 let frame = quick_switch_frame(
                     &svc,
@@ -1708,93 +2203,10 @@ fn run_transcript_tailer(
                 off += n as i64;
 
                 let mut slice = &read_buf[..n];
-                while !slice.is_empty() {
-                    if let Some(d) = &mut discarding {
-                        match slice.iter().position(|&b| b == b'\n') {
-                            None => {
-                                d.total_bytes = d.total_bytes.saturating_add(slice.len());
-                                slice = &[];
-                            }
-                            Some(nl) => {
-                                let consume = nl + 1;
-                                d.total_bytes = d.total_bytes.saturating_add(consume);
-                                slice = &slice[consume..];
-                                let finished = discarding.take().unwrap();
-                                let pos = p.skip_raw_line(finished.total_bytes);
-                                refresh_head_tail(
-                                    &f,
-                                    p.pos().at,
-                                    &mut head_sample,
-                                    &mut tail_sample,
-                                    &mut tail_end_at,
-                                );
-                                if start.from < 0 || pos.at > start.from {
-                                    let map = omitted_raw_line_marker(
-                                        pos,
-                                        finished.total_bytes,
-                                        turn.as_ref(),
-                                    );
-                                    out.push_frame(&TranscriptStreamFrame::Event(map));
-                                }
-                            }
-                        }
-                        continue;
-                    }
-
-                    match slice.iter().position(|&b| b == b'\n') {
-                        None => {
-                            let next_len = pending.len().saturating_add(slice.len());
-                            if next_len > max_line_bytes {
-                                pending.clear();
-                                pending.shrink_to_fit();
-                                discarding = Some(DiscardingLine {
-                                    total_bytes: next_len,
-                                });
-                            } else {
-                                pending.extend_from_slice(slice);
-                            }
-                            slice = &[];
-                        }
-                        Some(nl) => {
-                            let consume = nl + 1;
-                            let line_len = pending.len().saturating_add(consume);
-                            if line_len > max_line_bytes {
-                                pending.clear();
-                                pending.shrink_to_fit();
-                                slice = &slice[consume..];
-                                let pos = p.skip_raw_line(line_len);
-                                refresh_head_tail(
-                                    &f,
-                                    p.pos().at,
-                                    &mut head_sample,
-                                    &mut tail_sample,
-                                    &mut tail_end_at,
-                                );
-                                if start.from < 0 || pos.at > start.from {
-                                    let map = omitted_raw_line_marker(pos, line_len, turn.as_ref());
-                                    out.push_frame(&TranscriptStreamFrame::Event(map));
-                                }
-                                continue;
-                            }
-
-                            let line_start_at = p.pos().at;
-                            seed_cursor_at(
-                                line_start_at,
-                                turn.as_ref(),
-                                &mut finals,
-                                &mut stop_at,
-                                &mut active_pending,
-                            );
-
-                            let events = if pending.is_empty() {
-                                p.feed(&slice[..consume])
-                            } else {
-                                pending.extend_from_slice(&slice[..consume]);
-                                let evs = p.feed(&pending);
-                                pending.clear();
-                                evs
-                            };
-                            slice = &slice[consume..];
+                while let Some(step) = scanner.next_step(&mut slice) {
+                    match step {
+                        ScannedLine::Oversized(line_len) => {
+                            let pos = p.skip_raw_line(line_len);
                             refresh_head_tail(
                                 &f,
                                 p.pos().at,
@@ -1802,44 +2214,40 @@ fn run_transcript_tailer(
                                 &mut tail_sample,
                                 &mut tail_end_at,
                             );
-
-                            let has_prompt_add = events.iter().any(|e| {
-                                e.op == transcript::OP_ADD && e.kind == transcript::KIND_PROMPT
-                            });
-                            let abandon_suffix_start = if has_prompt_add {
-                                events.iter().position(|e| {
-                                    e.op == transcript::OP_UPDATE
-                                        && e.abandoned
-                                        && e.kind == transcript::KIND_PROMPT
-                                })
-                            } else {
-                                None
-                            };
-
+                            if !should_skip_event(start.from, start.from_seq, pos.at, pos.seq) {
+                                let map = omitted_raw_line_marker(pos, line_len, turn.as_ref());
+                                out.push_frame(&TranscriptStreamFrame::Event(map));
+                            }
+                        }
+                        ScannedLine::Line(raw_line) => {
+                            let line_start_at = p.pos().at;
+                            seed_provisional_cursor_at(
+                                &mut seeded_cursor,
+                                reader_prov.as_ref(),
+                                line_start_at,
+                                turn.as_ref(),
+                                &mut finals,
+                                &mut stop_at,
+                                &mut active_pending,
+                            );
+                            let events = p.feed(&raw_line);
+                            refresh_head_tail(
+                                &f,
+                                p.pos().at,
+                                &mut head_sample,
+                                &mut tail_sample,
+                                &mut tail_end_at,
+                            );
+                            let abandon_suffix = abandon_suffix_start(&events);
                             for (idx, raw) in events.into_iter().enumerate() {
-                                let e = finals.merge(raw);
-                                if e.kind != transcript::KIND_REQUEST
-                                    && let Some(t) = &e.turn
-                                    && turn.as_ref().is_none_or(|prev| prev.id != t.id)
-                                {
-                                    turn = Some(t.clone());
-                                    turn_at = e.time();
-                                }
-                                if start.from >= 0 && e.at <= start.from {
+                                let e =
+                                    merge_and_track_turn(&mut finals, raw, &mut turn, &mut turn_at);
+                                if should_skip_event(start.from, start.from_seq, e.at, e.seq) {
                                     continue;
                                 }
-                                let is_slim_abandon = abandon_suffix_start
-                                    .is_some_and(|s| idx >= s)
-                                    && e.op == transcript::OP_UPDATE
-                                    && e.abandoned;
-                                let shaped = if is_slim_abandon {
-                                    slim_abandon_event(e, shape.talk)
-                                } else {
-                                    shape.apply(e)
-                                };
-                                if let Some(ev) = shaped
-                                    && let Ok(map) = event_to_bounded_map(ev, event_cap)
+                                if let Some(ev) = shape_parsed_event(e, idx, abandon_suffix, &shape)
                                 {
+                                    let map = event_to_bounded_map(ev, event_cap);
                                     out.push_frame(&TranscriptStreamFrame::Event(map));
                                 }
                             }
@@ -1850,10 +2258,13 @@ fn run_transcript_tailer(
 
             if off < cur_len {
                 more_disk_work = true;
+                need_disk_check = true;
             } else {
                 // Reached current EOF: apply deferred idle cursor seeding and
                 // clear `active_pending` once confirmed.
-                seed_cursor_at(
+                seed_provisional_cursor_at(
+                    &mut seeded_cursor,
+                    reader_prov.as_ref(),
                     p.pos().at,
                     turn.as_ref(),
                     &mut finals,
@@ -1895,9 +2306,8 @@ fn run_transcript_tailer(
                         },
                     ));
                     stop_at = updated_at;
-                    if let Some(shaped) = shape.apply(prov)
-                        && let Ok(map) = event_to_bounded_map(shaped, event_cap)
-                    {
+                    if let Some(shaped) = shape.apply(prov) {
+                        let map = event_to_bounded_map(shaped, event_cap);
                         out.push_frame(&TranscriptStreamFrame::Event(map));
                     }
                 }
@@ -1955,6 +2365,7 @@ fn run_transcript_tailer(
                     });
                     if grew {
                         more_disk_work = true;
+                        need_disk_check = true;
                     } else {
                         send_terminal_and_close(
                             &svc_end,
@@ -1980,6 +2391,16 @@ fn run_transcript_tailer(
 
         // 6. Park strictly event-driven in `poll(2)` (timeout = -1).
         let backpressured = out.total_bytes >= OUT_HIGH_WATER;
+        if backpressured {
+            need_disk_check = true;
+            #[cfg(test)]
+            if !backpressured_reported {
+                backpressured_reported = true;
+                if let Some(ref cb) = hooks.on_backpressure {
+                    cb();
+                }
+            }
+        }
         match poll_peer_or_wake(
             &svc_end,
             &mut peer_read_eof,
@@ -1991,23 +2412,27 @@ fn run_transcript_tailer(
             &stop,
         ) {
             PollWake::Stop => return,
+            PollWake::ProtocolError => {
+                send_protocol_error_and_close(&svc_end, &mut out, stop_rd.as_raw_fd(), &stop);
+                return;
+            }
             PollWake::Continue => {}
             PollWake::Events {
                 fs_ready,
                 bus_ready,
             } => {
                 if fs_ready {
-                    let (_, watch_dead) = watcher.drain();
+                    let (relevant, watch_dead) = watcher.drain();
                     if watch_dead {
-                        watcher = TranscriptFileWatcher::watch_file(
-                            Path::new(&tref.path),
-                            &f,
-                            &list_path_buf,
-                        );
+                        need_rearm_watch = true;
+                        need_disk_check = true;
+                    } else if relevant {
+                        need_disk_check = true;
                     }
                 }
                 if bus_ready {
                     drain_fd(bus_wake_rd.as_raw_fd());
+                    need_disk_check = true;
                 }
             }
         }

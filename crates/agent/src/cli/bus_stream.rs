@@ -154,6 +154,24 @@ impl StreamStatusHandle {
         let target = self.target.snapshot();
         self.tracker.stream_counts(target.as_deref())
     }
+
+    #[cfg(test)]
+    pub(crate) fn wait_target_idle(&self, timeout: Duration) -> bool {
+        match self.target.snapshot() {
+            Some(target) => target.wait_idle(timeout),
+            None => true,
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct LocalStreamTestHooks {
+    pub(crate) splice_polls: Option<Arc<AtomicUsize>>,
+    pub(crate) on_s2c_full: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) client_sndbuf: Option<libc::c_int>,
+    pub(crate) svc_rcvbuf: Option<libc::c_int>,
+    pub(crate) on_slot_free: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// Background `<bus_dir>/stream.sock` server hosted by `agent bus run`.
@@ -171,6 +189,31 @@ impl StreamServer {
         sock_path: &Path,
         lock_path: Option<&Path>,
         cfg: StreamServerConfig,
+    ) -> anyhow::Result<Self> {
+        Self::start_with_lock_inner(
+            sock_path,
+            lock_path,
+            cfg,
+            #[cfg(test)]
+            LocalStreamTestHooks::default(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_with_local_hooks(
+        sock_path: &Path,
+        lock_path: Option<&Path>,
+        cfg: StreamServerConfig,
+        hooks: LocalStreamTestHooks,
+    ) -> anyhow::Result<Self> {
+        Self::start_with_lock_inner(sock_path, lock_path, cfg, hooks)
+    }
+
+    fn start_with_lock_inner(
+        sock_path: &Path,
+        lock_path: Option<&Path>,
+        cfg: StreamServerConfig,
+        #[cfg(test)] local_hooks: LocalStreamTestHooks,
     ) -> anyhow::Result<Self> {
         check_socket_dir_labeled(sock_path, "bus stream")?;
 
@@ -242,6 +285,8 @@ impl StreamServer {
                             session_wake_rd,
                             stop_cl,
                             stop_ctx_cl,
+                            #[cfg(test)]
+                            local_hooks,
                         );
                         serving_cl.store(false, Ordering::SeqCst);
                         // Unlink stream.sock BEFORE releasing stream.lock so a waiting
@@ -335,6 +380,8 @@ impl StreamServer {
                             session_wake_rd,
                             stop_main,
                             stop_ctx,
+                            #[cfg(test)]
+                            local_hooks,
                         );
                         serving_cl.store(false, Ordering::SeqCst);
                         drop(socket_file);
@@ -438,6 +485,7 @@ fn run_stream_server(
     session_wake_rd: OwnedFd,
     stop: Arc<AtomicBool>,
     stop_ctx: Context,
+    #[cfg(test)] local_hooks: LocalStreamTestHooks,
 ) {
     let _ = listener.set_nonblocking(true);
 
@@ -531,6 +579,8 @@ fn run_stream_server(
                     Arc::clone(&stop),
                     stop_ctx.clone(),
                     &conns,
+                    #[cfg(test)]
+                    local_hooks.clone(),
                 );
             },
             on_poll: || {},
@@ -552,17 +602,30 @@ fn run_stream_server(
 
 /// RAII slot capping concurrent local in-process `transcript/<agent>` streams
 /// at `MAX_STREAMS_PER_HOST` (`64`), mirroring `StreamTarget`'s remote cap.
-struct LocalStreamSlot(Arc<AtomicUsize>);
+struct LocalStreamSlot {
+    counter: Arc<AtomicUsize>,
+    #[cfg(test)]
+    on_free: Option<Arc<dyn Fn() + Send + Sync>>,
+}
 
 impl LocalStreamSlot {
-    fn try_acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
+    fn try_acquire(
+        counter: &Arc<AtomicUsize>,
+        #[cfg(test)] on_free: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Option<Self> {
         let mut cur = counter.load(Ordering::Acquire);
         loop {
             if cur >= MAX_STREAMS_PER_HOST {
                 return None;
             }
             match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return Some(Self(Arc::clone(counter))),
+                Ok(_) => {
+                    return Some(Self {
+                        counter: Arc::clone(counter),
+                        #[cfg(test)]
+                        on_free,
+                    });
+                }
                 Err(next) => cur = next,
             }
         }
@@ -571,7 +634,11 @@ impl LocalStreamSlot {
 
 impl Drop for LocalStreamSlot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+        #[cfg(test)]
+        if let Some(cb) = &self.on_free {
+            cb();
+        }
     }
 }
 
@@ -586,6 +653,7 @@ fn spawn_conn_handler(
     stop: Arc<AtomicBool>,
     stop_ctx: Context,
     conns: &ActiveConns,
+    #[cfg(test)] local_hooks: LocalStreamTestHooks,
 ) {
     let guard = conns.enter();
     let _ = std::thread::Builder::new()
@@ -601,6 +669,8 @@ fn spawn_conn_handler(
                 &tracker,
                 &stop,
                 &stop_ctx,
+                #[cfg(test)]
+                &local_hooks,
             );
         });
 }
@@ -639,6 +709,7 @@ fn handle_stream_conn(
     tracker: &Arc<LinkTracker>,
     stop: &Arc<AtomicBool>,
     stop_ctx: &Context,
+    #[cfg(test)] local_hooks: &LocalStreamTestHooks,
 ) {
     if configure_nosigpipe(&sock).is_err() {
         return;
@@ -707,7 +778,11 @@ fn handle_stream_conn(
                 );
                 return;
             };
-            let Some(_slot) = LocalStreamSlot::try_acquire(local_streams) else {
+            let Some(_slot) = LocalStreamSlot::try_acquire(
+                local_streams,
+                #[cfg(test)]
+                local_hooks.on_slot_free.clone(),
+            ) else {
                 write_err_line(
                     &sock,
                     StreamErrorCode::TooMany,
@@ -731,8 +806,15 @@ fn handle_stream_conn(
                         }
                         return;
                     }
-                    let reason =
-                        splice_local_stream(sock, svc_sock, leftover, stop_rd.as_raw_fd(), stop);
+                    let reason = splice_local_stream(
+                        sock,
+                        svc_sock,
+                        leftover,
+                        stop_rd.as_raw_fd(),
+                        stop,
+                        #[cfg(test)]
+                        local_hooks,
+                    );
                     if let Some(cb) = on_close {
                         cb(reason, started.elapsed());
                     }
@@ -936,10 +1018,37 @@ fn splice_local_stream(
     initial_c2s: Vec<u8>,
     stop_rd: RawFd,
     stop: &AtomicBool,
+    #[cfg(test)] hooks: &LocalStreamTestHooks,
 ) -> &'static str {
     const BUF_CAP: usize = 64 * 1024;
     if configure_nosigpipe(&svc).is_err() {
         return "io";
+    }
+    #[cfg(test)]
+    if let Some(sz) = hooks.client_sndbuf {
+        // SAFETY: valid owned UnixStream fd and c_int buffer size option.
+        unsafe {
+            libc::setsockopt(
+                client.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&raw const sz).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+    #[cfg(test)]
+    if let Some(sz) = hooks.svc_rcvbuf {
+        // SAFETY: valid owned UnixStream fd and c_int buffer size option.
+        unsafe {
+            libc::setsockopt(
+                svc.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&raw const sz).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
     }
     let mut c2s: std::collections::VecDeque<(Vec<u8>, usize)> = std::collections::VecDeque::new();
     let mut c2s_bytes = 0usize;
@@ -952,6 +1061,8 @@ fn splice_local_stream(
     let mut client_rd_eof = false;
     let mut svc_rd_eof = false;
     let mut svc_wr_shut = false;
+    #[cfg(test)]
+    let mut s2c_full_notified = false;
     let mut tmp = [0u8; 16 * 1024];
 
     fn drain_queue(
@@ -1022,11 +1133,10 @@ fn splice_local_stream(
         #[cfg(not(target_os = "macos"))]
         let c_fd = client.as_raw_fd();
 
-        let s_fd = if svc_rd_eof && (c2s.is_empty() || svc_wr_shut) {
-            -1
-        } else {
-            svc.as_raw_fd()
-        };
+        // Mask `svc` whenever we have nothing to read or write on it (including
+        // while `s2c_bytes >= BUF_CAP`): otherwise a closed tailer reports
+        // POLLHUP on every `poll(2)` call and busy-spins while the client is behind.
+        let s_fd = if s_events == 0 { -1 } else { svc.as_raw_fd() };
 
         let mut fds = [
             libc::pollfd {
@@ -1045,6 +1155,17 @@ fn splice_local_stream(
                 revents: 0,
             },
         ];
+        #[cfg(test)]
+        if s2c_bytes >= BUF_CAP && !s2c_full_notified {
+            s2c_full_notified = true;
+            if let Some(ref cb) = hooks.on_s2c_full {
+                cb();
+            }
+        }
+        #[cfg(test)]
+        if let Some(ref counter) = hooks.splice_polls {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
         // SAFETY: valid 3-element pollfd array on owned open fds (or -1).
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
         if rc < 0 {
@@ -1148,15 +1269,23 @@ fn splice_local_stream(
 ///   shape before any byte leaves; never leaks host paths in errors.
 /// - Audit: records stream open and close (verified caller, service, close
 ///   reason, duration) in `command_log` (best effort), never stream bytes.
+#[cfg(test)]
+type CloseNotifyHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 pub(crate) struct BusServiceResolver {
     own_host: String,
     serve_non_agent_namespaces: bool,
+    serve_remote_transcript: bool,
     svc: Arc<agent_service::AgentService>,
     bus: Option<Conn>,
     build_id: String,
     on_history: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     max_transcript_line_bytes: usize,
+    #[cfg(test)]
+    on_close_notify: Option<CloseNotifyHook>,
+    #[cfg(test)]
+    tailer_hooks: super::transcript_stream::TailerTestHooks,
 }
 
 impl BusServiceResolver {
@@ -1169,13 +1298,26 @@ impl BusServiceResolver {
         Self {
             own_host,
             serve_non_agent_namespaces,
+            serve_remote_transcript: true,
             svc,
             bus: None,
             build_id,
             on_history: None,
             #[cfg(test)]
             max_transcript_line_bytes: super::transcript::MAX_SERVE_LINE_BYTES,
+            #[cfg(test)]
+            on_close_notify: None,
+            #[cfg(test)]
+            tailer_hooks: super::transcript_stream::TailerTestHooks::default(),
         }
+    }
+
+    /// Controls whether remote callers (verified peer hosts other than
+    /// `own_host`) may open `transcript/<agent>` streams (gated by `transcript`
+    /// in `--remote-ops`). Local dials on `stream.sock` are always allowed.
+    pub(crate) fn with_serve_remote_transcript(mut self, allow: bool) -> Self {
+        self.serve_remote_transcript = allow;
+        self
     }
 
     pub(crate) fn with_bus(mut self, bus: Conn) -> Self {
@@ -1190,9 +1332,23 @@ impl BusServiceResolver {
     }
 
     #[cfg(test)]
-    #[cfg(test)]
     pub(crate) fn with_max_transcript_line_bytes(mut self, max_bytes: usize) -> Self {
         self.max_transcript_line_bytes = max_bytes;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_on_close_notify(mut self, notify: CloseNotifyHook) -> Self {
+        self.on_close_notify = Some(notify);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_tailer_hooks(
+        mut self,
+        hooks: super::transcript_stream::TailerTestHooks,
+    ) -> Self {
+        self.tailer_hooks = hooks;
         self
     }
 
@@ -1279,7 +1435,28 @@ impl BusServiceResolver {
 impl ServiceResolver for BusServiceResolver {
     fn connect(&self, caller: &str, service: &str) -> Result<ResolvedService, StreamDialError> {
         if let Some(agent) = service.strip_prefix("transcript/") {
+            let is_local = caller.eq_ignore_ascii_case(&self.own_host);
+            if !is_local && !self.serve_remote_transcript {
+                return Err(StreamDialError::new(
+                    StreamErrorCode::NotReady,
+                    format!(
+                        "host {} does not serve remote transcript streams (add {} to --remote-ops)",
+                        self.own_host,
+                        agent_bus::OP_TRANSCRIPT
+                    ),
+                ));
+            }
             let (from, audit_close) = self.audit_hooks(caller, service);
+            #[cfg(test)]
+            let audit_close: agent_bus::stream::StreamCloseHook =
+                if let Some(notify) = self.on_close_notify.clone() {
+                    Box::new(move |why: &str, took: Duration| {
+                        audit_close(why, took);
+                        notify(why);
+                    })
+                } else {
+                    audit_close
+                };
             #[cfg(test)]
             let line_cap = self.max_transcript_line_bytes;
             #[cfg(not(test))]
@@ -1291,6 +1468,8 @@ impl ServiceResolver for BusServiceResolver {
                 self.bus.clone(),
                 line_cap,
                 Some(audit_close),
+                #[cfg(test)]
+                self.tailer_hooks.clone(),
             )?;
             self.record_open(service, &from);
             return Ok(resolved);

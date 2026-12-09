@@ -267,13 +267,19 @@ authenticated `session_token` as `OP_TRANSCRIPT` (`crates/agent-wire/src/transcr
 
 - **Start frame (`TranscriptStreamStart`):** immediately after `{"op":"dial","host":"H","service":"transcript/<agent>"}\n`
   (pipelinable in the same write with zero extra round trip), the follower sends one bounded
-  (`<= 4096` B) JSON line:
+  (`<= 4096` B) JSON line (unknown fields rejected via `deny_unknown_fields`):
   ```jsonc
-  { "from": -1, "session_token": "", "talk": false, "results": "whole" }
+  { "from": -1, "from_seq": -1, "session_token": "", "talk": false, "results": "whole" }
   ```
-  `requests: true` is refused with a terminal `"error"` frame. A malformed `session_token` fails
-  with `"error"`; a valid-syntax bad or stale HMAC tag ignores only the provisional suffix and
-  resumes from `from` (preserving `file_gen` switch detection).
+  `from_seq` defaults to `-1` (omitted when `-1`) and requires `from >= 0` when non-negative:
+  with `from_seq == -1` (matching `OP_TRANSCRIPT`'s `next_from` handoff), the server skips whole
+  lines (`e.at <= from`); with `from_seq >= 0`, the server skips exactly
+  `e.at < from || (e.at == from && e.seq <= from_seq)` so a drop between two events from one source
+  line resumes mid-line with zero loss or duplication. `requests: true` is refused with a terminal
+  `"error"` frame, and any further client bytes after the 1-line start frame are a protocol error
+  (`"bad_request"`) that closes the stream. A malformed `session_token` fails with `"error"`; a
+  valid-syntax bad or stale HMAC tag ignores only the provisional suffix and resumes from
+  `(from, from_seq)` (preserving `file_gen` switch detection).
 - **Server NDJSON frames (`TranscriptStreamFrame`):**
   - `{"type":"session", ...TranscriptSession..., "session_token":"…", "scrubbed":true}` — always
     emitted first before any `"event"` line, and again whenever session metadata or `session_token`
@@ -288,10 +294,12 @@ authenticated `session_token` as `OP_TRANSCRIPT` (`crates/agent-wire/src/transcr
     clean agent end from a bare transport EOF (link drop / bus restart).
   - `{"type":"error", "code":"bad_request|not_found|refused|io", "message":"<path-free>"}`
     followed by clean EOF — terminal protocol, validation, or I/O failure.
-- **Reconnect resume:** followers track `last_at` (maximum `at` of non-provisional `"event"` lines)
-  and `session_token` (from `"session"` lines). On bare EOF without `"end"`, followers wait
-  event-driven on `watch_links` and redial `transcript/<agent>` with `{from: last_at, session_token}`
-  to resume without duplicating pending Claude Stop provisional replies.
+- **Reconnect resume:** followers track `(last_at, last_seq)` (the highest `(at, seq)` of
+  non-provisional `"event"` lines) and `session_token` (from `"session"` lines). On bare EOF
+  without `"end"`, followers wait event-driven on `watch_links` and redial `transcript/<agent>`
+  with `{from: last_at, from_seq: last_seq, session_token}` to resume cleanly mid-line without
+  duplicating pending Claude Stop provisional replies. Immediate reconnect bounds count progress
+  only when `(last_at, last_seq)` or `session_token` advances.
 - **Slim abandon-only updates:** on a Claude rewind line, the trailing abandon-only updates
   (`"op": "update"`, `"abandoned": true`) omit their unchanged `<kind>` payload fields on bounded
   RPC pages so a large abandoned branch stays compact. Readers apply `"abandoned": true` to the

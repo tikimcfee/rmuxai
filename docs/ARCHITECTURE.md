@@ -2935,22 +2935,27 @@ over the dialed Unix socket.
       `.` and `..`, enforces `--non-agent-namespaces on|off` (`agents` always allowed), and dials
       the local socket via `agent_termd::dial_raw_socket` (`0700` owner-checked directory +
       `O_NOFOLLOW` + kernel peer UID check, never performing a `g3d` handshake).
-    - **`transcript/<agent>`:** validates `<agent>` via `validate_agent_name`, resolves the
-      agent strictly through `AgentService` (`svc.transcripts` / `svc.agent`; never raw paths or
-      session IDs), and spawns an event-driven tailer (`cli/transcript_stream.rs`) backed by a
-      `UnixStream::pair()` and a `Drop`-guarded `TailerGuard` in `on_close` so client disconnect,
-      liveliness `DELETE`, or `StreamServer::stop()` immediately wakes `stop_rd` and joins the
-      tailer thread. The tailer serves the exact same bounded, serving-host-scrubbed shape,
-      path-free `TranscriptSession`, `O_NOFOLLOW | O_NONBLOCK` regular-file check, and HMAC
-      `session_token` as `OP_TRANSCRIPT`, driven by one `poll(2)` loop over `(svc_end,
-      inotify/kqueue [file + parent dir + <agent>.transcripts], bus status+lifecycle wake pipe,
-      stop_rd)` with zero poll intervals and lossless `OUT_HIGH_WATER` (`128 KiB`) backpressure.
+    - **`transcript/<agent>`:** validates `<agent>` via `validate_agent_name`, normalizes it to
+      its stored case before bus subjects and state lookups, gates remote callers on `transcript`
+      (`OP_TRANSCRIPT`) in `--remote-ops` (the resolver returns `not_ready` when omitted, which
+      `LinkTracker::clamp_error_to_gate` clamps to `refused` while `serves/stream` is up so remote
+      followers fail loudly instead of waiting on `watch_links`; local self-dials remain unaffected), resolves the agent strictly through `AgentService`
+      (`svc.transcripts` / `svc.agent`; never raw paths or session IDs), and spawns an event-driven
+      tailer (`cli/transcript_stream.rs`) backed by a `UnixStream::pair()` and a `Drop`-guarded
+      `TailerGuard` in `on_close` so client disconnect, liveliness `DELETE`, or `StreamServer::stop()`
+      immediately wakes `stop_rd` and joins the tailer thread. The tailer serves the exact same
+      bounded, serving-host-scrubbed shape, path-free `TranscriptSession`, `O_NOFOLLOW | O_NONBLOCK`
+      regular-file check, exact `(at, seq)` mid-line resume, and HMAC `session_token` as
+      `OP_TRANSCRIPT`, driven by one `poll(2)` loop over `(svc_end, shared Linux inotify
+      [IN_DONT_FOLLOW] / macOS kqueue [O_NOFOLLOW] filtered to target file + <agent>.transcripts,
+      bus status+lifecycle wake pipe, stop_rd)` with zero poll intervals, loud watcher-failure error
+      frames, strict 1-line start framing, and lossless `OUT_HIGH_WATER` (`128 KiB`) backpressure.
     - **Local `transcript/<agent>` shortcut on `stream.sock`:** when a local client dials
       `host == own_host` with `service == "transcript/<agent>"`, `handle_stream_conn` validates
       the service, enforces the local cap (`MAX_STREAMS_PER_HOST = 64`), dispatches in-process
-      through `BusServiceResolver` (working even when `stream` is omitted from `--remote-ops`),
-      and splices `sock <-> resolved.stream` non-blockingly while forwarding pipelined start
-      bytes (`termd/<ns>` and other self-dials still return `code: "local"`).
+      through `BusServiceResolver` (working even when `stream` or `transcript` is omitted from
+      `--remote-ops`), and splices `sock <-> resolved.stream` non-blockingly while forwarding
+      pipelined start bytes (`termd/<ns>` and other self-dials still return `code: "local"`).
   - *Known limit (B7):* `g3d-termd` authenticates connections by local Unix UID, so a
     proxied remote viewer appears to `g3d-termd` under the target bus's UID rather than
     a per-caller OS credential. Authorization of remote peers happens at the bus link
@@ -2961,9 +2966,11 @@ over the dialed Unix socket.
     `OP_TRANSCRIPT`; with `--follow`, they dial `stream.sock` `transcript/<name>`, pipeline
     `TranscriptStreamStart`, sanitize frames via `clean_transcript_stream_frame`, and reuse
     `cli/attach_stream.rs` helpers (`WatchLinksClient`, `dial_stream_sock_with_pipeline`,
-    `MAX_IMMEDIATE_REDIALS`) for event-driven auto-reconnect with `(last_at, session_token)`,
-    stopping cleanly on `{"type":"end"}`, Ctrl-C, broken pipe, or the immediate reconnect bound.
-    Local reads (`name`, `name@own_host`, session id, path) stay on full un-narrowed shapes.
+    `MAX_IMMEDIATE_REDIALS`) for event-driven auto-reconnect with `(last_at, last_seq, session_token)`,
+    aborting in-flight dials immediately on Ctrl-C via the stop wake pipe and stopping cleanly on
+    `{"type":"end"}`, Ctrl-C, broken pipe, or the immediate reconnect bound (counting progress only
+    when `(last_at, last_seq)` or `session_token` advances). Local reads (`name`, `name@own_host`,
+    session id, path) stay on full un-narrowed shapes.
 
 ### Remote attach over `stream.sock` (`g3d --fd`)
 

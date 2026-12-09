@@ -896,12 +896,14 @@ pub fn serve_bus(
     // alongside the bus, stopping cleanly when `serve_bus` stops.
     let stream_lock = super::bus_stream::stream_lock_path(std::path::Path::new(&cfg.bus_dir()));
     let stream_svc = Arc::clone(ctx.service()?);
+    let serve_remote_transcript = args.remote_ops.iter().any(|o| o == agent_bus::OP_TRANSCRIPT);
     let stream_resolver: Arc<dyn agent_bus::ServiceResolver> = Arc::new(
         super::bus_stream::BusServiceResolver::new(
             host.clone(),
             serve_non_agent_namespaces,
             Arc::clone(&stream_svc),
         )
+        .with_serve_remote_transcript(serve_remote_transcript)
         .with_bus(nc.clone())
         .with_on_history(Arc::new(move || {
             stream_svc.publish_changed(agent_bus::CHANGED_HISTORY);

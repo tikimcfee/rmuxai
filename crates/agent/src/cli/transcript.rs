@@ -2636,46 +2636,6 @@ fn serve_transcript_inner(
 
     let mut seeded_cursor = used_checkpoint;
     let mut seeded_from_caller = false;
-    let mut seed_cursor_at = |pos_at: i64,
-                              turn: Option<&TurnRef>,
-                              finals: &mut Finals,
-                              stop_at: &mut Time,
-                              active_pending: &mut Option<(String, String, PendingProvisional)>,
-                              seeded_from_caller: &mut bool| {
-        if seeded_cursor {
-            return;
-        }
-        let Some(ref rp) = reader_prov else {
-            seeded_cursor = true;
-            return;
-        };
-        match &rp.pending {
-            Some(pend) => {
-                if pos_at < pend.pos_at {
-                    return;
-                }
-                seeded_cursor = true;
-                *seeded_from_caller = true;
-                if let Some(t) = turn
-                    && let Some(id) = finals.seed_waiting_hash(&t.id, pend.n, pend.text_hash)
-                {
-                    *active_pending = Some((t.id.clone(), id, pend.clone()));
-                }
-                let t_stop = time_from_unix_nanos(rp.stop_ns);
-                if t_stop.after(stop_at) {
-                    *stop_at = t_stop;
-                }
-            }
-            None => {
-                seeded_cursor = true;
-                *seeded_from_caller = true;
-                let t_stop = time_from_unix_nanos(rp.stop_ns);
-                if t_stop.after(stop_at) {
-                    *stop_at = t_stop;
-                }
-            }
-        }
-    };
 
     // Measure initial empty response envelope to derive our working event budget.
     // Final exact verification after parsing re-checks against `max_bytes` with
@@ -2723,8 +2683,7 @@ fn serve_transcript_inner(
     }
 
     let mut buf = vec![0u8; 64 << 10];
-    let mut pending: Vec<u8> = Vec::new();
-    let mut discarding: Option<DiscardingLine> = None;
+    let mut scanner = BoundedLineScanner::new(max_line_bytes);
 
     let mut accept_line = |bline: BufferedLine,
                            window_overflowed: &mut bool,
@@ -2765,7 +2724,11 @@ fn serve_transcript_inner(
         if let Some(err) = c.err() {
             return Err(err.into());
         }
-        if req.until >= 0 && !needs_rewind_scan && discarding.is_none() && p.pos().at >= req.until {
+        if req.until >= 0
+            && !needs_rewind_scan
+            && !scanner.is_discarding()
+            && p.pos().at >= req.until
+        {
             break;
         }
         let want = (buf.len() as i64).min(end - off) as usize;
@@ -2786,121 +2749,51 @@ fn serve_transcript_inner(
             }
             if req.until >= 0
                 && !needs_rewind_scan
-                && discarding.is_none()
+                && !scanner.is_discarding()
                 && p.pos().at >= req.until
             {
                 break;
             }
-            if let Some(d) = &mut discarding {
-                match slice.iter().position(|&b| b == b'\n') {
-                    None => {
-                        d.total_bytes = d.total_bytes.saturating_add(slice.len());
-                        slice = &[];
-                    }
-                    Some(nl) => {
-                        let consume = nl + 1;
-                        d.total_bytes = d.total_bytes.saturating_add(consume);
-                        slice = &slice[consume..];
-                        let finished = discarding.take().unwrap();
-                        let pos = p.skip_raw_line(finished.total_bytes);
-                        let in_window = (req.from < 0 || pos.at > req.from)
-                            && (req.until < 0 || pos.at < req.until);
-                        if in_window && !(needs_rewind_scan && window_overflowed) {
-                            let bline = omitted_raw_line(pos, finished.total_bytes, turn.as_ref());
-                            accept_line(
-                                bline,
-                                &mut window_overflowed,
-                                &mut stopped_early,
-                                &mut truncated,
-                                &mut next_overflow_line,
-                            )?;
-                        }
+            let Some(step) = scanner.next_step(&mut slice) else {
+                break;
+            };
+            match step {
+                ScannedLine::Oversized(total_bytes) => {
+                    let pos = p.skip_raw_line(total_bytes);
+                    let in_window = (req.from < 0 || pos.at > req.from)
+                        && (req.until < 0 || pos.at < req.until);
+                    if in_window && !(needs_rewind_scan && window_overflowed) {
+                        let bline = omitted_raw_line(pos, total_bytes, turn.as_ref());
+                        accept_line(
+                            bline,
+                            &mut window_overflowed,
+                            &mut stopped_early,
+                            &mut truncated,
+                            &mut next_overflow_line,
+                        )?;
                     }
                 }
-                continue;
-            }
-
-            match slice.iter().position(|&b| b == b'\n') {
-                None => {
-                    let next_len = pending.len().saturating_add(slice.len());
-                    if next_len > max_line_bytes {
-                        pending.clear();
-                        pending.shrink_to_fit();
-                        discarding = Some(DiscardingLine {
-                            total_bytes: next_len,
-                        });
-                    } else {
-                        pending.extend_from_slice(slice);
-                    }
-                    slice = &[];
-                }
-                Some(nl) => {
-                    let consume = nl + 1;
-                    let line_len = pending.len().saturating_add(consume);
-                    if line_len > max_line_bytes {
-                        pending.clear();
-                        pending.shrink_to_fit();
-                        slice = &slice[consume..];
-                        let pos = p.skip_raw_line(line_len);
-                        let in_window = (req.from < 0 || pos.at > req.from)
-                            && (req.until < 0 || pos.at < req.until);
-                        if in_window && !(needs_rewind_scan && window_overflowed) {
-                            let bline = omitted_raw_line(pos, line_len, turn.as_ref());
-                            accept_line(
-                                bline,
-                                &mut window_overflowed,
-                                &mut stopped_early,
-                                &mut truncated,
-                                &mut next_overflow_line,
-                            )?;
-                        }
-                        continue;
-                    }
-
+                ScannedLine::Line(raw_line) => {
                     let line_start_at = p.pos().at;
-                    seed_cursor_at(
+                    if seed_provisional_cursor_at(
+                        &mut seeded_cursor,
+                        reader_prov.as_ref(),
                         line_start_at,
                         turn.as_ref(),
                         &mut finals,
                         &mut stop_at,
                         &mut active_pending,
-                        &mut seeded_from_caller,
-                    );
+                    ) {
+                        seeded_from_caller = true;
+                    }
 
-                    let events = if pending.is_empty() {
-                        p.feed(&slice[..consume])
-                    } else {
-                        pending.extend_from_slice(&slice[..consume]);
-                        let evs = p.feed(&pending);
-                        pending.clear();
-                        evs
-                    };
-                    slice = &slice[consume..];
-
-                    let has_prompt_add = events
-                        .iter()
-                        .any(|e| e.op == transcript::OP_ADD && e.kind == transcript::KIND_PROMPT);
-                    let abandon_suffix_start = if has_prompt_add {
-                        events.iter().position(|e| {
-                            e.op == transcript::OP_UPDATE
-                                && e.abandoned
-                                && e.kind == transcript::KIND_PROMPT
-                        })
-                    } else {
-                        None
-                    };
+                    let events = p.feed(&raw_line);
+                    let abandon_suffix = abandon_suffix_start(&events);
 
                     let mut line_events: Vec<BufferedEvent> = Vec::new();
                     let mut saw_in_window_event = false;
                     for (idx, raw) in events.into_iter().enumerate() {
-                        let e = finals.merge(raw);
-                        if e.kind != transcript::KIND_REQUEST
-                            && let Some(t) = &e.turn
-                            && turn.as_ref().is_none_or(|prev| prev.id != t.id)
-                        {
-                            turn = Some(t.clone());
-                            turn_at = e.time();
-                        }
+                        let e = merge_and_track_turn(&mut finals, raw, &mut turn, &mut turn_at);
                         if e.abandoned
                             && let Some(d) = &mut dead
                         {
@@ -2918,15 +2811,7 @@ fn serve_transcript_inner(
                         if needs_rewind_scan && window_overflowed {
                             continue;
                         }
-                        let is_slim_abandon = abandon_suffix_start.is_some_and(|start| idx >= start)
-                            && e.op == transcript::OP_UPDATE
-                            && e.abandoned;
-                        let shaped = if is_slim_abandon {
-                            slim_abandon_event(e, shape.talk)
-                        } else {
-                            shape.apply(e)
-                        };
-                        if let Some(ev) = shaped {
+                        if let Some(ev) = shape_parsed_event(e, idx, abandon_suffix, &shape) {
                             line_events.push(BufferedEvent::from_event(ev, max_bytes)?);
                         }
                     }
@@ -2981,15 +2866,19 @@ fn serve_transcript_inner(
     // On cache-miss polls that ended at EOF with no new lines after `from`,
     // apply this reader's provisional cursor at `p.pos().at` so `stop_at`
     // prevents re-emitting an already-served provisional reply.
-    if !stopped_early && req.until < 0 {
-        seed_cursor_at(
+    if !stopped_early
+        && req.until < 0
+        && seed_provisional_cursor_at(
+            &mut seeded_cursor,
+            reader_prov.as_ref(),
             p.pos().at,
             turn.as_ref(),
             &mut finals,
             &mut stop_at,
             &mut active_pending,
-            &mut seeded_from_caller,
-        );
+        )
+    {
+        seeded_from_caller = true;
     }
 
     // Clear `active_pending` once `finals.merge` confirmed its copy on this page.
@@ -3162,8 +3051,192 @@ fn serve_transcript_inner(
     ))
 }
 
-struct DiscardingLine {
-    total_bytes: usize,
+/// Bounded line scanner shared between `OP_TRANSCRIPT` (`serve_transcript_inner`)
+/// and live `stream.sock` tailing (`transcript_stream.rs`). Buffers partial
+/// lines up to `max_line_bytes` and discards longer lines without growing memory,
+/// reporting their exact raw byte length once `\n` lands.
+pub(crate) struct BoundedLineScanner {
+    pending: Vec<u8>,
+    discarding: Option<usize>,
+    max_line_bytes: usize,
+}
+
+pub(crate) enum ScannedLine<'a> {
+    Line(std::borrow::Cow<'a, [u8]>),
+    Oversized(usize),
+}
+
+impl BoundedLineScanner {
+    pub(crate) fn new(max_line_bytes: usize) -> Self {
+        Self {
+            pending: Vec::new(),
+            discarding: None,
+            max_line_bytes,
+        }
+    }
+
+    pub(crate) fn is_discarding(&self) -> bool {
+        self.discarding.is_some()
+    }
+
+    pub(crate) fn buffered_bytes(&self) -> usize {
+        self.pending
+            .len()
+            .saturating_add(self.discarding.unwrap_or(0))
+    }
+
+    /// Consumes bytes from `*slice` until either one complete line (or finished
+    /// discarded oversized line) is produced, or `*slice` is fully buffered.
+    pub(crate) fn next_step<'a>(&mut self, slice: &mut &'a [u8]) -> Option<ScannedLine<'a>> {
+        if slice.is_empty() {
+            return None;
+        }
+        if let Some(total) = &mut self.discarding {
+            return match slice.iter().position(|&b| b == b'\n') {
+                None => {
+                    *total = total.saturating_add(slice.len());
+                    *slice = &[];
+                    None
+                }
+                Some(nl) => {
+                    let consume = nl + 1;
+                    let finished = total.saturating_add(consume);
+                    *slice = &slice[consume..];
+                    self.discarding = None;
+                    Some(ScannedLine::Oversized(finished))
+                }
+            };
+        }
+        match slice.iter().position(|&b| b == b'\n') {
+            None => {
+                let next_len = self.pending.len().saturating_add(slice.len());
+                if next_len > self.max_line_bytes {
+                    self.pending.clear();
+                    self.pending.shrink_to_fit();
+                    self.discarding = Some(next_len);
+                } else {
+                    self.pending.extend_from_slice(slice);
+                }
+                *slice = &[];
+                None
+            }
+            Some(nl) => {
+                let consume = nl + 1;
+                let line_len = self.pending.len().saturating_add(consume);
+                if line_len > self.max_line_bytes {
+                    self.pending.clear();
+                    self.pending.shrink_to_fit();
+                    *slice = &slice[consume..];
+                    return Some(ScannedLine::Oversized(line_len));
+                }
+                let raw = if self.pending.is_empty() {
+                    std::borrow::Cow::Borrowed(&slice[..consume])
+                } else {
+                    self.pending.extend_from_slice(&slice[..consume]);
+                    std::borrow::Cow::Owned(std::mem::take(&mut self.pending))
+                };
+                *slice = &slice[consume..];
+                Some(ScannedLine::Line(raw))
+            }
+        }
+    }
+}
+
+/// Identifies the index where Claude rewind abandon-only updates begin in a
+/// single parsed source line's emitted events.
+pub(crate) fn abandon_suffix_start(events: &[Event]) -> Option<usize> {
+    let has_prompt_add = events
+        .iter()
+        .any(|e| e.op == transcript::OP_ADD && e.kind == transcript::KIND_PROMPT);
+    if has_prompt_add {
+        events.iter().position(|e| {
+            e.op == transcript::OP_UPDATE && e.abandoned && e.kind == transcript::KIND_PROMPT
+        })
+    } else {
+        None
+    }
+}
+
+/// Merges one parsed event through `Finals` and updates the current `(turn, turn_at)`.
+pub(crate) fn merge_and_track_turn(
+    finals: &mut Finals,
+    raw: Event,
+    turn: &mut Option<TurnRef>,
+    turn_at: &mut Option<DateTime<FixedOffset>>,
+) -> Event {
+    let e = finals.merge(raw);
+    if e.kind != transcript::KIND_REQUEST
+        && let Some(t) = &e.turn
+        && turn.as_ref().is_none_or(|prev| prev.id != t.id)
+    {
+        *turn = Some(t.clone());
+        *turn_at = e.time();
+    }
+    e
+}
+
+/// Applies slim-abandon stripping for rewind suffix updates or regular `Shape::apply`.
+pub(crate) fn shape_parsed_event(
+    e: Event,
+    idx: usize,
+    abandon_suffix: Option<usize>,
+    shape: &Shape,
+) -> Option<Event> {
+    let is_slim_abandon = abandon_suffix.is_some_and(|start| idx >= start)
+        && e.op == transcript::OP_UPDATE
+        && e.abandoned;
+    if is_slim_abandon {
+        slim_abandon_event(e, shape.talk)
+    } else {
+        shape.apply(e)
+    }
+}
+
+/// Seeds a caller's HMAC-verified [`ProvisionalCursor`] into `Finals` and
+/// `stop_at` once parsing reaches `pend.pos_at` (or immediately for an idle
+/// `stop_ns`-only cursor). Returns `true` when caller-supplied state was seeded.
+pub(crate) fn seed_provisional_cursor_at(
+    seeded: &mut bool,
+    reader_prov: Option<&ProvisionalCursor>,
+    pos_at: i64,
+    turn: Option<&TurnRef>,
+    finals: &mut Finals,
+    stop_at: &mut Time,
+    active_pending: &mut Option<(String, String, PendingProvisional)>,
+) -> bool {
+    if *seeded {
+        return false;
+    }
+    let Some(rp) = reader_prov else {
+        *seeded = true;
+        return false;
+    };
+    match &rp.pending {
+        Some(pend) => {
+            if pos_at < pend.pos_at {
+                return false;
+            }
+            *seeded = true;
+            if let Some(t) = turn
+                && let Some(id) = finals.seed_waiting_hash(&t.id, pend.n, pend.text_hash)
+            {
+                *active_pending = Some((t.id.clone(), id, pend.clone()));
+            }
+            let t_stop = time_from_unix_nanos(rp.stop_ns);
+            if t_stop.after(stop_at) {
+                *stop_at = t_stop;
+            }
+            true
+        }
+        None => {
+            *seeded = true;
+            let t_stop = time_from_unix_nanos(rp.stop_ns);
+            if t_stop.after(stop_at) {
+                *stop_at = t_stop;
+            }
+            true
+        }
+    }
 }
 
 pub(crate) fn omitted_raw_line_marker(
@@ -3879,23 +3952,46 @@ fn finalize_transcript_page(
 /// Serializes a shaped event using the exact same `OP_TRANSCRIPT` bounded
 /// JSON + base64 backstop pipeline, returning a compact omitted marker map if
 /// the event exceeds `max_bytes`.
+/// Converts a shaped event into its bounded JSON object map (or compact omitted
+/// marker when oversized or on unexpected serialization error, so no event is
+/// ever silently dropped).
 pub(crate) fn event_to_bounded_map(
     e: Event,
     max_bytes: usize,
-) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
-    match BufferedEvent::from_event(e, max_bytes)? {
-        BufferedEvent::Full { val, .. } => match val {
-            serde_json::Value::Object(map) => Ok(map),
-            _ => anyhow::bail!("transcript event did not serialize as a JSON object"),
-        },
-        BufferedEvent::Oversized { meta, raw_bytes } => {
+) -> serde_json::Map<String, serde_json::Value> {
+    let fallback_meta = EventMeta::from_event(&e);
+    match BufferedEvent::from_event(e, max_bytes) {
+        Ok(BufferedEvent::Full {
+            val: serde_json::Value::Object(map),
+            ..
+        }) => map,
+        Ok(BufferedEvent::Oversized { meta, raw_bytes }) => {
             let (val, _) = meta.to_omitted_marker(raw_bytes);
             match val {
-                serde_json::Value::Object(map) => Ok(map),
-                _ => anyhow::bail!("omitted marker did not serialize as a JSON object"),
+                serde_json::Value::Object(map) => map,
+                _ => serde_json::Map::new(),
             }
         }
-        BufferedEvent::CollapsedLine { .. } => unreachable!(),
+        Ok(_) => {
+            eprintln!(
+                "agent bus: transcript event (id={}) did not serialize as a JSON object",
+                fallback_meta.id
+            );
+            match fallback_meta.to_omitted_marker(0).0 {
+                serde_json::Value::Object(map) => map,
+                _ => serde_json::Map::new(),
+            }
+        }
+        Err(err) => {
+            eprintln!(
+                "agent bus: transcript event (id={}) failed to serialize: {err:#}",
+                fallback_meta.id
+            );
+            match fallback_meta.to_omitted_marker(0).0 {
+                serde_json::Value::Object(map) => map,
+                _ => serde_json::Map::new(),
+            }
+        }
     }
 }
 
@@ -4072,11 +4168,13 @@ fn run_remote_transcript_paged(
 
 fn encode_transcript_stream_start(
     from: i64,
+    from_seq: i64,
     session_token: &str,
     opts: &StreamOptions,
 ) -> anyhow::Result<Vec<u8>> {
     let start = TranscriptStreamStart {
         from,
+        from_seq,
         session_token: session_token.to_string(),
         talk: opts.shape.talk,
         results: opts.shape.results.as_str().to_string(),
@@ -4143,7 +4241,7 @@ fn format_transcript_dial_error(
 
 enum FollowReadOutcome {
     Done,
-    BareEof { saw_new_event: bool },
+    BareEof { made_progress: bool },
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4177,26 +4275,30 @@ pub(crate) fn run_remote_transcript_follow_on_sock(
         return Ok(());
     }
 
+    let wake_fd = Some(stop_rd.as_raw_fd());
     let service = format!("transcript/{}", r.name);
     let mut last_at = opts.from;
+    let mut last_seq = TRANSCRIPT_OFFSET_NONE;
     let mut session_token = String::new();
     let mut last_session: Option<TranscriptStreamSession> = None;
 
     // Open persistent watch_links BEFORE the initial dial so every subsequent
     // link transition is strictly ordered against `LinkTracker`'s mutex.
-    let mut watcher = match WatchLinksClient::connect_with_stop(sock_path, &r.host, &stop_flag) {
-        Ok(w) => w,
-        Err(DialFailure::Interrupted) => return Ok(()),
-        Err(e) => return Err(format_transcript_dial_error(e, &r.host, &r.name, sock_path)),
-    };
+    let mut watcher =
+        match WatchLinksClient::connect_with_stop(sock_path, &r.host, wake_fd, &stop_flag) {
+            Ok(w) => w,
+            Err(DialFailure::Interrupted) => return Ok(()),
+            Err(e) => return Err(format_transcript_dial_error(e, &r.host, &r.name, sock_path)),
+        };
 
-    let start_line = encode_transcript_stream_start(last_at, &session_token, opts)?;
+    let start_line = encode_transcript_stream_start(last_at, last_seq, &session_token, opts)?;
     let mut sock = match dial_stream_sock_with_pipeline(
         sock_path,
         &r.host,
         &service,
         &start_line,
         false,
+        wake_fd,
         &stop_flag,
     ) {
         Ok(s) => s,
@@ -4222,14 +4324,15 @@ pub(crate) fn run_remote_transcript_follow_on_sock(
             out_pipe_fd,
             opts.reader_gone.as_ref(),
             &mut last_at,
+            &mut last_seq,
             &mut session_token,
             &mut last_session,
         )?;
         drop(sock);
 
-        let saw_new_event = match outcome {
+        let made_progress = match outcome {
             FollowReadOutcome::Done => return Ok(()),
-            FollowReadOutcome::BareEof { saw_new_event } => saw_new_event,
+            FollowReadOutcome::BareEof { made_progress } => made_progress,
         };
 
         if stop_flag.load(Ordering::SeqCst) || opts.reader_gone.as_ref().is_some_and(|g| g()) {
@@ -4237,14 +4340,14 @@ pub(crate) fn run_remote_transcript_follow_on_sock(
         }
 
         watcher.drain_nonblocking();
-        if saw_new_event || watcher.transition_seq() != last_transition_seq {
+        if made_progress || watcher.transition_seq() != last_transition_seq {
             immediate_redials = 0;
             last_transition_seq = watcher.transition_seq();
         }
 
-        let start_line = encode_transcript_stream_start(last_at, &session_token, opts)?;
+        let start_line = encode_transcript_stream_start(last_at, last_seq, &session_token, opts)?;
         if watcher.can_immediate_redial() {
-            if !saw_new_event {
+            if !made_progress {
                 if immediate_redials >= MAX_IMMEDIATE_REDIALS {
                     anyhow::bail!(
                         "reached the immediate reconnect limit ({MAX_IMMEDIATE_REDIALS} reconnects to {} without progress or a link transition); run agent transcript {r} --follow again",
@@ -4259,6 +4362,7 @@ pub(crate) fn run_remote_transcript_follow_on_sock(
                 &service,
                 &start_line,
                 true,
+                wake_fd,
                 &stop_flag,
             ) {
                 Ok(new_sock) => {
@@ -4304,13 +4408,14 @@ pub(crate) fn run_remote_transcript_follow_on_sock(
                     immediate_redials = 0;
                     last_transition_seq = watcher.transition_seq();
                     let start_line =
-                        encode_transcript_stream_start(last_at, &session_token, opts)?;
+                        encode_transcript_stream_start(last_at, last_seq, &session_token, opts)?;
                     match dial_stream_sock_with_pipeline(
                         sock_path,
                         &r.host,
                         &service,
                         &start_line,
                         true,
+                        wake_fd,
                         &stop_flag,
                     ) {
                         Ok(new_sock) => {
@@ -4347,13 +4452,14 @@ fn read_remote_stream_until_eof(
     out_pipe_fd: Option<RawFd>,
     reader_gone: Option<&ReaderGone>,
     last_at: &mut i64,
+    last_seq: &mut i64,
     session_token: &mut String,
     last_session: &mut Option<TranscriptStreamSession>,
 ) -> anyhow::Result<FollowReadOutcome> {
     sock.set_nonblocking(true)?;
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut tmp = [0u8; 8192];
-    let mut saw_new_event = false;
+    let mut made_progress = false;
 
     loop {
         if stop_flag.load(Ordering::SeqCst) || reader_gone.is_some_and(|g| g()) {
@@ -4392,8 +4498,11 @@ fn read_remote_stream_until_eof(
                             clean_transcript_stream_frame(&mut frame);
                             match frame {
                                 TranscriptStreamFrame::Session(s) => {
-                                    if !s.session_token.is_empty() {
+                                    if !s.session_token.is_empty()
+                                        && s.session_token != *session_token
+                                    {
                                         *session_token = s.session_token.clone();
+                                        made_progress = true;
                                     }
                                     if last_session.as_ref() != Some(&s) {
                                         let line = typed_json_line("session", &s)?;
@@ -4403,7 +4512,6 @@ fn read_remote_stream_until_eof(
                                     }
                                 }
                                 TranscriptStreamFrame::Event(mut map) => {
-                                    saw_new_event = true;
                                     let is_provisional = map
                                         .get("say")
                                         .and_then(|s| s.get("provisional"))
@@ -4416,7 +4524,18 @@ fn read_remote_stream_until_eof(
                                     if !is_provisional
                                         && let Some(at) = map.get("at").and_then(|v| v.as_i64())
                                     {
-                                        *last_at = (*last_at).max(at);
+                                        let seq = map
+                                            .get("seq")
+                                            .and_then(|v| v.as_i64())
+                                            .unwrap_or(TRANSCRIPT_OFFSET_NONE);
+                                        if at > *last_at {
+                                            *last_at = at;
+                                            *last_seq = seq;
+                                            made_progress = true;
+                                        } else if at == *last_at && seq > *last_seq {
+                                            *last_seq = seq;
+                                            made_progress = true;
+                                        }
                                     }
                                     map.remove("type");
                                     let line = typed_json_line("event", &map)?;
@@ -4469,7 +4588,7 @@ fn read_remote_stream_until_eof(
         }
 
         if eof {
-            return Ok(FollowReadOutcome::BareEof { saw_new_event });
+            return Ok(FollowReadOutcome::BareEof { made_progress });
         }
 
         watcher.drain_nonblocking();
@@ -4504,7 +4623,7 @@ fn read_remote_stream_until_eof(
             if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            return Ok(FollowReadOutcome::BareEof { saw_new_event });
+            return Ok(FollowReadOutcome::BareEof { made_progress });
         }
         if fds[1].revents != 0 || stop_flag.load(Ordering::SeqCst) {
             return Ok(FollowReadOutcome::Done);

@@ -272,15 +272,27 @@ impl Default for TranscriptResponse {
 ///
 /// Serves the exact same bounded, serving-host-scrubbed shape as `OP_TRANSCRIPT`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TranscriptStreamStart {
     /// Resume strictly after the source line starting at this byte offset
-    /// (`-1` reads from byte 0).
+    /// (`-1` reads from byte 0). When combined with `from_seq >= 0`, resumes
+    /// strictly after `(from, from_seq)` within the line starting at `from`.
     #[serde(
         default = "default_neg_one",
         deserialize_with = "null_neg_one",
         skip_serializing_if = "is_neg_one"
     )]
     pub from: i64,
+    /// Optional event `seq` within the source line starting at `from` (`-1`,
+    /// the default, skips the entire source line at `from`; `>= 0` skips only
+    /// events with `e.at < from || (e.at == from && e.seq <= from_seq)` so a
+    /// drop mid-line resumes with zero loss and zero duplicates).
+    #[serde(
+        default = "default_neg_one",
+        deserialize_with = "null_neg_one",
+        skip_serializing_if = "is_neg_one"
+    )]
+    pub from_seq: i64,
     /// Opaque HMAC-authenticated cursor token returned by a previous
     /// `OP_TRANSCRIPT` reply or `transcript/<agent>` `"session"` frame.
     #[serde(
@@ -312,6 +324,7 @@ impl Default for TranscriptStreamStart {
     fn default() -> Self {
         Self {
             from: TRANSCRIPT_OFFSET_NONE,
+            from_seq: TRANSCRIPT_OFFSET_NONE,
             session_token: String::new(),
             talk: false,
             results: String::new(),

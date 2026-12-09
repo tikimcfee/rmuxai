@@ -643,15 +643,22 @@ mod tests {
         let back_resp: TranscriptResponse = serde_json::from_str(&raw_resp).unwrap();
         assert_eq!(back_resp, resp);
 
-        // TranscriptStreamStart defaults, null tolerance, and round-trip.
+        // TranscriptStreamStart defaults, null tolerance, round-trip, and deny_unknown_fields.
         let empty_start: TranscriptStreamStart = serde_json::from_str("{}").unwrap();
         assert_eq!(empty_start, TranscriptStreamStart::default());
         assert_eq!(serde_json::to_string(&empty_start).unwrap(), "{}");
-        let null_start: TranscriptStreamStart =
-            serde_json::from_str(r#"{"from":null,"session_token":null,"results":null}"#).unwrap();
+        let null_start: TranscriptStreamStart = serde_json::from_str(
+            r#"{"from":null,"from_seq":null,"session_token":null,"results":null}"#,
+        )
+        .unwrap();
         assert_eq!(null_start, empty_start);
+        assert!(
+            serde_json::from_str::<TranscriptStreamStart>(r#"{"from":0,"bogus":true}"#).is_err(),
+            "TranscriptStreamStart must reject unknown fields"
+        );
         let full_start = TranscriptStreamStart {
             from: 4096,
+            from_seq: 17,
             session_token: "1:2:abcdef0123456789;p=1:2:0:3:0123456789abcdef".into(),
             talk: true,
             results: "none".into(),

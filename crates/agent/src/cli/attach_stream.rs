@@ -664,15 +664,27 @@ fn set_nosigpipe(sock: &UnixStream) -> io::Result<()> {
 fn write_all_nosigpipe_with_stop(
     sock: &UnixStream,
     buf: &[u8],
+    wake_fd: Option<RawFd>,
     stop_flag: &AtomicBool,
 ) -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    let flags = libc::MSG_NOSIGNAL;
+    let base_flags = libc::MSG_NOSIGNAL;
     #[cfg(not(target_os = "linux"))]
-    let flags = 0;
+    let base_flags = 0;
+    let flags = if wake_fd.is_some() {
+        base_flags | libc::MSG_DONTWAIT
+    } else {
+        base_flags
+    };
 
     let mut off = 0usize;
     while off < buf.len() {
+        if wake_fd.is_some() && stop_flag.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "interrupted while writing stream.sock request",
+            ));
+        }
         // SAFETY: valid open socket fd and slice range.
         let n = unsafe {
             libc::send(
@@ -697,6 +709,41 @@ fn write_all_nosigpipe_with_stop(
                 }
                 continue;
             }
+            if err.kind() == io::ErrorKind::WouldBlock
+                && let Some(wfd) = wake_fd
+            {
+                let mut fds = [
+                    libc::pollfd {
+                        fd: sock.as_raw_fd(),
+                        events: libc::POLLOUT,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: wfd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                // SAFETY: valid 2-element pollfd array on owned fds.
+                let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+                if rc < 0 {
+                    let perr = io::Error::last_os_error();
+                    if perr.kind() == io::ErrorKind::Interrupted {
+                        if stop_flag.load(Ordering::SeqCst) {
+                            return Err(perr);
+                        }
+                        continue;
+                    }
+                    return Err(perr);
+                }
+                if fds[1].revents != 0 || stop_flag.load(Ordering::SeqCst) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "interrupted while writing stream.sock request",
+                    ));
+                }
+                continue;
+            }
             return Err(err);
         }
     }
@@ -707,14 +754,43 @@ fn write_all_nosigpipe_with_stop(
 /// (capped at [`MAX_STREAM_LINE`]) without any `BufReader` buffering so zero
 /// bytes after `\n` are ever consumed from the kernel socket buffer before
 /// handing `sock` to `g3d --fd N` or a stream consumer.
+///
+/// When `wake_fd` is `Some(fd)`, reads non-blockingly and polls `[sock, fd]`
+/// so Ctrl-C / context cancellation aborts an in-flight dial immediately
+/// without waiting for `stream.sock` to reply.
 fn read_reply_line_exact_with_stop(
     sock: &mut UnixStream,
+    wake_fd: Option<RawFd>,
     stop_flag: &AtomicBool,
 ) -> io::Result<Vec<u8>> {
     let mut line = Vec::with_capacity(128);
     let mut b = [0u8; 1];
     loop {
-        match sock.read(&mut b) {
+        if wake_fd.is_some() && stop_flag.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "interrupted while waiting for stream.sock reply",
+            ));
+        }
+        let read_res = if wake_fd.is_some() {
+            // SAFETY: non-blocking 1-byte recv on owned open UnixStream fd.
+            let n = unsafe {
+                libc::recv(
+                    sock.as_raw_fd(),
+                    b.as_mut_ptr().cast(),
+                    1,
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if n < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
+            }
+        } else {
+            sock.read(&mut b)
+        };
+        match read_res {
             Ok(0) => {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -742,6 +818,41 @@ fn read_reply_line_exact_with_stop(
                 }
                 continue;
             }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let Some(wfd) = wake_fd else {
+                    return Err(e);
+                };
+                let mut fds = [
+                    libc::pollfd {
+                        fd: sock.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: wfd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                // SAFETY: valid 2-element pollfd array on owned fds.
+                let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+                if rc < 0 {
+                    let perr = io::Error::last_os_error();
+                    if perr.kind() == io::ErrorKind::Interrupted {
+                        if stop_flag.load(Ordering::SeqCst) {
+                            return Err(perr);
+                        }
+                        continue;
+                    }
+                    return Err(perr);
+                }
+                if fds[1].revents != 0 || stop_flag.load(Ordering::SeqCst) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "interrupted while waiting for stream.sock reply",
+                    ));
+                }
+            }
             Err(e) => return Err(e),
         }
     }
@@ -749,7 +860,7 @@ fn read_reply_line_exact_with_stop(
 
 #[cfg(test)]
 fn read_reply_line_exact(sock: &mut UnixStream) -> io::Result<Vec<u8>> {
-    read_reply_line_exact_with_stop(sock, &STOP_FLAG)
+    read_reply_line_exact_with_stop(sock, None, &STOP_FLAG)
 }
 
 fn classify_dial_io_error_with_stop(
@@ -781,39 +892,51 @@ fn dial_stream_sock(
     service: &str,
     is_redial: bool,
 ) -> Result<UnixStream, DialFailure> {
-    dial_stream_sock_with_pipeline(sock_path, host, service, &[], is_redial, &STOP_FLAG)
+    dial_stream_sock_with_pipeline(sock_path, host, service, &[], is_redial, None, &STOP_FLAG)
 }
 
 /// Dials `(host, service)` over `<bus_dir>/stream.sock`, optionally pipelining
 /// `initial_bytes` immediately after the dial JSON line in the same write so
 /// callers (such as `transcript/<agent>` sending `TranscriptStreamStart`) save
 /// a round trip while reading only the exact `DialReply` line from the socket.
+///
+/// When `wake_fd` is `Some(fd)`, both request write and reply read poll
+/// `[sock, fd]` so cancellation (`stop_flag` + `fd` wake) breaks out
+/// immediately without waiting for `stream.sock` to answer.
 pub(crate) fn dial_stream_sock_with_pipeline(
     sock_path: &Path,
     host: &str,
     service: &str,
     initial_bytes: &[u8],
     is_redial: bool,
+    wake_fd: Option<RawFd>,
     stop_flag: &AtomicBool,
 ) -> Result<UnixStream, DialFailure> {
+    if wake_fd.is_some() && stop_flag.load(Ordering::SeqCst) {
+        return Err(DialFailure::Interrupted);
+    }
     let mut sock = connect_stream_sock_verified_with_stop(sock_path, stop_flag)?;
-    sock.set_nonblocking(false)
+    sock.set_nonblocking(wake_fd.is_some())
         .map_err(|e| DialFailure::Io(e.into()))?;
 
     let mut req = serde_json::to_vec(&StreamSockClientReq::Dial { host, service })
         .map_err(|e| DialFailure::Io(e.into()))?;
     req.push(b'\n');
     req.extend_from_slice(initial_bytes);
-    write_all_nosigpipe_with_stop(&sock, &req, stop_flag).map_err(|e| {
+    write_all_nosigpipe_with_stop(&sock, &req, wake_fd, stop_flag).map_err(|e| {
         classify_dial_io_error_with_stop(e, "sending stream dial request", is_redial, stop_flag)
     })?;
 
-    let line = read_reply_line_exact_with_stop(&mut sock, stop_flag).map_err(|e| {
+    let line = read_reply_line_exact_with_stop(&mut sock, wake_fd, stop_flag).map_err(|e| {
         classify_dial_io_error_with_stop(e, "reading stream dial reply", is_redial, stop_flag)
     })?;
     let reply: DialReply = serde_json::from_slice(&line)
         .map_err(|e| DialFailure::Io(anyhow::anyhow!("parsing stream dial reply: {e}")))?;
     if reply.ok {
+        if wake_fd.is_some() {
+            sock.set_nonblocking(false)
+                .map_err(|e| DialFailure::Io(e.into()))?;
+        }
         return Ok(sock);
     }
     let clean_msg = sanitize_one_line(&reply.message);
@@ -872,15 +995,16 @@ pub(crate) struct WatchLinksClient {
 
 impl WatchLinksClient {
     fn connect(sock_path: &Path, target_host: &str) -> Result<Self, DialFailure> {
-        Self::connect_with_stop(sock_path, target_host, &STOP_FLAG)
+        Self::connect_with_stop(sock_path, target_host, None, &STOP_FLAG)
     }
 
     pub(crate) fn connect_with_stop(
         sock_path: &Path,
         target_host: &str,
+        wake_fd: Option<RawFd>,
         stop_flag: &AtomicBool,
     ) -> Result<Self, DialFailure> {
-        let sock = open_watch_links_sock_with_stop(sock_path, stop_flag)?;
+        let sock = open_watch_links_sock_with_stop(sock_path, wake_fd, stop_flag)?;
         Ok(Self {
             sock: Some(sock),
             buf: Vec::with_capacity(512),
@@ -1142,7 +1266,7 @@ impl WatchLinksClient {
                     dw.wait_or_wake_nodrain(wake_fd, stop_flag);
                     continue;
                 }
-                match open_watch_links_sock_with_stop(sock_path, stop_flag) {
+                match open_watch_links_sock_with_stop(sock_path, Some(wake_fd), stop_flag) {
                     Ok(sock) => {
                         self.sock = Some(sock);
                         self.buf.clear();
@@ -1238,15 +1362,19 @@ impl WatchLinksClient {
 
 fn open_watch_links_sock_with_stop(
     sock_path: &Path,
+    wake_fd: Option<RawFd>,
     stop_flag: &AtomicBool,
 ) -> Result<UnixStream, DialFailure> {
+    if wake_fd.is_some() && stop_flag.load(Ordering::SeqCst) {
+        return Err(DialFailure::Interrupted);
+    }
     let sock = connect_stream_sock_verified_with_stop(sock_path, stop_flag)?;
-    sock.set_nonblocking(false)
+    sock.set_nonblocking(wake_fd.is_some())
         .map_err(|e| DialFailure::Io(e.into()))?;
     let mut req = serde_json::to_vec(&StreamSockClientReq::WatchLinks)
         .map_err(|e| DialFailure::Io(e.into()))?;
     req.push(b'\n');
-    write_all_nosigpipe_with_stop(&sock, &req, stop_flag).map_err(|e| {
+    write_all_nosigpipe_with_stop(&sock, &req, wake_fd, stop_flag).map_err(|e| {
         classify_dial_io_error_with_stop(e, "sending watch_links request", false, stop_flag)
     })?;
     sock.set_nonblocking(true)

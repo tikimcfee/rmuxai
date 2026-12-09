@@ -5,6 +5,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::symlink;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -24,8 +25,8 @@ use tempfile::TempDir;
 
 use super::super::attach_stream::MAX_IMMEDIATE_REDIALS;
 use super::super::bus_stream::{
-    BusServiceResolver, DEFAULT_STREAM_OPEN_TIMEOUT, StreamServer, StreamServerConfig,
-    stream_socket_path,
+    BusServiceResolver, DEFAULT_STREAM_OPEN_TIMEOUT, LocalStreamTestHooks, StreamServer,
+    StreamServerConfig, stream_socket_path,
 };
 use super::super::remote_ops::bus_handler_with;
 use super::super::root::Ctx;
@@ -33,6 +34,7 @@ use super::super::transcript::{
     Args as TranscriptArgs, Intervals, MAX_RPC_TOOL_BYTES, Results, Shape, StreamOptions,
     run_remote_transcript_follow_on_sock, run_transcript, serve_transcript_with_line_cap,
 };
+use super::{TailerTestHooks, TranscriptFileWatcher};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -183,11 +185,23 @@ fn make_connector(
     Arc::new(move || connect_local(&dir, &host))
 }
 
-struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+struct SharedBuf {
+    buf: Arc<Mutex<Vec<u8>>>,
+    watch: Option<(String, mpsc::SyncSender<()>)>,
+    notified: bool,
+}
 
 impl Write for SharedBuf {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(data);
+        let mut g = self.buf.lock().unwrap();
+        g.extend_from_slice(data);
+        if !self.notified
+            && let Some((ref needle, ref tx)) = self.watch
+            && String::from_utf8_lossy(&g).contains(needle)
+        {
+            self.notified = true;
+            let _ = tx.try_send(());
+        }
         Ok(data.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -202,13 +216,52 @@ fn make_ctx(
     let err_buf = Arc::new(Mutex::new(Vec::new()));
     let ctx = Ctx::new(
         Box::new(std::io::sink()),
-        Box::new(SharedBuf(Arc::clone(&err_buf))),
+        Box::new(SharedBuf {
+            buf: Arc::clone(&err_buf),
+            watch: None,
+            notified: false,
+        }),
     );
     ctx.set_cfg(cfg);
     if let Some(st) = store {
         ctx.set_store(st);
     }
     (ctx, err_buf)
+}
+
+fn make_ctx_with_notice_barrier(
+    cfg: agent_base::config::Config,
+    store: Option<Arc<Store>>,
+    needle: &str,
+) -> (Ctx, Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>) {
+    let err_buf = Arc::new(Mutex::new(Vec::new()));
+    let (tx, rx) = mpsc::sync_channel(1);
+    let ctx = Ctx::new(
+        Box::new(std::io::sink()),
+        Box::new(SharedBuf {
+            buf: Arc::clone(&err_buf),
+            watch: Some((needle.to_string(), tx)),
+            notified: false,
+        }),
+    );
+    ctx.set_cfg(cfg);
+    if let Some(st) = store {
+        ctx.set_store(st);
+    }
+    (ctx, err_buf, rx)
+}
+
+fn set_sock_rcvbuf(sock: &UnixStream, sz: libc::c_int) {
+    // SAFETY: valid owned UnixStream fd and c_int SO_RCVBUF size.
+    unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&raw const sz).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
 }
 
 fn dial_raw(
@@ -508,12 +561,13 @@ fn local_stream_sock_dial_works_without_op_stream_and_enforces_cap() {
 
     let bus_dir = short_tempdir();
     let sock_path = stream_socket_path(bus_dir.path());
+    let (slot_free_tx, slot_free_rx) = mpsc::channel::<()>();
     let resolver = Arc::new(BusServiceResolver::new(
         "hub".into(),
         false,
         Arc::clone(&svc),
     ));
-    let mut srv = StreamServer::start_with_lock(
+    let mut srv = StreamServer::start_with_local_hooks(
         &sock_path,
         None,
         StreamServerConfig {
@@ -525,6 +579,12 @@ fn local_stream_sock_dial_works_without_op_stream_and_enforces_cap() {
             serve_target: false,
             resolver: Some(resolver),
             open_timeout: DEFAULT_STREAM_OPEN_TIMEOUT,
+        },
+        LocalStreamTestHooks {
+            on_slot_free: Some(Arc::new(move || {
+                let _ = slot_free_tx.send(());
+            })),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -568,6 +628,10 @@ fn local_stream_sock_dial_works_without_op_stream_and_enforces_cap() {
         other => panic!("expected event frame, got {other:?}"),
     }
     drop(r);
+    // Wait for the initial test stream's slot to release before filling all 64 slots.
+    slot_free_rx
+        .recv_timeout(TEST_TIMEOUT)
+        .expect("initial local stream slot never freed");
 
     // Local concurrent stream cap (`MAX_STREAMS_PER_HOST = 64`): 64 succeed, 65th
     // returns `too_many`, and closing one frees a slot.
@@ -589,25 +653,29 @@ fn local_stream_sock_dial_works_without_op_stream_and_enforces_cap() {
     );
     assert_eq!(rep_over["code"], "too_many", "{rep_over}");
 
-    // Drop one stream and wait deterministically for its slot to be released.
+    // Drop one stream and wait deterministically on `on_slot_free` (zero polling).
     drop(open_socks.pop());
-    let deadline = Instant::now() + TEST_TIMEOUT;
-    loop {
-        let (rep, sock) = dial_raw(&sock_path, "hub", "transcript/worker", &start);
-        if rep["ok"] == true {
-            let mut br = BufReader::new(sock);
-            assert!(matches!(
-                read_frame(&mut br),
-                Some(TranscriptStreamFrame::Session(_))
-            ));
-            break;
-        }
-        assert_eq!(rep["code"], "too_many", "{rep}");
-        assert!(Instant::now() < deadline, "freed slot never reopened");
-        std::thread::yield_now();
-    }
+    slot_free_rx
+        .recv_timeout(TEST_TIMEOUT)
+        .expect("freed local stream slot notification never arrived");
+    let (rep_reopen, sock_reopen) = dial_raw(&sock_path, "hub", "transcript/worker", &start);
+    assert_eq!(
+        rep_reopen["ok"], true,
+        "slot should reopen right after slot_free notification: {rep_reopen}"
+    );
+    let mut br_reopen = BufReader::new(sock_reopen);
+    assert!(matches!(
+        read_frame(&mut br_reopen),
+        Some(TranscriptStreamFrame::Session(_))
+    ));
+    drop(br_reopen);
 
     drop(open_socks);
+    for _ in 0..MAX_STREAMS_PER_HOST {
+        slot_free_rx
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("closed local stream slot never freed");
+    }
 
     // Leaving a live local stream open while calling `srv.stop()` must immediately
     // stop and join the tailer thread and close the client socket (EOF).
@@ -1452,9 +1520,17 @@ fn slow_reader_backpressure_is_lossless_and_close_joins_cleanly() {
     );
     register_transcript(&svc, "worker", "claude", &tx_path);
 
-    let resolver = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc));
+    let (bp_tx, bp_rx) = mpsc::sync_channel::<()>(1);
+    let resolver = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc))
+        .with_tailer_hooks(TailerTestHooks {
+            on_backpressure: Some(Arc::new(move || {
+                let _ = bp_tx.try_send(());
+            })),
+            ..Default::default()
+        });
     let resolved = resolver.connect("leaf", "transcript/worker").unwrap();
     let mut s = resolved.stream;
+    set_sock_rcvbuf(&s, 4096);
     s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
     s.write_all(&start_line_bytes(&TranscriptStreamStart::default()))
         .unwrap();
@@ -1468,8 +1544,10 @@ fn slow_reader_backpressure_is_lossless_and_close_joins_cleanly() {
         Some(TranscriptStreamFrame::Event(_))
     ));
 
-    // Pause client reads while appending >350 KiB of events (>2x OUT_HIGH_WATER).
-    let count = 200usize;
+    // Hold client reads back while appending >750 KiB of events (exceeding both
+    // kernel socketpair buffering and OUT_HIGH_WATER = 128 KiB), and assert the
+    // tailer ACTUALLY paused under OUT_HIGH_WATER before resuming reads!
+    let count = 420usize;
     let pad = "P".repeat(1800);
     let mut batch = Vec::with_capacity(count);
     for i in 1..=count {
@@ -1481,6 +1559,10 @@ fn slow_reader_backpressure_is_lossless_and_close_joins_cleanly() {
         ));
     }
     append_lines(&tx_path, &batch);
+
+    bp_rx
+        .recv_timeout(TEST_TIMEOUT)
+        .expect("tailer did not pause under OUT_HIGH_WATER while client was held back");
 
     // Resume reading -> EVERY single event must arrive in strict order, zero drops!
     let mut seen = 0usize;
@@ -1512,6 +1594,82 @@ fn slow_reader_backpressure_is_lossless_and_close_joins_cleanly() {
     done_rx
         .recv_timeout(TEST_TIMEOUT)
         .expect("tailer thread did not stop and join promptly on close");
+
+    // Also exercise slow-reader backpressure end-to-end through the real local
+    // `stream.sock` splice (`splice_local_stream` + `BusServiceResolver`).
+    let bus_dir = short_tempdir();
+    let sock_path = stream_socket_path(bus_dir.path());
+    let (local_bp_tx, local_bp_rx) = mpsc::sync_channel::<()>(1);
+    let (local_s2c_tx, local_s2c_rx) = mpsc::sync_channel::<()>(1);
+    let local_resolver = Arc::new(
+        BusServiceResolver::new("hub".into(), false, Arc::clone(&svc)).with_tailer_hooks(
+            TailerTestHooks {
+                on_backpressure: Some(Arc::new(move || {
+                    let _ = local_bp_tx.try_send(());
+                })),
+                ..Default::default()
+            },
+        ),
+    );
+    let mut srv = StreamServer::start_with_local_hooks(
+        &sock_path,
+        None,
+        StreamServerConfig {
+            own_host: "hub".into(),
+            bus_dir: bus_dir.path().to_path_buf(),
+            connect: make_connector(bus_dir.path().to_path_buf(), "hub".into()),
+            serve_target: false,
+            resolver: Some(local_resolver),
+            open_timeout: DEFAULT_STREAM_OPEN_TIMEOUT,
+        },
+        LocalStreamTestHooks {
+            on_s2c_full: Some(Arc::new(move || {
+                let _ = local_s2c_tx.try_send(());
+            })),
+            client_sndbuf: Some(4096),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Dial local `stream.sock` without reading any frames yet: the >750 KiB
+    // existing transcript must saturate both the local splice (`s2c >= 64 KiB`)
+    // and the tailer (`out >= OUT_HIGH_WATER`) before the client reads!
+    let start = start_line_bytes(&TranscriptStreamStart::default());
+    let (rep, local_sock) = dial_raw(&sock_path, "hub", "transcript/worker", &start);
+    assert_eq!(rep["ok"], true, "{rep}");
+    set_sock_rcvbuf(&local_sock, 4096);
+    local_s2c_rx
+        .recv_timeout(TEST_TIMEOUT)
+        .expect("local splice never hit s2c BUF_CAP under paused client");
+    local_bp_rx
+        .recv_timeout(TEST_TIMEOUT)
+        .expect("tailer behind local splice never paused under OUT_HIGH_WATER");
+
+    let mut local_r = BufReader::new(local_sock);
+    assert!(matches!(
+        read_frame(&mut local_r),
+        Some(TranscriptStreamFrame::Session(_))
+    ));
+    let mut local_seen = 0usize;
+    while local_seen < count {
+        let frame = read_frame(&mut local_r).expect("local spliced stream ended early");
+        if let TranscriptStreamFrame::Event(m) = frame
+            && m["kind"] == "say"
+        {
+            local_seen += 1;
+            let text = m["say"]["text"].as_str().unwrap();
+            let want_prefix = format!("msg-{local_seen:04}-");
+            assert!(
+                text.starts_with(&want_prefix),
+                "local splice out-of-order/dropped at {local_seen}: got {:.30}",
+                text
+            );
+        }
+    }
+    assert_eq!(local_seen, count);
+    drop(local_r);
+    srv.stop();
 }
 
 // ---------------------------------------------------------------------------
@@ -1977,7 +2135,11 @@ fn remote_cli_follow_reconnects_with_cursor_and_enforces_immediate_bound() {
             }
         });
 
-        let (ctx, err_buf) = make_ctx(agent_base::config::Config::default(), None);
+        let (ctx, _err_buf, notice_rx) = make_ctx_with_notice_barrier(
+            agent_base::config::Config::default(),
+            None,
+            "waiting for hub link up",
+        );
         let bctx = Context::background();
         let target = AgentRef::new("worker", "hub");
         let opts = StreamOptions {
@@ -2006,20 +2168,14 @@ fn remote_cli_follow_reconnects_with_cursor_and_enforces_immediate_bound() {
         });
 
         drop_done_rx.recv_timeout(TEST_TIMEOUT).unwrap();
-        // Wait until the stderr reconnect notice is written (proving client entered watch_links wait).
-        let deadline = Instant::now() + TEST_TIMEOUT;
-        loop {
-            let s = String::from_utf8_lossy(&err_buf.lock().unwrap()).into_owned();
-            if s.contains("waiting for hub link up") {
-                break;
-            }
-            assert!(Instant::now() < deadline, "never entered link wait: {s:?}");
-            std::thread::yield_now();
-        }
+        // Wait deterministically on the stderr notice barrier (proving client entered watch_links wait).
+        notice_rx
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("never entered link wait");
         // Still only 1 dial while link is down!
         assert_eq!(dial_starts.lock().unwrap().len(), 1);
 
-        // Bring link back up -> client immediately redials with `(last_at=120, session_token="tok-v2-prov")`!
+        // Bring link back up -> client immediately redials with `(last_at=120, last_seq=1, session_token="tok-v2-prov")`!
         link_up_tx.send(()).unwrap();
         let (res, out_str) = cli_handle.join().unwrap();
         srv_handle.join().unwrap();
@@ -2028,10 +2184,15 @@ fn remote_cli_follow_reconnects_with_cursor_and_enforces_immediate_bound() {
         let starts = dial_starts.lock().unwrap();
         assert_eq!(starts.len(), 2);
         assert_eq!(starts[0].from, -1);
+        assert_eq!(starts[0].from_seq, -1);
         assert_eq!(starts[0].session_token, "");
         assert_eq!(
             starts[1].from, 120,
             "must resume from last NON-provisional event at=120, not provisional at=200"
+        );
+        assert_eq!(
+            starts[1].from_seq, 1,
+            "must carry last non-provisional event seq=1 for exact mid-line resume"
         );
         assert_eq!(starts[1].session_token, "tok-v2-prov");
 
@@ -2060,7 +2221,7 @@ fn remote_cli_follow_reconnects_with_cursor_and_enforces_immediate_bound() {
 
         let srv_handle = std::thread::spawn(move || {
             let mut _watch_keep = None;
-            let expected_dials = 1 + MAX_IMMEDIATE_REDIALS as usize;
+            let expected_dials = 2 + MAX_IMMEDIATE_REDIALS as usize;
             while dials_srv.load(Ordering::SeqCst) < expected_dials {
                 let (mut conn, _) = listener.accept().unwrap();
                 let mut hdr = Vec::new();
@@ -2081,7 +2242,12 @@ fn remote_cli_follow_reconnects_with_cursor_and_enforces_immediate_bound() {
                     _watch_keep = Some(conn);
                     continue;
                 }
-                // Drain pipelined start line, reply ok, then immediately close (bare EOF, 0 events).
+                // Drain pipelined start line, reply ok, emit a repeated opening
+                // `session` frame with the SAME token (zero new events, zero
+                // token progress on redials 2..N), then close with bare EOF!
+                // First dial advances `session_token` from "" -> "tok-same" (1
+                // progress step), then subsequent dials make NO progress and
+                // must hit `MAX_IMMEDIATE_REDIALS` (L4)!
                 loop {
                     conn.read_exact(&mut b).unwrap();
                     if b[0] == b'\n' {
@@ -2089,6 +2255,10 @@ fn remote_cli_follow_reconnects_with_cursor_and_enforces_immediate_bound() {
                     }
                 }
                 conn.write_all(b"{\"ok\":true}\n").unwrap();
+                conn.write_all(
+                    b"{\"type\":\"session\",\"session_id\":\"s1\",\"harness\":\"claude\",\"session_token\":\"tok-same\",\"scrubbed\":true}\n",
+                )
+                .unwrap();
                 dials_srv.fetch_add(1, Ordering::SeqCst);
                 drop(conn);
             }
@@ -2134,10 +2304,14 @@ fn remote_cli_follow_reconnects_with_cursor_and_enforces_immediate_bound() {
             format!("{err:#}").contains("immediate reconnect limit"),
             "expected immediate reconnect limit error: {err:#}"
         );
+        // Dial 1 sets session_token "" -> "tok-same" (progress, resets count to 0),
+        // then MAX_IMMEDIATE_REDIALS redials re-receive the SAME "tok-same" with
+        // no new events (zero progress) -> hits limit on the next EOF!
+        let want_dials = 2 + MAX_IMMEDIATE_REDIALS as usize;
         assert_eq!(
             dials.load(Ordering::SeqCst),
-            1 + MAX_IMMEDIATE_REDIALS as usize,
-            "must stop after initial dial + MAX_IMMEDIATE_REDIALS"
+            want_dials,
+            "must stop after 1 token-setting dial + 1 stalled dial + MAX_IMMEDIATE_REDIALS"
         );
         let stderr_text = String::from_utf8(err_buf.lock().unwrap().clone()).unwrap();
         let reconnect_lines = stderr_text
@@ -2145,7 +2319,8 @@ fn remote_cli_follow_reconnects_with_cursor_and_enforces_immediate_bound() {
             .filter(|l| l.contains("reconnected"))
             .count();
         assert_eq!(
-            reconnect_lines, MAX_IMMEDIATE_REDIALS as usize,
+            reconnect_lines,
+            1 + MAX_IMMEDIATE_REDIALS as usize,
             "expected one stderr line per immediate reconnect: {stderr_text:?}"
         );
     }
@@ -2197,7 +2372,11 @@ fn remote_cli_follow_reconnects_with_cursor_and_enforces_immediate_bound() {
             let _ = done_rx.recv_timeout(TEST_TIMEOUT);
         });
 
-        let (ctx, err_buf) = make_ctx(agent_base::config::Config::default(), None);
+        let (ctx, _err_buf, notice_rx) = make_ctx_with_notice_barrier(
+            agent_base::config::Config::default(),
+            None,
+            "waiting for hub link up",
+        );
         let (bctx, cancel) = Context::with_cancel(&Context::background());
         let target = AgentRef::new("worker", "hub");
         let opts = StreamOptions {
@@ -2223,19 +2402,1005 @@ fn remote_cli_follow_reconnects_with_cursor_and_enforces_immediate_bound() {
             )
         });
 
-        let deadline = Instant::now() + TEST_TIMEOUT;
-        loop {
-            let s = String::from_utf8_lossy(&err_buf.lock().unwrap()).into_owned();
-            if s.contains("waiting for hub link up") {
-                break;
-            }
-            assert!(Instant::now() < deadline, "never entered wait: {s:?}");
-            std::thread::yield_now();
-        }
+        notice_rx
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("never entered watch_links wait");
         cancel.cancel();
         let res = cli_handle.join().unwrap();
         let _ = done_tx.send(());
         srv_handle.join().unwrap();
         res.expect("Ctrl-C during watch_links wait must exit Ok(()) cleanly");
     }
+
+    // --- Case D (L5): Ctrl-C (`bctx` cancel) during a hanging dial reply exits Ok(()) immediately ---
+    {
+        let dir = short_tempdir();
+        let sock_path = dir.path().join("stream.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let (dial_seen_tx, dial_seen_rx) = mpsc::sync_channel::<()>(1);
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+        let srv_handle = std::thread::spawn(move || {
+            let mut _watch_keep = None;
+            let mut _dial_keep = None;
+            loop {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut hdr = Vec::new();
+                let mut b = [0u8; 1];
+                loop {
+                    conn.read_exact(&mut b).unwrap();
+                    if b[0] == b'\n' {
+                        break;
+                    }
+                    hdr.push(b[0]);
+                }
+                let req: serde_json::Value = serde_json::from_slice(&hdr).unwrap();
+                if req["op"] == "watch_links" {
+                    conn.write_all(
+                        b"{\"ev\":\"bus\",\"up\":true}\n{\"ev\":\"link\",\"host\":\"hub\",\"up\":true,\"ver\":1}\n",
+                    )
+                    .unwrap();
+                    _watch_keep = Some(conn);
+                    continue;
+                }
+                // Accept the dial request and intentionally NEVER reply — client
+                // must abort immediately when `bctx` is cancelled!
+                _dial_keep = Some(conn);
+                let _ = dial_seen_tx.send(());
+                break;
+            }
+            let _ = done_rx.recv_timeout(TEST_TIMEOUT);
+        });
+
+        let (ctx, _) = make_ctx(agent_base::config::Config::default(), None);
+        let (bctx, cancel) = Context::with_cancel(&Context::background());
+        let target = AgentRef::new("worker", "hub");
+        let opts = StreamOptions {
+            from: -1,
+            until: -1,
+            follow: true,
+            requests: false,
+            reader_gone: None,
+            intervals: Intervals::default(),
+            shape: Shape {
+                talk: false,
+                results: Results::Whole,
+                scrub: true,
+                rpc_bounded: true,
+            },
+        };
+        let bus_dir = dir.path().to_path_buf();
+        let sock_cl = sock_path.clone();
+        let cli_handle = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            run_remote_transcript_follow_on_sock(
+                &ctx, &bctx, &target, &opts, &bus_dir, &sock_cl, &mut out, None,
+            )
+        });
+
+        dial_seen_rx
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("mock server never received hanging dial");
+        cancel.cancel();
+        let res = cli_handle.join().unwrap();
+        let _ = done_tx.send(());
+        srv_handle.join().unwrap();
+        res.expect("Ctrl-C during hanging dial reply must exit Ok(()) immediately");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. B1: Exact `(at, seq)` mid-line resume against real tailer
+// ---------------------------------------------------------------------------
+
+#[test]
+fn exact_at_seq_resume_mid_line_against_real_tailer() {
+    crate::require_termd!();
+    let _termd_guard = agent_termd::testing::setup();
+    let dir = short_tempdir();
+    let (_cfg, store, termd, svc) = make_svc(dir.path(), "hub");
+    create_live_agent(&store, &termd, "worker", "claude");
+    let tx_path = dir.path().join("sess-midline.jsonl");
+
+    // Line 1: prompt (1 event)
+    // Line 2: ONE assistant JSONL line with 3 content blocks (`thinking`,
+    //         `tool_use`, `text`) producing 3 events that share ONE `at` offset
+    //         and have sequential `seq` values (`s0 < s1 < s2`).
+    // Line 3: follow-up prompt (1 event at a higher `at`)
+    let multi_block_assistant = serde_json::json!({
+        "type": "assistant",
+        "uuid": "a-multi",
+        "parentUuid": "u1",
+        "sessionId": "sess-midline",
+        "timestamp": "2026-08-01T12:00:01Z",
+        "message": {
+            "role": "assistant",
+            "stop_reason": "tool_use",
+            "content": [
+                {"type": "thinking", "thinking": "pondering carefully"},
+                {"type": "tool_use", "id": "tu-1", "name": "Bash", "input": {"command": "echo hi"}},
+                {"type": "text", "text": "after-tool-text"},
+            ],
+        },
+    });
+    append_lines(
+        &tx_path,
+        &[
+            claude_user_line("u1", "first prompt", "2026-08-01T12:00:00Z"),
+            multi_block_assistant,
+            claude_user_line("u2", "second prompt", "2026-08-01T12:00:02Z"),
+        ],
+    );
+    register_transcript(&svc, "worker", "claude", &tx_path);
+
+    let resolver = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc));
+
+    // Stream 1: read Session, Line 1, then ONLY the FIRST event of multi-event
+    // Line 2, and cut the stream immediately mid-line!
+    let resolved1 = resolver.connect("leaf", "transcript/worker").unwrap();
+    let mut s1 = resolved1.stream;
+    s1.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    s1.write_all(&start_line_bytes(&TranscriptStreamStart::default()))
+        .unwrap();
+    let mut r1 = BufReader::new(s1);
+    let session_token = match read_frame(&mut r1).expect("opening session") {
+        TranscriptStreamFrame::Session(s) => s.session_token,
+        other => panic!("expected opening session, got {other:?}"),
+    };
+    let ev_u1 = match read_frame(&mut r1).expect("u1 prompt") {
+        TranscriptStreamFrame::Event(m) => m,
+        other => panic!("expected u1 event, got {other:?}"),
+    };
+    assert_eq!(ev_u1["kind"], "prompt");
+    let ev_mid0 = match read_frame(&mut r1).expect("first event of multi-event line") {
+        TranscriptStreamFrame::Event(m) => m,
+        other => panic!("expected first event of multi-event line, got {other:?}"),
+    };
+    assert_eq!(
+        ev_mid0["kind"], "think",
+        "first block should be think: {ev_mid0:?}"
+    );
+    let line2_at = ev_mid0["at"].as_i64().unwrap();
+    let line2_s0 = ev_mid0["seq"].as_i64().unwrap();
+    assert!(line2_at > ev_u1["at"].as_i64().unwrap());
+
+    // Cut stream 1 mid-line (drop socket + close hook joins tailer).
+    drop(r1);
+    resolved1.on_close.unwrap()("peer_closed", Duration::from_millis(1));
+
+    // Stream 2: reconnect with `(from: line2_at, from_seq: line2_s0, session_token)`
+    // against the REAL tailer -> must deliver ONLY the remaining 2 events of
+    // Line 2 (`tool`, `say`) + Line 3 (`prompt`), with ZERO loss and ZERO dups!
+    set_state(&store, "worker", STATE_KEY_STATUS, "ended");
+    let resolved2 = resolver.connect("leaf", "transcript/worker").unwrap();
+    let mut s2 = resolved2.stream;
+    s2.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    s2.write_all(&start_line_bytes(&TranscriptStreamStart {
+        from: line2_at,
+        from_seq: line2_s0,
+        session_token: session_token.clone(),
+        ..Default::default()
+    }))
+    .unwrap();
+    let mut r2 = BufReader::new(s2);
+    let frames2 = read_all_frames(&mut r2);
+    resolved2.on_close.unwrap()("eof", Duration::from_millis(1));
+
+    let events2: Vec<&serde_json::Map<String, serde_json::Value>> = frames2
+        .iter()
+        .filter_map(|f| match f {
+            TranscriptStreamFrame::Event(m) => Some(m),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        events2.len(),
+        3,
+        "expected exact 3 remaining events (tool, say, u2 prompt), got: {events2:?}"
+    );
+    assert_eq!(events2[0]["kind"], "tool");
+    assert_eq!(events2[0]["at"].as_i64(), Some(line2_at));
+    assert!(events2[0]["seq"].as_i64().unwrap() > line2_s0);
+    assert_eq!(events2[1]["kind"], "say");
+    assert_eq!(events2[1]["at"].as_i64(), Some(line2_at));
+    assert_eq!(events2[1]["say"]["text"], "after-tool-text");
+    assert!(events2[1]["seq"].as_i64().unwrap() > events2[0]["seq"].as_i64().unwrap());
+    assert_eq!(events2[2]["kind"], "prompt");
+    assert!(events2[2]["at"].as_i64().unwrap() > line2_at);
+    assert!(
+        matches!(frames2.last(), Some(TranscriptStreamFrame::End(_))),
+        "expected End frame at close: {frames2:?}"
+    );
+
+    // Whole-line resume (`from_seq: -1`, matching OP_TRANSCRIPT's `next_from`)
+    // skips ALL 3 events at `line2_at` and yields only Line 3 (`prompt`).
+    let resolved3 = resolver.connect("leaf", "transcript/worker").unwrap();
+    let mut s3 = resolved3.stream;
+    s3.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    s3.write_all(&start_line_bytes(&TranscriptStreamStart {
+        from: line2_at,
+        from_seq: -1,
+        session_token,
+        ..Default::default()
+    }))
+    .unwrap();
+    let mut r3 = BufReader::new(s3);
+    let frames3 = read_all_frames(&mut r3);
+    resolved3.on_close.unwrap()("eof", Duration::from_millis(1));
+    let events3: Vec<&serde_json::Map<String, serde_json::Value>> = frames3
+        .iter()
+        .filter_map(|f| match f {
+            TranscriptStreamFrame::Event(m) => Some(m),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        events3.len(),
+        1,
+        "whole-line skip should leave only u2: {events3:?}"
+    );
+    assert_eq!(events3[0]["kind"], "prompt");
+
+    // Validation: `from_seq < -1` and `from < 0 && from_seq >= 0` both return `bad_request`.
+    for bad in [
+        TranscriptStreamStart {
+            from: line2_at,
+            from_seq: -2,
+            ..Default::default()
+        },
+        TranscriptStreamStart {
+            from: -1,
+            from_seq: 0,
+            ..Default::default()
+        },
+    ] {
+        let res = resolver.connect("leaf", "transcript/worker").unwrap();
+        let mut sb = res.stream;
+        sb.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        sb.write_all(&start_line_bytes(&bad)).unwrap();
+        let mut rb = BufReader::new(sb);
+        let f = read_all_frames(&mut rb);
+        res.on_close.unwrap()("eof", Duration::from_millis(1));
+        assert!(
+            matches!(
+                f.as_slice(),
+                [TranscriptStreamFrame::Error(e)] if e.code == "bad_request"
+            ),
+            "expected bad_request for {bad:?}, got {f:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. B2: `splice_local_stream` does not busy-spin when tailer closes behind paused client
+// ---------------------------------------------------------------------------
+
+#[test]
+fn local_splice_paused_client_after_tailer_end_does_not_busy_spin() {
+    crate::require_termd!();
+    let _termd_guard = agent_termd::testing::setup();
+    let dir = short_tempdir();
+    let (_cfg, store, termd, svc) = make_svc(dir.path(), "hub");
+    create_live_agent(&store, &termd, "worker", "claude");
+    let tx_path = dir.path().join("sess-b2.jsonl");
+    append_lines(
+        &tx_path,
+        &[claude_user_line("u0", "seed", "2026-08-01T12:00:00Z")],
+    );
+    register_transcript(&svc, "worker", "claude", &tx_path);
+
+    let bus_dir = short_tempdir();
+    let sock_path = stream_socket_path(bus_dir.path());
+    let polls = Arc::new(AtomicUsize::new(0));
+    let (s2c_full_tx, s2c_full_rx) = mpsc::sync_channel::<()>(1);
+    let (slot_free_tx, slot_free_rx) = mpsc::sync_channel::<()>(1);
+    let (tailer_exit_tx, tailer_exit_rx) = mpsc::sync_channel::<()>(1);
+
+    let resolver = Arc::new(
+        BusServiceResolver::new("hub".into(), false, Arc::clone(&svc)).with_tailer_hooks(
+            TailerTestHooks {
+                on_exit: Some(Arc::new(move || {
+                    let _ = tailer_exit_tx.try_send(());
+                })),
+                ..Default::default()
+            },
+        ),
+    );
+    let mut srv = StreamServer::start_with_local_hooks(
+        &sock_path,
+        None,
+        StreamServerConfig {
+            own_host: "hub".into(),
+            bus_dir: bus_dir.path().to_path_buf(),
+            connect: make_connector(bus_dir.path().to_path_buf(), "hub".into()),
+            serve_target: false,
+            resolver: Some(resolver),
+            open_timeout: DEFAULT_STREAM_OPEN_TIMEOUT,
+        },
+        LocalStreamTestHooks {
+            splice_polls: Some(Arc::clone(&polls)),
+            on_s2c_full: Some(Arc::new(move || {
+                let _ = s2c_full_tx.try_send(());
+            })),
+            // Keep `client` kernel buffer small so 90 KiB fills `s2c >= 64 KiB`
+            // on both Linux and macOS, while `svc` buffer absorbs the remainder
+            // + `End` so the tailer exits cleanly while the client is paused.
+            client_sndbuf: Some(4096),
+            svc_rcvbuf: Some(128 * 1024),
+            on_slot_free: Some(Arc::new(move || {
+                let _ = slot_free_tx.try_send(());
+            })),
+        },
+    )
+    .unwrap();
+
+    let start = start_line_bytes(&TranscriptStreamStart::default());
+    let (rep, sock) = dial_raw(&sock_path, "hub", "transcript/worker", &start);
+    assert_eq!(rep["ok"], true, "{rep}");
+    set_sock_rcvbuf(&sock, 4096);
+    let mut r = BufReader::new(sock);
+    assert!(matches!(
+        read_frame(&mut r),
+        Some(TranscriptStreamFrame::Session(_))
+    ));
+    assert!(matches!(
+        read_frame(&mut r),
+        Some(TranscriptStreamFrame::Event(_))
+    ));
+
+    // Pause client reads, append ~90 KiB (> 64 KiB BUF_CAP + client socket buffer,
+    // < 64 KiB + svc socket buffer) and mark agent ended so tailer writes all
+    // events + `End` and closes `svc_end` while `s2c` is full.
+    let count = 48usize;
+    let pad = "B".repeat(1800);
+    let mut batch = Vec::with_capacity(count);
+    for i in 1..=count {
+        batch.push(claude_assistant_line(
+            &format!("b{i}"),
+            &format!("b{}", i - 1),
+            &format!("b2-{i:03}-{pad}"),
+            "2026-08-01T12:00:01Z",
+        ));
+    }
+    set_state(&store, "worker", STATE_KEY_STATUS, "ended");
+    append_lines(&tx_path, &batch);
+
+    s2c_full_rx
+        .recv_timeout(TEST_TIMEOUT)
+        .expect("local splice never reached s2c >= 64 KiB");
+    tailer_exit_rx
+        .recv_timeout(TEST_TIMEOUT)
+        .expect("tailer did not finish and close svc_end while client was paused");
+
+    // Zero-sleep scheduler barrier: perform 20 real non-splice Unix socket
+    // round-trips against the same StreamServer while the paused stream has
+    // `s2c >= BUF_CAP` and a closed `svc` fd (POLLHUP). Without the B2 fix,
+    // `splice_polls` explodes by tens of thousands; with B2 fixed, `s_fd = -1`
+    // keeps it parked completely idle.
+    let polls_before = polls.load(Ordering::SeqCst);
+    for _ in 0..20 {
+        let (r_echo, _) = dial_raw(&sock_path, "hub", "echo", &[]);
+        assert_eq!(r_echo["code"], "local");
+    }
+    let polls_after = polls.load(Ordering::SeqCst);
+    assert!(
+        polls_after - polls_before <= 4,
+        "splice_local_stream busy-spun while client paused and tailer closed: {} extra polls",
+        polls_after - polls_before
+    );
+
+    // Resume client reads -> every single event + explicit `End` + EOF must arrive!
+    let mut seen = 0usize;
+    let mut saw_end = false;
+    while let Some(frame) = read_frame(&mut r) {
+        match frame {
+            TranscriptStreamFrame::Event(m) if m["kind"] == "say" => {
+                seen += 1;
+                let text = m["say"]["text"].as_str().unwrap();
+                let want = format!("b2-{seen:03}-");
+                assert!(text.starts_with(&want), "mismatch at {seen}: {text:.24}");
+            }
+            TranscriptStreamFrame::End(_) => {
+                saw_end = true;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(seen, count, "every queued event must drain after resume");
+    assert!(
+        saw_end,
+        "explicit End frame must arrive after queued events"
+    );
+    drop(r);
+    slot_free_rx
+        .recv_timeout(TEST_TIMEOUT)
+        .expect("local stream slot never freed after drain");
+    srv.stop();
+}
+
+// ---------------------------------------------------------------------------
+// 12. M1: Remote `transcript/<agent>` gated by `OP_TRANSCRIPT` in `--remote-ops`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn remote_transcript_stream_gated_by_op_transcript_in_remote_ops() {
+    crate::require_termd!();
+    let _termd_guard = agent_termd::testing::setup();
+    let Some(pair) = start_bus_pair() else {
+        return;
+    };
+    let hub_data = short_tempdir();
+    let (_hub_cfg, hub_store, hub_termd, hub_svc) = make_svc(hub_data.path(), "hub");
+    create_live_agent(&hub_store, &hub_termd, "worker", "claude");
+    let tx_path = hub_data.path().join("sess-m1.jsonl");
+    append_lines(
+        &tx_path,
+        &[claude_user_line(
+            "u1",
+            "gated check",
+            "2026-08-01T12:00:00Z",
+        )],
+    );
+    register_transcript(&hub_svc, "worker", "claude", &tx_path);
+
+    let hub_conn = connect_local(&pair.hub_dir, "hub").unwrap();
+    let _hub_alive = hub_conn.declare_alive(&subject_alive("hub")).unwrap();
+    let hub_sock = stream_socket_path(&pair.hub_dir);
+    let leaf_sock = stream_socket_path(&pair.leaf_dir);
+
+    // `serve_target: true` (OP_STREAM enabled), but `serve_remote_transcript: false`
+    // (simulating `--remote-ops` containing `stream` without `transcript`).
+    let hub_resolver = Arc::new(
+        BusServiceResolver::new("hub".into(), false, Arc::clone(&hub_svc))
+            .with_bus(hub_conn.clone())
+            .with_serve_remote_transcript(false),
+    );
+    let hub_resolver_dyn: Arc<dyn ServiceResolver> = hub_resolver.clone();
+    let mut hub_srv = StreamServer::start_with_lock(
+        &hub_sock,
+        None,
+        StreamServerConfig {
+            own_host: "hub".into(),
+            bus_dir: pair.hub_dir.clone(),
+            connect: make_connector(pair.hub_dir.clone(), "hub".into()),
+            serve_target: true,
+            resolver: Some(hub_resolver_dyn),
+            open_timeout: DEFAULT_STREAM_OPEN_TIMEOUT,
+        },
+    )
+    .unwrap();
+    let mut leaf_srv = StreamServer::start_with_lock(
+        &leaf_sock,
+        None,
+        StreamServerConfig {
+            own_host: "leaf".into(),
+            bus_dir: pair.leaf_dir.clone(),
+            connect: make_connector(pair.leaf_dir.clone(), "leaf".into()),
+            serve_target: false,
+            resolver: None,
+            open_timeout: DEFAULT_STREAM_OPEN_TIMEOUT,
+        },
+    )
+    .unwrap();
+
+    let mut watch_s = UnixStream::connect(&leaf_sock).unwrap();
+    watch_s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    watch_s.write_all(b"{\"op\":\"watch_links\"}\n").unwrap();
+    let mut watch_r = BufReader::new(watch_s);
+    wait_watch_event(
+        &mut watch_r,
+        |v| v["ev"] == "link" && v["host"] == "hub" && v["up"] == true,
+        "hub link up",
+    );
+
+    // Resolver itself returns `StreamErrorCode::NotReady` for remote callers
+    // when `OP_TRANSCRIPT` is omitted from `--remote-ops` (M1).
+    let direct_err = hub_resolver
+        .connect("leaf", "transcript/worker")
+        .err()
+        .expect("resolver must refuse remote caller when OP_TRANSCRIPT is omitted");
+    assert_eq!(
+        direct_err.code,
+        StreamErrorCode::NotReady,
+        "resolver must report NotReady: {direct_err:?}"
+    );
+    assert!(
+        direct_err.message.contains("transcript"),
+        "expected helpful message: {}",
+        direct_err.message
+    );
+
+    // Remote caller over real bus (`leaf` -> `hub`) MUST be refused loudly:
+    // `StreamTarget` returns the resolver's `not_ready`, and `LinkTracker::clamp_error_to_gate`
+    // clamps it to `refused` while `serves/stream` is up so remote followers fail
+    // immediately with the message rather than parking on `watch_links` forever.
+    let start = start_line_bytes(&TranscriptStreamStart::default());
+    let (rep_remote, _) = dial_raw(&leaf_sock, "hub", "transcript/worker", &start);
+    assert_eq!(
+        rep_remote["ok"], false,
+        "remote dial must be refused: {rep_remote}"
+    );
+    assert_eq!(
+        rep_remote["code"], "refused",
+        "LinkTracker clamps target NotReady to refused while serves/stream is up: {rep_remote}"
+    );
+    let msg = rep_remote["message"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("transcript"),
+        "expected helpful message: {msg}"
+    );
+
+    // Local caller (`hub` -> `hub`) is unaffected and succeeds!
+    let (rep_local, local_s) = dial_raw(&hub_sock, "hub", "transcript/worker", &start);
+    assert_eq!(
+        rep_local["ok"], true,
+        "local dial must still succeed: {rep_local}"
+    );
+    let mut local_r = BufReader::new(local_s);
+    assert!(matches!(
+        read_frame(&mut local_r),
+        Some(TranscriptStreamFrame::Session(_))
+    ));
+    assert!(matches!(
+        read_frame(&mut local_r),
+        Some(TranscriptStreamFrame::Event(_))
+    ));
+    drop(local_r);
+
+    drop(watch_r);
+    leaf_srv.stop();
+    hub_srv.stop();
+    drop(_hub_alive);
+    hub_conn.close();
+    pair.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// 13. M2: Disconnect cleanup on real local AND remote `stream.sock` paths
+// ---------------------------------------------------------------------------
+
+#[test]
+fn disconnect_cleanup_joins_tailer_and_frees_slot_local_and_remote() {
+    crate::require_termd!();
+    let _termd_guard = agent_termd::testing::setup();
+    let Some(pair) = start_bus_pair() else {
+        return;
+    };
+    let hub_data = short_tempdir();
+    let (_hub_cfg, hub_store, hub_termd, hub_svc) = make_svc(hub_data.path(), "hub");
+    create_live_agent(&hub_store, &hub_termd, "worker", "claude");
+    let tx_path = hub_data.path().join("sess-disc.jsonl");
+    append_lines(
+        &tx_path,
+        &[claude_user_line(
+            "u1",
+            "disconnect test",
+            "2026-08-01T12:00:00Z",
+        )],
+    );
+    register_transcript(&hub_svc, "worker", "claude", &tx_path);
+
+    let hub_conn = connect_local(&pair.hub_dir, "hub").unwrap();
+    let _hub_alive = hub_conn.declare_alive(&subject_alive("hub")).unwrap();
+    let hub_sock = stream_socket_path(&pair.hub_dir);
+    let leaf_sock = stream_socket_path(&pair.leaf_dir);
+
+    let (close_tx, close_rx) = mpsc::channel::<String>();
+    let (tailer_exit_tx, tailer_exit_rx) = mpsc::channel::<()>();
+    let (slot_free_tx, slot_free_rx) = mpsc::channel::<()>();
+
+    let hub_resolver = Arc::new(
+        BusServiceResolver::new("hub".into(), false, Arc::clone(&hub_svc))
+            .with_bus(hub_conn.clone())
+            .with_on_close_notify(Arc::new(move |why| {
+                let _ = close_tx.send(why.to_string());
+            }))
+            .with_tailer_hooks(TailerTestHooks {
+                on_exit: Some(Arc::new(move || {
+                    let _ = tailer_exit_tx.send(());
+                })),
+                ..Default::default()
+            }),
+    );
+    let mut hub_srv = StreamServer::start_with_local_hooks(
+        &hub_sock,
+        None,
+        StreamServerConfig {
+            own_host: "hub".into(),
+            bus_dir: pair.hub_dir.clone(),
+            connect: make_connector(pair.hub_dir.clone(), "hub".into()),
+            serve_target: true,
+            resolver: Some(hub_resolver),
+            open_timeout: DEFAULT_STREAM_OPEN_TIMEOUT,
+        },
+        LocalStreamTestHooks {
+            on_slot_free: Some(Arc::new(move || {
+                let _ = slot_free_tx.send(());
+            })),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut leaf_srv = StreamServer::start_with_lock(
+        &leaf_sock,
+        None,
+        StreamServerConfig {
+            own_host: "leaf".into(),
+            bus_dir: pair.leaf_dir.clone(),
+            connect: make_connector(pair.leaf_dir.clone(), "leaf".into()),
+            serve_target: false,
+            resolver: None,
+            open_timeout: DEFAULT_STREAM_OPEN_TIMEOUT,
+        },
+    )
+    .unwrap();
+
+    let start = start_line_bytes(&TranscriptStreamStart::default());
+
+    // 1. Real local path: dial -> read -> abrupt client drop -> tailer ends,
+    //    on_close runs (which joins tailer), and local stream slot is freed.
+    let (rep_loc, loc_s) = dial_raw(&hub_sock, "hub", "transcript/worker", &start);
+    assert_eq!(rep_loc["ok"], true, "{rep_loc}");
+    let mut loc_r = BufReader::new(loc_s);
+    assert!(matches!(
+        read_frame(&mut loc_r),
+        Some(TranscriptStreamFrame::Session(_))
+    ));
+    assert!(matches!(
+        read_frame(&mut loc_r),
+        Some(TranscriptStreamFrame::Event(_))
+    ));
+    drop(loc_r);
+    tailer_exit_rx
+        .recv_timeout(TEST_TIMEOUT)
+        .expect("local tailer thread did not exit on abrupt client disconnect");
+    close_rx
+        .recv_timeout(TEST_TIMEOUT)
+        .expect("local on_close hook did not fire on abrupt client disconnect");
+    slot_free_rx
+        .recv_timeout(TEST_TIMEOUT)
+        .expect("local stream slot was not freed on abrupt client disconnect");
+
+    // 2. Real remote path (`leaf` -> `hub`): wait link up -> dial -> read ->
+    //    assert hub incoming slot == 1 -> abrupt leaf client drop -> tailer
+    //    exits, on_close runs, and hub incoming slot returns to 0!
+    let mut watch_s = UnixStream::connect(&leaf_sock).unwrap();
+    watch_s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    watch_s.write_all(b"{\"op\":\"watch_links\"}\n").unwrap();
+    let mut watch_r = BufReader::new(watch_s);
+    wait_watch_event(
+        &mut watch_r,
+        |v| v["ev"] == "link" && v["host"] == "hub" && v["up"] == true,
+        "hub link up",
+    );
+
+    let (rep_rem, rem_s) = dial_raw(&leaf_sock, "hub", "transcript/worker", &start);
+    assert_eq!(rep_rem["ok"], true, "{rep_rem}");
+    let mut rem_r = BufReader::new(rem_s);
+    assert!(matches!(
+        read_frame(&mut rem_r),
+        Some(TranscriptStreamFrame::Session(_))
+    ));
+    assert!(matches!(
+        read_frame(&mut rem_r),
+        Some(TranscriptStreamFrame::Event(_))
+    ));
+    assert_eq!(
+        hub_srv.status_handle().counts().incoming,
+        1,
+        "hub must hold 1 incoming remote stream slot"
+    );
+
+    drop(rem_r);
+    tailer_exit_rx
+        .recv_timeout(TEST_TIMEOUT)
+        .expect("remote tailer thread did not exit on abrupt client disconnect");
+    close_rx
+        .recv_timeout(TEST_TIMEOUT)
+        .expect("remote on_close hook did not fire on abrupt client disconnect");
+    assert!(
+        hub_srv.status_handle().wait_target_idle(TEST_TIMEOUT),
+        "hub remote target worker did not release its slot promptly"
+    );
+    assert_eq!(
+        hub_srv.status_handle().counts().incoming,
+        0,
+        "hub incoming remote stream slot must be freed once target worker exits"
+    );
+
+    drop(watch_r);
+    leaf_srv.stop();
+    hub_srv.stop();
+    drop(_hub_alive);
+    hub_conn.close();
+    pair.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// 14. M3: Unrelated writes in `<log_dir>` do not wake a full disk/status cycle
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unrelated_log_dir_writes_do_not_trigger_disk_cycles() {
+    crate::require_termd!();
+    let _termd_guard = agent_termd::testing::setup();
+    let dir = short_tempdir();
+    let (cfg, store, termd, svc) = make_svc(dir.path(), "hub");
+    create_live_agent(&store, &termd, "worker", "claude");
+    let tx_dir = dir.path().join("tx");
+    fs::create_dir_all(&tx_dir).unwrap();
+    let tx_path = tx_dir.join("worker.jsonl");
+    append_lines(
+        &tx_path,
+        &[claude_user_line("u1", "initial", "2026-08-01T12:00:00Z")],
+    );
+    register_transcript(&svc, "worker", "claude", &tx_path);
+
+    let cycles = Arc::new(AtomicUsize::new(0));
+    let resolver = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc))
+        .with_tailer_hooks(TailerTestHooks {
+            disk_cycles: Some(Arc::clone(&cycles)),
+            ..Default::default()
+        });
+    let resolved = resolver.connect("leaf", "transcript/worker").unwrap();
+    let mut s = resolved.stream;
+    s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    s.write_all(&start_line_bytes(&TranscriptStreamStart::default()))
+        .unwrap();
+    let mut r = BufReader::new(s);
+    assert!(matches!(
+        read_frame(&mut r),
+        Some(TranscriptStreamFrame::Session(_))
+    ));
+    assert!(matches!(
+        read_frame(&mut r),
+        Some(TranscriptStreamFrame::Event(_))
+    ));
+    // Wait until the post-catch-up refined Session frame arrives so initial
+    // catch-up is 100% settled before counting cycles.
+    assert!(matches!(
+        read_frame(&mut r),
+        Some(TranscriptStreamFrame::Session(_))
+    ));
+    let before = cycles.load(Ordering::SeqCst);
+
+    // Write 25 unrelated files in `<log_dir>` (other agents' logs/transcripts)
+    // and 25 unrelated files in `tx_dir` (other sessions).
+    let log_dir = Path::new(&cfg.log_dir);
+    for i in 0..25 {
+        fs::write(log_dir.join(format!("other-{i}.log")), b"noise\n").unwrap();
+        fs::write(
+            log_dir.join(format!("other-{i}.transcripts")),
+            b"claude\t/x\n",
+        )
+        .unwrap();
+        fs::write(tx_dir.join(format!("sibling-{i}.jsonl")), b"{}\n").unwrap();
+    }
+
+    // Now append ONE real event to `worker.jsonl` and wait for it to arrive;
+    // this orders all 75 unrelated writes strictly before the real wake.
+    append_lines(
+        &tx_path,
+        &[claude_assistant_line(
+            "a1",
+            "u1",
+            "real wake",
+            "2026-08-01T12:00:01Z",
+        )],
+    );
+    loop {
+        match read_frame(&mut r).expect("stream closed before real wake") {
+            TranscriptStreamFrame::Event(m) if m["kind"] == "say" => break,
+            TranscriptStreamFrame::Session(_) => continue,
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+    let after = cycles.load(Ordering::SeqCst);
+    assert!(
+        after - before <= 2,
+        "unrelated writes in <log_dir> / tx_dir woke {} full disk cycles (expected 1)",
+        after - before
+    );
+
+    drop(r);
+    resolved.on_close.unwrap()("peer_closed", Duration::from_millis(1));
+}
+
+// ---------------------------------------------------------------------------
+// 15. L3, L6, L9, L10: strict post-start framing, deny_unknown_fields,
+//     IN_DONT_FOLLOW/O_NOFOLLOW watcher, and stored-case agent normalization
+// ---------------------------------------------------------------------------
+
+#[test]
+fn protocol_errors_unknown_fields_in_dont_follow_and_case_normalization() {
+    crate::require_termd!();
+    let _termd_guard = agent_termd::testing::setup();
+    let dir = short_tempdir();
+    let (_cfg, store, termd, svc) = make_svc(dir.path(), "hub");
+    create_live_agent(&store, &termd, "MixedCase", "claude");
+    let tx_path = dir.path().join("sess-misc.jsonl");
+    append_lines(
+        &tx_path,
+        &[claude_user_line(
+            "u1",
+            "hello mixed",
+            "2026-08-01T12:00:00Z",
+        )],
+    );
+    register_transcript(&svc, "MixedCase", "claude", &tx_path);
+
+    // L9: `TranscriptFileWatcher::watch_file` refuses symlink paths with `ELOOP`
+    // (`IN_DONT_FOLLOW` on Linux / `O_NOFOLLOW` on macOS).
+    let link_path = dir.path().join("sym-tx.jsonl");
+    symlink(&tx_path, &link_path).unwrap();
+    let open_target = fs::File::open(&tx_path).unwrap();
+    let list_path = PathBuf::from(svc.config().transcripts_path("MixedCase"));
+    let watch_err = match TranscriptFileWatcher::watch_file(&link_path, &open_target, &list_path) {
+        Ok(_) => panic!("watch_file must refuse symlink path via IN_DONT_FOLLOW / O_NOFOLLOW"),
+        Err(e) => e,
+    };
+    assert_eq!(
+        watch_err.raw_os_error(),
+        Some(libc::ELOOP),
+        "expected ELOOP watching symlink path, got: {watch_err:?}"
+    );
+
+    let resolver = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc));
+
+    // L6: unknown JSON field in start frame rejected with `bad_request`.
+    {
+        let res = resolver.connect("leaf", "transcript/MixedCase").unwrap();
+        let mut s = res.stream;
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(b"{\"from\":-1,\"unknown_key\":123}\n").unwrap();
+        let mut r = BufReader::new(s);
+        let frames = read_all_frames(&mut r);
+        res.on_close.unwrap()("eof", Duration::from_millis(1));
+        assert!(
+            matches!(
+                frames.as_slice(),
+                [TranscriptStreamFrame::Error(e)] if e.code == "bad_request"
+            ),
+            "unknown field must return bad_request: {frames:?}"
+        );
+    }
+
+    // L3a: pipelined extra bytes immediately after start line -> `bad_request` + close.
+    {
+        let res = resolver.connect("leaf", "transcript/MixedCase").unwrap();
+        let mut s = res.stream;
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(b"{\"from\":-1}\nextra-garbage\n").unwrap();
+        let mut r = BufReader::new(s);
+        let frames = read_all_frames(&mut r);
+        res.on_close.unwrap()("eof", Duration::from_millis(1));
+        assert!(
+            matches!(
+                frames.as_slice(),
+                [TranscriptStreamFrame::Error(e)] if e.code == "bad_request"
+            ),
+            "pipelined extra bytes must return bad_request: {frames:?}"
+        );
+    }
+
+    // L3b: extra client bytes sent AFTER stream starts -> `bad_request` + close.
+    {
+        let res = resolver.connect("leaf", "transcript/MixedCase").unwrap();
+        let mut s = res.stream;
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(&start_line_bytes(&TranscriptStreamStart::default()))
+            .unwrap();
+        let mut r = BufReader::new(s);
+        assert!(matches!(
+            read_frame(&mut r),
+            Some(TranscriptStreamFrame::Session(_))
+        ));
+        assert!(matches!(
+            read_frame(&mut r),
+            Some(TranscriptStreamFrame::Event(_))
+        ));
+        // Send unexpected post-start bytes on the stream socket.
+        r.get_mut().write_all(b"unexpected\n").unwrap();
+        let rest = read_all_frames(&mut r);
+        res.on_close.unwrap()("eof", Duration::from_millis(1));
+        assert!(
+            rest.iter().any(|f| matches!(
+                f,
+                TranscriptStreamFrame::Error(e) if e.code == "bad_request"
+            )),
+            "post-start client bytes must yield bad_request error and close: {rest:?}"
+        );
+    }
+
+    // L10: dialing with different case (`transcript/mixedcase`) normalizes to
+    // stored case (`MixedCase`) so bus subjects (`status`) and SQLite state
+    // lookups (`_result`, `_status`) work seamlessly!
+    let Some(busd_path) = installed_busd() else {
+        return;
+    };
+    let bus_dir = short_tempdir();
+    init_identity(bus_dir.path(), "hub").unwrap();
+    let d = agent_bus::start_daemon(DaemonConfig {
+        dir: bus_dir.path().to_path_buf(),
+        host: "hub".into(),
+        leaf_listen: String::new(),
+        remote_ops: None,
+        busd_path: Some(busd_path),
+    })
+    .unwrap();
+    let conn = connect_local(bus_dir.path(), "hub").unwrap();
+    let bus_resolver =
+        BusServiceResolver::new("hub".into(), false, Arc::clone(&svc)).with_bus(conn.clone());
+
+    let res = bus_resolver
+        .connect("leaf", "transcript/mixedcase")
+        .unwrap();
+    let mut s = res.stream;
+    s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    s.write_all(&start_line_bytes(&TranscriptStreamStart::default()))
+        .unwrap();
+    let mut r = BufReader::new(s);
+    assert!(matches!(
+        read_frame(&mut r),
+        Some(TranscriptStreamFrame::Session(_))
+    ));
+    assert!(matches!(
+        read_frame(&mut r),
+        Some(TranscriptStreamFrame::Event(_))
+    ));
+
+    // Store `_result` and publish bus `status` under canonical `"MixedCase"`!
+    set_state(
+        &store,
+        "MixedCase",
+        STATE_KEY_RESULT,
+        "mixed-case-provisional",
+    );
+    publish_status(
+        &conn,
+        &StatusEvent {
+            host: "hub".into(),
+            agent: "MixedCase".into(),
+            status: "idle".into(),
+            at: agent_bus::time_now(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    conn.flush().unwrap();
+
+    let mut saw_prov = false;
+    while !saw_prov {
+        match read_frame(&mut r).expect("stream ended before MixedCase provisional") {
+            TranscriptStreamFrame::Event(m) if m["say"]["provisional"] == true => {
+                assert_eq!(m["say"]["text"], "mixed-case-provisional");
+                saw_prov = true;
+            }
+            TranscriptStreamFrame::Session(_) => continue,
+            other => panic!("unexpected frame waiting for provisional: {other:?}"),
+        }
+    }
+
+    // Publish bus `status: ended` under canonical `"MixedCase"` -> clean `End`!
+    set_state(&store, "MixedCase", STATE_KEY_STATUS, "ended");
+    publish_status(
+        &conn,
+        &StatusEvent {
+            host: "hub".into(),
+            agent: "MixedCase".into(),
+            status: "ended".into(),
+            at: agent_bus::time_now(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    conn.flush().unwrap();
+
+    let tail = read_all_frames(&mut r);
+    assert!(
+        matches!(tail.last(), Some(TranscriptStreamFrame::End(_))),
+        "expected End frame after canonical MixedCase status=ended: {tail:?}"
+    );
+    res.on_close.unwrap()("eof", Duration::from_millis(1));
+    conn.close();
+    d.shutdown();
 }
