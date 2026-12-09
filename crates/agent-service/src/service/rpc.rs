@@ -53,12 +53,6 @@ pub type ManageFn =
 /// Pre-call cacheability and file-watch probe for `OP_MANAGE`.
 pub type ManageCachePreFn =
     Box<dyn Fn(&agent_wire::ManageRequest) -> Option<Vec<FileWatch>> + Send + Sync>;
-/// Post-call file-watch extractor for `OP_MANAGE`.
-pub type ManageCachePostFn = Box<
-    dyn Fn(&agent_wire::ManageRequest, Option<&serde_json::value::RawValue>) -> Vec<FileWatch>
-        + Send
-        + Sync,
->;
 /// The roster op's logic, which lives in the CLI (over `agent-roster`).
 pub type RosterFn = Box<
     dyn Fn(&Context, agent_roster::RosterRequest) -> Result<agent_roster::HostRoster> + Send + Sync,
@@ -111,7 +105,6 @@ pub struct RpcExtras {
     pub template: Option<TemplateFn>,
     pub manage: Option<ManageFn>,
     pub manage_cache_pre: Option<ManageCachePreFn>,
-    pub manage_cache_post: Option<ManageCachePostFn>,
     pub roster: Option<RosterFn>,
     pub index: Option<IndexFn>,
     pub spawn_brief: Option<SpawnBriefFn>,
@@ -220,25 +213,6 @@ impl Handler for RpcHandler {
         f(&req)
     }
 
-    fn manage_cache_post(
-        &self,
-        raw: &[u8],
-        reply: Option<&serde_json::value::RawValue>,
-    ) -> Vec<FileWatch> {
-        let Some(f) = self.x.manage_cache_post.as_ref() else {
-            return Vec::new();
-        };
-        let req: agent_wire::ManageRequest = if raw.is_empty() {
-            Default::default()
-        } else {
-            match serde_json::from_slice(raw) {
-                Ok(r) => r,
-                Err(_) => return Vec::new(),
-            }
-        };
-        f(&req, reply)
-    }
-
     fn roster(
         &self,
         ctx: &Context,
@@ -266,7 +240,7 @@ impl Handler for RpcHandler {
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect(),
-            // Only when asked (agent export); unreadable: absent, so a reader
+            // Only when asked via `req.messages`; unreadable: absent, so a reader
             // takes it as unknown, not none.
             messages: if req.messages {
                 self.s.message_lines(MESSAGE_LINES_KEPT).ok()

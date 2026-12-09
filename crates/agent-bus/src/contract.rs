@@ -477,9 +477,8 @@ where
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListRequest {
-    /// Also send the host's newest message lines ([`ListResponse::messages`]),
-    /// which only `agent export` reads. A host that predates them ignores
-    /// it and sends none.
+    /// Also send the host's newest message lines ([`ListResponse::messages`]).
+    /// A host that predates them ignores it and sends none.
     #[serde(default, skip_serializing_if = "is_false")]
     pub messages: bool,
 }

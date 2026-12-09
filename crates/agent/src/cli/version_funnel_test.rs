@@ -221,7 +221,7 @@ fn test_audited_write_paths_bump_host_ver_and_invalidate_manage_cache() {
         &["friction", "add", "funnel audit", "--kind", "bug"],
     );
     flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "friction add");
-    // Same ManageRequest must miss ReplyCache immediately (within 30s TTL) and show the new row.
+    // Same ManageRequest must miss ReplyCache immediately (event-invalidated) and show the new row.
     let m_after = client
         .manage(
             &rctx,
@@ -1835,9 +1835,68 @@ fn test_manage_reply_cache_never_serves_stale_files_or_untriggered_slices() {
     let client = RpcClient::new(bus.conn.clone(), DEFAULT_RPC_TIMEOUT);
     let rctx = Context::background();
 
-    // 1. `only: [Agents]`: cached while transcript is untouched; growing the
-    //    transcript file on disk (zero bus events, fresh: false) misses cache
-    //    and returns the new `transcript_size`.
+    // 0. Slice cacheability matrix: only subsets of {Friction, Usage} are cached;
+    //    Agents (live or departed), Sessions, Data, History, and full views
+    //    always bypass ReplyCache.
+    let data_dir = env.service().data_dir();
+    for uncached in [
+        ManageRequest::default(),
+        ManageRequest {
+            only: vec![Slice::Agents],
+            ..Default::default()
+        },
+        ManageRequest {
+            only: vec![Slice::Agents],
+            departed: true,
+            ..Default::default()
+        },
+        ManageRequest {
+            only: vec![Slice::Sessions],
+            ..Default::default()
+        },
+        ManageRequest {
+            only: vec![Slice::Data],
+            ..Default::default()
+        },
+        ManageRequest {
+            only: vec![Slice::History],
+            ..Default::default()
+        },
+        ManageRequest {
+            only: vec![Slice::Agents, Slice::Friction],
+            ..Default::default()
+        },
+    ] {
+        assert!(
+            super::manage::manage_cache_pre(&data_dir, &uncached).is_none(),
+            "expected {:?} to bypass ReplyCache",
+            uncached.only
+        );
+    }
+    for cached in [
+        ManageRequest {
+            only: vec![Slice::Friction],
+            ..Default::default()
+        },
+        ManageRequest {
+            only: vec![Slice::Usage],
+            ..Default::default()
+        },
+        ManageRequest {
+            only: vec![Slice::Friction, Slice::Usage],
+            ..Default::default()
+        },
+    ] {
+        assert!(
+            super::manage::manage_cache_pre(&data_dir, &cached).is_some(),
+            "expected {:?} to be cacheable",
+            cached.only
+        );
+    }
+
+    // 1. `only: [Agents]` is computed fresh per request (never cached): growing
+    //    the transcript file on disk or mutating non-event-driven agent state
+    //    (zero bus events, fresh: false) is visible immediately.
     let agents_req = ManageRequest {
         only: vec![Slice::Agents],
         ..Default::default()
@@ -1864,7 +1923,7 @@ fn test_manage_reply_cache_never_serves_stale_files_or_untriggered_slices() {
         .expect("cache-worker in a2");
     assert_eq!(
         cw2.transcript_size, grown_len,
-        "on-disk transcript growth must bypass ReplyCache without a bus event or fresh:true"
+        "live Agents slice must compute fresh per request without a bus event or fresh:true"
     );
 
     // 2. `only: [Usage]`: rewriting `usage.json` without `agent bus announce usage`
@@ -1895,6 +1954,49 @@ fn test_manage_reply_cache_never_serves_stale_files_or_untriggered_slices() {
         Some(75),
         "on-disk usage.json update must bypass ReplyCache without announce usage or fresh:true"
     );
+
+    // 2b. `only: [Friction]` (cached): out-of-band updates to practice metadata
+    //     (`practice/current -> meta.json` and `practice/applied.json`, zero bus
+    //     events, fresh: false) miss ReplyCache via FileWatch and return the
+    //     updated practice versions and drift state.
+    let friction_req = ManageRequest {
+        only: vec![Slice::Friction],
+        ..Default::default()
+    };
+    let f1 = client.manage(&rctx, "local", &friction_req).unwrap();
+    assert_eq!(f1.practice_ver, 0);
+    assert_eq!(f1.practice_applied_ver, 0);
+    assert!(!f1.practice_drift);
+
+    let snap_v3 = agent_practice::practice_dir(&data_dir).join("snapshots/v3");
+    std::fs::create_dir_all(&snap_v3).unwrap();
+    std::fs::write(
+        snap_v3.join("meta.json"),
+        r#"{"schema_version":1,"store_id":"test-store","practice_ver":3,"content_sha256":"abcdef123456","published_at":"2026-12-09T10:00:00Z","file_count":1,"total_bytes":10}"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&snap_v3, agent_practice::current_link(&data_dir)).unwrap();
+    let f2 = client.manage(&rctx, "local", &friction_req).unwrap();
+    assert_eq!(
+        f2.practice_ver, 3,
+        "active meta.json creation must miss ReplyCache"
+    );
+    assert_eq!(f2.practice_applied_ver, 0);
+    assert!(f2.practice_drift);
+
+    std::fs::write(
+        agent_practice::applied_manifest_path(&data_dir),
+        r#"{"store_id":"test-store","practice_ver":3,"content_sha256":"abcdef123456","applied_at":"2026-12-09T10:01:00Z"}"#,
+    )
+    .unwrap();
+    let f3 = client.manage(&rctx, "local", &friction_req).unwrap();
+    assert_eq!(f3.practice_ver, 3);
+    assert_eq!(
+        f3.practice_applied_ver, 3,
+        "applied.json update must miss ReplyCache without a bus event"
+    );
+    assert!(!f3.practice_drift);
 
     // 3. `only: [History]` and `only: [Data]` are uncached: a direct SQLite
     //    write to `command_log` (simulating a SIGKILLed CLI writer, zero bus

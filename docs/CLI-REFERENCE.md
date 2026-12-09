@@ -153,7 +153,7 @@ directory), says which (id, title, when last active), and goes on as
 in that `g3d-termd` namespace (default `agents`; `default` and `wall` are
 reserved) and records it on the agent row, so follow-up per-agent commands
 (`status`, `list`, `send`, `capture`, `attach`, `resume`, `cleanup`, `fleet`,
-`export`) resolve the agent's recorded namespace automatically. `cleanup`
+`manage`) resolve the agent's recorded namespace automatically. `cleanup`
 kills only the session in that namespace and leaves the namespace daemon
 running.
 
@@ -743,7 +743,7 @@ agent manage view                     # per host: agents, sessions by state, tok
 agent manage view --json              # the whole view (agent-manage's View): what the wall and scripts consume
 agent manage view --only agents       # only the listed slices (agents, sessions, friction, history, data, usage, tasks, decisions)
 agent manage view --only agents --departed --hosts hub,laptop   # include departed agents; ask only those hosts
-agent manage view --only agents --fresh   # bypass peers' 30s reply cache (used by event-triggered refreshes)
+agent manage view --only friction --fresh   # bypass peers' event-invalidated reply cache (used by event-triggered refreshes)
 agent manage view --local --usage-budget 2s   # this host only; count tokens for at most 2s
 agent manage untrack --state ended,dormant --older-than 30d --dry-run
 agent manage untrack claude:3f3a9c    # one session (HARNESS:ID, or the start of an id), with its subagents
@@ -767,10 +767,13 @@ session, with a second sum that includes its subagents. Counting reads whole
 transcripts, so the store caches each count by path and reads only what a
 transcript gained; `--usage-budget` bounds one view's counting
 (`usage_pending` says how many sessions are left), and a peer is always asked
-with 2s and for its newest 300 sessions. A peer reuses its answer to the same
-ask for 30s (unless `--fresh` is passed, which event-triggered reads use to bypass
-the cache and refresh it), until its bus serves an op that may change something (a send, a
-spawn, a resume, ...), so a view refreshed after an action shows it. A host's LLM plan limits
+with 2s and for its newest 300 sessions. On peers, `manage` computes `agents`,
+`sessions`, `data`, and `history` fresh per request (so wall-clock `stuck`
+flags, screen-scraped prompts, hookless backends, transcript scans, and
+untriggered tables are never served stale), and caches only `friction` and
+`usage` replies purely until invalidated by events/RPCs or on-disk file changes
+(`usage-snapshot.json` and practice metadata), with no wall-clock TTL (`--fresh`
+bypasses the cache and refreshes the canonical entry). A host's LLM plan limits
 (`llm_usage`: Claude's session and week limits used and when they reset, GLM,
 Kimi Code, agy, OpenRouter) are llm-exp's own figures, read from the snapshot
 its usage widget's CLI caches (`~/.cache/llm-exp/usage-snapshot.json`); `agent`
@@ -909,13 +912,12 @@ Known gaps; `agent friction list` has the rest.
   `Question 1/N:`). If an agy update redraws those, an interrupted agent
   stays `processing` with its messages held (`send --now` types anyway), and
   a question shows as `processing` (a send is still held). A turn counts as
-  interrupted only once its last hook is 3s old. `export` shows such a turn
-  as `processing`, its last report.
+  interrupted only once its last hook is 3s old.
 - Claude's own dialogs (tool `dialog`) are read off its screen, by their
   footer of key hints (`Enter to confirm · Esc to cancel`) under a border.
   A dialog drawn without one reads as `idle` (send then says its input box
-  never showed the message, rather than "Sent"), and `export` shows the
-  last report. Only the auto-mode offer is prevented at spawn.
+  never showed the message, rather than "Sent"). Only the auto-mode offer is
+  prevented at spawn.
 - A message held for agy in the few milliseconds between its last
   PostInvocation and its Stop is typed by the deliverer, 10s later.
 - agy has no launch flag to name a conversation before its first prompt, so an
@@ -942,15 +944,8 @@ Known gaps; `agent friction list` has the rest.
   `--termd-ns`, `--backend`); see "What a spawned Claude agent may run
   without asking".
 - Bus replies are unsigned (see trust, in `docs/HOSTS.md`).
-- `export` shows the last reported status: an interrupted permission
-  prompt stays `waiting`, and a crashed CLI keeps its last status, until
-  the next hook. A store written by an `agent` built before export has no
-  events: `--follow` re-reads it when it changes, so its spawns and
-  cleanups arrive as a whole-store update, not as events.
-- `export --hosts` lists other hosts through `list` only: no store or
-  transcript for them, and `--follow` re-lists them every 30s (`agent fleet`
-  queries full host snapshots). A host on an older `agent` sends no `model`,
-  `detail`, `session_id`, `cwd`, `attached` or `resumable`: absent means unknown.
+- A host on an older `agent` omits newer `list` fields (`model`, `detail`,
+  `session_id`, `cwd`, `attached`, `resumable`): absent means unknown.
 
 ## Custom Backends
 

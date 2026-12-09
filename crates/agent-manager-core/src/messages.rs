@@ -68,8 +68,8 @@ impl MessageLog {
         }
     }
 
-    /// Ingests a snapshot's multi-host message list (e.g. from `agent export --json`),
-    /// routing each entry to its recording host (`line.host()`).
+    /// Ingests a multi-host message list, routing each entry to its recording
+    /// host (`line.host()`).
     pub fn ingest_export_messages(&mut self, lines: &[MessageLine]) {
         for line in lines {
             let host = line.host().to_string();

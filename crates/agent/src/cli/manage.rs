@@ -926,70 +926,45 @@ pub(crate) fn local_host_with_version(
 /// Pre-call cacheability & file-watch probe for `OP_MANAGE`'s event-invalidated
 /// `ReplyCache` (no TTL).
 ///
-/// Slices whose inputs are not fully covered by SQLite triggers and bus events
-/// (`Sessions` — transcript directory scan / token counting / wall-clock
-/// staleness; `Data` — `backups/`/`logs/`/`briefs/`, transcript footprints, and
-/// untriggered `table_counts()` including `command_log`/`roster_*`; `History` —
-/// untriggered `command_log`; and `Agents` with `departed: true`) return `None`
-/// and are computed fresh per request. Cacheable subsets of `{Agents, Friction,
-/// Usage}` attach `usage.json`'s pre-call `FileStamp` when `Usage` is requested.
-pub(crate) fn manage_cache_pre(req: &Request) -> Option<Vec<agent_bus::FileWatch>> {
-    if req.wants(Slice::Sessions)
+/// Slices whose inputs include non-event-driven sources return `None` and are
+/// computed fresh per request:
+/// - `Agents` (live or departed): wall-clock `stuck` flags, screen-scraped
+///   trust/dialog prompts, hookless backends (`aider`, `shell`), and live
+///   transcript stats.
+/// - `Sessions`: disk transcript scan, token counting, and wall-clock staleness.
+/// - `Data`: `backups/`/`logs/`/`briefs/`, transcript footprints, and
+///   untriggered `table_counts()` (`command_log`, `roster_*`, `scripts`).
+/// - `History`: untriggered `command_log`.
+///
+/// Only subsets of `{Friction, Usage}` are cached: `Friction` is fully covered
+/// by `store_slice_seq` + `changed(friction)` events, `Usage` attaches a
+/// `FileWatch` on `usage-snapshot.json`, and every cached reply also watches
+/// the host's practice metadata files (`practice/current/meta.json` and
+/// `practice/applied.json`) since `HostView` always carries `practice_ver`,
+/// `practice_applied_ver`, and `practice_drift`.
+pub(crate) fn manage_cache_pre(data_dir: &str, req: &Request) -> Option<Vec<agent_bus::FileWatch>> {
+    if req.wants(Slice::Agents)
+        || req.wants(Slice::Sessions)
         || req.wants(Slice::Data)
         || req.wants(Slice::History)
-        || (req.wants(Slice::Agents) && req.departed)
     {
         return None;
     }
     let mut watches = Vec::new();
+    if !data_dir.is_empty() {
+        watches.push(agent_bus::FileWatch::now(
+            agent_practice::current_link(data_dir).join("meta.json"),
+        ));
+        watches.push(agent_bus::FileWatch::now(
+            agent_practice::applied_manifest_path(data_dir),
+        ));
+    }
     if req.wants(Slice::Usage)
         && let Some(path) = llm_usage::snapshot_path()
     {
         watches.push(agent_bus::FileWatch::now(path));
     }
     Some(watches)
-}
-
-/// Post-call file-watch extractor for `OP_MANAGE`: attaches each live agent's
-/// transcript path with the exact `(transcript_size, transcript_mtime)` already
-/// observed during snapshot assembly so any subsequent on-disk transcript
-/// growth invalidates the cached reply without a timer or SQLite query on hit.
-pub(crate) fn manage_cache_post(
-    req: &Request,
-    reply: Option<&serde_json::value::RawValue>,
-) -> Vec<agent_bus::FileWatch> {
-    if !req.wants(Slice::Agents) {
-        return Vec::new();
-    }
-    let Some(raw) = reply else {
-        return Vec::new();
-    };
-    let Ok(hv) = serde_json::from_str::<HostView>(raw.get()) else {
-        return Vec::new();
-    };
-    let mut watches = Vec::new();
-    for a in hv.agents {
-        if a.transcript.is_empty() {
-            continue;
-        }
-        let stamp = if a.transcript_size == 0 && a.transcript_mtime.is_empty() {
-            agent_bus::FileStamp::Missing
-        } else if let Ok(t) = agent_wire::Time::parse_rfc3339(&a.transcript_mtime) {
-            let utc = t.utc().0;
-            agent_bus::FileStamp::Present {
-                len: a.transcript_size.max(0) as u64,
-                mtime_secs: utc.timestamp(),
-                mtime_nanos: utc.timestamp_subsec_nanos(),
-            }
-        } else {
-            agent_bus::FileStamp::read(Path::new(&a.transcript))
-        };
-        watches.push(agent_bus::FileWatch {
-            path: std::path::PathBuf::from(a.transcript),
-            stamp,
-        });
-    }
-    watches
 }
 
 fn footprint_of(index: &discovery::Index) -> BTreeMap<String, Footprint> {

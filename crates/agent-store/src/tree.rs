@@ -11,10 +11,10 @@ use crate::sqlite::{
     scan_state, text,
 };
 
-/// TREE_SCHEMA records the agent tree's history for agent export. Spawn
-/// opens a run and cleanup closes it, so a departed agent stays readable;
+/// TREE_SCHEMA records the agent tree's history (`runs` and `agent_events`).
+/// Spawn opens a run and cleanup closes it, so a departed agent stays readable;
 /// spawn, cleanup, every status report, and each step of a message to an
-/// agent append an agent event, which followers tail by id.
+/// agent append an agent event.
 pub(crate) const TREE_SCHEMA: &str = r#"
 	CREATE TABLE IF NOT EXISTS runs (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -76,7 +76,7 @@ pub const AGENT_STATUS: &str = "status";
 /// cleanup (or a failed spawn) deleted the record
 pub const AGENT_REMOVED: &str = "removed";
 /// a message for the agent was typed, held, delivered, or typed but not
-/// submitted (agent export's message lines)
+/// submitted (`MessageLine` events)
 pub const AGENT_MESSAGE: &str = "message";
 
 /// Run is one spawn of an agent name, from spawn until cleanup and after.
@@ -146,7 +146,7 @@ pub struct Tree {
     /// every event up to it, and none after.
     pub cursor: i64,
     /// Events reports whether the store records agent events: one written by
-    /// an agent built before agent export has no events to follow.
+    /// an older binary without `agent_events` has no events to read.
     pub events: bool,
     /// live agents, oldest first
     pub agents: Vec<Agent>,

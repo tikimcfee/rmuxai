@@ -102,7 +102,7 @@ pub enum BusLine {
         what: String,
         id: String,
     },
-    /// One message step recorded on its destination host (matching `agent export`'s shape).
+    /// One message step recorded on its destination host (`MessageLine`).
     Message(MessageLine),
 }
 
