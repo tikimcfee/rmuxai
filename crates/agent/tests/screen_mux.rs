@@ -3878,6 +3878,9 @@ fn mux_lease_recall_across_reconnect_and_mux_restart() {
             transient: None,
             lease: None,
             viewport: None,
+            state_events: None,
+            suspended: None,
+            last_created_at: None,
         }))
         .unwrap();
     assert_eq!(term_dims(ns, "t1"), (110, 35, 1));
@@ -4401,6 +4404,9 @@ fn review_recall_after_other_viewer_took_and_left() {
             transient: None,
             lease: None,
             viewport: None,
+            state_events: None,
+            suspended: None,
+            last_created_at: None,
         }))
         .unwrap();
     assert_eq!(term_dims(ns, "t1"), (110, 35, 1));
@@ -4430,6 +4436,9 @@ fn review_recall_after_other_viewer_took_and_left() {
             transient: None,
             lease: None,
             viewport: None,
+            state_events: None,
+            suspended: None,
+            last_created_at: None,
         }))
         .unwrap();
     // Flush initial REPAINT and initial state events ahead of the reconnect.
@@ -5006,6 +5015,9 @@ fn dial_foreign_peer(ns: &str, id: &str) -> (g3d::Client, u32, u64) {
             flow: Some(g3d_wire::Flow::Lossy),
             history_rows: Some(0),
             viewport: None,
+            state_events: None,
+            suspended: None,
+            last_created_at: None,
         }))
         .unwrap();
     (peer, sub.handle, conn_id)

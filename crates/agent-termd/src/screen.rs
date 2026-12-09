@@ -1227,7 +1227,7 @@ impl Sub {
                     self.seq = seq;
                 }
                 Ok(g3d_wire::Event::Exit { seq, .. }) => self.seq = self.seq.max(seq),
-                Ok(g3d_wire::Event::Closed) => self.closed = true,
+                Ok(g3d_wire::Event::Closed { .. }) => self.closed = true,
                 _ => {}
             },
             _ => {}
@@ -1388,6 +1388,9 @@ fn subscribe(
             transient: None,
             lease: None,
             viewport: None,
+            state_events: None,
+            suspended: None,
+            last_created_at: None,
         }),
     ) {
         Ok(r) => r,

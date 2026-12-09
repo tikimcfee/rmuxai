@@ -8657,7 +8657,7 @@ pub(crate) fn rewrite_mux_frames(
 fn is_closed_event(payload: &[u8]) -> bool {
     matches!(
         serde_json::from_slice::<g3d_wire::Event>(payload),
-        Ok(g3d_wire::Event::Closed)
+        Ok(g3d_wire::Event::Closed { .. })
     )
 }
 

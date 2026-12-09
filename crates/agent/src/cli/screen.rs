@@ -1493,7 +1493,7 @@ fn inject_single_view_ended(
                 *last_exit = Some(ex);
             } else if matches!(
                 serde_json::from_slice::<g3d_wire::Event>(&f.payload),
-                Ok(g3d_wire::Event::Closed)
+                Ok(g3d_wire::Event::Closed { .. })
             ) {
                 saw_closed = true;
                 if !*sent_ended {
@@ -3305,6 +3305,9 @@ mod screen_test {
                     flow: Some(g3d_wire::Flow::Lossy),
                     history_rows: Some(0),
                     viewport: None,
+                    state_events: None,
+                    suspended: None,
+                    last_created_at: None,
                 }))
                 .unwrap();
             let _: g3d_wire::TakeReply = peer

@@ -1179,7 +1179,7 @@ impl Session {
         }
         match serde_json::from_slice::<Event>(&f.payload) {
             Ok(Event::Size { cols, rows, .. }) => self.size = Size { cols, rows },
-            Ok(Event::Closed) => {
+            Ok(Event::Closed { .. }) => {
                 self.gone = Some(format!("terminal {} closed", quote(&self.id)));
             }
             _ => {}
@@ -2032,6 +2032,9 @@ fn subscribe_op(id: &str, viewport: Option<Size>) -> Op {
         if_vacant: None,
         transient: None,
         lease: None,
+        state_events: None,
+        suspended: None,
+        last_created_at: None,
         viewport: viewport.map(|s| g3d_wire::Size {
             cols: s.cols,
             rows: s.rows,

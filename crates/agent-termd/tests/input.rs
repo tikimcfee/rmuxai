@@ -248,6 +248,9 @@ fn take_puts_the_size_back_when_it_lets_go() {
             transient: None,
             lease: None,
             viewport: None,
+            state_events: None,
+            suspended: None,
+            last_created_at: None,
         }))
         .unwrap();
     let err = relay.take(&o.session, None, None, false).unwrap_err();
@@ -366,6 +369,9 @@ fn a_take_taken_away_puts_nothing_back() {
             transient: None,
             lease: None,
             viewport: None,
+            state_events: None,
+            suspended: None,
+            last_created_at: None,
         }))
         .unwrap();
     // The next batch's answer says so, as does owns.

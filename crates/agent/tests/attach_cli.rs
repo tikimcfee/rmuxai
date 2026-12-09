@@ -64,6 +64,9 @@ fn subscribe(
         transient: None,
         lease: None,
         viewport: None,
+        state_events: None,
+        suspended: None,
+        last_created_at: None,
     }))
     .expect("subscribe")
 }

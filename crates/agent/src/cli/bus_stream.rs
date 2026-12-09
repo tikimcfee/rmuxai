@@ -2185,6 +2185,9 @@ mod tests {
                 flow: Some(g3d_wire::Flow::Lossy),
                 history_rows: Some(100),
                 viewport: None,
+                state_events: None,
+                suspended: None,
+                last_created_at: None,
             }))
             .expect("g3d Op::Subscribe");
 

@@ -234,7 +234,7 @@ fn a_closed_terminal_ends_the_stream() {
     c.send_special_key("t1", "Enter").unwrap();
     let got = pull_until(&relay, &o.stream, |fs| {
         fs.iter()
-            .any(|f| matches!(event(f), Some(g3d_wire::Event::Closed)))
+            .any(|f| matches!(event(f), Some(g3d_wire::Event::Closed { .. })))
     });
     assert!(
         got.iter()
