@@ -392,6 +392,9 @@ pub struct BusInfo {
     /// Live host-version funnel health: `"running"` or `"stopped: <reason>"`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub version_funnel_status: String,
+    /// Live store-level version backstop watcher health: `"running"` or `"stopped: <reason>"`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub store_backstop_status: String,
     /// Absolute path of the bus byte stream socket (`<data dir>/bus/stream.sock`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stream_socket: String,
@@ -432,6 +435,7 @@ impl Default for BusInfo {
             non_agent_namespaces_setting: None,
             install_watcher_status: String::new(),
             version_funnel_status: String::new(),
+            store_backstop_status: String::new(),
             stream_socket: String::new(),
             stream_serving: false,
             stream_counts: agent_bus::StreamCounts::default(),
@@ -836,6 +840,44 @@ pub fn serve_bus(
         .bus_connect()
         .map_err(|e| e.context("connecting to own bus"))?;
 
+    // Ensure the local SQLite store is opened and migrated (creating
+    // `store_meta` + write-sequence triggers and WAL/SHM sidecars) BEFORE
+    // arming the OS store file watcher and snapshotting initial `seen_store_seq`.
+    let _ = ctx.store()?;
+    let db_path = std::path::PathBuf::from(&cfg.database_path);
+    let (store_backstop, store_watcher, store_backstop_status) =
+        match agent_store::StoreSeqReader::open(&db_path) {
+            Ok(seq_reader) => {
+                let seq_reader = Arc::new(seq_reader);
+                let (backstop, store_wake) =
+                    agent_bus::StoreBackstop::new(Arc::new(move || seq_reader.read_seq()));
+                match super::store_watch::StoreFileWatcher::start(&db_path, store_wake) {
+                    Ok(watcher) => {
+                        let status = watcher.status_handle();
+                        (Some(backstop), Some(watcher), status)
+                    }
+                    Err(e) => {
+                        let reason = format!("{e:#}");
+                        eprintln!("agent bus: store backstop watcher not started: {reason}");
+                        (
+                            None,
+                            None,
+                            super::store_watch::StoreBackstopStatus::stopped(reason),
+                        )
+                    }
+                }
+            }
+            Err(e) => {
+                let reason = format!("{e:#}");
+                eprintln!("agent bus: store backstop seq reader not started: {reason}");
+                (
+                    None,
+                    None,
+                    super::store_watch::StoreBackstopStatus::stopped(reason),
+                )
+            }
+        };
+
     // Local callers may use every op except `tasks` when this host does not
     // hold the task store role; peers are limited to --remote-ops by the link
     // permissions agent-busd sets.
@@ -845,8 +887,9 @@ pub fn serve_bus(
     // Subscribe to all seven own-host event keys and flush before accepting any
     // RPC traffic, starting watchers, or declaring `alive`, so every subsequent
     // state change bumps `host_ver` and invalidates `OP_MANAGE`'s reply cache
-    // in FIFO order when relevant.
-    let version_funnel = agent_bus::HostVersionFunnel::start(
+    // in FIFO order when relevant. The store backstop runs inside the same
+    // single funnel controller.
+    let version_funnel = agent_bus::HostVersionFunnel::start_with_backstop(
         &nc,
         &host,
         Arc::clone(&host_ver),
@@ -857,6 +900,7 @@ pub fn serve_bus(
                 invalidate();
             }
         })),
+        store_backstop,
     )?;
     let version_funnel_status = version_funnel.status_handle();
     let restart_ctrl = super::bus_restart::RestartController::new(
@@ -1074,6 +1118,7 @@ pub fn serve_bus(
         let (remote_ops, listen) = (args.remote_ops.clone(), args.listen.clone());
         let host_ver_info = Arc::clone(&host_ver);
         let funnel_status_info = version_funnel_status.clone();
+        let store_backstop_info = store_backstop_status.clone();
         let installs_ref = installs.as_ref().map(Arc::clone);
         let install_err = install_watcher_err.clone();
         let stream_handle = stream_status.clone();
@@ -1083,6 +1128,7 @@ pub fn serve_bus(
         move || {
             let (bus_instance, current_host_ver) = host_ver_info.snapshot();
             let version_funnel_status = funnel_status_info.label();
+            let store_backstop_status = store_backstop_info.label();
             let install_watcher_status = match (&installs_ref, &install_err) {
                 (Some(w), _) => w.status_label(),
                 (None, Some(err)) => format!("stopped: {err}"),
@@ -1112,6 +1158,7 @@ pub fn serve_bus(
                 non_agent_namespaces_setting,
                 install_watcher_status,
                 version_funnel_status,
+                store_backstop_status,
                 stream_socket: stream_sock.clone(),
                 stream_serving,
                 stream_counts,
@@ -1146,6 +1193,9 @@ pub fn serve_bus(
             }
             gone.stop();
             rpc.stop();
+            if let Some(watcher) = store_watcher {
+                watcher.stop();
+            }
             version_funnel.stop();
             return Err(e);
         }
@@ -1233,6 +1283,9 @@ pub fn serve_bus(
     let _ = status_sub.unsubscribe();
     let _ = client_focus_sub.unsubscribe();
     rpc.stop();
+    if let Some(watcher) = store_watcher {
+        watcher.stop();
+    }
     version_funnel.stop();
     nc.close();
     d.shutdown();
@@ -2183,6 +2236,9 @@ struct BusStatusOut {
     /// Host-version funnel status ("running" or "stopped: ...").
     #[serde(skip_serializing_if = "String::is_empty")]
     version_funnel: String,
+    /// Store-level version backstop watcher status ("running" or "stopped: ...").
+    #[serde(skip_serializing_if = "String::is_empty")]
+    store_backstop: String,
     /// Absolute path of the bus byte stream socket (`<data dir>/bus/stream.sock`),
     /// present whenever the bus is set up.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -2330,6 +2386,7 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         .to_string();
         out.install_watcher = info.install_watcher_status;
         out.version_funnel = info.version_funnel_status;
+        out.store_backstop = info.store_backstop_status;
         out.stream_socket = if info.stream_socket.is_empty() {
             default_stream_socket
         } else {
@@ -2441,6 +2498,9 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
     }
     if !info.version_funnel_status.is_empty() {
         out += &format!("  version funnel: {}\n", info.version_funnel_status);
+    }
+    if !info.store_backstop_status.is_empty() {
+        out += &format!("  store backstop: {}\n", info.store_backstop_status);
     }
     if let Some(unit) = super::bus_service::running_unit(ctx) {
         out += &format!("  run by systemd unit {unit} (agent bus service)\n");

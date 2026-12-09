@@ -199,7 +199,7 @@ impl Store {
         let conn = self.conn();
         let tables = query_all(
             &conn,
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != 'store_meta' ORDER BY name",
             [],
             |row| text(row, 0),
         )?;

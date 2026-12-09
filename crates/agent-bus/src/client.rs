@@ -392,6 +392,21 @@ impl Subscription {
         }
     }
 
+    /// Constructs an in-memory [`Subscription`] backed by a Tokio channel for
+    /// deterministic unit tests inside `agent-bus` (zero daemons, zero sleeps).
+    #[cfg(test)]
+    pub(crate) fn from_test_channel(capacity: usize) -> (tokio::sync::mpsc::Sender<Msg>, Self) {
+        let (tx, rx) = tokio::sync::mpsc::channel(capacity.max(1));
+        let sub = Self {
+            subs: Some(Vec::new()),
+            rx,
+            dropped: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "test-seams")]
+            dropped_signal: Arc::new((Mutex::new(0), Condvar::new())),
+        };
+        (tx, sub)
+    }
+
     pub fn unsubscribe(&mut self) -> anyhow::Result<()> {
         let mut res = Ok(());
         for sub in self.subs.take().unwrap_or_default() {

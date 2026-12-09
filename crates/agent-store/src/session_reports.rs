@@ -7,6 +7,18 @@ use crate::gotime::Time;
 use crate::sqlite::{Store, int, parse_time, query_all, text};
 use crate::tree::time_nanos;
 
+/// Hook events whose session reports are published on the bus
+/// (`rmux/<host>/session`) and advance `store_meta.seq`. High-frequency tool
+/// events (`PreToolUse`, `PostToolUse`, etc.) are deliberately excluded so
+/// unowned interactive sessions neither dial the bus nor bump `host_ver`.
+pub const PUBLISHED_SESSION_EVENTS: &[&str] = &[
+    "SessionStart",
+    "UserPromptSubmit",
+    "Stop",
+    "SessionEnd",
+    "Notification",
+];
+
 /// SESSION_REPORTS_SCHEMA keeps the last hook report of every session the
 /// global hook heard from, keyed by the harness's session id (a Claude
 /// subagent's is agent-<agent id>, as agent sessions names it). Workgroup

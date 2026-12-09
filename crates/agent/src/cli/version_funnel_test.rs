@@ -9,22 +9,26 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use agent_bus::{
-    AGENT_CHANGE_SPAWNED, CHANGED_FINDINGS, CHANGED_HISTORY, CHANGED_STATE, ChangedEvent, Context,
-    DEFAULT_RPC_TIMEOUT, DecisionKind, DecisionNeeds, FleetHost, FleetRequest, HostVersionFunnel,
-    HostVersionState, OP_FLEET, OP_MANAGE, RPCResponse, RpcClient, TEMPLATE_START, TaskAction,
-    TaskConfigSetCheckRequest, TaskConfigSetFloorRequest, TaskRequest, TemplateRequest,
-    decode_agent_change, decode_changed_event, publish_changed, serve_rpc, subject_changed,
-    subject_lifecycle, subject_local, subject_rpc_from,
+    AGENT_CHANGE_SPAWNED, CHANGED_FINDINGS, CHANGED_HISTORY, CHANGED_STATE, CHANGED_STORE,
+    ChangedEvent, Context, DEFAULT_RPC_TIMEOUT, DecisionKind, DecisionNeeds, FleetHost,
+    FleetRequest, HostVersionFunnel, HostVersionState, OP_FLEET, OP_MANAGE, RPCResponse, RpcClient,
+    StoreBackstop, TEMPLATE_START, TaskAction, TaskConfigSetCheckRequest,
+    TaskConfigSetFloorRequest, TaskRequest, TemplateRequest, decode_agent_change,
+    decode_changed_event, publish_changed, serve_rpc, subject_changed, subject_lifecycle,
+    subject_local, subject_rpc_from,
 };
 use agent_manage::{HostView, Request as ManageRequest, Slice};
 use agent_service::{AGENT_STATUS_ENDED, SendOptions, StatusReport, TaskCaller, watcher};
 use agent_store::{
-    Agent, CommandRecord, FrictionLink, Job, MESSAGE_STATUS_PENDING, Message, Time as StoreTime,
+    Agent, CommandRecord, Friction, FrictionLink, Job, MESSAGE_STATUS_PENDING, Message,
+    SessionReport, Store, StoreSeqReader, Time as StoreTime, UsageRow,
 };
 use serde::Deserialize;
 
 use super::bus::{BusInfo, bus_status};
+use super::bus_control::{ControlServer, ControlServerConfig, DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES};
 use super::remote_ops::bus_handler_with_restart_and_version;
+use super::store_watch::StoreFileWatcher;
 use super::testenv::{TestBus, TestEnv};
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -1111,6 +1115,7 @@ fn test_bus_status_json_includes_bus_instance_and_host_ver_when_present() {
                 bus_instance: instance_cl.clone(),
                 host_ver: 42,
                 version_funnel_status: "stopped: subscription closed".into(),
+                store_backstop_status: "running".into(),
                 client_url: "unixsock-stream/bus.sock".into(),
                 ..Default::default()
             };
@@ -1125,6 +1130,7 @@ fn test_bus_status_json_includes_bus_instance_and_host_ver_when_present() {
     assert_eq!(val["bus_instance"], instance);
     assert_eq!(val["host_ver"], 42);
     assert_eq!(val["version_funnel"], "stopped: subscription closed");
+    assert_eq!(val["store_backstop"], "running");
 
     bus_status(&env.ctx, false).unwrap();
     let text_out = env.take_out();
@@ -1132,5 +1138,371 @@ fn test_bus_status_json_includes_bus_instance_and_host_ver_when_present() {
         text_out.contains("version funnel: stopped: subscription closed"),
         "bus status text must surface stopped version funnel:\n{text_out}"
     );
+    assert!(
+        text_out.contains("store backstop: running"),
+        "bus status text must surface store backstop status:\n{text_out}"
+    );
     let _ = sub.unsubscribe();
+}
+
+const KILL_COMMIT_DB_ENV: &str = "RMUXAI_TEST_KILL_COMMIT_DB";
+
+/// Child-process helper invoked by
+/// `test_store_backstop_catches_sigkilled_writer_invalidates_manage_and_notifies_control_sock`.
+/// No-op during normal test runs unless `RMUXAI_TEST_KILL_COMMIT_DB` is set.
+#[test]
+fn test_store_backstop_child_commit_helper() {
+    let Ok(db_path) = std::env::var(KILL_COMMIT_DB_ENV) else {
+        return;
+    };
+    let store = Store::open(&db_path).expect("child open store");
+    let mut f = Friction {
+        uid: "killed-child-uid".into(),
+        host: "local".into(),
+        filed_by: "worker".into(),
+        summary: "committed before SIGKILL".into(),
+        kind: "bug".into(),
+        status: "open".into(),
+        created_at: StoreTime::now(),
+        updated_at: StoreTime::now(),
+        ..Default::default()
+    };
+    store.add_friction(&mut f).expect("child commit friction");
+    // Exit immediately without Rust Drop, atexit, or bus flush — equivalent to
+    // SIGKILL right after the SQLite WAL commit completes.
+    unsafe {
+        libc::_exit(0);
+    }
+}
+
+#[test]
+fn test_store_backstop_catches_sigkilled_writer_invalidates_manage_and_notifies_control_sock() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    crate::require_termd!();
+    let bus = crate::require_bus!(TestBus::start_as("local"));
+    let env = TestEnv::with_termd_private();
+    let db_path = std::path::PathBuf::from(&env.ctx.cfg().database_path);
+    let _ = env.ctx.store().unwrap();
+
+    // Arm StoreSeqReader + StoreFileWatcher BEFORE starting HostVersionFunnel.
+    let seq_reader = Arc::new(StoreSeqReader::open(&db_path).unwrap());
+    let (backstop, wake) = StoreBackstop::new(Arc::new(move || seq_reader.read_seq()));
+    let watcher = StoreFileWatcher::start(&db_path, wake).unwrap();
+    assert_eq!(watcher.status_handle().label(), "running");
+
+    let host_ver = Arc::new(HostVersionState::new());
+    let handler = Arc::new(
+        bus_handler_with_restart_and_version(&env.ctx, None, Some(Arc::clone(&host_ver)))
+            .expect("bus handler"),
+    );
+    let rpc = Arc::new(serve_rpc(&bus.conn, "local", handler, &[OP_FLEET, OP_MANAGE]).unwrap());
+    let invalidate = rpc.manage_cache_invalidator();
+    let funnel = HostVersionFunnel::start_with_backstop(
+        &bus.conn,
+        "local",
+        Arc::clone(&host_ver),
+        Some(Arc::new(move |ev| {
+            if ev.invalidates_manage {
+                invalidate();
+            }
+        })),
+        Some(backstop),
+    )
+    .unwrap();
+
+    // Start a real control.sock server wired to funnel.fanout() in a short 0700 dir
+    // (safe for macOS 104-byte sun_path limit).
+    let sock_dir = super::testenv::socket_temp_dir("sb-", "control.sock");
+    let control_path = sock_dir.path().join("control.sock");
+    let mut control_server = ControlServer::start_with_lock(
+        &control_path,
+        None,
+        ControlServerConfig {
+            own_host: "local".into(),
+            bus_dir: bus.dir.path().to_path_buf(),
+            default_termd_namespace: "agents".into(),
+            stream_socket: String::new(),
+            nc: bus.conn.clone(),
+            rpc: Arc::clone(&rpc),
+            host_ver: Arc::clone(&host_ver),
+            funnel_fanout: funnel.fanout(),
+            store: Arc::clone(env.ctx.store().unwrap()),
+            service: None,
+            max_event_out_bytes: DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES,
+            sock_sndbuf: None,
+        },
+    )
+    .unwrap();
+
+    // Subscribe to own-host events on control.sock before the child runs.
+    let mut cstream = UnixStream::connect(&control_path).unwrap();
+    cstream.set_read_timeout(Some(WAIT)).unwrap();
+    cstream.set_write_timeout(Some(WAIT)).unwrap();
+    writeln!(
+        cstream,
+        "{{\"id\":1,\"op\":\"events_subscribe\",\"hosts\":[\"local\"]}}"
+    )
+    .unwrap();
+    let mut reader = BufReader::new(cstream);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let sub_resp: agent_wire::ControlResponse = serde_json::from_str(&line).unwrap();
+    assert!(sub_resp.ok, "events_subscribe failed: {sub_resp:?}");
+    assert_eq!(sub_resp.host_ver, 1);
+    // Drain the initial Connected(start) control event.
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let start_ev: agent_wire::ControlEvent = serde_json::from_str(&line).unwrap();
+    assert!(matches!(
+        start_ev.event,
+        agent_wire::KindedEvent::Connected { .. }
+    ));
+
+    // Warm OP_MANAGE reply cache at host_ver == 1 (0 friction rows).
+    let client = RpcClient::new(bus.conn.clone(), DEFAULT_RPC_TIMEOUT);
+    let rctx = Context::background();
+    let mreq = ManageRequest {
+        only: vec![Slice::Friction],
+        ..Default::default()
+    };
+    let m1 = client.manage(&rctx, "local", &mreq).unwrap();
+    assert_eq!(m1.host_ver, 1);
+    assert!(m1.friction.is_empty());
+
+    // Spawn a separate OS process that commits to rmuxai.db and calls libc::_exit(0)
+    // without touching bus.sock or flushing any bus events.
+    let exe = std::env::current_exe().unwrap();
+    let status = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "cli::version_funnel_test::test_store_backstop_child_commit_helper",
+            "--nocapture",
+        ])
+        .env(KILL_COMMIT_DB_ENV, &db_path)
+        .status()
+        .expect("spawn child commit helper");
+    assert!(status.success(), "child helper exited with {status}");
+
+    // Backstop MUST advance host_ver, emit Changed(store) on control.sock, and
+    // invalidate the warmed OP_MANAGE reply cache (zero sleeps).
+    assert_eq!(
+        host_ver.wait_ver(2, WAIT),
+        2,
+        "store backstop must bump host_ver after child hard-exit commit"
+    );
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let ev: agent_wire::ControlEvent = serde_json::from_str(&line).unwrap();
+    assert_eq!(ev.bus_instance, host_ver.bus_instance());
+    assert_eq!(ev.host_ver, 2);
+    match ev.event {
+        agent_wire::KindedEvent::Changed(c) => {
+            assert_eq!(c.host, "local");
+            assert_eq!(c.what, CHANGED_STORE);
+            assert!(c.id.is_empty());
+        }
+        other => panic!("expected Changed(store) on control.sock, got {other:?}"),
+    }
+
+    let m2 = client.manage(&rctx, "local", &mreq).unwrap();
+    assert_eq!(m2.host_ver, 2);
+    assert!(
+        m2.friction
+            .iter()
+            .any(|f| f.summary == "committed before SIGKILL"),
+        "OP_MANAGE reply cache must be invalidated by store backstop: {:?}",
+        m2.friction
+    );
+
+    drop(reader);
+    control_server.stop();
+    rpc.stop();
+    watcher.stop();
+    funnel.stop();
+}
+
+#[test]
+fn test_store_backstop_catches_failed_bus_connect_cli() {
+    crate::require_termd!();
+    let bus = crate::require_bus!(TestBus::start_as("local"));
+    let server_env = TestEnv::with_termd_private();
+    let db_path = std::path::PathBuf::from(&server_env.ctx.cfg().database_path);
+    let _ = server_env.ctx.store().unwrap();
+
+    let seq_reader = Arc::new(StoreSeqReader::open(&db_path).unwrap());
+    let (backstop, wake) = StoreBackstop::new(Arc::new(move || seq_reader.read_seq()));
+    let watcher = StoreFileWatcher::start(&db_path, wake).unwrap();
+
+    let host_ver = Arc::new(HostVersionState::new());
+    let handler = Arc::new(
+        bus_handler_with_restart_and_version(&server_env.ctx, None, Some(Arc::clone(&host_ver)))
+            .expect("bus handler"),
+    );
+    let rpc = serve_rpc(&bus.conn, "local", handler, &[OP_MANAGE]).unwrap();
+    let invalidate = rpc.manage_cache_invalidator();
+    let funnel = HostVersionFunnel::start_with_backstop(
+        &bus.conn,
+        "local",
+        Arc::clone(&host_ver),
+        Some(Arc::new(move |ev| {
+            if ev.invalidates_manage {
+                invalidate();
+            }
+        })),
+        Some(backstop),
+    )
+    .unwrap();
+
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+    let _guard = funnel.fanout().register(Arc::new(move |ev| {
+        let _ = ev_tx.send(ev.clone());
+    }));
+
+    // Warm OP_MANAGE cache at host_ver == 1.
+    let client = RpcClient::new(bus.conn.clone(), DEFAULT_RPC_TIMEOUT);
+    let rctx = Context::background();
+    let mreq = ManageRequest {
+        only: vec![Slice::Friction],
+        ..Default::default()
+    };
+    let m1 = client.manage(&rctx, "local", &mreq).unwrap();
+    assert_eq!(m1.host_ver, 1);
+    assert!(m1.friction.is_empty());
+
+    // Run a CLI write pointing at the SAME database whose bus_connect ALWAYS FAILS.
+    let mut cli_ctx = super::root::Ctx::new(Box::new(Vec::<u8>::new()), Box::new(Vec::<u8>::new()));
+    let cli_cfg = super::testenv::test_config(server_env.dir.path());
+    cli_ctx.base_cfg = Some(cli_cfg.clone());
+    cli_ctx.set_cfg(cli_cfg);
+    cli_ctx.set_bus_connect(|| anyhow::bail!("simulated bus connect failure"));
+    super::root::run_words(&mut cli_ctx, &["friction", "add", "offline cli write"]).unwrap();
+    cli_ctx.close_bus_publisher();
+
+    // Even though bus publish failed completely, store backstop advances host_ver,
+    // emits Changed(store), and invalidates OP_MANAGE cache.
+    assert_eq!(host_ver.wait_ver(2, WAIT), 2);
+    let ev = ev_rx.recv_timeout(WAIT).unwrap();
+    assert_eq!(ev.host_ver, 2);
+    assert!(matches!(
+        ev.event,
+        agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_STORE
+    ));
+
+    let m2 = client.manage(&rctx, "local", &mreq).unwrap();
+    assert_eq!(m2.host_ver, 2);
+    assert!(
+        m2.friction.iter().any(|f| f.summary == "offline cli write"),
+        "OP_MANAGE must reflect failed-connect CLI write: {:?}",
+        m2.friction
+    );
+
+    rpc.stop();
+    watcher.stop();
+    funnel.stop();
+}
+
+#[test]
+fn test_store_backstop_zero_bump_on_session_usage_checkpoint_and_pretooluse() {
+    use std::sync::{Condvar, Mutex};
+    use std::time::Instant;
+
+    let bus = crate::require_bus!(TestBus::start_as("local"));
+    let env = TestEnv::new();
+    let db_path = std::path::PathBuf::from(&env.ctx.cfg().database_path);
+    let _ = env.ctx.store().unwrap();
+
+    // Count every time HostVersionFunnel invokes `read_seq` on a condvar so we
+    // prove with zero sleeps that the OS watcher actually woke the funnel on each
+    // non-bumping SQLite write and the funnel produced 0 bumps.
+    let seq_reader = Arc::new(StoreSeqReader::open(&db_path).unwrap());
+    let reads = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let reads_cb = Arc::clone(&reads);
+    let (backstop, wake) = StoreBackstop::new(Arc::new(move || {
+        let res = seq_reader.read_seq();
+        let (lock, cvar) = &*reads_cb;
+        let mut g = lock.lock().unwrap();
+        *g += 1;
+        cvar.notify_all();
+        res
+    }));
+    let watcher = StoreFileWatcher::start(&db_path, wake).unwrap();
+
+    let host_ver = Arc::new(HostVersionState::new());
+    let funnel = HostVersionFunnel::start_with_backstop(
+        &bus.conn,
+        "local",
+        Arc::clone(&host_ver),
+        None,
+        Some(backstop),
+    )
+    .unwrap();
+
+    let wait_reads = |min: usize, label: &str| {
+        let deadline = Instant::now() + WAIT;
+        let (lock, cvar) = &*reads;
+        let mut g = lock.lock().unwrap();
+        while *g < min {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next, res) = cvar.wait_timeout(g, rem).unwrap();
+            g = next;
+            if res.timed_out() {
+                break;
+            }
+        }
+        assert!(
+            *g >= min,
+            "{label}: expected watcher wake (reads >= {min}, got {})",
+            *g
+        );
+    };
+
+    let external = Store::open(&db_path).unwrap();
+
+    // 1. External set_session_usage (`agent manage view` read cache) wakes the OS
+    //    watcher, triggers read_seq, and must NOT bump host_ver.
+    let before = *reads.0.lock().unwrap();
+    external
+        .set_session_usage(&[UsageRow {
+            path: "/tmp/transcript.jsonl".into(),
+            size: 4096,
+            scan: "{}".into(),
+        }])
+        .unwrap();
+    wait_reads(before + 1, "set_session_usage");
+
+    // 2. External PreToolUse session_report wakes the OS watcher and must NOT bump.
+    let before = *reads.0.lock().unwrap();
+    external
+        .record_session_report(&SessionReport {
+            session_id: "unowned-sess".into(),
+            harness: "claude".into(),
+            status: "processing".into(),
+            event: "PreToolUse".into(),
+            at: StoreTime::now(),
+            ..Default::default()
+        })
+        .unwrap();
+    wait_reads(before + 1, "PreToolUse session_report");
+
+    // 3. WAL TRUNCATE checkpoint wakes the OS watcher and must NOT bump.
+    let before = *reads.0.lock().unwrap();
+    external.wal_checkpoint("TRUNCATE").unwrap();
+    wait_reads(before + 1, "wal_checkpoint(TRUNCATE)");
+
+    // 4. Sentinel Zenoh event advances host_ver by exact +1 (1 -> 2), proving
+    //    all three kernel wakes produced ZERO bumps!
+    let mut expected = 1u64;
+    assert_no_prior_bump(
+        &bus.conn,
+        &host_ver,
+        &mut expected,
+        "session_usage+PreToolUse+checkpoint",
+    );
+
+    watcher.stop();
+    funnel.stop();
 }

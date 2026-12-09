@@ -23,6 +23,7 @@ pub mod roster;
 pub mod session_reports;
 pub mod sqlite;
 pub mod storage;
+pub mod store_seq;
 pub mod task_items;
 pub mod tree;
 
@@ -42,6 +43,8 @@ mod friction_test;
 mod host_rename_test;
 #[cfg(test)]
 mod roster_test;
+#[cfg(test)]
+mod store_seq_test;
 #[cfg(test)]
 mod task_items_test;
 #[cfg(test)]
@@ -73,9 +76,10 @@ pub use jobs::{Job, PromotedScript};
 pub use manage::{Pruned, Untracked, UsageRow};
 pub use models::*;
 pub use roster::{RosterEntry, RosterNote, RosterPick};
-pub use session_reports::SessionReport;
+pub use session_reports::{PUBLISHED_SESSION_EVENTS, SessionReport};
 pub use sqlite::{ClaimUpdate, MessageEvents, Store, new_sqlite_storage};
 pub use storage::SQLiteStorage;
+pub use store_seq::{STORE_META_TABLE, StoreSeqReader};
 pub use task_items::{
     MAX_TASK_SEQ, TASK_STORE_SCHEMA_VERSION, TaskUpdateConflictError, is_valid_host_prefix,
     parse_decision_id, parse_task_id,

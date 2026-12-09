@@ -16,7 +16,11 @@
 //! Every delivered event increments `host_ver` by 1 and runs the optional
 //! `on_bump` hook (used by `agent bus run` to invalidate `RpcServer`'s
 //! `OP_MANAGE` reply cache without coupling `HostVersionState` to
-//! `ReplyCache.generation`). No timers, sleeps, or polling loops are used.
+//! `ReplyCache.generation`). An optional [`StoreBackstop`] lets the same
+//! single funnel controller observe SQLite `store_meta.seq` advances woken by
+//! an OS file watcher so a CLI killed between commit and exit flush (or one
+//! whose bus connect fails) cannot leave `host_ver` behind the store.
+//! No timers, sleeps, or polling loops are used.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -30,11 +34,12 @@ use uuid::Uuid;
 
 use crate::client::{Conn, Msg, SubscribeKey, Subscription};
 use crate::contract::{
-    CHANGED_RESTART, subject_all_status, subject_changed, subject_client_focus, subject_focus,
-    subject_lifecycle, subject_message, subject_session, validate_host,
+    CHANGED_PRACTICE, CHANGED_RESTART, CHANGED_STORE, CHANGED_USAGE, ChangedEvent,
+    subject_all_status, subject_changed, subject_client_focus, subject_focus, subject_lifecycle,
+    subject_message, subject_session, validate_host,
 };
 use crate::events::decode_changed_event;
-use crate::runtime::{CancelFn, Context};
+use crate::runtime::{CancelFn, Context, block_on};
 
 /// Bounds the initial subscription flush so `agent-busd` registers all seven
 /// own-host event keys before [`HostVersionFunnel::start`] returns.
@@ -336,8 +341,47 @@ pub fn own_host_version_keys(host: &str) -> Vec<SubscribeKey> {
     ]
 }
 
+/// Callback reading the local SQLite store's monotonic write sequence
+/// (`store_meta.seq`). Returns `Ok(None)` when a pre-migration store lacks
+/// `store_meta`.
+pub type ReadStoreSeq = Arc<dyn Fn() -> anyhow::Result<Option<i64>> + Send + Sync>;
+
+/// Synchronous, cloneable wake handle handed to an OS store-file watcher.
+///
+/// Calling [`StoreWake::notify`] is wait-free, naturally coalesces bursts into
+/// one pending check, and keeps Tokio types private to `agent-bus`.
+#[derive(Clone)]
+pub struct StoreWake {
+    tx: tokio::sync::mpsc::Sender<()>,
+}
+
+impl StoreWake {
+    /// Signals [`HostVersionFunnel`] to re-read `store_meta.seq`.
+    pub fn notify(&self) {
+        let _ = self.tx.try_send(());
+    }
+}
+
+/// Decoupled store-level backstop wired into [`HostVersionFunnel`].
+///
+/// `agent-bus` does not depend on `agent-store`; callers construct this pair
+/// from a read-only `store_meta.seq` reader and pass the [`StoreWake`] handle
+/// to their OS file watcher.
+pub struct StoreBackstop {
+    read_seq: ReadStoreSeq,
+    wake_rx: tokio::sync::mpsc::Receiver<()>,
+}
+
+impl StoreBackstop {
+    /// Creates a `(StoreBackstop, StoreWake)` pair backed by `read_seq`.
+    pub fn new(read_seq: ReadStoreSeq) -> (Self, StoreWake) {
+        let (tx, wake_rx) = tokio::sync::mpsc::channel(1);
+        (Self { read_seq, wake_rx }, StoreWake { tx })
+    }
+}
+
 /// Single-threaded FIFO Zenoh subscriber that advances [`HostVersionState`] on
-/// every own-host state/change event.
+/// every own-host state/change event (and optional [`StoreBackstop`] wakeups).
 pub struct HostVersionFunnel {
     cancel: CancelFn,
     done: Mutex<Option<mpsc::Receiver<()>>>,
@@ -355,6 +399,22 @@ impl HostVersionFunnel {
         state: Arc<HostVersionState>,
         on_bump: Option<BumpHook>,
     ) -> anyhow::Result<Self> {
+        Self::start_with_backstop(nc, host, state, on_bump, None)
+    }
+
+    /// Like [`Self::start`], also wiring an optional [`StoreBackstop`].
+    ///
+    /// Callers must arm their OS file watcher **before** calling this method:
+    /// initial `seen_store_seq` is snapshotted synchronously here after the
+    /// Zenoh subscription flush and before returning, so every SQLite commit
+    /// occurring after startup is guaranteed to be observed.
+    pub fn start_with_backstop(
+        nc: &Conn,
+        host: &str,
+        state: Arc<HostVersionState>,
+        on_bump: Option<BumpHook>,
+        backstop: Option<StoreBackstop>,
+    ) -> anyhow::Result<Self> {
         validate_host(host)?;
         let keys = own_host_version_keys(host);
         let sub = nc
@@ -362,7 +422,14 @@ impl HostVersionFunnel {
             .context("subscribing host version funnel to own-host events")?;
         nc.flush_timeout(SUBSCRIBE_FLUSH_TIMEOUT)
             .context("flushing host version funnel subscriptions")?;
-        Self::spawn_funnel(host, sub, state, on_bump, FunnelFanout::new_inner())
+        Self::spawn_funnel(
+            host,
+            sub,
+            state,
+            on_bump,
+            FunnelFanout::new_inner(),
+            backstop,
+        )
     }
 
     /// Test-only seam that runs the funnel on a pre-created [`Subscription`]
@@ -377,7 +444,7 @@ impl HostVersionFunnel {
         on_bump: Option<BumpHook>,
     ) -> anyhow::Result<Self> {
         validate_host(host)?;
-        Self::spawn_funnel(host, sub, state, on_bump, FunnelFanout::new_inner())
+        Self::spawn_funnel(host, sub, state, on_bump, FunnelFanout::new_inner(), None)
     }
 
     /// Test-only seam like [`Self::start_with_sub`] taking a pre-created
@@ -393,7 +460,23 @@ impl HostVersionFunnel {
         fanout: FunnelFanout,
     ) -> anyhow::Result<Self> {
         validate_host(host)?;
-        Self::spawn_funnel(host, sub, state, on_bump, fanout)
+        Self::spawn_funnel(host, sub, state, on_bump, fanout, None)
+    }
+
+    /// Test-only seam taking both a pre-created [`FunnelFanout`] and a
+    /// [`StoreBackstop`] for deterministic backstop tests without sleeps.
+    #[cfg(any(test, feature = "test-seams"))]
+    #[doc(hidden)]
+    pub fn start_with_sub_fanout_and_backstop(
+        host: &str,
+        sub: Subscription,
+        state: Arc<HostVersionState>,
+        on_bump: Option<BumpHook>,
+        fanout: FunnelFanout,
+        backstop: Option<StoreBackstop>,
+    ) -> anyhow::Result<Self> {
+        validate_host(host)?;
+        Self::spawn_funnel(host, sub, state, on_bump, fanout, backstop)
     }
 
     fn spawn_funnel(
@@ -402,8 +485,21 @@ impl HostVersionFunnel {
         state: Arc<HostVersionState>,
         on_bump: Option<BumpHook>,
         fanout: FunnelFanout,
+        backstop: Option<StoreBackstop>,
     ) -> anyhow::Result<Self> {
+        let host_owned = host.to_string();
         let prefix = format!("rmux/{host}/");
+        // Snapshot the store's initial write sequence synchronously BEFORE
+        // returning so any commit made immediately after `start_with_backstop`
+        // returns is strictly newer than `seen_store_seq`.
+        let initial_seq = match backstop.as_ref().map(|b| (b.read_seq)()) {
+            Some(Ok(seq)) => seq,
+            Some(Err(e)) => {
+                eprintln!("agent bus: initial store backstop seq read failed: {e:#}");
+                None
+            }
+            None => None,
+        };
         let status = FunnelStatus::new();
         let status_bg = status.clone();
         let fanout_bg = fanout.clone();
@@ -414,12 +510,15 @@ impl HostVersionFunnel {
             .spawn(move || {
                 run_funnel(
                     &ctx,
+                    &host_owned,
                     &prefix,
                     &mut sub,
                     &state,
                     on_bump.as_ref(),
                     &fanout_bg,
                     &status_bg,
+                    backstop,
+                    initial_seq,
                 );
                 let _ = sub.unsubscribe();
                 let _ = done_tx.send(());
@@ -499,90 +598,208 @@ pub(crate) fn event_invalidates_manage(prefix: &str, msg: &Msg) -> bool {
     true
 }
 
+/// Returns whether a delivered own-host Zenoh event corresponds to a
+/// SQLite-backed mutation whose preceding `store_meta.seq` advance may be
+/// absorbed into `seen_store_seq`.
+///
+/// Pure non-SQLite events (`changed(restart)`, `changed(usage)`,
+/// `changed(practice)`) and malformed `changed` payloads return `false` so
+/// they can never swallow a concurrent killed SQLite writer.
+pub(crate) fn event_absorbs_store_seq(prefix: &str, msg: &Msg) -> bool {
+    let Some(rest) = msg.subject.strip_prefix(prefix) else {
+        return false;
+    };
+    if rest == "changed" {
+        let Ok(ev) = decode_changed_event(msg) else {
+            return false;
+        };
+        return !matches!(
+            ev.what.as_str(),
+            CHANGED_RESTART | CHANGED_USAGE | CHANGED_PRACTICE
+        );
+    }
+    true
+}
+
+fn bump_and_emit(
+    state: &HostVersionState,
+    on_bump: Option<&BumpHook>,
+    fanout: &FunnelFanout,
+    invalidates_manage: bool,
+    event: agent_wire::KindedEvent,
+) {
+    let next_ver = state.host_ver() + 1;
+    if let Some(cb) = on_bump {
+        cb(VersionBump {
+            host_ver: next_ver,
+            invalidates_manage,
+        });
+    }
+    let ver = state.bump_inner();
+    fanout.emit(&FunnelEvent {
+        bus_instance: state.bus_instance().to_string(),
+        host_ver: ver,
+        event,
+    });
+}
+
+fn store_backstop_event(host: &str) -> agent_wire::KindedEvent {
+    agent_wire::KindedEvent::Changed(ChangedEvent {
+        host: host.to_string(),
+        what: CHANGED_STORE.to_string(),
+        id: String::new(),
+        at: crate::gotime::now(),
+    })
+}
+
+async fn next_store_wake(rx: &mut Option<tokio::sync::mpsc::Receiver<()>>) -> Option<()> {
+    match rx.as_mut() {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_funnel(
     ctx: &Context,
+    host: &str,
     prefix: &str,
     sub: &mut Subscription,
     state: &HostVersionState,
     on_bump: Option<&BumpHook>,
     fanout: &FunnelFanout,
     status: &FunnelStatus,
+    backstop: Option<StoreBackstop>,
+    initial_seq: Option<i64>,
 ) {
-    loop {
-        match sub.next_msg_ctx(ctx) {
-            Ok(msg) => {
-                // If the subscription queue dropped a burst before this event,
-                // invalidate the manage reply cache before bumping `host_ver`,
-                // then notify listeners with `Connected(dropped)`.
-                if sub.take_dropped() {
-                    let next_ver = state.host_ver() + 1;
-                    if let Some(cb) = on_bump {
-                        cb(VersionBump {
-                            host_ver: next_ver,
-                            invalidates_manage: true,
-                        });
+    let (read_seq, mut wake_rx) = match backstop {
+        Some(b) => (Some(b.read_seq), Some(b.wake_rx)),
+        None => (None, None),
+    };
+    let mut seen_store_seq = initial_seq;
+
+    block_on(async {
+        loop {
+            tokio::select! {
+                biased;
+                _ = ctx.done() => break,
+                maybe_msg = sub.recv() => {
+                    let Some(msg) = maybe_msg else {
+                        if !ctx.is_done() {
+                            let reason = "bus: subscription closed".to_string();
+                            eprintln!("agent bus: version funnel stopped unexpectedly: {reason}");
+                            status.set_stopped(reason);
+                        }
+                        break;
+                    };
+                    // Snapshot `pre_seq` BEFORE `on_bump` and `bump_inner` so a
+                    // concurrent killed writer committing mid-callback cannot be
+                    // swallowed into `seen_store_seq`.
+                    let pre_seq = read_seq.as_ref().and_then(|f| match f() {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("agent bus: store backstop pre_seq read failed: {e:#}");
+                            None
+                        }
+                    });
+                    // If the subscription queue dropped a burst before this event,
+                    // invalidate the manage reply cache before bumping `host_ver`,
+                    // then notify listeners with `Connected(dropped)`.
+                    if sub.take_dropped() {
+                        bump_and_emit(
+                            state,
+                            on_bump,
+                            fanout,
+                            true,
+                            agent_wire::KindedEvent::Connected {
+                                reason: crate::events::CONNECTED_DROPPED.to_string(),
+                                at: crate::gotime::now(),
+                            },
+                        );
+                        if let Some(s) = pre_seq {
+                            seen_store_seq = Some(seen_store_seq.map_or(s, |prev| prev.max(s)));
+                        }
                     }
-                    let ver = state.bump_inner();
-                    fanout.emit(&FunnelEvent {
-                        bus_instance: state.bus_instance().to_string(),
-                        host_ver: ver,
-                        event: agent_wire::KindedEvent::Connected {
+                    let invalidates_manage = event_invalidates_manage(prefix, &msg);
+                    let event = match crate::events::decode_kinded_event(&msg) {
+                        Some(Ok(event)) => event,
+                        Some(Err(e)) => {
+                            eprintln!(
+                                "agent bus: version funnel failed to decode {}: {e:#}",
+                                msg.subject
+                            );
+                            agent_wire::KindedEvent::Connected {
+                                reason: crate::events::CONNECTED_DROPPED.to_string(),
+                                at: crate::gotime::now(),
+                            }
+                        }
+                        None => agent_wire::KindedEvent::Connected {
                             reason: crate::events::CONNECTED_DROPPED.to_string(),
                             at: crate::gotime::now(),
                         },
-                    });
+                    };
+                    bump_and_emit(state, on_bump, fanout, invalidates_manage, event);
+                    if event_absorbs_store_seq(prefix, &msg)
+                        && let Some(s) = pre_seq
+                    {
+                        seen_store_seq = Some(seen_store_seq.map_or(s, |prev| prev.max(s)));
+                    }
                 }
-                let invalidates_manage = event_invalidates_manage(prefix, &msg);
-                let next_ver = state.host_ver() + 1;
-                if let Some(cb) = on_bump {
-                    cb(VersionBump {
-                        host_ver: next_ver,
-                        invalidates_manage,
-                    });
-                }
-                let ver = state.bump_inner();
-                let event = match crate::events::decode_kinded_event(&msg) {
-                    Some(Ok(event)) => event,
-                    Some(Err(e)) => {
-                        eprintln!(
-                            "agent bus: version funnel failed to decode {}: {e:#}",
-                            msg.subject
-                        );
-                        agent_wire::KindedEvent::Connected {
-                            reason: crate::events::CONNECTED_DROPPED.to_string(),
-                            at: crate::gotime::now(),
+                maybe_wake = next_store_wake(&mut wake_rx) => {
+                    if maybe_wake.is_none() {
+                        // StoreFileWatcher stopped; disable this arm so we never spin.
+                        wake_rx = None;
+                        continue;
+                    }
+                    let Some(read_fn) = read_seq.as_ref() else {
+                        continue;
+                    };
+                    match read_fn() {
+                        Ok(Some(cur_seq)) if seen_store_seq != Some(cur_seq) => {
+                            seen_store_seq = Some(cur_seq);
+                            bump_and_emit(state, on_bump, fanout, true, store_backstop_event(host));
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            eprintln!("agent bus: store backstop seq read failed: {e:#}");
+                            // Fail safe: invalidate and bump without advancing
+                            // `seen_store_seq` so the next healthy wake catches up.
+                            bump_and_emit(state, on_bump, fanout, true, store_backstop_event(host));
                         }
                     }
-                    None => agent_wire::KindedEvent::Connected {
-                        reason: crate::events::CONNECTED_DROPPED.to_string(),
-                        at: crate::gotime::now(),
-                    },
-                };
-                fanout.emit(&FunnelEvent {
-                    bus_instance: state.bus_instance().to_string(),
-                    host_ver: ver,
-                    event,
-                });
-            }
-            Err(e) => {
-                if !ctx.is_done() {
-                    let reason = format!("{e:#}");
-                    eprintln!("agent bus: version funnel stopped unexpectedly: {reason}");
-                    status.set_stopped(reason);
                 }
-                break;
             }
         }
-    }
+    });
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
 
-    use super::{HostVersionState, own_host_version_keys};
-    use crate::client::SubscribeKey;
+    use super::{
+        FunnelEvent, FunnelFanout, HostVersionFunnel, HostVersionState, StoreBackstop, VersionBump,
+        own_host_version_keys,
+    };
+    use crate::client::{Msg, SubscribeKey, Subscription};
+    use crate::contract::{
+        CHANGED_FRICTION, CHANGED_PRACTICE, CHANGED_RESTART, CHANGED_STORE, CHANGED_USAGE,
+        ChangedEvent, subject_changed,
+    };
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn changed_msg(host: &str, what: &str) -> Msg {
+        let ev = ChangedEvent {
+            host: host.to_string(),
+            what: what.to_string(),
+            id: String::new(),
+            at: crate::gotime::now(),
+        };
+        Msg::new(subject_changed(host), serde_json::to_vec(&ev).unwrap())
+    }
 
     #[test]
     fn initial_state_and_distinct_bus_instances() {
@@ -607,7 +824,7 @@ mod tests {
             assert_eq!(bg.bump(), 2);
             assert_eq!(bg.bump(), 3);
         });
-        let seen = state.wait_ver(3, Duration::from_secs(5));
+        let seen = state.wait_ver(3, TIMEOUT);
         handle.join().unwrap();
         assert_eq!(seen, 3);
         assert_eq!(state.host_ver(), 3);
@@ -634,5 +851,359 @@ mod tests {
                 "rmux/workstation/changed",
             ]
         );
+    }
+
+    #[test]
+    fn backstop_bumps_invalidates_and_emits_when_seq_advances() {
+        let (_msg_tx, sub) = Subscription::from_test_channel(8);
+        let state = Arc::new(HostVersionState::new());
+        let seq = Arc::new(AtomicI64::new(0));
+        let seq_reader = Arc::clone(&seq);
+        let (backstop, wake) = StoreBackstop::new(Arc::new(move || {
+            Ok(Some(seq_reader.load(Ordering::SeqCst)))
+        }));
+
+        let bumps: Arc<Mutex<Vec<(VersionBump, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+        let bumps_cb = Arc::clone(&bumps);
+        let state_cb = Arc::clone(&state);
+        let on_bump = Some(Arc::new(move |b: VersionBump| {
+            // `on_bump` MUST run strictly before `state.host_ver()` increments.
+            bumps_cb.lock().unwrap().push((b, state_cb.host_ver()));
+        }) as _);
+
+        let fanout = FunnelFanout::new_inner();
+        let (ev_tx, ev_rx) = mpsc::channel::<FunnelEvent>();
+        let _guard = fanout.register(Arc::new(move |ev| {
+            let _ = ev_tx.send(ev.clone());
+        }));
+
+        let funnel = HostVersionFunnel::start_with_sub_fanout_and_backstop(
+            "workstation",
+            sub,
+            Arc::clone(&state),
+            on_bump,
+            fanout,
+            Some(backstop),
+        )
+        .unwrap();
+
+        seq.store(1, Ordering::SeqCst);
+        wake.notify();
+
+        assert_eq!(state.wait_ver(2, TIMEOUT), 2);
+        let ev = ev_rx.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(ev.bus_instance, state.bus_instance());
+        assert_eq!(ev.host_ver, 2);
+        match ev.event {
+            agent_wire::KindedEvent::Changed(c) => {
+                assert_eq!(c.host, "workstation");
+                assert_eq!(c.what, CHANGED_STORE);
+                assert!(c.id.is_empty());
+            }
+            other => panic!("expected Changed(store), got {other:?}"),
+        }
+        let recorded = bumps.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0],
+            (
+                VersionBump {
+                    host_ver: 2,
+                    invalidates_manage: true,
+                },
+                1
+            )
+        );
+        funnel.stop();
+    }
+
+    #[test]
+    fn backstop_noop_when_seq_unchanged() {
+        let (msg_tx, sub) = Subscription::from_test_channel(8);
+        let state = Arc::new(HostVersionState::new());
+        let seq = Arc::new(AtomicI64::new(7));
+        let seq_reader = Arc::clone(&seq);
+        let (backstop, wake) = StoreBackstop::new(Arc::new(move || {
+            Ok(Some(seq_reader.load(Ordering::SeqCst)))
+        }));
+
+        let fanout = FunnelFanout::new_inner();
+        let (ev_tx, ev_rx) = mpsc::channel::<FunnelEvent>();
+        let _guard = fanout.register(Arc::new(move |ev| {
+            let _ = ev_tx.send(ev.clone());
+        }));
+
+        let funnel = HostVersionFunnel::start_with_sub_fanout_and_backstop(
+            "workstation",
+            sub,
+            Arc::clone(&state),
+            None,
+            fanout,
+            Some(backstop),
+        )
+        .unwrap();
+
+        // Spurious wake without advancing seq must NOT bump.
+        wake.notify();
+        // Follow with a sentinel Zenoh event; if wake bumped, sentinel would be ver 3.
+        msg_tx
+            .try_send(changed_msg("workstation", CHANGED_FRICTION))
+            .unwrap();
+        let ev = ev_rx.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(ev.host_ver, 2, "unchanged seq wake must produce 0 bumps");
+        assert!(matches!(
+            ev.event,
+            agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_FRICTION
+        ));
+        funnel.stop();
+    }
+
+    #[test]
+    fn zenoh_event_absorbs_pre_seq_preventing_double_bump() {
+        let (msg_tx, sub) = Subscription::from_test_channel(8);
+        let state = Arc::new(HostVersionState::new());
+        let seq = Arc::new(AtomicI64::new(0));
+        let seq_reader = Arc::clone(&seq);
+        let (backstop, wake) = StoreBackstop::new(Arc::new(move || {
+            Ok(Some(seq_reader.load(Ordering::SeqCst)))
+        }));
+
+        // Pre-populate BOTH the Zenoh message and a queued wake AFTER initial seq=0
+        // is captured? Capture initial=0 by advancing seq only inside a barrier?
+        // Easier: start funnel at seq=0, block funnel inside `on_bump` of a warm-up
+        // sentinel while we advance seq=1, enqueue Zenoh event #2 AND call wake.notify().
+        let (enter_tx, enter_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let block_first = Arc::new(AtomicBool::new(true));
+        let on_bump = Some(Arc::new(move |_b: VersionBump| {
+            if block_first.swap(false, Ordering::SeqCst) {
+                let _ = enter_tx.send(());
+                let _ = release_rx.lock().unwrap().recv_timeout(TIMEOUT);
+            }
+        }) as _);
+
+        let fanout = FunnelFanout::new_inner();
+        let (ev_tx, ev_rx) = mpsc::channel::<FunnelEvent>();
+        let _guard = fanout.register(Arc::new(move |ev| {
+            let _ = ev_tx.send(ev.clone());
+        }));
+
+        let funnel = HostVersionFunnel::start_with_sub_fanout_and_backstop(
+            "workstation",
+            sub,
+            Arc::clone(&state),
+            on_bump,
+            fanout,
+            Some(backstop),
+        )
+        .unwrap();
+
+        // 1. Trigger warm-up event and pause the funnel thread inside `on_bump`.
+        msg_tx
+            .try_send(changed_msg("workstation", CHANGED_FRICTION))
+            .unwrap();
+        enter_rx.recv_timeout(TIMEOUT).unwrap();
+
+        // 2. While paused, advance seq (0 -> 1), enqueue the corresponding Zenoh
+        //    event AND queue a store wake simultaneously, plus a trailing sentinel.
+        //    `biased;` polls `sub.recv()` first, absorbing seq=1 so the wake is a no-op.
+        seq.store(1, Ordering::SeqCst);
+        msg_tx
+            .try_send(changed_msg("workstation", CHANGED_FRICTION))
+            .unwrap();
+        wake.notify();
+        msg_tx
+            .try_send(changed_msg("workstation", CHANGED_FRICTION))
+            .unwrap();
+
+        // 3. Resume funnel and observe exactly 3 events (vers 2, 3, 4) — zero store bump!
+        release_tx.send(()).unwrap();
+        let e1 = ev_rx.recv_timeout(TIMEOUT).unwrap();
+        let e2 = ev_rx.recv_timeout(TIMEOUT).unwrap();
+        let e3 = ev_rx.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!((e1.host_ver, e2.host_ver, e3.host_ver), (2, 3, 4));
+        for e in [&e1, &e2, &e3] {
+            assert!(
+                matches!(e.event, agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_FRICTION),
+                "unexpected backstop double-bump: {e:?}"
+            );
+        }
+        funnel.stop();
+    }
+
+    #[test]
+    fn pre_seq_read_before_on_bump_does_not_swallow_concurrent_write() {
+        let (msg_tx, sub) = Subscription::from_test_channel(8);
+        let state = Arc::new(HostVersionState::new());
+        let seq = Arc::new(AtomicI64::new(0));
+        let seq_reader = Arc::clone(&seq);
+        let (backstop, wake) = StoreBackstop::new(Arc::new(move || {
+            Ok(Some(seq_reader.load(Ordering::SeqCst)))
+        }));
+
+        // Simulate a concurrent killed CLI committing (seq: 1 -> 2) DURING `on_bump`
+        // of event #1 (which saw pre_seq == 1 before `on_bump`).
+        let seq_cb = Arc::clone(&seq);
+        let wake_cb = wake.clone();
+        let fired = Arc::new(AtomicBool::new(false));
+        let on_bump = Some(Arc::new(move |_b: VersionBump| {
+            if !fired.swap(true, Ordering::SeqCst) {
+                seq_cb.store(2, Ordering::SeqCst);
+                wake_cb.notify();
+            }
+        }) as _);
+
+        let fanout = FunnelFanout::new_inner();
+        let (ev_tx, ev_rx) = mpsc::channel::<FunnelEvent>();
+        let _guard = fanout.register(Arc::new(move |ev| {
+            let _ = ev_tx.send(ev.clone());
+        }));
+
+        let funnel = HostVersionFunnel::start_with_sub_fanout_and_backstop(
+            "workstation",
+            sub,
+            Arc::clone(&state),
+            on_bump,
+            fanout,
+            Some(backstop),
+        )
+        .unwrap();
+
+        seq.store(1, Ordering::SeqCst);
+        msg_tx
+            .try_send(changed_msg("workstation", CHANGED_FRICTION))
+            .unwrap();
+
+        let e1 = ev_rx.recv_timeout(TIMEOUT).unwrap();
+        let e2 = ev_rx.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(e1.host_ver, 2);
+        assert_eq!(e2.host_ver, 3);
+        assert!(matches!(
+            e1.event,
+            agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_FRICTION
+        ));
+        assert!(matches!(
+            e2.event,
+            agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_STORE
+        ));
+        funnel.stop();
+    }
+
+    #[test]
+    fn non_db_events_and_malformed_changed_do_not_absorb_pending_store_seq() {
+        let (msg_tx, sub) = Subscription::from_test_channel(8);
+        let state = Arc::new(HostVersionState::new());
+        let seq = Arc::new(AtomicI64::new(0));
+        let seq_reader = Arc::clone(&seq);
+        let (backstop, wake) = StoreBackstop::new(Arc::new(move || {
+            Ok(Some(seq_reader.load(Ordering::SeqCst)))
+        }));
+
+        let fanout = FunnelFanout::new_inner();
+        let (ev_tx, ev_rx) = mpsc::channel::<FunnelEvent>();
+        let _guard = fanout.register(Arc::new(move |ev| {
+            let _ = ev_tx.send(ev.clone());
+        }));
+
+        let funnel = HostVersionFunnel::start_with_sub_fanout_and_backstop(
+            "workstation",
+            sub,
+            Arc::clone(&state),
+            None,
+            fanout,
+            Some(backstop),
+        )
+        .unwrap();
+
+        // Killed writer commits (seq: 0 -> 1), then 3 non-DB events + 1 malformed
+        // changed payload arrive BEFORE the store wake. None may absorb seq=1.
+        seq.store(1, Ordering::SeqCst);
+        for what in [CHANGED_RESTART, CHANGED_USAGE, CHANGED_PRACTICE] {
+            msg_tx.try_send(changed_msg("workstation", what)).unwrap();
+        }
+        msg_tx
+            .try_send(Msg::new(subject_changed("workstation"), b"{bad".to_vec()))
+            .unwrap();
+        assert_eq!(state.wait_ver(5, TIMEOUT), 5);
+        for _ in 0..4 {
+            let _ = ev_rx.recv_timeout(TIMEOUT).unwrap();
+        }
+
+        // Now wake fires: seq=1 was NOT absorbed, so backstop MUST bump to 6!
+        wake.notify();
+        assert_eq!(state.wait_ver(6, TIMEOUT), 6);
+        let ev = ev_rx.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(ev.host_ver, 6);
+        assert!(matches!(
+            ev.event,
+            agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_STORE
+        ));
+        funnel.stop();
+    }
+
+    #[test]
+    fn read_seq_error_fails_safe_and_dropping_wake_does_not_break_funnel() {
+        let (msg_tx, sub) = Subscription::from_test_channel(8);
+        let state = Arc::new(HostVersionState::new());
+        let seq = Arc::new(AtomicI64::new(0));
+        let fail_next = Arc::new(AtomicBool::new(false));
+        let seq_reader = Arc::clone(&seq);
+        let fail_reader = Arc::clone(&fail_next);
+        let (backstop, wake) = StoreBackstop::new(Arc::new(move || {
+            if fail_reader.swap(false, Ordering::SeqCst) {
+                anyhow::bail!("simulated sqlite busy")
+            }
+            Ok(Some(seq_reader.load(Ordering::SeqCst)))
+        }));
+
+        let fanout = FunnelFanout::new_inner();
+        let (ev_tx, ev_rx) = mpsc::channel::<FunnelEvent>();
+        let _guard = fanout.register(Arc::new(move |ev| {
+            let _ = ev_tx.send(ev.clone());
+        }));
+
+        let funnel = HostVersionFunnel::start_with_sub_fanout_and_backstop(
+            "workstation",
+            sub,
+            Arc::clone(&state),
+            None,
+            fanout,
+            Some(backstop),
+        )
+        .unwrap();
+
+        // 1. Transient read error on wake -> fail-safe bump, seen_store_seq unchanged.
+        seq.store(1, Ordering::SeqCst);
+        fail_next.store(true, Ordering::SeqCst);
+        wake.notify();
+        assert_eq!(state.wait_ver(2, TIMEOUT), 2);
+        let e1 = ev_rx.recv_timeout(TIMEOUT).unwrap();
+        assert!(matches!(
+            e1.event,
+            agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_STORE
+        ));
+
+        // 2. Subsequent healthy wake still observes seq=1 (unabsorbed) and catches up.
+        wake.notify();
+        assert_eq!(state.wait_ver(3, TIMEOUT), 3);
+        let e2 = ev_rx.recv_timeout(TIMEOUT).unwrap();
+        assert!(matches!(
+            e2.event,
+            agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_STORE
+        ));
+
+        // 3. Dropping StoreWake closes wake_rx cleanly; Zenoh events keep working.
+        drop(wake);
+        msg_tx
+            .try_send(changed_msg("workstation", CHANGED_FRICTION))
+            .unwrap();
+        assert_eq!(state.wait_ver(4, TIMEOUT), 4);
+        let e3 = ev_rx.recv_timeout(TIMEOUT).unwrap();
+        assert!(matches!(
+            e3.event,
+            agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_FRICTION
+        ));
+        funnel.stop();
     }
 }

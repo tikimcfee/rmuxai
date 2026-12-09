@@ -2180,11 +2180,15 @@ Each `agent bus run` process owns one `agent_bus::HostVersionState`
 (`crates/agent-bus/src/version.rs`): a random UUID v4 `bus_instance` chosen at
 startup and a monotonic `host_ver` starting at `1`. Before calling
 `agent_bus::serve_rpc` or declaring `rmux/<host>/alive`,
-`serve_bus` starts one `HostVersionFunnel` subscribing on a single FIFO Zenoh
-subscription to all seven own-host event keys
-(`rmux/<host>/{agent/*/status, agent/*/lifecycle, focus, focus/*, message,
-session, changed}`), flushing the subscription registration before accepting
-traffic. On shutdown, `rpc.stop()` finishes before `version_funnel.stop()`.
+`serve_bus` opens and migrates the local SQLite store, arms the store-level
+backstop (`agent_store::StoreSeqReader` + `StoreFileWatcher` in
+`crates/agent/src/cli/store_watch.rs`), and starts one `HostVersionFunnel`
+subscribing on a single FIFO Zenoh subscription to all seven own-host event
+keys (`rmux/<host>/{agent/*/status, agent/*/lifecycle, focus, focus/*, message,
+session, changed}`), flushing the subscription registration and snapshotting
+the store's initial write sequence before accepting traffic. On shutdown,
+`rpc.stop()` finishes before stopping `StoreFileWatcher` and
+`version_funnel.stop()`.
 
 Every host-state mutation publishes its matching event directly at the write
 site. Each delivered own-host event (and any subscription queue overflow)
@@ -2193,13 +2197,47 @@ increments `host_ver` by 1; `HostVersionFunnel` invokes
 `OP_MANAGE` (`HostView`) reply — including `Slice::Data`'s all-table
 `table_counts()` / `db_bytes` (`agent/*/status`, `agent/*/lifecycle`,
 `message`, `session`, `focus`, `focus/*`, every `changed` kind except
-`restart`, plus queue overflow conservatively; `changed(restart)` is an
-in-memory phase notice and leaves the reply cache warm) — keeping cached
-`OP_MANAGE` replies (bounded by `MANAGE_REPLY_TTL` = 30s) fresh without
-coupling `HostVersionState` to `ReplyCache.generation`. If the funnel's
-subscription fails unexpectedly while running, it logs an error to stderr and
-surfaces `stopped: <reason>` in `BusInfo::version_funnel_status` (`agent bus
-status`, both text and `--json` `version_funnel`).
+`restart`, plus queue overflow and store-backstop bumps conservatively;
+`changed(restart)` is an in-memory phase notice and leaves the reply cache
+warm) — keeping cached `OP_MANAGE` replies (bounded by `MANAGE_REPLY_TTL` =
+30s) fresh without coupling `HostVersionState` to `ReplyCache.generation`. If
+the funnel's subscription fails unexpectedly while running, it logs an error to
+stderr and surfaces `stopped: <reason>` in `BusInfo::version_funnel_status`
+(`agent bus status`, both text and `--json` `version_funnel`).
+
+**Store-level backstop (zero timers, zero polling).** Because CLI bus
+publishing is best-effort (lazy connect, flushed at exit), a CLI killed between
+its SQLite commit and exit flush — or whose local bus connect fails — can fail
+to deliver its Zenoh event. SQLite maintains a single-row monotonic counter
+`store_meta.seq` (`crates/agent-store/src/store_seq.rs`, excluded from
+`table_counts()`) via `AFTER INSERT`/`UPDATE`/`DELETE` triggers installed by
+`Store::migrate()` on every user table except `store_meta`, `session_usage`,
+and `session_reports` inserts/updates outside `PUBLISHED_SESSION_EVENTS`
+(shared canonically with `agent-service/src/service/hook.rs`).
+`StoreFileWatcher` blocks with zero timers on kernel file events (`inotify`
+`IN_MODIFY`/`IN_CREATE`/`IN_MOVED_TO` on `<db_dir>` on Linux, explicitly
+omitting `IN_CLOSE_WRITE`; `kqueue` `EVFILT_VNODE` on `O_EVTONLY` fds for
+`<db_dir>`, `<db>`, and `<db>-wal` with `NOTE_WRITE`/`NOTE_EXTEND`/`NOTE_ATTRIB`
+and automatic re-arm on `NOTE_DELETE`/`NOTE_RENAME`/`NOTE_REVOKE` or directory
+writes on macOS) and signals `HostVersionFunnel` over a bounded 1-slot
+`StoreWake` handle. `HostVersionFunnel` remains the **single controller** for
+all `host_ver` bumps:
+
+- On SQLite-backed own-host Zenoh events (`sub.recv()`, biased ahead of
+  `store_wake`), it snapshots `pre_seq` via a dedicated read-only
+  `StoreSeqReader` **before** running `on_bump` and `bump_inner()`, then
+  advances `seen_store_seq = max(seen_store_seq, pre_seq)` (non-SQLite events
+  `changed(restart)`, `changed(usage)`, and `changed(practice)` never advance
+  `seen_store_seq`). When Zenoh arrives first, the subsequent OS wake sees
+  `cur_seq == seen_store_seq` and is a no-op.
+- On `store_wake`, if `cur_seq != seen_store_seq` (or on a transient read
+  error, fail-safe), the funnel invalidates `OP_MANAGE`'s reply cache,
+  increments `host_ver`, and emits a local `ChangedEvent` with
+  `what = "store"` (`CHANGED_STORE`) on `FunnelFanout` (`control.sock`
+  subscribers; never broadcast over Zenoh so normal lazy-connect CLI writes
+  never amplify WAN/LAN traffic). Watcher health is surfaced in
+  `BusInfo::store_backstop_status` (`agent bus status`, text `store backstop:`
+  and `--json` `store_backstop`).
 
 Only snapshot replies (`OP_FLEET` `FleetHost`, `OP_MANAGE` `HostView`),
 `BusInfo` (`rmux/<host>/local/bus`, printed by `agent bus status --json`), and
@@ -2213,12 +2251,14 @@ event reached the funnel, until the next bump arrives. `control.sock` emits
 own-host events exclusively from `HostVersionFunnel::fanout()` **after** the
 bump and cache invalidation as the sole refetch trigger.
 
-Pure read-only queries and read-path usage cache fills (`set_session_usage`)
-publish no bus event and never bump `host_ver`. Read commands that lazily
-settle state in SQLite — marking a dead job `gone` (`agent run --list`/`--show`,
-`agent task check --job`, `OP_FLEET`) or updating stale remote friction-link
-metadata (`agent friction list`/`links`) — do publish their write-site
-`changed` event (`jobs` / `friction`) and bump `host_ver`.
+Pure read-only queries, read-path usage cache fills (`set_session_usage`), WAL
+checkpoints, and non-published tool-call `session_reports` hooks publish no bus
+event, leave `store_meta.seq` unchanged, and never bump `host_ver`. Read
+commands that lazily settle state in SQLite — marking a dead job `gone`
+(`agent run --list`/`--show`, `agent task check --job`, `OP_FLEET`) or updating
+stale remote friction-link metadata (`agent friction list`/`links`) — do
+publish their write-site `changed` event (`jobs` / `friction`) and bump
+`host_ver`.
 
 ### Key expressions
 

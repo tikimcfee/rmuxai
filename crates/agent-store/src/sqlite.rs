@@ -21,6 +21,7 @@ use crate::manage::MANAGE_SCHEMA;
 use crate::models::*;
 use crate::roster::ROSTER_SCHEMA;
 use crate::session_reports::SESSION_REPORTS_SCHEMA;
+use crate::store_seq::install_write_seq;
 use crate::task_items::{TASK_ITEMS_ADDED_COLUMNS, TASK_ITEMS_SCHEMA, migrate_task_items_v1_to_v2};
 use crate::tree::{
     AgentEvent, MESSAGE_EVENT_COLUMNS, Schema, TREE_SCHEMA, create_agent_tx, delete_agent_tx,
@@ -202,20 +203,20 @@ impl Store {
             "end_reason",
             "TEXT NOT NULL DEFAULT ''",
         )?;
-        if !added {
-            return Ok(());
-        }
-        // The status for a session no CLI runs any more is "ended" (beside an
-        // end reason); stores written before end reasons called it "exited".
-        // Nothing recorded how those ended, which is what "gone" means.
-        conn.execute_batch(
-            r#"
+        if added {
+            // The status for a session no CLI runs any more is "ended" (beside an
+            // end reason); stores written before end reasons called it "exited".
+            // Nothing recorded how those ended, which is what "gone" means.
+            conn.execute_batch(
+                r#"
 		INSERT OR REPLACE INTO state (agent_name, key, value, updated_at)
 			SELECT agent_name, '_end_reason', 'gone', updated_at FROM state WHERE key = '_status' AND value = 'exited';
 		UPDATE state SET value = 'ended' WHERE key = '_status' AND value = 'exited';
 		UPDATE runs SET status = 'ended', end_reason = 'gone' WHERE status = 'exited';
 		UPDATE agent_events SET status = 'ended', end_reason = 'gone' WHERE status = 'exited';"#,
-        )?;
+            )?;
+        }
+        install_write_seq(&conn)?;
         Ok(())
     }
 

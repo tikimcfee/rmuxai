@@ -89,6 +89,7 @@ mod orient;
 mod resume_all;
 mod spawn_pick;
 mod ssh;
+mod store_watch;
 mod task_brief;
 mod task_route;
 mod task_source;

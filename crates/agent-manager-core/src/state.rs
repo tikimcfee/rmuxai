@@ -1850,6 +1850,22 @@ impl Model {
                     let wanted = host_slices(&self.wanted_slices_vec());
                     self.read_host(host, &wanted)
                 }
+                "store" => {
+                    let wanted = host_slices(&self.wanted_slices_vec());
+                    let host_eff = self.read_host(host, &wanted);
+                    let fleet_eff = if self.has_view && self.is_tasks_host(host) {
+                        let eff = self.refresh_slices_wanted(&Slice::FLEET_ALL, true);
+                        if let Effect::Refresh { slices, .. } = &eff {
+                            self.reads
+                                .items_stale
+                                .retain(|(kind, _)| !slices.contains(&kind.slice()));
+                        }
+                        eff
+                    } else {
+                        Effect::None
+                    };
+                    Effect::combine(host_eff, fleet_eff)
+                }
                 // Roster and unknown future kinds have no slice here yet.
                 _ => Effect::None,
             },
@@ -5725,5 +5741,58 @@ mod tests {
         let r = m.begin_refresh_with(&Slice::ALL, true).unwrap();
         let _ = m.full_read_done(&r, Ok(full_fix), now());
         assert_eq!(m.host_names(), vec!["laptop"]);
+    }
+
+    #[test]
+    fn changed_store_refreshes_wanted_host_slices_and_fleet_on_tasks_host() {
+        let mut m = following();
+        m.set_wanted_slices([
+            Slice::Agents,
+            Slice::Friction,
+            Slice::Tasks,
+            Slice::Decisions,
+        ]);
+        m.view.tasks_host = "hub".into();
+
+        // Non-tasks host: refreshes only wanted host slices.
+        let eff_leaf = m.on_bus(&BusLine::Changed {
+            host: "laptop".into(),
+            what: "store".into(),
+            id: String::new(),
+        });
+        assert!(
+            matches!(
+                &eff_leaf,
+                Effect::ReadHosts(hs)
+                    if hs.len() == 1
+                        && hs[0].host == "laptop"
+                        && hs[0].slices == vec![Slice::Agents, Slice::Friction]
+            ),
+            "changed store on non-tasks host must read wanted host slices: {eff_leaf:?}"
+        );
+
+        // Tasks host: refreshes wanted host slices AND wanted fleet slices.
+        let eff_hub = m.on_bus(&BusLine::Changed {
+            host: "hub".into(),
+            what: "store".into(),
+            id: String::new(),
+        });
+        assert!(
+            matches!(
+                &eff_hub,
+                Effect::Batch(es)
+                    if es.iter().any(|e| matches!(
+                        e,
+                        Effect::ReadHosts(hs)
+                            if hs.len() == 1
+                                && hs[0].host == "hub"
+                                && hs[0].slices == vec![Slice::Agents, Slice::Friction]
+                    )) && es.contains(&Effect::Refresh {
+                        slices: vec![Slice::Tasks, Slice::Decisions],
+                        fresh: true,
+                    })
+            ),
+            "changed store on tasks_host must refresh host and fleet slices: {eff_hub:?}"
+        );
     }
 }
