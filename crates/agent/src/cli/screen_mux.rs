@@ -31,8 +31,6 @@ use g3d_wire::frame::{self, FrameDecoder, ty};
 use serde_json::{Value, json};
 
 pub(crate) use super::bus_dir_watch::check_socket_path_len;
-#[cfg(test)]
-use super::bus_dir_watch::max_socket_path_len;
 use super::bus_dir_watch::{
     BusDirWatcher, LockAttempt, drain_fd, flock_blocking, open_lock_file, try_flock_nonblocking,
 };
@@ -49,6 +47,8 @@ use super::screen_input::{
     splice_role_events, take_reply_json,
 };
 use super::watch::{Interrupts, nonblocking_pipe};
+#[cfg(test)]
+use agent_bus::max_socket_path_len;
 
 /// Socket filename inside `<data dir>/bus/` served by `agent bus run`
 /// (always alongside `bus.sock`).
