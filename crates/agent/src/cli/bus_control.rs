@@ -797,6 +797,12 @@ fn emit_remote(inner: &RemoteEventsInner, ev: &ControlEvent) {
 /// `client` name or an out-of-band CLI (`agent focus --client` / `cleanup`)
 /// update, and stale control-owned records left by a crashed bus are cleared
 /// on start.
+///
+/// `owners` intentionally spans the SQLite write, ownership map update, and
+/// Zenoh `put` in `set`/`clear`/`clear_owned_on_disconnect` so the in-memory
+/// owner map, SQLite store, and bus publish order stay strictly serialized per
+/// client with no reclaim/clear interleaving window. Neither event hub
+/// acquires `owners`, so holding it across local store/bus I/O cannot deadlock.
 struct FocusRegistry {
     owners: Mutex<HashMap<String, u64>>,
     bus_instance: String,
@@ -956,12 +962,16 @@ impl FocusRegistry {
     /// instance (e.g. after a `SIGKILL`), while leaving CLI-written focus
     /// records untouched.
     fn clear_stale_on_start(&self) {
-        let Ok(cleared) = agent_fleet::client_focus::clear_stale_control_owned(
+        let cleared = match agent_fleet::client_focus::clear_stale_control_owned(
             &self.store,
             &self.own_host,
             &self.bus_instance,
-        ) else {
-            return;
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("agent bus: clearing stale control-owned focus on start failed: {e:#}");
+                return;
+            }
         };
         let mut published = false;
         for rec in cleared {
@@ -1272,12 +1282,42 @@ fn prepare_slow_closing(
     *out_event_bytes = 0;
 }
 
+/// Returns `true` when a connection that already hit `read_eof` with an empty
+/// `out_buf` can safely close.
+///
+/// Lock order is strictly `rpc_workers` then `inbox.mu` (reverse of the RPC
+/// worker's push-reply-then-decrement order) so a reply pushed right before a
+/// worker drops `in_flight` to 0 can never be missed on half-close.
+fn should_exit_on_read_eof(
+    rpc_workers: &(Mutex<usize>, Condvar),
+    inbox: &ConnInbox,
+    sock: &UnixStream,
+) -> bool {
+    let in_flight = *rpc_workers.0.lock().unwrap_or_else(|e| e.into_inner());
+    let (subscribed, has_pending_replies) = {
+        let st = inbox.mu.lock().unwrap_or_else(|e| e.into_inner());
+        (st.subscribed, !st.rpc_replies.is_empty())
+    };
+    in_flight == 0 && !has_pending_replies && (!subscribed || is_peer_write_closed(sock))
+}
+
 fn handle_control_conn(
     conn_id: u64,
     sock: UnixStream,
     shared: Arc<ControlShared>,
     stop: Arc<AtomicBool>,
     stop_ctx: Context,
+) {
+    handle_control_conn_with_hook(conn_id, sock, shared, stop, stop_ctx, || {});
+}
+
+fn handle_control_conn_with_hook<F: FnMut()>(
+    conn_id: u64,
+    sock: UnixStream,
+    shared: Arc<ControlShared>,
+    stop: Arc<AtomicBool>,
+    stop_ctx: Context,
+    mut before_drain: F,
 ) {
     if configure_nosigpipe(&sock).is_err() {
         return;
@@ -1377,12 +1417,14 @@ fn handle_control_conn(
     };
 
     'conn: loop {
+        // 1. Drain the wake pipe BEFORE checking `stop` so a concurrent
+        // `ControlServer::stop()` can never have its one-shot wake byte eaten
+        // by `drain_fd` after `stop.load` returned false.
+        before_drain();
+        drain_fd(conn_wake_rd.as_raw_fd());
         if stop.load(Ordering::SeqCst) {
             break 'conn;
         }
-
-        // 1. Drain async RPC replies and subscribed events from `inbox`.
-        drain_fd(conn_wake_rd.as_raw_fd());
         if close_after_flush {
             let mut st = inbox.mu.lock().unwrap_or_else(|e| e.into_inner());
             st.rpc_replies.clear();
@@ -1488,23 +1530,20 @@ fn handle_control_conn(
             break 'conn;
         }
 
-        // If client reached EOF on its write side, keep going only while there
-        // are queued replies, in-flight RPCs, or an active event stream whose
-        // peer read side is still open (`shutdown(SHUT_WR)`).
-        if read_eof && out_buf.is_empty() {
-            let in_flight = *rpc_workers.0.lock().unwrap_or_else(|e| e.into_inner());
-            let subscribed = inbox
-                .mu
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .subscribed;
-            if in_flight == 0 && (!subscribed || is_peer_write_closed(&sock)) {
-                break 'conn;
-            }
+        // If client reached EOF on its write side, keep going while there are
+        // queued replies, in-flight RPCs, pending replies in `inbox`, or an
+        // active event stream whose peer read side is still open
+        // (`shutdown(SHUT_WR)`).
+        if read_eof && out_buf.is_empty() && should_exit_on_read_eof(&rpc_workers, &inbox, &sock) {
+            break 'conn;
         }
 
-        // Re-check inbox before parking in `poll(2)` so a wake racing `drain_fd`
-        // can never strand an event or RPC reply.
+        // Re-check inbox and `stop` right before parking in `poll(2)` /
+        // `kqueue` so a wake racing `drain_fd` can never strand an event,
+        // RPC reply, or shutdown signal.
+        if stop.load(Ordering::SeqCst) {
+            break 'conn;
+        }
         if !close_after_flush {
             let st = inbox.mu.lock().unwrap_or_else(|e| e.into_inner());
             if st.slow_overflow || !st.rpc_replies.is_empty() || !st.events.is_empty() {
@@ -4517,5 +4556,235 @@ mod tests {
 
         stop_cancel.cancel();
         remote_hub.join();
+    }
+
+    #[test]
+    fn control_sock_half_close_does_not_drop_completed_async_rpc_reply() {
+        // Part A (deterministic B1 state): worker finished pushing its reply
+        // into `inbox.mu.rpc_replies` and decremented `rpc_workers` to 0 after
+        // Step 1's drain on a half-closed socket. The exit check must keep the
+        // connection open until `rpc_replies` is drained and flushed.
+        let (server_sock, peer_sock) = UnixStream::pair().unwrap();
+        configure_nosigpipe(&server_sock).unwrap();
+        peer_sock.shutdown(std::net::Shutdown::Write).unwrap();
+
+        let (_wake_rd, wake_wr) = nonblocking_pipe().unwrap();
+        let inbox = ConnInbox {
+            mu: Mutex::new(ConnInboxState {
+                rpc_replies: VecDeque::new(),
+                events: VecDeque::new(),
+                event_bytes: 0,
+                slow_overflow: false,
+                hosts_filter: None,
+                own_host_subscribed: false,
+                subscribed: false,
+            }),
+            wake_wr: Arc::new(wake_wr),
+            max_event_bytes: 1024,
+        };
+        let rpc_workers = (Mutex::new(0usize), Condvar::new());
+
+        inbox.push_rpc_reply(br#"{"id":2,"ok":true}"#.to_vec());
+        assert!(
+            !should_exit_on_read_eof(&rpc_workers, &inbox, &server_sock),
+            "B1: must not exit on half-close while an async RPC reply sits undrained in inbox"
+        );
+        inbox.mu.lock().unwrap().rpc_replies.clear();
+        assert!(
+            should_exit_on_read_eof(&rpc_workers, &inbox, &server_sock),
+            "may exit on half-close once in_flight == 0 and inbox rpc_replies is empty"
+        );
+        drop(peer_sock);
+        drop(server_sock);
+
+        // Part B (end-to-end pipelined half-close): interleave sync `hello`
+        // replies with async `rpc list` calls ahead of `shutdown(SHUT_WR)`
+        // across 16 connections and assert zero replies are dropped.
+        let busd = require_busd();
+        let node = ControlTestNode::start_single("hub", busd);
+        let sock_path = control_socket_path(&node.bus_dir);
+        let lock_path = control_lock_path(&node.bus_dir);
+        let mut srv = ControlServer::start_with_lock(
+            &sock_path,
+            Some(&lock_path),
+            node.control_cfg(DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES),
+        )
+        .unwrap();
+
+        for _ in 0..16 {
+            let mut sock = UnixStream::connect(&sock_path).unwrap();
+            sock.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+            let mut batch = Vec::new();
+            for id in 1..=8u64 {
+                let req = if id % 2 == 1 {
+                    ControlRequest {
+                        id,
+                        op: ControlOp::Hello {
+                            client: "b1".into(),
+                        },
+                    }
+                } else {
+                    ControlRequest {
+                        id,
+                        op: ControlOp::Rpc {
+                            target: String::new(),
+                            rpc: OP_LIST.into(),
+                            payload: None,
+                        },
+                    }
+                };
+                batch.extend(serde_json::to_vec(&req).unwrap());
+                batch.push(b'\n');
+            }
+            sock.write_all(&batch).unwrap();
+            sock.shutdown(std::net::Shutdown::Write).unwrap();
+
+            let mut reader = BufReader::new(sock);
+            let mut seen_ids = BTreeSet::new();
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).unwrap();
+                if n == 0 {
+                    break;
+                }
+                let resp: ControlResponse = serde_json::from_str(line.trim()).unwrap();
+                assert!(resp.ok, "{resp:?}");
+                assert!(seen_ids.insert(resp.id), "duplicate reply id {}", resp.id);
+            }
+            let want: BTreeSet<u64> = (1..=8).collect();
+            assert_eq!(seen_ids, want, "dropped async reply on half-close");
+        }
+
+        srv.stop();
+    }
+
+    #[test]
+    fn control_sock_stop_wake_before_drain_does_not_park() {
+        // Deterministic M2 test: trigger `stop = true` + `stop_cancel.cancel()`
+        // right before `drain_fd(conn_wake_rd)` runs so `drain_fd` eats the
+        // one-shot stop wake byte on a completely silent open socket. Checking
+        // `stop` after `drain_fd` ensures the loop exits immediately instead
+        // of parking forever in `poll(..., -1)`.
+        let busd = require_busd();
+        let node = ControlTestNode::start_single("hub", busd);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (stop_ctx, stop_cancel) = Context::with_cancel(&Context::background());
+        let status = ControlStatusHandle::new(
+            Arc::new(AtomicBool::new(true)),
+            Arc::new((Mutex::new(0usize), Condvar::new())),
+        );
+        let remote_hub = Arc::new(
+            RemoteEventsHub::start(&node.nc, "hub", stop_ctx.clone(), status.clone()).unwrap(),
+        );
+        let shared = Arc::new(ControlShared {
+            own_host: "hub".into(),
+            bus_dir: node.bus_dir.clone(),
+            stream_socket: node
+                .bus_dir
+                .join("stream.sock")
+                .to_string_lossy()
+                .into_owned(),
+            nc: node.nc.clone(),
+            rpc: Arc::clone(&node.rpc),
+            host_ver: Arc::clone(&node.host_ver),
+            local_hub: LocalEventsHub::new(&node.funnel.fanout()),
+            remote_hub: Arc::clone(&remote_hub),
+            focus: FocusRegistry {
+                owners: Mutex::new(HashMap::new()),
+                bus_instance: node.host_ver.bus_instance().to_string(),
+                own_host: "hub".into(),
+                bus_dir: node.bus_dir.clone(),
+                default_termd_namespace: "agents".into(),
+                store: Arc::clone(&node.store),
+                service: None,
+                nc: node.nc.clone(),
+            },
+            max_event_out_bytes: DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES,
+            next_conn_id: AtomicU64::new(1),
+            status,
+        });
+
+        let (server_sock, _silent_client) = UnixStream::pair().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let stop_hook = Arc::clone(&stop);
+        let cancel_hook = stop_cancel.clone();
+        let stop_conn = Arc::clone(&stop);
+        let ctx_conn = stop_ctx.clone();
+        let th = std::thread::spawn(move || {
+            let mut fired = false;
+            handle_control_conn_with_hook(1, server_sock, shared, stop_conn, ctx_conn, move || {
+                if !fired {
+                    fired = true;
+                    stop_hook.store(true, Ordering::SeqCst);
+                    cancel_hook.cancel();
+                }
+            });
+            let _ = done_tx.send(());
+        });
+
+        done_rx
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("M2: connection thread hung after drain_fd consumed stop wake byte");
+        th.join().unwrap();
+        stop_cancel.cancel();
+        remote_hub.join();
+    }
+
+    #[test]
+    fn control_sock_all_fanout_handles_more_than_worker_cap_peers() {
+        let busd = require_busd();
+        let node = ControlTestNode::start_single("hub", busd);
+        let peer_count = MAX_ALL_FANOUT_PARALLELISM + 4;
+        let peer_tmp = short_tempdir();
+        let mut expected_peers = Vec::with_capacity(peer_count);
+        for i in 1..=peer_count {
+            let name = format!("peer-{i:02}");
+            let pdir = peer_tmp.path().join(&name);
+            std::fs::create_dir_all(&pdir).unwrap();
+            let id = init_identity(&pdir, &name).unwrap();
+            trust_peer(&node.bus_dir, id.public_bundle("")).unwrap();
+            expected_peers.push(name);
+        }
+
+        let sock_path = control_socket_path(&node.bus_dir);
+        let lock_path = control_lock_path(&node.bus_dir);
+        let mut srv = ControlServer::start_with_lock(
+            &sock_path,
+            Some(&lock_path),
+            node.control_cfg(DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES),
+        )
+        .unwrap();
+
+        let (mut w, mut r) = connect_client(&sock_path);
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 1,
+                op: ControlOp::Rpc {
+                    target: "all".into(),
+                    rpc: OP_LIST.into(),
+                    payload: None,
+                },
+            },
+        );
+        let resp = read_response(&mut r, "target all >8 peers");
+        assert!(resp.ok, "{resp:?}");
+        let map: BTreeMap<String, ControlHostResult> =
+            serde_json::from_str(resp.data.unwrap().get()).unwrap();
+        assert_eq!(map.len(), peer_count + 1, "all peers + own host expected");
+        assert!(map["hub"].ok, "{:?}", map["hub"]);
+        for peer in &expected_peers {
+            let entry = map
+                .get(peer)
+                .unwrap_or_else(|| panic!("missing peer {peer} in target:all map"));
+            assert!(
+                !entry.ok && !entry.error.is_empty(),
+                "offline peer {peer} should report per-host error: {entry:?}"
+            );
+        }
+
+        drop(w);
+        drop(r);
+        srv.stop();
     }
 }
