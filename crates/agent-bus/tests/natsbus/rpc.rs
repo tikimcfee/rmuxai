@@ -1559,11 +1559,12 @@ fn test_rpc_manage_reply_reused_until_a_change() {
         return;
     };
     let ctx = Context::background();
-    let req = agent_manage::Request {
+    let req = agent_wire::ManageRequest {
         sessions: 300,
         ..Default::default()
     };
-    let runs = |req: &agent_manage::Request| client.manage(&ctx, "h1", req).unwrap().usage_pending;
+    let runs =
+        |req: &agent_wire::ManageRequest| client.manage(&ctx, "h1", req).unwrap().usage_pending;
 
     // The handler runs once; the same request again gets that reply.
     assert_eq!(runs(&req), 1);
@@ -1574,7 +1575,7 @@ fn test_rpc_manage_reply_reused_until_a_change() {
     );
 
     // A different request is its own entry.
-    let other = agent_manage::Request {
+    let other = agent_wire::ManageRequest {
         sessions: 5,
         ..Default::default()
     };
@@ -1599,7 +1600,7 @@ fn test_rpc_manage_reply_reused_until_a_change() {
 
     // Event-triggered reads pass fresh=true to bypass the reply cache and refresh
     // the cached entry for subsequent plain refreshes.
-    let fresh_req = agent_manage::Request {
+    let fresh_req = agent_wire::ManageRequest {
         fresh: true,
         ..req.clone()
     };

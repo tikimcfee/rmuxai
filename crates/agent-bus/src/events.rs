@@ -153,46 +153,7 @@ pub fn decode_changed_event(msg: &Msg) -> anyhow::Result<ChangedEvent> {
     Ok(ev)
 }
 
-/// One event of any kind on the bus, as `agent events --all-kinds` reads them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BusEvent {
-    /// Re-read: the subscription is up end to end and this host's `agent bus run` with it
-    /// ([`CONNECTED_START`]: its alive token came over the subscription, once), this
-    /// process's link to its bus came back ([`CONNECTED_RECONNECTED`]), or events were
-    /// dropped because this reader fell behind ([`CONNECTED_DROPPED`]). `at`: when this
-    /// reader saw it.
-    Connected {
-        reason: String,
-        at: Time,
-    },
-    Status(StatusEvent),
-    Agent(AgentChangeEvent),
-    Session(SessionEvent),
-    Changed(ChangedEvent),
-    Message(MessageLine),
-    /// A host's `agent bus run` came up (or was up when the stream started), or went.
-    /// `at`: when this reader saw it (a token carries no time).
-    Alive {
-        host: String,
-        up: bool,
-        at: Time,
-    },
-    /// Subscribed, but this host's (`host`) `agent bus run` isn't up: the stream waits for
-    /// it, and says so once at the start, and again each time its token goes. Connected
-    /// follows when it comes up.
-    Waiting {
-        host: String,
-        at: Time,
-    },
-}
-
-/// [`BusEvent::Connected`]'s reason: the stream is up: this host's alive token came over it
-/// for the first time.
-pub const CONNECTED_START: &str = "start";
-/// [`BusEvent::Connected`]'s reason: the link to this host's bus came back.
-pub const CONNECTED_RECONNECTED: &str = "reconnected";
-/// [`BusEvent::Connected`]'s reason: the reader's queue was full, and events were dropped.
-pub const CONNECTED_DROPPED: &str = "dropped";
+pub use agent_wire::{BusEvent, CONNECTED_DROPPED, CONNECTED_RECONNECTED, CONNECTED_START};
 
 fn waiting(host: &str) -> BusEvent {
     BusEvent::Waiting {

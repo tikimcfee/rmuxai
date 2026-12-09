@@ -6,12 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# The manager's view of a host, as `agent manage --json` prints it and the wall (glyph3d-rs) draws
-# via `agent-manager-core` (scripts can read the same JSON). Types and rules only, so a display
-# links nothing of the store, the bus or the service.
+# The manager's view of a host, as `agent manage --json` prints it and displays draw
+# via `agent-manager-core`. Wire types live in `agent-wire` and are re-exported here
+# beside pure UI classification/formatting helpers and local usage-snapshot reading.
 [dependencies]
 agent-base.workspace = true
-agent-transcript.workspace = true
+agent-wire.workspace = true
 chrono.workspace = true
-serde.workspace = true
+
+[dev-dependencies]
 serde_json.workspace = true

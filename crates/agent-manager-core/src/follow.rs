@@ -533,12 +533,13 @@ mod tests {
         assert_eq!(
             BusLine::parse(msg),
             Some(BusLine::Message(MessageLine {
+                r#type: "message".into(),
                 id: 42,
                 msg: "hub:7".into(),
                 origin: "phone".into(),
                 from: "lead@phone".into(),
                 to: "api@hub".into(),
-                at: "2026-12-04T12:00:00Z".into(),
+                at: agent_manage::Time::parse_rfc3339("2026-12-04T12:00:00Z").unwrap(),
                 state: "delivered".into(),
                 via: "bus".into(),
                 preview: "run checks".into(),

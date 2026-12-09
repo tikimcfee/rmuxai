@@ -15,7 +15,7 @@ use agent_discovery::{self as discovery, Query, Session, sessions::Liveness};
 use agent_fleet::fleet::{self, LocalAgent};
 use agent_manage::{
     AgentRow, Backup, DEPARTED_LIMIT, DataReport, DecisionOptionRow, DecisionRow, Facts, Footprint,
-    FrictionRow, HistoryRow, HostView, MESSAGE_LINES_KEPT, MessageLine, Request, SessionRow,
+    FrictionRow, HistoryRow, HostView, MESSAGE_LINES_KEPT, Request, SessionRow,
     SessionState, Slice, TaskRow, Tokens, View, classify, host_slices, human_bytes, human_tokens,
     is_all_host_slices, is_stale, llm_usage, parse_slices,
 };
@@ -754,12 +754,7 @@ pub(crate) fn local_host(ctx: &Ctx, req: &Request) -> anyhow::Result<HostView> {
         } else {
             0
         };
-        let msgs = svc
-            .message_lines(MESSAGE_LINES_KEPT)
-            .unwrap_or_default()
-            .into_iter()
-            .map(manage_message_line)
-            .collect();
+        let msgs = svc.message_lines(MESSAGE_LINES_KEPT).unwrap_or_default();
         (rows, departed_omitted, msgs)
     } else {
         (Vec::new(), 0, Vec::new())
@@ -823,25 +818,8 @@ pub(crate) fn local_host(ctx: &Ctx, req: &Request) -> anyhow::Result<HostView> {
         history: if wants_history { history_rows(ctx, req.history)? } else { Vec::new() },
         data,
         llm_usage: if wants_usage { llm_usage::read_snapshot() } else { None },
+        ..HostView::default()
     })
-}
-
-fn manage_message_line(l: agent_bus::MessageLine) -> MessageLine {
-    MessageLine {
-        id: l.id,
-        msg: l.msg,
-        origin: l.origin,
-        from: l.from,
-        to: l.to,
-        at: if l.at.is_zero() {
-            String::new()
-        } else {
-            l.at.format_rfc3339_nano()
-        },
-        state: l.state,
-        via: l.via,
-        preview: l.preview,
-    }
 }
 
 fn agent_harness(backend: &str, transcript: &str) -> &'static str {

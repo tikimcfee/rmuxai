@@ -88,8 +88,8 @@ pub trait Handler: Send + Sync + 'static {
     fn manage(
         &self,
         _ctx: &Context,
-        _req: agent_manage::Request,
-    ) -> anyhow::Result<agent_manage::HostView> {
+        _req: agent_wire::ManageRequest,
+    ) -> anyhow::Result<agent_wire::HostView> {
         anyhow::bail!("this host's bus doesn't serve {OP_MANAGE}")
     }
     fn roster(
@@ -708,7 +708,7 @@ fn run_manage(
     h: &dyn Handler,
     data: &[u8],
 ) -> anyhow::Result<Option<Box<RawValue>>> {
-    let req: agent_manage::Request = decode(OP_MANAGE, data)?;
+    let req: agent_wire::ManageRequest = decode(OP_MANAGE, data)?;
     encode_opt(OP_MANAGE, h.manage(ctx, req)?)
 }
 
@@ -1365,7 +1365,7 @@ impl ReplyCache {
 /// `canonical_key` is the same request with `fresh: false` so a succeeding
 /// fresh read also refreshes the cached entry for subsequent plain refreshes.
 fn manage_fresh_request(raw: &[u8]) -> (bool, Option<Vec<u8>>) {
-    let Ok(mut req) = serde_json::from_slice::<agent_manage::Request>(raw) else {
+    let Ok(mut req) = serde_json::from_slice::<agent_wire::ManageRequest>(raw) else {
         return (false, None);
     };
     if !req.fresh {

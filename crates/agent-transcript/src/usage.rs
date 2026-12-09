@@ -18,90 +18,15 @@
 //! No harness records the model's context window, so [`Usage::context_tokens`]
 //! is the size of the last call's prompt, not a share of anything.
 
-use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 
 use serde::{Deserialize, Serialize};
 
+pub use agent_wire::{Tokens, Usage};
+
 const HARNESS_CLAUDE: &str = "claude";
 const HARNESS_AGY: &str = "agy";
 const HARNESS_KIMI: &str = "kimi";
-
-/// Token counts summed over model calls.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Tokens {
-    /// Prompt tokens that were neither read from nor written to a cache.
-    #[serde(default)]
-    pub input: i64,
-    #[serde(default)]
-    pub output: i64,
-    #[serde(default)]
-    pub cache_read: i64,
-    /// Prompt tokens written to a cache (Claude only).
-    #[serde(default)]
-    pub cache_creation: i64,
-    /// Model calls counted.
-    #[serde(default)]
-    pub calls: i64,
-}
-
-impl Tokens {
-    /// Every token of every call: prompt (cached or not) and output.
-    pub fn total(&self) -> i64 {
-        self.input + self.output + self.cache_read + self.cache_creation
-    }
-
-    /// The prompt of the calls: what the model was sent.
-    pub fn prompt(&self) -> i64 {
-        self.input + self.cache_read + self.cache_creation
-    }
-
-    pub fn add(&mut self, o: &Tokens) {
-        self.input += o.input;
-        self.output += o.output;
-        self.cache_read += o.cache_read;
-        self.cache_creation += o.cache_creation;
-        self.calls += o.calls;
-    }
-
-    fn sub(&mut self, o: &Tokens) {
-        self.input -= o.input;
-        self.output -= o.output;
-        self.cache_read -= o.cache_read;
-        self.cache_creation -= o.cache_creation;
-        self.calls -= o.calls;
-    }
-}
-
-/// A transcript's token usage.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Usage {
-    #[serde(flatten)]
-    pub tokens: Tokens,
-    /// The prompt size of the session's latest model call: what its context
-    /// holds now. 0 if it made none.
-    #[serde(default)]
-    pub context_tokens: i64,
-    /// Times the harness compacted the conversation (Claude only).
-    #[serde(default)]
-    pub compactions: i64,
-    /// The same counts per model, where the harness names the model of each
-    /// call (Claude only).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub by_model: BTreeMap<String, Tokens>,
-}
-
-impl Usage {
-    /// Adds another transcript's usage to this one's totals (a subagent's to
-    /// its parent's, say). `context_tokens` stays this one's.
-    pub fn add_totals(&mut self, o: &Usage) {
-        self.tokens.add(&o.tokens);
-        self.compactions += o.compactions;
-        for (m, t) in &o.by_model {
-            self.by_model.entry(m.clone()).or_default().add(t);
-        }
-    }
-}
 
 /// A resumable count of one transcript's usage.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

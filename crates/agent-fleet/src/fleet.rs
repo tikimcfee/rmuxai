@@ -276,6 +276,7 @@ fn collect_local_agents(
             cli_version: staleness.cli_version,
             cli_stale: staleness.cli_stale,
             adopted: a.adopted,
+            ..Default::default()
         };
         fa.flags = agent_flags(&fa, now);
         out.push(LocalAgent {
@@ -399,6 +400,7 @@ pub fn local(
         practice_ver,
         practice_applied_ver,
         practice_drift,
+        ..Default::default()
     })
 }
 

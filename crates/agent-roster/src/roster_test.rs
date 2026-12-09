@@ -616,10 +616,7 @@ fn saved_picks() {
 }
 
 /// A usage snapshot captured `age` before now, as llm-exp writes one.
-fn usage(
-    now: chrono::DateTime<chrono::Utc>,
-    age: chrono::TimeDelta,
-) -> agent_manage::llm_usage::LlmUsage {
+fn usage(now: chrono::DateTime<chrono::Utc>, age: chrono::TimeDelta) -> agent_wire::LlmUsage {
     let at = (now - age).to_rfc3339();
     let reset = (now + chrono::TimeDelta::hours(30)).to_rfc3339();
     let json = format!(
@@ -632,7 +629,7 @@ fn usage(
             "agy": {{"bars": [{{"label": "gemini 5h", "pct": 20}},
                              {{"label": "gemini week", "pct": 100, "reset_at": "{reset}"}}]}}}}"#
     );
-    agent_manage::llm_usage::LlmUsage::parse("/u.json", json.as_bytes())
+    agent_wire::LlmUsage::parse("/u.json", json.as_bytes())
 }
 
 #[test]

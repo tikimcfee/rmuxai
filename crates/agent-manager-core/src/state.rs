@@ -2953,12 +2953,13 @@ mod tests {
         }
         let mk = |id: i64, n: i64, state: &str, at: &str| {
             BusLine::Message(MessageLine {
+                r#type: String::new(),
                 id,
                 msg: format!("{host}:{n}"),
                 origin: host.clone(),
                 from: format!("lead@{host}"),
                 to: format!("{agent}@{host}"),
-                at: at.into(),
+                at: agent_manage::Time::parse_rfc3339(at).unwrap(),
                 state: state.into(),
                 via: "local".into(),
                 preview: "hi".into(),
@@ -3441,23 +3442,25 @@ mod tests {
         let mut v = quiet_view();
         v.hosts[0].messages = vec![
             MessageLine {
+                r#type: String::new(),
                 id: 1,
                 msg: "hub:1".into(),
                 origin: "hub".into(),
                 from: "lead@hub".into(),
                 to: "builder@hub".into(),
-                at: "2026-12-04T10:00:00Z".into(),
+                at: agent_manage::Time::parse_rfc3339("2026-12-04T10:00:00Z").unwrap(),
                 state: "held".into(),
                 via: "local".into(),
                 preview: "build it".into(),
             },
             MessageLine {
+                r#type: String::new(),
                 id: 2,
                 msg: "hub:1".into(),
                 origin: "hub".into(),
                 from: "lead@hub".into(),
                 to: "builder@hub".into(),
-                at: "2026-12-04T10:00:05Z".into(),
+                at: agent_manage::Time::parse_rfc3339("2026-12-04T10:00:05Z").unwrap(),
                 state: "delivered".into(),
                 via: "local".into(),
                 preview: "build it".into(),
@@ -3478,12 +3481,13 @@ mod tests {
 
         // Live message arrives, followed by its delivered step and a repeat in a refresh.
         let held = MessageLine {
+            r#type: String::new(),
             id: 3,
             msg: "hub:2".into(),
             origin: "phone".into(),
             from: "phone-shell@phone".into(),
             to: "lead@hub".into(),
-            at: "2026-12-04T10:01:00Z".into(),
+            at: agent_manage::Time::parse_rfc3339("2026-12-04T10:01:00Z").unwrap(),
             state: "held".into(),
             via: "bus".into(),
             preview: "ping".into(),
@@ -3491,7 +3495,7 @@ mod tests {
         let delivered = MessageLine {
             id: 4,
             state: "delivered".into(),
-            at: "2026-12-04T10:01:02Z".into(),
+            at: agent_manage::Time::parse_rfc3339("2026-12-04T10:01:02Z").unwrap(),
             ..held.clone()
         };
         assert_eq!(m.on_bus(&BusLine::Message(held)), Effect::None);
@@ -5387,12 +5391,13 @@ mod tests {
         assert!(!gone_after.live && gone_after.status == "ended");
 
         let late_msg = BusLine::Message(MessageLine {
+            r#type: String::new(),
             id: 999,
             msg: "hub:999".into(),
             origin: "hub".into(),
             from: "lead@hub".into(),
             to: "gone@hub".into(),
-            at: "2026-12-04T10:10:00Z".into(),
+            at: agent_manage::Time::parse_rfc3339("2026-12-04T10:10:00Z").unwrap(),
             state: "held".into(),
             via: "local".into(),
             preview: "too late".into(),

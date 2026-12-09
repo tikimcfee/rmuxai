@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 use agent_manage::llm_usage::{ClaudeLimits, ExtraUsage, Limit, MoneyUsage, QuotaBar, QuotaBars};
 use agent_manage::{
     AgentRow, Backup, DataReport, DecisionOptionRow, DecisionRow, Footprint, FrictionRow,
-    HistoryRow, HostView, LlmUsage, MessageLine, SessionRow, SessionState, TaskRow, Tokens, Usage,
-    View,
+    HistoryRow, HostView, LlmUsage, MessageLine, SessionRow, SessionState, TaskRow, Time, Tokens,
+    Usage, View,
 };
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 
@@ -654,23 +654,25 @@ pub fn view(now: DateTime<Utc>) -> View {
     fill_agent_transcripts(&mut m_agents, &m_sessions, now);
     let hub_messages = vec![
         MessageLine {
+            r#type: "message".to_string(),
             id: 101,
             msg: "hub:1".to_string(),
             origin: "hub".to_string(),
             from: "lead@hub".to_string(),
             to: "lead-gui@hub".to_string(),
-            at: ts(now - Duration::minutes(5)),
+            at: Time::from(now - Duration::minutes(5)),
             state: "delivered".to_string(),
             via: "local".to_string(),
             preview: "run the build and check screenshots".to_string(),
         },
         MessageLine {
+            r#type: "message".to_string(),
             id: 102,
             msg: "hub:2".to_string(),
             origin: "phone".to_string(),
             from: "phone-shell@phone".to_string(),
             to: "lead@hub".to_string(),
-            at: ts(now - Duration::minutes(2)),
+            at: Time::from(now - Duration::minutes(2)),
             state: "typed".to_string(),
             via: "bus".to_string(),
             preview: "keyboard layout looks clean".to_string(),
@@ -692,6 +694,7 @@ pub fn view(now: DateTime<Utc>) -> View {
         friction: friction(now),
         history: history(&mut rng, now, &m_names, 80),
         llm_usage: Some(llm_usage(now)),
+        ..HostView::default()
     };
 
     let air = HostView {
@@ -734,12 +737,13 @@ pub fn view(now: DateTime<Utc>) -> View {
     );
     fill_agent_transcripts(&mut t_agents, &t_sessions, now);
     let phone_messages = vec![MessageLine {
+        r#type: "message".to_string(),
         id: 21,
         msg: "phone:1".to_string(),
         origin: "hub".to_string(),
         from: "lead@hub".to_string(),
         to: "phone-shell@phone".to_string(),
-        at: ts(now - Duration::minutes(9)),
+        at: Time::from(now - Duration::minutes(9)),
         state: "delivered".to_string(),
         via: "bus".to_string(),
         preview: "check the phone layout".to_string(),
@@ -770,6 +774,7 @@ pub fn view(now: DateTime<Utc>) -> View {
         }],
         history: history(&mut rng, now, &["phone-shell", "phone-shell-ui"], 40),
         llm_usage: None,
+        ..HostView::default()
     };
 
     let tasks = vec![

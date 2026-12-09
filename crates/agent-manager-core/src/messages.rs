@@ -11,8 +11,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-use agent_manage::{MESSAGE_LINES_KEPT, MessageLine};
-use chrono::{DateTime, Utc};
+use agent_manage::{MESSAGE_LINES_KEPT, MessageLine, Time};
 
 /// How many `msg` keys are remembered for first-sight deduplication across refreshes.
 const SEEN_MESSAGES: usize = 4096;
@@ -30,7 +29,7 @@ struct Entry {
 #[derive(Debug, Clone)]
 struct SeenRecord {
     id: i64,
-    at: String,
+    at: Time,
     state: String,
 }
 
@@ -97,7 +96,7 @@ impl MessageLog {
         let prev_state: Option<String>;
         let entries = self.per_host.entry(host.to_string()).or_default();
         if let Some(existing) = entries.iter_mut().find(|e| e.line.msg == line.msg) {
-            if is_store_reset(&line, existing.line.id, &existing.line.at) {
+            if is_store_reset(&line, existing.line.id, existing.line.at) {
                 reset = true;
                 prev_state = None;
                 self.next_order += 1;
@@ -113,10 +112,10 @@ impl MessageLog {
             }
         } else {
             if let Some(prev) = self.seen.get(&line.msg) {
-                if is_store_reset(&line, prev.id, &prev.at) {
+                if is_store_reset(&line, prev.id, prev.at) {
                     reset = true;
                     prev_state = None;
-                } else if is_newer_than(&line, prev.id, &prev.at) {
+                } else if is_newer_than(&line, prev.id, prev.at) {
                     prev_state = Some(prev.state.clone());
                 } else {
                     return LiveIngest::Ignored;
@@ -141,9 +140,9 @@ impl MessageLog {
 
     fn note_fresh(&mut self, line: MessageLine, live: bool, force_reset: bool) {
         if let Some(prev) = self.seen.get_mut(&line.msg) {
-            let reset = force_reset || is_store_reset(&line, prev.id, &prev.at);
+            let reset = force_reset || is_store_reset(&line, prev.id, prev.at);
             if !reset {
-                if is_newer_than(&line, prev.id, &prev.at) {
+                if is_newer_than(&line, prev.id, prev.at) {
                     prev.id = line.id;
                     prev.at = line.at;
                     prev.state = line.state;
@@ -151,7 +150,7 @@ impl MessageLog {
                 return;
             }
             prev.id = line.id;
-            prev.at = line.at.clone();
+            prev.at = line.at;
             prev.state = line.state.clone();
             self.push_fresh(line, live);
             return;
@@ -165,7 +164,7 @@ impl MessageLog {
             line.msg.clone(),
             SeenRecord {
                 id: line.id,
-                at: line.at.clone(),
+                at: line.at,
                 state: line.state.clone(),
             },
         );
@@ -192,7 +191,7 @@ impl MessageLog {
     pub fn all_messages(&self) -> Vec<&MessageLine> {
         let mut all: Vec<&Entry> = self.per_host.values().flatten().collect();
         all.sort_by(|a, b| {
-            compare_at(&a.line.at, &b.line.at)
+            compare_at(a.line.at, b.line.at)
                 .then_with(|| a.line.id.cmp(&b.line.id))
                 .then_with(|| a.order.cmp(&b.order))
         });
@@ -215,49 +214,43 @@ impl MessageLog {
     }
 }
 
-fn parse_at(s: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc))
-}
-
-fn compare_at(a: &str, b: &str) -> Ordering {
-    match (parse_at(a), parse_at(b)) {
-        (Some(ta), Some(tb)) => ta.cmp(&tb),
-        (Some(_), None) => Ordering::Greater,
-        (None, Some(_)) => Ordering::Less,
-        (None, None) => a.cmp(b),
+fn compare_at(a: Time, b: Time) -> Ordering {
+    match (!a.is_zero(), !b.is_zero()) {
+        (true, true) => a.cmp(&b),
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => Ordering::Equal,
     }
 }
 
-fn is_store_reset(incoming: &MessageLine, prev_id: i64, prev_at: &str) -> bool {
+fn is_store_reset(incoming: &MessageLine, prev_id: i64, prev_at: Time) -> bool {
     incoming.id > 0
         && prev_id > 0
         && incoming.id < prev_id
-        && compare_at(&incoming.at, prev_at) == Ordering::Greater
+        && compare_at(incoming.at, prev_at) == Ordering::Greater
 }
 
-fn is_newer_than(incoming: &MessageLine, prev_id: i64, prev_at: &str) -> bool {
+fn is_newer_than(incoming: &MessageLine, prev_id: i64, prev_at: Time) -> bool {
     if is_store_reset(incoming, prev_id, prev_at) {
         return true;
     }
     if incoming.id > 0 && prev_id > 0 {
         incoming.id >= prev_id
-    } else if !incoming.at.is_empty() && !prev_at.is_empty() {
-        compare_at(&incoming.at, prev_at) != Ordering::Less
+    } else if !incoming.at.is_zero() && !prev_at.is_zero() {
+        compare_at(incoming.at, prev_at) != Ordering::Less
     } else {
         true
     }
 }
 
 fn is_newer(incoming: &MessageLine, existing: &MessageLine) -> bool {
-    is_newer_than(incoming, existing.id, &existing.at)
+    is_newer_than(incoming, existing.id, existing.at)
 }
 
 fn sort_entries(entries: &mut [Entry]) {
     entries.sort_by(|a, b| {
-        let by_time = if !a.line.at.is_empty() || !b.line.at.is_empty() {
-            compare_at(&a.line.at, &b.line.at)
+        let by_time = if !a.line.at.is_zero() || !b.line.at.is_zero() {
+            compare_at(a.line.at, b.line.at)
         } else {
             Ordering::Equal
         };
@@ -273,12 +266,13 @@ mod tests {
 
     fn msg(host: &str, id: i64, n: i64, state: &str, at: &str) -> MessageLine {
         MessageLine {
+            r#type: String::new(),
             id,
             msg: format!("{host}:{n}"),
             origin: host.into(),
             from: format!("lead@{host}"),
             to: format!("worker@{host}"),
-            at: at.into(),
+            at: Time::parse_rfc3339(at).unwrap(),
             state: state.into(),
             via: "local".into(),
             preview: format!("msg {n}"),

@@ -6,125 +6,42 @@
 //! The host's bus publishes each change there, and answers a query there with the client's
 //! current record (a JSON array of records; a query for `focus/*` gets every client's).
 
-use std::sync::LazyLock;
 use std::time::Duration;
 
 use agent_base::gostd::strconv::quote;
 use agent_base::util::sanitize_terminal;
-use regex::Regex;
-use serde::{Deserialize, Serialize};
+
+pub use agent_wire::ClientFocus;
 
 use crate::client::{Conn, Msg, Subscription};
-use crate::contract::{is_valid_name, subject_client_focus, validate_agent, validate_host};
+use crate::contract::{subject_client_focus, validate_host};
 use crate::gotime::Time;
 use crate::runtime::{Context, block_on};
 
 /// How long a read of another host's client focus waits for it.
 pub const CLIENT_FOCUS_TIMEOUT: Duration = Duration::from_secs(3);
 
-static CLIENT_PATTERN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$").unwrap());
-
-/// termd terminal and namespace names: plain characters only, since they end up on screens.
-static TERMINAL_PATTERN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._@:-]{0,127}$").unwrap());
-
-/// One display client's focus on a host. `agent` names an agent on `target_host`; with no
-/// agent, the target is the raw termd terminal `terminal` in namespace `ns` there. `for_bot`
-/// names the one bot the record is meant for (null: any). A cleared record has no target.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClientFocus {
-    pub host: String,
-    #[serde(default)]
-    pub target_host: String,
-    pub client: String,
-    #[serde(default)]
-    pub ns: String,
-    #[serde(default)]
-    pub terminal: String,
-    #[serde(default)]
-    pub session: String,
-    #[serde(default)]
-    pub agent: Option<String>,
-    #[serde(default)]
-    pub for_bot: Option<String>,
-    #[serde(default, skip_serializing_if = "Time::is_zero")]
-    pub at: Time,
-    #[serde(default)]
-    pub cleared: bool,
-}
-
-impl ClientFocus {
-    /// A cleared record: `client` on `host` has nothing in focus (at `at`; zero when it never
-    /// had).
-    pub fn cleared(host: &str, client: &str, at: Time) -> Self {
-        Self {
-            host: host.to_string(),
-            target_host: host.to_string(),
-            client: client.to_string(),
-            at,
-            cleared: true,
-            ..Default::default()
-        }
-    }
-
-    /// Checks every field a host may send: names, and a target that matches `cleared`.
-    pub fn validate(&self) -> anyhow::Result<()> {
-        validate_host(&self.host)?;
-        validate_client(&self.client)?;
-        if !self.target_host.is_empty() {
-            validate_host(&self.target_host)?;
-        }
-        if let Some(bot) = &self.for_bot {
-            validate_bot(bot)?;
-        }
-        if self.cleared {
-            return Ok(());
-        }
-        match &self.agent {
-            Some(a) => validate_agent(a)?,
-            None => validate_terminal(&self.terminal, "terminal")?,
-        }
-        if !self.ns.is_empty() {
-            validate_terminal(&self.ns, "namespace")?;
-        }
-        Ok(())
-    }
-
-    /// What screens show from another host: fields stripped of terminal control sequences.
-    fn sanitized(mut self) -> Self {
-        self.ns = sanitize_terminal(&self.ns);
-        self.terminal = sanitize_terminal(&self.terminal);
-        self.session = sanitize_terminal(&self.session);
-        self
-    }
+/// What screens show from another host: fields stripped of terminal control sequences.
+fn sanitize_client_focus(mut rec: ClientFocus) -> ClientFocus {
+    rec.ns = sanitize_terminal(&rec.ns);
+    rec.terminal = sanitize_terminal(&rec.terminal);
+    rec.session = sanitize_terminal(&rec.session);
+    rec
 }
 
 /// A display client's name: a letter or digit, then letters, digits, `_` or `-`.
 pub fn validate_client(name: &str) -> anyhow::Result<()> {
-    if !CLIENT_PATTERN.is_match(name) {
-        anyhow::bail!(
-            "invalid client name {} (a letter or digit, then letters, digits, _ or -; at most 64)",
-            quote(name)
-        );
-    }
-    Ok(())
+    agent_wire::validate_client(name).map_err(anyhow::Error::from)
 }
 
 /// A bot's name (`--for-bot`): checked as an agent name is.
 pub fn validate_bot(name: &str) -> anyhow::Result<()> {
-    if !is_valid_name(name) {
-        anyhow::bail!("invalid bot name {}", quote(name));
-    }
-    Ok(())
+    agent_wire::validate_bot(name).map_err(anyhow::Error::from)
 }
 
 /// A termd terminal or namespace name.
 pub fn validate_terminal(name: &str, what: &str) -> anyhow::Result<()> {
-    if !TERMINAL_PATTERN.is_match(name) {
-        anyhow::bail!("invalid {what} name {}", quote(name));
-    }
-    Ok(())
+    agent_wire::validate_terminal(name, what).map_err(anyhow::Error::from)
 }
 
 /// Publishes `rec` on its key. Like any put it only queues: flush before exiting.
@@ -141,7 +58,7 @@ pub fn decode_client_focus(subject: &str, data: &[u8]) -> anyhow::Result<ClientF
     let rec: ClientFocus = serde_json::from_slice(data)
         .map_err(|e| anyhow::anyhow!("decoding client focus on {subject}: {e}"))?;
     check_key(subject, &rec)?;
-    Ok(rec.sanitized())
+    Ok(sanitize_client_focus(rec))
 }
 
 fn check_key(subject: &str, rec: &ClientFocus) -> anyhow::Result<()> {
@@ -180,7 +97,7 @@ pub fn request_client_focus(
     let mut found = None;
     for rec in records {
         check_key(&subject, &rec)?;
-        found = Some(rec.sanitized());
+        found = Some(sanitize_client_focus(rec));
     }
     Ok(found.unwrap_or_else(|| ClientFocus::cleared(host, client, Time::default())))
 }

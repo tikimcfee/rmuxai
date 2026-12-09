@@ -110,8 +110,8 @@ name = "agent-bus"
 version = "0.2.0"
 dependencies = [
  "agent-base",
- "agent-manage",
  "agent-roster",
+ "agent-wire",
  "anyhow",
  "base64 0.23.1",
  "chrono",
@@ -274,9 +274,8 @@ name = "agent-manage"
 version = "0.2.0"
 dependencies = [
  "agent-base",
- "agent-transcript",
+ "agent-wire",
  "chrono",
- "serde",
  "serde_json",
 ]
 
@@ -311,8 +310,8 @@ version = "0.2.0"
 dependencies = [
  "agent-base",
  "agent-discovery",
- "agent-manage",
  "agent-store",
+ "agent-wire",
  "anyhow",
  "chrono",
  "serde",
@@ -399,6 +398,7 @@ name = "agent-transcript"
 version = "0.2.0"
 dependencies = [
  "agent-base",
+ "agent-wire",
  "anyhow",
  "chrono",
  "memchr",
@@ -407,6 +407,15 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "agent-wire"
+version = "0.2.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

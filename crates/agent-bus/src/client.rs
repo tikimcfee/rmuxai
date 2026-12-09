@@ -8,7 +8,7 @@
 //! [`Context`]. Callbacks run on threads of our own, never on Zenoh's, which
 //! can stall the session if blocked.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 #[cfg(feature = "test-seams")]
@@ -29,21 +29,21 @@ use zenoh::sample::Sample;
 
 use crate::contract::{
     AgentInfo, AgentRef, CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse,
-    DeliverResponse, ErrNoBus, FleetAgent, FleetFriction, FleetHost, FleetReport, FleetRequest,
-    FocusEvent, FrictionRequest, FrictionResponse, INPUT_CLOSE, INPUT_OPEN, INPUT_RELEASE,
-    INPUT_RESIZE, INPUT_SEND, INPUT_TAKE, INPUT_VIEWPORT, InputDims, InputItem, InputOpened,
-    InputRequest, InputSent, InputSize, InputTake, KeysRequest, KeysResponse, LOCAL_PROBE,
-    ListRequest, ListResponse, LogsRequest, LogsResponse, MAX_INPUT_LEASE_BYTES, OP_CAPTURE,
-    OP_CLEANUP, OP_FLEET, OP_FRICTION, OP_INDEX, OP_INPUT, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE,
-    OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE, OP_ROSTER, OP_SCREEN, OP_SEND, OP_SPAWN,
-    OP_STAGE, OP_STATE, OP_STATUS, OP_TEMPLATE, ProbeRequest, ProbeResponse, RESPONSE_DELIVER,
-    RPCResponse, RespondRequest, RestartRequest, RestartResponse, ResumeRequest, ResumeResponse,
-    ReviveRequest, ReviveResponse, SCREEN_CLOSE, SCREEN_LIST, SCREEN_NEXT, SCREEN_OPEN,
-    SCREEN_POLL, SCREEN_REPAINT, SCREEN_VIEW, STAGE_STAGE, SUBJECT_ROOT, ScreenAttachment,
-    ScreenFrames, ScreenList, ScreenOpened, ScreenRequest, ScreenView, SendRequest, SendResponse,
-    SpawnRequest, SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse,
-    StatusRequest, StatusResponse, TEMPLATE_RESUME, TEMPLATE_START, TemplateRequest,
-    TemplateResponse, subject_local, subject_rpc, subject_rpc_from, subject_view, validate_host,
+    DeliverResponse, ErrNoBus, FleetHost, FleetRequest, FrictionRequest, FrictionResponse,
+    INPUT_CLOSE, INPUT_OPEN, INPUT_RELEASE, INPUT_RESIZE, INPUT_SEND, INPUT_TAKE, INPUT_VIEWPORT,
+    InputDims, InputItem, InputOpened, InputRequest, InputSent, InputSize, InputTake, KeysRequest,
+    KeysResponse, LOCAL_PROBE, ListRequest, ListResponse, LogsRequest, LogsResponse,
+    MAX_INPUT_LEASE_BYTES, OP_CAPTURE, OP_CLEANUP, OP_FLEET, OP_FRICTION, OP_INDEX, OP_INPUT,
+    OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE, OP_ROSTER,
+    OP_SCREEN, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_TEMPLATE, ProbeRequest,
+    ProbeResponse, RESPONSE_DELIVER, RPCResponse, RespondRequest, RestartRequest, RestartResponse,
+    ResumeRequest, ResumeResponse, ReviveRequest, ReviveResponse, SCREEN_CLOSE, SCREEN_LIST,
+    SCREEN_NEXT, SCREEN_OPEN, SCREEN_POLL, SCREEN_REPAINT, SCREEN_VIEW, STAGE_STAGE, SUBJECT_ROOT,
+    ScreenAttachment, ScreenFrames, ScreenList, ScreenOpened, ScreenRequest, ScreenView,
+    SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageRequest, StageResponse,
+    StateRequest, StateResponse, StatusRequest, StatusResponse, TEMPLATE_RESUME, TEMPLATE_START,
+    TemplateRequest, TemplateResponse, subject_local, subject_rpc, subject_rpc_from, subject_view,
+    validate_host,
 };
 use crate::daemon::BUS_URL_FILE;
 use crate::runtime::{Context, ContextError, block_on};
@@ -2108,11 +2108,11 @@ impl RpcClient {
         &self,
         ctx: &Context,
         host: &str,
-        req: &agent_manage::Request,
-    ) -> anyhow::Result<agent_manage::HostView> {
+        req: &agent_wire::ManageRequest,
+    ) -> anyhow::Result<agent_wire::HostView> {
         let mut raw: serde_json::Value = self.call(ctx, host, OP_MANAGE, req)?;
         clean_json(&mut raw);
-        let mut view: agent_manage::HostView = serde_json::from_value(raw)?;
+        let mut view: agent_wire::HostView = serde_json::from_value(raw)?;
         // The host is the one asked, whatever it calls itself.
         view.host = host.to_string();
         view.reachable = true;
@@ -2125,8 +2125,8 @@ impl RpcClient {
                     .is_some_and(|(n, h)| h == host && crate::contract::is_valid_name(n));
             rec == host && crate::contract::is_valid_name(rec) && to_ok
         });
-        if view.messages.len() > agent_manage::MESSAGE_LINES_KEPT {
-            let start = view.messages.len() - agent_manage::MESSAGE_LINES_KEPT;
+        if view.messages.len() > agent_wire::MESSAGE_LINES_KEPT {
+            let start = view.messages.len() - agent_wire::MESSAGE_LINES_KEPT;
             view.messages = view.messages.split_off(start);
         }
         Ok(view)
@@ -2177,8 +2177,15 @@ impl RpcClient {
     /// [`NoRespondersError`] or [`TimeoutError`] (see [`is_unanswered`]).
     pub fn fleet(&self, ctx: &Context, host: &str, req: FleetRequest) -> anyhow::Result<FleetHost> {
         let client = self.with_fleet_timeout();
-        let mut resp: FleetHost = client.call(ctx, host, OP_FLEET, &req)?;
-        clean_fleet_host(&mut resp);
+        let mut raw: serde_json::Value = client.call(ctx, host, OP_FLEET, &req)?;
+        if raw.is_null() {
+            return Ok(FleetHost::default());
+        }
+        clean_json(&mut raw);
+        let mut resp: FleetHost = serde_json::from_value(raw)?;
+        for a in &mut resp.agents {
+            clean_fleet_agent_tool_input(a);
+        }
         Ok(resp)
     }
 
@@ -2442,90 +2449,12 @@ fn clean_agent_info(a: &mut AgentInfo) {
     a.cli_version = clean(&a.cli_version);
 }
 
-fn clean_focus_event(ev: &mut FocusEvent) {
-    ev.host = clean(&ev.host);
-    ev.agent = clean(&ev.agent);
-    ev.session = clean(&ev.session);
-    ev.by = clean(&ev.by);
-}
-
-fn clean_fleet_agent(a: &mut FleetAgent) {
-    a.name = clean(&a.name);
-    a.session = clean(&a.session);
-    a.spawned_by = clean(&a.spawned_by);
-    a.backend = clean(&a.backend);
-    a.model = clean(&a.model);
-    a.effort = clean(&a.effort);
-    a.status = clean(&a.status);
-    a.end_reason = clean(&a.end_reason);
-    a.detail = clean(&a.detail);
-    a.session_id = clean(&a.session_id);
-    a.session_name = clean(&a.session_name);
-    a.cwd = clean(&a.cwd);
-    a.cli_version = clean(&a.cli_version);
-    for f in &mut a.flags {
-        *f = clean(f);
+fn clean_fleet_agent_tool_input(a: &mut agent_wire::FleetAgent) {
+    if !a.tool_input.is_empty() {
+        a.tool_input = clean_tool_input(&a.tool_input);
     }
     for c in &mut a.children {
-        clean_fleet_agent(c);
-    }
-}
-
-fn clean_map(m: &BTreeMap<String, i64>) -> BTreeMap<String, i64> {
-    m.iter().map(|(k, &v)| (clean(k), v)).collect()
-}
-
-fn clean_fleet_friction(f: &mut FleetFriction) {
-    f.by_kind = clean_map(&f.by_kind);
-}
-
-fn clean_fleet_report(r: &mut FleetReport) {
-    r.agents_by_status = clean_map(&r.agents_by_status);
-    r.agents_by_backend = clean_map(&r.agents_by_backend);
-    r.sessions_7d_by_harness = clean_map(&r.sessions_7d_by_harness);
-    r.messages_per_day_7d = clean_map(&r.messages_per_day_7d);
-    r.friction_open_by_kind = clean_map(&r.friction_open_by_kind);
-    r.friction_resolved_by_kind = clean_map(&r.friction_resolved_by_kind);
-    for s in &mut r.long_sessions {
-        s.agent = clean(&s.agent);
-        s.session_id = clean(&s.session_id);
-        s.backend = clean(&s.backend);
-    }
-}
-
-fn clean_fleet_host(h: &mut FleetHost) {
-    h.host = clean(&h.host);
-    h.build = clean(&h.build);
-    h.build_revision = clean(&h.build_revision);
-    h.error = clean(&h.error);
-    for a in &mut h.agents {
-        clean_fleet_agent(a);
-    }
-    if let Some(ref mut f) = h.focus {
-        clean_focus_event(f);
-    }
-    for j in &mut h.jobs {
-        j.script = clean(&j.script);
-        j.by = clean(&j.by);
-        j.unit = clean(&j.unit);
-        j.memory_max = clean(&j.memory_max);
-    }
-    for ho in &mut h.handoffs {
-        ho.agent = clean(&ho.agent);
-        ho.path = clean(&ho.path);
-        ho.error = clean(&ho.error);
-    }
-    if let Some(ref mut fr) = h.friction {
-        clean_fleet_friction(fr);
-    }
-    if let Some(ref mut rep) = h.report {
-        clean_fleet_report(rep);
-    }
-    for f in &mut h.findings {
-        f.project = clean(&f.project);
-        f.kind = clean(&f.kind);
-        f.summary = clean(&f.summary);
-        f.owner = clean(&f.owner);
+        clean_fleet_agent_tool_input(c);
     }
 }
 

@@ -23,6 +23,7 @@ agent-claudereg = { path = "crates/agent-claudereg" }
 agent-transcript = { path = "crates/agent-transcript" }
 agent-discovery = { path = "crates/agent-discovery" }
 agent-backend = { path = "crates/agent-backend" }
+agent-wire = { path = "crates/agent-wire" }
 agent-bus = { path = "crates/agent-bus" }
 agent-service = { path = "crates/agent-service" }
 agent-fleet = { path = "crates/agent-fleet" }

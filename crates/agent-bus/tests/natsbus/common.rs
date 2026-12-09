@@ -779,8 +779,8 @@ impl Handler for FakeRpc {
     fn manage(
         &self,
         _ctx: &Context,
-        req: agent_manage::Request,
-    ) -> anyhow::Result<agent_manage::HostView> {
+        req: agent_wire::ManageRequest,
+    ) -> anyhow::Result<agent_wire::HostView> {
         self.record(RecordedReq::Manage(req.sessions));
         let runs = self
             .got
@@ -789,7 +789,7 @@ impl Handler for FakeRpc {
             .iter()
             .filter(|r| matches!(r, RecordedReq::Manage(_)))
             .count();
-        Ok(agent_manage::HostView {
+        Ok(agent_wire::HostView {
             usage_pending: runs as i64,
             ..Default::default()
         })

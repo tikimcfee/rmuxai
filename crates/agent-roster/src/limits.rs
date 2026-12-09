@@ -1,9 +1,9 @@
 //! Plan limits in availability (docs/ROSTER.md, "Availability"): how much
 //! of its plan's limit an entry's harness has used, from llm-exp's usage
-//! snapshot (agent_manage::llm_usage), which the caller reads and passes
+//! snapshot (agent_wire::LlmUsage / agent_manage::llm_usage), which the caller reads and passes
 //! in. The snapshot is per plan window, not per model, except Claude's one
 //! named model.
-use agent_manage::llm_usage::LlmUsage;
+use agent_wire::LlmUsage;
 use chrono::{DateTime, Local, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 

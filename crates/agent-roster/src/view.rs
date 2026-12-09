@@ -8,7 +8,7 @@ use std::path::Path;
 use agent_store::{RosterEntry, RosterNote, Store};
 use serde::{Deserialize, Serialize};
 
-use agent_manage::llm_usage::LlmUsage;
+use agent_wire::LlmUsage;
 use chrono::{DateTime, Utc};
 
 use crate::key::Key;
