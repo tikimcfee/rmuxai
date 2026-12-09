@@ -93,7 +93,9 @@ opt-level = 2
 strip = true
 lto = "thin"
 
-# Only certificates we bless are trusted: zenoh-link-tls, patched so the dialing side never
-# loads the public WebPKI roots (vendor/README.md has why, upstream links, and how to update).
+# Vendored Zenoh patches (vendor/README.md has why, upstream links, and how to update):
+# - zenoh-link-tls: pinned trust roots (no public WebPKI), PR #2910 split TLS I/O, wakeable redial
+# - zenoh: clear removed/replaced NodeIndex from cached routing trees (#2874 + same-ZID reconnect)
 [patch.crates-io]
+zenoh = { path = "vendor/zenoh" }
 zenoh-link-tls = { path = "vendor/zenoh-link-tls" }
