@@ -625,6 +625,11 @@ struct RxInner {
     remote_fin: bool,
     remote_rst: bool,
     protocol_err: Option<&'static str>,
+    /// Optional `PubMatch` watch sender woken on `FIN` or `RST` so
+    /// `PubMatch::wait_matched` cannot time out if Zenoh's async
+    /// `MatchingListener` coalesces a fast `false -> true -> false` peer
+    /// lifecycle into zero callbacks.
+    peer_terminal_tx: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 struct RxState {
@@ -650,6 +655,7 @@ impl RxState {
                 remote_fin: false,
                 remote_rst: false,
                 protocol_err: None,
+                peer_terminal_tx: None,
             }),
             #[cfg(test)]
             drop_next_wins: AtomicU64::new(0),
@@ -702,13 +708,30 @@ impl RxState {
             }
             Ok(StreamFrame::Fin) => {
                 st.remote_fin = true;
+                if let Some(tx) = st.peer_terminal_tx.take() {
+                    let _ = tx.send(true);
+                }
             }
             Ok(StreamFrame::Rst) => {
                 st.remote_rst = true;
+                if let Some(tx) = st.peer_terminal_tx.take() {
+                    let _ = tx.send(true);
+                }
             }
         }
         drop(st);
         self.wake.wake();
+    }
+
+    /// Registers a `PubMatch` watch sender to be signaled `true` on `FIN` or
+    /// `RST` (or immediately if `FIN`/`RST` has already arrived).
+    fn notify_on_peer_terminal(&self, tx: tokio::sync::watch::Sender<bool>) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.remote_fin || st.remote_rst {
+            let _ = tx.send(true);
+        } else {
+            st.peer_terminal_tx = Some(tx);
+        }
     }
 
     fn note_written(&self, n: usize) {
@@ -726,6 +749,7 @@ impl RxState {
 }
 
 struct PubMatch {
+    tx: tokio::sync::watch::Sender<bool>,
     rx: tokio::sync::watch::Receiver<bool>,
     peer_gone: Arc<AtomicBool>,
     _listener: MatchingListener<()>,
@@ -734,15 +758,20 @@ struct PubMatch {
 impl PubMatch {
     fn attach(pub_: &Publisher<'static>, wake: WakeSender) -> anyhow::Result<Self> {
         // Monotonic latch (`false -> true` only): once the peer's subscriber
-        // has matched at least once, `rx` stays `true` even if a short-lived
-        // target flushes its final bytes (`FIN`) and drops its subscriber
-        // before the caller enters `wait_matched`.
+        // has matched at least once (or `FIN`/`RST` arrives via
+        // `terminal_notifier`), `rx` stays `true`.
+        //
+        // Zenoh's `declare_matches_listener_inner` checks live
+        // `matching_status()` synchronously before `.wait()` returns and sets
+        // its internal `current = true` + calls `callback(true)` when already
+        // matched. Driving `ever_matched` solely from this callback keeps it in
+        // lockstep with Zenoh's internal `current` flag.
         let (tx, rx) = tokio::sync::watch::channel(false);
         let ever_matched = Arc::new(AtomicBool::new(false));
         let peer_gone = Arc::new(AtomicBool::new(false));
         let ever_cl = Arc::clone(&ever_matched);
         let gone_cl = Arc::clone(&peer_gone);
-        let wake_cb = wake.clone();
+        let wake_cb = wake;
         let tx_cl = tx.clone();
         let listener = pub_
             .matching_listener()
@@ -758,30 +787,79 @@ impl PubMatch {
             })
             .wait()
             .map_err(|e| anyhow::anyhow!("attaching matching listener: {e}"))?;
-        if pub_
-            .matching_status()
-            .wait()
-            .map_err(|e| anyhow::anyhow!("checking matching status: {e}"))?
-            .matching()
-        {
-            ever_matched.store(true, Ordering::Release);
-            let _ = tx.send(true);
-            // Re-check in case an unmatched callback fired just before `ever_matched` was set.
-            if !pub_
-                .matching_status()
-                .wait()
-                .map_err(|e| anyhow::anyhow!("re-checking matching status: {e}"))?
-                .matching()
-            {
-                peer_gone.store(true, Ordering::Release);
-                wake.wake();
-            }
-        }
         Ok(Self {
+            tx,
             rx,
             peer_gone,
             _listener: listener,
         })
+    }
+
+    /// Watch sender that `RxState::notify_on_peer_terminal` signals on `FIN` or
+    /// `RST` so `wait_matched` cannot stall when Zenoh coalesces a fast
+    /// `false -> true -> false` matching lifecycle into zero callbacks.
+    fn terminal_notifier(&self) -> tokio::sync::watch::Sender<bool> {
+        self.tx.clone()
+    }
+
+    /// Single synchronous check/re-arm called **once** by `run_stream_pump`
+    /// after `remote_fin && write_buf.is_empty()` when `is_peer_gone()` is
+    /// still `false`.
+    ///
+    /// Zenoh 1.10.2's `update_matching_status` dispatches transitions
+    /// asynchronously on `ZRuntime::Net` and re-checks live `matching_status()`
+    /// before flipping its listener's `current` flag; if a short-lived peer
+    /// declares its subscriber, sends `FIN`, and drops its subscriber before
+    /// `ZRuntime::Net` runs the `true` task, both `true` and `false` callbacks
+    /// are dropped and `peer_gone` stays `false` forever.
+    ///
+    /// Attaching a fresh `MatchingListener` here executes Zenoh's synchronous
+    /// `matching_status()` check under `current.lock()` inside
+    /// `declare_matches_listener_inner`:
+    /// - If the peer's subscriber is already absent (`matched_at_attach == false`
+    ///   on return), peer departure is proven (we already received its `FIN`),
+    ///   so we latch `peer_gone = true` and return `true`.
+    /// - If the peer's subscriber is still present (true half-close or about to
+    ///   drop), Zenoh synchronously sets the fresh listener's `current = true`
+    ///   and invokes its callback with `true` (`matched_at_attach == true`).
+    ///   Installing that fresh listener into `self._listener` guarantees that
+    ///   **this fresh listener's callback** will receive `matching == false`,
+    ///   latch `self.peer_gone = true`, and call `wake.wake()` when the peer
+    ///   drops its subscriber later.
+    fn confirm_or_rearm_after_fin(&mut self, pub_: &Publisher<'static>, wake: &WakeSender) -> bool {
+        if self.is_peer_gone() {
+            return true;
+        }
+        let matched_at_attach = Arc::new(AtomicBool::new(false));
+        let matched_cl = Arc::clone(&matched_at_attach);
+        let gone_cl = Arc::clone(&self.peer_gone);
+        let wake_cb = wake.clone();
+        let fresh_listener = match pub_
+            .matching_listener()
+            .callback(move |status| {
+                if status.matching() {
+                    matched_cl.store(true, Ordering::Release);
+                } else if matched_cl.load(Ordering::Acquire) {
+                    gone_cl.store(true, Ordering::Release);
+                    wake_cb.wake();
+                }
+            })
+            .wait()
+        {
+            Ok(l) => l,
+            Err(_) => {
+                // Session closed: peer cannot remain matched.
+                self.peer_gone.store(true, Ordering::Release);
+                return true;
+            }
+        };
+        if !matched_at_attach.load(Ordering::Acquire) {
+            drop(fresh_listener);
+            self.peer_gone.store(true, Ordering::Release);
+            return true;
+        }
+        self._listener = fresh_listener;
+        self.is_peer_gone()
     }
 
     fn wait_matched(&mut self, ctx: &Context) -> Result<(), ContextError> {
@@ -1245,6 +1323,7 @@ fn run_stream_pump(
     let mut local_peer_closed = peer_already_closed;
     let mut sent_fin = false;
     let mut remote_fin = false;
+    let mut checked_peer_after_fin = false;
     let mut local_wr_shutdown = peer_already_closed;
     let mut put_failed = false;
     let mut write_buf: VecDeque<(Vec<u8>, usize)> = VecDeque::new();
@@ -1523,16 +1602,24 @@ fn run_stream_pump(
         if local_rd_eof && remote_fin && write_buf.is_empty() {
             break 'pump "eof";
         }
-        if remote_fin && write_buf.is_empty() && parts.pub_match.is_peer_gone() {
-            // Peer finished sending (FIN) AND dropped its inbound subscriber
-            // (full close rather than half-close), and we already flushed every
-            // pre-FIN byte and called shutdown(SHUT_WR) on our local socket.
-            // `is_peer_gone()` alone never closes the caller without FIN: FIN
-            // and RST share the same publisher and priority as DATA, so they
-            // arrive in order behind it, and a lost RST can only come from
-            // Zenoh closing the transport, which fires the `alive` (or
-            // stream-token) DELETE that aborts the pump.
-            break 'pump "remote_eof";
+        if remote_fin && write_buf.is_empty() {
+            if !checked_peer_after_fin && !parts.pub_match.is_peer_gone() {
+                checked_peer_after_fin = true;
+                parts
+                    .pub_match
+                    .confirm_or_rearm_after_fin(&parts.tx_pub, &parts.rx_state.wake);
+            }
+            if parts.pub_match.is_peer_gone() {
+                // Peer finished sending (FIN) AND dropped its inbound subscriber
+                // (full close rather than half-close), and we already flushed every
+                // pre-FIN byte and called shutdown(SHUT_WR) on our local socket.
+                // `is_peer_gone()` alone never closes the caller without FIN: FIN
+                // and RST share the same publisher and priority as DATA, so they
+                // arrive in order behind it, and a lost RST can only come from
+                // Zenoh closing the transport, which fires the `alive` (or
+                // stream-token) DELETE that aborts the pump.
+                break 'pump "remote_eof";
+            }
         }
         if local_peer_closed {
             match parts.role {
@@ -2315,6 +2402,7 @@ fn run_target_stream(
             return;
         }
     };
+    rx_state.notify_on_peer_terminal(pub_match.terminal_notifier());
 
     // Flush router so `c2s` subscriber is installed on our router before replying ok.
     if let Err(e) = shared.conn.flush_timeout(shared.cfg.open_timeout) {
@@ -3421,6 +3509,7 @@ impl LinkTracker {
             .map_err(|e| StreamDialError::new(StreamErrorCode::BusDown, format!("{e:#}")))?;
         let mut pub_match = PubMatch::attach(&c2s_pub, wake_tx)
             .map_err(|e| StreamDialError::new(StreamErrorCode::BusDown, format!("{e:#}")))?;
+        rx_state.notify_on_peer_terminal(pub_match.terminal_notifier());
         let stream_token = conn
             .declare_alive(&token_key)
             .map_err(|e| StreamDialError::new(StreamErrorCode::BusDown, format!("{e:#}")))?;
@@ -3823,6 +3912,7 @@ mod wire_tests {
             .wait()
             .unwrap();
         let pub_match = PubMatch::attach(&tx_pub, wake_tx).unwrap();
+        rx_state.notify_on_peer_terminal(pub_match.terminal_notifier());
         let parts = PumpParts {
             role,
             tx_pub,
@@ -4760,5 +4850,229 @@ mod wire_tests {
                 .contains_key("host-b"),
             "probe barrier cleanup must remove pgen entries on stop"
         );
+    }
+
+    /// t185 / friction #125 (pump hangs): when Zenoh's async `MatchingListener`
+    /// coalesces a fast `false -> true -> false` peer lifecycle into zero
+    /// callbacks (peer delivered `DATA` + `FIN` and dropped its `c2s` subscriber
+    /// before `ZRuntime::Net` ran the `true` transition), `run_stream_pump` must
+    /// still exit `"remote_eof"` immediately instead of parking forever in
+    /// `LocalWaiter::wait` — both at `send_credit == 0` with an active writer
+    /// (`target_write_epipe_drains_final_bytes_and_fin_no_rst`) and at
+    /// `send_credit > 0` with an idle open client socket
+    /// (`target_peer_closed_before_pump_start_delivers_final_bytes`).
+    #[test]
+    fn pump_exits_remote_eof_when_matching_listener_coalesces_fast_peer_departure() {
+        let session = in_process_zenoh_session();
+
+        for (tag, window, write_bytes) in [
+            ("zero-credit", 16u32, 64usize),
+            ("idle-open-socket", STREAM_WINDOW, 0usize),
+        ] {
+            let c2s = format!("rmux/unit/s/t185-pump-{tag}/c2s");
+            let s2c = format!("rmux/unit/s/t185-pump-{tag}/s2c");
+
+            // Attach caller with no `c2s` subscriber present, deterministically
+            // reproducing the post-coalescing state (`ever_matched == false`,
+            // `peer_gone == false`) while no live peer subscriber exists.
+            let (c_parts, _, _) =
+                make_pump_parts(&session, PumpRole::Caller, &c2s, &s2c, window, None);
+            assert!(
+                !c_parts.pub_match.is_peer_gone(),
+                "{tag}: precondition: peer_gone must start false"
+            );
+
+            let s2c_pub = session
+                .declare_publisher(s2c)
+                .congestion_control(CongestionControl::Block)
+                .priority(STREAM_PRIORITY)
+                .wait()
+                .unwrap();
+            s2c_pub
+                .put(StreamFrame::encode_data(1, b"ERROR restart\n").unwrap())
+                .wait()
+                .unwrap();
+            s2c_pub.put(StreamFrame::encode_fin()).wait().unwrap();
+
+            let (mut client_rd, c_bus) = UnixStream::pair().unwrap();
+            let mut client_wr = client_rd.try_clone().unwrap();
+            if write_bytes > 0 {
+                // Exceed the initial window so `c_th` hits `send_credit == 0`
+                // with `client_wr` still open and unread bytes remaining in `c_bus`.
+                client_wr.write_all(&vec![b'k'; write_bytes]).unwrap();
+            }
+
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let c_th = std::thread::spawn(move || {
+                let why = run_stream_pump(c_parts, c_bus, Vec::new());
+                let _ = done_tx.send(why);
+                why
+            });
+
+            let mut got = Vec::new();
+            client_rd.read_to_end(&mut got).unwrap();
+            assert_eq!(got, b"ERROR restart\n");
+
+            // Notice `client_rd` and `client_wr` are STILL open when joining `c_th`,
+            // matching `target_peer_closed_before_pump_start_delivers_final_bytes`.
+            let why = done_rx.recv_timeout(UNIT_TIMEOUT).unwrap_or_else(|_| {
+                panic!("{tag}: caller pump hung after remote FIN with coalesced peer departure")
+            });
+            assert_eq!(why, "remote_eof");
+            assert_eq!(c_th.join().unwrap(), "remote_eof");
+            drop(client_wr);
+            drop(client_rd);
+        }
+    }
+
+    /// t185 / friction #125 (re-arm on half-close): if the peer's subscriber is
+    /// still present when `confirm_or_rearm_after_fin` runs after `FIN`, the
+    /// pump stays alive (forwarding c2s bytes once `WIN` arrives), and the
+    /// freshly installed `MatchingListener` callback wakes the pump and exits
+    /// `"remote_eof"` when the peer drops its subscriber later at `send_credit == 0`.
+    #[test]
+    fn pump_rearms_after_fin_on_half_close_and_wakes_on_later_peer_drop() {
+        let session = in_process_zenoh_session();
+        let c2s = "rmux/unit/s/t185-half/c2s";
+        let s2c = "rmux/unit/s/t185-half/s2c";
+
+        let (c_parts, _, _) = make_pump_parts(&session, PumpRole::Caller, c2s, s2c, 32, None);
+
+        // Target holds its `c2s` subscriber open (true half-close after s2c FIN).
+        let (c2s_tx, c2s_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let t_c2s_sub = session
+            .declare_subscriber(c2s.to_string())
+            .callback(move |s| {
+                let raw = s.payload().to_bytes();
+                if let Ok(StreamFrame::Data { payload, .. }) = StreamFrame::decode(&raw) {
+                    let _ = c2s_tx.send(payload);
+                }
+            })
+            .wait()
+            .unwrap();
+        let s2c_pub = session
+            .declare_publisher(s2c.to_string())
+            .congestion_control(CongestionControl::Block)
+            .priority(STREAM_PRIORITY)
+            .wait()
+            .unwrap();
+
+        let (mut client_rd, c_bus) = UnixStream::pair().unwrap();
+        let mut client_wr = client_rd.try_clone().unwrap();
+        client_wr.write_all(&[b'a'; 32]).unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let c_th = std::thread::spawn(move || {
+            let why = run_stream_pump(c_parts, c_bus, Vec::new());
+            let _ = done_tx.send(why);
+            why
+        });
+
+        // Wait for the first 32 bytes to reach target so caller is at `send_credit == 0`.
+        let mut seen = Vec::new();
+        while seen.len() < 32 {
+            seen.extend_from_slice(&c2s_rx.recv_timeout(UNIT_TIMEOUT).unwrap());
+        }
+        assert_eq!(seen, vec![b'a'; 32]);
+
+        // Target half-closes s2c (DATA + FIN) while keeping `t_c2s_sub` alive.
+        s2c_pub
+            .put(StreamFrame::encode_data(1, b"half").unwrap())
+            .wait()
+            .unwrap();
+        s2c_pub.put(StreamFrame::encode_fin()).wait().unwrap();
+
+        let mut got = Vec::new();
+        client_rd.read_to_end(&mut got).unwrap();
+        assert_eq!(got, b"half");
+
+        // Confirm pump stayed alive after FIN + re-arm by granting WIN(32) and
+        // streaming 32 more c2s bytes through to `t_c2s_sub`, returning to credit 0.
+        s2c_pub
+            .put(StreamFrame::encode_win(32).unwrap())
+            .wait()
+            .unwrap();
+        client_wr.write_all(&[b'b'; 32]).unwrap();
+        let mut seen2 = Vec::new();
+        while seen2.len() < 32 {
+            seen2.extend_from_slice(&c2s_rx.recv_timeout(UNIT_TIMEOUT).unwrap());
+        }
+        assert_eq!(seen2, vec![b'b'; 32]);
+
+        // Now target drops its `c2s` subscriber at zero credit while `client_wr`
+        // is still open: the re-armed MatchingListener callback must wake `c_th`.
+        drop(t_c2s_sub);
+
+        let why = done_rx
+            .recv_timeout(UNIT_TIMEOUT)
+            .expect("re-armed MatchingListener callback did not wake caller pump on peer drop");
+        assert_eq!(why, "remote_eof");
+        assert_eq!(c_th.join().unwrap(), "remote_eof");
+        drop(client_wr);
+        drop(client_rd);
+    }
+
+    /// t185 / friction #125 (dial `wait_matched`): if Zenoh's async
+    /// `MatchingListener` coalesces `false -> true -> false` into zero callbacks
+    /// before `StreamDialer::dial` calls `pub_match.wait_matched()`, an early
+    /// `FIN` or `RST` delivered on `s2c` must wake `wait_matched` immediately
+    /// (both when already received and when arriving while `wait_matched` waits).
+    #[test]
+    fn dial_wait_matched_wakes_on_early_fin_and_rst_when_match_coalesced() {
+        let session = in_process_zenoh_session();
+
+        // Case 1: FIN already arrived before `wait_matched` (with no live `c2s` sub).
+        {
+            let c2s = "rmux/unit/s/t185-dial-fin/c2s";
+            let s2c = "rmux/unit/s/t185-dial-fin/s2c";
+            let (mut c_parts, _, _) =
+                make_pump_parts(&session, PumpRole::Caller, c2s, s2c, STREAM_WINDOW, None);
+            let s2c_pub = session
+                .declare_publisher(s2c.to_string())
+                .congestion_control(CongestionControl::Block)
+                .priority(STREAM_PRIORITY)
+                .wait()
+                .unwrap();
+            s2c_pub
+                .put(StreamFrame::encode_data(1, b"ERROR restart\n").unwrap())
+                .wait()
+                .unwrap();
+            s2c_pub.put(StreamFrame::encode_fin()).wait().unwrap();
+
+            let (ctx, _cancel) = Context::with_timeout(&Context::background(), UNIT_TIMEOUT);
+            c_parts
+                .pub_match
+                .wait_matched(&ctx)
+                .expect("wait_matched must succeed when early FIN arrived");
+        }
+
+        // Case 2: RST arrives while `wait_matched` is waiting (with no live `c2s` sub).
+        {
+            let c2s = "rmux/unit/s/t185-dial-rst/c2s";
+            let s2c = "rmux/unit/s/t185-dial-rst/s2c";
+            let (mut c_parts, _, _) =
+                make_pump_parts(&session, PumpRole::Caller, c2s, s2c, STREAM_WINDOW, None);
+            let s2c_pub = session
+                .declare_publisher(s2c.to_string())
+                .congestion_control(CongestionControl::Block)
+                .priority(STREAM_PRIORITY)
+                .wait()
+                .unwrap();
+
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let th = std::thread::spawn(move || {
+                let (ctx, _cancel) = Context::with_timeout(&Context::background(), UNIT_TIMEOUT);
+                let res = c_parts.pub_match.wait_matched(&ctx);
+                let _ = done_tx.send(res);
+            });
+
+            s2c_pub.put(StreamFrame::encode_rst()).wait().unwrap();
+
+            done_rx
+                .recv_timeout(UNIT_TIMEOUT)
+                .expect("wait_matched hung waiting on early RST")
+                .expect("wait_matched must return Ok on early RST");
+            th.join().unwrap();
+        }
     }
 }
