@@ -866,14 +866,16 @@ fn bus_start_waiter_parent_dir_upgrade_and_transient_connect_retry() {
         .unwrap();
     b.conn.flush().unwrap();
 
-    // Fail the first connect attempt transiently (simulating LOCAL_CONNECT_TIMEOUT
-    // under load), then connect cleanly on the retry woken by the next bus_dir event.
+    // Fail the first connect attempt transiently with the exact local session
+    // timeout error, then connect cleanly on the retry woken by the next bus_dir event.
     let attempts = Arc::new(AtomicUsize::new(0));
     let attempts_cb = Arc::clone(&attempts);
     let (dir, host) = (b.dir.path().to_path_buf(), b.host.clone());
     ctx.set_bus_connect(move || {
         if attempts_cb.fetch_add(1, Ordering::SeqCst) == 0 {
-            anyhow::bail!("simulated transient connect timeout");
+            anyhow::bail!(
+                "the bus at unixsock-stream//tmp/bus.sock didn't open a session within 500ms"
+            );
         }
         agent_bus::connect_local(&dir, &host)
     });
@@ -944,6 +946,181 @@ fn bus_start_waiter_parent_dir_upgrade_and_transient_connect_retry() {
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "transient connect retry stalled for {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn connect_own_bus_retries_transient_timeout_until_connected() {
+    let Some(b) = TestBus::start() else {
+        eprintln!("skipping: no agent-busd");
+        return;
+    };
+    let stop = BusStop::new().unwrap();
+    let mut attempts = 0usize;
+    let mut seen_timeouts = Vec::new();
+    let nc = connect_own_bus_with(
+        Duration::from_secs(5),
+        Duration::from_secs(2),
+        3,
+        &stop,
+        || Ok(()),
+        |t| {
+            attempts += 1;
+            seen_timeouts.push(t);
+            if attempts == 1 {
+                anyhow::bail!(
+                    "the bus at unixsock-stream//tmp/bus.sock didn't open a session within 500ms"
+                );
+            }
+            agent_bus::connect_local(b.dir.path(), &b.host)
+        },
+    )
+    .expect("transient first-connect timeout must retry and succeed")
+    .expect("stop was not triggered");
+    nc.close();
+    assert_eq!(attempts, 2);
+    assert!(
+        seen_timeouts[0] >= Duration::from_secs(1),
+        "expected generous own-bus attempt timeout, got {:?}",
+        seen_timeouts[0]
+    );
+
+    // Non-timeout errors fail immediately without retrying.
+    let mut non_timeout_attempts = 0usize;
+    let err = connect_own_bus_with(
+        Duration::from_secs(5),
+        Duration::from_secs(2),
+        3,
+        &stop,
+        || Ok(()),
+        |_| {
+            non_timeout_attempts += 1;
+            anyhow::bail!("permission denied")
+        },
+    )
+    .unwrap_err();
+    assert_eq!(non_timeout_attempts, 1);
+    assert!(format!("{err:#}").contains("connecting to own bus"), "{err:#}");
+
+    // If agent-busd died after a timeout, abort immediately instead of retrying.
+    let dead_attempts = std::sync::atomic::AtomicUsize::new(0);
+    let err = connect_own_bus_with(
+        Duration::from_secs(5),
+        Duration::from_secs(2),
+        3,
+        &stop,
+        || {
+            if dead_attempts.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                anyhow::bail!("bus exited with status 1");
+            }
+            Ok(())
+        },
+        |_| {
+            dead_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            anyhow::bail!(
+                "the bus at unixsock-stream//tmp/bus.sock didn't open a session within 500ms"
+            )
+        },
+    )
+    .unwrap_err();
+    assert_eq!(dead_attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(format!("{err:#}").contains("agent-busd stopped"), "{err:#}");
+}
+
+#[test]
+fn bus_start_waiter_wakes_on_alive_token_after_repeated_probe_failures() {
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let Some(b) = TestBus::start() else {
+        eprintln!("skipping: no agent-busd");
+        return;
+    };
+    let env = TestEnv::new();
+    let me = env.ctx.cfg().host.clone();
+    let subject = agent_bus::subject_local(&me, "bus");
+    let _status = b
+        .conn
+        .serve(&subject, |m| {
+            let _ = m.respond(b"{}".to_vec());
+        })
+        .unwrap();
+    b.conn.flush().unwrap();
+
+    let (dir, host) = (b.dir.path().to_path_buf(), b.host.clone());
+    env.ctx
+        .set_bus_connect(move || agent_bus::connect_local(&dir, &host));
+
+    let overall_deadline = Instant::now() + Duration::from_secs(10);
+    let waiter = RefCell::new(BusStartWaiter::open(
+        &env.ctx,
+        &me,
+        &NoTerm,
+        "rmux-bus",
+        overall_deadline,
+    ));
+
+    // Fail the first TWO matched probes (consuming both the initial matched
+    // check and the single immediate retry so `wait_until` must park purely
+    // event-driven with zero timers). Declaring `rmux/<host>/alive` must then
+    // wake `poll()` immediately so attempt 3 succeeds well before `note_after`.
+    let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let alive_conn = b.conn.clone();
+    let alive_key = agent_bus::subject_alive(&me);
+    let announcer = std::thread::spawn(move || {
+        if parked_rx.recv().is_ok() {
+            let _tok = alive_conn.declare_alive(&alive_key).unwrap();
+            alive_conn.flush().unwrap();
+            let _ = done_rx.recv();
+        }
+    });
+
+    let probe_calls = AtomicUsize::new(0);
+    let mut parked = Some(parked_tx);
+    let started = Instant::now();
+    let timing = BusWaitTiming {
+        timeout: Duration::from_secs(10),
+        note_after: Duration::from_secs(5),
+    };
+    let got = wait_for_bus(
+        timing,
+        &|| {
+            waiter
+                .borrow_mut()
+                .probe_bus_with(&env.ctx, overall_deadline, &mut |nc| {
+                    let n = probe_calls.fetch_add(1, Ordering::SeqCst);
+                    if n < 2 {
+                        return false;
+                    }
+                    nc.request(&subject, Vec::new(), Duration::from_millis(500))
+                        .is_ok()
+                })
+        },
+        &|| BusProc::Running,
+        &mut || {},
+        &mut |deadline| {
+            // After both probe 0 and immediate retry probe 1 have failed,
+            // signal the announcer to declare `rmux/<host>/alive` right as
+            // `wait_until` enters blocking `poll(2)`.
+            if probe_calls.load(Ordering::SeqCst) >= 2
+                && let Some(tx) = parked.take()
+            {
+                let _ = tx.send(());
+            }
+            waiter.borrow_mut().wait_until(&env.ctx, deadline);
+        },
+    );
+    drop(parked);
+    let _ = done_tx.send(());
+    announcer.join().unwrap();
+
+    assert_eq!(got, BusWait::Up);
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 3);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "alive-token event wake stalled for {:?}",
         started.elapsed()
     );
 }

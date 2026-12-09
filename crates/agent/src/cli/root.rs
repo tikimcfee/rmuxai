@@ -161,11 +161,12 @@ pub fn execute() -> anyhow::Result<()> {
         .skip(1)
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
-    execute_with(
-        &argv,
+    let mut ctx = Ctx::new(
         Box::new(super::output::GoStdio::Stdout),
         Box::new(super::output::GoStdio::Stderr),
-    )
+    );
+    ctx.err_is_stderr = true;
+    execute_ctx(&mut ctx, &argv)
 }
 
 /// Runs a command line (the words after "agent") with these stdout and stderr,
@@ -453,6 +454,7 @@ pub struct Ctx {
     matches: Option<ArgMatches>,
     out: Mutex<Writer>,
     err: Mutex<Writer>,
+    err_is_stderr: bool,
     /// Whether a hint was printed: at most one per command.
     pub(crate) hinted: AtomicBool,
     /// Whether the run's command-log row is written: a run that execs another
@@ -671,6 +673,7 @@ impl Ctx {
             matches: None,
             out: Mutex::new(out),
             err: Mutex::new(err),
+            err_is_stderr: false,
             hinted: AtomicBool::new(false),
             run_recorded: AtomicBool::new(false),
             base_cfg: None,
@@ -694,6 +697,17 @@ impl Ctx {
             task_store_info_cache: Mutex::new(HashMap::new()),
             argv: None,
             stdin: Mutex::new(None),
+        }
+    }
+
+    /// Writes `msg` to stderr without blocking if the process's real stderr is
+    /// a full pipe (used on `agent run` signal-stop exit paths). For in-process
+    /// test writers, writes directly to `self.err()`.
+    pub fn write_err_best_effort(&self, msg: &str) {
+        if self.err_is_stderr {
+            agent_fleet::run::write_stderr_best_effort(msg);
+        } else {
+            let _ = self.err().write_all(msg.as_bytes());
         }
     }
 

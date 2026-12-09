@@ -42,7 +42,7 @@ pub use limits::{Limits, format_exact, format_size, parse_size, physical_memory,
 pub use output::{
     JobOutput, MAX_OUTPUT_LOG_BYTES, OUTPUT_HEAD_KEEP_BYTES, OUTPUT_LOG_FILE,
     OUTPUT_TAIL_KEEP_BYTES, SHOW_DEFAULT_MAX_BYTES, SHOW_DEFAULT_MAX_LINES, job_output_log,
-    read_job_output_tail,
+    read_job_output_tail, write_stderr_best_effort,
 };
 pub use process::{JobSignals, child_signals, exit_code, pid_alive, process_start, signal_name};
 pub use script::{

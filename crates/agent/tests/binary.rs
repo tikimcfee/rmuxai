@@ -1935,19 +1935,25 @@ fn run_sigterm_with_full_stderr_pipe_signals_child_without_panic_or_nonblock_lea
     let b = Bin::new();
     b.link("sleep");
     let stop_fifo = b.work().join("stderr_stop.fifo");
+    let go_fifo = b.work().join("stderr_go.fifo");
+    let wrote_fifo = b.work().join("stderr_wrote.fifo");
     let sig_file = b.work().join("child_signalled.txt");
-    let stop_fifo_c = std::ffi::CString::new(stop_fifo.to_string_lossy().as_bytes()).unwrap();
-    // SAFETY: valid NUL-terminated path for mkfifo(3).
-    assert_eq!(unsafe { libc::mkfifo(stop_fifo_c.as_ptr(), 0o600) }, 0);
+    for fifo in [&stop_fifo, &go_fifo, &wrote_fifo] {
+        let fifo_c = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated path for mkfifo(3).
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+    }
 
     b.script(
         "stall_stderr.sh",
-        "#!/bin/sh\nchild=''\ntrap 'printf \"signalled\\n\" > \"$SIG_FILE\"; [ -n \"$child\" ] && kill \"$child\" 2>/dev/null; exit 0' TERM\ni=0\nwhile [ $i -lt 1100 ]; do\n  printf 'stderr stall line %04d 0123456789abcdef0123456789abcdef0123456789abcdef\\n' \"$i\" >&2\n  i=$((i+1))\ndone\nsleep 30 &\nchild=$!\nprintf 'ready\\n' > \"$STOP_FIFO\"\nwait \"$child\"\n",
+        "#!/bin/sh\nchild=''\ntrap 'printf \"signalled\\n\" > \"$SIG_FILE\"; [ -n \"$child\" ] && kill \"$child\" 2>/dev/null; exit 0' TERM\nsleep 30 &\nchild=$!\nprintf 'ready\\n' > \"$STOP_FIFO\"\nread _ < \"$GO_FIFO\"\nprintf 'stderr line while caller pipe is full\\n' >&2\nprintf 'wrote\\n' > \"$WROTE_FIFO\"\nwait \"$child\"\n",
         true,
     );
 
     // Create a blocking stderr pipe and retain our own dup of the write end so
-    // we inspect the exact open file description `agent run` inherits.
+    // we can fill it to exact kernel capacity once `agent run` is past startup
+    // (works identically for macOS 16 KiB and Linux 64 KiB pipes) and inspect
+    // the exact open file description `agent run` inherits.
     let mut pipe_fds = [0 as libc::c_int; 2];
     // SAFETY: valid 2-element array for pipe(2).
     assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
@@ -1963,19 +1969,27 @@ fn run_sigterm_with_full_stderr_pipe_signals_child_without_panic_or_nonblock_lea
             assert_eq!(libc::fcntl(fd, libc::F_SETFD, fl | libc::FD_CLOEXEC), 0);
         }
     }
+
+    let before_flags = unsafe { libc::fcntl(err_wr.as_raw_fd(), libc::F_GETFL) };
+    assert!(before_flags >= 0 && (before_flags & libc::O_NONBLOCK) == 0);
+
     // SAFETY: duplicating an owned descriptor for the child's stderr.
     let err_wr_child_raw = unsafe { libc::dup(err_wr.as_raw_fd()) };
     assert!(err_wr_child_raw >= 0);
     let err_wr_child = unsafe { OwnedFd::from_raw_fd(err_wr_child_raw) };
 
-    let before_flags = unsafe { libc::fcntl(err_wr.as_raw_fd(), libc::F_GETFL) };
-    assert!(before_flags >= 0 && (before_flags & libc::O_NONBLOCK) == 0);
-
     let stop_fifo_s = stop_fifo.to_string_lossy().into_owned();
+    let go_fifo_s = go_fifo.to_string_lossy().into_owned();
+    let wrote_fifo_s = wrote_fifo.to_string_lossy().into_owned();
     let sig_file_s = sig_file.to_string_lossy().into_owned();
     let mut cmd = b.command(
         &b.work(),
-        &[("STOP_FIFO", &stop_fifo_s), ("SIG_FILE", &sig_file_s)],
+        &[
+            ("STOP_FIFO", &stop_fifo_s),
+            ("GO_FIFO", &go_fifo_s),
+            ("WROTE_FIFO", &wrote_fifo_s),
+            ("SIG_FILE", &sig_file_s),
+        ],
         &["run", "-q", "--no-protect", "stall_stderr.sh"],
     );
     cmd.stdin(std::process::Stdio::null())
@@ -1986,9 +2000,59 @@ fn run_sigterm_with_full_stderr_pipe_signals_child_without_panic_or_nonblock_lea
     // child keep the write end open, so `err_rd` sees EOF once both close).
     drop(cmd);
 
-    // Wait on the FIFO until the job has saturated the caller's stderr pipe.
+    // Wait until `agent run` has finished startup and the child has armed its
+    // SIGTERM trap before filling `err_wr`, so startup notices on stderr never
+    // block before the job begins.
     let ready = std::fs::read_to_string(&stop_fifo).expect("read stop FIFO");
     assert_eq!(ready.trim(), "ready");
+
+    // Fill `err_wr` directly to exact kernel capacity using temporary
+    // O_NONBLOCK while the job is paused on `go_fifo`, then restore blocking
+    // mode and confirm POLLOUT == 0 on the full pipe.
+    assert_eq!(
+        unsafe {
+            libc::fcntl(
+                err_wr.as_raw_fd(),
+                libc::F_SETFL,
+                before_flags | libc::O_NONBLOCK,
+            )
+        },
+        0
+    );
+    let filler = [b'x'; 4096];
+    loop {
+        let n = unsafe { libc::write(err_wr.as_raw_fd(), filler.as_ptr().cast(), filler.len()) };
+        if n <= 0 {
+            break;
+        }
+    }
+    let one = [b'x'; 1];
+    loop {
+        let n = unsafe { libc::write(err_wr.as_raw_fd(), one.as_ptr().cast(), one.len()) };
+        if n <= 0 {
+            break;
+        }
+    }
+    assert_eq!(
+        unsafe { libc::fcntl(err_wr.as_raw_fd(), libc::F_SETFL, before_flags) },
+        0
+    );
+    let mut full_pfd = libc::pollfd {
+        fd: err_wr.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: 0-timeout poll verifying the stderr pipe is measured full.
+    assert_eq!(
+        unsafe { libc::poll(&mut full_pfd, 1, 0) },
+        0,
+        "stderr pipe must be full before releasing child stderr write"
+    );
+
+    // Release the job so it writes to stderr while the caller pipe is full.
+    std::fs::write(&go_fifo, "go\n").expect("write go FIFO");
+    let wrote = std::fs::read_to_string(&wrote_fifo).expect("read wrote FIFO");
+    assert_eq!(wrote.trim(), "wrote");
 
     // While `agent run` is actively running with a saturated stderr pipe, the
     // shared open file description must still be blocking (no O_NONBLOCK leak).

@@ -455,7 +455,7 @@ fn write_chunk_max(fd: RawFd) -> usize {
 /// Best-effort write to `STDERR_FILENO` that never panics on write errors,
 /// never mutates `O_NONBLOCK` on inherited stdio, and drops the message rather
 /// than blocking if stderr is a full pipe.
-pub(crate) fn write_stderr_best_effort(msg: &str) {
+pub fn write_stderr_best_effort(msg: &str) {
     write_fd_best_effort(libc::STDERR_FILENO, msg.as_bytes());
 }
 

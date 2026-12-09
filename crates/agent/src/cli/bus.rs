@@ -836,9 +836,10 @@ pub fn serve_bus(
     })?);
     cleanup_retired_mux_files(ctx);
 
-    let nc = ctx
-        .bus_connect()
-        .map_err(|e| e.context("connecting to own bus"))?;
+    let Some(nc) = connect_own_bus(ctx, &d, stop)? else {
+        d.shutdown();
+        return ctx.write_out("agent bus stopping\n");
+    };
 
     // Ensure the local SQLite store is opened and migrated (creating
     // `store_meta` + write-sequence triggers and WAL/SHM sidecars) BEFORE
@@ -1594,6 +1595,85 @@ pub fn bus_run_command(ctx: &Ctx, host: &str, s: &BusSettings) -> anyhow::Result
     Ok(run.join(" "))
 }
 
+/// Total budget for `serve_bus` to open its own Zenoh client session right
+/// after starting `agent-busd`. `LOCAL_CONNECT_TIMEOUT` (500ms) is tuned for
+/// fast-failing CLI hooks, whereas under heavy load a freshly started
+/// `agent-busd` can take >500ms to open its first client session.
+const OWN_BUS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const OWN_BUS_CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
+const OWN_BUS_CONNECT_MAX_ATTEMPTS: usize = 3;
+
+/// Per-attempt session-open / watch-setup cap inside [`BusStartWaiter`].
+/// Larger than `LOCAL_CONNECT_TIMEOUT` (500ms) so a bus starting under heavy
+/// load connects on the first try while still staying bounded by the wait's
+/// overall deadline.
+const BUS_START_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn is_connect_open_timeout(err: &anyhow::Error) -> bool {
+    agent_bus::is_timeout(err)
+        || err
+            .chain()
+            .any(|e| e.to_string().contains("didn't open a session within"))
+}
+
+fn connect_own_bus(
+    ctx: &Ctx,
+    d: &agent_bus::Daemon,
+    stop: &BusStop,
+) -> anyhow::Result<Option<Conn>> {
+    connect_own_bus_with(
+        OWN_BUS_CONNECT_TIMEOUT,
+        OWN_BUS_CONNECT_ATTEMPT_TIMEOUT,
+        OWN_BUS_CONNECT_MAX_ATTEMPTS,
+        stop,
+        || d.check_alive(),
+        |attempt_timeout| ctx.bus_connect_timeout(attempt_timeout),
+    )
+}
+
+/// Testable core of [`connect_own_bus`]: retries transient session-open
+/// timeouts up to `budget` / `max_attempts` while `agent-busd` stays alive
+/// and `stop` has not fired.
+pub(super) fn connect_own_bus_with(
+    budget: Duration,
+    attempt_cap: Duration,
+    max_attempts: usize,
+    stop: &BusStop,
+    check_alive: impl Fn() -> anyhow::Result<()>,
+    mut connect: impl FnMut(Duration) -> anyhow::Result<Conn>,
+) -> anyhow::Result<Option<Conn>> {
+    let deadline = Instant::now() + budget;
+    let mut attempt = 0usize;
+    loop {
+        if stop.is_stopped() {
+            return Ok(None);
+        }
+        if let Err(e) = check_alive() {
+            return Err(e.context("agent-busd stopped"));
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        let timeout = left.min(attempt_cap);
+        attempt += 1;
+        match connect(timeout) {
+            Ok(nc) => return Ok(Some(nc)),
+            Err(err) => {
+                if stop.is_stopped() {
+                    return Ok(None);
+                }
+                if let Err(e) = check_alive() {
+                    return Err(e.context("agent-busd stopped"));
+                }
+                let still_has_budget =
+                    !deadline.saturating_duration_since(Instant::now()).is_zero();
+                if is_connect_open_timeout(&err) && attempt < max_attempts && still_has_budget {
+                    continue;
+                }
+                return Err(err.context("connecting to own bus"));
+            }
+        }
+    }
+}
+
 /// A connection to this host's bus as host (this host's name, or the one
 /// rename just gave it).
 pub(super) fn connect_as(ctx: &Ctx, host: &str) -> anyhow::Result<Conn> {
@@ -2011,6 +2091,7 @@ fn read_bus_sock_id(bus_dir: &std::path::Path) -> Option<SockId> {
 
 struct MatchWatchState {
     watch: Option<agent_bus::QueryableMatchWatch>,
+    alive_watch: Option<agent_bus::AliveWatch>,
     conn: Conn,
     sock_id: Option<SockId>,
 }
@@ -2018,6 +2099,7 @@ struct MatchWatchState {
 impl Drop for MatchWatchState {
     fn drop(&mut self) {
         self.watch = None;
+        self.alive_watch = None;
         self.conn.close();
     }
 }
@@ -2046,7 +2128,14 @@ pub(super) struct BusStartWaiter {
     match_watch: Option<MatchWatchState>,
     connect_pending: bool,
     connect_failed_this_cycle: bool,
-    matched_probe_failures: u32,
+    /// True once at least one readiness probe has run while `is_matching()` was
+    /// true on the current `match_watch`.
+    matched_probe_ran: bool,
+    /// True once the single immediate post-failure re-probe has been used for
+    /// the current matched session; subsequent retries wake strictly on events
+    /// (`rmux/<host>/alive` liveliness Put, `bus_dir`, session output, or
+    /// `note_after`/`timeout`), with zero polling timers.
+    matched_immediate_retry_used: bool,
     sock_id_reader: SockIdReader,
 }
 
@@ -2084,7 +2173,8 @@ impl BusStartWaiter {
             match_watch: None,
             connect_pending: false,
             connect_failed_this_cycle: false,
-            matched_probe_failures: 0,
+            matched_probe_ran: false,
+            matched_immediate_retry_used: false,
             sock_id_reader: Box::new(read_bus_sock_id),
         };
         if waiter.session_watch_pending {
@@ -2147,12 +2237,13 @@ impl BusStartWaiter {
         };
         let cur_id = (self.sock_id_reader)(&self.bus_dir);
         if let Some(mw) = &self.match_watch {
-            if mw.sock_id == cur_id && !mw.conn.is_closed() {
+            if !self.connect_pending && mw.sock_id == cur_id && !mw.conn.is_closed() {
                 self.connect_failed_this_cycle = false;
                 return false;
             }
             self.match_watch = None;
-            self.matched_probe_failures = 0;
+            self.matched_probe_ran = false;
+            self.matched_immediate_retry_used = false;
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -2160,11 +2251,14 @@ impl BusStartWaiter {
             self.connect_failed_this_cycle = true;
             return false;
         }
-        let connect_timeout = left.min(agent_bus::LOCAL_CONNECT_TIMEOUT);
-        let Ok(nc) = connect_as_timeout(ctx, &self.host, connect_timeout) else {
-            self.connect_pending = true;
-            self.connect_failed_this_cycle = true;
-            return false;
+        let connect_timeout = left.min(BUS_START_CONNECT_TIMEOUT);
+        let nc = match connect_as_timeout(ctx, &self.host, connect_timeout) {
+            Ok(nc) => nc,
+            Err(_) => {
+                self.connect_pending = true;
+                self.connect_failed_this_cycle = true;
+                return false;
+            }
         };
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
@@ -2176,30 +2270,52 @@ impl BusStartWaiter {
         let pending = Arc::clone(&self.match_pending);
         let wr = Arc::clone(wake_wr);
         let subject = agent_bus::subject_local(&self.host, "bus");
-        let watch_timeout = left.min(agent_bus::LOCAL_CONNECT_TIMEOUT);
-        match nc.watch_queryable_timeout(&subject, watch_timeout, move || {
+        let watch_timeout = left.min(BUS_START_CONNECT_TIMEOUT);
+        let watch = match nc.watch_queryable_timeout(&subject, watch_timeout, move || {
             if !pending.swap(true, Ordering::SeqCst) {
                 super::bus_sock::wake_fd(wr.as_raw_fd());
             }
         }) {
-            Ok(watch) => {
-                self.connect_pending = false;
-                self.connect_failed_this_cycle = false;
-                self.matched_probe_failures = 0;
-                self.match_watch = Some(MatchWatchState {
-                    watch: Some(watch),
-                    conn: nc,
-                    sock_id: cur_id,
-                });
-                true
-            }
+            Ok(watch) => watch,
             Err(_) => {
                 nc.close();
                 self.connect_pending = true;
                 self.connect_failed_this_cycle = true;
-                false
+                return false;
             }
-        }
+        };
+        // Also watch the own-bus liveliness token (`rmux/<host>/alive`), which
+        // `serve_bus` declares once ready, so a failed probe after `matching`
+        // wakes again purely on the readiness announcement with zero timers.
+        let alive_left = deadline.saturating_duration_since(Instant::now());
+        let alive_watch = if alive_left.is_zero() {
+            None
+        } else {
+            let pending_alive = Arc::clone(&self.match_pending);
+            let wr_alive = Arc::clone(wake_wr);
+            let alive_key = agent_bus::subject_alive(&self.host);
+            nc.watch_alive_timeout(
+                &alive_key,
+                alive_left.min(BUS_START_CONNECT_TIMEOUT),
+                move || {
+                    if !pending_alive.swap(true, Ordering::SeqCst) {
+                        super::bus_sock::wake_fd(wr_alive.as_raw_fd());
+                    }
+                },
+            )
+            .ok()
+        };
+        self.connect_pending = false;
+        self.connect_failed_this_cycle = false;
+        self.matched_probe_ran = false;
+        self.matched_immediate_retry_used = false;
+        self.match_watch = Some(MatchWatchState {
+            watch: Some(watch),
+            alive_watch,
+            conn: nc,
+            sock_id: cur_id,
+        });
+        true
     }
 
     /// Probes bus readiness on the same Zenoh session that holds the matching
@@ -2208,11 +2324,10 @@ impl BusStartWaiter {
         let host = self.host.clone();
         self.probe_bus_with(ctx, deadline, &mut |nc| {
             let left = deadline.saturating_duration_since(Instant::now());
-            let req_timeout = if left.is_zero() {
-                Duration::from_millis(200)
-            } else {
-                left.min(Duration::from_millis(500))
-            };
+            let req_timeout = left.min(Duration::from_millis(500));
+            if req_timeout.is_zero() {
+                return false;
+            }
             nc.request(&agent_bus::subject_local(&host, "bus"), Vec::new(), req_timeout)
                 .is_ok()
         })
@@ -2231,8 +2346,10 @@ impl BusStartWaiter {
         let Some(mw) = self.match_watch.as_ref() else {
             return false;
         };
+        let matching_before = mw.watch.as_ref().is_some_and(|w| w.is_matching());
         if probe(&mw.conn) {
-            self.matched_probe_failures = 0;
+            self.matched_probe_ran = false;
+            self.matched_immediate_retry_used = false;
             return true;
         }
         let cur_id = (self.sock_id_reader)(&self.bus_dir);
@@ -2240,11 +2357,13 @@ impl BusStartWaiter {
             self.match_watch = None;
             self.connect_pending = true;
             self.connect_failed_this_cycle = false;
-            self.matched_probe_failures = 0;
-        } else if mw.watch.as_ref().is_some_and(|w| w.is_matching()) {
-            self.matched_probe_failures = self.matched_probe_failures.saturating_add(1);
+            self.matched_probe_ran = false;
+            self.matched_immediate_retry_used = false;
+        } else if matching_before || mw.watch.as_ref().is_some_and(|w| w.is_matching()) {
+            self.matched_probe_ran = true;
         } else {
-            self.matched_probe_failures = 0;
+            self.matched_probe_ran = false;
+            self.matched_immediate_retry_used = false;
         }
         false
     }
@@ -2270,43 +2389,46 @@ impl BusStartWaiter {
         }
 
         // Level-triggered check: inspect `matching_status()` directly rather
-        // than relying on another false->true edge after a transient probe
-        // failure.
+        // than relying on another false->true edge. If matching flipped true
+        // before any matched probe ran, return immediately without spending
+        // the one-shot post-failure retry; if a matched probe already failed
+        // once, allow one immediate re-probe, then park purely event-driven
+        // (waking on `rmux/<host>/alive`, `bus_dir`, session output, or
+        // `deadline` — zero polling timers).
         let is_matching = self
             .match_watch
             .as_ref()
             .and_then(|mw| mw.watch.as_ref())
             .is_some_and(|w| w.is_matching());
         if is_matching {
-            if self.matched_probe_failures <= 1 {
+            if !self.matched_probe_ran {
                 if let Some((rd, _)) = &self.match_pipe {
                     super::bus_sock::drain_fd(rd.as_raw_fd());
                     self.match_pending.store(false, Ordering::SeqCst);
                 }
-                self.matched_probe_failures = if self.matched_probe_failures == 0 {
-                    1
-                } else {
-                    2
-                };
+                self.connect_failed_this_cycle = false;
+                return;
+            }
+            if !self.matched_immediate_retry_used {
+                if let Some((rd, _)) = &self.match_pipe {
+                    super::bus_sock::drain_fd(rd.as_raw_fd());
+                    self.match_pending.store(false, Ordering::SeqCst);
+                }
+                self.matched_immediate_retry_used = true;
                 self.connect_failed_this_cycle = false;
                 return;
             }
         } else {
-            self.matched_probe_failures = 0;
+            self.matched_probe_ran = false;
+            self.matched_immediate_retry_used = false;
         }
 
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return;
         }
-        let wait_cap = if is_matching {
-            let shift = self.matched_probe_failures.saturating_sub(2).min(4);
-            left.min(Duration::from_millis(25u64 << shift))
-        } else {
-            left
-        };
         let timeout_ms =
-            libc::c_int::try_from(wait_cap.as_micros().div_ceil(1000)).unwrap_or(libc::c_int::MAX);
+            libc::c_int::try_from(left.as_micros().div_ceil(1000)).unwrap_or(libc::c_int::MAX);
 
         let mut fds = [libc::pollfd {
             fd: -1,
@@ -2363,10 +2485,10 @@ impl BusStartWaiter {
         // SAFETY: `fds[..count]` holds valid open descriptors owned by `self`.
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), count as libc::nfds_t, timeout_ms) };
         self.connect_failed_this_cycle = false;
+        self.session_watch_retry_ready = true;
         if rc <= 0 {
             return;
         }
-        self.session_watch_retry_ready = true;
         if let Some(idx) = dir_idx
             && fds[idx].revents != 0
         {

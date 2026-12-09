@@ -25,7 +25,7 @@ use zenoh::Wait;
 use zenoh::matching::MatchingListener;
 use zenoh::pubsub::Subscriber;
 use zenoh::query::{ConsolidationMode, Querier, Query, Queryable};
-use zenoh::sample::Sample;
+use zenoh::sample::{Sample, SampleKind};
 
 use crate::contract::{
     AgentInfo, AgentRef, CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse,
@@ -441,6 +441,12 @@ pub struct QueryableMatchWatch {
     // Drop the listener before the querier it observes.
     _listener: MatchingListener<()>,
     querier: Querier<'static>,
+}
+
+/// Holds a Zenoh liveliness subscriber returned by [`Conn::watch_alive_timeout`].
+/// Dropping it undeclares the subscriber cleanly.
+pub struct AliveWatch {
+    _sub: Subscriber<()>,
 }
 
 impl QueryableMatchWatch {
@@ -1025,6 +1031,42 @@ impl Conn {
                 Ok(res) => res,
                 Err(_) => anyhow::bail!(
                     "watching queryable on {subject} timed out after {}",
+                    format_duration(timeout)
+                ),
+            }
+        })
+    }
+
+    /// Declares a Zenoh liveliness subscriber on `key` (with `history(true)`),
+    /// invoking `on_put` whenever a liveliness token is present or declared on
+    /// `key`, bounded by `timeout`.
+    pub fn watch_alive_timeout(
+        &self,
+        key: &str,
+        timeout: Duration,
+        on_put: impl Fn() + Send + Sync + 'static,
+    ) -> anyhow::Result<AliveWatch> {
+        let key_owned = key.to_string();
+        let session = self.session.clone();
+        block_on(async move {
+            let setup = async {
+                let sub = session
+                    .liveliness()
+                    .declare_subscriber(key_owned.clone())
+                    .history(true)
+                    .callback(move |s: Sample| {
+                        if s.kind() == SampleKind::Put {
+                            on_put();
+                        }
+                    })
+                    .await
+                    .map_err(|e| anyhow::anyhow!("watching liveliness on {key_owned}: {e}"))?;
+                Ok::<_, anyhow::Error>(AliveWatch { _sub: sub })
+            };
+            match tokio::time::timeout(timeout, setup).await {
+                Ok(res) => res,
+                Err(_) => anyhow::bail!(
+                    "watching liveliness on {key} timed out after {}",
                     format_duration(timeout)
                 ),
             }
