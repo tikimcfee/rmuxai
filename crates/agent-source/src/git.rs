@@ -66,7 +66,15 @@ use crate::{
 mod linked;
 mod write;
 pub use linked::claimed_main_checkout;
-pub use write::{GitWriter, WRITE_OP_TIMEOUT};
+pub use write::{GitWriter, PlumbingCommitOutcome, PlumbingFileUpdate, WRITE_OP_TIMEOUT};
+
+/// One blob entry in a git tree (`git ls-tree -r -z`), carrying both its file
+/// mode (e.g. `"100644"`, `"100755"`, `"120000"`) and object ID.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobEntry {
+    pub mode: String,
+    pub oid: String,
+}
 
 /// Default wall-clock deadline for local read-only git probes (`open`,
 /// `rev-parse`, ancestry, status, batch hash/ignore, etc.).
@@ -1285,6 +1293,27 @@ impl GitSource {
         Ok(PathBuf::from(s.trim()))
     }
 
+    /// This checkout's git directory, absolute (`.git` for a main checkout, or
+    /// `.git/worktrees/<name>` for a linked work tree).
+    pub fn git_dir(&self) -> Result<PathBuf> {
+        let s = self.readonly(&["rev-parse", "--path-format=absolute", "--git-dir"])?;
+        Ok(PathBuf::from(s.trim()))
+    }
+
+    /// Effective git `user.name` and `user.email` configured for this repo,
+    /// returning `None` for whichever key is unset.
+    pub fn user_identity(&self) -> Result<(Option<String>, Option<String>)> {
+        let name = self
+            .readonly_maybe(&["config", "--get", "user.name"])?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let email = self
+            .readonly_maybe(&["config", "--get", "user.email"])?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Ok((name, email))
+    }
+
     /// The main checkout of the repository `dir` is in, without opening it:
     /// the directory holding its shared `.git` (the checkout itself, or for
     /// a linked work tree the one it was made from; `dir` may be anywhere
@@ -1700,24 +1729,64 @@ impl GitSource {
     /// `HEAD`'s blob object IDs by repository-relative file path. Empty without
     /// a `HEAD`.
     pub fn blob_ids(&self) -> Result<HashMap<String, String>> {
-        let mut out = HashMap::new();
         if self.head()?.is_none() {
-            return Ok(out);
+            return Ok(HashMap::new());
         }
-        let s = self.readonly(&["ls-tree", "-r", "-z", "HEAD", "--"])?;
+        Ok(self
+            .blob_entries_at("HEAD")?
+            .into_iter()
+            .map(|(k, v)| (k, v.oid))
+            .collect())
+    }
+
+    /// Blob entries (mode + object ID) at revision `rev` by repository-relative
+    /// file path (`git ls-tree -r -z <rev> --`).
+    pub fn blob_entries_at(&self, rev: &str) -> Result<HashMap<String, BlobEntry>> {
+        let rev = rev.trim();
+        if !one_revision(rev) {
+            bail!("invalid revision {rev:?}");
+        }
+        let s = self.readonly(&["ls-tree", "-r", "-z", rev, "--"])?;
+        let mut out = HashMap::new();
         for rec in z_split(&s) {
             let Some((meta, rel)) = rec.split_once('\t') else {
                 continue;
             };
             let mut parts = meta.split(' ');
-            let _mode = parts.next();
+            let Some(mode) = parts.next() else {
+                continue;
+            };
             if parts.next() == Some("blob")
                 && let Some(id) = parts.next()
             {
-                out.insert(rel.to_string(), id.to_string());
+                out.insert(
+                    rel.to_string(),
+                    BlobEntry {
+                        mode: mode.to_string(),
+                        oid: id.to_string(),
+                    },
+                );
             }
         }
         Ok(out)
+    }
+
+    /// Reads the raw bytes of a git blob object by full object ID
+    /// (`git cat-file blob --end-of-options <oid>`), bounded by [`LISTING_CAP`].
+    pub fn read_blob(&self, oid: &str) -> Result<Vec<u8>> {
+        let oid = check_revision_id(oid, "blob object id")?;
+        let label = format!("git cat-file blob {oid}");
+        let out = run_output_capped(
+            readonly_cmd(&self.root, &["cat-file", "blob", "--end-of-options", &oid]),
+            None,
+            self.timeout,
+            &label,
+            LISTING_CAP,
+        )?;
+        if !out.status.success() {
+            return Err(read_failed(&label, &self.root, &out));
+        }
+        Ok(out.stdout)
     }
 
     /// How many revisions `to` is ahead of `from`: `0` when unknown (a bad

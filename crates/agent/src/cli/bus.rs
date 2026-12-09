@@ -1109,6 +1109,20 @@ pub fn serve_bus(
     } else {
         None
     };
+    // Advertises `Slice::Practice` capability on `OP_MANAGE` (Fable M5) so
+    // remote peers only send `only: ["practice"]` to store hosts that know the
+    // slice (preventing older peers from rejecting unknown slices).
+    let mut serves_practice_view = if practice_source_configured
+        && !practice_config_corrupt
+        && args.remote_ops.iter().any(|o| o == agent_bus::OP_MANAGE)
+    {
+        Some(nc.declare_alive(&agent_bus::subject_serves(
+            &host,
+            agent_bus::SERVES_PRACTICE_VIEW,
+        ))?)
+    } else {
+        None
+    };
     // Agents whose terminal closes are recorded gone, one watcher per active
     // termd namespace. Followed from now for namespaces already running, and on
     // the first lifecycle or status event naming any namespace not yet followed
@@ -1167,6 +1181,35 @@ pub fn serve_bus(
         (w.map(Arc::new), err)
     } else {
         (None, None)
+    };
+    // Event-driven practice store ref watcher: on the store host, watches
+    // `refs/heads/main` and `packed-refs` via OS file notifications (inotify/kqueue,
+    // zero polling) so direct commits in the live checkout push `changed(practice)`.
+    let practice_ref_watcher = if practice_source_configured && !practice_config_corrupt {
+        match super::practice::configured_store_root(ctx) {
+            Ok(Some(store_root)) => {
+                let nc_ref = nc.clone();
+                let host_ref = host.clone();
+                match super::store_watch::PracticeRefWatcher::start(
+                    &store_root,
+                    Arc::new(move |_new_sha| {
+                        super::bus_practice::publish_practice_changed_id(&nc_ref, &host_ref, "");
+                    }),
+                ) {
+                    Ok(w) => Some(w),
+                    Err(e) => {
+                        eprintln!(
+                            "agent bus: practice ref watcher not started for {}: {e:#}",
+                            store_root.display()
+                        );
+                        None
+                    }
+                }
+            }
+            _ => None,
+        }
+    } else {
+        None
     };
     // Event-driven practice cache watcher: runs on hosts that do not have a
     // local practice source configured, syncing snapshots from `serves/practice`
@@ -1270,6 +1313,9 @@ pub fn serve_bus(
             if let Some(pw) = practice_watcher {
                 pw.stop();
             }
+            if let Some(rw) = practice_ref_watcher {
+                rw.stop();
+            }
             restart_ctrl.stop();
             if let Some(installs) = installs {
                 installs.stop();
@@ -1285,6 +1331,9 @@ pub fn serve_bus(
                 let _ = t.undeclare();
             }
             if let Some(t) = serves_practice.as_mut() {
+                let _ = t.undeclare();
+            }
+            if let Some(t) = serves_practice_view.as_mut() {
                 let _ = t.undeclare();
             }
             let _ = client_focus_sub.unsubscribe();
@@ -1365,6 +1414,9 @@ pub fn serve_bus(
     if let Some(pw) = practice_watcher {
         pw.stop();
     }
+    if let Some(rw) = practice_ref_watcher {
+        rw.stop();
+    }
     restart_ctrl.stop();
     let _ = alive.undeclare();
     if let Some(t) = serves_index.as_mut() {
@@ -1374,6 +1426,9 @@ pub fn serve_bus(
         let _ = t.undeclare();
     }
     if let Some(t) = serves_practice.as_mut() {
+        let _ = t.undeclare();
+    }
+    if let Some(t) = serves_practice_view.as_mut() {
         let _ = t.undeclare();
     }
     let _ = status_sub.unsubscribe();

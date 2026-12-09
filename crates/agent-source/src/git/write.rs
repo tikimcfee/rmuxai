@@ -21,16 +21,42 @@
 //!   [`WRITE_OP_TIMEOUT`], since a hook may run a build, and keeps at most
 //!   [`super::LISTING_CAP`] of what git prints.
 
+use std::collections::HashSet;
+use std::io::Write as _;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 
 use super::{
     GitSource, LISTING_CAP, base_git_cmd, check_revision_id, is_timeout_err, run_output_capped,
+    z_split,
 };
 use crate::Source as _;
+
+/// One file update passed to [`GitWriter::commit_files_cas`].
+#[derive(Debug, Clone, Copy)]
+pub struct PlumbingFileUpdate<'a> {
+    /// Repository-relative path using forward slashes.
+    pub rel_path: &'a str,
+    /// Full replacement bytes for this file.
+    pub content: &'a [u8],
+    /// Optional expected blob OID at `parent_head` (`Some("")` requires the
+    /// path not to exist at `parent_head`; `None` skips the per-file check).
+    pub expected_old_blob: Option<&'a str>,
+}
+
+/// Outcome of [`GitWriter::commit_files_cas`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlumbingCommitOutcome {
+    /// New commit revision ID on the target branch.
+    pub commit: String,
+    /// Relative paths whose live working-tree / index refresh was skipped
+    /// because the checkout moved off the branch, contained a symlink
+    /// component, or had concurrent edits/staged changes.
+    pub skipped_worktree_paths: Vec<String>,
+}
 
 /// The longest one write may take: a commit's hooks may run a build.
 pub const WRITE_OP_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -106,6 +132,38 @@ fn validate_rel_path(rel: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Returns `true` if `root/rel` or any existing path component under `root`
+/// leading to it is a symbolic link.
+fn has_symlink_component(root: &Path, rel: &str) -> bool {
+    let mut cur = root.to_path_buf();
+    for comp in Path::new(rel).components() {
+        cur.push(comp);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Parses `git ls-files -s -z -- <rel>` for one path, returning `(mode, oid)`.
+fn parse_single_index_entry(raw: &str, want_rel: &str) -> Option<(String, String)> {
+    for rec in z_split(raw) {
+        let Some((meta, rel)) = rec.split_once('\t') else {
+            continue;
+        };
+        if rel != want_rel {
+            continue;
+        }
+        let mut parts = meta.split(' ');
+        let mode = parts.next()?.to_string();
+        let oid = parts.next()?.to_string();
+        return Some((mode, oid));
+    }
+    None
 }
 
 impl GitWriter<'_> {
@@ -212,6 +270,329 @@ impl GitWriter<'_> {
         self.src
             .head()?
             .ok_or_else(|| anyhow::anyhow!("no HEAD after committing"))
+    }
+
+    /// Runs a plumbing write command with optional extra environment variables
+    /// (such as `GIT_INDEX_FILE` or author overrides).
+    fn run_env(
+        &self,
+        args: &[&str],
+        stdin: Option<Vec<u8>>,
+        envs: &[(&str, &str)],
+        c_locale: bool,
+    ) -> Result<String> {
+        let root = self.src.root();
+        let label = format!("git {}", args.join(" "));
+        let mut cmd = write_cmd(root, args);
+        if c_locale {
+            cmd.env_remove("LC_ALL").env("LC_MESSAGES", "C");
+        }
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = run_output_capped(cmd, stdin, self.timeout, &label, LISTING_CAP)?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let msg = if err.trim().is_empty() {
+                String::from_utf8_lossy(&out.stdout).into_owned()
+            } else {
+                err.into_owned()
+            };
+            bail!("{label} in {}: {}", root.display(), msg.trim());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Commits `updates` onto `refs/heads/<branch>` using pure git plumbing
+    /// (`hash-object -w`, a temporary `GIT_INDEX_FILE`, `write-tree`,
+    /// `checkout-index` into a temporary export directory for `validate_export`,
+    /// `commit-tree`, and compare-and-swap `update-ref`), never mutating the
+    /// live checkout before the ref advances.
+    ///
+    /// **Hooks note:** because this uses plumbing rather than `git commit`, it
+    /// does not run git hooks (`pre-commit`, `commit-msg`, etc.). It is meant
+    /// for repositories without git hooks (such as the practice store), where
+    /// `validate_export` runs the store's own validator on the exact new tree
+    /// before `refs/heads/<branch>` moves.
+    ///
+    /// After `update-ref` succeeds, each updated path is refreshed in the live
+    /// index and working tree **only** when the checkout is still on `branch`,
+    /// no path component is a symlink, and both the live index and working tree
+    /// still hold the pre-commit blob. Any concurrently modified/staged path is
+    /// left untouched and reported in
+    /// [`PlumbingCommitOutcome::skipped_worktree_paths`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_files_cas<F>(
+        &self,
+        branch: &str,
+        parent_head: &str,
+        updates: &[PlumbingFileUpdate<'_>],
+        message: &str,
+        author_name: &str,
+        author_email: &str,
+        validate_export: F,
+    ) -> Result<PlumbingCommitOutcome>
+    where
+        F: FnOnce(&Path) -> Result<()>,
+    {
+        self.src.validate_line(branch)?;
+        let parent_head = check_revision_id(parent_head, "parent HEAD")?;
+        if updates.is_empty() {
+            bail!("commit_files_cas requires at least one file update");
+        }
+        if message.trim().is_empty() {
+            bail!("a commit needs a message");
+        }
+
+        let mut seen = HashSet::new();
+        for u in updates {
+            validate_rel_path(u.rel_path)?;
+            if !seen.insert(u.rel_path) {
+                bail!("duplicate update path {:?}", u.rel_path);
+            }
+        }
+
+        let entries = self.src.blob_entries_at(&parent_head)?;
+        let mut old_blobs: Vec<Option<String>> = Vec::with_capacity(updates.len());
+        for u in updates {
+            // Refuse if any ancestor component in the git tree is a blob/symlink.
+            let mut prefix = String::new();
+            let parts: Vec<&str> = u.rel_path.split('/').collect();
+            for comp in &parts[..parts.len().saturating_sub(1)] {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(comp);
+                if let Some(anc) = entries.get(&prefix) {
+                    bail!(
+                        "symlink: ancestor path {} has git mode {} (not a directory)",
+                        prefix,
+                        anc.mode
+                    );
+                }
+            }
+
+            if let Some(existing) = entries.get(u.rel_path) {
+                if existing.mode != "100644" {
+                    bail!(
+                        "symlink: {} has git mode {} (expected regular file 100644)",
+                        u.rel_path,
+                        existing.mode
+                    );
+                }
+                if let Some(want) = u.expected_old_blob
+                    && existing.oid != want
+                {
+                    bail!(
+                        "conflict: {} changed since view (base_blob {} != HEAD {})",
+                        u.rel_path,
+                        want,
+                        existing.oid
+                    );
+                }
+                old_blobs.push(Some(existing.oid.clone()));
+            } else {
+                if let Some(want) = u.expected_old_blob
+                    && !want.is_empty()
+                {
+                    bail!(
+                        "conflict: {} does not exist at HEAD {} (base_blob {})",
+                        u.rel_path,
+                        parent_head,
+                        want
+                    );
+                }
+                old_blobs.push(None);
+            }
+        }
+
+        // 1. Write replacement blobs into the object store.
+        let mut new_blobs: Vec<String> = Vec::with_capacity(updates.len());
+        for u in updates {
+            let raw = self.run(&["hash-object", "-w", "--stdin"], Some(u.content.to_vec()))?;
+            let oid = check_revision_id(&raw, "hashed blob id")?;
+            new_blobs.push(oid);
+        }
+
+        // 2. Build the new tree in a temporary index file.
+        let tmp_idx_dir = tempfile::TempDir::new().context("creating temporary git index dir")?;
+        let tmp_idx = tmp_idx_dir.path().join("index");
+        let tmp_idx_str = tmp_idx
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("temporary index path is not valid UTF-8"))?;
+        let idx_env = [("GIT_INDEX_FILE", tmp_idx_str)];
+
+        self.run_env(
+            &["read-tree", "--end-of-options", &parent_head],
+            None,
+            &idx_env,
+            false,
+        )?;
+        for (u, new_blob) in updates.iter().zip(&new_blobs) {
+            let cacheinfo = format!("100644,{new_blob},{}", u.rel_path);
+            self.run_env(
+                &["update-index", "--add", "--cacheinfo", &cacheinfo],
+                None,
+                &idx_env,
+                false,
+            )?;
+        }
+        let raw_tree = self.run_env(&["write-tree"], None, &idx_env, false)?;
+        let new_tree = check_revision_id(&raw_tree, "written tree id")?;
+
+        // 3. Export the candidate tree into a temp directory and validate BEFORE moving the ref.
+        let export_dir = tempfile::TempDir::new().context("creating temporary tree export dir")?;
+        let mut prefix = export_dir
+            .path()
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("temporary export path is not valid UTF-8"))?
+            .to_string();
+        if !prefix.ends_with('/') {
+            prefix.push('/');
+        }
+        let prefix_arg = format!("--prefix={prefix}");
+        self.run_env(
+            &[
+                "-c",
+                "core.symlinks=false",
+                "checkout-index",
+                "--all",
+                &prefix_arg,
+            ],
+            None,
+            &idx_env,
+            false,
+        )?;
+        validate_export(export_dir.path())?;
+        drop(export_dir);
+        drop(tmp_idx_dir);
+
+        // 4. Create the commit object referencing parent_head.
+        let mut commit_envs: Vec<(&str, &str)> = Vec::new();
+        let name_trimmed = author_name.trim();
+        let email_trimmed = author_email.trim();
+        if !name_trimmed.is_empty() {
+            commit_envs.push(("GIT_AUTHOR_NAME", name_trimmed));
+            commit_envs.push(("GIT_COMMITTER_NAME", name_trimmed));
+        }
+        if !email_trimmed.is_empty() {
+            commit_envs.push(("GIT_AUTHOR_EMAIL", email_trimmed));
+            commit_envs.push(("GIT_COMMITTER_EMAIL", email_trimmed));
+        }
+        let raw_commit = self.run_env(
+            &["commit-tree", &new_tree, "-p", &parent_head],
+            Some(message.as_bytes().to_vec()),
+            &commit_envs,
+            false,
+        )?;
+        let new_commit = check_revision_id(&raw_commit, "new commit id")?;
+
+        // 5. Compare-and-swap refs/heads/<branch> from parent_head -> new_commit.
+        let full_ref = format!("refs/heads/{branch}");
+        if let Err(err) = self.run_env(
+            &[
+                "update-ref",
+                "--end-of-options",
+                &full_ref,
+                &new_commit,
+                &parent_head,
+            ],
+            None,
+            &[],
+            true,
+        ) {
+            let msg = format!("{err:#}");
+            if msg.contains("but expected")
+                || msg.contains("cannot lock ref")
+                || self.src.resolve_commit(&full_ref).ok().flatten().as_deref()
+                    != Some(parent_head.as_str())
+            {
+                bail!("conflict: {full_ref} moved concurrently ({msg})");
+            }
+            return Err(err);
+        }
+
+        // 6. Best-effort refresh of touched paths in the live index + working tree,
+        //    ONLY where both still hold the old blob and no symlink component exists.
+        let mut skipped = Vec::new();
+        let on_branch = self.src.current_line().ok().flatten().as_deref() == Some(branch);
+        if !on_branch {
+            skipped.extend(updates.iter().map(|u| u.rel_path.to_string()));
+            return Ok(PlumbingCommitOutcome {
+                commit: new_commit,
+                skipped_worktree_paths: skipped,
+            });
+        }
+
+        let root = self.src.root();
+        for ((u, old_blob), new_blob) in updates.iter().zip(&old_blobs).zip(&new_blobs) {
+            if has_symlink_component(root, u.rel_path) {
+                skipped.push(u.rel_path.to_string());
+                continue;
+            }
+            let target_abs = root.join(u.rel_path);
+            let idx_raw = self
+                .src
+                .readonly(&["ls-files", "-s", "-z", "--", u.rel_path])
+                .unwrap_or_default();
+            let idx_entry = parse_single_index_entry(&idx_raw, u.rel_path);
+            let index_matches = match (old_blob.as_deref(), idx_entry.as_ref()) {
+                (Some(old), Some((mode, oid))) => mode == "100644" && oid == old,
+                (None, None) => true,
+                _ => false,
+            };
+            if !index_matches {
+                skipped.push(u.rel_path.to_string());
+                continue;
+            }
+            let wt_matches = match old_blob.as_deref() {
+                Some(old) => {
+                    std::fs::symlink_metadata(&target_abs)
+                        .map(|m| m.is_file())
+                        .unwrap_or(false)
+                        && self
+                            .src
+                            .hash_paths_no_filters(&[u.rel_path.to_string()])
+                            .ok()
+                            .and_then(|mut v| v.pop())
+                            .as_deref()
+                            == Some(old)
+                }
+                None => std::fs::symlink_metadata(&target_abs).is_err(),
+            };
+            if !wt_matches {
+                skipped.push(u.rel_path.to_string());
+                continue;
+            }
+
+            let refresh_res: Result<()> = (|| {
+                let parent = target_abs
+                    .parent()
+                    .ok_or_else(|| anyhow::anyhow!("missing parent dir for {}", u.rel_path))?;
+                std::fs::create_dir_all(parent)?;
+                let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+                tmp.write_all(u.content)?;
+                tmp.flush()?;
+                // Re-check right before rename so a symlink swapped in cannot be followed.
+                if has_symlink_component(root, u.rel_path) {
+                    bail!("symlink appeared before refresh");
+                }
+                tmp.persist(&target_abs)
+                    .map_err(|e| anyhow::anyhow!("persisting {}: {}", u.rel_path, e.error))?;
+                let cacheinfo = format!("100644,{new_blob},{}", u.rel_path);
+                self.run(&["update-index", "--add", "--cacheinfo", &cacheinfo], None)?;
+                let _ = self.run(&["update-index", "-q", "--refresh", "--", u.rel_path], None);
+                Ok(())
+            })();
+            if refresh_res.is_err() {
+                skipped.push(u.rel_path.to_string());
+            }
+        }
+
+        Ok(PlumbingCommitOutcome {
+            commit: new_commit,
+            skipped_worktree_paths: skipped,
+        })
     }
 
     /// Commits what is staged with `message` (given on stdin, so any text

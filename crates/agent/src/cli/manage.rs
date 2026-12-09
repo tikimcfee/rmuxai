@@ -184,7 +184,7 @@ pub struct ViewArgs {
         long = "only",
         value_name = "string",
         default_value = "",
-        help = "Only include these comma-separated slices (agents, sessions, friction, history, data, usage, tasks, decisions)"
+        help = "Only include these comma-separated slices (agents, sessions, friction, history, data, usage, practice, tasks, decisions)"
     )]
     pub only: String,
     #[arg(long = "sessions", value_name = "int", default_value = "0", value_parser = super::flags::parse_int,
@@ -441,10 +441,11 @@ pub(crate) fn assemble_view(
             if is_remote(&host) {
                 let mut hv = if let Some(lb) = live_bus {
                     let rpc = RpcClient::new(lb.nc.clone(), Duration::ZERO);
-                    rpc.manage(lb.bus_ctx, &host, &peer_req)?
+                    query_one_peer(lb.nc, &rpc, lb.bus_ctx, &host, &peer_req, None)?
                 } else {
                     call_remote(ctx, &host, |c| {
-                        c.manage(&Context::background(), &host, &peer_req)
+                        let nc = c.conn();
+                        query_one_peer(nc, c, &Context::background(), &host, &peer_req, None)
                     })?
                 };
                 if !manage_only.is_empty() && hv.reachable {
@@ -456,18 +457,21 @@ pub(crate) fn assemble_view(
             }
         } else {
             let wants_practice = req.wants(Slice::Practice);
+            let mut local_fetch_req = req.clone();
             let mut peer_fetch_req = peer_req.clone();
             if wants_practice
                 && !view_req.local
-                && !peer_fetch_req.only.is_empty()
-                && !peer_fetch_req.only.contains(&Slice::Friction)
+                && !req.only.is_empty()
+                && !req.only.contains(&Slice::Friction)
             {
-                // Fetch peer friction alongside `practice` so `PracticeView.rubbing`
-                // includes open friction citing practice files on leaf hosts too
-                // (`retain_slices(&manage_only)` strips `friction` back out below).
+                // Fetch BOTH local and peer friction alongside `practice` so
+                // `PracticeView.rubbing` includes open friction citing practice
+                // files on the requesting leaf host AND all peers (`retain_slices`
+                // strips `friction` back out below when the caller didn't ask for it).
+                local_fetch_req.only.push(Slice::Friction);
                 peer_fetch_req.only.push(Slice::Friction);
             }
-            hosts.push(fetch_local_host(ctx, &req, live_bus)?);
+            hosts.push(fetch_local_host(ctx, &local_fetch_req, live_bus)?);
             if !view_req.local {
                 let peers = peer_hosts(ctx, &peer_fetch_req, live_bus);
                 hosts.extend(peers);
@@ -475,7 +479,7 @@ pub(crate) fn assemble_view(
                     super::practice::fold_peer_rubbing(&mut hosts);
                 }
                 if !manage_only.is_empty() {
-                    for hv in hosts.iter_mut().skip(1) {
+                    for hv in hosts.iter_mut() {
                         if hv.reachable {
                             hv.retain_slices(&manage_only);
                         }
@@ -799,6 +803,14 @@ fn query_peers(
         .map(|lb| lb.bus_ctx)
         .unwrap_or_else(|| bg_ctx.as_ref().unwrap());
     let rpc = RpcClient::new(nc_ref.clone(), Duration::ZERO);
+    // Fable M5: query `serves/practice-view` once before fanning out so
+    // `Slice::Practice` is only sent to hosts that advertise support for it
+    // (an older peer with a strict `Slice` enum would reject the whole request).
+    let practice_capable: Option<Vec<String>> = if req.only.contains(&Slice::Practice) {
+        Some(agent_bus::practice_view_hosts(nc_ref).unwrap_or_default())
+    } else {
+        None
+    };
     let next_idx = AtomicUsize::new(0);
     let slots: Vec<Mutex<Option<HostView>>> = (0..peers.len()).map(|_| Mutex::new(None)).collect();
     let worker_count = peers.len().min(MAX_VIEW_PEER_WORKERS);
@@ -807,6 +819,7 @@ fn query_peers(
             let rpc = &rpc;
             let next_idx = &next_idx;
             let slots = &slots;
+            let practice_capable = practice_capable.as_deref();
             s.spawn(move || {
                 loop {
                     let i = next_idx.fetch_add(1, Ordering::Relaxed);
@@ -814,7 +827,7 @@ fn query_peers(
                         break;
                     };
                     let hv = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        rpc.manage(bctx, p, req)
+                        query_one_peer(nc_ref, rpc, bctx, p, req, practice_capable)
                     })) {
                         Ok(Ok(v)) => v,
                         Ok(Err(e)) => unreachable(p, format!("{e:#}")),
@@ -837,6 +850,47 @@ fn query_peers(
                 .unwrap_or_else(|| unreachable(p, "asking it failed".to_string()))
         })
         .collect()
+}
+
+/// Dispatches one remote `OP_MANAGE` call to `host`, stripping `Slice::Practice`
+/// unless `host` advertises `serves/practice-view` (so older peers never fail
+/// deserialization on an unknown slice variant).
+fn query_one_peer(
+    nc: &Conn,
+    rpc: &RpcClient,
+    bctx: &Context,
+    host: &str,
+    req: &Request,
+    practice_capable: Option<&[String]>,
+) -> anyhow::Result<HostView> {
+    if req.only.contains(&Slice::Practice) {
+        let owned_capable;
+        let capable = match practice_capable {
+            Some(list) => list,
+            None => {
+                owned_capable = agent_bus::practice_view_hosts(nc).unwrap_or_default();
+                owned_capable.as_slice()
+            }
+        };
+        if !capable.iter().any(|h| h.eq_ignore_ascii_case(host)) {
+            let mut stripped = req.clone();
+            stripped.only.retain(|s| *s != Slice::Practice);
+            if stripped.only.is_empty() {
+                return Ok(HostView {
+                    host: host.to_string(),
+                    reachable: true,
+                    slices: vec![Slice::Practice],
+                    ..HostView::default()
+                });
+            }
+            let mut hv = rpc.manage(bctx, host, &stripped)?;
+            if hv.reachable && !hv.slices.is_empty() && !hv.slices.contains(&Slice::Practice) {
+                hv.slices.push(Slice::Practice);
+            }
+            return Ok(hv);
+        }
+    }
+    rpc.manage(bctx, host, req)
 }
 
 /// This host's part of the view. The bus's manage op answers with the same.
@@ -950,7 +1004,15 @@ pub(crate) fn local_host_with_version_and_caller(
     let llm = if wants_usage { llm_usage::read_snapshot() } else { None };
     let mut hv = snap.into_host_view(slices, sessions, omitted, usage_pending, data, llm);
     if wants_practice {
-        hv.practice = super::practice::build_local_practice_view(ctx, store, is_local_caller)?;
+        hv.practice = match super::practice::build_local_practice_view(ctx, store, is_local_caller)
+        {
+            Ok(p) => p,
+            Err(e) => {
+                // Fable L5: a broken practice store must not fail the whole host read.
+                eprintln!("agent: practice view unavailable: {e:#}");
+                None
+            }
+        };
     }
     Ok(hv)
 }

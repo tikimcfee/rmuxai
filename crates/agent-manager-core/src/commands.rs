@@ -421,9 +421,9 @@ impl Action {
             Action::PracticeProposalAnswer { id, action, note } => {
                 let mut args = vec![
                     "practice".to_string(),
-                    "proposals".to_string(),
-                    action.clone(),
+                    "answer".to_string(),
                     id.to_string(),
+                    action.clone(),
                 ];
                 if !note.trim().is_empty() {
                     args.push("--note".to_string());
@@ -3268,6 +3268,17 @@ mod tests {
                             action: ans_action.clone(),
                             note: note.clone(),
                         }
+                    );
+                    assert_eq!(
+                        action.to_args(),
+                        vec![
+                            "practice".to_string(),
+                            "answer".to_string(),
+                            id.to_string(),
+                            ans_action.clone(),
+                            "--note".to_string(),
+                            note.clone(),
+                        ]
                     );
                 }
             }

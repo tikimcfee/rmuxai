@@ -63,7 +63,7 @@ pub use identity::{
     identity_host, init_identity, is_no_identity, load_identity, load_peers, previous_hosts,
     reissue_identity, rename_identity, rename_peer, spki_sha256, trust_peer, untrust_peer,
 };
-pub use practice_client::practice_store_hosts;
+pub use practice_client::{practice_store_hosts, practice_view_hosts};
 pub use rpc::{
     FileStamp, FileWatch, Handler, LocalSlotGuard, MAX_IN_FLIGHT, MAX_LOCAL_IN_FLIGHT,
     MAX_TRANSCRIPT_IN_FLIGHT, RpcServer, is_registered_rpc_op, serve_rpc,

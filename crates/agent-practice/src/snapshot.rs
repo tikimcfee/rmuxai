@@ -26,9 +26,18 @@ use crate::{
 /// Host-local practice configuration (`<data_dir>/practice/config.json`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostPracticeConfig {
-    /// Path to the authoritative git-backed Practice Store on the hub (empty on leaves).
+    /// Path to the authoritative git-backed Practice Store on the store host (empty on leaves).
     #[serde(default)]
     pub source: String,
+    /// Optional host name that owns the authoritative practice store when the
+    /// task store and practice store live on different hosts (empty means local
+    /// when `source` is set).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub store_host: String,
+    /// Optional display name for CHANGELOG stubs and git commits on this host
+    /// (overrides store repo `git config user.name` when non-empty).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub author_name: String,
 }
 
 pub(crate) struct PracticeLock(File);

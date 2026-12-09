@@ -1037,6 +1037,449 @@ mod platform {
     }
 }
 
+/// Event-driven OS file watcher for a git-backed practice store's `main` ref
+/// (`refs/heads/main` and `packed-refs`, using `inotify` on Linux and `kqueue`
+/// on macOS; zero timers, zero polling).
+///
+/// Fires `on_main_moved(new_sha)` whenever `refs/heads/main` moves outside our
+/// own ops (e.g., someone commits directly in the live store checkout or runs
+/// `git pack-refs`), deduplicated by resolved commit SHA via `agent-source`.
+pub struct PracticeRefWatcher {
+    stop_flag: Arc<AtomicBool>,
+    ctrl_wr: Arc<OwnedFd>,
+    stopped: AtomicBool,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl PracticeRefWatcher {
+    /// Arms OS watches synchronously on `<common_dir>/refs/heads` and
+    /// `<common_dir>` before returning, snapshots the current `refs/heads/main`
+    /// SHA, and spawns the blocking watcher thread.
+    pub fn start(
+        store_root: impl AsRef<Path>,
+        on_main_moved: Arc<dyn Fn(&str) + Send + Sync>,
+    ) -> anyhow::Result<Self> {
+        let store_root = store_root.as_ref().to_path_buf();
+        let git = agent_source::GitSource::open(&store_root).with_context(|| {
+            format!(
+                "opening git practice store {} for ref watcher",
+                store_root.display()
+            )
+        })?;
+        let common_dir = git.common_dir()?;
+        let initial_rev = git.resolve_commit("refs/heads/main")?.unwrap_or_default();
+
+        let (ctrl_rd, ctrl_wr) =
+            nonblocking_pipe().context("creating practice ref watcher ctrl pipe")?;
+        let ctrl_wr = Arc::new(ctrl_wr);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let state = ref_platform::RefWatchState::arm(&common_dir, ctrl_rd.as_raw_fd())?;
+
+        let stop_t = Arc::clone(&stop_flag);
+        let handle = std::thread::Builder::new()
+            .name("practice-ref-watch".into())
+            .spawn(move || {
+                let mut last_rev = initial_rev;
+                ref_platform::run_ref_loop(state, ctrl_rd, stop_t, || {
+                    if let Ok(g) = agent_source::GitSource::open(&store_root)
+                        && let Ok(Some(cur)) = g.resolve_commit("refs/heads/main")
+                        && cur != last_rev
+                    {
+                        last_rev = cur.clone();
+                        on_main_moved(&cur);
+                    }
+                });
+            })
+            .context("spawning practice ref watcher thread")?;
+
+        Ok(Self {
+            stop_flag,
+            ctrl_wr,
+            stopped: AtomicBool::new(false),
+            thread: Mutex::new(Some(handle)),
+        })
+    }
+
+    pub fn stop(&self) {
+        if self.stopped.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.stop_flag.store(true, Ordering::Release);
+        write_stop_byte(self.ctrl_wr.as_raw_fd());
+        if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for PracticeRefWatcher {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod ref_platform {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    use super::*;
+
+    const REF_WATCH_MASK: u32 = libc::IN_MODIFY
+        | libc::IN_CLOSE_WRITE
+        | libc::IN_CREATE
+        | libc::IN_MOVED_TO
+        | libc::IN_DELETE
+        | libc::IN_DELETE_SELF
+        | libc::IN_MOVE_SELF;
+
+    pub(super) struct RefWatchState {
+        common_dir: PathBuf,
+        heads_dir: PathBuf,
+        inotify_fd: OwnedFd,
+        common_wd: i32,
+        heads_wd: Option<i32>,
+    }
+
+    fn add_watch(fd: RawFd, dir: &Path) -> anyhow::Result<i32> {
+        let cdir = CString::new(dir.as_os_str().as_bytes())
+            .with_context(|| format!("invalid git ref dir {}", dir.display()))?;
+        // SAFETY: valid owned inotify fd and NUL-terminated path.
+        let wd = unsafe { libc::inotify_add_watch(fd, cdir.as_ptr(), REF_WATCH_MASK) };
+        if wd < 0 {
+            return Err(io::Error::last_os_error())
+                .with_context(|| format!("inotify_add_watch({})", dir.display()));
+        }
+        Ok(wd)
+    }
+
+    impl RefWatchState {
+        pub(super) fn arm(common_dir: &Path, _ctrl_rd: RawFd) -> anyhow::Result<Self> {
+            // SAFETY: valid flags to inotify_init1.
+            let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error()).context("inotify_init1");
+            }
+            // SAFETY: `fd >= 0` is freshly created.
+            let inotify_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+            let common_wd = add_watch(inotify_fd.as_raw_fd(), common_dir)?;
+            let heads_dir = common_dir.join("refs").join("heads");
+            let heads_wd = if heads_dir.is_dir() {
+                add_watch(inotify_fd.as_raw_fd(), &heads_dir).ok()
+            } else {
+                None
+            };
+            Ok(Self {
+                common_dir: common_dir.to_path_buf(),
+                heads_dir,
+                inotify_fd,
+                common_wd,
+                heads_wd,
+            })
+        }
+
+        fn drain(&mut self) -> bool {
+            let mut buf = [0u8; 4096];
+            let hdr_size = std::mem::size_of::<libc::inotify_event>();
+            let mut relevant = false;
+            let mut needs_rearm = false;
+            loop {
+                // SAFETY: non-blocking read into stack buffer from owned inotify fd.
+                let n = unsafe {
+                    libc::read(
+                        self.inotify_fd.as_raw_fd(),
+                        buf.as_mut_ptr().cast(),
+                        buf.len(),
+                    )
+                };
+                if n < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if err.kind() != io::ErrorKind::WouldBlock {
+                        needs_rearm = true;
+                    }
+                    break;
+                }
+                if n == 0 {
+                    break;
+                }
+                let n = n as usize;
+                let mut off = 0usize;
+                while off + hdr_size <= n {
+                    // SAFETY: bounds checked above; read_unaligned handles alignment.
+                    let ev = unsafe {
+                        std::ptr::read_unaligned(
+                            buf.as_ptr().add(off).cast::<libc::inotify_event>(),
+                        )
+                    };
+                    if (ev.mask & (libc::IN_Q_OVERFLOW | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF))
+                        != 0
+                    {
+                        relevant = true;
+                        needs_rearm = true;
+                    }
+                    let name_len = ev.len as usize;
+                    let Some(step) = hdr_size.checked_add(name_len) else {
+                        relevant = true;
+                        break;
+                    };
+                    if step == 0 || off + step > n {
+                        break;
+                    }
+                    if name_len > 0 {
+                        let raw_name = &buf[off + hdr_size..off + step];
+                        let name = raw_name.split(|&b| b == 0).next().unwrap_or(&[]);
+                        if (self.heads_wd == Some(ev.wd) && name == b"main")
+                            || (ev.wd == self.common_wd
+                                && (name == b"packed-refs" || name == b"HEAD"))
+                        {
+                            relevant = true;
+                        }
+                    }
+                    off += step;
+                }
+            }
+            if needs_rearm || self.heads_wd.is_none() {
+                if self.heads_dir.is_dir() {
+                    self.heads_wd = add_watch(self.inotify_fd.as_raw_fd(), &self.heads_dir).ok();
+                }
+                if let Ok(wd) = add_watch(self.inotify_fd.as_raw_fd(), &self.common_dir) {
+                    self.common_wd = wd;
+                }
+            }
+            relevant
+        }
+    }
+
+    pub(super) fn run_ref_loop(
+        mut state: RefWatchState,
+        ctrl_rd: OwnedFd,
+        stop_flag: Arc<AtomicBool>,
+        mut check_ref: impl FnMut(),
+    ) {
+        while !stop_flag.load(Ordering::Acquire) {
+            let mut fds = [
+                libc::pollfd {
+                    fd: ctrl_rd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: state.inotify_fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: valid pollfd array of length 2.
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if (fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                drain_fd(ctrl_rd.as_raw_fd());
+                if stop_flag.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            if (fds[1].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0
+                && state.drain()
+            {
+                check_ref();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod ref_platform {
+    use std::fs::File;
+    use std::os::fd::FromRawFd;
+
+    use super::*;
+
+    const VNODE_FLAGS: u32 = libc::NOTE_WRITE
+        | libc::NOTE_EXTEND
+        | libc::NOTE_ATTRIB
+        | libc::NOTE_RENAME
+        | libc::NOTE_DELETE;
+
+    pub(super) struct RefWatchState {
+        kq: OwnedFd,
+        common_dir: PathBuf,
+        heads_dir: PathBuf,
+        _common_fd: File,
+        _heads_fd: Option<File>,
+        main_fd: Option<File>,
+        packed_fd: Option<File>,
+    }
+
+    fn register_vnode(kq: RawFd, f: &File, ident_tag: usize) -> anyhow::Result<()> {
+        let ev = libc::kevent {
+            ident: f.as_raw_fd() as usize,
+            filter: libc::EVFILT_VNODE,
+            flags: libc::EV_ADD | libc::EV_CLEAR,
+            fflags: VNODE_FLAGS,
+            data: 0,
+            udata: ident_tag as *mut libc::c_void,
+        };
+        // SAFETY: valid kqueue fd and single kevent.
+        let rc = unsafe { libc::kevent(kq, &ev, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error()).context("kevent EVFILT_VNODE");
+        }
+        Ok(())
+    }
+
+    impl RefWatchState {
+        pub(super) fn arm(common_dir: &Path, ctrl_rd: RawFd) -> anyhow::Result<Self> {
+            // SAFETY: kqueue() takes no arguments.
+            let kq_raw = unsafe { libc::kqueue() };
+            if kq_raw < 0 {
+                return Err(io::Error::last_os_error()).context("kqueue");
+            }
+            // SAFETY: freshly created fd.
+            let kq = unsafe { OwnedFd::from_raw_fd(kq_raw) };
+            let ctrl_ev = libc::kevent {
+                ident: ctrl_rd as usize,
+                filter: libc::EVFILT_READ,
+                flags: libc::EV_ADD | libc::EV_CLEAR,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            // SAFETY: valid kqueue fd and ctrl_rd.
+            let rc = unsafe {
+                libc::kevent(
+                    kq.as_raw_fd(),
+                    &ctrl_ev,
+                    1,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if rc < 0 {
+                return Err(io::Error::last_os_error()).context("kevent ctrl_rd");
+            }
+            let common_fd = File::open(common_dir)
+                .with_context(|| format!("opening {}", common_dir.display()))?;
+            register_vnode(kq.as_raw_fd(), &common_fd, 1)?;
+            let heads_dir = common_dir.join("refs").join("heads");
+            let heads_fd = File::open(&heads_dir).ok();
+            if let Some(ref f) = heads_fd {
+                let _ = register_vnode(kq.as_raw_fd(), f, 2);
+            }
+            let main_fd = File::open(heads_dir.join("main")).ok();
+            if let Some(ref f) = main_fd {
+                let _ = register_vnode(kq.as_raw_fd(), f, 3);
+            }
+            let packed_fd = File::open(common_dir.join("packed-refs")).ok();
+            if let Some(ref f) = packed_fd {
+                let _ = register_vnode(kq.as_raw_fd(), f, 4);
+            }
+            Ok(Self {
+                kq,
+                common_dir: common_dir.to_path_buf(),
+                heads_dir,
+                _common_fd: common_fd,
+                _heads_fd: heads_fd,
+                main_fd,
+                packed_fd,
+            })
+        }
+
+        fn rearm_files(&mut self) {
+            if let Ok(f) = File::open(self.heads_dir.join("main")) {
+                let _ = register_vnode(self.kq.as_raw_fd(), &f, 3);
+                self.main_fd = Some(f);
+            }
+            if let Ok(f) = File::open(self.common_dir.join("packed-refs")) {
+                let _ = register_vnode(self.kq.as_raw_fd(), &f, 4);
+                self.packed_fd = Some(f);
+            }
+        }
+    }
+
+    pub(super) fn run_ref_loop(
+        mut state: RefWatchState,
+        ctrl_rd: OwnedFd,
+        stop_flag: Arc<AtomicBool>,
+        mut check_ref: impl FnMut(),
+    ) {
+        let mut events = [libc::kevent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        }; 8];
+        while !stop_flag.load(Ordering::Acquire) {
+            // SAFETY: valid kqueue fd and event buffer.
+            let n = unsafe {
+                libc::kevent(
+                    state.kq.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    events.as_mut_ptr(),
+                    events.len() as libc::c_int,
+                    std::ptr::null(),
+                )
+            };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            let mut saw_vnode = false;
+            for ev in &events[..n as usize] {
+                if ev.filter == libc::EVFILT_READ {
+                    drain_fd(ctrl_rd.as_raw_fd());
+                } else if ev.filter == libc::EVFILT_VNODE {
+                    saw_vnode = true;
+                }
+            }
+            if stop_flag.load(Ordering::Acquire) {
+                break;
+            }
+            if saw_vnode {
+                state.rearm_files();
+                check_ref();
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+mod ref_platform {
+    use super::*;
+
+    pub(super) struct RefWatchState;
+
+    impl RefWatchState {
+        pub(super) fn arm(_common_dir: &Path, _ctrl_rd: RawFd) -> anyhow::Result<Self> {
+            anyhow::bail!("OS practice ref watcher is not supported on this platform")
+        }
+    }
+
+    pub(super) fn run_ref_loop(
+        _state: RefWatchState,
+        _ctrl_rd: OwnedFd,
+        _stop_flag: Arc<AtomicBool>,
+        _check_ref: impl FnMut(),
+    ) {
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
@@ -1730,5 +2173,70 @@ mod tests {
         super::write_stop_byte(ctrl_wr.as_raw_fd());
         handle.join().unwrap();
         funnel.stop();
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn practice_ref_watcher_fires_on_direct_commit_and_pack_refs() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("practice-store");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        std::fs::write(repo.join("README.md"), "v1\n").unwrap();
+        git(&["init", "-b", "main"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-m", "init"]);
+
+        let (tx, rx) = mpsc::channel::<String>();
+        let watcher = super::PracticeRefWatcher::start(
+            &repo,
+            Arc::new(move |sha| {
+                let _ = tx.send(sha.to_string());
+            }),
+        )
+        .unwrap();
+
+        // Direct commit in the live checkout updates refs/heads/main -> watcher fires.
+        std::fs::write(repo.join("README.md"), "v2\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-m", "direct commit 2"]);
+        let sha2 = git(&["rev-parse", "HEAD"]);
+        let got2 = rx
+            .recv_timeout(WAIT)
+            .expect("PracticeRefWatcher must fire on direct commit to main");
+        assert_eq!(got2, sha2);
+
+        // Pack refs so `main` moves into `packed-refs`, then commit again -> watcher fires.
+        git(&["pack-refs", "--all"]);
+        std::fs::write(repo.join("README.md"), "v3\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-m", "direct commit 3"]);
+        let sha3 = git(&["rev-parse", "HEAD"]);
+        let got3 = rx
+            .recv_timeout(WAIT)
+            .expect("PracticeRefWatcher must fire after pack-refs + new commit");
+        assert_eq!(got3, sha3);
+
+        watcher.stop();
     }
 }

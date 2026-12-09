@@ -1303,6 +1303,16 @@ impl Model {
                     } else {
                         None
                     };
+                    let prev_rubbing = if fresh_slices.contains(&Slice::Practice) {
+                        self.view
+                            .hosts
+                            .iter()
+                            .find(|h| h.host == host)
+                            .and_then(|h| h.practice.as_ref())
+                            .map(|p| p.rubbing.clone())
+                    } else {
+                        None
+                    };
                     match self.view.hosts.iter_mut().find(|h| h.host == host) {
                         Some(slot) => merge_host_slices(slot, hv, &fresh_slices, read.departed),
                         None => {
@@ -1313,6 +1323,11 @@ impl Model {
                             }
                             self.view.hosts.push(hv);
                         }
+                    }
+                    if fresh_slices.contains(&Slice::Practice) {
+                        self.refold_practice_rubbing(prev_rubbing.as_deref());
+                    } else if fresh_slices.contains(&Slice::Friction) {
+                        self.refold_host_friction_into_practice(host);
                     }
                     if let Some(msgs) = messages_to_ingest {
                         self.messages.ingest_backlog(host, &msgs);
@@ -1440,6 +1455,177 @@ impl Model {
         if entry.0 != bus_instance || host_ver > entry.1 {
             *entry = (bus_instance.to_string(), host_ver);
         }
+    }
+
+    /// Preserves or recomputes non-store-host rubbing cites inside the store
+    /// host's `PracticeView.rubbing` after a single-host `Slice::Practice`
+    /// refresh so leaf-host friction counts are never overwritten by a hub-only
+    /// reply (Neon M1).
+    fn refold_practice_rubbing(&mut self, prev_rubbing: Option<&[agent_manage::PracticeRubbing]>) {
+        let Some(store_idx) = self.view.hosts.iter().position(|h| h.practice.is_some()) else {
+            return;
+        };
+        let store_host = self.view.hosts[store_idx].host.clone();
+        let mut by_path: std::collections::BTreeMap<String, Vec<agent_manage::FrictionCite>> =
+            std::collections::BTreeMap::new();
+
+        // Keep all cites from the incoming reply first (always fresh for store_host;
+        // also fresh for peers if this came from a fleet-assembled view).
+        let incoming_hosts: BTreeSet<String> = {
+            let mut hs = BTreeSet::new();
+            if let Some(p) = self.view.hosts[store_idx].practice.as_ref() {
+                for r in &p.rubbing {
+                    for c in &r.items {
+                        hs.insert(c.host.to_ascii_lowercase());
+                        by_path.entry(r.path.clone()).or_default().push(c.clone());
+                    }
+                }
+            }
+            hs
+        };
+
+        // For every peer host: if we already have its Friction slice loaded,
+        // replace its cites with its exact current open friction; otherwise
+        // preserve any previous cites for that peer if the incoming reply didn't
+        // include peer cites.
+        let mut loaded_peers: BTreeSet<String> = BTreeSet::new();
+        let mut loaded_cites: Vec<(String, agent_manage::FrictionCite)> = Vec::new();
+        for h in &self.view.hosts {
+            if h.host.eq_ignore_ascii_case(&store_host) || !h.has_slice(Slice::Friction) {
+                continue;
+            }
+            loaded_peers.insert(h.host.to_ascii_lowercase());
+            for f in &h.friction {
+                let path = f.practice_path.trim();
+                if path.is_empty() || !matches!(f.status.as_str(), "open" | "accepted") {
+                    continue;
+                }
+                loaded_cites.push((
+                    path.to_string(),
+                    agent_manage::FrictionCite {
+                        id: f.id,
+                        host: h.host.clone(),
+                        summary: f.summary.clone(),
+                        status: f.status.clone(),
+                        votes: f.votes,
+                    },
+                ));
+            }
+        }
+        if !loaded_peers.is_empty() {
+            for items in by_path.values_mut() {
+                items.retain(|c| !loaded_peers.contains(&c.host.to_ascii_lowercase()));
+            }
+            for (path, cite) in loaded_cites {
+                by_path.entry(path).or_default().push(cite);
+            }
+        }
+        if let Some(prev) = prev_rubbing {
+            for r in prev {
+                for c in &r.items {
+                    let h_low = c.host.to_ascii_lowercase();
+                    if c.host.eq_ignore_ascii_case(&store_host)
+                        || loaded_peers.contains(&h_low)
+                        || incoming_hosts.contains(&h_low)
+                    {
+                        continue;
+                    }
+                    let list = by_path.entry(r.path.clone()).or_default();
+                    if !list
+                        .iter()
+                        .any(|x| x.id == c.id && x.host.eq_ignore_ascii_case(&c.host))
+                    {
+                        list.push(c.clone());
+                    }
+                }
+            }
+        }
+
+        if let Some(p) = self.view.hosts[store_idx].practice.as_mut() {
+            p.rubbing = by_path
+                .into_iter()
+                .filter_map(|(path, mut items)| {
+                    if items.is_empty() {
+                        return None;
+                    }
+                    items.sort_by(|a, b| b.votes.cmp(&a.votes).then_with(|| b.id.cmp(&a.id)));
+                    Some(agent_manage::PracticeRubbing {
+                        path,
+                        open: items.len() as u64,
+                        items,
+                    })
+                })
+                .collect();
+        }
+    }
+
+    /// Updates `host`'s friction contribution inside the store host's
+    /// `PracticeView.rubbing` after a single-host `Slice::Friction` merge.
+    fn refold_host_friction_into_practice(&mut self, host: &str) {
+        let Some(store_idx) = self.view.hosts.iter().position(|h| h.practice.is_some()) else {
+            return;
+        };
+        let Some(src_idx) = self
+            .view
+            .hosts
+            .iter()
+            .position(|h| h.host.eq_ignore_ascii_case(host))
+        else {
+            return;
+        };
+        if !self.view.hosts[src_idx].has_slice(Slice::Friction) {
+            return;
+        }
+        let fresh_cites: Vec<(String, agent_manage::FrictionCite)> = self.view.hosts[src_idx]
+            .friction
+            .iter()
+            .filter_map(|f| {
+                let path = f.practice_path.trim();
+                if path.is_empty() || !matches!(f.status.as_str(), "open" | "accepted") {
+                    return None;
+                }
+                Some((
+                    path.to_string(),
+                    agent_manage::FrictionCite {
+                        id: f.id,
+                        host: self.view.hosts[src_idx].host.clone(),
+                        summary: f.summary.clone(),
+                        status: f.status.clone(),
+                        votes: f.votes,
+                    },
+                ))
+            })
+            .collect();
+
+        let Some(p) = self.view.hosts[store_idx].practice.as_mut() else {
+            return;
+        };
+        let mut by_path: std::collections::BTreeMap<String, Vec<agent_manage::FrictionCite>> =
+            std::collections::BTreeMap::new();
+        for r in std::mem::take(&mut p.rubbing) {
+            let kept: Vec<_> = r
+                .items
+                .into_iter()
+                .filter(|c| !c.host.eq_ignore_ascii_case(host))
+                .collect();
+            if !kept.is_empty() {
+                by_path.insert(r.path, kept);
+            }
+        }
+        for (path, cite) in fresh_cites {
+            by_path.entry(path).or_default().push(cite);
+        }
+        p.rubbing = by_path
+            .into_iter()
+            .map(|(path, mut items)| {
+                items.sort_by(|a, b| b.votes.cmp(&a.votes).then_with(|| b.id.cmp(&a.id)));
+                agent_manage::PracticeRubbing {
+                    path,
+                    open: items.len() as u64,
+                    items,
+                }
+            })
+            .collect();
     }
 
     fn read_host_versioned(
@@ -2171,24 +2357,22 @@ impl Model {
                             .find(|h| h.practice.is_some())
                             .map(|h| h.host.clone());
                         if let Some(sh) = store_host
-                            && sh != *host
+                            && !sh.eq_ignore_ascii_case(host)
                         {
-                            let mut reads = Vec::new();
-                            if let Effect::ReadHosts(r) = self.read_host_versioned(
-                                host,
-                                &[Slice::Friction],
-                                bus_instance,
-                                host_ver,
-                            ) {
-                                reads.extend(r);
-                            }
-                            if let Effect::ReadHosts(r) = self.read_host(&sh, &[Slice::Practice]) {
-                                reads.extend(r);
-                            }
-                            if reads.is_empty() {
-                                Effect::None
+                            if self.wanted_slices.contains(&Slice::Friction) {
+                                // Reading `host`'s Friction slice refolds its cites into
+                                // `store_host.practice.rubbing` in `host_read_done` without
+                                // clobbering peer rubbing via a hub-only Practice read.
+                                self.read_host_versioned(
+                                    host,
+                                    &[Slice::Friction],
+                                    bus_instance,
+                                    host_ver,
+                                )
                             } else {
-                                Effect::ReadHosts(reads)
+                                // Friction slice itself is not wanted: run a fleet Practice
+                                // refresh so the server folds all hosts' friction into rubbing.
+                                self.refresh_slices_wanted(&[Slice::Practice], true)
                             }
                         } else {
                             self.read_host_versioned(
@@ -2203,7 +2387,22 @@ impl Model {
                     }
                 }
                 "practice" => {
-                    self.read_host_versioned(host, &[Slice::Practice], bus_instance, host_ver)
+                    let store_host = self
+                        .view
+                        .hosts
+                        .iter()
+                        .find(|h| h.practice.is_some())
+                        .map(|h| h.host.clone());
+                    if let Some(sh) = store_host
+                        && !sh.eq_ignore_ascii_case(host)
+                    {
+                        // Two-host split (task store != practice store): a proposal event
+                        // emitted by the task store host refreshes Slice::Practice on the
+                        // practice store host.
+                        self.read_host(&sh, &[Slice::Practice])
+                    } else {
+                        self.read_host_versioned(host, &[Slice::Practice], bus_instance, host_ver)
+                    }
                 }
                 "history" => self.read_host(host, &[Slice::History]),
                 // llm-exp's usage widget rewrote that host's snapshot (`agent bus announce
@@ -6735,5 +6934,221 @@ mod tests {
             commands::practice_proposal_answer(1, "decline", "too broad"),
             Offer::Ready(_)
         ));
+    }
+
+    #[test]
+    fn practice_two_host_events_and_leaf_rubbing_preservation() {
+        use agent_wire::events::{ChangedEvent, KindedEvent};
+
+        let mut m = Model::new();
+        let _ = m.start_follow();
+        let _ = m.want_slice(Slice::Practice);
+        let at = agent_wire::Time::parse_rfc3339("2026-12-09T10:00:00Z").unwrap();
+
+        // Two-host view: `store` holds PracticeView with fleet-wide rubbing from
+        // both `store` and `leaf`; `leaf` also has a Friction event later.
+        let initial = View {
+            at: "2026-12-09T10:00:00Z".into(),
+            host: "store".into(),
+            hosts: vec![
+                HostView {
+                    host: "store".into(),
+                    bus_instance: "inst-s".into(),
+                    host_ver: 1,
+                    reachable: true,
+                    slices: vec![Slice::Agents, Slice::Practice],
+                    practice: Some(agent_manage::PracticeView {
+                        store_id: "test-practice".into(),
+                        head: "aaaa".into(),
+                        rubbing: vec![agent_manage::PracticeRubbing {
+                            path: "rules/10-work.md".into(),
+                            open: 2,
+                            items: vec![
+                                agent_manage::FrictionCite {
+                                    id: 1,
+                                    host: "store".into(),
+                                    summary: "hub cite".into(),
+                                    status: "open".into(),
+                                    votes: 2,
+                                },
+                                agent_manage::FrictionCite {
+                                    id: 7,
+                                    host: "leaf".into(),
+                                    summary: "leaf cite".into(),
+                                    status: "open".into(),
+                                    votes: 1,
+                                },
+                            ],
+                        }],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                HostView {
+                    host: "leaf".into(),
+                    bus_instance: "inst-l".into(),
+                    host_ver: 1,
+                    reachable: true,
+                    slices: vec![Slice::Agents],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        m.set_view(initial, now());
+
+        // 1. Two-host changed(practice) emitted by `leaf` (e.g. separate task store)
+        //    refreshes Slice::Practice on `store` (Fable M4).
+        let eff = m.on_event_at(
+            &KindedEvent::Changed(ChangedEvent {
+                host: "leaf".into(),
+                what: "practice".into(),
+                id: "5".into(),
+                at,
+            }),
+            "inst-l",
+            2,
+        );
+        let read = match eff {
+            Effect::ReadHosts(mut reads) => {
+                assert_eq!(reads.len(), 1);
+                assert_eq!(reads[0].host, "store");
+                assert_eq!(reads[0].slices, vec![Slice::Practice]);
+                reads.pop().unwrap()
+            }
+            other => panic!("expected ReadHosts on store host, got {other:?}"),
+        };
+
+        // 2. Single-host reply for `store` carries ONLY `store`'s own rubbing cite;
+        //    merging it MUST preserve `leaf`'s existing rubbing cite (Neon M1)!
+        let store_only_reply = View {
+            at: "2026-12-09T10:00:05Z".into(),
+            host: "store".into(),
+            hosts: vec![HostView {
+                host: "store".into(),
+                bus_instance: "inst-s".into(),
+                host_ver: 2,
+                reachable: true,
+                slices: vec![Slice::Practice],
+                practice: Some(agent_manage::PracticeView {
+                    store_id: "test-practice".into(),
+                    head: "bbbb".into(),
+                    rubbing: vec![agent_manage::PracticeRubbing {
+                        path: "rules/10-work.md".into(),
+                        open: 1,
+                        items: vec![agent_manage::FrictionCite {
+                            id: 1,
+                            host: "store".into(),
+                            summary: "hub cite".into(),
+                            status: "open".into(),
+                            votes: 2,
+                        }],
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            m.host_read_done(&read, Ok(store_only_reply), now()),
+            Effect::None
+        );
+        let rubbing = &m.view.hosts[0].practice.as_ref().unwrap().rubbing;
+        assert_eq!(rubbing.len(), 1);
+        assert_eq!(
+            rubbing[0].open, 2,
+            "leaf-host rubbing must survive single-host refresh"
+        );
+        assert!(
+            rubbing[0]
+                .items
+                .iter()
+                .any(|c| c.host == "leaf" && c.id == 7)
+        );
+
+        // 3. Leaf changed(friction) while Slice::Friction is NOT wanted triggers a
+        //    fleet Refresh for Slice::Practice so server refolds all hosts' friction.
+        let eff_no_fric = m.on_event_at(
+            &KindedEvent::Changed(ChangedEvent {
+                host: "leaf".into(),
+                what: "friction".into(),
+                id: "8".into(),
+                at,
+            }),
+            "inst-l",
+            3,
+        );
+        assert_eq!(
+            eff_no_fric,
+            Effect::Refresh {
+                slices: vec![Slice::Practice],
+                fresh: true,
+            }
+        );
+
+        // 4. When Slice::Friction IS wanted, leaf changed(friction) reads leaf's
+        //    Friction slice and refolds it into `store`'s PracticeView.rubbing in-place.
+        let _ = m.want_slice(Slice::Friction);
+        let eff_fric = m.on_event_at(
+            &KindedEvent::Changed(ChangedEvent {
+                host: "leaf".into(),
+                what: "friction".into(),
+                id: "9".into(),
+                at,
+            }),
+            "inst-l",
+            4,
+        );
+        let leaf_read = match eff_fric {
+            Effect::ReadHosts(mut reads) => {
+                assert_eq!(reads.len(), 1);
+                assert_eq!(reads[0].host, "leaf");
+                assert_eq!(reads[0].slices, vec![Slice::Friction]);
+                reads.pop().unwrap()
+            }
+            other => panic!("expected ReadHosts on leaf Friction, got {other:?}"),
+        };
+        let leaf_reply = View {
+            at: "2026-12-09T10:00:09Z".into(),
+            host: "store".into(),
+            hosts: vec![HostView {
+                host: "leaf".into(),
+                bus_instance: "inst-l".into(),
+                host_ver: 4,
+                reachable: true,
+                slices: vec![Slice::Friction],
+                friction: vec![
+                    agent_manage::FrictionRow {
+                        id: 7,
+                        status: "open".into(),
+                        summary: "leaf cite".into(),
+                        practice_path: "rules/10-work.md".into(),
+                        votes: 1,
+                        ..Default::default()
+                    },
+                    agent_manage::FrictionRow {
+                        id: 9,
+                        status: "open".into(),
+                        summary: "new leaf cite".into(),
+                        practice_path: "rules/10-work.md".into(),
+                        votes: 5,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            m.host_read_done(&leaf_read, Ok(leaf_reply), now()),
+            Effect::None
+        );
+        let rubbing2 = &m.view.hosts[0].practice.as_ref().unwrap().rubbing;
+        assert_eq!(rubbing2[0].open, 3);
+        assert_eq!(
+            rubbing2[0].items[0].id, 9,
+            "highest-voted leaf cite should sort first"
+        );
     }
 }

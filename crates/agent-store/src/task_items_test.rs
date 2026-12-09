@@ -477,19 +477,20 @@ fn ready_queue_respects_blocking_decisions_and_deps() {
 #[test]
 fn schema_version_higher_refuses_writes_loudly() {
     let (s, path, _dir) = new_test_store();
+    let future = TASK_STORE_SCHEMA_VERSION + 1;
     s.conn()
         .execute(
-            "UPDATE task_meta SET value = '3' WHERE key = 'schema_version'",
-            [],
+            "UPDATE task_meta SET value = ?1 WHERE key = 'schema_version'",
+            [future.to_string()],
         )
         .unwrap();
     drop(s);
 
-    // Re-opening does not overwrite schema_version '3', and writes refuse loudly
+    // Re-opening does not overwrite a future schema_version, and writes refuse loudly
     // naming both the store version and binary version.
     let s = Store::open(&path).unwrap();
     let meta = s.task_meta("hub").unwrap();
-    assert_eq!(meta.schema_version, 3);
+    assert_eq!(meta.schema_version, future);
 
     let err = s
         .create_task_item(
@@ -503,8 +504,14 @@ fn schema_version_higher_refuses_writes_loudly() {
         )
         .unwrap_err();
     let msg = format!("{err:#}");
-    assert!(msg.contains('3'), "error should name store version: {msg}");
-    assert!(msg.contains('2'), "error should name binary version: {msg}");
+    assert!(
+        msg.contains(&future.to_string()),
+        "error should name store version: {msg}"
+    );
+    assert!(
+        msg.contains(&TASK_STORE_SCHEMA_VERSION.to_string()),
+        "error should name binary version: {msg}"
+    );
 }
 
 #[test]
@@ -1294,9 +1301,12 @@ fn v1_to_v2_migration_preserves_refs_installs_checks_and_artifacts() {
     assert!(!ro_detail.decisions[0].recorded_after_fact);
     drop(ro);
 
-    // 2. Read-write open migrates v1 -> v2 atomically.
+    // 2. Read-write open migrates v1 -> current schema atomically.
     let migrated = Store::open(&path).unwrap();
-    assert_eq!(migrated.task_meta("hub").unwrap().schema_version, 2);
+    assert_eq!(
+        migrated.task_meta("hub").unwrap().schema_version,
+        TASK_STORE_SCHEMA_VERSION
+    );
     let detail = migrated.get_task_detail("hub-t1").unwrap().unwrap();
     assert_eq!(detail.item.source, "rmuxai");
     assert_eq!(detail.item.green_revision, sha1);
@@ -1358,7 +1368,10 @@ fn v1_to_v2_migration_preserves_refs_installs_checks_and_artifacts() {
     // Re-opening migrated DB is idempotent.
     drop(migrated);
     let reopened = Store::open(&path).unwrap();
-    assert_eq!(reopened.task_meta("hub").unwrap().schema_version, 2);
+    assert_eq!(
+        reopened.task_meta("hub").unwrap().schema_version,
+        TASK_STORE_SCHEMA_VERSION
+    );
 }
 
 fn run_be5976f_v1_migrate(path: &std::path::Path) -> rusqlite::Result<()> {
@@ -1422,7 +1435,10 @@ fn v1_binary_migrate_succeeds_on_migrated_and_fresh_v2_databases() {
     drop(db);
 
     let migrated = Store::open(&mig_path).unwrap();
-    assert_eq!(migrated.task_meta("hub").unwrap().schema_version, 2);
+    assert_eq!(
+        migrated.task_meta("hub").unwrap().schema_version,
+        TASK_STORE_SCHEMA_VERSION
+    );
     drop(migrated);
     run_be5976f_v1_migrate(&mig_path)
         .expect("v1 be5976f migrate() must succeed on a migrated v2 database");
@@ -1488,7 +1504,7 @@ fn concurrent_v1_openers_serialize_migration_cleanly() {
                         b.wait();
                         let st = Store::open(&p)?;
                         let meta = st.task_meta("hub")?;
-                        assert_eq!(meta.schema_version, 2);
+                        assert_eq!(meta.schema_version, TASK_STORE_SCHEMA_VERSION);
                         let det = st.get_task_detail("hub-t1")?.expect("item present");
                         assert_eq!(det.item.source, "rmuxai");
                         assert_eq!(det.refs[0].line, "main");
@@ -1996,9 +2012,12 @@ fn landed_revision_column_migrates_additively_and_record_install_uses_effective_
     assert_eq!(pre.effective_landed_revision(), green_sha);
     drop(ro);
 
-    // Read-write open adds landed_revision additively while keeping schema_version = 2.
+    // Read-write open adds landed_revision additively and upgrades schema_version to current.
     let rw = Store::open(&db_path).unwrap();
-    assert_eq!(rw.task_meta("hub").unwrap().schema_version, 2);
+    assert_eq!(
+        rw.task_meta("hub").unwrap().schema_version,
+        TASK_STORE_SCHEMA_VERSION
+    );
     rw.mutate_task_item("hub-t1", None, |ctx| {
         ctx.item.landed_revision = landed_sha.clone();
         Ok(())

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
-use agent_source::GitSource;
+use agent_source::{BlobEntry, GitSource, PlumbingFileUpdate};
 use agent_wire::{
     ChangelogEntry, PracticeBaseline, PracticeEditResponse, PracticeItem, PracticeView,
     RenderedSet, StoreCommit,
@@ -240,25 +240,33 @@ pub fn append_changelog_stub(
 /// Returns an error prefixed with `"patch:"` when the diff is malformed or any
 /// hunk does not match `original`.
 pub fn apply_unified_diff(original: &str, patch: &str) -> Result<String> {
-    #[derive(Debug)]
+    #[derive(Debug, Clone, Copy)]
     enum Op<'a> {
-        Context(&'a str),
-        Remove(&'a str),
-        Add(&'a str),
+        Context(&'a str, bool),
+        Remove(&'a str, bool),
+        Add(&'a str, bool),
     }
-    #[derive(Debug)]
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum LastOp {
+        Context,
+        Remove,
+        Add,
+    }
+
     struct Hunk<'a> {
         old_start: usize,
         ops: Vec<Op<'a>>,
-        new_no_trailing_nl: bool,
     }
 
     let mut hunks: Vec<Hunk<'_>> = Vec::new();
     let mut cur: Option<Hunk<'_>> = None;
-    let mut last_was_add = false;
+    let mut last_op: Option<LastOp> = None;
 
-    for raw_line in patch.lines() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    for raw_line in patch.split_inclusive('\n') {
+        let had_nl = raw_line.ends_with('\n');
+        let without_nl = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        let line = without_nl.strip_suffix('\r').unwrap_or(without_nl);
         if let Some(rest) = line.strip_prefix("@@ ") {
             if let Some(h) = cur.take() {
                 hunks.push(h);
@@ -278,29 +286,36 @@ pub fn apply_unified_diff(original: &str, patch: &str) -> Result<String> {
             cur = Some(Hunk {
                 old_start,
                 ops: Vec::new(),
-                new_no_trailing_nl: false,
             });
-            last_was_add = false;
+            last_op = None;
             continue;
         }
         if let Some(ref mut h) = cur {
             if let Some(s) = line.strip_prefix(' ') {
-                h.ops.push(Op::Context(s));
-                last_was_add = false;
+                h.ops.push(Op::Context(s, true));
+                last_op = Some(LastOp::Context);
             } else if let Some(s) = line.strip_prefix('-') {
-                h.ops.push(Op::Remove(s));
-                last_was_add = false;
+                h.ops.push(Op::Remove(s, true));
+                last_op = Some(LastOp::Remove);
             } else if let Some(s) = line.strip_prefix('+') {
-                h.ops.push(Op::Add(s));
-                last_was_add = true;
+                h.ops.push(Op::Add(s, true));
+                last_op = Some(LastOp::Add);
             } else if line.starts_with('\\') {
-                if last_was_add {
-                    h.new_no_trailing_nl = true;
+                // `\ No newline at end of file` applies to the immediately preceding
+                // context, remove, or add line in this hunk.
+                if let (Some(_), Some(prev)) = (last_op, h.ops.last_mut()) {
+                    match prev {
+                        Op::Context(_, has_nl) | Op::Remove(_, has_nl) | Op::Add(_, has_nl) => {
+                            *has_nl = false;
+                        }
+                    }
                 }
+            } else if line.is_empty() && !had_nl {
+                // Trailing empty slice at end of patch string: ignore.
             } else if line.is_empty() {
                 // Treat blank line inside hunk as empty context line.
-                h.ops.push(Op::Context(""));
-                last_was_add = false;
+                h.ops.push(Op::Context("", true));
+                last_op = Some(LastOp::Context);
             } else {
                 bail!("patch: unexpected hunk line {line:?}");
             }
@@ -313,16 +328,24 @@ pub fn apply_unified_diff(original: &str, patch: &str) -> Result<String> {
         bail!("patch: no unified diff hunks found");
     }
 
-    let orig_trailing_nl = original.ends_with('\n');
-    let orig_lines: Vec<&str> = if original.is_empty() {
-        Vec::new()
+    let line_ending = if original.contains("\r\n") {
+        "\r\n"
     } else {
-        original.lines().collect()
+        "\n"
     };
+    let orig_lines: Vec<&str> = original.split_inclusive('\n').collect();
+    fn split_line(raw: &str) -> (&str, bool) {
+        if let Some(s) = raw.strip_suffix("\r\n") {
+            (s, true)
+        } else if let Some(s) = raw.strip_suffix('\n') {
+            (s, true)
+        } else {
+            (raw, false)
+        }
+    }
 
-    let mut out_lines: Vec<&str> = Vec::with_capacity(orig_lines.len());
+    let mut out = String::with_capacity(original.len());
     let mut cursor = 0usize;
-    let mut final_trailing_nl = orig_trailing_nl || original.is_empty();
 
     for hunk in &hunks {
         let target_idx = hunk.old_start.saturating_sub(1);
@@ -340,52 +363,65 @@ pub fn apply_unified_diff(original: &str, patch: &str) -> Result<String> {
                 orig_lines.len()
             );
         }
-        out_lines.extend_from_slice(&orig_lines[cursor..target_idx]);
+        for raw in &orig_lines[cursor..target_idx] {
+            out.push_str(raw);
+        }
         cursor = target_idx;
 
         for op in &hunk.ops {
             match *op {
-                Op::Context(expected) => {
-                    let Some(&actual) = orig_lines.get(cursor) else {
+                Op::Context(expected, expected_nl) => {
+                    let Some(&actual_raw) = orig_lines.get(cursor) else {
                         bail!("patch: context mismatch at EOF (expected {expected:?})");
                     };
-                    if actual != expected {
+                    let (actual_text, actual_nl) = split_line(actual_raw);
+                    if actual_text != expected {
                         bail!(
-                            "patch: context mismatch at line {}: expected {expected:?}, got {actual:?}",
+                            "patch: context mismatch at line {}: expected {expected:?}, got {actual_text:?}",
                             cursor + 1
                         );
                     }
-                    out_lines.push(actual);
+                    if !expected_nl && actual_nl {
+                        bail!(
+                            "patch: context newline mismatch at line {} (patch expected no trailing newline)",
+                            cursor + 1
+                        );
+                    }
+                    out.push_str(actual_raw);
                     cursor += 1;
                 }
-                Op::Remove(expected) => {
-                    let Some(&actual) = orig_lines.get(cursor) else {
+                Op::Remove(expected, expected_nl) => {
+                    let Some(&actual_raw) = orig_lines.get(cursor) else {
                         bail!("patch: deletion mismatch at EOF (expected {expected:?})");
                     };
-                    if actual != expected {
+                    let (actual_text, actual_nl) = split_line(actual_raw);
+                    if actual_text != expected {
                         bail!(
-                            "patch: deletion mismatch at line {}: expected {expected:?}, got {actual:?}",
+                            "patch: deletion mismatch at line {}: expected {expected:?}, got {actual_text:?}",
+                            cursor + 1
+                        );
+                    }
+                    if !expected_nl && actual_nl {
+                        bail!(
+                            "patch: deletion newline mismatch at line {} (patch expected no trailing newline)",
                             cursor + 1
                         );
                     }
                     cursor += 1;
                 }
-                Op::Add(added) => {
-                    out_lines.push(added);
+                Op::Add(added, with_nl) => {
+                    out.push_str(added);
+                    if with_nl {
+                        out.push_str(line_ending);
+                    }
                 }
             }
         }
-        if hunk.new_no_trailing_nl && cursor == orig_lines.len() {
-            final_trailing_nl = false;
-        }
     }
-    out_lines.extend_from_slice(&orig_lines[cursor..]);
-
-    let mut result = out_lines.join("\n");
-    if final_trailing_nl && !result.is_empty() {
-        result.push('\n');
+    for raw in &orig_lines[cursor..] {
+        out.push_str(raw);
     }
-    Ok(result)
+    Ok(out)
 }
 
 /// Builds the store-derived portion of [`PracticeView`] from `store_root` and
@@ -407,11 +443,15 @@ pub fn build_store_view(
         .as_ref()
         .and_then(|g| g.head().ok().flatten())
         .unwrap_or_default();
-    let tree_ids: BTreeMap<String, String> = git
-        .as_ref()
-        .and_then(|g| g.blob_ids().ok())
-        .map(|m| m.into_iter().collect())
-        .unwrap_or_default();
+    let head_entries: BTreeMap<String, BlobEntry> = if let Some(ref g) = git
+        && !head.is_empty()
+    {
+        g.blob_entries_at(&head)
+            .map(|m| m.into_iter().collect())
+            .unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
 
     let baseline_rev = git
         .as_ref()
@@ -467,9 +507,34 @@ pub fn build_store_view(
     let rendered = compute_rendered_sets(&store, active_meta.as_ref());
 
     // Collect items across rules, overlays, hooks, skills, roles, profiles, and top-level docs.
+    // Read file content AND blob OIDs from the same HEAD tree so `item.content`
+    // and `item.blob` never skew against working-tree edits (fallback to disk
+    // only when the store is not a git repo).
     let mut items: Vec<PracticeItem> = Vec::new();
-    let read_file_content =
-        |rel: &str| -> String { fs::read_to_string(store_root.join(rel)).unwrap_or_default() };
+    let read_file_content = |rel: &str| -> String {
+        if let Some(ref g) = git {
+            if let Some(entry) = head_entries.get(rel)
+                && entry.mode == "100644"
+                && let Ok(bytes) = g.read_blob(&entry.oid)
+            {
+                return String::from_utf8_lossy(&bytes).into_owned();
+            }
+            return String::new();
+        }
+        fs::read_to_string(store_root.join(rel)).unwrap_or_default()
+    };
+    let blob_of = |rel: &str| -> String {
+        head_entries
+            .get(rel)
+            .filter(|e| e.mode == "100644")
+            .map(|e| e.oid.clone())
+            .unwrap_or_default()
+    };
+    let item_editable = |rel: &str| -> bool {
+        editable
+            && is_editable_store_path(rel)
+            && (git.is_none() || head_entries.get(rel).is_some_and(|e| e.mode == "100644"))
+    };
 
     for rule in &store.rules {
         let is_overlay = rule.rel_path.starts_with(&format!(
@@ -502,10 +567,10 @@ pub fn build_store_view(
             bytes,
             rendered_bytes,
             content,
-            blob: tree_ids.get(&rule.rel_path).cloned().unwrap_or_default(),
+            blob: blob_of(&rule.rel_path),
             boundary: is_boundary_path(&rule.rel_path),
             changed_since_baseline: changed_since_baseline_set.contains(&rule.rel_path),
-            editable: is_editable_store_path(&rule.rel_path),
+            editable: item_editable(&rule.rel_path),
         });
     }
 
@@ -543,10 +608,10 @@ pub fn build_store_view(
             bytes,
             rendered_bytes: 0,
             content,
-            blob: tree_ids.get(&hooks_rel).cloned().unwrap_or_default(),
+            blob: blob_of(&hooks_rel),
             boundary: is_boundary_path(&hooks_rel),
             changed_since_baseline: changed_since_baseline_set.contains(&hooks_rel),
-            editable: is_editable_store_path(&hooks_rel),
+            editable: item_editable(&hooks_rel),
         });
     }
 
@@ -564,10 +629,10 @@ pub fn build_store_view(
             bytes,
             rendered_bytes: 0,
             content,
-            blob: tree_ids.get(&skill.rel_path).cloned().unwrap_or_default(),
+            blob: blob_of(&skill.rel_path),
             boundary: is_boundary_path(&skill.rel_path),
             changed_since_baseline: changed_since_baseline_set.contains(&skill.rel_path),
-            editable: is_editable_store_path(&skill.rel_path),
+            editable: item_editable(&skill.rel_path),
         });
     }
 
@@ -585,10 +650,10 @@ pub fn build_store_view(
             bytes,
             rendered_bytes: 0,
             content,
-            blob: tree_ids.get(&role.rel_path).cloned().unwrap_or_default(),
+            blob: blob_of(&role.rel_path),
             boundary: is_boundary_path(&role.rel_path),
             changed_since_baseline: changed_since_baseline_set.contains(&role.rel_path),
-            editable: is_editable_store_path(&role.rel_path),
+            editable: item_editable(&role.rel_path),
         });
     }
 
@@ -606,10 +671,10 @@ pub fn build_store_view(
             bytes,
             rendered_bytes: 0,
             content,
-            blob: tree_ids.get(&profile.rel_path).cloned().unwrap_or_default(),
+            blob: blob_of(&profile.rel_path),
             boundary: is_boundary_path(&profile.rel_path),
             changed_since_baseline: changed_since_baseline_set.contains(&profile.rel_path),
-            editable: is_editable_store_path(&profile.rel_path),
+            editable: item_editable(&profile.rel_path),
         });
     }
 
@@ -649,10 +714,10 @@ pub fn build_store_view(
                 bytes,
                 rendered_bytes: 0,
                 content,
-                blob: tree_ids.get(rel).cloned().unwrap_or_default(),
+                blob: blob_of(rel),
                 boundary: is_boundary_path(rel),
                 changed_since_baseline: changed_since_baseline_set.contains(rel),
-                editable: is_editable_store_path(rel),
+                editable: item_editable(rel),
             });
         }
     }
@@ -767,30 +832,82 @@ fn compute_rendered_sets(
 }
 
 /// Input to [`edit_and_commit`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct EditCommitInput {
     pub path: String,
     pub content: String,
     pub why: String,
     pub base_blob: String,
-    /// Display name for the CHANGELOG stub and git commit attribution.
+    /// Optional display name for the CHANGELOG stub and git commit attribution
+    /// (falls back to the store repo's `git config user.name`, then `"person"`).
     pub author_name: String,
-    /// Git author/committer email (optional; falls back to repo config if empty).
+    /// Git author/committer email (optional; falls back to repo `user.email`).
     pub author_email: String,
+    /// Optional proposer attribution (`agent@host` or `person@host`); when
+    /// non-empty, appended as a `Proposed-by:` trailer on the commit message.
+    pub proposed_by: String,
+}
+
+fn has_symlink_component(root: &Path, rel_path: &str) -> bool {
+    let mut cur = root.to_path_buf();
+    for comp in Path::new(rel_path).components() {
+        cur.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Reads an editable store file's blob OID and UTF-8 content directly from
+/// `HEAD` (never following working-tree symlinks or reading uncommitted text).
+pub fn read_head_file(store_root: &Path, rel_path: &str) -> Result<(String, String)> {
+    let rel_path = rel_path.trim();
+    if !is_editable_store_path(rel_path) {
+        bail!("path: {rel_path:?} is not an editable practice store file");
+    }
+    let git = GitSource::open(store_root).with_context(|| {
+        format!(
+            "not-store-host: {} is not a git practice store",
+            store_root.display()
+        )
+    })?;
+    let Some(head) = git.head()? else {
+        bail!("path: practice store has no HEAD commit");
+    };
+    let entries = git.blob_entries_at(&head)?;
+    let Some(entry) = entries.get(rel_path) else {
+        bail!("path: {rel_path:?} is not tracked at HEAD");
+    };
+    if entry.mode != "100644" {
+        bail!(
+            "symlink: {rel_path:?} has git mode {} (expected regular file 100644)",
+            entry.mode
+        );
+    }
+    let bytes = git.read_blob(&entry.oid)?;
+    let text = String::from_utf8(bytes)
+        .with_context(|| format!("path: {rel_path:?} at HEAD is not valid UTF-8"))?;
+    Ok((entry.oid.clone(), text))
 }
 
 /// Single commit controller for `practice_edit` and `practice_proposal_answer { accept }`.
 ///
-/// Enforces:
-/// 1. Valid editable store-relative path (`path:`).
-/// 2. Advisory `practice/.lock` serialization with `publish`.
-/// 3. Store checkout `HEAD` is on `main` (`branch:`).
-/// 4. Touched paths (`<path>` and `CHANGELOG.md`) are clean in index + working tree (`dirty:`).
-/// 5. `base_blob` equals `<path>`'s git blob SHA at `HEAD` (`conflict:`).
-/// 6. Full `PracticeStore::load` + `validate()` passes on the edited tree (`check:`),
-///    restoring original bytes on any failure.
-/// 7. Commits ONLY the touched paths via [`GitSource::writer`] (`commit_paths_with_author`),
-///    never touching unrelated staged changes and never running `publish`.
+/// Commits via pure git plumbing ([`agent_source::GitWriter::commit_files_cas`]):
+/// 1. Validates editable store-relative path (`path:`), single-line `why:`, non-empty `base_blob`.
+/// 2. Acquires `practice/.lock` (serialized with `publish`).
+/// 3. Checks `HEAD` is on `main` (`branch:`), no symlink components (`symlink:`),
+///    and touched paths (`<path>` and `CHANGELOG.md`) are clean (`dirty:`).
+/// 4. Verifies `<path>` at `HEAD` has mode `100644` and blob OID == `base_blob` (`conflict:`).
+/// 5. Resolves person attribution from `input.author_name` / store `git config user.name`.
+/// 6. Builds the candidate tree in a temporary index, exports it to a temporary directory,
+///    and runs full `PracticeStore::load` + `validate()` (`check:`) BEFORE moving `refs/heads/main`.
+/// 7. Atomically advances `refs/heads/main` with compare-and-swap `update-ref` (`conflict:` if
+///    `main` moved concurrently), then refreshes touched paths in the live checkout ONLY where
+///    both index and working tree still match the pre-commit blobs (reporting any skipped
+///    concurrently-edited path in `warning`). Never runs `publish` or git hooks.
 pub fn edit_and_commit(
     store_root: &Path,
     data_dir: &Path,
@@ -828,19 +945,22 @@ pub fn edit_and_commit(
             }
         );
     }
-
-    let target_abs = store_root.join(rel_path);
-    if !target_abs.is_file() {
-        bail!("path: {rel_path:?} does not exist in practice store");
-    }
+    let Some(parent_head) = git.head()? else {
+        bail!("path: practice store has no HEAD commit");
+    };
 
     let editing_changelog = rel_path.eq_ignore_ascii_case("CHANGELOG.md");
-    let changelog_abs = store_root.join("CHANGELOG.md");
     let touched: Vec<&str> = if editing_changelog {
         vec![rel_path]
     } else {
         vec![rel_path, "CHANGELOG.md"]
     };
+
+    for p in &touched {
+        if has_symlink_component(store_root, p) {
+            bail!("symlink: {p:?} traverses or targets a symbolic link");
+        }
+    }
 
     let dirty = git.dirty_paths(&touched)?;
     if !dirty.is_empty() {
@@ -850,105 +970,119 @@ pub fn edit_and_commit(
         );
     }
 
-    let tree_ids = git.blob_ids()?;
-    let Some(actual_blob) = tree_ids.get(rel_path) else {
+    let head_entries = git.blob_entries_at(&parent_head)?;
+    let Some(target_entry) = head_entries.get(rel_path) else {
         bail!("path: {rel_path:?} is not tracked at HEAD");
     };
-    if !actual_blob.eq_ignore_ascii_case(base_blob) {
+    if target_entry.mode != "100644" {
+        bail!(
+            "symlink: {rel_path:?} has git mode {} (expected regular file 100644)",
+            target_entry.mode
+        );
+    }
+    if !target_entry.oid.eq_ignore_ascii_case(base_blob) {
         bail!(
             "conflict: {rel_path} changed at HEAD (expected blob {}, store has {})",
             &base_blob[..base_blob.len().min(12)],
-            &actual_blob[..actual_blob.len().min(12)],
+            &target_entry.oid[..target_entry.oid.len().min(12)],
         );
     }
 
-    let orig_target =
-        fs::read(&target_abs).with_context(|| format!("reading {}", target_abs.display()))?;
-    let orig_changelog = if !editing_changelog && changelog_abs.exists() {
-        Some(
-            fs::read(&changelog_abs)
-                .with_context(|| format!("reading {}", changelog_abs.display()))?,
-        )
+    let (repo_name, repo_email) = git.user_identity()?;
+    let author_name = if !input.author_name.trim().is_empty() {
+        input.author_name.trim().to_string()
+    } else if let Some(name) = repo_name {
+        name
+    } else {
+        "person".to_string()
+    };
+    let author_email = if !input.author_email.trim().is_empty() {
+        input.author_email.trim().to_string()
+    } else {
+        repo_email.unwrap_or_default()
+    };
+
+    let next_changelog: Option<(String, String)> = if !editing_changelog {
+        let (old_cl_oid, existing_cl) = if let Some(cl_entry) = head_entries.get("CHANGELOG.md") {
+            if cl_entry.mode != "100644" {
+                bail!(
+                    "symlink: CHANGELOG.md has git mode {} (expected regular file 100644)",
+                    cl_entry.mode
+                );
+            }
+            let bytes = git.read_blob(&cl_entry.oid)?;
+            (
+                cl_entry.oid.clone(),
+                String::from_utf8_lossy(&bytes).into_owned(),
+            )
+        } else {
+            (String::new(), String::new())
+        };
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        let updated = append_changelog_stub(&existing_cl, &author_name, &today, rel_path, why);
+        Some((old_cl_oid, updated))
     } else {
         None
     };
-    let changelog_was_untracked = !editing_changelog && !tree_ids.contains_key("CHANGELOG.md");
 
-    let restore = || {
-        let _ = fs::write(&target_abs, &orig_target);
-        if !editing_changelog {
-            match &orig_changelog {
-                Some(bytes) => {
-                    let _ = fs::write(&changelog_abs, bytes);
-                }
-                None => {
-                    let _ = fs::remove_file(&changelog_abs);
-                }
-            }
-        }
-    };
-
-    if let Err(e) = fs::write(&target_abs, input.content.as_bytes()) {
-        restore();
-        return Err(e).with_context(|| format!("writing {}", target_abs.display()));
-    }
-    if !editing_changelog {
-        let existing_cl = orig_changelog
-            .as_deref()
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .unwrap_or_default();
-        let today = Utc::now().format("%Y-%m-%d").to_string();
-        let who = if input.author_name.trim().is_empty() {
-            "person"
-        } else {
-            input.author_name.trim()
-        };
-        let next_cl = append_changelog_stub(&existing_cl, who, &today, rel_path, why);
-        if let Err(e) = fs::write(&changelog_abs, next_cl.as_bytes()) {
-            restore();
-            return Err(e).with_context(|| format!("writing {}", changelog_abs.display()));
-        }
+    let mut updates = vec![PlumbingFileUpdate {
+        rel_path,
+        content: input.content.as_bytes(),
+        expected_old_blob: Some(&target_entry.oid),
+    }];
+    if let Some((ref old_cl_oid, ref cl_text)) = next_changelog {
+        updates.push(PlumbingFileUpdate {
+            rel_path: "CHANGELOG.md",
+            content: cl_text.as_bytes(),
+            expected_old_blob: Some(old_cl_oid.as_str()),
+        });
     }
 
-    // Validate the resulting store with the exact same checks as `agent practice check`.
-    let check_res = PracticeStore::load(store_root).and_then(|s| {
-        let issues = s.validate();
-        let errs: Vec<String> = issues
-            .into_iter()
-            .filter(|i| i.severity == IssueSeverity::Error)
-            .map(|i| format!("{}: {}", i.path, i.message))
-            .collect();
-        if !errs.is_empty() {
-            bail!("check: {}", errs.join("; "));
-        }
-        Ok(())
-    });
-    if let Err(e) = check_res {
-        restore();
-        let msg = format!("{e:#}");
-        if msg.starts_with("check:") {
-            bail!("{msg}");
-        }
-        bail!("check: {msg}");
+    let mut commit_msg = format!("practice({rel_path}): {why}");
+    let proposed_by = input.proposed_by.trim();
+    if !proposed_by.is_empty() && !proposed_by.contains(['\n', '\r']) {
+        commit_msg.push_str("\n\nProposed-by: ");
+        commit_msg.push_str(proposed_by);
     }
 
-    let writer = git.writer();
-    if changelog_was_untracked && let Err(e) = writer.stage_paths(&["CHANGELOG.md"]) {
-        restore();
-        return Err(e);
-    }
-    let commit_msg = format!("practice({rel_path}): {why}");
-    let commit = match writer.commit_paths_with_author(
-        &touched,
+    let outcome = git.writer().commit_files_cas(
+        "main",
+        &parent_head,
+        &updates,
         &commit_msg,
-        &input.author_name,
-        &input.author_email,
-    ) {
-        Ok(sha) => sha,
-        Err(e) => {
-            restore();
-            return Err(e);
-        }
+        &author_name,
+        &author_email,
+        |export_dir| {
+            let store = PracticeStore::load(export_dir).map_err(|e| {
+                let msg = format!("{e:#}");
+                if msg.starts_with("check:") {
+                    anyhow::anyhow!(msg)
+                } else {
+                    anyhow::anyhow!("check: {msg}")
+                }
+            })?;
+            let errs: Vec<String> = store
+                .validate()
+                .into_iter()
+                .filter(|i| i.severity == IssueSeverity::Error)
+                .map(|i| format!("{}: {}", i.path, i.message))
+                .collect();
+            if !errs.is_empty() {
+                bail!("check: {}", errs.join("; "));
+            }
+            Ok(())
+        },
+    )?;
+
+    let commit = outcome.commit;
+    let warning = if outcome.skipped_worktree_paths.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "commit {} landed on main, but left checkout untouched for {} (concurrently modified or symlink)",
+            &commit[..commit.len().min(12)],
+            outcome.skipped_worktree_paths.join(", ")
+        )
     };
 
     let loosens_boundary_candidate = if is_boundary_path(rel_path) {
@@ -967,6 +1101,7 @@ pub fn edit_and_commit(
         head: commit.clone(),
         commit,
         loosens_boundary_candidate,
+        warning,
     })
 }
 
@@ -1114,6 +1249,28 @@ mod tests {
         let got = apply_unified_diff(orig, patch).unwrap();
         assert_eq!(got, "line1\nline2-edited\nline3\nline4\n");
 
+        // CRLF line endings are preserved even when the unified diff itself uses LF.
+        let crlf_orig = "line1\r\nline2\r\nline3\r\n";
+        let crlf_patch = "@@ -1,3 +1,3 @@\n line1\n-line2\n+line2-edited\n line3\n";
+        assert_eq!(
+            apply_unified_diff(crlf_orig, crlf_patch).unwrap(),
+            "line1\r\nline2-edited\r\nline3\r\n"
+        );
+
+        // `\ No newline at end of file` on removed line -> replacement gets trailing newline.
+        let no_nl = "a\nb";
+        let add_nl_patch = "@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+c\n";
+        assert_eq!(apply_unified_diff(no_nl, add_nl_patch).unwrap(), "a\nc\n");
+
+        // `\ No newline at end of file` on added line -> strips trailing newline.
+        let with_nl = "a\nb\n";
+        let strip_nl_patch = "@@ -1,2 +1,2 @@\n a\n-b\n+c\n\\ No newline at end of file\n";
+        assert_eq!(apply_unified_diff(with_nl, strip_nl_patch).unwrap(), "a\nc");
+
+        // `\ No newline at end of file` on context line preserves missing trailing newline.
+        let ctx_no_nl_patch = "@@ -1,2 +1,2 @@\n-a\n+x\n b\n\\ No newline at end of file\n";
+        assert_eq!(apply_unified_diff(no_nl, ctx_no_nl_patch).unwrap(), "x\nb");
+
         let bad_patch = "@@ -1,3 +1,3 @@\n line1\n-wrong\n+new\n line3\n";
         let err = apply_unified_diff(orig, bad_patch).unwrap_err();
         assert!(format!("{err:#}").starts_with("patch:"), "{err:#}");
@@ -1160,6 +1317,7 @@ mod tests {
                 base_blob: "0000000000000000000000000000000000000000".into(),
                 author_name: "Test".into(),
                 author_email: "test".into(),
+                proposed_by: String::new(),
             },
         )
         .unwrap_err();
@@ -1177,6 +1335,7 @@ mod tests {
                 base_blob: work_item.blob.clone(),
                 author_name: "Test".into(),
                 author_email: "test".into(),
+                proposed_by: String::new(),
             },
         )
         .unwrap_err();
@@ -1194,6 +1353,7 @@ mod tests {
                 base_blob: work_item.blob.clone(),
                 author_name: "Test".into(),
                 author_email: "test".into(),
+                proposed_by: String::new(),
             },
         )
         .unwrap_err();
@@ -1217,6 +1377,7 @@ mod tests {
                 base_blob: work_item.blob.clone(),
                 author_name: "Test".into(),
                 author_email: "test".into(),
+                proposed_by: String::new(),
             },
         )
         .unwrap_err();
@@ -1239,6 +1400,7 @@ mod tests {
                 base_blob: sec_item.blob.clone(),
                 author_name: "Test".into(),
                 author_email: "test".into(),
+                proposed_by: String::new(),
             },
         )
         .unwrap();
@@ -1272,5 +1434,167 @@ mod tests {
             v1.baseline.changed_boundary_paths,
             vec!["rules/30-security.md"]
         );
+
+        // Remote view marks every item editable=false (Fable L4).
+        let remote_v1 = build_store_view(&store_dir, &data_dir, false).unwrap();
+        assert!(!remote_v1.editable);
+        assert!(remote_v1.items.iter().all(|i| !i.editable));
+
+        // Working-tree edit does NOT skew item.content vs item.blob (both come from HEAD, Fable L5).
+        let committed_work = v1
+            .items
+            .iter()
+            .find(|i| i.path == "rules/10-work.md")
+            .unwrap()
+            .content
+            .clone();
+        fs::write(store_dir.join("rules/10-work.md"), "uncommitted draft\n").unwrap();
+        let v_dirty = build_store_view(&store_dir, &data_dir, true).unwrap();
+        let dirty_item = v_dirty
+            .items
+            .iter()
+            .find(|i| i.path == "rules/10-work.md")
+            .unwrap();
+        assert_eq!(dirty_item.content, committed_work);
+        fs::write(store_dir.join("rules/10-work.md"), &committed_work).unwrap();
+    }
+
+    #[test]
+    fn plumbing_cas_attribution_proposed_by_symlink_and_concurrent_worktree_protection() {
+        let (_tmp, store_dir, data_dir) = init_sample_store();
+        git(&store_dir, &["config", "user.name", "Store Maintainer"]);
+        git(&store_dir, &["config", "user.email", "maintainer"]);
+
+        let v0 = build_store_view(&store_dir, &data_dir, true).unwrap();
+        let work_item = v0
+            .items
+            .iter()
+            .find(|i| i.path == "rules/10-work.md")
+            .unwrap();
+
+        // 1. Empty author_name falls back to store git config user.name; proposed_by adds trailer.
+        let edited = edit_and_commit(
+            &store_dir,
+            &data_dir,
+            &EditCommitInput {
+                path: "rules/10-work.md".into(),
+                content: work_item
+                    .content
+                    .replace("Keep batches small.", "Keep batches focused."),
+                why: "tighten wording".into(),
+                base_blob: work_item.blob.clone(),
+                author_name: String::new(),
+                author_email: String::new(),
+                proposed_by: "worker@laptop".into(),
+            },
+        )
+        .unwrap();
+        assert!(edited.warning.is_empty(), "{}", edited.warning);
+        let log_meta = git(
+            &store_dir,
+            &["show", "-s", "--format=%an<%ae>%n%B", &edited.commit],
+        );
+        assert!(
+            log_meta.contains("Store Maintainer<maintainer>"),
+            "{log_meta}"
+        );
+        assert!(
+            log_meta.contains("Proposed-by: worker@laptop"),
+            "{log_meta}"
+        );
+        let cl = fs::read_to_string(store_dir.join("CHANGELOG.md")).unwrap();
+        assert!(
+            cl.contains("- Store Maintainer, "),
+            "CHANGELOG stub should use repo user.name: {cl}"
+        );
+
+        // 2. Concurrent HEAD move during plumbing CAS fails with conflict: without mutating tree.
+        let src = GitSource::open(&store_dir).unwrap();
+        let head1 = src.head().unwrap().unwrap();
+        let (_, head_content) = read_head_file(&store_dir, "rules/10-work.md").unwrap();
+        let next_content = head_content.replace("Keep batches focused.", "Keep batches tiny.");
+        let err = src
+            .writer()
+            .commit_files_cas(
+                "main",
+                &head1,
+                &[PlumbingFileUpdate {
+                    rel_path: "rules/10-work.md",
+                    content: next_content.as_bytes(),
+                    expected_old_blob: None,
+                }],
+                "practice(rules/10-work.md): concurrent test",
+                "Store Maintainer",
+                "maintainer",
+                |_export_dir| {
+                    // Simulate another commit advancing refs/heads/main while validating!
+                    fs::write(store_dir.join("README.md"), "# Concurrent\n").unwrap();
+                    git(&store_dir, &["add", "README.md"]);
+                    git(&store_dir, &["commit", "-m", "concurrent commit"]);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").starts_with("conflict:"),
+            "expected CAS conflict:, got: {err:#}"
+        );
+
+        // 3. Concurrent working-tree edit during commit leaves person's file untouched & reports skipped path.
+        let head2 = src.head().unwrap().unwrap();
+        let outcome = src
+            .writer()
+            .commit_files_cas(
+                "main",
+                &head2,
+                &[PlumbingFileUpdate {
+                    rel_path: "rules/10-work.md",
+                    content: next_content.as_bytes(),
+                    expected_old_blob: None,
+                }],
+                "practice(rules/10-work.md): preserve concurrent edit",
+                "Store Maintainer",
+                "maintainer",
+                |_export_dir| {
+                    // Simulate person saving a concurrent edit right before update-ref finishes.
+                    fs::write(store_dir.join("rules/10-work.md"), "person local draft\n").unwrap();
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            outcome.skipped_worktree_paths,
+            vec!["rules/10-work.md".to_string()]
+        );
+        assert_eq!(
+            fs::read_to_string(store_dir.join("rules/10-work.md")).unwrap(),
+            "person local draft\n",
+            "person's concurrent working-tree text must never be overwritten"
+        );
+
+        // 4. Symlink target in checkout is refused with symlink: (Unix).
+        #[cfg(unix)]
+        {
+            let outside = _tmp.path().join("outside.md");
+            fs::write(&outside, "secret").unwrap();
+            fs::remove_file(store_dir.join("rules/10-work.md")).unwrap();
+            std::os::unix::fs::symlink(&outside, store_dir.join("rules/10-work.md")).unwrap();
+            let err = edit_and_commit(
+                &store_dir,
+                &data_dir,
+                &EditCommitInput {
+                    path: "rules/10-work.md".into(),
+                    content: next_content.clone(),
+                    why: "should refuse symlink".into(),
+                    base_blob: "deadbeef".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").starts_with("symlink:"),
+                "expected symlink: refusal, got: {err:#}"
+            );
+        }
     }
 }

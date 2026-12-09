@@ -1417,6 +1417,145 @@ fn should_exit_on_read_eof(
     !has_pending_replies && (!subscribed || is_peer_write_closed(sock))
 }
 
+/// Extracts the connected peer's PID from a local Unix domain socket using
+/// `SO_PEERCRED` (Linux) or `LOCAL_PEERPID` (macOS). Returns `None` on other
+/// platforms or when the kernel reports an invalid/zero PID (fail closed).
+fn peer_pid_of(sock: &UnixStream) -> Option<i32> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `libc::ucred` is plain old data; `getsockopt` writes at most `len` bytes.
+        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&raw mut cred).cast(),
+                &raw mut len,
+            )
+        };
+        (rc == 0 && cred.pid > 0).then_some(cred.pid)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut pid: libc::pid_t = 0;
+        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        // SAFETY: `getsockopt(SOL_LOCAL, LOCAL_PEERPID)` writes a single `pid_t`.
+        let rc = unsafe {
+            libc::getsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                (&raw mut pid).cast(),
+                &raw mut len,
+            )
+        };
+        (rc == 0 && pid > 0).then_some(pid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = sock;
+        None
+    }
+}
+
+/// Reads `AGENT_NAME`, `CLAUDECODE`, and `AI_AGENT` from the peer process
+/// environment if readable for a same-UID process.
+///
+/// For an in-process peer (unit tests where client and `ControlServer` share a
+/// PID), reads `std::env::var` so test `EnvGuard` mutations are respected
+/// (Linux `/proc/self/environ` is an immutable `execve` snapshot). For any
+/// other PID on Linux, reads `/proc/<pid>/environ`.
+fn read_peer_agent_env(pid: i32) -> (Option<String>, Option<String>, Option<String>) {
+    let parse_non_empty =
+        |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if pid == std::process::id() as i32 {
+        return (
+            parse_non_empty(std::env::var("AGENT_NAME").ok()),
+            parse_non_empty(std::env::var("CLAUDECODE").ok()),
+            parse_non_empty(std::env::var("AI_AGENT").ok()),
+        );
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(bytes) = std::fs::read(format!("/proc/{pid}/environ")) else {
+            return (None, None, None);
+        };
+        let mut agent_name = None;
+        let mut claudecode = None;
+        let mut ai_agent = None;
+        for entry in bytes.split(|&b| b == 0) {
+            if let Ok(s) = std::str::from_utf8(entry)
+                && let Some((k, v)) = s.split_once('=')
+            {
+                match k {
+                    "AGENT_NAME" => agent_name = parse_non_empty(Some(v.to_string())),
+                    "CLAUDECODE" => claudecode = parse_non_empty(Some(v.to_string())),
+                    "AI_AGENT" => ai_agent = parse_non_empty(Some(v.to_string())),
+                    _ => {}
+                }
+            }
+        }
+        (agent_name, claudecode, ai_agent)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = parse_non_empty;
+        (None, None, None)
+    }
+}
+
+/// Resolves the caller identity for a `control.sock` connection once at accept:
+/// peer PID -> `proc_ancestors` -> `AgentService::caller_agent(chain)` -> peer
+/// `AGENT_NAME`/`CLAUDECODE`/`AI_AGENT`. Fails closed (`PeerCaller::Unknown`)
+/// if the PID, ancestor walk, or service check fails.
+fn resolve_peer_caller(sock: &UnixStream, shared: &ControlShared) -> super::practice::PeerCaller {
+    use super::practice::PeerCaller;
+    let Some(pid) = peer_pid_of(sock) else {
+        return PeerCaller::Unknown("peer pid unavailable on control.sock".into());
+    };
+    let chain = match agent_base::util::proc_ancestors(pid) {
+        Ok(c) if !c.is_empty() => c,
+        Ok(_) => return PeerCaller::Unknown(format!("empty process ancestor chain for pid {pid}")),
+        Err(e) => return PeerCaller::Unknown(format!("proc_ancestors({pid}): {e:#}")),
+    };
+    let Some(share) = shared.ctx_share.as_ref() else {
+        return PeerCaller::Unknown("control server has no local service context".into());
+    };
+    let qctx = share.quiet_ctx();
+    let svc = match qctx.service() {
+        Ok(s) => s,
+        Err(e) => return PeerCaller::Unknown(format!("opening local service: {e:#}")),
+    };
+    match svc.caller_agent(&chain) {
+        Ok((name, true)) if !name.trim().is_empty() => return PeerCaller::Agent(name),
+        Ok(_) => {}
+        Err(e) => return PeerCaller::Unknown(format!("caller_agent({pid}): {e:#}")),
+    }
+
+    let (agent_name, claudecode, ai_agent) = read_peer_agent_env(pid);
+    if let Some(name) = agent_name {
+        return PeerCaller::Agent(name);
+    }
+    if let Some(ai) = ai_agent {
+        if !matches!(ai.to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+            && agent_wire::validate_agent(&ai).is_ok()
+        {
+            return PeerCaller::Agent(ai);
+        }
+        return PeerCaller::Unknown(format!(
+            "peer pid {pid} has AI_AGENT set without AGENT_NAME"
+        ));
+    }
+    if claudecode.is_some() {
+        return PeerCaller::Unknown(format!(
+            "peer pid {pid} has CLAUDECODE set without AGENT_NAME"
+        ));
+    }
+    PeerCaller::Person
+}
+
 fn handle_control_conn(
     conn_id: u64,
     sock: UnixStream,
@@ -1435,6 +1574,7 @@ fn handle_control_conn_with_hook<F: FnMut()>(
     stop_ctx: Context,
     mut before_drain: F,
 ) {
+    let peer_caller = Arc::new(resolve_peer_caller(&sock, &shared));
     let mut write_closed = match configure_control_sock(&sock) {
         Ok(writable) => !writable,
         Err(_) => return,
@@ -1955,6 +2095,7 @@ fn handle_control_conn_with_hook<F: FnMut()>(
                             conn_id,
                             &req_line,
                             &shared,
+                            &peer_caller,
                             &conn_ctx,
                             &inbox,
                             &rpc_workers,
@@ -2047,6 +2188,7 @@ fn dispatch_control_line(
     conn_id: u64,
     line: &[u8],
     shared: &Arc<ControlShared>,
+    peer_caller: &Arc<super::practice::PeerCaller>,
     conn_ctx: &Context,
     inbox: &Arc<ConnInbox>,
     rpc_workers: &Arc<(Mutex<usize>, Condvar)>,
@@ -2149,6 +2291,7 @@ fn dispatch_control_line(
                 *n += 1;
             }
             let shared_cl = Arc::clone(shared);
+            let peer_cl = Arc::clone(peer_caller);
             let ctx_cl = conn_ctx.clone();
             let inbox_cl = Arc::clone(inbox);
             let workers_cl = Arc::clone(rpc_workers);
@@ -2179,6 +2322,7 @@ fn dispatch_control_line(
                     let resp = execute_control_rpc(
                         req_id,
                         &shared_cl,
+                        &peer_cl,
                         &ctx_cl,
                         &target,
                         &rpc,
@@ -2456,6 +2600,7 @@ fn dispatch_control_line(
 fn execute_control_rpc(
     id: u64,
     shared: &ControlShared,
+    peer_caller: &super::practice::PeerCaller,
     ctx: &Context,
     target: &str,
     rpc: &str,
@@ -2512,7 +2657,7 @@ fn execute_control_rpc(
                 };
             }
         }
-        return dispatch_local_only_response(id, shared, ctx, rpc, &payload_bytes);
+        return dispatch_local_only_response(id, shared, peer_caller, ctx, rpc, &payload_bytes);
     }
 
     if target.is_empty() {
@@ -2596,6 +2741,7 @@ fn check_view_reply_limit(raw_len: usize, limit: usize) -> Result<(), String> {
 fn dispatch_local_only_response(
     id: u64,
     shared: &ControlShared,
+    peer_caller: &super::practice::PeerCaller,
     ctx: &Context,
     rpc: &str,
     payload_bytes: &[u8],
@@ -2645,6 +2791,7 @@ fn dispatch_local_only_response(
         run_local_only_op(
             shared,
             share,
+            peer_caller,
             &slot,
             ctx,
             rpc,
@@ -2728,9 +2875,11 @@ fn open_dedicated_store(
     Ok((store, guard))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_local_only_op(
     shared: &ControlShared,
     share: &CtxShare,
+    peer_caller: &super::practice::PeerCaller,
     slot: &LocalSlotGuard<'_>,
     ctx: &Context,
     rpc: &str,
@@ -2904,8 +3053,9 @@ fn run_local_only_op(
                 own_host: &shared.own_host,
                 serves_tasks: shared.serves_tasks,
             };
-            let resp = super::practice::exec_practice_edit(&qctx, &req, Some(task_bus), "")
-                .map_err(|e| format!("{e:#}"))?;
+            let resp =
+                super::practice::exec_practice_edit(&qctx, &req, Some(task_bus), peer_caller)
+                    .map_err(|e| format!("{e:#}"))?;
             let raw = serde_json::value::to_raw_value(&resp)
                 .map_err(|e| format!("encoding {OP_PRACTICE_EDIT} reply: {e}"))?;
             Ok(Some(raw))
@@ -2924,8 +3074,9 @@ fn run_local_only_op(
                 own_host: &shared.own_host,
                 serves_tasks: shared.serves_tasks,
             };
-            let resp = super::practice::exec_practice_propose(&qctx, "", req, Some(task_bus), "")
-                .map_err(|e| format!("{e:#}"))?;
+            let resp =
+                super::practice::exec_practice_propose(&qctx, "", req, Some(task_bus), peer_caller)
+                    .map_err(|e| format!("{e:#}"))?;
             let raw = serde_json::value::to_raw_value(&resp)
                 .map_err(|e| format!("encoding {OP_PRACTICE_PROPOSE} reply: {e}"))?;
             Ok(Some(raw))
@@ -2944,9 +3095,14 @@ fn run_local_only_op(
                 own_host: &shared.own_host,
                 serves_tasks: shared.serves_tasks,
             };
-            let resp =
-                super::practice::exec_practice_proposal_answer(&qctx, "", &req, Some(task_bus), "")
-                    .map_err(|e| format!("{e:#}"))?;
+            let resp = super::practice::exec_practice_proposal_answer(
+                &qctx,
+                "",
+                &req,
+                Some(task_bus),
+                peer_caller,
+            )
+            .map_err(|e| format!("{e:#}"))?;
             let raw = serde_json::value::to_raw_value(&resp)
                 .map_err(|e| format!("encoding {OP_PRACTICE_PROPOSAL_ANSWER} reply: {e}"))?;
             Ok(Some(raw))
@@ -5384,10 +5540,12 @@ mod tests {
         })
         .unwrap();
 
+        let person_caller = Arc::new(super::super::practice::PeerCaller::Person);
         dispatch_control_line(
             1,
             &line,
             &shared,
+            &person_caller,
             &stop_ctx,
             &inbox,
             &rpc_workers,
@@ -5407,6 +5565,7 @@ mod tests {
             1,
             &unsub_line,
             &shared,
+            &person_caller,
             &stop_ctx,
             &inbox,
             &rpc_workers,

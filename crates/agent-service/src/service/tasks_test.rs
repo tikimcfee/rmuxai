@@ -1712,7 +1712,10 @@ fn service_schema_version_refusal_and_preexisting_signed_decision_checks() {
         )
         .unwrap_err();
     let msg = format!("{err:#}");
-    assert!(msg.contains('9') && msg.contains('2'), "{msg}");
+    assert!(
+        msg.contains('9') && msg.contains(&agent_bus::TASK_SCHEMA_VERSION.to_string()),
+        "{msg}"
+    );
     assert!(env.events.take().is_empty());
 
     // 3. Corrupt / unparsable task_meta.schema_version refuses task commands cleanly via service.
@@ -4867,7 +4870,7 @@ fn v1_jsonl_import_upgrades_and_exports_v2_neutral_names() {
         match v["record"].as_str().unwrap() {
             "meta" => {
                 saw_meta = true;
-                assert_eq!(v["schema_version"], 2);
+                assert_eq!(v["schema_version"], agent_bus::TASK_SCHEMA_VERSION);
             }
             "item" => {
                 saw_item = true;
@@ -7942,4 +7945,108 @@ fn practice_proposals_create_list_show_answer_and_caller_enforcement() {
         panic!();
     };
     assert_eq!(all_list.proposals.len(), 2);
+
+    // 5. Fable L2: non-editable store path (e.g. .git/config, scripts/foo.sh) refused at propose.
+    for bad_path in [".git/config", "scripts/foo.sh", "../escape.md"] {
+        let err = env
+            .run(
+                &worker,
+                TaskAction::PracticeProposalCreate(agent_wire::PracticeProposeRequest {
+                    path: bad_path.into(),
+                    what: "Bad path".into(),
+                    why: "Should be refused".into(),
+                    patch: String::new(),
+                    base_blob: String::new(),
+                }),
+            )
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").starts_with("path:"),
+            "expected path: refusal for {bad_path:?}, got: {err:#}"
+        );
+    }
+
+    // 6. Fable L6: accept rejects non-40-hex commit strings.
+    let TaskReply::PracticeProposal(prop3) = env
+        .run(
+            &worker,
+            TaskAction::PracticeProposalCreate(agent_wire::PracticeProposeRequest {
+                path: "rules/10-how-to-work.md".into(),
+                what: format!("Contains secret sk-{}", "z".repeat(32)),
+                why: format!("Why with secret sk-{}", "y".repeat(32)),
+                patch: format!("+sk-{}", "x".repeat(32)),
+                base_blob: String::new(),
+            }),
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    let err = env
+        .run(
+            &person,
+            TaskAction::PracticeProposalAnswer {
+                id: prop3.id,
+                answer_action: "accept".into(),
+                note: String::new(),
+                commit: "not-a-valid-sha".into(),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").starts_with("patch:"),
+        "expected patch: refusal for invalid commit SHA, got: {err:#}"
+    );
+
+    // 7. Fable L4: remote OP_TASKS list/show scrubs secrets from what/why/patch/notes.
+    let TaskReply::PracticeProposal(remote_shown) = env
+        .run(
+            &remote_person,
+            TaskAction::PracticeProposalShow { id: prop3.id },
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    assert!(
+        !remote_shown
+            .what
+            .contains(&format!("sk-{}", "z".repeat(32))),
+        "remote show leaked secret in what: {}",
+        remote_shown.what
+    );
+    assert!(
+        !remote_shown.why.contains(&format!("sk-{}", "y".repeat(32))),
+        "remote show leaked secret in why: {}",
+        remote_shown.why
+    );
+    assert!(
+        !remote_shown
+            .patch
+            .contains(&format!("sk-{}", "x".repeat(32))),
+        "remote show leaked secret in patch: {}",
+        remote_shown.patch
+    );
+    let TaskReply::PracticeProposals(remote_list) = env
+        .run(
+            &remote_person,
+            TaskAction::PracticeProposalList {
+                include_closed: false,
+                limit_closed: 50,
+            },
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    let listed3 = remote_list
+        .proposals
+        .iter()
+        .find(|p| p.id == prop3.id)
+        .unwrap();
+    assert!(
+        !listed3.what.contains(&format!("sk-{}", "z".repeat(32))),
+        "remote list leaked secret in what: {}",
+        listed3.what
+    );
 }

@@ -20,7 +20,8 @@ use crate::time::Time;
 use crate::validate::{WireError, quote_wire};
 
 /// Current task-store schema major version (`task_meta.schema_version`).
-pub const TASK_SCHEMA_VERSION: u32 = 2;
+/// v2: neutral artifact/source names; v3: practice change proposals (`PracticeProposal*`).
+pub const TASK_SCHEMA_VERSION: u32 = 3;
 
 /// Default priority for newly created task items (`0=urgent, 1=high, 2=normal, 3=low`).
 pub const TASK_DEFAULT_PRIORITY: i32 = 2;

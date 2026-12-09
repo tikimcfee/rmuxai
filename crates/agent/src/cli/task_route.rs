@@ -297,41 +297,50 @@ pub(crate) fn call_task_op(
     call_task_op_as(ctx, store_flag, target_id, &caller_agent, action, proof)
 }
 
-/// Reports whether `action` carries any v2 neutral field or variant that an
-/// older (`schema_version < 2`) store host would silently drop or fail to parse.
-fn action_needs_v2_store(action: &TaskAction) -> bool {
+/// Minimum task-store schema version required by `action`:
+/// - `1`: legacy v1 task/decision ops;
+/// - `2`: neutral source/artifact names and `decide record`;
+/// - `3`: practice change proposals (`PracticeProposal*`).
+fn action_min_schema_version(action: &TaskAction) -> u32 {
     match action {
-        TaskAction::Create(r) => !r.source.is_empty(),
-        TaskAction::Update(r) => {
-            r.source.is_some()
+        TaskAction::PracticeProposalCreate(_)
+        | TaskAction::PracticeProposalList { .. }
+        | TaskAction::PracticeProposalShow { .. }
+        | TaskAction::PracticeProposalAnswer { .. } => TASK_SCHEMA_VERSION,
+        TaskAction::Create(r) if !r.source.is_empty() => 2,
+        TaskAction::Update(r)
+            if r.source.is_some()
                 || r.source_ref.is_some()
                 || r.land_check.is_some()
-                || r.add_artifacts
-                    .iter()
-                    .any(|a| matches!(a.kind, TaskArtifactKind::Checkout | TaskArtifactKind::Line))
+                || r.add_artifacts.iter().any(|a| {
+                    matches!(a.kind, TaskArtifactKind::Checkout | TaskArtifactKind::Line)
+                }) =>
+        {
+            2
         }
-        TaskAction::List(r) => !r.source.is_empty(),
-        TaskAction::Ready(r) => !r.source.is_empty(),
-        TaskAction::Artifacts(r) => {
-            !r.source.is_empty()
+        TaskAction::List(r) if !r.source.is_empty() => 2,
+        TaskAction::Ready(r) if !r.source.is_empty() => 2,
+        TaskAction::Artifacts(r)
+            if !r.source.is_empty()
                 || matches!(
                     r.kind,
                     Some(TaskArtifactKind::Checkout | TaskArtifactKind::Line)
-                )
+                ) =>
+        {
+            2
         }
-        TaskAction::RecordInstall(r) => !r.build_revision.is_empty(),
+        TaskAction::RecordInstall(r) if !r.build_revision.is_empty() => 2,
         TaskAction::ConfigSetSource(_)
         | TaskAction::ConfigRmSource { .. }
-        | TaskAction::ConfigCheckScript { .. } => true,
-        TaskAction::DecideRecord(_) => true,
-        _ => false,
+        | TaskAction::ConfigCheckScript { .. }
+        | TaskAction::DecideRecord(_) => 2,
+        _ => 1,
     }
 }
 
-/// Checks that the target store host reports `schema_version >= 2` before
-/// sending any request that carries v2 neutral fields, caching the `info` reply
-/// on `ctx` for the duration of this CLI invocation.
-fn ensure_v2_store_for_action(
+/// Checks that the target store host reports at least the minimum
+/// `schema_version` required by `action`, caching the `info` reply on `ctx`.
+pub(crate) fn ensure_store_schema_for_action(
     ctx: &Ctx,
     client: &RpcClient,
     bctx: &Context,
@@ -339,7 +348,8 @@ fn ensure_v2_store_for_action(
     caller_agent: &str,
     action: &TaskAction,
 ) -> anyhow::Result<()> {
-    if !action_needs_v2_store(action) {
+    let min_ver = action_min_schema_version(action);
+    if min_ver <= 1 {
         return Ok(());
     }
     let cache_key = target_host.unwrap_or("").to_ascii_lowercase();
@@ -369,17 +379,34 @@ fn ensure_v2_store_for_action(
             info
         }
     };
-    if info.schema_version < TASK_SCHEMA_VERSION {
+    if info.schema_version < min_ver {
         let host = if info.store_host.is_empty() {
             target_host.unwrap_or("unknown")
         } else {
             info.store_host.as_str()
         };
+        if min_ver >= 3 {
+            anyhow::bail!(
+                "the store host {host} runs an older agent (task schema v{}, need v{min_ver}) that does not support practice proposals: upgrade it first",
+                info.schema_version
+            );
+        }
         anyhow::bail!(
             "the store host {host} runs an older agent that predates neutral names: upgrade it first"
         );
     }
     Ok(())
+}
+
+fn ensure_v2_store_for_action(
+    ctx: &Ctx,
+    client: &RpcClient,
+    bctx: &Context,
+    target_host: Option<&str>,
+    caller_agent: &str,
+    action: &TaskAction,
+) -> anyhow::Result<()> {
+    ensure_store_schema_for_action(ctx, client, bctx, target_host, caller_agent, action)
 }
 
 /// Dispatches a single-target `TaskAction` with an explicit `caller_agent`

@@ -73,7 +73,7 @@ Flags:
       --hosts string            Ask only these comma-separated hosts (this host only if named)
       --json                    Print the view as one JSON document
       --local                   This host only, asking no peer
-      --only string             Only include these comma-separated slices (agents, sessions, friction, history, data, usage, tasks, decisions)
+      --only string             Only include these comma-separated slices (agents, sessions, friction, history, data, usage, practice, tasks, decisions)
       --sessions int            Only the newest N sessions of each host, each with its subagents (0: all here, the newest 300 of a peer)
       --stale-days int          Flag a session that isn't running and wasn't written for this many days as stale (0: never) (default 14)
       --untracked               Include the sessions a person stopped tracking

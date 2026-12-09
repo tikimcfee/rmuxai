@@ -378,6 +378,10 @@ fn practice_view_slice_control_ops_remote_scrub_and_cli_round_trip() {
         "secret leaked on remote practice read: {}",
         sec_item.content
     );
+    assert!(
+        remote_pv.items.iter().all(|i| !i.editable),
+        "remote practice items must all be editable=false (Fable L4)"
+    );
 
     // 4. OP_PRACTICE_PROPOSE with a unified diff patch emits CHANGED_PRACTICE.
     let patch = "--- a/rules/10-work.md\n+++ b/rules/10-work.md\n@@ -11,3 +11,3 @@\n # How to work\n \n-Batch then review.\n+Batch, then review once.\n";
@@ -519,20 +523,43 @@ fn practice_view_slice_control_ops_remote_scrub_and_cli_round_trip() {
         stale_resp.error
     );
 
-    // 7. CLI `agent practice propose` + `agent practice proposals --all --json` +
-    //    agent caller refusal on `agent practice answer <id> accept`.
+    // 7. CLI `agent practice propose` + `agent practice proposals` (including ANSI
+    //    sanitization & non-positive --show refusal) + agent caller refusal.
     run_words(
         &mut env.ctx,
         &[
             "practice",
             "propose",
             "rules/10-work.md",
+            "--what",
+            "CLI \x1b[31mred\x1b[0m proposal",
             "--why",
-            "CLI proposal test",
+            "CLI \x1b[32mgreen\x1b[0m why",
         ],
     )
     .unwrap();
     run_words(&mut env.ctx, &["practice", "proposals", "--all", "--json"]).unwrap();
+    let _ = env.take_out();
+    run_words(&mut env.ctx, &["practice", "proposals"]).unwrap();
+    let list_out = env.take_out();
+    assert!(
+        !list_out.contains('\x1b'),
+        "proposals list leaked ANSI escape: {list_out:?}"
+    );
+    run_words(&mut env.ctx, &["practice", "proposals", "--show", "2"]).unwrap();
+    let show_out = env.take_out();
+    assert!(
+        !show_out.contains('\x1b'),
+        "proposals --show leaked ANSI escape: {show_out:?}"
+    );
+    for bad_id in ["0", "-5"] {
+        let err = run_words(&mut env.ctx, &["practice", "proposals", "--show", bad_id])
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("invalid practice proposal id"),
+            "expected invalid id error for --show {bad_id}, got: {err:#}"
+        );
+    }
 
     // Simulate an agent caller trying to accept proposal #2 -> refused with `agent-caller:`.
     vars.set("AGENT_NAME", "worker");
@@ -542,6 +569,233 @@ fn practice_view_slice_control_ops_remote_scrub_and_cli_round_trip() {
         "{agent_err:#}"
     );
     vars.remove("AGENT_NAME");
+
+    control.stop();
+    rpc.stop();
+    funnel.stop();
+}
+
+/// Mock `Ops` that maps a configured PID to a session name so
+/// `SO_PEERCRED` -> `proc_ancestors` -> `AgentService::caller_agent` resolves
+/// the connecting process as an agent ancestor with zero env markers set.
+struct PanePidTerm {
+    panes: std::collections::HashMap<i32, String>,
+}
+
+impl Ops for PanePidTerm {
+    fn create_session(
+        &self,
+        _: &str,
+        _: &std::collections::HashMap<String, String>,
+    ) -> anyhow::Result<()> {
+        unreachable!()
+    }
+    fn create_session_in(
+        &self,
+        _: &str,
+        _: &str,
+        _: &std::collections::HashMap<String, String>,
+    ) -> anyhow::Result<()> {
+        unreachable!()
+    }
+    fn kill_session(&self, _: &str) -> anyhow::Result<()> {
+        unreachable!()
+    }
+    fn respawn_pane(&self, _: &str) -> anyhow::Result<()> {
+        unreachable!()
+    }
+    fn session_exists(&self, _: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    fn list_sessions(&self) -> anyhow::Result<Vec<Session>> {
+        Ok(Vec::new())
+    }
+    fn send_keys(&self, _: &str, _: &str) -> anyhow::Result<()> {
+        unreachable!()
+    }
+    fn paste_text(&self, _: &str, _: &str) -> anyhow::Result<()> {
+        unreachable!()
+    }
+    fn send_special_key(&self, _: &str, _: &str) -> anyhow::Result<()> {
+        unreachable!()
+    }
+    fn capture(&self, _: &str, _: i32) -> anyhow::Result<String> {
+        unreachable!()
+    }
+    fn capture_styled(&self, _: &str, _: i32) -> anyhow::Result<String> {
+        unreachable!()
+    }
+    fn pane_pids(&self) -> anyhow::Result<std::collections::HashMap<i32, String>> {
+        Ok(self.panes.clone())
+    }
+}
+
+#[test]
+fn control_sock_peer_caller_enforces_agent_ancestor_refusal_and_person_allow() {
+    let Some(bus) = TestBus::start_as("hub") else {
+        return;
+    };
+    let mut env = TestEnv::new();
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    // Explicitly clear all agent env vars so ONLY `SO_PEERCRED` + `proc_ancestors`
+    // + `AgentService::caller_agent` can identify the agent ancestor!
+    vars.remove("AGENT_NAME");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+
+    let my_pid = std::process::id() as i32;
+    let mut panes = std::collections::HashMap::new();
+    panes.insert(my_pid, "agent-helper-1".to_string());
+    env.ctx
+        .set_termd(Arc::new(PanePidTerm { panes }) as Arc<dyn Ops>);
+    env.change_cfg(|c| {
+        c.host = "hub".into();
+    });
+    let cfg = env.ctx.cfg().clone();
+    std::fs::create_dir_all(cfg.bus_dir()).unwrap();
+    let bus_dir = bus.dir.path().to_string_lossy().into_owned();
+    env.ctx
+        .set_bus_connect(move || agent_bus::connect_local(&bus_dir, "hub"));
+
+    // Register `helper-1` in the store bound to session `agent-helper-1`.
+    env.ctx
+        .store()
+        .unwrap()
+        .create_agent(&agent_store::Agent {
+            name: "helper-1".into(),
+            session_name: "agent-helper-1".into(),
+            backend: "claude".into(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Configure git practice store.
+    let store_tmp = tempfile::tempdir().unwrap();
+    let store_dir = store_tmp.path().join("practice-store");
+    init_practice_git_store(&store_dir);
+    let store_str = store_dir.to_string_lossy().into_owned();
+    run_words(&mut env.ctx, &["practice", "set-source", &store_str]).unwrap();
+
+    let svc = Arc::clone(env.ctx.service().unwrap());
+    let store = Arc::clone(env.ctx.store().unwrap());
+    let host_ver = Arc::new(HostVersionState::new());
+    let handler = Arc::new(
+        bus_handler_with_restart_and_version(&env.ctx, None, Some(Arc::clone(&host_ver))).unwrap(),
+    );
+    let rpc = Arc::new(serve_rpc(&bus.conn, "hub", handler, ALL_OPS).unwrap());
+    let funnel = HostVersionFunnel::start(&bus.conn, "hub", Arc::clone(&host_ver), None).unwrap();
+    let sock_path = control_socket_path(Path::new(&cfg.bus_dir()));
+    let mut control = ControlServer::start_with_lock(
+        &sock_path,
+        None,
+        ControlServerConfig {
+            own_host: "hub".into(),
+            bus_dir: std::path::PathBuf::from(cfg.bus_dir()),
+            default_termd_namespace: "agents".into(),
+            stream_socket: String::new(),
+            nc: bus.conn.clone(),
+            rpc: Arc::clone(&rpc),
+            host_ver,
+            funnel_fanout: funnel.fanout(),
+            store: Arc::clone(&store),
+            service: Some(Arc::clone(&svc)),
+            ctx_share: env.ctx.share().ok(),
+            serves_tasks: true,
+            max_event_out_bytes: DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES,
+            sock_sndbuf: None,
+        },
+    )
+    .unwrap();
+
+    // 1. Connecting while our PID is an ancestor of agent `helper-1`:
+    //    - `practice_propose` succeeds and attributes to `helper-1@hub` (NOT `person@hub`).
+    //    - `practice_edit`, `accept`, and `decline` are all refused with `agent-caller:`.
+    let mut agent_client = SockClient::connect(&sock_path);
+    let prop_resp = agent_client.call(ControlOp::Rpc {
+        target: "hub".into(),
+        rpc: OP_PRACTICE_PROPOSE.into(),
+        payload: Some(
+            serde_json::to_value(PracticeProposeRequest {
+                path: "rules/10-work.md".into(),
+                what: "From agent ancestor".into(),
+                why: "Proves peer PID attribution".into(),
+                patch: String::new(),
+                base_blob: String::new(),
+            })
+            .unwrap(),
+        ),
+    });
+    assert!(prop_resp.ok, "{}", prop_resp.error);
+    let prop_out: PracticeProposeResponse =
+        serde_json::from_str(prop_resp.data.unwrap().get()).unwrap();
+    let stored = env
+        .ctx
+        .store()
+        .unwrap()
+        .get_practice_proposal(prop_out.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.proposed_by, "helper-1@hub");
+
+    let edit_err = agent_client.call(ControlOp::Rpc {
+        target: "hub".into(),
+        rpc: OP_PRACTICE_EDIT.into(),
+        payload: Some(
+            serde_json::to_value(PracticeEditRequest {
+                path: "rules/10-work.md".into(),
+                content: "edited".into(),
+                why: "agent should fail".into(),
+                base_blob: "deadbeef".into(),
+                proposal: 0,
+            })
+            .unwrap(),
+        ),
+    });
+    assert!(!edit_err.ok);
+    assert!(
+        edit_err.error.starts_with("agent-caller:"),
+        "{}",
+        edit_err.error
+    );
+
+    for action in ["accept", "decline"] {
+        let ans_err = agent_client.call(ControlOp::Rpc {
+            target: "hub".into(),
+            rpc: OP_PRACTICE_PROPOSAL_ANSWER.into(),
+            payload: Some(
+                serde_json::to_value(PracticeProposalAnswerRequest {
+                    id: prop_out.id,
+                    action: action.into(),
+                    note: "nope".into(),
+                })
+                .unwrap(),
+            ),
+        });
+        assert!(!ans_err.ok);
+        assert!(
+            ans_err.error.starts_with("agent-caller:"),
+            "{action}: {}",
+            ans_err.error
+        );
+    }
+
+    // 2. Remove the agent record so a new connection from this plain process
+    //    resolves as `PeerCaller::Person` -> `decline` succeeds!
+    env.ctx.store().unwrap().delete_agent("helper-1").unwrap();
+    let mut person_client = SockClient::connect(&sock_path);
+    let decl_ok = person_client.call(ControlOp::Rpc {
+        target: "hub".into(),
+        rpc: OP_PRACTICE_PROPOSAL_ANSWER.into(),
+        payload: Some(
+            serde_json::to_value(PracticeProposalAnswerRequest {
+                id: prop_out.id,
+                action: "decline".into(),
+                note: "person declined".into(),
+            })
+            .unwrap(),
+        ),
+    });
+    assert!(decl_ok.ok, "{}", decl_ok.error);
 
     control.stop();
     rpc.stop();

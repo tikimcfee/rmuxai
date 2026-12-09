@@ -190,7 +190,7 @@ pub fn parse_slices(s: &str) -> Result<Vec<Slice>, String> {
     }
     if out.is_empty() {
         return Err(
-            "expected at least one slice (agents, sessions, friction, history, data, usage, tasks, decisions)"
+            "expected at least one slice (agents, sessions, friction, history, data, usage, practice, tasks, decisions)"
                 .to_string(),
         );
     }
