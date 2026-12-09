@@ -32,7 +32,7 @@ use crate::contract::{
     KeysRequest, KeysResponse, LOCAL_PROBE, ListRequest, ListResponse, LogsRequest, LogsResponse,
     OP_CAPTURE, OP_CLEANUP, OP_FLEET, OP_FRICTION, OP_INDEX, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE,
     OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE, OP_ROSTER, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE,
-    OP_STATUS, OP_TEMPLATE, ProbeRequest, ProbeResponse, RESPONSE_DELIVER, RPCResponse,
+    OP_STATUS, OP_STREAM, OP_TEMPLATE, ProbeRequest, ProbeResponse, RESPONSE_DELIVER, RPCResponse,
     RespondRequest, RestartRequest, RestartResponse, ResumeRequest, ResumeResponse, ReviveRequest,
     ReviveResponse, STAGE_STAGE, SUBJECT_ROOT, SendRequest, SendResponse, SpawnRequest,
     SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest,
@@ -182,6 +182,16 @@ impl Msg {
             data: data.into(),
             query: None,
             deleted: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_delete(subject: impl Into<String>) -> Self {
+        Self {
+            subject: subject.into(),
+            data: Vec::new(),
+            query: None,
+            deleted: true,
         }
     }
 
@@ -1776,6 +1786,91 @@ impl RpcClient {
         Ok(())
     }
 
+    /// Sends a raw JSON payload for `op` to `host` over this client's live bus
+    /// connection, honoring `op`'s timeout, rejecting `OP_STREAM`, and
+    /// sanitizing every string and key in the reply payload via [`clean_json`]
+    /// (plus nested JSON-encoded `tool_input` strings).
+    pub fn call_raw(
+        &self,
+        ctx: &Context,
+        host: &str,
+        op: &str,
+        data: &[u8],
+    ) -> anyhow::Result<Option<Box<serde_json::value::RawValue>>> {
+        if op == OP_STREAM {
+            anyhow::bail!("op \"stream\" uses stream.sock, not control.sock RPC");
+        }
+        if !crate::contract::is_valid_name(op) {
+            anyhow::bail!("invalid RPC op {}", quote(op));
+        }
+        let client = self.client_for_raw_op(op, data);
+        let resp = client.send_rpc_bytes(ctx, host, op, data.to_vec())?;
+        let Some(raw) = resp.data else {
+            return Ok(None);
+        };
+        let s = raw.get().trim();
+        if s.is_empty() || s == "null" {
+            return Ok(None);
+        }
+        let mut val: serde_json::Value = serde_json::from_str(s)
+            .map_err(|e| anyhow::anyhow!("malformed {op} reply from host {}: {e}", quote(host)))?;
+        clean_json(&mut val);
+        clean_nested_tool_inputs(&mut val);
+        let cleaned = serde_json::value::to_raw_value(&val).map_err(|e| {
+            anyhow::anyhow!("re-encoding {op} reply from host {}: {e}", quote(host))
+        })?;
+        Ok(Some(cleaned))
+    }
+
+    fn client_for_raw_op(&self, op: &str, data: &[u8]) -> Self {
+        match op {
+            OP_FLEET | OP_ROSTER => self.with_fleet_timeout(),
+            OP_RESPOND => {
+                if serde_json::from_slice::<RespondRequest>(data)
+                    .is_ok_and(|r| r.response == RESPONSE_DELIVER)
+                {
+                    self.with_min_timeout(DELIVER_TIMEOUT)
+                } else {
+                    self.clone()
+                }
+            }
+            OP_SPAWN | OP_RESUME | OP_CLEANUP | OP_REVIVE => self.with_min_timeout(SPAWN_TIMEOUT),
+            OP_TEMPLATE => {
+                if serde_json::from_slice::<TemplateRequest>(data)
+                    .is_ok_and(|r| r.action == TEMPLATE_START || r.action == TEMPLATE_RESUME)
+                {
+                    self.with_min_timeout(SPAWN_TIMEOUT)
+                } else {
+                    self.clone()
+                }
+            }
+            OP_RESTART => {
+                let min_timeout = serde_json::from_slice::<RestartRequest>(data)
+                    .map(|r| {
+                        if r.detach {
+                            DEFAULT_RPC_TIMEOUT
+                        } else {
+                            Duration::from_millis(r.timeout_ms)
+                                .saturating_add(Duration::from_secs(15))
+                                .max(SPAWN_TIMEOUT)
+                        }
+                    })
+                    .unwrap_or(SPAWN_TIMEOUT);
+                self.with_min_timeout(min_timeout)
+            }
+            OP_STAGE => {
+                if serde_json::from_slice::<StageRequest>(data)
+                    .is_ok_and(|r| r.action == STAGE_STAGE)
+                {
+                    self.with_min_timeout(STAGE_TIMEOUT)
+                } else {
+                    self.clone()
+                }
+            }
+            _ => self.clone(),
+        }
+    }
+
     fn send_rpc<Req: Serialize>(
         &self,
         ctx: &Context,
@@ -1783,9 +1878,19 @@ impl RpcClient {
         op: &str,
         req: &Req,
     ) -> anyhow::Result<RPCResponse> {
-        validate_host(host)?;
         let data =
             serde_json::to_vec(req).map_err(|e| anyhow::anyhow!("encoding {op} request: {e}"))?;
+        self.send_rpc_bytes(ctx, host, op, data)
+    }
+
+    fn send_rpc_bytes(
+        &self,
+        ctx: &Context,
+        host: &str,
+        op: &str,
+        data: Vec<u8>,
+    ) -> anyhow::Result<RPCResponse> {
+        validate_host(host)?;
 
         let (call_ctx, cancel) = Context::with_timeout(ctx, self.timeout);
         let res = self.nc.call_op(&call_ctx, host, op, data, self.timeout);
@@ -1837,6 +1942,26 @@ pub(crate) fn clean_json(v: &mut serde_json::Value) {
             for (k, mut val) in old {
                 clean_json(&mut val);
                 o.insert(clean(&k), val);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Sanitizes nested JSON-encoded `tool_input` string fields anywhere in a
+/// decoded JSON document (e.g. `status`, `fleet`, or `manage` replies).
+fn clean_nested_tool_inputs(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Array(a) => a.iter_mut().for_each(clean_nested_tool_inputs),
+        serde_json::Value::Object(o) => {
+            for (k, val) in o.iter_mut() {
+                if k == "tool_input"
+                    && let serde_json::Value::String(s) = val
+                {
+                    *s = clean_tool_input(s);
+                } else {
+                    clean_nested_tool_inputs(val);
+                }
             }
         }
         _ => {}

@@ -401,6 +401,12 @@ pub struct BusInfo {
     /// Active incoming/outgoing byte stream counts (total, by caller, by host).
     #[serde(default)]
     pub stream_counts: agent_bus::StreamCounts,
+    /// Absolute path of the bus local control socket (`<data dir>/bus/control.sock`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub control_socket: String,
+    /// Whether the bus local control server is actively serving on `control_socket`.
+    #[serde(default)]
+    pub control_serving: bool,
 }
 
 impl Default for BusInfo {
@@ -424,6 +430,8 @@ impl Default for BusInfo {
             stream_socket: String::new(),
             stream_serving: false,
             stream_counts: agent_bus::StreamCounts::default(),
+            control_socket: String::new(),
+            control_serving: false,
         }
     }
 }
@@ -801,9 +809,10 @@ pub fn serve_bus(
     let serve_practice = practice_source_configured
         && args.remote_ops.iter().any(|o| o == agent_bus::OP_PRACTICE);
     // Check all bus Unix socket path lengths up front (`bus.sock`,
-    // `stream.sock`) so an overlong data dir fails immediately with a clear
-    // error instead of Zenoh's bare SUN_LEN (frictions #80, #101).
-    let stream_path = check_bus_dir_socket_paths(std::path::Path::new(&cfg.bus_dir()))?;
+    // `stream.sock`, `control.sock`) so an overlong data dir fails immediately
+    // with a clear error instead of Zenoh's bare SUN_LEN (frictions #80, #101).
+    let (stream_path, control_path) =
+        check_bus_dir_socket_paths(std::path::Path::new(&cfg.bus_dir()))?;
     // On macOS the daemon spawns agent-busd as its own responsible process
     // when it can hold the Local Network permission (Go: runBusDisclaimed,
     // for the agent binary itself), and agent-busd watches this process
@@ -864,7 +873,7 @@ pub fn serve_bus(
         })
         .collect();
     let rpc_handler: Arc<dyn agent_bus::Handler> = Arc::clone(&handler) as _;
-    let rpc = agent_bus::serve_rpc(&nc, &host, rpc_handler, &served_ops)?;
+    let rpc = Arc::new(agent_bus::serve_rpc(&nc, &host, rpc_handler, &served_ops)?);
     let invalidate_manage = rpc.manage_cache_invalidator();
     let _ = manage_invalidator.set(Arc::clone(&invalidate_manage));
     // Unconditional post-set invalidation closes any weakly-ordered (ARM64)
@@ -917,6 +926,42 @@ pub fn serve_bus(
         .as_ref()
         .map(super::bus_stream::StreamServer::status_handle);
     let stream_socket_str = stream_path.to_string_lossy().into_owned();
+    // Serve local multiplexed fleet control (`control.sock`) alongside
+    // `stream.sock`, dispatching local RPCs in-process through `rpc`, pushing
+    // post-bump own-host events from `version_funnel.fanout()`, and
+    // auto-clearing client focus on EOF.
+    let control_lock = super::bus_control::control_lock_path(std::path::Path::new(&cfg.bus_dir()));
+    let control_cfg = super::bus_control::ControlServerConfig {
+        own_host: host.clone(),
+        bus_dir: std::path::PathBuf::from(cfg.bus_dir()),
+        default_termd_namespace: cfg.termd_namespace.clone(),
+        stream_socket: stream_socket_str.clone(),
+        nc: nc.clone(),
+        rpc: Arc::clone(&rpc),
+        host_ver: Arc::clone(&host_ver),
+        funnel_fanout: version_funnel.fanout(),
+        store: Arc::clone(ctx.store()?),
+        service: Some(Arc::clone(ctx.service()?)),
+        max_event_out_bytes: super::bus_control::DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES,
+    };
+    let mut control_server = match super::bus_control::ControlServer::start_with_lock(
+        &control_path,
+        Some(&control_lock),
+        control_cfg,
+    ) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            eprintln!(
+                "agent bus: control server not started on {}: {e:#}",
+                control_path.display()
+            );
+            None
+        }
+    };
+    let control_status = control_server
+        .as_ref()
+        .map(super::bus_control::ControlServer::status_handle);
+    let control_socket_str = control_path.to_string_lossy().into_owned();
     // Says this host's index answers other hosts (agent index search over the
     // bus): held while it runs, when peers may call index and the index
     // configuration names the pg store (Postgres itself isn't asked: a bus up
@@ -1025,6 +1070,8 @@ pub fn serve_bus(
         let install_err = install_watcher_err.clone();
         let stream_handle = stream_status.clone();
         let stream_sock = stream_socket_str.clone();
+        let control_handle = control_status.clone();
+        let control_sock = control_socket_str.clone();
         move || {
             let (bus_instance, current_host_ver) = host_ver_info.snapshot();
             let version_funnel_status = funnel_status_info.label();
@@ -1037,6 +1084,7 @@ pub fn serve_bus(
                 Some(h) => (h.is_serving(), h.counts()),
                 None => (false, agent_bus::StreamCounts::default()),
             };
+            let control_serving = control_handle.as_ref().is_some_and(|h| h.is_serving());
             BusInfo {
                 host: host.clone(),
                 bus_instance,
@@ -1056,6 +1104,8 @@ pub fn serve_bus(
                 stream_socket: stream_sock.clone(),
                 stream_serving,
                 stream_counts,
+                control_socket: control_sock.clone(),
+                control_serving,
             }
         }
     };
@@ -1066,6 +1116,9 @@ pub fn serve_bus(
     }) {
         Ok(sub) => sub,
         Err(e) => {
+            if let Some(mut control) = control_server.take() {
+                control.stop();
+            }
             if let Some(mut stream) = stream_server.take() {
                 stream.stop();
             }
@@ -1131,9 +1184,13 @@ pub fn serve_bus(
         }
         wait_stop_or_exit(stop, exit_rx.as_raw_fd());
     }
-    // Stop the byte stream server first while agent-busd is still up so every
-    // connection shuts down cleanly, undeclares its liveliness tokens, closes
-    // remote streams, and removes stream.sock before the bus tears down.
+    // Stop control.sock and stream.sock first while agent-busd, nc, rpc, and
+    // version_funnel are still up so active clients EOF, auto-clear client
+    // focus over nc, undeclare liveliness tokens, close remote streams, and
+    // unlink their sockets before the bus tears down.
+    if let Some(mut control) = control_server.take() {
+        control.stop();
+    }
     if let Some(mut stream) = stream_server.take() {
         stream.stop();
     }
@@ -1412,16 +1469,18 @@ fn start_bus_session(ctx: &Ctx, s: &BusSettings) -> anyhow::Result<()> {
 }
 
 /// Checks every Unix socket placed under `bus_dir` (`bus.sock`,
-/// `stream.sock`) against `sockaddr_un.sun_path` up front so `bus start`,
-/// `bus restart`, and `bus run` fail before spawning sessions or hitting
-/// Zenoh's bare SUN_LEN error (frictions #80, #101).
+/// `stream.sock`, `control.sock`) against `sockaddr_un.sun_path` up front so
+/// `bus start`, `bus restart`, and `bus run` fail before spawning sessions or
+/// hitting Zenoh's bare SUN_LEN error (frictions #80, #101).
 pub(crate) fn check_bus_dir_socket_paths(
     bus_dir: &std::path::Path,
-) -> anyhow::Result<std::path::PathBuf> {
+) -> anyhow::Result<(std::path::PathBuf, std::path::PathBuf)> {
     agent_bus::check_bus_socket_path_len(bus_dir)?;
     let stream_path = super::bus_stream::stream_socket_path(bus_dir);
     agent_bus::check_socket_path_len(&stream_path)?;
-    Ok(stream_path)
+    let control_path = super::bus_control::control_socket_path(bus_dir);
+    agent_bus::check_socket_path_len(&control_path)?;
+    Ok((stream_path, control_path))
 }
 
 /// The command line that runs the bus as host with s, checking first that
@@ -2121,6 +2180,12 @@ struct BusStatusOut {
     /// Active incoming/outgoing bus byte streams when the bus is running.
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_counts: Option<agent_bus::StreamCounts>,
+    /// Absolute path of the bus local control socket (`<data dir>/bus/control.sock`),
+    /// present whenever the bus is set up.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    control_socket: String,
+    /// Bus local control server state: `"serving"` or `"stopped"`.
+    control: String,
     /// Per trusted peer ssh destination (agent bus ssh): its set destination,
     /// or its name.
     ssh: BTreeMap<String, String>,
@@ -2201,6 +2266,10 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         super::bus_stream::stream_socket_path(std::path::Path::new(&cfg.bus_dir()))
             .to_string_lossy()
             .into_owned();
+    let default_control_socket =
+        super::bus_control::control_socket_path(std::path::Path::new(&cfg.bus_dir()))
+            .to_string_lossy()
+            .into_owned();
     if json {
         let mut out = BusStatusOut {
             host: cfg.host.clone(),
@@ -2211,6 +2280,12 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
                 String::new()
             },
             stream: "stopped".to_string(),
+            control_socket: if set_up {
+                default_control_socket.clone()
+            } else {
+                String::new()
+            },
+            control: "stopped".to_string(),
             ssh: ssh_by_peer(ctx),
             formerly: agent_bus::previous_hosts(cfg.bus_dir()),
             ..Default::default()
@@ -2240,6 +2315,17 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         }
         .to_string();
         out.stream_counts = Some(info.stream_counts);
+        out.control_socket = if info.control_socket.is_empty() {
+            default_control_socket
+        } else {
+            info.control_socket
+        };
+        out.control = if info.control_serving {
+            "serving"
+        } else {
+            "stopped"
+        }
+        .to_string();
         out.running = true;
         out.bus_instance = info.bus_instance;
         out.host_ver = info.host_ver;
@@ -2255,6 +2341,7 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         ctx.write_out(&format!("{}: bus not running\n", cfg.host))?;
         if set_up {
             ctx.write_out(&format!("  stream: stopped ({default_stream_socket})\n"))?;
+            ctx.write_out(&format!("  control: stopped ({default_control_socket})\n"))?;
         }
         let session = bus_session();
         let exists = ctx
@@ -2320,6 +2407,16 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         );
     } else {
         out += &format!("  stream: stopped ({stream_sock})\n");
+    }
+    let control_sock = if info.control_socket.is_empty() {
+        default_control_socket
+    } else {
+        info.control_socket
+    };
+    if info.control_serving {
+        out += &format!("  control: serving ({control_sock})\n");
+    } else {
+        out += &format!("  control: stopped ({control_sock})\n");
     }
     if !info.install_watcher_status.is_empty() {
         out += &format!("  install watcher: {}\n", info.install_watcher_status);

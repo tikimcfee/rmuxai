@@ -755,3 +755,203 @@ fn test_bus_restart_assigns_fresh_bus_instance_and_resets_host_ver() {
     rpc2.stop();
     funnel2.stop();
 }
+
+#[test]
+fn test_funnel_fanout_delivers_strictly_post_bump_and_overflow_dropped() {
+    let Some(bus) = TestBus::start() else {
+        return;
+    };
+    let state = Arc::new(HostVersionState::new());
+    let last_on_bump = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let last_on_bump_cb = Arc::clone(&last_on_bump);
+    let funnel = HostVersionFunnel::start(
+        &bus.conn,
+        TEST_HOST,
+        Arc::clone(&state),
+        Some(Arc::new(move |b| {
+            last_on_bump_cb.store(b.host_ver, Ordering::SeqCst);
+        })),
+    )
+    .unwrap();
+
+    let (ev_tx, ev_rx) = mpsc::channel::<agent_bus::FunnelEvent>();
+    let state_chk = Arc::clone(&state);
+    let bump_chk = Arc::clone(&last_on_bump);
+    let _guard = funnel.fanout().register(Arc::new(move |ev| {
+        // M3 invariant: at listener delivery, HostVersionState has ALREADY
+        // advanced to at least `ev.host_ver` and `on_bump` has ALREADY run.
+        assert!(
+            state_chk.host_ver() >= ev.host_ver,
+            "listener observed pre-bump host_ver: state={} ev={}",
+            state_chk.host_ver(),
+            ev.host_ver
+        );
+        assert!(
+            bump_chk.load(Ordering::SeqCst) >= ev.host_ver,
+            "listener fired before on_bump completed for ver {}",
+            ev.host_ver
+        );
+        assert_eq!(ev.bus_instance, state_chk.bus_instance());
+        let _ = ev_tx.send(ev.clone());
+    }));
+
+    let at = time_now();
+    publish_status(
+        &bus.conn,
+        &StatusEvent {
+            host: TEST_HOST.into(),
+            agent: "w1".into(),
+            status: "idle".into(),
+            at,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    publish_agent_change(
+        &bus.conn,
+        &AgentChangeEvent {
+            host: TEST_HOST.into(),
+            agent: "w1".into(),
+            change: AGENT_CHANGE_SPAWNED.into(),
+            at,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    publish_focus(
+        &bus.conn,
+        &FocusEvent {
+            host: TEST_HOST.into(),
+            agent: "w1".into(),
+            session: "agent-w1".into(),
+            at,
+            by: "tester".into(),
+        },
+    )
+    .unwrap();
+    publish_client_focus(
+        &bus.conn,
+        &ClientFocus {
+            host: TEST_HOST.into(),
+            target_host: TEST_HOST.into(),
+            client: "wall".into(),
+            ns: "agents".into(),
+            terminal: "agent-w1".into(),
+            session: "agent-w1".into(),
+            agent: Some("w1".into()),
+            for_bot: None,
+            at,
+            cleared: false,
+        },
+    )
+    .unwrap();
+    publish_message_line(
+        &bus.conn,
+        &MessageLine {
+            r#type: agent_bus::LINE_MESSAGE.into(),
+            id: 1,
+            msg: format!("{TEST_HOST}:1"),
+            origin: TEST_HOST.into(),
+            from: format!("person@{TEST_HOST}"),
+            to: format!("w1@{TEST_HOST}"),
+            at,
+            state: agent_bus::MESSAGE_TYPED.into(),
+            via: agent_bus::VIA_LOCAL.into(),
+            preview: "hi".into(),
+        },
+    )
+    .unwrap();
+    publish_session(
+        &bus.conn,
+        &SessionEvent {
+            host: TEST_HOST.into(),
+            harness: "claude".into(),
+            session_id: "s1".into(),
+            event: "Stop".into(),
+            status: "idle".into(),
+            agent: "w1".into(),
+            at,
+        },
+    )
+    .unwrap();
+    publish_changed(
+        &bus.conn,
+        &ChangedEvent {
+            host: TEST_HOST.into(),
+            what: CHANGED_FRICTION.into(),
+            id: "1".into(),
+            at,
+        },
+    )
+    .unwrap();
+    bus.conn.flush().unwrap();
+    assert_eq!(state.wait_ver(8, EVENT_WAIT), 8);
+
+    let got: Vec<agent_bus::FunnelEvent> = (0..7)
+        .map(|_| ev_rx.recv_timeout(EVENT_WAIT).expect("funnel event"))
+        .collect();
+    let vers: Vec<u64> = got.iter().map(|e| e.host_ver).collect();
+    assert_eq!(vers, vec![2, 3, 4, 5, 6, 7, 8]);
+    assert!(matches!(got[0].event, agent_wire::KindedEvent::Status(_)));
+    assert!(matches!(got[1].event, agent_wire::KindedEvent::Agent(_)));
+    assert!(matches!(got[2].event, agent_wire::KindedEvent::Focus(_)));
+    assert!(matches!(
+        got[3].event,
+        agent_wire::KindedEvent::ClientFocus(_)
+    ));
+    assert!(matches!(got[4].event, agent_wire::KindedEvent::Message(_)));
+    assert!(matches!(got[5].event, agent_wire::KindedEvent::Session(_)));
+    assert!(matches!(got[6].event, agent_wire::KindedEvent::Changed(_)));
+    funnel.stop();
+
+    // Overflow case: bounded sub drops a burst and fanout emits
+    // `Connected { reason: "dropped" }` with a bumped `host_ver` ahead of the
+    // surviving event.
+    let state2 = Arc::new(HostVersionState::new());
+    let keys = own_host_version_keys(TEST_HOST);
+    let sub = bus.conn.subscribe_keys_with(&keys, 2).unwrap();
+    let dropped_sig = sub.dropped_signal();
+    bus.conn.flush().unwrap();
+    for i in 0..5 {
+        publish_changed(
+            &bus.conn,
+            &ChangedEvent {
+                host: TEST_HOST.into(),
+                what: CHANGED_RESTART.into(),
+                id: format!("w{i}:draining"),
+                at: time_now(),
+            },
+        )
+        .unwrap();
+    }
+    bus.conn.flush().unwrap();
+    assert!(dropped_sig.wait_count(3, EVENT_WAIT));
+
+    let fanout2 = agent_bus::FunnelFanout::new();
+    let (ov_tx, ov_rx) = mpsc::channel::<agent_bus::FunnelEvent>();
+    let _g2 = fanout2.register(Arc::new(move |ev| {
+        let _ = ov_tx.send(ev.clone());
+    }));
+    let funnel2 = HostVersionFunnel::start_with_sub_and_fanout(
+        TEST_HOST,
+        sub,
+        Arc::clone(&state2),
+        None,
+        fanout2,
+    )
+    .unwrap();
+    assert_eq!(state2.wait_ver(4, EVENT_WAIT), 4);
+    let first = ov_rx.recv_timeout(EVENT_WAIT).expect("overflow event");
+    assert_eq!(first.host_ver, 2);
+    assert!(
+        matches!(
+            first.event,
+            agent_wire::KindedEvent::Connected { ref reason, .. } if reason == agent_bus::CONNECTED_DROPPED
+        ),
+        "expected Connected(dropped), got {first:?}"
+    );
+    let second = ov_rx.recv_timeout(EVENT_WAIT).expect("post-overflow event");
+    assert_eq!(second.host_ver, 3);
+    assert!(matches!(second.event, agent_wire::KindedEvent::Changed(_)));
+    funnel2.stop();
+}

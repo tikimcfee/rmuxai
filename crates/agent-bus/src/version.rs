@@ -18,6 +18,7 @@
 //! `OP_MANAGE` reply cache without coupling `HostVersionState` to
 //! `ReplyCache.generation`). No timers, sleeps, or polling loops are used.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
@@ -58,6 +59,98 @@ pub struct VersionBump {
 /// Callback invoked synchronously on the FIFO funnel thread immediately after
 /// each `host_ver` increment.
 pub type BumpHook = Arc<dyn Fn(VersionBump) + Send + Sync>;
+
+/// One own-host event fanned out by [`HostVersionFunnel`] strictly after
+/// [`HostVersionState`] advances and any [`BumpHook`] (such as `OP_MANAGE`
+/// cache invalidation) finishes.
+#[derive(Debug, Clone)]
+pub struct FunnelEvent {
+    pub bus_instance: String,
+    pub host_ver: u64,
+    pub event: agent_wire::KindedEvent,
+}
+
+/// Callback registered on [`FunnelFanout`]. Invoked synchronously on the FIFO
+/// funnel thread after `host_ver` advances; must be non-blocking (for example,
+/// enqueue into a bounded buffer and write 1 byte to a wake pipe).
+pub type FunnelListener = Arc<dyn Fn(&FunnelEvent) + Send + Sync>;
+
+struct FunnelFanoutInner {
+    next_id: AtomicU64,
+    listeners: Mutex<HashMap<u64, FunnelListener>>,
+}
+
+/// Cloneable registry of post-bump own-host event listeners owned by
+/// [`HostVersionFunnel`].
+#[derive(Clone)]
+pub struct FunnelFanout {
+    inner: Arc<FunnelFanoutInner>,
+}
+
+/// Unregisters a listener from [`FunnelFanout`] when dropped.
+pub struct FunnelGuard {
+    inner: Arc<FunnelFanoutInner>,
+    id: u64,
+}
+
+impl Drop for FunnelGuard {
+    fn drop(&mut self) {
+        self.inner
+            .listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
+}
+
+impl FunnelFanout {
+    /// Creates an empty fan-out registry (public under `test-seams` so tests
+    /// can register listeners before starting a pre-filled bounded funnel).
+    #[cfg(feature = "test-seams")]
+    #[doc(hidden)]
+    pub fn new() -> Self {
+        Self::new_inner()
+    }
+
+    fn new_inner() -> Self {
+        Self {
+            inner: Arc::new(FunnelFanoutInner {
+                next_id: AtomicU64::new(1),
+                listeners: Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
+    /// Registers `listener` to receive every subsequent own-host [`FunnelEvent`]
+    /// strictly after `host_ver` advances. Dropping the returned [`FunnelGuard`]
+    /// unregisters it.
+    pub fn register(&self, listener: FunnelListener) -> FunnelGuard {
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, listener);
+        FunnelGuard {
+            inner: Arc::clone(&self.inner),
+            id,
+        }
+    }
+
+    fn emit(&self, ev: &FunnelEvent) {
+        let snapshot: Vec<FunnelListener> = self
+            .inner
+            .listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for cb in snapshot {
+            cb(ev);
+        }
+    }
+}
 
 /// Live health of a [`HostVersionFunnel`], readable from `agent bus status`.
 #[derive(Clone)]
@@ -249,6 +342,7 @@ pub struct HostVersionFunnel {
     done: Mutex<Option<mpsc::Receiver<()>>>,
     stopped: AtomicBool,
     status: FunnelStatus,
+    fanout: FunnelFanout,
 }
 
 impl HostVersionFunnel {
@@ -267,7 +361,7 @@ impl HostVersionFunnel {
             .context("subscribing host version funnel to own-host events")?;
         nc.flush_timeout(SUBSCRIBE_FLUSH_TIMEOUT)
             .context("flushing host version funnel subscriptions")?;
-        Self::spawn_funnel(host, sub, state, on_bump)
+        Self::spawn_funnel(host, sub, state, on_bump, FunnelFanout::new_inner())
     }
 
     /// Test-only seam that runs the funnel on a pre-created [`Subscription`]
@@ -282,7 +376,23 @@ impl HostVersionFunnel {
         on_bump: Option<BumpHook>,
     ) -> anyhow::Result<Self> {
         validate_host(host)?;
-        Self::spawn_funnel(host, sub, state, on_bump)
+        Self::spawn_funnel(host, sub, state, on_bump, FunnelFanout::new_inner())
+    }
+
+    /// Test-only seam like [`Self::start_with_sub`] taking a pre-created
+    /// [`FunnelFanout`] so listeners can be registered before draining a
+    /// pre-populated bounded subscription.
+    #[cfg(feature = "test-seams")]
+    #[doc(hidden)]
+    pub fn start_with_sub_and_fanout(
+        host: &str,
+        sub: Subscription,
+        state: Arc<HostVersionState>,
+        on_bump: Option<BumpHook>,
+        fanout: FunnelFanout,
+    ) -> anyhow::Result<Self> {
+        validate_host(host)?;
+        Self::spawn_funnel(host, sub, state, on_bump, fanout)
     }
 
     fn spawn_funnel(
@@ -290,10 +400,12 @@ impl HostVersionFunnel {
         mut sub: Subscription,
         state: Arc<HostVersionState>,
         on_bump: Option<BumpHook>,
+        fanout: FunnelFanout,
     ) -> anyhow::Result<Self> {
         let prefix = format!("rmux/{host}/");
         let status = FunnelStatus::new();
         let status_bg = status.clone();
+        let fanout_bg = fanout.clone();
         let (ctx, cancel) = Context::with_cancel(&Context::background());
         let (done_tx, done_rx) = mpsc::channel();
         let thread = std::thread::Builder::new()
@@ -305,6 +417,7 @@ impl HostVersionFunnel {
                     &mut sub,
                     &state,
                     on_bump.as_ref(),
+                    &fanout_bg,
                     &status_bg,
                 );
                 let _ = sub.unsubscribe();
@@ -319,12 +432,19 @@ impl HostVersionFunnel {
             done: Mutex::new(Some(done_rx)),
             stopped: AtomicBool::new(false),
             status,
+            fanout,
         })
     }
 
     /// Cloneable handle reporting `"running"` or `"stopped: <reason>"`.
     pub fn status_handle(&self) -> FunnelStatus {
         self.status.clone()
+    }
+
+    /// Cloneable fan-out registry emitting decoded own-host [`FunnelEvent`]s
+    /// strictly after `host_ver` bumps and `on_bump` completes.
+    pub fn fanout(&self) -> FunnelFanout {
+        self.fanout.clone()
     }
 
     /// `"running"` while healthy, or `"stopped: <reason>"` if the subscription
@@ -384,6 +504,7 @@ fn run_funnel(
     sub: &mut Subscription,
     state: &HostVersionState,
     on_bump: Option<&BumpHook>,
+    fanout: &FunnelFanout,
     status: &FunnelStatus,
 ) {
     loop {
@@ -391,7 +512,7 @@ fn run_funnel(
             Ok(msg) => {
                 // If the subscription queue dropped a burst before this event,
                 // bump once for the missed interval as well and conservatively
-                // invalidate the manage reply cache.
+                // invalidate the manage reply cache, then notify listeners.
                 if sub.take_dropped() {
                     let ver = state.bump_inner();
                     if let Some(cb) = on_bump {
@@ -400,6 +521,14 @@ fn run_funnel(
                             invalidates_manage: true,
                         });
                     }
+                    fanout.emit(&FunnelEvent {
+                        bus_instance: state.bus_instance().to_string(),
+                        host_ver: ver,
+                        event: agent_wire::KindedEvent::Connected {
+                            reason: crate::events::CONNECTED_DROPPED.to_string(),
+                            at: crate::gotime::now(),
+                        },
+                    });
                 }
                 let invalidates_manage = event_invalidates_manage(prefix, &msg);
                 let ver = state.bump_inner();
@@ -407,6 +536,13 @@ fn run_funnel(
                     cb(VersionBump {
                         host_ver: ver,
                         invalidates_manage,
+                    });
+                }
+                if let Some(Ok(event)) = crate::events::decode_kinded_event(&msg) {
+                    fanout.emit(&FunnelEvent {
+                        bus_instance: state.bus_instance().to_string(),
+                        host_ver: ver,
+                        event,
                     });
                 }
             }

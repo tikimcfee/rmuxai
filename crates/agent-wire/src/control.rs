@@ -91,10 +91,12 @@ pub struct ControlResponse {
     pub id: u64,
     pub ok: bool,
     /// Serving host's `bus_instance` UUID when [`Self::host_ver`] applies to
-    /// the local host (for example `hello`, `focus_set`, `focus_clear`, or a
-    /// local `rpc`); empty when omitted or when an `rpc` targeted a remote
-    /// host (read `(bus_instance, host_ver)` from the inner reply payload
-    /// instead so local and remote versions are never conflated).
+    /// the local host (for example `hello`, `events_subscribe`, `focus_set`,
+    /// `focus_clear`, a local `rpc`, or `target: "tasks"` resolved to the local
+    /// host); empty when omitted or when an `rpc` targeted a remote host or
+    /// `target: "all"` (where each host's inner reply body carries its own
+    /// `(bus_instance, host_ver)` stamp where the op has one, so local and
+    /// remote versions are never conflated).
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -102,8 +104,8 @@ pub struct ControlResponse {
     )]
     pub bus_instance: String,
     /// Serving host's current `host_ver` when applicable; `0` when omitted or
-    /// when an `rpc` targeted a remote host (use the inner payload's
-    /// `(bus_instance, host_ver)` instead).
+    /// when an `rpc` targeted a remote host or `target: "all"` (read each
+    /// host's own `(bus_instance, host_ver)` from its inner reply body instead).
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub host_ver: u64,
     #[serde(
@@ -143,8 +145,35 @@ pub struct ControlHelloData {
     pub capabilities: Vec<String>,
 }
 
+/// One host's entry inside a `target: "all"` [`ControlResponse::data`] map
+/// (`BTreeMap<String, ControlHostResult>`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ControlHostResult {
+    pub ok: bool,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub error: String,
+    #[serde(
+        default,
+        deserialize_with = "raw_value_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub data: Option<Box<RawValue>>,
+}
+
 /// Event marker for pushed [`ControlEvent`] frames on `control.sock`.
 pub const CONTROL_EV_BUS: &str = "bus";
+
+/// Event marker for a terminal [`ControlClosingEvent`] frame pushed right
+/// before `control.sock` closes a connection.
+pub const CONTROL_EV_CLOSING: &str = "closing";
+
+/// [`ControlClosingEvent::reason`] when a subscriber's outbound event queue
+/// exceeded its byte limit.
+pub const CONTROL_CLOSE_SLOW_SUBSCRIBER: &str = "slow_subscriber";
 
 /// One unsolicited event frame pushed over `control.sock` after
 /// `events_subscribe`, stamped with `(bus_instance, host_ver)`.
@@ -162,4 +191,24 @@ pub struct ControlEvent {
     pub host_ver: u64,
     #[serde(flatten)]
     pub event: KindedEvent,
+}
+
+/// Terminal event frame pushed over `control.sock` immediately before the
+/// server closes a connection (for example when a slow subscriber overflows
+/// its bounded outbound queue). Distinct from `{"id": ...}` [`ControlResponse`]
+/// RPC errors and `{"ev": "bus", ...}` [`ControlEvent`] bus events.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlClosingEvent {
+    #[serde(default, deserialize_with = "null_default")]
+    pub ev: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub limit_bytes: u64,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub message: String,
 }

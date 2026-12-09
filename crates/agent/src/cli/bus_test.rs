@@ -153,10 +153,17 @@ fn bus_status_without_a_bus() {
     ))
     .to_string_lossy()
     .into_owned();
+    let expected_control = super::super::bus_control::control_socket_path(std::path::Path::new(
+        &env.ctx.cfg().bus_dir(),
+    ))
+    .to_string_lossy()
+    .into_owned();
     bus_status(&env.ctx, false).unwrap();
     assert_eq!(
         env.take_out(),
-        format!("local: bus not running\n  stream: stopped ({expected_stream})\n")
+        format!(
+            "local: bus not running\n  stream: stopped ({expected_stream})\n  control: stopped ({expected_control})\n"
+        )
     );
     assert_eq!(
         env.take_err(),
@@ -168,7 +175,8 @@ fn bus_status_without_a_bus() {
         v,
         serde_json::json!({"host": "local", "set_up": true, "running": false, "linked_peers": 0,
             "trusted": [], "remote_ops": [],
-            "stream_socket": expected_stream, "stream": "stopped", "ssh": {}})
+            "stream_socket": expected_stream, "stream": "stopped",
+            "control_socket": expected_control, "control": "stopped", "ssh": {}})
     );
 }
 
@@ -224,8 +232,40 @@ fn bus_run_serves_until_stopped() {
             expected_stream.exists(),
             "stream.sock should exist while bus runs"
         );
+        assert!(
+            info.control_serving,
+            "serve_bus should serve control.sock: {info:?}"
+        );
+        let expected_control =
+            super::super::bus_control::control_socket_path(std::path::Path::new(&cfg.bus_dir()));
+        assert_eq!(info.control_socket, expected_control.to_string_lossy());
+        assert!(
+            expected_control.exists(),
+            "control.sock should exist while bus runs"
+        );
         assert_eq!(info.stream_counts.incoming, 0);
         assert_eq!(info.stream_counts.outgoing, 0);
+
+        // control.sock answers Hello with matching bus_instance/host_ver/stream_socket.
+        {
+            use std::io::{BufRead, BufReader, Write};
+            let mut cs = std::os::unix::net::UnixStream::connect(&expected_control).unwrap();
+            cs.write_all(br#"{"id":1,"op":"hello","client":"test"}"#)
+                .unwrap();
+            cs.write_all(b"\n").unwrap();
+            let mut line = String::new();
+            BufReader::new(&cs).read_line(&mut line).unwrap();
+            let resp: agent_wire::ControlResponse = serde_json::from_str(line.trim()).unwrap();
+            assert!(resp.ok, "{line}");
+            assert_eq!(resp.id, 1);
+            assert_eq!(resp.bus_instance, info.bus_instance);
+            let hello: agent_wire::ControlHelloData =
+                serde_json::from_str(resp.data.unwrap().get()).unwrap();
+            assert_eq!(hello.local_host, "local");
+            assert_eq!(hello.bus_instance, info.bus_instance);
+            assert_eq!(hello.stream_socket, expected_stream.to_string_lossy());
+            assert_eq!(hello.capabilities, vec!["rpc", "events", "focus"]);
+        }
 
         // Its RPC ops answer for this host.
         let nc = ctx.bus_connect().unwrap();
@@ -243,6 +283,10 @@ fn bus_run_serves_until_stopped() {
             )),
             "{text_before_json}"
         );
+        assert!(
+            text_before_json.contains(&format!("  control: serving ({})\n", expected_control.display())),
+            "{text_before_json}"
+        );
         bus_status(ctx, true).unwrap();
         let json_out: serde_json::Value = serde_json::from_str(&env.take_out()).unwrap();
         assert_eq!(
@@ -253,6 +297,16 @@ fn bus_run_serves_until_stopped() {
         assert_eq!(
             json_out["stream_socket"],
             serde_json::json!(expected_stream.to_string_lossy()),
+            "{json_out}"
+        );
+        assert_eq!(
+            json_out["control"],
+            serde_json::json!("serving"),
+            "{json_out}"
+        );
+        assert_eq!(
+            json_out["control_socket"],
+            serde_json::json!(expected_control.to_string_lossy()),
             "{json_out}"
         );
         assert_eq!(
@@ -1731,7 +1785,7 @@ fn serve_bus_cleans_up_unlocked_retired_mux_files_and_respects_held_lock() {
     use std::os::unix::net::UnixListener;
     use std::sync::Mutex;
 
-    use super::super::bus_dir_watch::{LockAttempt, open_lock_file, try_flock_nonblocking};
+    use super::super::bus_sock::{LockAttempt, open_lock_file, try_flock_nonblocking};
 
     let Some(busd) = busd_binary() else {
         eprintln!(

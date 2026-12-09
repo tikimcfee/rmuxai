@@ -1307,3 +1307,370 @@ fn test_retired_screen_and_input_ops_rejected_and_unanswered() {
     }
     assert_eq!(fake.last(), None);
 }
+
+#[test]
+fn test_dispatch_local_reuses_cache_budget_caller_and_rejects_stream() {
+    let Some(bus) = crate::common::TestBus::start() else {
+        return;
+    };
+    struct LocalDispatchHandler {
+        manage_calls: std::sync::atomic::AtomicUsize,
+        last_caller: std::sync::Mutex<Option<Caller>>,
+        last_send: std::sync::Mutex<Option<SendRequest>>,
+        slow_in: (std::sync::Mutex<usize>, std::sync::Condvar),
+    }
+    impl agent_bus::Handler for LocalDispatchHandler {
+        fn list(
+            &self,
+            _: &Context,
+            _: agent_bus::ListRequest,
+        ) -> anyhow::Result<agent_bus::ListResponse> {
+            Ok(agent_bus::ListResponse::default())
+        }
+        fn status(
+            &self,
+            ctx: &Context,
+            req: StatusRequest,
+        ) -> anyhow::Result<agent_bus::StatusResponse> {
+            if req.agent == "slow" {
+                let (lock, cv) = &self.slow_in;
+                let mut n = lock.lock().unwrap();
+                *n += 1;
+                cv.notify_all();
+                drop(n);
+                let err = ctx.wait_done();
+                return Err(err.into());
+            }
+            Ok(agent_bus::StatusResponse {
+                status: "idle".into(),
+                ..Default::default()
+            })
+        }
+        fn capture(&self, _: &Context, _: CaptureRequest) -> anyhow::Result<CaptureResponse> {
+            Ok(CaptureResponse::default())
+        }
+        fn send(
+            &self,
+            ctx: &Context,
+            req: SendRequest,
+        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+            *self.last_caller.lock().unwrap() = ctx.caller().cloned();
+            *self.last_send.lock().unwrap() = Some(req);
+            Ok(Some(agent_bus::SendResponse {
+                status: "typed".into(),
+                ..Default::default()
+            }))
+        }
+        fn respond(&self, _: &Context, _: agent_bus::RespondRequest) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn deliver(
+            &self,
+            _: &Context,
+            _: agent_bus::RespondRequest,
+        ) -> anyhow::Result<agent_bus::DeliverResponse> {
+            Ok(agent_bus::DeliverResponse::default())
+        }
+        fn keys(&self, _: &Context, _: agent_bus::KeysRequest) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn spawn(
+            &self,
+            _: &Context,
+            _: agent_bus::SpawnRequest,
+        ) -> anyhow::Result<agent_bus::SpawnResponse> {
+            anyhow::bail!("unused")
+        }
+        fn friction(
+            &self,
+            _: &Context,
+            _: agent_bus::FrictionRequest,
+        ) -> anyhow::Result<agent_bus::FrictionResponse> {
+            anyhow::bail!("unused")
+        }
+        fn logs(
+            &self,
+            _: &Context,
+            _: agent_bus::LogsRequest,
+        ) -> anyhow::Result<agent_bus::LogsResponse> {
+            anyhow::bail!("unused")
+        }
+        fn resume(
+            &self,
+            _: &Context,
+            _: agent_bus::ResumeRequest,
+        ) -> anyhow::Result<agent_bus::ResumeResponse> {
+            anyhow::bail!("unused")
+        }
+        fn manage(
+            &self,
+            ctx: &Context,
+            _req: agent_wire::ManageRequest,
+        ) -> anyhow::Result<agent_wire::HostView> {
+            *self.last_caller.lock().unwrap() = ctx.caller().cloned();
+            let n = self
+                .manage_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            Ok(agent_wire::HostView {
+                host: "h1".into(),
+                host_ver: n as u64,
+                reachable: true,
+                ..Default::default()
+            })
+        }
+    }
+
+    let h = Arc::new(LocalDispatchHandler {
+        manage_calls: std::sync::atomic::AtomicUsize::new(0),
+        last_caller: std::sync::Mutex::new(None),
+        last_send: std::sync::Mutex::new(None),
+        slow_in: (std::sync::Mutex::new(0), std::sync::Condvar::new()),
+    });
+    let srv = Arc::new(
+        serve_rpc(
+            &bus.conn,
+            "h1",
+            h.clone(),
+            &[
+                agent_bus::OP_LIST,
+                agent_bus::OP_SEND,
+                agent_bus::OP_MANAGE,
+                agent_bus::OP_STATUS,
+            ],
+        )
+        .unwrap(),
+    );
+    let ctx = Context::background();
+
+    // OP_STREAM and ops outside allowed_ops are rejected cleanly.
+    let err = srv
+        .dispatch_local(&ctx, agent_bus::OP_STREAM, b"{}")
+        .unwrap_err();
+    assert!(err.contains("stream.sock"), "{err}");
+    let err = srv
+        .dispatch_local(&ctx, agent_bus::OP_TASKS, b"{}")
+        .unwrap_err();
+    assert!(err.contains("does not serve"), "{err}");
+    let err = srv.dispatch_local(&ctx, "no-such-op", b"{}").unwrap_err();
+    assert!(err.contains("unknown RPC op"), "{err}");
+
+    // Local dispatch vouches caller as `Caller::verified("h1")`.
+    let _ = srv
+        .dispatch_local(
+            &ctx,
+            agent_bus::OP_SEND,
+            br#"{"agent":"worker","message":"[from lead@other] hi"}"#,
+        )
+        .unwrap();
+    assert_eq!(*h.last_caller.lock().unwrap(), Some(Caller::verified("h1")));
+    assert_eq!(
+        h.last_send.lock().unwrap().as_ref().unwrap().message,
+        "[from lead@h1] hi"
+    );
+
+    // OP_MANAGE reply cache: second identical call hits cache without invoking
+    // handler; `fresh: true` bypasses and refreshes cache; a write op (`send`)
+    // invalidates it.
+    let req_plain = br#"{"only":["agents"]}"#;
+    let r1 = srv
+        .dispatch_local(&ctx, agent_bus::OP_MANAGE, req_plain)
+        .unwrap()
+        .expect("manage data");
+    assert_eq!(h.manage_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let r2 = srv
+        .dispatch_local(&ctx, agent_bus::OP_MANAGE, req_plain)
+        .unwrap()
+        .expect("cached manage data");
+    assert_eq!(r1.get(), r2.get());
+    assert_eq!(
+        h.manage_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "second manage call should hit ReplyCache"
+    );
+    let _ = srv
+        .dispatch_local(
+            &ctx,
+            agent_bus::OP_MANAGE,
+            br#"{"only":["agents"],"fresh":true}"#,
+        )
+        .unwrap();
+    assert_eq!(
+        h.manage_calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "fresh: true must bypass ReplyCache"
+    );
+    let _ = srv
+        .dispatch_local(
+            &ctx,
+            agent_bus::OP_SEND,
+            br#"{"agent":"worker","message":"x"}"#,
+        )
+        .unwrap();
+    let _ = srv
+        .dispatch_local(&ctx, agent_bus::OP_MANAGE, req_plain)
+        .unwrap();
+    assert_eq!(
+        h.manage_calls.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "write op must invalidate ReplyCache"
+    );
+
+    // Shared MAX_IN_FLIGHT budget is enforced across dispatch_local calls.
+    let (block_ctx, block_cancel) = Context::with_cancel(&Context::background());
+    let mut holders = Vec::new();
+    for _ in 0..agent_bus::MAX_IN_FLIGHT {
+        let srv_cl = Arc::clone(&srv);
+        let c_cl = block_ctx.clone();
+        holders.push(std::thread::spawn(move || {
+            let _ = srv_cl.dispatch_local(&c_cl, agent_bus::OP_STATUS, br#"{"agent":"slow"}"#);
+        }));
+    }
+    {
+        let (lock, cv) = &h.slow_in;
+        let mut n = lock.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while *n < agent_bus::MAX_IN_FLIGHT {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "only {} slow calls started", *n);
+            let (next, _) = cv.wait_timeout(n, rem).unwrap();
+            n = next;
+        }
+    }
+    let busy_err = srv
+        .dispatch_local(&ctx, agent_bus::OP_STATUS, br#"{"agent":"worker"}"#)
+        .unwrap_err();
+    assert!(busy_err.contains("busy:"), "{busy_err}");
+    block_cancel.cancel();
+    for th in holders {
+        th.join().unwrap();
+    }
+    srv.stop();
+}
+
+#[test]
+fn test_call_raw_sanitizes_json_and_rejects_stream() {
+    let Some(bus) = crate::common::TestBus::start() else {
+        return;
+    };
+    struct DirtyHandler;
+    impl agent_bus::Handler for DirtyHandler {
+        fn list(
+            &self,
+            _: &Context,
+            _: agent_bus::ListRequest,
+        ) -> anyhow::Result<agent_bus::ListResponse> {
+            anyhow::bail!("err \x1b]0;pwn\x07msg")
+        }
+        fn status(
+            &self,
+            _: &Context,
+            _: StatusRequest,
+        ) -> anyhow::Result<agent_bus::StatusResponse> {
+            Ok(agent_bus::StatusResponse {
+                status: "waiting\x1b[31m".into(),
+                detail: "hi\x07there".into(),
+                tool_input: r#"{"command":"echo \u001b]52;c;pwn\u0007ok"}"#.into(),
+                ..Default::default()
+            })
+        }
+        fn capture(&self, _: &Context, _: CaptureRequest) -> anyhow::Result<CaptureResponse> {
+            anyhow::bail!("unused")
+        }
+        fn send(
+            &self,
+            _: &Context,
+            _: SendRequest,
+        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+            anyhow::bail!("unused")
+        }
+        fn respond(&self, _: &Context, _: agent_bus::RespondRequest) -> anyhow::Result<()> {
+            anyhow::bail!("unused")
+        }
+        fn deliver(
+            &self,
+            _: &Context,
+            _: agent_bus::RespondRequest,
+        ) -> anyhow::Result<agent_bus::DeliverResponse> {
+            anyhow::bail!("unused")
+        }
+        fn keys(&self, _: &Context, _: agent_bus::KeysRequest) -> anyhow::Result<()> {
+            anyhow::bail!("unused")
+        }
+        fn spawn(
+            &self,
+            _: &Context,
+            _: agent_bus::SpawnRequest,
+        ) -> anyhow::Result<agent_bus::SpawnResponse> {
+            anyhow::bail!("unused")
+        }
+        fn friction(
+            &self,
+            _: &Context,
+            _: agent_bus::FrictionRequest,
+        ) -> anyhow::Result<agent_bus::FrictionResponse> {
+            anyhow::bail!("unused")
+        }
+        fn logs(
+            &self,
+            _: &Context,
+            _: agent_bus::LogsRequest,
+        ) -> anyhow::Result<agent_bus::LogsResponse> {
+            anyhow::bail!("unused")
+        }
+        fn resume(
+            &self,
+            _: &Context,
+            _: agent_bus::ResumeRequest,
+        ) -> anyhow::Result<agent_bus::ResumeResponse> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    let srv = serve_rpc(
+        &bus.conn,
+        "h1",
+        Arc::new(DirtyHandler),
+        &[agent_bus::OP_LIST, agent_bus::OP_STATUS],
+    )
+    .unwrap();
+    let client = RpcClient::new(bus.conn.clone(), Duration::from_secs(5));
+    let ctx = Context::background();
+
+    assert!(
+        client
+            .call_raw(&ctx, "h1", agent_bus::OP_STREAM, b"{}")
+            .unwrap_err()
+            .to_string()
+            .contains("stream.sock")
+    );
+    assert!(client.call_raw(&ctx, "h1", "bad/op", b"{}").is_err());
+
+    let raw = client
+        .call_raw(&ctx, "h1", agent_bus::OP_STATUS, br#"{"agent":"worker"}"#)
+        .unwrap()
+        .expect("status data");
+    let v: serde_json::Value = serde_json::from_str(raw.get()).unwrap();
+    let status_s = v["status"].as_str().unwrap();
+    let detail_s = v["detail"].as_str().unwrap();
+    let ti_s = v["tool_input"].as_str().unwrap();
+    assert!(!status_s.contains('\x1b'), "{status_s:?}");
+    assert!(!detail_s.contains('\x07'), "{detail_s:?}");
+    let ti_v: serde_json::Value = serde_json::from_str(ti_s).unwrap();
+    let cmd = ti_v["command"].as_str().unwrap();
+    assert!(
+        !cmd.contains('\x1b') && !cmd.contains('\x07') && cmd.contains("ok"),
+        "nested tool_input was not sanitized: {cmd:?}"
+    );
+
+    let err = client
+        .call_raw(&ctx, "h1", agent_bus::OP_LIST, b"{}")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        !err.contains('\x1b') && !err.contains('\x07') && err.contains("msg"),
+        "{err:?}"
+    );
+
+    srv.stop();
+}

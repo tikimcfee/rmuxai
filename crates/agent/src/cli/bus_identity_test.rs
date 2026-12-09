@@ -1531,7 +1531,7 @@ fn retired_mux_files_cleanup_respects_flock_socket_state_and_runs_once() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::os::unix::net::UnixListener;
 
-    use crate::cli::bus_dir_watch::{LockAttempt, open_lock_file, try_flock_nonblocking};
+    use crate::cli::bus_sock::{LockAttempt, open_lock_file, try_flock_nonblocking};
 
     let b = BusEnv::new(TestEnv::new());
     let bus_dir = std::path::PathBuf::from(b.ctx().cfg().bus_dir());

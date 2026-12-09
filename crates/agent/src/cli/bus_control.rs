@@ -1,0 +1,3375 @@
+//! Local `<bus_dir>/control.sock` server hosted inside `agent bus run`.
+//!
+//! Serves multiplexed NDJSON control operations over a mode-0600, UID-checked
+//! Unix socket (zero Zenoh dependency for local UI/CLI clients):
+//! - `hello`: returns local host identity, `(bus_instance, host_ver)`,
+//!   `stream_socket`, and server capabilities.
+//! - `rpc`: dispatches bus RPC ops locally in-process (`RpcServer::dispatch_local`
+//!   as `Caller::verified(own_host)`, zero `bus.sock` reconnects), remotely over
+//!   `serve_bus`'s live `nc` (`RpcClient::call_raw` with `clean_json`), to the
+//!   discovered task store (`target: "tasks"`), or across all hosts in parallel
+//!   (`target: "all"`). Rejects `OP_STREAM` (which uses `stream.sock`).
+//! - `events_subscribe`: streams own-host events exclusively from
+//!   `HostVersionFunnel::fanout()` strictly after `host_ver` bumps (M3), and
+//!   remote-host + liveliness events from one shared subscription on `nc` that
+//!   excludes own-host `Put` keys.
+//! - `focus_set` / `focus_clear`: writes `host_state["focus/<client>"]`,
+//!   publishes `rmux/<host>/focus/<client>`, and auto-clears any client still
+//!   owned by a connection immediately on EOF/disconnect without clobbering a
+//!   newer connection that reclaimed the same client name.
+//!
+//! Every connection enforces a bounded outbound queue; a slow subscriber (or
+//! one that stops reading) is immediately unsubscribed, receives a best-effort
+//! non-blocking `{"ev":"closing","reason":"slow_subscriber",...}` frame, and
+//! is disconnected so a stalled client can never hold a server thread or grow
+//! memory without limit.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use agent_base::util::sanitize_terminal;
+use agent_bus::{
+    CONNECTED_DROPPED, CONNECTED_START, CancelFn, ClientFocus, Conn, Context, FunnelEvent,
+    FunnelFanout, FunnelGuard, HostVersionState, OP_STREAM, OP_TASKS, RpcClient, RpcServer,
+    SubscribeKey, canonical_host, decode_kinded_event, host_of_key, kinded_event_host, load_peers,
+    publish_client_focus, subject_alive, subject_all_status, subject_changed, subject_client_focus,
+    subject_focus, subject_lifecycle, subject_message, subject_session, task_store_hosts,
+    validate_bot, validate_client, validate_host, validate_terminal,
+};
+use agent_service::AgentService;
+use agent_store::Store;
+use agent_wire::{
+    CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_EV_BUS, CONTROL_EV_CLOSING, ControlClosingEvent,
+    ControlEvent, ControlHelloData, ControlHostResult, ControlOp, ControlRequest, ControlResponse,
+    KindedEvent,
+};
+
+use super::bus_sock::{
+    AcceptLoopConfig, AcceptLoopHooks, ActiveConns, LockAttempt, bind_socket_labeled,
+    bus_dir_file_path, check_socket_dir_labeled, configure_nosigpipe, drain_fd,
+    is_peer_write_closed, open_lock_file, run_accept_loop, send_nosigpipe, try_flock_nonblocking,
+    wait_for_contended_lock, wake_fd,
+};
+use super::watch::nonblocking_pipe;
+
+/// Socket filename inside `<data dir>/bus/` served by `agent bus run`.
+pub(crate) const BUS_CONTROL_SOCKET_FILE: &str = "control.sock";
+
+/// Advisory flock guarding `control.sock` across overlapping `agent bus run`
+/// restarts so a successor waits on a kernel lock event for the predecessor to
+/// unlink `control.sock` before binding.
+pub(crate) const BUS_CONTROL_LOCK_FILE: &str = "control.lock";
+
+/// Maximum length of a single incoming NDJSON request line on `control.sock`.
+pub(crate) const MAX_CONTROL_REQ_LINE: usize = 64 * 1024;
+
+/// Maximum length of a single outgoing NDJSON response line on `control.sock`.
+pub(crate) const MAX_CONTROL_RESP_LINE: usize = 16 * 1024 * 1024;
+
+/// Default maximum buffered outbound event bytes per `control.sock` subscriber
+/// before dropping it as a slow subscriber.
+pub(crate) const DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES: usize = 256 * 1024;
+
+/// Hard ceiling on total queued outbound bytes (RPC replies + events) per
+/// connection so a client that never reads cannot exhaust memory.
+const MAX_CONTROL_TOTAL_OUT_BYTES: usize = 32 * 1024 * 1024;
+
+/// Bounds concurrent in-flight RPC workers spawned for a single `control.sock`
+/// connection.
+const MAX_CONTROL_RPC_IN_FLIGHT_PER_CONN: usize = 16;
+
+/// Bounds initial remote-event subscription flush.
+const SUBSCRIBE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Bounds focus publish flushes on `nc`.
+const FOCUS_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Capabilities advertised in `Hello` replies.
+const CONTROL_CAPABILITIES: &[&str] = &["rpc", "events", "focus"];
+
+/// Terminal frame written via the `/dev/null` reserve FD under `EMFILE`.
+const CONTROL_EMFILE_REPLY: &[u8] =
+    br#"{"ev":"closing","reason":"too_many_open_files","message":"too many open files on bus control server"}"#;
+
+/// Returns the absolute path `<bus_dir>/control.sock`.
+pub(crate) fn control_socket_path(bus_dir: &Path) -> PathBuf {
+    bus_dir_file_path(bus_dir, BUS_CONTROL_SOCKET_FILE)
+}
+
+/// Returns the absolute path `<bus_dir>/control.lock`.
+pub(crate) fn control_lock_path(bus_dir: &Path) -> PathBuf {
+    bus_dir_file_path(bus_dir, BUS_CONTROL_LOCK_FILE)
+}
+
+/// Configuration for [`ControlServer`].
+pub(crate) struct ControlServerConfig {
+    pub own_host: String,
+    pub bus_dir: PathBuf,
+    pub default_termd_namespace: String,
+    pub stream_socket: String,
+    pub nc: Conn,
+    pub rpc: Arc<RpcServer>,
+    pub host_ver: Arc<HostVersionState>,
+    pub funnel_fanout: FunnelFanout,
+    pub store: Arc<Store>,
+    pub service: Option<Arc<AgentService>>,
+    pub max_event_out_bytes: usize,
+}
+
+/// Shared handle allowing `agent bus status` to query whether `control.sock`
+/// is actively serving without holding [`ControlServer`].
+#[derive(Clone)]
+pub(crate) struct ControlStatusHandle {
+    serving: Arc<AtomicBool>,
+    #[cfg(test)]
+    serving_notify: Arc<(Mutex<bool>, Condvar)>,
+    #[cfg(test)]
+    conn_state: Arc<(Mutex<usize>, Condvar)>,
+}
+
+impl ControlStatusHandle {
+    pub(crate) fn is_serving(&self) -> bool {
+        self.serving.load(Ordering::SeqCst)
+    }
+
+    fn set_serving(&self, val: bool) {
+        self.serving.store(val, Ordering::SeqCst);
+        #[cfg(test)]
+        {
+            let (lock, cv) = &*self.serving_notify;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = val;
+            cv.notify_all();
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_serving(&self, want: bool, timeout: Duration) -> bool {
+        let (lock, cv) = &*self.serving_notify;
+        let deadline = std::time::Instant::now() + timeout;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *g != want {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            let (next, res) = cv.wait_timeout(g, rem).unwrap_or_else(|e| e.into_inner());
+            g = next;
+            if res.timed_out() {
+                break;
+            }
+        }
+        *g == want
+    }
+
+    #[cfg(test)]
+    fn wait_active_conns(&self, want: usize, timeout: Duration) -> usize {
+        let (lock, cv) = &*self.conn_state;
+        let deadline = std::time::Instant::now() + timeout;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *g != want {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            let (next, res) = cv.wait_timeout(g, rem).unwrap_or_else(|e| e.into_inner());
+            g = next;
+            if res.timed_out() {
+                break;
+            }
+        }
+        *g
+    }
+}
+
+/// Background `<bus_dir>/control.sock` server hosted by `agent bus run`.
+pub(crate) struct ControlServer {
+    status: ControlStatusHandle,
+    stop: Arc<AtomicBool>,
+    stop_cancel: CancelFn,
+    accept_wake_wr: Arc<OwnedFd>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ControlServer {
+    pub(crate) fn start_with_lock(
+        sock_path: &Path,
+        lock_path: Option<&Path>,
+        cfg: ControlServerConfig,
+    ) -> anyhow::Result<Self> {
+        check_socket_dir_labeled(sock_path, "bus control")?;
+
+        let (accept_wake_rd, accept_wake_wr) = nonblocking_pipe()?;
+        let accept_wake_wr = Arc::new(accept_wake_wr);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (stop_ctx, stop_cancel) = Context::with_cancel(&Context::background());
+
+        let lock_state = match lock_path {
+            Some(lp) => Some((
+                lp.to_path_buf(),
+                try_flock_nonblocking(open_lock_file(lp)?)?,
+            )),
+            None => None,
+        };
+
+        match lock_state {
+            None | Some((_, LockAttempt::Acquired(_))) => {
+                let lock_file = lock_state.map(|(_, att)| match att {
+                    LockAttempt::Acquired(f) => f,
+                    LockAttempt::Contended(_) => unreachable!(),
+                });
+                let (listener, socket_file) = bind_socket_labeled(sock_path, "bus control")?;
+                let remote_hub = Arc::new(RemoteEventsHub::start(
+                    &cfg.nc,
+                    &cfg.own_host,
+                    stop_ctx.clone(),
+                )?);
+                let serving = Arc::new(AtomicBool::new(true));
+                let conn_state = Arc::new((Mutex::new(0usize), Condvar::new()));
+                let status = ControlStatusHandle {
+                    serving: Arc::clone(&serving),
+                    #[cfg(test)]
+                    serving_notify: Arc::new((Mutex::new(true), Condvar::new())),
+                    #[cfg(test)]
+                    conn_state: Arc::clone(&conn_state),
+                };
+
+                let stop_cl = Arc::clone(&stop);
+                let status_cl = status.clone();
+                let accept_wake_wr_cl = Arc::clone(&accept_wake_wr);
+                let stop_ctx_cl = stop_ctx.clone();
+                let thread = std::thread::Builder::new()
+                    .name("bus-control-srv".into())
+                    .spawn(move || {
+                        run_control_server(
+                            listener,
+                            cfg,
+                            remote_hub,
+                            accept_wake_rd,
+                            accept_wake_wr_cl,
+                            conn_state,
+                            stop_cl,
+                            stop_ctx_cl,
+                        );
+                        status_cl.set_serving(false);
+                        // Unlink control.sock BEFORE releasing control.lock so a
+                        // waiting successor never observes a stale socket path.
+                        drop(socket_file);
+                        drop(lock_file);
+                    })
+                    .map_err(|e| {
+                        stop_cancel.cancel();
+                        anyhow::anyhow!("spawning bus control server thread: {e}")
+                    })?;
+                Ok(Self {
+                    status,
+                    stop,
+                    stop_cancel,
+                    accept_wake_wr,
+                    thread: Some(thread),
+                })
+            }
+            Some((lp, LockAttempt::Contended(lock_file))) => {
+                eprintln!(
+                    "agent bus: waiting for previous control server on {} to release {}",
+                    sock_path.display(),
+                    lp.display()
+                );
+                let serving = Arc::new(AtomicBool::new(false));
+                let conn_state = Arc::new((Mutex::new(0usize), Condvar::new()));
+                let status = ControlStatusHandle {
+                    serving: Arc::clone(&serving),
+                    #[cfg(test)]
+                    serving_notify: Arc::new((Mutex::new(false), Condvar::new())),
+                    #[cfg(test)]
+                    conn_state: Arc::clone(&conn_state),
+                };
+                let stop_main = Arc::clone(&stop);
+                let status_cl = status.clone();
+                let sock_owned = sock_path.to_path_buf();
+                let accept_wake_wr_cl = Arc::clone(&accept_wake_wr);
+
+                let thread = std::thread::Builder::new()
+                    .name("bus-control-srv".into())
+                    .spawn(move || {
+                        let lock_file = match wait_for_contended_lock(
+                            lock_file,
+                            "bus-control-lock",
+                            accept_wake_rd.as_raw_fd(),
+                            &stop_main,
+                        ) {
+                            Ok(Some(f)) => f,
+                            Ok(None) => {
+                                drop(accept_wake_rd);
+                                return;
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "agent bus: control lock wait failed on {}: {e:#}",
+                                    sock_owned.display()
+                                );
+                                drop(accept_wake_rd);
+                                return;
+                            }
+                        };
+                        let (listener, socket_file) =
+                            match bind_socket_labeled(&sock_owned, "bus control") {
+                                Ok(pair) => pair,
+                                Err(e) => {
+                                    eprintln!(
+                                        "agent bus: control server not started on {}: {e:#}",
+                                        sock_owned.display()
+                                    );
+                                    drop(lock_file);
+                                    return;
+                                }
+                            };
+                        let remote_hub = match RemoteEventsHub::start(
+                            &cfg.nc,
+                            &cfg.own_host,
+                            stop_ctx.clone(),
+                        ) {
+                            Ok(hub) => Arc::new(hub),
+                            Err(e) => {
+                                eprintln!(
+                                    "agent bus: control event hub not started on {}: {e:#}",
+                                    sock_owned.display()
+                                );
+                                drop(socket_file);
+                                drop(lock_file);
+                                return;
+                            }
+                        };
+                        status_cl.set_serving(true);
+                        run_control_server(
+                            listener,
+                            cfg,
+                            remote_hub,
+                            accept_wake_rd,
+                            accept_wake_wr_cl,
+                            conn_state,
+                            stop_main,
+                            stop_ctx,
+                        );
+                        status_cl.set_serving(false);
+                        drop(socket_file);
+                        drop(lock_file);
+                    })
+                    .map_err(|e| anyhow::anyhow!("spawning bus control server thread: {e}"))?;
+
+                Ok(Self {
+                    status,
+                    stop,
+                    stop_cancel,
+                    accept_wake_wr,
+                    thread: Some(thread),
+                })
+            }
+        }
+    }
+
+    pub(crate) fn status_handle(&self) -> ControlStatusHandle {
+        self.status.clone()
+    }
+
+    /// Stops `control.sock`, cancels active RPCs, tears down client connections
+    /// (auto-clearing owned client focus while `nc` is still up), joins all
+    /// threads, unlinks `control.sock`, and releases `control.lock`.
+    pub(crate) fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.stop_cancel.cancel();
+        wake_fd(self.accept_wake_wr.as_raw_fd());
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for ControlServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+type RemoteEventListener = Arc<dyn Fn(&ControlEvent) + Send + Sync>;
+
+struct RemoteEventsInner {
+    next_id: AtomicU64,
+    listeners: Mutex<HashMap<u64, RemoteEventListener>>,
+    alive_hosts: Mutex<BTreeSet<String>>,
+}
+
+struct RemoteEventGuard {
+    inner: Arc<RemoteEventsInner>,
+    id: u64,
+}
+
+impl Drop for RemoteEventGuard {
+    fn drop(&mut self) {
+        self.inner
+            .listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
+}
+
+/// Single shared Zenoh subscription for remote-host events and fleet
+/// liveliness (`rmux/*/alive`). Own-host `Put` messages are explicitly
+/// excluded so own-host events originate exclusively from `HostVersionFunnel`
+/// strictly after `host_ver` bumps.
+struct RemoteEventsHub {
+    inner: Arc<RemoteEventsInner>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl RemoteEventsHub {
+    fn start(nc: &Conn, own_host: &str, stop_ctx: Context) -> anyhow::Result<Self> {
+        let keys = vec![
+            SubscribeKey::Put(subject_all_status("*")),
+            SubscribeKey::Put(subject_lifecycle("*", "*")),
+            SubscribeKey::Put(subject_focus("*")),
+            SubscribeKey::Put(subject_client_focus("*", "*")),
+            SubscribeKey::Put(subject_message("*")),
+            SubscribeKey::Put(subject_session("*")),
+            SubscribeKey::Put(subject_changed("*")),
+            SubscribeKey::Alive(subject_alive("*")),
+        ];
+        let mut sub = nc.subscribe_keys(&keys)?;
+        nc.flush_timeout(SUBSCRIBE_FLUSH_TIMEOUT)?;
+
+        let mut initial_alive = BTreeSet::new();
+        if let Ok(alive_keys) = nc.alive_now(&subject_alive("*"), SUBSCRIBE_FLUSH_TIMEOUT) {
+            for k in alive_keys {
+                let h = host_of_key(&k, "alive");
+                if !h.is_empty() {
+                    initial_alive.insert(h.to_string());
+                }
+            }
+        }
+
+        let inner = Arc::new(RemoteEventsInner {
+            next_id: AtomicU64::new(1),
+            listeners: Mutex::new(HashMap::new()),
+            alive_hosts: Mutex::new(initial_alive),
+        });
+        let inner_bg = Arc::clone(&inner);
+        let own_prefix = format!("rmux/{own_host}/");
+        let own_alive = subject_alive(own_host);
+        let thread = std::thread::Builder::new()
+            .name("bus-control-events".into())
+            .spawn(move || {
+                while let Ok(msg) = sub.next_msg_ctx(&stop_ctx) {
+                    if sub.take_dropped() {
+                        emit_remote(
+                            &inner_bg,
+                            &ControlEvent {
+                                ev: CONTROL_EV_BUS.to_string(),
+                                bus_instance: String::new(),
+                                host_ver: 0,
+                                event: KindedEvent::Connected {
+                                    reason: CONNECTED_DROPPED.to_string(),
+                                    at: agent_bus::time_now(),
+                                },
+                            },
+                        );
+                    }
+                    // Exclude all own-host Put subjects; only own-host
+                    // liveliness (`rmux/<own>/alive`) and remote hosts
+                    // pass through this subscription.
+                    if msg.subject != own_alive && msg.subject.starts_with(&own_prefix) {
+                        continue;
+                    }
+                    let Some(Ok(event)) = decode_kinded_event(&msg) else {
+                        continue;
+                    };
+                    if let KindedEvent::Alive { ref host, up, .. } = event {
+                        let mut alive = inner_bg
+                            .alive_hosts
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if up {
+                            alive.insert(host.clone());
+                        } else {
+                            alive.remove(host);
+                        }
+                    }
+                    emit_remote(
+                        &inner_bg,
+                        &ControlEvent {
+                            ev: CONTROL_EV_BUS.to_string(),
+                            bus_instance: String::new(),
+                            host_ver: 0,
+                            event,
+                        },
+                    );
+                }
+                let _ = sub.unsubscribe();
+            })
+            .map_err(|e| anyhow::anyhow!("spawning bus control event hub thread: {e}"))?;
+
+        Ok(Self {
+            inner,
+            thread: Mutex::new(Some(thread)),
+        })
+    }
+
+    fn register(&self, listener: RemoteEventListener) -> RemoteEventGuard {
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, listener);
+        RemoteEventGuard {
+            inner: Arc::clone(&self.inner),
+            id,
+        }
+    }
+
+    fn alive_hosts_snapshot(&self) -> Vec<String> {
+        self.inner
+            .alive_hosts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    fn join(&self) {
+        if let Some(t) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn emit_remote(inner: &RemoteEventsInner, ev: &ControlEvent) {
+    let snapshot: Vec<RemoteEventListener> = inner
+        .listeners
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    for cb in snapshot {
+        cb(ev);
+    }
+}
+
+/// Serializes client focus mutations and ownership tracking so a closing
+/// connection can never clobber a newer connection that reclaimed the same
+/// `client` name.
+struct FocusRegistry {
+    owners: Mutex<HashMap<String, u64>>,
+    own_host: String,
+    bus_dir: PathBuf,
+    default_termd_namespace: String,
+    store: Arc<Store>,
+    service: Option<Arc<AgentService>>,
+    nc: Conn,
+}
+
+struct FocusSetParams {
+    client: String,
+    target_host: String,
+    ns: String,
+    terminal: String,
+    session: String,
+    agent: Option<String>,
+    for_bot: Option<String>,
+}
+
+impl FocusRegistry {
+    fn set(&self, conn_id: u64, params: FocusSetParams) -> anyhow::Result<ClientFocus> {
+        validate_client(&params.client)?;
+        let target_host = if params.target_host.is_empty() {
+            self.own_host.clone()
+        } else {
+            validate_host(&params.target_host)?;
+            canonical_host(&self.bus_dir, &self.own_host, &params.target_host)
+        };
+        let for_bot = match params.for_bot {
+            Some(b) if !b.is_empty() => {
+                validate_bot(&b)?;
+                Some(b)
+            }
+            _ => None,
+        };
+        let agent = match params.agent {
+            Some(a) if !a.is_empty() => {
+                agent_bus::validate_agent(&a)?;
+                Some(a)
+            }
+            _ => None,
+        };
+        let mut ns = params.ns;
+        let mut terminal = params.terminal;
+        let mut session = params.session;
+        if !ns.is_empty() {
+            validate_terminal(&ns, "namespace")?;
+        }
+        if !terminal.is_empty() {
+            validate_terminal(&terminal, "terminal")?;
+        }
+        // Mirror `cli/focus_client.rs` defaults for local agent or raw terminal targets.
+        if let Some(ref agent_name) = agent {
+            if target_host.eq_ignore_ascii_case(&self.own_host)
+                && let Ok(Some(a)) = self.store.get_agent(agent_name)
+            {
+                if ns.is_empty() {
+                    ns = self
+                        .service
+                        .as_ref()
+                        .map(|s| s.agent_namespace_for(&a).to_string())
+                        .unwrap_or_else(|| self.default_termd_namespace.clone());
+                }
+                if terminal.is_empty() {
+                    terminal = a.session_name.clone();
+                }
+                if session.is_empty() {
+                    session = a.session_name;
+                }
+            }
+        } else if ns.is_empty() {
+            ns = self.default_termd_namespace.clone();
+        }
+        if session.is_empty() && !terminal.is_empty() {
+            session = terminal.clone();
+        } else if terminal.is_empty() && !session.is_empty() {
+            terminal = session.clone();
+        }
+
+        let rec = ClientFocus {
+            host: self.own_host.clone(),
+            target_host,
+            client: params.client,
+            ns,
+            terminal,
+            session,
+            agent,
+            for_bot,
+            at: agent_bus::time_now(),
+            cleared: false,
+        };
+        rec.validate()?;
+
+        let pub_res = {
+            let mut owners = self.owners.lock().unwrap_or_else(|e| e.into_inner());
+            agent_fleet::client_focus::set(&self.store, &rec)?;
+            owners.insert(rec.client.clone(), conn_id);
+            publish_client_focus(&self.nc, &rec)
+        };
+        if pub_res.is_ok() {
+            let _ = self.nc.flush_timeout(FOCUS_FLUSH_TIMEOUT);
+        }
+        Ok(rec)
+    }
+
+    fn clear(&self, client: &str) -> anyhow::Result<ClientFocus> {
+        validate_client(client)?;
+        let (rec, pub_res) = {
+            let mut owners = self.owners.lock().unwrap_or_else(|e| e.into_inner());
+            let rec = agent_fleet::client_focus::clear(&self.store, &self.own_host, client)?;
+            owners.remove(client);
+            let pub_res = publish_client_focus(&self.nc, &rec);
+            (rec, pub_res)
+        };
+        if pub_res.is_ok() {
+            let _ = self.nc.flush_timeout(FOCUS_FLUSH_TIMEOUT);
+        }
+        Ok(rec)
+    }
+
+    fn clear_owned_on_disconnect(&self, conn_id: u64, clients: &HashSet<String>) {
+        if clients.is_empty() {
+            return;
+        }
+        let mut published = false;
+        {
+            let mut owners = self.owners.lock().unwrap_or_else(|e| e.into_inner());
+            for client in clients {
+                if owners.get(client).copied() == Some(conn_id) {
+                    owners.remove(client);
+                    if let Ok(rec) =
+                        agent_fleet::client_focus::clear(&self.store, &self.own_host, client)
+                        && publish_client_focus(&self.nc, &rec).is_ok()
+                    {
+                        published = true;
+                    }
+                }
+            }
+        }
+        if published {
+            let _ = self.nc.flush_timeout(FOCUS_FLUSH_TIMEOUT);
+        }
+    }
+}
+
+struct ControlShared {
+    own_host: String,
+    bus_dir: PathBuf,
+    stream_socket: String,
+    nc: Conn,
+    rpc: Arc<RpcServer>,
+    host_ver: Arc<HostVersionState>,
+    funnel_fanout: FunnelFanout,
+    remote_hub: Arc<RemoteEventsHub>,
+    focus: FocusRegistry,
+    max_event_out_bytes: usize,
+    next_conn_id: AtomicU64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_control_server(
+    listener: UnixListener,
+    cfg: ControlServerConfig,
+    remote_hub: Arc<RemoteEventsHub>,
+    accept_wake_rd: OwnedFd,
+    accept_wake_wr: Arc<OwnedFd>,
+    conn_state: Arc<(Mutex<usize>, Condvar)>,
+    stop: Arc<AtomicBool>,
+    stop_ctx: Context,
+) {
+    let _ = listener.set_nonblocking(true);
+    let shared = Arc::new(ControlShared {
+        own_host: cfg.own_host.clone(),
+        bus_dir: cfg.bus_dir.clone(),
+        stream_socket: cfg.stream_socket,
+        nc: cfg.nc.clone(),
+        rpc: cfg.rpc,
+        host_ver: cfg.host_ver,
+        funnel_fanout: cfg.funnel_fanout,
+        remote_hub: Arc::clone(&remote_hub),
+        focus: FocusRegistry {
+            owners: Mutex::new(HashMap::new()),
+            own_host: cfg.own_host,
+            bus_dir: cfg.bus_dir,
+            default_termd_namespace: cfg.default_termd_namespace,
+            store: cfg.store,
+            service: cfg.service,
+            nc: cfg.nc,
+        },
+        max_event_out_bytes: cfg.max_event_out_bytes.max(1),
+        next_conn_id: AtomicU64::new(1),
+    });
+
+    let conns = ActiveConns::with_state(accept_wake_wr, conn_state);
+    let mut emfile_reply = CONTROL_EMFILE_REPLY.to_vec();
+    emfile_reply.push(b'\n');
+    run_accept_loop(
+        &listener,
+        &accept_wake_rd,
+        &stop,
+        &conns.state,
+        &conns.close_seq,
+        AcceptLoopConfig {
+            label: "control.sock",
+            emfile_reply: &emfile_reply,
+        },
+        AcceptLoopHooks {
+            accept_fn: |ln: &UnixListener| ln.accept(),
+            open_reserve: || std::fs::File::open("/dev/null").ok(),
+            on_accept: |sock| {
+                spawn_control_conn(
+                    sock,
+                    Arc::clone(&shared),
+                    Arc::clone(&stop),
+                    stop_ctx.clone(),
+                    &conns,
+                );
+            },
+            on_poll: || {},
+        },
+    );
+
+    drop(listener);
+    drop(accept_wake_rd);
+    conns.wait_zero();
+    remote_hub.join();
+}
+
+fn spawn_control_conn(
+    sock: UnixStream,
+    shared: Arc<ControlShared>,
+    stop: Arc<AtomicBool>,
+    stop_ctx: Context,
+    conns: &ActiveConns,
+) {
+    let guard = conns.enter();
+    let conn_id = shared.next_conn_id.fetch_add(1, Ordering::Relaxed);
+    let _ = std::thread::Builder::new()
+        .name("bus-control-conn".into())
+        .spawn(move || {
+            let _guard = guard;
+            handle_control_conn(conn_id, sock, shared, stop, stop_ctx);
+        });
+}
+
+struct ConnInboxState {
+    rpc_replies: VecDeque<Vec<u8>>,
+    events: VecDeque<Vec<u8>>,
+    event_bytes: usize,
+    slow_overflow: bool,
+    /// `None` => all hosts; `Some(set)` => only those canonical host names.
+    hosts_filter: Option<HashSet<String>>,
+    own_host_subscribed: bool,
+    subscribed: bool,
+}
+
+impl ConnInboxState {
+    fn matches_host(&self, host: Option<&str>) -> bool {
+        match (&self.hosts_filter, host) {
+            (None, _) => true,
+            (Some(_), None) => true,
+            (Some(set), Some(h)) => set.iter().any(|want| want.eq_ignore_ascii_case(h)),
+        }
+    }
+}
+
+struct ConnInbox {
+    mu: Mutex<ConnInboxState>,
+    wake_wr: Arc<OwnedFd>,
+    max_event_bytes: usize,
+}
+
+impl ConnInbox {
+    fn push_event_line(&self, line: Vec<u8>) {
+        let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.subscribed || st.slow_overflow {
+            return;
+        }
+        if st.event_bytes.saturating_add(line.len()) > self.max_event_bytes {
+            st.slow_overflow = true;
+            st.events.clear();
+            st.event_bytes = 0;
+        } else {
+            st.event_bytes += line.len();
+            st.events.push_back(line);
+        }
+        drop(st);
+        wake_fd(self.wake_wr.as_raw_fd());
+    }
+
+    fn push_rpc_reply(&self, line: Vec<u8>) {
+        let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        st.rpc_replies.push_back(line);
+        drop(st);
+        wake_fd(self.wake_wr.as_raw_fd());
+    }
+}
+
+struct OutFrame {
+    bytes: Vec<u8>,
+    off: usize,
+    is_event: bool,
+}
+
+fn encode_response_line(resp: &ControlResponse) -> Vec<u8> {
+    let encoded = match serde_json::to_vec(resp) {
+        Ok(mut v) => {
+            v.push(b'\n');
+            v
+        }
+        Err(e) => {
+            let fallback = ControlResponse {
+                id: resp.id,
+                ok: false,
+                error: sanitize_terminal(&format!("encoding control response: {e}")),
+                ..Default::default()
+            };
+            let mut v = serde_json::to_vec(&fallback)
+                .unwrap_or_else(|_| br#"{"id":0,"ok":false,"error":"encoding error"}"#.to_vec());
+            v.push(b'\n');
+            v
+        }
+    };
+    if encoded.len() > MAX_CONTROL_RESP_LINE {
+        let too_big = ControlResponse {
+            id: resp.id,
+            ok: false,
+            error: format!("RPC response exceeds {} byte limit", MAX_CONTROL_RESP_LINE),
+            ..Default::default()
+        };
+        let mut v = serde_json::to_vec(&too_big)
+            .unwrap_or_else(|_| br#"{"id":0,"ok":false,"error":"response too large"}"#.to_vec());
+        v.push(b'\n');
+        return v;
+    }
+    encoded
+}
+
+fn encode_event_line(ev: &ControlEvent) -> Option<Vec<u8>> {
+    let mut v = serde_json::to_vec(ev).ok()?;
+    v.push(b'\n');
+    Some(v)
+}
+
+/// Immediately unregisters event sources, drops unsent queued frames (keeping
+/// only the unwritten tail of any partially-written frame so the wire stream
+/// stays valid NDJSON), attempts one non-blocking write of the terminal
+/// [`ControlClosingEvent`], and returns so the caller closes the socket without
+/// ever blocking on a client that stopped reading.
+fn flush_slow_closing_nonblocking(
+    sock: &UnixStream,
+    out_buf: &mut VecDeque<OutFrame>,
+    limit_bytes: usize,
+    what: &str,
+) {
+    // Keep any partially-written front frame (`off > 0`) and any already-queued
+    // non-event ControlResponse lines so the client sees its RPC/subscribe reply
+    // ahead of the terminal closing notice, while dropping all unsent event frames.
+    let mut kept = VecDeque::new();
+    while let Some(frame) = out_buf.pop_front() {
+        if frame.off > 0 || !frame.is_event {
+            kept.push_back(frame);
+        }
+    }
+    *out_buf = kept;
+    let closing = ControlClosingEvent {
+        ev: CONTROL_EV_CLOSING.to_string(),
+        reason: CONTROL_CLOSE_SLOW_SUBSCRIBER.to_string(),
+        limit_bytes: limit_bytes as u64,
+        message: format!("{what} exceeded {limit_bytes} bytes; closing connection"),
+    };
+    if let Ok(mut bytes) = serde_json::to_vec(&closing) {
+        bytes.push(b'\n');
+        out_buf.push_back(OutFrame {
+            bytes,
+            off: 0,
+            is_event: false,
+        });
+    }
+    while let Some(front) = out_buf.front_mut() {
+        match send_nosigpipe(sock, &front.bytes[front.off..]) {
+            Ok(0) => break,
+            Ok(n) => {
+                front.off += n;
+                if front.off >= front.bytes.len() {
+                    out_buf.pop_front();
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            // WouldBlock or any socket error: stop immediately so a never-reading
+            // client can never hold this server thread.
+            Err(_) => break,
+        }
+    }
+}
+
+fn handle_control_conn(
+    conn_id: u64,
+    sock: UnixStream,
+    shared: Arc<ControlShared>,
+    stop: Arc<AtomicBool>,
+    stop_ctx: Context,
+) {
+    if configure_nosigpipe(&sock).is_err() {
+        return;
+    }
+    let Ok((conn_wake_rd, conn_wake_wr)) = nonblocking_pipe() else {
+        return;
+    };
+    let conn_wake_wr = Arc::new(conn_wake_wr);
+    let (conn_ctx, conn_cancel) = Context::with_cancel(&stop_ctx);
+    let wake_on_stop = Arc::clone(&conn_wake_wr);
+    let _on_stop = stop_ctx.on_done(move || wake_fd(wake_on_stop.as_raw_fd()));
+
+    let inbox = Arc::new(ConnInbox {
+        mu: Mutex::new(ConnInboxState {
+            rpc_replies: VecDeque::new(),
+            events: VecDeque::new(),
+            event_bytes: 0,
+            slow_overflow: false,
+            hosts_filter: None,
+            own_host_subscribed: false,
+            subscribed: false,
+        }),
+        wake_wr: Arc::clone(&conn_wake_wr),
+        max_event_bytes: shared.max_event_out_bytes,
+    });
+
+    let rpc_workers = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let mut owned_focus_clients: HashSet<String> = HashSet::new();
+    let mut funnel_guard: Option<FunnelGuard> = None;
+    let mut remote_guard: Option<RemoteEventGuard> = None;
+
+    let mut read_buf: Vec<u8> = Vec::with_capacity(512);
+    let mut out_buf: VecDeque<OutFrame> = VecDeque::new();
+    let mut out_bytes: usize = 0;
+    let mut out_event_bytes: usize = 0;
+    let mut read_eof = false;
+    let mut close_after_flush = false;
+
+    let push_out = |out_buf: &mut VecDeque<OutFrame>,
+                    out_bytes: &mut usize,
+                    out_event_bytes: &mut usize,
+                    bytes: Vec<u8>,
+                    is_event: bool|
+     -> Result<(), (usize, &'static str)> {
+        if is_event && out_event_bytes.saturating_add(bytes.len()) > shared.max_event_out_bytes {
+            return Err((shared.max_event_out_bytes, "outbound event queue"));
+        }
+        if out_bytes.saturating_add(bytes.len()) > MAX_CONTROL_TOTAL_OUT_BYTES {
+            return Err((MAX_CONTROL_TOTAL_OUT_BYTES, "outbound queue"));
+        }
+        *out_bytes += bytes.len();
+        if is_event {
+            *out_event_bytes += bytes.len();
+        }
+        out_buf.push_back(OutFrame {
+            bytes,
+            off: 0,
+            is_event,
+        });
+        Ok(())
+    };
+
+    'conn: loop {
+        if stop.load(Ordering::SeqCst) {
+            break 'conn;
+        }
+
+        // 1. Drain async RPC replies and subscribed events from `inbox`.
+        drain_fd(conn_wake_rd.as_raw_fd());
+        let (rpc_replies, events, slow_overflow) = {
+            let mut st = inbox.mu.lock().unwrap_or_else(|e| e.into_inner());
+            let replies = std::mem::take(&mut st.rpc_replies);
+            let evs = std::mem::take(&mut st.events);
+            st.event_bytes = 0;
+            (replies, evs, st.slow_overflow)
+        };
+        if slow_overflow {
+            funnel_guard = None;
+            remote_guard = None;
+            inbox
+                .mu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .subscribed = false;
+            flush_slow_closing_nonblocking(
+                &sock,
+                &mut out_buf,
+                shared.max_event_out_bytes,
+                "outbound event queue",
+            );
+            break 'conn;
+        }
+        for line in rpc_replies {
+            if let Err((limit, what)) = push_out(
+                &mut out_buf,
+                &mut out_bytes,
+                &mut out_event_bytes,
+                line,
+                false,
+            ) {
+                funnel_guard = None;
+                remote_guard = None;
+                inbox
+                    .mu
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .subscribed = false;
+                flush_slow_closing_nonblocking(&sock, &mut out_buf, limit, what);
+                break 'conn;
+            }
+        }
+        for line in events {
+            if let Err((limit, what)) = push_out(
+                &mut out_buf,
+                &mut out_bytes,
+                &mut out_event_bytes,
+                line,
+                true,
+            ) {
+                funnel_guard = None;
+                remote_guard = None;
+                inbox
+                    .mu
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .subscribed = false;
+                flush_slow_closing_nonblocking(&sock, &mut out_buf, limit, what);
+                break 'conn;
+            }
+        }
+
+        // 2. Non-blocking write flush of `out_buf`.
+        while let Some(front) = out_buf.front_mut() {
+            match send_nosigpipe(&sock, &front.bytes[front.off..]) {
+                Ok(0) => break 'conn,
+                Ok(n) => {
+                    front.off += n;
+                    out_bytes = out_bytes.saturating_sub(n);
+                    if front.is_event {
+                        out_event_bytes = out_event_bytes.saturating_sub(n);
+                    }
+                    if front.off >= front.bytes.len() {
+                        out_buf.pop_front();
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => break 'conn,
+            }
+        }
+
+        if close_after_flush && out_buf.is_empty() {
+            break 'conn;
+        }
+
+        // If client half-closed write side (`SHUT_WR`), keep going only while
+        // there are queued replies, in-flight RPCs, or an active event stream.
+        if read_eof && out_buf.is_empty() {
+            let in_flight = *rpc_workers.0.lock().unwrap_or_else(|e| e.into_inner());
+            let subscribed = inbox
+                .mu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .subscribed;
+            if in_flight == 0 && !subscribed {
+                break 'conn;
+            }
+        }
+
+        // Re-check inbox before parking in `poll(2)` so a wake racing `drain_fd`
+        // can never strand an event or RPC reply.
+        {
+            let st = inbox.mu.lock().unwrap_or_else(|e| e.into_inner());
+            if st.slow_overflow || !st.rpc_replies.is_empty() || !st.events.is_empty() {
+                continue 'conn;
+            }
+        }
+
+        // 3. Park event-driven on `poll(2)` (zero timers, zero sleeps).
+        let mut sock_events: libc::c_short = 0;
+        if !read_eof && !close_after_flush {
+            sock_events |= libc::POLLIN;
+        }
+        if !out_buf.is_empty() {
+            sock_events |= libc::POLLOUT;
+        }
+        #[cfg(target_os = "macos")]
+        let sock_fd = if read_eof && out_buf.is_empty() {
+            -1
+        } else {
+            sock.as_raw_fd()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let sock_fd = sock.as_raw_fd();
+
+        let mut fds = [
+            libc::pollfd {
+                fd: sock_fd,
+                events: sock_events,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: conn_wake_rd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: valid 2-element pollfd array on owned open fds (or -1 on macOS idle read_eof).
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue 'conn;
+            }
+            break 'conn;
+        }
+        if stop.load(Ordering::SeqCst) {
+            break 'conn;
+        }
+        if (fds[0].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+            break 'conn;
+        }
+        if (fds[0].revents & libc::POLLHUP) != 0 {
+            if is_peer_write_closed(&sock) {
+                break 'conn;
+            }
+            read_eof = true;
+        }
+
+        // 4. Read incoming NDJSON request lines non-blockingly.
+        if !read_eof && !close_after_flush && (fds[0].revents & libc::POLLIN) != 0 {
+            let mut tmp = [0u8; 4096];
+            loop {
+                // SAFETY: non-blocking recv on owned socket fd into stack buffer.
+                let n = unsafe {
+                    libc::recv(
+                        sock.as_raw_fd(),
+                        tmp.as_mut_ptr().cast(),
+                        tmp.len(),
+                        libc::MSG_DONTWAIT,
+                    )
+                };
+                if n > 0 {
+                    read_buf.extend_from_slice(&tmp[..n as usize]);
+                    loop {
+                        let Some(pos) = read_buf.iter().position(|&b| b == b'\n') else {
+                            if read_buf.len() > MAX_CONTROL_REQ_LINE {
+                                let line = encode_response_line(&ControlResponse {
+                                    id: 0,
+                                    ok: false,
+                                    error: format!(
+                                        "request line exceeds {MAX_CONTROL_REQ_LINE} bytes"
+                                    ),
+                                    ..Default::default()
+                                });
+                                let _ = push_out(
+                                    &mut out_buf,
+                                    &mut out_bytes,
+                                    &mut out_event_bytes,
+                                    line,
+                                    false,
+                                );
+                                close_after_flush = true;
+                                read_buf.clear();
+                            }
+                            break;
+                        };
+                        let mut req_line: Vec<u8> = read_buf.drain(..=pos).collect();
+                        req_line.pop(); // strip '\n'
+                        if req_line.last() == Some(&b'\r') {
+                            req_line.pop();
+                        }
+                        if req_line.len() > MAX_CONTROL_REQ_LINE {
+                            let line = encode_response_line(&ControlResponse {
+                                id: 0,
+                                ok: false,
+                                error: format!("request line exceeds {MAX_CONTROL_REQ_LINE} bytes"),
+                                ..Default::default()
+                            });
+                            let _ = push_out(
+                                &mut out_buf,
+                                &mut out_bytes,
+                                &mut out_event_bytes,
+                                line,
+                                false,
+                            );
+                            close_after_flush = true;
+                            break;
+                        }
+                        if req_line.is_empty() {
+                            continue;
+                        }
+                        let mut produced: Vec<(Vec<u8>, bool)> = Vec::new();
+                        dispatch_control_line(
+                            conn_id,
+                            &req_line,
+                            &shared,
+                            &conn_ctx,
+                            &inbox,
+                            &rpc_workers,
+                            &mut owned_focus_clients,
+                            &mut funnel_guard,
+                            &mut remote_guard,
+                            &mut produced,
+                        );
+                        for (bytes, is_event) in produced {
+                            if let Err((limit, what)) = push_out(
+                                &mut out_buf,
+                                &mut out_bytes,
+                                &mut out_event_bytes,
+                                bytes,
+                                is_event,
+                            ) {
+                                funnel_guard = None;
+                                remote_guard = None;
+                                inbox
+                                    .mu
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .subscribed = false;
+                                flush_slow_closing_nonblocking(&sock, &mut out_buf, limit, what);
+                                break 'conn;
+                            }
+                        }
+                    }
+                    if close_after_flush {
+                        break;
+                    }
+                } else if n == 0 {
+                    if is_peer_write_closed(&sock) {
+                        break 'conn;
+                    }
+                    read_eof = true;
+                    break;
+                } else {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if err.kind() == io::ErrorKind::WouldBlock {
+                        break;
+                    }
+                    break 'conn;
+                }
+            }
+        }
+    }
+
+    // Teardown: cancel in-flight RPCs, drop event subscriptions & socket,
+    // immediately auto-clear owned focus records, then join any canceled RPC
+    // worker threads before releasing the connection slot.
+    conn_cancel.cancel();
+    drop(funnel_guard);
+    drop(remote_guard);
+    drop(sock);
+    shared
+        .focus
+        .clear_owned_on_disconnect(conn_id, &owned_focus_clients);
+    let (lock, cvar) = &*rpc_workers;
+    let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while *active > 0 {
+        active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_control_line(
+    conn_id: u64,
+    line: &[u8],
+    shared: &Arc<ControlShared>,
+    conn_ctx: &Context,
+    inbox: &Arc<ConnInbox>,
+    rpc_workers: &Arc<(Mutex<usize>, Condvar)>,
+    owned_focus_clients: &mut HashSet<String>,
+    funnel_guard: &mut Option<FunnelGuard>,
+    remote_guard: &mut Option<RemoteEventGuard>,
+    out: &mut Vec<(Vec<u8>, bool)>,
+) {
+    let req: ControlRequest = match serde_json::from_slice(line) {
+        Ok(r) => r,
+        Err(e) => {
+            out.push((
+                encode_response_line(&ControlResponse {
+                    id: 0,
+                    ok: false,
+                    error: sanitize_terminal(&format!("invalid control.sock request: {e}")),
+                    ..Default::default()
+                }),
+                false,
+            ));
+            return;
+        }
+    };
+
+    match req.op {
+        ControlOp::Hello { client: _ } => {
+            let (bus_instance, host_ver) = shared.host_ver.snapshot();
+            let hello = ControlHelloData {
+                local_host: shared.own_host.clone(),
+                bus_instance: bus_instance.clone(),
+                host_ver,
+                stream_socket: shared.stream_socket.clone(),
+                capabilities: CONTROL_CAPABILITIES
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+            };
+            let data = serde_json::value::to_raw_value(&hello).ok();
+            out.push((
+                encode_response_line(&ControlResponse {
+                    id: req.id,
+                    ok: true,
+                    bus_instance,
+                    host_ver,
+                    error: String::new(),
+                    data,
+                }),
+                false,
+            ));
+        }
+
+        ControlOp::Rpc {
+            target,
+            rpc,
+            payload,
+        } => {
+            if rpc == OP_STREAM {
+                out.push((
+                    encode_response_line(&ControlResponse {
+                        id: req.id,
+                        ok: false,
+                        error:
+                            "RPC op \"stream\" is not served over control.sock (use stream.sock)"
+                                .to_string(),
+                        ..Default::default()
+                    }),
+                    false,
+                ));
+                return;
+            }
+            if rpc.is_empty() {
+                out.push((
+                    encode_response_line(&ControlResponse {
+                        id: req.id,
+                        ok: false,
+                        error: "missing RPC op name".to_string(),
+                        ..Default::default()
+                    }),
+                    false,
+                ));
+                return;
+            }
+            {
+                let mut n = rpc_workers.0.lock().unwrap_or_else(|e| e.into_inner());
+                if *n >= MAX_CONTROL_RPC_IN_FLIGHT_PER_CONN {
+                    out.push((
+                        encode_response_line(&ControlResponse {
+                            id: req.id,
+                            ok: false,
+                            error: format!(
+                                "busy: {MAX_CONTROL_RPC_IN_FLIGHT_PER_CONN} RPC requests already in flight on this connection"
+                            ),
+                            ..Default::default()
+                        }),
+                        false,
+                    ));
+                    return;
+                }
+                *n += 1;
+            }
+            let shared_cl = Arc::clone(shared);
+            let ctx_cl = conn_ctx.clone();
+            let inbox_cl = Arc::clone(inbox);
+            let workers_cl = Arc::clone(rpc_workers);
+            let req_id = req.id;
+            if std::thread::Builder::new()
+                .name("bus-control-rpc".into())
+                .spawn(move || {
+                    struct RpcWorkerGuard(Arc<(Mutex<usize>, Condvar)>);
+                    impl Drop for RpcWorkerGuard {
+                        fn drop(&mut self) {
+                            let (lock, cv) = &*self.0;
+                            let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            *n = n.saturating_sub(1);
+                            if *n == 0 {
+                                cv.notify_all();
+                            }
+                        }
+                    }
+                    let _guard = RpcWorkerGuard(workers_cl);
+                    let resp = execute_control_rpc(
+                        req_id,
+                        &shared_cl,
+                        &ctx_cl,
+                        &target,
+                        &rpc,
+                        payload.as_ref(),
+                    );
+                    inbox_cl.push_rpc_reply(encode_response_line(&resp));
+                })
+                .is_err()
+            {
+                let (lock, cv) = &**rpc_workers;
+                let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    cv.notify_all();
+                }
+                out.push((
+                    encode_response_line(&ControlResponse {
+                        id: req_id,
+                        ok: false,
+                        error: "failed to spawn control RPC worker".to_string(),
+                        ..Default::default()
+                    }),
+                    false,
+                ));
+            }
+        }
+
+        ControlOp::EventsSubscribe { hosts } => {
+            let mut canonical_hosts = HashSet::new();
+            for h in &hosts {
+                if let Err(e) = validate_host(h) {
+                    out.push((
+                        encode_response_line(&ControlResponse {
+                            id: req.id,
+                            ok: false,
+                            error: sanitize_terminal(&format!("{e:#}")),
+                            ..Default::default()
+                        }),
+                        false,
+                    ));
+                    return;
+                }
+                canonical_hosts.insert(canonical_host(&shared.bus_dir, &shared.own_host, h));
+            }
+            let hosts_filter = if canonical_hosts.is_empty() {
+                None
+            } else {
+                Some(canonical_hosts)
+            };
+            let own_host_subscribed = match &hosts_filter {
+                None => true,
+                Some(set) => set.iter().any(|h| h.eq_ignore_ascii_case(&shared.own_host)),
+            };
+
+            // Update filter and register listeners BEFORE taking `host_ver.snapshot()`
+            // so no own-host event after the reply's `host_ver` can be missed.
+            {
+                let mut st = inbox.mu.lock().unwrap_or_else(|e| e.into_inner());
+                st.hosts_filter = hosts_filter.clone();
+                st.own_host_subscribed = own_host_subscribed;
+                st.subscribed = true;
+                st.slow_overflow = false;
+            }
+            if own_host_subscribed {
+                if funnel_guard.is_none() {
+                    let inbox_cl = Arc::clone(inbox);
+                    *funnel_guard = Some(shared.funnel_fanout.register(Arc::new(
+                        move |ev: &FunnelEvent| {
+                            let subscribed = {
+                                let st = inbox_cl.mu.lock().unwrap_or_else(|e| e.into_inner());
+                                st.subscribed && !st.slow_overflow && st.own_host_subscribed
+                            };
+                            if !subscribed {
+                                return;
+                            }
+                            let ce = ControlEvent {
+                                ev: CONTROL_EV_BUS.to_string(),
+                                bus_instance: ev.bus_instance.clone(),
+                                host_ver: ev.host_ver,
+                                event: ev.event.clone(),
+                            };
+                            if let Some(line) = encode_event_line(&ce) {
+                                inbox_cl.push_event_line(line);
+                            }
+                        },
+                    )));
+                }
+            } else {
+                *funnel_guard = None;
+            }
+            if remote_guard.is_none() {
+                let inbox_cl = Arc::clone(inbox);
+                *remote_guard = Some(shared.remote_hub.register(Arc::new(
+                    move |ev: &ControlEvent| {
+                        let wants = {
+                            let st = inbox_cl.mu.lock().unwrap_or_else(|e| e.into_inner());
+                            st.subscribed
+                                && !st.slow_overflow
+                                && st.matches_host(kinded_event_host(&ev.event))
+                        };
+                        if !wants {
+                            return;
+                        }
+                        if let Some(line) = encode_event_line(ev) {
+                            inbox_cl.push_event_line(line);
+                        }
+                    },
+                )));
+            }
+
+            let (bus_instance, host_ver) = shared.host_ver.snapshot();
+            out.push((
+                encode_response_line(&ControlResponse {
+                    id: req.id,
+                    ok: true,
+                    bus_instance,
+                    host_ver,
+                    error: String::new(),
+                    data: None,
+                }),
+                false,
+            ));
+
+            // Push initial `connected(start)` and current `alive` snapshot for
+            // matching hosts right after the OK reply.
+            let now = agent_bus::time_now();
+            if let Some(line) = encode_event_line(&ControlEvent {
+                ev: CONTROL_EV_BUS.to_string(),
+                bus_instance: String::new(),
+                host_ver: 0,
+                event: KindedEvent::Connected {
+                    reason: CONNECTED_START.to_string(),
+                    at: now,
+                },
+            }) {
+                out.push((line, true));
+            }
+            for host in shared.remote_hub.alive_hosts_snapshot() {
+                let matches = match &hosts_filter {
+                    None => true,
+                    Some(set) => set.iter().any(|w| w.eq_ignore_ascii_case(&host)),
+                };
+                if matches
+                    && let Some(line) = encode_event_line(&ControlEvent {
+                        ev: CONTROL_EV_BUS.to_string(),
+                        bus_instance: String::new(),
+                        host_ver: 0,
+                        event: KindedEvent::Alive {
+                            host,
+                            up: true,
+                            at: now,
+                        },
+                    })
+                {
+                    out.push((line, true));
+                }
+            }
+        }
+
+        ControlOp::FocusSet {
+            client,
+            target_host,
+            ns,
+            terminal,
+            session,
+            agent,
+            for_bot,
+        } => {
+            let res = shared.focus.set(
+                conn_id,
+                FocusSetParams {
+                    client: client.clone(),
+                    target_host,
+                    ns,
+                    terminal,
+                    session,
+                    agent,
+                    for_bot,
+                },
+            );
+            let (bus_instance, host_ver) = shared.host_ver.snapshot();
+            match res {
+                Ok(rec) => {
+                    owned_focus_clients.insert(rec.client.clone());
+                    let data = serde_json::value::to_raw_value(&rec).ok();
+                    out.push((
+                        encode_response_line(&ControlResponse {
+                            id: req.id,
+                            ok: true,
+                            bus_instance,
+                            host_ver,
+                            error: String::new(),
+                            data,
+                        }),
+                        false,
+                    ));
+                }
+                Err(e) => {
+                    out.push((
+                        encode_response_line(&ControlResponse {
+                            id: req.id,
+                            ok: false,
+                            bus_instance,
+                            host_ver,
+                            error: sanitize_terminal(&format!("{e:#}")),
+                            data: None,
+                        }),
+                        false,
+                    ));
+                }
+            }
+        }
+
+        ControlOp::FocusClear { client } => {
+            let res = shared.focus.clear(&client);
+            let (bus_instance, host_ver) = shared.host_ver.snapshot();
+            match res {
+                Ok(rec) => {
+                    owned_focus_clients.remove(&rec.client);
+                    let data = serde_json::value::to_raw_value(&rec).ok();
+                    out.push((
+                        encode_response_line(&ControlResponse {
+                            id: req.id,
+                            ok: true,
+                            bus_instance,
+                            host_ver,
+                            error: String::new(),
+                            data,
+                        }),
+                        false,
+                    ));
+                }
+                Err(e) => {
+                    out.push((
+                        encode_response_line(&ControlResponse {
+                            id: req.id,
+                            ok: false,
+                            bus_instance,
+                            host_ver,
+                            error: sanitize_terminal(&format!("{e:#}")),
+                            data: None,
+                        }),
+                        false,
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn execute_control_rpc(
+    id: u64,
+    shared: &ControlShared,
+    ctx: &Context,
+    target: &str,
+    rpc: &str,
+    payload: Option<&serde_json::Value>,
+) -> ControlResponse {
+    let payload_bytes = match payload {
+        Some(v) => match serde_json::to_vec(v) {
+            Ok(b) => b,
+            Err(e) => {
+                return ControlResponse {
+                    id,
+                    ok: false,
+                    error: sanitize_terminal(&format!("encoding {rpc} payload: {e}")),
+                    ..Default::default()
+                };
+            }
+        },
+        None => Vec::new(),
+    };
+
+    if target.is_empty() {
+        return dispatch_local_response(id, shared, ctx, rpc, &payload_bytes);
+    }
+
+    if target == "tasks" {
+        let store_host = match resolve_tasks_target(shared, ctx, payload) {
+            Ok(h) => h,
+            Err(e) => {
+                return ControlResponse {
+                    id,
+                    ok: false,
+                    error: sanitize_terminal(&format!("{e:#}")),
+                    ..Default::default()
+                };
+            }
+        };
+        if store_host.eq_ignore_ascii_case(&shared.own_host) {
+            return dispatch_local_response(id, shared, ctx, rpc, &payload_bytes);
+        }
+        return dispatch_remote_response(id, shared, ctx, &store_host, rpc, &payload_bytes);
+    }
+
+    if target == "all" {
+        return dispatch_all_response(id, shared, ctx, rpc, &payload_bytes);
+    }
+
+    if let Err(e) = validate_host(target) {
+        return ControlResponse {
+            id,
+            ok: false,
+            error: sanitize_terminal(&format!("{e:#}")),
+            ..Default::default()
+        };
+    }
+    let host = canonical_host(&shared.bus_dir, &shared.own_host, target);
+    if host.eq_ignore_ascii_case(&shared.own_host) {
+        dispatch_local_response(id, shared, ctx, rpc, &payload_bytes)
+    } else {
+        dispatch_remote_response(id, shared, ctx, &host, rpc, &payload_bytes)
+    }
+}
+
+fn dispatch_local_response(
+    id: u64,
+    shared: &ControlShared,
+    ctx: &Context,
+    rpc: &str,
+    payload_bytes: &[u8],
+) -> ControlResponse {
+    let (bus_instance, host_ver) = shared.host_ver.snapshot();
+    match shared.rpc.dispatch_local(ctx, rpc, payload_bytes) {
+        Ok(data) => ControlResponse {
+            id,
+            ok: true,
+            bus_instance,
+            host_ver,
+            error: String::new(),
+            data,
+        },
+        Err(err) => ControlResponse {
+            id,
+            ok: false,
+            bus_instance,
+            host_ver,
+            error: sanitize_terminal(&err),
+            data: None,
+        },
+    }
+}
+
+fn dispatch_remote_response(
+    id: u64,
+    shared: &ControlShared,
+    ctx: &Context,
+    host: &str,
+    rpc: &str,
+    payload_bytes: &[u8],
+) -> ControlResponse {
+    let client = RpcClient::new(shared.nc.clone(), Duration::ZERO);
+    // Remote replies omit envelope `(bus_instance, host_ver)` so local and
+    // remote versions are never conflated; each host body carries its own stamp
+    // where the op has one.
+    match client.call_raw(ctx, host, rpc, payload_bytes) {
+        Ok(data) => ControlResponse {
+            id,
+            ok: true,
+            bus_instance: String::new(),
+            host_ver: 0,
+            error: String::new(),
+            data,
+        },
+        Err(e) => ControlResponse {
+            id,
+            ok: false,
+            bus_instance: String::new(),
+            host_ver: 0,
+            error: sanitize_terminal(&format!("{e:#}")),
+            data: None,
+        },
+    }
+}
+
+fn resolve_tasks_target(
+    shared: &ControlShared,
+    ctx: &Context,
+    payload: Option<&serde_json::Value>,
+) -> anyhow::Result<String> {
+    let hosts = task_store_hosts(&shared.nc)?;
+    match hosts.as_slice() {
+        [] => anyhow::bail!(
+            "no host currently advertises serves/{OP_TASKS}: start a task store (`agent bus start --task-store on` or `agent bus restart --task-store on`) and ensure its bus/settings.json includes {OP_TASKS}"
+        ),
+        [only] => Ok(only.clone()),
+        many => {
+            let maybe_id = payload
+                .and_then(|v| v.as_object())
+                .and_then(|obj| {
+                    obj.get("id")
+                        .or_else(|| obj.get("task_id"))
+                        .or_else(|| obj.get("decision_id"))
+                })
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            if let Some(item_id) = maybe_id {
+                let client = RpcClient::new(shared.nc.clone(), Duration::ZERO);
+                client.resolve_task_store_for_id(ctx, item_id, Some(many))
+            } else {
+                anyhow::bail!(
+                    "more than one host advertises serves/{OP_TASKS} ({}): pass a specific target host",
+                    many.join(", ")
+                )
+            }
+        }
+    }
+}
+
+fn dispatch_all_response(
+    id: u64,
+    shared: &ControlShared,
+    ctx: &Context,
+    rpc: &str,
+    payload_bytes: &[u8],
+) -> ControlResponse {
+    // Union of trusted peers + currently alive peers (excluding own host),
+    // deduplicated by canonical host name.
+    let mut peer_set: BTreeSet<String> = BTreeSet::new();
+    if let Ok(trusted) = load_peers(&shared.bus_dir) {
+        for p in trusted {
+            let h = canonical_host(&shared.bus_dir, &shared.own_host, &p.host);
+            if !h.eq_ignore_ascii_case(&shared.own_host) {
+                peer_set.insert(h);
+            }
+        }
+    }
+    for h in shared.remote_hub.alive_hosts_snapshot() {
+        let h = canonical_host(&shared.bus_dir, &shared.own_host, &h);
+        if !h.eq_ignore_ascii_case(&shared.own_host) {
+            peer_set.insert(h);
+        }
+    }
+    let peers: Vec<String> = peer_set.into_iter().collect();
+    let client = RpcClient::new(shared.nc.clone(), Duration::ZERO);
+
+    let results: BTreeMap<String, ControlHostResult> = std::thread::scope(|s| {
+        let local_handle = s.spawn(|| shared.rpc.dispatch_local(ctx, rpc, payload_bytes));
+        let remote_handles: Vec<(String, _)> = peers
+            .iter()
+            .map(|p| {
+                let host = p.clone();
+                let client_ref = &client;
+                let h = s.spawn(move || client_ref.call_raw(ctx, &host, rpc, payload_bytes));
+                (p.clone(), h)
+            })
+            .collect();
+
+        let mut map = BTreeMap::new();
+        let local_res = match local_handle.join() {
+            Ok(Ok(data)) => ControlHostResult {
+                ok: true,
+                error: String::new(),
+                data,
+            },
+            Ok(Err(err)) => ControlHostResult {
+                ok: false,
+                error: sanitize_terminal(&err),
+                data: None,
+            },
+            Err(_) => ControlHostResult {
+                ok: false,
+                error: "local dispatch panicked".to_string(),
+                data: None,
+            },
+        };
+        map.insert(shared.own_host.clone(), local_res);
+
+        for (host, h) in remote_handles {
+            let entry = match h.join() {
+                Ok(Ok(data)) => ControlHostResult {
+                    ok: true,
+                    error: String::new(),
+                    data,
+                },
+                Ok(Err(e)) => ControlHostResult {
+                    ok: false,
+                    error: sanitize_terminal(&format!("{e:#}")),
+                    data: None,
+                },
+                Err(_) => ControlHostResult {
+                    ok: false,
+                    error: "remote dispatch panicked".to_string(),
+                    data: None,
+                },
+            };
+            map.insert(host, entry);
+        }
+        map
+    });
+
+    match serde_json::value::to_raw_value(&results) {
+        Ok(raw) => ControlResponse {
+            id,
+            ok: true,
+            bus_instance: String::new(),
+            host_ver: 0,
+            error: String::new(),
+            data: Some(raw),
+        },
+        Err(e) => ControlResponse {
+            id,
+            ok: false,
+            bus_instance: String::new(),
+            host_ver: 0,
+            error: sanitize_terminal(&format!("encoding all-host response: {e}")),
+            data: None,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicUsize;
+
+    use agent_bus::{
+        AGENT_CHANGE_SPAWNED, ALL_OPS, AgentChangeEvent, CHANGED_FRICTION, Caller, CaptureRequest,
+        CaptureResponse, ChangedEvent, CleanupRequest, CleanupResponse, Daemon, DaemonConfig,
+        DeliverResponse, FleetHost, FleetRequest, FocusEvent, FrictionRequest, FrictionResponse,
+        Handler, HostVersionFunnel, KeysRequest, LINE_MESSAGE, ListRequest, ListResponse,
+        LogsRequest, LogsResponse, MESSAGE_TYPED, MessageLine, OP_FLEET, OP_LIST, OP_MANAGE,
+        OP_STATUS, OP_TASKS, RespondRequest, ResumeRequest, ResumeResponse, SendRequest,
+        SendResponse, SessionEvent, SpawnRequest, SpawnResponse, StatusEvent, StatusRequest,
+        StatusResponse, TaskAction, TaskReply, TaskRequest, TaskStoreInfo, TaskWhereReply,
+        VIA_LOCAL, connect_local, init_identity, installed_busd, publish_agent_change,
+        publish_changed, publish_client_focus, publish_focus, publish_message_line,
+        publish_session, publish_status, serve_rpc, start_daemon, subject_alive, subject_serves,
+        time_now, trust_peer,
+    };
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+    fn short_tempdir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("rmux-ctl-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
+
+    struct TestRpcHandler {
+        host: String,
+        host_ver: Arc<HostVersionState>,
+        dirty_reply: bool,
+        task_prefix: String,
+        held_task_id: String,
+        manage_calls: AtomicUsize,
+        last_caller: Mutex<Option<Caller>>,
+    }
+
+    impl Handler for TestRpcHandler {
+        fn list(&self, ctx: &Context, _req: ListRequest) -> anyhow::Result<ListResponse> {
+            *self.last_caller.lock().unwrap() = ctx.caller().cloned();
+            Ok(ListResponse {
+                agents: vec![agent_bus::AgentInfo {
+                    name: if self.dirty_reply {
+                        format!("worker\x1b]0;pwn\x07-{}", self.host)
+                    } else {
+                        format!("worker-{}", self.host)
+                    },
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        }
+
+        fn status(&self, ctx: &Context, _req: StatusRequest) -> anyhow::Result<StatusResponse> {
+            *self.last_caller.lock().unwrap() = ctx.caller().cloned();
+            Ok(StatusResponse {
+                status: if self.dirty_reply {
+                    "idle\x1b[31m".into()
+                } else {
+                    "idle".into()
+                },
+                tool_input: if self.dirty_reply {
+                    r#"{"cmd":"echo \u001b]52;c;bad\u0007ok"}"#.into()
+                } else {
+                    String::new()
+                },
+                ..Default::default()
+            })
+        }
+
+        fn capture(&self, _: &Context, _: CaptureRequest) -> anyhow::Result<CaptureResponse> {
+            Ok(CaptureResponse::default())
+        }
+
+        fn send(&self, ctx: &Context, req: SendRequest) -> anyhow::Result<Option<SendResponse>> {
+            *self.last_caller.lock().unwrap() = ctx.caller().cloned();
+            Ok(Some(SendResponse {
+                status: "typed".into(),
+                detail: req.message,
+                ..Default::default()
+            }))
+        }
+
+        fn respond(&self, _: &Context, _: RespondRequest) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn deliver(&self, _: &Context, _: RespondRequest) -> anyhow::Result<DeliverResponse> {
+            Ok(DeliverResponse::default())
+        }
+
+        fn keys(&self, _: &Context, _: KeysRequest) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn spawn(&self, _: &Context, _: SpawnRequest) -> anyhow::Result<SpawnResponse> {
+            anyhow::bail!("unused")
+        }
+
+        fn friction(&self, _: &Context, _: FrictionRequest) -> anyhow::Result<FrictionResponse> {
+            anyhow::bail!("unused")
+        }
+
+        fn logs(&self, _: &Context, _: LogsRequest) -> anyhow::Result<LogsResponse> {
+            anyhow::bail!("unused")
+        }
+
+        fn resume(&self, _: &Context, _: ResumeRequest) -> anyhow::Result<ResumeResponse> {
+            anyhow::bail!("unused")
+        }
+
+        fn cleanup(&self, _: &Context, _: CleanupRequest) -> anyhow::Result<CleanupResponse> {
+            anyhow::bail!("unused")
+        }
+
+        fn fleet(&self, ctx: &Context, _: FleetRequest) -> anyhow::Result<FleetHost> {
+            *self.last_caller.lock().unwrap() = ctx.caller().cloned();
+            let (bus_instance, host_ver) = self.host_ver.snapshot();
+            Ok(FleetHost {
+                host: self.host.clone(),
+                bus_instance,
+                host_ver,
+                reachable: true,
+                ..Default::default()
+            })
+        }
+
+        fn manage(
+            &self,
+            ctx: &Context,
+            _: agent_wire::ManageRequest,
+        ) -> anyhow::Result<agent_wire::HostView> {
+            *self.last_caller.lock().unwrap() = ctx.caller().cloned();
+            self.manage_calls.fetch_add(1, Ordering::SeqCst);
+            let (bus_instance, host_ver) = self.host_ver.snapshot();
+            Ok(agent_wire::HostView {
+                host: self.host.clone(),
+                bus_instance,
+                host_ver,
+                reachable: true,
+                ..Default::default()
+            })
+        }
+
+        fn tasks(&self, ctx: &Context, req: TaskRequest) -> anyhow::Result<TaskReply> {
+            *self.last_caller.lock().unwrap() = ctx.caller().cloned();
+            match req.action {
+                TaskAction::Info => Ok(TaskReply::Info(TaskStoreInfo {
+                    store_host: self.host.clone(),
+                    prefixes: vec![self.task_prefix.clone()],
+                    ..Default::default()
+                })),
+                TaskAction::Where { id } => Ok(TaskReply::Where(TaskWhereReply {
+                    found: id == self.held_task_id,
+                    kind: if id == self.held_task_id {
+                        "task".into()
+                    } else {
+                        String::new()
+                    },
+                    id,
+                    store_host: self.host.clone(),
+                })),
+                TaskAction::Show { id } => Ok(TaskReply::Where(TaskWhereReply {
+                    found: id == self.held_task_id,
+                    kind: format!("served-by-{}", self.host),
+                    id,
+                    store_host: self.host.clone(),
+                })),
+                _ => Ok(TaskReply::Info(TaskStoreInfo {
+                    store_host: self.host.clone(),
+                    prefixes: vec![self.task_prefix.clone()],
+                    ..Default::default()
+                })),
+            }
+        }
+    }
+
+    struct ControlTestNode {
+        _dir: tempfile::TempDir,
+        bus_dir: PathBuf,
+        daemon: Daemon,
+        nc: Conn,
+        store: Arc<Store>,
+        host_ver: Arc<HostVersionState>,
+        funnel: HostVersionFunnel,
+        handler: Arc<TestRpcHandler>,
+        rpc: Arc<RpcServer>,
+        _alive: agent_bus::AliveToken,
+    }
+
+    impl ControlTestNode {
+        fn start_single(host: &str, busd: PathBuf) -> Self {
+            let dir = short_tempdir();
+            let bus_dir = dir.path().join("bus");
+            std::fs::create_dir_all(&bus_dir).unwrap();
+            std::fs::set_permissions(&bus_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            init_identity(&bus_dir, host).unwrap();
+            let daemon = start_daemon(DaemonConfig {
+                dir: bus_dir.clone(),
+                host: host.into(),
+                leaf_listen: String::new(),
+                remote_ops: None,
+                busd_path: Some(busd),
+            })
+            .unwrap();
+            Self::finish(dir, bus_dir, daemon, host, ALL_OPS, false)
+        }
+
+        fn finish(
+            dir: tempfile::TempDir,
+            bus_dir: PathBuf,
+            daemon: Daemon,
+            host: &str,
+            ops: &[&str],
+            dirty_reply: bool,
+        ) -> Self {
+            let nc = connect_local(&bus_dir, host).unwrap();
+            let store = Arc::new(Store::open(dir.path().join("rmuxai.db")).unwrap());
+            let host_ver = Arc::new(HostVersionState::new());
+            let funnel = HostVersionFunnel::start(&nc, host, Arc::clone(&host_ver), None).unwrap();
+            let mut h = TestRpcHandler {
+                host: host.to_string(),
+                host_ver: Arc::clone(&host_ver),
+                dirty_reply,
+                task_prefix: host.to_string(),
+                held_task_id: format!("{host}-t1"),
+                manage_calls: AtomicUsize::new(0),
+                last_caller: Mutex::new(None),
+            };
+            h.dirty_reply = dirty_reply;
+            let handler = Arc::new(h);
+            let rpc = Arc::new(serve_rpc(&nc, host, handler.clone(), ops).unwrap());
+            let alive = nc.declare_alive(&subject_alive(host)).unwrap();
+            nc.flush().unwrap();
+            Self {
+                _dir: dir,
+                bus_dir,
+                daemon,
+                nc,
+                store,
+                host_ver,
+                funnel,
+                handler,
+                rpc,
+                _alive: alive,
+            }
+        }
+
+        fn control_cfg(&self, max_event_out_bytes: usize) -> ControlServerConfig {
+            ControlServerConfig {
+                own_host: self.handler.host.clone(),
+                bus_dir: self.bus_dir.clone(),
+                default_termd_namespace: "agents".into(),
+                stream_socket: self
+                    .bus_dir
+                    .join("stream.sock")
+                    .to_string_lossy()
+                    .into_owned(),
+                nc: self.nc.clone(),
+                rpc: Arc::clone(&self.rpc),
+                host_ver: Arc::clone(&self.host_ver),
+                funnel_fanout: self.funnel.fanout(),
+                store: Arc::clone(&self.store),
+                service: None,
+                max_event_out_bytes,
+            }
+        }
+    }
+
+    impl Drop for ControlTestNode {
+        fn drop(&mut self) {
+            self.rpc.stop();
+            self.funnel.stop();
+            self.nc.close();
+            self.daemon.shutdown();
+        }
+    }
+
+    fn connect_client(sock_path: &Path) -> (UnixStream, BufReader<UnixStream>) {
+        let s = UnixStream::connect(sock_path).unwrap();
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        let r = BufReader::new(s.try_clone().unwrap());
+        (s, r)
+    }
+
+    fn send_req(w: &mut UnixStream, req: &ControlRequest) {
+        let mut bytes = serde_json::to_vec(req).unwrap();
+        bytes.push(b'\n');
+        w.write_all(&bytes).unwrap();
+        w.flush().unwrap();
+    }
+
+    fn read_json(r: &mut BufReader<UnixStream>, desc: &str) -> serde_json::Value {
+        let mut line = String::new();
+        let n = r
+            .read_line(&mut line)
+            .unwrap_or_else(|e| panic!("reading {desc}: {e}"));
+        assert!(n > 0, "unexpected EOF reading {desc}");
+        serde_json::from_str(line.trim())
+            .unwrap_or_else(|e| panic!("bad JSON ({desc}) {line:?}: {e}"))
+    }
+
+    fn read_response(r: &mut BufReader<UnixStream>, desc: &str) -> ControlResponse {
+        let v = read_json(r, desc);
+        serde_json::from_value(v.clone())
+            .unwrap_or_else(|e| panic!("not a ControlResponse ({desc}) {v}: {e}"))
+    }
+
+    fn wait_bus_event(
+        r: &mut BufReader<UnixStream>,
+        pred: impl Fn(&ControlEvent) -> bool,
+        desc: &str,
+    ) -> ControlEvent {
+        loop {
+            let v = read_json(r, desc);
+            if v.get("ev").and_then(|x| x.as_str()) == Some(CONTROL_EV_BUS) {
+                let ev: ControlEvent = serde_json::from_value(v.clone())
+                    .unwrap_or_else(|e| panic!("bad ControlEvent ({desc}) {v}: {e}"));
+                if pred(&ev) {
+                    return ev;
+                }
+            }
+        }
+    }
+
+    fn start_two_node_pair(busd: PathBuf) -> (ControlTestNode, ControlTestNode) {
+        let hub_dir = short_tempdir();
+        let hub_bus = hub_dir.path().join("bus");
+        std::fs::create_dir_all(&hub_bus).unwrap();
+        std::fs::set_permissions(&hub_bus, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let leaf_dir = short_tempdir();
+        let leaf_bus = leaf_dir.path().join("bus");
+        std::fs::create_dir_all(&leaf_bus).unwrap();
+        std::fs::set_permissions(&leaf_bus, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let hub_id = init_identity(&hub_bus, "hub").unwrap();
+        let leaf_id = init_identity(&leaf_bus, "laptop").unwrap();
+        // Add an offline peer too so `target: "all"` tests per-host errors.
+        let offline_dir = short_tempdir();
+        let offline_id = init_identity(offline_dir.path(), "offline").unwrap();
+        trust_peer(&hub_bus, leaf_id.public_bundle("")).unwrap();
+        trust_peer(&hub_bus, offline_id.public_bundle("")).unwrap();
+
+        let hub_d = start_daemon(DaemonConfig {
+            dir: hub_bus.clone(),
+            host: "hub".into(),
+            leaf_listen: "127.0.0.1:0".into(),
+            remote_ops: None,
+            busd_path: Some(busd.clone()),
+        })
+        .unwrap();
+        trust_peer(
+            &leaf_bus,
+            hub_id.public_bundle(&format!("tls://{}", hub_d.leaf_addr())),
+        )
+        .unwrap();
+        let leaf_d = start_daemon(DaemonConfig {
+            dir: leaf_bus.clone(),
+            host: "laptop".into(),
+            leaf_listen: String::new(),
+            remote_ops: None,
+            busd_path: Some(busd),
+        })
+        .unwrap();
+
+        let hub = ControlTestNode::finish(hub_dir, hub_bus, hub_d, "hub", ALL_OPS, false);
+        let leaf = ControlTestNode::finish(leaf_dir, leaf_bus, leaf_d, "laptop", ALL_OPS, true);
+
+        // Event-driven wait for laptop's RPC queryable & alive token to reach hub.
+        hub.nc
+            .wait_queryable(
+                &agent_bus::subject_rpc_from("laptop", OP_LIST, "hub"),
+                TEST_TIMEOUT,
+            )
+            .expect("laptop queryable on hub");
+        let mut alive_sub = hub.nc.follow_alive(&subject_alive("laptop")).unwrap();
+        let (ctx, _cancel) = Context::with_timeout(&Context::background(), TEST_TIMEOUT);
+        loop {
+            let msg = alive_sub.next_msg_ctx(&ctx).expect("laptop alive on hub");
+            if !msg.is_delete() {
+                break;
+            }
+        }
+        let _ = alive_sub.unsubscribe();
+        (hub, leaf)
+    }
+
+    #[test]
+    fn control_sock_hello_perms_and_lock_handoff() {
+        let Some(busd) = installed_busd() else {
+            return;
+        };
+        let node = ControlTestNode::start_single("hub", busd);
+        let sock_path = control_socket_path(&node.bus_dir);
+        let lock_path = control_lock_path(&node.bus_dir);
+
+        // Mode 0755 dir must be refused.
+        let bad_dir = tempfile::Builder::new()
+            .prefix("rmux-bad-")
+            .tempdir()
+            .unwrap();
+        std::fs::set_permissions(bad_dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bad_err = ControlServer::start_with_lock(
+            &control_socket_path(bad_dir.path()),
+            None,
+            node.control_cfg(DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES),
+        )
+        .err()
+        .expect("non-0700 dir must be refused");
+        assert!(format!("{bad_err:#}").contains("0700"), "{bad_err:#}");
+
+        let mut srv1 = ControlServer::start_with_lock(
+            &sock_path,
+            Some(&lock_path),
+            node.control_cfg(DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES),
+        )
+        .unwrap();
+        assert!(srv1.status_handle().is_serving());
+        let mode = std::fs::symlink_metadata(&sock_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "control.sock must be mode 0600");
+
+        // Hello returns identity, bus_instance, host_ver, stream_socket, and capabilities.
+        let (mut w, mut r) = connect_client(&sock_path);
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 1,
+                op: ControlOp::Hello {
+                    client: "wall".into(),
+                },
+            },
+        );
+        let resp = read_response(&mut r, "hello");
+        assert!(resp.ok, "{resp:?}");
+        assert_eq!(resp.id, 1);
+        assert_eq!(resp.bus_instance, node.host_ver.bus_instance());
+        assert_eq!(resp.host_ver, node.host_ver.host_ver());
+        let hello: ControlHelloData = serde_json::from_str(resp.data.unwrap().get()).unwrap();
+        assert_eq!(hello.local_host, "hub");
+        assert_eq!(hello.bus_instance, node.host_ver.bus_instance());
+        assert_eq!(hello.host_ver, node.host_ver.host_ver());
+        assert_eq!(
+            hello.stream_socket,
+            node.bus_dir.join("stream.sock").to_string_lossy()
+        );
+        assert_eq!(hello.capabilities, vec!["rpc", "events", "focus"]);
+        drop(w);
+        drop(r);
+
+        // Start a second ControlServer on the same sock + lock with a fresh
+        // HostVersionState: it waits on control.lock until srv1 stops.
+        let host_ver2 = Arc::new(HostVersionState::new());
+        let inst2 = host_ver2.bus_instance().to_string();
+        let mut cfg2 = node.control_cfg(DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES);
+        cfg2.host_ver = Arc::clone(&host_ver2);
+        let mut srv2 = ControlServer::start_with_lock(&sock_path, Some(&lock_path), cfg2).unwrap();
+        let st2 = srv2.status_handle();
+        assert!(
+            !st2.is_serving(),
+            "contended successor must wait for control.lock before serving"
+        );
+
+        srv1.stop();
+        assert!(
+            st2.wait_serving(true, TEST_TIMEOUT),
+            "successor never bound control.sock after predecessor released control.lock"
+        );
+
+        let (mut w2, mut r2) = connect_client(&sock_path);
+        send_req(
+            &mut w2,
+            &ControlRequest {
+                id: 2,
+                op: ControlOp::Hello {
+                    client: "wall".into(),
+                },
+            },
+        );
+        let resp2 = read_response(&mut r2, "hello after handoff");
+        assert!(resp2.ok);
+        assert_eq!(resp2.bus_instance, inst2);
+        drop(w2);
+        drop(r2);
+
+        srv2.stop();
+        assert!(!sock_path.exists(), "control.sock must be unlinked on stop");
+    }
+
+    #[test]
+    fn control_sock_rpc_local_remote_tasks_all_and_errors() {
+        let Some(busd) = installed_busd() else {
+            return;
+        };
+        let (hub, leaf) = start_two_node_pair(busd);
+        let sock_path = control_socket_path(&hub.bus_dir);
+        let lock_path = control_lock_path(&hub.bus_dir);
+        let mut srv = ControlServer::start_with_lock(
+            &sock_path,
+            Some(&lock_path),
+            hub.control_cfg(DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES),
+        )
+        .unwrap();
+
+        let (mut w, mut r) = connect_client(&sock_path);
+
+        // 1. Local OP_MANAGE (empty target & case-insensitive own host): in-process
+        //    dispatch as Caller::verified("hub"), envelope stamped.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 1,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: OP_MANAGE.into(),
+                    payload: Some(serde_json::json!({"only": ["agents"]})),
+                },
+            },
+        );
+        let resp = read_response(&mut r, "local manage");
+        assert!(resp.ok, "{resp:?}");
+        assert_eq!(resp.bus_instance, hub.host_ver.bus_instance());
+        assert_eq!(resp.host_ver, hub.host_ver.host_ver());
+        assert_eq!(
+            *hub.handler.last_caller.lock().unwrap(),
+            Some(Caller::verified("hub"))
+        );
+        let hv: agent_wire::HostView = serde_json::from_str(resp.data.unwrap().get()).unwrap();
+        assert_eq!(hv.host, "hub");
+        assert_eq!(hub.handler.manage_calls.load(Ordering::SeqCst), 1);
+
+        // Local OP_FLEET with uppercase own-host spelling.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 2,
+                op: ControlOp::Rpc {
+                    target: "HUB".into(),
+                    rpc: OP_FLEET.into(),
+                    payload: None,
+                },
+            },
+        );
+        let resp = read_response(&mut r, "local fleet");
+        assert!(resp.ok, "{resp:?}");
+        assert_eq!(resp.bus_instance, hub.host_ver.bus_instance());
+        let fh: FleetHost = serde_json::from_str(resp.data.unwrap().get()).unwrap();
+        assert_eq!(fh.host, "hub");
+
+        // 2. Remote peer RPC (`target: "laptop"`): clean_json strips control chars
+        //    including nested tool_input, and envelope omits bus_instance/host_ver.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 3,
+                op: ControlOp::Rpc {
+                    target: "laptop".into(),
+                    rpc: OP_STATUS.into(),
+                    payload: Some(serde_json::json!({"agent": "w"})),
+                },
+            },
+        );
+        let resp = read_response(&mut r, "remote status");
+        assert!(resp.ok, "{resp:?}");
+        assert!(
+            resp.bus_instance.is_empty() && resp.host_ver == 0,
+            "remote RPC envelope must omit local bus_instance/host_ver: {resp:?}"
+        );
+        let st_val: serde_json::Value = serde_json::from_str(resp.data.unwrap().get()).unwrap();
+        assert!(!st_val["status"].as_str().unwrap().contains('\x1b'));
+        let ti: serde_json::Value =
+            serde_json::from_str(st_val["tool_input"].as_str().unwrap()).unwrap();
+        assert!(!ti["cmd"].as_str().unwrap().contains('\x1b'));
+        assert!(!ti["cmd"].as_str().unwrap().contains('\x07'));
+
+        // 3. `target: "tasks"` — sole remote store (`laptop`), then multi-store by ID,
+        //    then sole local store (`hub`).
+        let mut leaf_tasks_tok = leaf
+            .nc
+            .declare_alive(&subject_serves("laptop", OP_TASKS))
+            .unwrap();
+        leaf.nc.flush().unwrap();
+        let mut serves_sub = hub
+            .nc
+            .follow_alive(&subject_serves("laptop", OP_TASKS))
+            .unwrap();
+        let (wait_ctx, _c) = Context::with_timeout(&Context::background(), TEST_TIMEOUT);
+        loop {
+            let m = serves_sub.next_msg_ctx(&wait_ctx).unwrap();
+            if !m.is_delete() {
+                break;
+            }
+        }
+        let _ = serves_sub.unsubscribe();
+
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 4,
+                op: ControlOp::Rpc {
+                    target: "tasks".into(),
+                    rpc: OP_TASKS.into(),
+                    payload: Some(serde_json::json!({"action": "info"})),
+                },
+            },
+        );
+        let resp = read_response(&mut r, "tasks sole remote");
+        assert!(resp.ok, "{resp:?}");
+        assert!(resp.bus_instance.is_empty() && resp.host_ver == 0);
+        let reply: TaskReply = serde_json::from_str(resp.data.unwrap().get()).unwrap();
+        assert!(
+            matches!(reply, TaskReply::Info(ref info) if info.store_host == "laptop"),
+            "{reply:?}"
+        );
+
+        // Add hub as second task store -> ID-based routing resolves laptop-t1 vs hub-t1.
+        let hub_tasks_tok = hub
+            .nc
+            .declare_alive(&subject_serves("hub", OP_TASKS))
+            .unwrap();
+        hub.nc.flush().unwrap();
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 5,
+                op: ControlOp::Rpc {
+                    target: "tasks".into(),
+                    rpc: OP_TASKS.into(),
+                    payload: Some(serde_json::json!({"action": "show", "id": "laptop-t1"})),
+                },
+            },
+        );
+        let resp = read_response(&mut r, "tasks multi-store remote id");
+        assert!(resp.ok, "{resp:?}");
+        assert!(resp.bus_instance.is_empty() && resp.host_ver == 0);
+        let reply: TaskReply = serde_json::from_str(resp.data.unwrap().get()).unwrap();
+        assert!(
+            matches!(reply, TaskReply::Where(ref w) if w.store_host == "laptop" && w.found),
+            "{reply:?}"
+        );
+
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 6,
+                op: ControlOp::Rpc {
+                    target: "tasks".into(),
+                    rpc: OP_TASKS.into(),
+                    payload: Some(serde_json::json!({"action": "show", "id": "hub-t1"})),
+                },
+            },
+        );
+        let resp = read_response(&mut r, "tasks multi-store local id");
+        assert!(resp.ok, "{resp:?}");
+        assert_eq!(resp.bus_instance, hub.host_ver.bus_instance());
+        let reply: TaskReply = serde_json::from_str(resp.data.unwrap().get()).unwrap();
+        assert!(
+            matches!(reply, TaskReply::Where(ref w) if w.store_host == "hub" && w.found),
+            "{reply:?}"
+        );
+
+        let _ = leaf_tasks_tok.undeclare();
+        drop(hub_tasks_tok);
+
+        // 4. `target: "all"` fans out in parallel across hub + laptop + offline peer,
+        //    preserving per-host errors and leaving envelope unstamped.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 7,
+                op: ControlOp::Rpc {
+                    target: "all".into(),
+                    rpc: OP_LIST.into(),
+                    payload: None,
+                },
+            },
+        );
+        let resp = read_response(&mut r, "target all list");
+        assert!(resp.ok, "{resp:?}");
+        assert!(
+            resp.bus_instance.is_empty() && resp.host_ver == 0,
+            "target:all envelope must be unstamped: {resp:?}"
+        );
+        let map: BTreeMap<String, ControlHostResult> =
+            serde_json::from_str(resp.data.unwrap().get()).unwrap();
+        assert!(map["hub"].ok, "{:?}", map["hub"]);
+        assert!(map["laptop"].ok, "{:?}", map["laptop"]);
+        assert!(
+            !map["laptop"]
+                .data
+                .as_deref()
+                .unwrap()
+                .get()
+                .contains('\x1b'),
+            "remote list in target:all must be sanitized"
+        );
+        assert!(
+            !map["offline"].ok && !map["offline"].error.is_empty(),
+            "offline peer must preserve per-host error: {:?}",
+            map["offline"]
+        );
+
+        // 5. Reject OP_STREAM, unknown ops, and malformed JSON (keeping connection alive).
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 8,
+                op: ControlOp::Rpc {
+                    target: "hub".into(),
+                    rpc: OP_STREAM.into(),
+                    payload: None,
+                },
+            },
+        );
+        let resp = read_response(&mut r, "reject stream");
+        assert!(!resp.ok && resp.error.contains("stream.sock"), "{resp:?}");
+
+        w.write_all(b"not valid json\n").unwrap();
+        let resp = read_response(&mut r, "malformed json");
+        assert!(
+            !resp.ok && resp.error.contains("invalid control.sock request"),
+            "{resp:?}"
+        );
+
+        // Connection stays usable after malformed JSON, then closes cleanly on oversized line.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 9,
+                op: ControlOp::Hello {
+                    client: String::new(),
+                },
+            },
+        );
+        assert!(read_response(&mut r, "hello after malformed").ok);
+
+        let huge = format!(
+            "{{\"id\":10,\"op\":\"hello\",\"client\":\"{}\"}}\n",
+            "a".repeat(MAX_CONTROL_REQ_LINE + 64)
+        );
+        w.write_all(huge.as_bytes()).unwrap();
+        let resp = read_response(&mut r, "oversized line");
+        assert!(!resp.ok && resp.error.contains("exceeds"), "{resp:?}");
+        let mut eof_line = String::new();
+        assert_eq!(
+            r.read_line(&mut eof_line).unwrap(),
+            0,
+            "expected EOF after oversized line"
+        );
+
+        drop(w);
+        drop(r);
+        srv.stop();
+    }
+
+    #[test]
+    fn control_sock_events_subscribe_post_bump_ordering_and_remote_events() {
+        let Some(busd) = installed_busd() else {
+            return;
+        };
+        let (hub, leaf) = start_two_node_pair(busd);
+        let sock_path = control_socket_path(&hub.bus_dir);
+        let lock_path = control_lock_path(&hub.bus_dir);
+        let mut srv = ControlServer::start_with_lock(
+            &sock_path,
+            Some(&lock_path),
+            hub.control_cfg(DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES),
+        )
+        .unwrap();
+
+        // Wait until remote hub sees laptop's put subscriptions across the link.
+        leaf.nc
+            .wait_matching(&subject_changed("laptop"), TEST_TIMEOUT)
+            .expect("hub subscribed to laptop events");
+
+        let (mut w, mut r) = connect_client(&sock_path);
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 1,
+                op: ControlOp::EventsSubscribe { hosts: Vec::new() },
+            },
+        );
+        let sub_resp = read_response(&mut r, "events_subscribe");
+        assert!(sub_resp.ok, "{sub_resp:?}");
+        let start_ver = sub_resp.host_ver;
+        let hub_inst = hub.host_ver.bus_instance().to_string();
+        assert_eq!(sub_resp.bus_instance, hub_inst);
+
+        // Expect connected(start) right after OK reply.
+        let conn_ev = wait_bus_event(
+            &mut r,
+            |e| matches!(e.event, KindedEvent::Connected { ref reason, .. } if reason == CONNECTED_START),
+            "connected(start)",
+        );
+        assert!(conn_ev.bus_instance.is_empty() && conn_ev.host_ver == 0);
+
+        // Publish rapid burst of all 7 own-host event kinds on hub.
+        let at = time_now();
+        publish_status(
+            &hub.nc,
+            &StatusEvent {
+                host: "hub".into(),
+                agent: "w1".into(),
+                status: "processing".into(),
+                at,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        publish_agent_change(
+            &hub.nc,
+            &AgentChangeEvent {
+                host: "hub".into(),
+                agent: "w1".into(),
+                change: AGENT_CHANGE_SPAWNED.into(),
+                at,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        publish_focus(
+            &hub.nc,
+            &FocusEvent {
+                host: "hub".into(),
+                agent: "w1".into(),
+                session: "agent-w1".into(),
+                at,
+                by: "person".into(),
+            },
+        )
+        .unwrap();
+        publish_client_focus(
+            &hub.nc,
+            &ClientFocus {
+                host: "hub".into(),
+                target_host: "hub".into(),
+                client: "wall".into(),
+                ns: "agents".into(),
+                terminal: "agent-w1".into(),
+                session: "agent-w1".into(),
+                agent: Some("w1".into()),
+                for_bot: None,
+                at,
+                cleared: false,
+            },
+        )
+        .unwrap();
+        publish_message_line(
+            &hub.nc,
+            &MessageLine {
+                r#type: LINE_MESSAGE.into(),
+                id: 1,
+                msg: "hub:1".into(),
+                origin: "hub".into(),
+                from: "person@hub".into(),
+                to: "w1@hub".into(),
+                at,
+                state: MESSAGE_TYPED.into(),
+                via: VIA_LOCAL.into(),
+                preview: "hello".into(),
+            },
+        )
+        .unwrap();
+        publish_session(
+            &hub.nc,
+            &SessionEvent {
+                host: "hub".into(),
+                harness: "claude".into(),
+                session_id: "s1".into(),
+                event: "Stop".into(),
+                status: "idle".into(),
+                agent: "w1".into(),
+                at,
+            },
+        )
+        .unwrap();
+        publish_changed(
+            &hub.nc,
+            &ChangedEvent {
+                host: "hub".into(),
+                what: CHANGED_FRICTION.into(),
+                id: "9".into(),
+                at,
+            },
+        )
+        .unwrap();
+        hub.nc.flush().unwrap();
+        assert_eq!(
+            hub.host_ver.wait_ver(start_ver + 7, TEST_TIMEOUT),
+            start_ver + 7
+        );
+
+        let mut own_events = Vec::new();
+        while own_events.len() < 7 {
+            let ev = wait_bus_event(
+                &mut r,
+                |e| {
+                    !matches!(
+                        e.event,
+                        KindedEvent::Alive { .. } | KindedEvent::Connected { .. }
+                    )
+                },
+                "own-host burst event",
+            );
+            own_events.push(ev);
+        }
+        let got_vers: Vec<u64> = own_events.iter().map(|e| e.host_ver).collect();
+        let want_vers: Vec<u64> = ((start_ver + 1)..=(start_ver + 7)).collect();
+        assert_eq!(
+            got_vers, want_vers,
+            "strict monotonic post-bump host_ver required"
+        );
+        assert!(
+            own_events.iter().all(|e| e.bus_instance == hub_inst),
+            "every own-host event must stamp bus_instance"
+        );
+        assert!(matches!(own_events[0].event, KindedEvent::Status(_)));
+        assert!(matches!(own_events[1].event, KindedEvent::Agent(_)));
+        assert!(matches!(own_events[2].event, KindedEvent::Focus(_)));
+        assert!(matches!(own_events[3].event, KindedEvent::ClientFocus(_)));
+        assert!(matches!(own_events[4].event, KindedEvent::Message(_)));
+        assert!(matches!(own_events[5].event, KindedEvent::Session(_)));
+        assert!(matches!(own_events[6].event, KindedEvent::Changed(_)));
+
+        // Publish remote focus + status + client_focus on laptop -> arrive with
+        // unstamped bus_instance/host_ver, and NO duplicate own-host events intervened.
+        publish_focus(
+            &leaf.nc,
+            &FocusEvent {
+                host: "laptop".into(),
+                agent: "dev".into(),
+                session: "agent-dev".into(),
+                at,
+                by: "person".into(),
+            },
+        )
+        .unwrap();
+        publish_client_focus(
+            &leaf.nc,
+            &ClientFocus {
+                host: "laptop".into(),
+                target_host: "hub".into(),
+                client: "wall-mac".into(),
+                ns: "agents".into(),
+                terminal: "agent-w1".into(),
+                session: "agent-w1".into(),
+                agent: Some("w1".into()),
+                for_bot: None,
+                at,
+                cleared: false,
+            },
+        )
+        .unwrap();
+        leaf.nc.flush().unwrap();
+
+        let rem_focus = wait_bus_event(
+            &mut r,
+            |e| matches!(e.event, KindedEvent::Focus(ref f) if f.host == "laptop"),
+            "remote focus",
+        );
+        assert!(rem_focus.bus_instance.is_empty() && rem_focus.host_ver == 0);
+        let rem_cf = wait_bus_event(
+            &mut r,
+            |e| matches!(e.event, KindedEvent::ClientFocus(ref c) if c.host == "laptop"),
+            "remote client_focus",
+        );
+        assert!(rem_cf.bus_instance.is_empty() && rem_cf.host_ver == 0);
+
+        // Host filter test: subscribe only to `laptop`; own-host hub events are filtered out.
+        let (mut w2, mut r2) = connect_client(&sock_path);
+        send_req(
+            &mut w2,
+            &ControlRequest {
+                id: 1,
+                op: ControlOp::EventsSubscribe {
+                    hosts: vec!["laptop".into()],
+                },
+            },
+        );
+        assert!(read_response(&mut r2, "filtered subscribe").ok);
+        publish_changed(
+            &hub.nc,
+            &ChangedEvent {
+                host: "hub".into(),
+                what: CHANGED_FRICTION.into(),
+                id: "ignored".into(),
+                at,
+            },
+        )
+        .unwrap();
+        hub.nc.flush().unwrap();
+        publish_changed(
+            &leaf.nc,
+            &ChangedEvent {
+                host: "laptop".into(),
+                what: CHANGED_FRICTION.into(),
+                id: "wanted".into(),
+                at,
+            },
+        )
+        .unwrap();
+        leaf.nc.flush().unwrap();
+        let got_filtered = wait_bus_event(
+            &mut r2,
+            |e| matches!(e.event, KindedEvent::Changed(_)),
+            "filtered remote changed",
+        );
+        assert!(
+            matches!(got_filtered.event, KindedEvent::Changed(ref c) if c.host == "laptop" && c.id == "wanted"),
+            "own-host event leaked through laptop-only filter: {got_filtered:?}"
+        );
+
+        drop(w);
+        drop(r);
+        drop(w2);
+        drop(r2);
+        srv.stop();
+    }
+
+    #[test]
+    fn control_sock_slow_subscriber_closing_notice_and_never_reading_client() {
+        let Some(busd) = installed_busd() else {
+            return;
+        };
+        let node = ControlTestNode::start_single("hub", busd);
+        let sock_path = control_socket_path(&node.bus_dir);
+        let lock_path = control_lock_path(&node.bus_dir);
+        let small_limit = 512usize;
+        let mut srv = ControlServer::start_with_lock(
+            &sock_path,
+            Some(&lock_path),
+            node.control_cfg(small_limit),
+        )
+        .unwrap();
+        let status = srv.status_handle();
+
+        // Subtest A: burst overflows `small_limit` while client is paused ->
+        // server immediately drops connection without blocking on client reads
+        // (verified via `wait_active_conns(0)` WHILE client fd stays open!), and
+        // when client drains the socket it observes `ControlClosingEvent` + EOF.
+        let (mut w, mut r) = connect_client(&sock_path);
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 1,
+                op: ControlOp::EventsSubscribe { hosts: Vec::new() },
+            },
+        );
+        assert!(read_response(&mut r, "slow subscribe").ok);
+        let _ = wait_bus_event(
+            &mut r,
+            |e| matches!(e.event, KindedEvent::Connected { ref reason, .. } if reason == CONNECTED_START),
+            "connected(start)",
+        );
+
+        let base_ver = node.host_ver.host_ver();
+        let at = time_now();
+        // Publish a ~1.5 MiB burst while keeping the client completely silent
+        // (far exceeding both the kernel Unix socket buffer and `small_limit`)
+        // so the server drops the connection without waiting for client reads.
+        let burst = 384u64;
+        for i in 0..burst {
+            publish_changed(
+                &node.nc,
+                &ChangedEvent {
+                    host: "hub".into(),
+                    what: CHANGED_FRICTION.into(),
+                    id: format!("saturate-{i}-{}", "y".repeat(4000)),
+                    at,
+                },
+            )
+            .unwrap();
+        }
+        node.nc.flush().unwrap();
+        assert_eq!(
+            status.wait_active_conns(0, TEST_TIMEOUT),
+            0,
+            "never-reading client must be dropped without holding the server thread"
+        );
+        // Wait for the funnel to finish draining Subtest A's burst before
+        // Subtest B subscribes so leftover burst events don't race Subtest B.
+        assert_eq!(
+            node.host_ver.wait_ver(base_ver + burst, TEST_TIMEOUT),
+            base_ver + burst
+        );
+        // Drain client socket until EOF; complete lines must parse cleanly as JSON
+        // (the final chunk before EOF may be truncated if SO_SNDBUF filled mid-line).
+        loop {
+            let mut line = String::new();
+            let n = r.read_line(&mut line).unwrap();
+            if n == 0 {
+                break;
+            }
+            if line.ends_with('\n') {
+                let _: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            }
+        }
+        drop(w);
+        drop(r);
+
+        // Subtest B: deterministic `ControlClosingEvent` delivery when a single
+        // event line alone exceeds `small_limit` (so SO_SNDBUF is empty and the
+        // non-blocking closing frame is guaranteed to land before EOF).
+        let (mut w2, mut r2) = connect_client(&sock_path);
+        send_req(
+            &mut w2,
+            &ControlRequest {
+                id: 2,
+                op: ControlOp::EventsSubscribe { hosts: Vec::new() },
+            },
+        );
+        assert!(read_response(&mut r2, "subtest b subscribe").ok);
+        let _ = wait_bus_event(
+            &mut r2,
+            |e| matches!(e.event, KindedEvent::Connected { ref reason, .. } if reason == CONNECTED_START),
+            "connected(start) b",
+        );
+        publish_changed(
+            &node.nc,
+            &ChangedEvent {
+                host: "hub".into(),
+                what: CHANGED_FRICTION.into(),
+                id: "z".repeat(small_limit + 128),
+                at,
+            },
+        )
+        .unwrap();
+        node.nc.flush().unwrap();
+        assert_eq!(
+            status.wait_active_conns(0, TEST_TIMEOUT),
+            0,
+            "server must drop overflowing subscriber without waiting for client reads"
+        );
+        let closing_v = loop {
+            let v = read_json(&mut r2, "closing event");
+            if v.get("ev").and_then(|x| x.as_str()) == Some(CONTROL_EV_CLOSING) {
+                break serde_json::from_value::<ControlClosingEvent>(v).unwrap();
+            }
+        };
+        assert_eq!(closing_v.ev, CONTROL_EV_CLOSING);
+        assert_eq!(closing_v.reason, CONTROL_CLOSE_SLOW_SUBSCRIBER);
+        assert_eq!(closing_v.limit_bytes, small_limit as u64);
+        assert!(closing_v.message.contains("512"), "{closing_v:?}");
+        let mut eof = String::new();
+        assert_eq!(
+            r2.read_line(&mut eof).unwrap(),
+            0,
+            "EOF must follow closing notice"
+        );
+
+        drop(w2);
+        drop(r2);
+        srv.stop();
+    }
+
+    #[test]
+    fn control_sock_focus_set_clear_eof_autoclear_and_reclaim_safety() {
+        let Some(busd) = installed_busd() else {
+            return;
+        };
+        let node = ControlTestNode::start_single("hub", busd);
+        let sock_path = control_socket_path(&node.bus_dir);
+        let lock_path = control_lock_path(&node.bus_dir);
+        let mut srv = ControlServer::start_with_lock(
+            &sock_path,
+            Some(&lock_path),
+            node.control_cfg(DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES),
+        )
+        .unwrap();
+
+        // Observer subscribes to events so we deterministically see ClientFocus events.
+        let (mut obs_w, mut obs_r) = connect_client(&sock_path);
+        send_req(
+            &mut obs_w,
+            &ControlRequest {
+                id: 1,
+                op: ControlOp::EventsSubscribe { hosts: Vec::new() },
+            },
+        );
+        assert!(read_response(&mut obs_r, "obs subscribe").ok);
+
+        // 1. Client A sets focus -> stored + ClientFocus event emitted.
+        let (mut a_w, mut a_r) = connect_client(&sock_path);
+        send_req(
+            &mut a_w,
+            &ControlRequest {
+                id: 10,
+                op: ControlOp::FocusSet {
+                    client: "wall-1".into(),
+                    target_host: String::new(),
+                    ns: "agents".into(),
+                    terminal: "agent-worker".into(),
+                    session: String::new(),
+                    agent: Some("worker".into()),
+                    for_bot: None,
+                },
+            },
+        );
+        let resp = read_response(&mut a_r, "focus_set A");
+        assert!(resp.ok, "{resp:?}");
+        assert_eq!(resp.bus_instance, node.host_ver.bus_instance());
+        let stored = agent_fleet::client_focus::get(&node.store, "hub", "wall-1").unwrap();
+        assert!(!stored.cleared && stored.agent.as_deref() == Some("worker"));
+        let ev = wait_bus_event(
+            &mut obs_r,
+            |e| matches!(e.event, KindedEvent::ClientFocus(ref c) if c.client == "wall-1" && !c.cleared),
+            "focus_set event",
+        );
+        assert_eq!(ev.bus_instance, node.host_ver.bus_instance());
+        assert!(ev.host_ver > 1);
+
+        // 2. Client A drops socket -> immediately auto-cleared in store + cleared event emitted.
+        drop(a_w);
+        drop(a_r);
+        let clear_ev = wait_bus_event(
+            &mut obs_r,
+            |e| matches!(e.event, KindedEvent::ClientFocus(ref c) if c.client == "wall-1" && c.cleared),
+            "eof auto-clear event",
+        );
+        assert_eq!(clear_ev.bus_instance, node.host_ver.bus_instance());
+        let stored_after = agent_fleet::client_focus::get(&node.store, "hub", "wall-1").unwrap();
+        assert!(stored_after.cleared, "focus must be cleared on EOF");
+
+        // 3. Reclaim safety: A2 sets wall-1, B reclaims wall-1, A2 drops -> B's focus stays intact.
+        let (mut a2_w, mut a2_r) = connect_client(&sock_path);
+        send_req(
+            &mut a2_w,
+            &ControlRequest {
+                id: 20,
+                op: ControlOp::FocusSet {
+                    client: "wall-1".into(),
+                    target_host: "hub".into(),
+                    ns: "agents".into(),
+                    terminal: "term-a".into(),
+                    session: "term-a".into(),
+                    agent: None,
+                    for_bot: None,
+                },
+            },
+        );
+        assert!(read_response(&mut a2_r, "focus_set A2").ok);
+        let _ = wait_bus_event(
+            &mut obs_r,
+            |e| matches!(e.event, KindedEvent::ClientFocus(ref c) if c.terminal == "term-a"),
+            "A2 focus event",
+        );
+
+        let (mut b_w, mut b_r) = connect_client(&sock_path);
+        send_req(
+            &mut b_w,
+            &ControlRequest {
+                id: 21,
+                op: ControlOp::FocusSet {
+                    client: "wall-1".into(),
+                    target_host: "hub".into(),
+                    ns: "agents".into(),
+                    terminal: "term-b".into(),
+                    session: "term-b".into(),
+                    agent: None,
+                    for_bot: None,
+                },
+            },
+        );
+        assert!(read_response(&mut b_r, "focus_set B").ok);
+        let _ = wait_bus_event(
+            &mut obs_r,
+            |e| matches!(e.event, KindedEvent::ClientFocus(ref c) if c.terminal == "term-b"),
+            "B reclaim focus event",
+        );
+
+        // Drop A2 and wait until active_conns drops from 3 (obs+A2+B) to 2 (obs+B).
+        let status = srv.status_handle();
+        drop(a2_w);
+        drop(a2_r);
+        assert_eq!(status.wait_active_conns(2, TEST_TIMEOUT), 2);
+
+        // Publish a sentinel changed event to flush the FIFO funnel past A2's teardown;
+        // assert no cleared ClientFocus for wall-1 arrived before the sentinel!
+        publish_changed(
+            &node.nc,
+            &ChangedEvent {
+                host: "hub".into(),
+                what: CHANGED_FRICTION.into(),
+                id: "reclaim-barrier".into(),
+                at: time_now(),
+            },
+        )
+        .unwrap();
+        node.nc.flush().unwrap();
+        loop {
+            let v = read_json(&mut obs_r, "reclaim barrier check");
+            if v.get("ev").and_then(|x| x.as_str()) == Some(CONTROL_EV_BUS) {
+                let ev: ControlEvent = serde_json::from_value(v).unwrap();
+                if let KindedEvent::ClientFocus(ref cf) = ev.event {
+                    assert!(
+                        !(cf.client == "wall-1" && cf.cleared),
+                        "closing A2 clobbered B's reclaimed focus: {cf:?}"
+                    );
+                }
+                if matches!(ev.event, KindedEvent::Changed(ref c) if c.id == "reclaim-barrier") {
+                    break;
+                }
+            }
+        }
+        let still_b = agent_fleet::client_focus::get(&node.store, "hub", "wall-1").unwrap();
+        assert!(
+            !still_b.cleared && still_b.terminal == "term-b",
+            "{still_b:?}"
+        );
+
+        // Now B closes -> wall-1 clears immediately.
+        drop(b_w);
+        drop(b_r);
+        let _ = wait_bus_event(
+            &mut obs_r,
+            |e| matches!(e.event, KindedEvent::ClientFocus(ref c) if c.client == "wall-1" && c.cleared),
+            "B close clears wall-1",
+        );
+        assert!(
+            agent_fleet::client_focus::get(&node.store, "hub", "wall-1")
+                .unwrap()
+                .cleared
+        );
+
+        // 4. Explicit FocusClear removes ownership so subsequent EOF does not emit a second clear.
+        let (mut c_w, mut c_r) = connect_client(&sock_path);
+        send_req(
+            &mut c_w,
+            &ControlRequest {
+                id: 30,
+                op: ControlOp::FocusSet {
+                    client: "wall-2".into(),
+                    target_host: "hub".into(),
+                    ns: "agents".into(),
+                    terminal: "term-c".into(),
+                    session: "term-c".into(),
+                    agent: None,
+                    for_bot: None,
+                },
+            },
+        );
+        assert!(read_response(&mut c_r, "focus_set C").ok);
+        send_req(
+            &mut c_w,
+            &ControlRequest {
+                id: 31,
+                op: ControlOp::FocusClear {
+                    client: "wall-2".into(),
+                },
+            },
+        );
+        assert!(read_response(&mut c_r, "focus_clear C").ok);
+        let _ = wait_bus_event(
+            &mut obs_r,
+            |e| matches!(e.event, KindedEvent::ClientFocus(ref c) if c.client == "wall-2" && c.cleared),
+            "explicit clear event",
+        );
+        drop(c_w);
+        drop(c_r);
+        assert_eq!(status.wait_active_conns(1, TEST_TIMEOUT), 1);
+        publish_changed(
+            &node.nc,
+            &ChangedEvent {
+                host: "hub".into(),
+                what: CHANGED_FRICTION.into(),
+                id: "post-explicit-clear".into(),
+                at: time_now(),
+            },
+        )
+        .unwrap();
+        node.nc.flush().unwrap();
+        loop {
+            let v = read_json(&mut obs_r, "post explicit clear barrier");
+            if v.get("ev").and_then(|x| x.as_str()) == Some(CONTROL_EV_BUS) {
+                let ev: ControlEvent = serde_json::from_value(v).unwrap();
+                if let KindedEvent::ClientFocus(ref cf) = ev.event {
+                    assert!(
+                        cf.client != "wall-2",
+                        "redundant clear emitted on EOF after explicit FocusClear: {cf:?}"
+                    );
+                }
+                if matches!(ev.event, KindedEvent::Changed(ref c) if c.id == "post-explicit-clear")
+                {
+                    break;
+                }
+            }
+        }
+
+        drop(obs_w);
+        drop(obs_r);
+        srv.stop();
+    }
+}

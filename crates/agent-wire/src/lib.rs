@@ -13,7 +13,8 @@ pub mod time;
 pub mod validate;
 
 pub use control::{
-    CONTROL_EV_BUS, ControlEvent, ControlHelloData, ControlOp, ControlRequest, ControlResponse,
+    CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_EV_BUS, CONTROL_EV_CLOSING, ControlClosingEvent,
+    ControlEvent, ControlHelloData, ControlHostResult, ControlOp, ControlRequest, ControlResponse,
 };
 pub use events::{
     AGENT_CHANGE_REASON_CLEANUP, AGENT_CHANGE_REASON_FAILED_SPAWN, AGENT_CHANGE_REASON_REPLACED,
@@ -453,6 +454,50 @@ mod tests {
         assert!(wait_json.contains(r#""for":"bus""#), "{wait_json}");
         let wait_back: ControlEvent = serde_json::from_str(&wait_json).unwrap();
         assert_eq!(wait_back, wait_ev);
+
+        let closing = ControlClosingEvent {
+            ev: CONTROL_EV_CLOSING.into(),
+            reason: CONTROL_CLOSE_SLOW_SUBSCRIBER.into(),
+            limit_bytes: 262_144,
+            message: "outbound event queue exceeded 262144 bytes".into(),
+        };
+        let closing_json = serde_json::to_string(&closing).unwrap();
+        assert!(closing_json.contains(r#""ev":"closing""#), "{closing_json}");
+        assert!(
+            closing_json.contains(r#""reason":"slow_subscriber""#),
+            "{closing_json}"
+        );
+        let closing_back: ControlClosingEvent = serde_json::from_str(&closing_json).unwrap();
+        assert_eq!(closing_back, closing);
+
+        let mut all_map = BTreeMap::new();
+        all_map.insert(
+            "workstation".to_string(),
+            ControlHostResult {
+                ok: true,
+                error: String::new(),
+                data: Some(serde_json::value::to_raw_value(&serde_json::json!({"ok": 1})).unwrap()),
+            },
+        );
+        all_map.insert(
+            "laptop-2".to_string(),
+            ControlHostResult {
+                ok: false,
+                error: "unreachable".into(),
+                data: None,
+            },
+        );
+        let all_json = serde_json::to_string(&all_map).unwrap();
+        let all_back: BTreeMap<String, ControlHostResult> =
+            serde_json::from_str(&all_json).unwrap();
+        assert!(all_back["workstation"].ok);
+        assert_eq!(
+            all_back["workstation"].data.as_deref().unwrap().get(),
+            r#"{"ok":1}"#
+        );
+        assert!(!all_back["laptop-2"].ok);
+        assert_eq!(all_back["laptop-2"].error, "unreachable");
+        assert!(all_back["laptop-2"].data.is_none());
     }
 
     #[test]

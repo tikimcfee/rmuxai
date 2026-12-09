@@ -336,14 +336,22 @@ socket at `<data dir>/bus/stream.sock` (in the same 0700 directory as
 checked up front). Viewers dial `stream.sock` directly and speak `g3d-termd`'s
 native protocol end-to-end without bus-side terminal parsing.
 
-`agent bus status` shows `stream: serving (<path>; ...)` or `stream: stopped
-(<path>)` (whenever the bus is set up, including while stopped), and `agent bus
-status --json` includes `"stream_socket"`, `"stream"`, and (while running)
-`"stream_counts"`. Remote `termd/<ns>` access requires `stream` in
-`--remote-ops`; non-agent namespaces (`rs-wall`, `default`, etc.) are served by
-default and can be toggled per host with `agent bus start|restart
---non-agent-namespaces on|off` (`agents` is always served). Each stream open
-and close is recorded in the target host's command log (`agent history`).
+`agent bus status` shows `stream: serving (<path>; ...)` / `stream: stopped
+(<path>)` and `control: serving (<path>)` / `control: stopped (<path>)`
+(whenever the bus is set up, including while stopped), and `agent bus status
+--json` includes `"stream_socket"`, `"stream"`, `"stream_counts"` (while
+running), `"control_socket"`, and `"control"`. Remote `termd/<ns>` access
+requires `stream` in `--remote-ops`; non-agent namespaces (`rs-wall`,
+`default`, etc.) are served by default and can be toggled per host with `agent
+bus start|restart --non-agent-namespaces on|off` (`agents` is always served).
+Each stream open and close is recorded in the target host's command log (`agent
+history`).
+
+`<data dir>/bus/control.sock` (mode `0600`, peer-uid checked, guarded by
+`control.lock`) serves local multiplexed NDJSON fleet control (`hello`, in-process
+local and cross-host `rpc` as verified local host `Caller::verified(own_host)`,
+post-bump `events_subscribe`, and `focus_set`/`focus_clear` with auto-clear on
+EOF).
 
 ### 5. Answer permission prompts
 
@@ -1025,7 +1033,7 @@ Everything lives in `.rmuxai/` next to the binary (`agent-busd` sits next to
 ├── agents/<name>/    # launch.sh, instructions.md (the briefing), deliver.log
 │                     #   and deliver.lock (the held-message deliverer)
 ├── bus/              # this host's keys and certificate, peers/, bus.log, bus.sock,
-│                     #   stream.sock & stream.lock (served by agent bus run), ssh.json, settings.json
+│                     #   stream.sock & stream.lock, control.sock & control.lock (served by agent bus run), ssh.json, settings.json
 └── watch.lock        # held by each running watcher
 ```
 

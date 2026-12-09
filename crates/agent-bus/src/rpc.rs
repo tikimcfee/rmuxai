@@ -913,6 +913,10 @@ fn manage_fresh_request(raw: &[u8]) -> (bool, Option<Vec<u8>>) {
 /// for their handlers to return. It does not close the bus session.
 pub struct RpcServer {
     conn: Conn,
+    host: String,
+    handler: Arc<dyn Handler>,
+    ctx: Context,
+    allowed_ops: Vec<&'static str>,
     subs: Mutex<Vec<CallbackSubscription>>,
     state: Arc<(Mutex<ServerState>, Condvar)>,
     cache: Arc<Mutex<ReplyCache>>,
@@ -921,6 +925,121 @@ pub struct RpcServer {
 }
 
 impl RpcServer {
+    /// Dispatches an RPC request directly in-process against this server's
+    /// [`Handler`] with zero `bus.sock` reconnects, reusing the `OP_MANAGE`
+    /// reply cache, in-flight budget, panic guard, and `vouch` rules as
+    /// `Caller::verified(&self.host)` (for UID-verified local `control.sock`
+    /// peers).
+    pub fn dispatch_local(
+        &self,
+        ctx: &Context,
+        op: &str,
+        data: &[u8],
+    ) -> Result<Option<Box<RawValue>>, String> {
+        if op == OP_STREAM {
+            return Err("op \"stream\" uses stream.sock, not control.sock RPC".to_string());
+        }
+        let Some((static_op, runner)) = find_op(op) else {
+            return Err(format!("unknown RPC op {}", quote(op)));
+        };
+        if !self.allowed_ops.contains(&static_op) {
+            return Err(format!(
+                "host {} does not serve {}",
+                quote(&self.host),
+                quote(op)
+            ));
+        }
+
+        let cached = static_op == OP_MANAGE;
+        let reads = CACHE_KEEPING_OPS.contains(&static_op);
+        let (bypass_cache, canonical_key) = if cached {
+            manage_fresh_request(data)
+        } else {
+            (false, None)
+        };
+        if cached
+            && !bypass_cache
+            && let Some(hit) = self
+                .cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(data)
+        {
+            return Ok(hit);
+        }
+
+        {
+            let (lock, _) = &*self.state;
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if st.stopped {
+                return Err("bus RPC server is stopping".to_string());
+            }
+            let (count, max) = st.budget(static_op);
+            if *count >= max {
+                let what = match static_op {
+                    OP_INDEX => "index ",
+                    _ => "",
+                };
+                return Err(format!("busy: {max} {what}requests already in flight"));
+            }
+            *count += 1;
+            st.active_workers += 1;
+        }
+
+        struct WorkerGuard<'a> {
+            state: &'a (Mutex<ServerState>, Condvar),
+            op: &'static str,
+        }
+        impl Drop for WorkerGuard<'_> {
+            fn drop(&mut self) {
+                let (lock, cvar) = self.state;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *st.budget(self.op).0 -= 1;
+                st.active_workers -= 1;
+                if st.active_workers == 0 {
+                    cvar.notify_all();
+                }
+            }
+        }
+        let _guard = WorkerGuard {
+            state: &self.state,
+            op: static_op,
+        };
+
+        let (call_ctx, call_cancel) = Context::with_cancel(ctx);
+        let cancel_on_stop = call_cancel.clone();
+        let _on_srv_stop = self.ctx.on_done(move || cancel_on_stop.cancel());
+        let call_ctx = call_ctx.with_caller(Caller::verified(self.host.clone()));
+
+        let generation = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation;
+        let resp = serve_one(&call_ctx, &*self.handler, static_op, runner, data);
+        call_cancel.cancel();
+
+        if !reads {
+            self.cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .invalidate();
+        } else if cached && resp.error.is_empty() {
+            let key = canonical_key.as_deref().unwrap_or(data);
+            self.cache.lock().unwrap_or_else(|e| e.into_inner()).put(
+                key,
+                generation,
+                resp.data.clone(),
+            );
+        }
+
+        if resp.error.is_empty() {
+            Ok(resp.data)
+        } else {
+            Err(resp.error)
+        }
+    }
+
     /// Invalidates all cached `OP_MANAGE` replies immediately.
     ///
     /// Note: `ReplyCache.generation` is strictly internal to the reply cache
@@ -1012,6 +1131,7 @@ pub fn serve_rpc<S: AsRef<str>>(
     ));
     let cache = Arc::new(Mutex::new(ReplyCache::default()));
 
+    let allowed_op_names: Vec<&'static str> = ops.iter().map(|&(op, _)| op).collect();
     let mut subs: Vec<CallbackSubscription> = Vec::with_capacity(ops.len());
     for (op, runner) in ops {
         let state_cl = Arc::clone(&state);
@@ -1134,6 +1254,10 @@ pub fn serve_rpc<S: AsRef<str>>(
 
     Ok(RpcServer {
         conn: nc.clone(),
+        host: host.to_string(),
+        handler,
+        ctx,
+        allowed_ops: allowed_op_names,
         subs: Mutex::new(subs),
         state,
         cache,

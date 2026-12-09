@@ -2201,16 +2201,17 @@ subscription fails unexpectedly while running, it logs an error to stderr and
 surfaces `stopped: <reason>` in `BusInfo::version_funnel_status` (`agent bus
 status`, both text and `--json` `version_funnel`).
 
-Only snapshot replies (`OP_FLEET` `FleetHost`, `OP_MANAGE` `HostView`) and
-`BusInfo` (`rmux/<host>/local/bus`, printed by `agent bus status --json`) carry
-`(bus_instance, host_ver)`; bus events on `rmux/<host>/...` are not
+Only snapshot replies (`OP_FLEET` `FleetHost`, `OP_MANAGE` `HostView`),
+`BusInfo` (`rmux/<host>/local/bus`, printed by `agent bus status --json`), and
+local `control.sock` responses and own-host event frames carry
+`(bus_instance, host_ver)`; raw Zenoh bus events on `rmux/<host>/...` are not
 version-stamped. Snapshot handlers capture `(bus_instance, host_ver)`
 **before** reading SQLite, so the stamp is a **lower bound** on the state in
 the snapshot: two snapshots stamped with equal `(bus_instance, host_ver)` may
 differ in content if a concurrent write committed in SQLite before its bus
-event reached the funnel, until the next bump arrives. Any local pushed event
-stream (such as `control.sock`) must therefore emit from the funnel **after**
-the bump as the sole refetch trigger.
+event reached the funnel, until the next bump arrives. `control.sock` emits
+own-host events exclusively from `HostVersionFunnel::fanout()` **after** the
+bump and cache invalidation as the sole refetch trigger.
 
 Pure read-only queries and read-path usage cache fills (`set_session_usage`)
 publish no bus event and never bump `host_ver`. Read commands that lazily
@@ -2697,6 +2698,29 @@ whichever matches ignoring case; `name@host`, `list --host`, `spawn
 peer, so it knows every spelling; a leaf trusts only the hub, and reaches
 other leaves by the exact name it is given. A request no bus answers fails
 with `agent_bus::NoRespondersError`, to which the CLI adds the hosts it knows.
+
+### Local fleet control socket (`control.sock`)
+
+`crates/agent/src/cli/bus_control.rs` serves a multiplexed NDJSON Unix socket at
+`<data dir>/bus/control.sock` inside `agent bus run` (alongside `bus.sock` and
+`stream.sock`, sharing `cli/bus_sock.rs` with `bus_stream.rs` for `0700`/`0600`
+socket binding, `SO_PEERCRED`/`getpeereid` UID verification, advisory flock
+handoff on `<bus_dir>/control.lock`, `SocketFile` `(dev, ino)` unlink, and the
+`poll(2)` + `/dev/null` `EMFILE` reserve-FD accept loop). `serve_bus` validates
+`control.sock`'s path length up front alongside `bus.sock` and `stream.sock`,
+stops `control.sock` alongside `stream.sock` before tearing down `nc`, `rpc`,
+and `version_funnel`, and reports `control: serving (<path>)` / `control: stopped
+(<path>)` in `agent bus status` (and `control_socket` / `control` in `--json`).
+
+- **Wire contract (`crates/agent-wire/src/control.rs`):**
+  - `hello` → `ControlHelloData { local_host, bus_instance, host_ver, stream_socket, capabilities }`, with envelope `(bus_instance, host_ver)` stamped.
+  - `rpc { target, rpc, payload }` → rejects `OP_STREAM` (which uses `stream.sock`).
+    - Local (`target == ""` or `canonical_host == own_host`) dispatches in-process via `RpcServer::dispatch_local` reusing `ReplyCache`, `ServerState::budget`, `serve_one`, and `vouch` as `Caller::verified(own_host)` because `control.sock` peers are UID-verified local clients (zero `bus.sock` reconnects), and stamps envelope `(bus_instance, host_ver)`.
+    - Remote (`target == "<peer>"`) routes through `serve_bus`'s live `nc` via `RpcClient::call_raw` (honoring op-specific timeouts and sanitizing JSON strings/keys + nested `tool_input` via `clean_json`), leaving envelope `bus_instance`/`host_ver` unstamped (each host body carries its own stamp where the op has one).
+    - `target == "tasks"` resolves the active store via `task_store_hosts` (and `resolve_task_store_for_id` when multiple stores exist and the payload carries an ID), dispatching locally or remotely as resolved.
+    - `target == "all"` fans out in parallel across `own_host` (in-process) and the deduplicated union of trusted and currently alive peers, returning a host-keyed `ControlHostResult` map preserving per-host errors with an unstamped envelope.
+  - `events_subscribe { hosts }` → registers on `HostVersionFunnel::fanout()` (for own-host events, strictly after `host_ver` advances and `on_bump` invalidates the manage cache) and on one shared remote-event + liveliness subscription on `nc` that excludes own-host `Put` subjects. Own-host `ControlEvent` frames carry post-bump `(bus_instance, host_ver)`; remote and liveliness frames omit them. Each connection enforces a bounded outbound queue: on overflow (including a client that stops reading), it unsubscribes immediately, attempts a single non-blocking write of `ControlClosingEvent { ev: "closing", reason: "slow_subscriber", limit_bytes, message }`, and closes the socket so a stalled client never holds a server thread or buffers without limit.
+  - `focus_set` / `focus_clear` → writes `host_state["focus/<client>"]`, publishes `rmux/<host>/focus/<client>`, and tracks `client -> owner_conn_id` under a single mutex so EOF/disconnect immediately auto-clears only clients still owned by the closing connection without clobbering a newer connection's reclaim.
 
 ### Generic bus byte stream (`stream.sock`)
 

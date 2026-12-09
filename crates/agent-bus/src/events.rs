@@ -468,6 +468,65 @@ impl AllKinds {
     }
 }
 
+/// Decodes any of the eight bus event subjects into a validated, sanitized
+/// [`agent_wire::KindedEvent`]:
+///
+/// - `rmux/<host>/alive` -> [`agent_wire::KindedEvent::Alive`]
+/// - `rmux/<host>/agent/<name>/status` -> [`agent_wire::KindedEvent::Status`]
+/// - `rmux/<host>/agent/<name>/lifecycle` -> [`agent_wire::KindedEvent::Agent`]
+/// - `rmux/<host>/session` -> [`agent_wire::KindedEvent::Session`]
+/// - `rmux/<host>/changed` -> [`agent_wire::KindedEvent::Changed`]
+/// - `rmux/<host>/message` -> [`agent_wire::KindedEvent::Message`]
+/// - `rmux/<host>/focus` -> [`agent_wire::KindedEvent::Focus`]
+/// - `rmux/<host>/focus/<client>` -> [`agent_wire::KindedEvent::ClientFocus`]
+///
+/// Returns `None` for any subject outside those eight event shapes.
+pub fn decode_kinded_event(msg: &Msg) -> Option<anyhow::Result<agent_wire::KindedEvent>> {
+    let parts: Vec<&str> = msg.subject.split('/').collect();
+    if parts.first().copied() != Some(crate::contract::SUBJECT_ROOT) {
+        return None;
+    }
+    match parts.as_slice() {
+        [_, host, "alive"] if is_valid_name(host) => Some(Ok(agent_wire::KindedEvent::Alive {
+            host: (*host).to_string(),
+            up: !msg.is_delete(),
+            at: crate::gotime::now(),
+        })),
+        [_, _, "agent", _, "status"] => {
+            Some(decode_status_event(msg).map(agent_wire::KindedEvent::Status))
+        }
+        [_, _, "agent", _, "lifecycle"] => {
+            Some(decode_agent_change(msg).map(agent_wire::KindedEvent::Agent))
+        }
+        [_, _, "session"] => Some(decode_session_event(msg).map(agent_wire::KindedEvent::Session)),
+        [_, _, "changed"] => Some(decode_changed_event(msg).map(agent_wire::KindedEvent::Changed)),
+        [_, _, "message"] => Some(decode_message_line(msg).map(agent_wire::KindedEvent::Message)),
+        [_, _, "focus"] => Some(decode_focus_event(msg).map(agent_wire::KindedEvent::Focus)),
+        [_, _, "focus", _] => Some(
+            crate::client_focus::decode_client_focus(&msg.subject, &msg.data)
+                .map(agent_wire::KindedEvent::ClientFocus),
+        ),
+        _ => None,
+    }
+}
+
+/// Returns the originating host of a [`agent_wire::KindedEvent`], or `None` for
+/// connection-level [`agent_wire::KindedEvent::Connected`] notices.
+pub fn kinded_event_host(ev: &agent_wire::KindedEvent) -> Option<&str> {
+    match ev {
+        agent_wire::KindedEvent::Waiting { host, .. }
+        | agent_wire::KindedEvent::Alive { host, .. } => Some(host.as_str()),
+        agent_wire::KindedEvent::Status(e) => Some(e.host.as_str()),
+        agent_wire::KindedEvent::Agent(e) => Some(e.host.as_str()),
+        agent_wire::KindedEvent::Session(e) => Some(e.host.as_str()),
+        agent_wire::KindedEvent::Changed(e) => Some(e.host.as_str()),
+        agent_wire::KindedEvent::Message(e) => Some(e.host()),
+        agent_wire::KindedEvent::Focus(e) => Some(e.host.as_str()),
+        agent_wire::KindedEvent::ClientFocus(e) => Some(e.host.as_str()),
+        agent_wire::KindedEvent::Connected { .. } => None,
+    }
+}
+
 /// Checks a message line another host sent (published on `subject`, or in
 /// its `list` reply when `subject` is `None`) and returns it with its text
 /// fields sanitized: its `msg` and `to` must name `host`, and a published one
@@ -1135,5 +1194,155 @@ mod tests {
         assert!(start_pending("h", Ok(true)).unwrap().is_empty());
         let err = start_pending("h", Err(anyhow::anyhow!("session closed"))).unwrap_err();
         assert_eq!(format!("{err:#}"), "subscribing to events: session closed");
+    }
+
+    #[test]
+    fn decode_kinded_event_all_eight_subjects_and_rejects_spoofs() {
+        let at = crate::gotime::now();
+        // 1. alive (put and delete)
+        let alive_put = Msg::new(subject_alive("hub"), "");
+        assert!(matches!(
+            decode_kinded_event(&alive_put),
+            Some(Ok(agent_wire::KindedEvent::Alive { ref host, up: true, .. })) if host == "hub"
+        ));
+        let alive_del = Msg::new_delete(subject_alive("hub"));
+        assert!(matches!(
+            decode_kinded_event(&alive_del),
+            Some(Ok(agent_wire::KindedEvent::Alive { ref host, up: false, .. })) if host == "hub"
+        ));
+        // 2. status
+        let status_msg = Msg::new(
+            subject_status("hub", "w1"),
+            serde_json::to_vec(&StatusEvent {
+                host: "hub".into(),
+                agent: "w1".into(),
+                status: "idle".into(),
+                at,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let st_ev = decode_kinded_event(&status_msg).unwrap().unwrap();
+        assert_eq!(kinded_event_host(&st_ev), Some("hub"));
+        assert!(matches!(st_ev, agent_wire::KindedEvent::Status(_)));
+        // 3. lifecycle
+        let lc_msg = Msg::new(
+            subject_lifecycle("hub", "w1"),
+            serde_json::to_vec(&AgentChangeEvent {
+                host: "hub".into(),
+                agent: "w1".into(),
+                change: crate::contract::AGENT_CHANGE_SPAWNED.into(),
+                at,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        assert!(matches!(
+            decode_kinded_event(&lc_msg).unwrap().unwrap(),
+            agent_wire::KindedEvent::Agent(_)
+        ));
+        // 4. session
+        let sess_msg = Msg::new(
+            subject_session("hub"),
+            serde_json::to_vec(&SessionEvent {
+                host: "hub".into(),
+                harness: "claude".into(),
+                session_id: "s1".into(),
+                event: "Stop".into(),
+                status: "idle".into(),
+                agent: "w1".into(),
+                at,
+            })
+            .unwrap(),
+        );
+        assert!(matches!(
+            decode_kinded_event(&sess_msg).unwrap().unwrap(),
+            agent_wire::KindedEvent::Session(_)
+        ));
+        // 5. changed
+        let ch_msg = Msg::new(
+            subject_changed("hub"),
+            serde_json::to_vec(&ChangedEvent {
+                host: "hub".into(),
+                what: crate::contract::CHANGED_FRICTION.into(),
+                id: "7".into(),
+                at,
+            })
+            .unwrap(),
+        );
+        assert!(matches!(
+            decode_kinded_event(&ch_msg).unwrap().unwrap(),
+            agent_wire::KindedEvent::Changed(_)
+        ));
+        // 6. message
+        let m_msg = Msg::new(
+            subject_message("hub"),
+            serde_json::to_vec(&MessageLine {
+                r#type: LINE_MESSAGE.into(),
+                id: 1,
+                msg: "hub:1".into(),
+                origin: "hub".into(),
+                from: "person@hub".into(),
+                to: "w1@hub".into(),
+                at,
+                state: crate::contract::MESSAGE_TYPED.into(),
+                via: crate::contract::VIA_LOCAL.into(),
+                preview: "hi".into(),
+            })
+            .unwrap(),
+        );
+        let m_ev = decode_kinded_event(&m_msg).unwrap().unwrap();
+        assert_eq!(kinded_event_host(&m_ev), Some("hub"));
+        assert!(matches!(m_ev, agent_wire::KindedEvent::Message(_)));
+        // 7. host focus
+        let f_msg = Msg::new(
+            subject_focus("hub"),
+            serde_json::to_vec(&FocusEvent {
+                host: "hub".into(),
+                agent: "w1".into(),
+                session: "agent-w1".into(),
+                at,
+                by: "person".into(),
+            })
+            .unwrap(),
+        );
+        assert!(matches!(
+            decode_kinded_event(&f_msg).unwrap().unwrap(),
+            agent_wire::KindedEvent::Focus(_)
+        ));
+        // 8. client focus
+        let cf_msg = Msg::new(
+            crate::contract::subject_client_focus("hub", "wall"),
+            serde_json::to_vec(&crate::ClientFocus {
+                host: "hub".into(),
+                target_host: "hub".into(),
+                client: "wall".into(),
+                ns: "agents".into(),
+                terminal: "agent-w1".into(),
+                session: "agent-w1".into(),
+                agent: Some("w1".into()),
+                for_bot: None,
+                at,
+                cleared: false,
+            })
+            .unwrap(),
+        );
+        let cf_ev = decode_kinded_event(&cf_msg).unwrap().unwrap();
+        assert_eq!(kinded_event_host(&cf_ev), Some("hub"));
+        assert!(matches!(cf_ev, agent_wire::KindedEvent::ClientFocus(_)));
+
+        // Non-event subject returns None; spoofed host returns Some(Err).
+        assert!(decode_kinded_event(&Msg::new("rmux/hub/local/bus", "{}")).is_none());
+        let spoof = Msg::new(
+            subject_changed("laptop"),
+            serde_json::to_vec(&ChangedEvent {
+                host: "hub".into(),
+                what: crate::contract::CHANGED_TASKS.into(),
+                id: String::new(),
+                at,
+            })
+            .unwrap(),
+        );
+        assert!(decode_kinded_event(&spoof).unwrap().is_err());
     }
 }

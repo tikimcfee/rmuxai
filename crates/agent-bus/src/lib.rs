@@ -48,10 +48,11 @@ pub use events::{
     AllKinds, BusEvent, CONNECTED_DROPPED, CONNECTED_RECONNECTED, CONNECTED_START, CheckFn,
     DEFAULT_FLUSH_TIMEOUT, FocusSubscription, Observation, Publisher, WaitOptions, all_kinds_keys,
     check_message_line, decode_agent_change, decode_changed_event, decode_focus_event,
-    decode_message_line, decode_session_event, decode_status_event, publish_agent_change,
-    publish_changed, publish_focus, publish_message_line, publish_session, publish_status,
-    subscribe_all_kinds, subscribe_all_kinds_hosts, subscribe_all_kinds_hosts_with,
-    subscribe_all_kinds_with, subscribe_focus, subscribe_message_lines, wait, wait_observation,
+    decode_kinded_event, decode_message_line, decode_session_event, decode_status_event,
+    kinded_event_host, publish_agent_change, publish_changed, publish_focus, publish_message_line,
+    publish_session, publish_status, subscribe_all_kinds, subscribe_all_kinds_hosts,
+    subscribe_all_kinds_hosts_with, subscribe_all_kinds_with, subscribe_focus,
+    subscribe_message_lines, wait, wait_observation,
 };
 pub use gotime::{Time, now as time_now};
 pub use identity::{
@@ -70,7 +71,8 @@ pub use stream::{
 };
 pub use tasks_client::task_store_hosts;
 pub use version::{
-    BumpHook, FunnelStatus, HostVersionFunnel, HostVersionState, VersionBump, own_host_version_keys,
+    BumpHook, FunnelEvent, FunnelFanout, FunnelGuard, FunnelListener, FunnelStatus,
+    HostVersionFunnel, HostVersionState, VersionBump, own_host_version_keys,
 };
 pub use zconfig::{
     BUS_SOCKET_FILE, check_bus_socket_path_len, check_socket_path_len, max_socket_path_len,

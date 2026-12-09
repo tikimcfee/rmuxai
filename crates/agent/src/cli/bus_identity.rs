@@ -548,7 +548,7 @@ fn remove_stale_retired_mux_sock(ctx: &Ctx, sock_path: &std::path::Path) -> Sock
 pub(crate) fn cleanup_retired_mux_files(ctx: &Ctx) {
     use std::os::unix::fs::MetadataExt;
 
-    use super::bus_dir_watch::{LockAttempt, try_flock_nonblocking};
+    use super::bus_sock::{LockAttempt, try_flock_nonblocking};
 
     let bus_dir = std::path::PathBuf::from(ctx.cfg().bus_dir());
     let lock_path = bus_dir.join(RETIRED_MUX_LOCK_FILE);
