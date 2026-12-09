@@ -1,19 +1,27 @@
 //! `agent send` (Go: internal/cli/send.go).
+use std::io::Read as _;
+
 use agent_bus::SendRequest;
 use agent_service::{
     AGENT_STATUS_UNKNOWN, AGENT_STATUS_WAITING, AgentStatus, Context, SendOptions, SendResult,
     dialog_title, is_slash_command, one_line,
 };
+use anyhow::Context as _;
+use clap::{ArgMatches, FromArgMatches as _};
 
-use super::command::{ArgRule, Def, Doc};
+use super::command::{ArgRule, Cmd, Def, Doc};
 use super::output::plural;
 use super::remote::{call_remote, parse_target};
 use super::root::Ctx;
 
+/// Cap on `-f`/`--file` and `--stdin` message payloads (4 MiB) so an
+/// accidental binary or infinite stream never OOMs `agent send`.
+const MAX_SEND_FILE_BYTES: usize = 4 << 20;
+
 // `agent send`
 
 pub const DOC: Doc = Doc {
-    use_line: "send <name>[@host] <message>",
+    use_line: "send <name>[@host] <message> | -f <path> | --stdin",
     short: "Send a message to an agent: typed in now, or held while it's busy",
     long: r#"Send delivers a message to an agent, and says what it did with it and what
 status it found the agent in.
@@ -98,18 +106,31 @@ it within 3 SubmitWaits (9s), send says the agent got only the line. agy
 takes long typed messages as the request itself, and gets them typed whole.
 A held message arrives whole, however long (agy gets one over 64 KB in
 labeled parts, since it cuts longer ones; Claude, one over 10,000 characters
-as a file, as above)."#,
+as a file, as above).
+
+Use -f/--file <path> to read the message body from a file (or -f - / --stdin
+to read from stdin) instead of passing it on the command line: this avoids
+shell quoting and "$(cat file)" command substitutions."#,
     example: r#"  agent send researcher "analyze the codebase structure"
+  agent send researcher -f /tmp/review-notes.md
   agent send builder "run the tests" && agent wait builder --for idle,waiting --next
   agent send builder --now "stop: the tests are already fixed"
   agent send builder@hub "run the tests""#,
-    args: ArgRule::Min(2),
+    args: ArgRule::Custom(send_args),
     ..Doc::DEFAULT
 };
 
 /// The flags and arguments of `agent send`.
 #[derive(clap::Args, Debug, Clone, Default)]
 pub struct Args {
+    #[arg(
+        short = 'f',
+        long = "file",
+        value_name = "path",
+        default_value = "",
+        help = "Read the message from a file (\"-\" for stdin)",
+    )]
+    pub file: String,
     #[arg(
         long = "force",
         help = "Send even if the agent is at a dialog or its session has ended (local agents, people only)",
@@ -150,6 +171,11 @@ pub struct Args {
     )]
     pub soon: bool,
     #[arg(
+        long = "stdin",
+        help = "Read the message from stdin",
+    )]
+    pub stdin: bool,
+    #[arg(
         long = "supersede",
         value_name = "int",
         default_value_t = 0,
@@ -168,13 +194,89 @@ pub struct Args {
     pub args: Vec<String>,
 }
 
+/// Validates send's positional arguments against `-f/--file` and `--stdin`.
+fn send_args(_cmd: &Cmd, m: &ArgMatches, args: &[String]) -> anyhow::Result<()> {
+    let flags = Args::from_arg_matches(m)?;
+    let file_given = m.value_source("file") == Some(clap::parser::ValueSource::CommandLine);
+    if file_given && flags.file.is_empty() {
+        anyhow::bail!("--file requires a non-empty path (or \"-\" for stdin)");
+    }
+    let has_file = !flags.file.is_empty();
+    if has_file && flags.stdin {
+        anyhow::bail!("cannot combine --file and --stdin");
+    }
+    if has_file || flags.stdin {
+        if args.is_empty() {
+            anyhow::bail!("requires a recipient: agent send <name>[@host] -f <path>");
+        }
+        if args.len() > 1 {
+            anyhow::bail!(
+                "cannot specify both a positional message and {}",
+                if has_file { "--file" } else { "--stdin" }
+            );
+        }
+        return Ok(());
+    }
+    if args.len() < 2 {
+        anyhow::bail!(
+            "requires at least 2 arg(s), only received {}",
+            args.len()
+        );
+    }
+    Ok(())
+}
+
 pub fn def() -> Def {
     leaf!(DOC, Args, run)
 }
 
+/// Loads the message body from positional args, `-f/--file`, or `--stdin`.
+fn read_message(ctx: &Ctx, args: &Args) -> anyhow::Result<String> {
+    if args.file.is_empty() && !args.stdin {
+        return Ok(args.args[1..].join(" "));
+    }
+    let (label, bytes) = if args.stdin || args.file == "-" {
+        let bytes = ctx
+            .read_stdin_bounded(MAX_SEND_FILE_BYTES)
+            .context("reading message from stdin")?;
+        ("stdin".to_string(), bytes)
+    } else {
+        let f = std::fs::File::open(&args.file)
+            .with_context(|| format!("opening message file {}", args.file))?;
+        let mut buf = Vec::new();
+        f.take((MAX_SEND_FILE_BYTES as u64) + 1)
+            .read_to_end(&mut buf)
+            .with_context(|| format!("reading message file {}", args.file))?;
+        (format!("message file {}", args.file), buf)
+    };
+    if bytes.len() > MAX_SEND_FILE_BYTES {
+        anyhow::bail!(
+            "{label} exceeds the {} byte send limit",
+            MAX_SEND_FILE_BYTES
+        );
+    }
+    let mut text = String::from_utf8(bytes)
+        .with_context(|| format!("{label} is not valid UTF-8"))?;
+    if text.contains('\0') {
+        anyhow::bail!("{label} contains a NUL byte");
+    }
+    // Trim a single trailing line ending added by editors / `echo` without
+    // disturbing intentional multi-line formatting inside the body.
+    if text.ends_with('\n') {
+        text.pop();
+        if text.ends_with('\r') {
+            text.pop();
+        }
+    }
+    if text.trim().is_empty() {
+        anyhow::bail!("{label} is empty");
+    }
+    Ok(text)
+}
+
 pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let name = &args.args[0];
-    let message = args.args[1..].join(" ");
+    let message = read_message(ctx, args)?;
     let urgency = resolve_urgency(args)?;
     let now = args.now || urgency == "now";
 

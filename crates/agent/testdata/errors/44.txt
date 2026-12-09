@@ -85,16 +85,22 @@ A held message arrives whole, however long (agy gets one over 64 KB in
 labeled parts, since it cuts longer ones; Claude, one over 10,000 characters
 as a file, as above).
 
+Use -f/--file <path> to read the message body from a file (or -f - / --stdin
+to read from stdin) instead of passing it on the command line: this avoids
+shell quoting and "$(cat file)" command substitutions.
+
 Usage:
-  agent send <name>[@host] <message> [flags]
+  agent send <name>[@host] <message> | -f <path> | --stdin [flags]
 
 Examples:
   agent send researcher "analyze the codebase structure"
+  agent send researcher -f /tmp/review-notes.md
   agent send builder "run the tests" && agent wait builder --for idle,waiting --next
   agent send builder --now "stop: the tests are already fixed"
   agent send builder@hub "run the tests"
 
 Flags:
+  -f, --file path        Read the message from a file ("-" for stdin)
       --force            Send even if the agent is at a dialog or its session has ended (local agents, people only)
   -h, --help             help for send
       --interrupt        Block the next tool call via PreToolUse and deliver urgently (people or spawning ancestors)
@@ -104,6 +110,7 @@ Flags:
       --now              Type it in now even if the agent is busy, sweeping held messages first when the input line is empty
       --replace          Supersede earlier pending held messages from you to <name> (scoped to --key if set)
       --soon             Deliver at the next tool batch or step boundary (default)
+      --stdin            Read the message from stdin
       --supersede int    Mark pending message ID superseded by this message (warns if already delivered)
       --urgency string   Delivery urgency: later, soon, now, or interrupt
 
