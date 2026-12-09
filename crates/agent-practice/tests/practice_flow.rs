@@ -1257,12 +1257,30 @@ fn publish_routes_git_through_agent_source_and_surfaces_git_errors() {
 fn git_exclude_for_target_routes_through_agent_source_and_surfaces_git_errors() {
     let tmp = TempDir::new().unwrap();
 
-    // 1. Plain non-git dir -> Ok(None).
+    // 1. Plain non-git dir (and plain dir under a stray empty `.git/` ancestor) -> Ok(None).
     let plain = tmp.path().join("plain-repo");
     fs::create_dir_all(&plain).unwrap();
     assert_eq!(
         git_exclude_for_target(&plain, &plain.join(".claude/skills/foo")).unwrap(),
         None
+    );
+    let stray_parent = tmp.path().join("stray-parent");
+    let stray_child = stray_parent.join("plain-child");
+    fs::create_dir_all(stray_parent.join(".git")).unwrap();
+    fs::create_dir_all(&stray_child).unwrap();
+    assert_eq!(
+        git_exclude_for_target(&stray_child, &stray_child.join(".claude/skills/foo")).unwrap(),
+        None
+    );
+    let stray_store = stray_parent.join("plain-store");
+    let stray_data = tmp.path().join("stray-data");
+    seed_store(&stray_store);
+    assert_eq!(
+        publish(&stray_store, &stray_data, false)
+            .unwrap()
+            .meta
+            .git_rev,
+        ""
     );
 
     // 2. Real repo + linked worktree resolve to the shared <common-git-dir>/info/exclude.

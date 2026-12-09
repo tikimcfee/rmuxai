@@ -1857,13 +1857,46 @@ fn open_if_present_distinguishes_plain_dir_from_broken_git_repo() {
     std::fs::write(broken_cfg.join(".git/config"), "[core\n\tbroken =\n").unwrap();
     assert!(open_if_present(&broken_cfg).is_err());
 
+    // Stray non-repository `.git/` directory (no HEAD) in an ancestor does NOT
+    // turn a plain directory into an error (F1), and inside a real enclosing
+    // repo git skips the stray `.git/` and finds the real repo above it.
+    let stray_root = tmp.path().join("stray");
+    let stray_sub = stray_root.join("store");
+    std::fs::create_dir_all(stray_root.join(".git")).unwrap();
+    std::fs::create_dir_all(&stray_sub).unwrap();
+    assert!(open_if_present(&stray_sub).unwrap().is_none());
+
+    let nested_stray = repo.join("nested-stray");
+    let nested_sub = nested_stray.join("leaf");
+    std::fs::create_dir_all(nested_stray.join(".git")).unwrap();
+    std::fs::create_dir_all(&nested_sub).unwrap();
+    assert_eq!(
+        std::fs::canonicalize(open_if_present(&nested_sub).unwrap().unwrap().root()).unwrap(),
+        canon_repo
+    );
+
     // Dangling `.git` symlink -> Err (never read as "not a repo").
     #[cfg(unix)]
     {
+        use std::os::unix::fs::PermissionsExt as _;
+
         let dangling = tmp.path().join("dangling-git");
         std::fs::create_dir_all(&dangling).unwrap();
         std::os::unix::fs::symlink(tmp.path().join("no-such-target"), dangling.join(".git"))
             .unwrap();
         assert!(open_if_present(&dangling).is_err());
+
+        // Unreadable `.git/` directory -> Err (never read as "not a repo"),
+        // unless running as root which bypasses mode 000.
+        if unsafe { libc::geteuid() } != 0 {
+            let unreadable = tmp.path().join("unreadable-git");
+            std::fs::create_dir_all(&unreadable).unwrap();
+            run_git(&unreadable, &["init", "-b", "main"]);
+            let dot_git = unreadable.join(".git");
+            std::fs::set_permissions(&dot_git, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let res = open_if_present(&unreadable);
+            let _ = std::fs::set_permissions(&dot_git, std::fs::Permissions::from_mode(0o700));
+            assert!(res.is_err(), "unreadable .git dir must error");
+        }
     }
 }

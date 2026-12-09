@@ -825,8 +825,13 @@ fn parse_renames(s: &str) -> Vec<(String, String)> {
 }
 
 /// Walks `canon`'s ancestors (stopping at filesystem boundaries, matching git's
-/// default discovery) to detect any `.git` entry without spawning git. Any I/O
-/// error other than `NotFound` is surfaced as `Err`.
+/// default discovery) to detect an enclosing `.git` repository marker without
+/// spawning git. A stray non-repository `.git/` directory lacking `HEAD` is
+/// skipped (matching git's own discovery, which continues walking upward),
+/// whereas a `.git` file/symlink, a `.git/` directory with `HEAD`, or any
+/// non-`NotFound` I/O error (such as an unreadable `.git/` directory) triggers
+/// `Ok(true)` / `Err` so broken repositories are never mistaken for plain
+/// directories.
 fn has_enclosing_git_marker(canon: &Path) -> Result<bool> {
     #[cfg(unix)]
     let start_dev = {
@@ -846,7 +851,17 @@ fn has_enclosing_git_marker(canon: &Path) -> Result<bool> {
                 break;
             }
         }
-        match std::fs::symlink_metadata(anc.join(".git")) {
+        let dot_git = anc.join(".git");
+        match std::fs::symlink_metadata(&dot_git) {
+            Ok(meta) if meta.is_dir() => match std::fs::symlink_metadata(dot_git.join("HEAD")) {
+                Ok(_) => return Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(anyhow::Error::new(e)).with_context(|| {
+                        format!("checking {:?} for HEAD", dot_git.display().to_string())
+                    });
+                }
+            },
             Ok(_) => return Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
@@ -876,14 +891,16 @@ impl GitSource {
     }
 
     /// Opens the git work tree containing `dir` when one is present, or returns
-    /// `Ok(None)` when `dir` is not inside any git repository.
+    /// `Ok(None)` when `dir` is not inside any git work tree (including bare
+    /// repositories, which have no work tree, or plain directories below a
+    /// stray empty `.git/` directory lacking `HEAD`).
     ///
     /// "Not inside a repository" is decided without spawning git by walking
     /// `dir`'s canonical ancestors (stopping at filesystem boundaries, as git
-    /// does) for a `.git` entry. When any `.git` entry exists — or checking
+    /// does) for a `.git` work-tree marker. When a marker exists — or checking
     /// for one fails — git is opened and any failure (corrupt config, broken
-    /// `gitdir:` pointer, unreadable metadata, timeout) is surfaced as `Err`,
-    /// never mistaken for "not a repository".
+    /// `gitdir:` pointer, unreadable metadata, path inside `.git/`, timeout) is
+    /// surfaced as `Err`, never mistaken for "not a repository".
     pub fn open_if_present(dir: &Path) -> Result<Option<Self>> {
         Self::open_if_present_with_timeout(dir, LOCAL_OP_TIMEOUT)
     }
