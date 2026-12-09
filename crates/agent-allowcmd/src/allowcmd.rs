@@ -1567,7 +1567,7 @@ mod tests {
             format!("{bin_s} send helper -f /dev/stdin"),
             format!("{bin_s} send helper -f /proc/self/cmdline"),
             // Excessive sh -c nesting fails closed to Ask
-            format!("sh -c \"sh -c 'sh -c \\\"sh -c \\\\\\\"sh -c echo\\\\\\\"\\\"'\""),
+            "sh -c \"sh -c 'sh -c \\\"sh -c \\\\\\\"sh -c echo\\\\\\\"\\\"'\"".to_string(),
         ] {
             assert!(
                 matches!(
