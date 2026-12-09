@@ -2187,17 +2187,17 @@ traffic. On shutdown, `rpc.stop()` finishes before `version_funnel.stop()`.
 Every host-state mutation publishes its matching event directly at the write
 site. Each delivered own-host event (and any subscription queue overflow)
 increments `host_ver` by 1; `HostVersionFunnel` invokes
-`RpcServer::invalidate_manage_cache` only when the event can change an
-`OP_MANAGE` (`HostView`) reply (`agent/*/status`, `agent/*/lifecycle`,
-`message`, `session`, `changed` for `friction`, `history`, `usage`, `practice`,
-`sessions`, `data`, or `state`, plus queue overflow conservatively — not
-`focus`, `focus/*`, or `changed` for `roster`, `tasks`, `decisions`,
-`findings`, `jobs`, or `restart`), keeping cached `OP_MANAGE` replies (bounded
-by `MANAGE_REPLY_TTL` = 30s) fresh without coupling `HostVersionState` to
-`ReplyCache.generation`. If the funnel's subscription fails unexpectedly while
-running, it logs an error to stderr and surfaces `stopped: <reason>` in
-`BusInfo::version_funnel_status` (`agent bus status`, both text and `--json`
-`version_funnel`).
+`RpcServer::invalidate_manage_cache` for every event that can change an
+`OP_MANAGE` (`HostView`) reply — including `Slice::Data`'s all-table
+`table_counts()` / `db_bytes` (`agent/*/status`, `agent/*/lifecycle`,
+`message`, `session`, `focus`, `focus/*`, every `changed` kind except
+`restart`, plus queue overflow conservatively; `changed(restart)` is an
+in-memory phase notice and leaves the reply cache warm) — keeping cached
+`OP_MANAGE` replies (bounded by `MANAGE_REPLY_TTL` = 30s) fresh without
+coupling `HostVersionState` to `ReplyCache.generation`. If the funnel's
+subscription fails unexpectedly while running, it logs an error to stderr and
+surfaces `stopped: <reason>` in `BusInfo::version_funnel_status` (`agent bus
+status`, both text and `--json` `version_funnel`).
 
 Only snapshot replies (`OP_FLEET` `FleetHost`, `OP_MANAGE` `HostView`) and
 `BusInfo` (`rmux/<host>/local/bus`, printed by `agent bus status --json`) carry

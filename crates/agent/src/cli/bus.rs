@@ -880,9 +880,9 @@ pub fn serve_bus(
     let rpc = agent_bus::serve_rpc(&nc, &host, rpc_handler, &served_ops)?;
     let invalidate_manage = rpc.manage_cache_invalidator();
     let _ = manage_invalidator.set(Arc::clone(&invalidate_manage));
-    if host_ver.host_ver() > 1 {
-        invalidate_manage();
-    }
+    // Unconditional post-set invalidation closes any weakly-ordered (ARM64)
+    // window between `serve_rpc` and `manage_invalidator.set`.
+    invalidate_manage();
 
     let peers = agent_bus::load_peers(cfg.bus_dir()).unwrap_or_default();
     let trusted: Vec<String> = peers.iter().map(|p| p.host.clone()).collect();

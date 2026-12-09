@@ -279,6 +279,8 @@ fn run_all_kinds(
 }
 
 /// An event under its kind, the kind first: {"kind":"status", ...}.
+/// TODO(5d): retire in favor of [`agent_wire::KindedEvent`] once CLI event
+/// printing encodes `agent-wire` types directly.
 #[derive(Serialize)]
 struct Kinded<'a, T: Serialize> {
     kind: &'a str,

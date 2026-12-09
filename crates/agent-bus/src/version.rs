@@ -29,9 +29,8 @@ use uuid::Uuid;
 
 use crate::client::{Conn, Msg, SubscribeKey, Subscription};
 use crate::contract::{
-    CHANGED_DATA, CHANGED_FRICTION, CHANGED_HISTORY, CHANGED_PRACTICE, CHANGED_SESSIONS,
-    CHANGED_STATE, CHANGED_USAGE, subject_all_status, subject_changed, subject_client_focus,
-    subject_focus, subject_lifecycle, subject_message, subject_session, validate_host,
+    CHANGED_RESTART, subject_all_status, subject_changed, subject_client_focus, subject_focus,
+    subject_lifecycle, subject_message, subject_session, validate_host,
 };
 use crate::events::decode_changed_event;
 use crate::runtime::{CancelFn, Context};
@@ -357,33 +356,24 @@ impl Drop for HostVersionFunnel {
 /// Returns whether a bus event delivered to [`HostVersionFunnel`] can affect
 /// an `OP_MANAGE` (`HostView`) reply.
 ///
-/// `HostView` carries agents (status, lifecycle, state), messages, sessions,
-/// friction, history, data, LLM usage, and practice revision/drift. Focus,
-/// client focus, roster, tasks, decisions, jobs, findings, and restart-phase
-/// notices do not appear in `HostView`, so they bump `host_ver` without
-/// invalidating the manage reply cache. Malformed `changed` payloads fail safe
-/// by returning `true`.
+/// `HostView`'s `Slice::Data` counts every SQLite table (`table_counts()` and
+/// `db_bytes`), so `agent/*/status`, `agent/*/lifecycle`, `message`, `session`,
+/// `focus`, `focus/*`, and every `changed` kind that writes a counted table or
+/// `HostView` slice (`friction`, `roster`, `history`, `tasks`, `decisions`,
+/// `usage`, `practice`, `sessions`, `data`, `jobs`, `findings`, `state`)
+/// invalidate the reply cache. Only `changed(restart)` (a pure in-memory
+/// turn-boundary phase broadcast) bumps `host_ver` without invalidating the
+/// manage reply cache. Malformed `changed` payloads fail safe by returning
+/// `true`.
 pub(crate) fn event_invalidates_manage(prefix: &str, msg: &Msg) -> bool {
     let Some(rest) = msg.subject.strip_prefix(prefix) else {
         return true;
     };
-    if rest == "focus" || rest.starts_with("focus/") {
-        return false;
-    }
     if rest == "changed" {
         let Ok(ev) = decode_changed_event(msg) else {
             return true;
         };
-        return matches!(
-            ev.what.as_str(),
-            CHANGED_FRICTION
-                | CHANGED_HISTORY
-                | CHANGED_USAGE
-                | CHANGED_PRACTICE
-                | CHANGED_SESSIONS
-                | CHANGED_DATA
-                | CHANGED_STATE
-        );
+        return ev.what.as_str() != CHANGED_RESTART;
     }
     true
 }

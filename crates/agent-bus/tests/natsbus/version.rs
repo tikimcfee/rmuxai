@@ -439,9 +439,44 @@ fn test_selective_manage_cache_invalidation_only_on_manage_visible_events() {
     assert_eq!(manage_calls.load(Ordering::SeqCst), 1);
     assert_eq!(v1.host_ver, 1);
 
-    // Events NOT shown in HostView: focus, client focus, and changed(roster|tasks|decisions|findings|jobs|restart).
-    // Each bumps host_ver by +1 with invalidates_manage == false and keeps OP_MANAGE cache hot.
+    // Pure in-memory `changed(restart)` phase notice bumps host_ver without
+    // invalidating OP_MANAGE ReplyCache (writes no SQLite table and is not in HostView).
     let mut expected_ver = 1u64;
+    publish_changed(
+        &bus.conn,
+        &ChangedEvent {
+            host: TEST_HOST.into(),
+            what: CHANGED_RESTART.into(),
+            id: "worker:draining".into(),
+            at: time_now(),
+        },
+    )
+    .unwrap();
+    bus.conn.flush().unwrap();
+    expected_ver += 1;
+    let bump = rx.recv_timeout(EVENT_WAIT).expect("restart bump");
+    assert_eq!(
+        bump,
+        VersionBump {
+            host_ver: expected_ver,
+            invalidates_manage: false,
+        },
+        "changed(restart) must bump host_ver without invalidating OP_MANAGE cache"
+    );
+
+    // OP_MANAGE still hits ReplyCache!
+    let still_cached = client.manage(&ctx, TEST_HOST, &req).unwrap();
+    assert_eq!(
+        manage_calls.load(Ordering::SeqCst),
+        1,
+        "changed(restart) must not invalidate OP_MANAGE ReplyCache"
+    );
+    assert_eq!(still_cached.host_ver, 1);
+
+    // Every event that writes a SQLite table counted by Slice::Data or a primary
+    // HostView slice (focus, focus/*, and every non-restart changed kind) MUST
+    // invalidate OP_MANAGE ReplyCache immediately.
+    let mut expected_manage_calls = 1usize;
     publish_focus(
         &bus.conn,
         &FocusEvent {
@@ -460,9 +495,13 @@ fn test_selective_manage_cache_invalidation_only_on_manage_visible_events() {
         bump,
         VersionBump {
             host_ver: expected_ver,
-            invalidates_manage: false,
+            invalidates_manage: true,
         }
     );
+    let refreshed = client.manage(&ctx, TEST_HOST, &req).unwrap();
+    expected_manage_calls += 1;
+    assert_eq!(manage_calls.load(Ordering::SeqCst), expected_manage_calls);
+    assert_eq!(refreshed.host_ver, expected_ver);
 
     publish_client_focus(
         &bus.conn,
@@ -487,61 +526,26 @@ fn test_selective_manage_cache_invalidation_only_on_manage_visible_events() {
         bump,
         VersionBump {
             host_ver: expected_ver,
-            invalidates_manage: false,
+            invalidates_manage: true,
         }
     );
+    let refreshed = client.manage(&ctx, TEST_HOST, &req).unwrap();
+    expected_manage_calls += 1;
+    assert_eq!(manage_calls.load(Ordering::SeqCst), expected_manage_calls);
+    assert_eq!(refreshed.host_ver, expected_ver);
 
-    for what in [
-        CHANGED_ROSTER,
-        CHANGED_TASKS,
-        CHANGED_DECISIONS,
-        CHANGED_FINDINGS,
-        CHANGED_JOBS,
-        CHANGED_RESTART,
-    ] {
-        publish_changed(
-            &bus.conn,
-            &ChangedEvent {
-                host: TEST_HOST.into(),
-                what: what.into(),
-                id: "1".into(),
-                at: time_now(),
-            },
-        )
-        .unwrap();
-        bus.conn.flush().unwrap();
-        expected_ver += 1;
-        let bump = rx
-            .recv_timeout(EVENT_WAIT)
-            .unwrap_or_else(|e| panic!("{what} bump: {e}"));
-        assert_eq!(
-            bump,
-            VersionBump {
-                host_ver: expected_ver,
-                invalidates_manage: false,
-            },
-            "changed({what}) must bump host_ver without invalidating OP_MANAGE cache"
-        );
-    }
-
-    // OP_MANAGE still hits ReplyCache!
-    let still_cached = client.manage(&ctx, TEST_HOST, &req).unwrap();
-    assert_eq!(
-        manage_calls.load(Ordering::SeqCst),
-        1,
-        "non-manage events must not invalidate OP_MANAGE ReplyCache"
-    );
-    assert_eq!(still_cached.host_ver, 1);
-
-    // Every changed kind shown in HostView MUST invalidate ReplyCache immediately.
-    let mut expected_manage_calls = 1usize;
     for what in [
         CHANGED_FRICTION,
+        CHANGED_ROSTER,
         CHANGED_HISTORY,
+        CHANGED_TASKS,
+        CHANGED_DECISIONS,
         CHANGED_USAGE,
         CHANGED_PRACTICE,
         CHANGED_SESSIONS,
         CHANGED_DATA,
+        CHANGED_JOBS,
+        CHANGED_FINDINGS,
         CHANGED_STATE,
     ] {
         publish_changed(
@@ -592,17 +596,17 @@ fn test_funnel_overflow_bumps_and_invalidates_manage_cache() {
     let dropped_sig = sub.dropped_signal();
     bus.conn.flush().unwrap();
 
-    // Publish 5 focus events (which individually have invalidates_manage == false)
-    // before the funnel drains the bounded capacity-2 channel, guaranteeing drops.
+    // Publish 5 `changed(restart)` events (which individually have
+    // invalidates_manage == false) before the funnel drains the bounded
+    // capacity-2 channel, guaranteeing drops.
     for i in 0..5 {
-        publish_focus(
+        publish_changed(
             &bus.conn,
-            &FocusEvent {
+            &ChangedEvent {
                 host: TEST_HOST.into(),
-                agent: format!("w{i}"),
-                session: format!("agent-w{i}"),
+                what: CHANGED_RESTART.into(),
+                id: format!("w{i}:draining"),
                 at: time_now(),
-                by: "tester".into(),
             },
         )
         .unwrap();
@@ -624,7 +628,7 @@ fn test_funnel_overflow_bumps_and_invalidates_manage_cache() {
     )
     .unwrap();
 
-    // 1 overflow bump (invalidates_manage == true) + 2 delivered focus events = ver 4.
+    // 1 overflow bump (invalidates_manage == true) + 2 delivered restart events = ver 4.
     let seen = state.wait_ver(4, EVENT_WAIT);
     assert_eq!(seen, 4);
     let bumps: Vec<VersionBump> = (0..3)
@@ -636,7 +640,7 @@ fn test_funnel_overflow_bumps_and_invalidates_manage_cache() {
             host_ver: 2,
             invalidates_manage: true,
         },
-        "overflow must conservatively invalidate OP_MANAGE cache even for focus bursts"
+        "overflow must conservatively invalidate OP_MANAGE cache even for restart bursts"
     );
     assert!(!bumps[1].invalidates_manage);
     assert!(!bumps[2].invalidates_manage);
