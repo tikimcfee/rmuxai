@@ -102,7 +102,7 @@ Examples:
   agent send builder@hub "run the tests"
 
 Flags:
-  -f, --file path        Read the message from a file ("-" for stdin)
+  -f, --file string      Read the message from a file ("-" for stdin)
       --force            Send even if the agent is at a dialog or its session has ended (local agents, people only)
   -h, --help             help for send
       --interrupt        Block the next tool call via PreToolUse and deliver urgently (people or spawning ancestors)
