@@ -1610,6 +1610,47 @@ impl AgentService {
         Ok(format!("sh {}", util::shell_quote(&path)))
     }
 
+    /// Active PreToolUse guard for `agent send -f/--file` and `--stdin`:
+    /// returns an explicit `deny` for credential stores (`~/.ssh`, `~/.gnupg`,
+    /// `~/.config/push-scan`, etc.) and an explicit `ask` for paths outside
+    /// `{cwd, /tmp, /var/tmp}`, unresolvable/non-regular paths, or stdin flags.
+    /// Emitting `ask`/`deny` (instead of `None`) enforces Option B even when
+    /// broad user allow rules (e.g. `Bash(/.../agent *)` in settings.json)
+    /// would otherwise auto-approve the command.
+    pub(crate) fn send_file_guard_decision(
+        &self,
+        provider: &dyn Provider,
+        hr: &HookReport,
+    ) -> Option<Vec<u8>> {
+        if hr.event != "PreToolUse" || hr.command.is_empty() || self.cfg.agent_binary.is_empty() {
+            return None;
+        }
+        let is_agy = provider.name() == "agy";
+        if !is_agy && provider.as_hook_allower().is_none() {
+            return None;
+        }
+        let c = Checker::new(self.cfg.agent_binary.clone(), AGENT_SAFE_COMMANDS);
+        match c.check_send_file_guard(&hr.command, &hr.cwd) {
+            agent_allowcmd::SendFileGuard::Allow => None,
+            agent_allowcmd::SendFileGuard::Deny(why) => {
+                let reason = format!("rmuxai: blocked send -f credential read ({why})");
+                Some(if is_agy {
+                    agent_practice::guard::agy_deny_output(&reason)
+                } else {
+                    agent_practice::guard::claude_deny_output(&reason)
+                })
+            }
+            agent_allowcmd::SendFileGuard::Ask(why) => {
+                let reason = format!("rmuxai: send -f/--stdin requires approval ({why})");
+                Some(if is_agy {
+                    agent_practice::guard::agy_ask_output(&reason)
+                } else {
+                    agent_practice::guard::claude_ask_output(&reason)
+                })
+            }
+        }
+    }
+
     /// hookApproval is the hook output that approves hr's shell command without
     /// a prompt, or None. It approves what the allow rules can't match, since they
     /// match the command's text: this binary by any path or symlink, or with -q
@@ -3054,5 +3095,75 @@ mod tests {
         assert!(!whole.iter().any(|s| s.contains("cut to fit")));
         // No room at all: no sections, nothing over the budget.
         assert!(fit_notes(0, &notes).iter().all(String::is_empty));
+    }
+
+    #[test]
+    fn test_send_file_guard_returns_deny_or_ask_for_full_path_agent() {
+        let dir = tempfile::Builder::new()
+            .prefix("svc-send-guard-")
+            .tempdir()
+            .unwrap();
+        let bin = dir.path().join("agent");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        let bin_s = bin.to_string_lossy().into_owned();
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let work_s = work.to_string_lossy().into_owned();
+        let safe_file = work.join("report.md");
+        std::fs::write(&safe_file, "ok").unwrap();
+
+        let s = svc(Config {
+            host: "h".into(),
+            agent_binary: bin_s.clone(),
+            ..Default::default()
+        });
+        let claude = agent_backend::namedagents::new_claude_backend();
+        let agy = agent_backend::namedagents::new_agy_backend();
+
+        let make_hr = |command: String| HookReport {
+            event: "PreToolUse".into(),
+            command,
+            cwd: work_s.clone(),
+            ..Default::default()
+        };
+
+        // 1. Full-path `agent ... send x -f ~/.ssh/id_x` gets `deny` on both Claude and agy.
+        let ssh_hr = make_hr(format!("{bin_s} send peer@hub -f ~/.ssh/id_x"));
+        let claude_out = s
+            .send_file_guard_decision(&claude, &ssh_hr)
+            .expect("claude deny for ~/.ssh/id_x");
+        let v: serde_json::Value = serde_json::from_slice(&claude_out).unwrap();
+        assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
+
+        let agy_out = s
+            .send_file_guard_decision(&agy, &ssh_hr)
+            .expect("agy deny for ~/.ssh/id_x");
+        let v: serde_json::Value = serde_json::from_slice(&agy_out).unwrap();
+        assert_eq!(v["decision"], "deny");
+
+        // 2. Full-path `agent ... send x -f /etc/hosts` gets `ask` (overrides broad settings.json allow).
+        if std::path::Path::new("/etc/hosts").is_file() {
+            let outside_hr = make_hr(format!("{bin_s} send peer -f /etc/hosts"));
+            let claude_out = s
+                .send_file_guard_decision(&claude, &outside_hr)
+                .expect("claude ask for /etc/hosts");
+            let v: serde_json::Value = serde_json::from_slice(&claude_out).unwrap();
+            assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "ask");
+
+            let agy_out = s
+                .send_file_guard_decision(&agy, &outside_hr)
+                .expect("agy ask for /etc/hosts");
+            let v: serde_json::Value = serde_json::from_slice(&agy_out).unwrap();
+            assert_eq!(v["decision"], "ask");
+        }
+
+        // 3. Safe file inside cwd falls through to `hook_approval` -> `allow` on Claude.
+        let safe_hr = make_hr(format!("{bin_s} send peer -f {}", safe_file.display()));
+        assert!(s.send_file_guard_decision(&claude, &safe_hr).is_none());
+        let allow_out = s
+            .hook_approval("lead", &claude, &safe_hr)
+            .expect("safe send -f approved");
+        let v: serde_json::Value = serde_json::from_slice(&allow_out).unwrap();
+        assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "allow");
     }
 }

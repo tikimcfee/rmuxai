@@ -636,6 +636,7 @@ impl AgentService {
         let approval = guard_deny
             .or_else(|| self.confined_decision(name, provider.as_ref(), &hr))
             .or(guard_non_deny)
+            .or_else(|| self.send_file_guard_decision(provider.as_ref(), &hr))
             .or_else(|| self.hook_approval(name, provider.as_ref(), &hr));
         let is_agy_idle_stop = hr.event == "Stop"
             && hr.status == Status::Idle

@@ -81,13 +81,15 @@ Two things allow them. Spawn adds rules for `agent <cmd>` and the
 binary's full path (except `send`, which is judged per call by the hook so
 `-f`/`--file` paths are checked), and rmuxai's own PreToolUse hook approves
 the same commands however the binary is reached: `./bin/agent status`,
-another relative path, a symlink, or `agent -q list`. For `agent send
--f`/`--file`, the hook pre-allows only regular files whose resolved real
-path (following symlinks) lies under the agent's working directory, `/tmp`,
-or `/var/tmp`, and never under credential stores (`~/.ssh`, `~/.gnupg`,
-`~/.config/push-scan`, `~/.config/gh`, `~/.aws`, `~/.kube`, etc., even if a
-symlink or `cwd` lands there); any other path, `--stdin`, or `-f -` prompts
-the person. The hook approves only one plain run of this binary with a safe
+another relative path, a symlink, or `agent -q list`. For `agent send -f`/`--file`, the hook pre-allows only regular files whose
+resolved real path (following symlinks) lies under the agent's working
+directory, `/tmp`, or `/var/tmp` (excluding broad roots like `/` or `$HOME`),
+and emits an explicit `deny` for credential stores (`~/.ssh`, `~/.gnupg`,
+`~/.config/push-scan`, `~/.config/gh`, `~/.aws`, `~/.kube`, `~/.cargo/credentials*`,
+`.env`, etc., even if a symlink or `cwd` lands in an allowed root) and an
+explicit `ask` for any other path, `--stdin`, or `-f -` (forcing a person
+prompt even when broad allow rules exist in user settings). The hook approves
+only one plain run of this binary with a safe
 subcommand (one trailing `;` and a `\` + newline line continuation between
 words, after a space or tab, are accepted). Only `-q`/`--quiet` may come
 before the subcommand, and root flags (`--backend`, `--backend-config`,

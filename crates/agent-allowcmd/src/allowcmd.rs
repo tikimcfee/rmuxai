@@ -53,6 +53,32 @@ fn root_flag(word: &str) -> bool {
     ROOT_FLAGS.contains(&name)
 }
 
+/// Outcome of inspecting a shell command for `agent send -f/--file` / `--stdin`
+/// path policy, used by the PreToolUse hook to actively prompt (`Ask`) or
+/// block (`Deny`) even when broad harness allow rules match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendFileGuard {
+    /// Not an `agent send` file/stdin command, or an allowed regular file under
+    /// `cwd`, `/tmp`, or `/var/tmp` outside credential stores.
+    Allow,
+    /// A path outside `{cwd, /tmp, /var/tmp}`, unresolvable, non-regular,
+    /// shell-expanded, or `--stdin` / `-f -`: force a person prompt (`ask`).
+    Ask(String),
+    /// Targets a credential store (`~/.ssh`, `~/.gnupg`, `~/.config/push-scan`,
+    /// etc., lexically or after symlinks): block (`deny`).
+    Deny(String),
+}
+
+impl SendFileGuard {
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (d @ Self::Deny(_), _) | (_, d @ Self::Deny(_)) => d,
+            (a @ Self::Ask(_), _) | (_, a @ Self::Ask(_)) => a,
+            (Self::Allow, Self::Allow) => Self::Allow,
+        }
+    }
+}
+
 // Value-taking long flags on `agent send` other than `--file`, so a value like
 // `--key -f` is not mistaken for `-f`.
 const SEND_VALUE_FLAGS: &[&str] = &["--key", "--supersede", "--urgency"];
@@ -62,6 +88,14 @@ const SEND_VALUE_FLAGS: &[&str] = &["--key", "--supersede", "--urgency"];
 // symlinks) is a regular file under the canonical `cwd`, `/tmp`, or `/var/tmp`,
 // and never under credential stores even if a symlink or cwd lands there.
 fn check_send_file_args(args: &[String], cwd: &str) -> Result<()> {
+    match evaluate_send_file_args(args, cwd) {
+        SendFileGuard::Allow => Ok(()),
+        SendFileGuard::Ask(why) | SendFileGuard::Deny(why) => bail!("{why}"),
+    }
+}
+
+fn evaluate_send_file_args(args: &[String], cwd: &str) -> SendFileGuard {
+    let mut verdict = SendFileGuard::Allow;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
@@ -74,14 +108,16 @@ fn check_send_file_args(args: &[String], cwd: &str) -> Result<()> {
         }
         if arg == "-f" || arg == "--file" {
             let Some(val) = args.get(i + 1) else {
-                bail!("send {arg} missing file path");
+                verdict =
+                    verdict.merge(SendFileGuard::Ask(format!("send {arg} missing file path")));
+                break;
             };
-            check_send_file_path(val, cwd)?;
+            verdict = verdict.merge(evaluate_send_file_path(val, cwd));
             i += 2;
             continue;
         }
         if let Some(val) = arg.strip_prefix("--file=") {
-            check_send_file_path(val, cwd)?;
+            verdict = verdict.merge(evaluate_send_file_path(val, cwd));
             i += 1;
             continue;
         }
@@ -89,50 +125,118 @@ fn check_send_file_args(args: &[String], cwd: &str) -> Result<()> {
             // clap strips a single leading `=` on attached short values
             // (`-f=PATH` opens `PATH`), so check the exact path clap will read.
             let val = rest.strip_prefix('=').unwrap_or(rest);
-            check_send_file_path(val, cwd)?;
+            verdict = verdict.merge(evaluate_send_file_path(val, cwd));
             i += 1;
             continue;
         }
         if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 2 && arg[1..].contains('f')
         {
-            bail!("combined short flag {arg:?} with -f is not pre-allowed");
+            verdict = verdict.merge(SendFileGuard::Ask(format!(
+                "combined short flag {arg:?} with -f is not pre-allowed"
+            )));
+            i += 1;
+            continue;
         }
         if arg == "--stdin" || arg.starts_with("--stdin=") {
-            bail!("send --stdin is not pre-allowed");
+            verdict = verdict.merge(SendFileGuard::Ask(
+                "send --stdin is not pre-allowed".to_string(),
+            ));
+            i += 1;
+            continue;
         }
         i += 1;
     }
-    Ok(())
+    verdict
 }
 
-fn check_send_file_path(raw: &str, cwd: &str) -> Result<()> {
-    if raw.is_empty() || raw == "-" {
-        bail!("send --file {raw:?} is not a pre-allowed file path");
+fn expand_tilde(raw: &str) -> Option<String> {
+    if raw == "~" {
+        return std::env::var("HOME").ok().filter(|v| !v.is_empty());
     }
-    let full = if Path::new(raw).is_absolute() {
-        PathBuf::from(raw)
+    if let Some(rest) = raw.strip_prefix("~/") {
+        let home = std::env::var("HOME").ok().filter(|v| !v.is_empty())?;
+        return Some(format!("{}/{rest}", home.trim_end_matches('/')));
+    }
+    None
+}
+
+fn has_shell_expansion(raw: &str) -> bool {
+    raw.contains('$')
+        || raw.contains('`')
+        || raw.contains('*')
+        || raw.contains('?')
+        || raw.contains('[')
+}
+
+fn evaluate_send_file_path(raw: &str, cwd: &str) -> SendFileGuard {
+    if raw.is_empty() || raw == "-" {
+        return SendFileGuard::Ask(format!(
+            "send --file {raw:?} is not a pre-allowed file path"
+        ));
+    }
+    let expanded = if raw.starts_with('~') {
+        match expand_tilde(raw) {
+            Some(p) => p,
+            None => {
+                if is_sensitive_path(Path::new(raw)) {
+                    return SendFileGuard::Deny(format!(
+                        "send --file {raw:?} targets a protected credential path"
+                    ));
+                }
+                return SendFileGuard::Ask(format!(
+                    "send --file {raw:?} uses tilde expansion outside allowed roots (cwd, /tmp, /var/tmp)"
+                ));
+            }
+        }
+    } else {
+        raw.to_string()
+    };
+    if is_sensitive_path(Path::new(&expanded)) {
+        return SendFileGuard::Deny(format!(
+            "send --file {raw:?} targets a protected credential path"
+        ));
+    }
+    if has_shell_expansion(&expanded) {
+        return SendFileGuard::Ask(format!(
+            "send --file {raw:?} uses shell expansion and requires approval"
+        ));
+    }
+    let full = if Path::new(&expanded).is_absolute() {
+        PathBuf::from(&expanded)
     } else {
         if cwd.is_empty() || !Path::new(cwd).is_absolute() {
-            bail!("relative send --file path {raw:?} with no absolute working directory");
+            return SendFileGuard::Ask(format!(
+                "relative send --file path {raw:?} with no absolute working directory"
+            ));
         }
-        Path::new(cwd).join(raw)
+        Path::new(cwd).join(&expanded)
     };
     let lexical = clean(&full);
     if is_sensitive_path(&lexical) {
-        bail!("send --file {raw:?} targets a protected credential path");
+        return SendFileGuard::Deny(format!(
+            "send --file {raw:?} targets a protected credential path"
+        ));
     }
-    let real = std::fs::canonicalize(&full)
-        .with_context(|| format!("resolving send --file {}", full.display()))?;
+    let real = match std::fs::canonicalize(&full) {
+        Ok(r) => r,
+        Err(e) => {
+            return SendFileGuard::Ask(format!("resolving send --file {}: {e}", full.display()));
+        }
+    };
     if is_sensitive_path(&real) {
-        bail!(
+        return SendFileGuard::Deny(format!(
             "send --file {raw:?} resolves to protected credential path {}",
             real.display()
-        );
+        ));
     }
-    let meta = std::fs::metadata(&real)
-        .with_context(|| format!("stating send --file {}", real.display()))?;
+    let meta = match std::fs::metadata(&real) {
+        Ok(m) => m,
+        Err(e) => {
+            return SendFileGuard::Ask(format!("stating send --file {}: {e}", real.display()));
+        }
+    };
     if !meta.is_file() {
-        bail!("send --file {raw:?} is not a regular file");
+        return SendFileGuard::Ask(format!("send --file {raw:?} is not a regular file"));
     }
 
     let mut allowed_roots = Vec::new();
@@ -149,12 +253,116 @@ fn check_send_file_path(raw: &str, cwd: &str) -> Result<()> {
         }
     }
     if !allowed_roots.iter().any(|root| real.starts_with(root)) {
-        bail!(
+        return SendFileGuard::Ask(format!(
             "send --file {raw:?} resolves to {}, outside allowed roots (cwd, /tmp, /var/tmp)",
             real.display()
-        );
+        ));
     }
-    Ok(())
+    SendFileGuard::Allow
+}
+
+/// Splits a shell command line into simple-command token lists across unquoted
+/// separators (`;`, `&&`, `||`, `|`, `&`, `\n`), preserving unexpanded tokens
+/// like `~/.ssh/id_x` and `$HOME/.ssh/id_x` so `check_send_file_guard` still
+/// inspects them even when `literal_words` rejects shell syntax.
+fn scan_shell_segments(command: &str) -> Vec<Vec<String>> {
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut current_seg: Vec<String> = Vec::new();
+    let mut current_word = String::new();
+    let mut in_word = false;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = command.chars().peekable();
+
+    let flush_word = |seg: &mut Vec<String>, word: &mut String, flag: &mut bool| {
+        if *flag {
+            seg.push(std::mem::take(word));
+            *flag = false;
+        }
+    };
+    let flush_seg = |segs: &mut Vec<Vec<String>>, seg: &mut Vec<String>| {
+        if !seg.is_empty() {
+            segs.push(std::mem::take(seg));
+        }
+    };
+
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                current_word.push(c);
+            }
+            continue;
+        }
+        if in_double {
+            match c {
+                '"' => in_double = false,
+                '\\' => {
+                    if let Some(&next) = chars.peek() {
+                        if matches!(next, '"' | '\\' | '$' | '`' | '\n') {
+                            chars.next();
+                            if next != '\n' {
+                                current_word.push(next);
+                            }
+                        } else {
+                            current_word.push('\\');
+                        }
+                    }
+                }
+                _ => current_word.push(c),
+            }
+            continue;
+        }
+        match c {
+            '\'' => {
+                in_single = true;
+                in_word = true;
+            }
+            '"' => {
+                in_double = true;
+                in_word = true;
+            }
+            '\\' => {
+                if let Some(next) = chars.next()
+                    && next != '\n'
+                {
+                    current_word.push(next);
+                    in_word = true;
+                }
+            }
+            ' ' | '\t' | '\r' => {
+                flush_word(&mut current_seg, &mut current_word, &mut in_word);
+            }
+            ';' | '\n' => {
+                flush_word(&mut current_seg, &mut current_word, &mut in_word);
+                flush_seg(&mut segments, &mut current_seg);
+            }
+            '&' | '|' => {
+                if chars.peek() == Some(&c) {
+                    chars.next();
+                }
+                flush_word(&mut current_seg, &mut current_word, &mut in_word);
+                flush_seg(&mut segments, &mut current_seg);
+            }
+            _ => {
+                current_word.push(c);
+                in_word = true;
+            }
+        }
+    }
+    flush_word(&mut current_seg, &mut current_word, &mut in_word);
+    flush_seg(&mut segments, &mut current_seg);
+    segments
+}
+
+fn is_env_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 // Refuses overly broad cwd roots (`/` or `$HOME` or any ancestor of `$HOME`)
@@ -291,6 +499,52 @@ impl Checker {
             None => bail!("no subcommand"),
             Some(a) => bail!("subcommand {a:?} isn't a safe one"),
         }
+    }
+
+    /// Inspects `command` (including forms with `~`, `$VAR`, or shell chains
+    /// that `literal_words` rejects) for any `agent send -f/--file`/`--stdin`
+    /// invocation, returning `Deny` for credential stores and `Ask` for paths
+    /// outside `{cwd, /tmp, /var/tmp}` or stdin flags.
+    pub fn check_send_file_guard(&self, command: &str, cwd: &str) -> SendFileGuard {
+        let mut verdict = SendFileGuard::Allow;
+        let prog_name = Path::new(&self.program).file_name();
+        for seg in scan_shell_segments(command) {
+            let mut idx = 0;
+            while idx < seg.len() {
+                let w = seg[idx].as_str();
+                if is_env_assignment(w) || matches!(w, "env" | "command" | "exec") {
+                    idx += 1;
+                    continue;
+                }
+                break;
+            }
+            let Some(prog) = seg.get(idx) else {
+                continue;
+            };
+            let matches_prog = self.same_program(prog, cwd).is_ok()
+                || expand_tilde(prog).is_some_and(|exp| self.same_program(&exp, cwd).is_ok())
+                || (prog_name.is_some() && Path::new(prog).file_name() == prog_name);
+            if !matches_prog {
+                continue;
+            }
+            let mut rest = &seg[idx + 1..];
+            while let Some(first) = rest.first() {
+                let f = first.as_str();
+                if LEADING_FLAGS.contains(&f) {
+                    rest = &rest[1..];
+                } else if ROOT_FLAGS.contains(&f) {
+                    rest = if rest.len() >= 2 { &rest[2..] } else { &[] };
+                } else if root_flag(f) {
+                    rest = &rest[1..];
+                } else {
+                    break;
+                }
+            }
+            if rest.first().map(String::as_str) == Some("send") {
+                verdict = verdict.merge(evaluate_send_file_args(&rest[1..], cwd));
+            }
+        }
+        verdict
     }
 
     // same_program reports whether prog, as the shell would find it from
@@ -1191,6 +1445,55 @@ mod tests {
             assert!(
                 checker.check(&bad_cmd, &cwd_s).is_err(),
                 "expected refusal for {bad_cmd:?}"
+            );
+        }
+
+        // Active PreToolUse guard (check_send_file_guard) distinguishes Deny
+        // (credential stores, including tilde/$HOME/chained forms) from Ask
+        // (outside roots / stdin / missing) and Allow (safe files / plain send).
+        assert_eq!(
+            checker.check_send_file_guard(&format!("{bin_s} send helper 'hello'"), &cwd_s),
+            SendFileGuard::Allow
+        );
+        assert_eq!(
+            checker.check_send_file_guard(
+                &format!("{bin_s} send helper -f {}", in_tmp.display()),
+                &cwd_s
+            ),
+            SendFileGuard::Allow
+        );
+        for deny_cmd in [
+            format!("{bin_s} send helper -f ~/.ssh/id_x"),
+            format!("{bin_s} send helper@remote -f ~/.gnupg/secring.gpg"),
+            format!("{bin_s} send helper -f ~/.config/push-scan/patterns.txt"),
+            format!("{bin_s} send helper -f \"$HOME/.ssh/id_x\""),
+            format!("{bin_s} send helper -f={}", ssh_link.display()),
+            format!("true && {bin_s} send helper -f ~/.ssh/id_x"),
+        ] {
+            assert!(
+                matches!(
+                    checker.check_send_file_guard(&deny_cmd, &cwd_s),
+                    SendFileGuard::Deny(_)
+                ),
+                "expected Deny for {deny_cmd:?}, got {:?}",
+                checker.check_send_file_guard(&deny_cmd, &cwd_s)
+            );
+        }
+        for ask_cmd in [
+            format!("{bin_s} send helper -f /etc/hosts"),
+            format!("{bin_s} send helper --stdin"),
+            format!("{bin_s} send helper --stdin=true"),
+            format!("{bin_s} send helper -f -"),
+            format!("{bin_s} send helper -f does-not-exist.md"),
+            format!("{bin_s} send helper -f $SOME_SECRET_PATH"),
+        ] {
+            assert!(
+                matches!(
+                    checker.check_send_file_guard(&ask_cmd, &cwd_s),
+                    SendFileGuard::Ask(_)
+                ),
+                "expected Ask for {ask_cmd:?}, got {:?}",
+                checker.check_send_file_guard(&ask_cmd, &cwd_s)
             );
         }
     }
