@@ -2081,6 +2081,7 @@ mod task_contract_tests {
                 schema_version: TASK_SCHEMA_VERSION,
                 prefixes: vec!["hub".into()],
                 floors: TaskDecisionFloors::default(),
+                features: vec![agent_wire::TASK_FEATURE_PRACTICE_PROPOSALS.into()],
             }),
             TaskReply::Where(TaskWhereReply {
                 id: "hub-t12".into(),

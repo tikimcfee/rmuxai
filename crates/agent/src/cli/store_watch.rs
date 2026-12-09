@@ -1038,12 +1038,16 @@ mod platform {
 }
 
 /// Event-driven OS file watcher for a git-backed practice store's `main` ref
-/// (`refs/heads/main` and `packed-refs`, using `inotify` on Linux and `kqueue`
-/// on macOS; zero timers, zero polling).
+/// (loose `refs/heads/main` and `packed-refs`, using `inotify` on Linux and
+/// `kqueue` on macOS; zero timers, zero polling).
 ///
-/// Fires `on_main_moved(new_sha)` whenever `refs/heads/main` moves outside our
-/// own ops (e.g., someone commits directly in the live store checkout or runs
-/// `git pack-refs`), deduplicated by resolved commit SHA via `agent-source`.
+/// Fires `on_main_moved(new_sha)` whenever `refs/heads/main` moves (including
+/// direct commits in the live checkout, `git pack-refs`, and our own
+/// `practice_edit`/`accept` commits — producing a harmless duplicate
+/// `changed(practice)` event on our own ops that `Model` deduplicates by
+/// `host_ver`), deduplicated per watcher by resolved commit SHA via
+/// `agent-source`. Note: watches standard loose refs + `packed-refs`; git
+/// reftable repositories are not covered.
 pub struct PracticeRefWatcher {
     stop_flag: Arc<AtomicBool>,
     ctrl_wr: Arc<OwnedFd>,

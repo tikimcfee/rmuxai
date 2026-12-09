@@ -1183,8 +1183,10 @@ pub fn serve_bus(
         (None, None)
     };
     // Event-driven practice store ref watcher: on the store host, watches
-    // `refs/heads/main` and `packed-refs` via OS file notifications (inotify/kqueue,
-    // zero polling) so direct commits in the live checkout push `changed(practice)`.
+    // loose `refs/heads/main` and `packed-refs` via OS file notifications
+    // (inotify/kqueue, zero polling; reftable repos not covered) so direct
+    // checkout commits push `changed(practice)` (also fires harmlessly on our
+    // own commits, deduplicated downstream by `host_ver`).
     let practice_ref_watcher = if practice_source_configured && !practice_config_corrupt {
         match super::practice::configured_store_root(ctx) {
             Ok(Some(store_root)) => {

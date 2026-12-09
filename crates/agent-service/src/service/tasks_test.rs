@@ -8049,4 +8049,18 @@ fn practice_proposals_create_list_show_answer_and_caller_enforcement() {
         "remote list leaked secret in what: {}",
         listed3.what
     );
+
+    // 8. N1: TaskAction::Info keeps schema_version == 2 and advertises
+    //    `practice_proposals` in additive `features`.
+    let TaskReply::Info(info) = env.run(&person, TaskAction::Info).unwrap() else {
+        panic!();
+    };
+    assert_eq!(info.schema_version, 2);
+    assert!(
+        info.features
+            .iter()
+            .any(|f| f == agent_wire::TASK_FEATURE_PRACTICE_PROPOSALS),
+        "expected practice_proposals in features, got {:?}",
+        info.features
+    );
 }

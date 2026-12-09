@@ -122,6 +122,7 @@ impl Handler for TasksFakeHandler {
                 schema_version: 1,
                 prefixes: self.prefixes.clone(),
                 floors: TaskDecisionFloors::default(),
+                ..Default::default()
             })),
             TaskAction::Where { id } => {
                 let found = self.known_ids.iter().any(|k| k == &id);

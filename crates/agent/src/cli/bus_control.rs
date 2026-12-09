@@ -1461,65 +1461,124 @@ fn peer_pid_of(sock: &UnixStream) -> Option<i32> {
 }
 
 /// Reads `AGENT_NAME`, `CLAUDECODE`, and `AI_AGENT` from the peer process
-/// environment if readable for a same-UID process.
+/// environment for a same-UID process.
 ///
-/// For an in-process peer (unit tests where client and `ControlServer` share a
-/// PID), reads `std::env::var` so test `EnvGuard` mutations are respected
-/// (Linux `/proc/self/environ` is an immutable `execve` snapshot). For any
-/// other PID on Linux, reads `/proc/<pid>/environ`.
-fn read_peer_agent_env(pid: i32) -> (Option<String>, Option<String>, Option<String>) {
+/// - For an in-process peer (unit tests where client and `ControlServer` share
+///   a PID), reads `std::env::var` so test `EnvGuard` mutations are respected
+///   (Linux `/proc/self/environ` is an immutable `execve` snapshot).
+/// - For any other PID on Linux, reads `/proc/<pid>/environ`; an unreadable
+///   environ file returns `Err` so the caller fails closed to `Unknown` rather
+///   than falling open as a person.
+/// - On macOS, a non-root process cannot read another process's environment
+///   without special entitlements, so macOS returns `Ok((None, None, None))`
+///   and relies on `LOCAL_PEERPID` + `proc_ancestors` + `AgentService::caller_agent`
+///   (macOS hosts are leaf hosts, not the practice store host).
+#[derive(Debug, Default)]
+struct PeerAgentEnv {
+    agent_name: Option<String>,
+    claudecode: Option<String>,
+    ai_agent: Option<String>,
+}
+
+fn read_peer_agent_env(pid: i32) -> Result<PeerAgentEnv, String> {
     let parse_non_empty =
         |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     if pid == std::process::id() as i32 {
-        return (
-            parse_non_empty(std::env::var("AGENT_NAME").ok()),
-            parse_non_empty(std::env::var("CLAUDECODE").ok()),
-            parse_non_empty(std::env::var("AI_AGENT").ok()),
-        );
+        return Ok(PeerAgentEnv {
+            agent_name: parse_non_empty(std::env::var("AGENT_NAME").ok()),
+            claudecode: parse_non_empty(std::env::var("CLAUDECODE").ok()),
+            ai_agent: parse_non_empty(std::env::var("AI_AGENT").ok()),
+        });
     }
     #[cfg(target_os = "linux")]
     {
-        let Ok(bytes) = std::fs::read(format!("/proc/{pid}/environ")) else {
-            return (None, None, None);
-        };
-        let mut agent_name = None;
-        let mut claudecode = None;
-        let mut ai_agent = None;
+        let bytes = std::fs::read(format!("/proc/{pid}/environ"))
+            .map_err(|e| format!("reading /proc/{pid}/environ: {e}"))?;
+        let mut env = PeerAgentEnv::default();
         for entry in bytes.split(|&b| b == 0) {
             if let Ok(s) = std::str::from_utf8(entry)
                 && let Some((k, v)) = s.split_once('=')
             {
                 match k {
-                    "AGENT_NAME" => agent_name = parse_non_empty(Some(v.to_string())),
-                    "CLAUDECODE" => claudecode = parse_non_empty(Some(v.to_string())),
-                    "AI_AGENT" => ai_agent = parse_non_empty(Some(v.to_string())),
+                    "AGENT_NAME" => env.agent_name = parse_non_empty(Some(v.to_string())),
+                    "CLAUDECODE" => env.claudecode = parse_non_empty(Some(v.to_string())),
+                    "AI_AGENT" => env.ai_agent = parse_non_empty(Some(v.to_string())),
                     _ => {}
                 }
             }
         }
-        (agent_name, claudecode, ai_agent)
+        Ok(env)
     }
     #[cfg(not(target_os = "linux"))]
     {
+        // macOS does not expose peer process environment to same-UID non-root
+        // processes; rely on `LOCAL_PEERPID` + `proc_ancestors` + `caller_agent`.
         let _ = parse_non_empty;
-        (None, None, None)
+        Ok(PeerAgentEnv::default())
     }
 }
 
-/// Resolves the caller identity for a `control.sock` connection once at accept:
-/// peer PID -> `proc_ancestors` -> `AgentService::caller_agent(chain)` -> peer
-/// `AGENT_NAME`/`CLAUDECODE`/`AI_AGENT`. Fails closed (`PeerCaller::Unknown`)
-/// if the PID, ancestor walk, or service check fails.
-fn resolve_peer_caller(sock: &UnixStream, shared: &ControlShared) -> super::practice::PeerCaller {
+/// Lazy per-connection peer caller resolver for `control.sock`.
+///
+/// Captures only `peer_pid` at accept (one `getsockopt`, zero `/proc` or termd
+/// lookups on read-only connections), resolving and caching `PeerCaller` on the
+/// first practice write op (`OP_PRACTICE_*`).
+struct ConnPeerCaller {
+    peer_pid: Option<i32>,
+    resolved: std::sync::OnceLock<super::practice::PeerCaller>,
+}
+
+impl ConnPeerCaller {
+    fn from_socket(sock: &UnixStream) -> Self {
+        Self {
+            peer_pid: peer_pid_of(sock),
+            resolved: std::sync::OnceLock::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn fixed(caller: super::practice::PeerCaller) -> Self {
+        let resolved = std::sync::OnceLock::new();
+        let _ = resolved.set(caller);
+        Self {
+            peer_pid: None,
+            resolved,
+        }
+    }
+
+    fn resolve(&self, shared: &ControlShared) -> &super::practice::PeerCaller {
+        self.resolved
+            .get_or_init(|| resolve_peer_caller_for_pid(self.peer_pid, shared))
+    }
+}
+
+/// Resolves caller identity for `peer_pid`:
+/// `[peer_pid, ...proc_ancestors(peer_pid)]` -> `AgentService::caller_agent` ->
+/// peer `AGENT_NAME`/`CLAUDECODE`/`AI_AGENT`.
+///
+/// Fails closed (`PeerCaller::Unknown`) if `peer_pid` is missing, the ancestor
+/// walk fails, `/proc/<pid>/environ` is unreadable (Linux), or the local service
+/// check fails. Person-started AI sessions (`CLAUDECODE` / `AI_AGENT` without
+/// `AGENT_NAME`) resolve to `PeerCaller::AiSession(<label>)` matching
+/// `caller_actor` so propose/comment/withdraw succeed while edit/accept/decline
+/// remain refused.
+fn resolve_peer_caller_for_pid(
+    peer_pid: Option<i32>,
+    shared: &ControlShared,
+) -> super::practice::PeerCaller {
     use super::practice::PeerCaller;
-    let Some(pid) = peer_pid_of(sock) else {
+    let Some(pid) = peer_pid else {
         return PeerCaller::Unknown("peer pid unavailable on control.sock".into());
     };
-    let chain = match agent_base::util::proc_ancestors(pid) {
-        Ok(c) if !c.is_empty() => c,
-        Ok(_) => return PeerCaller::Unknown(format!("empty process ancestor chain for pid {pid}")),
+    let mut chain = match agent_base::util::proc_ancestors(pid) {
+        Ok(c) => c,
         Err(e) => return PeerCaller::Unknown(format!("proc_ancestors({pid}): {e:#}")),
     };
+    // `proc_ancestors(pid)` starts at `pid`'s parent; prepend `pid` itself so
+    // `AgentService::caller_agent` inspects `pid`'s own cgroup leaf and pane.
+    if chain.first().copied() != Some(pid) {
+        chain.insert(0, pid);
+    }
     let Some(share) = shared.ctx_share.as_ref() else {
         return PeerCaller::Unknown("control server has no local service context".into());
     };
@@ -1534,24 +1593,18 @@ fn resolve_peer_caller(sock: &UnixStream, shared: &ControlShared) -> super::prac
         Err(e) => return PeerCaller::Unknown(format!("caller_agent({pid}): {e:#}")),
     }
 
-    let (agent_name, claudecode, ai_agent) = read_peer_agent_env(pid);
-    if let Some(name) = agent_name {
+    let env = match read_peer_agent_env(pid) {
+        Ok(env) => env,
+        Err(reason) => return PeerCaller::Unknown(reason),
+    };
+    if let Some(name) = env.agent_name {
         return PeerCaller::Agent(name);
     }
-    if let Some(ai) = ai_agent {
-        if !matches!(ai.to_ascii_lowercase().as_str(), "1" | "true" | "yes")
-            && agent_wire::validate_agent(&ai).is_ok()
-        {
-            return PeerCaller::Agent(ai);
-        }
-        return PeerCaller::Unknown(format!(
-            "peer pid {pid} has AI_AGENT set without AGENT_NAME"
-        ));
-    }
-    if claudecode.is_some() {
-        return PeerCaller::Unknown(format!(
-            "peer pid {pid} has CLAUDECODE set without AGENT_NAME"
-        ));
+    if let Some(label) = super::task_route::ai_session_label_from_env(
+        env.ai_agent.as_deref(),
+        env.claudecode.as_deref(),
+    ) {
+        return PeerCaller::AiSession(label);
     }
     PeerCaller::Person
 }
@@ -1574,7 +1627,7 @@ fn handle_control_conn_with_hook<F: FnMut()>(
     stop_ctx: Context,
     mut before_drain: F,
 ) {
-    let peer_caller = Arc::new(resolve_peer_caller(&sock, &shared));
+    let peer_caller = Arc::new(ConnPeerCaller::from_socket(&sock));
     let mut write_closed = match configure_control_sock(&sock) {
         Ok(writable) => !writable,
         Err(_) => return,
@@ -2188,7 +2241,7 @@ fn dispatch_control_line(
     conn_id: u64,
     line: &[u8],
     shared: &Arc<ControlShared>,
-    peer_caller: &Arc<super::practice::PeerCaller>,
+    peer_caller: &Arc<ConnPeerCaller>,
     conn_ctx: &Context,
     inbox: &Arc<ConnInbox>,
     rpc_workers: &Arc<(Mutex<usize>, Condvar)>,
@@ -2600,7 +2653,7 @@ fn dispatch_control_line(
 fn execute_control_rpc(
     id: u64,
     shared: &ControlShared,
-    peer_caller: &super::practice::PeerCaller,
+    peer_caller: &ConnPeerCaller,
     ctx: &Context,
     target: &str,
     rpc: &str,
@@ -2741,7 +2794,7 @@ fn check_view_reply_limit(raw_len: usize, limit: usize) -> Result<(), String> {
 fn dispatch_local_only_response(
     id: u64,
     shared: &ControlShared,
-    peer_caller: &super::practice::PeerCaller,
+    peer_caller: &ConnPeerCaller,
     ctx: &Context,
     rpc: &str,
     payload_bytes: &[u8],
@@ -2879,7 +2932,7 @@ fn open_dedicated_store(
 fn run_local_only_op(
     shared: &ControlShared,
     share: &CtxShare,
-    peer_caller: &super::practice::PeerCaller,
+    peer_caller: &ConnPeerCaller,
     slot: &LocalSlotGuard<'_>,
     ctx: &Context,
     rpc: &str,
@@ -3053,9 +3106,9 @@ fn run_local_only_op(
                 own_host: &shared.own_host,
                 serves_tasks: shared.serves_tasks,
             };
-            let resp =
-                super::practice::exec_practice_edit(&qctx, &req, Some(task_bus), peer_caller)
-                    .map_err(|e| format!("{e:#}"))?;
+            let caller = peer_caller.resolve(shared);
+            let resp = super::practice::exec_practice_edit(&qctx, &req, Some(task_bus), caller)
+                .map_err(|e| format!("{e:#}"))?;
             let raw = serde_json::value::to_raw_value(&resp)
                 .map_err(|e| format!("encoding {OP_PRACTICE_EDIT} reply: {e}"))?;
             Ok(Some(raw))
@@ -3074,8 +3127,9 @@ fn run_local_only_op(
                 own_host: &shared.own_host,
                 serves_tasks: shared.serves_tasks,
             };
+            let caller = peer_caller.resolve(shared);
             let resp =
-                super::practice::exec_practice_propose(&qctx, "", req, Some(task_bus), peer_caller)
+                super::practice::exec_practice_propose(&qctx, "", req, Some(task_bus), caller)
                     .map_err(|e| format!("{e:#}"))?;
             let raw = serde_json::value::to_raw_value(&resp)
                 .map_err(|e| format!("encoding {OP_PRACTICE_PROPOSE} reply: {e}"))?;
@@ -3095,12 +3149,13 @@ fn run_local_only_op(
                 own_host: &shared.own_host,
                 serves_tasks: shared.serves_tasks,
             };
+            let caller = peer_caller.resolve(shared);
             let resp = super::practice::exec_practice_proposal_answer(
                 &qctx,
                 "",
                 &req,
                 Some(task_bus),
-                peer_caller,
+                caller,
             )
             .map_err(|e| format!("{e:#}"))?;
             let raw = serde_json::value::to_raw_value(&resp)
@@ -5540,7 +5595,9 @@ mod tests {
         })
         .unwrap();
 
-        let person_caller = Arc::new(super::super::practice::PeerCaller::Person);
+        let person_caller = Arc::new(ConnPeerCaller::fixed(
+            super::super::practice::PeerCaller::Person,
+        ));
         dispatch_control_line(
             1,
             &line,
@@ -8081,5 +8138,19 @@ mod tests {
                 g.name
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unreadable_peer_environ_fails_closed() {
+        // Nonexistent PID cannot have its /proc/<pid>/environ read; must fail
+        // closed as Err rather than silently returning empty env (which would
+        // fall through to PeerCaller::Person).
+        let err = read_peer_agent_env(i32::MAX)
+            .expect_err("unreadable /proc/<pid>/environ must fail closed");
+        assert!(err.contains("environ"), "{err}");
+
+        // Current process always succeeds (reads live std::env::var).
+        assert!(read_peer_agent_env(std::process::id() as i32).is_ok());
     }
 }

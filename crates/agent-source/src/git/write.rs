@@ -8,12 +8,17 @@
 //! with `check-ref-format`), with these differences:
 //! - No network: nothing here fetches or pushes, and a partial clone doesn't
 //!   fetch a missing object on demand (`GIT_NO_LAZY_FETCH=1`).
-//! - The repo's own hooks run, as they would for a person's `git commit`
-//!   (`pre-commit`, `commit-msg`, `post-checkout`, `post-rewrite`, ...): a
-//!   write that skipped them would land what the repo's owner set up to
-//!   refuse. So do the repo's configured filters and merge drivers. Hooks
-//!   kept as tracked files (`.husky/`, `lefthook.yml`, ...) are the work
-//!   tree's to change, so whoever edits the tree chooses what they run.
+//! - Working-tree commit/rebase helpers run the repo's own hooks, as they would
+//!   for a person's `git commit` (`pre-commit`, `commit-msg`, `post-checkout`,
+//!   `post-rewrite`, ...): a write that skipped them would land what the repo's
+//!   owner set up to refuse. So do the repo's configured filters and merge
+//!   drivers. Hooks kept as tracked files (`.husky/`, `lefthook.yml`, ...) are
+//!   the work tree's to change, so whoever edits the tree chooses what they run.
+//!   By contrast, pure-plumbing CAS commits ([`GitWriter::commit_files_cas`])
+//!   deliberately skip git hooks (and filters) so they never touch the live
+//!   checkout before `update-ref`; they validate the candidate tree explicitly
+//!   via their `validate_export` callback instead (for repositories without git
+//!   hooks such as the practice store).
 //! - Commits are never signed (`commit.gpgSign=false`): a signature is a
 //!   person's word on what they read, and an unattended signer can stall on
 //!   a pinentry or a key touch.
@@ -570,9 +575,19 @@ impl GitWriter<'_> {
                     .parent()
                     .ok_or_else(|| anyhow::anyhow!("missing parent dir for {}", u.rel_path))?;
                 std::fs::create_dir_all(parent)?;
+                #[cfg(unix)]
+                let target_perms = {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    std::fs::symlink_metadata(&target_abs)
+                        .ok()
+                        .map(|m| m.permissions())
+                        .unwrap_or_else(|| std::fs::Permissions::from_mode(0o644))
+                };
                 let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
                 tmp.write_all(u.content)?;
                 tmp.flush()?;
+                #[cfg(unix)]
+                tmp.as_file().set_permissions(target_perms)?;
                 // Re-check right before rename so a symlink swapped in cannot be followed.
                 if has_symlink_component(root, u.rel_path) {
                     bail!("symlink appeared before refresh");

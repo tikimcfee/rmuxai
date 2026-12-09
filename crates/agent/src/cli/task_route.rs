@@ -7,9 +7,9 @@ use agent_base::gostd::strconv::quote;
 use agent_base::util::sanitize_terminal;
 use agent_bus::{
     AnswerProof, Conn, Context, Decision, DecisionListRequest, OP_TASKS, RpcClient,
-    TASK_SCHEMA_VERSION, TaskAction, TaskArtifact, TaskArtifactKind, TaskArtifactsRequest,
-    TaskItem, TaskListRequest, TaskReadyRequest, TaskReply, TaskRequest, Time as BusTime,
-    is_no_bus, is_unanswered, validate_host,
+    TASK_FEATURE_PRACTICE_PROPOSALS, TASK_SCHEMA_VERSION, TaskAction, TaskArtifact,
+    TaskArtifactKind, TaskArtifactsRequest, TaskItem, TaskListRequest, TaskReadyRequest, TaskReply,
+    TaskRequest, TaskStoreInfo, Time as BusTime, is_no_bus, is_unanswered, validate_host,
 };
 use agent_service::TaskCaller;
 use agent_store::HANDOVER_SENDER;
@@ -147,12 +147,14 @@ pub(crate) fn is_agent_or_ai_caller(ctx: &Ctx) -> bool {
         || !getenv("CLAUDECODE").is_empty()
 }
 
-/// Label for a person-started AI CLI session with no agent record (matching
-/// `send.rs`'s `unrecorded_sender()`, formatted as a valid agent-name token so
-/// it vouches cleanly across the bus and never records as `person@host`).
-fn unrecorded_ai_session_label() -> Option<String> {
-    let v = getenv("AI_AGENT");
-    if !v.is_empty() {
+/// Label for a person-started AI CLI session with no agent record, derived from
+/// `AI_AGENT` / `CLAUDECODE` environment values (formatted as a valid agent-name
+/// token so it vouches cleanly across the bus and never records as `person@host`).
+pub(crate) fn ai_session_label_from_env(
+    ai_agent: Option<&str>,
+    claudecode: Option<&str>,
+) -> Option<String> {
+    if let Some(v) = ai_agent.map(str::trim).filter(|s| !s.is_empty()) {
         let tool = v.split('_').next().unwrap_or_default();
         if tool.to_ascii_lowercase().starts_with("claude") {
             return Some("claude-session".to_string());
@@ -169,10 +171,19 @@ fn unrecorded_ai_session_label() -> Option<String> {
         }
         return Some("ai-session".to_string());
     }
-    if !getenv("CLAUDECODE").is_empty() {
+    if claudecode.is_some_and(|s| !s.trim().is_empty()) {
         return Some("claude-session".to_string());
     }
     None
+}
+
+fn unrecorded_ai_session_label() -> Option<String> {
+    let ai = getenv("AI_AGENT");
+    let cc = getenv("CLAUDECODE");
+    ai_session_label_from_env(
+        (!ai.is_empty()).then_some(ai.as_str()),
+        (!cc.is_empty()).then_some(cc.as_str()),
+    )
 }
 
 /// Resolves the claimed actor name for general task/decision operations:
@@ -297,49 +308,77 @@ pub(crate) fn call_task_op(
     call_task_op_as(ctx, store_flag, target_id, &caller_agent, action, proof)
 }
 
-/// Minimum task-store schema version required by `action`:
-/// - `1`: legacy v1 task/decision ops;
-/// - `2`: neutral source/artifact names and `decide record`;
-/// - `3`: practice change proposals (`PracticeProposal*`).
-fn action_min_schema_version(action: &TaskAction) -> u32 {
+/// Reports whether `action` carries any v2 neutral field or variant that an
+/// older (`schema_version < 2`) store host would silently drop or fail to parse.
+fn action_needs_v2_store(action: &TaskAction) -> bool {
+    match action {
+        TaskAction::Create(r) => !r.source.is_empty(),
+        TaskAction::Update(r) => {
+            r.source.is_some()
+                || r.source_ref.is_some()
+                || r.land_check.is_some()
+                || r.add_artifacts
+                    .iter()
+                    .any(|a| matches!(a.kind, TaskArtifactKind::Checkout | TaskArtifactKind::Line))
+        }
+        TaskAction::List(r) => !r.source.is_empty(),
+        TaskAction::Ready(r) => !r.source.is_empty(),
+        TaskAction::Artifacts(r) => {
+            !r.source.is_empty()
+                || matches!(
+                    r.kind,
+                    Some(TaskArtifactKind::Checkout | TaskArtifactKind::Line)
+                )
+        }
+        TaskAction::RecordInstall(r) => !r.build_revision.is_empty(),
+        TaskAction::ConfigSetSource(_)
+        | TaskAction::ConfigRmSource { .. }
+        | TaskAction::ConfigCheckScript { .. }
+        | TaskAction::DecideRecord(_) => true,
+        _ => false,
+    }
+}
+
+/// Optional additive capability required in [`TaskStoreInfo::features`] for
+/// `action` (so additive tables never require a one-way major schema bump).
+fn action_required_feature(action: &TaskAction) -> Option<&'static str> {
     match action {
         TaskAction::PracticeProposalCreate(_)
         | TaskAction::PracticeProposalList { .. }
         | TaskAction::PracticeProposalShow { .. }
-        | TaskAction::PracticeProposalAnswer { .. } => TASK_SCHEMA_VERSION,
-        TaskAction::Create(r) if !r.source.is_empty() => 2,
-        TaskAction::Update(r)
-            if r.source.is_some()
-                || r.source_ref.is_some()
-                || r.land_check.is_some()
-                || r.add_artifacts.iter().any(|a| {
-                    matches!(a.kind, TaskArtifactKind::Checkout | TaskArtifactKind::Line)
-                }) =>
-        {
-            2
-        }
-        TaskAction::List(r) if !r.source.is_empty() => 2,
-        TaskAction::Ready(r) if !r.source.is_empty() => 2,
-        TaskAction::Artifacts(r)
-            if !r.source.is_empty()
-                || matches!(
-                    r.kind,
-                    Some(TaskArtifactKind::Checkout | TaskArtifactKind::Line)
-                ) =>
-        {
-            2
-        }
-        TaskAction::RecordInstall(r) if !r.build_revision.is_empty() => 2,
-        TaskAction::ConfigSetSource(_)
-        | TaskAction::ConfigRmSource { .. }
-        | TaskAction::ConfigCheckScript { .. }
-        | TaskAction::DecideRecord(_) => 2,
-        _ => 1,
+        | TaskAction::PracticeProposalAnswer { .. } => Some(TASK_FEATURE_PRACTICE_PROPOSALS),
+        _ => None,
     }
 }
 
-/// Checks that the target store host reports at least the minimum
-/// `schema_version` required by `action`, caching the `info` reply on `ctx`.
+fn check_store_info_for_action(
+    info: &TaskStoreInfo,
+    target_host: Option<&str>,
+    action: &TaskAction,
+) -> anyhow::Result<()> {
+    let host = if info.store_host.is_empty() {
+        target_host.unwrap_or("unknown")
+    } else {
+        info.store_host.as_str()
+    };
+    if action_needs_v2_store(action) && info.schema_version < TASK_SCHEMA_VERSION {
+        anyhow::bail!(
+            "the store host {host} runs an older agent that predates neutral names: upgrade it first"
+        );
+    }
+    if let Some(feat) = action_required_feature(action)
+        && !info.features.iter().any(|f| f == feat)
+    {
+        anyhow::bail!(
+            "the store host {host} runs an older agent that does not support practice proposals (missing store feature {feat:?}): upgrade it first"
+        );
+    }
+    Ok(())
+}
+
+/// Checks that the target store host reports the schema version and any
+/// additive [`TaskStoreInfo::features`] required by `action`, caching the
+/// `info` reply on `ctx`.
 pub(crate) fn ensure_store_schema_for_action(
     ctx: &Ctx,
     client: &RpcClient,
@@ -348,8 +387,9 @@ pub(crate) fn ensure_store_schema_for_action(
     caller_agent: &str,
     action: &TaskAction,
 ) -> anyhow::Result<()> {
-    let min_ver = action_min_schema_version(action);
-    if min_ver <= 1 {
+    let needs_v2 = action_needs_v2_store(action);
+    let req_feature = action_required_feature(action);
+    if !needs_v2 && req_feature.is_none() {
         return Ok(());
     }
     let cache_key = target_host.unwrap_or("").to_ascii_lowercase();
@@ -379,23 +419,7 @@ pub(crate) fn ensure_store_schema_for_action(
             info
         }
     };
-    if info.schema_version < min_ver {
-        let host = if info.store_host.is_empty() {
-            target_host.unwrap_or("unknown")
-        } else {
-            info.store_host.as_str()
-        };
-        if min_ver >= 3 {
-            anyhow::bail!(
-                "the store host {host} runs an older agent (task schema v{}, need v{min_ver}) that does not support practice proposals: upgrade it first",
-                info.schema_version
-            );
-        }
-        anyhow::bail!(
-            "the store host {host} runs an older agent that predates neutral names: upgrade it first"
-        );
-    }
-    Ok(())
+    check_store_info_for_action(&info, target_host, action)
 }
 
 fn ensure_v2_store_for_action(
@@ -1186,4 +1210,44 @@ pub(crate) fn resolve_direct_person_proof(ctx: &Ctx) -> anyhow::Result<AnswerPro
         "direct person answers require a terminal on stdin (run `agent decide answer` interactively in a terminal — pipes do not count as a person — or relay from an agent with --relayed-from {}:N)",
         local_host
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_bus::TaskStoreInfo;
+
+    #[test]
+    fn practice_proposal_gating_uses_feature_not_schema_bump() {
+        assert_eq!(TASK_SCHEMA_VERSION, 2);
+        let legacy_v2 = TaskStoreInfo {
+            store_host: "hub".into(),
+            schema_version: 2,
+            features: Vec::new(),
+            ..Default::default()
+        };
+        let list_proposals = TaskAction::PracticeProposalList {
+            include_closed: false,
+            limit_closed: 0,
+        };
+        let err = check_store_info_for_action(&legacy_v2, Some("hub"), &list_proposals)
+            .expect_err("v2 store without practice_proposals feature must refuse proposal actions");
+        let msg = format!("{err:#}");
+        assert!(msg.contains(TASK_FEATURE_PRACTICE_PROPOSALS), "{msg}");
+
+        // Neutral v2 task actions continue to work on the same v2 store.
+        let v2_task_action = TaskAction::ConfigRmSource {
+            source: "demo".into(),
+        };
+        check_store_info_for_action(&legacy_v2, Some("hub"), &v2_task_action)
+            .expect("v2 neutral action must succeed on v2 store");
+
+        // Once the store advertises the feature, proposal actions pass.
+        let with_feat = TaskStoreInfo {
+            features: vec![TASK_FEATURE_PRACTICE_PROPOSALS.to_string()],
+            ..legacy_v2
+        };
+        check_store_info_for_action(&with_feat, Some("hub"), &list_proposals)
+            .expect("v2 store advertising practice_proposals must allow proposal actions");
+    }
 }

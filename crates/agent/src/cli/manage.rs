@@ -424,12 +424,14 @@ pub(crate) fn assemble_view(
                     }
                 }
             }
-            let mut remote_iter = remote_hvs.into_iter();
             let mut local_slot = local_hv;
             for h in named {
                 if is_remote(h) {
-                    if let Some(hv) = remote_iter.next() {
-                        hosts.push(hv);
+                    if let Some(pos) = remote_hvs
+                        .iter()
+                        .position(|hv| hv.host.eq_ignore_ascii_case(h))
+                    {
+                        hosts.push(remote_hvs.remove(pos));
                     }
                 } else if let Some(hv) = local_slot.take() {
                     hosts.push(hv);
@@ -439,7 +441,7 @@ pub(crate) fn assemble_view(
             agent_bus::validate_host(single_raw)?;
             let host = canon(single_raw);
             if is_remote(&host) {
-                let mut hv = if let Some(lb) = live_bus {
+                let maybe_hv = if let Some(lb) = live_bus {
                     let rpc = RpcClient::new(lb.nc.clone(), Duration::ZERO);
                     query_one_peer(lb.nc, &rpc, lb.bus_ctx, &host, &peer_req, None)?
                 } else {
@@ -448,10 +450,12 @@ pub(crate) fn assemble_view(
                         query_one_peer(nc, c, &Context::background(), &host, &peer_req, None)
                     })?
                 };
-                if !manage_only.is_empty() && hv.reachable {
-                    hv.retain_slices(&manage_only);
+                if let Some(mut hv) = maybe_hv {
+                    if !manage_only.is_empty() && hv.reachable {
+                        hv.retain_slices(&manage_only);
+                    }
+                    hosts.push(hv);
                 }
-                hosts.push(hv);
             } else {
                 hosts.push(fetch_local_host(ctx, &req, live_bus)?);
             }
@@ -812,7 +816,9 @@ fn query_peers(
         None
     };
     let next_idx = AtomicUsize::new(0);
-    let slots: Vec<Mutex<Option<HostView>>> = (0..peers.len()).map(|_| Mutex::new(None)).collect();
+    // Outer Option: worker completed; inner Option: Some(HostView) or None (skipped).
+    let slots: Vec<Mutex<Option<Option<HostView>>>> =
+        (0..peers.len()).map(|_| Mutex::new(None)).collect();
     let worker_count = peers.len().min(MAX_VIEW_PEER_WORKERS);
     std::thread::scope(|s| {
         for _ in 0..worker_count {
@@ -830,8 +836,8 @@ fn query_peers(
                         query_one_peer(nc_ref, rpc, bctx, p, req, practice_capable)
                     })) {
                         Ok(Ok(v)) => v,
-                        Ok(Err(e)) => unreachable(p, format!("{e:#}")),
-                        Err(_) => unreachable(p, "asking it failed".to_string()),
+                        Ok(Err(e)) => Some(unreachable(p, format!("{e:#}"))),
+                        Err(_) => Some(unreachable(p, "asking it failed".to_string())),
                     };
                     *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(hv);
                 }
@@ -844,17 +850,19 @@ fn query_peers(
     slots
         .into_iter()
         .zip(peers)
-        .map(|(slot, p)| {
+        .filter_map(|(slot, p)| {
             slot.into_inner()
                 .unwrap_or_else(|e| e.into_inner())
-                .unwrap_or_else(|| unreachable(p, "asking it failed".to_string()))
+                .unwrap_or_else(|| Some(unreachable(p, "asking it failed".to_string())))
         })
         .collect()
 }
 
 /// Dispatches one remote `OP_MANAGE` call to `host`, stripping `Slice::Practice`
 /// unless `host` advertises `serves/practice-view` (so older peers never fail
-/// deserialization on an unknown slice variant).
+/// deserialization on an unknown slice variant). Returns `Ok(None)` to skip the
+/// host when stripping `Slice::Practice` leaves no slices to query (never
+/// fabricating a zeroed reachable `HostView`).
 fn query_one_peer(
     nc: &Conn,
     rpc: &RpcClient,
@@ -862,7 +870,7 @@ fn query_one_peer(
     host: &str,
     req: &Request,
     practice_capable: Option<&[String]>,
-) -> anyhow::Result<HostView> {
+) -> anyhow::Result<Option<HostView>> {
     if req.only.contains(&Slice::Practice) {
         let owned_capable;
         let capable = match practice_capable {
@@ -876,21 +884,16 @@ fn query_one_peer(
             let mut stripped = req.clone();
             stripped.only.retain(|s| *s != Slice::Practice);
             if stripped.only.is_empty() {
-                return Ok(HostView {
-                    host: host.to_string(),
-                    reachable: true,
-                    slices: vec![Slice::Practice],
-                    ..HostView::default()
-                });
+                return Ok(None);
             }
             let mut hv = rpc.manage(bctx, host, &stripped)?;
             if hv.reachable && !hv.slices.is_empty() && !hv.slices.contains(&Slice::Practice) {
                 hv.slices.push(Slice::Practice);
             }
-            return Ok(hv);
+            return Ok(Some(hv));
         }
     }
-    rpc.manage(bctx, host, req)
+    rpc.manage(bctx, host, req).map(Some)
 }
 
 /// This host's part of the view. The bus's manage op answers with the same.

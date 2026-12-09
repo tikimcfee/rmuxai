@@ -1023,27 +1023,43 @@ agent friction add "<summary>" --practice <file>     # cite a practice file for 
   remote peers; only sent to peers advertising `serves/practice-view`) and
   mutate via local `control.sock` ops `practice_edit`, `practice_propose`, and
   `practice_proposal_answer` (capability `"practice"`). The daemon resolves
-  the `control.sock` peer caller per connection (`SO_PEERCRED` /
-  `LOCAL_PEERPID` + `proc_ancestors` + `AgentService::caller_agent` + peer
-  environment, failing closed). Proposals live in the hub task DB
-  (`practice_proposals` / `practice_proposal_notes`, `TASK_SCHEMA_VERSION = 3`),
+  the `control.sock` peer caller lazily on the first practice write op
+  (`SO_PEERCRED` / `LOCAL_PEERPID` → `[pid, ...proc_ancestors(pid)]` →
+  `AgentService::caller_agent` → peer environment on Linux, failing closed on
+  unreadable `/proc/<pid>/environ`; macOS relies on `LOCAL_PEERPID` +
+  `proc_ancestors` + `caller_agent` because non-root peers cannot read another
+  process's environ). Person-started AI CLI sessions (`CLAUDECODE` / `AI_AGENT`
+  without `AGENT_NAME`) may propose, comment, and withdraw under their session
+  label (`claude-session`, etc.), while `practice_edit`, `accept`, and
+  `decline` remain strictly person-only. Proposals live in the hub task DB
+  (`practice_proposals` / `practice_proposal_notes`, gated via additive
+  `TaskStoreInfo.features` `"practice_proposals"` while keeping
+  `TASK_SCHEMA_VERSION = 2` so hub rollbacks never break task writes),
   attributed to the verified caller (`agent@host` or person). `practice_edit`
   and `accept` are person-only on the practice store host: they require `HEAD`
   on `main`, clean working/index state on the touched file and `CHANGELOG.md`,
   no symlinks, and a passing `agent practice check` on a temporary tree export
   before committing via pure git plumbing + compare-and-swap `update-ref`
-  (`agent-source`), appending a `CHANGELOG.md` stub under `## Unreleased`
-  (attributed to the configured author or repo `user.name`, plus `Proposed-by:`
-  trailer on accept) and publishing `changed:practice`, never running `publish`.
-  `practice_edit` requires a matching `base_blob` (`conflict:` on mismatch);
-  `accept` applies the proposal's unified diff against current `HEAD`
-  (refusing with `patch:` if hunks do not apply cleanly). An event-driven OS
-  ref watcher (`inotify`/`kqueue`) on `refs/heads/main` and `packed-refs` also
-  emits `changed:practice` when commits land directly in the checkout. Any edit
-  or proposal touching `rules/30*` or `hooks/` carries
-  `loosens_boundary_candidate: true` relative to
-  `boundary-baseline-2026-12-09`. Friction entries filed with
+  (`agent-source`, skipping git hooks), appending a `CHANGELOG.md` stub under
+  `## Unreleased` (attributed to `author_name` in `practice/config.json` or
+  repo `user.name`, plus `Proposed-by:` trailer on accept) and publishing
+  `changed:practice`, never running `publish`. `practice_edit` requires a
+  matching `base_blob` (`conflict:` on mismatch); `accept` applies the
+  proposal's unified diff against current `HEAD` (refusing with `patch:` if
+  hunks do not apply cleanly). An event-driven OS ref watcher
+  (`inotify`/`kqueue`) on loose `refs/heads/main` and `packed-refs` (reftable
+  repos not covered) also emits `changed:practice` whenever `main` moves
+  (including direct checkout commits; harmlessly firing on our own commits as
+  well, deduplicated downstream by `host_ver`). Any edit or proposal touching
+  `rules/30*` or `hooks/` carries `loosens_boundary_candidate: true` relative
+  to `boundary-baseline-2026-12-09`. Friction entries filed with
   `--practice <path>` feed fleet-wide `PracticeView.rubbing` counts per file.
+- **Practice host config (`<data dir>/practice/config.json`):** stores
+  `source` (set by `agent practice set-source <dir>`) plus optional manual
+  overrides `author_name` (display name for `CHANGELOG.md` stubs and git
+  commits, overriding the store repo's `git config user.name`) and
+  `store_host` (practice store host name when the task store and practice
+  store live on different hosts; defaults to the local store host).
 
 ## Data
 

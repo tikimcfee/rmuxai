@@ -39,8 +39,8 @@ use super::bus_practice::publish_practice_changed_id;
 use super::command::{ArgRule, Def, Doc};
 use super::root::Ctx;
 use super::task_route::{
-    TaskBusContext, call_task_op_as, clean_inline_multiline, clean_line, clean_multiline_indented,
-    ensure_store_schema_for_action, is_agent_or_ai_caller,
+    TaskBusContext, call_task_op_as, caller_actor, clean_inline_multiline, clean_line,
+    clean_multiline_indented, ensure_store_schema_for_action, is_agent_or_ai_caller,
 };
 
 // `agent practice`
@@ -1126,9 +1126,13 @@ fn scrub_practice_view(view: &mut PracticeView) {
 pub(crate) enum PeerCaller {
     /// Verified local person (no agent ancestor and no agent environment markers).
     Person,
-    /// Verified local agent name (from pane/cgroup/background walk or peer env).
+    /// Verified local agent name (from pane/cgroup/background walk or `AGENT_NAME`).
     Agent(String),
-    /// Fail-closed: caller identity could not be verified as a direct person.
+    /// Person-started AI CLI session (`CLAUDECODE` / `AI_AGENT` set with no
+    /// recorded agent): allowed to propose/comment/withdraw attributed to its
+    /// session label (e.g. `claude-session`), but refused on edit/accept/decline.
+    AiSession(String),
+    /// Fail-closed: caller identity could not be verified (walk or environ read failed).
     Unknown(String),
 }
 
@@ -1138,10 +1142,12 @@ impl PeerCaller {
         if !name.trim().is_empty() {
             return Self::Agent(name);
         }
+        let actor = caller_actor(ctx);
+        if !actor.trim().is_empty() {
+            return Self::AiSession(actor);
+        }
         if is_agent_or_ai_caller(ctx) {
-            return Self::Unknown(
-                "AI agent environment marker set without a registered AGENT_NAME".into(),
-            );
+            return Self::AiSession("ai-session".into());
         }
         Self::Person
     }
@@ -1151,6 +1157,9 @@ impl PeerCaller {
             Self::Person => Ok(()),
             Self::Agent(name) => bail!(
                 "agent-caller: {op} is person-only (caller resolved as agent {name:?}); use `agent practice propose` instead"
+            ),
+            Self::AiSession(label) => bail!(
+                "agent-caller: {op} is person-only (caller resolved as AI session {label:?}); use `agent practice propose` instead"
             ),
             Self::Unknown(reason) => bail!(
                 "agent-caller: {op} is person-only and caller verification failed closed ({reason})"
@@ -1162,6 +1171,7 @@ impl PeerCaller {
         match self {
             Self::Person => Ok(""),
             Self::Agent(name) => Ok(name.as_str()),
+            Self::AiSession(label) => Ok(label.as_str()),
             Self::Unknown(reason) => bail!(
                 "agent-caller: caller identity could not be verified ({reason})"
             ),

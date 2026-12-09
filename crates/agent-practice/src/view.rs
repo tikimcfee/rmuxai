@@ -1473,6 +1473,17 @@ mod tests {
             .unwrap();
 
         // 1. Empty author_name falls back to store git config user.name; proposed_by adds trailer.
+        // Set an explicit 0644 mode first (independent of test runner umask) so
+        // we verify N5 preserves existing permissions instead of NamedTempFile's 0600.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(
+                store_dir.join("rules/10-work.md"),
+                fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+        }
         let edited = edit_and_commit(
             &store_dir,
             &data_dir,
@@ -1507,6 +1518,20 @@ mod tests {
             cl.contains("- Store Maintainer, "),
             "CHANGELOG stub should use repo user.name: {cl}"
         );
+        // N5: refreshed files keep original mode (not NamedTempFile's 0600).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let work_mode = fs::metadata(store_dir.join("rules/10-work.md"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                work_mode, 0o644,
+                "refreshed checkout file must preserve 0644 mode rather than 0600"
+            );
+        }
 
         // 2. Concurrent HEAD move during plumbing CAS fails with conflict: without mutating tree.
         let src = GitSource::open(&store_dir).unwrap();

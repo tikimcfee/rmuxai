@@ -20,8 +20,14 @@ use crate::time::Time;
 use crate::validate::{WireError, quote_wire};
 
 /// Current task-store schema major version (`task_meta.schema_version`).
-/// v2: neutral artifact/source names; v3: practice change proposals (`PracticeProposal*`).
-pub const TASK_SCHEMA_VERSION: u32 = 3;
+/// Remains at 2 so rolling back the store host never breaks `agent task` writes;
+/// additive capabilities (such as practice change proposals) are advertised via
+/// [`TaskStoreInfo::features`].
+pub const TASK_SCHEMA_VERSION: u32 = 2;
+
+/// Feature name advertised in [`TaskStoreInfo::features`] when the task store
+/// serves [`TaskAction::PracticeProposalCreate`] / `List` / `Show` / `Answer`.
+pub const TASK_FEATURE_PRACTICE_PROPOSALS: &str = "practice_proposals";
 
 /// Default priority for newly created task items (`0=urgent, 1=high, 2=normal, 3=low`).
 pub const TASK_DEFAULT_PRIORITY: i32 = 2;
@@ -2089,6 +2095,14 @@ pub struct TaskStoreInfo {
     pub prefixes: Vec<String>,
     #[serde(default)]
     pub floors: TaskDecisionFloors,
+    /// Additive store capabilities supported by this binary (e.g.
+    /// [`TASK_FEATURE_PRACTICE_PROPOSALS`]). Older binaries omit this field.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub features: Vec<String>,
 }
 
 /// Reply payload for [`TaskAction::Where`].

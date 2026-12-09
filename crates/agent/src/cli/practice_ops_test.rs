@@ -797,6 +797,107 @@ fn control_sock_peer_caller_enforces_agent_ancestor_refusal_and_person_allow() {
     });
     assert!(decl_ok.ok, "{}", decl_ok.error);
 
+    // 3. N2: Person-started Claude session (`CLAUDECODE=1`, no `AGENT_NAME`, no agent
+    //    record) may propose, comment, and withdraw attributed to `claude-session@hub`,
+    //    while `practice_edit`, `accept`, and `decline` still fail with `agent-caller:`.
+    vars.set("CLAUDECODE", "1");
+    let mut claude_client = SockClient::connect(&sock_path);
+    let claude_prop = claude_client.call(ControlOp::Rpc {
+        target: "hub".into(),
+        rpc: OP_PRACTICE_PROPOSE.into(),
+        payload: Some(
+            serde_json::to_value(PracticeProposeRequest {
+                path: "rules/10-work.md".into(),
+                what: "From person-started Claude session".into(),
+                why: "Allowed for propose/comment/withdraw".into(),
+                patch: String::new(),
+                base_blob: String::new(),
+            })
+            .unwrap(),
+        ),
+    });
+    assert!(claude_prop.ok, "{}", claude_prop.error);
+    let claude_prop_out: PracticeProposeResponse =
+        serde_json::from_str(claude_prop.data.unwrap().get()).unwrap();
+    let stored_claude = env
+        .ctx
+        .store()
+        .unwrap()
+        .get_practice_proposal(claude_prop_out.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_claude.proposed_by, "claude-session@hub");
+
+    let claude_cmt = claude_client.call(ControlOp::Rpc {
+        target: "hub".into(),
+        rpc: OP_PRACTICE_PROPOSAL_ANSWER.into(),
+        payload: Some(
+            serde_json::to_value(PracticeProposalAnswerRequest {
+                id: claude_prop_out.id,
+                action: "comment".into(),
+                note: "clarifying note".into(),
+            })
+            .unwrap(),
+        ),
+    });
+    assert!(claude_cmt.ok, "{}", claude_cmt.error);
+
+    for refused_op in ["accept", "decline"] {
+        let err = claude_client.call(ControlOp::Rpc {
+            target: "hub".into(),
+            rpc: OP_PRACTICE_PROPOSAL_ANSWER.into(),
+            payload: Some(
+                serde_json::to_value(PracticeProposalAnswerRequest {
+                    id: claude_prop_out.id,
+                    action: refused_op.into(),
+                    note: "must refuse".into(),
+                })
+                .unwrap(),
+            ),
+        });
+        assert!(!err.ok);
+        assert!(
+            err.error.starts_with("agent-caller:"),
+            "CLAUDECODE {refused_op}: {}",
+            err.error
+        );
+    }
+    let claude_edit_err = claude_client.call(ControlOp::Rpc {
+        target: "hub".into(),
+        rpc: OP_PRACTICE_EDIT.into(),
+        payload: Some(
+            serde_json::to_value(PracticeEditRequest {
+                path: "rules/10-work.md".into(),
+                content: "edited".into(),
+                why: "must refuse".into(),
+                base_blob: "deadbeef".into(),
+                proposal: 0,
+            })
+            .unwrap(),
+        ),
+    });
+    assert!(!claude_edit_err.ok);
+    assert!(
+        claude_edit_err.error.starts_with("agent-caller:"),
+        "{}",
+        claude_edit_err.error
+    );
+
+    let claude_withdraw = claude_client.call(ControlOp::Rpc {
+        target: "hub".into(),
+        rpc: OP_PRACTICE_PROPOSAL_ANSWER.into(),
+        payload: Some(
+            serde_json::to_value(PracticeProposalAnswerRequest {
+                id: claude_prop_out.id,
+                action: "withdraw".into(),
+                note: "withdrawn by claude-session".into(),
+            })
+            .unwrap(),
+        ),
+    });
+    assert!(claude_withdraw.ok, "{}", claude_withdraw.error);
+    vars.remove("CLAUDECODE");
+
     control.stop();
     rpc.stop();
     funnel.stop();

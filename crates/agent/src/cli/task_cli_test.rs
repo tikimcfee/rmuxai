@@ -5128,6 +5128,7 @@ fn client_refuses_neutral_fields_against_schema_v1_store_host() {
                         prefixes: vec!["hub".into()],
                         schema_version: self.schema_version,
                         floors: Default::default(),
+                        features: Default::default(),
                     }))
                 }
                 agent_bus::TaskAction::List(_) => {

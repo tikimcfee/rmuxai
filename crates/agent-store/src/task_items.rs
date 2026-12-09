@@ -14,8 +14,9 @@ use crate::sqlite::{Store, int, null_text, parse_time, query_all, query_one, tex
 use crate::tree::time_nanos;
 
 /// Current major schema version recorded in `task_meta.schema_version`.
-/// v2: neutral source/artifact names; v3: practice change proposals.
-pub const TASK_STORE_SCHEMA_VERSION: u32 = 3;
+/// Kept at 2 (additive tables like `practice_proposals` do not bump the major
+/// version so a store-host rollback cannot break `agent task` writes).
+pub const TASK_STORE_SCHEMA_VERSION: u32 = 2;
 
 /// Maximum sequence number accepted in `<host>-t<seq>` / `<host>-d<seq>` IDs
 /// (`2^53 - 1`, matching JSON safe integer bounds and preventing `i64` overflow).
@@ -209,7 +210,7 @@ pub(crate) const TASK_ITEMS_SCHEMA: &str = r#"
 	);
 	CREATE INDEX IF NOT EXISTS idx_decision_notes_dec ON decision_notes(decision_id, id);
 
-	INSERT OR IGNORE INTO task_meta (key, value) VALUES ('schema_version', '3');
+	INSERT OR IGNORE INTO task_meta (key, value) VALUES ('schema_version', '2');
 "#;
 
 fn table_columns(conn: &Connection, table: &str) -> Result<BTreeSet<String>> {

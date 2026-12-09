@@ -1185,6 +1185,7 @@ impl AgentService {
             schema_version: meta.schema_version,
             prefixes: meta.prefixes,
             floors,
+            features: vec![agent_wire::TASK_FEATURE_PRACTICE_PROPOSALS.to_string()],
         }))
     }
 
