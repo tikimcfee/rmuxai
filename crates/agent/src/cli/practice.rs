@@ -618,22 +618,30 @@ fn run_apply(ctx: &Ctx, args: &ApplyArgs) -> anyhow::Result<()> {
     if args.latest && args.repo.is_empty() {
         bail!("--latest applies only with --repo");
     }
+    if args.latest && args.global {
+        bail!(
+            "--latest cannot be combined with --global (`--global` always applies the latest active snapshot)"
+        );
+    }
     let ddir = data_dir_of(ctx);
     let Some(active) = load_active(&ddir)? else {
         bail!("no active practice snapshot: run `agent practice publish` first");
     };
+    let active_ver = active.meta.practice_ver;
     let repo_dir = (!args.repo.is_empty()).then(|| expand_tilde(&args.repo));
-    let snapshot = if repo_dir.is_some() && !args.global && !args.latest {
+    let repo_only = repo_dir.is_some() && !args.global;
+    let snapshot = if repo_only && !args.latest {
         match load_applied_manifest_checked(&ddir)?.filter(|m| m.practice_ver > 0) {
             Some(m) => {
-                let snap = load_snapshot_version(&ddir, m.practice_ver, &m.content_sha256)?
-                    .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "applied practice snapshot v{} is missing on disk (active is v{}); run `agent practice apply --apply` or pass `--latest`",
-                        m.practice_ver,
-                        active.meta.practice_ver
-                    )
-                })?;
+                let snap =
+                    load_snapshot_version(&ddir, m.practice_ver, &m.content_sha256, &m.store_id)?
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "applied practice snapshot v{} is missing on disk (active is v{}); run `agent practice apply --apply` or pass `--latest`",
+                                m.practice_ver,
+                                active_ver
+                            )
+                        })?;
                 if !m.store_id.is_empty() && snap.meta.store_id != m.store_id {
                     bail!(
                         "applied practice store {} v{} does not match cached snapshot store {}; run `agent practice apply --apply` or pass `--latest`",
@@ -648,7 +656,7 @@ fn run_apply(ctx: &Ctx, args: &ApplyArgs) -> anyhow::Result<()> {
                 bail!(
                     "practice store is not applied globally on this host yet (active: {} v{}); run `agent practice apply --apply` first, or pass `--latest` with `--repo` to apply only this repo from the unapplied snapshot",
                     active.meta.store_id,
-                    active.meta.practice_ver
+                    active_ver
                 );
             }
         }
@@ -696,8 +704,17 @@ fn run_apply(ctx: &Ctx, args: &ApplyArgs) -> anyhow::Result<()> {
     }
 
     let verb = if args.apply { "Applied" } else { "Plan for" };
+    let scope_note = if repo_only {
+        if plan.practice_ver != active_ver {
+            format!(", repo-only; active v{active_ver}")
+        } else {
+            ", repo-only".to_string()
+        }
+    } else {
+        String::new()
+    };
     let mut out = format!(
-        "{verb} {} v{} (harnesses: {}):\n",
+        "{verb} {} v{} (harnesses: {}{scope_note}):\n",
         plan.store_id,
         plan.practice_ver,
         if plan.harnesses.is_empty() {

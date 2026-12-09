@@ -32,10 +32,10 @@ pub struct HostPracticeConfig {
     pub source: String,
 }
 
-struct PracticeLock(File);
+pub(crate) struct PracticeLock(File);
 
 impl PracticeLock {
-    fn acquire(data_dir: &Path) -> Result<Self> {
+    pub(crate) fn acquire(data_dir: &Path) -> Result<Self> {
         let pdir = practice_dir(data_dir);
         fs::create_dir_all(&pdir).with_context(|| format!("creating {}", pdir.display()))?;
         let _ = fs::set_permissions(&pdir, fs::Permissions::from_mode(0o700));
@@ -162,19 +162,21 @@ pub fn load_active(data_dir: impl AsRef<Path>) -> Result<Option<ActivePractice>>
 /// Loads a specific immutable snapshot version (`<data_dir>/practice/snapshots/v<ver>-<sha>`)
 /// if present on disk. When `content_sha256` is non-empty, looks up the exact
 /// content-addressed directory and verifies its full digest; otherwise scans
-/// `snapshots/` for a directory matching `practice_ver == ver`. Returns `Ok(None)`
-/// when `ver == 0` or no matching snapshot exists on disk.
+/// `snapshots/` for a directory matching `practice_ver == ver` (and `store_id`
+/// when non-empty). Returns `Ok(None)` when `ver == 0` or no matching snapshot
+/// exists on disk.
 pub fn load_snapshot_version(
     data_dir: impl AsRef<Path>,
     ver: u64,
     content_sha256: &str,
+    store_id: &str,
 ) -> Result<Option<ActivePractice>> {
     if ver == 0 {
         return Ok(None);
     }
     let sdir = snapshots_dir(&data_dir);
-    let short_sha = &content_sha256[..content_sha256.len().min(12)];
-    let exact = sdir.join(snapshot_dir_name(ver, short_sha));
+    let short_sha: String = content_sha256.chars().take(12).collect();
+    let exact = sdir.join(snapshot_dir_name(ver, &short_sha));
     let candidate = match fs::canonicalize(&exact) {
         Ok(p) => Some(p),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -182,15 +184,28 @@ pub fn load_snapshot_version(
                 None
             } else {
                 let prefix = format!("v{ver}-");
+                let exact_name = format!("v{ver}");
                 let mut found = None;
                 if let Ok(rd) = fs::read_dir(&sdir) {
-                    for entry in rd.flatten() {
-                        let name = entry.file_name();
-                        let name_s = name.to_string_lossy();
-                        if (name_s == format!("v{ver}") || name_s.starts_with(&prefix))
-                            && entry.path().is_dir()
+                    let mut dirs: Vec<PathBuf> = rd
+                        .flatten()
+                        .filter_map(|entry| {
+                            let name = entry.file_name();
+                            let name_s = name.to_string_lossy();
+                            ((name_s == exact_name || name_s.starts_with(&prefix))
+                                && entry.path().is_dir())
+                            .then(|| entry.path())
+                        })
+                        .collect();
+                    dirs.sort();
+                    for dir in dirs {
+                        if let Ok(canon) = fs::canonicalize(&dir)
+                            && let Ok(meta_bytes) = fs::read(canon.join("meta.json"))
+                            && let Ok(meta) = serde_json::from_slice::<SnapshotMeta>(&meta_bytes)
+                            && meta.practice_ver == ver
+                            && (store_id.is_empty() || meta.store_id == store_id)
                         {
-                            found = fs::canonicalize(entry.path()).ok();
+                            found = Some(canon);
                             break;
                         }
                     }

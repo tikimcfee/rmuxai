@@ -1384,9 +1384,24 @@ impl AgentService {
                                 practice_ver,
                                 ..
                             } => {
-                                banner.push_str(&format!(
-                                    " Repo overlay on disk is v{practice_ver}; run `{bin} practice apply --repo {cwd} --apply`."
-                                ));
+                                let data_dir = self.data_dir();
+                                let host_applied_matches_active = !data_dir.is_empty()
+                                    && agent_practice::materialize::load_applied_manifest(&data_dir)
+                                        .is_some_and(|m| {
+                                            m.practice_ver == active.meta.practice_ver
+                                                && (m.store_id.is_empty()
+                                                    || m.store_id == active.meta.store_id)
+                                        });
+                                if host_applied_matches_active {
+                                    banner.push_str(&format!(
+                                        " Repo overlay on disk is v{practice_ver}; run `{bin} practice apply --repo {cwd} --apply`."
+                                    ));
+                                } else {
+                                    banner.push_str(&format!(
+                                        " Repo overlay on disk is v{practice_ver} (active is v{}); run `{bin} practice apply --apply` first, or `{bin} practice apply --repo {cwd} --latest --apply`.",
+                                        active.meta.practice_ver
+                                    ));
+                                }
                             }
                             agent_practice::materialize::RepoOverlayAppliedState::NotApplied => {
                                 if !overlay.rule_ids.is_empty() {

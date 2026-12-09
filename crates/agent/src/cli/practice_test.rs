@@ -204,13 +204,17 @@ fn practice_apply_repo_is_repo_only_and_respects_applied_version() {
     );
     let wt_str = wt.to_string_lossy().into_owned();
 
-    // 1. `--latest` without `--repo` is refused.
+    // 1. `--latest` without `--repo` and `--latest --global` are refused.
     let (_, res) = env.run(&["practice", "apply", "--latest"]);
     assert!(res.is_err(), "--latest without --repo must fail");
+    let (_, res) = env.run(&[
+        "practice", "apply", "--repo", &wt_str, "--latest", "--global",
+    ]);
+    assert!(res.is_err(), "--latest with --global must fail");
 
     // 2. Host has active v1 but has NEVER applied globally yet:
     //    `apply --repo <wt> --apply` refuses rather than rolling onto unapplied v1,
-    //    and leaves both global paths and the worktree untouched.
+    //    and leaves both global paths, applied.json, and the worktree untouched.
     let sentinel = "# Person's existing CLAUDE.md\n";
     write(&home, ".claude/CLAUDE.md", sentinel);
     let (_, res) = env.run(&["practice", "apply", "--repo", &wt_str, "--apply"]);
@@ -224,6 +228,16 @@ fn practice_apply_repo_is_repo_only_and_respects_applied_version() {
         sentinel
     );
     assert!(!wt.join(".claude/rules/99-rmuxai-practice.md").exists());
+    // Dry-run with `--latest` also leaves applied.json absent and the worktree untouched.
+    let (dry_out, res) = env.run(&["practice", "apply", "--repo", &wt_str, "--latest"]);
+    res.unwrap();
+    assert!(dry_out.contains("repo-only"), "got:\n{dry_out}");
+    assert!(!wt.join(".claude/rules/99-rmuxai-practice.md").exists());
+    assert!(
+        !Path::new(&env.ctx.data_dir())
+            .join("practice/applied.json")
+            .exists()
+    );
 
     // 3. Apply globally at v1, then publish v2 (simulating a synced-but-unapplied v2).
     env.run(&["practice", "apply", "--apply", "--adopt-existing"])
@@ -248,7 +262,10 @@ fn practice_apply_repo_is_repo_only_and_respects_applied_version() {
     //    and leaves every global file and `practice status` applied_ver at v1!
     let (out, res) = env.run(&["practice", "apply", "--repo", &wt_str, "--apply"]);
     res.unwrap();
-    assert!(out.contains("Applied repo-cli-test v1"), "got:\n{out}");
+    assert!(
+        out.contains("Applied repo-cli-test v1") && out.contains("repo-only; active v2"),
+        "got:\n{out}"
+    );
     assert!(
         fs::read_to_string(wt.join(".claude/rules/99-rmuxai-practice.md"))
             .unwrap()

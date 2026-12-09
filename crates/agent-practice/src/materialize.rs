@@ -28,7 +28,7 @@ use crate::render::{
     render_always_on, render_repo_overlay_for_identity,
 };
 use crate::repo_id::resolve_repo_identity;
-use crate::snapshot::{ActivePractice, write_file_atomic};
+use crate::snapshot::{ActivePractice, PracticeLock, write_file_atomic};
 use crate::store::PracticeStore;
 use crate::{applied_manifest_path, backups_dir, is_safe_ident, rendered_dir};
 
@@ -523,6 +523,7 @@ pub fn execute_apply(
     opts: &ApplyOptions,
 ) -> Result<ApplyPlan> {
     let data_dir = data_dir.as_ref();
+    let _lock = PracticeLock::acquire(data_dir)?;
     let mut plan = plan_apply(active, data_dir, opts)?;
     if plan.has_blocked() {
         let blocked: Vec<String> = plan
