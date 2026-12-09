@@ -1,13 +1,13 @@
-//! Trigger-maintained monotonic write sequence (`store_meta.seq`), dedicated
-//! read-only sequence reader, and WAL write-visibility barrier for the bus
-//! version-funnel backstop.
+//! Trigger-maintained monotonic write sequence (`store_meta.seq` + per-slice
+//! `store_slice_seq`), dedicated read-only sequence reader, and WAL
+//! write-visibility barrier for the bus version-funnel backstop.
 //!
-//! Only tables explicitly listed in [`TRACKED_SEQ_TABLES`] advance
-//! `store_meta.seq` on committed `INSERT`/`UPDATE`/`DELETE` (with
+//! Only tables explicitly listed in [`TRACKED_TABLE_SLICES`] (and mirrored in
+//! [`TRACKED_SEQ_TABLES`]) advance `store_meta.seq` and their matching
+//! `store_slice_seq` row on committed `INSERT`/`UPDATE`/`DELETE` (with
 //! `session_reports` inserts/updates further filtered to
 //! [`PUBLISHED_SESSION_EVENTS`]). New tables are untracked by default until
-//! added intentionally to [`TRACKED_SEQ_TABLES`] alongside bumping
-//! [`TRIGGER_SCHEMA_VERSION`].
+//! added intentionally alongside bumping [`TRIGGER_SCHEMA_VERSION`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -25,14 +25,20 @@ use crate::sqlite::{Store, int, query_all, text};
 /// write-sequence triggers.
 pub const STORE_META_TABLE: &str = "store_meta";
 
+/// Internal per-slice monotonic write-sequence table (`slice -> seq`) updated
+/// alongside `store_meta.seq` by every `_rmux_seq_*` trigger so the bus
+/// version-funnel backstop can emit exact slice-level `ChangedEvent`s.
+/// Excluded from [`Store::table_counts`] and write-sequence triggers.
+pub const STORE_SLICE_SEQ_TABLE: &str = "store_slice_seq";
+
 /// Monotonic version of the `_rmux_seq_*` trigger set stored in
 /// `store_meta.trigger_ver`. Migrations only upgrade `trigger_ver` and never
 /// downgrade it, so mixed old/new binaries sharing a store do not thrash
 /// triggers on open.
 ///
-/// Bump this whenever [`TRACKED_SEQ_TABLES`] or [`PUBLISHED_SESSION_EVENTS`]
+/// Bump this whenever [`TRACKED_TABLE_SLICES`] or [`PUBLISHED_SESSION_EVENTS`]
 /// changes.
-pub const TRIGGER_SCHEMA_VERSION: i64 = 1;
+pub const TRIGGER_SCHEMA_VERSION: i64 = 2;
 
 /// Busy timeout used by [`StoreSeqReader`] and [`StoreWriteBarrier`] so a slow
 /// writer or checkpoint cannot stall the version funnel or watcher thread for
@@ -41,35 +47,76 @@ pub const SEQ_READER_BUSY_TIMEOUT: Duration = Duration::from_millis(200);
 
 const TRIGGER_PREFIX: &str = "_rmux_seq_";
 
-/// Explicit allowlist of tables whose committed mutations advance
-/// `store_meta.seq`: the tables whose rows are surfaced by `OP_FLEET` or
-/// `OP_MANAGE`.
+/// Per-slice names matching `agent_wire::CHANGED_*` / `Slice` names.
+pub const SEQ_SLICE_AGENTS: &str = "agents";
+pub const SEQ_SLICE_SESSIONS: &str = "sessions";
+pub const SEQ_SLICE_FRICTION: &str = "friction";
+pub const SEQ_SLICE_TASKS: &str = "tasks";
+pub const SEQ_SLICE_DECISIONS: &str = "decisions";
+
+/// All slice counters seeded in [`STORE_SLICE_SEQ_TABLE`].
+pub const TRACKED_SEQ_SLICES: &[&str] = &[
+    SEQ_SLICE_AGENTS,
+    SEQ_SLICE_SESSIONS,
+    SEQ_SLICE_FRICTION,
+    SEQ_SLICE_TASKS,
+    SEQ_SLICE_DECISIONS,
+];
+
+/// Explicit allowlist mapping each tracked table to its `OP_MANAGE` /
+/// `OP_FLEET` slice name (`store_slice_seq.slice`).
 ///
 /// **Important:** Any new table added to the SQLite schema is **untracked by
 /// default** until added here intentionally (with a bump to
 /// [`TRIGGER_SCHEMA_VERSION`]). Read-path caches (`session_usage`), per-CLI
 /// audit rows (`command_log`, written on read-only commands like `list` and
-/// `manage view`), and internal bookkeeping (`store_meta`) are deliberately
-/// excluded so read commands never bump `host_ver`.
+/// `manage view`), and internal bookkeeping (`store_meta`, `store_slice_seq`)
+/// are deliberately excluded so read commands never bump `host_ver`.
+pub const TRACKED_TABLE_SLICES: &[(&str, &str)] = &[
+    // Agents, runs, events, state, messages, host focus/metadata, jobs, findings.
+    ("agents", SEQ_SLICE_AGENTS),
+    ("runs", SEQ_SLICE_AGENTS),
+    ("agent_events", SEQ_SLICE_AGENTS),
+    ("state", SEQ_SLICE_AGENTS),
+    ("messages", SEQ_SLICE_AGENTS),
+    ("host_state", SEQ_SLICE_AGENTS),
+    ("jobs", SEQ_SLICE_AGENTS),
+    ("findings", SEQ_SLICE_AGENTS),
+    // Sessions (session_reports INSERT/UPDATE filtered to PUBLISHED_SESSION_EVENTS).
+    ("session_reports", SEQ_SLICE_SESSIONS),
+    ("untracked_sessions", SEQ_SLICE_SESSIONS),
+    // Friction.
+    ("friction", SEQ_SLICE_FRICTION),
+    ("friction_votes", SEQ_SLICE_FRICTION),
+    ("friction_links", SEQ_SLICE_FRICTION),
+    // Fleet task store.
+    ("task_meta", SEQ_SLICE_TASKS),
+    ("task_items", SEQ_SLICE_TASKS),
+    ("task_deps", SEQ_SLICE_TASKS),
+    ("task_refs", SEQ_SLICE_TASKS),
+    ("task_installs", SEQ_SLICE_TASKS),
+    ("task_notes", SEQ_SLICE_TASKS),
+    ("task_artifacts", SEQ_SLICE_TASKS),
+    // Fleet decisions.
+    ("decisions", SEQ_SLICE_DECISIONS),
+    ("decision_notes", SEQ_SLICE_DECISIONS),
+];
+
+/// Flat list of all tracked table names, matching [`TRACKED_TABLE_SLICES`].
 pub const TRACKED_SEQ_TABLES: &[&str] = &[
-    // Agents, runs, events, state, messages, host focus/metadata.
     "agents",
     "runs",
     "agent_events",
     "state",
     "messages",
     "host_state",
-    // Sessions (session_reports INSERT/UPDATE filtered to PUBLISHED_SESSION_EVENTS).
+    "jobs",
+    "findings",
     "session_reports",
     "untracked_sessions",
-    // Friction.
     "friction",
     "friction_votes",
     "friction_links",
-    // Fleet jobs and findings.
-    "jobs",
-    "findings",
-    // Fleet task store and decisions.
     "task_meta",
     "task_items",
     "task_deps",
@@ -80,6 +127,32 @@ pub const TRACKED_SEQ_TABLES: &[&str] = &[
     "decisions",
     "decision_notes",
 ];
+
+/// Atomic snapshot of the monotonic total write sequence (`store_meta.seq`)
+/// and per-slice write sequences (`store_slice_seq`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StoreSeqSnapshot {
+    /// Total monotonic write sequence (`store_meta.seq`).
+    pub total: i64,
+    /// Per-slice monotonic write sequences (`slice -> seq`). Empty when reading
+    /// a pre-v2 store that has `store_meta` without `store_slice_seq`.
+    pub slices: BTreeMap<String, i64>,
+}
+
+/// Lightweight read-only probe used by the OS file watcher to decide whether a
+/// write event already observes a committed WAL transaction in `-shm` without
+/// touching `WAL_WRITE_LOCK`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreSeqProbe {
+    /// Current `store_meta.seq`, or `None` on a pre-migration store.
+    pub seq: Option<i64>,
+    /// Current `(dev, ino)` of the canonical database file, if known.
+    pub ino: Option<(u64, u64)>,
+    /// SQLite `PRAGMA data_version` read BEFORE `seq`, so any visible external
+    /// commit (tracked or untracked) advances `data_version` and `seq` reads a
+    /// WAL snapshot at least as new.
+    pub data_version: i64,
+}
 
 fn quote_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
@@ -108,11 +181,12 @@ fn desired_triggers(conn: &Connection) -> Result<BTreeMap<String, String>> {
     let present = existing_tables(conn)?;
     let published_list = published_events_in_list();
     let mut out = BTreeMap::new();
-    for &table in TRACKED_SEQ_TABLES {
+    for &(table, slice) in TRACKED_TABLE_SLICES {
         if !present.contains(table) {
             continue;
         }
         let qt = quote_ident(table);
+        let qslice = slice.replace('\'', "''");
         for (tag, op) in [("ins", "INSERT"), ("upd", "UPDATE"), ("del", "DELETE")] {
             let trig_name = format!("{TRIGGER_PREFIX}{tag}_{table}");
             let qtrig = quote_ident(&trig_name);
@@ -123,7 +197,8 @@ fn desired_triggers(conn: &Connection) -> Result<BTreeMap<String, String>> {
             };
             let sql = format!(
                 "CREATE TRIGGER {qtrig} AFTER {op} ON {qt}{when_clause} \
-                 BEGIN UPDATE store_meta SET seq = seq + 1 WHERE id = 1; END"
+                 BEGIN UPDATE store_meta SET seq = seq + 1 WHERE id = 1; \
+                 UPDATE store_slice_seq SET seq = seq + 1 WHERE slice = '{qslice}'; END"
             );
             out.insert(trig_name, sql);
         }
@@ -154,6 +229,27 @@ fn store_meta_has_trigger_ver_col(conn: &Connection) -> Result<bool> {
     Ok(n > 0)
 }
 
+fn store_slice_seq_ready(conn: &Connection) -> Result<bool> {
+    let table_exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [STORE_SLICE_SEQ_TABLE],
+            |r| int(r, 0),
+        )
+        .context("checking store_slice_seq table")?;
+    if table_exists == 0 {
+        return Ok(false);
+    }
+    let present: BTreeSet<String> =
+        query_all(conn, "SELECT slice FROM store_slice_seq", [], |row| {
+            text(row, 0)
+        })
+        .context("reading store_slice_seq keys")?
+        .into_iter()
+        .collect();
+    Ok(TRACKED_SEQ_SLICES.iter().all(|s| present.contains(*s)))
+}
+
 /// Reads the current `store_meta.trigger_ver` for `id = 1`, or `None` if
 /// `store_meta`, its `trigger_ver` column, or its seed row is missing.
 fn current_trigger_ver(conn: &Connection) -> Result<Option<i64>> {
@@ -174,20 +270,22 @@ fn current_trigger_ver(conn: &Connection) -> Result<Option<i64>> {
     .context("reading store_meta.trigger_ver")
 }
 
-/// Ensures `store_meta` and the [`TRACKED_SEQ_TABLES`] `_rmux_seq_*` triggers
-/// exist and match [`TRIGGER_SCHEMA_VERSION`].
+/// Ensures `store_meta`, `store_slice_seq`, and the [`TRACKED_TABLE_SLICES`]
+/// `_rmux_seq_*` triggers exist and match [`TRIGGER_SCHEMA_VERSION`].
 ///
 /// - When `store_meta.trigger_ver > TRIGGER_SCHEMA_VERSION`, this returns
 ///   immediately without touching the schema (never downgrades triggers
 ///   installed by a newer binary).
-/// - When `store_meta.trigger_ver == TRIGGER_SCHEMA_VERSION` and triggers
-///   already match, this performs only read queries and writes nothing (leaving
-///   SQLite `schema_version` and `data_version` unchanged).
+/// - When `store_meta.trigger_ver == TRIGGER_SCHEMA_VERSION`, `store_slice_seq`
+///   is seeded, and triggers already match, this performs only read queries and
+///   writes nothing (leaving SQLite `schema_version` and `data_version`
+///   unchanged).
 pub(crate) fn install_write_seq(conn: &Connection) -> Result<()> {
     match current_trigger_ver(conn)? {
         Some(v) if v > TRIGGER_SCHEMA_VERSION => return Ok(()),
         Some(v)
             if v == TRIGGER_SCHEMA_VERSION
+                && store_slice_seq_ready(conn)?
                 && existing_seq_triggers(conn)? == desired_triggers(conn)? =>
         {
             return Ok(());
@@ -226,11 +324,27 @@ pub(crate) fn install_write_seq(conn: &Connection) -> Result<()> {
         )
         .context("seeding store_meta row")?;
 
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS store_slice_seq (
+                slice TEXT PRIMARY KEY,
+                seq INTEGER NOT NULL DEFAULT 0
+            );",
+        )
+        .context("creating store_slice_seq table")?;
+        for &slice in TRACKED_SEQ_SLICES {
+            conn.execute(
+                "INSERT OR IGNORE INTO store_slice_seq (slice, seq) VALUES (?1, 0)",
+                [slice],
+            )
+            .with_context(|| format!("seeding store_slice_seq row {slice}"))?;
+        }
+
         let desired = desired_triggers(conn)?;
         let existing = existing_seq_triggers(conn)?;
 
         // Drop orphaned or stale triggers first (including triggers from an
-        // older version that covered tables removed from the allowlist).
+        // older version that covered tables removed from the allowlist or only
+        // updated `store_meta`).
         for (name, old_sql) in &existing {
             if desired.get(name) != Some(old_sql) {
                 let qname = quote_ident(name);
@@ -280,12 +394,51 @@ fn query_seq_on_conn(conn: &Connection) -> Result<Option<i64>> {
     }
 }
 
+fn query_seq_snapshot_on_conn(conn: &Connection) -> Result<Option<StoreSeqSnapshot>> {
+    const SQL: &str = "SELECT '' AS slice, seq FROM store_meta WHERE id = 1 \
+                       UNION ALL \
+                       SELECT slice, seq FROM store_slice_seq";
+    match conn.prepare_cached(SQL) {
+        Ok(mut stmt) => {
+            let mut rows = stmt.query([]).context("reading store_seq snapshot")?;
+            let mut total: Option<i64> = None;
+            let mut slices = BTreeMap::new();
+            while let Some(row) = rows.next().context("scanning store_seq snapshot")? {
+                let slice = text(row, 0)?;
+                let seq = int(row, 1)?;
+                if slice.is_empty() {
+                    total = Some(seq);
+                } else {
+                    slices.insert(slice, seq);
+                }
+            }
+            Ok(total.map(|total| StoreSeqSnapshot { total, slices }))
+        }
+        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg))) if msg.contains("no such table") => {
+            // Fallback for pre-v2 stores that have `store_meta` without `store_slice_seq`.
+            Ok(query_seq_on_conn(conn)?.map(|total| StoreSeqSnapshot {
+                total,
+                slices: BTreeMap::new(),
+            }))
+        }
+        Err(e) => Err(e).context("preparing store_seq snapshot query"),
+    }
+}
+
 impl Store {
     /// Returns the monotonic write sequence from `store_meta.seq`, or `None`
     /// when reading a pre-migration read-only store that predates `store_meta`.
     pub fn write_seq(&self) -> Result<Option<i64>> {
         let conn = self.conn();
         query_seq_on_conn(&conn)
+    }
+
+    /// Returns an atomic snapshot of `store_meta.seq` and `store_slice_seq`,
+    /// or `None` when reading a pre-migration read-only store lacking
+    /// `store_meta`.
+    pub fn write_seq_snapshot(&self) -> Result<Option<StoreSeqSnapshot>> {
+        let conn = self.conn();
+        query_seq_snapshot_on_conn(&conn)
     }
 
     /// Returns the stored `store_meta.trigger_ver`, or `None` when reading a
@@ -371,7 +524,7 @@ struct SeqReaderState {
 }
 
 /// Dedicated lightweight read-only SQLite connection for polling-free reads of
-/// `store_meta.seq`.
+/// `store_meta.seq` and `store_slice_seq`.
 ///
 /// Keeping a separate read-only connection ensures `HostVersionFunnel` never
 /// contends on `Store`'s connection mutex during `OP_MANAGE`/`OP_FLEET` reads,
@@ -398,12 +551,7 @@ impl StoreSeqReader {
         })
     }
 
-    /// Reads the current `store_meta.seq`, transparently reopening the
-    /// read-only connection if `db_path` was replaced on disk (different
-    /// `(dev, ino)`). Returns `Ok(None)` on a pre-migration store lacking
-    /// `store_meta`.
-    pub fn read_seq(&self) -> Result<Option<i64>> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+    fn ensure_conn<'a>(&self, guard: &'a mut SeqReaderState) -> Result<&'a Connection> {
         let cur_ino = path_ino(&self.db_path);
         if guard.conn.is_none() || (cur_ino.is_some() && cur_ino != guard.ino) {
             // Drop the old handle BEFORE reopening so SQLite releases its
@@ -414,8 +562,46 @@ impl StoreSeqReader {
             guard.conn = Some(conn);
             guard.ino = cur_ino;
         }
-        let conn = guard.conn.as_ref().expect("seq reader connection open");
+        Ok(guard.conn.as_ref().expect("seq reader connection open"))
+    }
+
+    /// Reads the current `store_meta.seq`, transparently reopening the
+    /// read-only connection if `db_path` was replaced on disk (different
+    /// `(dev, ino)`). Returns `Ok(None)` on a pre-migration store lacking
+    /// `store_meta`.
+    pub fn read_seq(&self) -> Result<Option<i64>> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.ensure_conn(&mut guard)?;
         query_seq_on_conn(conn)
+    }
+
+    /// Reads an atomic snapshot of `store_meta.seq` and `store_slice_seq`,
+    /// transparently reopening on inode replacement. Returns `Ok(None)` on a
+    /// pre-migration store lacking `store_meta`.
+    pub fn read_snapshot(&self) -> Result<Option<StoreSeqSnapshot>> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.ensure_conn(&mut guard)?;
+        query_seq_snapshot_on_conn(conn)
+    }
+
+    /// Reads `(PRAGMA data_version, store_meta.seq, ino)` in that exact order
+    /// so `seq` is guaranteed to observe a WAL snapshot at least as new as
+    /// `data_version`. Used on the OS file-watcher thread to skip
+    /// [`StoreWriteBarrier::wait`] whenever a commit is already visible in
+    /// `-shm`.
+    pub fn read_probe(&self) -> Result<StoreSeqProbe> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.ensure_conn(&mut guard)?;
+        let data_version: i64 = conn
+            .query_row("PRAGMA data_version", [], |r| int(r, 0))
+            .context("reading PRAGMA data_version on store seq probe")?;
+        let seq = query_seq_on_conn(conn)?;
+        let ino = guard.ino;
+        Ok(StoreSeqProbe {
+            seq,
+            ino,
+            data_version,
+        })
     }
 }
 
@@ -425,10 +611,11 @@ impl StoreSeqReader {
 /// In SQLite WAL mode, a committing writer writes frames to `-wal` (firing
 /// `IN_MODIFY` / `NOTE_WRITE`) **before** updating the wal-index header in
 /// `-shm` and releasing the WAL write lock. Running [`Self::wait`] on the OS
-/// watcher thread before notifying `HostVersionFunnel` waits out any in-flight
-/// commit (bounded by [`SEQ_READER_BUSY_TIMEOUT`], 200 ms) without blocking
-/// `HostVersionFunnel`'s Zenoh loop and without writing WAL frames or emitting
-/// OS file-modify events.
+/// watcher thread **only when a read-only probe observes an unchanged
+/// `(seq, data_version)`** waits out an in-flight commit (bounded by
+/// [`SEQ_READER_BUSY_TIMEOUT`], 200 ms) without blocking `HostVersionFunnel`'s
+/// Zenoh loop, without writing WAL frames, and without taking `WAL_WRITE_LOCK`
+/// on already-visible commits.
 pub struct StoreWriteBarrier {
     db_path: PathBuf,
     inner: Mutex<SeqReaderState>,
@@ -465,7 +652,27 @@ impl StoreWriteBarrier {
         let conn = guard.conn.as_ref().expect("barrier connection open");
         conn.execute_batch("BEGIN IMMEDIATE;")
             .context("acquiring WAL commit barrier")?;
-        let _ = conn.execute_batch("ROLLBACK;");
+        if let Err(e) = conn.execute_batch("ROLLBACK;") {
+            // Drop the handle if ROLLBACK ever fails so we never leak an open
+            // connection still holding WAL_WRITE_LOCK.
+            guard.conn = None;
+            guard.ino = None;
+            return Err(e).context("releasing WAL commit barrier");
+        }
         Ok(())
+    }
+
+    /// Test-only helper that installs a custom SQLite `busy_handler` on the
+    /// open barrier connection so unit tests can synchronize deterministically
+    /// on `BEGIN IMMEDIATE` lock contention without sleeps.
+    #[cfg(test)]
+    pub(crate) fn set_busy_handler_for_test<F>(&self, handler: Option<F>) -> Result<()>
+    where
+        F: FnMut(i32) -> bool + Send + 'static,
+    {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = guard.conn.as_mut().expect("barrier connection open");
+        conn.busy_handler(handler)
+            .context("installing test busy handler on barrier")
     }
 }

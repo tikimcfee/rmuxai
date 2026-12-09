@@ -2209,17 +2209,24 @@ stderr and surfaces `stopped: <reason>` in `BusInfo::version_funnel_status`
 publishing is best-effort (lazy connect, flushed at exit), a CLI killed between
 its SQLite commit and exit flush — or whose local bus connect fails — can fail
 to deliver its Zenoh event. SQLite maintains a single-row monotonic counter
-`store_meta.seq` and upgrade-only trigger version `store_meta.trigger_ver`
-(`crates/agent-store/src/store_seq.rs`, excluded from `table_counts()`) via
-`AFTER INSERT`/`UPDATE`/`DELETE` triggers installed by `Store::migrate()` on an
-**explicit allowlist** (`TRACKED_SEQ_TABLES`) of the tables surfaced by
-`OP_FLEET` or `OP_MANAGE` (new tables are untracked until intentionally added;
-`command_log`, `session_usage`, and `store_meta` are excluded, and
-`session_reports` inserts/updates are filtered by `PUBLISHED_SESSION_EVENTS`,
-shared canonically with `agent-service/src/service/hook.rs`). Because
-`trigger_ver` only upgrades and never downgrades, mixed old/new binaries do not
-rewrite triggers on open, and reopening a migrated store performs zero writes
-(`PRAGMA schema_version` and `PRAGMA data_version` stay unchanged).
+`store_meta.seq`, an upgrade-only trigger version `store_meta.trigger_ver`, and
+a 5-row per-slice monotonic counter table `store_slice_seq(slice, seq)`
+(`agents`, `sessions`, `friction`, `tasks`, `decisions`; both internal tables
+live in `crates/agent-store/src/store_seq.rs` and are excluded from
+`table_counts()`) via `AFTER INSERT`/`UPDATE`/`DELETE` triggers installed by
+`Store::migrate()` on an **explicit allowlist** (`TRACKED_TABLE_SLICES` /
+`TRACKED_SEQ_TABLES`) of the tables surfaced by `OP_FLEET` or `OP_MANAGE` (new
+tables are untracked until intentionally added; `command_log`, `session_usage`,
+`store_meta`, and `store_slice_seq` are excluded, and `session_reports`
+inserts/updates are filtered by `PUBLISHED_SESSION_EVENTS`, shared canonically
+with `agent-service/src/service/hook.rs`). Because `trigger_ver` only upgrades
+and never downgrades, mixed old/new binaries do not rewrite triggers on open,
+and reopening a migrated store performs zero writes (`PRAGMA schema_version`
+and `PRAGMA data_version` stay unchanged). All write transactions in
+`agent-store` (`Store::in_tx`, `claim_pending_batch_recording`,
+`update_friction`, and `task_items`) use `BEGIN IMMEDIATE` so writers honor
+`busy_timeout` under WAL contention rather than failing immediately with
+`SQLITE_BUSY` on a deferred read-to-write upgrade.
 
 `StoreFileWatcher` (`crates/agent/src/cli/store_watch.rs`) canonicalizes
 `db_path` (supporting symlinked databases) and blocks with zero timers on kernel
@@ -2234,50 +2241,69 @@ file events:
 
 Because SQLite WAL writers write `-wal` frames (firing `IN_MODIFY` /
 `NOTE_WRITE`) **before** publishing the `-shm` wal-index header, a naive wake
-can read the pre-commit `seq`. On write notifications (`IN_MODIFY` /
-`NOTE_WRITE`), the watcher runs a dedicated `StoreWriteBarrier` (`BEGIN
-IMMEDIATE; ROLLBACK;`, 200 ms busy timeout, zero WAL writes) **on the watcher
-thread** before calling `StoreWake::notify()`, waiting out any in-flight commit
-without blocking `HostVersionFunnel`'s Zenoh loop. On Linux, `IN_CLOSE_WRITE`
-provides a second wake after a short-lived CLI exits or is killed (waking
-without running the write barrier, costing one no-op `read_seq` on read-only
-closes). On macOS (and for long-lived Linux writers that keep the DB open),
-commits whose final `-wal` `pwrite` to `-shm` header release stays within the
-200 ms barrier are guaranteed visible; a writer stalled past 200 ms after its
-final `-wal` `pwrite` without closing is the remaining residual.
+can read the pre-commit sequence. On write notifications (`IN_MODIFY` /
+`NOTE_WRITE`), the watcher first runs a read-only probe (`PRAGMA data_version`
+followed by `store_meta.seq`) on the watcher thread: whenever a commit (tracked
+or untracked) or inode replacement is already visible in `-shm`, the watcher
+skips `StoreWriteBarrier` completely (never touching `WAL_WRITE_LOCK` on
+visible commits). Only when the probe observes an unchanged `(seq, ino,
+data_version)` does the watcher run a dedicated `StoreWriteBarrier` (`BEGIN
+IMMEDIATE; ROLLBACK;`, 200 ms busy timeout, zero WAL writes; drops its handle
+on any `ROLLBACK` error so the lock cannot leak) **on the watcher thread**
+before calling `StoreWake::notify()`. If the barrier times out with `seq` still
+unchanged, the watcher sets a fail-safe `barrier_pending` flag, surfaces
+`degraded: barrier timeout: <reason>` in `StoreBackstopStatus`, and retries on
+the next OS event (including Linux `IN_CLOSE_WRITE`) or own-host Zenoh event
+(via a non-blocking control-pipe wake from `HostVersionFunnel`), clearing back
+to `running` once a retry succeeds or `seq` advances (zero timers).
 
 `HostVersionFunnel` remains the **single controller** for all `host_ver` bumps:
 
-- On tracked-table Zenoh events (`sub.recv()`, biased ahead of `store_wake`),
-  it snapshots `pre_seq` via a dedicated read-only `StoreSeqReader` (200 ms
-  busy timeout, reopening on `(dev, ino)` replacement) **before** running
-  `on_bump` and `bump_inner()`, then advances
-  `seen_store_seq = max(seen_store_seq, pre_seq)`. Events that do not write a
-  tracked table (`changed(restart)`, `changed(usage)`, `changed(practice)`,
-  `changed(history)`, `changed(roster)`) and malformed `changed` payloads never
-  advance `seen_store_seq`.
-- On `store_wake`, if `cur_seq != seen_store_seq`, the funnel invalidates
-  `OP_MANAGE`'s reply cache, increments `host_ver`, and emits a local
-  `ChangedEvent` with `what = "store"` (`CHANGED_STORE`) on `FunnelFanout`.
-  **`changed(store)` reaches only local `control.sock` consumers** — it is
-  never published to Zenoh and never printed by `agent events`. Persistent
-  `read_seq` errors emit at most one fail-safe bump per consecutive error
-  streak while recording the latest error in `StoreBackstopStatus` (`agent bus
-  status` text `store backstop:` and `--json` `store_backstop`, reporting
-  `running`, `inert: store_meta missing`, `error: <reason>`, or
+- On own-host Zenoh events (`sub.recv()`, biased ahead of `store_wake`), it
+  triggers a non-blocking barrier retry if `barrier_pending` is set, snapshots
+  `(store_meta.seq, store_slice_seq)` atomically in one `UNION ALL` query via a
+  dedicated read-only `StoreSeqReader` (200 ms busy timeout, reopening on
+  `(dev, ino)` replacement) **before** running `on_bump` and `bump_inner()`,
+  and absorbs **only the matching slice counter(s)** (`agent/*`, `focus*`,
+  `message`, `changed(agents|state|jobs|findings)` absorb `agents`; `session`
+  and `changed(sessions)` absorb `sessions`; `changed(friction|tasks|decisions)`
+  absorb their respective slice; `Connected(dropped)` absorbs all slices).
+  Events that do not write a tracked table (`changed(restart)`,
+  `changed(usage)`, `changed(practice)`, `changed(history)`, `changed(roster)`,
+  `changed(data)`) and malformed `changed` payloads absorb nothing.
+- On `store_wake`, the funnel diffs each slice in `store_slice_seq` against its
+  last observed counter. For every moved slice it invalidates `OP_MANAGE`'s
+  reply cache, increments `host_ver`, and emits a local `ChangedEvent` with
+  `what` set to that exact slice name (`"agents"`, `"sessions"`, `"friction"`,
+  `"tasks"`, or `"decisions"`, `id = ""`) on `FunnelFanout`. When per-slice
+  counters are unavailable (a pre-v2 store lacking `store_slice_seq`, an atomic
+  DB replacement or future `trigger_ver` advancing `store_meta.seq` without a
+  slice diff, or the first `read_seq` error in a streak), it falls back to
+  `what = "store"` (`CHANGED_STORE`). **Backstop `ChangedEvent`s reach only
+  local `control.sock` consumers** — they are never published to Zenoh and
+  never printed by `agent events`. Persistent `read_seq` errors emit at most one
+  fail-safe bump per consecutive error streak while recording the latest error
+  in `StoreBackstopStatus` (`agent bus status` text `store backstop:` and
+  `--json` `store_backstop`, reporting `running`, `degraded: barrier timeout:
+  <reason>`, `inert: store_meta missing`, `error: <reason>`, or
   `stopped: <reason>`).
-- **Known limits:** (1) If a killed writer commits to one tracked table and a
-  separate healthy writer's tracked-table Zenoh event arrives within the ~20 µs
-  window before `store_wake` runs, that healthy event absorbs `pre_seq` into
-  `seen_store_seq`; `host_ver` and `OP_MANAGE`'s reply cache still advance
-  strictly after both commits, though a slice-specific viewer reading only the
-  healthy event's slice will not immediately re-read the killed writer's slice.
-  (2) SQLite triggers fire `FOR EACH ROW` on tracked tables (updating the single
-  hot `store_meta` row in the same WAL commit), and short-lived CLIs whose lazy
-  local bus connect trails `IN_MODIFY` / `NOTE_WRITE` emit an extra local
-  `changed(store)` bump before their semantic Zenoh event (`agent-manager-core`
-  treats `changed(store)` as a cheap `host_ver`-gated `Slice::Agents` refresh
-  with `fresh = false` rather than an unconditional full-slice read).
+- In `agent-manager-core`, stamped backstop events refresh only their exact
+  matching slice (`agents`, `sessions`, `friction`, `tasks`, or `decisions`;
+  fallback `store` refreshes all wanted host slices plus wanted fleet slices on
+  `tasks_host`), gated **per `(host, slice)`** on `(bus_instance, host_ver)`
+  with `fresh = false` so snapshots already at or past `host_ver` for that
+  slice skip redundant reads while a read of one slice never suppresses another.
+- **Known limits:** (1) Within the **same** slice, if a killed writer commits
+  and a healthy writer's Zenoh event for that same slice arrives within the
+  ~20 µs window before `store_wake` runs, the healthy event absorbs that
+  slice's counter (`host_ver` and `OP_MANAGE`'s reply cache still advance
+  strictly after both commits; cross-slice concurrent writes are never shadowed
+  because each slice tracks its own counter). (2) SQLite triggers fire
+  `FOR EACH ROW` on tracked tables (updating `store_meta` and the matching
+  `store_slice_seq` row in the same WAL commit), and short-lived CLIs whose
+  lazy local bus connect trails `IN_MODIFY` / `NOTE_WRITE` emit an extra local
+  per-slice `ChangedEvent` before their semantic Zenoh event (coalesced by
+  per-slice `host_ver` gating in `agent-manager-core`).
 
 Only snapshot replies (`OP_FLEET` `FleetHost`, `OP_MANAGE` `HostView`),
 `BusInfo` (`rmux/<host>/local/bus`, printed by `agent bus status --json`), and

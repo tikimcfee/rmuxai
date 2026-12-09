@@ -1,18 +1,20 @@
-use std::collections::BTreeSet;
-use std::sync::mpsc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
 use rusqlite::Connection;
 use tempfile::tempdir;
 
+use crate::findings::Finding;
 use crate::gotime::Time;
 use crate::manage::UsageRow;
 use crate::models::{Agent, CommandRecord, Friction, StateEntry};
 use crate::session_reports::{PUBLISHED_SESSION_EVENTS, SessionReport};
 use crate::sqlite::Store;
 use crate::store_seq::{
-    STORE_META_TABLE, StoreSeqReader, StoreWriteBarrier, TRACKED_SEQ_TABLES,
-    TRIGGER_SCHEMA_VERSION, canonicalize_db_path,
+    SEQ_SLICE_AGENTS, SEQ_SLICE_DECISIONS, SEQ_SLICE_FRICTION, SEQ_SLICE_SESSIONS, SEQ_SLICE_TASKS,
+    STORE_META_TABLE, STORE_SLICE_SEQ_TABLE, StoreSeqReader, StoreWriteBarrier, TRACKED_SEQ_SLICES,
+    TRACKED_SEQ_TABLES, TRACKED_TABLE_SLICES, TRIGGER_SCHEMA_VERSION, canonicalize_db_path,
 };
 use crate::tree::open_read_only;
 
@@ -242,6 +244,21 @@ fn write_seq_matches_explicit_allowlist_and_leaves_unlisted_tables_untracked() {
         !counts.contains_key(STORE_META_TABLE),
         "table_counts must exclude internal store_meta table"
     );
+    assert!(
+        !counts.contains_key(STORE_SLICE_SEQ_TABLE),
+        "table_counts must exclude internal store_slice_seq table"
+    );
+
+    // TRACKED_SEQ_TABLES and TRACKED_TABLE_SLICES must stay in 1:1 sync.
+    let tables_from_pairs: Vec<&str> = TRACKED_TABLE_SLICES.iter().map(|(t, _)| *t).collect();
+    assert_eq!(tables_from_pairs, TRACKED_SEQ_TABLES);
+    let known_slices: BTreeSet<&str> = TRACKED_SEQ_SLICES.iter().copied().collect();
+    for &(table, slice) in TRACKED_TABLE_SLICES {
+        assert!(
+            known_slices.contains(slice),
+            "table {table} maps to unknown slice {slice}"
+        );
+    }
 
     // Create an extra table not in TRACKED_SEQ_TABLES and reopen: it must stay untracked.
     {
@@ -273,6 +290,7 @@ fn write_seq_matches_explicit_allowlist_and_leaves_unlisted_tables_untracked() {
     assert!(!allowlist.contains("command_log"));
     assert!(!allowlist.contains("session_usage"));
     assert!(!allowlist.contains(STORE_META_TABLE));
+    assert!(!allowlist.contains(STORE_SLICE_SEQ_TABLE));
     assert!(!allowlist.contains("future_read_cache"));
 
     let mut tstmt = conn
@@ -303,19 +321,40 @@ fn trigger_ver_upgrades_only_and_never_downgrades() {
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("ver.db");
 
-    // 1. Simulate a pre-trigger_ver store_meta (like the initial t186 schema) that
-    //    had a stale `_rmux_seq_ins_command_log` trigger.
+    // 1. Simulate a v1 store_meta (no trigger_ver / no store_slice_seq, v1-only triggers)
+    //    that also had a stale `_rmux_seq_ins_command_log` trigger.
     {
         let s = Store::open(&db_path).unwrap();
         let conn = s.conn();
+        let triggers: Vec<String> = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE '_rmux_seq_%'",
+            )
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for t in triggers {
+            conn.execute_batch(&format!("DROP TRIGGER IF EXISTS \"{t}\";"))
+                .unwrap();
+        }
         conn.execute_batch(
             "DROP TABLE store_meta;
+             DROP TABLE IF EXISTS store_slice_seq;
              CREATE TABLE store_meta (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL DEFAULT 0);
              INSERT INTO store_meta (id, seq) VALUES (1, 42);
+             CREATE TRIGGER \"_rmux_seq_ins_friction\" AFTER INSERT ON \"friction\"
+                BEGIN UPDATE store_meta SET seq = seq + 1 WHERE id = 1; END;
              CREATE TRIGGER \"_rmux_seq_ins_command_log\" AFTER INSERT ON \"command_log\"
                 BEGIN UPDATE store_meta SET seq = seq + 1 WHERE id = 1; END;",
         )
         .unwrap();
+        // Pre-v2 read-only reader must fall back cleanly to total seq with empty slices.
+        let ro = StoreSeqReader::open(&db_path).unwrap();
+        let snap = ro.read_snapshot().unwrap().unwrap();
+        assert_eq!(snap.total, 42);
+        assert!(snap.slices.is_empty());
     }
     let upgraded = Store::open(&db_path).unwrap();
     assert_eq!(
@@ -327,6 +366,15 @@ fn trigger_ver_upgrades_only_and_never_downgrades() {
         upgraded.trigger_ver().unwrap(),
         Some(TRIGGER_SCHEMA_VERSION)
     );
+    let snap = upgraded.write_seq_snapshot().unwrap().unwrap();
+    assert_eq!(snap.total, 42);
+    for &slice in TRACKED_SEQ_SLICES {
+        assert_eq!(
+            snap.slices.get(slice),
+            Some(&0),
+            "upgrade to v2 must seed store_slice_seq[{slice}]"
+        );
+    }
     {
         let conn = upgraded.conn();
         let stale: i64 = conn
@@ -432,10 +480,37 @@ fn write_barrier_waits_for_inflight_wal_commit_and_emits_zero_writes() {
     assert_eq!((sv0, dv0), (sv1, dv1));
 
     // Hold an active write transaction in Thread 1, start barrier.wait() in Thread 2,
-    // verify barrier blocks until Thread 1 commits, then verify reader immediately sees seq > 0.
+    // deterministically verify barrier enters `BEGIN IMMEDIATE` and contends on
+    // WAL_WRITE_LOCK before Thread 1 commits, then verify reader immediately sees seq > 0.
     let (locked_tx, locked_rx) = mpsc::channel::<()>();
+    let (contended_tx, contended_rx) = mpsc::channel::<()>();
     let (commit_tx, commit_rx) = mpsc::channel::<()>();
     let (done_tx, done_rx) = mpsc::channel::<anyhow::Result<()>>();
+    let committed = Arc::new((Mutex::new(false), Condvar::new()));
+    let committed_writer = Arc::clone(&committed);
+    let committed_busy = Arc::clone(&committed);
+
+    // Install a deterministic SQLite busy handler on the barrier connection so
+    // the test proves `BEGIN IMMEDIATE` actually encountered WAL_WRITE_LOCK
+    // contention before releasing the writer's COMMIT (zero sleeps).
+    let contended_tx = Mutex::new(Some(contended_tx));
+    barrier
+        .set_busy_handler_for_test(Some(move |_retries: i32| {
+            if let Some(tx) = contended_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let (lock, cvar) = &*committed_busy;
+            let mut g = lock.lock().unwrap();
+            while !*g {
+                let (next, res) = cvar.wait_timeout(g, Duration::from_secs(5)).unwrap();
+                g = next;
+                if res.timed_out() {
+                    return false;
+                }
+            }
+            true
+        }))
+        .unwrap();
 
     let db_writer = db_path.clone();
     let writer_thread = std::thread::spawn(move || {
@@ -449,6 +524,9 @@ fn write_barrier_waits_for_inflight_wal_commit_and_emits_zero_writes() {
         locked_tx.send(()).unwrap();
         commit_rx.recv().unwrap();
         conn.execute_batch("COMMIT;").unwrap();
+        let (lock, cvar) = &*committed_writer;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
     });
 
     locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -459,6 +537,14 @@ fn write_barrier_waits_for_inflight_wal_commit_and_emits_zero_writes() {
         let res = barrier.wait();
         let _ = done_tx.send(res);
     });
+
+    // Wait until SQLite invokes barrier's busy_handler — deterministic proof
+    // that barrier.wait() is blocked inside `BEGIN IMMEDIATE` on WAL_WRITE_LOCK.
+    contended_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("barrier must contend on WAL_WRITE_LOCK before writer commits");
+    // Still uncommitted; barrier must still be waiting.
+    assert!(done_rx.try_recv().is_err());
 
     // Release writer commit; barrier finishes cleanly once the WAL header is visible.
     commit_tx.send(()).unwrap();
@@ -471,6 +557,214 @@ fn write_barrier_waits_for_inflight_wal_commit_and_emits_zero_writes() {
         reader.read_seq().unwrap().unwrap() > 0,
         "reader must see committed seq immediately after write barrier returns"
     );
+}
+
+#[test]
+fn per_slice_counters_track_all_five_slices_independently() {
+    let (_dir, db_path, store) = open_temp_store();
+    let reader = StoreSeqReader::open(&db_path).unwrap();
+
+    let s0 = reader.read_snapshot().unwrap().unwrap();
+    assert_eq!(s0.total, 0);
+    assert_eq!(
+        s0.slices,
+        BTreeMap::from([
+            (SEQ_SLICE_AGENTS.to_string(), 0),
+            (SEQ_SLICE_DECISIONS.to_string(), 0),
+            (SEQ_SLICE_FRICTION.to_string(), 0),
+            (SEQ_SLICE_SESSIONS.to_string(), 0),
+            (SEQ_SLICE_TASKS.to_string(), 0),
+        ])
+    );
+
+    // 1. Agents slice (`agents` + `runs` + `agent_events`).
+    store
+        .create_agent(&Agent {
+            name: "alpha".into(),
+            session_name: "agent-alpha".into(),
+            backend: "claude".into(),
+            created_at: Time::now(),
+            ..Default::default()
+        })
+        .unwrap();
+    let s1 = reader.read_snapshot().unwrap().unwrap();
+    assert!(s1.slices[SEQ_SLICE_AGENTS] > 0);
+    assert_eq!(s1.slices[SEQ_SLICE_SESSIONS], 0);
+    assert_eq!(s1.slices[SEQ_SLICE_FRICTION], 0);
+    assert_eq!(s1.slices[SEQ_SLICE_TASKS], 0);
+    assert_eq!(s1.slices[SEQ_SLICE_DECISIONS], 0);
+
+    // 2. Sessions slice (`session_reports` published event).
+    store
+        .record_session_report(&SessionReport {
+            session_id: "sess-slice".into(),
+            harness: "claude".into(),
+            status: "idle".into(),
+            event: "Stop".into(),
+            at: Time::now(),
+            ..Default::default()
+        })
+        .unwrap();
+    let s2 = reader.read_snapshot().unwrap().unwrap();
+    assert_eq!(s2.slices[SEQ_SLICE_AGENTS], s1.slices[SEQ_SLICE_AGENTS]);
+    assert!(s2.slices[SEQ_SLICE_SESSIONS] > 0);
+    assert_eq!(s2.slices[SEQ_SLICE_FRICTION], 0);
+
+    // 3. Friction slice (`friction`).
+    let mut f = Friction {
+        uid: "u-slice".into(),
+        host: "workstation".into(),
+        filed_by: "alpha".into(),
+        summary: "slice test".into(),
+        kind: "bug".into(),
+        status: "open".into(),
+        created_at: Time::now(),
+        updated_at: Time::now(),
+        ..Default::default()
+    };
+    store.add_friction(&mut f).unwrap();
+    let s3 = reader.read_snapshot().unwrap().unwrap();
+    assert_eq!(s3.slices[SEQ_SLICE_AGENTS], s2.slices[SEQ_SLICE_AGENTS]);
+    assert_eq!(s3.slices[SEQ_SLICE_SESSIONS], s2.slices[SEQ_SLICE_SESSIONS]);
+    assert!(s3.slices[SEQ_SLICE_FRICTION] > 0);
+    assert_eq!(s3.slices[SEQ_SLICE_TASKS], 0);
+    assert_eq!(s3.slices[SEQ_SLICE_DECISIONS], 0);
+
+    // 4. Tasks slice (`task_meta` / `task_items`).
+    {
+        let conn = store.conn();
+        conn.execute(
+            "INSERT OR REPLACE INTO task_meta (key, value) VALUES ('probe', '1')",
+            [],
+        )
+        .unwrap();
+    }
+    let s4 = reader.read_snapshot().unwrap().unwrap();
+    assert_eq!(s4.slices[SEQ_SLICE_FRICTION], s3.slices[SEQ_SLICE_FRICTION]);
+    assert!(s4.slices[SEQ_SLICE_TASKS] > 0);
+    assert_eq!(s4.slices[SEQ_SLICE_DECISIONS], 0);
+
+    // 5. Decisions slice (`decisions`).
+    {
+        let conn = store.conn();
+        conn.execute(
+            "INSERT INTO decisions (id, question, question_sha256, asked_by, asked_at, status) \
+             VALUES ('h-d1', 'pick?', '00', 'alpha', '2026-01-01T00:00:00Z', 'open')",
+            [],
+        )
+        .unwrap();
+    }
+    let s5 = reader.read_snapshot().unwrap().unwrap();
+    assert_eq!(s5.slices[SEQ_SLICE_TASKS], s4.slices[SEQ_SLICE_TASKS]);
+    assert!(s5.slices[SEQ_SLICE_DECISIONS] > 0);
+    assert_eq!(
+        s5.total,
+        s5.slices.values().sum::<i64>(),
+        "total seq must equal sum of all per-slice counters on a fresh v2 store"
+    );
+}
+
+#[test]
+fn store_in_tx_immediate_waits_under_wal_contention_without_immediate_sqlite_busy() {
+    let (_dir, db_path, store) = open_temp_store();
+
+    // Verify `prune(..., dry_run = true)` remains read-safe on a read-only store.
+    let ro = open_read_only(&db_path).unwrap();
+    let dry = ro.prune(&Time::now(), true).unwrap();
+    assert!(dry.rows.is_empty());
+    drop(ro);
+
+    // Hold WAL_WRITE_LOCK on an external connection (simulating a concurrent
+    // writer or WAL write barrier).
+    let (locked_tx, locked_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (contended_tx, contended_rx) = mpsc::channel::<()>();
+    let released = Arc::new((Mutex::new(false), Condvar::new()));
+    let released_holder = Arc::clone(&released);
+    let released_waiter = Arc::clone(&released);
+
+    let db_holder = db_path.clone();
+    let holder = std::thread::spawn(move || {
+        let conn = Connection::open(&db_holder).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        locked_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+        conn.execute_batch("ROLLBACK;").unwrap();
+        let (lock, cvar) = &*released_holder;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    });
+
+    locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // Positive control: a raw `BEGIN DEFERRED` read-then-write upgrader FAILS
+    // IMMEDIATELY with SQLITE_BUSY despite a 5000 ms busy_timeout!
+    {
+        let deferred = Connection::open(&db_path).unwrap();
+        deferred.busy_timeout(Duration::from_secs(5)).unwrap();
+        deferred.execute_batch("BEGIN DEFERRED;").unwrap();
+        let _: i64 = deferred
+            .query_row("SELECT COUNT(*) FROM findings", [], |r| r.get(0))
+            .unwrap();
+        let upgrade_err = deferred
+            .execute(
+                "INSERT INTO host_state (key, value, updated_at) VALUES ('k', 'v', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap_err();
+        assert!(
+            format!("{upgrade_err:#}").contains("database is locked"),
+            "expected immediate SQLITE_BUSY on deferred upgrade, got: {upgrade_err:#}"
+        );
+        let _ = deferred.execute_batch("ROLLBACK;");
+    }
+
+    // Now exercise `Store::add_finding`, which executes SELECT then INSERT
+    // inside `Store::in_tx`. Because `in_tx` uses `BEGIN IMMEDIATE`, SQLite
+    // invokes the connection's busy handler / busy_timeout and waits cleanly
+    // instead of failing immediately with SQLITE_BUSY!
+    let contended_tx = Mutex::new(Some(contended_tx));
+    {
+        let mut conn = store.conn();
+        conn.busy_handler(Some(move |_retries: i32| {
+            if let Some(tx) = contended_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let (lock, cvar) = &*released_waiter;
+            let mut g = lock.lock().unwrap();
+            while !*g {
+                let (next, res) = cvar.wait_timeout(g, Duration::from_secs(5)).unwrap();
+                g = next;
+                if res.timed_out() {
+                    return false;
+                }
+            }
+            true
+        }))
+        .unwrap();
+    }
+
+    let writer_thread = std::thread::spawn(move || {
+        store.add_finding(&Finding {
+            uid: "f-contention".into(),
+            host: "workstation".into(),
+            filed_by: "alpha".into(),
+            project: "proj".into(),
+            kind: "bug".into(),
+            summary: "concurrent immediate tx survives contention".into(),
+            ..Default::default()
+        })
+    });
+
+    // Wait until `Store::add_finding` actually hits WAL_WRITE_LOCK contention.
+    contended_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Store::in_tx must wait via busy handler on BEGIN IMMEDIATE");
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    let (id, created) = writer_thread.join().unwrap().unwrap();
+    assert!(id > 0);
+    assert!(created);
 }
 
 #[test]

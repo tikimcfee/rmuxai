@@ -9,13 +9,13 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use agent_bus::{
-    AGENT_CHANGE_SPAWNED, CHANGED_FINDINGS, CHANGED_HISTORY, CHANGED_STATE, CHANGED_STORE,
-    ChangedEvent, Context, DEFAULT_RPC_TIMEOUT, DecisionKind, DecisionNeeds, FleetHost,
-    FleetRequest, HostVersionFunnel, HostVersionState, OP_FLEET, OP_MANAGE, RPCResponse, RpcClient,
-    StoreBackstop, TEMPLATE_START, TaskAction, TaskConfigSetCheckRequest,
-    TaskConfigSetFloorRequest, TaskRequest, TemplateRequest, decode_agent_change,
-    decode_changed_event, publish_changed, serve_rpc, subject_changed, subject_lifecycle,
-    subject_local, subject_rpc_from,
+    AGENT_CHANGE_SPAWNED, CHANGED_AGENTS, CHANGED_DECISIONS, CHANGED_FINDINGS, CHANGED_FRICTION,
+    CHANGED_HISTORY, CHANGED_SESSIONS, CHANGED_STATE, CHANGED_TASKS, ChangedEvent, Context,
+    DEFAULT_RPC_TIMEOUT, DecisionKind, DecisionNeeds, FleetHost, FleetRequest, HostVersionFunnel,
+    HostVersionState, OP_FLEET, OP_MANAGE, RPCResponse, RpcClient, StoreBackstop, TEMPLATE_START,
+    TaskAction, TaskConfigSetCheckRequest, TaskConfigSetFloorRequest, TaskRequest, TemplateRequest,
+    decode_agent_change, decode_changed_event, publish_changed, serve_rpc, subject_changed,
+    subject_lifecycle, subject_local, subject_rpc_from,
 };
 use agent_manage::{HostView, Request as ManageRequest, Slice};
 use agent_service::{AGENT_STATUS_ENDED, SendOptions, StatusReport, TaskCaller, watcher};
@@ -28,7 +28,7 @@ use serde::Deserialize;
 use super::bus::{BusInfo, bus_status};
 use super::bus_control::{ControlServer, ControlServerConfig, DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES};
 use super::remote_ops::bus_handler_with_restart_and_version;
-use super::store_watch::StoreFileWatcher;
+use super::store_watch::{StoreFileWatcher, read_bus_snapshot};
 use super::testenv::{TestBus, TestEnv};
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -1188,8 +1188,9 @@ fn test_store_backstop_catches_sigkilled_writer_invalidates_manage_and_notifies_
 
     // Arm StoreSeqReader + StoreFileWatcher BEFORE starting HostVersionFunnel.
     let seq_reader = Arc::new(StoreSeqReader::open(&db_path).unwrap());
-    let (backstop, wake) = StoreBackstop::new(Arc::new(move || seq_reader.read_seq()));
+    let (backstop, wake) = StoreBackstop::new(Arc::new(move || read_bus_snapshot(&seq_reader)));
     let watcher = StoreFileWatcher::start(&db_path, wake).unwrap();
+    let backstop = backstop.with_retry_barrier(watcher.retry_barrier_handle());
     assert_eq!(watcher.status_handle().label(), "running");
 
     let host_ver = Arc::new(HostVersionState::new());
@@ -1285,8 +1286,8 @@ fn test_store_backstop_catches_sigkilled_writer_invalidates_manage_and_notifies_
         .expect("spawn child commit helper");
     assert!(status.success(), "child helper exited with {status}");
 
-    // Backstop MUST advance host_ver, emit Changed(store) on control.sock, and
-    // invalidate the warmed OP_MANAGE reply cache (zero sleeps).
+    // Backstop MUST advance host_ver, emit exact Changed("friction") on control.sock,
+    // and invalidate the warmed OP_MANAGE reply cache (zero sleeps).
     assert_eq!(
         host_ver.wait_ver(2, WAIT),
         2,
@@ -1300,10 +1301,10 @@ fn test_store_backstop_catches_sigkilled_writer_invalidates_manage_and_notifies_
     match ev.event {
         agent_wire::KindedEvent::Changed(c) => {
             assert_eq!(c.host, "local");
-            assert_eq!(c.what, CHANGED_STORE);
+            assert_eq!(c.what, CHANGED_FRICTION);
             assert!(c.id.is_empty());
         }
-        other => panic!("expected Changed(store) on control.sock, got {other:?}"),
+        other => panic!("expected Changed(friction) on control.sock, got {other:?}"),
     }
 
     let m2 = client.manage(&rctx, "local", &mreq).unwrap();
@@ -1332,8 +1333,9 @@ fn test_store_backstop_catches_failed_bus_connect_cli() {
     let _ = server_env.ctx.store().unwrap();
 
     let seq_reader = Arc::new(StoreSeqReader::open(&db_path).unwrap());
-    let (backstop, wake) = StoreBackstop::new(Arc::new(move || seq_reader.read_seq()));
+    let (backstop, wake) = StoreBackstop::new(Arc::new(move || read_bus_snapshot(&seq_reader)));
     let watcher = StoreFileWatcher::start(&db_path, wake).unwrap();
+    let backstop = backstop.with_retry_barrier(watcher.retry_barrier_handle());
 
     let host_ver = Arc::new(HostVersionState::new());
     let handler = Arc::new(
@@ -1381,13 +1383,13 @@ fn test_store_backstop_catches_failed_bus_connect_cli() {
     cli_ctx.close_bus_publisher();
 
     // Even though bus publish failed completely, store backstop advances host_ver,
-    // emits Changed(store), and invalidates OP_MANAGE cache.
+    // emits exact Changed("friction"), and invalidates OP_MANAGE cache.
     assert_eq!(host_ver.wait_ver(2, WAIT), 2);
     let ev = ev_rx.recv_timeout(WAIT).unwrap();
     assert_eq!(ev.host_ver, 2);
     assert!(matches!(
         ev.event,
-        agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_STORE
+        agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_FRICTION
     ));
 
     let m2 = client.manage(&rctx, "local", &mreq).unwrap();
@@ -1420,7 +1422,7 @@ fn test_store_backstop_zero_bump_on_session_usage_checkpoint_and_pretooluse() {
     let reads = Arc::new((Mutex::new(0usize), Condvar::new()));
     let reads_cb = Arc::clone(&reads);
     let (backstop, wake) = StoreBackstop::new(Arc::new(move || {
-        let res = seq_reader.read_seq();
+        let res = read_bus_snapshot(&seq_reader);
         let (lock, cvar) = &*reads_cb;
         let mut g = lock.lock().unwrap();
         *g += 1;
@@ -1522,7 +1524,7 @@ fn test_store_backstop_zero_bump_on_execute_ctx_read_command() {
     let reads = Arc::new((Mutex::new(0usize), Condvar::new()));
     let reads_cb = Arc::clone(&reads);
     let (backstop, wake) = StoreBackstop::new(Arc::new(move || {
-        let res = seq_reader.read_seq();
+        let res = read_bus_snapshot(&seq_reader);
         let (lock, cvar) = &*reads_cb;
         let mut g = lock.lock().unwrap();
         *g += 1;
@@ -1601,6 +1603,133 @@ fn test_store_backstop_zero_bump_on_execute_ctx_read_command() {
     // Zero-sleep sentinel proof: `execute_ctx("list")` caused ZERO host_ver bumps!
     let mut expected = 1u64;
     assert_no_prior_bump(&bus.conn, &host_ver, &mut expected, "execute_ctx list");
+
+    watcher.stop();
+    funnel.stop();
+}
+
+#[test]
+fn test_store_backstop_emits_exact_slice_names_across_all_five_slices() {
+    let bus = crate::require_bus!(TestBus::start_as("local"));
+    let env = TestEnv::new();
+    let db_path = std::path::PathBuf::from(&env.ctx.cfg().database_path);
+    let _ = env.ctx.store().unwrap();
+
+    let seq_reader = Arc::new(StoreSeqReader::open(&db_path).unwrap());
+    let (backstop, wake) = StoreBackstop::new(Arc::new(move || read_bus_snapshot(&seq_reader)));
+    let watcher = StoreFileWatcher::start(&db_path, wake).unwrap();
+    let backstop = backstop.with_retry_barrier(watcher.retry_barrier_handle());
+
+    let host_ver = Arc::new(HostVersionState::new());
+    let funnel = HostVersionFunnel::start_with_backstop(
+        &bus.conn,
+        "local",
+        Arc::clone(&host_ver),
+        None,
+        Some(backstop),
+    )
+    .unwrap();
+
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+    let _guard = funnel.fanout().register(Arc::new(move |ev| {
+        let _ = ev_tx.send(ev.clone());
+    }));
+
+    let external = Store::open(&db_path).unwrap();
+
+    // 1. Agents slice (`agents` / `runs` / `agent_events`).
+    external
+        .create_agent(&Agent {
+            name: "silent-agent".into(),
+            session_name: "agent-silent-agent".into(),
+            backend: "claude".into(),
+            created_at: StoreTime::now(),
+            ..Default::default()
+        })
+        .unwrap();
+    let e1 = ev_rx.recv_timeout(WAIT).unwrap();
+    assert_eq!(e1.host_ver, 2);
+    assert!(matches!(
+        e1.event,
+        agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_AGENTS && c.id.is_empty()
+    ));
+
+    // 2. Sessions slice (`session_reports` published event).
+    external
+        .record_session_report(&SessionReport {
+            session_id: "silent-sess".into(),
+            harness: "claude".into(),
+            status: "idle".into(),
+            event: "Stop".into(),
+            at: StoreTime::now(),
+            ..Default::default()
+        })
+        .unwrap();
+    let e2 = ev_rx.recv_timeout(WAIT).unwrap();
+    assert_eq!(e2.host_ver, 3);
+    assert!(matches!(
+        e2.event,
+        agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_SESSIONS && c.id.is_empty()
+    ));
+
+    // 3. Friction slice (`friction`).
+    let mut f = Friction {
+        uid: "silent-f".into(),
+        host: "local".into(),
+        filed_by: "silent-agent".into(),
+        summary: "silent friction".into(),
+        kind: "bug".into(),
+        status: "open".into(),
+        created_at: StoreTime::now(),
+        updated_at: StoreTime::now(),
+        ..Default::default()
+    };
+    external.add_friction(&mut f).unwrap();
+    let e3 = ev_rx.recv_timeout(WAIT).unwrap();
+    assert_eq!(e3.host_ver, 4);
+    assert!(matches!(
+        e3.event,
+        agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_FRICTION && c.id.is_empty()
+    ));
+
+    // 4. Tasks slice (`task_items` / `task_meta`).
+    external
+        .create_task_item(
+            "local",
+            &agent_store::task_items::NewTaskItem {
+                title: "silent task".into(),
+                created_by: "silent-agent".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let e4 = ev_rx.recv_timeout(WAIT).unwrap();
+    assert_eq!(e4.host_ver, 5);
+    assert!(matches!(
+        e4.event,
+        agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_TASKS && c.id.is_empty()
+    ));
+
+    // 5. Decisions slice (`decisions`).
+    external
+        .create_decision(
+            "local",
+            &agent_store::task_items::NewDecision {
+                kind: "design".into(),
+                question: "silent decision?".into(),
+                question_sha256: "00".into(),
+                needs: "relay".into(),
+                asked_by: "silent-agent".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let e5 = ev_rx.recv_timeout(WAIT).unwrap();
+    assert_eq!(e5.host_ver, 6);
+    assert!(matches!(
+        e5.event,
+        agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_DECISIONS && c.id.is_empty()
+    ));
 
     watcher.stop();
     funnel.stop();

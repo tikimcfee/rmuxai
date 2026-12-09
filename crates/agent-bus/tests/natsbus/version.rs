@@ -6,14 +6,14 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use agent_bus::{
-    AGENT_CHANGE_SPAWNED, AgentChangeEvent, CHANGED_DATA, CHANGED_DECISIONS, CHANGED_FINDINGS,
-    CHANGED_FRICTION, CHANGED_HISTORY, CHANGED_JOBS, CHANGED_PRACTICE, CHANGED_RESTART,
-    CHANGED_ROSTER, CHANGED_SESSIONS, CHANGED_STATE, CHANGED_STORE, CHANGED_TASKS, CHANGED_USAGE,
-    ChangedEvent, ClientFocus, Context, DEFAULT_RPC_TIMEOUT, FleetHost, FleetRequest, FocusEvent,
-    Handler, HostVersionFunnel, HostVersionState, MessageLine, OP_FLEET, OP_MANAGE, RpcClient,
-    SessionEvent, StatusEvent, VersionBump, own_host_version_keys, publish_agent_change,
-    publish_changed, publish_client_focus, publish_focus, publish_message_line, publish_session,
-    publish_status, serve_rpc, time_now,
+    AGENT_CHANGE_SPAWNED, AgentChangeEvent, CHANGED_AGENTS, CHANGED_DATA, CHANGED_DECISIONS,
+    CHANGED_FINDINGS, CHANGED_FRICTION, CHANGED_HISTORY, CHANGED_JOBS, CHANGED_PRACTICE,
+    CHANGED_RESTART, CHANGED_ROSTER, CHANGED_SESSIONS, CHANGED_STATE, CHANGED_STORE, CHANGED_TASKS,
+    CHANGED_USAGE, ChangedEvent, ClientFocus, Context, DEFAULT_RPC_TIMEOUT, FleetHost,
+    FleetRequest, FocusEvent, Handler, HostVersionFunnel, HostVersionState, MessageLine, OP_FLEET,
+    OP_MANAGE, RpcClient, SessionEvent, StatusEvent, VersionBump, own_host_version_keys,
+    publish_agent_change, publish_changed, publish_client_focus, publish_focus,
+    publish_message_line, publish_session, publish_status, serve_rpc, time_now,
 };
 
 use crate::common::{TEST_HOST, TestBus};
@@ -550,6 +550,7 @@ fn test_selective_manage_cache_invalidation_only_on_manage_visible_events() {
         CHANGED_JOBS,
         CHANGED_FINDINGS,
         CHANGED_STATE,
+        CHANGED_AGENTS,
         CHANGED_STORE,
     ] {
         publish_changed(

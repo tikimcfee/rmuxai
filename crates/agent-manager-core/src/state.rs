@@ -759,6 +759,13 @@ impl Model {
         let wants_decisions =
             is_all_slices(&read.slices) || read.slices.contains(&Slice::Decisions);
 
+        let view_host_vers: BTreeMap<String, (String, u64)> = view
+            .hosts
+            .iter()
+            .filter(|h| h.reachable && !h.bus_instance.is_empty() && h.host_ver > 0)
+            .map(|h| (h.host.clone(), (h.bus_instance.clone(), h.host_ver)))
+            .collect();
+
         let hosts = if !host_req.is_empty() {
             let mut hosts = Vec::with_capacity(view.hosts.len());
             for mut hv in view.hosts {
@@ -779,8 +786,9 @@ impl Model {
                             .mark_slices_shown(&slot.host, &fresh_slices, read.seq);
                         if slot.reachable {
                             self.reads.failed.remove(&slot.host);
-                            self.record_shown_host_ver(
+                            self.record_shown_slice_vers(
                                 &slot.host,
+                                &fresh_slices,
                                 &slot.bus_instance,
                                 slot.host_ver,
                             );
@@ -800,7 +808,12 @@ impl Model {
                         .mark_slices_shown(&hv.host, &fresh_slices, read.seq);
                     if hv.reachable {
                         self.reads.failed.remove(&hv.host);
-                        self.record_shown_host_ver(&hv.host, &hv.bus_instance, hv.host_ver);
+                        self.record_shown_slice_vers(
+                            &hv.host,
+                            &fresh_slices,
+                            &hv.bus_instance,
+                            hv.host_ver,
+                        );
                     }
                     if fresh_slices.contains(&Slice::Agents) {
                         self.messages.ingest_backlog(&hv.host, &hv.messages);
@@ -864,6 +877,15 @@ impl Model {
                 if !view.tasks_host.is_empty() || decisions_error.is_empty() {
                     tasks_host = view.tasks_host.clone();
                 }
+                for th in tasks_host
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|h| !h.is_empty())
+                {
+                    if let Some((inst, ver)) = view_host_vers.get(th) {
+                        self.record_shown_slice_vers(th, &[Slice::Tasks], inst, *ver);
+                    }
+                }
                 self.task_details
                     .retain(|id, d| tasks.iter().any(|t| t.id == *id && *t == d.item));
             } else {
@@ -910,6 +932,15 @@ impl Model {
                 decisions_error.clear();
                 if !view.tasks_host.is_empty() || tasks_error.is_empty() {
                     tasks_host = view.tasks_host.clone();
+                }
+                for th in tasks_host
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|h| !h.is_empty())
+                {
+                    if let Some((inst, ver)) = view_host_vers.get(th) {
+                        self.record_shown_slice_vers(th, &[Slice::Decisions], inst, *ver);
+                    }
                 }
                 self.decision_details
                     .retain(|id, d| decisions.iter().any(|x| x.id == *id && *x == d.decision));
@@ -1045,10 +1076,54 @@ impl Model {
                 }
             }
         }
+        // Drain unsatisfied pending per-slice backstop refreshes (host slices
+        // whose host already has an in-flight read remain queued for
+        // `read_again`; fleet slices merge into `fleet_eff` below).
+        let mut pending_by_host: BTreeMap<String, BTreeSet<Slice>> = BTreeMap::new();
+        let host_pending_keys: Vec<(String, Slice)> = self
+            .reads
+            .pending_slice_vers
+            .keys()
+            .filter(|(_, s)| s.is_host())
+            .cloned()
+            .collect();
+        for key in host_pending_keys {
+            if let Some((inst, ver)) = self.reads.pending_slice_vers.remove(&key)
+                && self.allows_host(&key.0)
+                && !self.reads.failed.contains(&key.0)
+                && self.wanted_slices.contains(&key.1)
+                && !self.slice_ver_already_shown(&key.0, key.1, &inst, ver)
+            {
+                if self.reads.hosts.contains_key(&key.0) {
+                    self.reads.pending_slice_vers.insert(key, (inst, ver));
+                } else {
+                    pending_by_host.entry(key.0).or_default().insert(key.1);
+                }
+            }
+        }
+        let mut fleet_pending = BTreeSet::new();
+        let fleet_pending_keys: Vec<(String, Slice)> = self
+            .reads
+            .pending_slice_vers
+            .keys()
+            .filter(|(_, s)| !s.is_host())
+            .cloned()
+            .collect();
+        for key in fleet_pending_keys {
+            if let Some((inst, ver)) = self.reads.pending_slice_vers.remove(&key)
+                && self.wanted_slices.contains(&key.1)
+                && !self.slice_ver_already_shown(&key.0, key.1, &inst, ver)
+            {
+                fleet_pending.insert(key.1);
+            }
+        }
         let mut start = Vec::new();
-        for (h, ss) in again {
+        for (h, mut ss) in again {
             if !self.allows_host(&h) {
                 continue;
+            }
+            if let Some(extra) = pending_by_host.remove(&h) {
+                ss.extend(extra);
             }
             let ss: Vec<Slice> = ss
                 .into_iter()
@@ -1068,32 +1143,28 @@ impl Model {
                 start.push(self.start_host_read(&h, &ss, dep));
             }
         }
-        for (h, (inst, ver)) in std::mem::take(&mut self.reads.store_pending_ver) {
-            if self.host_ver_already_shown(&h, &inst, ver) {
+        for (h, ss) in pending_by_host {
+            let slices = canonical_slices(ss);
+            if slices.is_empty() {
                 continue;
             }
-            if self.reads.hosts.contains_key(&h) || start.iter().any(|r| r.host == h) {
-                self.reads.store_pending_ver.insert(h, (inst, ver));
-                continue;
-            }
-            if self.allows_host(&h)
-                && !self.reads.failed.contains(&h)
-                && let Some(slice) = self.cheap_store_slice()
-            {
-                let mut r = self.start_host_read(&h, &[slice], false);
-                r.fresh = false;
-                start.push(r);
-            }
+            let mut r = self.start_host_read(&h, &slices, false);
+            r.fresh = false;
+            start.push(r);
         }
         let host_eff = if start.is_empty() {
             Effect::None
         } else {
             Effect::ReadHosts(start)
         };
-        let fleet_eff = if fleet_up.is_empty() {
+        let fleet_fresh = !fleet_up.is_empty();
+        let mut fleet_all: BTreeSet<Slice> = fleet_up.into_iter().collect();
+        fleet_all.extend(fleet_pending);
+        let fleet_slices: Vec<Slice> = fleet_all.into_iter().collect();
+        let fleet_eff = if fleet_slices.is_empty() {
             Effect::None
         } else {
-            let eff = self.refresh_slices_wanted(&fleet_up, true);
+            let eff = self.refresh_slices_wanted(&fleet_slices, fleet_fresh);
             if let Effect::Refresh { slices, .. } = &eff {
                 self.reads
                     .items_stale
@@ -1209,7 +1280,12 @@ impl Model {
                     }
                     self.reads.mark_slices_shown(host, &fresh_slices, read.seq);
                     self.reads.failed.remove(host);
-                    self.record_shown_host_ver(host, &hv.bus_instance, hv.host_ver);
+                    self.record_shown_slice_vers(
+                        host,
+                        &fresh_slices,
+                        &hv.bus_instance,
+                        hv.host_ver,
+                    );
                     if self.follow
                         && self.wanted_slices.contains(&Slice::Sessions)
                         && fresh_slices.contains(&Slice::Sessions)
@@ -1280,6 +1356,9 @@ impl Model {
                 self.reads.failed.insert(host.to_string());
                 self.reads.stale.remove(host);
                 self.reads.stale_departed.remove(host);
+                self.reads
+                    .pending_slice_vers
+                    .retain(|(h, s), _| !(h == host && s.is_host()));
                 if self.follow {
                     self.drain_stale_items()
                 } else {
@@ -1289,84 +1368,196 @@ impl Model {
         }
     }
 
-    fn record_shown_host_ver(&mut self, host: &str, bus_instance: &str, host_ver: u64) {
+    fn record_shown_slice_vers(
+        &mut self,
+        host: &str,
+        slices: &[Slice],
+        bus_instance: &str,
+        host_ver: u64,
+    ) {
         if bus_instance.is_empty() || host_ver == 0 {
             return;
         }
-        let updated = match self.reads.host_vers.get_mut(host) {
-            Some((inst, ver)) if inst == bus_instance => {
-                if host_ver > *ver {
-                    *ver = host_ver;
+        for &slice in slices {
+            let key = (host.to_string(), slice);
+            match self.reads.slice_vers.get_mut(&key) {
+                Some((inst, ver)) if inst == bus_instance => {
+                    if host_ver > *ver {
+                        *ver = host_ver;
+                    }
                 }
-                true
+                _ => {
+                    self.reads
+                        .slice_vers
+                        .insert(key.clone(), (bus_instance.to_string(), host_ver));
+                }
             }
-            _ => {
-                self.reads
-                    .host_vers
-                    .insert(host.to_string(), (bus_instance.to_string(), host_ver));
-                true
+            if let Some((p_inst, p_ver)) = self.reads.pending_slice_vers.get(&key)
+                && p_inst == bus_instance
+                && *p_ver > 0
+                && host_ver >= *p_ver
+            {
+                self.reads.pending_slice_vers.remove(&key);
             }
-        };
-        if updated
-            && let Some((p_inst, p_ver)) = self.reads.store_pending_ver.get(host)
-            && p_inst == bus_instance
-            && *p_ver > 0
-            && host_ver >= *p_ver
-        {
-            self.reads.store_pending_ver.remove(host);
         }
     }
 
-    fn host_ver_already_shown(&self, host: &str, bus_instance: &str, host_ver: u64) -> bool {
+    fn slice_ver_already_shown(
+        &self,
+        host: &str,
+        slice: Slice,
+        bus_instance: &str,
+        host_ver: u64,
+    ) -> bool {
         if bus_instance.is_empty() || host_ver == 0 {
             return false;
         }
         self.reads
-            .host_vers
-            .get(host)
+            .slice_vers
+            .get(&(host.to_string(), slice))
             .is_some_and(|(inst, shown)| inst == bus_instance && *shown >= host_ver)
     }
 
-    fn cheap_store_slice(&self) -> Option<Slice> {
-        if self.wanted_slices.contains(&Slice::Agents) {
-            Some(Slice::Agents)
-        } else if self.wanted_slices.contains(&Slice::Friction) {
-            Some(Slice::Friction)
-        } else {
-            None
+    fn record_pending_slice_ver(
+        &mut self,
+        host: &str,
+        slice: Slice,
+        bus_instance: &str,
+        host_ver: u64,
+    ) {
+        let key = (host.to_string(), slice);
+        let entry = self
+            .reads
+            .pending_slice_vers
+            .entry(key)
+            .or_insert_with(|| (bus_instance.to_string(), host_ver));
+        if entry.0 != bus_instance || host_ver > entry.1 {
+            *entry = (bus_instance.to_string(), host_ver);
         }
     }
 
-    fn read_host_cheap(&mut self, host: &str) -> Effect {
+    fn read_host_versioned(
+        &mut self,
+        host: &str,
+        slices: &[Slice],
+        bus_instance: &str,
+        host_ver: u64,
+    ) -> Effect {
         if !self.has_view || !self.allows_host(host) || self.reads.failed.contains(host) {
             return Effect::None;
         }
-        let Some(slice) = self.cheap_store_slice() else {
+        let stamped = !bus_instance.is_empty() && host_ver > 0;
+        let wanted: Vec<Slice> = canonical_slices(slices.iter().copied().filter(|s| {
+            s.is_host()
+                && self.wanted_slices.contains(s)
+                && (!stamped || !self.slice_ver_already_shown(host, *s, bus_instance, host_ver))
+        }));
+        if wanted.is_empty() {
             return Effect::None;
-        };
-        let mut read = self.start_host_read(host, &[slice], false);
-        // Backstop bumps already invalidated OP_MANAGE's reply cache on the
-        // serving host; keep `fresh = false` so coalesced or unchanged reads
-        // can reuse cached replies instead of forcing full rebuilds.
-        read.fresh = false;
+        }
+        if self.reads.full.is_some() || self.reads.hosts.contains_key(host) {
+            if stamped {
+                for &s in &wanted {
+                    self.record_pending_slice_ver(host, s, bus_instance, host_ver);
+                }
+            } else {
+                self.reads.mark_stale(host, &wanted);
+            }
+            return Effect::None;
+        }
+        let mut read = self.start_host_read(host, &wanted, false);
+        if stamped {
+            // Own-host version-funnel bumps already invalidated OP_MANAGE's
+            // reply cache before emitting the stamped event; keep `fresh = false`
+            // so coalesced reads can reuse cached replies instead of forcing
+            // redundant rebuilds.
+            read.fresh = false;
+        }
         Effect::ReadHosts(vec![read])
     }
 
-    fn read_again(&mut self, host: &str) -> Effect {
-        let pending_store = self.reads.store_pending_ver.remove(host);
-        let host_eff = if let Some(ss) = self.reads.stale.remove(host) {
-            let dep = self.reads.stale_departed.remove(host);
-            let slices: Vec<Slice> = ss.into_iter().collect();
-            self.read_host_opts(host, &slices, dep)
-        } else {
-            self.reads.stale_departed.remove(host);
-            match pending_store {
-                Some((inst, ver)) if !self.host_ver_already_shown(host, &inst, ver) => {
-                    self.read_host_cheap(host)
-                }
-                _ => Effect::None,
+    fn refresh_fleet_slices_versioned(
+        &mut self,
+        host: &str,
+        slices: &[Slice],
+        bus_instance: &str,
+        host_ver: u64,
+    ) -> Effect {
+        if !self.has_view {
+            return Effect::None;
+        }
+        let stamped = !bus_instance.is_empty() && host_ver > 0;
+        let needed: Vec<Slice> = canonical_slices(slices.iter().copied().filter(|s| {
+            !s.is_host()
+                && self.wanted_slices.contains(s)
+                && (!stamped || !self.slice_ver_already_shown(host, *s, bus_instance, host_ver))
+        }));
+        if needed.is_empty() {
+            return Effect::None;
+        }
+        if stamped && self.reads.full.is_some() {
+            for &s in &needed {
+                self.record_pending_slice_ver(host, s, bus_instance, host_ver);
             }
-        };
+            return Effect::None;
+        }
+        self.refresh_slices_wanted(&needed, !stamped)
+    }
+
+    fn take_unsatisfied_pending_host_slices(&mut self, host: &str) -> Vec<Slice> {
+        let keys: Vec<(String, Slice)> = self
+            .reads
+            .pending_slice_vers
+            .keys()
+            .filter(|(h, s)| h == host && s.is_host())
+            .cloned()
+            .collect();
+        let mut out = Vec::new();
+        for key in keys {
+            if let Some((inst, ver)) = self.reads.pending_slice_vers.remove(&key)
+                && self.wanted_slices.contains(&key.1)
+                && !self.slice_ver_already_shown(host, key.1, &inst, ver)
+            {
+                out.push(key.1);
+            }
+        }
+        canonical_slices(out)
+    }
+
+    fn read_again(&mut self, host: &str) -> Effect {
+        let stale = self.reads.stale.remove(host);
+        let dep = self.reads.stale_departed.remove(host);
+        let pending = self.take_unsatisfied_pending_host_slices(host);
+
+        let host_eff =
+            if !self.has_view || !self.allows_host(host) || self.reads.failed.contains(host) {
+                Effect::None
+            } else {
+                let mut merged = BTreeSet::new();
+                let mut has_stale = false;
+                if let Some(ss) = stale {
+                    for s in ss {
+                        if s.is_host() && self.wanted_slices.contains(&s) {
+                            merged.insert(s);
+                            has_stale = true;
+                        }
+                    }
+                }
+                for s in pending {
+                    merged.insert(s);
+                }
+                if merged.is_empty() {
+                    Effect::None
+                } else {
+                    let slices = canonical_slices(merged);
+                    let dep = dep && slices.contains(&Slice::Agents);
+                    let mut read = self.start_host_read(host, &slices, dep);
+                    if !has_stale {
+                        read.fresh = false;
+                    }
+                    Effect::ReadHosts(vec![read])
+                }
+            };
         Effect::combine(host_eff, self.drain_stale_items())
     }
 
@@ -1852,8 +2043,8 @@ impl Model {
                 self.reads.stale.remove(host);
                 self.reads.stale_departed.remove(host);
                 self.reads.came_up.remove(host);
-                self.reads.host_vers.remove(host);
-                self.reads.store_pending_ver.remove(host);
+                self.reads.slice_vers.retain(|(h, _), _| h != host);
+                self.reads.pending_slice_vers.retain(|(h, _), _| h != host);
                 if let Some(h) = self.view.hosts.iter_mut().find(|h| &h.host == host) {
                     h.reachable = false;
                     h.error = "its link dropped".to_string();
@@ -1933,7 +2124,15 @@ impl Model {
                 self.read_host_opts(host, &[Slice::Agents, Slice::Sessions], change == "removed")
             }
             BusLine::Changed { host, what, id } => match what.as_str() {
-                "friction" => self.read_host(host, &[Slice::Friction]),
+                "agents" => {
+                    self.read_host_versioned(host, &[Slice::Agents], bus_instance, host_ver)
+                }
+                "sessions" => {
+                    self.read_host_versioned(host, &[Slice::Sessions], bus_instance, host_ver)
+                }
+                "friction" => {
+                    self.read_host_versioned(host, &[Slice::Friction], bus_instance, host_ver)
+                }
                 "history" => self.read_host(host, &[Slice::History]),
                 // llm-exp's usage widget rewrote that host's snapshot (`agent bus announce
                 // usage`): read its usage slice alone, never the fleet.
@@ -1942,7 +2141,12 @@ impl Model {
                     if !self.has_view || !self.wanted_slices.contains(&Slice::Tasks) {
                         Effect::None
                     } else if id.is_empty() {
-                        self.refresh_slices_wanted(&[Slice::Tasks], true)
+                        self.refresh_fleet_slices_versioned(
+                            host,
+                            &[Slice::Tasks],
+                            bus_instance,
+                            host_ver,
+                        )
                     } else {
                         self.read_item(ItemKind::Task, id)
                     }
@@ -1951,7 +2155,12 @@ impl Model {
                     if !self.has_view || !self.wanted_slices.contains(&Slice::Decisions) {
                         Effect::None
                     } else if id.is_empty() {
-                        self.refresh_slices_wanted(&[Slice::Decisions], true)
+                        self.refresh_fleet_slices_versioned(
+                            host,
+                            &[Slice::Decisions],
+                            bus_instance,
+                            host_ver,
+                        )
                     } else {
                         self.read_item(ItemKind::Decision, id)
                     }
@@ -1961,30 +2170,24 @@ impl Model {
                     self.read_host(host, &wanted)
                 }
                 "store" => {
-                    // `changed(store)` originates solely from the local store-level
-                    // version backstop over `control.sock`. Gate on `(bus_instance,
-                    // host_ver)` and read only a cheap slice (`Slice::Agents` when
-                    // wanted, `fresh: false`) rather than unconditionally rebuilding
-                    // every wanted slice (`Sessions`, `Data`, `Tasks`, `Decisions`).
-                    if !self.has_view
-                        || !self.allows_host(host)
-                        || self.reads.failed.contains(host)
-                        || self.host_ver_already_shown(host, bus_instance, host_ver)
-                    {
-                        Effect::None
-                    } else if self.reads.full.is_some() || self.reads.hosts.contains_key(host) {
-                        let entry = self
-                            .reads
-                            .store_pending_ver
-                            .entry(host.clone())
-                            .or_insert_with(|| (bus_instance.to_string(), host_ver));
-                        if entry.0 != bus_instance || host_ver > entry.1 {
-                            *entry = (bus_instance.to_string(), host_ver);
-                        }
-                        Effect::None
+                    // Fallback when per-slice attribution was unavailable (pre-v2
+                    // store, DB replacement without a slice diff, or first
+                    // `read_seq` error in a streak): refresh every wanted host
+                    // slice (gated per slice on `host_ver`) plus wanted fleet
+                    // slices when `host` is the task-store host.
+                    let wanted = host_slices(&self.wanted_slices_vec());
+                    let host_eff = self.read_host_versioned(host, &wanted, bus_instance, host_ver);
+                    let fleet_eff = if self.is_tasks_host(host) || self.view.tasks_host.is_empty() {
+                        self.refresh_fleet_slices_versioned(
+                            host,
+                            &Slice::FLEET_ALL,
+                            bus_instance,
+                            host_ver,
+                        )
                     } else {
-                        self.read_host_cheap(host)
-                    }
+                        Effect::None
+                    };
+                    Effect::combine(host_eff, fleet_eff)
                 }
                 // Roster and unknown future kinds have no slice here yet.
                 _ => Effect::None,
@@ -5864,7 +6067,7 @@ mod tests {
     }
 
     #[test]
-    fn changed_store_is_cheap_and_host_ver_gated() {
+    fn per_slice_backstop_refreshes_exact_slices_and_gates_per_slice_on_host_ver() {
         let mut m = following();
         m.set_wanted_slices([
             Slice::Agents,
@@ -5874,63 +6077,228 @@ mod tests {
             Slice::Tasks,
             Slice::Decisions,
         ]);
-        m.view.tasks_host = "hub".into();
 
-        // Seed hub's shown `(bus_instance, host_ver)` via a completed host read.
-        let r0 = one_read(m.on_bus(&changed("hub", "friction")));
-        let mut hv0 = host_view("hub");
-        hv0.hosts[0].bus_instance = "inst-1".into();
-        hv0.hosts[0].host_ver = 10;
-        assert_eq!(m.host_read_done(&r0, Ok(hv0), now()), Effect::None);
+        // Seed all wanted slices on hub at ("inst-1", 10) via a completed full read.
+        let r0 = m.begin_refresh(&Slice::ALL).unwrap();
+        let mut init = quiet_view();
+        init.tasks_host = "hub".into();
+        for h in &mut init.hosts {
+            if h.host == "hub" {
+                h.bus_instance = "inst-1".into();
+                h.host_ver = 10;
+            }
+        }
+        assert_eq!(m.full_read_done(&r0, Ok(init), now()), Effect::None);
 
-        let store_ev = BusLine::Changed {
-            host: "hub".into(),
-            what: "store".into(),
-            id: String::new(),
-        };
+        // 1. Every host slice (`agents`, `sessions`, `friction`) refreshes ONLY its
+        //    own slice with `fresh = false` when newer, and skips when `<= shown`.
+        for (what, slice) in [
+            ("agents", Slice::Agents),
+            ("sessions", Slice::Sessions),
+            ("friction", Slice::Friction),
+        ] {
+            let ev = changed("hub", what);
+            assert_eq!(m.on_bus_at(&ev, "inst-1", 9), Effect::None);
+            assert_eq!(m.on_bus_at(&ev, "inst-1", 10), Effect::None);
 
-        // 1. Stale or equal host_ver on same bus_instance -> skipped (Effect::None).
-        assert_eq!(m.on_bus_at(&store_ev, "inst-1", 9), Effect::None);
-        assert_eq!(m.on_bus_at(&store_ev, "inst-1", 10), Effect::None);
+            let r1 = one_read(m.on_bus_at(&ev, "inst-1", 11));
+            assert_eq!(r1.host, "hub");
+            assert_eq!(r1.slices, vec![slice]);
+            assert!(!r1.fresh, "stamped {what} backstop must keep fresh=false");
+            assert!(!r1.departed);
 
-        // 2. Newer host_ver -> cheap single-slice [Slice::Agents] read with fresh = false
-        //    (never an unconditional full read of Sessions/Data/Tasks/Decisions).
-        let eff = m.on_bus_at(&store_ev, "inst-1", 11);
-        let r1 = one_read(eff);
-        assert_eq!(r1.host, "hub");
-        assert_eq!(r1.slices, vec![Slice::Agents]);
-        assert!(!r1.fresh, "store backstop refresh must keep fresh=false");
-        assert!(!r1.departed);
+            // Coalesce while in flight: answer landing at >= pending emits zero follow-up.
+            assert_eq!(m.on_bus_at(&ev, "inst-1", 12), Effect::None);
+            let mut hv1 = host_view("hub");
+            hv1.hosts[0].slices = vec![slice];
+            hv1.hosts[0].bus_instance = "inst-1".into();
+            hv1.hosts[0].host_ver = 12;
+            assert_eq!(
+                m.host_read_done(&r1, Ok(hv1), now()),
+                Effect::None,
+                "in-flight {what} read landing at >= pending must coalesce"
+            );
 
-        // 3. Another store event at host_ver 12 arriving WHILE r1 is in flight coalesces:
-        //    when r1 lands with host_ver 12, ZERO follow-up read is emitted!
-        assert_eq!(m.on_bus_at(&store_ev, "inst-1", 12), Effect::None);
-        let mut hv1 = host_view("hub");
-        hv1.hosts[0].bus_instance = "inst-1".into();
-        hv1.hosts[0].host_ver = 12;
-        assert_eq!(
-            m.host_read_done(&r1, Ok(hv1), now()),
-            Effect::None,
-            "in-flight read landing at host_ver >= pending must coalesce"
-        );
+            // In-flight answer landing OLDER than pending emits one follow-up for that slice.
+            let r2 = one_read(m.on_bus_at(&ev, "inst-1", 13));
+            assert_eq!(m.on_bus_at(&ev, "inst-1", 14), Effect::None);
+            let mut hv2 = host_view("hub");
+            hv2.hosts[0].slices = vec![slice];
+            hv2.hosts[0].bus_instance = "inst-1".into();
+            hv2.hosts[0].host_ver = 13;
+            let follow = one_read(m.host_read_done(&r2, Ok(hv2), now()));
+            assert_eq!(follow.slices, vec![slice]);
+            assert!(!follow.fresh);
+            let mut hv3 = host_view("hub");
+            hv3.hosts[0].slices = vec![slice];
+            hv3.hosts[0].bus_instance = "inst-1".into();
+            hv3.hosts[0].host_ver = 14;
+            assert_eq!(m.host_read_done(&follow, Ok(hv3), now()), Effect::None);
+        }
 
-        // 4. If an in-flight read lands OLDER than pending store ver, emit one cheap read.
-        let r2 = one_read(m.on_bus_at(&store_ev, "inst-1", 13));
-        assert_eq!(m.on_bus_at(&store_ev, "inst-1", 14), Effect::None);
-        let mut hv2 = host_view("hub");
-        hv2.hosts[0].bus_instance = "inst-1".into();
-        hv2.hosts[0].host_ver = 13;
-        let follow = one_read(m.host_read_done(&r2, Ok(hv2), now()));
-        assert_eq!(follow.slices, vec![Slice::Agents]);
-        assert!(!follow.fresh);
-        let mut hv3 = host_view("hub");
-        hv3.hosts[0].bus_instance = "inst-1".into();
-        hv3.hosts[0].host_ver = 14;
-        assert_eq!(m.host_read_done(&follow, Ok(hv3), now()), Effect::None);
+        // 2. Fleet slices (`tasks`, `decisions`) gate per slice on `host_ver` and
+        //    refresh ONLY their exact fleet slice (`fresh = false`).
+        for (what, slice) in [("tasks", Slice::Tasks), ("decisions", Slice::Decisions)] {
+            let ev = changed("hub", what);
+            assert_eq!(m.on_bus_at(&ev, "inst-1", 10), Effect::None);
+            assert_eq!(
+                m.on_bus_at(&ev, "inst-1", 11),
+                Effect::Refresh {
+                    slices: vec![slice],
+                    fresh: false,
+                }
+            );
+        }
 
-        // 5. Fresh bus_instance (after bus restart) with lower host_ver is NOT skipped.
-        let r_restart = one_read(m.on_bus_at(&store_ev, "inst-2", 2));
+        // 3. Fresh bus_instance (after bus restart) with lower host_ver is NOT skipped.
+        let r_restart = one_read(m.on_bus_at(&changed("hub", "agents"), "inst-2", 2));
         assert_eq!(r_restart.slices, vec![Slice::Agents]);
         assert!(!r_restart.fresh);
+        let mut hv_restart = host_view("hub");
+        hv_restart.hosts[0].slices = vec![Slice::Agents];
+        hv_restart.hosts[0].bus_instance = "inst-2".into();
+        hv_restart.hosts[0].host_ver = 2;
+        assert_eq!(
+            m.host_read_done(&r_restart, Ok(hv_restart), now()),
+            Effect::None
+        );
+
+        // 4. Fallback `changed(store)` refreshes non-Agents wanted views too (never blind).
+        let mut sessions_only = following();
+        sessions_only.set_wanted_slices([Slice::Sessions]);
+        let r_sess = one_read(sessions_only.on_bus_at(&changed("hub", "store"), "inst-1", 5));
+        assert_eq!(r_sess.slices, vec![Slice::Sessions]);
+        assert!(!r_sess.fresh);
+
+        let mut tasks_only = following();
+        tasks_only.set_wanted_slices([Slice::Tasks]);
+        tasks_only.view.tasks_host = "hub".into();
+        assert_eq!(
+            tasks_only.on_bus_at(&changed("hub", "store"), "inst-1", 5),
+            Effect::Refresh {
+                slices: vec![Slice::Tasks],
+                fresh: false,
+            }
+        );
+    }
+
+    #[test]
+    fn per_slice_gating_avoids_cross_slice_suppression_preserves_read_again_and_clears_on_err() {
+        let mut m = following();
+        m.set_wanted_slices([Slice::Agents, Slice::Friction, Slice::Sessions]);
+
+        // Seed all 3 host slices at ("inst-1", 10).
+        let r0 = m
+            .begin_refresh(&[Slice::Agents, Slice::Friction, Slice::Sessions])
+            .unwrap();
+        let mut init = quiet_view();
+        for h in &mut init.hosts {
+            if h.host == "hub" {
+                h.bus_instance = "inst-1".into();
+                h.host_ver = 10;
+            }
+        }
+        assert_eq!(m.full_read_done(&r0, Ok(init), now()), Effect::None);
+
+        // 1. No cross-slice suppression: an in-flight `Friction` read landing at
+        //    `host_ver = 12` must NOT suppress a pending `Agents` refresh at `12`!
+        let r_fric = one_read(m.on_bus(&changed("hub", "friction")));
+        assert_eq!(r_fric.slices, vec![Slice::Friction]);
+        assert_eq!(
+            m.on_bus_at(&changed("hub", "agents"), "inst-1", 12),
+            Effect::None
+        );
+        let mut hv_fric = host_view("hub");
+        hv_fric.hosts[0].slices = vec![Slice::Friction];
+        hv_fric.hosts[0].bus_instance = "inst-1".into();
+        hv_fric.hosts[0].host_ver = 12;
+        let r_agents = one_read(m.host_read_done(&r_fric, Ok(hv_fric), now()));
+        assert_eq!(
+            r_agents.slices,
+            vec![Slice::Agents],
+            "Friction landing at v12 must not suppress pending Agents at v12"
+        );
+        assert!(!r_agents.fresh);
+
+        // 2. `read_again` merges BOTH `stale` (Friction) AND unsatisfied
+        //    `pending_slice_vers` (Sessions at v15) without dropping either!
+        assert_eq!(m.on_bus(&changed("hub", "friction")), Effect::None);
+        assert_eq!(
+            m.on_bus_at(&changed("hub", "sessions"), "inst-1", 15),
+            Effect::None
+        );
+        let mut hv_agents = host_view("hub");
+        hv_agents.hosts[0].slices = vec![Slice::Agents];
+        hv_agents.hosts[0].bus_instance = "inst-1".into();
+        hv_agents.hosts[0].host_ver = 12;
+        let merged = one_read(m.host_read_done(&r_agents, Ok(hv_agents), now()));
+        assert_eq!(
+            merged.slices,
+            vec![Slice::Sessions, Slice::Friction],
+            "read_again must merge stale slices with pending version-gated slices"
+        );
+        assert!(
+            merged.fresh,
+            "merged read including unstamped stale stays fresh=true"
+        );
+        let mut hv_merged = host_view("hub");
+        hv_merged.hosts[0].slices = vec![Slice::Sessions, Slice::Friction];
+        hv_merged.hosts[0].bus_instance = "inst-1".into();
+        hv_merged.hosts[0].host_ver = 15;
+        assert_eq!(
+            m.host_read_done(&merged, Ok(hv_merged), now()),
+            Effect::None
+        );
+
+        // 3. Low #4: `host_read_done` Err path clears pending host-slice entries for that host.
+        let r_err = one_read(m.on_bus_at(&changed("hub", "agents"), "inst-1", 20));
+        assert_eq!(
+            m.on_bus_at(&changed("hub", "friction"), "inst-1", 21),
+            Effect::None
+        );
+        assert!(
+            m.reads
+                .pending_slice_vers
+                .contains_key(&("hub".to_string(), Slice::Friction))
+        );
+        assert_eq!(
+            m.host_read_done(&r_err, Err("timed out".into()), now()),
+            Effect::None
+        );
+        assert!(
+            !m.reads
+                .pending_slice_vers
+                .keys()
+                .any(|(h, s)| h == "hub" && s.is_host()),
+            "host_read_done Err must clear host pending_slice_vers entries"
+        );
+
+        // 4. Stamped `changed(tasks)` arriving while a non-Tasks full read is in
+        //    flight stays queued and triggers `Refresh { slices: [Tasks], fresh: false }`
+        //    when that full read finishes without Tasks.
+        let mut mf = following();
+        mf.set_wanted_slices([Slice::Agents, Slice::Tasks]);
+        mf.view.tasks_host = "hub".into();
+        let full_agents = mf.begin_refresh(&[Slice::Agents]).unwrap();
+        assert_eq!(
+            mf.on_bus_at(&changed("hub", "tasks"), "inst-1", 30),
+            Effect::None
+        );
+        let mut ans = quiet_view();
+        ans.tasks_host = "hub".into();
+        for h in &mut ans.hosts {
+            if h.host == "hub" {
+                h.slices = vec![Slice::Agents];
+                h.bus_instance = "inst-1".into();
+                h.host_ver = 30;
+            }
+        }
+        assert_eq!(
+            mf.full_read_done(&full_agents, Ok(ans), now()),
+            Effect::Refresh {
+                slices: vec![Slice::Tasks],
+                fresh: false,
+            }
+        );
     }
 }

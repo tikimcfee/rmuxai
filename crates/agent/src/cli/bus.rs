@@ -849,15 +849,19 @@ pub fn serve_bus(
         match agent_store::StoreSeqReader::open(&db_path) {
             Ok(seq_reader) => {
                 let seq_reader = Arc::new(seq_reader);
-                let (backstop, store_wake) =
-                    agent_bus::StoreBackstop::new(Arc::new(move || seq_reader.read_seq()));
+                let (backstop, store_wake) = agent_bus::StoreBackstop::new(Arc::new(move || {
+                    super::store_watch::read_bus_snapshot(&seq_reader)
+                }));
                 match super::store_watch::StoreFileWatcher::start(&db_path, store_wake) {
                     Ok(watcher) => {
                         let status = watcher.status_handle();
                         let status_hook = status.clone();
-                        let backstop = backstop.with_state_hook(Arc::new(move |st| {
-                            status_hook.set_reader_state(st);
-                        }));
+                        let retry_hook = watcher.retry_barrier_handle();
+                        let backstop = backstop
+                            .with_state_hook(Arc::new(move |st| {
+                                status_hook.set_reader_state(st);
+                            }))
+                            .with_retry_barrier(retry_hook);
                         (Some(backstop), Some(watcher), status)
                     }
                     Err(e) => {

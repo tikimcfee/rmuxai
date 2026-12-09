@@ -64,4 +64,6 @@ agent-bus = { workspace = true, features = ["test-seams"] }
 agent-termd = { workspace = true, features = ["testing"] }
 # termd's client, for attach and bus stream end-to-end tests.
 g3d.workspace = true
+# Raw SQLite transactions for store_watch deferred-upgrade & WAL-spill tests.
+rusqlite.workspace = true
 tempfile.workspace = true

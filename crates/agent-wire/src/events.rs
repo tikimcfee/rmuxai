@@ -182,10 +182,17 @@ pub const CHANGED_JOBS: &str = "jobs";
 pub const CHANGED_FINDINGS: &str = "findings";
 /// A [`ChangedEvent`]'s `what`: agent state or host-level agent metadata changed.
 pub const CHANGED_STATE: &str = "state";
-/// A [`ChangedEvent`]'s `what`: the local store-level version backstop saw a
-/// committed SQLite write (`store_meta.seq` advanced) without a preceding bus
-/// event (for example a CLI killed between its commit and exit flush, or one
-/// whose bus connect failed). Emitted locally on the version funnel fan-out.
+/// A [`ChangedEvent`]'s `what`: agents slice tables (`agents`, `runs`,
+/// `agent_events`, `state`, `messages`, `host_state`, `jobs`, `findings`)
+/// changed — emitted locally on the version-funnel fan-out by the store-level
+/// backstop when the `"agents"` per-slice write counter moves without a
+/// preceding bus event.
+pub const CHANGED_AGENTS: &str = "agents";
+/// A [`ChangedEvent`]'s `what`: fallback emitted locally on the version-funnel
+/// fan-out when the store-level backstop observes a store change without
+/// per-slice attribution (a pre-v2 store lacking `store_slice_seq`, an atomic
+/// DB replacement without a slice diff, or the first `read_seq` error in a
+/// streak).
 pub const CHANGED_STORE: &str = "store";
 
 /// Published on `rmux/<host>/changed` when a part of a host's store (or, for

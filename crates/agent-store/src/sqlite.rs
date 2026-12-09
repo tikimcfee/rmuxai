@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use rusqlite::types::{Type, ValueRef};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Params, Row, Transaction, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Params, Row, Transaction, TransactionBehavior, params,
+};
 
 use crate::act::ACT_SCHEMA;
 use crate::commands::COMMAND_LOG_SCHEMA;
@@ -235,10 +237,15 @@ impl Store {
         Ok(conn.last_insert_rowid())
     }
 
-    /// in_tx runs f in a transaction, committing if it succeeds.
+    /// in_tx runs f in an IMMEDIATE write transaction, committing if it
+    /// succeeds. Taking the write lock up front lets SQLite honor
+    /// `busy_timeout` instead of failing immediately with `SQLITE_BUSY` when a
+    /// deferred read transaction upgrades to a write under WAL contention.
     pub(crate) fn in_tx<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         let mut conn = self.conn();
-        let tx = conn.transaction().context("beginning transaction")?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("beginning transaction")?;
         let v = f(&tx)?;
         tx.commit().context("committing")?;
         Ok(v)
@@ -754,7 +761,9 @@ impl Store {
         events: Option<MessageEvents<'_>>,
     ) -> Result<(Vec<Message>, Vec<AgentEvent>)> {
         let mut conn = self.conn();
-        let tx = conn.transaction().context("beginning transaction")?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("beginning transaction")?;
         let now_str = Time::now().format_rfc3339_nano();
         let filter_clause = match filter {
             ClaimFilter::All => "",
