@@ -366,6 +366,7 @@ fn run_piped_git(
     let mut producer = producer_cmd
         .spawn()
         .with_context(|| format!("spawning {producer_label}"))?;
+    drop(producer_cmd);
     let producer_pid = producer.id();
     let p_stdin = producer.stdin.take();
     let p_stdout = producer
@@ -384,11 +385,16 @@ fn run_piped_git(
     let mut consumer = match consumer_cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
+            drop(consumer_cmd);
             kill_process_group(producer_pid);
             let _ = producer.wait();
             return Err(e).with_context(|| format!("spawning {consumer_label}"));
         }
     };
+    // Close our parent copy of the producer->consumer pipe read end right away
+    // so an early consumer exit delivers SIGPIPE/EPIPE to the producer instead
+    // of blocking the producer until timeout.
+    drop(consumer_cmd);
     let consumer_pid = consumer.id();
     let c_stdout = consumer
         .stdout
@@ -536,6 +542,30 @@ fn run_piped_git(
     let c_err = c_err.unwrap_or_default();
     let c_out = c_out.unwrap_or_default();
 
+    // If the consumer failed and the producer either succeeded or died from
+    // SIGPIPE / broken pipe (caused by the consumer exiting early), report the
+    // consumer's error instead of masking it with the producer's broken pipe.
+    #[cfg(unix)]
+    let producer_broken_pipe = {
+        use std::os::unix::process::ExitStatusExt as _;
+        p_status.signal() == Some(libc::SIGPIPE)
+            || p_status.code() == Some(128 + libc::SIGPIPE)
+            || String::from_utf8_lossy(&p_err).contains("Broken pipe")
+    };
+    #[cfg(not(unix))]
+    let producer_broken_pipe = String::from_utf8_lossy(&p_err).contains("Broken pipe");
+
+    if !c_status.success() && (p_status.success() || producer_broken_pipe) {
+        return Err(read_failed(
+            consumer_label,
+            dir,
+            &Output {
+                status: c_status,
+                stdout: Vec::new(),
+                stderr: c_err,
+            },
+        ));
+    }
     if !p_status.success() {
         return Err(read_failed(
             producer_label,
@@ -700,6 +730,12 @@ fn readonly_cmd(dir: &Path, args: &[&str]) -> Command {
         "log.showSignature=false",
         "-c",
         "diff.external=",
+        // Never let user color.ui=always / color.diff=always inject ANSI
+        // escapes into plumbing output (notably `git patch-id --stable`).
+        "-c",
+        "color.ui=false",
+        "-c",
+        "color.diff=false",
         // A configured log.follow reads blobs to follow a lone path.
         "-c",
         "log.follow=false",
@@ -2099,6 +2135,7 @@ impl Source for GitSource {
                 "--stdin",
                 "--no-walk=unsorted",
                 "-p",
+                "--no-color",
                 "--format=commit %H",
                 "--no-merges",
                 "--no-renames",
@@ -2145,6 +2182,7 @@ impl Source for GitSource {
             &self.root,
             &[
                 "diff",
+                "--no-color",
                 "--no-renames",
                 "--no-ext-diff",
                 "--no-textconv",
@@ -2287,5 +2325,53 @@ impl Source for GitSource {
                 String::from_utf8_lossy(&out.stderr).trim()
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod piped_git_tests {
+    use super::*;
+
+    /// Proves that `run_piped_git` drops `consumer_cmd` right after spawning so
+    /// an early consumer exit delivers SIGPIPE/EPIPE to a >64 KiB producer
+    /// instead of deadlocking until timeout, and reports the consumer's error
+    /// rather than masking it with the producer's broken pipe.
+    #[test]
+    fn failing_consumer_returns_consumer_error_promptly_over_producer_sigpipe() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut producer = Command::new("sh");
+        // Emit 1 MiB (>64 KiB pipe buffer) so a leaked read-end fd in the parent
+        // would block the producer forever until timeout.
+        producer.args(["-c", "dd if=/dev/zero bs=4096 count=256 2>/dev/null"]);
+        let mut consumer = Command::new("sh");
+        consumer.args(["-c", "echo consumer-boom >&2; exit 7"]);
+
+        let start = std::time::Instant::now();
+        let err = run_piped_git(
+            tmp.path(),
+            producer,
+            None,
+            "producer-1mib",
+            consumer,
+            "failing-consumer",
+            Duration::from_secs(10),
+            LISTING_CAP,
+        )
+        .unwrap_err();
+        let took = start.elapsed();
+
+        assert!(
+            !is_timeout_err(&err),
+            "must fail promptly, not time out ({took:?}): {err:#}"
+        );
+        assert!(
+            took < Duration::from_secs(5),
+            "expected prompt failure, took {took:?}: {err:#}"
+        );
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("failing-consumer") && msg.contains("consumer-boom"),
+            "expected consumer error over producer SIGPIPE, got: {msg}"
+        );
     }
 }

@@ -5,8 +5,8 @@ one landed task (`<id>`) or every landed `rmuxai` task (optionally narrowed to
 Useful right after updating the store host's registered checkout or after a
 transient peer outage. Reads each waiting target's running build (`OP_FLEET`, or
 local buildinfo for the store host itself), checks containment against the
-task's `green_revision` on the store host's registered checkout, and records
-verified installs (or skip notes).
+task's `landed_revision` (or `green_revision`) on the store host's registered
+checkout, and records verified installs (or skip notes).
 
 Usage:
   agent task install-check [id] [--host <host>] [flags]

@@ -7116,6 +7116,34 @@ fn landed_revision_validation_reopen_clear_and_export_import_roundtrip() {
     assert_eq!(trans.meta.get("landed_revision").unwrap(), &sha('b'));
     assert_eq!(trans.meta.get("check_job_id").unwrap(), 99);
 
+    // 5b. Sending land_check / --landed-via on an already-landed task (whether
+    //     state=Some(Landed) or state=None) must be refused loudly, never a no-op.
+    for req_state in [Some(TaskState::Landed), None] {
+        let already_err = env
+            .run(
+                &c,
+                TaskAction::Update(Box::new(TaskUpdateRequest {
+                    id: created.id.clone(),
+                    state: req_state,
+                    land_check: Some(TaskLandCheck {
+                        published_line: "origin/main".into(),
+                        published_tip: sha('c'),
+                        source_url: "github.com/example/rmuxai".into(),
+                        match_kind: agent_bus::LAND_MATCH_EXPLICIT.into(),
+                        landed_revision: sha('c'),
+                        check_job_id: Some(100),
+                    }),
+                    note: "correction".into(),
+                    ..Default::default()
+                })),
+            )
+            .unwrap_err();
+        assert!(
+            format!("{already_err:#}").contains("requires a green -> landed transition"),
+            "req_state={req_state:?}: {already_err:#}"
+        );
+    }
+
     // 6. Export/import round-trip preserves landed_revision.
     let TaskReply::Export(exp) = env.run(&c, TaskAction::Export).unwrap() else {
         panic!()

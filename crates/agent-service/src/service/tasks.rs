@@ -1687,6 +1687,16 @@ impl AgentService {
                     );
                 }
 
+                if req.land_check.is_some()
+                    && (old_state != TaskState::Green || target_state != TaskState::Landed)
+                {
+                    bail!(
+                        "land_check / --landed-via requires a green -> landed transition on {} (current state is {:?})",
+                        ctx.item.id,
+                        old_state.as_str(),
+                    );
+                }
+
                 let mut transition_default_body: Option<String> = None;
                 if target_state != old_state {
                     let mut transition_meta = BTreeMap::new();
@@ -2060,8 +2070,13 @@ impl AgentService {
                             }
                             ctx.item.green_revision.clear();
                             ctx.item.landed_revision.clear();
+                            let cleared_fields = if !old_landed_revision.is_empty() {
+                                "green_revision, landed_revision, and"
+                            } else {
+                                "green_revision and"
+                            };
                             transition_default_body = Some(format!(
-                                "reopened {} -> in_progress (cleared green_revision and {cleared_installs} recorded install(s))",
+                                "reopened {} -> in_progress (cleared {cleared_fields} {cleared_installs} recorded install(s))",
                                 old_state.as_str(),
                             ));
                         }

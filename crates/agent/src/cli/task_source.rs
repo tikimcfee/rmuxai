@@ -5,7 +5,7 @@
 //! All version-control operations go through the backend-neutral
 //! [`agent_source`] crate — never invoking `git` directly here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -818,15 +818,28 @@ pub(crate) fn probe_landed_on_line(
             )
         })?;
 
+        // Track remaining published commits per patch-id (multiset matching) so
+        // `k` task commits with the same patch-id require at least `k` distinct
+        // published commits with that patch-id.
+        let mut remaining_by_pid: HashMap<&str, VecDeque<&str>> = pub_by_pid
+            .iter()
+            .map(|(pid, commits)| {
+                (
+                    pid.as_str(),
+                    commits.iter().map(String::as_str).collect::<VecDeque<_>>(),
+                )
+            })
+            .collect();
+
         let mut matched_pub_set: Vec<String> = Vec::new();
         for commit in &task_range.commits {
             let Some(pid) = cache.get(&commit.id) else {
                 continue;
             };
             total_non_empty += 1;
-            if let Some(matches) = pub_by_pid.get(pid) {
+            if let Some(matched_sha) = remaining_by_pid.get_mut(pid).and_then(VecDeque::pop_front) {
                 matched_count += 1;
-                matched_pub_set.push(matches[0].to_string());
+                matched_pub_set.push(matched_sha.to_string());
             } else {
                 unmatched.push(commit);
             }
@@ -997,6 +1010,9 @@ pub(crate) fn verify_landed_via(
             quote(expected_url),
         );
     }
+    // Refresh remote tracking state (when person passed `--refresh`) BEFORE
+    // resolving `--landed-via <rev>` so newly pushed revisions are fetched first.
+    let published_line = published_default_line(src, refresh)?;
     let resolved = src.resolve_revision(raw).with_context(|| {
         format!(
             "resolving --landed-via revision {} in source checkout {}",
@@ -1004,7 +1020,6 @@ pub(crate) fn verify_landed_via(
             quote(&src.root().display().to_string())
         )
     })?;
-    let published_line = published_default_line(src, refresh)?;
     if !src
         .contains(&resolved.id, &published_line.tip)
         .with_context(|| {

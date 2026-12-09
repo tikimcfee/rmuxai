@@ -1,11 +1,13 @@
 Record-install verifies locally in a checkout of the task's source (`--dir`,
-default current directory) that `--revision` contains the task's head revision,
-then records an install row for `--host` on the task store (recording the
-caller's verified host as `checked_on`).
+default current directory) that `--revision` contains the task's
+`landed_revision` (or `green_revision`), then records an install row for
+`--host` on the task store (recording the caller's verified host as
+`checked_on`).
 
 Refuses if no local checkout is available, if `--revision` has local changes, or
-if `--revision` does not contain the task's head revision. When every host in
-`target_hosts` has an install row, the store moves the task `landed -> installed`.
+if `--revision` does not contain the task's `landed_revision` (or
+`green_revision`). When every host in `target_hosts` has an install row, the
+store moves the task `landed -> installed`.
 
 Usage:
   agent task record-install <id> --host <host> --revision <rev> [--dir DIR] [flags]

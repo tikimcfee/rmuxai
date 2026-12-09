@@ -1765,6 +1765,20 @@ fn merge_base_range_commits_and_patch_id_helpers_handle_cherry_pick_squash_empty
     // Identical endpoints produce None (empty diff).
     assert_eq!(src.cumulative_patch_id(&base, &base).unwrap(), None);
 
+    // color.ui=always and color.diff=always in repo config must NEVER break
+    // patch-id extraction (ANSI escapes would otherwise make git patch-id emit empty output).
+    run_git(&repo, &["config", "color.ui", "always"]);
+    run_git(&repo, &["config", "color.diff", "always"]);
+    let colored_task_pids = src
+        .patch_ids_for_revisions(&[c1.clone(), c2.clone()])
+        .unwrap();
+    assert_eq!(colored_task_pids[&c1], task_pids[&c1]);
+    assert_eq!(colored_task_pids[&c2], task_pids[&c2]);
+    assert_eq!(
+        src.cumulative_patch_id(&base, &c_empty).unwrap().as_deref(),
+        Some(cum_pid.as_str())
+    );
+
     // Invalid / unknown revision returns Err, never an empty map.
     let fake_sha = "f".repeat(40);
     assert!(

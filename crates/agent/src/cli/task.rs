@@ -1100,8 +1100,17 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
         },
     )?;
 
+    struct MatchedCandidate {
+        id: String,
+        version: i64,
+        revision: String,
+        match_kind: &'static str,
+        landed_revision: String,
+    }
+
     let mut landed = Vec::new();
     let mut left = Vec::new();
+    let mut matched_candidates: Vec<MatchedCandidate> = Vec::new();
     let mut patch_cache = task_source::PatchIdCache::default();
     let mut warned_older_store = false;
 
@@ -1196,74 +1205,119 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
                 match_kind,
                 landed_revision,
             }) => {
-                let req = TaskUpdateRequest {
-                    id: item.id.clone(),
-                    state: Some(TaskState::Landed),
-                    land_check: Some(TaskLandCheck {
-                        published_line: published_line.name.clone(),
-                        published_tip: published_line.tip.clone(),
-                        source_url: checkout_url.clone(),
-                        match_kind: match_kind.to_string(),
-                        landed_revision: landed_revision.clone(),
-                        check_job_id: None,
-                    }),
-                    expected_version: Some(item.version),
-                    ..Default::default()
-                };
-                match call_task_op(
-                    ctx,
-                    &args.store,
-                    Some(&item.id),
-                    TaskAction::Update(Box::new(req)),
-                    None,
-                ) {
-                    Ok(TaskReply::Item(updated)) => {
-                        if !warned_older_store
-                            && !landed_revision.is_empty()
-                            && !landed_revision.eq_ignore_ascii_case(&rev)
-                            && updated.landed_revision.is_empty()
-                        {
-                            warned_older_store = true;
-                            let _ = writeln!(
-                                ctx.err(),
-                                "warning: store host did not persist landed_revision (older store host: upgrade it so install checks track rewritten landings)",
-                            );
-                        }
-                        landed.push(LandCheckLanded {
-                            id: updated.id,
-                            revision: rev,
-                            match_kind: match_kind.to_string(),
-                            landed_revision,
-                            version: updated.version,
-                        });
-                    }
-                    Ok(other) => {
-                        left.push(LandCheckLeft {
-                            id: item.id,
-                            revision: rev,
-                            reason: format!("unexpected task update reply: {other:?}"),
-                        });
-                    }
-                    Err(e) => {
-                        left.push(LandCheckLeft {
-                            id: item.id,
-                            revision: rev,
-                            reason: format!("{e:#}"),
-                        });
-                    }
-                }
+                matched_candidates.push(MatchedCandidate {
+                    id: item.id,
+                    version: item.version,
+                    revision: rev,
+                    match_kind,
+                    landed_revision,
+                });
             }
             Ok(task_source::LandProbeOutcome::NotMatched { reason }) => {
                 left.push(LandCheckLeft {
                     id: item.id,
-                    revision: rev.clone(),
+                    revision: rev,
                     reason,
                 });
             }
             Err(e) => {
                 left.push(LandCheckLeft {
                     id: item.id,
-                    revision: rev.clone(),
+                    revision: rev,
+                    reason: format!("{e:#}"),
+                });
+            }
+        }
+    }
+
+    // If two or more green tasks with distinct `green_revision`s match the
+    // exact same rewritten published revision by patch-id/squash, refuse to guess
+    // which one landed and leave them in `green` with an actionable message.
+    let mut claims_by_landed: std::collections::HashMap<String, Vec<(String, String)>> =
+        std::collections::HashMap::new();
+    for cand in &matched_candidates {
+        if !cand.landed_revision.is_empty() {
+            claims_by_landed
+                .entry(cand.landed_revision.to_ascii_lowercase())
+                .or_default()
+                .push((cand.id.clone(), cand.revision.to_ascii_lowercase()));
+        }
+    }
+
+    for cand in matched_candidates {
+        if !cand.landed_revision.is_empty()
+            && let Some(claimants) = claims_by_landed.get(&cand.landed_revision.to_ascii_lowercase())
+        {
+            let distinct_green_revs: std::collections::BTreeSet<&str> =
+                claimants.iter().map(|(_, r)| r.as_str()).collect();
+            if distinct_green_revs.len() > 1 {
+                let ids: Vec<&str> = claimants.iter().map(|(id, _)| id.as_str()).collect();
+                left.push(LandCheckLeft {
+                    id: cand.id,
+                    revision: cand.revision,
+                    reason: format!(
+                        "ambiguous patch-id match: published revision {} matches multiple green tasks ({}) — verify and land explicitly with --landed-via {} --note \"...\"",
+                        short_sha(&cand.landed_revision, 12),
+                        ids.join(", "),
+                        short_sha(&cand.landed_revision, 12),
+                    ),
+                });
+                continue;
+            }
+        }
+
+        let req = TaskUpdateRequest {
+            id: cand.id.clone(),
+            state: Some(TaskState::Landed),
+            land_check: Some(TaskLandCheck {
+                published_line: published_line.name.clone(),
+                published_tip: published_line.tip.clone(),
+                source_url: checkout_url.clone(),
+                match_kind: cand.match_kind.to_string(),
+                landed_revision: cand.landed_revision.clone(),
+                check_job_id: None,
+            }),
+            expected_version: Some(cand.version),
+            ..Default::default()
+        };
+        match call_task_op(
+            ctx,
+            &args.store,
+            Some(&cand.id),
+            TaskAction::Update(Box::new(req)),
+            None,
+        ) {
+            Ok(TaskReply::Item(updated)) => {
+                if !warned_older_store
+                    && !cand.landed_revision.is_empty()
+                    && !cand.landed_revision.eq_ignore_ascii_case(&cand.revision)
+                    && updated.landed_revision.is_empty()
+                {
+                    warned_older_store = true;
+                    let _ = writeln!(
+                        ctx.err(),
+                        "warning: store host did not persist landed_revision (older store host: upgrade it so install checks track rewritten landings)",
+                    );
+                }
+                landed.push(LandCheckLanded {
+                    id: updated.id,
+                    revision: cand.revision,
+                    match_kind: cand.match_kind.to_string(),
+                    landed_revision: cand.landed_revision,
+                    version: updated.version,
+                });
+            }
+            Ok(other) => {
+                left.push(LandCheckLeft {
+                    id: cand.id,
+                    revision: cand.revision,
+                    reason: format!("unexpected task update reply: {other:?}"),
+                });
+            }
+            Err(e) => {
+                left.push(LandCheckLeft {
+                    id: cand.id,
+                    revision: cand.revision,
                     reason: format!("{e:#}"),
                 });
             }
@@ -1339,8 +1393,8 @@ one landed task (`<id>`) or every landed `rmuxai` task (optionally narrowed to
 Useful right after updating the store host's registered checkout or after a
 transient peer outage. Reads each waiting target's running build (`OP_FLEET`, or
 local buildinfo for the store host itself), checks containment against the
-task's `green_revision` on the store host's registered checkout, and records
-verified installs (or skip notes)."#,
+task's `landed_revision` (or `green_revision`) on the store host's registered
+checkout, and records verified installs (or skip notes)."#,
     example: r#"  agent task install-check
   agent task install-check hub-t4 --host laptop
   agent task install-check --json"#,
@@ -1437,13 +1491,15 @@ pub const RECORD_INSTALL: Doc = Doc {
     use_line: "record-install <id> --host <host> --revision <rev> [--dir DIR]",
     short: "Record a verified host install for a landed task",
     long: r#"Record-install verifies locally in a checkout of the task's source (`--dir`,
-default current directory) that `--revision` contains the task's head revision,
-then records an install row for `--host` on the task store (recording the
-caller's verified host as `checked_on`).
+default current directory) that `--revision` contains the task's
+`landed_revision` (or `green_revision`), then records an install row for
+`--host` on the task store (recording the caller's verified host as
+`checked_on`).
 
 Refuses if no local checkout is available, if `--revision` has local changes, or
-if `--revision` does not contain the task's head revision. When every host in
-`target_hosts` has an install row, the store moves the task `landed -> installed`."#,
+if `--revision` does not contain the task's `landed_revision` (or
+`green_revision`). When every host in `target_hosts` has an install row, the
+store moves the task `landed -> installed`."#,
     example: r#"  agent task record-install hub-t4 --host laptop --revision 60c8777e --dir /srv/glyph3d-rs
   agent task record-install hub-t4 --host phone --revision 60c8777e --json"#,
     args: ArgRule::Exact(1),

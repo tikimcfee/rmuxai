@@ -7921,7 +7921,7 @@ fn task_update_landed_via_accepted_and_refused() {
     )
     .unwrap_err();
     assert!(
-        format!("{err:#}").contains("invalid state transition"),
+        format!("{err:#}").contains("requires a green -> landed transition"),
         "{err:#}"
     );
 
@@ -8021,4 +8021,179 @@ fn task_update_landed_via_accepted_and_refused() {
     .unwrap();
     let installed_item: TaskItem = serde_json::from_str(&rec_out).unwrap();
     assert_eq!(installed_item.state, TaskState::Installed);
+
+    // Refusal 7 (Blocker #1): `--state landed --landed-via` on an already-landed
+    // task is refused loudly (never silently dropped as a no-op).
+    let t_already = make_green_rmuxai_task(&env, "Already landed task", &work, &base_sha, "laptop");
+    run_cli(
+        &env,
+        &[
+            "task", "update", &t_already, "--state", "landed", "--cwd", work_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    let already_err = run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            &t_already,
+            "--state",
+            "landed",
+            "--landed-via",
+            &rev_landed_main,
+            "--note",
+            "correction",
+            "--job",
+            "99",
+            "--cwd",
+            work_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{already_err:#}").contains("requires a green -> landed transition"),
+        "expected already-landed refusal: {already_err:#}"
+    );
+}
+
+#[test]
+fn task_land_check_multiset_multiplicity_duplicate_tasks_and_landed_via_refresh() {
+    let env = store_env("hub");
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.remove("AGENT_NAME");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+
+    let (_tmp, bare, work) = init_scratch_repo();
+    let work_str = work.to_str().unwrap();
+
+    std::fs::write(work.join("ws.txt"), "hello\n").unwrap();
+    run_git(&work, &["add", "ws.txt"]);
+    run_git(&work, &["commit", "-m", "base"]);
+    run_git(&work, &["push", "origin", "main"]);
+    let base_sha = run_git(&work, &["rev-parse", "HEAD"]);
+
+    // 1. Multiset multiplicity: task branch has 2 commits with identical
+    //    `git patch-id --stable` (`ws1` and `ws2`) plus a third commit `ws3` on
+    //    a second file (so cumulative diff differs from any single commit);
+    //    main gets only `ws1` and `ws3` (1 of the 2 `ws` patch-ids) -> must
+    //    stay green as partial (2/3), never falsely landing via set membership.
+    run_git(&work, &["checkout", "-b", "feat-multiset", &base_sha]);
+    std::fs::write(work.join("ws.txt"), "  hello\n").unwrap();
+    run_git(&work, &["add", "ws.txt"]);
+    run_git(&work, &["commit", "-m", "ws edit 1"]);
+    let ws1 = run_git(&work, &["rev-parse", "HEAD"]);
+    std::fs::write(work.join("ws.txt"), "    hello\n").unwrap();
+    run_git(&work, &["add", "ws.txt"]);
+    run_git(&work, &["commit", "-m", "ws edit 2"]);
+    let ws2 = run_git(&work, &["rev-parse", "HEAD"]);
+    std::fs::write(work.join("ws-extra.txt"), "extra\n").unwrap();
+    run_git(&work, &["add", "ws-extra.txt"]);
+    run_git(&work, &["commit", "-m", "ws extra"]);
+    let ws3 = run_git(&work, &["rev-parse", "HEAD"]);
+
+    // 2. Duplicate-patch tasks: two distinct branches with distinct green_revisions
+    //    carrying the exact same patch; only one is cherry-picked onto main.
+    run_git(&work, &["checkout", "-b", "feat-dup-a", &base_sha]);
+    std::fs::write(work.join("dup.txt"), "same patch\n").unwrap();
+    run_git(&work, &["add", "dup.txt"]);
+    run_git(&work, &["commit", "-m", "dup a"]);
+    let dup_a = run_git(&work, &["rev-parse", "HEAD"]);
+
+    run_git(&work, &["checkout", "-b", "feat-dup-b", &base_sha]);
+    std::fs::write(work.join("dup.txt"), "same patch\n").unwrap();
+    run_git(&work, &["add", "dup.txt"]);
+    run_git(&work, &["commit", "-m", "dup b"]);
+    let dup_b = run_git(&work, &["rev-parse", "HEAD"]);
+    assert_ne!(dup_a, dup_b);
+
+    let t_multiset = make_green_rmuxai_task(&env, "Multiset task", &work, &ws3, "hub");
+    let t_dup_a = make_green_rmuxai_task(&env, "Dup task A", &work, &dup_a, "hub");
+    let t_dup_b = make_green_rmuxai_task(&env, "Dup task B", &work, &dup_b, "hub");
+
+    // Advance main first so cherry-picks rewrite SHAs, then cherry-pick ONLY ws1
+    // (1 of 2 identical-patch commits) and ONLY dup_a (1 published commit for 2 tasks).
+    run_git(&work, &["checkout", "main"]);
+    std::fs::write(work.join("other.txt"), "advance\n").unwrap();
+    run_git(&work, &["add", "other.txt"]);
+    run_git(&work, &["commit", "-m", "advance main"]);
+    run_git(&work, &["cherry-pick", &ws1, &ws3]);
+    run_git(&work, &["cherry-pick", &dup_a]);
+    let dup_landed = run_git(&work, &["rev-parse", "HEAD"]);
+    run_git(&work, &["push", "origin", "main"]);
+
+    let lc = run_cli(
+        &env,
+        &[
+            "task",
+            "land-check",
+            "--source",
+            "rmuxai",
+            "--dir",
+            work_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(lc.contains("0 landed, 3 left"), "lc:\n{lc}");
+    assert!(
+        lc.contains(&format!("left   {t_multiset}"))
+            && lc.contains("partially landed on origin/main (2/3 commits matched by patch-id")
+            && (lc.contains(&ws1[..12]) || lc.contains(&ws2[..12])),
+        "expected multiset 2/3 partial diagnostic:\n{lc}"
+    );
+    assert!(
+        lc.contains(&format!("left   {t_dup_a}"))
+            && lc.contains(&format!("left   {t_dup_b}"))
+            && lc.contains("ambiguous patch-id match")
+            && lc.contains(&dup_landed[..12]),
+        "expected ambiguous duplicate-patch diagnostic:\n{lc}"
+    );
+
+    // 3. `--landed-via <newly-pushed-sha> --refresh` (Medium #5): push a new
+    //    commit to `bare` from a second clone so `work` doesn't have it locally
+    //    yet; running `--landed-via <new-sha> --refresh` as a TTY person fetches
+    //    BEFORE resolving `<new-sha>` and lands the task.
+    let clone2_tmp = temp_dir("second-clone-");
+    let clone2 = clone2_tmp.path().join("c2");
+    run_git(
+        clone2_tmp.path(),
+        &["clone", bare.to_str().unwrap(), clone2.to_str().unwrap()],
+    );
+    std::fs::write(clone2.join("remote-new.txt"), "pushed elsewhere\n").unwrap();
+    run_git(&clone2, &["add", "remote-new.txt"]);
+    run_git(&clone2, &["commit", "-m", "remote commit"]);
+    let rev_remote_new = run_git(&clone2, &["rev-parse", "HEAD"]);
+    run_git(&clone2, &["push", "origin", "main"]);
+
+    let ok_json = run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            &t_dup_a,
+            "--state",
+            "landed",
+            "--landed-via",
+            &rev_remote_new,
+            "--note",
+            "fetched via refresh",
+            "--refresh",
+            "--cwd",
+            work_str,
+            "--json",
+        ],
+        Some(true),
+        None,
+    )
+    .unwrap();
+    let landed: TaskItem = serde_json::from_str(&ok_json).unwrap();
+    assert_eq!(landed.state, TaskState::Landed);
+    assert_eq!(landed.landed_revision, rev_remote_new);
 }
