@@ -55,6 +55,7 @@ pub mod bus_practice;
 pub mod bus_restart;
 mod bus_sock;
 pub mod bus_stream;
+pub(crate) mod transcript_stream;
 // `agent bus announce`, wired under `agent bus` by its group's def().
 mod bus_announce;
 // `agent bus probe`, wired under `agent bus` by its group's def().

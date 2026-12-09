@@ -1,0 +1,2241 @@
+//! Zero-sleep tests for `stream.sock` `transcript/<agent>` live tailing,
+//! `BusServiceResolver` allowlist/security, local + remote dial parity,
+//! `session_token` reconnect/provisional handling, slow-reader backpressure,
+//! clean teardown, and remote CLI `agent transcript NAME@HOST [--follow]`.
+
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::symlink;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use agent_bus::{
+    AGENT_CHANGE_REMOVED, AgentChangeEvent, AgentRef, Context, DaemonConfig, MAX_STREAMS_PER_HOST,
+    OP_TRANSCRIPT, ServiceResolver, StatusEvent, StreamErrorCode, TranscriptRequest,
+    TranscriptStreamFrame, TranscriptStreamStart, connect_local, init_identity, installed_busd,
+    publish_agent_change, publish_status, serve_rpc, subject_alive, subject_serves, trust_peer,
+};
+use agent_service::{AgentService, STATE_KEY_RESULT, STATE_KEY_STATUS, STATE_KEY_TRANSCRIPT};
+use agent_store::{Agent, CommandFilter, StateEntry, Store, Time as StoreTime};
+use tempfile::TempDir;
+
+use super::super::attach_stream::MAX_IMMEDIATE_REDIALS;
+use super::super::bus_stream::{
+    BusServiceResolver, DEFAULT_STREAM_OPEN_TIMEOUT, StreamServer, StreamServerConfig,
+    stream_socket_path,
+};
+use super::super::remote_ops::bus_handler_with;
+use super::super::root::Ctx;
+use super::super::transcript::{
+    Args as TranscriptArgs, Intervals, MAX_RPC_TOOL_BYTES, Results, Shape, StreamOptions,
+    run_remote_transcript_follow_on_sock, run_transcript, serve_transcript_with_line_cap,
+};
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn short_tempdir() -> TempDir {
+    tempfile::Builder::new()
+        .prefix("agtx-")
+        .tempdir_in("/tmp")
+        .unwrap()
+}
+
+fn make_fake_gh_token(suffix: &str) -> String {
+    format!("{}{suffix}", ["gh", "p_"].concat())
+}
+
+fn make_svc(
+    dir: &Path,
+    host: &str,
+) -> (
+    agent_base::config::Config,
+    Arc<Store>,
+    Arc<agent_termd::Client>,
+    Arc<AgentService>,
+) {
+    let cfg = agent_base::config::Config {
+        termd_namespace: "agents".into(),
+        database_path: dir.join("rmuxai.db").to_string_lossy().into_owned(),
+        log_dir: dir.join("logs").to_string_lossy().into_owned(),
+        state_dir: dir.join("state").to_string_lossy().into_owned(),
+        session_prefix: "agent-".into(),
+        host: host.into(),
+        ..Default::default()
+    };
+    cfg.ensure_dirs().unwrap();
+    let store = Arc::new(Store::open(&cfg.database_path).unwrap());
+    let termd = Arc::new(
+        agent_termd::Client::new(agent_termd::Options {
+            namespace: "agents".into(),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let svc = Arc::new(AgentService::new(
+        cfg.clone(),
+        Arc::clone(&store),
+        Arc::clone(&termd) as Arc<dyn agent_termd::Ops>,
+        Arc::new(agent_backend::new_registry()),
+        "test-build",
+    ));
+    (cfg, store, termd, svc)
+}
+
+fn set_state(store: &Store, agent: &str, key: &str, value: &str) {
+    store
+        .set_state(&StateEntry {
+            agent_name: agent.into(),
+            key: key.into(),
+            value: value.into(),
+            updated_at: StoreTime::now(),
+        })
+        .unwrap();
+}
+
+fn create_store_agent(store: &Store, name: &str, backend: &str) {
+    store
+        .create_agent(&Agent {
+            name: name.into(),
+            session_name: format!("agent-{name}"),
+            backend: backend.into(),
+            namespace: "agents".into(),
+            created_at: StoreTime::now(),
+            ..Default::default()
+        })
+        .unwrap();
+}
+
+fn create_live_agent(store: &Store, termd: &agent_termd::Client, name: &str, backend: &str) {
+    let session = format!("agent-{name}");
+    termd
+        .create_session(&session, &std::collections::HashMap::new())
+        .unwrap();
+    store
+        .create_agent(&Agent {
+            name: name.into(),
+            session_name: session,
+            backend: backend.into(),
+            namespace: "agents".into(),
+            created_at: StoreTime::now(),
+            ..Default::default()
+        })
+        .unwrap();
+}
+
+fn register_transcript(svc: &AgentService, agent: &str, backend: &str, path: &Path) {
+    let p = path.to_string_lossy().into_owned();
+    let list_path = svc.config().transcripts_path(agent);
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&list_path)
+        .unwrap();
+    writeln!(f, "{backend}\t{p}").unwrap();
+    f.flush().unwrap();
+    set_state(svc.storage(), agent, STATE_KEY_TRANSCRIPT, &p);
+}
+
+fn append_lines(path: &Path, lines: &[serde_json::Value]) {
+    let mut f = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    for v in lines {
+        writeln!(f, "{v}").unwrap();
+    }
+    f.flush().unwrap();
+}
+
+fn claude_user_line(uuid: &str, text: &str, ts: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "user",
+        "uuid": uuid,
+        "sessionId": "sess-stream",
+        "cwd": "/home/user/secret-repo",
+        "timestamp": ts,
+        "message": {"role": "user", "content": text},
+    })
+}
+
+fn claude_assistant_line(uuid: &str, parent: &str, text: &str, ts: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "assistant",
+        "uuid": uuid,
+        "parentUuid": parent,
+        "sessionId": "sess-stream",
+        "timestamp": ts,
+        "message": {
+            "role": "assistant",
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": text}],
+        },
+    })
+}
+
+fn make_connector(
+    dir: PathBuf,
+    host: String,
+) -> Arc<dyn Fn() -> anyhow::Result<agent_bus::Conn> + Send + Sync> {
+    Arc::new(move || connect_local(&dir, &host))
+}
+
+struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+impl Write for SharedBuf {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn make_ctx(
+    cfg: agent_base::config::Config,
+    store: Option<Arc<Store>>,
+) -> (Ctx, Arc<Mutex<Vec<u8>>>) {
+    let err_buf = Arc::new(Mutex::new(Vec::new()));
+    let ctx = Ctx::new(
+        Box::new(std::io::sink()),
+        Box::new(SharedBuf(Arc::clone(&err_buf))),
+    );
+    ctx.set_cfg(cfg);
+    if let Some(st) = store {
+        ctx.set_store(st);
+    }
+    (ctx, err_buf)
+}
+
+fn dial_raw(
+    sock_path: &Path,
+    host: &str,
+    service: &str,
+    pipelined: &[u8],
+) -> (serde_json::Value, UnixStream) {
+    let mut s = UnixStream::connect(sock_path).unwrap();
+    s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    s.set_write_timeout(Some(TEST_TIMEOUT)).unwrap();
+    let mut req =
+        format!("{{\"op\":\"dial\",\"host\":\"{host}\",\"service\":\"{service}\"}}\n").into_bytes();
+    req.extend_from_slice(pipelined);
+    s.write_all(&req).unwrap();
+    let mut hdr = Vec::new();
+    let mut b = [0u8; 1];
+    loop {
+        s.read_exact(&mut b).unwrap();
+        if b[0] == b'\n' {
+            break;
+        }
+        hdr.push(b[0]);
+    }
+    let rep: serde_json::Value = serde_json::from_slice(&hdr)
+        .unwrap_or_else(|e| panic!("bad dial reply {:?}: {e}", String::from_utf8_lossy(&hdr)));
+    (rep, s)
+}
+
+fn start_line_bytes(start: &TranscriptStreamStart) -> Vec<u8> {
+    let mut v = serde_json::to_vec(start).unwrap();
+    v.push(b'\n');
+    v
+}
+
+fn read_frame(r: &mut BufReader<UnixStream>) -> Option<TranscriptStreamFrame> {
+    let mut line = String::new();
+    match r.read_line(&mut line).unwrap() {
+        0 => None,
+        _ => {
+            let trimmed = line.trim();
+            assert!(!trimmed.is_empty(), "unexpected blank line");
+            Some(serde_json::from_str(trimmed).unwrap_or_else(|e| {
+                panic!("bad stream frame {trimmed:?}: {e}");
+            }))
+        }
+    }
+}
+
+fn read_all_frames(r: &mut BufReader<UnixStream>) -> Vec<TranscriptStreamFrame> {
+    let mut out = Vec::new();
+    while let Some(f) = read_frame(r) {
+        out.push(f);
+    }
+    out
+}
+
+fn wait_watch_event(
+    r: &mut BufReader<UnixStream>,
+    pred: impl Fn(&serde_json::Value) -> bool,
+    label: &str,
+) -> serde_json::Value {
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    loop {
+        assert!(Instant::now() < deadline, "timed out waiting for {label}");
+        let mut line = String::new();
+        let n = r.read_line(&mut line).unwrap();
+        assert!(n > 0, "watch_links EOF while waiting for {label}");
+        let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        if pred(&v) {
+            return v;
+        }
+    }
+}
+
+struct BusPair {
+    _hub_dir: TempDir,
+    _leaf_dir: TempDir,
+    hub_dir: PathBuf,
+    leaf_dir: PathBuf,
+    hub_d: agent_bus::Daemon,
+    leaf_d: agent_bus::Daemon,
+}
+
+fn start_bus_pair() -> Option<BusPair> {
+    let hub_dir = short_tempdir();
+    let leaf_dir = short_tempdir();
+    let hub_path = hub_dir.path().to_path_buf();
+    let leaf_path = leaf_dir.path().to_path_buf();
+    let (hub_d, leaf_d) = start_bus_pair_in(&hub_path, &leaf_path)?;
+    Some(BusPair {
+        _hub_dir: hub_dir,
+        _leaf_dir: leaf_dir,
+        hub_dir: hub_path,
+        leaf_dir: leaf_path,
+        hub_d,
+        leaf_d,
+    })
+}
+
+fn start_bus_pair_in(
+    hub_dir: &Path,
+    leaf_dir: &Path,
+) -> Option<(agent_bus::Daemon, agent_bus::Daemon)> {
+    let busd = installed_busd()?;
+    fs::create_dir_all(hub_dir).unwrap();
+    fs::create_dir_all(leaf_dir).unwrap();
+    let hub_id = init_identity(hub_dir, "hub").unwrap();
+    let leaf_id = init_identity(leaf_dir, "leaf").unwrap();
+    trust_peer(hub_dir, leaf_id.public_bundle("")).unwrap();
+    let hub_d = agent_bus::start_daemon(DaemonConfig {
+        dir: hub_dir.to_path_buf(),
+        host: "hub".into(),
+        leaf_listen: "127.0.0.1:0".into(),
+        remote_ops: None,
+        busd_path: Some(busd.clone()),
+    })
+    .unwrap();
+    trust_peer(
+        leaf_dir,
+        hub_id.public_bundle(&format!("tls://{}", hub_d.leaf_addr())),
+    )
+    .unwrap();
+    let leaf_d = agent_bus::start_daemon(DaemonConfig {
+        dir: leaf_dir.to_path_buf(),
+        host: "leaf".into(),
+        leaf_listen: String::new(),
+        remote_ops: None,
+        busd_path: Some(busd),
+    })
+    .unwrap();
+    Some((hub_d, leaf_d))
+}
+
+impl BusPair {
+    fn shutdown(self) {
+        self.leaf_d.shutdown();
+        self.hub_d.shutdown();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Resolver allowlist, store-only validation, symlink/FIFO refusal, audit
+// ---------------------------------------------------------------------------
+
+#[test]
+fn resolver_allowlist_store_only_symlink_fifo_and_command_log() {
+    crate::require_termd!();
+    let _termd_guard = agent_termd::testing::setup();
+    let dir = short_tempdir();
+    let (_cfg, store, _termd, svc) = make_svc(dir.path(), "hub");
+    let resolver = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc));
+
+    // Invalid transcript agent names return Refused.
+    for bad in [
+        "transcript/",
+        "transcript/.",
+        "transcript/..",
+        "transcript/-leading",
+        "transcript/a/b",
+        "transcript/foo.jsonl",
+        "transcript/bad name",
+        "transcript/bad:name",
+    ] {
+        let err = resolver.connect("leaf", bad).err().unwrap();
+        assert_eq!(err.code, StreamErrorCode::Refused, "service={bad:?}: {err}");
+    }
+
+    // Unknown prefix returns NotFound.
+    assert_eq!(
+        resolver
+            .connect("leaf", "TRANSCRIPT/worker")
+            .err()
+            .unwrap()
+            .code,
+        StreamErrorCode::NotFound
+    );
+
+    // Unknown store agent returns NotFound without leaking host paths.
+    let err = resolver.connect("leaf", "transcript/ghost").err().unwrap();
+    assert_eq!(err.code, StreamErrorCode::NotFound);
+    assert!(
+        !err.message
+            .contains(&dir.path().to_string_lossy().into_owned()),
+        "error leaked host path: {err}"
+    );
+
+    // Symlink registered as transcript is refused without leaking paths.
+    create_store_agent(&store, "sym-agent", "claude");
+    let real_tx = dir.path().join("real.jsonl");
+    append_lines(
+        &real_tx,
+        &[claude_user_line("u1", "hi", "2026-08-01T12:00:00Z")],
+    );
+    let sym_tx = dir.path().join("link.jsonl");
+    symlink(&real_tx, &sym_tx).unwrap();
+    register_transcript(&svc, "sym-agent", "claude", &sym_tx);
+    let resolved = resolver.connect("leaf", "transcript/sym-agent").unwrap();
+    let mut s = resolved.stream;
+    s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    s.write_all(&start_line_bytes(&TranscriptStreamStart::default()))
+        .unwrap();
+    let frames = read_all_frames(&mut BufReader::new(s));
+    if let Some(cb) = resolved.on_close {
+        cb("eof", Duration::from_millis(1));
+    }
+    assert_eq!(frames.len(), 1, "expected single error frame: {frames:?}");
+    match &frames[0] {
+        TranscriptStreamFrame::Error(e) => {
+            assert_eq!(e.code, "refused", "{e:?}");
+            assert!(
+                !e.message
+                    .contains(&dir.path().to_string_lossy().into_owned()),
+                "symlink error leaked path: {e:?}"
+            );
+        }
+        other => panic!("expected error frame, got {other:?}"),
+    }
+
+    // FIFO registered as transcript is refused immediately without blocking on open(2).
+    create_store_agent(&store, "fifo-agent", "claude");
+    let fifo_path = dir.path().join("pipe.jsonl");
+    let c_fifo = std::ffi::CString::new(fifo_path.to_string_lossy().as_bytes()).unwrap();
+    // SAFETY: valid CString path for mkfifo in scratch dir.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    register_transcript(&svc, "fifo-agent", "claude", &fifo_path);
+    let resolved = resolver.connect("leaf", "transcript/fifo-agent").unwrap();
+    let mut s = resolved.stream;
+    s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    s.write_all(&start_line_bytes(&TranscriptStreamStart::default()))
+        .unwrap();
+    let frames = read_all_frames(&mut BufReader::new(s));
+    if let Some(cb) = resolved.on_close {
+        cb("eof", Duration::from_millis(1));
+    }
+    assert_eq!(frames.len(), 1, "expected single error frame: {frames:?}");
+    match &frames[0] {
+        TranscriptStreamFrame::Error(e) => {
+            assert_eq!(e.code, "refused", "{e:?}");
+            assert!(
+                !e.message
+                    .contains(&dir.path().to_string_lossy().into_owned())
+            );
+        }
+        other => panic!("expected error frame, got {other:?}"),
+    }
+
+    // command_log recorded `stream open` and `stream close` with zero payload bytes.
+    let rows = store.list_commands(&CommandFilter::default()).unwrap();
+    assert!(
+        rows.iter().any(|r| {
+            r.host == "hub"
+                && r.args == ["stream", "open", "transcript/sym-agent", "--from", "leaf"]
+        }),
+        "missing stream open audit row in {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|r| {
+            r.args.len() >= 5
+                && r.args[0] == "stream"
+                && r.args[1] == "close"
+                && r.args[2] == "transcript/sym-agent"
+                && r.args[3] == "--from"
+                && r.args[4] == "leaf"
+        }),
+        "missing stream close audit row in {rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .all(|r| !r.args.iter().any(|a| a.contains("secret-repo"))),
+        "command_log must not log payload: {rows:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 2. Local stream.sock dial works without OP_STREAM + enforces cap 64
+// ---------------------------------------------------------------------------
+
+#[test]
+fn local_stream_sock_dial_works_without_op_stream_and_enforces_cap() {
+    crate::require_termd!();
+    let _termd_guard = agent_termd::testing::setup();
+    let dir = short_tempdir();
+    let (_cfg, store, termd, svc) = make_svc(dir.path(), "hub");
+    create_live_agent(&store, &termd, "worker", "claude");
+    let tx_path = dir.path().join("sess-local.jsonl");
+    let secret = make_fake_gh_token("LocalDial0123456789abcde");
+    append_lines(
+        &tx_path,
+        &[claude_user_line(
+            "u1",
+            &format!("hello {secret}"),
+            "2026-08-01T12:00:00Z",
+        )],
+    );
+    register_transcript(&svc, "worker", "claude", &tx_path);
+
+    let bus_dir = short_tempdir();
+    let sock_path = stream_socket_path(bus_dir.path());
+    let resolver = Arc::new(BusServiceResolver::new(
+        "hub".into(),
+        false,
+        Arc::clone(&svc),
+    ));
+    let mut srv = StreamServer::start_with_lock(
+        &sock_path,
+        None,
+        StreamServerConfig {
+            own_host: "hub".into(),
+            bus_dir: bus_dir.path().to_path_buf(),
+            connect: make_connector(bus_dir.path().to_path_buf(), "hub".into()),
+            // `serve_target: false` simulates OP_STREAM omitted from `--remote-ops`
+            // (and no bus daemon running at all): local transcript dials must still work!
+            serve_target: false,
+            resolver: Some(resolver),
+            open_timeout: DEFAULT_STREAM_OPEN_TIMEOUT,
+        },
+    )
+    .unwrap();
+
+    // Self-dial of termd/agents and echo STILL returns `local` (unchanged behavior),
+    // and oversized (>128 B) service names return `bad_request`.
+    for svc_name in ["termd/agents", "echo"] {
+        let (rep, _) = dial_raw(&sock_path, "hub", svc_name, &[]);
+        assert_eq!(rep["ok"], false, "{svc_name}: {rep}");
+        assert_eq!(rep["code"], "local", "{svc_name}: {rep}");
+    }
+    let over_svc = format!("transcript/{}", "a".repeat(130));
+    let (rep_long, _) = dial_raw(&sock_path, "hub", &over_svc, &[]);
+    assert_eq!(rep_long["ok"], false, "{rep_long}");
+    assert_eq!(rep_long["code"], "bad_request", "{rep_long}");
+
+    // Self-dial of `transcript/worker` (even case-insensitive `"HUB"`) succeeds
+    // in-process with pipelined start frame and serves scrubbed events.
+    let start = start_line_bytes(&TranscriptStreamStart::default());
+    let (rep, sock) = dial_raw(&sock_path, "HUB", "transcript/worker", &start);
+    assert_eq!(rep["ok"], true, "local transcript dial failed: {rep}");
+    let mut r = BufReader::new(sock);
+    let first = read_frame(&mut r).expect("opening session frame");
+    match first {
+        TranscriptStreamFrame::Session(s) => {
+            assert!(s.scrubbed);
+            assert!(!s.session_token.is_empty());
+            let j = serde_json::to_string(&s).unwrap();
+            assert!(!j.contains(&dir.path().to_string_lossy().into_owned()));
+            assert!(!j.contains("secret-repo"));
+        }
+        other => panic!("expected opening session frame, got {other:?}"),
+    }
+    let second = read_frame(&mut r).expect("first event frame");
+    match second {
+        TranscriptStreamFrame::Event(map) => {
+            let j = serde_json::to_string(&map).unwrap();
+            assert!(!j.contains(&secret), "secret leaked: {j}");
+            assert!(j.contains("[redacted:"), "expected redaction marker: {j}");
+        }
+        other => panic!("expected event frame, got {other:?}"),
+    }
+    drop(r);
+
+    // Local concurrent stream cap (`MAX_STREAMS_PER_HOST = 64`): 64 succeed, 65th
+    // returns `too_many`, and closing one frees a slot.
+    let mut open_socks = Vec::with_capacity(MAX_STREAMS_PER_HOST);
+    for i in 0..MAX_STREAMS_PER_HOST {
+        let (rep, sock) = dial_raw(&sock_path, "hub", "transcript/worker", &start);
+        assert_eq!(rep["ok"], true, "slot {i} should open: {rep}");
+        let mut br = BufReader::new(sock);
+        assert!(matches!(
+            read_frame(&mut br),
+            Some(TranscriptStreamFrame::Session(_))
+        ));
+        open_socks.push(br);
+    }
+    let (rep_over, _) = dial_raw(&sock_path, "hub", "transcript/worker", &start);
+    assert_eq!(
+        rep_over["ok"], false,
+        "65th stream must be rejected: {rep_over}"
+    );
+    assert_eq!(rep_over["code"], "too_many", "{rep_over}");
+
+    // Drop one stream and wait deterministically for its slot to be released.
+    drop(open_socks.pop());
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    loop {
+        let (rep, sock) = dial_raw(&sock_path, "hub", "transcript/worker", &start);
+        if rep["ok"] == true {
+            let mut br = BufReader::new(sock);
+            assert!(matches!(
+                read_frame(&mut br),
+                Some(TranscriptStreamFrame::Session(_))
+            ));
+            break;
+        }
+        assert_eq!(rep["code"], "too_many", "{rep}");
+        assert!(Instant::now() < deadline, "freed slot never reopened");
+        std::thread::yield_now();
+    }
+
+    drop(open_socks);
+
+    // Leaving a live local stream open while calling `srv.stop()` must immediately
+    // stop and join the tailer thread and close the client socket (EOF).
+    let (rep_stop, sock_stop) = dial_raw(&sock_path, "hub", "transcript/worker", &start);
+    assert_eq!(rep_stop["ok"], true, "{rep_stop}");
+    let mut br_stop = BufReader::new(sock_stop);
+    assert!(matches!(
+        read_frame(&mut br_stop),
+        Some(TranscriptStreamFrame::Session(_))
+    ));
+    assert!(matches!(
+        read_frame(&mut br_stop),
+        Some(TranscriptStreamFrame::Event(_))
+    ));
+
+    srv.stop();
+    // Drain any metadata-refinement `Session` frame queued before stop, then expect EOF.
+    while let Some(frame) = read_frame(&mut br_stop) {
+        assert!(
+            matches!(frame, TranscriptStreamFrame::Session(_)),
+            "unexpected frame after stop: {frame:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Bounded scrubbed shape parity with OP_TRANSCRIPT
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bounded_scrubbed_shape_matches_op_transcript_and_refuses_requests() {
+    crate::require_termd!();
+    let _termd_guard = agent_termd::testing::setup();
+    let dir = short_tempdir();
+    let (cfg, store, _termd, svc) = make_svc(dir.path(), "hub");
+    create_store_agent(&store, "worker", "claude");
+    // Mark agent ended so stream terminates cleanly with `End` after catch-up.
+    set_state(&store, "worker", STATE_KEY_STATUS, "ended");
+
+    let tx_path = dir.path().join("sess-shape.jsonl");
+    let secret_p = make_fake_gh_token("PromptSec0123456789abcde");
+    let secret_t = make_fake_gh_token("ToolOutSec123456789abcde");
+    let img_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
+    let huge_b64 = "A".repeat(40_000);
+    let huge_text = "X".repeat(MAX_RPC_TOOL_BYTES + 2048);
+
+    let line_cap = 20_000usize;
+    let lines = [
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u1",
+            "sessionId": "sess-shape",
+            "cwd": "/home/user/private-project",
+            "timestamp": "2026-08-01T12:00:00Z",
+            "message": {"role": "user", "content": [
+                {"type": "text", "text": format!("check {secret_p}")},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": img_b64}},
+            ]},
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "uuid": "a1",
+            "parentUuid": "u1",
+            "sessionId": "sess-shape",
+            "timestamp": "2026-08-01T12:00:01Z",
+            "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "tu1", "name": "Bash", "input": {"command": huge_text}},
+            ]},
+        }),
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u2",
+            "parentUuid": "a1",
+            "sessionId": "sess-shape",
+            "timestamp": "2026-08-01T12:00:02Z",
+            "toolUseResult": {"stdout": "structured-copy-must-be-dropped", "exitCode": 0},
+            "message": {"role": "user", "content": [{
+                "type": "tool_result",
+                "tool_use_id": "tu1",
+                "content": format!("out {secret_t} data:image/png;base64,{img_b64} {}", "Y".repeat(MAX_RPC_TOOL_BYTES + 1024)),
+            }]},
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "uuid": "a-big",
+            "parentUuid": "u2",
+            "sessionId": "sess-shape",
+            "timestamp": "2026-08-01T12:00:03Z",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": huge_b64}]},
+        }),
+        claude_assistant_line("a2", "a-big", "all done", "2026-08-01T12:00:04Z"),
+    ];
+    append_lines(&tx_path, &lines);
+    register_transcript(&svc, "worker", "claude", &tx_path);
+
+    let resolver = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc))
+        .with_max_transcript_line_bytes(line_cap);
+
+    // `requests: true` must be refused with terminal `error` frame.
+    {
+        let resolved = resolver.connect("leaf", "transcript/worker").unwrap();
+        let mut s = resolved.stream;
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(&start_line_bytes(&TranscriptStreamStart {
+            requests: true,
+            ..Default::default()
+        }))
+        .unwrap();
+        let frames = read_all_frames(&mut BufReader::new(s));
+        if let Some(cb) = resolved.on_close {
+            cb("eof", Duration::from_millis(1));
+        }
+        assert_eq!(frames.len(), 1);
+        assert!(matches!(
+            &frames[0],
+            TranscriptStreamFrame::Error(e) if e.code == "bad_request" && e.message.contains("requests")
+        ));
+    }
+
+    // Stream full bounded scrubbed view and compare against OP_TRANSCRIPT with identical cap!
+    let resolved = resolver.connect("leaf", "transcript/worker").unwrap();
+    let mut s = resolved.stream;
+    s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    s.write_all(&start_line_bytes(&TranscriptStreamStart::default()))
+        .unwrap();
+    let frames = read_all_frames(&mut BufReader::new(s));
+    if let Some(cb) = resolved.on_close {
+        cb("eof", Duration::from_millis(1));
+    }
+
+    assert!(matches!(
+        frames.first(),
+        Some(TranscriptStreamFrame::Session(s)) if s.scrubbed
+    ));
+    assert!(matches!(frames.last(), Some(TranscriptStreamFrame::End(_))));
+    let stream_events: Vec<serde_json::Value> = frames
+        .iter()
+        .filter_map(|f| match f {
+            TranscriptStreamFrame::Event(m) => Some(serde_json::Value::Object(m.clone())),
+            _ => None,
+        })
+        .collect();
+
+    let (hub_ctx, _) = make_ctx(cfg, Some(Arc::clone(&store)));
+    let mut rpc_events = Vec::new();
+    let mut rpc_from = -1i64;
+    let mut rpc_tok = String::new();
+    loop {
+        let rpc_resp = serve_transcript_with_line_cap(
+            &hub_ctx,
+            &Context::background(),
+            TranscriptRequest {
+                agent: "worker".into(),
+                from: rpc_from,
+                session_token: rpc_tok.clone(),
+                ..Default::default()
+            },
+            line_cap,
+        )
+        .unwrap();
+        assert!(!rpc_resp.session_changed);
+        rpc_events.extend(rpc_resp.events);
+        if !rpc_resp.truncated {
+            break;
+        }
+        rpc_from = rpc_resp.next_from;
+        rpc_tok = rpc_resp.session_token;
+    }
+    assert_eq!(
+        stream_events, rpc_events,
+        "stream events must match OP_TRANSCRIPT byte-for-byte"
+    );
+
+    let serialized = serde_json::to_string(&stream_events).unwrap();
+    assert!(!serialized.contains(&secret_p), "prompt secret leaked");
+    assert!(!serialized.contains(&secret_t), "tool output secret leaked");
+    assert!(!serialized.contains(img_b64), "image base64 leaked");
+    assert!(
+        !serialized.contains("structured-copy-must-be-dropped"),
+        "tool.result.structured must be dropped"
+    );
+    assert!(!serialized.contains("private-project"), "cwd leaked");
+    assert!(
+        stream_events.iter().any(|e| e["kind"] == "omitted"),
+        "oversized raw line must emit omitted marker: {stream_events:?}"
+    );
+    assert!(
+        serialized.contains("... [truncated "),
+        "oversized tool input/output must carry truncation notice"
+    );
+
+    // `talk: true` omits tool input/output.
+    let resolved = resolver.connect("leaf", "transcript/worker").unwrap();
+    let mut s = resolved.stream;
+    s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    s.write_all(&start_line_bytes(&TranscriptStreamStart {
+        talk: true,
+        ..Default::default()
+    }))
+    .unwrap();
+    let talk_frames = read_all_frames(&mut BufReader::new(s));
+    if let Some(cb) = resolved.on_close {
+        cb("eof", Duration::from_millis(1));
+    }
+    let talk_events: Vec<&serde_json::Map<String, serde_json::Value>> = talk_frames
+        .iter()
+        .filter_map(|f| match f {
+            TranscriptStreamFrame::Event(m) => Some(m),
+            _ => None,
+        })
+        .collect();
+    let talk_tools: Vec<_> = talk_events
+        .iter()
+        .filter(|m| m.get("kind").and_then(|v| v.as_str()) == Some("tool"))
+        .collect();
+    assert!(!talk_tools.is_empty(), "talk mode must keep tool calls");
+    for t in talk_tools {
+        let tool = t["tool"].as_object().unwrap();
+        assert!(
+            tool.get("input").is_none(),
+            "talk mode must drop tool.input: {tool:?}"
+        );
+        if let Some(res) = tool.get("result").and_then(|v| v.as_object()) {
+            assert!(
+                res.get("output").is_none(),
+                "talk mode must drop tool.result.output: {res:?}"
+            );
+            assert!(res.get("structured").is_none());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Live append, pending transcript creation, and clean end over real bus
+// ---------------------------------------------------------------------------
+
+#[test]
+fn remote_stream_pending_transcript_live_append_and_clean_end() {
+    crate::require_termd!();
+    let _termd_guard = agent_termd::testing::setup();
+    let Some(bus) = start_bus_pair() else {
+        return;
+    };
+    let hub_data = short_tempdir();
+    let (_cfg, store, termd, svc) = make_svc(hub_data.path(), "hub");
+    create_live_agent(&store, &termd, "worker", "claude");
+
+    let hub_conn = connect_local(&bus.hub_dir, "hub").unwrap();
+    let _hub_alive = hub_conn.declare_alive(&subject_alive("hub")).unwrap();
+    let hub_resolver = Arc::new(
+        BusServiceResolver::new("hub".into(), false, Arc::clone(&svc)).with_bus(hub_conn.clone()),
+    );
+    let hub_sock = stream_socket_path(&bus.hub_dir);
+    let mut hub_srv = StreamServer::start_with_lock(
+        &hub_sock,
+        None,
+        StreamServerConfig {
+            own_host: "hub".into(),
+            bus_dir: bus.hub_dir.clone(),
+            connect: make_connector(bus.hub_dir.clone(), "hub".into()),
+            serve_target: true,
+            resolver: Some(hub_resolver),
+            open_timeout: DEFAULT_STREAM_OPEN_TIMEOUT,
+        },
+    )
+    .unwrap();
+
+    let leaf_sock = stream_socket_path(&bus.leaf_dir);
+    let mut leaf_srv = StreamServer::start_with_lock(
+        &leaf_sock,
+        None,
+        StreamServerConfig {
+            own_host: "leaf".into(),
+            bus_dir: bus.leaf_dir.clone(),
+            connect: make_connector(bus.leaf_dir.clone(), "leaf".into()),
+            serve_target: false,
+            resolver: None,
+            open_timeout: DEFAULT_STREAM_OPEN_TIMEOUT,
+        },
+    )
+    .unwrap();
+
+    // Wait event-driven on leaf's watch_links for hub to come up.
+    let mut w_sock = UnixStream::connect(&leaf_sock).unwrap();
+    w_sock.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    w_sock.write_all(b"{\"op\":\"watch_links\"}\n").unwrap();
+    let mut watch_r = BufReader::new(w_sock);
+    wait_watch_event(
+        &mut watch_r,
+        |v| v["ev"] == "link" && v["host"] == "hub" && v["up"] == true,
+        "hub link up",
+    );
+
+    // Dial `transcript/worker` BEFORE worker has any transcript file on disk!
+    let start = start_line_bytes(&TranscriptStreamStart::default());
+    let (rep, sock) = dial_raw(&leaf_sock, "hub", "transcript/worker", &start);
+    assert_eq!(rep["ok"], true, "remote dial failed: {rep}");
+    let mut reader = BufReader::new(sock);
+
+    // Create and register the transcript file -> tailer wakes via inotify/kqueue!
+    let tx_path = hub_data.path().join("sess-live.jsonl");
+    append_lines(
+        &tx_path,
+        &[claude_user_line(
+            "u1",
+            "first prompt",
+            "2026-08-01T12:00:00Z",
+        )],
+    );
+    register_transcript(&svc, "worker", "claude", &tx_path);
+
+    let f0 = read_frame(&mut reader).expect("session frame");
+    assert!(matches!(f0, TranscriptStreamFrame::Session(ref s) if s.scrubbed));
+    let f1 = read_frame(&mut reader).expect("first prompt event");
+    assert!(matches!(
+        f1,
+        TranscriptStreamFrame::Event(ref m) if m["kind"] == "prompt"
+    ));
+
+    // Append a live reply containing a secret -> follower wakes immediately via OS watch.
+    let live_secret = make_fake_gh_token("LiveAppend123456789abcde");
+    append_lines(
+        &tx_path,
+        &[claude_assistant_line(
+            "a1",
+            "u1",
+            &format!("live reply {live_secret}"),
+            "2026-08-01T12:00:01Z",
+        )],
+    );
+    let mut got_live = false;
+    while let Some(frame) = read_frame(&mut reader) {
+        if let TranscriptStreamFrame::Event(m) = frame
+            && m["kind"] == "say"
+        {
+            let j = serde_json::to_string(&m).unwrap();
+            assert!(!j.contains(&live_secret), "live secret leaked: {j}");
+            assert!(j.contains("[redacted:"), "expected redaction: {j}");
+            got_live = true;
+            break;
+        }
+    }
+    assert!(got_live, "did not receive live appended say event");
+
+    // Append a final event AND publish `status: ended` on the bus -> tailer must
+    // flush the final event, emit `{"type":"end"}`, and deliver clean EOF!
+    append_lines(
+        &tx_path,
+        &[claude_assistant_line(
+            "a2",
+            "a1",
+            "closing words",
+            "2026-08-01T12:00:02Z",
+        )],
+    );
+    set_state(&store, "worker", STATE_KEY_STATUS, "ended");
+    publish_status(
+        &hub_conn,
+        &StatusEvent {
+            host: "hub".into(),
+            agent: "worker".into(),
+            status: "ended".into(),
+            detail: "done".into(),
+            at: agent_bus::time_now(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    hub_conn.flush().unwrap();
+
+    let rest = read_all_frames(&mut reader);
+    assert!(
+        rest.iter().any(|f| matches!(
+            f,
+            TranscriptStreamFrame::Event(m) if serde_json::to_string(m).unwrap().contains("closing words")
+        )),
+        "final event before end was clipped: {rest:?}"
+    );
+    assert!(
+        matches!(rest.last(), Some(TranscriptStreamFrame::End(_))),
+        "expected terminal End frame before EOF, got: {rest:?}"
+    );
+
+    // Also test lifecycle `removed` event emits `End { reason: "removed" }` + EOF!
+    create_live_agent(&store, &termd, "ephemeral", "claude");
+    let eph_path = hub_data.path().join("sess-eph.jsonl");
+    append_lines(
+        &eph_path,
+        &[claude_user_line("u1", "bye", "2026-08-01T12:00:00Z")],
+    );
+    register_transcript(&svc, "ephemeral", "claude", &eph_path);
+    let (rep2, sock2) = dial_raw(&leaf_sock, "hub", "transcript/ephemeral", &start);
+    assert_eq!(rep2["ok"], true, "{rep2}");
+    let mut r2 = BufReader::new(sock2);
+    assert!(matches!(
+        read_frame(&mut r2),
+        Some(TranscriptStreamFrame::Session(_))
+    ));
+    assert!(matches!(
+        read_frame(&mut r2),
+        Some(TranscriptStreamFrame::Event(_))
+    ));
+
+    publish_agent_change(
+        &hub_conn,
+        &AgentChangeEvent {
+            host: "hub".into(),
+            agent: "ephemeral".into(),
+            change: AGENT_CHANGE_REMOVED.into(),
+            reason: "cleanup".into(),
+            at: agent_bus::time_now(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    hub_conn.flush().unwrap();
+    let eph_rest = read_all_frames(&mut r2);
+    assert!(
+        matches!(
+            eph_rest.last(),
+            Some(TranscriptStreamFrame::End(e)) if e.reason == "removed"
+        ),
+        "expected End(removed), got {eph_rest:?}"
+    );
+
+    drop(watch_r);
+    leaf_srv.stop();
+    hub_srv.stop();
+    hub_conn.close();
+    bus.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// 5. Claude Stop-hook provisional reply + HMAC session_token reconnect
+// ---------------------------------------------------------------------------
+
+#[test]
+fn provisional_stop_hook_and_session_token_reconnect_and_validation() {
+    crate::require_termd!();
+    let _termd_guard = agent_termd::testing::setup();
+    let Some(bus) = start_bus_pair() else {
+        return;
+    };
+    let hub_data = short_tempdir();
+    let (_cfg, store, termd, svc) = make_svc(hub_data.path(), "hub");
+    create_live_agent(&store, &termd, "worker", "claude");
+    let tx_path = hub_data.path().join("sess-prov.jsonl");
+    append_lines(
+        &tx_path,
+        &[claude_user_line(
+            "p1",
+            "please reply",
+            "2026-08-01T12:00:00Z",
+        )],
+    );
+    register_transcript(&svc, "worker", "claude", &tx_path);
+
+    let hub_conn = connect_local(&bus.hub_dir, "hub").unwrap();
+    let hub_resolver = Arc::new(
+        BusServiceResolver::new("hub".into(), false, Arc::clone(&svc)).with_bus(hub_conn.clone()),
+    );
+    let hub_sock = stream_socket_path(&bus.hub_dir);
+    let mut hub_srv = StreamServer::start_with_lock(
+        &hub_sock,
+        None,
+        StreamServerConfig {
+            own_host: "hub".into(),
+            bus_dir: bus.hub_dir.clone(),
+            connect: make_connector(bus.hub_dir.clone(), "hub".into()),
+            serve_target: false,
+            resolver: Some(hub_resolver),
+            open_timeout: DEFAULT_STREAM_OPEN_TIMEOUT,
+        },
+    )
+    .unwrap();
+
+    // Connection 1: read session + prompt `p1`.
+    let (rep, sock1) = dial_raw(
+        &hub_sock,
+        "hub",
+        "transcript/worker",
+        &start_line_bytes(&TranscriptStreamStart::default()),
+    );
+    assert_eq!(rep["ok"], true, "{rep}");
+    let mut r1 = BufReader::new(sock1);
+    assert!(matches!(
+        read_frame(&mut r1),
+        Some(TranscriptStreamFrame::Session(_))
+    ));
+    let prompt_ev = match read_frame(&mut r1).unwrap() {
+        TranscriptStreamFrame::Event(m) => m,
+        other => panic!("expected prompt event, got {other:?}"),
+    };
+    let last_at = prompt_ev["at"].as_i64().unwrap();
+
+    // Stop hook writes `_result` (containing a secret!) and publishes bus `status`.
+    let prov_secret = make_fake_gh_token("ProvStop0123456789abcdef");
+    let raw_reply = format!("final answer with {prov_secret}");
+    set_state(&store, "worker", STATE_KEY_RESULT, &raw_reply);
+    publish_status(
+        &hub_conn,
+        &StatusEvent {
+            host: "hub".into(),
+            agent: "worker".into(),
+            status: "idle".into(),
+            at: agent_bus::time_now(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    hub_conn.flush().unwrap();
+
+    // Must receive scrubbed provisional `#final` FIRST, then updated `session` with HMAC token!
+    // (Skip any preceding metadata-refinement `session` frame emitted after reading line 1.)
+    let prov_frame = loop {
+        match read_frame(&mut r1).expect("provisional event") {
+            TranscriptStreamFrame::Session(s) if !s.session_token.contains(";p=") => continue,
+            other => break other,
+        }
+    };
+    let prov_id = match prov_frame {
+        TranscriptStreamFrame::Event(m) => {
+            assert_eq!(m["say"]["provisional"], true, "{m:?}");
+            let id = m["id"].as_str().unwrap().to_string();
+            assert!(id.ends_with("#final"), "expected #final id: {id}");
+            let j = serde_json::to_string(&m).unwrap();
+            assert!(!j.contains(&prov_secret), "provisional secret leaked: {j}");
+            assert!(j.contains("[redacted:"), "{j}");
+            id
+        }
+        other => panic!("expected provisional Event before Session, got {other:?}"),
+    };
+    let prov_token = match read_frame(&mut r1).expect("session frame with provisional token") {
+        TranscriptStreamFrame::Session(s) => {
+            assert!(
+                s.session_token.contains(";p="),
+                "expected HMAC provisional cursor in session_token: {}",
+                s.session_token
+            );
+            s.session_token
+        }
+        other => panic!("expected updated Session frame after provisional Event, got {other:?}"),
+    };
+    drop(r1);
+
+    // Connection 2: reconnect with `(last_at, prov_token)` -> MUST NOT duplicate `#final`!
+    let (rep2, sock2) = dial_raw(
+        &hub_sock,
+        "hub",
+        "transcript/worker",
+        &start_line_bytes(&TranscriptStreamStart {
+            from: last_at,
+            session_token: prov_token.clone(),
+            ..Default::default()
+        }),
+    );
+    assert_eq!(rep2["ok"], true, "{rep2}");
+    let mut r2 = BufReader::new(sock2);
+    assert!(matches!(
+        read_frame(&mut r2),
+        Some(TranscriptStreamFrame::Session(_))
+    ));
+
+    // Now Claude flushes the matching assistant reply line to disk -> must arrive
+    // as `op: "update"` confirming `prov_id` (zero duplicate `#final`!) followed by
+    // updated `session` carrying `;s=` (cleared pending)!
+    append_lines(
+        &tx_path,
+        &[claude_assistant_line(
+            "a1",
+            "p1",
+            &raw_reply,
+            "2026-08-01T12:00:02Z",
+        )],
+    );
+    let confirm_frame = loop {
+        match read_frame(&mut r2).expect("confirm update frame") {
+            TranscriptStreamFrame::Session(s) if s.session_token == prov_token => continue,
+            other => break other,
+        }
+    };
+    match confirm_frame {
+        TranscriptStreamFrame::Event(m) => {
+            assert_eq!(m["op"], "update", "expected confirm op=update, got {m:?}");
+            assert_eq!(m["id"], prov_id, "must confirm the provisional id: {m:?}");
+            assert_ne!(
+                m["say"].get("provisional").and_then(|v| v.as_bool()),
+                Some(true)
+            );
+            let j = serde_json::to_string(&m).unwrap();
+            assert!(!j.contains(&prov_secret), "confirmed secret leaked: {j}");
+        }
+        other => panic!("expected confirm Event, got {other:?}"),
+    }
+    let cleared_tok = match read_frame(&mut r2).expect("session frame clearing pending") {
+        TranscriptStreamFrame::Session(s) => {
+            assert!(
+                s.session_token.contains(";s="),
+                "expected confirmed `;s=` token, got {}",
+                s.session_token
+            );
+            s.session_token
+        }
+        other => panic!("expected Session frame after confirm, got {other:?}"),
+    };
+    assert_ne!(cleared_tok, prov_token);
+    drop(r2);
+
+    // Tampered HMAC tag (`...;p=...:0000000000000000`) with valid `file_gen`:
+    // ignores provisional suffix (fresh read from `from`, NO `session_changed`!).
+    let (prefix, _) = prov_token.rsplit_once(':').unwrap();
+    let tampered = format!("{prefix}:0000000000000000");
+    let (rep3, sock3) = dial_raw(
+        &hub_sock,
+        "hub",
+        "transcript/worker",
+        &start_line_bytes(&TranscriptStreamStart {
+            from: last_at,
+            session_token: tampered,
+            ..Default::default()
+        }),
+    );
+    assert_eq!(rep3["ok"], true, "{rep3}");
+    let mut r3 = BufReader::new(sock3);
+    assert!(
+        matches!(read_frame(&mut r3), Some(TranscriptStreamFrame::Session(_))),
+        "bad HMAC tag with valid file_gen must proceed with fresh read, not session_changed"
+    );
+    assert!(matches!(
+        read_frame(&mut r3),
+        Some(TranscriptStreamFrame::Event(_))
+    ));
+    drop(r3);
+
+    // Malformed / overflow `session_token` -> terminal `error` frame (`bad_request`).
+    let (rep4, sock4) = dial_raw(
+        &hub_sock,
+        "hub",
+        "transcript/worker",
+        &start_line_bytes(&TranscriptStreamStart {
+            from: last_at,
+            session_token:
+                "dev:ino:hash;p=999999999999999999999999999:1:0:deadbeef:0123456789abcdef".into(),
+            ..Default::default()
+        }),
+    );
+    assert_eq!(rep4["ok"], true, "{rep4}");
+    let frames4 = read_all_frames(&mut BufReader::new(sock4));
+    assert_eq!(frames4.len(), 1);
+    assert!(matches!(
+        &frames4[0],
+        TranscriptStreamFrame::Error(e) if e.code == "bad_request"
+    ));
+
+    hub_srv.stop();
+    hub_conn.close();
+    bus.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// 6. session_changed on stale token, mid-stream /clear, truncate/rewrite, symlink
+// ---------------------------------------------------------------------------
+
+#[test]
+fn session_changed_on_stale_token_clear_truncate_rewrite_and_midstream_symlink() {
+    crate::require_termd!();
+    let _termd_guard = agent_termd::testing::setup();
+    let dir = short_tempdir();
+    let (_cfg, store, termd, svc) = make_svc(dir.path(), "hub");
+    create_live_agent(&store, &termd, "worker", "claude");
+    let tx1 = dir.path().join("sess-1.jsonl");
+    append_lines(
+        &tx1,
+        &[claude_user_line(
+            "u1",
+            "first session",
+            "2026-08-01T12:00:00Z",
+        )],
+    );
+    register_transcript(&svc, "worker", "claude", &tx1);
+
+    let resolver = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc));
+
+    // A. Stale `session_token` on reconnect emits `session_changed` + EOF even
+    //    when `from` is past the current file's length.
+    {
+        let resolved = resolver.connect("leaf", "transcript/worker").unwrap();
+        let mut s = resolved.stream;
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(&start_line_bytes(&TranscriptStreamStart {
+            from: 999_999,
+            session_token: "1:2:deadbeef01234567".into(),
+            ..Default::default()
+        }))
+        .unwrap();
+        let frames = read_all_frames(&mut BufReader::new(s));
+        if let Some(cb) = resolved.on_close {
+            cb("eof", Duration::from_millis(1));
+        }
+        assert_eq!(frames.len(), 1);
+        match &frames[0] {
+            TranscriptStreamFrame::SessionChanged(sc) => {
+                assert_eq!(sc.from, -1);
+                assert!(sc.scrubbed);
+                assert!(!sc.session_token.is_empty());
+                assert_ne!(sc.session_token, "1:2:deadbeef01234567");
+            }
+            other => panic!("expected SessionChanged, got {other:?}"),
+        }
+    }
+
+    // B. Mid-stream `/clear` (new path appended to `<agent>.transcripts`, even
+    //    with `bus: None`!) wakes via OS watch and emits `session_changed` + EOF.
+    {
+        let resolved = resolver.connect("leaf", "transcript/worker").unwrap();
+        let mut s = resolved.stream;
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(&start_line_bytes(&TranscriptStreamStart::default()))
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let tok1 = match read_frame(&mut r).unwrap() {
+            TranscriptStreamFrame::Session(s) => s.session_token,
+            other => panic!("expected session, got {other:?}"),
+        };
+        assert!(matches!(
+            read_frame(&mut r),
+            Some(TranscriptStreamFrame::Event(_))
+        ));
+
+        let tx2 = dir.path().join("sess-2.jsonl");
+        append_lines(
+            &tx2,
+            &[claude_user_line(
+                "u2",
+                "fresh after clear",
+                "2026-08-01T12:01:00Z",
+            )],
+        );
+        register_transcript(&svc, "worker", "claude", &tx2);
+
+        let rest = read_all_frames(&mut r);
+        if let Some(cb) = resolved.on_close {
+            cb("eof", Duration::from_millis(1));
+        }
+        assert!(
+            matches!(
+                rest.last(),
+                Some(TranscriptStreamFrame::SessionChanged(sc)) if sc.session_token != tok1
+            ),
+            "expected SessionChanged after /clear, got {rest:?}"
+        );
+    }
+
+    // C. Mid-stream in-place truncation emits `session_changed` + EOF.
+    {
+        let tx2 = dir.path().join("sess-2.jsonl");
+        let resolved = resolver.connect("leaf", "transcript/worker").unwrap();
+        let mut s = resolved.stream;
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(&start_line_bytes(&TranscriptStreamStart::default()))
+            .unwrap();
+        let mut r = BufReader::new(s);
+        assert!(matches!(
+            read_frame(&mut r),
+            Some(TranscriptStreamFrame::Session(_))
+        ));
+        assert!(matches!(
+            read_frame(&mut r),
+            Some(TranscriptStreamFrame::Event(_))
+        ));
+
+        fs::write(&tx2, "").unwrap();
+        let rest = read_all_frames(&mut r);
+        if let Some(cb) = resolved.on_close {
+            cb("eof", Duration::from_millis(1));
+        }
+        assert!(
+            matches!(rest.last(), Some(TranscriptStreamFrame::SessionChanged(_))),
+            "expected SessionChanged on truncate, got {rest:?}"
+        );
+    }
+
+    // D. Mid-stream symlink replacement of the transcript path emits `refused` + EOF.
+    {
+        let tx3 = dir.path().join("sess-3.jsonl");
+        append_lines(
+            &tx3,
+            &[claude_user_line(
+                "u3",
+                "before symlink",
+                "2026-08-01T12:02:00Z",
+            )],
+        );
+        register_transcript(&svc, "worker", "claude", &tx3);
+
+        let resolved = resolver.connect("leaf", "transcript/worker").unwrap();
+        let mut s = resolved.stream;
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(&start_line_bytes(&TranscriptStreamStart::default()))
+            .unwrap();
+        let mut r = BufReader::new(s);
+        assert!(matches!(
+            read_frame(&mut r),
+            Some(TranscriptStreamFrame::Session(_))
+        ));
+        assert!(matches!(
+            read_frame(&mut r),
+            Some(TranscriptStreamFrame::Event(_))
+        ));
+
+        fs::remove_file(&tx3).unwrap();
+        symlink(&tx1, &tx3).unwrap();
+        let rest = read_all_frames(&mut r);
+        if let Some(cb) = resolved.on_close {
+            cb("eof", Duration::from_millis(1));
+        }
+        assert!(
+            matches!(
+                rest.last(),
+                Some(TranscriptStreamFrame::Error(e)) if e.code == "refused"
+            ),
+            "expected refused error on mid-stream symlink swap, got {rest:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Slow-reader lossless backpressure + deterministic teardown on close/stop
+// ---------------------------------------------------------------------------
+
+#[test]
+fn slow_reader_backpressure_is_lossless_and_close_joins_cleanly() {
+    crate::require_termd!();
+    let _termd_guard = agent_termd::testing::setup();
+    let dir = short_tempdir();
+    let (_cfg, store, termd, svc) = make_svc(dir.path(), "hub");
+    create_live_agent(&store, &termd, "worker", "claude");
+    let tx_path = dir.path().join("sess-bp.jsonl");
+    append_lines(
+        &tx_path,
+        &[claude_user_line("u0", "seed", "2026-08-01T12:00:00Z")],
+    );
+    register_transcript(&svc, "worker", "claude", &tx_path);
+
+    let resolver = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc));
+    let resolved = resolver.connect("leaf", "transcript/worker").unwrap();
+    let mut s = resolved.stream;
+    s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    s.write_all(&start_line_bytes(&TranscriptStreamStart::default()))
+        .unwrap();
+    let mut r = BufReader::new(s);
+    assert!(matches!(
+        read_frame(&mut r),
+        Some(TranscriptStreamFrame::Session(_))
+    ));
+    assert!(matches!(
+        read_frame(&mut r),
+        Some(TranscriptStreamFrame::Event(_))
+    ));
+
+    // Pause client reads while appending >350 KiB of events (>2x OUT_HIGH_WATER).
+    let count = 200usize;
+    let pad = "P".repeat(1800);
+    let mut batch = Vec::with_capacity(count);
+    for i in 1..=count {
+        batch.push(claude_assistant_line(
+            &format!("a{i}"),
+            &format!("a{}", i - 1),
+            &format!("msg-{i:04}-{pad}"),
+            "2026-08-01T12:00:01Z",
+        ));
+    }
+    append_lines(&tx_path, &batch);
+
+    // Resume reading -> EVERY single event must arrive in strict order, zero drops!
+    let mut seen = 0usize;
+    while seen < count {
+        let frame = read_frame(&mut r).expect("stream ended early under backpressure");
+        if let TranscriptStreamFrame::Event(m) = frame
+            && m["kind"] == "say"
+        {
+            seen += 1;
+            let text = m["say"]["text"].as_str().unwrap();
+            let want_prefix = format!("msg-{seen:04}-");
+            assert!(
+                text.starts_with(&want_prefix),
+                "out-of-order or dropped event at {seen}: got {:.30}",
+                text
+            );
+        }
+    }
+    assert_eq!(seen, count);
+
+    // Client disconnect + `on_close` must stop and join the tailer thread immediately.
+    drop(r);
+    let (done_tx, done_rx) = mpsc::sync_channel(1);
+    let on_close = resolved.on_close.unwrap();
+    std::thread::spawn(move || {
+        on_close("peer_closed", Duration::from_millis(1));
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(TEST_TIMEOUT)
+        .expect("tailer thread did not stop and join promptly on close");
+}
+
+// ---------------------------------------------------------------------------
+// 8. Remote CLI `agent transcript NAME@HOST` (paged + `--follow`) over real bus
+// ---------------------------------------------------------------------------
+
+#[test]
+fn remote_cli_transcript_paged_and_follow_over_bus_and_local_keeps_full_shape() {
+    crate::require_termd!();
+    let _termd_guard = agent_termd::testing::setup();
+    let hub_data = short_tempdir();
+    let leaf_data = short_tempdir();
+    let (hub_cfg, hub_store, hub_termd, hub_svc) = make_svc(hub_data.path(), "hub");
+    let leaf_cfg = agent_base::config::Config {
+        termd_namespace: "agents".into(),
+        database_path: leaf_data
+            .path()
+            .join("rmuxai.db")
+            .to_string_lossy()
+            .into_owned(),
+        log_dir: leaf_data.path().join("logs").to_string_lossy().into_owned(),
+        state_dir: leaf_data
+            .path()
+            .join("state")
+            .to_string_lossy()
+            .into_owned(),
+        session_prefix: "agent-".into(),
+        host: "leaf".into(),
+        ..Default::default()
+    };
+    leaf_cfg.ensure_dirs().unwrap();
+
+    let hub_bus_dir = PathBuf::from(hub_cfg.bus_dir());
+    let leaf_bus_dir = PathBuf::from(leaf_cfg.bus_dir());
+    let Some((hub_d, leaf_d)) = start_bus_pair_in(&hub_bus_dir, &leaf_bus_dir) else {
+        return;
+    };
+    create_live_agent(&hub_store, &hub_termd, "worker", "claude");
+
+    let tx_path = hub_data.path().join("sess-cli.jsonl");
+    let cli_secret = make_fake_gh_token("CliRemote0123456789abcde");
+    let big_tool_out = "Z".repeat(MAX_RPC_TOOL_BYTES + 2048);
+    append_lines(
+        &tx_path,
+        &[
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u1",
+                "sessionId": "sess-cli",
+                "cwd": "/home/user/hub-only-cwd",
+                "timestamp": "2026-08-01T12:00:00Z",
+                "message": {"role": "user", "content": format!("secret {cli_secret}")},
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "a1",
+                "parentUuid": "u1",
+                "sessionId": "sess-cli",
+                "timestamp": "2026-08-01T12:00:01Z",
+                "message": {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "echo ok"}},
+                ]},
+            }),
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u2",
+                "parentUuid": "a1",
+                "sessionId": "sess-cli",
+                "timestamp": "2026-08-01T12:00:02Z",
+                "toolUseResult": {"structured_marker": "LOCAL_FULL_ONLY"},
+                "message": {"role": "user", "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "t1",
+                    "content": big_tool_out,
+                }]},
+            }),
+        ],
+    );
+    register_transcript(&hub_svc, "worker", "claude", &tx_path);
+
+    // Wait for leaf <-> hub TLS link before declaring RPC + streams.
+    agent_base::await_::until("leaf linked to hub", || {
+        let n = hub_d.linked_peers();
+        (format!("{n} peers"), n == 1)
+    });
+
+    // Start hub RPC server (OP_TRANSCRIPT) + StreamServer + alive tokens.
+    let hub_conn = connect_local(&hub_bus_dir, "hub").unwrap();
+    let leaf_conn = connect_local(&leaf_bus_dir, "leaf").unwrap();
+    let mut tx_serves_sub = leaf_conn
+        .follow_alive(&subject_serves("hub", OP_TRANSCRIPT))
+        .unwrap();
+    let _hub_alive = hub_conn.declare_alive(&subject_alive("hub")).unwrap();
+    let (hub_rpc_ctx, _) = make_ctx(hub_cfg.clone(), Some(Arc::clone(&hub_store)));
+    let handler =
+        Arc::new(bus_handler_with(&hub_rpc_ctx, Arc::clone(&hub_svc)).expect("bus handler"));
+    let rpc = serve_rpc(&hub_conn, "hub", handler, &[OP_TRANSCRIPT]).unwrap();
+    let _hub_tx_serves = hub_conn
+        .declare_alive(&subject_serves("hub", OP_TRANSCRIPT))
+        .unwrap();
+    hub_conn.flush().unwrap();
+    // Wait event-driven for hub's OP_TRANSCRIPT route to propagate to leaf.
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        assert!(!rem.is_zero(), "serves/transcript did not cross link");
+        let msg = tx_serves_sub.next_msg(rem).expect("serves/transcript up");
+        if !msg.is_delete() {
+            break;
+        }
+    }
+    drop(tx_serves_sub);
+    leaf_conn.close();
+
+    let hub_resolver = Arc::new(
+        BusServiceResolver::new("hub".into(), false, Arc::clone(&hub_svc))
+            .with_bus(hub_conn.clone()),
+    );
+    let hub_sock = stream_socket_path(&hub_bus_dir);
+    let mut hub_srv = StreamServer::start_with_lock(
+        &hub_sock,
+        None,
+        StreamServerConfig {
+            own_host: "hub".into(),
+            bus_dir: hub_bus_dir.clone(),
+            connect: make_connector(hub_bus_dir.clone(), "hub".into()),
+            serve_target: true,
+            resolver: Some(hub_resolver),
+            open_timeout: DEFAULT_STREAM_OPEN_TIMEOUT,
+        },
+    )
+    .unwrap();
+
+    let leaf_sock = stream_socket_path(&leaf_bus_dir);
+    let mut leaf_srv = StreamServer::start_with_lock(
+        &leaf_sock,
+        None,
+        StreamServerConfig {
+            own_host: "leaf".into(),
+            bus_dir: leaf_bus_dir.clone(),
+            connect: make_connector(leaf_bus_dir.clone(), "leaf".into()),
+            serve_target: false,
+            resolver: None,
+            open_timeout: DEFAULT_STREAM_OPEN_TIMEOUT,
+        },
+    )
+    .unwrap();
+
+    // Wait event-driven on leaf's watch_links for hub to be online and serving streams.
+    let mut w_sock = UnixStream::connect(&leaf_sock).unwrap();
+    w_sock.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    w_sock.write_all(b"{\"op\":\"watch_links\"}\n").unwrap();
+    let mut watch_r = BufReader::new(w_sock);
+    wait_watch_event(
+        &mut watch_r,
+        |v| v["ev"] == "link" && v["host"] == "hub" && v["up"] == true,
+        "hub link up for CLI test",
+    );
+
+    let (leaf_ctx, _) = make_ctx(leaf_cfg.clone(), None);
+
+    // 1) Remote `--requests` is refused clearly.
+    let mut out = Vec::new();
+    let err = run_transcript(
+        &leaf_ctx,
+        &TranscriptArgs {
+            follow: false,
+            from: -1,
+            requests: true,
+            talk: false,
+            results: "whole".into(),
+            scrub: false,
+            until: -1,
+            args: vec!["worker@hub".into()],
+        },
+        &mut out,
+        None,
+        Intervals::default(),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("request blobs"),
+        "expected requests refusal: {err:#}"
+    );
+
+    // 2) Remote paged read `agent transcript worker@hub`: bounded + scrubbed + no host path.
+    out.clear();
+    run_transcript(
+        &leaf_ctx,
+        &TranscriptArgs {
+            follow: false,
+            from: -1,
+            requests: false,
+            talk: false,
+            results: "whole".into(),
+            scrub: false,
+            until: -1,
+            args: vec!["worker@hub".into()],
+        },
+        &mut out,
+        None,
+        Intervals::default(),
+    )
+    .unwrap();
+    let paged_str = String::from_utf8(out.clone()).unwrap();
+    let paged_lines: Vec<serde_json::Value> = paged_str
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(paged_lines[0]["type"], "session");
+    assert_eq!(paged_lines[0]["scrubbed"], true);
+    assert!(paged_lines[0].get("path").is_none());
+    assert!(paged_lines[0].get("cwd").is_none());
+    assert!(
+        !paged_str.contains(&cli_secret),
+        "remote paged read leaked secret"
+    );
+    assert!(
+        !paged_str.contains("LOCAL_FULL_ONLY"),
+        "remote must drop structured copy"
+    );
+    assert!(
+        !paged_str.contains("/home/user/hub-only-cwd"),
+        "remote must omit full host cwd path"
+    );
+    assert!(
+        paged_str.contains("... [truncated "),
+        "remote must cap tool output"
+    );
+
+    // 3) Local read `agent transcript worker` on `hub` STILL keeps its full shape!
+    let (hub_ctx, _) = make_ctx(hub_cfg, Some(Arc::clone(&hub_store)));
+    let mut local_out = Vec::new();
+    run_transcript(
+        &hub_ctx,
+        &TranscriptArgs {
+            follow: false,
+            from: -1,
+            requests: false,
+            talk: false,
+            results: "whole".into(),
+            scrub: false,
+            until: -1,
+            args: vec!["worker".into()],
+        },
+        &mut local_out,
+        None,
+        Intervals::default(),
+    )
+    .unwrap();
+    let local_str = String::from_utf8(local_out).unwrap();
+    assert!(
+        local_str.contains("LOCAL_FULL_ONLY"),
+        "local read must keep structured copy"
+    );
+    assert!(
+        local_str.contains("/home/user/hub-only-cwd"),
+        "local read must keep cwd"
+    );
+    assert!(
+        local_str.contains(&big_tool_out),
+        "local read must keep uncapped tool output"
+    );
+
+    // 4) Remote `agent transcript worker@hub --follow` receives live appended event
+    //    and exits `Ok(())` cleanly on agent `ended`!
+    let (seen_tx, seen_rx) = mpsc::sync_channel::<()>(1);
+    struct NotifyWriter {
+        buf: Vec<u8>,
+        notified: bool,
+        tx: mpsc::SyncSender<()>,
+    }
+    impl Write for NotifyWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.buf.extend_from_slice(data);
+            if !self.notified && self.buf.windows(10).any(|w| w == b"\"type\":\"ev") {
+                self.notified = true;
+                let _ = self.tx.try_send(());
+            }
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let follow_cfg = leaf_cfg;
+    let follow_thread = std::thread::spawn(move || {
+        let (fctx, _) = make_ctx(follow_cfg, None);
+        let mut w = NotifyWriter {
+            buf: Vec::new(),
+            notified: false,
+            tx: seen_tx,
+        };
+        let res = run_transcript(
+            &fctx,
+            &TranscriptArgs {
+                follow: true,
+                from: -1,
+                requests: false,
+                talk: false,
+                results: "whole".into(),
+                scrub: false,
+                until: -1,
+                args: vec!["worker@hub".into()],
+            },
+            &mut w,
+            None,
+            Intervals::default(),
+        );
+        (res, String::from_utf8(w.buf).unwrap())
+    });
+
+    // Wait for initial history event to arrive on the follower before appending live!
+    seen_rx
+        .recv_timeout(TEST_TIMEOUT)
+        .expect("remote --follow never received initial event");
+    let live_secret = make_fake_gh_token("CliFollow0123456789abcde");
+    append_lines(
+        &tx_path,
+        &[claude_assistant_line(
+            "a-live",
+            "u2",
+            &format!("follow-live {live_secret}"),
+            "2026-08-01T12:00:05Z",
+        )],
+    );
+    set_state(&hub_store, "worker", STATE_KEY_STATUS, "ended");
+    publish_status(
+        &hub_conn,
+        &StatusEvent {
+            host: "hub".into(),
+            agent: "worker".into(),
+            status: "ended".into(),
+            at: agent_bus::time_now(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    hub_conn.flush().unwrap();
+
+    let (follow_res, follow_out) = follow_thread.join().unwrap();
+    follow_res.expect("remote --follow must exit cleanly on End");
+    assert!(
+        follow_out.contains("follow-live"),
+        "missing live event: {follow_out}"
+    );
+    assert!(
+        !follow_out.contains(&live_secret),
+        "remote --follow leaked secret"
+    );
+    assert!(
+        !follow_out.contains("LOCAL_FULL_ONLY"),
+        "remote --follow must drop structured copy"
+    );
+
+    drop(watch_r);
+    leaf_srv.stop();
+    hub_srv.stop();
+    rpc.stop();
+    hub_conn.close();
+    leaf_d.shutdown();
+    hub_d.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// 9. Remote CLI `--follow` auto-reconnect via watch_links + MAX_IMMEDIATE_REDIALS
+// ---------------------------------------------------------------------------
+
+#[test]
+fn remote_cli_follow_reconnects_with_cursor_and_enforces_immediate_bound() {
+    // --- Case A: bare EOF + link down -> waits on watch_links -> redials with (last_at, session_token) ---
+    {
+        let dir = short_tempdir();
+        let sock_path = dir.path().join("stream.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let (link_up_tx, link_up_rx) = mpsc::sync_channel::<()>(1);
+        let (drop_done_tx, drop_done_rx) = mpsc::sync_channel::<()>(1);
+        let dial_starts = Arc::new(Mutex::new(Vec::<TranscriptStreamStart>::new()));
+        let dial_starts_srv = Arc::clone(&dial_starts);
+
+        let srv_handle = std::thread::spawn(move || {
+            let mut watch_stream: Option<UnixStream> = None;
+            let mut dial_count = 0usize;
+            while dial_count < 2 {
+                let (mut conn, _) = listener.accept().unwrap();
+                conn.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+                let mut hdr = Vec::new();
+                let mut b = [0u8; 1];
+                loop {
+                    conn.read_exact(&mut b).unwrap();
+                    if b[0] == b'\n' {
+                        break;
+                    }
+                    hdr.push(b[0]);
+                }
+                let req: serde_json::Value = serde_json::from_slice(&hdr).unwrap();
+                if req["op"] == "watch_links" {
+                    conn.write_all(
+                        b"{\"ev\":\"bus\",\"up\":true}\n{\"ev\":\"link\",\"host\":\"hub\",\"up\":true,\"ver\":1}\n",
+                    )
+                    .unwrap();
+                    watch_stream = Some(conn);
+                    continue;
+                }
+                assert_eq!(req["op"], "dial");
+                assert_eq!(req["service"], "transcript/worker");
+                // Read pipelined TranscriptStreamStart line.
+                let mut start_line = Vec::new();
+                loop {
+                    conn.read_exact(&mut b).unwrap();
+                    if b[0] == b'\n' {
+                        break;
+                    }
+                    start_line.push(b[0]);
+                }
+                let start: TranscriptStreamStart = serde_json::from_slice(&start_line).unwrap();
+                dial_starts_srv.lock().unwrap().push(start);
+                conn.write_all(b"{\"ok\":true}\n").unwrap();
+                dial_count += 1;
+
+                if dial_count == 1 {
+                    // Send session + 2 events (1 non-provisional at=120 + 1 provisional at=200),
+                    // then emit link down on watch_links and drop with bare EOF!
+                    conn.write_all(
+                        concat!(
+                            "{\"type\":\"session\",\"session_id\":\"s1\",\"harness\":\"claude\",\"session_token\":\"tok-v1\",\"scrubbed\":true}\n",
+                            "{\"type\":\"event\",\"seq\":1,\"at\":120,\"kind\":\"prompt\",\"text\":\"hello\"}\n",
+                            "{\"type\":\"event\",\"seq\":2,\"at\":200,\"kind\":\"say\",\"id\":\"p1#final\",\"say\":{\"text\":\"draft\",\"provisional\":true}}\n",
+                            "{\"type\":\"session\",\"session_id\":\"s1\",\"harness\":\"claude\",\"session_token\":\"tok-v2-prov\",\"scrubbed\":true}\n",
+                        )
+                        .as_bytes(),
+                    )
+                    .unwrap();
+                    if let Some(ref mut ws) = watch_stream {
+                        ws.write_all(
+                            b"{\"ev\":\"link\",\"host\":\"hub\",\"up\":false,\"reason\":\"host_offline\",\"ver\":2}\n",
+                        )
+                        .unwrap();
+                    }
+                    drop(conn);
+                    let _ = drop_done_tx.send(());
+                    // Wait for test main thread to release `link up`, verifying client parked!
+                    link_up_rx.recv_timeout(TEST_TIMEOUT).unwrap();
+                    if let Some(ref mut ws) = watch_stream {
+                        ws.write_all(b"{\"ev\":\"link\",\"host\":\"hub\",\"up\":true,\"ver\":3}\n")
+                            .unwrap();
+                    }
+                } else {
+                    // Second dial: send post-reconnect event and clean `end` frame!
+                    conn.write_all(
+                        concat!(
+                            "{\"type\":\"session\",\"session_id\":\"s1\",\"harness\":\"claude\",\"session_token\":\"tok-v2-prov\",\"scrubbed\":true}\n",
+                            "{\"type\":\"event\",\"seq\":2,\"at\":200,\"op\":\"update\",\"kind\":\"say\",\"id\":\"p1#final\",\"text\":\"draft\"}\n",
+                            "{\"type\":\"end\",\"reason\":\"ended\"}\n",
+                        )
+                        .as_bytes(),
+                    )
+                    .unwrap();
+                    drop(conn);
+                }
+            }
+        });
+
+        let (ctx, err_buf) = make_ctx(agent_base::config::Config::default(), None);
+        let bctx = Context::background();
+        let target = AgentRef::new("worker", "hub");
+        let opts = StreamOptions {
+            from: -1,
+            until: -1,
+            follow: true,
+            requests: false,
+            reader_gone: None,
+            intervals: Intervals::default(),
+            shape: Shape {
+                talk: false,
+                results: Results::Whole,
+                scrub: true,
+                rpc_bounded: true,
+            },
+        };
+
+        let bus_dir = dir.path().to_path_buf();
+        let sock_cl = sock_path.clone();
+        let cli_handle = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let res = run_remote_transcript_follow_on_sock(
+                &ctx, &bctx, &target, &opts, &bus_dir, &sock_cl, &mut out, None,
+            );
+            (res, String::from_utf8(out).unwrap())
+        });
+
+        drop_done_rx.recv_timeout(TEST_TIMEOUT).unwrap();
+        // Wait until the stderr reconnect notice is written (proving client entered watch_links wait).
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            let s = String::from_utf8_lossy(&err_buf.lock().unwrap()).into_owned();
+            if s.contains("waiting for hub link up") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "never entered link wait: {s:?}");
+            std::thread::yield_now();
+        }
+        // Still only 1 dial while link is down!
+        assert_eq!(dial_starts.lock().unwrap().len(), 1);
+
+        // Bring link back up -> client immediately redials with `(last_at=120, session_token="tok-v2-prov")`!
+        link_up_tx.send(()).unwrap();
+        let (res, out_str) = cli_handle.join().unwrap();
+        srv_handle.join().unwrap();
+        res.expect("follow must complete cleanly after reconnect + end");
+
+        let starts = dial_starts.lock().unwrap();
+        assert_eq!(starts.len(), 2);
+        assert_eq!(starts[0].from, -1);
+        assert_eq!(starts[0].session_token, "");
+        assert_eq!(
+            starts[1].from, 120,
+            "must resume from last NON-provisional event at=120, not provisional at=200"
+        );
+        assert_eq!(starts[1].session_token, "tok-v2-prov");
+
+        let out_lines: Vec<serde_json::Value> = out_str
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let events: Vec<&serde_json::Value> =
+            out_lines.iter().filter(|v| v["type"] == "event").collect();
+        assert_eq!(
+            events.len(),
+            3,
+            "expected 3 events across reconnect: {events:?}"
+        );
+        assert_eq!(events[2]["op"], "update");
+    }
+
+    // --- Case B: immediate failure bound while link stays up (`MAX_IMMEDIATE_REDIALS`) ---
+    {
+        let dir = short_tempdir();
+        let sock_path = dir.path().join("stream.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let dials = Arc::new(AtomicUsize::new(0));
+        let dials_srv = Arc::clone(&dials);
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+
+        let srv_handle = std::thread::spawn(move || {
+            let mut _watch_keep = None;
+            let expected_dials = 1 + MAX_IMMEDIATE_REDIALS as usize;
+            while dials_srv.load(Ordering::SeqCst) < expected_dials {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut hdr = Vec::new();
+                let mut b = [0u8; 1];
+                loop {
+                    conn.read_exact(&mut b).unwrap();
+                    if b[0] == b'\n' {
+                        break;
+                    }
+                    hdr.push(b[0]);
+                }
+                let req: serde_json::Value = serde_json::from_slice(&hdr).unwrap();
+                if req["op"] == "watch_links" {
+                    conn.write_all(
+                        b"{\"ev\":\"bus\",\"up\":true}\n{\"ev\":\"link\",\"host\":\"hub\",\"up\":true,\"ver\":1}\n",
+                    )
+                    .unwrap();
+                    _watch_keep = Some(conn);
+                    continue;
+                }
+                // Drain pipelined start line, reply ok, then immediately close (bare EOF, 0 events).
+                loop {
+                    conn.read_exact(&mut b).unwrap();
+                    if b[0] == b'\n' {
+                        break;
+                    }
+                }
+                conn.write_all(b"{\"ok\":true}\n").unwrap();
+                dials_srv.fetch_add(1, Ordering::SeqCst);
+                drop(conn);
+            }
+            // Keep `watch_links` open until the client has observed the bound
+            // failure so closing `_watch_keep` never looks like a bus restart!
+            let _ = done_rx.recv_timeout(TEST_TIMEOUT);
+        });
+
+        let (ctx, err_buf) = make_ctx(agent_base::config::Config::default(), None);
+        let bctx = Context::background();
+        let target = AgentRef::new("worker", "hub");
+        let opts = StreamOptions {
+            from: -1,
+            until: -1,
+            follow: true,
+            requests: false,
+            reader_gone: None,
+            intervals: Intervals::default(),
+            shape: Shape {
+                talk: false,
+                results: Results::Whole,
+                scrub: true,
+                rpc_bounded: true,
+            },
+        };
+
+        let mut out = Vec::new();
+        let err = run_remote_transcript_follow_on_sock(
+            &ctx,
+            &bctx,
+            &target,
+            &opts,
+            dir.path(),
+            &sock_path,
+            &mut out,
+            None,
+        )
+        .unwrap_err();
+        let _ = done_tx.send(());
+        srv_handle.join().unwrap();
+
+        assert!(
+            format!("{err:#}").contains("immediate reconnect limit"),
+            "expected immediate reconnect limit error: {err:#}"
+        );
+        assert_eq!(
+            dials.load(Ordering::SeqCst),
+            1 + MAX_IMMEDIATE_REDIALS as usize,
+            "must stop after initial dial + MAX_IMMEDIATE_REDIALS"
+        );
+        let stderr_text = String::from_utf8(err_buf.lock().unwrap().clone()).unwrap();
+        let reconnect_lines = stderr_text
+            .lines()
+            .filter(|l| l.contains("reconnected"))
+            .count();
+        assert_eq!(
+            reconnect_lines, MAX_IMMEDIATE_REDIALS as usize,
+            "expected one stderr line per immediate reconnect: {stderr_text:?}"
+        );
+    }
+
+    // --- Case C: Ctrl-C (`bctx` cancel) while waiting on `watch_links` exits Ok(()) immediately ---
+    {
+        let dir = short_tempdir();
+        let sock_path = dir.path().join("stream.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+        let srv_handle = std::thread::spawn(move || {
+            let mut _watch_keep = None;
+            loop {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut hdr = Vec::new();
+                let mut b = [0u8; 1];
+                loop {
+                    conn.read_exact(&mut b).unwrap();
+                    if b[0] == b'\n' {
+                        break;
+                    }
+                    hdr.push(b[0]);
+                }
+                let req: serde_json::Value = serde_json::from_slice(&hdr).unwrap();
+                if req["op"] == "watch_links" {
+                    conn.write_all(
+                        b"{\"ev\":\"bus\",\"up\":true}\n{\"ev\":\"link\",\"host\":\"hub\",\"up\":true,\"ver\":1}\n",
+                    )
+                    .unwrap();
+                    _watch_keep = Some(conn);
+                    continue;
+                }
+                loop {
+                    conn.read_exact(&mut b).unwrap();
+                    if b[0] == b'\n' {
+                        break;
+                    }
+                }
+                conn.write_all(b"{\"ok\":true}\n").unwrap();
+                if let Some(ref mut ws) = _watch_keep {
+                    ws.write_all(
+                        b"{\"ev\":\"link\",\"host\":\"hub\",\"up\":false,\"reason\":\"host_offline\",\"ver\":2}\n",
+                    )
+                    .unwrap();
+                }
+                drop(conn);
+                break;
+            }
+            let _ = done_rx.recv_timeout(TEST_TIMEOUT);
+        });
+
+        let (ctx, err_buf) = make_ctx(agent_base::config::Config::default(), None);
+        let (bctx, cancel) = Context::with_cancel(&Context::background());
+        let target = AgentRef::new("worker", "hub");
+        let opts = StreamOptions {
+            from: -1,
+            until: -1,
+            follow: true,
+            requests: false,
+            reader_gone: None,
+            intervals: Intervals::default(),
+            shape: Shape {
+                talk: false,
+                results: Results::Whole,
+                scrub: true,
+                rpc_bounded: true,
+            },
+        };
+        let bus_dir = dir.path().to_path_buf();
+        let sock_cl = sock_path.clone();
+        let cli_handle = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            run_remote_transcript_follow_on_sock(
+                &ctx, &bctx, &target, &opts, &bus_dir, &sock_cl, &mut out, None,
+            )
+        });
+
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            let s = String::from_utf8_lossy(&err_buf.lock().unwrap()).into_owned();
+            if s.contains("waiting for hub link up") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "never entered wait: {s:?}");
+            std::thread::yield_now();
+        }
+        cancel.cancel();
+        let res = cli_handle.join().unwrap();
+        let _ = done_tx.send(());
+        srv_handle.join().unwrap();
+        res.expect("Ctrl-C during watch_links wait must exit Ok(()) cleanly");
+    }
+}

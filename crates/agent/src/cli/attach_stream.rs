@@ -83,14 +83,14 @@ struct DialReply {
 }
 
 #[derive(Debug)]
-enum DialFailure {
+pub(crate) enum DialFailure {
     LocalSocketUnavailable(io::Error),
     Rejected(StreamDialError),
     Interrupted,
     Io(anyhow::Error),
 }
 
-fn sanitize_one_line(s: &str) -> String {
+pub(crate) fn sanitize_one_line(s: &str) -> String {
     let cleaned = agent_base::util::sanitize_terminal(s);
     cleaned
         .chars()
@@ -107,7 +107,7 @@ fn sanitize_one_line(s: &str) -> String {
         .join(" ")
 }
 
-fn is_link_wait_code(code: StreamErrorCode) -> bool {
+pub(crate) fn is_link_wait_code(code: StreamErrorCode) -> bool {
     matches!(
         code,
         StreamErrorCode::HostOffline | StreamErrorCode::NotReady | StreamErrorCode::BusDown
@@ -584,7 +584,10 @@ fn owned_exit_error(
         .into()
 }
 
-fn connect_stream_sock_verified(sock_path: &Path) -> Result<UnixStream, DialFailure> {
+fn connect_stream_sock_verified_with_stop(
+    sock_path: &Path,
+    stop_flag: &AtomicBool,
+) -> Result<UnixStream, DialFailure> {
     if let Some(dir) = sock_path.parent().filter(|p| !p.as_os_str().is_empty())
         && let Err(e) = agent_termd::check_socket_dir(dir)
     {
@@ -605,7 +608,7 @@ fn connect_stream_sock_verified(sock_path: &Path) -> Result<UnixStream, DialFail
         match UnixStream::connect(sock_path) {
             Ok(s) => break s,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                if STOP_FLAG.load(Ordering::SeqCst) {
+                if stop_flag.load(Ordering::SeqCst) {
                     return Err(DialFailure::Interrupted);
                 }
                 continue;
@@ -658,7 +661,11 @@ fn set_nosigpipe(sock: &UnixStream) -> io::Result<()> {
     Ok(())
 }
 
-fn write_all_nosigpipe(sock: &UnixStream, buf: &[u8]) -> io::Result<()> {
+fn write_all_nosigpipe_with_stop(
+    sock: &UnixStream,
+    buf: &[u8],
+    stop_flag: &AtomicBool,
+) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     let flags = libc::MSG_NOSIGNAL;
     #[cfg(not(target_os = "linux"))]
@@ -685,7 +692,7 @@ fn write_all_nosigpipe(sock: &UnixStream, buf: &[u8]) -> io::Result<()> {
         } else {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
-                if STOP_FLAG.load(Ordering::SeqCst) {
+                if stop_flag.load(Ordering::SeqCst) {
                     return Err(err);
                 }
                 continue;
@@ -699,8 +706,11 @@ fn write_all_nosigpipe(sock: &UnixStream, buf: &[u8]) -> io::Result<()> {
 /// Reads one `\n`-terminated JSON line directly from `sock` byte-by-byte
 /// (capped at [`MAX_STREAM_LINE`]) without any `BufReader` buffering so zero
 /// bytes after `\n` are ever consumed from the kernel socket buffer before
-/// handing `sock` to `g3d --fd N`.
-fn read_reply_line_exact(sock: &mut UnixStream) -> io::Result<Vec<u8>> {
+/// handing `sock` to `g3d --fd N` or a stream consumer.
+fn read_reply_line_exact_with_stop(
+    sock: &mut UnixStream,
+    stop_flag: &AtomicBool,
+) -> io::Result<Vec<u8>> {
     let mut line = Vec::with_capacity(128);
     let mut b = [0u8; 1];
     loop {
@@ -727,7 +737,7 @@ fn read_reply_line_exact(sock: &mut UnixStream) -> io::Result<Vec<u8>> {
                 line.push(b[0]);
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {
-                if STOP_FLAG.load(Ordering::SeqCst) {
+                if stop_flag.load(Ordering::SeqCst) {
                     return Err(e);
                 }
                 continue;
@@ -737,8 +747,18 @@ fn read_reply_line_exact(sock: &mut UnixStream) -> io::Result<Vec<u8>> {
     }
 }
 
-fn classify_dial_io_error(err: io::Error, action: &str, is_redial: bool) -> DialFailure {
-    if err.kind() == io::ErrorKind::Interrupted && STOP_FLAG.load(Ordering::SeqCst) {
+#[cfg(test)]
+fn read_reply_line_exact(sock: &mut UnixStream) -> io::Result<Vec<u8>> {
+    read_reply_line_exact_with_stop(sock, &STOP_FLAG)
+}
+
+fn classify_dial_io_error_with_stop(
+    err: io::Error,
+    action: &str,
+    is_redial: bool,
+    stop_flag: &AtomicBool,
+) -> DialFailure {
+    if err.kind() == io::ErrorKind::Interrupted && stop_flag.load(Ordering::SeqCst) {
         return DialFailure::Interrupted;
     }
     if is_redial
@@ -761,18 +781,36 @@ fn dial_stream_sock(
     service: &str,
     is_redial: bool,
 ) -> Result<UnixStream, DialFailure> {
-    let mut sock = connect_stream_sock_verified(sock_path)?;
+    dial_stream_sock_with_pipeline(sock_path, host, service, &[], is_redial, &STOP_FLAG)
+}
+
+/// Dials `(host, service)` over `<bus_dir>/stream.sock`, optionally pipelining
+/// `initial_bytes` immediately after the dial JSON line in the same write so
+/// callers (such as `transcript/<agent>` sending `TranscriptStreamStart`) save
+/// a round trip while reading only the exact `DialReply` line from the socket.
+pub(crate) fn dial_stream_sock_with_pipeline(
+    sock_path: &Path,
+    host: &str,
+    service: &str,
+    initial_bytes: &[u8],
+    is_redial: bool,
+    stop_flag: &AtomicBool,
+) -> Result<UnixStream, DialFailure> {
+    let mut sock = connect_stream_sock_verified_with_stop(sock_path, stop_flag)?;
     sock.set_nonblocking(false)
         .map_err(|e| DialFailure::Io(e.into()))?;
 
     let mut req = serde_json::to_vec(&StreamSockClientReq::Dial { host, service })
         .map_err(|e| DialFailure::Io(e.into()))?;
     req.push(b'\n');
-    write_all_nosigpipe(&sock, &req)
-        .map_err(|e| classify_dial_io_error(e, "sending stream dial request", is_redial))?;
+    req.extend_from_slice(initial_bytes);
+    write_all_nosigpipe_with_stop(&sock, &req, stop_flag).map_err(|e| {
+        classify_dial_io_error_with_stop(e, "sending stream dial request", is_redial, stop_flag)
+    })?;
 
-    let line = read_reply_line_exact(&mut sock)
-        .map_err(|e| classify_dial_io_error(e, "reading stream dial reply", is_redial))?;
+    let line = read_reply_line_exact_with_stop(&mut sock, stop_flag).map_err(|e| {
+        classify_dial_io_error_with_stop(e, "reading stream dial reply", is_redial, stop_flag)
+    })?;
     let reply: DialReply = serde_json::from_slice(&line)
         .map_err(|e| DialFailure::Io(anyhow::anyhow!("parsing stream dial reply: {e}")))?;
     if reply.ok {
@@ -804,12 +842,12 @@ fn ensure_fd_at_least_3(stream: UnixStream) -> io::Result<UnixStream> {
 // Persistent non-blocking `watch_links` client + `BusDirWatcher` reconnect
 // ---------------------------------------------------------------------------
 
-enum LinkWaitOutcome {
+pub(crate) enum LinkWaitOutcome {
     Up,
     Interrupted(i32),
 }
 
-struct WatchLinksClient {
+pub(crate) struct WatchLinksClient {
     sock: Option<UnixStream>,
     buf: Vec<u8>,
     target_host: String,
@@ -834,7 +872,15 @@ struct WatchLinksClient {
 
 impl WatchLinksClient {
     fn connect(sock_path: &Path, target_host: &str) -> Result<Self, DialFailure> {
-        let sock = open_watch_links_sock(sock_path)?;
+        Self::connect_with_stop(sock_path, target_host, &STOP_FLAG)
+    }
+
+    pub(crate) fn connect_with_stop(
+        sock_path: &Path,
+        target_host: &str,
+        stop_flag: &AtomicBool,
+    ) -> Result<Self, DialFailure> {
+        let sock = open_watch_links_sock_with_stop(sock_path, stop_flag)?;
         Ok(Self {
             sock: Some(sock),
             buf: Vec::with_capacity(512),
@@ -851,23 +897,23 @@ impl WatchLinksClient {
         })
     }
 
-    fn sock_fd(&self) -> RawFd {
+    pub(crate) fn sock_fd(&self) -> RawFd {
         self.sock.as_ref().map_or(-1, AsRawFd::as_raw_fd)
     }
 
-    fn transition_seq(&self) -> u64 {
+    pub(crate) fn transition_seq(&self) -> u64 {
         self.transition_seq
     }
 
-    fn note_attached(&mut self) {
+    pub(crate) fn note_attached(&mut self) {
         self.saw_down_since_attach = false;
     }
 
-    fn can_immediate_redial(&self) -> bool {
+    pub(crate) fn can_immediate_redial(&self) -> bool {
         self.sock.is_some() && self.bus_up && self.host_up && !self.saw_down_since_attach
     }
 
-    fn down_reason(&self) -> &str {
+    pub(crate) fn down_reason(&self) -> &str {
         self.last_down_reason
             .as_deref()
             .filter(|s| !s.is_empty())
@@ -878,7 +924,7 @@ impl WatchLinksClient {
             })
     }
 
-    fn mark_link_down_from_dial(&mut self, reason: &str) {
+    pub(crate) fn mark_link_down_from_dial(&mut self, reason: &str) {
         let already_down = !self.host_up || !self.bus_up || self.saw_down_since_attach;
         self.host_up = false;
         self.saw_down_since_attach = true;
@@ -892,7 +938,7 @@ impl WatchLinksClient {
         }
     }
 
-    fn mark_bus_down_from_dial(&mut self) {
+    pub(crate) fn mark_bus_down_from_dial(&mut self) {
         self.on_eof();
     }
 
@@ -973,7 +1019,7 @@ impl WatchLinksClient {
         }
     }
 
-    fn drain_nonblocking(&mut self) {
+    pub(crate) fn drain_nonblocking(&mut self) {
         let mut tmp = [0u8; 2048];
         loop {
             let Some(sock) = self.sock.as_ref() else {
@@ -1041,13 +1087,49 @@ impl WatchLinksClient {
         bus_dir: &Path,
         sock_path: &Path,
         signals: &AttachSignals,
+        on_dir_wait: impl FnMut(),
+    ) -> LinkWaitOutcome {
+        self.wait_for_link_up_core(
+            bus_dir,
+            sock_path,
+            signals.wake_fd(),
+            &STOP_FLAG,
+            || signals.take_stop_signal(),
+            on_dir_wait,
+        )
+    }
+
+    pub(crate) fn wait_for_link_up_with_stop(
+        &mut self,
+        bus_dir: &Path,
+        sock_path: &Path,
+        wake_fd: RawFd,
+        stop_flag: &AtomicBool,
+    ) -> LinkWaitOutcome {
+        self.wait_for_link_up_core(
+            bus_dir,
+            sock_path,
+            wake_fd,
+            stop_flag,
+            || stop_flag.load(Ordering::SeqCst).then_some(libc::SIGINT),
+            || {},
+        )
+    }
+
+    fn wait_for_link_up_core(
+        &mut self,
+        bus_dir: &Path,
+        sock_path: &Path,
+        wake_fd: RawFd,
+        stop_flag: &AtomicBool,
+        mut take_stop: impl FnMut() -> Option<i32>,
         mut on_dir_wait: impl FnMut(),
     ) -> LinkWaitOutcome {
         let mut dir_watcher: Option<BusDirWatcher> = None;
         let mut wait_dir_before_connect = false;
 
         loop {
-            if let Some(sig) = signals.take_stop_signal() {
+            if let Some(sig) = take_stop() {
                 return LinkWaitOutcome::Interrupted(sig);
             }
 
@@ -1057,10 +1139,10 @@ impl WatchLinksClient {
                 if wait_dir_before_connect {
                     wait_dir_before_connect = false;
                     on_dir_wait();
-                    dw.wait_or_wake_nodrain(signals.wake_fd(), &STOP_FLAG);
+                    dw.wait_or_wake_nodrain(wake_fd, stop_flag);
                     continue;
                 }
-                match open_watch_links_sock(sock_path) {
+                match open_watch_links_sock_with_stop(sock_path, stop_flag) {
                     Ok(sock) => {
                         self.sock = Some(sock);
                         self.buf.clear();
@@ -1075,12 +1157,12 @@ impl WatchLinksClient {
                         // misses a `stream.sock` unlink/rebind or busy-spins.
                     }
                     Err(DialFailure::Interrupted) => {
-                        let sig = signals.take_stop_signal().unwrap_or(libc::SIGINT);
+                        let sig = take_stop().unwrap_or(libc::SIGINT);
                         return LinkWaitOutcome::Interrupted(sig);
                     }
                     Err(_) => {
                         on_dir_wait();
-                        dw.wait_or_wake_nodrain(signals.wake_fd(), &STOP_FLAG);
+                        dw.wait_or_wake_nodrain(wake_fd, stop_flag);
                         continue;
                     }
                 }
@@ -1099,7 +1181,7 @@ impl WatchLinksClient {
                 }
                 continue;
             }
-            if let Some(sig) = signals.take_stop_signal() {
+            if let Some(sig) = take_stop() {
                 return LinkWaitOutcome::Interrupted(sig);
             }
 
@@ -1110,7 +1192,7 @@ impl WatchLinksClient {
                     revents: 0,
                 },
                 libc::pollfd {
-                    fd: signals.wake_fd(),
+                    fd: wake_fd,
                     events: libc::POLLIN,
                     revents: 0,
                 },
@@ -1129,7 +1211,7 @@ impl WatchLinksClient {
                 continue;
             }
             if fds[1].revents != 0
-                && let Some(sig) = signals.take_stop_signal()
+                && let Some(sig) = take_stop()
             {
                 return LinkWaitOutcome::Interrupted(sig);
             }
@@ -1154,15 +1236,19 @@ impl WatchLinksClient {
     }
 }
 
-fn open_watch_links_sock(sock_path: &Path) -> Result<UnixStream, DialFailure> {
-    let sock = connect_stream_sock_verified(sock_path)?;
+fn open_watch_links_sock_with_stop(
+    sock_path: &Path,
+    stop_flag: &AtomicBool,
+) -> Result<UnixStream, DialFailure> {
+    let sock = connect_stream_sock_verified_with_stop(sock_path, stop_flag)?;
     sock.set_nonblocking(false)
         .map_err(|e| DialFailure::Io(e.into()))?;
     let mut req = serde_json::to_vec(&StreamSockClientReq::WatchLinks)
         .map_err(|e| DialFailure::Io(e.into()))?;
     req.push(b'\n');
-    write_all_nosigpipe(&sock, &req)
-        .map_err(|e| classify_dial_io_error(e, "sending watch_links request", false))?;
+    write_all_nosigpipe_with_stop(&sock, &req, stop_flag).map_err(|e| {
+        classify_dial_io_error_with_stop(e, "sending watch_links request", false, stop_flag)
+    })?;
     sock.set_nonblocking(true)
         .map_err(|e| DialFailure::Io(e.into()))?;
     Ok(sock)

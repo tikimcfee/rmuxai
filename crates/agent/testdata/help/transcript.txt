@@ -8,7 +8,7 @@ the view for a person.
 
 The session is one of:
   - a workgroup agent's name: its current transcript (after cleanup, its
-    last one);
+    last one), or name@host for an agent on another bus-linked host;
   - a session id, or the start of one that only one session's id starts
     with (agent sessions lists them, agent sessions --json their ids),
     with or without its harness first (claude:3f3a9c, as dreams cite one);
@@ -75,15 +75,20 @@ its copy is sent again.
 Code's api-request lines). Request events have their own seq, so the
 conversation's seq is the same with or without it.
 
-This host only; for another host's agent, agent capture name@host shows its
-screen.
+For another host's agent (name@host), transcript reads over the bus: paged
+reads use OP_TRANSCRIPT, and --follow streams live over stream.sock
+(transcript/<name>), reconnecting automatically when the link drops. Remote
+reads always use the bounded, serving-host-scrubbed shape (secrets and images
+redacted, tool inputs and outputs capped, no structured tool results, no
+--requests, no host paths). Local reads keep their full shapes.
 
 Usage:
-  agent transcript <name|session-id|path> [flags]
+  agent transcript <name[@host]|session-id|path> [flags]
 
 Examples:
   agent transcript lead-api
   agent transcript lead-api --follow
+  agent transcript lead-api@other-host --follow
   agent transcript 3f3a9c --from 18342 --until 40960
   agent transcript ~/.claude/projects/-home-user-shop/3f3a9c1e-7a2b-4c4d-9e0f-1a2b3c4d5e6f.jsonl --requests
 

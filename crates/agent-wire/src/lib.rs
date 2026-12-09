@@ -42,7 +42,9 @@ pub use rpc::RPCResponse;
 pub use time::Time;
 pub use transcript::{
     TRANSCRIPT_OFFSET_NONE, TRANSCRIPT_OMITTED_REASON, TranscriptParentSession, TranscriptRequest,
-    TranscriptResponse, TranscriptSession,
+    TranscriptResponse, TranscriptSession, TranscriptStreamEnd, TranscriptStreamError,
+    TranscriptStreamFrame, TranscriptStreamSession, TranscriptStreamSessionChanged,
+    TranscriptStreamStart,
 };
 pub use validate::{
     WireError, is_valid_name, validate_agent, validate_bot, validate_client, validate_host,
@@ -640,5 +642,60 @@ mod tests {
         }
         let back_resp: TranscriptResponse = serde_json::from_str(&raw_resp).unwrap();
         assert_eq!(back_resp, resp);
+
+        // TranscriptStreamStart defaults, null tolerance, and round-trip.
+        let empty_start: TranscriptStreamStart = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty_start, TranscriptStreamStart::default());
+        assert_eq!(serde_json::to_string(&empty_start).unwrap(), "{}");
+        let null_start: TranscriptStreamStart =
+            serde_json::from_str(r#"{"from":null,"session_token":null,"results":null}"#).unwrap();
+        assert_eq!(null_start, empty_start);
+        let full_start = TranscriptStreamStart {
+            from: 4096,
+            session_token: "1:2:abcdef0123456789;p=1:2:0:3:0123456789abcdef".into(),
+            talk: true,
+            results: "none".into(),
+            requests: false,
+        };
+        assert_eq!(
+            serde_json::from_str::<TranscriptStreamStart>(
+                &serde_json::to_string(&full_start).unwrap()
+            )
+            .unwrap(),
+            full_start
+        );
+
+        // TranscriptStreamFrame tagged NDJSON variants round-trip cleanly.
+        let frames = [
+            TranscriptStreamFrame::Session(TranscriptStreamSession {
+                session: resp.session.clone(),
+                session_token: "tok-1".into(),
+                scrubbed: true,
+            }),
+            TranscriptStreamFrame::Event(
+                serde_json::json!({"id":"e1","op":"add","kind":"say","at":0})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            ),
+            TranscriptStreamFrame::SessionChanged(TranscriptStreamSessionChanged {
+                session: resp.session.clone(),
+                session_token: "tok-2".into(),
+                from: -1,
+                scrubbed: true,
+            }),
+            TranscriptStreamFrame::End(TranscriptStreamEnd {
+                reason: "ended".into(),
+            }),
+            TranscriptStreamFrame::Error(TranscriptStreamError {
+                code: "bad_request".into(),
+                message: "invalid from".into(),
+            }),
+        ];
+        for frame in frames {
+            let line = serde_json::to_string(&frame).unwrap();
+            let back: TranscriptStreamFrame = serde_json::from_str(&line).unwrap();
+            assert_eq!(back, frame, "frame line: {line}");
+        }
     }
 }

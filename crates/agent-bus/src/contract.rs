@@ -18,7 +18,9 @@ pub use agent_wire::{
     MESSAGE_DELIVERED, MESSAGE_HELD, MESSAGE_LINES_KEPT, MESSAGE_PREVIEW_CHARS, MESSAGE_TYPED,
     MESSAGE_UNSENT, MessageLine, RPCResponse, SessionEvent, StatusEvent, TRANSCRIPT_OFFSET_NONE,
     TRANSCRIPT_OMITTED_REASON, TranscriptParentSession, TranscriptRequest, TranscriptResponse,
-    TranscriptSession, VIA_BUS, VIA_LOCAL,
+    TranscriptSession, TranscriptStreamEnd, TranscriptStreamError, TranscriptStreamFrame,
+    TranscriptStreamSession, TranscriptStreamSessionChanged, TranscriptStreamStart, VIA_BUS,
+    VIA_LOCAL,
 };
 
 use crate::gotime::Time;

@@ -37,8 +37,8 @@ use crate::contract::{
     ResumeResponse, ReviveRequest, ReviveResponse, STAGE_STAGE, SUBJECT_ROOT, SendRequest,
     SendResponse, SpawnRequest, SpawnResponse, StageRequest, StageResponse, StateRequest,
     StateResponse, StatusRequest, StatusResponse, TEMPLATE_RESUME, TEMPLATE_START, TemplateRequest,
-    TemplateResponse, TranscriptRequest, TranscriptResponse, subject_local, subject_rpc_from,
-    validate_host,
+    TemplateResponse, TranscriptRequest, TranscriptResponse, TranscriptSession,
+    TranscriptStreamFrame, subject_local, subject_rpc_from, validate_host,
 };
 use crate::daemon::BUS_URL_FILE;
 use crate::runtime::{Context, ContextError, block_on};
@@ -2048,10 +2048,7 @@ fn clean_fleet_agent_tool_input(a: &mut agent_wire::FleetAgent) {
     }
 }
 
-fn clean_transcript_response(resp: &mut TranscriptResponse) {
-    resp.agent = clean(&resp.agent);
-    resp.session_token = clean(&resp.session_token);
-    let s = &mut resp.session;
+fn clean_transcript_session(s: &mut TranscriptSession) {
     s.session_id = clean(&s.session_id);
     s.harness = clean(&s.harness);
     s.project = clean(&s.project);
@@ -2067,8 +2064,49 @@ fn clean_transcript_response(resp: &mut TranscriptResponse) {
         p.session_id = clean(&p.session_id);
         p.tool_id = clean(&p.tool_id);
     }
+}
+
+fn clean_transcript_response(resp: &mut TranscriptResponse) {
+    resp.agent = clean(&resp.agent);
+    resp.session_token = clean(&resp.session_token);
+    clean_transcript_session(&mut resp.session);
     for ev in &mut resp.events {
         clean_json(ev);
+    }
+}
+
+/// Sanitizes every string field in a [`TranscriptStreamFrame`] received from
+/// `stream.sock` `transcript/<agent>` (stripping terminal escapes and control
+/// characters, matching [`RpcClient::transcript`]).
+pub fn clean_transcript_stream_frame(frame: &mut TranscriptStreamFrame) {
+    match frame {
+        TranscriptStreamFrame::Session(s) => {
+            clean_transcript_session(&mut s.session);
+            s.session_token = clean(&s.session_token);
+        }
+        TranscriptStreamFrame::Event(map) => {
+            let entries: Vec<(String, serde_json::Value)> = std::mem::take(map)
+                .into_iter()
+                .map(|(k, mut val)| {
+                    clean_json_value(&mut val);
+                    (clean(&k), val)
+                })
+                .collect();
+            for (k, val) in entries {
+                map.insert(k, val);
+            }
+        }
+        TranscriptStreamFrame::SessionChanged(sc) => {
+            clean_transcript_session(&mut sc.session);
+            sc.session_token = clean(&sc.session_token);
+        }
+        TranscriptStreamFrame::End(end) => {
+            end.reason = clean(&end.reason);
+        }
+        TranscriptStreamFrame::Error(err) => {
+            err.code = clean(&err.code);
+            err.message = clean(&err.message);
+        }
     }
 }
 

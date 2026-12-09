@@ -15,7 +15,7 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -75,7 +75,9 @@ pub(crate) struct StreamServerConfig {
     pub connect: BusConnector,
     /// Whether this host serves incoming streams (`OP_STREAM` in `--remote-ops`).
     pub serve_target: bool,
-    /// Target service resolver (used when `serve_target` is true).
+    /// Target service resolver (used when `serve_target` is true for remote
+    /// streams, and for direct in-process local `transcript/<agent>` dials on
+    /// `stream.sock`).
     pub resolver: Option<Arc<dyn ServiceResolver>>,
     pub open_timeout: Duration,
 }
@@ -441,6 +443,10 @@ fn run_stream_server(
 
     // 1. Spawn bus session & BusDirWatcher reconnect thread.
     let bus_dir = cfg.bus_dir.clone();
+    let local_bus_dir = cfg.bus_dir.clone();
+    let own_host = cfg.own_host.clone();
+    let local_resolver = cfg.resolver.clone();
+    let local_streams = Arc::new(AtomicUsize::new(0));
     let tracker_sess = Arc::clone(&tracker);
     let target_sess = Arc::clone(&active_target);
     let stop_sess = Arc::clone(&stop);
@@ -517,6 +523,10 @@ fn run_stream_server(
             on_accept: |sock| {
                 spawn_conn_handler(
                     sock,
+                    local_bus_dir.clone(),
+                    own_host.clone(),
+                    local_resolver.clone(),
+                    Arc::clone(&local_streams),
                     Arc::clone(&tracker),
                     Arc::clone(&stop),
                     stop_ctx.clone(),
@@ -540,8 +550,38 @@ fn run_stream_server(
     conns.wait_zero();
 }
 
+/// RAII slot capping concurrent local in-process `transcript/<agent>` streams
+/// at `MAX_STREAMS_PER_HOST` (`64`), mirroring `StreamTarget`'s remote cap.
+struct LocalStreamSlot(Arc<AtomicUsize>);
+
+impl LocalStreamSlot {
+    fn try_acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_STREAMS_PER_HOST {
+                return None;
+            }
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Self(Arc::clone(counter))),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for LocalStreamSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_conn_handler(
     sock: UnixStream,
+    bus_dir: PathBuf,
+    own_host: String,
+    local_resolver: Option<Arc<dyn ServiceResolver>>,
+    local_streams: Arc<AtomicUsize>,
     tracker: Arc<LinkTracker>,
     stop: Arc<AtomicBool>,
     stop_ctx: Context,
@@ -552,7 +592,16 @@ fn spawn_conn_handler(
         .name("bus-stream-conn".into())
         .spawn(move || {
             let _guard = guard;
-            handle_stream_conn(sock, &tracker, &stop, &stop_ctx);
+            handle_stream_conn(
+                sock,
+                &bus_dir,
+                &own_host,
+                local_resolver.as_ref(),
+                &local_streams,
+                &tracker,
+                &stop,
+                &stop_ctx,
+            );
         });
 }
 
@@ -580,8 +629,13 @@ fn write_err_line(
     let _ = write_reply_line(sock, &bytes, stop_rd, stop);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_stream_conn(
     sock: UnixStream,
+    bus_dir: &Path,
+    own_host: &str,
+    local_resolver: Option<&Arc<dyn ServiceResolver>>,
+    local_streams: &Arc<AtomicUsize>,
     tracker: &Arc<LinkTracker>,
     stop: &Arc<AtomicBool>,
     stop_ctx: &Context,
@@ -627,6 +681,67 @@ fn handle_stream_conn(
     };
 
     match req {
+        StreamSockReq::Dial { host, service }
+            if !host.is_empty()
+                && agent_bus::canonical_host(bus_dir, own_host, &host)
+                    .eq_ignore_ascii_case(own_host)
+                && service.starts_with("transcript/") =>
+        {
+            if let Err(e) = agent_bus::validate_stream_service(&service) {
+                write_err_line(
+                    &sock,
+                    StreamErrorCode::BadRequest,
+                    &format!("{e:#}"),
+                    stop_rd.as_raw_fd(),
+                    stop,
+                );
+                return;
+            }
+            let Some(resolver) = local_resolver else {
+                write_err_line(
+                    &sock,
+                    StreamErrorCode::NotReady,
+                    "transcript stream service is not configured on this host",
+                    stop_rd.as_raw_fd(),
+                    stop,
+                );
+                return;
+            };
+            let Some(_slot) = LocalStreamSlot::try_acquire(local_streams) else {
+                write_err_line(
+                    &sock,
+                    StreamErrorCode::TooMany,
+                    "too many active local transcript streams on this host",
+                    stop_rd.as_raw_fd(),
+                    stop,
+                );
+                return;
+            };
+            let started = std::time::Instant::now();
+            match resolver.connect(own_host, &service) {
+                Ok(resolved) => {
+                    let ResolvedService {
+                        stream: svc_sock,
+                        on_close,
+                    } = resolved;
+                    if !write_ok_line(&sock, stop_rd.as_raw_fd(), stop) {
+                        drop(svc_sock);
+                        if let Some(cb) = on_close {
+                            cb("peer_closed", started.elapsed());
+                        }
+                        return;
+                    }
+                    let reason =
+                        splice_local_stream(sock, svc_sock, leftover, stop_rd.as_raw_fd(), stop);
+                    if let Some(cb) = on_close {
+                        cb(reason, started.elapsed());
+                    }
+                }
+                Err(e) => {
+                    write_err_line(&sock, e.code, &e.message, stop_rd.as_raw_fd(), stop);
+                }
+            }
+        }
         StreamSockReq::Dial { host, service } => match tracker.open(&host, &service) {
             Ok(opened) => {
                 if !write_ok_line(&sock, stop_rd.as_raw_fd(), stop) {
@@ -811,33 +926,240 @@ fn serve_watch_links(
     }
 }
 
-/// Target service resolver mapping `termd/<ns>` to the local `g3d-termd`
-/// Unix socket for `<ns>`.
+/// Bidirectional non-blocking `poll(2)` splice between a local `stream.sock`
+/// client and an in-process resolved service socket (`UnixStream::pair()`),
+/// preserving half-close (`SHUT_WR`), pipelined `initial_c2s` bytes, bounded
+/// 64 KiB directional buffers, and immediate wakeup on `stop_rd`.
+fn splice_local_stream(
+    client: UnixStream,
+    svc: UnixStream,
+    initial_c2s: Vec<u8>,
+    stop_rd: RawFd,
+    stop: &AtomicBool,
+) -> &'static str {
+    const BUF_CAP: usize = 64 * 1024;
+    if configure_nosigpipe(&svc).is_err() {
+        return "io";
+    }
+    let mut c2s: std::collections::VecDeque<(Vec<u8>, usize)> = std::collections::VecDeque::new();
+    let mut c2s_bytes = 0usize;
+    if !initial_c2s.is_empty() {
+        c2s_bytes = initial_c2s.len();
+        c2s.push_back((initial_c2s, 0));
+    }
+    let mut s2c: std::collections::VecDeque<(Vec<u8>, usize)> = std::collections::VecDeque::new();
+    let mut s2c_bytes = 0usize;
+    let mut client_rd_eof = false;
+    let mut svc_rd_eof = false;
+    let mut svc_wr_shut = false;
+    let mut tmp = [0u8; 16 * 1024];
+
+    fn drain_queue(
+        dst: &UnixStream,
+        q: &mut std::collections::VecDeque<(Vec<u8>, usize)>,
+        bytes: &mut usize,
+    ) -> Result<(), ()> {
+        while let Some((chunk, off)) = q.front_mut() {
+            match send_nosigpipe(dst, &chunk[*off..]) {
+                Ok(0) => return Err(()),
+                Ok(n) => {
+                    *off += n;
+                    *bytes = bytes.saturating_sub(n);
+                    if *off >= chunk.len() {
+                        q.pop_front();
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(_) => return Err(()),
+            }
+        }
+        Ok(())
+    }
+
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return "shutdown";
+        }
+        if drain_queue(&svc, &mut c2s, &mut c2s_bytes).is_err() {
+            c2s.clear();
+            c2s_bytes = 0;
+            svc_wr_shut = true;
+        }
+        if client_rd_eof && c2s.is_empty() && !svc_wr_shut {
+            let _ = svc.shutdown(std::net::Shutdown::Write);
+            svc_wr_shut = true;
+        }
+        if drain_queue(&client, &mut s2c, &mut s2c_bytes).is_err() {
+            return "peer_closed";
+        }
+        if svc_rd_eof && s2c.is_empty() {
+            let _ = client.shutdown(std::net::Shutdown::Write);
+            return "eof";
+        }
+
+        let mut c_events: libc::c_short = 0;
+        if !client_rd_eof && c2s_bytes < BUF_CAP && !svc_wr_shut {
+            c_events |= libc::POLLIN;
+        }
+        if !s2c.is_empty() {
+            c_events |= libc::POLLOUT;
+        }
+        let mut s_events: libc::c_short = 0;
+        if !svc_rd_eof && s2c_bytes < BUF_CAP {
+            s_events |= libc::POLLIN;
+        }
+        if !c2s.is_empty() && !svc_wr_shut {
+            s_events |= libc::POLLOUT;
+        }
+
+        #[cfg(target_os = "macos")]
+        let c_fd = if client_rd_eof && s2c.is_empty() {
+            -1
+        } else {
+            client.as_raw_fd()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let c_fd = client.as_raw_fd();
+
+        let s_fd = if svc_rd_eof && (c2s.is_empty() || svc_wr_shut) {
+            -1
+        } else {
+            svc.as_raw_fd()
+        };
+
+        let mut fds = [
+            libc::pollfd {
+                fd: c_fd,
+                events: c_events,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: s_fd,
+                events: s_events,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stop_rd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: valid 3-element pollfd array on owned open fds (or -1).
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return "io";
+        }
+        if fds[2].revents != 0 {
+            return "shutdown";
+        }
+        if (fds[0].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+            return "peer_closed";
+        }
+        if (fds[0].revents & libc::POLLHUP) != 0 {
+            if is_peer_write_closed(&client) {
+                return "peer_closed";
+            }
+            client_rd_eof = true;
+        }
+        if !client_rd_eof && (fds[0].revents & libc::POLLIN) != 0 {
+            // SAFETY: non-blocking recv into stack buffer from owned client fd.
+            let n = unsafe {
+                libc::recv(
+                    client.as_raw_fd(),
+                    tmp.as_mut_ptr().cast(),
+                    tmp.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if n > 0 {
+                let n = n as usize;
+                c2s_bytes += n;
+                c2s.push_back((tmp[..n].to_vec(), 0));
+            } else if n == 0 {
+                if is_peer_write_closed(&client) {
+                    return "peer_closed";
+                }
+                client_rd_eof = true;
+            } else {
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::WouldBlock && e.kind() != io::ErrorKind::Interrupted {
+                    return "peer_closed";
+                }
+            }
+        }
+        if !svc_rd_eof && (fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            loop {
+                if s2c_bytes >= BUF_CAP {
+                    break;
+                }
+                // SAFETY: non-blocking recv into stack buffer from owned service fd.
+                let n = unsafe {
+                    libc::recv(
+                        svc.as_raw_fd(),
+                        tmp.as_mut_ptr().cast(),
+                        tmp.len(),
+                        libc::MSG_DONTWAIT,
+                    )
+                };
+                if n > 0 {
+                    let n = n as usize;
+                    s2c_bytes += n;
+                    s2c.push_back((tmp[..n].to_vec(), 0));
+                } else if n == 0 {
+                    svc_rd_eof = true;
+                    break;
+                } else {
+                    let e = io::Error::last_os_error();
+                    if e.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if e.kind() == io::ErrorKind::WouldBlock {
+                        break;
+                    }
+                    svc_rd_eof = true;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Target service resolver allowlisting strictly two local stream services:
+/// - `termd/<ns>`: local `g3d-termd` Unix socket for `<ns>`;
+/// - `transcript/<agent>`: event-driven serving-host-scrubbed live transcript
+///   tailer resolved strictly through the local store (`svc.transcripts` /
+///   `svc.agent`).
 ///
 /// Security invariants:
-/// - Static allowlist: only `termd/<ns>` is served; any other service returns
-///   `not_found`.
-/// - Namespace validation: `<ns>` must pass `validate_termd_name` (1..=64 bytes
-///   of `[A-Za-z0-9._-]`) and explicitly must not be `.` or `..`; invalid names
-///   return `refused`.
-/// - `--non-agent-namespaces`: when off, only namespaces allowed by
-///   [`agent_service::AgentService::is_allowed_agent_namespace`] are served;
-///   other valid namespaces return `refused`.
-/// - Socket security: delegates to [`agent_termd::dial_raw_socket`] (parent dir
-///   `O_NOFOLLOW` + owner UID + mode `0700`, bounded non-blocking connect, and
-///   kernel peer UID verification). Missing sockets return `not_found`; unsafe
-///   directories or peer UID mismatches return `refused`.
+/// - Static allowlist: only `termd/<ns>` and `transcript/<agent>` are served;
+///   any other service returns `not_found`.
+/// - `termd/<ns>`: `<ns>` must pass `validate_termd_name` (1..=64 bytes of
+///   `[A-Za-z0-9._-]`) and not be `.` or `..`; `--non-agent-namespaces` gates
+///   non-agent namespaces; delegates to [`agent_termd::dial_raw_socket`]
+///   (`O_NOFOLLOW`, `0700` dir, peer UID verification).
+/// - `transcript/<agent>`: `<agent>` must pass `validate_agent_name` and exist
+///   in the local store (never raw paths or arbitrary session IDs); opens
+///   transcript files with `O_NOFOLLOW | O_NONBLOCK` + `is_file()`; scrubs and
+///   bounds every event on the serving host using the exact `OP_TRANSCRIPT`
+///   shape before any byte leaves; never leaks host paths in errors.
 /// - Audit: records stream open and close (verified caller, service, close
 ///   reason, duration) in `command_log` (best effort), never stream bytes.
-pub(crate) struct TermdServiceResolver {
+pub(crate) struct BusServiceResolver {
     own_host: String,
     serve_non_agent_namespaces: bool,
     svc: Arc<agent_service::AgentService>,
+    bus: Option<Conn>,
     build_id: String,
     on_history: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    max_transcript_line_bytes: usize,
 }
 
-impl TermdServiceResolver {
+impl BusServiceResolver {
     pub(crate) fn new(
         own_host: String,
         serve_non_agent_namespaces: bool,
@@ -848,14 +1170,29 @@ impl TermdServiceResolver {
             own_host,
             serve_non_agent_namespaces,
             svc,
+            bus: None,
             build_id,
             on_history: None,
+            #[cfg(test)]
+            max_transcript_line_bytes: super::transcript::MAX_SERVE_LINE_BYTES,
         }
+    }
+
+    pub(crate) fn with_bus(mut self, bus: Conn) -> Self {
+        self.bus = Some(bus);
+        self
     }
 
     #[cfg(test)]
     pub(crate) fn with_build_id(mut self, build_id: String) -> Self {
         self.build_id = build_id;
+        self
+    }
+
+    #[cfg(test)]
+    #[cfg(test)]
+    pub(crate) fn with_max_transcript_line_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_transcript_line_bytes = max_bytes;
         self
     }
 
@@ -886,14 +1223,85 @@ impl TermdServiceResolver {
             cb();
         }
     }
+
+    fn audit_hooks(
+        &self,
+        caller: &str,
+        service: &str,
+    ) -> (String, agent_bus::stream::StreamCloseHook) {
+        let from = if caller.is_empty() { "remote" } else { caller };
+        let store = Arc::clone(self.svc.storage());
+        let host = self.own_host.clone();
+        let build_id = self.build_id.clone();
+        let on_history = self.on_history.clone();
+        let service_owned = service.to_owned();
+        let from_owned = from.to_owned();
+        let on_close: agent_bus::stream::StreamCloseHook =
+            Box::new(move |why: &str, took: Duration| {
+                Self::log_command(
+                    &store,
+                    &host,
+                    &build_id,
+                    on_history.as_deref(),
+                    vec![
+                        "stream".into(),
+                        "close".into(),
+                        service_owned.clone(),
+                        "--from".into(),
+                        from_owned.clone(),
+                        "--why".into(),
+                        why.to_owned(),
+                    ],
+                    took,
+                );
+            });
+        (from.to_owned(), on_close)
+    }
+
+    fn record_open(&self, service: &str, from: &str) {
+        Self::log_command(
+            self.svc.storage(),
+            &self.own_host,
+            &self.build_id,
+            self.on_history.as_deref(),
+            vec![
+                "stream".into(),
+                "open".into(),
+                service.to_owned(),
+                "--from".into(),
+                from.to_owned(),
+            ],
+            Duration::ZERO,
+        );
+    }
 }
 
-impl ServiceResolver for TermdServiceResolver {
+impl ServiceResolver for BusServiceResolver {
     fn connect(&self, caller: &str, service: &str) -> Result<ResolvedService, StreamDialError> {
+        if let Some(agent) = service.strip_prefix("transcript/") {
+            let (from, audit_close) = self.audit_hooks(caller, service);
+            #[cfg(test)]
+            let line_cap = self.max_transcript_line_bytes;
+            #[cfg(not(test))]
+            let line_cap = super::transcript::MAX_SERVE_LINE_BYTES;
+            let resolved = super::transcript_stream::open_transcript_stream_with_line_cap(
+                self.own_host.clone(),
+                agent.to_owned(),
+                Arc::clone(&self.svc),
+                self.bus.clone(),
+                line_cap,
+                Some(audit_close),
+            )?;
+            self.record_open(service, &from);
+            return Ok(resolved);
+        }
+
         let Some(ns) = service.strip_prefix("termd/") else {
             return Err(StreamDialError::new(
                 StreamErrorCode::NotFound,
-                format!("unknown stream service {service:?} (only termd/<ns> is served)"),
+                format!(
+                    "unknown stream service {service:?} (only termd/<ns> and transcript/<agent> are served)"
+                ),
             ));
         };
         if ns.is_empty() || ns == "." || ns == ".." {
@@ -941,48 +1349,13 @@ impl ServiceResolver for TermdServiceResolver {
             }
         };
 
-        let from = if caller.is_empty() { "remote" } else { caller };
-        Self::log_command(
-            self.svc.storage(),
-            &self.own_host,
-            &self.build_id,
-            self.on_history.as_deref(),
-            vec![
-                "stream".into(),
-                "open".into(),
-                service.to_owned(),
-                "--from".into(),
-                from.to_owned(),
-            ],
-            Duration::ZERO,
-        );
+        let (from, on_close) = self.audit_hooks(caller, service);
+        self.record_open(service, &from);
 
-        let store = Arc::clone(self.svc.storage());
-        let host = self.own_host.clone();
-        let build_id = self.build_id.clone();
-        let on_history = self.on_history.clone();
-        let service_owned = service.to_owned();
-        let from_owned = from.to_owned();
-        let on_close = Some(Box::new(move |why: &str, took: Duration| {
-            Self::log_command(
-                &store,
-                &host,
-                &build_id,
-                on_history.as_deref(),
-                vec![
-                    "stream".into(),
-                    "close".into(),
-                    service_owned.clone(),
-                    "--from".into(),
-                    from_owned.clone(),
-                    "--why".into(),
-                    why.to_owned(),
-                ],
-                took,
-            );
-        }) as agent_bus::stream::StreamCloseHook);
-
-        Ok(ResolvedService { stream, on_close })
+        Ok(ResolvedService {
+            stream,
+            on_close: Some(on_close),
+        })
     }
 }
 
@@ -1567,8 +1940,8 @@ mod tests {
             Arc::new(agent_backend::new_registry()),
             "test-build",
         ));
-        let resolver_off = TermdServiceResolver::new("hub".into(), false, Arc::clone(&svc));
-        let resolver_on = TermdServiceResolver::new("hub".into(), true, Arc::clone(&svc));
+        let resolver_off = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc));
+        let resolver_on = BusServiceResolver::new("hub".into(), true, Arc::clone(&svc));
 
         // Non-termd services return not_found.
         for bad in ["", "echo", "ssh", "termd", "../bus.sock", "TERMD/agents"] {
@@ -1699,7 +2072,7 @@ mod tests {
 
         let store = Arc::clone(env.ctx.store().unwrap());
         let resolver: Arc<dyn ServiceResolver> = Arc::new(
-            TermdServiceResolver::new("hub".into(), true, Arc::clone(env.service()))
+            BusServiceResolver::new("hub".into(), true, Arc::clone(env.service()))
                 .with_build_id("test-build".into()),
         );
         let hub_sock = stream_socket_path(hub_dir.path());
@@ -1912,7 +2285,7 @@ mod tests {
         .unwrap();
 
         let resolver: Arc<dyn ServiceResolver> = Arc::new(
-            TermdServiceResolver::new("leaf-b".into(), true, Arc::clone(env.service()))
+            BusServiceResolver::new("leaf-b".into(), true, Arc::clone(env.service()))
                 .with_build_id("test-build".into()),
         );
         let leaf_a_sock = stream_socket_path(leaf_a_dir.path());

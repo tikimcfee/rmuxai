@@ -337,12 +337,15 @@ after cleanup so the calling shell sees signal termination).
 
 ### Bus byte stream (`stream.sock`)
 
-For external terminal viewers (multi-device walls, mobile clients) and remote
-`agent attach name@host`, `agent bus run` serves a credit-windowed byte stream
-socket at `<data dir>/bus/stream.sock` (in the same 0700 directory as
-`bus.sock`, mode 0600, peer-uid checked, guarded by `stream.lock`, path length
-checked up front). Viewers dial `stream.sock` directly and speak `g3d-termd`'s
-native protocol end-to-end without bus-side terminal parsing.
+For external viewers (multi-device walls, mobile clients), remote `agent attach
+name@host`, and live transcript tailing (`agent transcript name@host --follow`),
+`agent bus run` serves a credit-windowed byte stream socket at `<data
+dir>/bus/stream.sock` (in the same 0700 directory as `bus.sock`, mode 0600,
+peer-uid checked, guarded by `stream.lock`, path length checked up front).
+Allowlisted services are `termd/<ns>` (raw `g3d-termd` protocol end-to-end
+without bus-side terminal parsing) and `transcript/<agent>` (event-driven
+bounded, serving-host-scrubbed NDJSON transcript stream, served both locally
+in-process and remotely over the bus; see `docs/EVENTS.md`).
 
 `agent bus status` shows `stream: serving (<path>; ...)` / `stream: stopped
 (<path>)` and `control: serving (<path>)` / `control: stopped (<path>)` /
@@ -839,19 +842,25 @@ stage` without pressing Enter so the person confirms on the CLI's person path,
 never `ui_direct`). Scripts can read the same JSON.
 
 ```bash
-agent transcript helper               # one session's events as JSON lines: a session line, then events
-agent transcript 3f3a9c --follow      # by session id (or its start), live until Ctrl-C
-agent transcript helper --from 18342  # resume after the line at that byte: the "at" of your last event
+agent transcript helper                   # one session's events as JSON lines: a session line, then events
+agent transcript helper@other-host --follow  # live bounded, scrubbed stream over stream.sock (auto-reconnects)
+agent transcript 3f3a9c --follow          # by session id (or its start), live until Ctrl-C
+agent transcript helper --from 18342      # resume after the line at that byte: the "at" of your last event
 ```
 
 `transcript` is the stream a display or script reads, in the framing
 `docs/EVENTS.md` describes: each prompt, thinking block, reply and tool
 call whole, a tool's result as an update of its call. It takes an agent's
-name, a session id or a transcript's path. `--follow` polls every 250ms,
-and for a Claude agent sends its closing reply from the Stop hook before
-the transcript holds it (a provisional say, updated when the copy lands).
+name (or `name@host` on another bus-linked host), a session id or a
+transcript's path. Local `--follow` polls every 250ms, and for a Claude agent
+sends its closing reply from the Stop hook before the transcript holds it (a
+provisional say, updated when the copy lands). Remote `name@host` reads page
+over `OP_TRANSCRIPT` or follow live over `stream.sock` (`transcript/<name>`)
+with automatic link-event reconnect, always using the bounded,
+serving-host-scrubbed shape (tool inputs/outputs capped, no structured tool
+results, no `--requests`, no host paths); local reads keep their full shapes.
 `--until <byte>` ends a window; `--requests` adds what each model call was
-sent. `agent logs` is the same events for a person.
+sent (local only). `agent logs` is the same events for a person.
 
 ## When Things Go Wrong: the symptom table
 

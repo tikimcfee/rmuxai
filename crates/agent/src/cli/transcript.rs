@@ -2,7 +2,10 @@
 //! transcript_poll.go in transcript_poll.rs).
 use std::collections::{HashMap, HashSet};
 use std::io::{BufWriter, Write};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -10,8 +13,10 @@ use std::time::{Duration, Instant};
 use agent_base::gostd::os::{PathError, errno_text};
 use agent_base::gostd::{filepath, strconv};
 use agent_bus::{
-    Context, MAX_TRANSCRIPT_REPLY, TRANSCRIPT_OFFSET_NONE, TRANSCRIPT_OMITTED_REASON,
-    TranscriptParentSession, TranscriptRequest, TranscriptResponse, TranscriptSession,
+    AgentRef, Context, MAX_TRANSCRIPT_REPLY, StreamErrorCode, TRANSCRIPT_OFFSET_NONE,
+    TRANSCRIPT_OMITTED_REASON, TranscriptParentSession, TranscriptRequest, TranscriptResponse,
+    TranscriptSession, TranscriptStreamFrame, TranscriptStreamSession, TranscriptStreamStart,
+    clean_transcript_stream_frame,
 };
 use agent_discovery::{self as discovery, Agent as DiscoveryAgent, Index, Live, Report, Session};
 use agent_service::{STATE_KEY_EVENT, STATE_KEY_RESULT, STATE_KEY_SESSION_ID, STATE_KEY_STATUS, STATE_KEY_TRANSCRIPT};
@@ -32,7 +37,7 @@ pub(crate) use transcript_poll::reader_gone;
 // `agent transcript`
 
 pub const DOC: Doc = Doc {
-    use_line: "transcript <name|session-id|path>",
+    use_line: "transcript <name[@host]|session-id|path>",
     short: "Print one session's events as JSON lines; --follow streams them as they happen",
     long: r#"Transcript prints one agent session's events as JSON lines, as
 docs/EVENTS.md describes them: a "session" line (the session as agent
@@ -44,7 +49,7 @@ the view for a person.
 
 The session is one of:
   - a workgroup agent's name: its current transcript (after cleanup, its
-    last one);
+    last one), or name@host for an agent on another bus-linked host;
   - a session id, or the start of one that only one session's id starts
     with (agent sessions lists them, agent sessions --json their ids),
     with or without its harness first (claude:3f3a9c, as dreams cite one);
@@ -111,10 +116,15 @@ its copy is sent again.
 Code's api-request lines). Request events have their own seq, so the
 conversation's seq is the same with or without it.
 
-This host only; for another host's agent, agent capture name@host shows its
-screen."#,
+For another host's agent (name@host), transcript reads over the bus: paged
+reads use OP_TRANSCRIPT, and --follow streams live over stream.sock
+(transcript/<name>), reconnecting automatically when the link drops. Remote
+reads always use the bounded, serving-host-scrubbed shape (secrets and images
+redacted, tool inputs and outputs capped, no structured tool results, no
+--requests, no host paths). Local reads keep their full shapes."#,
     example: r#"  agent transcript lead-api
   agent transcript lead-api --follow
+  agent transcript lead-api@other-host --follow
   agent transcript 3f3a9c --from 18342 --until 40960
   agent transcript ~/.claude/projects/-home-user-shop/3f3a9c1e-7a2b-4c4d-9e0f-1a2b3c4d5e6f.jsonl --requests"#,
     args: ArgRule::Exact(1),
@@ -197,16 +207,29 @@ impl Default for Intervals {
 pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let mut out = ctx.out();
     let gone: ReaderGone = Arc::new(|| reader_gone(libc::STDOUT_FILENO));
-    run_transcript(ctx, args, &mut **out, Some(gone), Intervals::default())
+    let out_pipe_fd = is_pipe_fd(libc::STDOUT_FILENO).then_some(libc::STDOUT_FILENO);
+    run_transcript_with_out_fd(ctx, args, &mut **out, Some(gone), out_pipe_fd, Intervals::default())
 }
 
 /// run, writing the stream to out, and asking reader_gone whether out's
 /// reader has closed its end (Go: runTranscript, on os.Stdout).
+#[cfg(test)]
 pub(crate) fn run_transcript(
     ctx: &Ctx,
     args: &Args,
     out: &mut dyn Write,
     reader_gone: Option<ReaderGone>,
+    intervals: Intervals,
+) -> anyhow::Result<()> {
+    run_transcript_with_out_fd(ctx, args, out, reader_gone, None, intervals)
+}
+
+fn run_transcript_with_out_fd(
+    ctx: &Ctx,
+    args: &Args,
+    out: &mut dyn Write,
+    reader_gone: Option<ReaderGone>,
+    out_pipe_fd: Option<RawFd>,
     intervals: Intervals,
 ) -> anyhow::Result<()> {
     let mut opts = StreamOptions {
@@ -260,6 +283,15 @@ pub(crate) fn run_transcript(
     let _interrupt = Interrupt::notify(cancel);
     opts.reader_gone = reader_gone;
     let arg = &args.args[0];
+    if !arg.is_empty() && !arg.contains('/') && !arg.ends_with(".jsonl") {
+        let (r, remote) = super::remote::parse_target(ctx, arg)?;
+        if remote {
+            return match run_remote_transcript(ctx, &bctx, &r, &opts, out, out_pipe_fd) {
+                Err(e) if is_broken_pipe(&e) || bctx.is_done() => Ok(()),
+                res => res,
+            };
+        }
+    }
     let mut target = resolve_transcript(ctx, arg)?;
     if target.unwritten {
         if !opts.follow {
@@ -584,7 +616,7 @@ fn unlisted_session(path: &str) -> anyhow::Result<Session> {
 }
 
 /// The reader of a harness's transcripts, or None (Go: harnessReader).
-fn harness_reader(harness: &str) -> Option<&'static dyn Reader> {
+pub(crate) fn harness_reader(harness: &str) -> Option<&'static dyn Reader> {
     match harness {
         discovery::HARNESS_CLAUDE => Some(&transcript::Claude),
         discovery::HARNESS_AGY => Some(&transcript::Agy),
@@ -594,7 +626,7 @@ fn harness_reader(harness: &str) -> Option<&'static dyn Reader> {
 }
 
 /// How much of a transcript read_head reads to detect its format.
-const TRANSCRIPT_HEAD: usize = 256 << 10;
+pub(crate) const TRANSCRIPT_HEAD: usize = 256 << 10;
 
 fn read_head(path: &str) -> anyhow::Result<Vec<u8>> {
     let f = std::fs::File::open(path).map_err(|e| transcript_gone(path, e))?;
@@ -610,7 +642,7 @@ fn read_head(path: &str) -> anyhow::Result<Vec<u8>> {
 
 /// Go's os.File.ReadAt: reads until buf is full, the file ends (no error), or
 /// a read fails (the error, with what was read).
-fn read_at_full(f: &std::fs::File, buf: &mut [u8], off: u64) -> (usize, Option<std::io::Error>) {
+pub(crate) fn read_at_full(f: &std::fs::File, buf: &mut [u8], off: u64) -> (usize, Option<std::io::Error>) {
     let mut n = 0;
     while n < buf.len() {
         match f.read_at(&mut buf[n..], off + n as u64) {
@@ -770,7 +802,7 @@ impl Results {
 
     /// Parses a results retention value using `label` in error messages so RPC
     /// handlers report RPC field names rather than CLI flags.
-    fn parse_with_label(v: &str, talk_default: bool, label: &str) -> anyhow::Result<Results> {
+    pub(crate) fn parse_with_label(v: &str, talk_default: bool, label: &str) -> anyhow::Result<Results> {
         if talk_default {
             return Ok(Results::None);
         }
@@ -779,6 +811,14 @@ impl Results {
             "once" => Ok(Results::Once),
             "none" => Ok(Results::None),
             _ => anyhow::bail!("{label} {}: give whole, once or none", strconv::quote(v)),
+        }
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Results::Whole => "whole",
+            Results::Once => "once",
+            Results::None => "none",
         }
     }
 }
@@ -832,7 +872,7 @@ impl Shape {
 /// How many of the last bytes read --follow keeps, to tell a transcript
 /// rewritten in place (truncated and grown again between two polls) from one
 /// that grew.
-const TRANSCRIPT_TAIL: usize = 64;
+pub(crate) const TRANSCRIPT_TAIL: usize = 64;
 
 /// Writes one transcript's event stream (Go: transcriptStream).
 struct TranscriptStream<'a, 'w> {
@@ -1407,7 +1447,7 @@ fn session_meta(s: &Session) -> String {
 /// An error unless the whole lines of the transcript's head (the first end
 /// bytes, at most TRANSCRIPT_HEAD of them) hold a JSON object: no transcript
 /// format any reader knows (Go: checkParseable).
-fn check_parseable(f: &std::fs::File, end: i64) -> anyhow::Result<()> {
+pub(crate) fn check_parseable(f: &std::fs::File, end: i64) -> anyhow::Result<()> {
     let mut head = vec![0u8; (end.max(0) as usize).min(TRANSCRIPT_HEAD)];
     let (n, err) = read_at_full(f, &mut head, 0);
     if let Some(e) = err {
@@ -1440,7 +1480,7 @@ fn check_line_start(f: &std::fs::File, from: i64, end: i64) -> anyhow::Result<()
 
 /// Validates `from` as a whole-line start inside `[0, end)`, using `label` in
 /// error messages and checking `cancel` during the newline scan.
-fn check_line_start_with(
+pub(crate) fn check_line_start_with(
     f: &std::fs::File,
     from: i64,
     end: i64,
@@ -1565,12 +1605,12 @@ impl Drop for Interrupt {
 /// Headroom reserved for the enclosing `RPCResponse` envelope
 /// (`{"ok":true,"data":...}`) so the full bus message stays within
 /// `MAX_TRANSCRIPT_REPLY` (matches `serve_logs`).
-const RPC_WRAPPER_RESERVE: usize = 256;
+pub(crate) const RPC_WRAPPER_RESERVE: usize = 256;
 
 /// Maximum raw byte length of one JSONL line buffered on the `OP_TRANSCRIPT`
 /// serve path. Longer lines are discarded up to their terminating `\n` without
 /// buffering or parsing and replaced by a byte-count marker at that `at`.
-const MAX_SERVE_LINE_BYTES: usize = 8 << 20;
+pub(crate) const MAX_SERVE_LINE_BYTES: usize = 8 << 20;
 
 /// Maximum number of parser checkpoints kept in memory across active
 /// `OP_TRANSCRIPT` readers (LRU eviction; lock never held across I/O; no idle
@@ -1584,7 +1624,7 @@ const MAX_CHECKPOINT_CACHE_BYTES: usize = 16 << 20;
 /// How many leading bytes of a transcript each checkpoint samples alongside
 /// `TRANSCRIPT_TAIL` (64 bytes). Checkpoints assume append-only harness logs
 /// and detect mutations by `(dev, ino)`, size, head, and tail only.
-const TRANSCRIPT_HEAD_SAMPLE: usize = 64;
+pub(crate) const TRANSCRIPT_HEAD_SAMPLE: usize = 64;
 
 /// Maximum number of event IDs listed inline on a line-collapse marker before
 /// switching to `omitted_first_id` / `omitted_last_id`.
@@ -1820,16 +1860,16 @@ struct PendingProvisionalCommit {
 /// reader's opaque `session_token` so two concurrent readers never affect each
 /// other and nothing global grows.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct PendingProvisional {
-    pos_at: i64,
-    n: usize,
-    text_hash: u64,
+pub(crate) struct PendingProvisional {
+    pub(crate) pos_at: i64,
+    pub(crate) n: usize,
+    pub(crate) text_hash: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ProvisionalCursor {
-    pending: Option<PendingProvisional>,
-    stop_ns: i64,
+pub(crate) struct ProvisionalCursor {
+    pub(crate) pending: Option<PendingProvisional>,
+    pub(crate) stop_ns: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1889,6 +1929,43 @@ impl TranscriptCheckpoint {
 static TRANSCRIPT_CHECKPOINTS: LazyLock<Mutex<Vec<TranscriptCheckpoint>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
 
+pub(crate) struct FollowCheckpoint {
+    pub(crate) parser: Parser,
+    pub(crate) finals: Finals,
+    pub(crate) turn: Option<TurnRef>,
+    pub(crate) turn_at: Option<DateTime<FixedOffset>>,
+    pub(crate) stop_at: Time,
+    pub(crate) active_pending: Option<(String, String, PendingProvisional)>,
+    pub(crate) after_pos_at: i64,
+    pub(crate) head: Vec<u8>,
+    pub(crate) tail: Vec<u8>,
+}
+
+fn verify_checkpoint_samples(cp: &TranscriptCheckpoint, f: &std::fs::File, end: i64) -> bool {
+    if cp.after_pos_at > end
+        || cp.after_pos_at < cp.tail.len() as i64
+        || (cp.head.len() as i64) > end
+    {
+        return false;
+    }
+    if !cp.head.is_empty() {
+        let mut got_head = vec![0u8; cp.head.len()];
+        let (n, err) = read_at_full(f, &mut got_head, 0);
+        if err.is_some() || n != got_head.len() || got_head != cp.head {
+            return false;
+        }
+    }
+    if !cp.tail.is_empty() {
+        let mut got_tail = vec![0u8; cp.tail.len()];
+        let off = (cp.after_pos_at - cp.tail.len() as i64) as u64;
+        let (n, err) = read_at_full(f, &mut got_tail, off);
+        if err.is_some() || n != got_tail.len() || got_tail != cp.tail {
+            return false;
+        }
+    }
+    true
+}
+
 fn take_checkpoint(
     cache: &Mutex<Vec<TranscriptCheckpoint>>,
     key: &CheckpointKey,
@@ -1900,28 +1977,50 @@ fn take_checkpoint(
         let pos = guard.iter().position(|c| &c.key == key)?;
         guard.remove(pos)
     };
-    if cp.after_pos_at > end
-        || cp.after_pos_at < cp.tail.len() as i64
-        || (cp.head.len() as i64) > end
-    {
+    verify_checkpoint_samples(&cp, f, end).then_some(cp)
+}
+
+/// Takes a warm EOF (`overflow_line.is_none()`) parser checkpoint from the
+/// shared `OP_TRANSCRIPT` cache when a live follower transitions directly from
+/// `OP_TRANSCRIPT` paging to `stream.sock` `transcript/<agent>` at `from`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn take_checkpoint_for_follow(
+    dev: u64,
+    ino: u64,
+    from: i64,
+    talk: bool,
+    results: Results,
+    prov: &Option<ProvisionalCursor>,
+    f: &std::fs::File,
+    end: i64,
+) -> Option<FollowCheckpoint> {
+    let cp = {
+        let mut guard = TRANSCRIPT_CHECKPOINTS.lock().ok()?;
+        let pos = guard.iter().position(|c| {
+            c.overflow_line.is_none()
+                && c.key.dev == dev
+                && c.key.ino == ino
+                && c.key.from == from
+                && c.key.talk == talk
+                && c.key.results == results
+                && &c.key.prov == prov
+        })?;
+        guard.remove(pos)
+    };
+    if !verify_checkpoint_samples(&cp, f, end) {
         return None;
     }
-    if !cp.head.is_empty() {
-        let mut got_head = vec![0u8; cp.head.len()];
-        let (n, err) = read_at_full(f, &mut got_head, 0);
-        if err.is_some() || n != got_head.len() || got_head != cp.head {
-            return None;
-        }
-    }
-    if !cp.tail.is_empty() {
-        let mut got_tail = vec![0u8; cp.tail.len()];
-        let off = (cp.after_pos_at - cp.tail.len() as i64) as u64;
-        let (n, err) = read_at_full(f, &mut got_tail, off);
-        if err.is_some() || n != got_tail.len() || got_tail != cp.tail {
-            return None;
-        }
-    }
-    Some(cp)
+    Some(FollowCheckpoint {
+        parser: cp.parser,
+        finals: cp.finals,
+        turn: cp.turn,
+        turn_at: cp.turn_at,
+        stop_at: cp.stop_at,
+        active_pending: cp.active_pending,
+        after_pos_at: cp.after_pos_at,
+        head: cp.head,
+        tail: cp.tail,
+    })
 }
 
 fn put_checkpoint(
@@ -1953,7 +2052,7 @@ fn put_checkpoint(
     }
 }
 
-fn time_to_unix_nanos(t: Time) -> i64 {
+pub(crate) fn time_to_unix_nanos(t: Time) -> i64 {
     if t.is_zero() {
         0
     } else {
@@ -1961,7 +2060,7 @@ fn time_to_unix_nanos(t: Time) -> i64 {
     }
 }
 
-fn time_from_unix_nanos(ns: i64) -> Time {
+pub(crate) fn time_from_unix_nanos(ns: i64) -> Time {
     if ns == 0 {
         Time::zero()
     } else {
@@ -1972,7 +2071,7 @@ fn time_from_unix_nanos(ns: i64) -> Time {
 /// Builds the opaque, path-free file-generation prefix of `session_token` from
 /// `(dev, ino)` and a non-reversible hash of the transcript path (guarding
 /// against inode reuse when an agent switches files).
-fn make_session_gen(dev: u64, ino: u64, path: &str) -> String {
+pub(crate) fn make_session_gen(dev: u64, ino: u64, path: &str) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in path.as_bytes() {
         h ^= u64::from(b);
@@ -1984,7 +2083,7 @@ fn make_session_gen(dev: u64, ino: u64, path: &str) -> String {
 /// Encodes `file_gen` plus optional authenticated per-reader provisional cursor
 /// state into an ASCII-graphic token (`<= 125` bytes on 64-bit, within the
 /// 128-byte bus wire cap).
-fn format_session_token(file_gen: &str, prov: Option<&ProvisionalCursor>) -> String {
+pub(crate) fn format_session_token(file_gen: &str, prov: Option<&ProvisionalCursor>) -> String {
     format_session_token_with_key(file_gen, prov, &CURSOR_MAC_KEY)
 }
 
@@ -2036,7 +2135,7 @@ fn parse_strict_tag_u64(s: &str) -> anyhow::Result<u64> {
 /// this process's ephemeral key (forged token or bus restart), the provisional
 /// part is ignored and treated as a fresh read from `from` with no seeded state
 /// while preserving `file_gen` transcript-switch detection.
-fn parse_session_token(tok: &str) -> anyhow::Result<(&str, Option<ProvisionalCursor>)> {
+pub(crate) fn parse_session_token(tok: &str) -> anyhow::Result<(&str, Option<ProvisionalCursor>)> {
     parse_session_token_with_key(tok, &CURSOR_MAC_KEY)
 }
 
@@ -2114,6 +2213,103 @@ fn parse_session_token_with_key<'a>(
     Ok((file_gen, Some(cursor)))
 }
 
+/// Reads an agent's current store status (`status`, `end_reason`, `status_at`,
+/// `model`, `is_ended`) without scanning session directories.
+pub(crate) fn store_agent_status(
+    svc: &agent_service::AgentService,
+    agent: &str,
+) -> (String, String, agent_bus::Time, String, bool) {
+    match svc.status_info(agent) {
+        Ok(st) => {
+            let status_str = st.status.to_string();
+            let is_ended = status_str == discovery::STATUS_ENDED;
+            let status_at = if st.updated_at.is_zero() {
+                agent_bus::Time::zero()
+            } else {
+                agent_bus::Time(st.updated_at.0)
+            };
+            (
+                status_str,
+                st.end_reason.as_str().to_string(),
+                status_at,
+                st.model,
+                is_ended,
+            )
+        }
+        Err(_) => (
+            discovery::STATUS_ENDED.to_string(),
+            "closed".to_string(),
+            agent_bus::Time::zero(),
+            String::new(),
+            true,
+        ),
+    }
+}
+
+/// Builds a path-free, scrubbed [`TranscriptSession`] shared by both
+/// `OP_TRANSCRIPT` and `stream.sock` `transcript/<agent>`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_transcript_session(
+    p: &Parser,
+    path: &str,
+    reader_harness: &str,
+    end: i64,
+    mtime: agent_bus::Time,
+    store_status: &str,
+    store_end_reason: &str,
+    store_status_at: agent_bus::Time,
+    store_model: &str,
+) -> TranscriptSession {
+    let m = p.session();
+    let session_id = if !m.session_id.is_empty() {
+        m.session_id
+    } else {
+        transcript::session_id_from_path(path)
+    };
+    let harness = if !m.harness.is_empty() {
+        m.harness
+    } else {
+        reader_harness.to_string()
+    };
+    let project = if !m.project.is_empty() && !m.project.contains('/') {
+        m.project
+    } else if !m.cwd.is_empty() {
+        let base = filepath::base(&m.cwd);
+        if base == "/" || base == "." {
+            String::new()
+        } else {
+            base
+        }
+    } else {
+        String::new()
+    };
+    let model = if !m.model.is_empty() {
+        m.model
+    } else {
+        store_model.to_string()
+    };
+    TranscriptSession {
+        session_id,
+        harness,
+        size: end,
+        mtime,
+        project,
+        title: super::logs::redact_line(&m.title),
+        agent_name: super::logs::redact_line(&m.agent_name),
+        model,
+        version: m.version,
+        git_branch: m.git_branch,
+        status: store_status.to_string(),
+        end_reason: store_end_reason.to_string(),
+        status_at: store_status_at,
+        parent_session: m.parent_session.map(|ps| TranscriptParentSession {
+            session_id: ps.session_id,
+            tool_id: ps.tool_id,
+        }),
+        continued_in: m.continued_in,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct ServeMetrics {
     #[cfg_attr(not(test), allow(dead_code))]
@@ -2124,7 +2320,7 @@ struct ServeMetrics {
 
 /// Opens a transcript file without following a trailing symlink or blocking on
 /// a FIFO, and requires it to be a regular file. Errors never include paths.
-fn open_regular_transcript(
+pub(crate) fn open_regular_transcript(
     agent: &str,
     path: &str,
 ) -> anyhow::Result<(std::fs::File, std::fs::Metadata)> {
@@ -2208,7 +2404,7 @@ pub fn serve_transcript(
 }
 
 #[cfg(test)]
-fn serve_transcript_with_line_cap(
+pub(crate) fn serve_transcript_with_line_cap(
     ctx: &Ctx,
     c: &Context,
     req: TranscriptRequest,
@@ -2318,24 +2514,8 @@ fn serve_transcript_inner(
     };
 
     // Store status for this agent only (never scans session directories).
-    let (store_status, store_end_reason, store_status_at, store_model) = match svc.status_info(&req.agent) {
-        Ok(st) => (
-            st.status.to_string(),
-            st.end_reason.as_str().to_string(),
-            if st.updated_at.is_zero() {
-                agent_bus::Time::zero()
-            } else {
-                agent_bus::Time(st.updated_at.0)
-            },
-            st.model,
-        ),
-        Err(_) => (
-            discovery::STATUS_ENDED.to_string(),
-            "closed".to_string(),
-            agent_bus::Time::zero(),
-            String::new(),
-        ),
-    };
+    let (store_status, store_end_reason, store_status_at, store_model, _) =
+        store_agent_status(svc, &req.agent);
 
     // Detect transcript switch before validating `req.from` against the new file,
     // so callers get a typed `session_changed: true` signal to restart at -1.
@@ -2378,54 +2558,17 @@ fn serve_transcript_inner(
     check_line_start_with(&f, req.from, end, "from", Some(c))?;
 
     let build_session = |p: &Parser| -> TranscriptSession {
-        let m = p.session();
-        let session_id = if !m.session_id.is_empty() {
-            m.session_id
-        } else {
-            transcript::session_id_from_path(&tref.path)
-        };
-        let harness = if !m.harness.is_empty() {
-            m.harness
-        } else {
-            reader.harness().to_string()
-        };
-        let project = if !m.project.is_empty() && !m.project.contains('/') {
-            m.project
-        } else if !m.cwd.is_empty() {
-            let base = filepath::base(&m.cwd);
-            if base == "/" || base == "." {
-                String::new()
-            } else {
-                base
-            }
-        } else {
-            String::new()
-        };
-        let model = if !m.model.is_empty() {
-            m.model
-        } else {
-            store_model.clone()
-        };
-        TranscriptSession {
-            session_id,
-            harness,
-            size: end,
+        build_transcript_session(
+            p,
+            &tref.path,
+            reader.harness(),
+            end,
             mtime,
-            project,
-            title: super::logs::redact_line(&m.title),
-            agent_name: super::logs::redact_line(&m.agent_name),
-            model,
-            version: m.version,
-            git_branch: m.git_branch,
-            status: store_status.clone(),
-            end_reason: store_end_reason.clone(),
-            status_at: store_status_at,
-            parent_session: m.parent_session.map(|ps| TranscriptParentSession {
-                session_id: ps.session_id,
-                tool_id: ps.tool_id,
-            }),
-            continued_in: m.continued_in,
-        }
+            &store_status,
+            &store_end_reason,
+            store_status_at,
+            &store_model,
+        )
     };
 
     // Only Claude transcripts support prompt rewinds (`docs/EVENTS.md`); agy and
@@ -3023,6 +3166,30 @@ struct DiscardingLine {
     total_bytes: usize,
 }
 
+pub(crate) fn omitted_raw_line_marker(
+    pos: transcript::Pos,
+    raw_bytes: usize,
+    turn: Option<&TurnRef>,
+) -> serde_json::Map<String, serde_json::Value> {
+    let meta = EventMeta {
+        id: format!("line-{}", pos.line),
+        op: transcript::OP_ADD.to_string(),
+        seq: pos.seq,
+        at: pos.at,
+        line: pos.line,
+        ts: String::new(),
+        turn: turn.cloned(),
+        agent: String::new(),
+        abandoned: false,
+        kind: "omitted".to_string(),
+    };
+    let (val, _) = meta.to_omitted_marker(raw_bytes);
+    match val {
+        serde_json::Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    }
+}
+
 fn omitted_raw_line(pos: transcript::Pos, raw_bytes: usize, turn: Option<&TurnRef>) -> BufferedLine {
     let meta = EventMeta {
         id: format!("line-{}", pos.line),
@@ -3045,7 +3212,7 @@ fn omitted_raw_line(pos: transcript::Pos, raw_bytes: usize, turn: Option<&TurnRe
 /// Strips duplicated payload bodies from a rewind abandon-only update while
 /// preserving its `id`, `op: "update"`, `abandoned: true`, `kind`, and framing
 /// fields, applying the `talk` kind filter before clearing payloads.
-fn slim_abandon_event(mut e: Event, talk: bool) -> Option<Event> {
+pub(crate) fn slim_abandon_event(mut e: Event, talk: bool) -> Option<Event> {
     if talk
         && e.kind != transcript::KIND_PROMPT
         && e.kind != transcript::KIND_SAY
@@ -3709,6 +3876,29 @@ fn finalize_transcript_page(
     }
 }
 
+/// Serializes a shaped event using the exact same `OP_TRANSCRIPT` bounded
+/// JSON + base64 backstop pipeline, returning a compact omitted marker map if
+/// the event exceeds `max_bytes`.
+pub(crate) fn event_to_bounded_map(
+    e: Event,
+    max_bytes: usize,
+) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+    match BufferedEvent::from_event(e, max_bytes)? {
+        BufferedEvent::Full { val, .. } => match val {
+            serde_json::Value::Object(map) => Ok(map),
+            _ => anyhow::bail!("transcript event did not serialize as a JSON object"),
+        },
+        BufferedEvent::Oversized { meta, raw_bytes } => {
+            let (val, _) = meta.to_omitted_marker(raw_bytes);
+            match val {
+                serde_json::Value::Object(map) => Ok(map),
+                _ => anyhow::bail!("omitted marker did not serialize as a JSON object"),
+            }
+        }
+        BufferedEvent::CollapsedLine { .. } => unreachable!(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn provisional_event_for_agent(
     ctx: &Ctx,
@@ -3720,8 +3910,22 @@ fn provisional_event_for_agent(
     turn_at: Option<DateTime<FixedOffset>>,
     stop_at: &mut Time,
 ) -> Option<(Event, String, String, Time)> {
-    let turn = turn?;
     let store = ctx.store().ok()?;
+    provisional_event_for_store(store, agent, path, finals, p, turn, turn_at, stop_at)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn provisional_event_for_store(
+    store: &Store,
+    agent: &str,
+    path: &str,
+    finals: &mut Finals,
+    p: &Parser,
+    turn: Option<&TurnRef>,
+    turn_at: Option<DateTime<FixedOffset>>,
+    stop_at: &mut Time,
+) -> Option<(Event, String, String, Time)> {
+    let turn = turn?;
     let entries = store.list_state(agent).ok()?;
     let mut result = None;
     let mut current = false;
@@ -3747,6 +3951,571 @@ fn provisional_event_for_agent(
     let mut e = finals.provisional(&turn.id, &result.value, &ts, pos)?;
     e.seq = pos.seq;
     Some((e, result.value, turn.id.clone(), result.updated_at))
+}
+
+const MAX_REMOTE_STREAM_FRAME_BYTES: usize = 2 * 1024 * 1024;
+
+#[cfg(target_os = "linux")]
+fn is_pipe_fd(fd: RawFd) -> bool {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: valid fstat on process fd into zeroed stat struct.
+    unsafe { libc::fstat(fd, &mut st) == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFIFO }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_pipe_fd(_fd: RawFd) -> bool {
+    false
+}
+
+fn run_remote_transcript(
+    ctx: &Ctx,
+    bctx: &Context,
+    r: &AgentRef,
+    opts: &StreamOptions,
+    out: &mut dyn Write,
+    out_pipe_fd: Option<RawFd>,
+) -> anyhow::Result<()> {
+    if opts.requests {
+        anyhow::bail!(
+            "remote transcript reads do not serve request blobs; run agent transcript --requests {} on {}",
+            r.name,
+            r.host
+        );
+    }
+    if opts.follow {
+        let bus_dir = PathBuf::from(ctx.cfg().bus_dir());
+        let sock_path = super::bus_stream::stream_socket_path(&bus_dir);
+        run_remote_transcript_follow_on_sock(
+            ctx,
+            bctx,
+            r,
+            opts,
+            &bus_dir,
+            &sock_path,
+            out,
+            out_pipe_fd,
+        )
+    } else {
+        run_remote_transcript_paged(ctx, bctx, r, opts, out)
+    }
+}
+
+fn run_remote_transcript_paged(
+    ctx: &Ctx,
+    bctx: &Context,
+    r: &AgentRef,
+    opts: &StreamOptions,
+    out: &mut dyn Write,
+) -> anyhow::Result<()> {
+    let results_str = opts.shape.results.as_str().to_string();
+    super::remote::call_remote(ctx, &r.host, |client| {
+        let mut from = opts.from;
+        let mut session_token = String::new();
+        let mut last_session: Option<TranscriptStreamSession> = None;
+
+        loop {
+            if bctx.is_done() || opts.reader_gone.as_ref().is_some_and(|g| g()) {
+                return Ok(());
+            }
+            let req = TranscriptRequest {
+                agent: r.name.clone(),
+                from,
+                until: opts.until,
+                talk: opts.shape.talk,
+                results: results_str.clone(),
+                requests: false,
+                session_token: session_token.clone(),
+                max_bytes: 0,
+            };
+            let resp = client.transcript(bctx, r, req)?;
+            if resp.session_changed {
+                anyhow::bail!(
+                    "remote transcript for {r} switched or was rewritten while reading; run agent transcript {r} again"
+                );
+            }
+            let session_frame = TranscriptStreamSession {
+                session: resp.session,
+                session_token: resp.session_token.clone(),
+                scrubbed: resp.scrubbed,
+            };
+            if last_session.as_ref() != Some(&session_frame) {
+                let line = typed_json_line("session", &session_frame)?;
+                out.write_all(line.as_bytes())?;
+                last_session = Some(session_frame);
+            }
+            for ev in resp.events {
+                let mut map = match ev {
+                    serde_json::Value::Object(m) => m,
+                    other => anyhow::bail!(
+                        "remote transcript for {r} returned non-object event: {other}"
+                    ),
+                };
+                map.remove("type");
+                let line = typed_json_line("event", &map)?;
+                out.write_all(line.as_bytes())?;
+            }
+            out.flush()?;
+            if !resp.truncated {
+                return Ok(());
+            }
+            if resp.next_from <= from {
+                anyhow::bail!(
+                    "remote transcript page for {r} did not advance cursor (from={from}, next_from={})",
+                    resp.next_from
+                );
+            }
+            from = resp.next_from;
+            session_token = resp.session_token;
+        }
+    })
+}
+
+fn encode_transcript_stream_start(
+    from: i64,
+    session_token: &str,
+    opts: &StreamOptions,
+) -> anyhow::Result<Vec<u8>> {
+    let start = TranscriptStreamStart {
+        from,
+        session_token: session_token.to_string(),
+        talk: opts.shape.talk,
+        results: opts.shape.results.as_str().to_string(),
+        requests: false,
+    };
+    let mut line = serde_json::to_vec(&start)?;
+    line.push(b'\n');
+    Ok(line)
+}
+
+fn format_transcript_dial_error(
+    err: super::attach_stream::DialFailure,
+    host: &str,
+    agent: &str,
+    sock_path: &Path,
+) -> anyhow::Error {
+    use super::attach_stream::{DialFailure, sanitize_one_line};
+    match err {
+        DialFailure::LocalSocketUnavailable(e) => anyhow::anyhow!(
+            "local bus stream socket ({}) is not running ({e}); start or restart the bus with agent bus start / agent bus restart",
+            sock_path.display()
+        ),
+        DialFailure::Interrupted => {
+            anyhow::anyhow!("interrupted while dialing {host} (transcript/{agent})")
+        }
+        DialFailure::Io(e) => {
+            e.context(format!("dialing transcript stream to {host} (transcript/{agent})"))
+        }
+        DialFailure::Rejected(e) => {
+            let msg = sanitize_one_line(&e.message);
+            match e.code {
+                StreamErrorCode::NoHost => anyhow::anyhow!(
+                    "{host} is not linked on the bus; link it with agent bus trust <{host}.pub.json> and agent bus restart"
+                ),
+                StreamErrorCode::HostOffline => anyhow::anyhow!(
+                    "{host} is not linked on the bus (offline); check agent bus status or run agent bus start on {host}"
+                ),
+                StreamErrorCode::NotReady => anyhow::anyhow!(
+                    "{host} is online on the bus but is not serving transcript streams ({msg}); ensure stream is in --remote-ops and update agent on {host}"
+                ),
+                StreamErrorCode::Refused => {
+                    anyhow::anyhow!("{host} refused transcript stream for transcript/{agent}: {msg}")
+                }
+                StreamErrorCode::NotFound => {
+                    anyhow::anyhow!("agent {agent:?} was not found on {host}: {msg}")
+                }
+                StreamErrorCode::TooMany => {
+                    anyhow::anyhow!("{host} has too many open bus streams: {msg}")
+                }
+                StreamErrorCode::BusDown => anyhow::anyhow!(
+                    "this host's bus is not connected ({msg}); check agent bus status"
+                ),
+                StreamErrorCode::Timeout => anyhow::anyhow!(
+                    "timed out opening transcript stream to {host} (transcript/{agent}): {msg}"
+                ),
+                StreamErrorCode::Local | StreamErrorCode::BadRequest => anyhow::anyhow!(
+                    "stream dial to {host} (transcript/{agent}) failed ({}): {msg}",
+                    e.code
+                ),
+            }
+        }
+    }
+}
+
+enum FollowReadOutcome {
+    Done,
+    BareEof { saw_new_event: bool },
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_remote_transcript_follow_on_sock(
+    ctx: &Ctx,
+    bctx: &Context,
+    r: &AgentRef,
+    opts: &StreamOptions,
+    bus_dir: &Path,
+    sock_path: &Path,
+    out: &mut dyn Write,
+    out_pipe_fd: Option<RawFd>,
+) -> anyhow::Result<()> {
+    use super::attach_stream::{
+        DialFailure, LinkWaitOutcome, MAX_IMMEDIATE_REDIALS, WatchLinksClient,
+        dial_stream_sock_with_pipeline, is_link_wait_code,
+    };
+
+    let (stop_rd, stop_wr) = super::watch::nonblocking_pipe()?;
+    let stop_flag = Arc::new(AtomicBool::new(bctx.is_done()));
+    let stop_wr_fd = Arc::new(stop_wr);
+    let flag_cl = Arc::clone(&stop_flag);
+    let wr_cl = Arc::clone(&stop_wr_fd);
+    let _on_cancel = bctx.on_done(move || {
+        flag_cl.store(true, Ordering::SeqCst);
+        super::bus_sock::wake_fd(wr_cl.as_raw_fd());
+    });
+    if bctx.is_done() {
+        stop_flag.store(true, Ordering::SeqCst);
+        super::bus_sock::wake_fd(stop_wr_fd.as_raw_fd());
+        return Ok(());
+    }
+
+    let service = format!("transcript/{}", r.name);
+    let mut last_at = opts.from;
+    let mut session_token = String::new();
+    let mut last_session: Option<TranscriptStreamSession> = None;
+
+    // Open persistent watch_links BEFORE the initial dial so every subsequent
+    // link transition is strictly ordered against `LinkTracker`'s mutex.
+    let mut watcher = match WatchLinksClient::connect_with_stop(sock_path, &r.host, &stop_flag) {
+        Ok(w) => w,
+        Err(DialFailure::Interrupted) => return Ok(()),
+        Err(e) => return Err(format_transcript_dial_error(e, &r.host, &r.name, sock_path)),
+    };
+
+    let start_line = encode_transcript_stream_start(last_at, &session_token, opts)?;
+    let mut sock = match dial_stream_sock_with_pipeline(
+        sock_path,
+        &r.host,
+        &service,
+        &start_line,
+        false,
+        &stop_flag,
+    ) {
+        Ok(s) => s,
+        Err(DialFailure::Interrupted) => return Ok(()),
+        Err(e) => return Err(format_transcript_dial_error(e, &r.host, &r.name, sock_path)),
+    };
+
+    watcher.drain_nonblocking();
+    ctx.notice(format!("Following {r} (bounded, scrubbed). Ctrl-C stops."));
+
+    let mut immediate_redials: u32 = 0;
+    let mut last_transition_seq = watcher.transition_seq();
+
+    loop {
+        watcher.note_attached();
+        let outcome = read_remote_stream_until_eof(
+            r,
+            &sock,
+            &mut watcher,
+            stop_rd.as_raw_fd(),
+            &stop_flag,
+            out,
+            out_pipe_fd,
+            opts.reader_gone.as_ref(),
+            &mut last_at,
+            &mut session_token,
+            &mut last_session,
+        )?;
+        drop(sock);
+
+        let saw_new_event = match outcome {
+            FollowReadOutcome::Done => return Ok(()),
+            FollowReadOutcome::BareEof { saw_new_event } => saw_new_event,
+        };
+
+        if stop_flag.load(Ordering::SeqCst) || opts.reader_gone.as_ref().is_some_and(|g| g()) {
+            return Ok(());
+        }
+
+        watcher.drain_nonblocking();
+        if saw_new_event || watcher.transition_seq() != last_transition_seq {
+            immediate_redials = 0;
+            last_transition_seq = watcher.transition_seq();
+        }
+
+        let start_line = encode_transcript_stream_start(last_at, &session_token, opts)?;
+        if watcher.can_immediate_redial() {
+            if !saw_new_event {
+                if immediate_redials >= MAX_IMMEDIATE_REDIALS {
+                    anyhow::bail!(
+                        "reached the immediate reconnect limit ({MAX_IMMEDIATE_REDIALS} reconnects to {} without progress or a link transition); run agent transcript {r} --follow again",
+                        r.host
+                    );
+                }
+                immediate_redials += 1;
+            }
+            match dial_stream_sock_with_pipeline(
+                sock_path,
+                &r.host,
+                &service,
+                &start_line,
+                true,
+                &stop_flag,
+            ) {
+                Ok(new_sock) => {
+                    ctx.notice(format!("[{r}: stream interrupted; reconnected]"));
+                    sock = new_sock;
+                    continue;
+                }
+                Err(DialFailure::Interrupted) => return Ok(()),
+                Err(DialFailure::Rejected(e)) if is_link_wait_code(e.code) => {
+                    watcher.mark_link_down_from_dial(e.code.as_str());
+                }
+                Err(DialFailure::LocalSocketUnavailable(_)) => {
+                    watcher.mark_bus_down_from_dial();
+                }
+                Err(other) => {
+                    return Err(format_transcript_dial_error(
+                        other, &r.host, &r.name, sock_path,
+                    ));
+                }
+            }
+        }
+
+        // Link (or local bus) is down: wait purely event-driven on watch_links
+        // (reconnecting via BusDirWatcher on local bus restart). Zero timers.
+        ctx.notice(format!(
+            "[{r}: connection lost ({}); waiting for {} link up — Ctrl-C to stop]",
+            watcher.down_reason(),
+            r.host
+        ));
+
+        loop {
+            match watcher.wait_for_link_up_with_stop(
+                bus_dir,
+                sock_path,
+                stop_rd.as_raw_fd(),
+                &stop_flag,
+            ) {
+                LinkWaitOutcome::Interrupted(_) => return Ok(()),
+                LinkWaitOutcome::Up => {
+                    if opts.reader_gone.as_ref().is_some_and(|g| g()) {
+                        return Ok(());
+                    }
+                    immediate_redials = 0;
+                    last_transition_seq = watcher.transition_seq();
+                    let start_line =
+                        encode_transcript_stream_start(last_at, &session_token, opts)?;
+                    match dial_stream_sock_with_pipeline(
+                        sock_path,
+                        &r.host,
+                        &service,
+                        &start_line,
+                        true,
+                        &stop_flag,
+                    ) {
+                        Ok(new_sock) => {
+                            sock = new_sock;
+                            break;
+                        }
+                        Err(DialFailure::Interrupted) => return Ok(()),
+                        Err(DialFailure::Rejected(e)) if is_link_wait_code(e.code) => {
+                            watcher.mark_link_down_from_dial(e.code.as_str());
+                        }
+                        Err(DialFailure::LocalSocketUnavailable(_)) => {
+                            watcher.mark_bus_down_from_dial();
+                        }
+                        Err(other) => {
+                            return Err(format_transcript_dial_error(
+                                other, &r.host, &r.name, sock_path,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_remote_stream_until_eof(
+    r: &AgentRef,
+    sock: &std::os::unix::net::UnixStream,
+    watcher: &mut super::attach_stream::WatchLinksClient,
+    stop_rd: RawFd,
+    stop_flag: &AtomicBool,
+    out: &mut dyn Write,
+    out_pipe_fd: Option<RawFd>,
+    reader_gone: Option<&ReaderGone>,
+    last_at: &mut i64,
+    session_token: &mut String,
+    last_session: &mut Option<TranscriptStreamSession>,
+) -> anyhow::Result<FollowReadOutcome> {
+    sock.set_nonblocking(true)?;
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 8192];
+    let mut saw_new_event = false;
+
+    loop {
+        if stop_flag.load(Ordering::SeqCst) || reader_gone.is_some_and(|g| g()) {
+            return Ok(FollowReadOutcome::Done);
+        }
+
+        // Drain all currently buffered bytes from the stream before polling so
+        // an `end` / `session_changed` / `error` frame already in the kernel
+        // buffer is always decoded before observing POLLHUP / EOF.
+        let mut eof = false;
+        loop {
+            // SAFETY: non-blocking recv on owned UnixStream fd into stack buffer.
+            let n = unsafe {
+                libc::recv(
+                    sock.as_raw_fd(),
+                    tmp.as_mut_ptr().cast(),
+                    tmp.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if n > 0 {
+                let chunk = &tmp[..n as usize];
+                for &b in chunk {
+                    if b == b'\n' {
+                        if buf.last() == Some(&b'\r') {
+                            buf.pop();
+                        }
+                        if !buf.is_empty() {
+                            let mut frame: TranscriptStreamFrame = serde_json::from_slice(&buf)
+                                .map_err(|e| {
+                                    anyhow::anyhow!(
+                                        "invalid transcript stream frame from {r}: {e}"
+                                    )
+                                })?;
+                            buf.clear();
+                            clean_transcript_stream_frame(&mut frame);
+                            match frame {
+                                TranscriptStreamFrame::Session(s) => {
+                                    if !s.session_token.is_empty() {
+                                        *session_token = s.session_token.clone();
+                                    }
+                                    if last_session.as_ref() != Some(&s) {
+                                        let line = typed_json_line("session", &s)?;
+                                        out.write_all(line.as_bytes())?;
+                                        out.flush()?;
+                                        *last_session = Some(s);
+                                    }
+                                }
+                                TranscriptStreamFrame::Event(mut map) => {
+                                    saw_new_event = true;
+                                    let is_provisional = map
+                                        .get("say")
+                                        .and_then(|s| s.get("provisional"))
+                                        .and_then(|v| v.as_bool())
+                                        .unwrap_or(false)
+                                        || map
+                                            .get("provisional")
+                                            .and_then(|v| v.as_bool())
+                                            .unwrap_or(false);
+                                    if !is_provisional
+                                        && let Some(at) = map.get("at").and_then(|v| v.as_i64())
+                                    {
+                                        *last_at = (*last_at).max(at);
+                                    }
+                                    map.remove("type");
+                                    let line = typed_json_line("event", &map)?;
+                                    out.write_all(line.as_bytes())?;
+                                    out.flush()?;
+                                }
+                                TranscriptStreamFrame::End(_) => {
+                                    return Ok(FollowReadOutcome::Done);
+                                }
+                                TranscriptStreamFrame::SessionChanged(_) => {
+                                    anyhow::bail!(
+                                        "remote transcript for {r} switched or was rewritten; run agent transcript {r} --follow again"
+                                    );
+                                }
+                                TranscriptStreamFrame::Error(e) => {
+                                    anyhow::bail!(
+                                        "remote transcript stream error ({}): {}",
+                                        e.code,
+                                        e.message
+                                    );
+                                }
+                            }
+                        }
+                    } else if buf.len() < MAX_REMOTE_STREAM_FRAME_BYTES {
+                        buf.push(b);
+                    } else {
+                        anyhow::bail!(
+                            "remote transcript stream frame from {r} exceeded {MAX_REMOTE_STREAM_FRAME_BYTES} bytes"
+                        );
+                    }
+                }
+                continue;
+            }
+            if n == 0 {
+                eof = true;
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                if stop_flag.load(Ordering::SeqCst) {
+                    return Ok(FollowReadOutcome::Done);
+                }
+                continue;
+            }
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                break;
+            }
+            eof = true;
+            break;
+        }
+
+        if eof {
+            return Ok(FollowReadOutcome::BareEof { saw_new_event });
+        }
+
+        watcher.drain_nonblocking();
+
+        let watch_fd = watcher.sock_fd();
+        let mut fds = [
+            libc::pollfd {
+                fd: sock.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stop_rd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: watch_fd,
+                events: if watch_fd >= 0 { libc::POLLIN } else { 0 },
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: out_pipe_fd.unwrap_or(-1),
+                events: 0,
+                revents: 0,
+            },
+        ];
+        // SAFETY: valid 4-element pollfd array on owned/valid fds (negative fds ignored by poll).
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Ok(FollowReadOutcome::BareEof { saw_new_event });
+        }
+        if fds[1].revents != 0 || stop_flag.load(Ordering::SeqCst) {
+            return Ok(FollowReadOutcome::Done);
+        }
+        if out_pipe_fd.is_some() && (fds[3].revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
+            return Ok(FollowReadOutcome::Done);
+        }
+        if fds[2].revents != 0 {
+            watcher.drain_nonblocking();
+        }
+    }
 }
 
 #[cfg(test)]

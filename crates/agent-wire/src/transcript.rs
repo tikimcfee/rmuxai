@@ -265,3 +265,148 @@ impl Default for TranscriptResponse {
         }
     }
 }
+
+/// One-line JSON start/resume frame sent by a follower on `stream.sock`
+/// `transcript/<agent>` immediately after dial succeeds (may be pipelined
+/// right after the `{"op":"dial",...}\n` header line).
+///
+/// Serves the exact same bounded, serving-host-scrubbed shape as `OP_TRANSCRIPT`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptStreamStart {
+    /// Resume strictly after the source line starting at this byte offset
+    /// (`-1` reads from byte 0).
+    #[serde(
+        default = "default_neg_one",
+        deserialize_with = "null_neg_one",
+        skip_serializing_if = "is_neg_one"
+    )]
+    pub from: i64,
+    /// Opaque HMAC-authenticated cursor token returned by a previous
+    /// `OP_TRANSCRIPT` reply or `transcript/<agent>` `"session"` frame.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub session_token: String,
+    /// Keep only prompts, replies, and one-line tool calls (calls without input;
+    /// defaults `results` to `"none"` when `results` is empty).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub talk: bool,
+    /// Tool result retention: `"whole"`, `"once"`, or `"none"`. Empty defaults
+    /// to `"none"` when `talk` is true, else `"whole"`. `tool.result.structured`
+    /// is always dropped on the served RPC/stream shape.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub results: String,
+    /// Unsupported on `transcript/<agent>`: setting `requests: true` is refused
+    /// with a terminal `"error"` frame.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub requests: bool,
+}
+
+impl Default for TranscriptStreamStart {
+    fn default() -> Self {
+        Self {
+            from: TRANSCRIPT_OFFSET_NONE,
+            session_token: String::new(),
+            talk: false,
+            results: String::new(),
+            requests: false,
+        }
+    }
+}
+
+/// `"session"` NDJSON line payload on `stream.sock` `transcript/<agent>`:
+/// flat path-free [`TranscriptSession`] fields plus `session_token` and
+/// `scrubbed: true`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptStreamSession {
+    #[serde(flatten)]
+    pub session: TranscriptSession,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub session_token: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub scrubbed: bool,
+}
+
+/// Terminal `"session_changed"` NDJSON line emitted on `transcript/<agent>`
+/// before clean EOF when the transcript switched (`/clear`, respawn) or was
+/// replaced/truncated/rewritten in place.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptStreamSessionChanged {
+    #[serde(default)]
+    pub session: TranscriptSession,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub session_token: String,
+    #[serde(default = "default_neg_one", deserialize_with = "null_neg_one")]
+    pub from: i64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub scrubbed: bool,
+}
+
+impl Default for TranscriptStreamSessionChanged {
+    fn default() -> Self {
+        Self {
+            session: TranscriptSession::default(),
+            session_token: String::new(),
+            from: TRANSCRIPT_OFFSET_NONE,
+            scrubbed: true,
+        }
+    }
+}
+
+/// Terminal `"end"` NDJSON line emitted on `transcript/<agent>` immediately
+/// before clean close (`StreamFrame::Fin`) when the agent ends or is removed,
+/// allowing followers to distinguish a clean agent end from a bare EOF caused
+/// by a link drop or bus restart.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptStreamEnd {
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub reason: String,
+}
+
+/// Terminal `"error"` NDJSON line emitted on `transcript/<agent>` before close
+/// when the start frame is invalid or the transcript becomes unreadable.
+/// Never carries raw host filesystem paths.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptStreamError {
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub code: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub message: String,
+}
+
+/// One NDJSON frame sent from the serving host on `stream.sock` `transcript/<agent>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TranscriptStreamFrame {
+    Session(TranscriptStreamSession),
+    Event(serde_json::Map<String, serde_json::Value>),
+    SessionChanged(TranscriptStreamSessionChanged),
+    End(TranscriptStreamEnd),
+    Error(TranscriptStreamError),
+}

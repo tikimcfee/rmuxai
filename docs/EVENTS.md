@@ -23,10 +23,13 @@ The types are in `crates/agent-transcript/src/events.rs`; the Session is
   `--json` prints an array of Sessions. `--dirs` prints the directories it scans instead
   (`--dirs --json`: `[{harness, path, origin: config|default, exists}]`). `docs/ARCHITECTURE.md` ("Sessions") says where each
   field comes from and how status is decided.
-- `agent transcript <name|session-id|path> [--follow] [--from <byte>] [--until <byte>]
+- `agent transcript <name[@host]|session-id|path> [--follow] [--from <byte>] [--until <byte>]
   [--requests]`: one session's events, as JSON lines. The session is a workgroup agent's
-  name (its current transcript), a session id or the start of only one, or a transcript's
-  path. (`agent events` is the bus's status feed, not this; `agent events --all-kinds`, its
+  name (its current transcript, or `name@host` on another bus-linked host), a session id or
+  the start of only one, or a transcript's path. Remote `name@host` reads use `OP_TRANSCRIPT`
+  (paged) or `stream.sock` `transcript/<name>` (`--follow`, auto-reconnecting via
+  `watch_links`) in the uniform bounded, serving-host-scrubbed shape below; local reads keep
+  their full shapes. (`agent events` is the bus's status feed, not this; `agent events --all-kinds`, its
   every kind, is in `docs/ARCHITECTURE.md`, "Every kind of event".)
   - `--from` resumes after the line at a byte offset: the `at` of the last event the reader
     holds that isn't a provisional reply (see `say`). That line's events are not sent again
@@ -253,6 +256,42 @@ reserve) and commits source lines atomically so `next_from` is always a whole-li
     an `"op": "update"` **must not** be merged as an empty update overwriting an earlier full event
     with the same `id` — keep the earlier event's payload (recording that a larger update was
     omitted) rather than blanking it.
+
+### Live follow over `stream.sock` (`transcript/<agent>`)
+
+Displays (such as the wall) and `agent transcript name@host --follow` tail an agent's transcript
+live over `<bus_dir>/stream.sock` using service `"transcript/<agent>"` (both locally in-process on
+the host's own `stream.sock` and remotely across the bus via Zenoh `StreamTarget`). It serves the
+exact same bounded, serving-host-scrubbed shape, path-free `TranscriptSession`, and HMAC-SHA256
+authenticated `session_token` as `OP_TRANSCRIPT` (`crates/agent-wire/src/transcript.rs`):
+
+- **Start frame (`TranscriptStreamStart`):** immediately after `{"op":"dial","host":"H","service":"transcript/<agent>"}\n`
+  (pipelinable in the same write with zero extra round trip), the follower sends one bounded
+  (`<= 4096` B) JSON line:
+  ```jsonc
+  { "from": -1, "session_token": "", "talk": false, "results": "whole" }
+  ```
+  `requests: true` is refused with a terminal `"error"` frame. A malformed `session_token` fails
+  with `"error"`; a valid-syntax bad or stale HMAC tag ignores only the provisional suffix and
+  resumes from `from` (preserving `file_gen` switch detection).
+- **Server NDJSON frames (`TranscriptStreamFrame`):**
+  - `{"type":"session", ...TranscriptSession..., "session_token":"…", "scrubbed":true}` — always
+    emitted first before any `"event"` line, and again whenever session metadata or `session_token`
+    changes (always enqueued *after* a provisional `#final` `"event"` so a mid-write drop is
+    at-least-once).
+  - `{"type":"event", ...}` — exact same bounded scrubbed `Event` or omitted marker as `OP_TRANSCRIPT`.
+  - `{"type":"session_changed", "session":{…}, "session_token":"<new>", "from":-1, "scrubbed":true}`
+    followed by clean EOF — emitted on stale `file_gen`, transcript switch (`/clear`, respawn), or
+    in-place truncation/rewrite.
+  - `{"type":"end", "reason":"ended|closed|removed|…"}` followed by clean EOF (`StreamFrame::Fin`)
+    — emitted after flushing any final records when the agent ends or is removed, distinguishing a
+    clean agent end from a bare transport EOF (link drop / bus restart).
+  - `{"type":"error", "code":"bad_request|not_found|refused|io", "message":"<path-free>"}`
+    followed by clean EOF — terminal protocol, validation, or I/O failure.
+- **Reconnect resume:** followers track `last_at` (maximum `at` of non-provisional `"event"` lines)
+  and `session_token` (from `"session"` lines). On bare EOF without `"end"`, followers wait
+  event-driven on `watch_links` and redial `transcript/<agent>` with `{from: last_at, session_token}`
+  to resume without duplicating pending Claude Stop provisional replies.
 - **Slim abandon-only updates:** on a Claude rewind line, the trailing abandon-only updates
   (`"op": "update"`, `"abandoned": true`) omit their unchanged `<kind>` payload fields on bounded
   RPC pages so a large abandoned branch stays compact. Readers apply `"abandoned": true` to the
