@@ -10,28 +10,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// OS `sockaddr_un.sun_path` limit (excluding the trailing NUL byte):
-/// 107 bytes on Linux, 103 bytes on macOS.
-pub(crate) fn max_socket_path_len() -> usize {
-    // SAFETY: zeroed sockaddr_un is only inspected for its fixed-size `sun_path` array length.
-    let un: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    un.sun_path.len().saturating_sub(1)
-}
-
-/// Checks up front that Unix socket `path` fits within `sockaddr_un.sun_path`
-/// so callers get a clear error instead of an opaque OS bind failure.
-pub(crate) fn check_socket_path_len(path: &Path) -> anyhow::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let len = path.as_os_str().as_bytes().len();
-    let max = max_socket_path_len();
-    if len > max {
-        anyhow::bail!(
-            "socket path {} is {len} bytes, over this OS's {max}-byte Unix socket limit (use a shorter path or data dir)",
-            path.display()
-        );
-    }
-    Ok(())
-}
+pub(crate) use agent_bus::{check_socket_path_len, max_socket_path_len};
 
 /// Guard that removes a bound Unix socket on drop only if it is still the exact
 /// socket (`dev`, `ino`) we created.

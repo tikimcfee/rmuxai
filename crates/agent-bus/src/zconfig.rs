@@ -69,6 +69,42 @@ pub fn local_socket(dir: &Path) -> PathBuf {
     dir.join(BUS_SOCKET_FILE)
 }
 
+/// OS `sockaddr_un.sun_path` buffer size in bytes (including trailing NUL):
+/// 108 on Linux, 104 on macOS.
+pub fn sun_path_size() -> usize {
+    // SAFETY: zeroed sockaddr_un is only inspected for its fixed-size `sun_path` array length.
+    let un: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    un.sun_path.len()
+}
+
+/// Maximum usable Unix socket path length in bytes (excluding trailing NUL):
+/// 107 on Linux (`sun_path` 108), 103 on macOS (`sun_path` 104).
+pub fn max_socket_path_len() -> usize {
+    sun_path_size().saturating_sub(1)
+}
+
+/// Checks up front that Unix socket `path` fits within `sockaddr_un.sun_path`
+/// so callers fail fast with the exact path, OS limit, and fix hint instead of
+/// an opaque `SUN_LEN` or OS bind error (frictions #80, #101).
+pub fn check_socket_path_len(path: &Path) -> anyhow::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let len = path.as_os_str().as_bytes().len();
+    let sun_path = sun_path_size();
+    let max = max_socket_path_len();
+    if len > max {
+        anyhow::bail!(
+            "Unix socket path {} is {len} bytes, over this OS's {max}-byte Unix socket limit (sun_path is {sun_path} bytes incl. NUL: 108 on Linux, 104 on macOS; use a shorter data dir or --dir)",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Checks up front that `<dir>/bus.sock` fits within `sockaddr_un.sun_path`.
+pub fn check_bus_socket_path_len(dir: &Path) -> anyhow::Result<()> {
+    check_socket_path_len(&local_socket(dir))
+}
+
 /// What a host's router needs.
 pub struct RouterSpec<'a> {
     /// The bus dir: identity, peers, the local socket.
@@ -806,4 +842,43 @@ pub fn cert_common_name(der: &[u8]) -> anyhow::Result<String> {
         anyhow::bail!("certificate has an empty common name");
     }
     Ok(cn.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn socket_path_len_boundary_and_message() {
+        let sun = sun_path_size();
+        #[cfg(target_os = "linux")]
+        assert_eq!(sun, 108);
+        #[cfg(target_os = "macos")]
+        assert_eq!(sun, 104);
+
+        let max = max_socket_path_len();
+        assert_eq!(max, sun - 1);
+
+        let ok_path = PathBuf::from(format!("/{}", "a".repeat(max - 1)));
+        assert_eq!(ok_path.as_os_str().len(), max);
+        check_socket_path_len(&ok_path).expect("exact max length must pass");
+
+        let too_long = PathBuf::from(format!("/{}", "a".repeat(max)));
+        assert_eq!(too_long.as_os_str().len(), max + 1);
+        let msg = format!("{:#}", check_socket_path_len(&too_long).unwrap_err());
+        assert!(msg.contains(&too_long.display().to_string()), "{msg}");
+        assert!(msg.contains(&format!("{} bytes", max + 1)), "{msg}");
+        assert!(msg.contains("Unix socket limit"), "{msg}");
+        assert!(
+            msg.contains("108 on Linux") && msg.contains("104 on macOS"),
+            "{msg}"
+        );
+        assert!(msg.contains("--dir"), "{msg}");
+
+        // Helper for `<dir>/bus.sock` rejects a dir that makes bus.sock exceed max.
+        let long_dir = PathBuf::from(format!("/{}", "d".repeat(max)));
+        let bus_err = format!("{:#}", check_bus_socket_path_len(&long_dir).unwrap_err());
+        assert!(bus_err.contains(BUS_SOCKET_FILE), "{bus_err}");
+        assert!(bus_err.contains("Unix socket limit"), "{bus_err}");
+    }
 }

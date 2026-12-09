@@ -790,12 +790,10 @@ pub fn serve_bus(
         };
     let serve_practice = practice_source_configured
         && args.remote_ops.iter().any(|o| o == agent_bus::OP_PRACTICE);
-    // Check the mux and stream socket path lengths up front (same dir as bus.sock)
-    // so an overlong data dir fails immediately with a clear error (friction #101).
-    let mux_path = super::screen_mux::mux_socket_path(std::path::Path::new(&cfg.bus_dir()));
-    super::bus_dir_watch::check_socket_path_len(&mux_path)?;
-    let stream_path = super::bus_stream::stream_socket_path(std::path::Path::new(&cfg.bus_dir()));
-    super::bus_dir_watch::check_socket_path_len(&stream_path)?;
+    // Check all bus Unix socket path lengths up front (`bus.sock`, `mux.sock`,
+    // `stream.sock`) so an overlong data dir fails immediately with a clear
+    // error instead of Zenoh's bare SUN_LEN (frictions #80, #101).
+    let (mux_path, stream_path) = check_bus_dir_socket_paths(std::path::Path::new(&cfg.bus_dir()))?;
     // On macOS the daemon spawns agent-busd as its own responsible process
     // when it can hold the Local Network permission (Go: runBusDisclaimed,
     // for the agent binary itself), and agent-busd watches this process
@@ -1404,10 +1402,26 @@ fn start_bus_session(ctx: &Ctx, s: &BusSettings) -> anyhow::Result<()> {
     run_bus_in(ctx, &host, &run, &log)
 }
 
+/// Checks every Unix socket placed under `bus_dir` (`bus.sock`, `mux.sock`,
+/// `stream.sock`) against `sockaddr_un.sun_path` up front so `bus start`,
+/// `bus restart`, and `bus run` fail before spawning sessions or hitting
+/// Zenoh's bare SUN_LEN error (frictions #80, #101).
+pub(crate) fn check_bus_dir_socket_paths(
+    bus_dir: &std::path::Path,
+) -> anyhow::Result<(std::path::PathBuf, std::path::PathBuf)> {
+    agent_bus::check_bus_socket_path_len(bus_dir)?;
+    let mux_path = super::screen_mux::mux_socket_path(bus_dir);
+    agent_bus::check_socket_path_len(&mux_path)?;
+    let stream_path = super::bus_stream::stream_socket_path(bus_dir);
+    agent_bus::check_socket_path_len(&stream_path)?;
+    Ok((mux_path, stream_path))
+}
+
 /// The command line that runs the bus as host with s, checking first that
 /// it can (Go: busRunCommand).
 pub fn bus_run_command(ctx: &Ctx, host: &str, s: &BusSettings) -> anyhow::Result<String> {
     let cfg = ctx.cfg();
+    check_bus_dir_socket_paths(std::path::Path::new(&cfg.bus_dir()))?;
     agent_bus::load_identity(cfg.bus_dir(), host)?;
     if cfg.agent_binary.is_empty() {
         anyhow::bail!("can't locate the agent binary to run the bus");

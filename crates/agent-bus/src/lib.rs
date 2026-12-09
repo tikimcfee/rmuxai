@@ -70,3 +70,7 @@ pub use stream::{
     StreamTargetConfig,
 };
 pub use tasks_client::task_store_hosts;
+pub use zconfig::{
+    BUS_SOCKET_FILE, check_bus_socket_path_len, check_socket_path_len, max_socket_path_len,
+    sun_path_size,
+};
