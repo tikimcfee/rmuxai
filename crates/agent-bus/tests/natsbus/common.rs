@@ -6,10 +6,9 @@ use agent_base::await_;
 use agent_bus::{
     AgentInfo, CallbackSubscription, Caller, CaptureRequest, CaptureResponse, Conn, Context,
     Daemon, DaemonConfig, DeliverResponse, FRICTION_RESOLVE, FrictionEntry, FrictionRef,
-    FrictionRequest, FrictionResponse, Handler, Identity, InputFailed, InputOpened, InputRequest,
-    InputSent, InputSize, KEYS_NO_TERMINAL, KeysRequest, KeysResponse, ListRequest, ListResponse,
-    LogsRequest, LogsResponse, Msg, Observation, PeerBundle, RespondRequest, ResumeRequest,
-    ResumeResponse, ScreenFrames, ScreenOpened, ScreenRequest, SendRequest, SendResponse,
+    FrictionRequest, FrictionResponse, Handler, Identity, KEYS_NO_TERMINAL, KeysRequest,
+    KeysResponse, ListRequest, ListResponse, LogsRequest, LogsResponse, Msg, Observation,
+    PeerBundle, RespondRequest, ResumeRequest, ResumeResponse, SendRequest, SendResponse,
     SpawnRequest, SpawnResponse, StateEntryInfo, StateRequest, StateResponse, StatusEvent,
     StatusRequest, StatusResponse, Time, WaitOptions, connect_local, init_identity, publish_status,
     start_daemon, subject_rpc_from, subject_status, trust_peer,
@@ -523,8 +522,6 @@ pub enum RecordedReq {
     /// A manage request, by its `sessions`.
     Manage(i64),
     State(StateRequest),
-    Screen(ScreenRequest),
-    Input(InputRequest),
 }
 
 pub const LAZY_DELAY: Duration = Duration::from_millis(200);
@@ -641,7 +638,7 @@ impl Handler for FakeRpc {
             });
         }
         if req.grid {
-            let grid = serde_json::from_value(serde_json::json!({
+            let grid = serde_json::json!({
                 "rows": 1, "cols": 80,
                 "grid": [{"runs": [
                     {"text": format!("screen of {}", req.agent)},
@@ -649,8 +646,7 @@ impl Handler for FakeRpc {
                     {"text": "\u{1b}[2J\u{7}x"}
                 ]}],
                 "cursor": {"row": 0, "col": 3, "visible": true}
-            }))
-            .unwrap();
+            });
             return Ok(CaptureResponse {
                 output: String::new(),
                 grid: Some(grid),
@@ -816,220 +812,6 @@ impl Handler for FakeRpc {
             ..Default::default()
         })
     }
-
-    fn screen_open(&self, ctx: &Context, req: ScreenRequest) -> anyhow::Result<ScreenOpened> {
-        self.record(RecordedReq::Screen(req.clone()));
-        let check_name = if !req.agent.is_empty() {
-            req.agent.as_str()
-        } else {
-            req.terminal.as_str()
-        };
-        self.check(ctx, check_name)?;
-        Ok(ScreenOpened {
-            stream: "s1".to_string(),
-            handle: 7,
-            cols: 80,
-            rows: 24,
-            seq: 100,
-            instance: "inst-1".to_string(),
-            generation: 2,
-            watched: !req.viewer.is_empty(),
-        })
-    }
-
-    fn screen_view(
-        &self,
-        _ctx: &Context,
-        req: ScreenRequest,
-    ) -> anyhow::Result<agent_bus::ScreenView> {
-        self.record(RecordedReq::Screen(req.clone()));
-        let offset = if req.live == Some(true) {
-            0
-        } else {
-            req.delta.unwrap_or(0).max(0) as u64
-        };
-        Ok(agent_bus::ScreenView { offset, max: 500 })
-    }
-
-    fn screen_repaint(&self, _ctx: &Context, req: ScreenRequest) -> anyhow::Result<()> {
-        self.record(RecordedReq::Screen(req));
-        Ok(())
-    }
-
-    fn screen_list(
-        &self,
-        _ctx: &Context,
-        req: ScreenRequest,
-    ) -> anyhow::Result<agent_bus::ScreenList> {
-        self.record(RecordedReq::Screen(req.clone()));
-        Ok(agent_bus::ScreenList {
-            terminals: vec![agent_bus::ScreenTerminal {
-                ns: if req.ns == "*" {
-                    "rs-wall".to_string()
-                } else {
-                    req.ns
-                },
-                id: "t1".to_string(),
-                handle: 3,
-                title: "shell \x1b]0;evil\x07ok".to_string(),
-                cwd: "/tmp/work".to_string(),
-                cols: 120,
-                rows: 40,
-                created_at: 1700000000000,
-                instance: "inst-1".to_string(),
-                generation: 2,
-            }],
-        })
-    }
-
-    fn screen_next(&self, ctx: &Context, req: ScreenRequest) -> anyhow::Result<ScreenFrames> {
-        self.record(RecordedReq::Screen(req.clone()));
-        match req.stream.as_str() {
-            "s1" => Ok(ScreenFrames {
-                frames: fake_screen_frames(),
-                seq: 123,
-                lagged: true,
-                closed: false,
-                generation: 7,
-            }),
-            "big" => Ok(ScreenFrames {
-                frames: (0..300_000u32).map(|i| (i % 251) as u8).collect(),
-                seq: 9,
-                closed: true,
-                ..Default::default()
-            }),
-            "slow" => {
-                self.check(ctx, "slow")?;
-                Ok(ScreenFrames::default())
-            }
-            s => anyhow::bail!("no screen stream \"{s}\": it closed"),
-        }
-    }
-
-    fn screen_close(&self, _ctx: &Context, req: ScreenRequest) -> anyhow::Result<()> {
-        self.record(RecordedReq::Screen(req));
-        Ok(())
-    }
-
-    fn input_open(&self, ctx: &Context, req: InputRequest) -> anyhow::Result<InputOpened> {
-        self.record(RecordedReq::Input(req.clone()));
-        let check_name = if !req.agent.is_empty() {
-            req.agent.as_str()
-        } else {
-            req.terminal.as_str()
-        };
-        self.check(ctx, check_name)?;
-        Ok(InputOpened {
-            session: "i1".to_string(),
-            handle: 7,
-            cols: 80,
-            rows: 24,
-            instance: "inst-1".to_string(),
-            generation: 2,
-            watched: !req.viewer.is_empty(),
-            lease_recall: true,
-            ..Default::default()
-        })
-    }
-
-    /// Writes each item's decoded size, and refuses a paste of "bad" as
-    /// termd would (`unsafe_paste`); session "slow" waits until stopped.
-    fn input_send(&self, ctx: &Context, req: InputRequest) -> anyhow::Result<InputSent> {
-        self.record(RecordedReq::Input(req.clone()));
-        if req.session == "slow" {
-            self.check(ctx, "slow")?;
-        }
-        let mut sent = InputSent {
-            seq: req.seq,
-            ..Default::default()
-        };
-        for (i, it) in req.items.iter().enumerate() {
-            if it.paste.as_deref() == Some("bad") {
-                sent.failed = Some(InputFailed {
-                    item: i,
-                    code: "unsafe_paste".to_string(),
-                    message: "a line break \x1b[31m".to_string(),
-                });
-                break;
-            }
-            sent.written.push(it.check()? as u64);
-        }
-        Ok(sent)
-    }
-
-    fn input_take(&self, _ctx: &Context, req: InputRequest) -> anyhow::Result<InputSize> {
-        self.record(RecordedReq::Input(req.clone()));
-        if req.if_vacant == Some(true) && req.lease.is_empty() {
-            return Ok(InputSize {
-                owned: Some(agent_bus::InputOwned {
-                    message: "owned by peer\x1b]52;c;evil\x07".into(),
-                    owner: Some(agent_bus::InputOwner {
-                        conn: 9,
-                        client: "rmuxai-input/laptop-2\x1b[31m\u{202e}".into(),
-                        transient: true,
-                    }),
-                }),
-                ..Default::default()
-            });
-        }
-        if !req.force && req.if_vacant.is_none() {
-            anyhow::bail!("terminal \"t\" already has an owner: take it with force");
-        }
-        Ok(InputSize {
-            cols: req.cols,
-            rows: req.rows,
-            transient: req.transient,
-            generation: if req.if_vacant.is_some() { 3 } else { 0 },
-            lease: if req.transient == Some(true) {
-                if req.lease.is_empty() {
-                    "tok-1\x1b".into()
-                } else {
-                    req.lease
-                }
-            } else {
-                String::new()
-            },
-            owned: None,
-            ..Default::default()
-        })
-    }
-
-    fn input_resize(&self, _ctx: &Context, req: InputRequest) -> anyhow::Result<InputSize> {
-        self.record(RecordedReq::Input(req.clone()));
-        Ok(InputSize {
-            cols: req.cols,
-            rows: req.rows,
-            ..Default::default()
-        })
-    }
-
-    fn input_release(&self, _ctx: &Context, req: InputRequest) -> anyhow::Result<InputSize> {
-        self.record(RecordedReq::Input(req));
-        Ok(InputSize {
-            cols: 80,
-            rows: 24,
-            ..Default::default()
-        })
-    }
-
-    fn input_viewport(&self, _ctx: &Context, req: InputRequest) -> anyhow::Result<()> {
-        self.record(RecordedReq::Input(req));
-        Ok(())
-    }
-
-    fn input_close(&self, _ctx: &Context, req: InputRequest) -> anyhow::Result<()> {
-        self.record(RecordedReq::Input(req));
-        Ok(())
-    }
-}
-
-/// What the fake's stream "s1" answers a `next` with: bytes of every value,
-/// none of them valid UTF-8 or JSON, as termd frames are.
-pub fn fake_screen_frames() -> Vec<u8> {
-    let mut v = vec![0x10, 0, 0, 0, 0x83, 0, 0, 0, 7, 0, 0, 0];
-    v.extend(0u8..=255);
-    v.extend([0x1b, b'[', b'2', b'J', 0xff, 0xfe]);
-    v
 }
 
 pub const TEST_HOST: &str = "hosta";

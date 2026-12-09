@@ -641,7 +641,7 @@ fn bus_start_keeps_saved_ops_without_the_new_defaults() {
     let (s, _) = start_settings(ctx, &args, &|f| f == "remote-ops").unwrap();
     assert!(
         s.to_string().ends_with(
-            ",logs,resume,fleet,template,manage,roster,stage,state,screen,input,index,tasks,practice,cleanup,revive,restart,stream"
+            ",logs,resume,fleet,template,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream"
         ),
         "--remote-ops given: {s}"
     );
@@ -1738,4 +1738,85 @@ fn bus_start_cleans_up_retired_mux_files_once() {
     // Second start with no leftover files emits no mux notice.
     bus_start(b.ctx(), &start_args, &|_| false, &|_, _| Ok(())).unwrap();
     assert!(b.env.take_err().is_empty());
+}
+
+// Once `screen` and `input` leave `agent_bus::ALL_OPS`, explicit `--remote-ops`
+// values naming them must still be refused by name with a clear pointer to
+// `"stream"` (not generic `"unknown op"`), across `check_bus_settings`,
+// `start_settings`, `run_settings`, and `bus_restart`, while `zconfig::router_json`
+// refuses them as unknown ops.
+#[test]
+fn explicit_retired_remote_ops_refused_by_name_after_leaving_all_ops() {
+    use crate::cli::bus::{BusRunArgs, run_settings};
+    use crate::cli::testenv::parse_args;
+
+    assert!(!agent_bus::ALL_OPS.contains(&"screen"));
+    assert!(!agent_bus::ALL_OPS.contains(&"input"));
+
+    let mut b = BusEnv::new(TestEnv::new());
+    for retired in ["screen", "input"] {
+        let s = BusSettings {
+            remote_ops: vec!["list".into(), retired.into()],
+            ..Default::default()
+        };
+        let err = err_text(check_bus_settings(&s));
+        assert!(
+            err.contains(&format!("retired op \"{retired}\" in --remote-ops"))
+                && err.contains("\"stream\""),
+            "check_bus_settings for {retired}: {err}"
+        );
+
+        let start_args: BusStartArgs =
+            parse_args("bus start", &["--remote-ops", &format!("list,{retired}")]);
+        let start_err = err_text(start_settings(b.ctx(), &start_args, &|f| f == "remote-ops"));
+        assert!(
+            start_err.contains(&format!("retired op \"{retired}\" in --remote-ops"))
+                && start_err.contains("\"stream\""),
+            "start_settings for {retired}: {start_err}"
+        );
+
+        let run_args: BusRunArgs =
+            parse_args("bus run", &["--remote-ops", &format!("list,{retired}")]);
+        let run_err = err_text(run_settings(b.ctx(), &run_args, &|f| f == "remote-ops"));
+        assert!(
+            run_err.contains(&format!("retired op \"{retired}\" in --remote-ops"))
+                && run_err.contains("\"stream\""),
+            "run_settings for {retired}: {run_err}"
+        );
+
+        let bus_dir = std::path::PathBuf::from(b.ctx().cfg().bus_dir());
+        let id = agent_bus::load_identity(&bus_dir, "local").unwrap();
+        let router_err = agent_bus::zconfig::router_json(&agent_bus::zconfig::RouterSpec {
+            dir: &bus_dir,
+            id: &id,
+            peers: &[],
+            listen: None,
+            remote_ops: Some(&s.remote_ops),
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            router_err.contains(&format!("unknown op \"{retired}\"")),
+            "router_json for {retired}: {router_err}"
+        );
+    }
+
+    // `bus_restart` with explicit `--remote-ops list,screen` also refuses cleanly
+    // before touching the running bus.
+    let Some(()) = b.running_bus(BusInfo {
+        host: "local".into(),
+        client_url: "unixsock-stream/bus.sock".into(),
+        remote_ops: vec!["list".into(), "stream".into()],
+        ..Default::default()
+    }) else {
+        return;
+    };
+    let restart: BusRestartArgs = parse_args("bus restart", &["--remote-ops", "list,screen"]);
+    let restart_err = err_text(bus_restart(b.ctx(), &restart, &|f| f == "remote-ops"));
+    assert!(
+        restart_err.contains("retired op \"screen\" in --remote-ops")
+            && restart_err.contains("\"stream\""),
+        "bus_restart: {restart_err}"
+    );
+    assert!(b.restarts().is_empty(), "refused restart must not restart");
 }

@@ -857,7 +857,7 @@ fn run_remote_spawn(
         }
     }
     if resp.backend == HARNESS_AGY && !(args.model.is_empty() && args.effort.is_empty()) {
-        let screen = call_remote(ctx, &r.host, |c| c.capture(&Context::background(), r, 0, false));
+        let screen = call_remote(ctx, &r.host, |c| c.capture(&Context::background(), r, 0));
         out += &agy_reports(&r.to_string(), screen.ok().as_deref());
     }
     out += &remote_spawn_readiness(r, &resp, !brief_name.is_empty() || !resp.task_file.is_empty());

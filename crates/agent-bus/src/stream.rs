@@ -4137,7 +4137,7 @@ mod wire_tests {
             "rmux/laptop-2/stream/open/extra",
             "rmux/laptop-2/stream/*",
             "rmux/*/stream/deadbeef",
-            "rmux/laptop-2/view/deadbeef",
+            "rmux/laptop-2/other/deadbeef",
         ] {
             assert_eq!(stream_token_parts(bad), None, "accepted {bad}");
         }

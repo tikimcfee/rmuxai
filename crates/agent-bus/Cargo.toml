@@ -7,14 +7,12 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-# Test-only seams (e.g. lowering RpcServer's OP_SCREEN in-flight cap, observing
-# busy rejections, and Subscription queue-overflow signals). Enabled only by
-# workspace dev-dependencies.
+# Test-only seams (e.g. Subscription queue-overflow signals and deterministic
+# stream wake hooks). Enabled only by workspace dev-dependencies.
 test-seams = []
 
 [dependencies]
 agent-base.workspace = true
-g3d-wire.workspace = true
 agent-wire.workspace = true
 agent-roster.workspace = true
 anyhow.workspace = true

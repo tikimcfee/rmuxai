@@ -19,43 +19,26 @@ use crate::contract::{
 use crate::contract::{
     CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse, DeliverResponse,
     FRICTION_ACTIONS, FRICTION_GET, FRICTION_LIST, FRICTION_LIST_STATUSES, FRICTION_RESOLVE,
-    FleetHost, FleetRequest, FrictionRequest, FrictionResponse, INPUT_ACTIONS, INPUT_CLOSE,
-    INPUT_OPEN, INPUT_RELEASE, INPUT_RESIZE, INPUT_SEND, INPUT_TAKE, INPUT_VIEWPORT, InputOpened,
-    InputRequest, InputSent, InputSize, KeysRequest, KeysResponse, ListRequest, ListResponse,
-    LogsRequest, LogsResponse, MAX_INPUT_BATCH, MAX_INPUT_DIM, MAX_INPUT_ITEMS,
-    MAX_INPUT_LEASE_BYTES, OP_CAPTURE, OP_CLEANUP, OP_FLEET, OP_FRICTION, OP_INDEX, OP_INPUT,
-    OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_PRACTICE, OP_RESPOND, OP_RESTART, OP_RESUME,
-    OP_REVIVE, OP_ROSTER, OP_SCREEN, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_STREAM,
-    OP_TASKS, OP_TEMPLATE, PracticeReply, PracticeRequest, RESPONSE_DELIVER, RPCResponse,
-    RespondRequest, RestartRequest, RestartResponse, ResumeRequest, ResumeResponse, ReviveRequest,
-    ReviveResponse, SCREEN_ACTIONS, SCREEN_CLOSE, SCREEN_LIST, SCREEN_NEXT, SCREEN_OPEN,
-    SCREEN_REPAINT, SCREEN_VIEW, STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE,
-    ScreenAttachment, ScreenFrames, ScreenList, ScreenOpened, ScreenRequest, ScreenView,
+    FleetHost, FleetRequest, FrictionRequest, FrictionResponse, KeysRequest, KeysResponse,
+    ListRequest, ListResponse, LogsRequest, LogsResponse, OP_CAPTURE, OP_CLEANUP, OP_FLEET,
+    OP_FRICTION, OP_INDEX, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_PRACTICE, OP_RESPOND,
+    OP_RESTART, OP_RESUME, OP_REVIVE, OP_ROSTER, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS,
+    OP_STREAM, OP_TASKS, OP_TEMPLATE, PracticeReply, PracticeRequest, RESPONSE_DELIVER,
+    RPCResponse, RespondRequest, RestartRequest, RestartResponse, ResumeRequest, ResumeResponse,
+    ReviveRequest, ReviveResponse, STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE,
     SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageRequest, StageResponse,
     StateRequest, StateResponse, StatusRequest, StatusResponse, TEMPLATE_ACTIONS, TEMPLATE_LIST,
     TaskReply, TaskRequest, TemplateRequest, TemplateResponse, parse_agent_ref, validate_agent,
-    validate_host, validate_viewer_id,
+    validate_host,
 };
 use crate::runtime::{CancelFn, Context};
 
 /// Bounds the requests a bus serves at once; more get a `"busy"` reply.
-/// `screen` requests count against [`MAX_SCREEN_IN_FLIGHT`] instead.
+/// `index` searches count against [`MAX_INDEX_IN_FLIGHT`] instead.
 pub const MAX_IN_FLIGHT: usize = 32;
 
-/// Bounds the `screen` requests a bus serves at once, apart from
-/// [`MAX_IN_FLIGHT`]: each stream keeps a `next` waiting (up to 48 streams),
-/// with room beside them for opens, closes, views and lists. So watching
-/// screens never starves `status`, `send`, `fleet` or `manage`.
-pub const MAX_SCREEN_IN_FLIGHT: usize = 64;
-
-/// Bounds the `input` requests a bus serves at once, apart from both
-/// [`MAX_IN_FLIGHT`] and [`MAX_SCREEN_IN_FLIGHT`]: a view sends one batch at
-/// a time (up to 48 sessions), so typing is never starved by `screen` pulls
-/// waiting, and never starves `status` or `send`.
-pub const MAX_INPUT_IN_FLIGHT: usize = 48;
-
-/// Bounds the `index` searches a bus serves at once, apart from the other
-/// budgets: each may take a second or two of the host's reranker and
+/// Bounds the `index` searches a bus serves at once, apart from
+/// [`MAX_IN_FLIGHT`]: each may take a second or two of the host's reranker and
 /// embedder (one GPU shared with its own searches), and a slow one must
 /// never starve `status` or `send`. More get a `"busy"` reply.
 pub const MAX_INDEX_IN_FLIGHT: usize = 3;
@@ -111,64 +94,6 @@ pub trait Handler: Send + Sync + 'static {
     fn state(&self, _ctx: &Context, _req: StateRequest) -> anyhow::Result<StateResponse> {
         anyhow::bail!("this host's bus doesn't serve {OP_STATE}")
     }
-    /// Opens a live view of a terminal (`screen` `open`): either an agent by
-    /// name or a terminal `(ns, terminal)` on this host.
-    fn screen_open(&self, _ctx: &Context, _req: ScreenRequest) -> anyhow::Result<ScreenOpened> {
-        anyhow::bail!("this host's bus doesn't serve {OP_SCREEN}")
-    }
-    /// Pulls a stream's next frames (`screen` `next`): waits for at least one,
-    /// up to [`crate::SCREEN_POLL`], then takes what else is ready, up to
-    /// `req.max_bytes`.
-    fn screen_next(&self, _ctx: &Context, _req: ScreenRequest) -> anyhow::Result<ScreenFrames> {
-        anyhow::bail!("this host's bus doesn't serve {OP_SCREEN}")
-    }
-    /// Adjusts a stream's scrollback view (`screen` `view`), returning its new
-    /// offset and deepest available offset.
-    fn screen_view(&self, _ctx: &Context, _req: ScreenRequest) -> anyhow::Result<ScreenView> {
-        anyhow::bail!("this host's bus doesn't serve {OP_SCREEN}")
-    }
-    /// Requests a fresh `REPAINT` frame on a stream (`screen` `repaint`),
-    /// delivered in order on subsequent `screen` `next` pulls.
-    fn screen_repaint(&self, _ctx: &Context, _req: ScreenRequest) -> anyhow::Result<()> {
-        anyhow::bail!("this host's bus doesn't serve {OP_SCREEN}")
-    }
-    /// Lists live terminals in `req.ns` (or across every allowed live termd
-    /// socket when `req.ns == "*"`) (`screen` `list`).
-    fn screen_list(&self, _ctx: &Context, _req: ScreenRequest) -> anyhow::Result<ScreenList> {
-        anyhow::bail!("this host's bus doesn't serve {OP_SCREEN}")
-    }
-    /// Closes a stream (`screen` `close`); one already gone is no error.
-    fn screen_close(&self, _ctx: &Context, _req: ScreenRequest) -> anyhow::Result<()> {
-        anyhow::bail!("this host's bus doesn't serve {OP_SCREEN}")
-    }
-    /// Opens a session typing into an agent's terminal (`input` `open`).
-    fn input_open(&self, _ctx: &Context, _req: InputRequest) -> anyhow::Result<InputOpened> {
-        anyhow::bail!("this host's bus doesn't serve {OP_INPUT}")
-    }
-    /// Applies a batch of input, in order, once per `seq` (`input` `send`).
-    fn input_send(&self, _ctx: &Context, _req: InputRequest) -> anyhow::Result<InputSent> {
-        anyhow::bail!("this host's bus doesn't serve {OP_INPUT}")
-    }
-    /// Makes the session the terminal's owner, maybe resized (`input` `take`).
-    fn input_take(&self, _ctx: &Context, _req: InputRequest) -> anyhow::Result<InputSize> {
-        anyhow::bail!("this host's bus doesn't serve {OP_INPUT}")
-    }
-    /// Resizes the terminal the session owns (`input` `resize`).
-    fn input_resize(&self, _ctx: &Context, _req: InputRequest) -> anyhow::Result<InputSize> {
-        anyhow::bail!("this host's bus doesn't serve {OP_INPUT}")
-    }
-    /// Lets go of the terminal, its size put back (`input` `release`).
-    fn input_release(&self, _ctx: &Context, _req: InputRequest) -> anyhow::Result<InputSize> {
-        anyhow::bail!("this host's bus doesn't serve {OP_INPUT}")
-    }
-    /// Records the viewer's advisory viewport dimensions (`input` `viewport`).
-    fn input_viewport(&self, _ctx: &Context, _req: InputRequest) -> anyhow::Result<()> {
-        anyhow::bail!("this host's bus doesn't serve {OP_INPUT}")
-    }
-    /// Closes a session, as release does first; one already gone is no error.
-    fn input_close(&self, _ctx: &Context, _req: InputRequest) -> anyhow::Result<()> {
-        anyhow::bail!("this host's bus doesn't serve {OP_INPUT}")
-    }
     /// Searches the host's index for another host (`agent_index::remote`'s
     /// `Ask` in, `Answer` out), or reads one of its ids (`ViewAsk` in,
     /// `ViewAnswer` out); `{"indexed": false}` from a host with none.
@@ -195,56 +120,32 @@ pub trait Handler: Send + Sync + 'static {
 
 type OpRunner = fn(&Context, &dyn Handler, &[u8]) -> anyhow::Result<Option<Box<RawValue>>>;
 
-/// Runs an op whose replies may be binary: the payload as bytes, unencoded,
-/// with a JSON attachment beside it (`screen`'s `next`).
-type BinaryRunner = fn(&Context, &dyn Handler, &[u8]) -> anyhow::Result<Answer>;
-
-/// What a [`BinaryRunner`] answers.
-enum Answer {
-    /// An ordinary reply: [`RPCResponse`]'s `data`.
-    Json(Option<Box<RawValue>>),
-    /// `payload` as is, `attachment` (JSON) beside it.
-    Binary {
-        payload: Vec<u8>,
-        attachment: Vec<u8>,
-    },
-}
-
-/// How an op is run: every op but `screen` answers JSON only.
-#[derive(Clone, Copy)]
-enum Runner {
-    Json(OpRunner),
-    Binary(BinaryRunner),
-}
-
-const RPC_OPS: &[(&str, Runner)] = &[
-    (OP_LIST, Runner::Json(run_list)),
-    (OP_STATUS, Runner::Json(run_status)),
-    (OP_CAPTURE, Runner::Json(run_capture)),
-    (OP_SEND, Runner::Json(run_send)),
-    (OP_RESPOND, Runner::Json(run_respond)),
-    (OP_KEYS, Runner::Json(run_keys)),
-    (OP_SPAWN, Runner::Json(run_spawn)),
-    (OP_LOGS, Runner::Json(run_logs)),
-    (OP_RESUME, Runner::Json(run_resume)),
-    (OP_FRICTION, Runner::Json(run_friction)),
-    (OP_FLEET, Runner::Json(run_fleet)),
-    (OP_TEMPLATE, Runner::Json(run_template)),
-    (OP_MANAGE, Runner::Json(run_manage)),
-    (OP_ROSTER, Runner::Json(run_roster)),
-    (OP_STAGE, Runner::Json(run_stage)),
-    (OP_STATE, Runner::Json(run_state)),
-    (OP_SCREEN, Runner::Binary(run_screen)),
-    (OP_INPUT, Runner::Json(run_input)),
-    (OP_INDEX, Runner::Json(run_index)),
-    (OP_TASKS, Runner::Json(run_tasks)),
-    (OP_PRACTICE, Runner::Json(run_practice)),
-    (OP_CLEANUP, Runner::Json(run_cleanup)),
-    (OP_REVIVE, Runner::Json(run_revive)),
-    (OP_RESTART, Runner::Json(run_restart)),
+const RPC_OPS: &[(&str, OpRunner)] = &[
+    (OP_LIST, run_list),
+    (OP_STATUS, run_status),
+    (OP_CAPTURE, run_capture),
+    (OP_SEND, run_send),
+    (OP_RESPOND, run_respond),
+    (OP_KEYS, run_keys),
+    (OP_SPAWN, run_spawn),
+    (OP_LOGS, run_logs),
+    (OP_RESUME, run_resume),
+    (OP_FRICTION, run_friction),
+    (OP_FLEET, run_fleet),
+    (OP_TEMPLATE, run_template),
+    (OP_MANAGE, run_manage),
+    (OP_ROSTER, run_roster),
+    (OP_STAGE, run_stage),
+    (OP_STATE, run_state),
+    (OP_INDEX, run_index),
+    (OP_TASKS, run_tasks),
+    (OP_PRACTICE, run_practice),
+    (OP_CLEANUP, run_cleanup),
+    (OP_REVIVE, run_revive),
+    (OP_RESTART, run_restart),
 ];
 
-fn find_op(op: &str) -> Option<(&'static str, Runner)> {
+fn find_op(op: &str) -> Option<(&'static str, OpRunner)> {
     RPC_OPS.iter().copied().find(|&(name, _)| name == op)
 }
 
@@ -783,350 +684,6 @@ fn run_stage(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Opti
     encode_opt(OP_STAGE, h.stage(ctx, req)?)
 }
 
-/// `screen`: `open` and `close` answer JSON; `next` answers termd's frames as
-/// the payload, with a [`ScreenAttachment`] beside them, and its failures as
-/// an attachment's `error` (no payload), so a caller reads every `next`
-/// answer the same way.
-fn run_screen(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Answer> {
-    let req: ScreenRequest = decode(OP_SCREEN, data)?;
-    check_screen_request(&req)?;
-    match req.action.as_str() {
-        SCREEN_OPEN => Ok(Answer::Json(encode_opt(
-            OP_SCREEN,
-            h.screen_open(ctx, req)?,
-        )?)),
-        SCREEN_LIST => Ok(Answer::Json(encode_opt(
-            OP_SCREEN,
-            h.screen_list(ctx, req)?,
-        )?)),
-        SCREEN_VIEW => Ok(Answer::Json(encode_opt(
-            OP_SCREEN,
-            h.screen_view(ctx, req)?,
-        )?)),
-        SCREEN_REPAINT => {
-            h.screen_repaint(ctx, req)?;
-            Ok(Answer::Json(None))
-        }
-        SCREEN_CLOSE => {
-            h.screen_close(ctx, req)?;
-            Ok(Answer::Json(None))
-        }
-        SCREEN_NEXT => {
-            let stream = req.stream.clone();
-            let (payload, att) = match h.screen_next(ctx, req) {
-                Ok(f) => (
-                    f.frames,
-                    ScreenAttachment {
-                        stream,
-                        seq: f.seq,
-                        lagged: f.lagged,
-                        closed: f.closed,
-                        generation: f.generation,
-                        error: String::new(),
-                    },
-                ),
-                Err(e) => (
-                    Vec::new(),
-                    ScreenAttachment {
-                        stream,
-                        error: format!("{e:#}"),
-                        ..Default::default()
-                    },
-                ),
-            };
-            let attachment = serde_json::to_vec(&att)
-                .map_err(|e| anyhow::anyhow!("encoding {OP_SCREEN} attachment: {e}"))?;
-            Ok(Answer::Binary {
-                payload,
-                attachment,
-            })
-        }
-        other => anyhow::bail!("unknown screen action {}", quote(other)),
-    }
-}
-
-/// Validates the target of a `screen` or `input` `open` request: exclusively
-/// either legacy `agent` OR generic `ns` + `terminal` (both required).
-fn check_open_target(op: &str, agent: &str, ns: &str, terminal: &str) -> anyhow::Result<()> {
-    let has_agent = !agent.is_empty();
-    let has_generic = !ns.is_empty() || !terminal.is_empty();
-    if has_agent && has_generic {
-        anyhow::bail!("{op} open request names both an agent and ns/terminal");
-    }
-    if has_generic {
-        if ns.is_empty() {
-            anyhow::bail!("{op} open request names a terminal without ns");
-        }
-        if terminal.is_empty() {
-            anyhow::bail!("{op} open request names ns without terminal");
-        }
-        agent_base::config::validate_termd_name("termd namespace", ns)?;
-        agent_base::config::validate_termd_name("terminal id", terminal)?;
-        return Ok(());
-    }
-    validate_agent(agent)?;
-    Ok(())
-}
-
-fn check_screen_request(req: &ScreenRequest) -> anyhow::Result<()> {
-    if !SCREEN_ACTIONS.contains(&req.action.as_str()) {
-        anyhow::bail!(
-            "unknown screen action {} (want {})",
-            quote(&req.action),
-            SCREEN_ACTIONS.join(", ")
-        );
-    }
-    match req.action.as_str() {
-        SCREEN_OPEN => {
-            check_open_target("screen", &req.agent, &req.ns, &req.terminal)?;
-            if !req.viewer.is_empty() {
-                validate_viewer_id(&req.viewer)?;
-            }
-            if !req.stream.is_empty() {
-                anyhow::bail!("screen open request names a stream");
-            }
-            if req.max_bytes != 0 {
-                anyhow::bail!("screen open request sets max_bytes");
-            }
-            if req.delta.is_some() || req.live.is_some() {
-                anyhow::bail!("screen open request sets view parameters");
-            }
-            return Ok(());
-        }
-        SCREEN_LIST => {
-            if req.ns.is_empty() {
-                anyhow::bail!("screen list request names no ns (use a namespace name or \"*\")");
-            }
-            if req.ns != "*" {
-                agent_base::config::validate_termd_name("termd namespace", &req.ns)?;
-            }
-            if !req.agent.is_empty()
-                || !req.terminal.is_empty()
-                || !req.stream.is_empty()
-                || !req.viewer.is_empty()
-                || req.history_rows != 0
-                || req.max_bytes != 0
-                || req.delta.is_some()
-                || req.live.is_some()
-            {
-                anyhow::bail!("screen list request takes only ns");
-            }
-            return Ok(());
-        }
-        _ => {}
-    }
-    if req.stream.is_empty() {
-        anyhow::bail!("screen {} request names no stream", req.action);
-    }
-    if req.stream.len() > 64
-        || !req
-            .stream
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    {
-        anyhow::bail!("screen {} request's stream isn't a stream id", req.action);
-    }
-    if !req.agent.is_empty() || !req.ns.is_empty() || !req.terminal.is_empty() {
-        anyhow::bail!("screen {} request names an agent", req.action);
-    }
-    if !req.viewer.is_empty() {
-        anyhow::bail!("screen {} request names a viewer", req.action);
-    }
-    if req.action != SCREEN_REPAINT && req.history_rows != 0 {
-        anyhow::bail!("screen {} request sets history_rows", req.action);
-    }
-    if req.action == SCREEN_VIEW {
-        if req.max_bytes != 0 {
-            anyhow::bail!("screen view request sets max_bytes");
-        }
-        if req.delta.is_none() && req.live != Some(true) {
-            anyhow::bail!("screen view request needs delta or live: true");
-        }
-        if req.delta.is_some() && req.live == Some(true) {
-            anyhow::bail!("screen view request takes either delta or live: true, not both");
-        }
-    } else {
-        if req.action == SCREEN_REPAINT && req.max_bytes != 0 {
-            anyhow::bail!("screen repaint request sets max_bytes");
-        }
-        if req.delta.is_some() || req.live.is_some() {
-            anyhow::bail!("screen {} request sets view parameters", req.action);
-        }
-    }
-    Ok(())
-}
-
-fn run_input(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
-    let mut req: InputRequest = decode(OP_INPUT, data)?;
-    check_input_request(&req)?;
-    if req.action == INPUT_OPEN {
-        // Who asks, for the command log only: it grants nothing.
-        req.from = vouch_shown(ctx, OP_INPUT, "from", &req.from)?;
-    }
-    match req.action.as_str() {
-        INPUT_OPEN => encode_opt(OP_INPUT, h.input_open(ctx, req)?),
-        INPUT_SEND => encode_opt(OP_INPUT, h.input_send(ctx, req)?),
-        INPUT_TAKE => encode_opt(OP_INPUT, h.input_take(ctx, req)?),
-        INPUT_RESIZE => encode_opt(OP_INPUT, h.input_resize(ctx, req)?),
-        INPUT_RELEASE => encode_opt(OP_INPUT, h.input_release(ctx, req)?),
-        INPUT_VIEWPORT => {
-            h.input_viewport(ctx, req)?;
-            Ok(None)
-        }
-        INPUT_CLOSE => {
-            h.input_close(ctx, req)?;
-            Ok(None)
-        }
-        other => anyhow::bail!("unknown input action {}", quote(other)),
-    }
-}
-
-fn check_input_request(req: &InputRequest) -> anyhow::Result<()> {
-    if !INPUT_ACTIONS.contains(&req.action.as_str()) {
-        anyhow::bail!(
-            "unknown input action {} (want {})",
-            quote(&req.action),
-            INPUT_ACTIONS.join(", ")
-        );
-    }
-    let action = req.action.as_str();
-    if action == INPUT_OPEN {
-        check_open_target("input", &req.agent, &req.ns, &req.terminal)?;
-        if !req.viewer.is_empty() {
-            validate_viewer_id(&req.viewer)?;
-        }
-        if !req.session.is_empty() {
-            anyhow::bail!("input open request names a session");
-        }
-        if !req.from.is_empty() {
-            let r = parse_agent_ref(&req.from)
-                .map_err(|e| anyhow::anyhow!("input open request's from: {e}"))?;
-            if r.host.is_empty() {
-                anyhow::bail!(
-                    "input open request's from {} names no host: want name@host",
-                    quote(&req.from)
-                );
-            }
-        }
-    } else {
-        if req.session.is_empty() {
-            anyhow::bail!("input {action} request names no session");
-        }
-        if req.session.len() > 64
-            || !req
-                .session
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        {
-            anyhow::bail!("input {action} request's session isn't a session id");
-        }
-        if !req.agent.is_empty()
-            || !req.ns.is_empty()
-            || !req.terminal.is_empty()
-            || !req.viewer.is_empty()
-            || !req.from.is_empty()
-        {
-            anyhow::bail!("input {action} request names an agent");
-        }
-    }
-    if action == INPUT_SEND {
-        if req.seq == 0 {
-            anyhow::bail!("input send request has no seq (it starts at 1)");
-        }
-        if req.items.len() > MAX_INPUT_ITEMS {
-            anyhow::bail!(
-                "input send request has {} items (most {MAX_INPUT_ITEMS})",
-                req.items.len()
-            );
-        }
-        let mut size = 0;
-        for (i, item) in req.items.iter().enumerate() {
-            size += item
-                .check()
-                .map_err(|e| anyhow::anyhow!("input send request's item {i}: {e}"))?;
-        }
-        if size > MAX_INPUT_BATCH {
-            anyhow::bail!(
-                "input send request carries {size} bytes (most {MAX_INPUT_BATCH}): send it in parts"
-            );
-        }
-    } else if !req.items.is_empty() || req.seq != 0 {
-        anyhow::bail!("input {action} request carries items");
-    }
-    if action == INPUT_RESIZE
-        && (req.cols == 0 || req.rows == 0 || req.cols > MAX_INPUT_DIM || req.rows > MAX_INPUT_DIM)
-    {
-        anyhow::bail!("input resize request needs cols and rows (1 to {MAX_INPUT_DIM})");
-    }
-    if action == INPUT_VIEWPORT
-        && (req.cols == 0 || req.rows == 0 || req.cols > MAX_INPUT_DIM || req.rows > MAX_INPUT_DIM)
-    {
-        anyhow::bail!("input viewport request needs cols and rows (1 to {MAX_INPUT_DIM})");
-    }
-    if action == INPUT_TAKE && (req.cols > MAX_INPUT_DIM || req.rows > MAX_INPUT_DIM) {
-        anyhow::bail!("input take request's cols and rows must be at most {MAX_INPUT_DIM}");
-    }
-    if action != INPUT_TAKE
-        && action != INPUT_RESIZE
-        && action != INPUT_VIEWPORT
-        && (req.cols != 0 || req.rows != 0)
-    {
-        anyhow::bail!("input {action} request names a size");
-    }
-    if action == INPUT_TAKE {
-        if req.force && req.if_vacant == Some(true) {
-            anyhow::bail!("input take request sets both force and if_vacant: true");
-        }
-        if !req.lease.is_empty() {
-            if req.transient != Some(true) {
-                anyhow::bail!("input take request's lease requires transient: true");
-            }
-            if req.lease.len() > MAX_INPUT_LEASE_BYTES
-                || req
-                    .lease
-                    .chars()
-                    .any(agent_base::util::is_disallowed_identity_char)
-            {
-                anyhow::bail!("input take request's lease isn't a valid recall token");
-            }
-        }
-        if req.recall && (req.transient != Some(true) || req.lease.is_empty()) {
-            anyhow::bail!("input take request's recall requires transient: true and lease");
-        }
-    } else {
-        if req.force {
-            anyhow::bail!("input {action} request says force");
-        }
-        if req.if_vacant.is_some() || req.transient.is_some() || !req.lease.is_empty() || req.recall
-        {
-            anyhow::bail!("input {action} request sets take options");
-        }
-    }
-    if action == INPUT_OPEN {
-        if let Some(v) = req.viewport
-            && (v.cols == 0 || v.rows == 0 || v.cols > MAX_INPUT_DIM || v.rows > MAX_INPUT_DIM)
-        {
-            anyhow::bail!(
-                "input open request's viewport needs cols and rows (1 to {MAX_INPUT_DIM})"
-            );
-        }
-    } else if req.viewport.is_some() {
-        anyhow::bail!("input {action} request sets viewport");
-    }
-    if action == INPUT_RELEASE {
-        if let Some(r) = req.restore
-            && (r.cols == 0 || r.rows == 0 || r.cols > MAX_INPUT_DIM || r.rows > MAX_INPUT_DIM)
-        {
-            anyhow::bail!(
-                "input release request's restore needs cols and rows (1 to {MAX_INPUT_DIM})"
-            );
-        }
-    } else if req.restore.is_some() {
-        anyhow::bail!("input {action} request sets restore");
-    }
-    Ok(())
-}
-
 fn check_stage_request(req: &StageRequest) -> anyhow::Result<()> {
     if !STAGE_ACTIONS.contains(&req.action.as_str()) {
         anyhow::bail!(
@@ -1261,18 +818,7 @@ fn decode<T: Default + DeserializeOwned>(op: &str, data: &[u8]) -> anyhow::Resul
 struct ServerState {
     stopped: bool,
     in_flight: usize,
-    /// `screen` requests in flight, which `in_flight` doesn't count.
-    screen_in_flight: usize,
-    /// Configurable cap for `screen_in_flight` (defaults to [`MAX_SCREEN_IN_FLIGHT`];
-    /// lowered only by `test-seams` tests).
-    #[cfg(feature = "test-seams")]
-    screen_in_flight_cap: usize,
-    /// Count of `OP_SCREEN` requests rejected with `busy` (`test-seams` only).
-    #[cfg(feature = "test-seams")]
-    screen_busy_rejects: usize,
-    /// `input` requests in flight, which neither count.
-    input_in_flight: usize,
-    /// `index` searches in flight, which none of the others count.
+    /// `index` searches in flight, which `in_flight` doesn't count.
     index_in_flight: usize,
     active_workers: usize,
 }
@@ -1281,14 +827,6 @@ impl ServerState {
     /// The count `op` is held to, and its most.
     fn budget(&mut self, op: &str) -> (&mut usize, usize) {
         match op {
-            OP_SCREEN => {
-                #[cfg(feature = "test-seams")]
-                let max = self.screen_in_flight_cap;
-                #[cfg(not(feature = "test-seams"))]
-                let max = MAX_SCREEN_IN_FLIGHT;
-                (&mut self.screen_in_flight, max)
-            }
-            OP_INPUT => (&mut self.input_in_flight, MAX_INPUT_IN_FLIGHT),
             OP_INDEX => (&mut self.index_in_flight, MAX_INDEX_IN_FLIGHT),
             _ => (&mut self.in_flight, MAX_IN_FLIGHT),
         }
@@ -1304,10 +842,7 @@ pub const MANAGE_REPLY_TTL: Duration = Duration::from_secs(30);
 // The ops known to change nothing a manage reply shows; any other op served
 // drops the cached manage replies when it finishes, so a caller that
 // refreshes after an action (a send, a spawn, a resume) sees what the action
-// did. All but input only read. input types into a terminal and may resize
-// it, but manage shows neither (no screen, no size): letting it drop the cache
-// would make every keystroke, and every view's keepalive, cost the next
-// manage view a full recount.
+// did.
 const CACHE_KEEPING_OPS: &[&str] = &[
     OP_LIST,
     OP_STATUS,
@@ -1317,8 +852,6 @@ const CACHE_KEEPING_OPS: &[&str] = &[
     OP_MANAGE,
     OP_ROSTER,
     OP_STATE,
-    OP_SCREEN,
-    OP_INPUT,
     OP_INDEX,
     OP_TASKS,
     OP_PRACTICE,
@@ -1408,35 +941,6 @@ impl RpcServer {
             cache.lock().unwrap_or_else(|e| e.into_inner()).invalidate();
         })
     }
-    /// Overrides the `OP_SCREEN` in-flight cap (test seam for saturating a
-    /// serving host without spawning 64 streams).
-    #[cfg(feature = "test-seams")]
-    #[doc(hidden)]
-    pub fn set_screen_in_flight_cap(&self, max: usize) {
-        let (lock, _) = &*self.state;
-        lock.lock().unwrap().screen_in_flight_cap = max;
-    }
-
-    /// Waits until at least `min_count` `OP_SCREEN` requests have been rejected
-    /// with `busy`, returning the observed count (test seam).
-    #[cfg(feature = "test-seams")]
-    #[doc(hidden)]
-    pub fn wait_screen_busy(&self, min_count: usize, timeout: Duration) -> usize {
-        let (lock, cvar) = &*self.state;
-        let deadline = Instant::now() + timeout;
-        let mut st = lock.lock().unwrap();
-        while st.screen_busy_rejects < min_count {
-            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-                break;
-            };
-            let (next, res) = cvar.wait_timeout(st, rem).unwrap();
-            st = next;
-            if res.timed_out() {
-                break;
-            }
-        }
-        st.screen_busy_rejects
-    }
 
     pub fn stop(&self) {
         self.once.call_once(|| {
@@ -1501,12 +1005,6 @@ pub fn serve_rpc<S: AsRef<str>>(
         Mutex::new(ServerState {
             stopped: false,
             in_flight: 0,
-            screen_in_flight: 0,
-            #[cfg(feature = "test-seams")]
-            screen_in_flight_cap: MAX_SCREEN_IN_FLIGHT,
-            #[cfg(feature = "test-seams")]
-            screen_busy_rejects: 0,
-            input_in_flight: 0,
             index_in_flight: 0,
             active_workers: 0,
         }),
@@ -1560,23 +1058,13 @@ pub fn serve_rpc<S: AsRef<str>>(
                 return;
             }
             {
-                #[cfg(feature = "test-seams")]
-                let (lock, cvar) = &*state_cl;
-                #[cfg(not(feature = "test-seams"))]
                 let (lock, _) = &*state_cl;
                 let mut st = lock.lock().unwrap();
                 let stopped = st.stopped;
                 let (count, max) = st.budget(op);
                 if *count >= max {
-                    #[cfg(feature = "test-seams")]
-                    if op == OP_SCREEN {
-                        st.screen_busy_rejects += 1;
-                        cvar.notify_all();
-                    }
                     drop(st);
                     let what = match op {
-                        OP_SCREEN => "screen ",
-                        OP_INPUT => "input ",
                         OP_INDEX => "index ",
                         _ => "",
                     };
@@ -1602,28 +1090,17 @@ pub fn serve_rpc<S: AsRef<str>>(
             let cache_worker = Arc::clone(&cache_cl);
             std::thread::spawn(move || {
                 let generation = cache_worker.lock().unwrap().generation;
-                let served = serve_one(&ctx_worker, &*handler_worker, op, runner, &msg.data);
+                let resp = serve_one(&ctx_worker, &*handler_worker, op, runner, &msg.data);
                 if !reads {
                     cache_worker.lock().unwrap().invalidate();
-                } else if cached
-                    && let Served::Json(resp) = &served
-                    && resp.error.is_empty()
-                {
+                } else if cached && resp.error.is_empty() {
                     let key = canonical_key.as_deref().unwrap_or(&msg.data);
                     cache_worker
                         .lock()
                         .unwrap()
                         .put(key, generation, resp.data.clone());
                 }
-                match served {
-                    Served::Json(resp) => reply(&msg, resp),
-                    Served::Binary {
-                        payload,
-                        attachment,
-                    } => {
-                        let _ = msg.respond_with_attachment(payload, attachment);
-                    }
-                }
+                reply(&msg, resp);
                 let (lock, cvar) = &*state_worker;
                 let mut st = lock.lock().unwrap();
                 *st.budget(op).0 -= 1;
@@ -1665,41 +1142,19 @@ pub fn serve_rpc<S: AsRef<str>>(
     })
 }
 
-/// One request's answer: an [`RPCResponse`] (every op, and every failure but
-/// `screen` `next`'s own), or a binary payload with its JSON attachment.
-enum Served {
-    Json(RPCResponse),
-    Binary {
-        payload: Vec<u8>,
-        attachment: Vec<u8>,
-    },
-}
-
 fn serve_one(
     ctx: &Context,
     h: &dyn Handler,
     op: &'static str,
-    runner: Runner,
+    runner: OpRunner,
     data: &[u8],
-) -> Served {
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match runner {
-        Runner::Json(run) => run(ctx, h, data).map(Answer::Json),
-        Runner::Binary(run) => run(ctx, h, data),
-    }));
-    Served::Json(match outcome {
-        Ok(Ok(Answer::Json(raw))) => RPCResponse {
+) -> RPCResponse {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runner(ctx, h, data)));
+    match outcome {
+        Ok(Ok(raw)) => RPCResponse {
             error: String::new(),
             data: raw,
         },
-        Ok(Ok(Answer::Binary {
-            payload,
-            attachment,
-        })) => {
-            return Served::Binary {
-                payload,
-                attachment,
-            };
-        }
         Ok(Err(err)) => RPCResponse {
             error: format!("{err:#}"),
             data: None,
@@ -1708,7 +1163,7 @@ fn serve_one(
             error: format!("internal error in {op}: {}", panic_message(&*payload)),
             data: None,
         },
-    })
+    }
 }
 
 fn panic_message(payload: &(dyn Any + Send)) -> String {
@@ -1911,12 +1366,12 @@ mod tests {
         }
     }
 
-    // Typing changes nothing manage shows: input keeps the cached manage
-    // replies, as screen does; send, which holds messages, drops them.
+    // Read-only ops keep the cached manage replies; send, which holds messages,
+    // invalidates them.
     #[test]
-    fn test_input_keeps_the_manage_cache() {
-        assert!(CACHE_KEEPING_OPS.contains(&OP_INPUT));
-        assert!(CACHE_KEEPING_OPS.contains(&OP_SCREEN));
+    fn test_read_only_ops_keep_the_manage_cache() {
+        assert!(CACHE_KEEPING_OPS.contains(&OP_LIST));
+        assert!(CACHE_KEEPING_OPS.contains(&OP_STATUS));
         assert!(CACHE_KEEPING_OPS.contains(&OP_TASKS));
         assert!(CACHE_KEEPING_OPS.contains(&OP_PRACTICE));
         assert!(!CACHE_KEEPING_OPS.contains(&OP_SEND));

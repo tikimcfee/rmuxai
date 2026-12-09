@@ -76,7 +76,7 @@ below them in this list:
 | `crates/agent-discovery` | `agent sessions` (`dirs.rs`, `index.rs`, `sessions.rs`, `resolve.rs`, `continue.rs`, `claude.rs`, `agy.rs`, `kimi.rs`, `lock_*.rs`): harness transcript directories, head/tail metadata scan, workgroup join, `continue` session picker, and `reconcile_native` / `resolve`. |
 | `crates/agent-transcript` | Readers for Claude Code, agy, and Kimi Code session transcripts (`claude.rs`, `claude_rewind.rs`, `agy.rs`, `kimi.rs`, `meta.rs`, `tools.rs`, `final.rs`, `transcript.rs`) into one event stream (`events.rs`, [`docs/EVENTS.md`](EVENTS.md)), and the resumable count of a transcript's token usage (`usage.rs`). |
 | `crates/agent-claudereg` | Reads Claude Code's session registry (`~/.claude/sessions/<pid>.json`; `registry.rs`), proves each entry against running processes (`proof.rs`, `proof_*.rs`), places terminal panes (`running.rs`), and follows `continued-in` chains (`continued.rs`). |
-| `crates/agent-termd` | `Ops` and `Client` (`ops.rs`, `client.rs`, `wire.rs`, `chord.rs`, `paths.rs`) over `g3d-termd`'s Unix socket protocol (v1.5), built on the `g3d` and `g3d-wire` crates, in a dedicated namespace (`agents` by default, refusing `default` and `wall`), plus display discovery and staged display terminals (`stage.rs`); `testing.rs` isolates tests in private socket dirs. |
+| `crates/agent-termd` | `Ops` and `Client` (`ops.rs`, `client.rs`, `wire.rs`, `chord.rs`, `paths.rs`, `grid.rs`) over `g3d-termd`'s Unix socket protocol (v1.5), built on the `g3d` and `g3d-wire` crates, in a dedicated namespace (`agents` by default, refusing `default` and `wall`), plus display discovery and staged display terminals (`stage.rs`); `testing.rs` isolates tests in private socket dirs. |
 | `crates/agent-allowcmd` | `Checker` (`allowcmd.rs`): strict shell lexer deciding whether a command line is one plain run of a given binary with a safe subcommand, for `PreToolUse` approval. |
 | `crates/agent-store` | `Store` over bundled SQLite (`rusqlite`): schema, column migrations, transactions, and queries (`sqlite.rs`, `tree.rs`, `models.rs`, `commands.rs`, `friction.rs`, `friction_links.rs`, `session_reports.rs`, `host_rename.rs`, `jobs.rs`, `host_state.rs`, `manage.rs`, `gotime.rs`, `gojson.rs`). |
 | `crates/agent-base` | Shared bottom layer: `config` (`Config`, defaults, paths, namespace rules), `types` (`Status`, `EndReason`, `STATUSES`, `END_REASONS`, `HookReport`, `PermissionResponse`, `resumable`), `macos` (`Info.plist` detection and disclaimed spawn), `await_` (condition polling), `util` (shell quoting/splitting, ANSI stripping/sanitizing, `terminal_lines`, `similar`, `read_proc_tree`, `proc_ancestors`, `proc_args`, `write_file_atomic`), and `gostd` (path cleaning, OS error wording, `%q` quoting, duration formatting). |
@@ -2504,9 +2504,8 @@ Zenoh's flows are one-way. `crates/agent-bus/tests/natsbus/zpolicy.rs` runs the 
 against a trusted leaf whose router has no list of its own. A control test shows the same
 forgeries crossing when the hub's list is off too.
 
-The bus serves local clients every active op (`ALL_OPS` excluding the retired `screen` and
-`input` ops, for which `agent bus run` registers no queryables). Peers get `--remote-ops`,
-defaulting to the active ops:
+The bus serves local clients every op (`ALL_OPS`). Peers get `--remote-ops`, default
+`DEFAULT_REMOTE_OPS`, which is `ALL_OPS` too:
 `list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream`.
 A shorter `--remote-ops` narrows what peers may call, and the access list enforces it.
 A list saved in `bus/settings.json` by an earlier `agent` stays as saved: `agent bus start`
@@ -2574,10 +2573,11 @@ strings nested inside `StatusResponse.tool_input` JSON). `capture --raw` and
 `--json` never take the other host's VT: the request asks for cells
 (`CaptureRequest.grid`, with `raw` false), a host whose termd has grid capture
 (protocol 1.7, feature `capture_grid`) answers with `CaptureResponse.grid`
-(termd's `CaptureGridReply`: rows of style runs and the cursor), and the asker
-draws it (`util::grid_styled`: one SGR sequence where the style changes, run
-text without control characters; `--json` prints the cells, cleaned by
-`util::clean_grid`). A host that predates it ignores `grid` and sends plain
+(termd's `CaptureGridReply` carried as opaque JSON through `agent-bus`: rows of
+style runs and the cursor), and the asker draws it (`agent_termd::grid_styled`:
+one SGR sequence where the style changes, run text without control characters;
+`--json` prints the cells, cleaned by `agent_termd::clean_grid`). A host that
+predates it ignores `grid` and sends plain
 text, which `--raw` prints as is. So a hostile host's screen can't set titles,
 write the clipboard, move the cursor, or switch modes in your terminal, and
 nothing it sent is interpreted. Asked the old way (`raw` true, no `grid`, by
@@ -3008,7 +3008,6 @@ fails the command), JSON, fields only grow. The keys are in `crates/agent-bus/sr
 | `rmux/<host>/message` | `MessageLine` (`{type?: "message", id?, msg, origin?, from, to, at?, state?, via?, preview?}`; empty strings, zero `id`, and zero `at` are omitted on the wire) | the service, on every message step (`typed`, `held`, `delivered`, `unsent`) recorded on the destination host |
 | `rmux/<host>/alive` | a liveliness token, no payload | `agent bus run`, for as long as it runs |
 | `rmux/<host>/serves/<what>` | a liveliness token | a host advertising what it serves: `index` (when configured for pg and `index` is in `--remote-ops`) and `tasks` (when the task store role is on and `tasks` is in `--remote-ops`, declared alongside the `tasks` RPC queryable) |
-| `rmux/<host>/view/<id>` | a liveliness token | a viewer token (`Conn::declare_viewer` / `ViewerToken`, `<id>` 1–64 chars `[A-Za-z0-9_-]`) |
 
 `history`'s read/write split is per command (`crates/agent/src/cli/history.rs`): every
 command path is in `READS`, `WRITES` or `DEPENDS`, or is a group that only prints its help (a
@@ -3036,7 +3035,7 @@ drops the token when the process, its session or its link goes. Readers
 follow `rmux/*/alive` with history (`Conn::follow_alive`, or `SubscribeKey::Alive`), so the
 hosts already up are reported when they start, then each one coming and going. The access
 lists let a linked host hold only its own `rmux/<host>/alive`, `rmux/<host>/serves/*`, and
-`rmux/<host>/view/*` tokens (the hub refuses others on ingress; a leaf refuses its own from
+`rmux/<host>/stream/*` tokens (the hub refuses others on ingress; a leaf refuses its own from
 its hub), and let anyone follow or query them.
 
 **`agent events --all-kinds`** (`agent_bus::subscribe_all_kinds`, `subscribe_all_kinds_hosts`) subscribes to the status,

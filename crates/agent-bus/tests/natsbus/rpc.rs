@@ -4,16 +4,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_bus::{
-    ALL_OPS, AgentRef, Caller, CaptureRequest, Context, DEFAULT_REMOTE_OPS, FRICTION_LINK,
-    FRICTION_RESOLVE, FRICTION_UNLINK, FrictionEntry, FrictionRef, FrictionRequest, INPUT_CLOSE,
-    INPUT_OPEN, INPUT_RELEASE, INPUT_RESIZE, INPUT_SEND, INPUT_TAKE, InputFailed, InputItem,
-    InputKey, InputMouse, InputOpened, InputRequest, InputSize, KeysRequest, KeysResponse,
-    LogsRequest, MAX_INPUT_BATCH, OP_CAPTURE, OP_FRICTION, OP_INPUT, OP_KEYS, OP_LIST, OP_RESPOND,
-    OP_SCREEN, OP_SEND, OP_SPAWN, OP_STATE, OP_STATUS, RESPONSE_DENY, RPCResponse, RemoteError,
-    RespondRequest, ResumeRequest, ResumeResponse, RpcClient, RpcServer, SCREEN_CLOSE, SCREEN_LIST,
-    SCREEN_NEXT, SCREEN_OPEN, SCREEN_REPAINT, SCREEN_VIEW, ScreenOpened, ScreenRequest, ScreenView,
-    SendRequest, SpawnRequest, SpawnResponse, StateRequest, StatusRequest, StatusResponse,
-    connect_local, is_no_responders, serve_rpc, subject_rpc_from,
+    ALL_OPS, AgentRef, Caller, CaptureRequest, CaptureResponse, Context, DEFAULT_REMOTE_OPS,
+    FRICTION_LINK, FRICTION_RESOLVE, FRICTION_UNLINK, FrictionEntry, FrictionRef, FrictionRequest,
+    KeysRequest, KeysResponse, LogsRequest, OP_CAPTURE, OP_FRICTION, OP_KEYS, OP_LIST, OP_RESPOND,
+    OP_SEND, OP_SPAWN, OP_STATE, OP_STATUS, RESPONSE_DENY, RPCResponse, RemoteError,
+    RespondRequest, ResumeRequest, ResumeResponse, RpcClient, RpcServer, SendRequest, SpawnRequest,
+    SpawnResponse, StateRequest, StatusRequest, StatusResponse, connect_local, is_no_responders,
+    serve_rpc, subject_rpc_from,
 };
 
 use crate::common::{self, FakeRpc, LAZY_DELAY, RecordedReq, TestBus};
@@ -60,10 +57,15 @@ fn test_rpc_all_ops_round_trip() {
         }))
     );
 
-    // --raw asks for cells (never for raw text) and draws them here: SGR built from the runs,
-    // the hostile run's controls dropped.
-    let out = client.capture(&ctx, &w, 20, true).unwrap();
-    assert_eq!(out, "screen of worker\x1b[0;1;31m red\x1b[0m[2Jx\n");
+    // --raw asks for cells (`grid: true`, never `raw: true`) so the caller draws SGR locally.
+    let raw_resp = client.capture_raw(&ctx, &w, 20).unwrap();
+    let g = raw_resp.grid.expect("expected grid JSON from host");
+    assert_eq!(g["grid"][0]["runs"][0]["text"], "screen of worker");
+    assert_eq!(
+        g["grid"][0]["runs"][1]["attrs"],
+        serde_json::json!(["bold"])
+    );
+    assert!(g["cursor"].is_object());
     assert_eq!(
         fake.last(),
         Some(RecordedReq::Capture(CaptureRequest {
@@ -73,20 +75,19 @@ fn test_rpc_all_ops_round_trip() {
             grid: true,
         }))
     );
-    let out = client.capture(&ctx, &w, 20, false).unwrap();
+    let out = client.capture(&ctx, &w, 20).unwrap();
     assert_eq!(out, "screen of worker");
 
-    // --json gets the cells, their text cleaned.
-    let g = client.capture_grid(&ctx, &w, 20).unwrap();
-    assert_eq!(g.grid[0].runs[2].text, "[2Jx");
-    assert_eq!(g.grid[0].runs[1].attrs, vec![g3d_wire::GridAttr::Bold]);
-    assert!(g.cursor.is_some());
+    // --json gets the cells as opaque JSON (`serde_json::Value`).
+    let g2 = client.capture_grid(&ctx, &w, 20).unwrap();
+    assert_eq!(g2, g);
 
-    // A host that predates grid capture: --raw gets its plain text (it was never asked for
-    // raw), with no escape sequence of its own; --json says why it has nothing.
+    // A host that predates grid capture: --raw gets its sanitized plain text (never asked for
+    // raw), and --json says why it has nothing.
     let old = AgentRef::new("oldhost", "h1");
-    let out = client.capture(&ctx, &old, 20, true).unwrap();
-    assert_eq!(out, "a   b bold\n");
+    let old_raw = client.capture_raw(&ctx, &old, 20).unwrap();
+    assert!(old_raw.grid.is_none());
+    assert_eq!(old_raw.output, "a   b bold\n");
     let err = client.capture_grid(&ctx, &old, 20).unwrap_err().to_string();
     assert!(err.contains("predates grid capture"), "{err}");
 
@@ -442,732 +443,6 @@ fn test_rpc_state() {
         .state(&ctx, &AgentRef::new("ghost", "h1"), StateRequest::default())
         .unwrap_err();
     assert_eq!(err.to_string(), "agent \"ghost\" not found");
-}
-
-// screen: open and close answer JSON; next answers termd's frames as the
-// payload, bytes as they are (none of them valid UTF-8 or JSON), with what
-// they hold in a JSON attachment, and its failures in the attachment too.
-#[test]
-fn test_rpc_screen_open_next_close() {
-    let Some((_bus, fake, client, _srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
-        return;
-    };
-    let ctx = Context::background();
-
-    let o = client.screen_open(&ctx, &worker(), 800).unwrap();
-    assert_eq!(
-        o,
-        ScreenOpened {
-            stream: "s1".into(),
-            handle: 7,
-            cols: 80,
-            rows: 24,
-            seq: 100,
-            instance: "inst-1".into(),
-            generation: 2,
-            watched: false,
-        }
-    );
-    assert_eq!(
-        fake.last(),
-        Some(RecordedReq::Screen(ScreenRequest {
-            action: SCREEN_OPEN.into(),
-            agent: "worker".into(),
-            history_rows: 800,
-            ..Default::default()
-        }))
-    );
-
-    let got = client.screen_next(&ctx, "h1", "s1", 4096).unwrap();
-    assert_eq!(got.frames, common::fake_screen_frames());
-    assert_eq!(
-        (got.seq, got.lagged, got.closed, got.generation),
-        (123, true, false, 7)
-    );
-    assert_eq!(
-        fake.last(),
-        Some(RecordedReq::Screen(ScreenRequest {
-            action: SCREEN_NEXT.into(),
-            stream: "s1".into(),
-            max_bytes: 4096,
-            ..Default::default()
-        }))
-    );
-
-    // A payload past the 256 KiB a next carries by default goes whole.
-    let big = client.screen_next(&ctx, "h1", "big", 0).unwrap();
-    assert_eq!(big.frames.len(), 300_000);
-    assert!(
-        big.frames
-            .iter()
-            .enumerate()
-            .all(|(i, b)| *b == (i % 251) as u8)
-    );
-    assert!(big.closed);
-
-    // The stream failing comes in the attachment: a RemoteError.
-    let err = client.screen_next(&ctx, "h1", "gone", 0).unwrap_err();
-    let remote = err.downcast_ref::<RemoteError>().expect("a RemoteError");
-    assert_eq!(remote.msg, "no screen stream \"gone\": it closed");
-
-    client.screen_close(&ctx, "h1", "s1").unwrap();
-    assert_eq!(
-        fake.last(),
-        Some(RecordedReq::Screen(ScreenRequest {
-            action: SCREEN_CLOSE.into(),
-            stream: "s1".into(),
-            ..Default::default()
-        }))
-    );
-
-    // The handler's refusal of an open, as any op's.
-    let err = client
-        .screen_open(&ctx, &AgentRef::new("ghost", "h1"), 0)
-        .unwrap_err();
-    assert_eq!(err.to_string(), "agent \"ghost\" not found");
-}
-
-// A malformed screen request is refused before the handler, as an ordinary
-// (JSON) error reply, which a next reads the same as one in its attachment.
-#[test]
-fn test_rpc_screen_requests_checked() {
-    let Some((_bus, fake, client, _srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
-        return;
-    };
-    let ctx = Context::background();
-    let err = client.screen_next(&ctx, "h1", "", 0).unwrap_err();
-    assert!(err.downcast_ref::<RemoteError>().is_some(), "{err:#}");
-    assert_eq!(err.to_string(), "screen next request names no stream");
-    let err = client.screen_next(&ctx, "h1", "a/b", 0).unwrap_err();
-    assert_eq!(
-        err.to_string(),
-        "screen next request's stream isn't a stream id"
-    );
-    let err = client
-        .screen_open(&ctx, &AgentRef::new("bad name", "h1"), 0)
-        .unwrap_err();
-    assert!(err.to_string().contains("invalid agent name"), "{err}");
-    assert_eq!(fake.last(), None);
-}
-
-// A next the server is stopped under ends for its caller, and the handler
-// sees its context done rather than holding the stop up.
-#[test]
-fn test_rpc_screen_next_ends_when_the_server_stops() {
-    let Some((_bus, fake, client, srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
-        return;
-    };
-    let h = std::thread::spawn(move || client.screen_next(&Context::background(), "h1", "slow", 0));
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while fake.last().is_none() {
-        assert!(Instant::now() < deadline, "the next never arrived");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let start = Instant::now();
-    srv.stop();
-    assert!(
-        start.elapsed() < Duration::from_secs(5),
-        "stop waited on the next"
-    );
-    let _ = h.join().unwrap();
-}
-
-// screen has an in-flight budget of its own: streams' waiting nexts fill it
-// and get busy past it, while every other op is still served.
-#[test]
-fn test_rpc_screen_has_its_own_budget() {
-    let Some((_bus, _fake, client, srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
-        return;
-    };
-    let mut waiting = Vec::new();
-    for _ in 0..agent_bus::MAX_SCREEN_IN_FLIGHT {
-        let c = client.clone();
-        waiting.push(std::thread::spawn(move || {
-            let _ = c.screen_next(&Context::background(), "h1", "slow", 0);
-        }));
-    }
-    // Each probe is either busy or one more next waiting (its caller gives up
-    // after 300ms; the far side waits on), until the budget is full.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let busy = loop {
-        assert!(Instant::now() < deadline, "screen never got busy");
-        let (ctx, cancel) =
-            Context::with_timeout(&Context::background(), Duration::from_millis(300));
-        let res = client.screen_next(&ctx, "h1", "slow", 0);
-        cancel.cancel();
-        if let Err(e) = res
-            && e.to_string().starts_with("busy:")
-        {
-            break e.to_string();
-        }
-    };
-    assert_eq!(
-        busy,
-        format!(
-            "busy: {} screen requests already in flight",
-            agent_bus::MAX_SCREEN_IN_FLIGHT
-        )
-    );
-    let st = client.status(&Context::background(), &worker()).unwrap();
-    assert_eq!(st.status, "waiting", "status was starved");
-    srv.stop();
-    for w in waiting {
-        w.join().unwrap();
-    }
-}
-
-// A host whose --remote-ops leaves screen out doesn't answer it, and says
-// which op to allow.
-#[test]
-fn test_rpc_screen_not_served() {
-    let ops: Vec<&str> = DEFAULT_REMOTE_OPS
-        .iter()
-        .copied()
-        .filter(|op| *op != OP_SCREEN)
-        .collect();
-    let Some((_bus, fake, client, _srv)) = serve_fake(&ops, Duration::ZERO) else {
-        return;
-    };
-    let err = client
-        .screen_open(&Context::background(), &worker(), 0)
-        .unwrap_err();
-    assert!(agent_bus::is_unanswered(&err), "{err:#}");
-    assert!(
-        err.to_string().contains("does it allow \"screen\""),
-        "{err}"
-    );
-    let err = client
-        .screen_next(&Context::background(), "h1", "s1", 0)
-        .unwrap_err();
-    assert!(agent_bus::is_unanswered(&err), "{err:#}");
-    assert_eq!(fake.last(), None);
-}
-
-fn input_req(action: &str) -> InputRequest {
-    InputRequest {
-        action: action.into(),
-        session: "i1".into(),
-        ..Default::default()
-    }
-}
-
-// input: open names the agent and who asks; send carries a seq and items
-// (bytes as base64, a key event, a paste) and answers what each wrote, or
-// the item refused, its text sanitized; take, resize and release answer the
-// size; a take's refusal is the handler's error.
-#[test]
-fn test_rpc_input_actions() {
-    let Some((_bus, fake, client, _srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
-        return;
-    };
-    let ctx = Context::background();
-
-    let o = client.input_open(&ctx, &worker(), "lead@laptop-2").unwrap();
-    assert_eq!(
-        o,
-        InputOpened {
-            session: "i1".into(),
-            handle: 7,
-            cols: 80,
-            rows: 24,
-            instance: "inst-1".into(),
-            generation: 2,
-            watched: false,
-            lease_recall: true,
-            ..Default::default()
-        }
-    );
-    assert_eq!(
-        fake.last(),
-        Some(RecordedReq::Input(InputRequest {
-            action: INPUT_OPEN.into(),
-            agent: "worker".into(),
-            from: "lead@test".into(),
-            ..Default::default()
-        }))
-    );
-
-    let key = InputKey {
-        code: "ArrowUp".into(),
-        key: "ArrowUp".into(),
-        ..Default::default()
-    };
-    let items = vec![
-        InputItem::of_bytes(b"\x1b[A\x00\xff"),
-        InputItem {
-            key: Some(key),
-            ..Default::default()
-        },
-        InputItem {
-            paste: Some("one\ntwo".into()),
-            allow_unsafe: true,
-            ..Default::default()
-        },
-    ];
-    let sent = client
-        .input_send(&ctx, "h1", "i1", 3, items.clone())
-        .unwrap();
-    assert_eq!(
-        (sent.seq, sent.written.as_slice(), sent.failed),
-        (3, &[5, 14, 7][..], None)
-    );
-    let Some(RecordedReq::Input(got)) = fake.last() else {
-        panic!("no input request recorded");
-    };
-    assert_eq!((got.action.as_str(), got.seq), (INPUT_SEND, 3));
-    assert_eq!(got.items, items);
-    assert_eq!(got.items[0].bytes.as_deref(), Some("G1tBAP8="));
-    assert_eq!(
-        got.items[0].decoded().unwrap().unwrap(),
-        b"\x1b[A\x00\xff".to_vec()
-    );
-
-    let bad = vec![
-        InputItem::of_bytes(b"x"),
-        InputItem {
-            paste: Some("bad".into()),
-            ..Default::default()
-        },
-        InputItem::of_bytes(b"y"),
-    ];
-    let sent = client.input_send(&ctx, "h1", "i1", 4, bad).unwrap();
-    assert_eq!(sent.written, vec![1]);
-    assert_eq!(
-        sent.failed,
-        Some(InputFailed {
-            item: 1,
-            code: "unsafe_paste".into(),
-            message: "a line break [31m".into(),
-        })
-    );
-
-    let err = client
-        .input_take(&ctx, "h1", "i1", 100, 30, false)
-        .unwrap_err();
-    assert!(err.to_string().contains("already has an owner"), "{err}");
-    assert_eq!(
-        client.input_take(&ctx, "h1", "i1", 100, 30, true).unwrap(),
-        InputSize {
-            cols: 100,
-            rows: 30,
-            ..Default::default()
-        }
-    );
-    assert_eq!(
-        fake.last(),
-        Some(RecordedReq::Input(InputRequest {
-            cols: 100,
-            rows: 30,
-            force: true,
-            ..input_req(INPUT_TAKE)
-        }))
-    );
-    assert_eq!(
-        client.input_resize(&ctx, "h1", "i1", 90, 20).unwrap(),
-        InputSize {
-            cols: 90,
-            rows: 20,
-            ..Default::default()
-        }
-    );
-    assert_eq!(
-        fake.last(),
-        Some(RecordedReq::Input(InputRequest {
-            cols: 90,
-            rows: 20,
-            ..input_req(INPUT_RESIZE)
-        }))
-    );
-    assert_eq!(
-        client.input_release(&ctx, "h1", "i1").unwrap(),
-        InputSize {
-            cols: 80,
-            rows: 24,
-            ..Default::default()
-        }
-    );
-    assert_eq!(
-        fake.last(),
-        Some(RecordedReq::Input(input_req(INPUT_RELEASE)))
-    );
-    client.input_close(&ctx, "h1", "i1").unwrap();
-    assert_eq!(
-        fake.last(),
-        Some(RecordedReq::Input(input_req(INPUT_CLOSE)))
-    );
-
-    let err = client
-        .input_open(&ctx, &AgentRef::new("ghost", "h1"), "")
-        .unwrap_err();
-    assert_eq!(err.to_string(), "agent \"ghost\" not found");
-}
-
-// A malformed input request is refused before the handler: an item with
-// none or two of bytes, key and paste, bytes that aren't base64, a batch
-// over its most, a send with no seq, a resize with no size, a session id
-// that isn't one, a from with no host.
-#[test]
-fn test_rpc_input_requests_checked() {
-    let Some((_bus, fake, client, _srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
-        return;
-    };
-    let ctx = Context::background();
-    let send = |seq: u64, items: Vec<InputItem>| client.input_send(&ctx, "h1", "i1", seq, items);
-    let two = InputItem {
-        paste: Some("x".into()),
-        ..InputItem::of_bytes(b"x")
-    };
-    for (res, want) in [
-        (
-            send(1, vec![InputItem::default()]),
-            "exactly one of bytes, key, paste and mouse",
-        ),
-        (
-            send(1, vec![two]),
-            "exactly one of bytes, key, paste and mouse",
-        ),
-        (
-            send(
-                1,
-                vec![InputItem {
-                    bytes: Some("not base64!".into()),
-                    ..Default::default()
-                }],
-            ),
-            "aren't base64",
-        ),
-        (
-            send(
-                1,
-                vec![InputItem::of_bytes(&vec![b'x'; MAX_INPUT_BATCH + 1])],
-            ),
-            "send it in parts",
-        ),
-        (send(0, vec![]), "has no seq"),
-        (
-            send(
-                1,
-                vec![InputItem {
-                    allow_unsafe: true,
-                    ..InputItem::of_bytes(b"x")
-                }],
-            ),
-            "goes with a paste only",
-        ),
-    ] {
-        let err = res.unwrap_err();
-        assert!(err.downcast_ref::<RemoteError>().is_some(), "{err:#}");
-        assert!(err.to_string().contains(want), "{want}: {err}");
-    }
-    let err = client.input_resize(&ctx, "h1", "i1", 0, 20).unwrap_err();
-    assert!(err.to_string().contains("needs cols and rows"), "{err}");
-    let err = client.input_close(&ctx, "h1", "a/b").unwrap_err();
-    assert!(err.to_string().contains("isn't a session id"), "{err}");
-    let err = client.input_open(&ctx, &worker(), "lead").unwrap_err();
-    assert!(err.to_string().contains("names no host"), "{err}");
-    // 1.9 request validation checks.
-    let err = client
-        .input_open_agent_with(
-            &ctx,
-            &worker(),
-            "",
-            "",
-            Some(agent_bus::InputDims { cols: 0, rows: 24 }),
-        )
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("viewport needs cols and rows"),
-        "{err}"
-    );
-    let err = client
-        .input_take_with(
-            &ctx,
-            "h1",
-            "i1",
-            agent_bus::InputTake {
-                cols: Some(80),
-                rows: Some(24),
-                if_vacant: false,
-                transient: false,
-                lease: Some("bad-durable-lease".into()),
-                recall: false,
-            },
-        )
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("lease requires transient: true"),
-        "{err}"
-    );
-    let err = client
-        .input_take_with(
-            &ctx,
-            "h1",
-            "i1",
-            agent_bus::InputTake {
-                cols: Some(80),
-                rows: Some(24),
-                if_vacant: true,
-                transient: true,
-                lease: Some("bad\x1btoken".into()),
-                recall: false,
-            },
-        )
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("isn't a valid recall token"),
-        "{err}"
-    );
-    let err = client
-        .input_take_with(
-            &ctx,
-            "h1",
-            "i1",
-            agent_bus::InputTake {
-                cols: Some(80),
-                rows: Some(24),
-                if_vacant: true,
-                transient: true,
-                lease: None,
-                recall: true,
-            },
-        )
-        .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("recall requires transient: true and lease"),
-        "{err}"
-    );
-    let err = client
-        .input_take_with(
-            &ctx,
-            "h1",
-            "i1",
-            agent_bus::InputTake {
-                cols: Some(80),
-                rows: Some(24),
-                if_vacant: true,
-                transient: false,
-                lease: Some("tok-1".into()),
-                recall: true,
-            },
-        )
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("lease requires transient: true"),
-        "{err}"
-    );
-    let err = client
-        .input_release_with(
-            &ctx,
-            "h1",
-            "i1",
-            Some(agent_bus::InputDims {
-                cols: 5000,
-                rows: 24,
-            }),
-        )
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("restore needs cols and rows"),
-        "{err}"
-    );
-    let err = client.input_viewport(&ctx, "h1", "i1", 0, 24).unwrap_err();
-    assert!(err.to_string().contains("needs cols and rows"), "{err}");
-    assert_eq!(fake.last(), None);
-}
-
-// 1.9 additive input fields round-trip over the bus and sanitize hostile
-// strings on receipt (lease token, owned message, owner client).
-#[test]
-fn test_rpc_input_1_9_round_trip_and_sanitization() {
-    let Some((_bus, fake, client, _srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
-        return;
-    };
-    let ctx = Context::background();
-
-    let vp = Some(agent_bus::InputDims {
-        cols: 120,
-        rows: 36,
-    });
-    let _ = client
-        .input_open_agent_with(&ctx, &worker(), "lead@h2", "", vp)
-        .unwrap();
-    assert_eq!(
-        fake.last(),
-        Some(RecordedReq::Input(InputRequest {
-            action: INPUT_OPEN.into(),
-            agent: "worker".into(),
-            from: "lead@test".into(),
-            viewport: vp,
-            ..Default::default()
-        }))
-    );
-
-    // Structured `owned` refusal sanitizes `message` and `owner.client`.
-    let refused = client
-        .input_take_with(
-            &ctx,
-            "h1",
-            "i1",
-            agent_bus::InputTake {
-                cols: Some(100),
-                rows: Some(30),
-                if_vacant: true,
-                transient: true,
-                lease: None,
-                recall: false,
-            },
-        )
-        .unwrap();
-    let owned = refused.owned.expect("expected structured owned refusal");
-    assert!(!owned.message.contains('\x1b') && !owned.message.contains('\x07'));
-    let owner = owned.owner.expect("expected InputOwner");
-    assert_eq!(owner.conn, 9);
-    assert_eq!(owner.client, "rmuxai-input/laptop-2[31m");
-    assert!(owner.transient);
-
-    // Displacing transient take returns sanitized `lease`, `transient`, and `generation`.
-    let taken = client
-        .input_take_with(
-            &ctx,
-            "h1",
-            "i1",
-            agent_bus::InputTake {
-                cols: Some(100),
-                rows: Some(30),
-                if_vacant: false,
-                transient: true,
-                lease: None,
-                recall: false,
-            },
-        )
-        .unwrap();
-    assert_eq!(taken.transient, Some(true));
-    assert_eq!(taken.generation, 3);
-    assert_eq!(taken.lease, "tok-1");
-    assert!(taken.owned.is_none());
-
-    // `release` with explicit `restore` and `viewport` round-trip.
-    let restore = Some(agent_bus::InputDims { cols: 88, rows: 28 });
-    let _ = client
-        .input_release_with(&ctx, "h1", "i1", restore)
-        .unwrap();
-    assert_eq!(
-        fake.last(),
-        Some(RecordedReq::Input(InputRequest {
-            restore,
-            ..input_req(INPUT_RELEASE)
-        }))
-    );
-    client.input_viewport(&ctx, "h1", "i1", 132, 42).unwrap();
-    assert_eq!(
-        fake.last(),
-        Some(RecordedReq::Input(InputRequest {
-            cols: 132,
-            rows: 42,
-            ..input_req(agent_bus::INPUT_VIEWPORT)
-        }))
-    );
-}
-
-// input has an in-flight budget of its own: screen nexts waiting don't keep
-// typing out, input's own past its most get busy, and other ops are served
-// meanwhile.
-#[test]
-fn test_rpc_input_has_its_own_budget() {
-    let Some((_bus, _fake, client, srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
-        return;
-    };
-    let mut waiting = Vec::new();
-    for _ in 0..agent_bus::MAX_SCREEN_IN_FLIGHT {
-        let c = client.clone();
-        waiting.push(std::thread::spawn(move || {
-            let _ = c.screen_next(&Context::background(), "h1", "slow", 0);
-        }));
-    }
-    for _ in 0..agent_bus::MAX_INPUT_IN_FLIGHT {
-        let c = client.clone();
-        waiting.push(std::thread::spawn(move || {
-            let _ = c.input_send(&Context::background(), "h1", "slow", 1, vec![]);
-        }));
-    }
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let busy = loop {
-        assert!(Instant::now() < deadline, "input never got busy");
-        let (ctx, cancel) =
-            Context::with_timeout(&Context::background(), Duration::from_millis(300));
-        let res = client.input_send(&ctx, "h1", "slow", 1, vec![]);
-        cancel.cancel();
-        if let Err(e) = res
-            && e.to_string().starts_with("busy:")
-        {
-            break e.to_string();
-        }
-    };
-    assert_eq!(
-        busy,
-        format!(
-            "busy: {} input requests already in flight",
-            agent_bus::MAX_INPUT_IN_FLIGHT
-        )
-    );
-    let st = client.status(&Context::background(), &worker()).unwrap();
-    assert_eq!(st.status, "waiting", "status was starved");
-    srv.stop();
-    for w in waiting {
-        w.join().unwrap();
-    }
-}
-
-// Typing isn't starved by screens: with screen's budget full of waiting
-// nexts, a send is served at once.
-#[test]
-fn test_rpc_input_beside_full_screens() {
-    let Some((_bus, _fake, client, srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
-        return;
-    };
-    let mut waiting = Vec::new();
-    for _ in 0..agent_bus::MAX_SCREEN_IN_FLIGHT + 4 {
-        let c = client.clone();
-        waiting.push(std::thread::spawn(move || {
-            let _ = c.screen_next(&Context::background(), "h1", "slow", 0);
-        }));
-    }
-    std::thread::sleep(Duration::from_millis(500));
-    let sent = client
-        .input_send(
-            &Context::background(),
-            "h1",
-            "i1",
-            1,
-            vec![InputItem::of_bytes(b"ls\r")],
-        )
-        .unwrap();
-    assert_eq!(sent.written, vec![3]);
-    srv.stop();
-    for w in waiting {
-        w.join().unwrap();
-    }
-}
-
-// A host whose --remote-ops leaves input out doesn't answer it, and says
-// which op to allow.
-#[test]
-fn test_rpc_input_not_served() {
-    let ops: Vec<&str> = DEFAULT_REMOTE_OPS
-        .iter()
-        .copied()
-        .filter(|op| *op != OP_INPUT)
-        .collect();
-    let Some((_bus, fake, client, _srv)) = serve_fake(&ops, Duration::ZERO) else {
-        return;
-    };
-    let err = client
-        .input_open(&Context::background(), &worker(), "")
-        .unwrap_err();
-    assert!(agent_bus::is_unanswered(&err), "{err:#}");
-    assert!(err.to_string().contains("does it allow \"input\""), "{err}");
-    assert_eq!(fake.last(), None);
 }
 
 // A host whose --remote-ops leaves state out doesn't answer it.
@@ -1909,447 +1184,79 @@ fn test_rpc_never_falls_back_to_the_legacy_key() {
     );
 }
 
-// Generic (ns, terminal) screen and input open, viewer id forwarding, screen list/view,
-// InputItem.mouse wire round-trip, validation refusals, raised caps, and older-host refusal shape.
+// `CaptureResponse.grid` switched from `Option<g3d_wire::CaptureGridReply>` to
+// `Option<serde_json::Value>` must be wire-identical against a recorded reply
+// from an older host.
 #[test]
-fn test_rpc_generic_terminal_screen_input_mouse_view_list_and_compat() {
-    assert_eq!(agent_bus::MAX_SCREEN_STREAMS, 48);
-    assert_eq!(agent_bus::MAX_INPUT_SESSIONS, 48);
-    assert_eq!(agent_bus::MAX_SCREEN_IN_FLIGHT, 64);
-    assert_eq!(agent_bus::MAX_INPUT_IN_FLIGHT, 48);
+fn test_capture_response_grid_wire_compat_with_recorded_old_reply() {
+    let recorded_old_reply = r##"{"output":"","grid":{"rows":2,"cols":80,"grid":[{"runs":[{"text":"plain    gap"}]},{"wrapped":true,"runs":[{"text":"red","fg":1,"bg":"#0a0b0c","underline_color":9,"attrs":["bold","underline_curly"]}]}],"cursor":{"row":1,"col":3,"visible":true}}}"##;
+    let parsed: CaptureResponse = serde_json::from_str(recorded_old_reply).unwrap();
+    assert_eq!(parsed.output, "");
+    let grid = parsed.grid.as_ref().expect("expected grid JSON");
+    assert_eq!(grid["rows"], 2);
+    assert_eq!(grid["cols"], 80);
+    assert_eq!(grid["grid"][1]["wrapped"], true);
+    assert_eq!(grid["grid"][1]["runs"][0]["fg"], 1);
+    assert_eq!(grid["grid"][1]["runs"][0]["bg"], "#0a0b0c");
+    assert_eq!(
+        grid["grid"][1]["runs"][0]["attrs"],
+        serde_json::json!(["bold", "underline_curly"])
+    );
+    assert_eq!(grid["cursor"]["col"], 3);
 
-    let Some((_bus, fake, client, _srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
+    // Re-serializing produces identical JSON structure.
+    let reencoded: serde_json::Value = serde_json::to_value(&parsed).unwrap();
+    let original: serde_json::Value = serde_json::from_str(recorded_old_reply).unwrap();
+    assert_eq!(reencoded, original);
+
+    // Absence of `grid` omits the field cleanly, matching older hosts.
+    let plain_only = CaptureResponse {
+        output: "plain".into(),
+        grid: None,
+    };
+    let plain_json: serde_json::Value = serde_json::to_value(&plain_only).unwrap();
+    assert_eq!(plain_json, serde_json::json!({"output": "plain"}));
+}
+
+// Mixed-version behavior: a Stage 4a-3 `RpcServer` refuses `screen`/`input` in
+// `serve_rpc`, and an older peer calling `rmux/<host>/rpc/screen/<caller>` or
+// `rmux/<host>/rpc/input/<caller>` receives no responders (`NoRespondersError`).
+#[test]
+fn test_retired_screen_and_input_ops_rejected_and_unanswered() {
+    let Some((bus, fake, client, _srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
         return;
     };
-    let ctx = Context::background();
 
-    // 1. ViewerToken declares rmux/<caller>/view/<id> and undeclares on drop.
-    let mut sub = client
-        .conn()
-        .follow_alive(&agent_bus::subject_view("*", "*"))
-        .unwrap();
-    let mut token = client.declare_viewer().unwrap();
-    assert!(agent_bus::validate_viewer_id(token.id()).is_ok());
-    let expected_key = agent_bus::subject_view(client.conn().caller(), token.id());
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        assert!(!rem.is_zero(), "viewer token never appeared");
-        let m = sub.next_msg(rem).unwrap();
-        if !m.is_delete() && m.subject == expected_key {
-            break;
-        }
-    }
-
-    // 2. Generic (ns, terminal) screen open + screen_view + screen_list (with sanitized title).
-    let opened = client
-        .screen_open_terminal(&ctx, "h1", "rs-wall", "term-1", 0, token.id())
-        .unwrap();
-    assert_eq!(opened.instance, "inst-1");
-    assert_eq!(opened.generation, 2);
-    assert!(opened.watched);
-    assert_eq!(
-        fake.last(),
-        Some(RecordedReq::Screen(ScreenRequest {
-            action: SCREEN_OPEN.into(),
-            ns: "rs-wall".into(),
-            terminal: "term-1".into(),
-            viewer: token.id().to_string(),
-            ..Default::default()
-        }))
-    );
-
-    let v = client
-        .screen_view(&ctx, "h1", &opened.stream, Some(-10), None)
-        .unwrap();
-    assert_eq!(
-        v,
-        ScreenView {
-            offset: 0,
-            max: 500
-        }
-    );
-    let v_live = client
-        .screen_view(&ctx, "h1", &opened.stream, None, Some(true))
-        .unwrap();
-    assert_eq!(
-        v_live,
-        ScreenView {
-            offset: 0,
-            max: 500
-        }
-    );
-
-    client
-        .screen_repaint(&ctx, "h1", &opened.stream, 0)
-        .unwrap();
-    assert_eq!(
-        fake.last(),
-        Some(RecordedReq::Screen(ScreenRequest {
-            action: SCREEN_REPAINT.into(),
-            stream: opened.stream.clone(),
-            ..Default::default()
-        }))
-    );
-    client
-        .screen_repaint(&ctx, "h1", &opened.stream, 50)
-        .unwrap();
-    assert_eq!(
-        fake.last(),
-        Some(RecordedReq::Screen(ScreenRequest {
-            action: SCREEN_REPAINT.into(),
-            stream: opened.stream.clone(),
-            history_rows: 50,
-            ..Default::default()
-        }))
-    );
-
-    let listed = client.screen_list(&ctx, "h1", "rs-wall").unwrap();
-    assert_eq!(listed.terminals.len(), 1);
-    assert_eq!(listed.terminals[0].ns, "rs-wall");
-    assert_eq!(listed.terminals[0].id, "t1");
-    assert_eq!(listed.terminals[0].title, "shell ]0;evilok");
-    assert_eq!(listed.terminals[0].instance, "inst-1");
-    assert_eq!(listed.terminals[0].generation, 2);
-
-    let listed_all = client.screen_list(&ctx, "h1", "*").unwrap();
-    assert_eq!(listed_all.terminals.len(), 1);
-
-    // 3. Generic (ns, terminal) input open + InputItem::mouse round-trip.
-    let in_opened = client
-        .input_open_terminal(&ctx, "h1", "rs-wall", "term-1", "lead@laptop-2", token.id())
-        .unwrap();
-    assert_eq!(in_opened.instance, "inst-1");
-    assert_eq!(in_opened.generation, 2);
-    assert!(in_opened.watched);
-    assert_eq!(
-        fake.last(),
-        Some(RecordedReq::Input(InputRequest {
-            action: INPUT_OPEN.into(),
-            ns: "rs-wall".into(),
-            terminal: "term-1".into(),
-            from: "lead@test".into(),
-            viewer: token.id().to_string(),
-            ..Default::default()
-        }))
-    );
-
-    let mouse = InputMouse {
-        action: g3d_wire::MouseAction::Press,
-        button: g3d_wire::MouseButton::Left,
-        col: 12.5,
-        row: 4.0,
-        mods: vec!["Shift".into()],
-    };
-    let sent = client
-        .input_send(
-            &ctx,
-            "h1",
-            &in_opened.session,
-            1,
-            vec![InputItem {
-                mouse: Some(mouse.clone()),
-                ..Default::default()
-            }],
-        )
-        .unwrap();
-    assert_eq!(sent.failed, None);
-    assert_eq!(sent.written, vec![21]);
-    let Some(RecordedReq::Input(got)) = fake.last() else {
-        panic!("no input recorded");
-    };
-    assert_eq!(got.items.len(), 1);
-    assert_eq!(got.items[0].mouse, Some(mouse));
-
-    // 4. Validation refusals before the handler runs.
-    let raw_screen = |req: &ScreenRequest| -> anyhow::Result<RPCResponse> {
-        let msg = client.conn().request(
-            &subject_rpc_from("h1", OP_SCREEN, client.conn().caller()),
-            serde_json::to_vec(req).unwrap(),
-            Duration::from_secs(5),
-        )?;
-        Ok(serde_json::from_slice(&msg.data)?)
-    };
-    let raw_input = |req: &InputRequest| -> anyhow::Result<RPCResponse> {
-        let msg = client.conn().request(
-            &subject_rpc_from("h1", OP_INPUT, client.conn().caller()),
-            serde_json::to_vec(req).unwrap(),
-            Duration::from_secs(5),
-        )?;
-        Ok(serde_json::from_slice(&msg.data)?)
-    };
-
-    for (req, want) in [
-        // Both agent and ns/terminal.
-        (
-            ScreenRequest {
-                action: SCREEN_OPEN.into(),
-                agent: "worker".into(),
-                ns: "rs-wall".into(),
-                terminal: "t1".into(),
-                ..Default::default()
-            },
-            "both an agent and ns/terminal",
-        ),
-        // ns without terminal.
-        (
-            ScreenRequest {
-                action: SCREEN_OPEN.into(),
-                ns: "rs-wall".into(),
-                ..Default::default()
-            },
-            "ns without terminal",
-        ),
-        // terminal without ns.
-        (
-            ScreenRequest {
-                action: SCREEN_OPEN.into(),
-                terminal: "t1".into(),
-                ..Default::default()
-            },
-            "terminal without ns",
-        ),
-        // Neither agent nor ns/terminal.
-        (
-            ScreenRequest {
-                action: SCREEN_OPEN.into(),
-                ..Default::default()
-            },
-            "invalid agent name",
-        ),
-        // Bad ns / terminal names.
-        (
-            ScreenRequest {
-                action: SCREEN_OPEN.into(),
-                ns: "../etc".into(),
-                terminal: "t1".into(),
-                ..Default::default()
-            },
-            "namespace",
-        ),
-        (
-            ScreenRequest {
-                action: SCREEN_OPEN.into(),
-                ns: "rs-wall".into(),
-                terminal: "bad name".into(),
-                ..Default::default()
-            },
-            "terminal",
-        ),
-        // Bad viewer id.
-        (
-            ScreenRequest {
-                action: SCREEN_OPEN.into(),
-                ns: "rs-wall".into(),
-                terminal: "t1".into(),
-                viewer: "a/b".into(),
-                ..Default::default()
-            },
-            "invalid viewer id",
-        ),
-        // screen list with invalid ns.
-        (
-            ScreenRequest {
-                action: SCREEN_LIST.into(),
-                ns: "".into(),
-                ..Default::default()
-            },
-            "names no ns",
-        ),
-        (
-            ScreenRequest {
-                action: SCREEN_LIST.into(),
-                ns: "../bad".into(),
-                ..Default::default()
-            },
-            "namespace",
-        ),
-        // screen view invalid combinations.
-        (
-            ScreenRequest {
-                action: SCREEN_VIEW.into(),
-                stream: "s1".into(),
-                ..Default::default()
-            },
-            "delta or live",
-        ),
-        (
-            ScreenRequest {
-                action: SCREEN_VIEW.into(),
-                stream: "s1".into(),
-                delta: Some(-5),
-                live: Some(true),
-                ..Default::default()
-            },
-            "either delta or live",
-        ),
-        (
-            ScreenRequest {
-                action: SCREEN_VIEW.into(),
-                stream: "s1".into(),
-                live: Some(false),
-                ..Default::default()
-            },
-            "delta or live",
-        ),
-        // screen repaint invalid combinations.
-        (
-            ScreenRequest {
-                action: SCREEN_REPAINT.into(),
-                ..Default::default()
-            },
-            "names no stream",
-        ),
-        (
-            ScreenRequest {
-                action: SCREEN_REPAINT.into(),
-                stream: "s1".into(),
-                max_bytes: 1024,
-                ..Default::default()
-            },
-            "sets max_bytes",
-        ),
-        (
-            ScreenRequest {
-                action: SCREEN_REPAINT.into(),
-                stream: "s1".into(),
-                live: Some(true),
-                ..Default::default()
-            },
-            "sets view parameters",
-        ),
-    ] {
-        let resp = raw_screen(&req).unwrap();
+    for retired in ["screen", "input"] {
+        assert!(!ALL_OPS.contains(&retired), "{retired} still in ALL_OPS");
+        let err = serve_rpc(&bus.conn, "h1", fake.clone(), &[retired])
+            .err()
+            .expect("serve_rpc must refuse retired op");
         assert!(
-            resp.error.contains(want),
-            "screen req {req:?}: got {:?}, want {want:?}",
-            resp.error
+            err.to_string()
+                .contains(&format!("unknown RPC op \"{retired}\"")),
+            "{err:#}"
+        );
+
+        let subj = subject_rpc_from("h1", retired, client.conn().caller());
+        let err = client
+            .conn()
+            .request(
+                &subj,
+                br#"{"action":"open","agent":"worker"}"#.to_vec(),
+                Duration::from_secs(2),
+            )
+            .unwrap_err();
+        assert!(
+            is_no_responders(&err),
+            "expected NoRespondersError: {err:#}"
+        );
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "no bus answering for host \"h1\" (is its bus running and linked, and does it allow \"{retired}\"?)"
+            )
         );
     }
-
-    for (req, want) in [
-        (
-            InputRequest {
-                action: INPUT_OPEN.into(),
-                agent: "worker".into(),
-                ns: "rs-wall".into(),
-                terminal: "t1".into(),
-                ..Default::default()
-            },
-            "both an agent and ns/terminal",
-        ),
-        (
-            InputRequest {
-                action: INPUT_OPEN.into(),
-                ns: "rs-wall".into(),
-                ..Default::default()
-            },
-            "ns without terminal",
-        ),
-        (
-            InputRequest {
-                action: INPUT_OPEN.into(),
-                ns: "rs-wall".into(),
-                terminal: "t1".into(),
-                viewer: "bad*id".into(),
-                ..Default::default()
-            },
-            "invalid viewer id",
-        ),
-    ] {
-        let resp = raw_input(&req).unwrap();
-        assert!(
-            resp.error.contains(want),
-            "input req {req:?}: got {:?}, want {want:?}",
-            resp.error
-        );
-    }
-
-    // Non-finite mouse coordinates are rejected by InputItem::check.
-    let nan_mouse = InputItem {
-        mouse: Some(InputMouse {
-            action: g3d_wire::MouseAction::Move,
-            button: g3d_wire::MouseButton::None,
-            col: f64::NAN,
-            row: 1.0,
-            mods: Vec::new(),
-        }),
-        ..Default::default()
-    };
-    assert!(
-        nan_mouse
-            .check()
-            .unwrap_err()
-            .to_string()
-            .contains("finite"),
-        "NaN col should fail"
-    );
-    let inf_mouse = InputItem {
-        mouse: Some(InputMouse {
-            action: g3d_wire::MouseAction::Move,
-            button: g3d_wire::MouseButton::None,
-            col: 1.0,
-            row: f64::INFINITY,
-            mods: Vec::new(),
-        }),
-        ..Default::default()
-    };
-    assert!(
-        inf_mouse
-            .check()
-            .unwrap_err()
-            .to_string()
-            .contains("finite"),
-        "inf row should fail"
-    );
-
-    // 5. Older-host refusal shape: simulate an older host whose request struct only knows
-    // `agent` (unknown fields ignored by serde) and old action list / old item check.
-    #[derive(serde::Deserialize)]
-    struct OldScreenRequest {
-        #[serde(default)]
-        action: String,
-        #[serde(default)]
-        agent: String,
-    }
-    let open_wire = serde_json::to_vec(&ScreenRequest {
-        action: SCREEN_OPEN.into(),
-        ns: "rs-wall".into(),
-        terminal: "term-1".into(),
-        viewer: token.id().to_string(),
-        ..Default::default()
-    })
-    .unwrap();
-    let old_open: OldScreenRequest = serde_json::from_slice(&open_wire).unwrap();
-    assert_eq!(old_open.action, SCREEN_OPEN);
-    assert_eq!(old_open.agent, "");
-    let old_err = agent_bus::validate_agent(&old_open.agent).unwrap_err();
-    assert!(
-        old_err.to_string().contains("invalid agent name"),
-        "older host must refuse empty agent cleanly: {old_err}"
-    );
-    let list_wire = serde_json::to_vec(&ScreenRequest {
-        action: SCREEN_LIST.into(),
-        ns: "rs-wall".into(),
-        ..Default::default()
-    })
-    .unwrap();
-    let old_list: OldScreenRequest = serde_json::from_slice(&list_wire).unwrap();
-    assert!(
-        !["open", "next", "close"].contains(&old_list.action.as_str()),
-        "older host refuses unknown screen action {:?}",
-        old_list.action
-    );
-
-    // Drop viewer token and verify DELETE arrives.
-    token.undeclare().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        assert!(!rem.is_zero(), "viewer token DELETE never arrived");
-        let m = sub.next_msg(rem).unwrap();
-        if m.is_delete() && m.subject == expected_key {
-            break;
-        }
-    }
+    assert_eq!(fake.last(), None);
 }

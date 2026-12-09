@@ -3,7 +3,6 @@
 mod ansi;
 mod exitwatch;
 mod files;
-mod grid;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod procinfo;
 mod proctree;
@@ -30,7 +29,6 @@ pub use ansi::{
 };
 pub use exitwatch::{ExitWatch, wait_exits};
 pub use files::{write_exec_script, write_file_atomic};
-pub use grid::{clean_grid, grid_plain, grid_styled};
 #[cfg(target_os = "linux")]
 pub use procargs_linux::proc_args;
 #[cfg(not(target_os = "linux"))]

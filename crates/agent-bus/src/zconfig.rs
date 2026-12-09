@@ -23,7 +23,7 @@
 //! own stream direction keys (`rmux/<target>/s/<caller>/<id>/{c2s,s2c}`), publish events
 //! (status, lifecycle, focus, messages, sessions, store changes) under its own name only, hold
 //! only its own liveliness tokens (`rmux/<host>/alive`, `rmux/<host>/serves/*`,
-//! `rmux/<host>/view/*`, `rmux/<host>/stream/*`), serve and answer its own ops and streams,
+//! `rmux/<host>/stream/*`), serve and answer its own ops and streams,
 //! subscribe to every host's events and follow every host's token. `rmux/<host>/local/**`
 //! never crosses a link.
 
@@ -416,14 +416,12 @@ fn events_of(host: &str) -> Vec<String> {
 }
 
 /// The liveliness tokens a host holds (`"*"`: every host's): its `agent bus run`'s alive
-/// token, the `serves/<what>` tokens by which it advertises what it serves, the
-/// `view/<id>` tokens its remote terminal viewers hold, and the `stream/<id>` tokens its
-/// outgoing byte streams hold.
+/// token, the `serves/<what>` tokens by which it advertises what it serves, and the
+/// `stream/<id>` tokens its outgoing byte streams hold.
 fn alive_of(host: &str) -> Vec<String> {
     vec![
         key(&[host, "alive"]),
         key(&[host, "serves", "*"]),
-        key(&[host, "view", "*"]),
         key(&[host, "stream", "*"]),
     ]
 }

@@ -29,8 +29,8 @@ pub use client::DroppedSignal;
 pub use client::{
     AliveToken, CallbackSubscription, Conn, DEFAULT_RPC_TIMEOUT, DELIVER_TIMEOUT, FLEET_TIMEOUT,
     LOCAL_CONNECT_TIMEOUT, LocalConnector, Msg, NoRespondersError, RPCClient, RemoteError,
-    RpcClient, SCREEN_NEXT_TIMEOUT, SPAWN_TIMEOUT, STAGE_TIMEOUT, SubscribeKey, Subscription,
-    TimeoutError, ViewerToken, connect_local, is_no_responders, is_timeout, is_unanswered,
+    RpcClient, SPAWN_TIMEOUT, STAGE_TIMEOUT, SubscribeKey, Subscription, TimeoutError,
+    connect_local, is_no_responders, is_timeout, is_unanswered,
 };
 pub use client_focus::{
     CLIENT_FOCUS_TIMEOUT, ClientFocus, ClientFocusSubscription, decode_client_focus,
@@ -60,9 +60,7 @@ pub use identity::{
     reissue_identity, rename_identity, rename_peer, spki_sha256, trust_peer, untrust_peer,
 };
 pub use practice_client::practice_store_hosts;
-pub use rpc::{
-    Handler, MAX_IN_FLIGHT, MAX_INPUT_IN_FLIGHT, MAX_SCREEN_IN_FLIGHT, RpcServer, serve_rpc,
-};
+pub use rpc::{Handler, MAX_IN_FLIGHT, RpcServer, serve_rpc};
 pub use runtime::{CancelFn, Context, ContextError, DoneGuard, is_canceled, is_deadline_exceeded};
 pub use stream::{
     FRAME_TAG_DATA, FRAME_TAG_FIN, FRAME_TAG_RST, FRAME_TAG_WIN, FrameError, LinkFeedEvent,

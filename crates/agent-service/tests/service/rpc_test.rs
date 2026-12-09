@@ -20,7 +20,7 @@ fn serve_service(env: &TestEnv, bus: &TestBus) -> (RpcServer, RpcClient) {
 fn wait_for_screen(client: &RpcClient, r: &AgentRef, want: &str) {
     await_::until(&format!("a remote capture showing {want:?}"), || {
         let out = client
-            .capture(&bg(), r, 50, false)
+            .capture(&bg(), r, 50)
             .unwrap_or_else(|e| panic!("Capture: {e:#}"));
         let ok = out.contains(want);
         (out, ok)

@@ -1640,7 +1640,7 @@ impl AgentService {
         // Plain text by default. Raw keeps the colors and styling, drawn here from termd's cells
         // (its `grid` capture); a termd that predates it gives plain text, styled no other way.
         if raw && let Some(g) = ops.capture_grid(&agent.session_name, lines)? {
-            return Ok(agent_base::util::grid_styled(&g));
+            return Ok(agent_termd::grid_styled(&g));
         }
         ops.capture(&agent.session_name, lines)
     }

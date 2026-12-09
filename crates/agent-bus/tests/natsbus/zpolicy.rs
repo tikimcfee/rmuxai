@@ -1238,138 +1238,55 @@ fn test_calls_name_their_verified_caller() {
     assert_eq!(call_until(&phone_c2, key, key, LINK), vec![key.to_string()]);
 }
 
-/// Viewer liveliness tokens (`rmux/<host>/view/<id>`) cross hub <-> leaf links
-/// for the declaring host only: a compromised leaf cannot forge another host's
-/// viewer tokens, and undeclaring a token delivers a DELETE event across links.
+/// Retired `screen`/`input` RPC calls and `rmux/*/view/*` liveliness tokens no
+/// longer cross hub <-> leaf links under default ACLs.
 #[test]
-fn test_viewer_tokens_cross_and_cannot_be_forged() {
-    use zenoh::sample::SampleKind;
-
-    let net = Net::with(&["laptop", "phone"], Some("laptop"));
+fn test_retired_screen_input_and_view_keys_blocked_by_acl() {
+    let net = Net::with(&["laptop"], None);
     let hub_c = net.hub.client();
-    let mallory = net.leaves[0].client();
-    let phone_c = net.leaves[1].client();
+    let laptop_c = net.leaves[0].client();
 
-    let hub_sub = hub_c
-        .liveliness()
-        .declare_subscriber("rmux/*/view/*")
-        .history(true)
-        .wait()
-        .unwrap();
-    let phone_sub = phone_c
-        .liveliness()
-        .declare_subscriber("rmux/*/view/*")
-        .history(true)
-        .wait()
-        .unwrap();
+    // Even if a rogue local queryable were declared on hub, laptop's calls to
+    // retired `screen`/`input` are dropped by the hub's ingress ACL.
+    let _hub_screen = serve_echo_key(&hub_c, "rmux/hub/rpc/screen/*");
+    let _hub_input = serve_echo_key(&hub_c, "rmux/hub/rpc/input/*");
+    let _hub_status = serve_echo_key(&hub_c, "rmux/hub/rpc/status/*");
 
-    // Mallory declares forged tokens for hub and phone, then its own valid tokens.
-    let _forged_hub = mallory
-        .liveliness()
-        .declare_token("rmux/hub/view/v1")
-        .wait()
-        .unwrap();
-    let _forged_phone = mallory
-        .liveliness()
-        .declare_token("rmux/phone/view/v1")
-        .wait()
-        .unwrap();
-    let own_v1 = mallory
+    // Control: an active op crosses normally.
+    assert_eq!(
+        call_until(
+            &laptop_c,
+            "rmux/hub/rpc/status/laptop",
+            "rmux/hub/rpc/status/laptop",
+            LINK
+        ),
+        vec!["rmux/hub/rpc/status/laptop".to_string()]
+    );
+    assert_refused(&laptop_c, "rmux/hub/rpc/screen/laptop", "retired screen op");
+    assert_refused(&laptop_c, "rmux/hub/rpc/input/laptop", "retired input op");
+
+    // Retired `rmux/<host>/view/*` tokens no longer cross links either.
+    let _own_view = laptop_c
         .liveliness()
         .declare_token("rmux/laptop/view/v1")
         .wait()
         .unwrap();
-    let _own_v2 = mallory
+    let replies = hub_c
         .liveliness()
-        .declare_token("rmux/laptop/view/v2")
+        .get("rmux/*/view/*")
+        .timeout(Duration::from_millis(500))
         .wait()
         .unwrap();
-
-    let wait_events = |sub: &zenoh::pubsub::Subscriber<
-        zenoh::handlers::FifoChannelHandler<zenoh::sample::Sample>,
-    >,
-                       want_keys: &[&str],
-                       want_kind: SampleKind| {
-        let mut pending: std::collections::HashSet<&str> = want_keys.iter().copied().collect();
-        let deadline = std::time::Instant::now() + LINK;
-        while !pending.is_empty() {
-            let rem = deadline.saturating_duration_since(std::time::Instant::now());
-            assert!(!rem.is_zero(), "never saw {want_kind:?} for {pending:?}");
-            let sample = sub
-                .recv_timeout(rem)
-                .expect("liveliness channel")
-                .expect("liveliness timeout");
-            let k = sample.key_expr().as_str();
-            assert!(
-                !k.starts_with("rmux/hub/view/") && !k.starts_with("rmux/phone/view/"),
-                "forged viewer token crossed the link: {k} ({:?})",
-                sample.kind()
-            );
-            if sample.kind() == want_kind {
-                pending.remove(k);
-            }
-        }
-    };
-
-    // Wait for both own tokens (PUT) on hub and phone (order-independent).
-    wait_events(
-        &hub_sub,
-        &["rmux/laptop/view/v1", "rmux/laptop/view/v2"],
-        SampleKind::Put,
-    );
-    wait_events(
-        &phone_sub,
-        &["rmux/laptop/view/v1", "rmux/laptop/view/v2"],
-        SampleKind::Put,
-    );
-
-    // Live query on hub and phone sees only laptop's own tokens, never forged ones.
-    for (who, sess) in [("hub", &hub_c), ("phone", &phone_c)] {
-        let replies = sess
-            .liveliness()
-            .get("rmux/*/view/*")
-            .timeout(LINK)
-            .wait()
-            .unwrap();
-        let mut live = Vec::new();
-        while let Ok(r) = replies.recv() {
-            if let Ok(s) = r.result() {
-                live.push(s.key_expr().as_str().to_string());
-            }
-        }
-        assert!(
-            live.iter().any(|k| k == "rmux/laptop/view/v1"),
-            "{who} query missed v1: {live:?}"
-        );
-        assert!(
-            !live
-                .iter()
-                .any(|k| k.starts_with("rmux/hub/view/") || k.starts_with("rmux/phone/view/")),
-            "{who} query returned forged viewer token: {live:?}"
-        );
-    }
-
-    // Undeclaring laptop's token delivers DELETE across both hub and phone links.
-    own_v1.undeclare().wait().unwrap();
-    wait_events(&hub_sub, &["rmux/laptop/view/v1"], SampleKind::Delete);
-    wait_events(&phone_sub, &["rmux/laptop/view/v1"], SampleKind::Delete);
-
-    // Phone's own token also crosses to hub.
-    let phone_v = phone_c
-        .liveliness()
-        .declare_token("rmux/phone/view/pv1")
-        .wait()
-        .unwrap();
-    let deadline = std::time::Instant::now() + LINK;
-    loop {
-        let rem = deadline.saturating_duration_since(std::time::Instant::now());
-        assert!(!rem.is_zero(), "hub never saw phone's viewer token");
-        let s = hub_sub.recv_timeout(rem).unwrap().unwrap();
-        if s.key_expr().as_str() == "rmux/phone/view/pv1" && s.kind() == SampleKind::Put {
-            break;
+    let mut live = Vec::new();
+    while let Ok(r) = replies.recv() {
+        if let Ok(s) = r.result() {
+            live.push(s.key_expr().as_str().to_string());
         }
     }
-    phone_v.undeclare().wait().unwrap();
+    assert!(
+        live.is_empty(),
+        "retired view token crossed the link: {live:?}"
+    );
 }
 
 /// Stream open queries (`rmux/<target>/stream/open/<caller>`) enforce verified

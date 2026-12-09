@@ -4,6 +4,7 @@
 pub mod chord;
 pub mod client;
 pub mod follow;
+pub mod grid;
 pub mod ops;
 pub mod paths;
 pub mod stage;
@@ -29,6 +30,7 @@ pub use follow::{
     FEATURE_TERMINALS_FOLLOW, FollowStart, FollowStopper, SetChange, TerminalsFollow,
     follow_terminals, follow_terminals_with, is_follow_restart,
 };
+pub use grid::{clean_grid, grid_plain, grid_styled};
 pub use ops::{AttachMode, AttachPlan, AttachProbe, Ops, PaneInfo, Session, ops_as};
 pub use paths::{
     attach_binary, check_test_server, daemon_binary, is_cargo_test_exe, is_test_binary, log_path,

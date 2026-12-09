@@ -978,7 +978,7 @@ fn test_rpc_null_data_reply_decodes_as_default() {
     let ref_ = AgentRef::new("w", &host);
 
     // `"data": null` decodes to the zero/default struct, matching Go's json.RawMessage.
-    assert_eq!(client.capture(&ctx, &ref_, 10, false).unwrap(), "");
+    assert_eq!(client.capture(&ctx, &ref_, 10).unwrap(), "");
     assert_eq!(
         client.status(&ctx, &ref_).unwrap(),
         StatusResponse::default()

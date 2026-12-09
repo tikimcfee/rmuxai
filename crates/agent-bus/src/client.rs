@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use agent_base::gostd::strconv::quote;
 use agent_base::gostd::time::format_duration;
-use agent_base::util::{clean_grid, grid_styled, sanitize_terminal};
+use agent_base::util::sanitize_terminal;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use zenoh::Wait;
@@ -29,20 +29,15 @@ use zenoh::sample::Sample;
 use crate::contract::{
     AgentInfo, AgentRef, CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse,
     DeliverResponse, ErrNoBus, FleetHost, FleetRequest, FrictionRequest, FrictionResponse,
-    INPUT_CLOSE, INPUT_OPEN, INPUT_RELEASE, INPUT_RESIZE, INPUT_SEND, INPUT_TAKE, INPUT_VIEWPORT,
-    InputDims, InputItem, InputOpened, InputRequest, InputSent, InputSize, InputTake, KeysRequest,
-    KeysResponse, LOCAL_PROBE, ListRequest, ListResponse, LogsRequest, LogsResponse,
-    MAX_INPUT_LEASE_BYTES, OP_CAPTURE, OP_CLEANUP, OP_FLEET, OP_FRICTION, OP_INDEX, OP_INPUT,
-    OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE, OP_ROSTER,
-    OP_SCREEN, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_TEMPLATE, ProbeRequest,
-    ProbeResponse, RESPONSE_DELIVER, RPCResponse, RespondRequest, RestartRequest, RestartResponse,
-    ResumeRequest, ResumeResponse, ReviveRequest, ReviveResponse, SCREEN_CLOSE, SCREEN_LIST,
-    SCREEN_NEXT, SCREEN_OPEN, SCREEN_POLL, SCREEN_REPAINT, SCREEN_VIEW, STAGE_STAGE, SUBJECT_ROOT,
-    ScreenAttachment, ScreenFrames, ScreenList, ScreenOpened, ScreenRequest, ScreenView,
-    SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageRequest, StageResponse,
-    StateRequest, StateResponse, StatusRequest, StatusResponse, TEMPLATE_RESUME, TEMPLATE_START,
-    TemplateRequest, TemplateResponse, subject_local, subject_rpc_from, subject_view,
-    validate_host,
+    KeysRequest, KeysResponse, LOCAL_PROBE, ListRequest, ListResponse, LogsRequest, LogsResponse,
+    OP_CAPTURE, OP_CLEANUP, OP_FLEET, OP_FRICTION, OP_INDEX, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE,
+    OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE, OP_ROSTER, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE,
+    OP_STATUS, OP_TEMPLATE, ProbeRequest, ProbeResponse, RESPONSE_DELIVER, RPCResponse,
+    RespondRequest, RestartRequest, RestartResponse, ResumeRequest, ResumeResponse, ReviveRequest,
+    ReviveResponse, STAGE_STAGE, SUBJECT_ROOT, SendRequest, SendResponse, SpawnRequest,
+    SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest,
+    StatusResponse, TEMPLATE_RESUME, TEMPLATE_START, TemplateRequest, TemplateResponse,
+    subject_local, subject_rpc_from, validate_host,
 };
 use crate::daemon::BUS_URL_FILE;
 use crate::runtime::{Context, ContextError, block_on};
@@ -64,10 +59,6 @@ pub const SPAWN_TIMEOUT: Duration = Duration::from_secs(120);
 /// Bounds `stage` requests: covers daemon startup, login-shell prompt settle
 /// (up to 3s), and screen capture.
 pub const STAGE_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// Bounds a `screen` `next` request: the far side waits up to
-/// [`SCREEN_POLL`] for a frame, then answers with none.
-pub const SCREEN_NEXT_TIMEOUT: Duration = SCREEN_POLL.saturating_add(Duration::from_secs(10));
 
 /// Local connect timeout: hooks call `connect_local` on every agent event.
 pub const LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
@@ -168,9 +159,6 @@ pub fn is_unanswered(err: &anyhow::Error) -> bool {
 pub struct Msg {
     pub subject: String,
     pub data: Vec<u8>,
-    /// The message's Zenoh attachment, when it has one (a `screen` `next`
-    /// reply's [`crate::ScreenAttachment`]). Boxed: most messages have none.
-    attachment: Option<Box<[u8]>>,
     query: Option<Query>,
     /// A delete sample: on a liveliness key, the token went away.
     deleted: bool,
@@ -181,10 +169,6 @@ impl std::fmt::Debug for Msg {
         f.debug_struct("Msg")
             .field("subject", &self.subject)
             .field("data", &String::from_utf8_lossy(&self.data))
-            .field(
-                "attachment",
-                &self.attachment.as_deref().map(String::from_utf8_lossy),
-            )
             .field("query", &self.query.is_some())
             .field("deleted", &self.deleted)
             .finish()
@@ -196,7 +180,6 @@ impl Msg {
         Self {
             subject: subject.into(),
             data: data.into(),
-            attachment: None,
             query: None,
             deleted: false,
         }
@@ -211,7 +194,6 @@ impl Msg {
 
     fn from_sample(s: &Sample) -> Self {
         let mut m = Self::new(s.key_expr().as_str(), s.payload().to_bytes().into_owned());
-        m.attachment = s.attachment().map(|a| a.to_bytes().into());
         m.deleted = s.kind() == zenoh::sample::SampleKind::Delete;
         m
     }
@@ -229,32 +211,9 @@ impl Msg {
                 .payload()
                 .map(|p| p.to_bytes().into_owned())
                 .unwrap_or_default(),
-            attachment: q.attachment().map(|a| a.to_bytes().into()),
             query: Some(q),
             deleted: false,
         }
-    }
-
-    /// The message's attachment, if it came with one.
-    pub fn attachment(&self) -> Option<&[u8]> {
-        self.attachment.as_deref()
-    }
-
-    /// Answers this message's query with `data`, and `attachment` beside it
-    /// (both as bytes, neither encoded); for a message that isn't a query,
-    /// does nothing.
-    pub fn respond_with_attachment(
-        &self,
-        data: impl Into<Vec<u8>>,
-        attachment: impl Into<Vec<u8>>,
-    ) -> anyhow::Result<()> {
-        let Some(ref q) = self.query else {
-            return Ok(());
-        };
-        q.reply(q.key_expr().clone(), data.into())
-            .attachment(attachment.into())
-            .wait()
-            .map_err(|e| anyhow::anyhow!("answering {}: {e}", self.subject))
     }
 
     /// Reports whether this message is a query, which [`Msg::respond`] answers.
@@ -353,38 +312,6 @@ impl Drop for AliveToken {
     fn drop(&mut self) {
         let _ = self.undeclare();
     }
-}
-
-/// A viewer liveliness token held on `rmux/<caller>/view/<id>` until dropped
-/// (or [`ViewerToken::undeclare`]d). Naming [`ViewerToken::id`] in `screen`
-/// and `input` opens lets serving hosts reap streams and input sessions
-/// immediately when this token drops or the link goes down.
-pub struct ViewerToken {
-    id: String,
-    token: AliveToken,
-}
-
-impl ViewerToken {
-    /// The viewer `<id>` chunk to pass in `screen`/`input` open requests.
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-
-    /// Undeclares the token early so serving hosts reap its streams and input
-    /// sessions immediately.
-    pub fn undeclare(&mut self) -> anyhow::Result<()> {
-        self.token.undeclare()
-    }
-}
-
-/// 32 random lowercase hex digits for a [`ViewerToken`] id.
-fn random_viewer_id() -> anyhow::Result<String> {
-    use std::io::Read as _;
-    let mut b = [0u8; 16];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut b))
-        .map_err(|e| anyhow::anyhow!("reading /dev/urandom: {e}"))?;
-    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
 impl Subscription {
@@ -980,19 +907,6 @@ impl Conn {
         Ok(AliveToken { token: Some(token) })
     }
 
-    /// Declares a fresh viewer liveliness token `rmux/<caller>/view/<id>` with
-    /// a random `<id>` (never reused, so a stale DELETE can never reap a later
-    /// declaration) and flushes so the local router holds it before any
-    /// `screen`/`input` open is sent. Dropping the returned [`ViewerToken`]
-    /// undeclares it immediately.
-    pub fn declare_viewer(&self) -> anyhow::Result<ViewerToken> {
-        let id = random_viewer_id()?;
-        let key = subject_view(&self.caller, &id);
-        let token = self.declare_alive(&key)?;
-        self.flush()?;
-        Ok(ViewerToken { id, token })
-    }
-
     /// Subscribes to `subject`, handing each message to `cb` on a thread of
     /// its own.
     pub fn subscribe_callback(
@@ -1296,54 +1210,58 @@ impl RpcClient {
         Ok(resp)
     }
 
-    /// Returns a remote agent's screen as text. With `raw`, it asks for the screen as cells and
-    /// draws their styling here (SGR built from the cells, never the other host's escape
-    /// sequences); a host that can't send cells gives plain text, with every control stripped.
-    /// It never asks for `raw` text: that would be the other host's VT program, which an older
-    /// host sends whatever else the request says.
-    pub fn capture(
-        &self,
-        ctx: &Context,
-        ref_: &AgentRef,
-        lines: i64,
-        raw: bool,
-    ) -> anyhow::Result<String> {
+    /// Returns a remote agent's screen as plain text, with every control character stripped.
+    pub fn capture(&self, ctx: &Context, ref_: &AgentRef, lines: i64) -> anyhow::Result<String> {
         let req = CaptureRequest {
             agent: ref_.name.clone(),
             lines,
             raw: false,
-            grid: raw,
+            grid: false,
         };
         let resp: CaptureResponse = self.call_agent(ctx, ref_, OP_CAPTURE, &req)?;
-        match resp.grid {
-            Some(g) => Ok(grid_styled(&g)),
-            None => Ok(clean(&resp.output)),
-        }
+        Ok(clean(&resp.output))
     }
 
-    /// Returns a remote agent's screen as cells (termd's grid capture), their text cleaned of
-    /// control characters. An error names the host when it can't send cells: its `agent` or its
-    /// g3d-termd predates grid capture.
-    pub fn capture_grid(
+    /// Asks a remote host for cells (`grid: true`, never `raw: true`) so the caller can render
+    /// SGR locally from `resp.grid` without ever printing escape sequences from the remote host.
+    /// When the remote host predates grid capture (`resp.grid.is_none()`), `resp.output` is
+    /// returned sanitized of control characters.
+    pub fn capture_raw(
         &self,
         ctx: &Context,
         ref_: &AgentRef,
         lines: i64,
-    ) -> anyhow::Result<g3d_wire::CaptureGridReply> {
+    ) -> anyhow::Result<CaptureResponse> {
         let req = CaptureRequest {
             agent: ref_.name.clone(),
             lines,
             raw: false,
             grid: true,
         };
-        let resp: CaptureResponse = self.call_agent(ctx, ref_, OP_CAPTURE, &req)?;
-        let Some(mut g) = resp.grid else {
+        let mut resp: CaptureResponse = self.call_agent(ctx, ref_, OP_CAPTURE, &req)?;
+        if resp.grid.is_none() {
+            resp.output = clean(&resp.output);
+        }
+        Ok(resp)
+    }
+
+    /// Returns a remote agent's screen as raw grid-capture JSON (`CaptureGridReply`), leaving
+    /// parsing and control-character cleaning (`agent_termd::clean_grid`) to the caller. An error
+    /// names the host when it can't send cells: its `agent` or its g3d-termd predates grid
+    /// capture.
+    pub fn capture_grid(
+        &self,
+        ctx: &Context,
+        ref_: &AgentRef,
+        lines: i64,
+    ) -> anyhow::Result<serde_json::Value> {
+        let resp = self.capture_raw(ctx, ref_, lines)?;
+        let Some(g) = resp.grid else {
             anyhow::bail!(
                 "{} sent text, not cells: its agent or g3d-termd predates grid capture (termd protocol 1.7); plain capture still works",
                 clean(&ref_.host)
             );
         };
-        clean_grid(&mut g);
         Ok(g)
     }
 
@@ -1525,456 +1443,6 @@ impl RpcClient {
     /// one session across streams).
     pub fn conn(&self) -> &Conn {
         &self.nc
-    }
-
-    /// Declares a fresh viewer liveliness token `rmux/<caller>/view/<id>` on
-    /// this client's bus session (see [`Conn::declare_viewer`]).
-    pub fn declare_viewer(&self) -> anyhow::Result<ViewerToken> {
-        self.nc.declare_viewer()
-    }
-
-    /// Opens a live view of `ref_`'s terminal on its host (`screen` `open`),
-    /// with up to `history_rows` scrollback rows in its first repaint.
-    pub fn screen_open(
-        &self,
-        ctx: &Context,
-        ref_: &AgentRef,
-        history_rows: u32,
-    ) -> anyhow::Result<ScreenOpened> {
-        self.screen_open_agent(ctx, ref_, history_rows, "")
-    }
-
-    /// Opens a live view of `ref_`'s terminal on its host (`screen` `open`),
-    /// optionally naming a viewer liveliness token `viewer` (`""` for none).
-    pub fn screen_open_agent(
-        &self,
-        ctx: &Context,
-        ref_: &AgentRef,
-        history_rows: u32,
-        viewer: &str,
-    ) -> anyhow::Result<ScreenOpened> {
-        let req = ScreenRequest {
-            action: SCREEN_OPEN.to_string(),
-            agent: ref_.name.clone(),
-            viewer: viewer.to_string(),
-            history_rows,
-            ..Default::default()
-        };
-        let mut opened: ScreenOpened = self.call_agent(ctx, ref_, OP_SCREEN, &req)?;
-        opened.stream = clean(&opened.stream);
-        opened.instance = clean(&opened.instance);
-        Ok(opened)
-    }
-
-    /// Opens a live view of terminal `(ns, terminal)` on `host` (`screen`
-    /// `open`), with up to `history_rows` scrollback rows and optional viewer
-    /// liveliness token `viewer` (`""` for none).
-    pub fn screen_open_terminal(
-        &self,
-        ctx: &Context,
-        host: &str,
-        ns: &str,
-        terminal: &str,
-        history_rows: u32,
-        viewer: &str,
-    ) -> anyhow::Result<ScreenOpened> {
-        let req = ScreenRequest {
-            action: SCREEN_OPEN.to_string(),
-            ns: ns.to_string(),
-            terminal: terminal.to_string(),
-            viewer: viewer.to_string(),
-            history_rows,
-            ..Default::default()
-        };
-        let mut opened: ScreenOpened = self.call(ctx, host, OP_SCREEN, &req)?;
-        opened.stream = clean(&opened.stream);
-        opened.instance = clean(&opened.instance);
-        Ok(opened)
-    }
-
-    /// Lists live terminals in namespace `ns` on `host` (`"*"` for every
-    /// allowed live termd socket on `host`), with every string sanitized.
-    pub fn screen_list(&self, ctx: &Context, host: &str, ns: &str) -> anyhow::Result<ScreenList> {
-        let req = ScreenRequest {
-            action: SCREEN_LIST.to_string(),
-            ns: ns.to_string(),
-            ..Default::default()
-        };
-        let mut resp: ScreenList = self.call(ctx, host, OP_SCREEN, &req)?;
-        for t in &mut resp.terminals {
-            t.ns = clean(&t.ns);
-            t.id = clean(&t.id);
-            t.title = clean(&t.title);
-            t.cwd = clean(&t.cwd);
-            t.instance = clean(&t.instance);
-        }
-        Ok(resp)
-    }
-
-    /// Adjusts `stream`'s scrollback view on `host` (`screen` `view`),
-    /// returning its new offset (0 = live) and deepest available offset.
-    pub fn screen_view(
-        &self,
-        ctx: &Context,
-        host: &str,
-        stream: &str,
-        delta: Option<i64>,
-        live: Option<bool>,
-    ) -> anyhow::Result<ScreenView> {
-        let req = ScreenRequest {
-            action: SCREEN_VIEW.to_string(),
-            stream: stream.to_string(),
-            delta,
-            live,
-            ..Default::default()
-        };
-        self.call(ctx, host, OP_SCREEN, &req)
-    }
-
-    /// Requests a fresh `REPAINT` frame for `stream` on `host` (`screen`
-    /// `repaint`), delivered in order on subsequent `screen_next` pulls.
-    /// `history_rows` is optional scrollback rows (0 for none).
-    pub fn screen_repaint(
-        &self,
-        ctx: &Context,
-        host: &str,
-        stream: &str,
-        history_rows: u32,
-    ) -> anyhow::Result<()> {
-        let req = ScreenRequest {
-            action: SCREEN_REPAINT.to_string(),
-            stream: stream.to_string(),
-            history_rows,
-            ..Default::default()
-        };
-        self.call_unit(ctx, host, OP_SCREEN, &req)
-    }
-
-    /// Pulls the next frames of `stream` on `host` (`screen` `next`): termd's
-    /// frames as that host's relay read them, unchecked (the caller checks
-    /// them before it hands them on), and what its attachment says. The
-    /// stream failing is a [`RemoteError`].
-    pub fn screen_next(
-        &self,
-        ctx: &Context,
-        host: &str,
-        stream: &str,
-        max_bytes: usize,
-    ) -> anyhow::Result<ScreenFrames> {
-        validate_host(host)?;
-        let req = ScreenRequest {
-            action: SCREEN_NEXT.to_string(),
-            stream: stream.to_string(),
-            max_bytes,
-            ..Default::default()
-        };
-        let data = serde_json::to_vec(&req)
-            .map_err(|e| anyhow::anyhow!("encoding {OP_SCREEN} request: {e}"))?;
-        let timeout = self.timeout.max(SCREEN_NEXT_TIMEOUT);
-        let (call_ctx, cancel) = Context::with_timeout(ctx, timeout);
-        let res = self.nc.call_op(&call_ctx, host, OP_SCREEN, data, timeout);
-        cancel.cancel();
-        let msg = res
-            .map_err(|e| e.into_error(host, OP_SCREEN, timeout, &self.nc.host, &self.nc.caller))?;
-        let remote_err = |m: &str| -> anyhow::Error {
-            RemoteError {
-                host: host.to_string(),
-                op: OP_SCREEN.to_string(),
-                msg: clean(m),
-            }
-            .into()
-        };
-        let Some(att) = msg.attachment() else {
-            // Failures before the request reached the op (busy, malformed, a
-            // panic) come as an ordinary reply.
-            let resp: RPCResponse = serde_json::from_slice(&msg.data).map_err(|e| {
-                anyhow::anyhow!("malformed {OP_SCREEN} reply from host {}: {e}", quote(host))
-            })?;
-            if !resp.error.is_empty() {
-                return Err(remote_err(&resp.error));
-            }
-            anyhow::bail!(
-                "malformed {OP_SCREEN} reply from host {}: no attachment",
-                quote(host)
-            );
-        };
-        let att: ScreenAttachment = serde_json::from_slice(att).map_err(|e| {
-            anyhow::anyhow!(
-                "malformed {OP_SCREEN} attachment from host {}: {e}",
-                quote(host)
-            )
-        })?;
-        if !att.error.is_empty() {
-            return Err(remote_err(&att.error));
-        }
-        Ok(ScreenFrames {
-            frames: msg.data,
-            seq: att.seq,
-            lagged: att.lagged,
-            closed: att.closed,
-            generation: att.generation,
-        })
-    }
-
-    /// Closes `stream` on `host` (`screen` `close`).
-    pub fn screen_close(&self, ctx: &Context, host: &str, stream: &str) -> anyhow::Result<()> {
-        let req = ScreenRequest {
-            action: SCREEN_CLOSE.to_string(),
-            stream: stream.to_string(),
-            ..Default::default()
-        };
-        self.call_unit(ctx, host, OP_SCREEN, &req)
-    }
-
-    /// Opens a session typing into `ref_`'s terminal on its host (`input`
-    /// `open`), as `from` (`name@host`, or `user@host` for a person).
-    pub fn input_open(
-        &self,
-        ctx: &Context,
-        ref_: &AgentRef,
-        from: &str,
-    ) -> anyhow::Result<InputOpened> {
-        self.input_open_agent(ctx, ref_, from, "")
-    }
-
-    /// Opens a session typing into `ref_`'s terminal on its host (`input`
-    /// `open`), as `from`, optionally naming a viewer liveliness token
-    /// `viewer` (`""` for none).
-    pub fn input_open_agent(
-        &self,
-        ctx: &Context,
-        ref_: &AgentRef,
-        from: &str,
-        viewer: &str,
-    ) -> anyhow::Result<InputOpened> {
-        self.input_open_agent_with(ctx, ref_, from, viewer, None)
-    }
-
-    /// [`RpcClient::input_open_agent`] with optional 1.9 advisory `viewport`.
-    pub fn input_open_agent_with(
-        &self,
-        ctx: &Context,
-        ref_: &AgentRef,
-        from: &str,
-        viewer: &str,
-        viewport: Option<InputDims>,
-    ) -> anyhow::Result<InputOpened> {
-        let req = InputRequest {
-            action: INPUT_OPEN.to_string(),
-            agent: ref_.name.clone(),
-            viewer: viewer.to_string(),
-            from: from.to_string(),
-            viewport,
-            ..Default::default()
-        };
-        let mut opened: InputOpened = self.call_agent(ctx, ref_, OP_INPUT, &req)?;
-        opened.session = clean(&opened.session);
-        opened.instance = clean(&opened.instance);
-        Ok(opened)
-    }
-
-    /// Opens a session typing into terminal `(ns, terminal)` on `host`
-    /// (`input` `open`), as `from`, optionally naming a viewer liveliness
-    /// token `viewer` (`""` for none).
-    pub fn input_open_terminal(
-        &self,
-        ctx: &Context,
-        host: &str,
-        ns: &str,
-        terminal: &str,
-        from: &str,
-        viewer: &str,
-    ) -> anyhow::Result<InputOpened> {
-        self.input_open_terminal_with(ctx, host, ns, terminal, from, viewer, None)
-    }
-
-    /// [`RpcClient::input_open_terminal`] with optional 1.9 advisory `viewport`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn input_open_terminal_with(
-        &self,
-        ctx: &Context,
-        host: &str,
-        ns: &str,
-        terminal: &str,
-        from: &str,
-        viewer: &str,
-        viewport: Option<InputDims>,
-    ) -> anyhow::Result<InputOpened> {
-        let req = InputRequest {
-            action: INPUT_OPEN.to_string(),
-            ns: ns.to_string(),
-            terminal: terminal.to_string(),
-            viewer: viewer.to_string(),
-            from: from.to_string(),
-            viewport,
-            ..Default::default()
-        };
-        let mut opened: InputOpened = self.call(ctx, host, OP_INPUT, &req)?;
-        opened.session = clean(&opened.session);
-        opened.instance = clean(&opened.instance);
-        Ok(opened)
-    }
-
-    /// Sends `items` to `session` on `host` as batch `seq` (`input` `send`):
-    /// applied there in order, once for that seq, so sending it again after
-    /// no answer types nothing twice.
-    pub fn input_send(
-        &self,
-        ctx: &Context,
-        host: &str,
-        session: &str,
-        seq: u64,
-        items: Vec<InputItem>,
-    ) -> anyhow::Result<InputSent> {
-        let req = InputRequest {
-            action: INPUT_SEND.to_string(),
-            session: session.to_string(),
-            seq,
-            items,
-            ..Default::default()
-        };
-        let mut sent: InputSent = self.call(ctx, host, OP_INPUT, &req)?;
-        if let Some(f) = &mut sent.failed {
-            f.code = clean(&f.code);
-            f.message = clean(&f.message);
-        }
-        if !sent.role_reason.is_empty() {
-            sent.role_reason = clean_single_line(&sent.role_reason);
-        }
-        Ok(sent)
-    }
-
-    /// Takes `session`'s terminal on `host` (`input` `take`), resized to
-    /// `cols`x`rows` (0 keeps a side); `force` takes it from another owner.
-    pub fn input_take(
-        &self,
-        ctx: &Context,
-        host: &str,
-        session: &str,
-        cols: u16,
-        rows: u16,
-        force: bool,
-    ) -> anyhow::Result<InputSize> {
-        let req = InputRequest {
-            action: INPUT_TAKE.to_string(),
-            session: session.to_string(),
-            cols,
-            rows,
-            force,
-            ..Default::default()
-        };
-        let mut sz: InputSize = self.call(ctx, host, OP_INPUT, &req)?;
-        sanitize_input_size(&mut sz);
-        Ok(sz)
-    }
-
-    /// 1.9 `input` `take` with explicit `if_vacant`, `transient`, optional
-    /// same-generation `lease` recall token, and optional recall-only `recall`.
-    /// Also sets legacy `force = !if_vacant` so older serving hosts obey the
-    /// displacement intent.
-    pub fn input_take_with(
-        &self,
-        ctx: &Context,
-        host: &str,
-        session: &str,
-        opts: InputTake,
-    ) -> anyhow::Result<InputSize> {
-        let req = InputRequest {
-            action: INPUT_TAKE.to_string(),
-            session: session.to_string(),
-            cols: opts.cols.unwrap_or(0),
-            rows: opts.rows.unwrap_or(0),
-            force: !opts.if_vacant,
-            if_vacant: Some(opts.if_vacant),
-            transient: Some(opts.transient),
-            lease: opts.lease.unwrap_or_default(),
-            recall: opts.recall,
-            ..Default::default()
-        };
-        let mut sz: InputSize = self.call(ctx, host, OP_INPUT, &req)?;
-        sanitize_input_size(&mut sz);
-        Ok(sz)
-    }
-
-    /// Resizes the terminal `session` owns on `host` (`input` `resize`).
-    pub fn input_resize(
-        &self,
-        ctx: &Context,
-        host: &str,
-        session: &str,
-        cols: u16,
-        rows: u16,
-    ) -> anyhow::Result<InputSize> {
-        let req = InputRequest {
-            action: INPUT_RESIZE.to_string(),
-            session: session.to_string(),
-            cols,
-            rows,
-            ..Default::default()
-        };
-        let mut sz: InputSize = self.call(ctx, host, OP_INPUT, &req)?;
-        sanitize_input_size(&mut sz);
-        Ok(sz)
-    }
-
-    /// Lets go of the terminal `session` owns on `host`, its size put back
-    /// (`input` `release`).
-    pub fn input_release(
-        &self,
-        ctx: &Context,
-        host: &str,
-        session: &str,
-    ) -> anyhow::Result<InputSize> {
-        self.input_release_with(ctx, host, session, None)
-    }
-
-    /// Lets go of the terminal `session` owns on `host` (`input` `release`),
-    /// with optional 1.9 explicit `restore` dimensions.
-    pub fn input_release_with(
-        &self,
-        ctx: &Context,
-        host: &str,
-        session: &str,
-        restore: Option<InputDims>,
-    ) -> anyhow::Result<InputSize> {
-        let req = InputRequest {
-            action: INPUT_RELEASE.to_string(),
-            session: session.to_string(),
-            restore,
-            ..Default::default()
-        };
-        let mut sz: InputSize = self.call(ctx, host, OP_INPUT, &req)?;
-        sanitize_input_size(&mut sz);
-        Ok(sz)
-    }
-
-    /// Records the viewer's advisory viewport dimensions (`input` `viewport`).
-    pub fn input_viewport(
-        &self,
-        ctx: &Context,
-        host: &str,
-        session: &str,
-        cols: u16,
-        rows: u16,
-    ) -> anyhow::Result<()> {
-        let req = InputRequest {
-            action: INPUT_VIEWPORT.to_string(),
-            session: session.to_string(),
-            cols,
-            rows,
-            ..Default::default()
-        };
-        self.call_unit(ctx, host, OP_INPUT, &req)
-    }
-
-    /// Closes `session` on `host` (`input` `close`).
-    pub fn input_close(&self, ctx: &Context, host: &str, session: &str) -> anyhow::Result<()> {
-        let req = InputRequest {
-            action: INPUT_CLOSE.to_string(),
-            session: session.to_string(),
-            ..Default::default()
-        };
-        self.call_unit(ctx, host, OP_INPUT, &req)
     }
 
     /// Resumes an ended agent on `ref_.host`.
@@ -2345,30 +1813,20 @@ fn clean(s: &str) -> String {
     sanitize_terminal(s)
 }
 
+const MAX_SINGLE_LINE_BYTES: usize = 128;
+
 fn clean_single_line(s: &str) -> String {
-    let mut out = String::with_capacity(s.len().min(MAX_INPUT_LEASE_BYTES));
+    let mut out = String::with_capacity(s.len().min(MAX_SINGLE_LINE_BYTES));
     for c in s.chars() {
         if agent_base::util::is_disallowed_identity_char(c) {
             continue;
         }
-        if out.len() + c.len_utf8() > MAX_INPUT_LEASE_BYTES {
+        if out.len() + c.len_utf8() > MAX_SINGLE_LINE_BYTES {
             break;
         }
         out.push(c);
     }
     out
-}
-
-fn sanitize_input_size(sz: &mut InputSize) {
-    if !sz.lease.is_empty() {
-        sz.lease = clean_single_line(&sz.lease);
-    }
-    if let Some(owned) = &mut sz.owned {
-        owned.message = clean(&owned.message);
-        if let Some(owner) = &mut owned.owner {
-            owner.client = clean_single_line(&owner.client);
-        }
-    }
 }
 
 /// Sanitizes every string in a JSON document, keys included.
