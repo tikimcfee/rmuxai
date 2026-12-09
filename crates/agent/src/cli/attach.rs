@@ -51,11 +51,16 @@ agent attach name@host opens an agent on another host over the bus byte stream
 agent's namespace and session through the bus, runs the same 1.9 owner pre-check
 over the stream, and runs local g3d --fd N directly against the remote termd
 with the same --force, --no-take and --watch flags (no SSH required). If the
-remote termd upgrades or the bus link drops (g3d exit 75), attach redials
-automatically on events (immediately when the link stays up for a termd upgrade,
-capped per link epoch at 3 immediate redials between watch_links transitions, or
-on the next watch_links link-up event when the link drops) using --if-vacant so
-it never steals ownership taken meanwhile. Ctrl-C stops waiting while offline.
+remote termd upgrades or the bus link drops (g3d exit 75 after reaching Live,
+or exit 76 on a failure before Live), attach redials automatically on events:
+immediately when the link stays up, or on the next watch_links link-up event
+when the link drops, using --if-vacant so it never steals ownership taken
+meanwhile. Only consecutive before-Live failures (exit 76) count toward the
+3-redial immediate bound, and any session that reached Live (exit 75) resets it
+so long-lived attaches survive any number of remote termd upgrades (against an
+older g3d without "g3d capabilities --json", attach falls back to capping
+immediate redials at 3 between watch_links transitions). Ctrl-C stops waiting
+while offline.
 
 For a local agent, this process becomes g3d directly; for a remote agent, g3d
 runs as a child in this terminal's foreground process group with signals
@@ -66,7 +71,8 @@ on SIGINT, SIGTERM, SIGHUP or SIGQUIT after cleanup):
   2   invalid g3d command-line arguments
   3   ownership demotion (another client took the terminal while attached)
   4   already owned (another client owns the terminal; use --force or --no-take)
-  75  per-link-epoch immediate redial limit reached without a link transition
+  75  consecutive before-live immediate redial limit reached without a link
+      transition (or per-link-epoch fallback limit on an older g3d)
   sig terminated by signal (SIGINT, SIGTERM, SIGHUP or SIGQUIT re-raised after
       cleanup so the calling shell sees signal death)
 

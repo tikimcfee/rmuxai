@@ -7,8 +7,8 @@
 //! - The bus (`stream.sock`) is opaque byte transport plus monotonic
 //!   `watch_links` host liveness (`alive` AND `serves/stream`).
 //! - This runner owns no terminal state; it runs `g3d --fd N` as a direct child
-//!   in the foreground process group and redials on exit 75 strictly on events
-//!   (never a timer).
+//!   in the foreground process group and redials on exit 75 (lost after Live) or
+//!   exit 76 (failed before Live) strictly on events (never a timer).
 
 use std::cell::Cell;
 use std::io::{self, Read, Write};
@@ -24,8 +24,9 @@ use agent_base::gostd::strconv::quote;
 use agent_bus::{AgentRef, Context, LinkFeedEvent, StreamDialError, StreamErrorCode};
 use agent_service::AGENT_STATUS_ENDED;
 use agent_termd::{
-    AttachMode, AttachPlan, AttachProbe, DEFAULT_NAMESPACE, attach_binary,
-    build_attach_plan_for_fd, probe_attach_stream, probe_g3d_attach_caps, probe_g3d_fd_support,
+    AttachMode, AttachPlan, AttachProbe, DEFAULT_NAMESPACE, EXIT_RECONNECT,
+    EXIT_RECONNECT_PRE_LIVE, G3dCapsCache, G3dProbeOutcome, attach_binary,
+    build_attach_plan_for_fd, probe_attach_stream,
 };
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
@@ -39,18 +40,26 @@ use super::remote::{call_remote, is_no_responders, known_hosts, trusted_hosts};
 use super::root::Ctx;
 use super::watch::nonblocking_pipe;
 
-/// Exit code matching `g3d --fd` (`EX_TEMPFAIL`): returned when remote attach
-/// hits the per-link-epoch immediate redial limit ([`MAX_IMMEDIATE_REDIALS`])
-/// without an intervening `watch_links` transition.
-pub const ATTACH_RECONNECT_EXIT_CODE: i32 = 75;
+/// Exit code (`EX_TEMPFAIL`, matching `g3d --fd` post-Live exit): returned when
+/// remote attach exhausts [`MAX_IMMEDIATE_REDIALS`] without a link transition.
+pub const ATTACH_RECONNECT_EXIT_CODE: i32 = EXIT_RECONNECT;
 
-/// Structural retry bound (not a timer) per link epoch on immediate redials
-/// when `g3d --fd` exits 75 while `watch_links` still reports the host link up.
-/// At most 3 immediate redials run between `watch_links` transitions (so either
-/// a remote `g3d-termd` crash loop or a 4th remote `g3d-termd` upgrade within
-/// the same link epoch stops here). Any `watch_links` transition for the host
-/// or local bus resets this counter to 0. On the `(MAX_IMMEDIATE_REDIALS + 1)`-th
-/// exit 75 in the same link epoch, `agent attach` fails loud with exit 75.
+/// Exit code from `g3d --fd` (`EX_PROTOCOL`) when a connection fails before
+/// reaching Live (`WELCOME` + `subscribe` ok).
+pub const ATTACH_RECONNECT_PRE_LIVE_EXIT_CODE: i32 = EXIT_RECONNECT_PRE_LIVE;
+
+/// Structural retry bound (not a timer) on consecutive before-Live immediate
+/// redials while `watch_links` still reports the host link up.
+///
+/// With a `g3d` binary that advertises `fd_live_exit` via
+/// `g3d capabilities --json`, only before-Live failures (exit `76`) count
+/// toward this bound, and any session that reached Live (exit `75`) or any
+/// `watch_links` transition resets the counter to 0 — so healthy long-lived
+/// sessions survive any number of remote `g3d-termd` upgrades. Against an older
+/// `g3d` that exits `75` for both cases, every exit `75` counts toward this
+/// bound between `watch_links` transitions as a fallback. On the
+/// `(MAX_IMMEDIATE_REDIALS + 1)`-th counted failure without a link transition,
+/// `agent attach` fails loud with exit `75` ([`ATTACH_RECONNECT_EXIT_CODE`]).
 pub const MAX_IMMEDIATE_REDIALS: u32 = 3;
 
 /// Maximum byte length of a single JSON line read from `stream.sock` (`dial`
@@ -217,7 +226,7 @@ pub(crate) fn attach_remote(ctx: &Ctx, r: &AgentRef, mode: AttachMode) -> anyhow
 
 /// Opens a remote `g3d-termd` session `(host, ns, session)` over
 /// `<bus_dir>/stream.sock` using `g3d --fd N` as a child process with
-/// event-driven exit-75 redial.
+/// event-driven redial (exit `75` post-Live, exit `76` pre-Live).
 pub(crate) fn attach_remote_session(
     ctx: &Ctx,
     target_label: &str,
@@ -251,7 +260,17 @@ fn attach_remote_session_inner(
     let cfg = ctx.cfg();
     let g3d_bin = attach_binary(&cfg.g3d_binary, &cfg.termd_binary)
         .with_context(|| format!("attaching to {target_label}"))?;
-    if !probe_g3d_fd_support(&g3d_bin) {
+    let mut caps_cache = G3dCapsCache::new();
+    let mut g3d_caps = match caps_cache.probe(&g3d_bin) {
+        G3dProbeOutcome::Ready(c) => c,
+        G3dProbeOutcome::TimedOut => {
+            anyhow::bail!(
+                "timed out probing g3d capabilities ({})",
+                sanitize_one_line(&g3d_bin.to_string_lossy())
+            );
+        }
+    };
+    if !g3d_caps.fd {
         anyhow::bail!(
             "g3d ({}) predates --fd (g3d-termd 1.10); update g3d to attach over the bus stream",
             sanitize_one_line(&g3d_bin.to_string_lossy())
@@ -262,8 +281,8 @@ fn attach_remote_session_inner(
     let sock_path = stream_socket_path(&bus_dir);
     let service = format!("termd/{ns}");
 
-    let (g3d_restore, g3d_if_vacant) = probe_g3d_attach_caps(&g3d_bin, true);
-    let probe = match mode {
+    let (g3d_restore, g3d_if_vacant) = (g3d_caps.restore, g3d_caps.if_vacant);
+    let mut probe = match mode {
         AttachMode::Transient { force: false } => {
             let probe_sock = dial_stream_sock(&sock_path, host, &service, false)
                 .map_err(|e| format_dial_error(e, host, ns, &sock_path))?;
@@ -313,13 +332,18 @@ fn attach_remote_session_inner(
     let signals = install_signals().context("installing attach signal handlers")?;
 
     let mut redial = false;
-    // TODO(t184): reset `immediate_redials` once `g3d --fd` reports that a
-    // session reached Live before exiting 75, so healthy remote termd upgrades
-    // on a long-lived link do not accumulate against the per-link-epoch cap.
     let mut immediate_redials: u32 = 0;
     let mut last_transition_seq = watcher.transition_seq();
 
     loop {
+        if redial
+            && let G3dProbeOutcome::Ready(refreshed) = caps_cache.probe(&g3d_bin)
+            && refreshed.fd
+        {
+            g3d_caps = refreshed;
+            probe.g3d_restore = refreshed.restore;
+            probe.g3d_if_vacant = refreshed.if_vacant;
+        }
         stream = ensure_fd_at_least_3(stream).context("preparing stream fd for g3d --fd")?;
         let raw_fd = stream.as_raw_fd();
         let AttachPlan::Exec { bin, argv, .. } =
@@ -366,7 +390,7 @@ fn attach_remote_session_inner(
             };
 
         // Restore saved terminal state after every non-zero `g3d` exit
-        // (including signal death, exit 75 before redial, or exit 1/2/3/4/101).
+        // (including signal death, exit 75/76 before redial, or exit 1/2/3/4/101).
         if status.signal().is_some() || status.code() != Some(0) {
             saved_tty.restore();
         }
@@ -391,8 +415,10 @@ fn attach_remote_session_inner(
         if code == 0 {
             return Ok(());
         }
+        let is_reconnect_code =
+            code == ATTACH_RECONNECT_EXIT_CODE || code == ATTACH_RECONNECT_PRE_LIVE_EXIT_CODE;
         if stop_sig != 0 {
-            if code == ATTACH_RECONNECT_EXIT_CODE {
+            if is_reconnect_code {
                 return Err(ExitError::from_signal(
                     stop_sig,
                     anyhow::anyhow!("interrupted by signal {stop_sig} before redial"),
@@ -411,29 +437,40 @@ fn attach_remote_session_inner(
             }
             return Err(err.into());
         }
-        if code != ATTACH_RECONNECT_EXIT_CODE {
+        if !is_reconnect_code {
             return Err(ExitError::silent(code, anyhow::anyhow!("g3d exited {code}")).into());
         }
 
-        // `g3d --fd` exited 75 (ERROR restart or stream EOF). Drain any queued
-        // watch_links events before deciding immediate redial vs link wait.
+        // `g3d --fd` exited 75 (lost after Live, or either case on older g3d)
+        // or 76 (failed before Live). Drain queued watch_links events before
+        // deciding immediate redial vs link wait.
+        let reached_live = g3d_caps.fd_live_exit && code == ATTACH_RECONNECT_EXIT_CODE;
         watcher.drain_nonblocking();
-        if watcher.transition_seq() != last_transition_seq {
+        if reached_live || watcher.transition_seq() != last_transition_seq {
             immediate_redials = 0;
             last_transition_seq = watcher.transition_seq();
         }
 
         if watcher.can_immediate_redial() {
-            if immediate_redials >= MAX_IMMEDIATE_REDIALS {
-                return Err(ExitError::new(
-                    ATTACH_RECONNECT_EXIT_CODE,
-                    anyhow::anyhow!(
-                        "reached the per-link-epoch immediate redial limit ({MAX_IMMEDIATE_REDIALS} reconnects on {host} without a link transition — e.g. repeated remote termd restarts or upgrades); run agent attach {target_label} again"
-                    ),
-                )
-                .into());
+            if !reached_live {
+                if immediate_redials >= MAX_IMMEDIATE_REDIALS {
+                    let msg = if g3d_caps.fd_live_exit {
+                        format!(
+                            "reached the consecutive before-live immediate redial limit ({MAX_IMMEDIATE_REDIALS} reconnects to {host} failed before reaching live without a link transition); run agent attach {target_label} again"
+                        )
+                    } else {
+                        format!(
+                            "reached the immediate redial limit ({MAX_IMMEDIATE_REDIALS} reconnects on {host} without a link transition — older g3d cannot distinguish before-live failures from post-live restarts); update g3d or run agent attach {target_label} again"
+                        )
+                    };
+                    return Err(ExitError::new(
+                        ATTACH_RECONNECT_EXIT_CODE,
+                        anyhow::anyhow!("{msg}"),
+                    )
+                    .into());
+                }
+                immediate_redials += 1;
             }
-            immediate_redials += 1;
             match dial_stream_sock(&sock_path, host, &service, true) {
                 Ok(new_stream) => {
                     stream = new_stream;
@@ -1851,7 +1888,7 @@ mod tests {
     }
 
     #[test]
-    fn immediate_redial_bound_exits_75_after_max_per_epoch_redials() {
+    fn immediate_redial_bound_exits_75_after_max_per_epoch_redials_for_older_g3d() {
         let dir = tempfile::Builder::new()
             .prefix("as-loop-")
             .tempdir_in("/tmp")
@@ -1872,13 +1909,15 @@ mod tests {
         let sock_path = stream_socket_path(&bus_dir);
         let ln = UnixListener::bind(&sock_path).unwrap();
 
-        // Fake g3d that verifies --fd N is open and readable, then always exits 75.
+        // Older fake g3d: rejects `capabilities` (exit 2), accepts `--help` (exit 0),
+        // and always exits 75 (cannot tell post-Live from pre-Live).
         let count_file = dir.path().join("runs.txt");
         let fake_g3d = dir.path().join("fake-g3d");
         agent_base::util::write_exec_script(
             &fake_g3d,
             &format!(
                 "#!/bin/sh\n\
+                 if [ \"$1\" = \"capabilities\" ]; then exit 2; fi\n\
                  for a in \"$@\"; do\n\
                    if [ \"$a\" = \"--help\" ]; then exit 0; fi\n\
                  done\n\
@@ -1933,7 +1972,7 @@ mod tests {
             AttachMode::NoTake,
             AttachSignals::install_child_only,
         )
-        .expect_err("per-epoch redial limit must stop with exit 75");
+        .expect_err("older-g3d fallback redial limit must stop with exit 75");
         let _ = done_tx.send(());
         srv.join().unwrap();
 
@@ -1943,7 +1982,8 @@ mod tests {
         );
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("per-link-epoch immediate redial limit")
+            msg.contains("immediate redial limit")
+                && msg.contains("older g3d")
                 && msg.contains("agent attach worker@hub"),
             "unexpected message: {msg:?}"
         );
@@ -1958,6 +1998,391 @@ mod tests {
         for line in &lines {
             assert!(line.contains("--fd "), "missing --fd in argv: {line:?}");
         }
+    }
+
+    /// Helper: runs `attach_remote_session_inner` with a fake `g3d` that advertises
+    /// `fd_live_exit` via `g3d capabilities --json` and exits with each code in `codes`
+    /// on successive attach runs, returning `(result, attach_runs, caps_probe_count)`.
+    fn run_scripted_new_g3d_exits(
+        prefix: &str,
+        codes: &[i32],
+    ) -> (anyhow::Result<()>, Vec<String>, usize) {
+        let dir = tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in("/tmp")
+            .unwrap();
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let bus_dir = dir.path().join("bus");
+        std::fs::create_dir_all(&bus_dir).unwrap();
+        std::fs::set_permissions(
+            &bus_dir,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let sock_path = stream_socket_path(&bus_dir);
+        let ln = UnixListener::bind(&sock_path).unwrap();
+
+        let runs_file = dir.path().join("runs.txt");
+        let caps_file = dir.path().join("caps.txt");
+        let codes_file = dir.path().join("codes.txt");
+        let codes_text: String = codes.iter().map(|c| format!("{c}\n")).collect();
+        std::fs::write(&codes_file, codes_text).unwrap();
+
+        let fake_g3d = dir.path().join("fake-g3d");
+        agent_base::util::write_exec_script(
+            &fake_g3d,
+            &format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"capabilities\" ] && [ \"$2\" = \"--json\" ]; then\n\
+                   printf 'probe\\n' >> '{}'\n\
+                   printf '{{\"version\":\"0.1.0\",\"proto\":[1,10],\"capabilities\":[\"fd\",\"fd_live_exit\",\"if_vacant\",\"restore\"]}}\\n'\n\
+                   exit 0\n\
+                 fi\n\
+                 printf 'run %s\\n' \"$*\" >> '{}'\n\
+                 n=$(wc -l < '{}')\n\
+                 code=$(sed -n \"${{n}}p\" '{}')\n\
+                 exit \"${{code:-1}}\"\n",
+                caps_file.display(),
+                runs_file.display(),
+                runs_file.display(),
+                codes_file.display(),
+            ),
+            0o755,
+        )
+        .unwrap();
+
+        let expected_dials = codes.len();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let srv = std::thread::spawn(move || {
+            let mut watchers = Vec::new();
+            let mut dials = 0usize;
+            while dials < expected_dials || watchers.is_empty() {
+                let (mut conn, _) = ln.accept().unwrap();
+                let line = read_reply_line_exact(&mut conn).unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&line).unwrap();
+                if v["op"] == "watch_links" {
+                    conn.write_all(
+                        b"{\"ev\":\"bus\",\"up\":true}\n{\"ev\":\"link\",\"host\":\"hub\",\"up\":true,\"ver\":1}\n",
+                    )
+                    .unwrap();
+                    watchers.push(conn);
+                } else if v["op"] == "dial" {
+                    dials += 1;
+                    conn.write_all(b"{\"ok\":true}\n").unwrap();
+                    drop(conn);
+                }
+            }
+            let _ = done_rx.recv();
+            drop(watchers);
+        });
+
+        let mut env = super::super::testenv::TestEnv::new();
+        env.change_cfg(|c| {
+            c.database_path = dir.path().join("rmuxai.db").to_string_lossy().into_owned();
+            c.g3d_binary = fake_g3d.to_string_lossy().into_owned();
+        });
+
+        let res = attach_remote_session_inner(
+            &env.ctx,
+            "worker@hub",
+            "hub",
+            "agents",
+            "agent-worker",
+            AttachMode::NoTake,
+            AttachSignals::install_child_only,
+        );
+        let _ = done_tx.send(());
+        srv.join().unwrap();
+
+        let runs: Vec<String> = std::fs::read_to_string(&runs_file)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let caps_count = std::fs::read_to_string(&caps_file)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        (res, runs, caps_count)
+    }
+
+    #[test]
+    fn new_g3d_post_live_75_never_hits_redial_bound_and_caches_probe() {
+        // 6 consecutive post-Live exit 75s (> MAX_IMMEDIATE_REDIALS=3) on the
+        // same link epoch followed by clean exit 0 must all succeed, and the
+        // capability probe must run only once (cached by path + mtime).
+        let (res, runs, caps_count) =
+            run_scripted_new_g3d_exits("as-live75-", &[75, 75, 75, 75, 75, 75, 0]);
+        assert!(res.is_ok(), "post-Live 75s must keep redialing: {res:?}");
+        assert_eq!(runs.len(), 7, "runs: {runs:?}");
+        assert_eq!(
+            caps_count, 1,
+            "g3d capabilities --json must be cached across redials when mtime is unchanged"
+        );
+    }
+
+    #[test]
+    fn new_g3d_pre_live_76_hits_bound_and_live_75_resets_it() {
+        // 1. 4 consecutive pre-Live exit 76s hit MAX_IMMEDIATE_REDIALS (3) and fail
+        //    loud with exit 75 and the consecutive before-live message.
+        let (res, runs, caps_count) = run_scripted_new_g3d_exits("as-pre76-", &[76, 76, 76, 76]);
+        let err = res.expect_err("4 consecutive pre-Live 76s must fail loud");
+        assert_eq!(
+            super::super::exit::exit_code(&err),
+            ATTACH_RECONNECT_EXIT_CODE
+        );
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("consecutive before-live immediate redial limit")
+                && msg.contains("agent attach worker@hub"),
+            "unexpected message: {msg:?}"
+        );
+        assert_eq!(runs.len(), (1 + MAX_IMMEDIATE_REDIALS) as usize);
+        assert_eq!(caps_count, 1);
+
+        // 2. 2 pre-Live 76s, then 1 Live 75 (resets counter to 0), then 4 pre-Live
+        //    76s: must run 7 times total and fail on the 7th (not the 4th!).
+        let (res2, runs2, caps_count2) =
+            run_scripted_new_g3d_exits("as-reset75-", &[76, 76, 75, 76, 76, 76, 76]);
+        let err2 = res2.expect_err("4 consecutive 76s after a Live 75 reset must fail on run 7");
+        assert_eq!(
+            super::super::exit::exit_code(&err2),
+            ATTACH_RECONNECT_EXIT_CODE
+        );
+        assert_eq!(runs2.len(), 7, "runs2: {runs2:?}");
+        assert_eq!(caps_count2, 1);
+
+        // 3. 2 pre-Live 76s, 1 Live 75 (resets), 2 pre-Live 76s, then clean 0 -> Ok(()).
+        let (res3, runs3, _) = run_scripted_new_g3d_exits("as-reset-ok-", &[76, 76, 75, 76, 76, 0]);
+        assert!(
+            res3.is_ok(),
+            "Live 75 reset followed by 2 pre-Live 76s and 0 must succeed: {res3:?}"
+        );
+        assert_eq!(runs3.len(), 6, "runs3: {runs3:?}");
+    }
+
+    #[test]
+    fn stop_signal_on_exit_76_aborts_before_immediate_redial() {
+        let dir = tempfile::Builder::new()
+            .prefix("as-stop76-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let bus_dir = dir.path().join("bus");
+        std::fs::create_dir_all(&bus_dir).unwrap();
+        std::fs::set_permissions(
+            &bus_dir,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let sock_path = stream_socket_path(&bus_dir);
+        let ln = UnixListener::bind(&sock_path).unwrap();
+
+        let fake_g3d = dir.path().join("fake-g3d");
+        agent_base::util::write_exec_script(
+            &fake_g3d,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"capabilities\" ] && [ \"$2\" = \"--json\" ]; then\n\
+               printf '{\"version\":\"0.1.0\",\"proto\":[1,10],\"capabilities\":[\"fd\",\"fd_live_exit\",\"if_vacant\",\"restore\"]}\\n'\n\
+               exit 0\n\
+             fi\n\
+             trap '' INT\n\
+             exit 76\n",
+            0o755,
+        )
+        .unwrap();
+
+        let dials = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dials_cl = std::sync::Arc::clone(&dials);
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let srv = std::thread::spawn(move || {
+            let mut watchers = Vec::new();
+            for _ in 0..2 {
+                let (mut conn, _) = ln.accept().unwrap();
+                let line = read_reply_line_exact(&mut conn).unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&line).unwrap();
+                if v["op"] == "watch_links" {
+                    conn.write_all(
+                        b"{\"ev\":\"bus\",\"up\":true}\n{\"ev\":\"link\",\"host\":\"hub\",\"up\":true,\"ver\":1}\n",
+                    )
+                    .unwrap();
+                    watchers.push(conn);
+                } else if v["op"] == "dial" {
+                    dials_cl.fetch_add(1, Ordering::SeqCst);
+                    conn.write_all(b"{\"ok\":true}\n").unwrap();
+                    drop(conn);
+                }
+            }
+            let _ = done_rx.recv();
+            drop(watchers);
+        });
+
+        let mut env = super::super::testenv::TestEnv::new();
+        env.change_cfg(|c| {
+            c.database_path = dir.path().join("rmuxai.db").to_string_lossy().into_owned();
+            c.g3d_binary = fake_g3d.to_string_lossy().into_owned();
+        });
+
+        let err = attach_remote_session_inner(
+            &env.ctx,
+            "worker@hub",
+            "hub",
+            "agents",
+            "agent-worker",
+            AttachMode::NoTake,
+            || {
+                let sigs = AttachSignals::install_child_only()?;
+                sigs.inject_for_test(libc::SIGINT);
+                Ok(sigs)
+            },
+        )
+        .expect_err("stop signal on exit 76 must abort without redial");
+        let _ = done_tx.send(());
+        srv.join().unwrap();
+
+        assert_eq!(
+            super::super::exit::exit_signal(&err),
+            Some(libc::SIGINT),
+            "expected SIGINT signal exit, got {err:#}"
+        );
+        assert_eq!(
+            dials.load(Ordering::SeqCst),
+            1,
+            "must not redial after stop signal arrived on exit 76"
+        );
+    }
+
+    #[test]
+    fn mid_attach_g3d_upgrade_invalidates_caps_cache_and_enables_live_exit() {
+        let dir = tempfile::Builder::new()
+            .prefix("as-upbin-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let bus_dir = dir.path().join("bus");
+        std::fs::create_dir_all(&bus_dir).unwrap();
+        std::fs::set_permissions(
+            &bus_dir,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let sock_path = stream_socket_path(&bus_dir);
+        let ln = UnixListener::bind(&sock_path).unwrap();
+
+        let runs_file = dir.path().join("runs.txt");
+        let caps_file = dir.path().join("caps.txt");
+        let new_bin = dir.path().join("new-g3d");
+        let fake_g3d = dir.path().join("fake-g3d");
+
+        // New g3d binary that will atomically replace `fake-g3d` during run 1:
+        // advertises `fd_live_exit`, exits 75 four more times (> MAX_IMMEDIATE_REDIALS),
+        // then exits 0 on run 6.
+        agent_base::util::write_exec_script(
+            &new_bin,
+            &format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"capabilities\" ] && [ \"$2\" = \"--json\" ]; then\n\
+                   printf 'new-probe\\n' >> '{}'\n\
+                   printf '{{\"version\":\"0.1.0\",\"proto\":[1,10],\"capabilities\":[\"fd\",\"fd_live_exit\",\"if_vacant\",\"restore\"]}}\\n'\n\
+                   exit 0\n\
+                 fi\n\
+                 printf 'new %s\\n' \"$*\" >> '{}'\n\
+                 n=$(wc -l < '{}')\n\
+                 if [ \"$n\" -ge 6 ]; then exit 0; fi\n\
+                 exit 75\n",
+                caps_file.display(),
+                runs_file.display(),
+                runs_file.display(),
+            ),
+            0o755,
+        )
+        .unwrap();
+
+        // Start with an older g3d (rejects `capabilities` with exit 2); during run 1
+        // it atomically renames `new-g3d` over `fake-g3d` and exits 75.
+        agent_base::util::write_exec_script(
+            &fake_g3d,
+            &format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"capabilities\" ]; then exit 2; fi\n\
+                 for a in \"$@\"; do [ \"$a\" = \"--help\" ] && exit 0; done\n\
+                 printf 'old %s\\n' \"$*\" >> '{}'\n\
+                 mv -f '{}' '{}'\n\
+                 exit 75\n",
+                runs_file.display(),
+                new_bin.display(),
+                fake_g3d.display(),
+            ),
+            0o755,
+        )
+        .unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let srv = std::thread::spawn(move || {
+            let mut watchers = Vec::new();
+            let mut dials = 0usize;
+            while dials < 6 || watchers.is_empty() {
+                let (mut conn, _) = ln.accept().unwrap();
+                let line = read_reply_line_exact(&mut conn).unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&line).unwrap();
+                if v["op"] == "watch_links" {
+                    conn.write_all(
+                        b"{\"ev\":\"bus\",\"up\":true}\n{\"ev\":\"link\",\"host\":\"hub\",\"up\":true,\"ver\":1}\n",
+                    )
+                    .unwrap();
+                    watchers.push(conn);
+                } else if v["op"] == "dial" {
+                    dials += 1;
+                    conn.write_all(b"{\"ok\":true}\n").unwrap();
+                    drop(conn);
+                }
+            }
+            let _ = done_rx.recv();
+            drop(watchers);
+        });
+
+        let mut env = super::super::testenv::TestEnv::new();
+        env.change_cfg(|c| {
+            c.database_path = dir.path().join("rmuxai.db").to_string_lossy().into_owned();
+            c.g3d_binary = fake_g3d.to_string_lossy().into_owned();
+        });
+
+        let res = attach_remote_session_inner(
+            &env.ctx,
+            "worker@hub",
+            "hub",
+            "agents",
+            "agent-worker",
+            AttachMode::NoTake,
+            AttachSignals::install_child_only,
+        );
+        let _ = done_tx.send(());
+        srv.join().unwrap();
+
+        assert!(
+            res.is_ok(),
+            "mid-attach binary upgrade must invalidate caps cache and allow >3 post-Live 75s: {res:?}"
+        );
+        let runs = std::fs::read_to_string(&runs_file).unwrap();
+        assert_eq!(runs.lines().count(), 6, "runs:\n{runs}");
+        let caps_probes = std::fs::read_to_string(&caps_file).unwrap();
+        assert_eq!(
+            caps_probes.lines().count(),
+            1,
+            "new binary must be probed once on mtime/inode change and cached thereafter: {caps_probes:?}"
+        );
     }
 
     #[test]

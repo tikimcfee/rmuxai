@@ -152,11 +152,15 @@ requiring `g3d-termd` 1.10 / `g3d --fd` and `stream` in the target host's
   (exit `4` with the owner and `--force`/`--no-take` hint), dials `termd/<ns>`
   on `stream.sock`, and runs local `g3d --fd N` as a foreground child with
   signals forwarded. If the remote `g3d-termd` upgrades or the bus link drops
-  (`g3d` exit `75`), `attach` redials automatically on events — immediately
-  when the link stays up (capped per link epoch at 3 immediate redials between
-  `watch_links` transitions), or on the next `watch_links` link-up event when
-  the link drops — passing `--if-vacant` so it never steals ownership taken
-  meanwhile (`Ctrl-C` stops waiting while offline).
+  (`g3d` exit `75` after reaching Live, or `76` before Live), `attach` redials
+  automatically on events — immediately when the link stays up, or on the next
+  `watch_links` link-up event when the link drops — passing `--if-vacant` so it
+  never steals ownership taken meanwhile (`Ctrl-C` stops waiting while offline).
+  Only consecutive before-Live failures (`76`) count toward the 3-redial
+  immediate bound, and any Live session (`75`) resets it so long-lived sessions
+  survive any number of remote `g3d-termd` upgrades (older `g3d` binaries
+  without `g3d capabilities --json` fall back to capping immediate redials at 3
+  between `watch_links` transitions).
 - `resume name@host --attach` calls the remote host's `resume` op over the bus
   and then attaches over `stream.sock` in durable `--take` mode.
 - Hosts not linked on the bus fail with a clear bus error rather than trying

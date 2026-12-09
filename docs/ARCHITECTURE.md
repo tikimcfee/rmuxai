@@ -2942,22 +2942,39 @@ without parsing any terminal frames in the bus and without SSH:
    `SIGHUP`/`SIGINT`/`SIGQUIT` and unblocking the signal mask), spawns local
    `g3d --fd <N> ...` as a foreground child sharing stdin/stdout/stderr and
    process group, and immediately drops the parent's copy of the stream fd.
-4. **Signals & event-driven redial (exit `75`):** While `g3d` runs, a
+4. **Signals & event-driven redial (exit `75` / `76`):** Before dialing (and
+   refreshed on redials if the binary on disk changes), `agent` probes the local
+   `g3d` binary via `g3d capabilities --json` with a request deadline (5 s,
+   16 KiB stdout cap, cached per binary path and filesystem stamp `mtime`/len/
+   dev/ino for the attach session), falling back to `--help` flag probes only
+   when an older `g3d` predates `capabilities`. While `g3d` runs, a
    single-threaded `poll([sig_rd, watch_sock], -1)` loop continuously drains
    `watch_links` and forwards `SIGTERM`/`SIGHUP`/`SIGINT`/`SIGQUIT` to the
    child using the self-pipe as the single source of truth. Saved stdin termios
    is restored after every non-zero `g3d` exit. Any `g3d` exit code other than
-   `75` is propagated directly (`0` clean detach/exit, `1` error, `2` invalid
-   args, `3` ownership demotion, `4` already owned with `--force`/`--no-take`
-   hint, or `SIGINT`/`SIGTERM`/`SIGHUP`/`SIGQUIT` re-raised via `SIG_DFL` +
-   `kill(getpid(), sig)` after cleanup so the invoking shell observes genuine
-   signal death). On `g3d` exit `75` (`ERROR restart` or stream EOF):
+   `75` or `76` is propagated directly (`0` clean detach/exit, `1` error, `2`
+   invalid args, `3` ownership demotion, `4` already owned with
+   `--force`/`--no-take` hint, or `SIGINT`/`SIGTERM`/`SIGHUP`/`SIGQUIT`
+   re-raised via `SIG_DFL` + `kill(getpid(), sig)` after cleanup so the invoking
+   shell observes genuine signal death). On `g3d` exit `75` (lost after Live:
+   `WELCOME` + `subscribe` ok) or `76` (failed before Live):
    - When `watch_links` still reports `bus_up && host_up` (for example, a
      remote `g3d-termd` upgrade whose listening socket stays open in `g3d-hold`'s
-     backlog), `agent` redials immediately, bounded structurally per link epoch
-     by `MAX_IMMEDIATE_REDIALS` (at most 3 immediate redials between
-     `watch_links` transitions; a 4th in the same link epoch fails loud with
-     exit `75`). Any `watch_links` transition resets the counter.
+     backlog):
+     - With a `g3d` advertising `fd_live_exit`, exit `75` resets
+       `immediate_redials = 0` and redials immediately without burning the
+       bound (healthy long-lived sessions survive any number of remote
+       `g3d-termd` upgrades). Only consecutive before-Live failures (exit `76`)
+       increment `immediate_redials` up to `MAX_IMMEDIATE_REDIALS` (3); a 4th
+       consecutive exit `76` without a Live session or `watch_links` transition
+       fails loud with exit `75` (`EX_TEMPFAIL`).
+     - Against an older `g3d` without `fd_live_exit` (which exits `75` for both
+       cases), `agent` keeps the fallback per-link-epoch cap of
+       `MAX_IMMEDIATE_REDIALS` (3) exit-`75` redials between `watch_links`
+       transitions. Conversely, an older `agent` treats exit `76` from a newer
+       `g3d` as final without redialing, which is acceptable because pre-Live
+       failures are real setup errors while post-Live `75` still redials.
+     - Any `watch_links` transition also resets `immediate_redials` to `0`.
    - When the host link or local bus is down (or a redial returns
      `host_offline`, `not_ready`, `bus_down`, local socket unavailable, or
      EOF/ECONNRESET during a local bus restart), `agent` parks purely

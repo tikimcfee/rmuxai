@@ -2284,6 +2284,198 @@ fn test_probe_g3d_attach_caps_scripts() {
 }
 
 #[test]
+fn test_probe_g3d_capabilities_cache_mtime_and_deadline() {
+    use crate::{
+        G3dBinaryCaps, G3dCapsCache, G3dProbeOutcome, probe_g3d_capabilities,
+        probe_g3d_capabilities_with_timeout, probe_g3d_fd_live_exit,
+    };
+    use std::time::{Duration, SystemTime};
+
+    let dir = ShortDir::new("gmxt-g3dcaps-");
+    let count_file = dir.path().join("probe-count.txt");
+    let bin = dir.path().join("fake-g3d");
+
+    // 1. New g3d advertising capabilities JSON: probed once, cached across repeated
+    //    calls while (path, mtime, len, dev, ino) is unchanged.
+    agent_base::util::write_exec_script(
+        &bin,
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"capabilities\" ] && [ \"$2\" = \"--json\" ]; then\n\
+               printf 'x\\n' >> '{}'\n\
+               printf '{{\"version\":\"0.1.0\",\"proto\":[1,10],\"capabilities\":[\"fd\",\"fd_live_exit\",\"if_vacant\",\"restore\"]}}\\n'\n\
+               exit 0\n\
+             fi\n\
+             exit 2\n",
+            count_file.display()
+        ),
+        0o755,
+    )
+    .unwrap();
+
+    let mut cache = G3dCapsCache::new();
+    let want_new = G3dBinaryCaps {
+        fd: true,
+        fd_live_exit: true,
+        restore: true,
+        if_vacant: true,
+    };
+    assert_eq!(cache.probe(&bin), G3dProbeOutcome::Ready(want_new));
+    assert_eq!(cache.probe(&bin), G3dProbeOutcome::Ready(want_new));
+    assert_eq!(
+        std::fs::read_to_string(&count_file)
+            .unwrap()
+            .lines()
+            .count(),
+        1,
+        "identical path and mtime must hit the cache without re-spawning"
+    );
+
+    // 2. Updating mtime alone (same path, size, inode) invalidates the cache.
+    let f = std::fs::File::options().write(true).open(&bin).unwrap();
+    let new_mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    f.set_modified(new_mtime).unwrap();
+    drop(f);
+    assert_eq!(cache.probe(&bin), G3dProbeOutcome::Ready(want_new));
+    assert_eq!(
+        std::fs::read_to_string(&count_file)
+            .unwrap()
+            .lines()
+            .count(),
+        2,
+        "changed mtime must invalidate the cache"
+    );
+    assert!(probe_g3d_fd_live_exit(&bin));
+
+    // 3. Replacing the binary with one without `fd_live_exit` invalidates the cache
+    //    and reports the updated capability set.
+    agent_base::util::write_exec_script(
+        &bin,
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"capabilities\" ] && [ \"$2\" = \"--json\" ]; then\n\
+               printf 'x\\n' >> '{}'\n\
+               printf '{{\"version\":\"0.1.0\",\"proto\":[1,10],\"capabilities\":[\"fd\",\"restore\"]}}\\n'\n\
+               exit 0\n\
+             fi\n\
+             exit 2\n",
+            count_file.display()
+        ),
+        0o755,
+    )
+    .unwrap();
+    let want_partial = G3dBinaryCaps {
+        fd: true,
+        fd_live_exit: false,
+        restore: true,
+        if_vacant: false,
+    };
+    assert_eq!(cache.probe(&bin), G3dProbeOutcome::Ready(want_partial));
+    assert!(!probe_g3d_fd_live_exit(&bin));
+
+    // 4. Older g3d (rejects `capabilities` with exit 2, accepts `--help` flags):
+    //    falls back to `--help` probes with `fd_live_exit = false` and caches it.
+    let old_count = dir.path().join("old-count.txt");
+    let old_bin = dir.path().join("old-g3d");
+    agent_base::util::write_exec_script(
+        &old_bin,
+        &format!(
+            "#!/bin/sh\n\
+             printf 'call %s\\n' \"$*\" >> '{}'\n\
+             if [ \"$1\" = \"capabilities\" ]; then exit 2; fi\n\
+             for a in \"$@\"; do [ \"$a\" = \"--help\" ] && exit 0; done\n\
+             exit 2\n",
+            old_count.display()
+        ),
+        0o755,
+    )
+    .unwrap();
+    let want_old = G3dBinaryCaps {
+        fd: true,
+        fd_live_exit: false,
+        restore: true,
+        if_vacant: true,
+    };
+    assert_eq!(cache.probe(&old_bin), G3dProbeOutcome::Ready(want_old));
+    let calls_after_first = std::fs::read_to_string(&old_count).unwrap().lines().count();
+    assert_eq!(cache.probe(&old_bin), G3dProbeOutcome::Ready(want_old));
+    assert_eq!(
+        std::fs::read_to_string(&old_count).unwrap().lines().count(),
+        calls_after_first,
+        "fallback probe result must also be cached per (path, mtime)"
+    );
+    assert!(probe_g3d_capabilities(&old_bin).is_none());
+
+    // 5. Script exiting 0 with empty or non-JSON stdout must never false-positive.
+    let bogus = dir.path().join("bogus-g3d");
+    agent_base::util::write_exec_script(&bogus, "#!/bin/sh\nprintf 'not-json\\n'\nexit 0\n", 0o755)
+        .unwrap();
+    assert!(probe_g3d_capabilities(&bogus).is_none());
+    assert!(!probe_g3d_fd_live_exit(&bogus));
+
+    // 6. Oversized stdout (>16 KiB) is rejected without hanging or OOM.
+    let loud = dir.path().join("loud-g3d");
+    agent_base::util::write_exec_script(
+        &loud,
+        "#!/bin/sh\nhead -c 32768 /dev/zero | tr '\\0' 'a'\nexit 0\n",
+        0o755,
+    )
+    .unwrap();
+    assert!(probe_g3d_capabilities(&loud).is_none());
+
+    // 7. Deadline enforcement (zero sleeps in test): child blocks reading a FIFO
+    //    whose write end is held open by the test; probe times out, kills and reaps
+    //    the child, and does NOT cache the timeout.
+    let fifo = dir.path().join("block.fifo");
+    let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+    // Open O_RDWR on the test side so the child's open(O_RDONLY) succeeds immediately
+    // and then blocks inside read(2) until killed.
+    let _fifo_hold = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&fifo)
+        .unwrap();
+    let hung = dir.path().join("hung-g3d");
+    agent_base::util::write_exec_script(
+        &hung,
+        &format!("#!/bin/sh\nexec cat '{}'\n", fifo.display()),
+        0o755,
+    )
+    .unwrap();
+    assert_eq!(
+        cache.probe_with_timeout(&hung, Duration::from_millis(50)),
+        G3dProbeOutcome::TimedOut
+    );
+    assert!(probe_g3d_capabilities_with_timeout(&hung, Duration::from_millis(50)).is_none());
+    // Replace with a fast script (new inode/mtime) -> succeeds cleanly because
+    // TimedOut was never cached.
+    agent_base::util::write_exec_script(
+        &hung,
+        "#!/bin/sh\nprintf '{\"capabilities\":[\"fd\",\"fd_live_exit\"]}\\n'\nexit 0\n",
+        0o755,
+    )
+    .unwrap();
+    assert_eq!(
+        cache.probe_with_timeout(&hung, Duration::from_secs(2)),
+        G3dProbeOutcome::Ready(G3dBinaryCaps {
+            fd: true,
+            fd_live_exit: true,
+            restore: false,
+            if_vacant: false,
+        })
+    );
+
+    // 8. Missing executable returns None / all-false without panicking.
+    let missing = dir.path().join("no-such-g3d");
+    assert!(probe_g3d_capabilities(&missing).is_none());
+    assert_eq!(
+        cache.probe(&missing),
+        G3dProbeOutcome::Ready(G3dBinaryCaps::default())
+    );
+}
+
+#[test]
 fn test_attach_command_against_mock_1_8_and_1_9_daemons() {
     use crate::{AttachMode, AttachPlan};
     use g3d_wire::frame::{self, ty};

@@ -312,19 +312,27 @@ For `name@host`, `attach` resolves the remote agent's `(namespace, session)`
 through the bus, dials `<bus_dir>/stream.sock` (`termd/<ns>`), runs the 1.9
 owner pre-check over a short-lived probe stream for default transient attach,
 and runs local `g3d --fd N` as a foreground child process (no SSH required). On
-`g3d` exit `75` (`ERROR restart` or stream EOF), `attach` redials automatically
-on events — immediately when the bus link stays up for a remote `g3d-termd`
-upgrade (capped per link epoch at 3 immediate redials between `watch_links`
-transitions), or on the next `watch_links` link-up event when the link or local
-bus drops — passing `--if-vacant` on every redial so it never steals ownership
-taken meanwhile (`Ctrl-C` stops waiting while offline).
+`g3d` exit `75` (`ERROR restart` or stream EOF after reaching Live) or exit `76`
+(failed before reaching Live), `attach` redials automatically on events —
+immediately when the bus link stays up, or on the next `watch_links` link-up
+event when the link or local bus drops — passing `--if-vacant` on every redial
+so it never steals ownership taken meanwhile (`Ctrl-C` stops waiting while
+offline). Only consecutive before-Live failures (exit `76`) count toward the
+3-redial immediate bound, and any session that reached Live (exit `75`) or any
+`watch_links` transition resets the bound so long-lived sessions survive any
+number of remote `g3d-termd` upgrades. Against an older `g3d` without
+`g3d capabilities --json`, `attach` falls back to capping immediate redials at 3
+between `watch_links` transitions (and an older `agent` treats `76` from a newer
+`g3d` as final without redialing, which is safe since pre-Live failures are real
+setup errors).
 
 `spawn --attach` and `resume --attach` stay durable (`g3d attach --take`);
 `resume name@host --attach` runs the remote `resume` op over the bus and then
 attaches over `stream.sock` with `g3d --fd`. Exit codes match `g3d`: `0` clean
 detach/exit, `1` error, `2` invalid `g3d` args, `3` ownership demotion, `4`
-already owned, `75` per-link-epoch immediate redial limit reached without a link
-transition, or signal death (`SIGINT`, `SIGTERM`, `SIGHUP`, `SIGQUIT` re-raised
+already owned, `75` consecutive before-Live immediate redial limit reached
+without a link transition (or per-link-epoch fallback limit on an older `g3d`),
+or signal death (`SIGINT`, `SIGTERM`, `SIGHUP`, `SIGQUIT` re-raised
 after cleanup so the calling shell sees signal termination).
 
 ### Bus byte stream (`stream.sock`)

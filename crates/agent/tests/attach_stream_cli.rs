@@ -44,6 +44,11 @@ fn connect_termd(sock: &Path, client_name: &str) -> Client {
     c
 }
 
+fn g3d_reconnect_notice_pos(s: &str) -> Option<usize> {
+    s.find("connection lost; the caller may reconnect")
+        .or_else(|| s.find("cannot reconnect over --fd"))
+}
+
 fn daemon_has_1_10(c: &Client) -> bool {
     c.welcome.features.iter().any(|f| f == "take_if_vacant")
         && c.welcome.features.iter().any(|f| f == "transient_take")
@@ -810,8 +815,7 @@ fn e2e_remote_attach_termd_upgrade_redials_and_reattaches() {
     // Confirm exit-75 restart message arrived AND the fresh g3d emitted its
     // post-restart REPAINT (clear screen sequence after the restart notice).
     pty.wait_output_since(mark, |s| {
-        s.find("cannot reconnect over --fd")
-            .is_some_and(|pos| s[pos..].contains("\x1b[H\x1b[2J"))
+        g3d_reconnect_notice_pos(s).is_some_and(|pos| s[pos..].contains("\x1b[H\x1b[2J"))
     });
 
     let after_mark = pty.output_len();
@@ -1182,8 +1186,7 @@ fn e2e_remote_resume_attach_durable_redials_on_link_drop_and_termd_upgrade() {
     let up_mark = pty.output_len();
     run_termd_upgrade(&hub);
     pty.wait_output_since(up_mark, |s| {
-        s.find("cannot reconnect over --fd")
-            .is_some_and(|pos| s[pos..].contains("\x1b[H\x1b[2J"))
+        g3d_reconnect_notice_pos(s).is_some_and(|pos| s[pos..].contains("\x1b[H\x1b[2J"))
     });
 
     let io_mark2 = pty.output_len();
@@ -1311,13 +1314,14 @@ fn e2e_remote_attach_sigint_while_attached_restores_termios_and_exits_by_signal(
     );
 }
 
-// 10. Per-link-epoch immediate redial cap (M1 + L5 + L7): 3 remote g3d-termd
-//     upgrades within one link epoch succeed interactively; the 4th upgrade
-//     without a watch_links transition fails loud with exit 75, names the
-//     per-link-epoch limit, tells the user to re-run `agent attach`, and
-//     restores cooked termios.
+// 10. Repeated remote g3d-termd upgrades within one link epoch:
+//     - With a g3d binary advertising `fd_live_exit`, post-Live exit 75 resets
+//       the immediate-redial bound so 5 consecutive upgrades (> MAX_IMMEDIATE_REDIALS)
+//       all succeed interactively and clean detach exits 0.
+//     - With an older g3d binary (predating `g3d capabilities --json`), falls
+//       back to 3 immediate redials then exits 75 with cooked termios restored.
 #[test]
-fn e2e_remote_attach_per_epoch_upgrades_succeed_three_times_then_exit_75() {
+fn e2e_remote_attach_repeated_upgrades_survive_with_live_exit_or_fallback_old_g3d() {
     require_termd!();
     require_busd!();
     let hub = Host::new_isolated_termd("hub");
@@ -1332,6 +1336,9 @@ fn e2e_remote_attach_per_epoch_upgrades_succeed_three_times_then_exit_75() {
     }
     subscribe(&mut watcher, "agent-w", Role::Watch, None, None);
 
+    let g3d_bin = agent_termd::attach_binary("", "").expect("resolve g3d binary");
+    let has_live_exit = agent_termd::probe_g3d_fd_live_exit(&g3d_bin);
+
     let mut pty = PtyChild::spawn(laptop.command(&["attach", "w@hub"]), 70, 22);
     wait_event(
         &mut watcher,
@@ -1339,42 +1346,69 @@ fn e2e_remote_attach_per_epoch_upgrades_succeed_three_times_then_exit_75() {
     );
     pty.wait_ready();
 
-    // First 3 upgrades on the same link epoch each redial immediately and work.
-    for i in 1..=3 {
-        let mark = pty.output_len();
+    if has_live_exit {
+        // 5 consecutive upgrades on the same link epoch (> MAX_IMMEDIATE_REDIALS=3)
+        // must all succeed without hitting any per-epoch cap.
+        for i in 1..=5 {
+            let mark = pty.output_len();
+            run_termd_upgrade(&hub);
+            pty.wait_output_since(mark, |s| {
+                s.find("connection lost; the caller may reconnect")
+                    .is_some_and(|pos| s[pos..].contains("\x1b[H\x1b[2J"))
+            });
+            let io_mark = pty.output_len();
+            let token = format!("LIVE_UPGRADE_OK_{i}");
+            pty.write_all(format!("echo {token}\r").as_bytes());
+            pty.wait_output_since(io_mark, |s| s.contains(&token));
+        }
+        pty.write_all(b"\x1c\x1c");
+        let exit = pty.wait_exit();
+        assert_eq!(
+            exit.status.code(),
+            Some(0),
+            "clean detach after 5 Live upgrades must exit 0; status={:?}, pty:\n{}",
+            exit.status,
+            exit.output
+        );
+        assert!(
+            !exit.output.contains("cannot reconnect over --fd"),
+            "new g3d must not print old wording; pty:\n{}",
+            exit.output
+        );
+    } else {
+        // Older g3d fallback: 3 upgrades succeed, 4th exits 75 with fallback message.
+        for i in 1..=3 {
+            let mark = pty.output_len();
+            run_termd_upgrade(&hub);
+            pty.wait_output_since(mark, |s| {
+                g3d_reconnect_notice_pos(s).is_some_and(|pos| s[pos..].contains("\x1b[H\x1b[2J"))
+            });
+            let io_mark = pty.output_len();
+            let token = format!("EPOCH_UPGRADE_OK_{i}");
+            pty.write_all(format!("echo {token}\r").as_bytes());
+            pty.wait_output_since(io_mark, |s| s.contains(&token));
+        }
         run_termd_upgrade(&hub);
-        pty.wait_output_since(mark, |s| {
-            s.find("cannot reconnect over --fd")
-                .is_some_and(|pos| s[pos..].contains("\x1b[H\x1b[2J"))
-        });
-        let io_mark = pty.output_len();
-        let token = format!("EPOCH_UPGRADE_OK_{i}");
-        pty.write_all(format!("echo {token}\r").as_bytes());
-        pty.wait_output_since(io_mark, |s| s.contains(&token));
+        let exit = pty.wait_exit();
+        assert_eq!(
+            exit.status.code(),
+            Some(75),
+            "4th upgrade on older g3d fallback must exit 75; status={:?}, pty:\n{}",
+            exit.status,
+            exit.output
+        );
+        assert!(
+            exit.output.contains("immediate redial limit")
+                && exit.output.contains("older g3d")
+                && exit.output.contains("agent attach w@hub"),
+            "expected older-g3d fallback exit-75 message; pty:\n{}",
+            exit.output
+        );
+        let restored = exit.termios.expect("master termios after exit 75");
+        assert!(
+            is_cooked_termios(&restored),
+            "expected cooked termios restored on exit 75, got c_lflag={:#x}",
+            restored.c_lflag
+        );
     }
-
-    // 4th upgrade on the same link epoch hits MAX_IMMEDIATE_REDIALS (3) and
-    // exits 75 loudly with the per-link-epoch cause and cooked termios restored.
-    run_termd_upgrade(&hub);
-    let exit = pty.wait_exit();
-    assert_eq!(
-        exit.status.code(),
-        Some(75),
-        "4th upgrade in one link epoch must exit 75; status={:?}, pty:\n{}",
-        exit.status,
-        exit.output
-    );
-    assert!(
-        exit.output
-            .contains("per-link-epoch immediate redial limit")
-            && exit.output.contains("agent attach w@hub"),
-        "expected per-link-epoch exit-75 message; pty:\n{}",
-        exit.output
-    );
-    let restored = exit.termios.expect("master termios after exit 75");
-    assert!(
-        is_cooked_termios(&restored),
-        "expected cooked termios restored on exit 75, got c_lflag={:#x}",
-        restored.c_lflag
-    );
 }

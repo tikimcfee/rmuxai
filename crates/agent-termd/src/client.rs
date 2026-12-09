@@ -10,6 +10,7 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
 
 /// The daemon namespace rmuxai uses when none is configured: isolated from
 /// interactive (`"default"`) and wall (`"wall"`) terminals.
@@ -443,10 +444,376 @@ fn build_attach_plan_inner(
     }
 }
 
+/// Default request deadline for probing a local `g3d` binary's capabilities.
+pub const G3D_CAPS_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum stdout bytes accepted from `g3d capabilities --json`.
+const MAX_G3D_CAPS_BYTES: usize = 16 * 1024;
+
+/// Maximum distinct `(path, mtime, ...)` binary entries retained in [`G3dCapsCache`].
+const MAX_G3D_CAPS_CACHE_ENTRIES: usize = 64;
+
+/// Client capabilities discovered for a local `g3d` binary.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct G3dBinaryCaps {
+    pub fd: bool,
+    pub fd_live_exit: bool,
+    pub restore: bool,
+    pub if_vacant: bool,
+}
+
+/// Result of probing a local `g3d` binary via [`G3dCapsCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum G3dProbeOutcome {
+    Ready(G3dBinaryCaps),
+    TimedOut,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BinaryStamp {
+    path: PathBuf,
+    mtime: Option<SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn binary_stamp(bin: &Path) -> Option<BinaryStamp> {
+    let meta = std::fs::metadata(bin).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some(BinaryStamp {
+            path: bin.to_path_buf(),
+            mtime: meta.modified().ok(),
+            len: meta.len(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(BinaryStamp {
+            path: bin.to_path_buf(),
+            mtime: meta.modified().ok(),
+            len: meta.len(),
+        })
+    }
+}
+
+/// Per-session cache of probed `g3d` binary capabilities keyed by binary path
+/// and filesystem stamp (`mtime`, length, device, inode).
+///
+/// Queries `g3d capabilities --json` with a strict deadline and bounded output
+/// read; falls back to `--help` flag probes only when an older `g3d` binary
+/// predates `capabilities`. Timeouts are never cached.
+#[derive(Debug, Default)]
+pub struct G3dCapsCache {
+    entries: HashMap<BinaryStamp, G3dBinaryCaps>,
+}
+
+impl G3dCapsCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Probes (or returns cached) capabilities of `bin` using
+    /// [`G3D_CAPS_PROBE_TIMEOUT`].
+    pub fn probe(&mut self, bin: &Path) -> G3dProbeOutcome {
+        self.probe_with_timeout(bin, G3D_CAPS_PROBE_TIMEOUT)
+    }
+
+    /// Probes (or returns cached) capabilities of `bin` bounded by `timeout`.
+    pub fn probe_with_timeout(&mut self, bin: &Path, timeout: Duration) -> G3dProbeOutcome {
+        let stamp = binary_stamp(bin);
+        if let Some(ref s) = stamp
+            && let Some(&cached) = self.entries.get(s)
+        {
+            return G3dProbeOutcome::Ready(cached);
+        }
+
+        let deadline = Instant::now() + timeout;
+        let caps = match run_g3d_caps_probe(bin, deadline) {
+            CapsProbeResult::Ok(c) => G3dBinaryCaps {
+                fd: c.has(g3d::CAP_FD),
+                fd_live_exit: c.has(g3d::CAP_FD_LIVE_EXIT),
+                restore: c.has(g3d::CAP_RESTORE),
+                if_vacant: c.has(g3d::CAP_IF_VACANT),
+            },
+            CapsProbeResult::TimedOut => return G3dProbeOutcome::TimedOut,
+            CapsProbeResult::Unsupported => {
+                // Older g3d binary (predates `g3d capabilities`): fall back to
+                // clap `--help` probes within the same deadline.
+                let fd =
+                    match g3d_accepts_args_until(bin, &["--fd", "3", "attach", "--help"], deadline)
+                    {
+                        ArgsProbeResult::Result(ok) => ok,
+                        ArgsProbeResult::TimedOut => return G3dProbeOutcome::TimedOut,
+                    };
+                if !fd {
+                    G3dBinaryCaps::default()
+                } else {
+                    let (restore, if_vacant) =
+                        match probe_g3d_attach_caps_until(bin, true, deadline) {
+                            Some(v) => v,
+                            None => return G3dProbeOutcome::TimedOut,
+                        };
+                    G3dBinaryCaps {
+                        fd: true,
+                        fd_live_exit: false,
+                        restore,
+                        if_vacant,
+                    }
+                }
+            }
+        };
+
+        if let Some(s) = stamp {
+            if self.entries.len() >= MAX_G3D_CAPS_CACHE_ENTRIES {
+                self.entries.clear();
+            }
+            self.entries.insert(s, caps);
+        }
+        G3dProbeOutcome::Ready(caps)
+    }
+}
+
+/// Probes `g3d capabilities --json` with [`G3D_CAPS_PROBE_TIMEOUT`] and a 16 KiB
+/// stdout cap (no socket or tty contact). Returns `None` for older `g3d`
+/// binaries without `capabilities`, invalid JSON, oversized output, or timeout.
+pub fn probe_g3d_capabilities(bin: &Path) -> Option<g3d::ClientCapabilities> {
+    probe_g3d_capabilities_with_timeout(bin, G3D_CAPS_PROBE_TIMEOUT)
+}
+
+/// Probes `g3d capabilities --json` bounded by `timeout`.
+pub fn probe_g3d_capabilities_with_timeout(
+    bin: &Path,
+    timeout: Duration,
+) -> Option<g3d::ClientCapabilities> {
+    match run_g3d_caps_probe(bin, Instant::now() + timeout) {
+        CapsProbeResult::Ok(caps) => Some(caps),
+        CapsProbeResult::Unsupported | CapsProbeResult::TimedOut => None,
+    }
+}
+
+/// Reports whether the `g3d` binary at `bin` advertises distinct `--fd`
+/// post-Live (`75`) vs pre-Live (`76`) exit codes via `g3d capabilities --json`.
+pub fn probe_g3d_fd_live_exit(bin: &Path) -> bool {
+    probe_g3d_capabilities(bin).is_some_and(|c| c.has(g3d::CAP_FD_LIVE_EXIT))
+}
+
 /// Probes whether the `g3d` binary at `bin` accepts `--fd <FD>` (g3d-termd 1.10)
 /// by checking clap's exit status with `--help` (no socket or tty contact).
 pub fn probe_g3d_fd_support(bin: &Path) -> bool {
     g3d_accepts_args(bin, &["--fd", "3", "attach", "--help"])
+}
+
+enum CapsProbeResult {
+    Ok(g3d::ClientCapabilities),
+    Unsupported,
+    TimedOut,
+}
+
+enum ArgsProbeResult {
+    Result(bool),
+    TimedOut,
+}
+
+enum PipeDrain {
+    Eof,
+    TooLarge,
+    TimedOut,
+    Error,
+}
+
+fn drain_pipe_until<R>(
+    reader: &mut R,
+    mut capture: Option<&mut Vec<u8>>,
+    cap: usize,
+    deadline: Instant,
+) -> PipeDrain
+where
+    R: std::io::Read + std::os::fd::AsFd + std::os::fd::AsRawFd,
+{
+    if rustix::fs::fcntl_setfl(reader.as_fd(), rustix::fs::OFlags::NONBLOCK).is_err() {
+        return PipeDrain::Error;
+    }
+    let mut chunk = [0u8; 4096];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return PipeDrain::TimedOut;
+        }
+        let ms = left.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd: reader.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: valid single pollfd owned on the stack.
+        let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return PipeDrain::Error;
+        }
+        if rc == 0 {
+            return PipeDrain::TimedOut;
+        }
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => return PipeDrain::Eof,
+                Ok(n) => {
+                    if let Some(buf) = capture.as_deref_mut() {
+                        if buf.len().saturating_add(n) > cap {
+                            return PipeDrain::TooLarge;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                        return PipeDrain::Eof;
+                    }
+                    break;
+                }
+                Err(_) => return PipeDrain::Error,
+            }
+        }
+    }
+}
+
+fn wait_child_until(
+    child: &mut std::process::Child,
+    deadline: Instant,
+) -> Option<std::process::ExitStatus> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                let ms = left.as_millis().clamp(1, 5) as libc::c_int;
+                // SAFETY: POSIX poll with 0 fds waits up to `ms` milliseconds.
+                unsafe {
+                    libc::poll(std::ptr::null_mut(), 0, ms);
+                }
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn run_g3d_caps_probe(bin: &Path, deadline: Instant) -> CapsProbeResult {
+    let mut child = match std::process::Command::new(bin)
+        .args(["capabilities", "--json"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return CapsProbeResult::Unsupported,
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return CapsProbeResult::Unsupported;
+    };
+    let mut buf = Vec::new();
+    let drain = drain_pipe_until(&mut stdout, Some(&mut buf), MAX_G3D_CAPS_BYTES, deadline);
+    drop(stdout);
+    match drain {
+        PipeDrain::Eof => {}
+        PipeDrain::TimedOut => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return CapsProbeResult::TimedOut;
+        }
+        PipeDrain::TooLarge | PipeDrain::Error => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return CapsProbeResult::Unsupported;
+        }
+    }
+    let Some(status) = wait_child_until(&mut child, deadline) else {
+        return CapsProbeResult::TimedOut;
+    };
+    if !status.success() {
+        return CapsProbeResult::Unsupported;
+    }
+    match serde_json::from_slice::<g3d::ClientCapabilities>(&buf) {
+        Ok(caps) => CapsProbeResult::Ok(caps),
+        Err(_) => CapsProbeResult::Unsupported,
+    }
+}
+
+fn g3d_accepts_args_until(bin: &Path, args: &[&str], deadline: Instant) -> ArgsProbeResult {
+    let mut child = match std::process::Command::new(bin)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return ArgsProbeResult::Result(false),
+    };
+    if let Some(mut stderr) = child.stderr.take() {
+        let drain = drain_pipe_until(&mut stderr, None, 0, deadline);
+        drop(stderr);
+        match drain {
+            PipeDrain::Eof => {}
+            PipeDrain::TimedOut => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return ArgsProbeResult::TimedOut;
+            }
+            PipeDrain::TooLarge | PipeDrain::Error => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return ArgsProbeResult::Result(false);
+            }
+        }
+    }
+    match wait_child_until(&mut child, deadline) {
+        Some(status) => ArgsProbeResult::Result(status.success()),
+        None => ArgsProbeResult::TimedOut,
+    }
+}
+
+fn probe_g3d_attach_caps_until(
+    bin: &Path,
+    need_if_vacant: bool,
+    deadline: Instant,
+) -> Option<(bool, bool)> {
+    if need_if_vacant {
+        match g3d_accepts_args_until(
+            bin,
+            &["attach", "--take", "--restore", "--if-vacant", "--help"],
+            deadline,
+        ) {
+            ArgsProbeResult::Result(true) => return Some((true, true)),
+            ArgsProbeResult::Result(false) => {}
+            ArgsProbeResult::TimedOut => return None,
+        }
+    }
+    match g3d_accepts_args_until(bin, &["attach", "--take", "--restore", "--help"], deadline) {
+        ArgsProbeResult::Result(restore) => Some((restore, false)),
+        ArgsProbeResult::TimedOut => None,
+    }
 }
 
 /// Single-connection `HELLO` + `Op::List` probe over an already-connected
@@ -515,13 +882,10 @@ pub fn probe_g3d_attach_caps(bin: &Path, need_if_vacant: bool) -> (bool, bool) {
 }
 
 fn g3d_accepts_args(bin: &Path, args: &[&str]) -> bool {
-    std::process::Command::new(bin)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    matches!(
+        g3d_accepts_args_until(bin, args, Instant::now() + G3D_CAPS_PROBE_TIMEOUT),
+        ArgsProbeResult::Result(true)
+    )
 }
 
 impl Client {
