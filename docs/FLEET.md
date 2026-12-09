@@ -39,7 +39,7 @@ agent fleet --report       # the baseline numbers
 | Field | From |
 |---|---|
 | `host`, `bus_instance`, `host_ver`, `build`, `build_revision`, `local_changes`, `reachable`, `error` | the reply; `(bus_instance, host_ver)` is the serving bus's monotonic state version captured as a lower bound before reading SQLite (omitted when read locally without a bus; bus events are not stamped); `reachable: false` with `error` when the host didn't answer `fleet` |
-| `agents[]` | the store's agents, as a tree by `spawned_by`: `name`, `session`, `namespace`, `spawned_by`, `backend`, `model` (its spawn/resume `--model` if set, else the model its current session's transcript last used), `effort`, `status`, `end_reason`, `detail`, `event`, `tool`, `tool_input` (redacted, ≤4 KiB while `waiting`), `since` (when the status began), `status_at`, `created_at`, `ended_at`, `held`, `oldest_held`, `session_id`, `session_name`, `transcript`, `harness`, `transcript_size`, `transcript_mtime`, `cwd`, `flags[]`, `children[]`, `live` (omitted when `true`), `attached`, `resumable`, `practice_ver`, `practice_stale`, `cli_version`, `cli_stale`, `adopted` |
+| `agents[]` | the store's agents, as a tree by `spawned_by`: `name`, `session`, `namespace`, `spawned_by`, `backend`, `model` (its spawn/resume `--model` if set, else the model its current session's transcript last used), `effort`, `status`, `end_reason`, `detail`, `event`, `tool`, `tool_input` (redacted, ≤4 KiB while `waiting`), `since` (when the status began), `status_at`, `created_at`, `ended_at`, `held`, `oldest_held`, `session_id`, `session_name`, `transcript`, `harness`, `transcript_size`, `transcript_mtime`, `cwd`, `flags[]`, `children[]`, `live` (omitted when `true`), `attached`, `resumable`, `practice_ver`, `practice_stale`, `cli_version`, `cli_stale`, `adopted`, `restart_state`, `restart_gen`, `restart_error` |
 | `departed_omitted` | count of departed agents left out when departed rows were requested and capped |
 | `focus`, `client_focus[]` | the host's focus and display clients' focus records (below) |
 | `jobs[]` | running `agent run` jobs: `id`, `script`, `by`, `started_at`, `unit`, `memory_max` |
@@ -57,6 +57,8 @@ Flags on an agent, each decided from the fields above:
 - `stuck: 3 held, oldest 12m` — held messages older than 10 minutes, or 3 or more.
 - `ended (quit), still recorded` — ended and not cleaned up.
 - `name mismatch: session is "x"` — the CLI's session name or title isn't the agent's name.
+- `restart failed (gen N): <error>` — the agent's last turn-boundary restart failed.
+- `restart interrupted (gen N): <reason>` — a scheduled restart was interrupted (for example by bus shutdown).
 
 The text view prints each host, its focus, the tree with flags, then jobs, stale
 handoffs and friction counts, and leaves out sections that are empty.

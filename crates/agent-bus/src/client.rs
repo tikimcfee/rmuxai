@@ -58,6 +58,11 @@ pub const DELIVER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bounds `spawn` and `resume` requests: the far side waits out CLI startup.
 pub const SPAWN_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Default failure-bound timeout waiting for a synchronous turn-boundary
+/// restart (10 minutes). Detached restarts with `timeout_ms == 0` wait
+/// unbounded on bus events instead.
+pub const DEFAULT_RESTART_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// Bounds `stage` requests: covers daemon startup, login-shell prompt settle
 /// (up to 3s), and screen capture.
 pub const STAGE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -1708,7 +1713,11 @@ impl RpcClient {
         let min_timeout = if req.detach {
             DEFAULT_RPC_TIMEOUT
         } else {
-            let requested = Duration::from_millis(req.timeout_ms);
+            let requested = if req.timeout_ms > 0 {
+                Duration::from_millis(req.timeout_ms)
+            } else {
+                DEFAULT_RESTART_TIMEOUT
+            };
             requested
                 .saturating_add(Duration::from_secs(15))
                 .max(SPAWN_TIMEOUT)

@@ -233,7 +233,42 @@ pub fn agent_flags(agent: &FleetAgent, now: Time) -> Vec<String> {
         flags.push(format!("stale cli: {}", agent.cli_version));
     }
 
+    if let Some(rf) = restart_flag(
+        &agent.restart_state,
+        agent.restart_gen,
+        &agent.restart_error,
+    ) {
+        flags.push(rf);
+    }
+
     flags
+}
+
+/// Formats a diagnostic flag for a failed or interrupted turn-boundary restart,
+/// capping any error text to one compact line for `agent fleet` / `agent manage`.
+fn restart_flag(state: &str, generation: u64, error: &str) -> Option<String> {
+    let label = match state {
+        "failed" => "restart failed",
+        "interrupted" => "restart interrupted",
+        _ => return None,
+    };
+    let mut out = if generation > 0 {
+        format!("{label} (gen {generation})")
+    } else {
+        label.to_string()
+    };
+    let detail = one_line(error);
+    if !detail.is_empty() {
+        const MAX_ERR_CHARS: usize = 120;
+        let summary = if detail.chars().count() > MAX_ERR_CHARS {
+            let cut: String = detail.chars().take(MAX_ERR_CHARS - 1).collect();
+            format!("{cut}…")
+        } else {
+            detail
+        };
+        let _ = write!(out, ": {summary}");
+    }
+    Some(out)
 }
 
 /// Queries a single remote `host` over `rpc` (3s timeout), returning

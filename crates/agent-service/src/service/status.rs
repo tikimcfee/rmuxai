@@ -85,9 +85,12 @@ pub const STATE_KEY_ROLE: &str = "_role";
 pub const STATE_KEY_LAUNCH_SPEC: &str = "_launch_spec";
 /// Monotonic per-agent restart generation incremented by the restart controller.
 pub const STATE_KEY_RESTART_GEN: &str = "_restart_gen";
-/// Current turn-boundary restart phase (`waiting_turn_end`, `handoff`,
-/// `stopping`, `restarting`, `restarted`, `failed`).
+/// Current turn-boundary restart phase (`waiting_turn_end`, `waiting_jobs`,
+/// `handoff`, `stopping`, `restarting`, `restarted`, `skipped`, `failed`,
+/// `interrupted`).
 pub const STATE_KEY_RESTART_STATE: &str = "_restart_state";
+/// One-line error or interruption reason for the last failed/interrupted restart.
+pub const STATE_KEY_RESTART_ERROR: &str = "_restart_error";
 
 /// Single-authority practice & CLI staleness snapshot for one agent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -640,12 +643,20 @@ impl AgentService {
             .or(guard_non_deny)
             .or(send_ask)
             .or_else(|| self.hook_approval(name, provider.as_ref(), &hr));
+        let is_agy = provider
+            .as_transcript_provider()
+            .is_some_and(|tp| tp.transcript_reader().harness() == "agy");
+        if is_agy && self.is_agy_subagent_hook(name, &hr) {
+            // Subagent hooks run in the parent's workspace hook config: keep
+            // PreToolUse guardrails/confinement active, but never let a
+            // subagent overwrite the parent's status/session/result/transcripts
+            // or steal the parent's held messages.
+            return (approval, Ok(()));
+        }
         let is_agy_idle_stop = hr.event == "Stop"
             && hr.status == Status::Idle
             && hr.detail != "USER_CANCELED"
-            && provider
-                .as_transcript_provider()
-                .is_some_and(|tp| tp.transcript_reader().harness() == "agy");
+            && is_agy;
         let mut result = hr.result.clone();
         if result.is_empty()
             && is_agy_idle_stop
@@ -1589,6 +1600,123 @@ impl AgentService {
             Ok(Some(e)) => e.value,
             _ => String::new(),
         }
+    }
+
+    /// Reports whether `hr` came from an agy subagent conversation rather than
+    /// `name`'s own main conversation, by checking
+    /// `brain/<parent>/.system_generated/subagents/<conv_id>.json` against this
+    /// agent's recorded conversation ids (and nested subagents of those ids
+    /// when `conv_id` differs from `_session_id`). Never scans `brain/`.
+    fn is_agy_subagent_hook(&self, name: &str, hr: &HookReport) -> bool {
+        let (brain_dir, conv_id) = if !hr.transcript.is_empty() {
+            let conv_dir = agent_transcript::agy_conversation_dir(&hr.transcript);
+            if conv_dir.is_empty() {
+                return false;
+            }
+            (filepath::dir(&conv_dir), filepath::base(&conv_dir))
+        } else if !hr.session_id.is_empty() {
+            let recorded = self.state_value(name, STATE_KEY_TRANSCRIPT);
+            let conv_dir = if !recorded.is_empty() {
+                agent_transcript::agy_conversation_dir(&recorded)
+            } else {
+                self.transcripts(name)
+                    .iter()
+                    .rev()
+                    .find_map(|r| {
+                        let d = agent_transcript::agy_conversation_dir(&r.path);
+                        (!d.is_empty()).then_some(d)
+                    })
+                    .unwrap_or_default()
+            };
+            if conv_dir.is_empty() {
+                return false;
+            }
+            (filepath::dir(&conv_dir), hr.session_id.clone())
+        } else {
+            return false;
+        };
+
+        if brain_dir.is_empty() || conv_id.is_empty() {
+            return false;
+        }
+
+        let current_sid = self.state_value(name, STATE_KEY_SESSION_ID);
+        let mut parents: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut push_parent = |id: String| {
+            if !id.is_empty() && id != conv_id && seen.insert(id.clone()) {
+                parents.push(id);
+            }
+        };
+        push_parent(current_sid.clone());
+        let recorded_t = self.state_value(name, STATE_KEY_TRANSCRIPT);
+        if !recorded_t.is_empty() {
+            push_parent(agent_transcript::session_id_from_path(&recorded_t));
+        }
+        for r in self.transcripts(name) {
+            push_parent(agent_transcript::session_id_from_path(&r.path));
+        }
+
+        let desc_file = format!("{conv_id}.json");
+        for parent in &parents {
+            let desc = filepath::join(&[
+                &brain_dir,
+                parent,
+                ".system_generated",
+                "subagents",
+                &desc_file,
+            ]);
+            if std::fs::symlink_metadata(&desc).is_ok() {
+                return true;
+            }
+        }
+
+        if conv_id == current_sid || parents.is_empty() {
+            return false;
+        }
+        let mut queue: std::collections::VecDeque<String> = parents.into_iter().collect();
+        let mut visited = seen;
+        visited.insert(conv_id.clone());
+        const MAX_SUBAGENT_WALK: usize = 64;
+        let mut checked = 0usize;
+        while let Some(parent) = queue.pop_front() {
+            if checked >= MAX_SUBAGENT_WALK {
+                break;
+            }
+            let subs_dir = filepath::join(&[&brain_dir, &parent, ".system_generated", "subagents"]);
+            let Ok(entries) = std::fs::read_dir(&subs_dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Some(fname) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                let Some(sub_id) = fname.strip_suffix(".json") else {
+                    continue;
+                };
+                if sub_id == conv_id {
+                    return true;
+                }
+                if visited.insert(sub_id.to_string()) {
+                    checked += 1;
+                    let desc = filepath::join(&[
+                        &brain_dir,
+                        sub_id,
+                        ".system_generated",
+                        "subagents",
+                        &desc_file,
+                    ]);
+                    if std::fs::symlink_metadata(&desc).is_ok() {
+                        return true;
+                    }
+                    queue.push_back(sub_id.to_string());
+                    if checked >= MAX_SUBAGENT_WALK {
+                        break;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Resolves the transcript path for an agy Stop report: the report's own

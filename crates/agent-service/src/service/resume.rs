@@ -14,8 +14,8 @@ use super::agent_service::{
 use super::ctx::Ctx;
 use super::status::{
     STATE_KEY_EFFORT, STATE_KEY_END_REASON, STATE_KEY_LAUNCH_SPEC, STATE_KEY_MODEL,
-    STATE_KEY_RESTART_GEN, STATE_KEY_RESTART_STATE, STATE_KEY_RESULT, STATE_KEY_ROLE,
-    STATE_KEY_STATUS, STATE_KEY_TRANSCRIPT,
+    STATE_KEY_RESTART_ERROR, STATE_KEY_RESTART_GEN, STATE_KEY_RESTART_STATE, STATE_KEY_RESULT,
+    STATE_KEY_ROLE, STATE_KEY_STATUS, STATE_KEY_TRANSCRIPT,
 };
 
 /// Persisted launch configuration stored under [`STATE_KEY_LAUNCH_SPEC`] so
@@ -280,6 +280,24 @@ impl AgentService {
     pub fn set_restart_state(&self, name: &str, state: &str) -> Result<()> {
         self.set_state(name, STATE_KEY_RESTART_STATE, state)
             .with_context(|| format!("storing {STATE_KEY_RESTART_STATE}"))
+    }
+
+    /// Returns the recorded error or interruption detail for `name`'s last
+    /// failed/interrupted restart ("" when none).
+    pub fn restart_error(&self, name: &str) -> String {
+        self.state_value(name, STATE_KEY_RESTART_ERROR)
+    }
+
+    /// Updates `name`'s restart error state key, clearing it when `err` is empty.
+    pub fn set_restart_error(&self, name: &str, err: &str) -> Result<()> {
+        if err.is_empty() {
+            self.storage
+                .delete_state_key(name, STATE_KEY_RESTART_ERROR)
+                .with_context(|| format!("clearing {STATE_KEY_RESTART_ERROR}"))
+        } else {
+            self.set_state(name, STATE_KEY_RESTART_ERROR, err)
+                .with_context(|| format!("storing {STATE_KEY_RESTART_ERROR}"))
+        }
     }
 
     /// AdoptedResumeError is why an adopted agent can't be resumed: its session is

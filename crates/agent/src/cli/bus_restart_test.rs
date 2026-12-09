@@ -30,16 +30,19 @@ use std::time::Duration;
 
 use agent_backend::Registry;
 use agent_bus::{
-    ALL_OPS, CHANGED_RESTART, Context, DaemonConfig, StatusEvent, Subscription, Time as BusTime,
-    decode_changed_event, publish_status, serve_rpc, start_daemon, subject_alive, subject_changed,
+    ALL_OPS, CHANGED_JOBS, CHANGED_RESTART, ChangedEvent, Context, DaemonConfig, StatusEvent,
+    Subscription, Time as BusTime, decode_changed_event, publish_changed, publish_status,
+    serve_rpc, start_daemon, subject_alive, subject_changed,
 };
+use agent_fleet::run as fleet_run;
 use agent_practice::snapshot::publish;
 use agent_service::{
     AGENT_STATUS_ENDED, AGENT_STATUS_IDLE, AGENT_STATUS_PROCESSING, AGENT_STATUS_WAITING,
-    AgentService, STATE_KEY_PRACTICE_VER, STATE_KEY_RESTART_GEN, STATE_KEY_RESTART_STATE,
-    STATE_KEY_SESSION_ID, STATE_KEY_STATUS, STATE_KEY_TRANSCRIPT, SpawnOptions,
+    AgentService, STATE_KEY_DETAIL, STATE_KEY_EVENT, STATE_KEY_PRACTICE_VER,
+    STATE_KEY_RESTART_ERROR, STATE_KEY_RESTART_GEN, STATE_KEY_RESTART_STATE, STATE_KEY_SESSION_ID,
+    STATE_KEY_STATUS, STATE_KEY_TRANSCRIPT, SpawnOptions,
 };
-use agent_store::{Agent, StateEntry, Store, Time};
+use agent_store::{Agent, Job, StateEntry, Store, Time};
 use agent_termd::{Ops, Session};
 use tempfile::TempDir;
 
@@ -745,6 +748,10 @@ fn self_restart_detached_catches_stop_idle_and_reconciles_orphaned_phases_on_bus
     assert_eq!(
         get_state(&host.store, "lead", STATE_KEY_RESTART_STATE),
         "interrupted"
+    );
+    assert_eq!(
+        get_state(&host.store, "lead", STATE_KEY_RESTART_ERROR),
+        "interrupted by previous bus exit"
     );
     ctrl2.stop();
 
@@ -1495,8 +1502,8 @@ fn bus_stop_cancels_pre_exit_as_interrupted_and_completes_post_exit_relaunch() {
         "restart worker --detach failed: {res1:?}\n{err1}"
     );
     assert!(
-        out1.contains("It will restart at its next turn boundary (now, if idle)."),
-        "non-self detached restart should use accurate hint: {out1}"
+        out1.contains("It will restart at its next turn boundary (waiting on active turn)."),
+        "non-self detached restart should name what it is waiting on: {out1}"
     );
 
     let (res2, out2, err2) = host.run_cli("lead", &["restart", "worker2", "--detach"]);
@@ -1765,4 +1772,471 @@ fn restart_skips_missing_cwd_before_exit_without_stranding_agent() {
     );
 
     host.stop();
+}
+
+#[test]
+fn restart_waits_for_running_jobs_and_background_tasks_and_surfaces_waiting_and_failures() {
+    let Some(host) = BusHost::start("hub", "", None) else {
+        eprintln!("skipping: no agent-busd binary");
+        return;
+    };
+
+    let src = host.data.join("store-src");
+    seed_practice_store(&src, "Rule v1.");
+    publish(&src, &host.data, false).unwrap();
+
+    // `jobworker`: idle, stale v1, but owns a live `agent run` job (`check.sh`).
+    spawn_agy_with_transcript(&host, "jobworker", "", false, None);
+    let job_sess = host.cfg.session_name("jobworker");
+    let _ = recv_typed_matching(&host.typed_rx, &job_sess, "launch.sh");
+    set_state(
+        &host.store,
+        "jobworker",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_IDLE.as_str(),
+    );
+    set_state(&host.store, "jobworker", STATE_KEY_PRACTICE_VER, "1");
+
+    let my_pid = std::process::id() as i64;
+    let my_start = fleet_run::process_start(my_pid).unwrap_or_default();
+    let mut live_job = Job {
+        script: "/tmp/check.sh".into(),
+        path: "/tmp/check.sh".into(),
+        by: "jobworker".into(),
+        host: "hub".into(),
+        cwd: host.data.to_string_lossy().into_owned(),
+        pid: 0,
+        runner_pid: my_pid,
+        runner_start: my_start,
+        started_at: Time::now(),
+        ..Default::default()
+    };
+    host.store.create_job(&mut live_job).unwrap();
+    let job_id = live_job.id;
+
+    // `bgworker`: stale v1, processing with Stop + running background tasks.
+    spawn_agy_with_transcript(&host, "bgworker", "", false, None);
+    let bg_sess = host.cfg.session_name("bgworker");
+    let _ = recv_typed_matching(&host.typed_rx, &bg_sess, "launch.sh");
+    set_state(
+        &host.store,
+        "bgworker",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_PROCESSING.as_str(),
+    );
+    set_state(&host.store, "bgworker", STATE_KEY_EVENT, "Stop");
+    set_state(
+        &host.store,
+        "bgworker",
+        STATE_KEY_DETAIL,
+        "turn finished, 2 background task(s) running",
+    );
+    set_state(&host.store, "bgworker", STATE_KEY_PRACTICE_VER, "1");
+
+    // `failedworker` & `interruptedworker`: fresh v2 (not stale), with prior restart failures.
+    spawn_agy_with_transcript(&host, "failedworker", "", false, None);
+    let failed_sess = host.cfg.session_name("failedworker");
+    let _ = recv_typed_matching(&host.typed_rx, &failed_sess, "launch.sh");
+    set_state(
+        &host.store,
+        "failedworker",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_IDLE.as_str(),
+    );
+    set_state(&host.store, "failedworker", STATE_KEY_PRACTICE_VER, "2");
+    set_state(&host.store, "failedworker", STATE_KEY_RESTART_GEN, "5");
+    set_state(
+        &host.store,
+        "failedworker",
+        STATE_KEY_RESTART_STATE,
+        "failed",
+    );
+    set_state(
+        &host.store,
+        "failedworker",
+        STATE_KEY_RESTART_ERROR,
+        "exit timed out after 60s",
+    );
+
+    spawn_agy_with_transcript(&host, "interruptedworker", "", false, None);
+    let intr_sess = host.cfg.session_name("interruptedworker");
+    let _ = recv_typed_matching(&host.typed_rx, &intr_sess, "launch.sh");
+    set_state(
+        &host.store,
+        "interruptedworker",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_IDLE.as_str(),
+    );
+    set_state(
+        &host.store,
+        "interruptedworker",
+        STATE_KEY_PRACTICE_VER,
+        "2",
+    );
+    set_state(&host.store, "interruptedworker", STATE_KEY_RESTART_GEN, "6");
+    set_state(
+        &host.store,
+        "interruptedworker",
+        STATE_KEY_RESTART_STATE,
+        "interrupted",
+    );
+    set_state(
+        &host.store,
+        "interruptedworker",
+        STATE_KEY_RESTART_ERROR,
+        "interrupted by bus shutdown",
+    );
+
+    // Publish v2 so `jobworker` and `bgworker` are stale while `failedworker`/`interruptedworker` are fresh.
+    seed_practice_store(&src, "Rule v2.");
+    publish(&src, &host.data, false).unwrap();
+
+    // 1. `agent fleet` flags both failed and interrupted restarts.
+    let (res, fleet_out, err) = host.run_cli("", &["fleet", "--host", "hub"]);
+    assert!(res.is_ok(), "fleet failed: {res:?}\n{err}");
+    assert!(
+        fleet_out.contains("restart failed (gen 5): exit timed out after 60s"),
+        "fleet must flag failed restart:\n{fleet_out}"
+    );
+    assert!(
+        fleet_out.contains("restart interrupted (gen 6): interrupted by bus shutdown"),
+        "fleet must flag interrupted restart:\n{fleet_out}"
+    );
+
+    // 2. `agent restart --stale-practice --dry-run` names what each waiting agent waits on
+    // AND surfaces prior recorded restart failures/interruptions even for non-stale agents.
+    let (res, dry_out, err) = host.run_cli("", &["restart", "--stale-practice", "--dry-run"]);
+    assert!(res.is_ok(), "dry-run failed: {res:?}\n{err}");
+    assert!(
+        dry_out.contains("would-wait-for-jobs")
+            && dry_out.contains(&format!("waiting on job #{job_id} (check.sh)")),
+        "dry-run must show job wait reason:\n{dry_out}"
+    );
+    assert!(
+        dry_out.contains("would-schedule-turn-end")
+            && dry_out.contains("waiting on turn finished, 2 background task(s) running"),
+        "dry-run must show background task wait reason:\n{dry_out}"
+    );
+    assert!(
+        dry_out.contains("Recorded restart failures/interruptions:")
+            && dry_out.contains("failedworker@hub")
+            && dry_out.contains("exit timed out after 60s")
+            && dry_out.contains("interruptedworker@hub")
+            && dry_out.contains("interrupted by bus shutdown"),
+        "dry-run must surface recorded failures/interruptions:\n{dry_out}"
+    );
+
+    let mut changed_sub = host.conn.subscribe(&subject_changed("hub")).unwrap();
+    host.conn.flush().unwrap();
+
+    // 3. Live `agent restart --stale-practice` schedules both detached with explicit wait reasons
+    // and sends NO `/exit` while the job and background tasks are still active.
+    let (res, live_out, err) = host.run_cli("", &["restart", "--stale-practice"]);
+    assert!(res.is_ok(), "live bulk restart failed: {res:?}\n{err}");
+    assert!(
+        live_out.contains("waiting_jobs")
+            && live_out.contains(&format!("waiting on job #{job_id} (check.sh)")),
+        "live output must state waiting_jobs and job id:\n{live_out}"
+    );
+    assert!(
+        live_out.contains("waiting_turn_end")
+            && live_out.contains("waiting on turn finished, 2 background task(s) running"),
+        "live output must state background task wait reason:\n{live_out}"
+    );
+    assert!(
+        live_out.contains("Recorded restart failures/interruptions:")
+            && live_out.contains("failedworker@hub")
+            && live_out.contains("interruptedworker@hub"),
+        "live bulk output must still surface unrelated recorded failures:\n{live_out}"
+    );
+    assert_eq!(
+        get_state(&host.store, "jobworker", STATE_KEY_RESTART_STATE),
+        "waiting_jobs"
+    );
+    {
+        let typed = host.ops.typed_log.lock().unwrap();
+        assert!(
+            !typed
+                .iter()
+                .any(|(s, t)| (s == &job_sess || s == &bg_sess) && t.contains("/exit")),
+            "neither agent may receive /exit while background work runs: {typed:?}"
+        );
+    }
+
+    // 4. Finish `jobworker`'s job and publish CHANGED_JOBS: controller wakes event-driven
+    // and restarts `jobworker` without polling.
+    host.store
+        .finish_job(job_id, &Time::now(), Some(0))
+        .unwrap();
+    publish_changed(
+        &host.conn,
+        &ChangedEvent {
+            host: "hub".into(),
+            what: CHANGED_JOBS.into(),
+            id: job_id.to_string(),
+            at: agent_bus::time_now(),
+        },
+    )
+    .unwrap();
+    host.conn.flush().unwrap();
+
+    recv_typed_matching(&host.typed_rx, &job_sess, "/exit");
+    set_state(
+        &host.store,
+        "jobworker",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_ENDED.as_str(),
+    );
+    host.ops.remove_session(&job_sess);
+    publish_status(
+        &host.conn,
+        &StatusEvent {
+            host: "hub".into(),
+            agent: "jobworker".into(),
+            status: "ended".into(),
+            end_reason: "quit".into(),
+            event: "SessionEnd".into(),
+            at: agent_bus::time_now(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    host.conn.flush().unwrap();
+    wait_restart_phase(&mut changed_sub, "jobworker", "restarted");
+    assert_eq!(
+        get_state(&host.store, "jobworker", STATE_KEY_PRACTICE_VER),
+        "2"
+    );
+    assert_eq!(
+        get_state(&host.store, "jobworker", STATE_KEY_RESTART_ERROR),
+        ""
+    );
+
+    // 5. Complete `bgworker`'s background tasks -> idle: controller wakes and restarts `bgworker`.
+    set_state(
+        &host.store,
+        "bgworker",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_IDLE.as_str(),
+    );
+    publish_status(
+        &host.conn,
+        &StatusEvent {
+            host: "hub".into(),
+            agent: "bgworker".into(),
+            status: "idle".into(),
+            event: "Stop".into(),
+            detail: "turn finished".into(),
+            at: agent_bus::time_now(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    host.conn.flush().unwrap();
+
+    recv_typed_matching(&host.typed_rx, &bg_sess, "/exit");
+    set_state(
+        &host.store,
+        "bgworker",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_ENDED.as_str(),
+    );
+    host.ops.remove_session(&bg_sess);
+    publish_status(
+        &host.conn,
+        &StatusEvent {
+            host: "hub".into(),
+            agent: "bgworker".into(),
+            status: "ended".into(),
+            end_reason: "quit".into(),
+            event: "SessionEnd".into(),
+            at: agent_bus::time_now(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    host.conn.flush().unwrap();
+    wait_restart_phase(&mut changed_sub, "bgworker", "restarted");
+    assert_eq!(
+        get_state(&host.store, "bgworker", STATE_KEY_PRACTICE_VER),
+        "2"
+    );
+
+    // 6. Now zero agents are stale, yet `agent restart --stale-practice` still surfaces
+    // recorded failures/interruptions alongside "No matching agents to restart.".
+    let (res, none_out, err) = host.run_cli("", &["restart", "--stale-practice"]);
+    assert!(res.is_ok(), "empty stale-practice failed: {res:?}\n{err}");
+    assert!(
+        none_out.contains("No matching agents to restart.")
+            && none_out.contains("Recorded restart failures/interruptions:")
+            && none_out.contains("failedworker@hub"),
+        "even when no agents match, recorded failures must surface:\n{none_out}"
+    );
+
+    // 7. `_restart_error` is internal and refused by `agent state set`.
+    let (res, _, _) = host.run_cli(
+        "",
+        &["state", "set", "jobworker", "_restart_error", "bogus"],
+    );
+    assert!(res.is_err(), "_restart_error must be refused by state set");
+
+    let _ = changed_sub.unsubscribe();
+    host.stop();
+}
+
+#[test]
+fn detached_restart_unbounded_default_and_explicit_timeout_records_error() {
+    let Some(host) = BusHost::start("hub", "", None) else {
+        eprintln!("skipping: no agent-busd binary");
+        return;
+    };
+
+    let src = host.data.join("store-src");
+    seed_practice_store(&src, "Rule v1.");
+    publish(&src, &host.data, false).unwrap();
+
+    spawn_agy_with_transcript(&host, "unbounded", "", false, None);
+    let unb_sess = host.cfg.session_name("unbounded");
+    let _ = recv_typed_matching(&host.typed_rx, &unb_sess, "launch.sh");
+    set_state(
+        &host.store,
+        "unbounded",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_PROCESSING.as_str(),
+    );
+    set_state(&host.store, "unbounded", STATE_KEY_PRACTICE_VER, "1");
+
+    spawn_agy_with_transcript(&host, "capped", "", false, None);
+    let cap_sess = host.cfg.session_name("capped");
+    let _ = recv_typed_matching(&host.typed_rx, &cap_sess, "launch.sh");
+    set_state(
+        &host.store,
+        "capped",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_PROCESSING.as_str(),
+    );
+    set_state(&host.store, "capped", STATE_KEY_PRACTICE_VER, "1");
+
+    seed_practice_store(&src, "Rule v2.");
+    publish(&src, &host.data, false).unwrap();
+
+    // `--timeout 0s` is rejected cleanly.
+    let (res, _, _) = host.run_cli("", &["restart", "--timeout", "0s", "unbounded"]);
+    assert!(res.is_err(), "--timeout 0s must be rejected");
+
+    let mut changed_sub = host.conn.subscribe(&subject_changed("hub")).unwrap();
+    host.conn.flush().unwrap();
+
+    // 1. Explicit short `--timeout 150ms` on detached restart times out cleanly,
+    // writes `_restart_state = "failed"` and `_restart_error`, and surfaces in
+    // `status -v`, `fleet`, and `restart --stale-practice --dry-run`.
+    let (res, out, err) =
+        host.run_cli("", &["restart", "--detach", "--timeout", "150ms", "capped"]);
+    assert!(
+        res.is_ok(),
+        "detached restart schedule failed: {res:?}\n{err}"
+    );
+    assert!(
+        out.contains("Scheduled turn-boundary restart for capped"),
+        "unexpected schedule output: {out}"
+    );
+    wait_restart_phase(&mut changed_sub, "capped", "failed");
+    let stored_err = get_state(&host.store, "capped", STATE_KEY_RESTART_ERROR);
+    assert!(
+        !stored_err.is_empty(),
+        "failed restart must persist _restart_error"
+    );
+
+    let (res, st_out, err) = host.run_cli("", &["status", "capped", "-v"]);
+    assert!(res.is_ok(), "status -v failed: {res:?}\n{err}");
+    assert!(
+        st_out.contains("restart: failed (gen 1):") && st_out.contains(&stored_err),
+        "status -v must include restart error:\n{st_out}"
+    );
+
+    let (res, fl_out, err) = host.run_cli("", &["fleet", "--host", "hub"]);
+    assert!(res.is_ok(), "fleet failed: {res:?}\n{err}");
+    assert!(
+        fl_out.contains("restart failed (gen 1):"),
+        "fleet must flag timed-out restart:\n{fl_out}"
+    );
+
+    // 2. Detached restart WITHOUT `--timeout` sends `timeout_ms: 0` (unbounded wait),
+    // waits event-driven for turn end, and succeeds cleanly once `idle` arrives.
+    let (res, out, err) = host.run_cli("", &["restart", "--detach", "unbounded"]);
+    assert!(
+        res.is_ok(),
+        "detached restart without --timeout failed: {res:?}\n{err}"
+    );
+    assert!(
+        out.contains("Scheduled turn-boundary restart for unbounded")
+            && out.contains("waiting on active turn"),
+        "expected waiting reason in detached output: {out}"
+    );
+    set_state(
+        &host.store,
+        "unbounded",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_IDLE.as_str(),
+    );
+    publish_status(
+        &host.conn,
+        &StatusEvent {
+            host: "hub".into(),
+            agent: "unbounded".into(),
+            status: "idle".into(),
+            event: "Stop".into(),
+            at: agent_bus::time_now(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    host.conn.flush().unwrap();
+
+    recv_typed_matching(&host.typed_rx, &unb_sess, "/exit");
+    set_state(
+        &host.store,
+        "unbounded",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_ENDED.as_str(),
+    );
+    host.ops.remove_session(&unb_sess);
+    publish_status(
+        &host.conn,
+        &StatusEvent {
+            host: "hub".into(),
+            agent: "unbounded".into(),
+            status: "ended".into(),
+            end_reason: "quit".into(),
+            event: "SessionEnd".into(),
+            at: agent_bus::time_now(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    host.conn.flush().unwrap();
+    wait_restart_phase(&mut changed_sub, "unbounded", "restarted");
+    assert_eq!(
+        get_state(&host.store, "unbounded", STATE_KEY_PRACTICE_VER),
+        "2"
+    );
+
+    // 3. An in-flight unbounded detached restart cancels cleanly on bus shutdown,
+    // persisting `_restart_state = "interrupted"` and `_restart_error`.
+    let (res, _, err) = host.run_cli("", &["restart", "--detach", "capped"]);
+    assert!(res.is_ok(), "re-schedule capped failed: {res:?}\n{err}");
+    wait_restart_phase(&mut changed_sub, "capped", "waiting_turn_end");
+
+    let store = Arc::clone(&host.store);
+    let _ = changed_sub.unsubscribe();
+    host.stop();
+
+    assert_eq!(
+        get_state(&store, "capped", STATE_KEY_RESTART_STATE),
+        "interrupted"
+    );
+    assert_eq!(
+        get_state(&store, "capped", STATE_KEY_RESTART_ERROR),
+        "interrupted by bus shutdown"
+    );
 }

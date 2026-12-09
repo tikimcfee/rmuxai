@@ -6,16 +6,19 @@ timeouts only), without dropping in-flight work.
 For each target agent, the target host's bus controller (`RestartController`):
   1. Optionally runs non-destructive `practice apply` (--apply-practice) BEFORE
      stopping the agent so an apply failure never strands a running agent.
-  2. Subscribes to the agent's status & lifecycle events before inspecting status.
-  3. If the agent is mid-turn (processing), waits event-driven for its turn to
-     end (idle), continuing through mid-turn permission prompts, unless --now
-     is passed. Already-ended agents revive directly.
+  2. Subscribes to the agent's status, lifecycle, and host changed events
+     (`CHANGED_JOBS`) before inspecting status.
+  3. If the agent is mid-turn (processing) or has running background jobs or
+     subagents (`agent run` jobs, Claude `background_tasks`, agy background
+     tasks), waits event-driven for them to finish, continuing through
+     mid-turn permission prompts, unless --now is passed. Already-ended agents
+     revive directly.
   4. With --with-handoff, asks the agent to update its handoff doc and waits
      for that turn to finish.
-  5. Re-verifies idle, sends `/exit`, waits event-driven for ended, drains
-     exiting CLI PIDs via OS events, and revives the agent unconditionally on
-     its own conversation with its persisted `_launch_spec`, fresh rules/CLI,
-     and re-brief from its handoff doc.
+  5. Re-verifies idle and zero running jobs, sends `/exit`, waits event-driven
+     for ended, drains exiting CLI PIDs via OS events, and revives the agent
+     unconditionally on its own conversation with its persisted `_launch_spec`,
+     fresh rules/CLI, and re-brief from its handoff doc.
 
 Self-restart (`--self`) & bulk scheduling:
   An agent (including a lead) can restart itself cleanly with `agent restart
@@ -23,9 +26,13 @@ Self-restart (`--self`) & bulk scheduling:
   caller finishes its turn, triggers `Stop -> idle`, and is restarted and
   re-briefed automatically.
   In bulk mode (`--stale-practice`, `--stale-cli`, `--stale`, or `--all`),
-  idle/ended targets restart synchronously while busy targets are scheduled
-  detached immediately so one long turn never blocks the rest of the fleet,
-  and the calling agent is ALWAYS scheduled last with `--detach`.
+  idle/ended targets with no running jobs restart synchronously while busy
+  targets (or agents with running background jobs/subagents) are scheduled
+  detached immediately with no short turn-wait deadline (pass --timeout to cap
+  the wait; /exit, handoff, PID reap and relaunch stay bounded). The output
+  names what each waiting agent is waiting on, plus any failed or interrupted
+  restarts recorded on the scoped hosts, and the calling agent is ALWAYS
+  scheduled last with `--detach`.
   Targeting `--host <H>` or `--fleet` requires a filter (`--stale*` or `--all`)
   so fresh agents are never restarted accidentally.
 
@@ -61,7 +68,7 @@ Flags:
       --stale              Select agents stale on either practice_ver or harness CLI version
       --stale-cli          Select agents whose harness CLI version differs from the installed CLI
       --stale-practice     Select agents whose practice_ver is older than their host's active practice snapshot
-      --timeout duration   Failure-bound timeout waiting for each agent's turn end and relaunch (default 10m)
+      --timeout duration   Failure-bound timeout waiting for turn end (default: unbounded for scheduled/detached waits, 10m for synchronous waits)
       --with-handoff       Ask running agents to write/refresh their handoff doc before exiting
 
 Global Flags:

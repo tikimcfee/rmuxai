@@ -9,12 +9,14 @@ use agent_base::types::resumable_backend;
 use agent_bus::{
     AgentRef, Context, DEFAULT_RPC_TIMEOUT, RestartRequest, RestartResponse, RpcClient,
 };
-use agent_fleet::fleet;
-use agent_service::AGENT_STATUS_ENDED;
+use agent_fleet::{fleet, run as fleet_run};
+use agent_service::{AGENT_STATUS_ENDED, one_line};
 use clap::{ArgMatches, FromArgMatches as _};
 use serde::Serialize;
 
-use super::bus_restart::restart_missing_cwd_reason;
+use super::bus_restart::{
+    active_agent_jobs, agy_screen_running_tasks, format_jobs_summary, restart_missing_cwd_reason,
+};
 use super::command::{ArgRule, Cmd, Def, Doc};
 use super::flags;
 use super::remote::{call_remote, canonical_host, parse_target, trusted_hosts};
@@ -32,16 +34,19 @@ timeouts only), without dropping in-flight work.
 For each target agent, the target host's bus controller (`RestartController`):
   1. Optionally runs non-destructive `practice apply` (--apply-practice) BEFORE
      stopping the agent so an apply failure never strands a running agent.
-  2. Subscribes to the agent's status & lifecycle events before inspecting status.
-  3. If the agent is mid-turn (processing), waits event-driven for its turn to
-     end (idle), continuing through mid-turn permission prompts, unless --now
-     is passed. Already-ended agents revive directly.
+  2. Subscribes to the agent's status, lifecycle, and host changed events
+     (`CHANGED_JOBS`) before inspecting status.
+  3. If the agent is mid-turn (processing) or has running background jobs or
+     subagents (`agent run` jobs, Claude `background_tasks`, agy background
+     tasks), waits event-driven for them to finish, continuing through
+     mid-turn permission prompts, unless --now is passed. Already-ended agents
+     revive directly.
   4. With --with-handoff, asks the agent to update its handoff doc and waits
      for that turn to finish.
-  5. Re-verifies idle, sends `/exit`, waits event-driven for ended, drains
-     exiting CLI PIDs via OS events, and revives the agent unconditionally on
-     its own conversation with its persisted `_launch_spec`, fresh rules/CLI,
-     and re-brief from its handoff doc.
+  5. Re-verifies idle and zero running jobs, sends `/exit`, waits event-driven
+     for ended, drains exiting CLI PIDs via OS events, and revives the agent
+     unconditionally on its own conversation with its persisted `_launch_spec`,
+     fresh rules/CLI, and re-brief from its handoff doc.
 
 Self-restart (`--self`) & bulk scheduling:
   An agent (including a lead) can restart itself cleanly with `agent restart
@@ -49,9 +54,13 @@ Self-restart (`--self`) & bulk scheduling:
   caller finishes its turn, triggers `Stop -> idle`, and is restarted and
   re-briefed automatically.
   In bulk mode (`--stale-practice`, `--stale-cli`, `--stale`, or `--all`),
-  idle/ended targets restart synchronously while busy targets are scheduled
-  detached immediately so one long turn never blocks the rest of the fleet,
-  and the calling agent is ALWAYS scheduled last with `--detach`.
+  idle/ended targets with no running jobs restart synchronously while busy
+  targets (or agents with running background jobs/subagents) are scheduled
+  detached immediately with no short turn-wait deadline (pass --timeout to cap
+  the wait; /exit, handoff, PID reap and relaunch stay bounded). The output
+  names what each waiting agent is waiting on, plus any failed or interrupted
+  restarts recorded on the scoped hosts, and the calling agent is ALWAYS
+  scheduled last with `--detach`.
   Targeting `--host <H>` or `--fleet` requires a filter (`--stale*` or `--all`)
   so fresh agents are never restarted accidentally.
 
@@ -148,11 +157,10 @@ pub struct Args {
     #[arg(
         long = "timeout",
         value_name = "duration",
-        default_value = "10m",
         value_parser = flags::parse_duration,
-        help = "Failure-bound timeout waiting for each agent's turn end and relaunch"
+        help = "Failure-bound timeout waiting for turn end (default: unbounded for scheduled/detached waits, 10m for synchronous waits)"
     )]
-    pub timeout: Duration,
+    pub timeout: Option<Duration>,
     #[arg(long = "json", help = "Print the restart plan or results as JSON")]
     pub json: bool,
     #[arg(hide = true)]
@@ -211,11 +219,29 @@ struct Candidate {
     spawned_by: String,
     adopted: bool,
     status: String,
+    event: String,
+    detail: String,
+    running_jobs: Vec<(i64, String)>,
+    agy_screen_tasks: usize,
     practice_ver: u64,
     host_practice_ver: u64,
     practice_stale: bool,
     cli_version: String,
     cli_stale: bool,
+    restart_state: String,
+    restart_gen: u64,
+    restart_error: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RestartPriorFailure {
+    pub host: String,
+    pub name: String,
+    pub state: String,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub generation: u64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub error: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -243,9 +269,16 @@ pub struct RestartReport {
     pub scheduled: usize,
     pub skipped: usize,
     pub failed: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prior_failures: Vec<RestartPriorFailure>,
 }
 
 pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
+    if let Some(t) = args.timeout
+        && t.is_zero()
+    {
+        anyhow::bail!("--timeout must be greater than 0");
+    }
     let own_host = local_verified_host(ctx);
     let caller = ctx.caller_agent();
     let requested_by = if caller.is_empty() {
@@ -253,7 +286,9 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     } else {
         format!("{caller}@{own_host}")
     };
-    let timeout_ms = args.timeout.as_millis().min(u64::MAX as u128) as u64;
+    let timeout_ms = args
+        .timeout
+        .map_or(0, |d| d.as_millis().min(u64::MAX as u128) as u64);
 
     if args.self_agent {
         if caller.is_empty() {
@@ -316,6 +351,12 @@ fn run_single(
         format!("{name}@{host}")
     };
 
+    let local_cand = if host == own_host {
+        local_candidate_for(ctx, &own_host, name)
+    } else {
+        None
+    };
+
     if args.dry_run {
         let skip_reason = if host == own_host {
             ctx.service()
@@ -325,6 +366,11 @@ fn run_single(
         } else {
             None
         };
+        let prior_failures = local_cand
+            .as_ref()
+            .and_then(prior_failure_of)
+            .into_iter()
+            .collect();
         let (entry, restarted, scheduled, skipped) = if let Some(reason) = skip_reason {
             (
                 RestartReportEntry {
@@ -340,6 +386,15 @@ fn run_single(
                 1,
             )
         } else {
+            let wait_why = (!args.now)
+                .then(|| local_cand.as_ref().and_then(waiting_reason))
+                .flatten();
+            let detail = match (&wait_why, &local_cand) {
+                (Some(w), Some(c)) => combine_detail(Some(w.as_str()), &format_drift(c)),
+                (Some(w), None) => w.clone(),
+                (None, Some(c)) => format_drift(c),
+                (None, None) => String::new(),
+            };
             (
                 RestartReportEntry {
                     host: host.to_string(),
@@ -348,12 +403,17 @@ fn run_single(
                         "would-schedule-detached".to_string()
                     } else if args.now {
                         "would-restart-now".to_string()
+                    } else if local_cand
+                        .as_ref()
+                        .is_some_and(|c| c.status == "idle" && !c.running_jobs.is_empty())
+                    {
+                        "would-wait-for-jobs".to_string()
                     } else {
                         "would-restart-at-turn-end".to_string()
                     },
                     generation: 0,
                     detached: detach,
-                    detail: String::new(),
+                    detail,
                 },
                 usize::from(!detach),
                 usize::from(detach),
@@ -367,6 +427,7 @@ fn run_single(
             scheduled,
             skipped,
             failed: 0,
+            prior_failures,
         };
         return emit_report(ctx, args.json, &report);
     }
@@ -407,6 +468,13 @@ fn run_single(
     if args.json {
         return ctx.print_json(&resp);
     }
+    if !resp.error.is_empty() {
+        anyhow::bail!(
+            "restart {label} (gen {}) failed: {}",
+            resp.generation,
+            resp.error
+        );
+    }
     if resp.skipped {
         let reason = if resp.skip_reason.is_empty() {
             "skipped".to_string()
@@ -416,9 +484,14 @@ fn run_single(
         ctx.write_out(&format!("Skipped {label}: {reason}.\n"))
     } else if resp.detached {
         let hint = if is_self {
-            "Finish your turn to trigger it."
+            "Finish your turn to trigger it.".to_string()
+        } else if let Some(why) = (!args.now)
+            .then(|| local_cand.as_ref().and_then(waiting_reason))
+            .flatten()
+        {
+            format!("It will restart at its next turn boundary ({why}).")
         } else {
-            "It will restart at its next turn boundary (now, if idle)."
+            "It will restart at its next turn boundary (now, if idle).".to_string()
         };
         ctx.write_out(&format!(
             "Scheduled turn-boundary restart for {label} (gen {}, phase {}). {hint}\n",
@@ -455,6 +528,8 @@ fn run_bulk(
     timeout_ms: u64,
 ) -> anyhow::Result<()> {
     let candidates = gather_candidates(ctx, args, own_host)?;
+    let all_prior_failures: Vec<RestartPriorFailure> =
+        candidates.iter().filter_map(prior_failure_of).collect();
     let filter_practice = args.stale_practice || args.stale;
     let filter_cli = args.stale_cli || args.stale;
     let filtering_stale = filter_practice || filter_cli;
@@ -467,6 +542,7 @@ fn run_bulk(
         scheduled: 0,
         skipped: 0,
         failed: 0,
+        prior_failures: Vec::new(),
     };
 
     for c in candidates {
@@ -526,11 +602,17 @@ fn run_bulk(
     // 2. Calling agent (`caller@own_host`) ALWAYS VERY LAST (detached) so it never deadlocks.
     let ordered = order_candidates(selected, own_host, caller);
 
+    let mut handled_ok: HashSet<(String, String)> = HashSet::new();
+    let mut failed_names: Vec<String> = Vec::new();
+
     for c in ordered {
         let is_self = !caller.is_empty() && c.name == caller && c.host == own_host;
-        // In bulk mode, busy targets detach immediately so one long-running
-        // turn never stalls the loop or prevents scheduling `--self` last (M7).
-        let is_busy = c.status != "idle" && c.status != AGENT_STATUS_ENDED.as_str() && !args.now;
+        // In bulk mode, busy targets (mid-turn, waiting on a prompt, or
+        // running background jobs/subagents) detach immediately so one long
+        // turn or heavy job never stalls the loop or prevents scheduling
+        // `--self` last (M7).
+        let wait_why = (!args.now).then(|| waiting_reason(&c)).flatten();
+        let is_busy = wait_why.is_some();
         let detach = args.detach || is_self || is_busy;
         let drift_detail = format_drift(&c);
 
@@ -539,23 +621,28 @@ fn run_bulk(
                 "would-restart-self-last"
             } else if c.status == AGENT_STATUS_ENDED.as_str() {
                 "would-revive-ended"
-            } else if c.status == "idle" || args.now {
-                "would-restart-now"
-            } else {
+            } else if is_busy && c.status == "idle" && !c.running_jobs.is_empty() {
+                "would-wait-for-jobs"
+            } else if is_busy {
                 "would-schedule-turn-end"
+            } else if args.detach {
+                "would-schedule-detached"
+            } else {
+                "would-restart-now"
             };
             if detach {
                 report.scheduled += 1;
             } else {
                 report.restarted += 1;
             }
+            let detail = combine_detail(wait_why.as_deref(), &drift_detail);
             report.entries.push(RestartReportEntry {
                 host: c.host,
                 name: c.name,
                 action: action.to_string(),
                 generation: 0,
                 detached: detach,
-                detail: drift_detail,
+                detail,
             });
             continue;
         }
@@ -578,6 +665,19 @@ fn run_bulk(
         };
         match send_restart_rpc(ctx, own_host, &c.host, req) {
             Ok(resp) => {
+                if !resp.error.is_empty() {
+                    report.failed += 1;
+                    failed_names.push(format!("{}@{}", c.name, c.host));
+                    report.entries.push(RestartReportEntry {
+                        host: c.host,
+                        name: c.name,
+                        action: "failed".to_string(),
+                        generation: resp.generation,
+                        detached: false,
+                        detail: resp.error,
+                    });
+                    continue;
+                }
                 if resp.skipped {
                     report.skipped += 1;
                     report.entries.push(RestartReportEntry {
@@ -594,13 +694,18 @@ fn run_bulk(
                     });
                     continue;
                 }
+                handled_ok.insert((c.host.clone(), c.name.clone()));
                 if resp.detached {
                     report.scheduled += 1;
                 } else {
                     report.restarted += 1;
                 }
                 let detail = if resp.detached {
-                    format!("scheduled ({drift_detail})")
+                    match &wait_why {
+                        Some(why) => format!("{why} ({drift_detail})"),
+                        None if is_self => format!("waiting for own turn end ({drift_detail})"),
+                        None => format!("scheduled ({drift_detail})"),
+                    }
                 } else {
                     format!(
                         "practice v{} -> v{}",
@@ -618,6 +723,7 @@ fn run_bulk(
             }
             Err(e) => {
                 report.failed += 1;
+                failed_names.push(format!("{}@{}", c.name, c.host));
                 report.entries.push(RestartReportEntry {
                     host: c.host,
                     name: c.name,
@@ -630,9 +736,18 @@ fn run_bulk(
         }
     }
 
+    report.prior_failures = all_prior_failures
+        .into_iter()
+        .filter(|pf| !handled_ok.contains(&(pf.host.clone(), pf.name.clone())))
+        .collect();
+
     emit_report(ctx, args.json, &report)?;
     if report.failed > 0 {
-        anyhow::bail!("{} agent(s) failed to restart", report.failed);
+        anyhow::bail!(
+            "{} agent(s) failed to restart: {}",
+            report.failed,
+            failed_names.join(", ")
+        );
     }
     Ok(())
 }
@@ -723,11 +838,13 @@ fn gather_candidates(ctx: &Ctx, args: &Args, own_host: &str) -> anyhow::Result<V
 fn flatten_fleet_agents(
     host: &str,
     host_ver: u64,
+    jobs_by_agent: &HashMap<String, Vec<(i64, String)>>,
     agents: Vec<agent_bus::FleetAgent>,
     out: &mut Vec<Candidate>,
 ) {
     for a in agents {
         let children = a.children;
+        let running_jobs = jobs_by_agent.get(&a.name).cloned().unwrap_or_default();
         out.push(Candidate {
             host: host.to_string(),
             name: a.name,
@@ -735,31 +852,113 @@ fn flatten_fleet_agents(
             spawned_by: a.spawned_by,
             adopted: a.adopted,
             status: a.status,
+            event: a.event,
+            detail: a.detail,
+            running_jobs,
+            agy_screen_tasks: 0,
             practice_ver: a.practice_ver,
             host_practice_ver: host_ver,
             practice_stale: a.practice_stale,
             cli_version: a.cli_version,
             cli_stale: a.cli_stale,
+            restart_state: a.restart_state,
+            restart_gen: a.restart_gen,
+            restart_error: a.restart_error,
         });
-        flatten_fleet_agents(host, host_ver, children, out);
+        flatten_fleet_agents(host, host_ver, jobs_by_agent, children, out);
     }
 }
 
 fn candidates_from_fleet_host(fh: agent_bus::FleetHost) -> Vec<Candidate> {
+    let mut jobs_by_agent: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+    for j in &fh.jobs {
+        if !j.by.is_empty() {
+            jobs_by_agent
+                .entry(j.by.clone())
+                .or_default()
+                .push((j.id, j.script.clone()));
+        }
+    }
     let mut out = Vec::new();
-    flatten_fleet_agents(&fh.host, fh.practice_ver, fh.agents, &mut out);
+    flatten_fleet_agents(
+        &fh.host,
+        fh.practice_ver,
+        &jobs_by_agent,
+        fh.agents,
+        &mut out,
+    );
     out
+}
+
+fn local_candidate_for(ctx: &Ctx, own_host: &str, name: &str) -> Option<Candidate> {
+    let svc = ctx.service().ok()?;
+    let a = svc.agent(name).ok()?;
+    let info = svc.status_info(&a.name).ok();
+    let (status, event, detail) = match info {
+        Some(i) => (i.status.to_string(), i.event, i.detail),
+        None => (String::new(), String::new(), String::new()),
+    };
+    let running_jobs = ctx
+        .store()
+        .ok()
+        .map(|s| active_agent_jobs(s, &a.name))
+        .unwrap_or_default();
+    let agy_screen_tasks = if status == "idle" && a.backend == "agy" {
+        agy_screen_running_tasks(svc, &a.name)
+    } else {
+        0
+    };
+    let st = svc.agent_staleness(&a, status == AGENT_STATUS_ENDED.as_str());
+    Some(Candidate {
+        host: own_host.to_string(),
+        name: a.name.clone(),
+        backend: a.backend.clone(),
+        spawned_by: a.spawned_by.clone(),
+        adopted: a.adopted,
+        status,
+        event,
+        detail,
+        running_jobs,
+        agy_screen_tasks,
+        practice_ver: st.practice_ver,
+        host_practice_ver: st.active_practice_ver,
+        practice_stale: st.practice_stale,
+        cli_version: st.cli_version,
+        cli_stale: st.cli_stale,
+        restart_state: svc.restart_state(&a.name),
+        restart_gen: svc.restart_gen(&a.name),
+        restart_error: svc.restart_error(&a.name),
+    })
 }
 
 fn local_candidates(ctx: &Ctx, own_host: &str) -> anyhow::Result<Vec<Candidate>> {
     let svc = ctx.service()?;
     let agents = svc.list()?;
+    let mut jobs_by_agent: HashMap<String, Vec<(i64, String)>> = HashMap::new();
+    if let Ok(store) = ctx.store()
+        && let Ok(jobs) = fleet_run::list(store, false)
+    {
+        for j in jobs {
+            if j.running() && !j.by.is_empty() {
+                jobs_by_agent
+                    .entry(j.by)
+                    .or_default()
+                    .push((j.id, j.script));
+            }
+        }
+    }
     let mut out = Vec::with_capacity(agents.len());
     for a in &agents {
-        let status = svc
-            .status_info(&a.name)
-            .map(|i| i.status.to_string())
-            .unwrap_or_default();
+        let (status, event, detail) = match svc.status_info(&a.name) {
+            Ok(i) => (i.status.to_string(), i.event, i.detail),
+            Err(_) => (String::new(), String::new(), String::new()),
+        };
+        let running_jobs = jobs_by_agent.remove(&a.name).unwrap_or_default();
+        let agy_screen_tasks = if status == "idle" && a.backend == "agy" {
+            agy_screen_running_tasks(svc, &a.name)
+        } else {
+            0
+        };
         let st = svc.agent_staleness(a, status == AGENT_STATUS_ENDED.as_str());
         out.push(Candidate {
             host: own_host.to_string(),
@@ -768,11 +967,18 @@ fn local_candidates(ctx: &Ctx, own_host: &str) -> anyhow::Result<Vec<Candidate>>
             spawned_by: a.spawned_by.clone(),
             adopted: a.adopted,
             status,
+            event,
+            detail,
+            running_jobs,
+            agy_screen_tasks,
             practice_ver: st.practice_ver,
             host_practice_ver: st.active_practice_ver,
             practice_stale: st.practice_stale,
             cli_version: st.cli_version,
             cli_stale: st.cli_stale,
+            restart_state: svc.restart_state(&a.name),
+            restart_gen: svc.restart_gen(&a.name),
+            restart_error: svc.restart_error(&a.name),
         });
     }
     Ok(out)
@@ -813,16 +1019,18 @@ fn order_candidates(list: Vec<Candidate>, own_host: &str, caller: &str) -> Vec<C
             }
             d
         };
-        let readiness_rank = |status: &str| -> u8 {
-            match status {
-                "idle" => 0,
-                "ended" => 1,
-                _ => 2,
+        let readiness_rank = |c: &Candidate| -> u8 {
+            if c.status == "idle" && c.running_jobs.is_empty() && c.agy_screen_tasks == 0 {
+                0
+            } else if c.status == "ended" {
+                1
+            } else {
+                2
             }
         };
         group.sort_by(|a, b| {
-            readiness_rank(&a.status)
-                .cmp(&readiness_rank(&b.status))
+            readiness_rank(a)
+                .cmp(&readiness_rank(b))
                 .then_with(|| depth_of(&a.name).cmp(&depth_of(&b.name)))
                 .then_with(|| a.name.cmp(&b.name))
         });
@@ -832,6 +1040,74 @@ fn order_candidates(list: Vec<Candidate>, own_host: &str, caller: &str) -> Vec<C
         ordered.push(me);
     }
     ordered
+}
+
+fn waiting_reason(c: &Candidate) -> Option<String> {
+    if c.status == AGENT_STATUS_ENDED.as_str() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if !c.running_jobs.is_empty() {
+        parts.push(format_jobs_summary(&c.running_jobs));
+    }
+    if c.status == "processing" {
+        let d = one_line(&c.detail);
+        if c.event == "Stop" && !d.is_empty() {
+            parts.push(d);
+        } else if !d.is_empty() {
+            parts.push(format!("active turn ({})", cap_str(&d, 80)));
+        } else {
+            parts.push("active turn".to_string());
+        }
+    } else if c.status == "waiting" {
+        let d = one_line(&c.detail);
+        if !d.is_empty() {
+            parts.push(format!("prompt ({})", cap_str(&d, 80)));
+        } else {
+            parts.push("prompt".to_string());
+        }
+    } else if c.status == "idle" {
+        if c.agy_screen_tasks > 0 {
+            parts.push(format!("{} background task(s)", c.agy_screen_tasks));
+        }
+    } else if !c.status.is_empty() {
+        parts.push(format!("status={}", c.status));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("waiting on {}", parts.join("; ")))
+    }
+}
+
+fn prior_failure_of(c: &Candidate) -> Option<RestartPriorFailure> {
+    if !matches!(c.restart_state.as_str(), "failed" | "interrupted") {
+        return None;
+    }
+    Some(RestartPriorFailure {
+        host: c.host.clone(),
+        name: c.name.clone(),
+        state: c.restart_state.clone(),
+        generation: c.restart_gen,
+        error: one_line(&c.restart_error),
+    })
+}
+
+fn cap_str(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{cut}…")
+    }
+}
+
+fn combine_detail(prefix: Option<&str>, base: &str) -> String {
+    match (prefix.filter(|p| !p.is_empty()), base.is_empty()) {
+        (Some(p), true) => p.to_string(),
+        (Some(p), false) => format!("{p}; {base}"),
+        (None, _) => base.to_string(),
+    }
 }
 
 fn format_drift(c: &Candidate) -> String {
@@ -846,6 +1122,18 @@ fn format_drift(c: &Candidate) -> String {
     if c.cli_stale {
         parts.push(format!("cli_stale({})", c.cli_version));
     }
+    if matches!(c.restart_state.as_str(), "failed" | "interrupted") {
+        let mut s = if c.restart_gen > 0 {
+            format!("prev_restart={}(gen {})", c.restart_state, c.restart_gen)
+        } else {
+            format!("prev_restart={}", c.restart_state)
+        };
+        let err = one_line(&c.restart_error);
+        if !err.is_empty() {
+            s += &format!(": {}", cap_str(&err, 80));
+        }
+        parts.push(s);
+    }
     parts.join(", ")
 }
 
@@ -853,30 +1141,50 @@ fn emit_report(ctx: &Ctx, json: bool, report: &RestartReport) -> anyhow::Result<
     if json {
         return ctx.print_json(report);
     }
+    let mut out = String::new();
     if report.entries.is_empty() {
-        return ctx.write_out("No matching agents to restart.\n");
-    }
-    let header = if report.dry_run {
-        "Restart dry run:"
+        out.push_str("No matching agents to restart.\n");
     } else {
-        "Restart summary:"
-    };
-    let mut out = format!("{header}\n");
-    for e in &report.entries {
-        let target = format!("{}@{}", e.name, e.host);
-        let gen_col = if e.generation > 0 {
-            format!("gen={}", e.generation)
+        let header = if report.dry_run {
+            "Restart dry run:"
         } else {
-            String::new()
+            "Restart summary:"
         };
+        out += &format!("{header}\n");
+        for e in &report.entries {
+            let target = format!("{}@{}", e.name, e.host);
+            let gen_col = if e.generation > 0 {
+                format!("gen={}", e.generation)
+            } else {
+                String::new()
+            };
+            out += &format!(
+                "  {:<26} {:<24} {:<7} {}\n",
+                target, e.action, gen_col, e.detail
+            );
+        }
         out += &format!(
-            "  {:<26} {:<24} {:<7} {}\n",
-            target, e.action, gen_col, e.detail
+            "Total: {} restarted, {} scheduled, {} skipped, {} failed.\n",
+            report.restarted, report.scheduled, report.skipped, report.failed
         );
     }
-    out += &format!(
-        "Total: {} restarted, {} scheduled, {} skipped, {} failed.\n",
-        report.restarted, report.scheduled, report.skipped, report.failed
-    );
+    if !report.prior_failures.is_empty() {
+        out.push_str("Recorded restart failures/interruptions:\n");
+        for pf in &report.prior_failures {
+            let target = format!("{}@{}", pf.name, pf.host);
+            let gen_col = if pf.generation > 0 {
+                format!("gen={}", pf.generation)
+            } else {
+                String::new()
+            };
+            let label = format!("restart {}", pf.state);
+            let err = cap_str(&pf.error, 120);
+            if err.is_empty() {
+                out += &format!("  {:<26} {:<24} {}\n", target, label, gen_col);
+            } else {
+                out += &format!("  {:<26} {:<24} {:<7} {}\n", target, label, gen_col, err);
+            }
+        }
+    }
     ctx.write_out(&out)
 }

@@ -765,6 +765,30 @@ pub fn agy_footer_model(screen: &str) -> Option<String> {
     Some(right.to_string())
 }
 
+/// Returns the count of running background tasks advertised in agy's footer
+/// (e.g. `"· 1 task(s) · /tasks"`), or `None` if no running-task count is shown
+/// or the screen does not end with agy's ruled footer.
+pub fn agy_footer_running_tasks(screen: &str) -> Option<usize> {
+    let mut lines: Vec<&str> = screen.trim_end_matches('\n').split('\n').collect();
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    if lines.len() < 2 || !is_rule(&strip_ansi(lines[lines.len() - 2])) {
+        return None;
+    }
+    let footer = strip_ansi(lines[lines.len() - 1]);
+    for seg in footer.split(" · ") {
+        let trimmed = seg.trim();
+        if let Some(num) = trimmed.strip_suffix(" task(s)")
+            && let Ok(n) = num.trim().parse::<usize>()
+            && n > 0
+        {
+            return Some(n);
+        }
+    }
+    None
+}
+
 /// How far a footer's text must start from the left for its left part to
 /// count as blank: agy right-aligns the model name there.
 const AGY_FOOTER_BLANK_COLS: usize = 16;

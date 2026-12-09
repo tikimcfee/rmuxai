@@ -595,6 +595,56 @@ fn flags_at_every_threshold_and_session_name_todo() {
                 vec![r#"name mismatch: session is "wrong-name""#]
             );
 
+            let restart_failed = FleetAgent {
+                name: "rf1".into(),
+                status: "idle".into(),
+                restart_state: "failed".into(),
+                restart_gen: 5,
+                restart_error: "exit timed out\nline two".into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                fleet::agent_flags(&restart_failed, now),
+                vec!["restart failed (gen 5): exit timed out line two"]
+            );
+
+            let restart_interrupted = FleetAgent {
+                name: "ri1".into(),
+                status: "processing".into(),
+                restart_state: "interrupted".into(),
+                restart_gen: 6,
+                restart_error: "interrupted by bus shutdown".into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                fleet::agent_flags(&restart_interrupted, now),
+                vec!["restart interrupted (gen 6): interrupted by bus shutdown"]
+            );
+
+            let restart_ok = FleetAgent {
+                name: "ro1".into(),
+                status: "idle".into(),
+                restart_state: "restarted".into(),
+                restart_gen: 7,
+                ..Default::default()
+            };
+            assert!(
+                fleet::agent_flags(&restart_ok, now).is_empty(),
+                "successful restart must not raise a fleet flag"
+            );
+
+            let restart_waiting = FleetAgent {
+                name: "rw1".into(),
+                status: "idle".into(),
+                restart_state: "waiting_jobs".into(),
+                restart_gen: 8,
+                ..Default::default()
+            };
+            assert!(
+                fleet::agent_flags(&restart_waiting, now).is_empty(),
+                "in-flight waiting_jobs must not raise a failure flag"
+            );
+
             // 2. End-to-end check through `fleet::local` from store state + live mux session.
             let waiter_session = th.cfg.session_name("waiter");
             let waiter_cwd = th.dir.path().to_string_lossy().into_owned();
