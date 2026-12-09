@@ -49,10 +49,10 @@ pub use fleet::{
     DecisionNoteRow, DecisionOptionRow, DecisionRow, ExtraUsage, FleetAgent, FleetFinding,
     FleetFriction, FleetHandoff, FleetHost, FleetJob, FleetLongSession, FleetReport, FleetRequest,
     FleetView, Footprint, FrictionRow, HistoryRow, HostView, Limit, LlmUsage, ManageRequest,
-    ManageView, MoneyUsage, QuotaBar, QuotaBars, SNAPSHOT_PATH, SessionRow, SessionState, Slice,
-    TaskArtifactRow, TaskDepRow, TaskDetail, TaskInstallRow, TaskNoteRow, TaskRefRow,
-    TaskRegisteredCheckRow, TaskRow, Tokens, Usage, canonical_slices, host_slices,
-    is_all_host_slices, is_all_slices, parse_slices,
+    ManageView, ManageViewRequest, MoneyUsage, OP_VIEW, QuotaBar, QuotaBars, SNAPSHOT_PATH,
+    SessionRow, SessionState, Slice, TaskArtifactRow, TaskDepRow, TaskDetail, TaskInstallRow,
+    TaskNoteRow, TaskRefRow, TaskRegisteredCheckRow, TaskRow, Tokens, Usage, canonical_slices,
+    host_slices, is_all_host_slices, is_all_slices, parse_slices,
 };
 pub use rpc::RPCResponse;
 pub use tasks::{
@@ -1011,5 +1011,53 @@ mod tests {
             ..Default::default()
         };
         assert!(oversized.decode_content().is_err());
+    }
+
+    #[test]
+    fn manage_view_request_defaults_flat_json_and_null_tolerance() {
+        assert_eq!(OP_VIEW, "view");
+        let def = ManageViewRequest::default();
+        assert_eq!(def.manage.history, 200);
+        assert_eq!(def.manage.stale_days, DEFAULT_STALE_DAYS);
+        assert!(def.hosts.is_empty());
+        assert!(!def.local);
+
+        let req = ManageViewRequest {
+            manage: ManageRequest {
+                sessions: 50,
+                history: 10,
+                untracked: true,
+                stale_days: 7,
+                usage_budget_ms: 1500,
+                only: vec![Slice::Agents, Slice::Tasks],
+                fresh: true,
+                departed: true,
+                departed_limit: 25,
+            },
+            hosts: vec!["laptop-2".into(), "workstation".into()],
+            local: false,
+        };
+        let v = serde_json::to_value(&req).unwrap();
+        let obj = v.as_object().unwrap();
+        assert!(
+            !obj.contains_key("manage"),
+            "ManageRequest must be flattened at top level: {v}"
+        );
+        assert_eq!(obj.get("fresh").and_then(|x| x.as_bool()), Some(true));
+        assert_eq!(obj.get("departed").and_then(|x| x.as_bool()), Some(true));
+        assert_eq!(
+            obj.get("hosts"),
+            Some(&serde_json::json!(["laptop-2", "workstation"]))
+        );
+        assert!(!obj.contains_key("local"), "local=false omitted: {v}");
+        let back: ManageViewRequest = serde_json::from_value(v).unwrap();
+        assert_eq!(back, req);
+
+        // Null hosts and minimal JSON decode cleanly.
+        let null_hosts: ManageViewRequest =
+            serde_json::from_str(r#"{"hosts":null,"only":["tasks"],"local":true}"#).unwrap();
+        assert!(null_hosts.hosts.is_empty());
+        assert_eq!(null_hosts.manage.only, vec![Slice::Tasks]);
+        assert!(null_hosts.local);
     }
 }

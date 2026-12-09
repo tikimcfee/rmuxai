@@ -1037,6 +1037,34 @@ impl Default for ManageRequest {
     }
 }
 
+/// Local-only `control.sock` RPC op name that assembles and returns a full
+/// [`ManageView`] (local host + peers + merged fleet tasks/decisions +
+/// `stage_display`). Never included in `ALL_OPS` or exposed to remote peers.
+pub const OP_VIEW: &str = "view";
+
+/// Request payload for the local-only `control.sock` [`OP_VIEW`] (`"view"`) op.
+///
+/// Flattens [`ManageRequest`] fields at the top level alongside `hosts` and
+/// `local` so callers send one flat JSON object matching `agent manage view`
+/// options (`--hosts`, `--local`, `--only`, `--fresh`, `--departed`, etc.).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManageViewRequest {
+    #[serde(flatten)]
+    pub manage: ManageRequest,
+    /// Named hosts to query (equivalent to CLI `--hosts`; empty queries this
+    /// host and every trusted peer unless `local` is true).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub hosts: Vec<String>,
+    /// Query only this host without asking peers (equivalent to CLI `--local`).
+    /// Cannot be combined with non-empty `hosts`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub local: bool,
+}
+
 /// The fleet as `agent manage view --json` sees it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ManageView {

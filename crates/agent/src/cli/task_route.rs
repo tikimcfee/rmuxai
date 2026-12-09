@@ -6,10 +6,10 @@ use std::time::Duration;
 use agent_base::gostd::strconv::quote;
 use agent_base::util::sanitize_terminal;
 use agent_bus::{
-    AnswerProof, Context, Decision, DecisionListRequest, OP_TASKS, RpcClient, TASK_SCHEMA_VERSION,
-    TaskAction, TaskArtifact, TaskArtifactKind, TaskArtifactsRequest, TaskItem, TaskListRequest,
-    TaskReadyRequest, TaskReply, TaskRequest, Time as BusTime, is_no_bus, is_unanswered,
-    validate_host,
+    AnswerProof, Conn, Context, Decision, DecisionListRequest, OP_TASKS, RpcClient,
+    TASK_SCHEMA_VERSION, TaskAction, TaskArtifact, TaskArtifactKind, TaskArtifactsRequest,
+    TaskItem, TaskListRequest, TaskReadyRequest, TaskReply, TaskRequest, Time as BusTime,
+    is_no_bus, is_unanswered, validate_host,
 };
 use agent_service::TaskCaller;
 use agent_store::HANDOVER_SENDER;
@@ -100,20 +100,41 @@ pub(crate) fn local_holds_task_store(ctx: &Ctx) -> bool {
     }
 }
 
+/// Live in-process bus handles supplied by `control.sock` handlers so
+/// task-store queries reuse the running bus's [`Conn`] (zero `bus.sock`
+/// reconnects, borrowed `nc` is never closed) and honor request cancellation.
+#[derive(Clone, Copy)]
+pub(crate) struct TaskBusContext<'a> {
+    pub nc: &'a Conn,
+    pub bus_ctx: &'a Context,
+    pub own_host: &'a str,
+    pub serves_tasks: bool,
+}
+
 /// Calls `AgentService::tasks` directly on this host when this host holds the
-/// task store role, reusing the single [`local_holds_task_store`] + [`call_local`]
-/// path (running bus first, then saved settings). Returns `Ok(None)` when this
-/// host does not hold the task store role.
-pub(crate) fn call_local_if_store(
+/// task store role, using authoritative in-process bus state when `live_bus`
+/// is `Some` (zero `bus.sock` reconnects) or falling back to
+/// [`local_holds_task_store`] (running bus first, then saved settings).
+/// Returns `Ok(None)` when this host does not hold the task store role.
+pub(crate) fn call_local_if_store_live(
     ctx: &Ctx,
     action: TaskAction,
+    live_bus: Option<TaskBusContext<'_>>,
 ) -> anyhow::Result<Option<(String, TaskReply)>> {
+    if let Some(bus) = live_bus {
+        if !bus.serves_tasks {
+            return Ok(None);
+        }
+        let host = bus.own_host.to_string();
+        let reply = call_local_with_host(ctx, host.clone(), "", None, action)?;
+        return Ok(Some((host, reply)));
+    }
     if !local_holds_task_store(ctx) {
         return Ok(None);
     }
     let host = local_verified_host(ctx);
     let caller_agent = caller_actor(ctx);
-    let reply = call_local(ctx, &caller_agent, None, action)?;
+    let reply = call_local_with_host(ctx, host.clone(), &caller_agent, None, action)?;
     Ok(Some((host, reply)))
 }
 
@@ -237,7 +258,16 @@ fn call_local(
     proof: Option<AnswerProof>,
     action: TaskAction,
 ) -> anyhow::Result<TaskReply> {
-    let local_host = local_verified_host(ctx);
+    call_local_with_host(ctx, local_verified_host(ctx), caller_agent, proof, action)
+}
+
+fn call_local_with_host(
+    ctx: &Ctx,
+    local_host: String,
+    caller_agent: &str,
+    proof: Option<AnswerProof>,
+    action: TaskAction,
+) -> anyhow::Result<TaskReply> {
     let caller = TaskCaller::local(local_host, caller_agent, proof);
     let mut req = TaskRequest::new(action).with_from(caller_agent);
     if let Some(p) = caller.proof.clone() {
@@ -540,6 +570,57 @@ pub(crate) fn call_task_list_with_stores_timeout(
     req: TaskListRequest,
     timeout: Duration,
 ) -> anyhow::Result<(Vec<String>, Vec<TaskItem>)> {
+    call_task_list_with_stores_live(ctx, store_flag, req, timeout, None)
+}
+
+/// Like [`call_task_list_with_stores_timeout`], borrowing a running bus's
+/// [`TaskBusContext`] when `live_bus` is `Some` (zero `bus.sock` reconnects,
+/// respects caller cancellation).
+pub(crate) fn call_task_list_with_stores_live(
+    ctx: &Ctx,
+    store_flag: &str,
+    req: TaskListRequest,
+    timeout: Duration,
+    live_bus: Option<TaskBusContext<'_>>,
+) -> anyhow::Result<(Vec<String>, Vec<TaskItem>)> {
+    if let Some(bus) = live_bus
+        && store_flag.trim().is_empty()
+    {
+        if bus.serves_tasks {
+            let host = bus.own_host.to_string();
+            let items =
+                match call_local_with_host(ctx, host.clone(), "", None, TaskAction::List(req))? {
+                    TaskReply::Items(items) => items,
+                    other => anyhow::bail!("unexpected task list reply: {other:?}"),
+                };
+            return Ok((vec![host], items));
+        }
+        if timeout.is_zero() {
+            return Err(anyhow::Error::new(StoreUnreachableError(
+                "task store request timed out (budget exhausted)".to_string(),
+            )));
+        }
+        let client = RpcClient::new(bus.nc.clone(), timeout);
+        let stores = discovered_stores_or_err(&client)?;
+        let wire = TaskRequest::new(TaskAction::List(req)).with_from("");
+        let mut all = Vec::new();
+        for host in &stores {
+            ensure_v2_store_for_action(ctx, &client, bus.bus_ctx, Some(host), "", &wire.action)?;
+            match client.call_tasks(bus.bus_ctx, Some(host), &wire)? {
+                TaskReply::Items(items) => all.extend(items),
+                other => anyhow::bail!("unexpected task list reply from {host}: {other:?}"),
+            }
+        }
+        if stores.len() > 1 {
+            all.sort_by(|a, b| {
+                a.priority
+                    .cmp(&b.priority)
+                    .then_with(|| a.created_at.cmp(&b.created_at))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        }
+        return Ok((stores, all));
+    }
     if !store_flag.trim().is_empty() || local_holds_task_store(ctx) {
         let host = if !store_flag.trim().is_empty() {
             canonical_host(ctx, store_flag.trim())
@@ -684,7 +765,58 @@ pub(crate) fn call_decide_list_with_stores_timeout(
     req: DecisionListRequest,
     timeout: Duration,
 ) -> anyhow::Result<(Vec<String>, Vec<Decision>)> {
+    call_decide_list_with_stores_live(ctx, store_flag, req, timeout, None)
+}
+
+/// Like [`call_decide_list_with_stores_timeout`], borrowing a running bus's
+/// [`TaskBusContext`] when `live_bus` is `Some` (zero `bus.sock` reconnects,
+/// respects caller cancellation).
+pub(crate) fn call_decide_list_with_stores_live(
+    ctx: &Ctx,
+    store_flag: &str,
+    req: DecisionListRequest,
+    timeout: Duration,
+    live_bus: Option<TaskBusContext<'_>>,
+) -> anyhow::Result<(Vec<String>, Vec<Decision>)> {
     let target_id = (!req.item_id.is_empty()).then(|| req.item_id.clone());
+    if let Some(bus) = live_bus
+        && store_flag.trim().is_empty()
+        && target_id.is_none()
+    {
+        if bus.serves_tasks {
+            let host = bus.own_host.to_string();
+            let ds = match call_local_with_host(
+                ctx,
+                host.clone(),
+                "",
+                None,
+                TaskAction::DecideList(req),
+            )? {
+                TaskReply::Decisions(ds) => ds,
+                other => anyhow::bail!("unexpected decide list reply: {other:?}"),
+            };
+            return Ok((vec![host], ds));
+        }
+        if timeout.is_zero() {
+            return Err(anyhow::Error::new(StoreUnreachableError(
+                "task store request timed out (budget exhausted)".to_string(),
+            )));
+        }
+        let client = RpcClient::new(bus.nc.clone(), timeout);
+        let stores = discovered_stores_or_err(&client)?;
+        let wire = TaskRequest::new(TaskAction::DecideList(req)).with_from("");
+        let mut all = Vec::new();
+        for host in &stores {
+            match client.call_tasks(bus.bus_ctx, Some(host), &wire)? {
+                TaskReply::Decisions(ds) => all.extend(ds),
+                other => anyhow::bail!("unexpected decide list reply from {host}: {other:?}"),
+            }
+        }
+        if stores.len() > 1 {
+            all.sort_by(|a, b| a.asked_at.cmp(&b.asked_at).then_with(|| a.id.cmp(&b.id)));
+        }
+        return Ok((stores, all));
+    }
     if !store_flag.trim().is_empty() || target_id.is_some() || local_holds_task_store(ctx) {
         let host = if !store_flag.trim().is_empty() {
             canonical_host(ctx, store_flag.trim())

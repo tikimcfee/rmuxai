@@ -1003,6 +1003,8 @@ pub fn serve_bus(
         funnel_fanout: version_funnel.fanout(),
         store: Arc::clone(ctx.store()?),
         service: Some(Arc::clone(ctx.service()?)),
+        ctx_share: Some(ctx.share()?),
+        serves_tasks: serve_tasks,
         max_event_out_bytes: super::bus_control::DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES,
         #[cfg(test)]
         sock_sndbuf: None,

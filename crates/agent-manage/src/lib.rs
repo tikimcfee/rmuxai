@@ -15,9 +15,9 @@ pub use agent_base::util::{
 pub use agent_wire::{
     AgentRow, Backup, DEFAULT_STALE_DAYS, DEPARTED_LIMIT, DataReport, DecisionDetail,
     DecisionNoteRow, DecisionOptionRow, DecisionRow, Footprint, FrictionRow, HistoryRow, HostView,
-    LlmUsage, MESSAGE_LINES_KEPT, ManageRequest as Request, ManageView as View, MessageLine,
-    SessionRow, SessionState, Slice, TaskArtifactRow, TaskDepRow, TaskDetail, TaskInstallRow,
-    TaskNoteRow, TaskRefRow, TaskRegisteredCheckRow, TaskRow, Time, Tokens, Usage,
+    LlmUsage, MESSAGE_LINES_KEPT, ManageRequest as Request, ManageView as View, ManageViewRequest,
+    MessageLine, OP_VIEW, SessionRow, SessionState, Slice, TaskArtifactRow, TaskDepRow, TaskDetail,
+    TaskInstallRow, TaskNoteRow, TaskRefRow, TaskRegisteredCheckRow, TaskRow, Time, Tokens, Usage,
     canonical_slices, host_slices, is_all_host_slices, is_all_slices, parse_slices,
 };
 

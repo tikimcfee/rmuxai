@@ -1232,6 +1232,8 @@ fn test_store_backstop_catches_sigkilled_writer_invalidates_manage_and_notifies_
             funnel_fanout: funnel.fanout(),
             store: Arc::clone(env.ctx.store().unwrap()),
             service: None,
+            ctx_share: None,
+            serves_tasks: false,
             max_event_out_bytes: DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES,
             sock_sndbuf: None,
         },

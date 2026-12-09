@@ -9,13 +9,14 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use agent_base::gostd::filepath;
-use agent_bus::{Context, Decision, DecisionListRequest, RpcClient, TaskItem, TaskListRequest};
+use agent_bus::{Conn, Context, Decision, DecisionListRequest, RpcClient, TaskItem, TaskListRequest};
 use agent_discovery::{self as discovery, Query, Session, sessions::Liveness};
 use agent_fleet::snapshot::{HostReadOptions, build_host_snapshot};
 use agent_manage::{
     Backup, DEPARTED_LIMIT, DataReport, DecisionOptionRow, DecisionRow, Facts, Footprint, HostView,
-    Request, SessionRow, SessionState, Slice, TaskRow, Tokens, View, classify, host_slices,
-    human_bytes, human_tokens, is_all_host_slices, is_stale, llm_usage, parse_slices,
+    ManageViewRequest, Request, SessionRow, SessionState, Slice, TaskRow, Tokens, View,
+    canonical_slices, classify, host_slices, human_bytes, human_tokens, is_all_host_slices,
+    is_stale, llm_usage, parse_slices,
 };
 use agent_store::{Time, Untracked, UsageRow};
 use agent_transcript::UsageScan;
@@ -24,7 +25,7 @@ use chrono::{DateTime, Local, Utc};
 
 use super::command::{ArgRule, Def, Doc};
 use super::output::plural;
-use super::remote::{call_remote, canonical_host, is_remote_host, trusted_hosts};
+use super::remote::{call_remote, canonical_host, trusted_hosts};
 use super::root::Ctx;
 use super::sessions::{parse_since, workgroup_agents};
 use super::task_route;
@@ -212,6 +213,19 @@ const PEER_HISTORY: i64 = 100;
 /// How long `manage view` waits when asking the task store for fleet tasks/decisions.
 const MANAGE_TASKS_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Live in-process bus handles supplied when [`assemble_view`] runs inside
+/// `agent bus run`'s `control.sock` server. Borrowed `nc` is NEVER closed.
+#[derive(Clone, Copy)]
+pub(crate) struct LiveViewBus<'a> {
+    pub nc: &'a Conn,
+    pub bus_ctx: &'a Context,
+    pub own_host: &'a str,
+    pub serves_tasks: bool,
+    /// Pre-read `(bus_instance, host_ver)` captured before reading SQLite so the
+    /// local `HostView` stamp is never newer than its snapshot contents.
+    pub version_stamp: Option<(&'a str, u64)>,
+}
+
 pub fn run_view(ctx: &Ctx, args: &ViewArgs) -> anyhow::Result<()> {
     let has_hosts = ctx.changed("hosts") || !args.hosts.is_empty();
     if args.local && !args.host.is_empty() {
@@ -225,10 +239,10 @@ pub fn run_view(ctx: &Ctx, args: &ViewArgs) -> anyhow::Result<()> {
     if !args.host.is_empty() && has_hosts {
         anyhow::bail!("use --host or --hosts, not both");
     }
-    let host_list = if has_hosts {
-        Some(parse_host_list(ctx, &args.hosts)?)
+    let hosts = if has_hosts {
+        parse_host_list(ctx, &args.hosts)?
     } else {
-        None
+        Vec::new()
     };
     let budget = if args.usage_budget.is_empty() {
         0
@@ -243,7 +257,80 @@ pub fn run_view(ctx: &Ctx, args: &ViewArgs) -> anyhow::Result<()> {
     } else {
         parse_slices(&args.only).map_err(|e| anyhow::anyhow!("--only {}: {e}", args.only))?
     };
-    if !args.host.is_empty() && !only.is_empty() && only.iter().any(|s| s.is_fleet()) {
+    let view_req = ManageViewRequest {
+        manage: Request {
+            sessions: args.sessions.max(0),
+            history: args.history.max(0),
+            untracked: args.untracked,
+            stale_days: args.stale_days.max(0),
+            usage_budget_ms: budget,
+            only,
+            fresh: args.fresh,
+            departed: args.departed,
+            departed_limit: if args.departed {
+                DEPARTED_LIMIT as i64
+            } else {
+                0
+            },
+        },
+        hosts,
+        local: args.local,
+    };
+    let single_host = (!args.host.is_empty()).then_some(args.host.as_str());
+    let view = assemble_view(ctx, &view_req, single_host, None)?;
+    if args.json {
+        return ctx.print_json(&view);
+    }
+    ctx.write_out(&render(&view))
+}
+
+/// Assembles a complete [`View`] (`ManageView`) for both `agent manage view`
+/// and the local-only `control.sock` `view` op.
+///
+/// `single_host` is only set by CLI `--host <h>` (which rejects fleet slices
+/// and propagates remote reachability errors directly instead of returning an
+/// unreachable `HostView` row).
+pub(crate) fn assemble_view(
+    ctx: &Ctx,
+    view_req: &ManageViewRequest,
+    single_host: Option<&str>,
+    live_bus: Option<LiveViewBus<'_>>,
+) -> anyhow::Result<View> {
+    let single = single_host.map(str::trim).filter(|s| !s.is_empty());
+    if view_req.local && single.is_some() {
+        anyhow::bail!("--local and --host don't go together: --local is this host, --host names one");
+    }
+    if view_req.local && !view_req.hosts.is_empty() {
+        anyhow::bail!(
+            "local and hosts don't go together: local queries only this host, hosts names hosts"
+        );
+    }
+    if single.is_some() && !view_req.hosts.is_empty() {
+        anyhow::bail!("use --host or --hosts, not both");
+    }
+
+    let own_host = live_bus.map(|lb| lb.own_host).unwrap_or(&ctx.cfg().host);
+    let bus_dir = ctx.cfg().bus_dir();
+    let canon = |h: &str| agent_bus::canonical_host(&bus_dir, own_host, h);
+    let is_remote = |h: &str| !h.is_empty() && !canon(h).eq_ignore_ascii_case(own_host);
+
+    let host_list = if !view_req.hosts.is_empty() {
+        let mut out = Vec::with_capacity(view_req.hosts.len());
+        for raw in &view_req.hosts {
+            let h = raw.trim();
+            agent_bus::validate_host(h).map_err(|e| anyhow::anyhow!("hosts: {e:#}"))?;
+            let h = canon(h);
+            if !out.contains(&h) {
+                out.push(h);
+            }
+        }
+        Some(out)
+    } else {
+        None
+    };
+
+    let only = canonical_slices(view_req.manage.only.iter().copied());
+    if single.is_some() && !only.is_empty() && only.iter().any(|s| s.is_fleet()) {
         anyhow::bail!("fleet slices (tasks, decisions) don't take --host");
     }
     let host_only = if only.is_empty() {
@@ -263,39 +350,45 @@ pub fn run_view(ctx: &Ctx, args: &ViewArgs) -> anyhow::Result<()> {
         host_only.clone()
     };
     let req = Request {
-        sessions: args.sessions.max(0),
-        history: args.history.max(0),
-        untracked: args.untracked,
-        stale_days: args.stale_days.max(0),
-        usage_budget_ms: budget,
+        sessions: view_req.manage.sessions.max(0),
+        history: view_req.manage.history.max(0),
+        untracked: view_req.manage.untracked,
+        stale_days: view_req.manage.stale_days.max(0),
+        usage_budget_ms: view_req.manage.usage_budget_ms.max(0),
         only: manage_only.clone(),
-        fresh: args.fresh,
-        departed: args.departed,
-        departed_limit: if args.departed {
-            DEPARTED_LIMIT as i64
+        fresh: view_req.manage.fresh,
+        departed: view_req.manage.departed,
+        departed_limit: if view_req.manage.departed {
+            if view_req.manage.departed_limit > 0 {
+                view_req.manage.departed_limit.min(DEPARTED_LIMIT as i64)
+            } else {
+                DEPARTED_LIMIT as i64
+            }
         } else {
             0
         },
     };
     let peer_req = peer_request(&req);
+    let local_stamp = live_bus.and_then(|lb| lb.version_stamp.map(|(i, v)| (i.to_string(), v)));
+
     let mut hosts = Vec::new();
     if wants_hosts {
         if let Some(named) = &host_list {
             let mut remote = Vec::new();
             let mut wants_local = false;
             for h in named {
-                if is_remote_host(ctx, h) {
+                if is_remote(h) {
                     remote.push(h.clone());
                 } else {
                     wants_local = true;
                 }
             }
             let local_hv = if wants_local {
-                Some(local_host(ctx, &req)?)
+                Some(local_host_with_version(ctx, &req, local_stamp.clone())?)
             } else {
                 None
             };
-            let mut remote_hvs = query_peers(ctx, &remote, &peer_req);
+            let mut remote_hvs = query_peers(ctx, &remote, &peer_req, live_bus);
             if !manage_only.is_empty() {
                 for hv in &mut remote_hvs {
                     if hv.reachable {
@@ -306,7 +399,7 @@ pub fn run_view(ctx: &Ctx, args: &ViewArgs) -> anyhow::Result<()> {
             let mut remote_iter = remote_hvs.into_iter();
             let mut local_slot = local_hv;
             for h in named {
-                if is_remote_host(ctx, h) {
+                if is_remote(h) {
                     if let Some(hv) = remote_iter.next() {
                         hosts.push(hv);
                     }
@@ -314,24 +407,29 @@ pub fn run_view(ctx: &Ctx, args: &ViewArgs) -> anyhow::Result<()> {
                     hosts.push(hv);
                 }
             }
-        } else if !args.host.is_empty() {
-            agent_bus::validate_host(&args.host)?;
-            let host = canonical_host(ctx, &args.host);
-            if is_remote_host(ctx, &host) {
-                let mut hv = call_remote(ctx, &host, |c| {
-                    c.manage(&Context::background(), &host, &peer_req)
-                })?;
+        } else if let Some(single_raw) = single {
+            agent_bus::validate_host(single_raw)?;
+            let host = canon(single_raw);
+            if is_remote(&host) {
+                let mut hv = if let Some(lb) = live_bus {
+                    let rpc = RpcClient::new(lb.nc.clone(), Duration::ZERO);
+                    rpc.manage(lb.bus_ctx, &host, &peer_req)?
+                } else {
+                    call_remote(ctx, &host, |c| {
+                        c.manage(&Context::background(), &host, &peer_req)
+                    })?
+                };
                 if !manage_only.is_empty() && hv.reachable {
                     hv.retain_slices(&manage_only);
                 }
                 hosts.push(hv);
             } else {
-                hosts.push(local_host(ctx, &req)?);
+                hosts.push(local_host_with_version(ctx, &req, local_stamp.clone())?);
             }
         } else {
-            hosts.push(local_host(ctx, &req)?);
-            if !args.local {
-                let mut peers = peer_hosts(ctx, &peer_req);
+            hosts.push(local_host_with_version(ctx, &req, local_stamp)?);
+            if !view_req.local {
+                let mut peers = peer_hosts(ctx, &peer_req, live_bus);
                 if !manage_only.is_empty() {
                     for hv in &mut peers {
                         if hv.reachable {
@@ -346,11 +444,17 @@ pub fn run_view(ctx: &Ctx, args: &ViewArgs) -> anyhow::Result<()> {
 
     // Fleet slices (`tasks`, `decisions`) are skipped on `--host <peer>` and on `--local`
     // unless explicitly requested in `--only`, so `--local` host views never dial the bus.
-    let fetch_fleet = args.host.is_empty()
+    let fetch_fleet = single.is_none()
         && (wants_tasks || wants_decisions)
-        && (!args.local || !only.is_empty());
+        && (!view_req.local || !only.is_empty());
     let (tasks_host, tasks_error, decisions_error, tasks, decisions) = if fetch_fleet {
-        fetch_fleet_tasks_and_decisions(ctx, args.local, wants_tasks, wants_decisions)
+        fetch_fleet_tasks_and_decisions(
+            ctx,
+            view_req.local,
+            wants_tasks,
+            wants_decisions,
+            live_bus,
+        )
     } else {
         (
             String::new(),
@@ -366,9 +470,9 @@ pub fn run_view(ctx: &Ctx, args: &ViewArgs) -> anyhow::Result<()> {
         None
     };
 
-    let view = View {
+    Ok(View {
         at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        host: ctx.cfg().host.clone(),
+        host: own_host.to_string(),
         hosts,
         tasks_host,
         tasks_error,
@@ -376,11 +480,7 @@ pub fn run_view(ctx: &Ctx, args: &ViewArgs) -> anyhow::Result<()> {
         stage_display,
         tasks,
         decisions,
-    };
-    if args.json {
-        return ctx.print_json(&view);
-    }
-    ctx.write_out(&render(&view))
+    })
 }
 
 fn probe_local_stage_display(ctx: &Ctx) -> Option<bool> {
@@ -403,26 +503,34 @@ fn fetch_fleet_tasks_and_decisions(
     local_only: bool,
     wants_tasks: bool,
     wants_decisions: bool,
+    live_bus: Option<LiveViewBus<'_>>,
 ) -> (String, String, String, Vec<TaskRow>, Vec<DecisionRow>) {
+    let task_bus = live_bus.map(|lb| task_route::TaskBusContext {
+        nc: lb.nc,
+        bus_ctx: lb.bus_ctx,
+        own_host: lb.own_host,
+        serves_tasks: lb.serves_tasks,
+    });
     if local_only {
         let mut store_host = String::new();
         let mut tasks_error = String::new();
         let mut decisions_error = String::new();
         let mut tasks = Vec::new();
         let mut decisions = Vec::new();
+        let host_name = live_bus
+            .map(|lb| lb.own_host)
+            .unwrap_or(ctx.cfg().host.as_str());
         let no_local = || {
-            format!(
-                "host {} does not hold the task store (--local asks no peer)",
-                ctx.cfg().host
-            )
+            format!("host {host_name} does not hold the task store (--local asks no peer)")
         };
         if wants_tasks {
-            match task_route::call_local_if_store(
+            match task_route::call_local_if_store_live(
                 ctx,
                 agent_bus::TaskAction::List(TaskListRequest {
                     all: true,
                     ..Default::default()
                 }),
+                task_bus,
             ) {
                 Ok(Some((h, agent_bus::TaskReply::Items(items)))) => {
                     store_host = h;
@@ -436,12 +544,13 @@ fn fetch_fleet_tasks_and_decisions(
             }
         }
         if wants_decisions {
-            match task_route::call_local_if_store(
+            match task_route::call_local_if_store_live(
                 ctx,
                 agent_bus::TaskAction::DecideList(DecisionListRequest {
                     all: true,
                     ..Default::default()
                 }),
+                task_bus,
             ) {
                 Ok(Some((h, agent_bus::TaskReply::Decisions(ds)))) => {
                     store_host = h;
@@ -464,7 +573,7 @@ fn fetch_fleet_tasks_and_decisions(
     let mut unreachable = false;
 
     if wants_tasks {
-        match task_route::call_task_list_with_stores_timeout(
+        match task_route::call_task_list_with_stores_live(
             ctx,
             "",
             TaskListRequest {
@@ -472,6 +581,7 @@ fn fetch_fleet_tasks_and_decisions(
                 ..Default::default()
             },
             MANAGE_TASKS_TIMEOUT,
+            task_bus,
         ) {
             Ok((hs, items)) => {
                 stores.extend(hs);
@@ -488,7 +598,7 @@ fn fetch_fleet_tasks_and_decisions(
         if unreachable {
             decisions_error = tasks_error.clone();
         } else {
-            match task_route::call_decide_list_with_stores_timeout(
+            match task_route::call_decide_list_with_stores_live(
                 ctx,
                 "",
                 DecisionListRequest {
@@ -496,6 +606,7 @@ fn fetch_fleet_tasks_and_decisions(
                     ..Default::default()
                 },
                 MANAGE_TASKS_TIMEOUT,
+                task_bus,
             ) {
                 Ok((hs, ds)) => {
                     stores.extend(hs);
@@ -646,14 +757,22 @@ pub(crate) fn parse_host_list(ctx: &Ctx, raw: &str) -> anyhow::Result<Vec<String
 
 /// Every trusted peer's view, asked at once. One that doesn't answer is
 /// unreachable, with why; with no bus running here, so is every peer.
-fn peer_hosts(ctx: &Ctx, req: &Request) -> Vec<HostView> {
+fn peer_hosts(ctx: &Ctx, req: &Request, live_bus: Option<LiveViewBus<'_>>) -> Vec<HostView> {
     let peers = trusted_hosts(ctx);
-    query_peers(ctx, &peers, req)
+    query_peers(ctx, &peers, req, live_bus)
 }
 
 /// Queries each named remote host concurrently via `OP_MANAGE`. Unanswered
 /// hosts (or every host when no bus runs here) become unreachable rows.
-fn query_peers(ctx: &Ctx, peers: &[String], req: &Request) -> Vec<HostView> {
+///
+/// When `live_bus` is `Some`, borrows its live [`Conn`] (never closing it) and
+/// honors its cancellation [`Context`].
+fn query_peers(
+    ctx: &Ctx,
+    peers: &[String],
+    req: &Request,
+    live_bus: Option<LiveViewBus<'_>>,
+) -> Vec<HostView> {
     if peers.is_empty() {
         return Vec::new();
     }
@@ -663,24 +782,40 @@ fn query_peers(ctx: &Ctx, peers: &[String], req: &Request) -> Vec<HostView> {
         error: why,
         ..HostView::default()
     };
-    let nc = match ctx.bus_connect() {
-        Ok(nc) => nc,
-        Err(e) => {
-            let why = if agent_bus::is_no_bus(&e) {
-                "no agent bus runs here (agent bus start)".to_string()
-            } else {
-                format!("connecting to the agent bus: {e:#}")
-            };
-            return peers.iter().map(|p| unreachable(p, why.clone())).collect();
+    let owned_nc: Option<Conn>;
+    let bg_ctx: Option<Context>;
+    let nc_ref: &Conn;
+    if let Some(lb) = live_bus {
+        owned_nc = None;
+        bg_ctx = None;
+        nc_ref = lb.nc;
+    } else {
+        match ctx.bus_connect() {
+            Ok(nc) => {
+                owned_nc = Some(nc);
+                bg_ctx = Some(Context::background());
+                nc_ref = owned_nc.as_ref().unwrap();
+            }
+            Err(e) => {
+                let why = if agent_bus::is_no_bus(&e) {
+                    "no agent bus runs here (agent bus start)".to_string()
+                } else {
+                    format!("connecting to the agent bus: {e:#}")
+                };
+                return peers.iter().map(|p| unreachable(p, why.clone())).collect();
+            }
         }
-    };
-    let rpc = RpcClient::new(nc.clone(), Duration::ZERO);
+    }
+    let bctx = live_bus
+        .map(|lb| lb.bus_ctx)
+        .unwrap_or_else(|| bg_ctx.as_ref().unwrap());
+    let rpc = RpcClient::new(nc_ref.clone(), Duration::ZERO);
     let out = std::thread::scope(|s| {
         let handles: Vec<_> = peers
             .iter()
             .map(|p| {
                 let rpc = &rpc;
-                s.spawn(move || rpc.manage(&Context::background(), p, req))
+                s.spawn(move || rpc.manage(bctx, p, req))
             })
             .collect();
         handles
@@ -693,11 +828,14 @@ fn query_peers(ctx: &Ctx, peers: &[String], req: &Request) -> Vec<HostView> {
             })
             .collect()
     });
-    nc.close();
+    if let Some(nc) = owned_nc {
+        nc.close();
+    }
     out
 }
 
 /// This host's part of the view. The bus's manage op answers with the same.
+#[cfg(test)]
 pub(crate) fn local_host(ctx: &Ctx, req: &Request) -> anyhow::Result<HostView> {
     local_host_with_version(ctx, req, None)
 }
