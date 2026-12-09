@@ -612,7 +612,9 @@ impl GitSource {
         // A git too old to honour GIT_NO_LAZY_FETCH may fetch: not for a
         // partial clone, nor for a repo with submodules (git status runs
         // git in each, and one may be partial). A file check, no spawn: the
-        // version is asked only then.
+        // version is asked only then. The trade-off: on a git older than
+        // 2.45.0 every repo with a .gitmodules is refused, full clones too
+        // (every host here runs 2.45.0 or newer).
         let submodules = src.root.join(".gitmodules").exists();
         if src.partial || submodules {
             honours_no_lazy_fetch(git_version(timeout)?).with_context(|| {
@@ -635,6 +637,9 @@ impl GitSource {
     /// or a repo-local, non-empty `extensions.partialClone`. Read as git
     /// reads config: the last value of each key wins across system, global
     /// and local files; a key with no value is true, an empty one false.
+    /// `--show-scope` needs git 2.26 or newer (an older git fails here,
+    /// never reads as "not partial"). A value is true as a bool word or a
+    /// non-zero decimal; git's hex and suffixed ints (`0x1`, `1k`) read false.
     fn detect_partial(&self) -> Result<bool> {
         // 1: no such keys. --null: "scope\0key\nvalue\0", or "scope\0key\0"
         // for a key with no value, whatever the remote's name holds.
@@ -1300,8 +1305,10 @@ impl GitSource {
             return Ok(last);
         }
         let limit_str = limit.to_string();
-        // No rename detection: it would read blobs, and the newest commit
-        // naming each path is the same without it.
+        // No rename detection: it would read blobs. The newest commit naming
+        // each path is the same for a path still there; for a path renamed
+        // away it is the rename (its deletion), not the path's creation,
+        // which is the truer age for staleness.
         let mut args = vec![
             "log",
             "--no-renames",

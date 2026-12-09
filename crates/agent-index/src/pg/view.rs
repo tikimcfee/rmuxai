@@ -1,5 +1,5 @@
-//! `show`, `tree` and `related` on Postgres, giving v1's view structs (so
-//! v1's text renderers and `--json` shapes serve both stores). The
+//! `show`, `tree`, `related` and `stale` on Postgres, giving v1's view
+//! structs (so v1's text renderers and `--json` shapes serve both stores). The
 //! breadcrumb, the subtree and the neighbors are recursive CTEs; resolving
 //! an argument reads `aliases`, `entities` and `projects` here, never the
 //! crawl's ledger.
@@ -15,7 +15,8 @@ use crate::crawl::normalize;
 use crate::extract::first_sentence;
 use crate::model::{self, Entity, Summary};
 use crate::view::{
-    Brief, EdgeView, LabelView, Related, Resolved, SHOW_CHILDREN, Show, Tree, TreeLine, tokens,
+    Brief, DanglingRef, EdgeView, LabelView, Related, Resolved, SHOW_CHILDREN, Show, Stale, Tree,
+    TreeLine, tokens,
 };
 
 /// An entity and the summary it shows, as one row's columns.
@@ -460,6 +461,68 @@ pub fn show(pg: &Pg, r: Resolved) -> Result<Show> {
         children_total,
         symbols,
         labels,
+        dangling,
+    })
+}
+
+/// v1's stale, from the summaries the store shows (a model's written here
+/// by a summary batch counts, which the crawl's ledger never holds): the
+/// projects, directories and files by freshness ([`model::freshness`]), the
+/// first `limit` that are stale or have none, most important first, and
+/// doc references that resolve nowhere.
+pub fn stale(pg: &Pg, project: &str, limit: usize) -> Result<Stale> {
+    // Freshness needs only the keys; whole rows are read for those listed.
+    let rows = pg.query(
+        "SELECT e.id, e.content_key, e.summary_writer, e.summary_key, e.no_content
+         FROM entities e WHERE e.kind IN ('project', 'dir', 'file') AND ($1 = '' OR e.project = $1)
+         ORDER BY e.importance DESC, e.id",
+        &[&project],
+    )?;
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut listed: Vec<String> = Vec::new();
+    for r in &rows {
+        let writer: String = r.get(2);
+        let s = (!writer.is_empty()).then(|| Summary {
+            writer,
+            content_key: r.get(3),
+            ..Default::default()
+        });
+        let key: String = r.get(1);
+        let f = model::freshness(&key, s.as_ref());
+        *counts.entry(f.to_string()).or_insert(0) += 1;
+        let no_content: String = r.get(4);
+        if (f == "stale" || f == "none") && listed.len() < limit && no_content.is_empty() {
+            listed.push(r.get(0));
+        }
+    }
+    let mut briefs: HashMap<String, Brief> = pg
+        .query(
+            &format!("SELECT {COLS} FROM entities e WHERE e.id = ANY($1)"),
+            &[&listed],
+        )?
+        .iter()
+        .map(|r| {
+            let b = brief_of(r);
+            (b.id.clone(), b)
+        })
+        .collect();
+    let entities = listed.iter().filter_map(|id| briefs.remove(id)).collect();
+    let dangling = pg
+        .query(
+            "SELECT d.doc, d.ref, d.line FROM dangling d JOIN entities e ON e.id = d.doc
+             WHERE ($1 = '' OR e.project = $1) ORDER BY e.importance DESC, d.doc, d.line LIMIT $2",
+            &[&project, &(limit as i64)],
+        )?
+        .iter()
+        .map(|r| DanglingRef {
+            doc: r.get(0),
+            reference: r.get(1),
+            line: r.get(2),
+        })
+        .collect();
+    Ok(Stale {
+        counts,
+        entities,
         dangling,
     })
 }

@@ -106,6 +106,9 @@ fn questions_and_episodes() {
     let o = Options {
         dev_root: dev.clone(),
         resamples: 200,
+        // The fixture's sessions ran in its own temp dir, which may be under
+        // /tmp: skipping /tmp (the default) would drop every episode.
+        skip_cwd: Vec::new(),
         ..Default::default()
     };
     let pg = Pg::connect(&url, &schema).unwrap();

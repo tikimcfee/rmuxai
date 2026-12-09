@@ -354,6 +354,50 @@ fn search_show_tree_related() {
         serde_json::to_value(&v1r).unwrap()
     );
     assert!(rel.groups.contains_key("depends on"), "{rel:#?}");
+
+    // stale: v1's answer from the same rows...
+    let st = super::view::stale(pg, "", 50).unwrap();
+    let v1s = crate::view::stale(&ix.conn, "", 50).unwrap();
+    assert_eq!(
+        serde_json::to_value(&st).unwrap(),
+        serde_json::to_value(&v1s).unwrap()
+    );
+    // ...and the summaries a batch writes to the store alone (friction #70):
+    // one written against the file as it is reads fresh, one against an
+    // older key stale, and that one is listed.
+    pg.execute(
+        "UPDATE entities SET summary = 'The alpha library.', summary_writer = 'model:test',
+                summary_key = content_key WHERE id = 'alpha:src/lib.rs'",
+        &[],
+    )
+    .unwrap();
+    pg.execute(
+        "UPDATE entities SET summary = 'Delivery.', summary_writer = 'model:test',
+                summary_key = 'an older key' WHERE id = 'alpha:src/deliver.rs'",
+        &[],
+    )
+    .unwrap();
+    let st = super::view::stale(pg, "alpha", 50).unwrap();
+    let v1a = crate::view::stale(&ix.conn, "alpha", 50).unwrap();
+    assert_eq!(st.counts.get("fresh"), Some(&1), "{:?}", st.counts);
+    assert_eq!(
+        st.counts.get("stale").copied().unwrap_or(0),
+        v1a.counts.get("stale").copied().unwrap_or(0) + 1,
+        "{:?}",
+        st.counts
+    );
+    assert!(
+        st.entities
+            .iter()
+            .any(|b| b.id == "alpha:src/deliver.rs" && b.freshness == "stale"),
+        "{:#?}",
+        st.entities
+    );
+    assert!(
+        !st.entities.iter().any(|b| b.id == "alpha:src/lib.rs"),
+        "{:#?}",
+        st.entities
+    );
 }
 
 /// A search's results without its timings, to compare two runs.

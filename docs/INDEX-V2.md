@@ -1303,6 +1303,8 @@ after the first eval run.
   configuration file; the `AGENT_INDEX_TUNE` variable of 19fed9b is gone).
 - **show, tree, related** read Postgres: the breadcrumb, the subtree and
   the neighbors are recursive CTEs; their output matches v1's (tested).
+  **stale** reads Postgres too, so it counts the summaries a model batch
+  wrote to the store, which the crawl's ledger never holds.
 - `--lexical fts|bm25|both` picks native full text, `pg_search`'s BM25
   lists (written by the pg_search lane), or both; `AGENT_INDEX_EXPLAIN=1`
   prints the fused statement's plan.

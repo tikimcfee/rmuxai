@@ -3844,6 +3844,20 @@ pub struct StaleArgs {
     pub project: String,
     #[arg(long = "limit", value_name = "int", default_value = "50", value_parser = flags::parse_int, help = "At most this many of each list")]
     pub limit: i64,
+    #[arg(
+        long = "store",
+        value_name = "string",
+        default_value = "",
+        help = "sqlite or pg (default: AGENT_INDEX_STORE, else [store].kind in the index configuration, else sqlite)"
+    )]
+    pub store: String,
+    #[arg(
+        long = "config",
+        value_name = "string",
+        default_value = "",
+        help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)"
+    )]
+    pub config: String,
     #[arg(long = "json", help = "Print the counts and lists as JSON")]
     pub json: bool,
     #[arg(hide = true)]
@@ -3855,9 +3869,15 @@ fn stale_def() -> Def {
 }
 
 fn run_stale(ctx: &Ctx, a: &StaleArgs) -> anyhow::Result<()> {
-    let ix = open(ctx)?;
-    require_projects(&ix)?;
-    let s = view::stale(&ix.conn, &a.project, int_flag(a.limit, "limit")?)?;
+    let limit = int_flag(a.limit, "limit")?;
+    // The pg store holds the summaries a batch wrote there; the ledger doesn't.
+    let s = if let Some(pg) = pg_read(&a.store, &a.config)? {
+        agent_index::pg::view::stale(&pg, &a.project, limit)?
+    } else {
+        let ix = open(ctx)?;
+        require_projects(&ix)?;
+        view::stale(&ix.conn, &a.project, limit)?
+    };
     if a.json {
         return ctx.print_json(&s);
     }

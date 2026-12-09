@@ -109,7 +109,9 @@ pub fn tested_name(name: &str) -> Option<String> {
 /// Commits touching over 50 of the files the index holds (mass renames,
 /// formatting) are left out: they say nothing about which files belong
 /// together. Counted over held files because history is read without
-/// rename detection: a rename lists its old path too, which is gone.
+/// rename detection: a rename lists its old path too, which is gone, so a
+/// 26-file rename would read as 52. The cost: an old mass commit over
+/// files since deleted, plus a few that remain, now counts for those few.
 pub fn cochange(conn: &Connection, p: &Project, commits: Vec<Vec<String>>) -> Result<()> {
     delete_project_edges(conn, &p.name, "co-changes")?;
     let ids: HashSet<String> = {
