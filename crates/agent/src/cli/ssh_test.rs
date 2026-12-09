@@ -98,8 +98,9 @@ fn test_attach_remote_refusals() {
     // Missing agent on remote host.
     let err = attach::run(&env.ctx, &attach_args("ghost@h1")).expect_err("refused");
     assert!(
-        format!("{err:#}")
-            .contains(r#"agent "ghost" not found on host h1 (1 agent there: agent list --host h1)"#),
+        format!("{err:#}").contains(
+            r#"agent "ghost" not found on host h1 (1 agent there: agent list --host h1)"#
+        ),
         "no such agent: {err:#}"
     );
 

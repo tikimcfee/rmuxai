@@ -496,8 +496,7 @@ pub struct Ctx {
     /// in the store) instead of spawned, so a dream's steps run without a
     /// Claude CLI.
     pub dream_spawns: Option<Arc<Mutex<Vec<agent_service::SpawnOptions>>>>,
-    /// Tests: whether this terminal can be handed over, for attach over ssh
-    /// (Go: attachTerminal); None asks stdin.
+    /// Tests: whether stdin is a terminal (Go: attachTerminal); None asks stdin.
     pub attach_terminal: Option<bool>,
     /// Test override for `agent run`'s caller working directory (None reads
     /// `os::getwd()`), so parallel tests never mutate process-global cwd.

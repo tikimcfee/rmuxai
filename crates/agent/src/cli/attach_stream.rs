@@ -105,15 +105,15 @@ fn format_dial_error(err: DialFailure, host: &str, ns: &str, sock_path: &Path) -
                 StreamErrorCode::NotReady => anyhow::anyhow!(
                     "{host} is online on the bus but is not serving terminal streams ({msg}); ensure stream is in --remote-ops and update agent on {host}"
                 ),
-                StreamErrorCode::Refused => anyhow::anyhow!(
-                    "{host} refused terminal stream for termd/{ns}: {msg}"
-                ),
-                StreamErrorCode::NotFound => anyhow::anyhow!(
-                    "termd namespace {ns:?} is not running on {host}: {msg}"
-                ),
-                StreamErrorCode::TooMany => anyhow::anyhow!(
-                    "{host} has too many open bus streams: {msg}"
-                ),
+                StreamErrorCode::Refused => {
+                    anyhow::anyhow!("{host} refused terminal stream for termd/{ns}: {msg}")
+                }
+                StreamErrorCode::NotFound => {
+                    anyhow::anyhow!("termd namespace {ns:?} is not running on {host}: {msg}")
+                }
+                StreamErrorCode::TooMany => {
+                    anyhow::anyhow!("{host} has too many open bus streams: {msg}")
+                }
                 StreamErrorCode::BusDown => anyhow::anyhow!(
                     "this host's bus is not connected ({msg}); check agent bus status"
                 ),
@@ -212,7 +212,7 @@ pub(crate) fn attach_remote_session(
     if !probe_g3d_fd_support(&g3d_bin) {
         anyhow::bail!(
             "g3d ({}) predates --fd (g3d-termd 1.10); update g3d to attach over the bus stream",
-            g3d_bin.display()
+            agent_base::util::sanitize_terminal(&g3d_bin.to_string_lossy())
         );
     }
 
@@ -605,7 +605,11 @@ fn read_reply_line_exact(sock: &mut UnixStream) -> io::Result<Vec<u8>> {
     }
 }
 
-fn dial_stream_sock(sock_path: &Path, host: &str, service: &str) -> Result<UnixStream, DialFailure> {
+fn dial_stream_sock(
+    sock_path: &Path,
+    host: &str,
+    service: &str,
+) -> Result<UnixStream, DialFailure> {
     let mut sock = connect_stream_sock_verified(sock_path)?;
     sock.set_nonblocking(false)
         .map_err(|e| DialFailure::Io(e.into()))?;
@@ -899,11 +903,7 @@ impl WatchLinksClient {
             }
 
             self.drain_nonblocking();
-            if self.sock.is_some()
-                && self.bus_up
-                && self.host_up
-                && !self.awaiting_down_before_up
-            {
+            if self.sock.is_some() && self.bus_up && self.host_up && !self.awaiting_down_before_up {
                 return LinkWaitOutcome::Up;
             }
             if self.sock.is_none() {
@@ -1063,16 +1063,17 @@ impl AttachSignals {
     fn drain_signals(&self) -> Vec<i32> {
         let mut out = Vec::new();
         let mut buf = [0u8; 64];
-        loop {
-            // SAFETY: non-blocking read on owned signal wake pipe.
-            let n = unsafe { libc::read(self.wake_rd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-            if n <= 0 {
-                break;
-            }
+        // Read one bounded batch (64 bytes); `poll` wakes immediately if more
+        // signals are queued.
+        // SAFETY: non-blocking read on owned signal wake pipe.
+        let n = unsafe { libc::read(self.wake_rd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n > 0 {
             for &b in &buf[..n as usize] {
                 out.push(b as i32);
             }
         }
+        STOP_SIGNAL.store(0, Ordering::SeqCst);
+        STOP_FLAG.store(false, Ordering::SeqCst);
         out
     }
 }
@@ -1128,13 +1129,21 @@ fn wait_child_and_watch(
             return Ok((status, stop_sig));
         }
 
-        // Check any signal captured before entering poll.
-        if let Some(sig) = signals.take_stop_signal() {
-            stop_sig = sig;
-            // SAFETY: forwarding signal to our direct child pid before reaping.
-            unsafe {
-                let _ = libc::kill(child.id() as libc::pid_t, sig);
+        // Forward any signal bytes already queued before entering poll (once
+        // per received signal — never double-forwarding from both the atomic
+        // and the self-pipe).
+        for sig in signals.drain_signals() {
+            if sig != libc::SIGCHLD {
+                stop_sig = sig;
+                // SAFETY: forwarding signal to our direct child pid before reaping.
+                unsafe {
+                    let _ = libc::kill(child.id() as libc::pid_t, sig);
+                }
             }
+        }
+
+        if let Some(status) = child.try_wait().context("waiting for g3d")? {
+            return Ok((status, stop_sig));
         }
 
         let watch_fd = watcher.sock_fd();
@@ -1156,13 +1165,14 @@ fn wait_child_and_watch(
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            return Err(io::Error::last_os_error()).context("polling g3d child and watch_links");
+            let err = io::Error::last_os_error();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err).context("polling g3d child and watch_links");
         }
 
         if fds[0].revents != 0 {
-            let sigs = signals.drain_signals();
-            let _ = signals.take_stop_signal();
-            for sig in sigs {
+            for sig in signals.drain_signals() {
                 if sig != libc::SIGCHLD {
                     stop_sig = sig;
                     // SAFETY: forwarding signal to our direct child pid before reaping.
@@ -1248,12 +1258,24 @@ mod tests {
         for (code, msg, want_substr) in [
             ("no_host", "unknown host \"ghost\"", "not linked on the bus"),
             ("host_offline", "host hub is offline", "offline"),
-            ("not_ready", "no serves/stream", "not serving terminal streams"),
-            ("refused", "policy\x07 denied", "refused terminal stream for termd/agents: policy denied"),
+            (
+                "not_ready",
+                "no serves/stream",
+                "not serving terminal streams",
+            ),
+            (
+                "refused",
+                "policy\x07 denied",
+                "refused terminal stream for termd/agents: policy denied",
+            ),
             ("not_found", "no socket", "is not running on hub"),
             ("too_many", "cap hit", "too many open bus streams"),
             ("bus_down", "disconnected", "bus is not connected"),
-            ("timeout", "open_timeout", "timed out opening terminal stream"),
+            (
+                "timeout",
+                "open_timeout",
+                "timed out opening terminal stream",
+            ),
         ] {
             let _ = std::fs::remove_file(&sock_path);
             let ln = UnixListener::bind(&sock_path).unwrap();
@@ -1325,7 +1347,10 @@ mod tests {
             reason: None,
             ver: 1,
         });
-        assert!(!w.host_up, "stale up must not clear awaiting_down_before_up");
+        assert!(
+            !w.host_up,
+            "stale up must not clear awaiting_down_before_up"
+        );
 
         // Matching down event lands, then fresh up event lands -> transitions & wakes.
         w.apply_event(LinkFeedEvent::Link {
@@ -1435,7 +1460,10 @@ mod tests {
         let _ = done_tx.send(());
         srv.join().unwrap();
 
-        assert_eq!(super::super::exit::exit_code(&err), ATTACH_RECONNECT_EXIT_CODE);
+        assert_eq!(
+            super::super::exit::exit_code(&err),
+            ATTACH_RECONNECT_EXIT_CODE
+        );
         let msg = format!("{err:#}");
         assert!(
             msg.contains("keeps restarting") && msg.contains("agent attach worker@hub"),
@@ -1451,6 +1479,131 @@ mod tests {
         );
         for line in &lines {
             assert!(line.contains("--fd "), "missing --fd in argv: {line:?}");
+        }
+    }
+
+    #[test]
+    fn attach_remote_session_dial_refusals_exit_1_without_auto_redial() {
+        let dir = tempfile::Builder::new()
+            .prefix("as-refuse-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let bus_dir = dir.path().join("bus");
+        std::fs::create_dir_all(&bus_dir).unwrap();
+        std::fs::set_permissions(
+            &bus_dir,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let sock_path = stream_socket_path(&bus_dir);
+
+        let fake_g3d = dir.path().join("fake-g3d");
+        agent_base::util::write_exec_script(
+            &fake_g3d,
+            "#!/bin/sh\n\
+             for a in \"$@\"; do [ \"$a\" = \"--help\" ] && exit 0; done\n\
+             exit 99\n",
+            0o755,
+        )
+        .unwrap();
+
+        let mut env = super::super::testenv::TestEnv::new();
+        env.change_cfg(|c| {
+            c.database_path = dir.path().join("rmuxai.db").to_string_lossy().into_owned();
+            c.g3d_binary = fake_g3d.to_string_lossy().into_owned();
+        });
+
+        for (code, msg, want) in [
+            (
+                "not_ready",
+                "no serves/stream",
+                "not serving terminal streams",
+            ),
+            (
+                "host_offline",
+                "hub offline",
+                "not linked on the bus (offline)",
+            ),
+            (
+                "refused",
+                "non-agent-namespaces off",
+                "hub refused terminal stream for termd/agents",
+            ),
+            (
+                "timeout",
+                "open_timeout",
+                "timed out opening terminal stream",
+            ),
+        ] {
+            let _ = std::fs::remove_file(&sock_path);
+            let ln = UnixListener::bind(&sock_path).unwrap();
+            let code_s = code.to_string();
+            let msg_s = msg.to_string();
+            let dials = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let dials_cl = std::sync::Arc::clone(&dials);
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+
+            let srv = std::thread::spawn(move || {
+                let mut watchers = Vec::new();
+                // Expect 1 watch_links + 1 dial (no auto-redial).
+                for _ in 0..2 {
+                    let (mut conn, _) = ln.accept().unwrap();
+                    let line = read_reply_line_exact(&mut conn).unwrap();
+                    let v: serde_json::Value = serde_json::from_slice(&line).unwrap();
+                    if v["op"] == "watch_links" {
+                        conn.write_all(
+                            b"{\"ev\":\"bus\",\"up\":true}\n{\"ev\":\"link\",\"host\":\"hub\",\"up\":true,\"ver\":1}\n",
+                        )
+                        .unwrap();
+                        watchers.push(conn);
+                    } else if v["op"] == "dial" {
+                        dials_cl.fetch_add(1, Ordering::SeqCst);
+                        let reply = serde_json::json!({
+                            "ok": false,
+                            "code": code_s,
+                            "message": msg_s,
+                        });
+                        let mut bytes = serde_json::to_vec(&reply).unwrap();
+                        bytes.push(b'\n');
+                        conn.write_all(&bytes).unwrap();
+                    }
+                }
+                let _ = done_rx.recv();
+                drop(watchers);
+            });
+
+            let err = attach_remote_session(
+                &env.ctx,
+                "w@hub",
+                "hub",
+                "agents",
+                "agent-w",
+                AttachMode::NoTake,
+            )
+            .expect_err("refusal must fail");
+            let _ = done_tx.send(());
+            srv.join().unwrap();
+
+            assert_eq!(
+                super::super::exit::exit_code(&err),
+                1,
+                "code={code}: expected exit 1"
+            );
+            assert_eq!(
+                dials.load(Ordering::SeqCst),
+                1,
+                "code={code}: must dial once with zero auto-redials"
+            );
+            let text = format!("{err:#}");
+            assert!(
+                text.contains(want),
+                "code={code}: err={text:?}, want {want:?}"
+            );
         }
     }
 }

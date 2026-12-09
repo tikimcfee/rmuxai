@@ -603,12 +603,13 @@ fn e2e_bus_two_hosts() {
         "events on SIGINT: {code}"
     );
 
-    // attach to another host's agent runs ssh, so it needs a terminal.
+    // attach to another host's agent runs directly over stream.sock with g3d --fd,
+    // painting the remote screen and detaching cleanly on stdin EOF (no ssh).
     let o = laptop.run(&["attach", "w@hub"]);
-    assert_eq!(o.code, 1, "{o:?}");
-    assert_eq!(
-        o.stderr,
-        "Error: attach w@hub opens its session in this terminal, over ssh, so it needs one: run it in a terminal (agent capture w@hub shows its screen from here)\n"
+    assert_eq!(o.code, 0, "{o:?}");
+    assert!(
+        o.stdout.contains("remote-42") && o.stderr.contains("[detached from agent-w]"),
+        "expected remote stream repaint and clean detach: {o:?}"
     );
 
     for h in [&laptop, &hub] {

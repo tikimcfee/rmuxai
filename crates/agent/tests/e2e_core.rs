@@ -529,8 +529,7 @@ fn e2e_friction_task_history() {
 }
 
 // attach hands the terminal to g3d, so it refuses what it can't open: an
-// agent whose session is gone, and (needing ssh, so a terminal) an agent on
-// another host when stdin isn't a terminal.
+// agent whose session is gone, and an agent on another host when no bus runs.
 #[test]
 fn e2e_attach_refusals() {
     require_termd!();
@@ -549,9 +548,11 @@ fn e2e_attach_refusals() {
     );
     let o = h.run(&["attach", "w@laptop"]);
     assert_eq!(o.code, 1, "{o:?}");
-    assert_eq!(
-        o.stderr,
-        "Error: attach w@laptop opens its session in this terminal, over ssh, so it needs one: run it in a terminal (agent capture w@laptop shows its screen from here)\n"
+    assert!(
+        o.stderr
+            .contains("reaching agents on other hosts needs a running agent bus"),
+        "{}",
+        o.stderr
     );
 }
 
