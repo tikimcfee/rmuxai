@@ -29,8 +29,10 @@ prompt for <folder>: agent approve <name> trusts it, or respawn with
 answers: agent approve trusts the folder, agent deny declines it (the CLI
 exits). A Claude agent's first message waits for it, held rather than typed
 into the prompt, and goes in once the CLI is at its prompt.
---trust-workspace answers the prompt at launch instead (trusting a folder
-also enables its own hooks and settings, so only for folders you trust).
+--trust-workspace trusts the folder at launch instead (for agy, via
+session-only --settings trustedWorkspaces without editing settings.json; for
+Claude, by answering its prompt; trusting a folder also enables its own hooks
+and settings, so only for folders you trust).
 
 A Claude agent is launched with --settings '{"skillOverrides":
 {"auto-mode-setup":"off"}}', for its session only: that turns off

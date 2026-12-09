@@ -1069,10 +1069,22 @@ fn launch_spec_persists_across_resume() {
         launch2.contains("--dangerously-skip-permissions"),
         "resume lost persisted skip_permissions: {launch2}"
     );
+    let (_, after_settings) = launch2
+        .split_once("--settings '")
+        .unwrap_or_else(|| panic!("resume launch2 missing --settings: {launch2}"));
+    let settings_raw = after_settings
+        .split_once("' ")
+        .map(|(s, _)| s)
+        .unwrap_or(after_settings);
+    let settings_json: serde_json::Value = serde_json::from_str(settings_raw)
+        .unwrap_or_else(|e| panic!("invalid --settings JSON {settings_raw}: {e}"));
+    let tw = settings_json["trustedWorkspaces"]
+        .as_array()
+        .expect("resume launch2 must carry trustedWorkspaces array in --settings");
+    let expected_cwd = tmp.path().to_string_lossy().into_owned();
     assert!(
-        launch2.contains("\"trustedWorkspaces\"")
-            && launch2.contains(&tmp.path().to_string_lossy().into_owned()),
-        "resume lost persisted trust_workspace in --settings: {launch2}"
+        tw.iter().any(|v| v.as_str() == Some(expected_cwd.as_str())),
+        "resume trustedWorkspaces {tw:?} missing {expected_cwd}"
     );
     assert!(
         launch2.contains("conv-123"),

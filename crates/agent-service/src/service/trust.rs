@@ -4,9 +4,10 @@
 //! whether to trust it. Until it is answered the CLI runs no hooks and
 //! Claude's session registry doesn't list the session, so only the screen
 //! shows the prompt: status reads it there as waiting, with TRUST_TOOL as the
-//! tool, and approve and deny answer it. agy may also show it after a turn
-//! has ended, when its hooks have said idle: status reads the screen then too
-//! (dialog.rs's screen_prompt_status), so send, approve and deny agree.
+//! tool, and approve and deny answer it. agy may also show the modal while
+//! hooks report idle or processing (an untrusted `-i` turn running behind the
+//! modal, or `Stop` with background tasks running): status reads the screen
+//! then too (dialog.rs's screen_prompt_status), so send, approve and deny agree.
 
 use std::time::Duration;
 
@@ -34,6 +35,11 @@ const TRUST_DETAIL_PREFIX: &str = "trust: ";
 // Events approve and deny record for a trust prompt they answered.
 pub const EVENT_TRUSTED: &str = "trusted";
 pub const EVENT_TRUST_DECLINED: &str = "trust-declined";
+
+/// Suffix used when `respond_trust` approves a startup trust prompt (before
+/// the CLI has reported any hook event), shared with `post_trust_report` so a
+/// second approve preserves the "starting" state.
+const TRUST_STARTING_SUFFIX: &str = "; its CLI is starting";
 
 /// trustStartGrace is how long after approve trusts a folder the CLI may
 /// take to show up in its own session list (Claude's registry) before its
@@ -242,44 +248,49 @@ impl AgentService {
     /// - No prior report (or a decline / earlier startup approval): CLI is
     ///   starting (`processing`, `event = trusted`).
     /// - Prior report was `processing` (e.g. `agy -i` running turn 1 behind
-    ///   its trust modal, or `Stop` with `background tasks running`): keeps
-    ///   `processing`, and preserves `event = "Stop"` so `screen_status` does
-    ///   not misread a background-tasks prompt as idle.
+    ///   its trust modal, `PreToolUse`, or `Stop` with `background tasks
+    ///   running`): keeps `processing`, `event`, `tool`, and `tool_input` so
+    ///   subsequent `PreToolUse` permission/question detectors and `Stop`
+    ///   background-task guards keep working once the trust modal clears.
     /// - Prior report was `idle` (or another settled running state): records
     ///   `idle` (`event = trusted`).
     fn post_trust_report(&self, agent: &Agent, folder: &str) -> StatusReport {
         let starting = StatusReport {
             status: AGENT_STATUS_PROCESSING,
             event: EVENT_TRUSTED.into(),
-            detail: format!("trusted {folder}; its CLI is starting"),
+            detail: format!("trusted {folder}{TRUST_STARTING_SUFFIX}"),
             ..Default::default()
         };
         let Ok(Some(r)) = self.reported_status(&agent.name) else {
             return starting;
         };
         if r.event == EVENT_TRUST_DECLINED
-            || (r.event == EVENT_TRUSTED && r.detail.ends_with("; its CLI is starting"))
+            || (r.event == EVENT_TRUSTED && r.detail.ends_with(TRUST_STARTING_SUFFIX))
         {
             return starting;
         }
         if r.status == AGENT_STATUS_PROCESSING {
-            let prefix = format!("trusted {folder}; ");
-            let detail = if r.detail.starts_with(&prefix) {
-                r.detail.clone()
-            } else if r.detail.is_empty() {
+            let base_detail = r
+                .detail
+                .strip_prefix("trusted ")
+                .and_then(|rest| rest.split_once("; ").map(|(_, tail)| tail))
+                .unwrap_or(&r.detail);
+            let detail = if base_detail.is_empty() {
                 format!("trusted {folder}; running")
             } else {
-                format!("{prefix}{}", r.detail)
+                format!("trusted {folder}; {base_detail}")
             };
-            let event = if r.event == "Stop" {
-                "Stop".to_string()
-            } else {
+            let event = if r.event.is_empty() {
                 EVENT_TRUSTED.to_string()
+            } else {
+                r.event.clone()
             };
             return StatusReport {
                 status: AGENT_STATUS_PROCESSING,
                 event,
                 detail,
+                tool: r.tool.clone(),
+                tool_input: r.tool_input.clone(),
                 ..Default::default()
             };
         }

@@ -1040,6 +1040,68 @@ fn test_agy_trust_prompt_while_processing_and_background_tasks_running() {
     *term.screen.lock().unwrap() = String::new();
     let info = svc.status_info("worker").unwrap();
     assert_eq!(info.status, AGENT_STATUS_PROCESSING);
-    assert_eq!(info.event, EVENT_TRUSTED);
+    assert_eq!(info.event, "PreInvocation");
     assert_eq!(info.detail, "trusted /tmp/agy-trust-probe; prompt received");
+
+    // 3. F1: Mid-turn `PreToolUse` + trust modal -> approve trust -> permission
+    //    dialog on screen must still be detected as waiting on that tool.
+    let (svc, term, _dir) = agy_after_turn(AGY_TRUST_AFTER_TURN);
+    svc.report(
+        "worker",
+        StatusReport {
+            status: AGENT_STATUS_PROCESSING,
+            event: "PreToolUse".into(),
+            tool: "run_command".into(),
+            tool_input: r#"{"CommandLine":"cargo test"}"#.into(),
+            detail: "run_command: cargo test".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(svc.status_info("worker").unwrap().is_trust_prompt());
+    approve_trust(&svc).unwrap_or_else(|e| panic!("approve PreToolUse trust: {e:#}"));
+    assert_eq!(*term.keys.lock().unwrap(), vec!["Enter"]);
+    // Trust modal clears, revealing agy's permission prompt for the pending PreToolUse.
+    *term.screen.lock().unwrap() =
+        "Allow run_command?\n> 1. Yes\n  2. Always\n  3. No\n  esc to cancel\n".to_string();
+    let info = svc.status_info("worker").unwrap();
+    assert_eq!(
+        info.status, AGENT_STATUS_WAITING,
+        "permission prompt after trust approve must stay waiting, got: {info:?}"
+    );
+    assert_eq!(info.tool, "run_command");
+    assert_eq!(info.event, "PreToolUse");
+    assert!(
+        info.detail.starts_with("permission: "),
+        "detail = {}",
+        info.detail
+    );
+
+    // 4. Deny at a trust modal while processing records ended (quit).
+    let (svc, term, _dir) = agy_after_turn(AGY_TRUST_AFTER_TURN);
+    svc.report(
+        "worker",
+        StatusReport {
+            status: AGENT_STATUS_PROCESSING,
+            event: "Stop".into(),
+            detail: "background tasks running".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    svc.respond_permission(
+        "worker",
+        PermissionResponse::Deny,
+        PermissionOptions {
+            expect_tool: TRUST_TOOL.into(),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("deny processing trust: {e:#}"));
+    assert_eq!(*term.keys.lock().unwrap(), vec!["Down", "Enter"]);
+    *term.screen.lock().unwrap() = String::new();
+    let info = svc.status_info("worker").unwrap();
+    assert_eq!(info.status, AGENT_STATUS_ENDED);
+    assert_eq!(info.end_reason, END_QUIT);
+    assert_eq!(info.event, EVENT_TRUST_DECLINED);
 }

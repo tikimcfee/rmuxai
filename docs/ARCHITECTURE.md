@@ -359,19 +359,23 @@ Notes on each:
   default mode, and a settings `deny` rule still wins over it. The decision
   is made before the status report is recorded, so a failed report doesn't
   lose it; an unknown agent or stale spawn id gets nothing.
-- **Trust prompts** are answered at spawn only with `--trust-workspace`,
-  since trusting a repo also enables its own hooks and settings. Spawn polls
-  the screen up to 8 times, 500ms apart, and goes on if no prompt shows.
-  Nothing is trusted ahead of the CLI: spawn answers the prompt the CLI
-  draws, which names the folder as the CLI's process sees it, symlinks
-  resolved (macOS's `/var/tmp/x` is `/private/var/tmp/x`), not necessarily
-  the path spawn was given. After an answer it watches 3 polls more and
-  answers another prompt too (3 in all) when its folder is the agent's
-  under any name (`same_folder`, comparing resolved paths), as a CLI may ask
-  about each name in turn; a prompt about another folder is left for
-  `agent approve`.
-  Without it, the agent is `waiting` at the prompt (see [Resolution](#resolution-native-report-scrape)),
-  spawn says so, and `agent approve` answers it. Both CLIs draw the same
+- **Trust prompts** are handled at spawn only with `--trust-workspace`,
+  since trusting a repo also enables its own hooks and settings. For `agy`,
+  `--trust-workspace` passes the workspace directory (and its canonicalized
+  target, if symlinked) in session-only `--settings` `trustedWorkspaces`, so
+  `agy` skips its modal without mutating `~/.gemini/antigravity-cli/settings.json`.
+  For Claude (and as a fallback for older `agy`), spawn polls the screen up
+  to 8 times, 500ms apart, and answers the prompt the CLI draws, which names
+  the folder as the CLI's process sees it, symlinks resolved (macOS's
+  `/var/tmp/x` is `/private/var/tmp/x`), not necessarily the path spawn was
+  given. After an answer it watches 3 polls more and answers another prompt
+  too (3 in all) when its folder is the agent's under any name
+  (`same_folder`, comparing resolved paths), as a CLI may ask about each
+  name in turn; a prompt about another folder is left for `agent approve`.
+  Without `--trust-workspace`, the agent is `waiting` at the prompt — even
+  when `agy`'s hooks already report `processing` (a `-i` turn started behind
+  the modal, or `Stop` with background tasks running) — spawn says so, and
+  `agent approve` answers it. Both CLIs draw the same
   dialog (`crates/agent-backend/src/namedagents/trust.rs`): an
   `Accessing workspace:` header over the folder (wrapped at the screen's
   width), a question (Claude's `Quick safety check`, agy's `Do you trust the
