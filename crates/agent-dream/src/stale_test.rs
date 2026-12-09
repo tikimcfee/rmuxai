@@ -223,29 +223,63 @@ fn agent_subcommands_and_flags() {
     );
 }
 
-/// Friction #56: `run|gather` stands for both commands, each checked on its
-/// own, and a line that names `send` as a bare word doesn't pin its loose
-/// flags on the one `agent status` command it also shows.
+/// Friction #56: a subcommand written `run|gather` stands for each command,
+/// checked on its own; anything else with a `|` where a subcommand goes (a
+/// typo, an unspaced shell pipe, `run|`) isn't judged.
 #[test]
-fn agent_alternatives_and_bare_command_words() {
+fn agent_subcommand_alternatives() {
     let f = fixture();
     write(
         &f.mem,
         "g.md",
         "`agent dream run|gather --project DIR`\n\
          `agent dream run|gather --global`\n\
-         `agent dream run|gahter`\n\
-         `send` takes `--now` and `--replace`; `agent status x --receipt 3` reads it\n\
-         `agent status x` and `--now`\n\
-         `status` and `agent status x` and `--bogus`\n",
+         `agent dream run|gather --bogus`\n\
+         `agent dream run|gahter --project DIR`, `agent send|grep foo`\n\
+         `agent dream run| --project DIR`, `agent dream |gather --project DIR`\n\
+         `agent dream <sub> --project DIR`, `agent wait x --for idle|waiting --next`\n\
+         `agent send alice|bob --later`\n\
+         `agent dream run|gather --project DIR` and `--global`\n",
     );
     assert_eq!(
         found(&f),
         vec![
             "g.md:2: `agent dream run|gather --global`: agent dream gather has no --global flag",
-            "g.md:3: `agent dream run|gahter`: agent dream has no subcommand \"gahter\"",
-            "g.md:5: `--now`: agent status has no --now flag",
-            "g.md:6: `--bogus`: agent status has no --bogus flag",
+            "g.md:3: `agent dream run|gather --bogus`: agent dream run has no --bogus flag",
+            "g.md:3: `agent dream run|gather --bogus`: agent dream gather has no --bogus flag",
+            "g.md:7: `agent send alice|bob --later`: agent send has no --later flag",
+        ]
+    );
+    // A positional a|b is one command, found once.
+    assert_eq!(
+        stale_agent(&["agent send alice|bob --later"], &commands()).len(),
+        1
+    );
+}
+
+/// Friction #56: a line's loose flags are pinned on its one `agent` command
+/// only when no bare word on the line names another command or subcommand
+/// (the command's own last word is fine).
+#[test]
+fn agent_loose_flags_and_bare_command_words() {
+    let f = fixture();
+    write(
+        &f.mem,
+        "g.md",
+        "`send` takes `--now` and `--replace`; `agent status x --receipt 3` reads it\n\
+         `agent status x` and `--now`\n\
+         `status` and `agent status x` and `--bogus`\n\
+         `run` (`agent dream run`) takes `--bogus`\n\
+         `dream` takes `--global`; `agent dream gather --project DIR` gathers\n\
+         `note` takes `--global`; `agent dream gather` gathers\n\
+         `send|wait` take `--now`; `agent status x` reads it\n",
+    );
+    assert_eq!(
+        found(&f),
+        vec![
+            "g.md:2: `--now`: agent status has no --now flag",
+            "g.md:3: `--bogus`: agent status has no --bogus flag",
+            "g.md:4: `--bogus`: agent dream run has no --bogus flag",
         ]
     );
 }
