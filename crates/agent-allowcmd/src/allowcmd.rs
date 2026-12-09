@@ -85,7 +85,10 @@ fn check_send_file_args(args: &[String], cwd: &str) -> Result<()> {
             i += 1;
             continue;
         }
-        if let Some(val) = arg.strip_prefix("-f") {
+        if let Some(rest) = arg.strip_prefix("-f") {
+            // clap strips a single leading `=` on attached short values
+            // (`-f=PATH` opens `PATH`), so check the exact path clap will read.
+            let val = rest.strip_prefix('=').unwrap_or(rest);
             check_send_file_path(val, cwd)?;
             i += 1;
             continue;
@@ -94,7 +97,7 @@ fn check_send_file_args(args: &[String], cwd: &str) -> Result<()> {
         {
             bail!("combined short flag {arg:?} with -f is not pre-allowed");
         }
-        if arg == "--stdin" {
+        if arg == "--stdin" || arg.starts_with("--stdin=") {
             bail!("send --stdin is not pre-allowed");
         }
         i += 1;
@@ -136,6 +139,7 @@ fn check_send_file_path(raw: &str, cwd: &str) -> Result<()> {
     if !cwd.is_empty()
         && Path::new(cwd).is_absolute()
         && let Ok(c) = std::fs::canonicalize(cwd)
+        && !is_broad_cwd_root(&c)
     {
         allowed_roots.push(c);
     }
@@ -153,6 +157,27 @@ fn check_send_file_path(raw: &str, cwd: &str) -> Result<()> {
     Ok(())
 }
 
+// Refuses overly broad cwd roots (`/` or `$HOME` or any ancestor of `$HOME`)
+// so launching an agent from `$HOME` or `/` does not auto-allow arbitrary
+// dotfiles or system files under cwd.
+fn is_broad_cwd_root(canon_cwd: &Path) -> bool {
+    if canon_cwd.parent().is_none() {
+        return true; // filesystem root `/`
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let home_path = PathBuf::from(&home);
+        if home_path.starts_with(canon_cwd) {
+            return true;
+        }
+        if let Ok(canon_home) = std::fs::canonicalize(&home_path)
+            && canon_home.starts_with(canon_cwd)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 // Single path components that name credential stores or secret files. Matched
 // ASCII case-insensitively so macOS APFS case-folding cannot bypass them.
 const SENSITIVE_COMPONENTS: &[&str] = &[
@@ -166,6 +191,7 @@ const SENSITIVE_COMPONENTS: &[&str] = &[
     ".pypirc",
     ".password-store",
     ".claude.json",
+    ".env",
 ];
 
 // Adjacent `(parent, child)` path components naming credential stores/files.
@@ -176,6 +202,9 @@ const SENSITIVE_PAIRS: &[(&str, &str)] = &[
     (".config", "sops"),
     (".config", "op"),
     (".config", "1Password"),
+    (".config", "rclone"),
+    (".cargo", "credentials"),
+    (".cargo", "credentials.toml"),
     (".docker", "config.json"),
     (".gemini", "oauth_creds.json"),
     (".claude", ".credentials.json"),
@@ -1030,6 +1059,7 @@ mod tests {
             format!("{bin_s} send helper --file {}", in_tmp.display()),
             format!("{bin_s} send helper --file={}", in_var_tmp.display()),
             format!("{bin_s} send helper -f{}", in_tmp.display()),
+            format!("{bin_s} send helper -f={}", in_tmp.display()),
             format!("{bin_s} send helper --key -f 'not a file flag'"),
             format!("{bin_s} send helper -- -f /etc/hosts"),
         ] {
@@ -1123,13 +1153,34 @@ mod tests {
             "symlink located inside .ssh must be refused"
         );
 
+        // B1 regression: `-f=PATH` strips leading `=` just as clap does; a
+        // decoy file at `cwd/=/...` cannot smuggle a symlink to `.ssh` or `/etc/hosts`.
+        let ssh_target = cwd_dir.join(".ssh/id_test");
+        let ssh_link = tmp_dir.path().join("b1-lnk");
+        std::os::unix::fs::symlink(&ssh_target, &ssh_link).unwrap();
+        let decoy = cwd_dir.join("=").join(ssh_link.strip_prefix("/").unwrap());
+        std::fs::create_dir_all(decoy.parent().unwrap()).unwrap();
+        std::fs::write(&decoy, "decoy").unwrap();
+        assert!(
+            checker
+                .check(
+                    &format!("{bin_s} send helper -f={}", ssh_link.display()),
+                    &cwd_s
+                )
+                .is_err(),
+            "-f=<symlink to .ssh> with decoy cwd/=/... must be refused (B1)"
+        );
+
         // Refused: missing file, directory, stdin flags, repeated -f with a bad path, combined -qf.
         for bad_cmd in [
             format!("{bin_s} send helper -f does-not-exist.md"),
             format!("{bin_s} send helper -f {}", cwd_dir.display()),
             format!("{bin_s} send helper -f -"),
+            format!("{bin_s} send helper -f=-"),
             format!("{bin_s} send helper --file=-"),
             format!("{bin_s} send helper --stdin"),
+            format!("{bin_s} send helper --stdin=true"),
+            format!("{bin_s} send helper --stdin=1"),
             format!("{bin_s} send helper -f"),
             format!("{bin_s} send helper -qf report.md"),
             format!(
