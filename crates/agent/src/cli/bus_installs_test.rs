@@ -1098,3 +1098,118 @@ fn install_watcher_closed_subscription_logs_once_and_reports_stopped_in_config_s
     assert!(format_task_config(&cfg).contains("install_watcher: stopped:"));
     watcher.stop();
 }
+
+#[test]
+fn install_watcher_moves_batch_parent_and_children_to_installed_together() {
+    let bus = crate::require_bus!(TestBus::start_as("hub"));
+    let repo = ScratchSource::new();
+    let store = StoreHost::on_bus(&bus);
+    store.register_source("rmuxai", &repo.work);
+
+    let caller = store.person_caller();
+    // Create landed parent (at `rev_task`) and landed child (whose own
+    // `green_revision` is `rev_old`, landed via squash `landed_revision = rev_task`).
+    let parent = store.create_landed_task("Batch parent", "rmuxai", &repo.rev_task, &["hub"]);
+    let TaskReply::Item(child_created) = store
+        .svc()
+        .tasks(
+            &caller,
+            TaskRequest::new(TaskAction::Create(TaskCreateRequest {
+                title: "Batch child".into(),
+                source: "rmuxai".into(),
+                parent_id: parent.id.clone(),
+                target_hosts: vec!["hub".into()],
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    let _ = store
+        .svc()
+        .tasks(
+            &caller,
+            TaskRequest::new(TaskAction::Claim(agent_bus::TaskClaimRequest {
+                id: child_created.id.clone(),
+                ..Default::default()
+            })),
+        )
+        .unwrap();
+    let _ = store
+        .svc()
+        .tasks(
+            &caller,
+            TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: child_created.id.clone(),
+                state: Some(TaskState::Review),
+                source_ref: Some(TaskRefInput {
+                    source: "rmuxai".into(),
+                    line: "batch".into(),
+                    revision: repo.rev_old.clone(),
+                    subject: "child".into(),
+                    published: true,
+                    source_url: "github.com/example/rmuxai".into(),
+                }),
+                ..Default::default()
+            }))),
+        )
+        .unwrap();
+    let _ = store
+        .svc()
+        .tasks(
+            &caller,
+            TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: child_created.id.clone(),
+                state: Some(TaskState::Green),
+                no_job: true,
+                note: "test green".into(),
+                ..Default::default()
+            }))),
+        )
+        .unwrap();
+    let _ = store
+        .svc()
+        .tasks(
+            &caller,
+            TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: child_created.id.clone(),
+                state: Some(TaskState::Landed),
+                land_check: Some(TaskLandCheck {
+                    published_line: "origin/main".into(),
+                    published_tip: repo.rev_task.clone(),
+                    source_url: "github.com/example/rmuxai".into(),
+                    match_kind: agent_bus::LAND_MATCH_BATCH.into(),
+                    landed_revision: repo.rev_task.clone(),
+                    batch_parent: parent.id.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))),
+        )
+        .unwrap();
+
+    // Start InstallWatcher with local build at `rev_new` (contains `rev_task`).
+    let nc = bus.connect();
+    let (_logs, log) = capture_log();
+    let watcher = InstallWatcher::start_with(
+        nc,
+        Arc::clone(store.svc()),
+        log,
+        DEFAULT_RPC_TIMEOUT,
+        None,
+        fixed_local_build(HostBuild {
+            build: repo.rev_new[..7].to_string(),
+            build_revision: repo.rev_new.clone(),
+            local_changes: false,
+        }),
+    )
+    .unwrap();
+    assert!(watcher.wait_checks(1, WAIT_TIMEOUT));
+    assert_eq!(store.show(&parent.id).item.state, TaskState::Installed);
+    assert_eq!(
+        store.show(&child_created.id).item.state,
+        TaskState::Installed
+    );
+    watcher.stop();
+}

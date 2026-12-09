@@ -3,7 +3,7 @@ use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Duration;
 
 use agent_base::gostd::os::{PathError, errno_text};
@@ -188,8 +188,20 @@ pub(crate) fn try_lock(path: &str, what: &str) -> anyhow::Result<Option<FileLock
 /// Set by the SIGINT/SIGTERM handler Interrupts installs.
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
+/// Optional non-blocking write-end pipe FD woken by `on_interrupt` (and
+/// `interrupt_until` in tests) so `poll(2)` loops wake immediately on Ctrl-C
+/// without any polling interval.
+static INTERRUPT_WAKE_FD: AtomicI32 = AtomicI32::new(-1);
+
 extern "C" fn on_interrupt(_: libc::c_int) {
     INTERRUPTED.store(true, Ordering::SeqCst);
+    let fd = INTERRUPT_WAKE_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        let byte: u8 = 1;
+        // SAFETY: `write(2)` is async-signal-safe and `fd` is an open
+        // `O_NONBLOCK` pipe write-end cleared before close in `Drop`.
+        let _ = unsafe { libc::write(fd, (&byte as *const u8).cast(), 1) };
+    }
 }
 
 /// Creates a non-blocking close-on-exec pipe `(read_end, write_end)`.
@@ -226,14 +238,31 @@ pub(crate) struct Interrupts {
     int: libc::sighandler_t,
     term: libc::sighandler_t,
     hup: libc::sighandler_t,
+    wake: Option<(OwnedFd, OwnedFd)>,
+    prev_wake_fd: libc::c_int,
 }
 
 impl Interrupts {
     pub(crate) fn new() -> Interrupts {
+        Self::install(None)
+    }
+
+    /// Like [`Self::new`], plus a non-blocking self-pipe whose read end
+    /// ([`Self::wake_fd`]) becomes readable immediately on `SIGINT`/`SIGTERM`/`SIGHUP`.
+    pub(crate) fn with_wake() -> std::io::Result<Interrupts> {
+        let pipe = nonblocking_pipe()?;
+        Ok(Self::install(Some(pipe)))
+    }
+
+    fn install(wake: Option<(OwnedFd, OwnedFd)>) -> Interrupts {
         INTERRUPTED.store(false, Ordering::SeqCst);
+        let prev_wake_fd = match &wake {
+            Some((_, wr)) => INTERRUPT_WAKE_FD.swap(wr.as_raw_fd(), Ordering::SeqCst),
+            None => INTERRUPT_WAKE_FD.load(Ordering::Acquire),
+        };
         let handler = on_interrupt as extern "C" fn(libc::c_int) as libc::sighandler_t;
         // SAFETY: signal() swaps a disposition; the handler only stores to an
-        // atomic, which is async-signal-safe.
+        // atomic and writes 1 byte to a non-blocking pipe, both async-signal-safe.
         unsafe {
             let hup = libc::signal(libc::SIGHUP, handler);
             if hup == libc::SIG_IGN {
@@ -243,8 +272,21 @@ impl Interrupts {
                 int: libc::signal(libc::SIGINT, handler),
                 term: libc::signal(libc::SIGTERM, handler),
                 hup,
+                wake,
+                prev_wake_fd,
             }
         }
+    }
+
+    /// Read-end FD of the self-pipe created by [`Self::with_wake`].
+    pub(crate) fn wake_fd(&self) -> Option<libc::c_int> {
+        self.wake.as_ref().map(|(rd, _)| rd.as_raw_fd())
+    }
+
+    /// Write-end FD of the self-pipe created by [`Self::with_wake`], for
+    /// waking the same `poll(2)` loop cleanly on teardown.
+    pub(crate) fn wake_write_fd(&self) -> Option<libc::c_int> {
+        self.wake.as_ref().map(|(_, wr)| wr.as_raw_fd())
     }
 
     /// Whether a signal has come.
@@ -265,11 +307,16 @@ pub(crate) const INTERRUPT_POLL: Duration = Duration::from_millis(50);
 
 impl Drop for Interrupts {
     fn drop(&mut self) {
+        // Restore signal dispositions and clear the global wake FD BEFORE
+        // dropping `self.wake` so `on_interrupt` can never touch a closed FD.
         // SAFETY: puts back the dispositions new() replaced.
         unsafe {
             libc::signal(libc::SIGINT, self.int);
             libc::signal(libc::SIGTERM, self.term);
             libc::signal(libc::SIGHUP, self.hup);
+        }
+        if self.wake.is_some() {
+            INTERRUPT_WAKE_FD.store(self.prev_wake_fd, Ordering::SeqCst);
         }
     }
 }
@@ -291,6 +338,12 @@ pub(crate) fn interrupt_until(done: impl Fn() -> bool) {
     while !done() {
         assert!(std::time::Instant::now() < deadline, "the command never stopped");
         INTERRUPTED.store(true, Ordering::SeqCst);
+        let fd = INTERRUPT_WAKE_FD.load(Ordering::Acquire);
+        if fd >= 0 {
+            let byte: u8 = 1;
+            // SAFETY: non-blocking write to active wake pipe.
+            let _ = unsafe { libc::write(fd, (&byte as *const u8).cast(), 1) };
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
 }

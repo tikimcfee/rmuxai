@@ -48,6 +48,11 @@ the agent waiting, and keeps waiting.
 
 For a Claude agent, its reply is then in "agent state get <name> _result".
 
+With --task ID (repeatable or comma-separated), wait blocks until those fleet
+task(s) reach one of the --for task states (open, in_progress, review, green,
+landed, installed, blocked, done, cancelled) using bus events with no polling
+(reusing `agent task watch`). Do not mix --task with agent names.
+
 Usage:
   agent wait [name[@host]...] --for <status[,status...]> [flags]
 
@@ -58,14 +63,18 @@ Examples:
   agent wait --any --for waiting          # until any agent here needs a person
   agent wait --follow --for waiting       # each prompt, as it comes, until Ctrl-C
   agent wait helper@hub --for idle,waiting --timeout 10m
+  agent wait --task hub-t1 --for green --timeout 30m
 
 Flags:
-      --any                 With several agents, return when the first one gets there
+      --any                 With several agents or --task IDs, return when the first one gets there
       --follow              Print every arrival until Ctrl-C or --timeout
-      --for string          Status(es) to wait for, comma-separated (required)
+      --for string          Status(es) (or task state(s) with --task) to wait for, comma-separated (required)
   -h, --help                help for wait
       --interval duration   Status re-check interval (default: 5s with a bus, 2s without)
-      --next                Wait for the turn the last send started, not a status the agent is already in
+      --json                With --task, print each matching transition as compact JSON
+      --next                Wait for a new transition (agent turn or task state change), not a status already held
+      --store string        With --task, target task store host (default: auto-resolved)
+      --task strings        Wait on fleet task ID(s) instead of agents (comma-separated or repeatable; --for takes task states)
       --timeout duration    Give up after this long and exit 2 (default: wait forever)
 
 Global Flags:

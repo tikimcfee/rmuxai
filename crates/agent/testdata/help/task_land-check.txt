@@ -5,10 +5,13 @@ per-commit `git patch-id --stable` (cherry-pick or rebase), or cumulative
 squash patch-id (`merge-base..green_revision`), bounded by the task's base.
 
 Each matched task is moved `green -> landed` with its land check (one store
-call per task). Partially matched tasks, unmatched tasks, or tasks missing a
-`green_revision` are left in `green` with the reason printed (use
+call per task). When a parent batch task lands (including via squash patch-id),
+any green direct child whose `green_revision` is an ancestor of the parent's
+`green_revision` lands with it, inheriting the parent's `landed_revision`.
+Partially matched tasks, unmatched tasks, or tasks missing a `green_revision`
+are left in `green` with the reason printed (use
 `agent task update <id> --state landed --landed-via <rev> --note "..."` when
-conflict resolution or a batch squash changed the diff).
+conflict resolution changed the diff).
 
 Read-only by default (no network traffic); `--refresh` refreshes remote tracking
 state first and requires a person at an interactive terminal.

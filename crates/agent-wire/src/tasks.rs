@@ -1061,6 +1061,9 @@ pub const LAND_MATCH_PATCH_ID: &str = "patch_id";
 pub const LAND_MATCH_SQUASH_PATCH_ID: &str = "squash_patch_id";
 /// Explicit operator/lead record via `agent task update --state landed --landed-via <rev> --note ...`.
 pub const LAND_MATCH_EXPLICIT: &str = "explicit";
+/// Batch child landed via its parent batch task's verified landing (e.g. a
+/// squash-merged integration branch whose parent matched `landed_revision`).
+pub const LAND_MATCH_BATCH: &str = "batch";
 
 /// Published-line containment metadata attached on `green -> landed`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1109,6 +1112,66 @@ pub struct TaskLandCheck {
     /// `--landed-via <rev> --job <id>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_job_id: Option<i64>,
+    /// Parent batch task ID when `match_kind == "batch"`.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub batch_parent: String,
+}
+
+/// Verified direct child revision whose head ref is an ancestor of a parent
+/// batch task's checked revision (verified in the check's source checkout).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchChildProof {
+    #[serde(default, deserialize_with = "null_default")]
+    pub item_id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub revision: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub source_url: String,
+}
+
+/// Proof backing `review -> green` for a direct child task citing a parent
+/// batch task's already-recorded passing check (`task update --state green --batch PARENT`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchGreenProof {
+    #[serde(default, deserialize_with = "null_default")]
+    pub parent_id: String,
+    /// Parent's checked (`green_revision`) revision that contains this child's head ref.
+    #[serde(default, deserialize_with = "null_default")]
+    pub parent_revision: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub source_url: String,
+}
+
+/// One direct child task moved `review -> green` alongside its parent batch check.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchGreenedChild {
+    #[serde(default, deserialize_with = "null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub revision: String,
+    #[serde(default)]
+    pub version: i64,
+}
+
+/// One direct child task left untouched by a parent batch check, with why.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchSkippedChild {
+    #[serde(default, deserialize_with = "null_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub reason: String,
 }
 
 /// Request payload for `task create`.
@@ -1227,6 +1290,9 @@ pub struct TaskUpdateRequest {
     /// Explicit `--no-job` escape hatch for `review -> green` (requires `note`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub no_job: bool,
+    /// Optional parent batch proof backing `review -> green` via `--batch PARENT`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_parent: Option<BatchGreenProof>,
     /// Optional git ancestry metadata recorded on `green -> landed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub land_check: Option<TaskLandCheck>,
@@ -1433,6 +1499,15 @@ pub struct TaskRecordCheckRequest {
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub not_run: bool,
+    /// Direct child revisions verified as ancestors of `revision` in
+    /// `source_dir`, moved `review -> green` alongside the parent batch when
+    /// the parent check passes.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub batch_children: Vec<BatchChildProof>,
 }
 
 impl Default for TaskRecordCheckRequest {
@@ -1450,6 +1525,7 @@ impl Default for TaskRecordCheckRequest {
             local_changes: -1,
             exit_code: None,
             not_run: false,
+            batch_children: Vec::new(),
         }
     }
 }
@@ -2223,6 +2299,20 @@ pub struct TaskCheckReply {
         skip_serializing_if = "String::is_empty"
     )]
     pub reason: String,
+    /// Direct child tasks moved `review -> green` together with this parent check.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub batch_greened: Vec<BatchGreenedChild>,
+    /// Direct child tasks skipped during a parent batch check, with why.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub batch_skipped: Vec<BatchSkippedChild>,
 }
 
 /// Wire reply returned by `AgentService::tasks` and `OP_TASKS`.

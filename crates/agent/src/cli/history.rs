@@ -234,6 +234,7 @@ pub const READS: &[&str] = &[
     "task list",
     "task ready",
     "task show",
+    "task watch",
     "task export",
     "task config show",
     "task config sources show",

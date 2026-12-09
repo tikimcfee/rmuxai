@@ -40,6 +40,7 @@ Available Commands:
   list           List fleet work items
   ready          List open, unblocked, dependency-satisfied tasks ready to claim
   show           Show full detail for a task
+  watch          Block until a task transitions (or stream transitions with --follow)
   artifacts      List cleanup artifacts or mark one cleaned
   export         Export all tasks and decisions as JSONL
   import         Import tasks and decisions from a JSONL snapshot on the store host

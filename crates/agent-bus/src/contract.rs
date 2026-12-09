@@ -1743,6 +1743,7 @@ mod task_contract_tests {
                     local_changes: 0,
                     exit_code: Some(0),
                     not_run: false,
+                    batch_children: Vec::new(),
                 })),
             ),
             (

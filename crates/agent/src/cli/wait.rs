@@ -78,13 +78,19 @@ answers, so a coordinator usually waits with --for idle,waiting and checks
 which it got. Without "waiting" in --for, wait says on stderr when it sees
 the agent waiting, and keeps waiting.
 
-For a Claude agent, its reply is then in "agent state get <name> _result"."#,
+For a Claude agent, its reply is then in "agent state get <name> _result".
+
+With --task ID (repeatable or comma-separated), wait blocks until those fleet
+task(s) reach one of the --for task states (open, in_progress, review, green,
+landed, installed, blocked, done, cancelled) using bus events with no polling
+(reusing `agent task watch`). Do not mix --task with agent names."#,
     example: r#"  agent send helper "review auth.go" && agent wait helper --for idle,waiting --next --timeout 30m
   agent wait lead-api lead-db --for idle,waiting --next --timeout 30m
   agent wait lead-api lead-db --any --for idle,waiting --next
   agent wait --any --for waiting          # until any agent here needs a person
   agent wait --follow --for waiting       # each prompt, as it comes, until Ctrl-C
-  agent wait helper@hub --for idle,waiting --timeout 10m"#,
+  agent wait helper@hub --for idle,waiting --timeout 10m
+  agent wait --task hub-t1 --for green --timeout 30m"#,
     args: ArgRule::Any,
     required: &["for"],
     ..Doc::DEFAULT
@@ -93,7 +99,7 @@ For a Claude agent, its reply is then in "agent state get <name> _result"."#,
 /// The flags and arguments of `agent wait`.
 #[derive(clap::Args, Debug, Clone)]
 pub struct Args {
-    #[arg(long = "any", help = "With several agents, return when the first one gets there")]
+    #[arg(long = "any", help = "With several agents or --task IDs, return when the first one gets there")]
     pub any: bool,
     #[arg(long = "follow", help = "Print every arrival until Ctrl-C or --timeout")]
     pub follow: bool,
@@ -101,7 +107,7 @@ pub struct Args {
         long = "for",
         value_name = "string",
         default_value = "",
-        help = "Status(es) to wait for, comma-separated (required)",
+        help = "Status(es) (or task state(s) with --task) to wait for, comma-separated (required)",
     )]
     pub for_: String,
     #[arg(
@@ -112,11 +118,28 @@ pub struct Args {
         help = "Status re-check interval (default: 5s with a bus, 2s without)",
     )]
     pub interval: Duration,
+    #[arg(long = "json", help = "With --task, print each matching transition as compact JSON")]
+    pub json: bool,
     #[arg(
         long = "next",
-        help = "Wait for the turn the last send started, not a status the agent is already in",
+        help = "Wait for a new transition (agent turn or task state change), not a status already held",
     )]
     pub next: bool,
+    #[arg(
+        long = "store",
+        value_name = "string",
+        default_value = "",
+        help = "With --task, target task store host (default: auto-resolved)",
+    )]
+    pub store: String,
+    #[arg(
+        long = "task",
+        value_name = "strings",
+        value_delimiter = ',',
+        action = clap::ArgAction::Append,
+        help = "Wait on fleet task ID(s) instead of agents (comma-separated or repeatable; --for takes task states)",
+    )]
+    pub task: Vec<String>,
     #[arg(
         long = "timeout",
         value_name = "duration",
@@ -149,6 +172,61 @@ static WAIT_RELIST_INTERVAL_MS: AtomicU64 = AtomicU64::new(10_000);
 pub const WAIT_TIMEOUT_EXIT_CODE: i32 = 2;
 
 pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
+    let mut task_ids = Vec::new();
+    for raw in &args.task {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty()
+                && !task_ids
+                    .iter()
+                    .any(|x: &String| x.eq_ignore_ascii_case(trimmed))
+            {
+                task_ids.push(trimmed.to_string());
+            }
+        }
+    }
+    if ctx.changed("task") || !task_ids.is_empty() {
+        if task_ids.is_empty() {
+            anyhow::bail!("--task requires at least one task ID");
+        }
+        if !args.args.is_empty() {
+            anyhow::bail!(
+                "cannot mix --task with positional agent names (pass each task ID via --task)"
+            );
+        }
+        if ctx.changed("interval") || !args.interval.is_zero() {
+            anyhow::bail!("--interval is not used with --task (task wait is event-driven)");
+        }
+        let states = super::task_watch::parse_task_states(std::slice::from_ref(&args.for_))?;
+        if states.is_empty() {
+            anyhow::bail!("--for requires at least one task state");
+        }
+        let store = args.store.trim().to_string();
+        if !store.is_empty() {
+            agent_bus::validate_host(&store)?;
+        }
+        return super::task_watch::run_task_watch(
+            ctx,
+            &super::task_watch::TaskWatchOptions {
+                ids: task_ids,
+                states,
+                store,
+                next: args.next,
+                follow: args.follow,
+                wait_all: !args.any,
+                timeout: args.timeout,
+                json: args.json,
+                ..Default::default()
+            },
+        );
+    }
+    if ctx.changed("store") || !args.store.trim().is_empty() {
+        anyhow::bail!("--store is only valid with --task");
+    }
+    if args.json {
+        anyhow::bail!("--json is only valid with --task");
+    }
+
     let statuses = parse_wait_statuses(&args.for_)?;
     let refs = parse_wait_refs(ctx, &args.args)?;
     let every_agent = refs.is_empty();
@@ -705,7 +783,10 @@ mod wait_test {
             follow: false,
             for_: for_.to_string(),
             interval: Duration::from_millis(20),
+            json: false,
             next: false,
+            store: String::new(),
+            task: Vec::new(),
             timeout: Duration::ZERO,
             args: words(names),
         }
