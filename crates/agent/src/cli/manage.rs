@@ -12,13 +12,13 @@ use std::time::{Duration, Instant};
 
 use agent_base::gostd::filepath;
 use agent_bus::{
-    Conn, Context, Decision, DecisionListRequest, LocalSlotGuard, OP_MANAGE, RpcClient, RpcServer,
-    TaskItem, TaskListRequest,
+    Conn, Context, DecisionListRequest, LocalSlotGuard, OP_MANAGE, RpcClient, RpcServer,
+    TaskListRequest,
 };
 use agent_discovery::{self as discovery, Query, Session, sessions::Liveness};
 use agent_fleet::snapshot::{HostReadOptions, build_host_snapshot};
 use agent_manage::{
-    Backup, DEPARTED_LIMIT, DataReport, DecisionOptionRow, DecisionRow, Facts, Footprint, HostView,
+    Backup, DEPARTED_LIMIT, DataReport, DecisionRow, Facts, Footprint, HostView,
     ManageViewRequest, Request, SessionRow, SessionState, Slice, TaskRow, Tokens, View,
     canonical_slices, classify, host_slices, human_bytes, human_tokens, is_all_host_slices,
     is_stale, llm_usage, parse_slices,
@@ -562,7 +562,7 @@ fn fetch_fleet_tasks_and_decisions(
             ) {
                 Ok(Some((h, agent_bus::TaskReply::Items(items)))) => {
                     store_host = h;
-                    tasks = items.into_iter().map(task_row).collect();
+                    tasks = items.into_iter().map(TaskRow::from).collect();
                 }
                 Ok(Some((_, other))) => {
                     tasks_error = format!("unexpected task list reply: {other:?}");
@@ -582,7 +582,7 @@ fn fetch_fleet_tasks_and_decisions(
             ) {
                 Ok(Some((h, agent_bus::TaskReply::Decisions(ds)))) => {
                     store_host = h;
-                    decisions = ds.into_iter().map(decision_row).collect();
+                    decisions = ds.into_iter().map(DecisionRow::from).collect();
                 }
                 Ok(Some((_, other))) => {
                     decisions_error = format!("unexpected decide list reply: {other:?}");
@@ -613,7 +613,7 @@ fn fetch_fleet_tasks_and_decisions(
         ) {
             Ok((hs, items)) => {
                 stores.extend(hs);
-                tasks = items.into_iter().map(task_row).collect();
+                tasks = items.into_iter().map(TaskRow::from).collect();
             }
             Err(e) => {
                 unreachable = task_route::is_store_unreachable(&e);
@@ -638,7 +638,7 @@ fn fetch_fleet_tasks_and_decisions(
             ) {
                 Ok((hs, ds)) => {
                     stores.extend(hs);
-                    decisions = ds.into_iter().map(decision_row).collect();
+                    decisions = ds.into_iter().map(DecisionRow::from).collect();
                 }
                 Err(e) => {
                     decisions_error = format!("{e:#}");
@@ -651,87 +651,6 @@ fn fetch_fleet_tasks_and_decisions(
     stores.dedup();
     let tasks_host = stores.join(", ");
     (tasks_host, tasks_error, decisions_error, tasks, decisions)
-}
-
-fn format_bus_time(t: &agent_bus::Time) -> String {
-    if t.is_zero() {
-        String::new()
-    } else {
-        t.format_rfc3339_nano()
-    }
-}
-
-fn task_row(t: TaskItem) -> TaskRow {
-    TaskRow {
-        id: t.id,
-        title: t.title,
-        body: t.body,
-        state: t.state.as_str().to_string(),
-        prev_state: t
-            .prev_state
-            .map(|s| s.as_str().to_string())
-            .unwrap_or_default(),
-        blocked_reason: t.blocked_reason,
-        blocked_by_decision: t.blocked_by_decision,
-        parent_id: t.parent_id,
-        source: t.source,
-        target_hosts: t.target_hosts,
-        installed_hosts: t.installed_hosts,
-        owner: t.owner,
-        claim_host: t.claim_host,
-        claim_agent: t.claim_agent,
-        assigned_by: t.assigned_by,
-        claimed_at: format_bus_time(&t.claimed_at),
-        self_claimed: t.self_claimed,
-        claim_run_id: t.claim_run_id,
-        green_revision: t.green_revision,
-        priority: t.priority,
-        created_by: t.created_by,
-        created_at: format_bus_time(&t.created_at),
-        updated_at: format_bus_time(&t.updated_at),
-        closed_at: format_bus_time(&t.closed_at),
-        version: t.version,
-    }
-}
-
-fn decision_row(d: Decision) -> DecisionRow {
-    DecisionRow {
-        id: d.id,
-        item_id: d.item_id,
-        kind: d.kind.as_str().to_string(),
-        blocking: d.blocking,
-        question: d.question,
-        question_sha256: d.question_sha256,
-        options: d
-            .options
-            .into_iter()
-            .map(|o| DecisionOptionRow {
-                key: o.key,
-                label: o.label,
-                detail: o.detail,
-            })
-            .collect(),
-        recommendation: d.recommendation,
-        needs: d.needs.as_str().to_string(),
-        asked_by: d.asked_by,
-        asked_at: format_bus_time(&d.asked_at),
-        status: d.status.as_str().to_string(),
-        answer_verbatim: d.answer_verbatim,
-        answer_kind: d.answer_kind.as_str().to_string(),
-        chosen_option: d.chosen_option,
-        answered_by: d.answered_by,
-        answered_host: d.answered_host,
-        answered_at: format_bus_time(&d.answered_at),
-        proof_kind: d
-            .proof_kind
-            .map(|p| p.as_str().to_string())
-            .unwrap_or_default(),
-        relayed_from_host: d.relayed_from_host,
-        relayed_msg_ref: d.relayed_msg_ref,
-        recorded_after_fact: d.recorded_after_fact,
-        relayed_msg_at: format_bus_time(&d.relayed_msg_at),
-        note_count: d.note_count,
-    }
 }
 
 /// What a peer is asked for, given what this host was: less, so the answer

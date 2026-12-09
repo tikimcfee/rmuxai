@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use agent_manage::{DecisionDetail, MessageLine, Slice, TaskDetail};
+pub use agent_wire::{KindedEvent, TaskReply};
 use serde::Deserialize;
 
 /// One status event: what an agent reported (not the resolved status; a host read corrects it).
@@ -196,6 +197,84 @@ impl BusLine {
             _ => return None,
         })
     }
+
+    /// Converts a typed [`KindedEvent`] (for example from a `control.sock`
+    /// `ControlEvent`) into a [`BusLine`], returning `None` for kinds the
+    /// manager model does not consume (`Focus`, `ClientFocus`) or events
+    /// missing required fields.
+    pub fn from_kinded(ev: &KindedEvent) -> Option<BusLine> {
+        match ev {
+            KindedEvent::Waiting { .. } => Some(BusLine::Waiting),
+            KindedEvent::Connected { .. } => Some(BusLine::Connected),
+            KindedEvent::Status(e) => {
+                if e.host.is_empty() || e.agent.is_empty() {
+                    return None;
+                }
+                Some(BusLine::Status(StatusEvent {
+                    host: e.host.clone(),
+                    agent: e.agent.clone(),
+                    status: e.status.clone(),
+                    end_reason: e.end_reason.clone(),
+                    event: e.event.clone(),
+                    detail: e.detail.clone(),
+                    tool: e.tool.clone(),
+                    session_id: e.session_id.clone(),
+                    transcript: e.transcript.clone(),
+                    at: e.at.format_or_empty(),
+                }))
+            }
+            KindedEvent::Agent(e) => {
+                if e.host.is_empty() || e.agent.is_empty() {
+                    return None;
+                }
+                Some(BusLine::Agent {
+                    host: e.host.clone(),
+                    agent: e.agent.clone(),
+                    change: e.change.clone(),
+                    reason: e.reason.clone(),
+                })
+            }
+            KindedEvent::Session(e) => {
+                if e.host.is_empty() {
+                    return None;
+                }
+                Some(BusLine::Session {
+                    host: e.host.clone(),
+                    agent: (!e.agent.is_empty()).then(|| e.agent.clone()),
+                    harness: e.harness.clone(),
+                    session_id: e.session_id.clone(),
+                    event: e.event.clone(),
+                    status: e.status.clone(),
+                })
+            }
+            KindedEvent::Changed(e) => {
+                if e.host.is_empty() {
+                    return None;
+                }
+                Some(BusLine::Changed {
+                    host: e.host.clone(),
+                    what: e.what.clone(),
+                    id: e.id.clone(),
+                })
+            }
+            KindedEvent::Message(m) => {
+                if m.msg.is_empty() || m.host().is_empty() {
+                    return None;
+                }
+                Some(BusLine::Message(m.clone()))
+            }
+            KindedEvent::Alive { host, up, .. } => {
+                if host.is_empty() {
+                    return None;
+                }
+                Some(BusLine::Alive {
+                    host: host.clone(),
+                    up: *up,
+                })
+            }
+            KindedEvent::Focus(_) | KindedEvent::ClientFocus(_) => None,
+        }
+    }
 }
 
 /// Whether the model follows the bus, and if not, why.
@@ -354,6 +433,53 @@ impl ItemRead {
             payload: serde_json::to_value(&req)
                 .expect("TaskRequest Show/DecideShow serialization cannot fail"),
         }
+    }
+
+    /// Converts a typed `OP_TASKS` [`TaskReply`] returned for [`Self::to_rpc`]
+    /// into the [`ItemAnswer`] expected by [`crate::Model::item_read_done`].
+    pub fn answer(&self, reply: TaskReply) -> Result<ItemAnswer, String> {
+        match (self.kind, reply) {
+            (ItemKind::Task, TaskReply::Detail(detail)) => {
+                Ok(ItemAnswer::Task(Box::new(detail.into())))
+            }
+            (ItemKind::Decision, TaskReply::DecisionDetail(detail)) => {
+                Ok(ItemAnswer::Decision(Box::new(detail.into())))
+            }
+            (ItemKind::Task, other) => Err(format!(
+                "unexpected task show reply for {}: expected detail, got {}",
+                self.id,
+                task_reply_kind(&other)
+            )),
+            (ItemKind::Decision, other) => Err(format!(
+                "unexpected decide show reply for {}: expected decision_detail, got {}",
+                self.id,
+                task_reply_kind(&other)
+            )),
+        }
+    }
+}
+
+fn task_reply_kind(reply: &TaskReply) -> &'static str {
+    match reply {
+        TaskReply::Info(_) => "info",
+        TaskReply::Where(_) => "where",
+        TaskReply::Item(_) => "item",
+        TaskReply::Items(_) => "items",
+        TaskReply::Detail(_) => "detail",
+        TaskReply::Blocked(_) => "blocked",
+        TaskReply::CheckRecorded(_) => "check_recorded",
+        TaskReply::Artifacts(_) => "artifacts",
+        TaskReply::Artifact(_) => "artifact",
+        TaskReply::Export(_) => "export",
+        TaskReply::Import(_) => "import",
+        TaskReply::Config(_) => "config",
+        TaskReply::CheckScript(_) => "check_script",
+        TaskReply::Decision(_) => "decision",
+        TaskReply::Decisions(_) => "decisions",
+        TaskReply::DecisionDetail(_) => "decision_detail",
+        TaskReply::DecisionAnswered(_) => "decision_answered",
+        TaskReply::DecisionRecorded(_) => "decision_recorded",
+        TaskReply::DecisionNote(_) => "decision_note",
     }
 }
 
@@ -706,5 +832,270 @@ mod tests {
             vec!["hub", "laptop", "phone"]
         );
         assert!(normalize_hosts::<_, &str>([]).is_empty());
+    }
+
+    #[test]
+    fn bus_line_from_kinded_matches_parse_across_all_variants() {
+        use agent_wire::{
+            AgentChangeEvent, ChangedEvent, ClientFocus, FocusEvent, SessionEvent,
+            StatusEvent as WireStatusEvent, Time,
+        };
+
+        let at = Time::date_utc(2026, 12, 9, 10, 20, 30, 500_000_000);
+        let cases = vec![
+            KindedEvent::Waiting {
+                for_: "bus".into(),
+                host: "hub".into(),
+                at,
+            },
+            KindedEvent::Connected {
+                reason: "start".into(),
+                at,
+            },
+            KindedEvent::Status(WireStatusEvent {
+                host: "hub".into(),
+                agent: "lead".into(),
+                status: "processing".into(),
+                end_reason: String::new(),
+                event: "PreToolUse".into(),
+                detail: "cargo test".into(),
+                tool: "Bash".into(),
+                session_id: "sess-1".into(),
+                transcript: "/tmp/t.jsonl".into(),
+                at,
+                ..Default::default()
+            }),
+            KindedEvent::Agent(AgentChangeEvent {
+                host: "hub".into(),
+                agent: "helper".into(),
+                change: "removed".into(),
+                reason: "cleanup".into(),
+                ..Default::default()
+            }),
+            KindedEvent::Session(SessionEvent {
+                host: "hub".into(),
+                harness: "claude".into(),
+                session_id: "s1".into(),
+                event: "Stop".into(),
+                status: "idle".into(),
+                agent: "lead".into(),
+                at,
+            }),
+            KindedEvent::Session(SessionEvent {
+                host: "hub".into(),
+                harness: "claude".into(),
+                session_id: "s2".into(),
+                event: "Stop".into(),
+                status: "idle".into(),
+                agent: String::new(),
+                at,
+            }),
+            KindedEvent::Changed(ChangedEvent {
+                host: "hub".into(),
+                what: "tasks".into(),
+                id: "hub-t42".into(),
+                at,
+            }),
+            KindedEvent::Message(MessageLine {
+                r#type: "message".into(),
+                id: 7,
+                msg: "hub:7".into(),
+                origin: "laptop".into(),
+                from: "lead@laptop".into(),
+                to: "worker@hub".into(),
+                at,
+                state: "delivered".into(),
+                via: "bus".into(),
+                preview: "go".into(),
+            }),
+            KindedEvent::Alive {
+                host: "laptop".into(),
+                up: true,
+                at,
+            },
+            KindedEvent::Focus(FocusEvent {
+                host: "hub".into(),
+                agent: "lead".into(),
+                at,
+                ..Default::default()
+            }),
+            KindedEvent::ClientFocus(ClientFocus {
+                client: "wall".into(),
+                target_host: "hub".into(),
+                ns: "agents".into(),
+                terminal: "agent-lead".into(),
+                session: "agent-lead".into(),
+                agent: Some("lead".into()),
+                for_bot: None,
+                at,
+                ..Default::default()
+            }),
+        ];
+
+        for ev in &cases {
+            let wire = serde_json::to_string(ev).unwrap();
+            assert_eq!(
+                BusLine::from_kinded(ev),
+                BusLine::parse(&wire),
+                "from_kinded diverged from parse for {wire}"
+            );
+        }
+
+        // Focus and ClientFocus map to None.
+        assert!(BusLine::from_kinded(&cases[9]).is_none());
+        assert!(BusLine::from_kinded(&cases[10]).is_none());
+
+        // Zero timestamp on StatusEvent becomes "" instead of Go's zero date.
+        let zero_status = KindedEvent::Status(WireStatusEvent {
+            host: "hub".into(),
+            agent: "lead".into(),
+            status: "idle".into(),
+            at: Time::zero(),
+            ..Default::default()
+        });
+        assert_eq!(
+            BusLine::from_kinded(&zero_status),
+            Some(BusLine::Status(StatusEvent {
+                host: "hub".into(),
+                agent: "lead".into(),
+                status: "idle".into(),
+                at: String::new(),
+                ..Default::default()
+            }))
+        );
+
+        // Missing required fields map to None.
+        assert!(
+            BusLine::from_kinded(&KindedEvent::Status(WireStatusEvent {
+                host: "hub".into(),
+                agent: String::new(),
+                ..Default::default()
+            }))
+            .is_none()
+        );
+        assert!(
+            BusLine::from_kinded(&KindedEvent::Agent(AgentChangeEvent {
+                host: String::new(),
+                agent: "lead".into(),
+                ..Default::default()
+            }))
+            .is_none()
+        );
+        assert!(
+            BusLine::from_kinded(&KindedEvent::Session(SessionEvent {
+                host: String::new(),
+                ..Default::default()
+            }))
+            .is_none()
+        );
+        assert!(
+            BusLine::from_kinded(&KindedEvent::Changed(ChangedEvent {
+                host: String::new(),
+                what: "tasks".into(),
+                ..Default::default()
+            }))
+            .is_none()
+        );
+        assert!(
+            BusLine::from_kinded(&KindedEvent::Message(MessageLine {
+                msg: "no-colon".into(),
+                ..Default::default()
+            }))
+            .is_none()
+        );
+        assert!(
+            BusLine::from_kinded(&KindedEvent::Alive {
+                host: String::new(),
+                up: true,
+                at,
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn item_read_answer_converts_task_and_decision_replies_and_rejects_mismatches() {
+        use agent_wire::{
+            Decision, DecisionKind, DecisionNeeds, DecisionStatus, ProofKind, TaskItem, TaskState,
+            TaskStoreInfo, Time, tasks as wire_tasks,
+        };
+
+        let now = Time::date_utc(2026, 12, 9, 11, 0, 0, 0);
+        let task_read = ItemRead {
+            seq: 1,
+            kind: ItemKind::Task,
+            id: "hub-t9".into(),
+        };
+        let dec_read = ItemRead {
+            seq: 2,
+            kind: ItemKind::Decision,
+            id: "hub-d3".into(),
+        };
+
+        let wire_td = wire_tasks::TaskDetail {
+            item: TaskItem {
+                id: "hub-t9".into(),
+                title: "wire events".into(),
+                state: TaskState::InProgress,
+                created_at: now,
+                updated_at: now,
+                version: 2,
+                ..Default::default()
+            },
+            registered_source_dir: "/srv/rmuxai".into(),
+            ..Default::default()
+        };
+        let wire_dd = wire_tasks::DecisionDetail {
+            decision: Decision {
+                id: "hub-d3".into(),
+                item_id: "hub-t9".into(),
+                kind: DecisionKind::Design,
+                question: "Ship it?".into(),
+                needs: DecisionNeeds::Relay,
+                status: DecisionStatus::Answered,
+                proof_kind: Some(ProofKind::UiDirect),
+                asked_at: now,
+                answered_at: now,
+                ..Default::default()
+            },
+            shared_msg_decisions: vec!["hub-d4".into()],
+            ..Default::default()
+        };
+
+        let task_ans = task_read
+            .answer(TaskReply::Detail(wire_td.clone()))
+            .expect("task detail converts");
+        assert_eq!(
+            task_ans,
+            ItemAnswer::Task(Box::new(TaskDetail::from(wire_td.clone())))
+        );
+
+        let dec_ans = dec_read
+            .answer(TaskReply::DecisionDetail(wire_dd.clone()))
+            .expect("decision detail converts");
+        assert_eq!(
+            dec_ans,
+            ItemAnswer::Decision(Box::new(DecisionDetail::from(wire_dd.clone())))
+        );
+
+        // Cross-kind and non-detail replies return clear errors.
+        let cross_task = task_read
+            .answer(TaskReply::DecisionDetail(wire_dd))
+            .unwrap_err();
+        assert!(
+            cross_task.contains("expected detail, got decision_detail"),
+            "{cross_task}"
+        );
+
+        let cross_dec = dec_read.answer(TaskReply::Detail(wire_td)).unwrap_err();
+        assert!(
+            cross_dec.contains("expected decision_detail, got detail"),
+            "{cross_dec}"
+        );
+
+        let other = task_read
+            .answer(TaskReply::Info(TaskStoreInfo::default()))
+            .unwrap_err();
+        assert!(other.contains("expected detail, got info"), "{other}");
     }
 }

@@ -389,6 +389,10 @@ mod tests {
                 },
             },
             ControlRequest {
+                id: 40,
+                op: ControlOp::EventsUnsubscribe,
+            },
+            ControlRequest {
                 id: 5,
                 op: ControlOp::FocusSet {
                     client: "wall".into(),
@@ -1274,5 +1278,174 @@ mod tests {
             untrack_json.contains(r#""dry_run":false"#),
             "dry_run=false must always serialize explicitly: {untrack_json}"
         );
+    }
+
+    #[test]
+    fn events_unsubscribe_wire_shape_and_task_detail_conversions() {
+        let req = ControlRequest {
+            id: 9,
+            op: ControlOp::EventsUnsubscribe,
+        };
+        let wire = serde_json::to_string(&req).unwrap();
+        assert_eq!(wire, r#"{"id":9,"op":"events_unsubscribe"}"#);
+        assert_eq!(serde_json::from_str::<ControlRequest>(&wire).unwrap(), req);
+
+        let now = Time::date_utc(2026, 12, 9, 12, 34, 56, 789_000_000);
+        let item = TaskItem {
+            id: "hub-t17".into(),
+            title: "add events".into(),
+            body: "details".into(),
+            state: TaskState::Blocked,
+            prev_state: Some(TaskState::InProgress),
+            blocked_reason: "waiting on decision".into(),
+            blocked_by_decision: true,
+            parent_id: "hub-t1".into(),
+            source: "rmuxai".into(),
+            target_hosts: vec!["hub".into(), "laptop-2".into()],
+            installed_hosts: vec!["hub".into()],
+            owner: "worker@hub".into(),
+            claim_host: "hub".into(),
+            claim_agent: "worker".into(),
+            assigned_by: "lead@hub".into(),
+            claimed_at: now,
+            self_claimed: true,
+            claim_run_id: 42,
+            green_revision: "abcdef1".into(),
+            landed_revision: "fedcba9".into(),
+            priority: 1,
+            created_by: "lead@hub".into(),
+            created_at: now,
+            updated_at: now,
+            closed_at: Time::zero(),
+            version: 5,
+        };
+        let dec = Decision {
+            id: "hub-d4".into(),
+            item_id: "hub-t17".into(),
+            kind: DecisionKind::Install,
+            blocking: true,
+            question: "Install now?".into(),
+            question_sha256: "deadbeef".into(),
+            options: vec![DecisionOption {
+                key: "a".into(),
+                label: "Yes".into(),
+                detail: "deploy to all".into(),
+            }],
+            recommendation: "a".into(),
+            needs: DecisionNeeds::Person,
+            asked_by: "lead@hub".into(),
+            asked_at: now,
+            status: DecisionStatus::Answered,
+            answer_verbatim: "yes".into(),
+            answer_kind: AnswerKind::Verbatim,
+            chosen_option: "a".into(),
+            answered_by: "operator".into(),
+            answered_host: "hub".into(),
+            answered_at: now,
+            proof_kind: Some(ProofKind::Relayed),
+            relayed_from_host: "phone".into(),
+            relayed_msg_ref: "hub:42".into(),
+            proof_key_id: "k1".into(),
+            proof_sig: "s1".into(),
+            recorded_after_fact: true,
+            relayed_msg_at: now,
+            note_count: 1,
+        };
+        let td = tasks::TaskDetail {
+            item: item.clone(),
+            refs: vec![TaskRef {
+                id: 3,
+                item_id: "hub-t17".into(),
+                source: "rmuxai".into(),
+                line: "model-events".into(),
+                revision: "1234567".into(),
+                subject: "on_event_at".into(),
+                verified_on: "hub".into(),
+                verified_at: now,
+                published: true,
+                source_url: "github.com/org/rmuxai".into(),
+                is_head: true,
+            }],
+            deps: vec![TaskDep {
+                item_id: "hub-t17".into(),
+                depends_on: "hub-t6".into(),
+                created_at: now,
+            }],
+            children: vec![TaskItem {
+                id: "hub-t18".into(),
+                title: "child".into(),
+                created_at: now,
+                updated_at: now,
+                ..Default::default()
+            }],
+            decisions: vec![dec.clone()],
+            notes: vec![TaskNote {
+                id: 9,
+                item_id: "hub-t17".into(),
+                kind: TaskNoteKind::Transition,
+                author: "worker@hub".into(),
+                body: "working".into(),
+                meta: BTreeMap::from([("k".into(), serde_json::json!(1))]),
+                created_at: now,
+            }],
+            installs: vec![TaskInstall {
+                item_id: "hub-t17".into(),
+                host: "hub".into(),
+                build_revision: "1234567".into(),
+                installed_at: now,
+                source: TaskInstallSource::FleetBuild,
+            }],
+            artifacts: vec![TaskArtifact {
+                id: 2,
+                item_id: "hub-t17".into(),
+                kind: TaskArtifactKind::Checkout,
+                host: "hub".into(),
+                ref_value: "/srv/wt".into(),
+                created_by: "lead@hub".into(),
+                created_at: now,
+                cleaned_at: Time::zero(),
+            }],
+            registered_check: Some(TaskRegisteredCheck {
+                name: "check".into(),
+                sha256: "abc".into(),
+            }),
+            registered_source_dir: "/srv/rmuxai".into(),
+            install_skips: BTreeMap::from([("laptop-2".into(), "dirty".into())]),
+        };
+        let dd = tasks::DecisionDetail {
+            decision: dec,
+            notes: vec![DecisionNote {
+                id: 1,
+                decision_id: "hub-d4".into(),
+                author: "lead@hub".into(),
+                host: "hub".into(),
+                body: "confirmed".into(),
+                created_at: now,
+            }],
+            shared_msg_decisions: vec!["hub-d5".into()],
+        };
+
+        // Direct From conversions must match JSON wire deserialization identically.
+        let td_via_json: fleet::TaskDetail =
+            serde_json::from_str(&serde_json::to_string(&td).unwrap()).unwrap();
+        let td_direct = fleet::TaskDetail::from(td);
+        assert_eq!(td_direct, td_via_json);
+
+        let dd_via_json: fleet::DecisionDetail =
+            serde_json::from_str(&serde_json::to_string(&dd).unwrap()).unwrap();
+        let dd_direct = fleet::DecisionDetail::from(dd);
+        assert_eq!(dd_direct, dd_via_json);
+
+        // Zero timestamps convert to empty strings (matching `manage.rs` rows).
+        let zero_item = fleet::TaskRow::from(TaskItem::default());
+        assert_eq!(zero_item.created_at, "");
+        assert_eq!(zero_item.updated_at, "");
+        assert_eq!(zero_item.claimed_at, "");
+        assert_eq!(zero_item.closed_at, "");
+        let zero_dec = fleet::DecisionRow::from(Decision::default());
+        assert_eq!(zero_dec.asked_at, "");
+        assert_eq!(zero_dec.answered_at, "");
+        assert_eq!(zero_dec.relayed_msg_at, "");
+        assert_eq!(zero_dec.proof_kind, "");
     }
 }

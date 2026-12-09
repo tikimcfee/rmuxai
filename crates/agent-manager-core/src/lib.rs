@@ -38,6 +38,7 @@ pub use agent_manage::{
     HostView, MessageLine, SessionRow, SessionState, Slice, TaskDetail, TaskRow, View, human_age,
     human_bytes, human_tokens,
 };
+pub use agent_wire::{KindedEvent, TaskReply};
 pub use messages::MessageLog;
 #[cfg(feature = "cli-runner")]
 pub use runner::{AgentCli, Follower};

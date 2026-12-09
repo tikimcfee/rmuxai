@@ -2130,3 +2130,200 @@ impl DecisionDetail {
         }
     }
 }
+
+impl From<crate::tasks::TaskItem> for TaskRow {
+    fn from(t: crate::tasks::TaskItem) -> Self {
+        Self {
+            id: t.id,
+            title: t.title,
+            body: t.body,
+            state: t.state.as_str().to_string(),
+            prev_state: t
+                .prev_state
+                .map(|s| s.as_str().to_string())
+                .unwrap_or_default(),
+            blocked_reason: t.blocked_reason,
+            blocked_by_decision: t.blocked_by_decision,
+            parent_id: t.parent_id,
+            source: t.source,
+            target_hosts: t.target_hosts,
+            installed_hosts: t.installed_hosts,
+            owner: t.owner,
+            claim_host: t.claim_host,
+            claim_agent: t.claim_agent,
+            assigned_by: t.assigned_by,
+            claimed_at: t.claimed_at.format_or_empty(),
+            self_claimed: t.self_claimed,
+            claim_run_id: t.claim_run_id,
+            green_revision: t.green_revision,
+            priority: t.priority,
+            created_by: t.created_by,
+            created_at: t.created_at.format_or_empty(),
+            updated_at: t.updated_at.format_or_empty(),
+            closed_at: t.closed_at.format_or_empty(),
+            version: t.version,
+        }
+    }
+}
+
+impl From<crate::tasks::TaskRef> for TaskRefRow {
+    fn from(r: crate::tasks::TaskRef) -> Self {
+        Self {
+            id: r.id,
+            item_id: r.item_id,
+            source: r.source,
+            line: r.line,
+            revision: r.revision,
+            subject: r.subject,
+            verified_on: r.verified_on,
+            verified_at: r.verified_at.format_or_empty(),
+            published: r.published,
+            source_url: r.source_url,
+            is_head: r.is_head,
+        }
+    }
+}
+
+impl From<crate::tasks::TaskDep> for TaskDepRow {
+    fn from(d: crate::tasks::TaskDep) -> Self {
+        Self {
+            item_id: d.item_id,
+            depends_on: d.depends_on,
+            created_at: d.created_at.format_or_empty(),
+        }
+    }
+}
+
+impl From<crate::tasks::TaskInstall> for TaskInstallRow {
+    fn from(i: crate::tasks::TaskInstall) -> Self {
+        Self {
+            item_id: i.item_id,
+            host: i.host,
+            build_revision: i.build_revision,
+            installed_at: i.installed_at.format_or_empty(),
+            source: i.source.as_str().to_string(),
+        }
+    }
+}
+
+impl From<crate::tasks::TaskNote> for TaskNoteRow {
+    fn from(n: crate::tasks::TaskNote) -> Self {
+        Self {
+            id: n.id,
+            item_id: n.item_id,
+            kind: n.kind.as_str().to_string(),
+            author: n.author,
+            body: n.body,
+            created_at: n.created_at.format_or_empty(),
+        }
+    }
+}
+
+impl From<crate::tasks::TaskArtifact> for TaskArtifactRow {
+    fn from(a: crate::tasks::TaskArtifact) -> Self {
+        Self {
+            id: a.id,
+            item_id: a.item_id,
+            kind: a.kind.as_str().to_string(),
+            host: a.host,
+            ref_value: a.ref_value,
+            created_by: a.created_by,
+            created_at: a.created_at.format_or_empty(),
+            cleaned_at: a.cleaned_at.format_or_empty(),
+        }
+    }
+}
+
+impl From<crate::tasks::TaskRegisteredCheck> for TaskRegisteredCheckRow {
+    fn from(c: crate::tasks::TaskRegisteredCheck) -> Self {
+        Self {
+            name: c.name,
+            sha256: c.sha256,
+        }
+    }
+}
+
+impl From<crate::tasks::TaskDetail> for TaskDetail {
+    fn from(d: crate::tasks::TaskDetail) -> Self {
+        Self {
+            item: d.item.into(),
+            refs: d.refs.into_iter().map(Into::into).collect(),
+            deps: d.deps.into_iter().map(Into::into).collect(),
+            children: d.children.into_iter().map(Into::into).collect(),
+            decisions: d.decisions.into_iter().map(Into::into).collect(),
+            notes: d.notes.into_iter().map(Into::into).collect(),
+            installs: d.installs.into_iter().map(Into::into).collect(),
+            artifacts: d.artifacts.into_iter().map(Into::into).collect(),
+            registered_check: d.registered_check.map(Into::into),
+            registered_source_dir: d.registered_source_dir,
+            install_skips: d.install_skips,
+        }
+    }
+}
+
+impl From<crate::tasks::DecisionOption> for DecisionOptionRow {
+    fn from(o: crate::tasks::DecisionOption) -> Self {
+        Self {
+            key: o.key,
+            label: o.label,
+            detail: o.detail,
+        }
+    }
+}
+
+impl From<crate::tasks::Decision> for DecisionRow {
+    fn from(d: crate::tasks::Decision) -> Self {
+        Self {
+            id: d.id,
+            item_id: d.item_id,
+            kind: d.kind.as_str().to_string(),
+            blocking: d.blocking,
+            question: d.question,
+            question_sha256: d.question_sha256,
+            options: d.options.into_iter().map(Into::into).collect(),
+            recommendation: d.recommendation,
+            needs: d.needs.as_str().to_string(),
+            asked_by: d.asked_by,
+            asked_at: d.asked_at.format_or_empty(),
+            status: d.status.as_str().to_string(),
+            answer_verbatim: d.answer_verbatim,
+            answer_kind: d.answer_kind.as_str().to_string(),
+            chosen_option: d.chosen_option,
+            answered_by: d.answered_by,
+            answered_host: d.answered_host,
+            answered_at: d.answered_at.format_or_empty(),
+            proof_kind: d
+                .proof_kind
+                .map(|p| p.as_str().to_string())
+                .unwrap_or_default(),
+            relayed_from_host: d.relayed_from_host,
+            relayed_msg_ref: d.relayed_msg_ref,
+            recorded_after_fact: d.recorded_after_fact,
+            relayed_msg_at: d.relayed_msg_at.format_or_empty(),
+            note_count: d.note_count,
+        }
+    }
+}
+
+impl From<crate::tasks::DecisionNote> for DecisionNoteRow {
+    fn from(n: crate::tasks::DecisionNote) -> Self {
+        Self {
+            id: n.id,
+            decision_id: n.decision_id,
+            author: n.author,
+            host: n.host,
+            body: n.body,
+            created_at: n.created_at.format_or_empty(),
+        }
+    }
+}
+
+impl From<crate::tasks::DecisionDetail> for DecisionDetail {
+    fn from(d: crate::tasks::DecisionDetail) -> Self {
+        Self {
+            decision: d.decision.into(),
+            notes: d.notes.into_iter().map(Into::into).collect(),
+            shared_msg_decisions: d.shared_msg_decisions,
+        }
+    }
+}

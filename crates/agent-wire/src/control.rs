@@ -46,6 +46,9 @@ pub enum ControlOp {
         )]
         hosts: Vec<String>,
     },
+    /// Stop streaming bus events on this connection without closing the socket
+    /// or clearing owned focus records.
+    EventsUnsubscribe,
     FocusSet {
         #[serde(default, deserialize_with = "null_default")]
         client: String,
@@ -91,12 +94,12 @@ pub struct ControlResponse {
     pub id: u64,
     pub ok: bool,
     /// Serving host's `bus_instance` UUID when [`Self::host_ver`] applies to
-    /// the local host (for example `hello`, `events_subscribe`, `focus_set`,
-    /// `focus_clear`, a local `rpc`, or `target: "tasks"` resolved to the local
-    /// host); empty when omitted or when an `rpc` targeted a remote host or
-    /// `target: "all"` (where each host's inner reply body carries its own
-    /// `(bus_instance, host_ver)` stamp where the op has one, so local and
-    /// remote versions are never conflated).
+    /// the local host (for example `hello`, `events_subscribe`,
+    /// `events_unsubscribe`, `focus_set`, `focus_clear`, a local `rpc`, or
+    /// `target: "tasks"` resolved to the local host); empty when omitted or
+    /// when an `rpc` targeted a remote host or `target: "all"` (where each
+    /// host's inner reply body carries its own `(bus_instance, host_ver)` stamp
+    /// where the op has one, so local and remote versions are never conflated).
     #[serde(
         default,
         deserialize_with = "null_default",

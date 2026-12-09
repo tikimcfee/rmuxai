@@ -1819,6 +1819,28 @@ impl Model {
         self.on_bus_at(line, "", 0)
     }
 
+    /// Consumes a typed [`crate::follow::KindedEvent`] directly (without
+    /// re-parsing JSON). Events the manager model does not handle (`Focus`,
+    /// `ClientFocus`) return [`Effect::None`] without mutating model state.
+    pub fn on_event(&mut self, ev: &crate::follow::KindedEvent) -> Effect {
+        self.on_event_at(ev, "", 0)
+    }
+
+    /// Like [`Self::on_event`], carrying the serving host's
+    /// `(bus_instance, host_ver)` stamp from a `control.sock` `ControlEvent`
+    /// envelope to gate store-backstop refreshes.
+    pub fn on_event_at(
+        &mut self,
+        ev: &crate::follow::KindedEvent,
+        bus_instance: &str,
+        host_ver: u64,
+    ) -> Effect {
+        match BusLine::from_kinded(ev) {
+            Some(line) => self.on_bus_at(&line, bus_instance, host_ver),
+            None => Effect::None,
+        }
+    }
+
     /// Like [`Self::on_bus`], carrying the serving host's `(bus_instance, host_ver)`
     /// stamp when delivered over `control.sock`. Used to gate store-backstop
     /// (`changed(store)`) refreshes so snapshots already at or past `host_ver`
@@ -6325,6 +6347,161 @@ mod tests {
                 slices: vec![Slice::Tasks],
                 fresh: false,
             }
+        );
+    }
+
+    #[test]
+    fn on_event_at_handles_kinded_events_ignores_focus_and_feeds_item_read_answer() {
+        use agent_wire::{
+            ChangedEvent, ClientFocus, Decision, DecisionKind, FocusEvent, KindedEvent, TaskItem,
+            TaskReply, TaskState, Time, tasks as wire_tasks,
+        };
+
+        let at = Time::date_utc(2026, 12, 9, 12, 0, 0, 0);
+        let mut m = following();
+        m.set_wanted_slices([Slice::Agents, Slice::Tasks, Slice::Decisions]);
+        m.may_restart = false;
+
+        // Focus and ClientFocus map to None and must not set `may_restart` or trigger reads.
+        assert_eq!(
+            m.on_event_at(
+                &KindedEvent::Focus(FocusEvent {
+                    host: "hub".into(),
+                    agent: "lead".into(),
+                    at,
+                    ..Default::default()
+                }),
+                "inst-1",
+                10,
+            ),
+            Effect::None
+        );
+        assert_eq!(
+            m.on_event_at(
+                &KindedEvent::ClientFocus(ClientFocus {
+                    client: "wall".into(),
+                    target_host: "hub".into(),
+                    ns: "agents".into(),
+                    terminal: "agent-lead".into(),
+                    session: "agent-lead".into(),
+                    agent: Some("lead".into()),
+                    for_bot: None,
+                    at,
+                    ..Default::default()
+                }),
+                "inst-1",
+                11,
+            ),
+            Effect::None
+        );
+        assert!(
+            !m.may_restart,
+            "ignored Focus/ClientFocus events must not mark the stream proven"
+        );
+
+        // Stamped `KindedEvent::Changed(agents)` gates per-slice refresh identically to on_bus_at.
+        let r1 = one_read(m.on_event_at(
+            &KindedEvent::Changed(ChangedEvent {
+                host: "hub".into(),
+                what: "agents".into(),
+                id: String::new(),
+                at,
+            }),
+            "inst-1",
+            12,
+        ));
+        assert!(m.may_restart);
+        assert_eq!(r1.slices, vec![Slice::Agents]);
+        let mut hv = host_view("hub");
+        hv.hosts[0].slices = vec![Slice::Agents];
+        hv.hosts[0].bus_instance = "inst-1".into();
+        hv.hosts[0].host_ver = 15;
+        assert_eq!(m.host_read_done(&r1, Ok(hv), now()), Effect::None);
+        assert_eq!(
+            m.on_event_at(
+                &KindedEvent::Changed(ChangedEvent {
+                    host: "hub".into(),
+                    what: "agents".into(),
+                    id: String::new(),
+                    at,
+                }),
+                "inst-1",
+                15,
+            ),
+            Effect::None,
+            "snapshot already at host_ver 15 must suppress redundant refresh"
+        );
+
+        // Changed(tasks, id) -> ItemRead -> ItemRead::answer(TaskReply::Detail) -> item_read_done.
+        let eff = m.on_event_at(
+            &KindedEvent::Changed(ChangedEvent {
+                host: "hub".into(),
+                what: "tasks".into(),
+                id: "hub-t77".into(),
+                at,
+            }),
+            "inst-1",
+            16,
+        );
+        let item_read = match eff {
+            Effect::ReadItems(mut xs) => {
+                assert_eq!(xs.len(), 1);
+                xs.pop().unwrap()
+            }
+            other => panic!("expected ReadItems, got {other:?}"),
+        };
+        let reply = TaskReply::Detail(wire_tasks::TaskDetail {
+            item: TaskItem {
+                id: "hub-t77".into(),
+                title: "from rpc".into(),
+                state: TaskState::Review,
+                created_at: at,
+                updated_at: at,
+                version: 3,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let ans = item_read.answer(reply);
+        assert_eq!(m.item_read_done(&item_read, ans, now()), Effect::None);
+        assert_eq!(
+            m.task_details
+                .get("hub-t77")
+                .map(|d| (d.item.title.as_str(), d.item.state.as_str())),
+            Some(("from rpc", "review"))
+        );
+
+        // Changed(decisions, id) -> ItemRead -> ItemRead::answer(TaskReply::DecisionDetail) -> item_read_done.
+        let eff = m.on_event(&KindedEvent::Changed(ChangedEvent {
+            host: "hub".into(),
+            what: "decisions".into(),
+            id: "hub-d8".into(),
+            at,
+        }));
+        let dec_read = match eff {
+            Effect::ReadItems(mut xs) => {
+                assert_eq!(xs.len(), 1);
+                xs.pop().unwrap()
+            }
+            other => panic!("expected ReadItems, got {other:?}"),
+        };
+        let dec_reply = TaskReply::DecisionDetail(wire_tasks::DecisionDetail {
+            decision: Decision {
+                id: "hub-d8".into(),
+                kind: DecisionKind::Push,
+                question: "Push branch?".into(),
+                asked_at: at,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let dec_ans = dec_read.answer(dec_reply);
+        assert_eq!(m.item_read_done(&dec_read, dec_ans, now()), Effect::None);
+        assert_eq!(
+            m.decision_details
+                .get("hub-d8")
+                .map(|d| d.decision.question.as_str()),
+            Some("Push branch?")
         );
     }
 }

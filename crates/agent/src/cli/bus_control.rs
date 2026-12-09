@@ -141,8 +141,15 @@ const SUBSCRIBE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 const FOCUS_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Capabilities advertised in `Hello` replies.
-const CONTROL_CAPABILITIES: &[&str] =
-    &["rpc", "events", "focus", "transcript", "view", "manage_ops"];
+const CONTROL_CAPABILITIES: &[&str] = &[
+    "rpc",
+    "events",
+    "focus",
+    "transcript",
+    "view",
+    "manage_ops",
+    "events_unsubscribe",
+];
 
 /// Terminal frame written via the `/dev/null` reserve FD under `EMFILE`.
 const CONTROL_EMFILE_REPLY: &[u8] =
@@ -1332,6 +1339,31 @@ fn prepare_slow_closing(
     *out_event_bytes = 0;
 }
 
+/// Drops unsent queued event frames from `out_buf` on `events_unsubscribe`
+/// while preserving any partially-written front frame and all non-event replies.
+fn drop_unsent_events(
+    out_buf: &mut VecDeque<OutFrame>,
+    out_bytes: &mut usize,
+    out_event_bytes: &mut usize,
+) {
+    let mut kept = VecDeque::with_capacity(out_buf.len());
+    let mut total = 0usize;
+    let mut event_total = 0usize;
+    while let Some(frame) = out_buf.pop_front() {
+        if frame.off > 0 || !frame.is_event {
+            let rem = frame.bytes.len().saturating_sub(frame.off);
+            total += rem;
+            if frame.is_event {
+                event_total += rem;
+            }
+            kept.push_back(frame);
+        }
+    }
+    *out_buf = kept;
+    *out_bytes = total;
+    *out_event_bytes = event_total;
+}
+
 /// Returns `true` when a connection that already hit `read_eof` with an empty
 /// (or unwritable) `out_buf` can safely close.
 ///
@@ -1891,6 +1923,7 @@ fn handle_control_conn_with_hook<F: FnMut()>(
                             continue;
                         }
                         let mut produced: Vec<(Vec<u8>, bool)> = Vec::new();
+                        let mut should_drop_unsent_events = false;
                         dispatch_control_line(
                             conn_id,
                             &req_line,
@@ -1901,8 +1934,12 @@ fn handle_control_conn_with_hook<F: FnMut()>(
                             &mut owned_focus_clients,
                             &mut local_guard,
                             &mut remote_guard,
+                            &mut should_drop_unsent_events,
                             &mut produced,
                         );
+                        if should_drop_unsent_events {
+                            drop_unsent_events(&mut out_buf, &mut out_bytes, &mut out_event_bytes);
+                        }
                         if !write_closed {
                             for (bytes, is_event) in produced {
                                 if let Err((limit, what)) = push_out(
@@ -1989,6 +2026,7 @@ fn dispatch_control_line(
     owned_focus_clients: &mut HashSet<String>,
     local_guard: &mut Option<LocalEventGuard>,
     remote_guard: &mut Option<RemoteEventGuard>,
+    drop_unsent_events_flag: &mut bool,
     out: &mut Vec<(Vec<u8>, bool)>,
 ) {
     let req: ControlRequest = match serde_json::from_slice(line) {
@@ -2262,6 +2300,39 @@ fn dispatch_control_line(
                     out.push((line, true));
                 }
             }
+        }
+
+        ControlOp::EventsUnsubscribe => {
+            // Drop event subscriptions and clear queued unsent events while
+            // keeping the connection open and `owned_focus_clients` intact.
+            // Never reset `slow_overflow`: once overflow has latched on this
+            // connection, the main loop transitions to slow-subscriber close.
+            {
+                let mut st = inbox.mu.lock().unwrap_or_else(|e| e.into_inner());
+                if st.slow_overflow {
+                    return;
+                }
+                st.subscribed = false;
+                st.hosts_filter = None;
+                st.own_host_subscribed = false;
+                st.events.clear();
+                st.event_bytes = 0;
+            }
+            *local_guard = None;
+            *remote_guard = None;
+            *drop_unsent_events_flag = true;
+            let (bus_instance, host_ver) = shared.host_ver.snapshot();
+            out.push((
+                encode_response_line(&ControlResponse {
+                    id: req.id,
+                    ok: true,
+                    bus_instance,
+                    host_ver,
+                    error: String::new(),
+                    data: None,
+                }),
+                false,
+            ));
         }
 
         ControlOp::FocusSet {
@@ -3404,6 +3475,12 @@ mod tests {
             .unwrap_or_else(|e| panic!("not a ControlResponse ({desc}) {v}: {e}"))
     }
 
+    fn read_event(r: &mut BufReader<UnixStream>, desc: &str) -> ControlEvent {
+        let v = read_json(r, desc);
+        serde_json::from_value(v.clone())
+            .unwrap_or_else(|e| panic!("not a ControlEvent ({desc}) {v}: {e}"))
+    }
+
     fn wait_bus_event(
         r: &mut BufReader<UnixStream>,
         pred: impl Fn(&ControlEvent) -> bool,
@@ -3546,7 +3623,15 @@ mod tests {
         );
         assert_eq!(
             hello.capabilities,
-            vec!["rpc", "events", "focus", "transcript", "view", "manage_ops"]
+            vec![
+                "rpc",
+                "events",
+                "focus",
+                "transcript",
+                "view",
+                "manage_ops",
+                "events_unsubscribe"
+            ]
         );
         drop(w);
         drop(r);
@@ -5191,6 +5276,7 @@ mod tests {
         let mut owned_focus = HashSet::new();
         let mut local_guard = None;
         let mut remote_guard = None;
+        let mut drop_unsent = false;
         let mut out = Vec::new();
         let line = serde_json::to_vec(&ControlRequest {
             id: 42,
@@ -5208,7 +5294,31 @@ mod tests {
             &mut owned_focus,
             &mut local_guard,
             &mut remote_guard,
+            &mut drop_unsent,
             &mut out,
+        );
+
+        let unsub_line = serde_json::to_vec(&ControlRequest {
+            id: 43,
+            op: ControlOp::EventsUnsubscribe,
+        })
+        .unwrap();
+        dispatch_control_line(
+            1,
+            &unsub_line,
+            &shared,
+            &stop_ctx,
+            &inbox,
+            &rpc_workers,
+            &mut owned_focus,
+            &mut local_guard,
+            &mut remote_guard,
+            &mut drop_unsent,
+            &mut out,
+        );
+        assert!(
+            !drop_unsent,
+            "events_unsubscribe must not touch out_buf once slow_overflow is latched"
         );
 
         let st = inbox.mu.lock().unwrap();
@@ -7438,6 +7548,189 @@ mod tests {
             fr.left
         );
         assert_eq!(leaf.handler.friction_resolves.load(Ordering::SeqCst), 1);
+
+        drop(w);
+        drop(r);
+        srv.stop();
+    }
+
+    #[test]
+    fn control_sock_events_unsubscribe_stops_events_preserves_focus_and_allows_resubscribe() {
+        let busd = require_busd();
+        let node = ControlTestNode::start_single("hub", busd);
+
+        let sock_path = control_socket_path(&node.bus_dir);
+        let lock_path = control_lock_path(&node.bus_dir);
+        let cfg = node.control_cfg(DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES);
+        let mut srv = ControlServer::start_with_lock(&sock_path, Some(&lock_path), cfg).unwrap();
+
+        let (mut w, mut r) = connect_client(&sock_path);
+
+        // 1. Set client focus owned by this connection.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 1,
+                op: ControlOp::FocusSet {
+                    client: "wall".into(),
+                    target_host: "hub".into(),
+                    ns: "agents".into(),
+                    terminal: "agent-lead".into(),
+                    session: "agent-lead".into(),
+                    agent: Some("lead".into()),
+                    for_bot: None,
+                },
+            },
+        );
+        let focus_resp = read_response(&mut r, "focus_set");
+        assert!(focus_resp.ok, "{focus_resp:?}");
+        assert!(
+            node.store.get_host_state("focus/wall").unwrap().is_some(),
+            "focus/wall should be persisted before unsubscribe"
+        );
+
+        // 2. Subscribe to own-host events and verify live events arrive.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 2,
+                op: ControlOp::EventsSubscribe {
+                    hosts: vec!["hub".into()],
+                },
+            },
+        );
+        let sub_resp = read_response(&mut r, "events_subscribe");
+        assert!(sub_resp.ok, "{sub_resp:?}");
+        let start_ev = read_event(&mut r, "connected start");
+        assert!(matches!(
+            start_ev.event,
+            KindedEvent::Connected { ref reason, .. } if reason == CONNECTED_START
+        ));
+
+        let ver_before = node.host_ver.host_ver();
+        publish_changed(
+            &node.nc,
+            &ChangedEvent {
+                host: "hub".into(),
+                what: CHANGED_FRICTION.into(),
+                id: "1".into(),
+                at: agent_bus::time_now(),
+            },
+        )
+        .unwrap();
+        let ev1 = wait_bus_event(
+            &mut r,
+            |ev| matches!(&ev.event, KindedEvent::Changed(c) if c.what == CHANGED_FRICTION && c.id == "1"),
+            "live changed while subscribed",
+        );
+        assert!(ev1.host_ver > ver_before);
+
+        // 3. Unsubscribe -> OK reply stamped with local (bus_instance, host_ver),
+        //    connection stays open, owned focus stays intact.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 3,
+                op: ControlOp::EventsUnsubscribe,
+            },
+        );
+        let unsub_resp = read_response(&mut r, "events_unsubscribe");
+        assert!(unsub_resp.ok, "{unsub_resp:?}");
+        assert_eq!(unsub_resp.id, 3);
+        assert_eq!(unsub_resp.bus_instance, node.host_ver.bus_instance());
+        assert!(unsub_resp.host_ver >= ev1.host_ver);
+
+        // Owned focus record is NOT cleared by events_unsubscribe.
+        assert!(
+            node.store.get_host_state("focus/wall").unwrap().is_some(),
+            "events_unsubscribe must preserve owned focus records"
+        );
+
+        // Idempotent when already unsubscribed.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 4,
+                op: ControlOp::EventsUnsubscribe,
+            },
+        );
+        let unsub2 = read_response(&mut r, "events_unsubscribe idempotent");
+        assert!(unsub2.ok, "{unsub2:?}");
+
+        // Publish a changed event and wait deterministically on HostVersionState
+        // until the funnel has processed it, then run a synchronous OP_LIST RPC
+        // barrier on the same connection: the very next frame on the socket MUST
+        // be the OP_LIST reply, with zero bus event frames delivered.
+        let target_ver = node.host_ver.host_ver() + 1;
+        publish_changed(
+            &node.nc,
+            &ChangedEvent {
+                host: "hub".into(),
+                what: CHANGED_FRICTION.into(),
+                id: "2".into(),
+                at: agent_bus::time_now(),
+            },
+        )
+        .unwrap();
+        assert!(
+            node.host_ver.wait_ver(target_ver, TEST_TIMEOUT) >= target_ver,
+            "funnel should process published changed event"
+        );
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 5,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: OP_LIST.into(),
+                    payload: Some(serde_json::json!({})),
+                },
+            },
+        );
+        let next_frame = read_json(&mut r, "rpc reply after unsubscribe");
+        assert_eq!(
+            next_frame.get("id").and_then(|v| v.as_u64()),
+            Some(5),
+            "expected OP_LIST reply with zero events delivered after unsubscribe, got: {next_frame}"
+        );
+        let list_resp: ControlResponse = serde_json::from_value(next_frame).unwrap();
+        assert!(list_resp.ok, "{list_resp:?}");
+
+        // 4. Re-subscribe on the SAME connection -> receives connected(start)
+        //    and subsequent live events again.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 6,
+                op: ControlOp::EventsSubscribe {
+                    hosts: vec!["hub".into()],
+                },
+            },
+        );
+        let resub_resp = read_response(&mut r, "events_subscribe again");
+        assert!(resub_resp.ok, "{resub_resp:?}");
+        let restart_ev = read_event(&mut r, "connected start after resubscribe");
+        assert!(matches!(
+            restart_ev.event,
+            KindedEvent::Connected { ref reason, .. } if reason == CONNECTED_START
+        ));
+
+        publish_changed(
+            &node.nc,
+            &ChangedEvent {
+                host: "hub".into(),
+                what: CHANGED_FRICTION.into(),
+                id: "3".into(),
+                at: agent_bus::time_now(),
+            },
+        )
+        .unwrap();
+        let ev3 = wait_bus_event(
+            &mut r,
+            |ev| matches!(&ev.event, KindedEvent::Changed(c) if c.what == CHANGED_FRICTION && c.id == "3"),
+            "live changed after resubscribe",
+        );
+        assert!(ev3.host_ver >= target_ver);
 
         drop(w);
         drop(r);
