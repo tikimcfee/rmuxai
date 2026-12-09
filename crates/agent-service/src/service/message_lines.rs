@@ -10,7 +10,9 @@
 //! aren't messages (they're typed unmarked, to run) and get no line.
 
 use agent_base::util::{sanitize_terminal, strip_ansi};
-use agent_bus::{HOST_NOT_VERIFIED, MESSAGE_PREVIEW_CHARS, MessageLine, VIA_BUS, VIA_LOCAL};
+use agent_bus::{
+    HOST_NOT_VERIFIED, LINE_MESSAGE, MESSAGE_PREVIEW_CHARS, MessageLine, VIA_BUS, VIA_LOCAL,
+};
 use agent_store::{AGENT_MESSAGE, AgentEvent, Message, Time};
 
 use super::agent_service::AgentService;
@@ -65,6 +67,23 @@ pub fn message_preview(content: &str) -> String {
         .chars()
         .take(MESSAGE_PREVIEW_CHARS)
         .collect()
+}
+
+/// A message event in a store as its wire [`MessageLine`]: `host` is the
+/// store's host, which recorded it.
+pub fn message_line(host: &str, ev: &AgentEvent) -> MessageLine {
+    MessageLine {
+        r#type: LINE_MESSAGE.to_string(),
+        id: ev.id,
+        msg: format!("{host}:{}", ev.message_id),
+        origin: ev.origin.clone(),
+        from: ev.sender.clone(),
+        to: format!("{}@{host}", ev.agent),
+        at: agent_wire::Time(ev.at.utc().0),
+        state: ev.status.clone(),
+        via: ev.via.clone(),
+        preview: ev.detail.clone(),
+    }
 }
 
 impl AgentService {
@@ -145,7 +164,7 @@ impl AgentService {
             return;
         };
         for ev in evs {
-            let _ = events.publish_message_line(&agent_export::message_line(&self.cfg.host, ev));
+            let _ = events.publish_message_line(&message_line(&self.cfg.host, ev));
         }
     }
 
@@ -156,7 +175,7 @@ impl AgentService {
             .storage
             .message_events(limit as i64)?
             .iter()
-            .map(|ev| agent_export::message_line(&self.cfg.host, ev))
+            .map(|ev| message_line(&self.cfg.host, ev))
             .collect())
     }
 }

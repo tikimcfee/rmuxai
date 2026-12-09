@@ -6,5 +6,6 @@ pub mod focus;
 pub mod handoff;
 pub mod run;
 pub mod skill;
+pub mod snapshot;
 pub mod template_op;
 pub mod templates;

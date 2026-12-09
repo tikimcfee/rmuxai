@@ -15,24 +15,21 @@ use std::time::Duration;
 use agent_base::config::Config;
 use agent_base::gostd::strconv;
 use agent_bus::{
-    Context, FLEET_TIMEOUT, FleetAgent, FleetFinding, FleetFriction, FleetHost, FleetJob,
-    FleetLongSession, FleetReport, FleetRequest, FleetView, RpcClient, Time,
+    Context, FLEET_TIMEOUT, FleetAgent, FleetFriction, FleetHost, FleetLongSession, FleetReport,
+    FleetRequest, FleetView, RpcClient, Time,
 };
 use agent_discovery::{Overrides as DiscoveryOverrides, dirs as discovery_dirs, new_index};
 use agent_service::{
     AGENT_STATUS_ENDED, AGENT_STATUS_UNKNOWN, AGENT_STATUS_WAITING, AgentService, FleetFn,
-    STATE_KEY_EFFORT, STATE_KEY_MODEL, friction_is_open, one_line,
+    friction_is_open, one_line,
 };
-use agent_store::{
-    AGENT_STATUS, Agent, AgentEvent, FRICTION_RESOLVED, FindingFilter, FrictionFilter, Store,
-    Time as StoreTime,
-};
+use agent_store::{Agent, AgentEvent, FRICTION_RESOLVED, FrictionFilter, Store, Time as StoreTime};
 use agent_transcript::{KIND_SYSTEM, read_file as read_transcript_file};
 use anyhow::Result;
 use chrono::{DateTime, TimeDelta, Utc};
 use rusqlite::{Connection, OpenFlags};
 
-use crate::{focus, handoff, run};
+use crate::snapshot::{HostReadOptions, build_host_snapshot, collect_canonical_agents};
 
 /// Status `waiting` strictly longer than this raises `stuck: waiting <dur>`.
 pub const WAITING_STUCK_AFTER: Duration = Duration::from_secs(10 * 60);
@@ -110,190 +107,21 @@ pub fn rpc_handler(
     })
 }
 
-/// One recorded local agent with its [`FleetAgent`] summary plus the extra
-/// store/status fields that `agent manage view` surfaces in `AgentRow`.
-#[derive(Debug, Clone)]
-pub struct LocalAgent {
-    pub fleet: FleetAgent,
-    pub adopted: bool,
-    pub created_at: StoreTime,
-    pub event: String,
-    pub tool: String,
-    pub tool_input: String,
-    pub status_at: StoreTime,
-    pub transcript: String,
-}
-
 /// Collects every recorded local agent's resolved status, flags, and metadata
-/// without touching handoff git repos, jobs, focus, friction, or findings.
+/// via the canonical host-read pipeline without touching handoff git repos,
+/// jobs, focus, friction, or findings.
 pub fn local_agents(
     service: &AgentService,
     store: &Store,
     cfg: &Config,
     opts: &Options,
-) -> Result<Vec<LocalAgent>> {
+) -> Result<Vec<FleetAgent>> {
     let now = opts.now.unwrap_or_else(Time::now);
-    let tree_state = store.read_tree(false)?;
-    collect_local_agents(service, store, cfg, opts, now, &tree_state)
+    collect_canonical_agents(service, store, cfg, now, opts.session_name.as_deref())
 }
 
-fn collect_local_agents(
-    service: &AgentService,
-    store: &Store,
-    cfg: &Config,
-    opts: &Options,
-    now: Time,
-    tree_state: &agent_store::Tree,
-) -> Result<Vec<LocalAgent>> {
-    let (events, _) = store.agent_events_after(0, i64::MAX)?;
-
-    let mut run_by_agent: HashMap<String, i64> = HashMap::new();
-    for (agent_name, r) in &tree_state.runs {
-        if r.ended_at.is_zero() {
-            run_by_agent.insert(agent_name.clone(), r.id);
-        }
-    }
-
-    let mut events_by_agent: HashMap<String, Vec<&AgentEvent>> = HashMap::new();
-    for ev in &events {
-        if ev.kind == AGENT_STATUS {
-            events_by_agent
-                .entry(ev.agent.clone())
-                .or_default()
-                .push(ev);
-        }
-    }
-
-    let mut out = Vec::with_capacity(tree_state.agents.len());
-    for a in &tree_state.agents {
-        let (
-            status,
-            end_reason,
-            detail,
-            event,
-            tool,
-            tool_input,
-            model,
-            effort,
-            updated_at,
-            reported_status,
-        ) = match service.status_info(&a.name) {
-            Ok(info) => {
-                let st = info.status.to_string();
-                let ti = if st == AGENT_STATUS_WAITING.as_str() {
-                    info.tool_input
-                } else {
-                    String::new()
-                };
-                (
-                    st,
-                    info.end_reason.as_str().to_string(),
-                    info.detail,
-                    info.event,
-                    info.tool,
-                    ti,
-                    info.model,
-                    info.effort,
-                    info.updated_at,
-                    info.reported_status.to_string(),
-                )
-            }
-            Err(_) => {
-                let state = |key: &str| -> Result<String> {
-                    Ok(store
-                        .get_state(&a.name, key)?
-                        .map(|e| e.value)
-                        .unwrap_or_default())
-                };
-                (
-                    AGENT_STATUS_UNKNOWN.to_string(),
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                    state(STATE_KEY_MODEL)?,
-                    state(STATE_KEY_EFFORT)?,
-                    StoreTime::default(),
-                    String::new(),
-                )
-            }
-        };
-
-        let run_id = run_by_agent.get(&a.name).copied().unwrap_or(0);
-        let since = resolve_since(
-            events_by_agent
-                .get(&a.name)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]),
-            run_id,
-            &status,
-            &reported_status,
-            &updated_at,
-            &a.created_at,
-        );
-
-        let pending = store.get_pending_messages(&a.name, 10_000)?;
-        let held = pending.len() as i64;
-        let oldest_held = pending
-            .first()
-            .map(|m| bus_time(&m.created_at))
-            .unwrap_or_default();
-
-        let session_id = service.last_session_id(&a.name);
-        let transcript = store
-            .get_state(&a.name, "_transcript")?
-            .map(|e| e.value)
-            .unwrap_or_default();
-        let model = service.agent_model_with_cfg(a, &model, &session_id, cfg);
-
-        let session_name = match opts.session_name.as_ref() {
-            Some(f) => f(a, &session_id).unwrap_or_default(),
-            None => service.cli_session_name(&a.name),
-        };
-
-        let staleness = service.agent_staleness(a, status == AGENT_STATUS_ENDED.as_str());
-        let mut fa = FleetAgent {
-            name: a.name.clone(),
-            session: a.session_name.clone(),
-            spawned_by: a.spawned_by.clone(),
-            backend: a.backend.clone(),
-            model,
-            effort,
-            status,
-            end_reason,
-            detail,
-            since,
-            held,
-            oldest_held,
-            session_id,
-            session_name,
-            cwd: a.cwd.clone(),
-            flags: Vec::new(),
-            children: Vec::new(),
-            practice_ver: staleness.practice_ver,
-            practice_stale: staleness.practice_stale,
-            cli_version: staleness.cli_version,
-            cli_stale: staleness.cli_stale,
-            adopted: a.adopted,
-            ..Default::default()
-        };
-        fa.flags = agent_flags(&fa, now);
-        out.push(LocalAgent {
-            fleet: fa,
-            adopted: a.adopted,
-            created_at: a.created_at,
-            event,
-            tool,
-            tool_input,
-            status_at: updated_at,
-            transcript,
-        });
-    }
-    Ok(out)
-}
-
-/// Builds this host's [`FleetHost`] snapshot strictly from state.
+/// Builds this host's [`FleetHost`] snapshot strictly from state via the
+/// canonical host-read builder.
 pub fn local(
     service: &AgentService,
     store: &Store,
@@ -301,107 +129,22 @@ pub fn local(
     build: &HostBuild,
     opts: &Options,
 ) -> Result<FleetHost> {
-    let now = opts.now.unwrap_or_else(Time::now);
-    let tree_state = store.read_tree(false)?;
-    let local = collect_local_agents(service, store, cfg, opts, now, &tree_state)?;
-
-    let mut flat_agents = Vec::with_capacity(local.len());
-    let mut handoffs = Vec::new();
-    let mut transcripts_by_agent: HashMap<String, String> = HashMap::new();
-
-    for (a, item) in tree_state.agents.iter().zip(local) {
-        if !item.transcript.is_empty() {
-            transcripts_by_agent.insert(a.name.clone(), item.transcript);
-        }
-        flat_agents.push(item.fleet);
-
-        let state_handoff = store
-            .get_state(&a.name, handoff::STATE_KEY_HANDOFF)?
-            .map(|e| e.value);
-        if let Some(ho_path) = handoff::find(&a.cwd, &a.name, state_handoff.as_deref()) {
-            match handoff::stale(&ho_path) {
-                Ok(Some(st)) => handoffs.push(st.into_fleet_handoff(&a.name, &ho_path)),
-                Ok(None) => {}
-                Err(err) => handoffs.push(handoff::unknown_fleet_handoff(
-                    &a.name,
-                    &ho_path,
-                    one_line(&format!("{err:#}")),
-                )),
-            }
-        }
-    }
-
-    let focus_ev = focus::get(store)?;
-    let jobs = run::list(store, false)?
-        .into_iter()
-        .map(|j| FleetJob {
-            id: j.id,
-            script: j.script,
-            by: j.by,
-            started_at: bus_time(&j.started_at),
-            unit: j.unit,
-            memory_max: j.memory_max,
-        })
-        .collect();
-
-    let fr = collect_friction(store)?;
-
-    let report = if opts.report {
-        Some(build_report(
-            &tree_state.agents,
-            &flat_agents,
-            &transcripts_by_agent,
-            cfg,
-            now,
-            fr.open_by_kind,
-            fr.resolved_by_kind,
-        ))
-    } else {
-        None
-    };
-
-    let agents = build_agent_tree(flat_agents);
-    let data_dir = service.data_dir();
-    let (practice_ver, practice_applied_ver, practice_drift) = if data_dir.is_empty() {
-        (0, 0, false)
-    } else {
-        let active_ver =
-            agent_practice::snapshot::load_active_meta(&data_dir).map_or(0, |m| m.practice_ver);
-        let applied_ver = agent_practice::materialize::load_applied_manifest(&data_dir)
-            .map_or(0, |m| m.practice_ver);
-        let drift = active_ver > 0 && applied_ver != active_ver;
-        (active_ver, applied_ver, drift)
-    };
-
-    Ok(FleetHost {
-        host: cfg.host.clone(),
-        build: build.build.clone(),
-        build_revision: build.build_revision.clone(),
-        local_changes: build.local_changes,
-        reachable: true,
-        error: String::new(),
-        agents,
-        focus: focus_ev,
-        jobs,
-        handoffs,
-        friction: fr.summary,
-        report,
-        findings: store
-            .list_findings(&FindingFilter::default())?
-            .into_iter()
-            .map(|f| FleetFinding {
-                id: f.id,
-                project: f.project,
-                kind: f.kind,
-                summary: f.summary,
-                owner: f.owner,
-            })
-            .collect(),
-        practice_ver,
-        practice_applied_ver,
-        practice_drift,
-        ..Default::default()
-    })
+    let snap = build_host_snapshot(
+        service,
+        store,
+        cfg,
+        build,
+        &HostReadOptions {
+            now: opts.now,
+            session_name: opts.session_name.clone(),
+            include_agents: true,
+            include_fleet_meta: true,
+            include_report: opts.report,
+            include_practice: true,
+            ..Default::default()
+        },
+    )?;
+    Ok(snap.into_fleet_host())
 }
 
 /// The most open findings `agent fleet` lists per host (it counts them all).
@@ -930,7 +673,7 @@ fn format_counts(map: &BTreeMap<String, i64>) -> String {
         .join(", ")
 }
 
-fn resolve_since(
+pub(crate) fn resolve_since(
     status_events: &[&AgentEvent],
     run_id: i64,
     resolved_status: &str,
@@ -968,13 +711,13 @@ fn resolve_since(
     bus_time(created_at)
 }
 
-struct FrictionCounts {
-    summary: Option<FleetFriction>,
-    open_by_kind: BTreeMap<String, i64>,
-    resolved_by_kind: BTreeMap<String, i64>,
+pub(crate) struct FrictionCounts {
+    pub(crate) summary: Option<FleetFriction>,
+    pub(crate) open_by_kind: BTreeMap<String, i64>,
+    pub(crate) resolved_by_kind: BTreeMap<String, i64>,
 }
 
-fn collect_friction(store: &Store) -> Result<FrictionCounts> {
+pub(crate) fn collect_friction(store: &Store) -> Result<FrictionCounts> {
     let all = store.list_friction(&FrictionFilter::default())?;
     let mut open_count: i64 = 0;
     let mut open_by_kind: BTreeMap<String, i64> = BTreeMap::new();
@@ -1009,7 +752,7 @@ fn collect_friction(store: &Store) -> Result<FrictionCounts> {
     })
 }
 
-fn build_report(
+pub(crate) fn build_report(
     raw_agents: &[Agent],
     flat_agents: &[FleetAgent],
     transcripts_by_agent: &HashMap<String, String>,
@@ -1146,7 +889,7 @@ fn query_messages_per_day_7d(db_path: &str, cutoff: DateTime<Utc>) -> BTreeMap<S
     per_day
 }
 
-fn bus_time(t: &StoreTime) -> Time {
+pub(crate) fn bus_time(t: &StoreTime) -> Time {
     if t.is_zero() {
         Time::default()
     } else {

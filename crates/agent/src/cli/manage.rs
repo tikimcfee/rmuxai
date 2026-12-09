@@ -9,17 +9,15 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use agent_base::gostd::filepath;
-use agent_buildinfo as buildinfo;
 use agent_bus::{Context, Decision, DecisionListRequest, RpcClient, TaskItem, TaskListRequest};
 use agent_discovery::{self as discovery, Query, Session, sessions::Liveness};
-use agent_fleet::fleet::{self, LocalAgent};
+use agent_fleet::snapshot::{HostReadOptions, build_host_snapshot};
 use agent_manage::{
-    AgentRow, Backup, DEPARTED_LIMIT, DataReport, DecisionOptionRow, DecisionRow, Facts, Footprint,
-    FrictionRow, HistoryRow, HostView, MESSAGE_LINES_KEPT, Request, SessionRow,
-    SessionState, Slice, TaskRow, Tokens, View, classify, host_slices, human_bytes, human_tokens,
-    is_all_host_slices, is_stale, llm_usage, parse_slices,
+    Backup, DEPARTED_LIMIT, DataReport, DecisionOptionRow, DecisionRow, Facts, Footprint, HostView,
+    Request, SessionRow, SessionState, Slice, TaskRow, Tokens, View, classify, host_slices,
+    human_bytes, human_tokens, is_all_host_slices, is_stale, llm_usage, parse_slices,
 };
-use agent_store::{CommandFilter, FrictionFilter, Time, Untracked, UsageRow};
+use agent_store::{Time, Untracked, UsageRow};
 use agent_transcript::UsageScan;
 use anyhow::Context as _;
 use chrono::{DateTime, Local, Utc};
@@ -701,6 +699,16 @@ fn query_peers(ctx: &Ctx, peers: &[String], req: &Request) -> Vec<HostView> {
 
 /// This host's part of the view. The bus's manage op answers with the same.
 pub(crate) fn local_host(ctx: &Ctx, req: &Request) -> anyhow::Result<HostView> {
+    local_host_with_version(ctx, req, None)
+}
+
+/// Same as [`local_host`], stamping `(bus_instance, host_ver)` captured before
+/// reading SQLite when served from `agent bus run`.
+pub(crate) fn local_host_with_version(
+    ctx: &Ctx,
+    req: &Request,
+    version_stamp: Option<(String, u64)>,
+) -> anyhow::Result<HostView> {
     let svc = ctx.service()?;
     let store = ctx.store()?;
     let now = Utc::now();
@@ -712,53 +720,34 @@ pub(crate) fn local_host(ctx: &Ctx, req: &Request) -> anyhow::Result<HostView> {
     let wants_data = req.wants(Slice::Data);
     let wants_usage = req.wants(Slice::Usage);
 
-    let (agents, departed_omitted, messages) = if wants_agents {
-        let local = fleet::local_agents(svc, svc.storage(), svc.config(), &fleet::Options::default())?;
-        let mut namespace = ctx.cfg().termd_namespace.clone();
-        if let Ok(termd) = ctx.termd()
-            && !termd.namespace().is_empty()
-        {
-            namespace = termd.namespace().to_string();
-        }
-        if namespace.is_empty() {
-            namespace = agent_termd::DEFAULT_NAMESPACE.to_string();
-        }
-        let live_sessions: Option<HashSet<String>> = svc
-            .tmux()
-            .list_sessions()
-            .ok()
-            .map(|ss| ss.into_iter().map(|s| s.name).collect());
-        let mut rows: Vec<AgentRow> = local
-            .iter()
-            .map(|a| agent_row(a, &namespace, live_sessions.as_ref()))
-            .collect();
-        let departed_omitted = if req.departed {
-            let live_names: HashSet<&str> = local.iter().map(|a| a.fleet.name.as_str()).collect();
-            let dirs = session_dirs(ctx);
-            let cap = if req.departed_limit > 0 {
-                (req.departed_limit as usize).min(DEPARTED_LIMIT)
-            } else {
-                DEPARTED_LIMIT
-            };
-            let departed = agent_export::departed_agents(
-                store,
-                &ctx.data_dir(),
-                &ctx.cfg().host,
-                &namespace,
-                &dirs,
-                &live_names,
-                cap,
-            )?;
-            rows.extend(departed.agents.iter().map(departed_agent_row));
-            departed.omitted as i64
-        } else {
-            0
-        };
-        let msgs = svc.message_lines(MESSAGE_LINES_KEPT).unwrap_or_default();
-        (rows, departed_omitted, msgs)
+    let cap = if req.departed_limit > 0 {
+        (req.departed_limit as usize).min(DEPARTED_LIMIT)
     } else {
-        (Vec::new(), 0, Vec::new())
+        DEPARTED_LIMIT
     };
+    let build = super::fleet::host_build();
+    let snap = build_host_snapshot(
+        svc,
+        store,
+        ctx.cfg(),
+        &build,
+        &HostReadOptions {
+            include_agents: wants_agents,
+            include_departed: wants_agents && req.departed,
+            departed_limit: cap,
+            include_messages: wants_agents,
+            include_practice: true,
+            include_friction_rows: wants_friction,
+            include_history: if wants_history { req.history } else { 0 },
+            session_dirs: if wants_agents && req.departed {
+                Some(session_dirs(ctx))
+            } else {
+                None
+            },
+            version_stamp,
+            ..Default::default()
+        },
+    )?;
 
     let (sessions, omitted, usage_pending, footprint, untracked_count) = if wants_sessions {
         let (mut sessions, omitted, footprint) = local_sessions(ctx, req, now)?;
@@ -802,181 +791,8 @@ pub(crate) fn local_host(ctx: &Ctx, req: &Request) -> anyhow::Result<HostView> {
         host_only
     };
 
-    Ok(HostView {
-        host: ctx.cfg().host.clone(),
-        build: buildinfo::id(),
-        reachable: true,
-        error: String::new(),
-        slices,
-        agents,
-        departed_omitted,
-        messages,
-        sessions,
-        sessions_omitted: omitted,
-        usage_pending,
-        friction: if wants_friction { friction_rows(ctx)? } else { Vec::new() },
-        history: if wants_history { history_rows(ctx, req.history)? } else { Vec::new() },
-        data,
-        llm_usage: if wants_usage { llm_usage::read_snapshot() } else { None },
-        ..HostView::default()
-    })
-}
-
-fn agent_harness(backend: &str, transcript: &str) -> &'static str {
-    if transcript.is_empty() {
-        ""
-    } else if backend == "claude" || transcript.contains("/.claude/projects/") {
-        "claude"
-    } else if backend == "agy" || transcript.contains("/antigravity-cli/brain/") {
-        "agy"
-    } else if backend == "kimi" || transcript.contains("/.kimi/sessions/") {
-        "kimi"
-    } else {
-        ""
-    }
-}
-
-fn stat_transcript(path: &str) -> (i64, String) {
-    if path.is_empty() {
-        return (0, String::new());
-    }
-    let Ok(meta) = std::fs::metadata(path) else {
-        return (0, String::new());
-    };
-    let size = meta.len() as i64;
-    let mtime = meta
-        .modified()
-        .ok()
-        .map(|t| Time::from(DateTime::<Utc>::from(t)).utc().format_rfc3339_nano())
-        .unwrap_or_default();
-    (size, mtime)
-}
-
-/// Bounds `AgentRow::tool_input` in manage replies (after secret redaction).
-const MAX_TOOL_INPUT_BYTES: usize = 4096;
-const TOOL_INPUT_TRUNCATED: &str = "… [truncated]";
-
-fn redact_and_cap_tool_input(raw: &str) -> String {
-    if raw.is_empty() {
-        return String::new();
-    }
-    let redacted = agent_dream::scrub::redact(raw);
-    if redacted.len() <= MAX_TOOL_INPUT_BYTES {
-        return redacted;
-    }
-    let mut cut = MAX_TOOL_INPUT_BYTES.saturating_sub(TOOL_INPUT_TRUNCATED.len());
-    while cut > 0 && !redacted.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    format!("{}{TOOL_INPUT_TRUNCATED}", &redacted[..cut])
-}
-
-fn agent_row(a: &LocalAgent, namespace: &str, live_sessions: Option<&HashSet<String>>) -> AgentRow {
-    let f = &a.fleet;
-    let (transcript_size, transcript_mtime) = stat_transcript(&a.transcript);
-    let harness = agent_harness(&f.backend, &a.transcript).to_string();
-    let attached = live_sessions.map(|s| s.contains(&f.session));
-    AgentRow {
-        name: f.name.clone(),
-        parent: f.spawned_by.clone(),
-        backend: f.backend.clone(),
-        model: f.model.clone(),
-        session: f.session.clone(),
-        namespace: namespace.to_string(),
-        status: f.status.clone(),
-        end_reason: f.end_reason.clone(),
-        detail: f.detail.clone(),
-        event: a.event.clone(),
-        tool: a.tool.clone(),
-        tool_input: redact_and_cap_tool_input(&a.tool_input),
-        since: if f.since.is_zero() {
-            String::new()
-        } else {
-            f.since.format_rfc3339_nano()
-        },
-        status_at: if a.status_at.is_zero() {
-            String::new()
-        } else {
-            a.status_at.utc().format_rfc3339_nano()
-        },
-        created_at: if a.created_at.is_zero() {
-            String::new()
-        } else {
-            a.created_at.utc().format_rfc3339_nano()
-        },
-        ended_at: String::new(),
-        held: f.held,
-        session_id: f.session_id.clone(),
-        transcript: a.transcript.clone(),
-        harness,
-        transcript_size,
-        transcript_mtime,
-        cwd: f.cwd.clone(),
-        flags: f.flags.clone(),
-        live: true,
-        attached,
-        resumable: agent_base::types::resumable(
-            &f.backend,
-            a.adopted,
-            &f.session_id,
-            f.status == "ended",
-        ),
-        adopted: a.adopted,
-    }
-}
-
-fn departed_agent_row(a: &agent_export::Agent) -> AgentRow {
-    let harness = if !a.dialect.is_empty() {
-        a.dialect.clone()
-    } else {
-        agent_harness(&a.backend, &a.transcript).to_string()
-    };
-    AgentRow {
-        name: a.name.clone(),
-        parent: a.parent.clone(),
-        backend: a.backend.clone(),
-        model: a.model.clone(),
-        session: a.session.clone(),
-        namespace: a.namespace.clone(),
-        status: a.status.clone(),
-        end_reason: a.end_reason.clone(),
-        detail: a.detail.clone(),
-        event: a.event.clone(),
-        tool: a.tool.clone(),
-        tool_input: String::new(),
-        since: String::new(),
-        status_at: if a.status_at.is_zero() {
-            String::new()
-        } else {
-            a.status_at.utc().format_rfc3339_nano()
-        },
-        created_at: if a.created_at.is_zero() {
-            String::new()
-        } else {
-            a.created_at.utc().format_rfc3339_nano()
-        },
-        ended_at: if a.ended_at.is_zero() {
-            String::new()
-        } else {
-            a.ended_at.utc().format_rfc3339_nano()
-        },
-        held: 0,
-        session_id: a.session_id.clone(),
-        transcript: a.transcript.clone(),
-        harness,
-        transcript_size: a.transcript_size,
-        transcript_mtime: if a.transcript_mtime.is_zero() {
-            String::new()
-        } else {
-            a.transcript_mtime.utc().format_rfc3339_nano()
-        },
-        cwd: a.cwd.clone(),
-        flags: Vec::new(),
-        live: false,
-        attached: a.attached,
-        resumable: false,
-        adopted: false,
-    }
+    let llm = if wants_usage { llm_usage::read_snapshot() } else { None };
+    Ok(snap.into_host_view(slices, sessions, omitted, usage_pending, data, llm))
 }
 
 fn footprint_of(index: &discovery::Index) -> BTreeMap<String, Footprint> {
@@ -1132,72 +948,6 @@ fn sum_subagents(rows: &mut [SessionRow]) {
         }
         rows[i].usage_with_subagents = Some(t);
     }
-}
-
-/// How many closed friction entries a view carries, newest first, after
-/// every open one.
-const CLOSED_FRICTION: usize = 50;
-
-fn friction_rows(ctx: &Ctx) -> anyhow::Result<Vec<FrictionRow>> {
-    let store = ctx.store()?;
-    let mut links: HashMap<i64, Vec<String>> = HashMap::new();
-    for l in store.list_friction_links(0)? {
-        links
-            .entry(l.friction_id)
-            .or_default()
-            .push(format!("{}@{}", l.peer_id, l.peer_host));
-    }
-    let mut entries = store.list_friction(&FrictionFilter::default())?;
-    let open = |status: &str| matches!(status, "open" | "accepted");
-    entries.sort_by(|a, b| {
-        open(&b.status)
-            .cmp(&open(&a.status))
-            .then(b.created_at.0.cmp(&a.created_at.0))
-    });
-    let mut closed = 0;
-    Ok(entries
-        .into_iter()
-        .filter(|f| {
-            if open(&f.status) {
-                return true;
-            }
-            closed += 1;
-            closed <= CLOSED_FRICTION
-        })
-        .map(|f| FrictionRow {
-            id: f.id,
-            kind: f.kind,
-            status: f.status,
-            summary: f.summary,
-            detail: f.detail,
-            filed_by: f.filed_by,
-            created_at: f.created_at.format_rfc3339(),
-            votes: f.votes,
-            links: links.remove(&f.id).unwrap_or_default(),
-            resolution: f.resolution,
-        })
-        .collect())
-}
-
-fn history_rows(ctx: &Ctx, limit: i64) -> anyhow::Result<Vec<HistoryRow>> {
-    if limit <= 0 {
-        return Ok(Vec::new());
-    }
-    let records = ctx.store()?.list_commands(&CommandFilter {
-        limit,
-        ..CommandFilter::default()
-    })?;
-    Ok(records
-        .into_iter()
-        .map(|r| HistoryRow {
-            at: r.started_at.format_rfc3339(),
-            agent: r.agent,
-            args: r.args,
-            exit_code: r.exit_code,
-            duration_ms: r.duration_ms,
-            error: r.error,
-        })
-        .collect())
 }
 
 fn file_size(path: &Path) -> i64 {

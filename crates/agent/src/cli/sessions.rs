@@ -6,17 +6,16 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use agent_base::gostd::{filepath, os as goos, time as gotime};
 use agent_base::types::Status;
-use agent_bus::Context;
 use agent_discovery::{self as discovery, Dir, Query, Session};
+use agent_fleet::fleet;
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use serde::Serialize;
 
 use super::command::{ArgRule, Def, Doc};
-use super::export::export_deps;
 use super::flags;
 use super::output::plural;
 use super::root::Ctx;
-use super::transcript::{live_now, session_dirs, utc_or_none};
+use super::transcript::{live_now, session_dirs};
 
 // `agent sessions`
 
@@ -410,50 +409,84 @@ fn add_days(t: DateTime<Local>, days: i64) -> DateTime<Local> {
         .unwrap_or_else(|| t + chrono::Duration::days(days))
 }
 
-/// Reads every run export --all sees on this host, with the transcript
-/// history each name recorded (Go: workgroupAgents).
+fn wire_utc_or_none(t: agent_bus::Time) -> Option<DateTime<Utc>> {
+    (!t.is_zero()).then(|| t.0.with_timezone(&Utc))
+}
+
+/// Reads every live agent (resolved status via `AgentService::status_info`) and
+/// every historical ended run in this host's store, with the transcript history
+/// each name recorded, for `agent sessions`, `agent transcript`, and `agent manage`.
 pub(crate) fn workgroup_agents(ctx: &Ctx) -> anyhow::Result<Vec<discovery::Agent>> {
     let data_dir = ctx.data_dir();
-    let mut tree = agent_export::Tree::new(export_deps(ctx), std::slice::from_ref(&data_dir), &[], true);
-    let snap = tree.snapshot(&Context::background());
-    tree.close();
-    let snap = snap?;
     let own = filepath::clean(&data_dir);
-    // By store and name: one list per name.
+    if !std::path::Path::new(&ctx.cfg().database_path).exists() {
+        return Ok(Vec::new());
+    }
+    let svc = ctx.service()?;
+    let store = ctx.store()?;
+    let cfg = ctx.cfg();
+    let dirs = session_dirs(ctx);
+    let live = fleet::local_agents(svc, store, cfg, &fleet::Options::default())?;
+    let ended = agent_service::ended_runs_for_discovery(
+        store,
+        &own,
+        svc.agent_namespace(),
+        &dirs,
+    )?;
+
     let mut history: HashMap<String, Vec<String>> = HashMap::new();
-    let mut agents = Vec::new();
-    for a in snap.agents {
-        let key = format!("{}\0{}", a.store, a.name);
-        if !history.contains_key(&key) {
-            // Another binary's store keeps the list where its default config
-            // does: beside its database, under logs/.
-            let list = if a.store == own {
-                ctx.cfg().transcripts_path(&a.name)
-            } else {
-                filepath::join(&[a.store.as_str(), "logs", &format!("{}.transcripts", a.name)])
-            };
-            let refs: Vec<String> = agent_service::read_transcript_refs(&list)
-                .into_iter()
-                .map(|r| r.path)
-                .collect();
-            history.insert(key.clone(), refs);
+    let mut history_for = |name: &str| -> Vec<String> {
+        if let Some(h) = history.get(name) {
+            return h.clone();
         }
+        let list = cfg.transcripts_path(name);
+        let refs: Vec<String> = agent_service::read_transcript_refs(&list)
+            .into_iter()
+            .map(|r| r.path)
+            .collect();
+        history.insert(name.to_string(), refs.clone());
+        refs
+    };
+
+    let mut agents = Vec::with_capacity(live.len() + ended.len());
+    for a in live {
+        let hist = history_for(&a.name);
         agents.push(discovery::Agent {
             name: a.name,
-            parent: a.parent,
-            store: a.store,
-            host: a.host,
+            parent: a.spawned_by,
+            store: own.clone(),
+            host: cfg.host.clone(),
             backend: a.backend,
-            live: a.live,
-            created_at: utc_or_none(&a.created_at),
-            ended_at: utc_or_none(&a.ended_at),
+            live: true,
+            created_at: wire_utc_or_none(a.created_at),
+            ended_at: None,
             status: a.status,
             end_reason: a.end_reason,
             event: a.event,
-            status_at: utc_or_none(&a.status_at),
+            status_at: wire_utc_or_none(a.status_at),
             session_id: a.session_id,
             transcript: a.transcript,
-            history: history.get(&key).cloned().unwrap_or_default(),
+            history: hist,
+        });
+    }
+    for d in ended {
+        let hist = history_for(&d.name);
+        agents.push(discovery::Agent {
+            name: d.name,
+            parent: d.parent,
+            store: own.clone(),
+            host: cfg.host.clone(),
+            backend: d.backend,
+            live: false,
+            created_at: wire_utc_or_none(d.created_at),
+            ended_at: wire_utc_or_none(d.ended_at),
+            status: d.status,
+            end_reason: d.end_reason,
+            event: d.event,
+            status_at: wire_utc_or_none(d.status_at),
+            session_id: d.session_id,
+            transcript: d.transcript,
+            history: hist,
         });
     }
     Ok(agents)

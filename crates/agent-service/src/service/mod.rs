@@ -10,6 +10,7 @@ mod agent_service;
 mod caller;
 mod confine;
 mod ctx;
+mod departed;
 mod dialog;
 mod errors;
 mod events;
@@ -42,6 +43,10 @@ pub use agent_service::*;
 pub use caller::termd_cgroup_leaf;
 pub use confine::STATE_KEY_DREAM_READ;
 pub use ctx::{CancelFn, Context, ContextError};
+pub use departed::{
+    DepartedAgent, DepartedAgents, departed_agents, ended_runs_for_discovery, stat_transcript,
+    transcript_harness,
+};
 pub use dialog::*;
 pub use errors::AgentNotFoundError;
 pub use events::*;
@@ -59,7 +64,7 @@ pub use instructions::{
     MAX_BRIEF_QUESTION_CHARS, MAX_BRIEF_TASKS, MAX_BRIEF_TITLE_CHARS, MAX_BRIEF_TOTAL_BYTES,
     MAX_BRIEFING_BYTES, format_assigned_work, skill_text,
 };
-pub use message_lines::{message_preview, message_sender};
+pub use message_lines::{message_line, message_preview, message_sender};
 pub use model::{validate_effort, validate_model};
 pub use practice_wire::{
     practice_bundle_from_snapshot, practice_meta_from_snapshot, snapshot_bundle_from_wire,
