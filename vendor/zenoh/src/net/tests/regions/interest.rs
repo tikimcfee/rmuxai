@@ -252,3 +252,250 @@ fn test_current_interest_finalization(mode: WhatAmI) {
 
     assert_eq!(s.recorder().declare_finals().len(), 1)
 }
+
+/// Test that for `InterestMode::Current` token queries, local current-token declares are
+/// delivered to the requesting session BEFORE the upstream `Interest` is sent on the north-bound
+/// transport — so an immediate upstream `DeclareToken` + `DeclareFinal` cannot close the query
+/// before local declares arrive (nor deadlock on `ctrl_lock`).
+#[test_case::test_matrix([WhatAmI::Client, WhatAmI::Peer])]
+fn test_current_token_declares_precede_upstream_interest(mode: WhatAmI) {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
+    };
+
+    use zenoh_protocol::network::{
+        declare::{Declare, DeclareBody, DeclareFinal},
+        ext::{self, NodeIdType},
+        NetworkBody,
+    };
+    use zenoh_transport::unicast::test_helpers::mock_transport_unicast;
+
+    use crate::net::{primitives::Primitives, routing::dispatcher::face::Face};
+
+    try_init_tracing_subscriber();
+
+    let g = HarnessBuilder::new()
+        .mode(mode)
+        .subregions([Region::Local])
+        .build();
+    let s1 = g.new_session();
+
+    let north_face_cell: Arc<OnceLock<Arc<Face>>> = Arc::new(OnceLock::new());
+    let north_face_cb = north_face_cell.clone();
+    let s1_recorder = s1.recorder_arc();
+    let saw_current_interest = Arc::new(AtomicBool::new(false));
+    let saw_current_interest_cb = saw_current_interest.clone();
+
+    let (mock_transport, _mock_inner) = mock_transport_unicast(
+        zenoh_protocol::core::ZenohIdProto::default(),
+        WhatAmI::Router,
+        Arc::new(move |msg| {
+            if let NetworkBody::Interest(i) = msg.body {
+                if i.mode == InterestMode::Current {
+                    saw_current_interest_cb.store(true, Ordering::SeqCst);
+                    // Local current-token declare (id=0, interest_id=Some(2)) must ALREADY have
+                    // been delivered to s1 before this upstream Interest was sent.
+                    let cur_tokens = s1_recorder.with_messages(|msgs| {
+                        msgs.iter()
+                            .filter(|m| {
+                                matches!(
+                                    m,
+                                    super::Message::Declare(Declare {
+                                        interest_id: Some(2),
+                                        body: DeclareBody::DeclareToken(d),
+                                        ..
+                                    }) if d.id == TokenId::default()
+                                )
+                            })
+                            .count()
+                    });
+                    assert_eq!(
+                        cur_tokens, 1,
+                        "local Current DeclareToken must be delivered before upstream Interest is sent"
+                    );
+
+                    // Synchronously reply with DeclareToken + DeclareFinal on the north face:
+                    // proves ctrl_lock is not held and verifies dedup + ordering.
+                    let north = north_face_cb.get().expect("north face initialized");
+                    north.send_declare(&mut Declare {
+                        interest_id: Some(i.id),
+                        ext_qos: ext::QoSType::DECLARE,
+                        ext_tstamp: None,
+                        ext_nodeid: NodeIdType::DEFAULT,
+                        body: DeclareBody::DeclareToken(DeclareToken {
+                            id: TokenId::default(),
+                            wire_expr: "test/a".into(),
+                        }),
+                    });
+                    north.send_declare(&mut Declare {
+                        interest_id: Some(i.id),
+                        ext_qos: ext::QoSType::DECLARE,
+                        ext_tstamp: None,
+                        ext_nodeid: NodeIdType::DEFAULT,
+                        body: DeclareBody::DeclareFinal(DeclareFinal),
+                    });
+                }
+            }
+        }),
+    );
+
+    let demux = g
+        .gateway
+        .new_transport_unicast(mock_transport, Region::North, Bound::South)
+        .unwrap();
+    let north_face = Arc::new(demux.face.clone());
+    north_face_cell.set(north_face.clone()).unwrap();
+
+    // Register a Future liveliness subscriber and populate a cached north-bound token so it lives
+    // in both `north.remote_tokens` and `s1`'s `local_tokens`.
+    s1.interest(1, InterestMode::Future, InterestOptions::TOKENS, "test/*");
+    north_face.send_declare(&mut Declare {
+        interest_id: None,
+        ext_qos: ext::QoSType::DECLARE,
+        ext_tstamp: None,
+        ext_nodeid: NodeIdType::DEFAULT,
+        body: DeclareBody::DeclareToken(DeclareToken {
+            id: 10,
+            wire_expr: "test/a".into(),
+        }),
+    });
+    assert_eq!(s1.recorder().tokens().len(), 1);
+
+    // Issue Current token query (id=2).
+    s1.interest(2, InterestMode::Current, InterestOptions::TOKENS, "test/*");
+
+    assert!(
+        saw_current_interest.load(Ordering::SeqCst),
+        "upstream Current interest must be dispatched"
+    );
+
+    // Verify exact message order delivered to s1 for interest_id=2:
+    // exactly one DeclareToken(id=0, "test/a") followed by DeclareFinal (no duplicate, no inversion).
+    let query_events: Vec<&'static str> = s1.recorder().with_messages(|msgs| {
+        msgs.iter()
+            .filter_map(|m| match m {
+                super::Message::Declare(Declare {
+                    interest_id: Some(2),
+                    body: DeclareBody::DeclareToken(d),
+                    ..
+                }) => {
+                    assert_eq!(d.id, TokenId::default());
+                    assert_eq!(d.wire_expr.as_str(), "test/a");
+                    Some("token")
+                }
+                super::Message::Declare(Declare {
+                    interest_id: Some(2),
+                    body: DeclareBody::DeclareFinal(_),
+                    ..
+                }) => Some("final"),
+                _ => None,
+            })
+            .collect()
+    });
+    assert_eq!(query_events, vec!["token", "final"]);
+}
+
+/// Test that a token arriving concurrently via a `Future` subscription while a `Current` token
+/// query is in flight is NOT dropped by `propagate_current_token` (even though it is now in
+/// `local_tokens`), while a token that was already emitted by `send_current_tokens` IS
+/// deduplicated.
+#[test]
+fn test_current_token_not_dropped_when_future_token_arrives_inflight() {
+    use zenoh_protocol::network::declare::{Declare, DeclareBody};
+
+    try_init_tracing_subscriber();
+
+    let r = Harness::new_router();
+    let c1 = Harness::new_client();
+    let c2 = Harness::new_client();
+
+    let s1 = c1.new_session();
+    let s2 = c2.new_session();
+
+    let r_face = FaceDef::default()
+        .region(Region::North)
+        .remote_bound(Bound::South)
+        .mode(WhatAmI::Router);
+    let c_face = FaceDef::default()
+        .mode(WhatAmI::Client)
+        .region(Region::default_south(WhatAmI::Client));
+
+    let mut c1_r = Connection {
+        a: &c1,
+        a2b: r_face,
+        b: &r,
+        b2a: c_face,
+    }
+    .establish();
+    c1_r.bi_fwd();
+
+    let mut c2_r = Connection {
+        a: &c2,
+        a2b: r_face,
+        b: &r,
+        b2a: c_face,
+    }
+    .establish();
+    c2_r.bi_fwd();
+
+    // s1 subscribes to Future tokens on "test/*"; s2 declares "test/a" beforehand.
+    s1.interest(1, InterestMode::Future, InterestOptions::TOKENS, "test/*");
+    c1_r.bi_fwd();
+
+    s2.declare_token(None, 1, "test/a");
+    c2_r.bi_fwd();
+    c1_r.bi_fwd();
+    assert_eq!(s1.recorder().tokens().len(), 1);
+
+    // s1 sends Current query (id=2). Do NOT forward c1 -> r yet!
+    s1.interest(2, InterestMode::Current, InterestOptions::TOKENS, "test/*");
+
+    // While query 2 is still in flight on c1 -> r, s2 declares "test/b", and r pushes it
+    // downstream to c1 via the Future subscription (inserting "test/b" into s1's local_tokens).
+    s2.declare_token(None, 2, "test/b");
+    c2_r.bi_fwd();
+    // Forward ONLY r -> c1 so c1 learns "test/b" before r processes query 2.
+    while c1_r.rev_fwd1().is_some() {}
+
+    // Now forward c1 -> r (query 2) and r -> c1 (replies + DeclareFinal).
+    c1_r.bi_fwd();
+
+    let mut query2_tokens: Vec<String> = s1.recorder().with_messages(|msgs| {
+        msgs.iter()
+            .filter_map(|m| match m {
+                super::Message::Declare(Declare {
+                    interest_id: Some(2),
+                    body: DeclareBody::DeclareToken(d),
+                    ..
+                }) => {
+                    assert_eq!(d.id, TokenId::default());
+                    Some(d.wire_expr.as_str().to_string())
+                }
+                _ => None,
+            })
+            .collect()
+    });
+    query2_tokens.sort();
+    assert_eq!(
+        query2_tokens,
+        vec!["test/a".to_string(), "test/b".to_string()],
+        "query 2 must receive test/a once (deduped) and test/b once (not dropped by local_tokens)"
+    );
+
+    let query2_finals = s1.recorder().with_messages(|msgs| {
+        msgs.iter()
+            .filter(|m| {
+                matches!(
+                    m,
+                    super::Message::Declare(Declare {
+                        interest_id: Some(2),
+                        body: DeclareBody::DeclareFinal(_),
+                        ..
+                    })
+                )
+            })
+            .count()
+    });
+    assert_eq!(query2_finals, 1);
+}

@@ -97,7 +97,7 @@ those APIs and drop this patch (and the `connect/retry` 1 ms override in
 
 `zenoh/` is `zenoh` 1.10.2 exactly as published on crates.io (upstream
 `eclipse-zenoh/zenoh`, tag `1.10.2`, commit `cc839802639e3b7ebea50990f7a819fe8990b0fe`,
-`zenoh/`), with one patch on top. The root `Cargo.toml` puts it in place with
+`zenoh/`), with two patches on top. The root `Cargo.toml` puts it in place with
 `[patch.crates-io]`, alongside `zenoh-link-tls`, and pins `zenoh` with `=1.10.2`.
 
 **Push-scan note:** `vendor/zenoh/DEFAULT_CONFIG.json5` holds upstream example
@@ -160,10 +160,50 @@ verify the upgrade).
     new hub receives the leaf's tokens (live sub + fresh `alive_now`) and can invoke a
     hub-to-leaf RPC.
 
+### 2. Deliver local current-token declares before upstream `Interest(Current)` (`zenoh-liveliness-get-current-ordering.patch`, ours)
+
+**Why.** In Zenoh 1.10.2, `Face::send_interest` (`src/net/routing/dispatcher/face.rs`) calls
+`hats[Region::North].route_interest(...)` before delivering locally collected `declares` from
+`send_current_tokens` (`src/net/routing/dispatcher/interests.rs`), and `hat::client` /
+`hat::peer` write the north-bound `Interest(mode: Current)` immediately inside `route_interest`
+while `ctrl_lock` is still held. When the session also holds a liveliness subscriber
+(`Future`/`CurrentFuture`) covering the queried token(s), the token is already in `local_tokens`:
+under load, the router responds so quickly that the client RX task drops the router's
+`DeclareToken` in `propagate_current_token` (`local_tokens.contains_key(&res)`) and delivers
+`DeclareFinal` to `Session::send_declare` — closing `liveliness_queries[qid]` — *before* the
+calling thread delivers its local `declares`. `session.liveliness().get(...)` then returns an
+empty reply set (`[]`) for live tokens, and the late `DeclareToken { id: 0, interest_id: Some(qid) }`
+falls through in `Session::send_declare` into `state.remote_tokens.entry(0)`. Separately,
+deduplicating `InterestMode::Current` replies against `local_tokens` in
+`propagate_current_token` drops any token that arrived concurrently via a `Future` subscription
+while the `Current` query was in flight.
+
+The patch:
+- Buffers north-bound `InterestMode::Current` messages in `Face::send_interest` and dispatches
+  them only *after* local `declares` have been delivered to the caller (keeping `Future` /
+  `CurrentFuture` dispatch under `ctrl_lock` so `InterestMode::Final` cannot overtake them).
+- Runs `send_current_tokens` before `route_interest` for `InterestMode::Current`, records the
+  exact set of locally emitted resources on `CurrentInterest::sent_tokens`, and deduplicates
+  upstream `Current` replies in `broker` / `peer` `propagate_current_token` against
+  `sent_tokens` rather than `local_tokens` (leaving `CurrentFuture` deduplication unchanged).
+- Guards `Session::send_declare` so a late stateless `DeclareToken` (`interest_id.is_some()`
+  with `id == TokenId::default()`) whose `liveliness_queries` entry is gone returns immediately
+  instead of registering under token id `0`.
+
+**What guards it.**
+- Deterministic unit tests in `vendor/zenoh` (run by `make test-vendor` and `make test`):
+  - `net::tests::regions::interest::test_current_token_declares_precede_upstream_interest`
+    (client and peer modes)
+  - `net::tests::regions::interest::test_current_token_not_dropped_when_future_token_arrives_inflight`
+  - `api::session::tests::test_late_current_token_after_query_close_does_not_register_remote_token`
+- End-to-end stress guard in `crates/agent-bus/tests/natsbus/kinds.rs`:
+  - `alive_now_never_returns_empty_while_liveliness_subscriber_holds_token`
+
 ### To update (`zenoh`)
 
 1. Copy the new crates.io source over `zenoh/` (omit `.cargo-ok`).
-2. Apply the patch if still needed:
+2. Apply the patches still needed:
    - `patch -p1 -d zenoh < zenoh-trees-recycled-nodeindex.patch`
+   - `patch -p1 -d zenoh < zenoh-liveliness-get-current-ordering.patch`
 3. Update the `zenoh` version pin in `Cargo.toml`, and run `make test` (which runs
    `make test-vendor`).

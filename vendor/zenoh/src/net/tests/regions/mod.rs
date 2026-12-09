@@ -718,6 +718,10 @@ impl MockFace {
     pub(crate) fn recorder(&self) -> &RecordingPrimitives {
         &self.recorder
     }
+
+    pub(crate) fn recorder_arc(&self) -> Arc<RecordingPrimitives> {
+        self.recorder.clone()
+    }
 }
 
 /// Builder for [`Harness`].

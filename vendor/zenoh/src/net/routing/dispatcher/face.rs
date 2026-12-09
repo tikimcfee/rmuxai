@@ -567,10 +567,18 @@ impl Primitives for Face {
         let ctrl_lock = zlock!(self.tables.ctrl_lock);
         if msg.mode != InterestMode::Final {
             let mut declares = vec![];
-            self.interest(msg, &mut |p, m| declares.push((p.clone(), m)));
+            let mut interests = vec![];
+            self.interest(
+                msg,
+                &mut |p, m| declares.push((p.clone(), m)),
+                &mut |p, m| interests.push((p.clone(), m)),
+            );
             drop(ctrl_lock);
             for (p, m) in declares {
                 m.with_mut(|m| p.send_declare(m));
+            }
+            for (p, m) in interests {
+                m.with_mut(|m| p.send_interest(m));
             }
         } else {
             self.interest_final(msg);

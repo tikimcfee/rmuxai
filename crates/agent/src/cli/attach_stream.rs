@@ -1259,7 +1259,12 @@ impl WatchLinksClient {
 
             if self.sock.is_none() {
                 let dw = dir_watcher.get_or_insert_with(|| BusDirWatcher::open(bus_dir));
-                dw.refresh(bus_dir);
+                if dw.refresh(bus_dir) {
+                    // Watcher transitioned to a newly armed fd or directory
+                    // inode: re-check the socket instead of parking on a watch
+                    // that could have missed creation events beforehand.
+                    wait_dir_before_connect = false;
+                }
                 if wait_dir_before_connect {
                     wait_dir_before_connect = false;
                     on_dir_wait();
@@ -1940,7 +1945,13 @@ mod tests {
             );
             drop(ln1);
             let _ = std::fs::remove_file(&sock_path_srv);
-            let ln2 = UnixListener::bind(&sock_path_srv).unwrap();
+            // Publish the replacement socket atomically (bind + listen + chmod
+            // on a temp path, then rename into place), matching production
+            // `bus_stream` (`bind_socket_labeled`). A raw `UnixListener::bind`
+            // on `stream.sock` emits `IN_CREATE` before `listen(2)`, letting
+            // `BusDirWatcher` wake into `ECONNREFUSED` and re-park forever.
+            let (ln2, _sf2) =
+                super::super::bus_sock::bind_socket_labeled(&sock_path_srv, "bus stream").unwrap();
             let (mut conn2, _) = ln2.accept().unwrap();
             let _ = read_reply_line_exact(&mut conn2);
             conn2

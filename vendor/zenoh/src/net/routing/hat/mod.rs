@@ -107,6 +107,8 @@ impl Sources {
 
 pub(crate) type SendDeclare<'a> = dyn FnMut(&Arc<dyn crate::net::primitives::EPrimitives + Send + Sync>, RoutingContext<Declare>)
     + 'a;
+pub(crate) type SendInterest<'a> = dyn FnMut(&Arc<dyn crate::net::primitives::EPrimitives + Send + Sync>, RoutingContext<Interest>)
+    + 'a;
 pub(crate) trait HatTrait:
     HatBaseTrait + HatInterestTrait + HatPubSubTrait + HatQueriesTrait + HatTokenTrait
 {
@@ -366,6 +368,8 @@ pub(crate) trait HatInterestTrait {
         msg: &Interest,
         res: Option<Arc<Resource>>,
         src: &Remote,
+        sent_tokens: Option<Arc<HashSet<Arc<Resource>>>>,
+        send_interest: &mut SendInterest,
     ) -> RouteInterestResult;
 
     fn route_interest_final(
@@ -410,7 +414,7 @@ pub(crate) trait HatInterestTrait {
         msg: &Interest,
         res: Option<Arc<Resource>>,
         other_matches: HashSet<Arc<Resource>>,
-    );
+    ) -> HashSet<Arc<Resource>>;
 
     fn propagate_current_token(
         &self,

@@ -692,3 +692,44 @@ fn test_subscribe_all_kinds_hosts_receives_only_named_hosts() {
         "unnamed own host must emit Connected(reconnected), not Alive: {ev:?}"
     );
 }
+
+#[test]
+fn alive_now_never_returns_empty_while_liveliness_subscriber_holds_token() {
+    let Some(_) = crate::common::require_busd() else {
+        return;
+    };
+    let bus = TestBus::start_as(TEST_HOST);
+    let holder = bus.connect_another();
+    let _own = holder.declare_alive(&subject_alive(TEST_HOST)).unwrap();
+    holder.flush().unwrap();
+
+    let nc = &bus.conn;
+    let _peer = nc.declare_alive(&subject_alive("peer")).unwrap();
+    let _sub = nc
+        .subscribe_keys(&[
+            SubscribeKey::Alive(subject_alive(TEST_HOST)),
+            SubscribeKey::Alive(subject_alive("*")),
+        ])
+        .unwrap();
+    nc.flush().unwrap();
+
+    let exact_key = subject_alive(TEST_HOST);
+    let wild_key = subject_alive("*");
+    for i in 0..400 {
+        let got_exact = nc
+            .alive_now(&exact_key, Duration::from_secs(3))
+            .unwrap_or_else(|e| panic!("iter {i}: exact alive_now error: {e:#}"));
+        assert!(
+            got_exact.iter().any(|k| k == &exact_key),
+            "iter {i}: exact alive_now missed {exact_key}: {got_exact:?}"
+        );
+        let got_wild = nc
+            .alive_now(&wild_key, Duration::from_secs(3))
+            .unwrap_or_else(|e| panic!("iter {i}: wildcard alive_now error: {e:#}"));
+        assert!(
+            got_wild.iter().any(|k| k == &exact_key)
+                && got_wild.iter().any(|k| k == &subject_alive("peer")),
+            "iter {i}: wildcard alive_now missed expected tokens: {got_wild:?}"
+        );
+    }
+}

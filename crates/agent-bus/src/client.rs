@@ -940,11 +940,18 @@ impl Conn {
                     biased;
                     cerr = ctx.done() => return Err(cerr.into()),
                     r = replies.recv_async() => match r {
-                        Ok(reply) => {
-                            if let Ok(sample) = reply.result() {
-                                keys.push(sample.key_expr().as_str().to_string());
+                        Ok(reply) => match reply.result() {
+                            Ok(sample) => keys.push(sample.key_expr().as_str().to_string()),
+                            Err(e) => {
+                                let msg =
+                                    String::from_utf8_lossy(&e.payload().to_bytes()).into_owned();
+                                let detail = clean(&msg);
+                                let detail = if detail.is_empty() { "error" } else { &detail };
+                                return Err(anyhow::anyhow!(
+                                    "asking for liveliness on {key}: {detail}"
+                                ));
                             }
-                        }
+                        },
                         Err(_) => return Ok(keys),
                     },
                 }
