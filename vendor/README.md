@@ -190,6 +190,12 @@ The patch:
   with `id == TokenId::default()`) whose `liveliness_queries` entry is gone returns immediately
   instead of registering under token id `0`.
 
+Drop this patch once an upstream `zenoh` release delivers local current-token declares before
+dispatching the north-bound `Interest(Current)` (and deduplicates `Current` replies without
+dropping concurrently arriving `Future` tokens or registering late `id == 0` replies in
+`remote_tokens`); check at each Zenoh upgrade, and keep the `agent-bus` guard test below to
+verify the upgrade.
+
 **What guards it.**
 - Deterministic unit tests in `vendor/zenoh` (run by `make test-vendor` and `make test`):
   - `net::tests::regions::interest::test_current_token_declares_precede_upstream_interest`

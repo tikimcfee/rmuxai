@@ -3243,9 +3243,9 @@ impl Primitives for WeakSession {
                                 query.callback.call(reply);
                                 return;
                             } else if m.id == TokenId::default() {
-                                // Stateless `InterestMode::Current` reply arriving after the
-                                // query was finalized, cancelled, or timed out: never fall
-                                // through and register it under token id 0.
+                                // rmuxai patch: stateless `InterestMode::Current` reply arriving
+                                // after the query was finalized, cancelled, or timed out: never
+                                // fall through and register it under token id 0.
                                 return;
                             }
                         }

@@ -1,5 +1,5 @@
 diff --git a/src/api/session.rs b/src/api/session.rs
-index ea93d5a..ac9b3c9 100644
+index ea93d5a..e752cc6 100644
 --- a/src/api/session.rs
 +++ b/src/api/session.rs
 @@ -3242,6 +3242,11 @@ impl Primitives for WeakSession {
@@ -7,9 +7,9 @@ index ea93d5a..ac9b3c9 100644
                                  query.callback.call(reply);
                                  return;
 +                            } else if m.id == TokenId::default() {
-+                                // Stateless `InterestMode::Current` reply arriving after the
-+                                // query was finalized, cancelled, or timed out: never fall
-+                                // through and register it under token id 0.
++                                // rmuxai patch: stateless `InterestMode::Current` reply arriving
++                                // after the query was finalized, cancelled, or timed out: never
++                                // fall through and register it under token id 0.
 +                                return;
                              }
                          }
@@ -97,12 +97,16 @@ index ea93d5a..ac9b3c9 100644
 +    }
 +}
 diff --git a/src/net/routing/dispatcher/face.rs b/src/net/routing/dispatcher/face.rs
-index 0234be6..a6d91f0 100644
+index 0234be6..fbc4b0d 100644
 --- a/src/net/routing/dispatcher/face.rs
 +++ b/src/net/routing/dispatcher/face.rs
-@@ -567,11 +567,19 @@ impl Primitives for Face {
+@@ -566,12 +566,23 @@ impl Primitives for Face {
+     fn send_interest(&self, msg: &mut zenoh_protocol::network::Interest) {
          let ctrl_lock = zlock!(self.tables.ctrl_lock);
          if msg.mode != InterestMode::Final {
++            // rmuxai patch: deliver local current-token declares before dispatching
++            // deferred north-bound Current interests so a fast DeclareFinal cannot
++            // close liveliness_queries before local declares arrive.
              let mut declares = vec![];
 -            self.interest(msg, &mut |p, m| declares.push((p.clone(), m)));
 +            let mut interests = vec![];
@@ -122,7 +126,7 @@ index 0234be6..a6d91f0 100644
              self.interest_final(msg);
          }
 diff --git a/src/net/routing/dispatcher/interests.rs b/src/net/routing/dispatcher/interests.rs
-index 94c19c0..113a04f 100644
+index 94c19c0..ce20591 100644
 --- a/src/net/routing/dispatcher/interests.rs
 +++ b/src/net/routing/dispatcher/interests.rs
 @@ -36,7 +36,10 @@ use super::{face::FaceState, tables::TablesLock};
@@ -198,7 +202,7 @@ index 94c19c0..113a04f 100644
 -                    );
 -                }
 +            let route_interest_res = if msg.mode == InterestMode::Current {
-+                // `InterestMode::Current` only queries tokens (validated above).
++                // rmuxai patch: `InterestMode::Current` only queries tokens (validated above).
 +                // Emit locally known tokens first and record the exact set on
 +                // `CurrentInterest` so upstream replies deduplicate against it
 +                // rather than `local_tokens`, and defer the upstream wire
@@ -328,7 +332,7 @@ index 94c19c0..113a04f 100644
              if msg.mode.is_future() {
                  hats[region].register_interest(ctx.reborrow(), msg, res);
 diff --git a/src/net/routing/hat/broker/interests.rs b/src/net/routing/hat/broker/interests.rs
-index c7b48fb..257ca1e 100644
+index c7b48fb..70de923 100644
 --- a/src/net/routing/hat/broker/interests.rs
 +++ b/src/net/routing/hat/broker/interests.rs
 @@ -38,7 +38,7 @@ use crate::net::routing::{
@@ -403,11 +407,13 @@ index c7b48fb..257ca1e 100644
      }
  
      #[tracing::instrument(level = "debug", skip(ctx), ret)]
-@@ -385,7 +385,16 @@ impl HatInterestTrait for Hat {
+@@ -385,7 +385,18 @@ impl HatInterestTrait for Hat {
  
          debug_assert!(dst.region.bound().is_south());
  
 -        if self.face_hat(&dst).local_tokens.contains_key(&res) {
++        // rmuxai patch: deduplicate Current replies against `sent_tokens` rather than
++        // `local_tokens` so tokens arriving concurrently via a Future sub are not dropped.
 +        if interest.mode.is_future() {
 +            if self.face_hat(&dst).local_tokens.contains_key(&res) {
 +                tracing::debug!("Already propagated");
@@ -422,7 +428,7 @@ index c7b48fb..257ca1e 100644
              return;
          }
 diff --git a/src/net/routing/hat/client/interests.rs b/src/net/routing/hat/client/interests.rs
-index 293caa3..b587967 100644
+index 293caa3..0a34d54 100644
 --- a/src/net/routing/hat/client/interests.rs
 +++ b/src/net/routing/hat/client/interests.rs
 @@ -37,7 +37,7 @@ use crate::net::routing::{
@@ -477,9 +483,9 @@ index 293caa3..b587967 100644
 -            ));
 +            );
 +            if msg.mode == InterestMode::Current {
-+                // Defer sending stateless Current interests upstream until local
-+                // current-token declares have been delivered to the caller so a
-+                // fast DeclareFinal cannot close the query first.
++                // rmuxai patch: defer sending stateless Current interests upstream
++                // until local current-token declares have been delivered to the caller
++                // so a fast DeclareFinal cannot close the query first.
 +                send_interest(&dst_face.primitives, out_msg);
 +            } else {
 +                out_msg.with_mut(|m| dst_face.primitives.send_interest(m));
@@ -528,7 +534,7 @@ index 80f7ea6..734d80b 100644
      fn propagate_current_token(
          &self,
 diff --git a/src/net/routing/hat/peer/interests.rs b/src/net/routing/hat/peer/interests.rs
-index 4e6f4fe..ef6468d 100644
+index 4e6f4fe..c286298 100644
 --- a/src/net/routing/hat/peer/interests.rs
 +++ b/src/net/routing/hat/peer/interests.rs
 @@ -42,7 +42,7 @@ use crate::net::routing::{
@@ -583,9 +589,9 @@ index 4e6f4fe..ef6468d 100644
 -            ));
 +            );
 +            if msg.mode == InterestMode::Current {
-+                // Defer sending stateless Current interests upstream until local
-+                // current-token declares have been delivered to the caller so a
-+                // fast DeclareFinal cannot close the query first.
++                // rmuxai patch: defer sending stateless Current interests upstream
++                // until local current-token declares have been delivered to the caller
++                // so a fast DeclareFinal cannot close the query first.
 +                send_interest(&dst.primitives, out_msg);
 +            } else {
 +                out_msg.with_mut(|m| dst.primitives.send_interest(m));
@@ -630,11 +636,13 @@ index 4e6f4fe..ef6468d 100644
      }
  
      #[tracing::instrument(level = "debug", skip(ctx), ret)]
-@@ -611,7 +622,16 @@ impl HatInterestTrait for Hat {
+@@ -611,7 +622,18 @@ impl HatInterestTrait for Hat {
  
          debug_assert!(dst.region.bound().is_south());
  
 -        if self.face_hat(&dst).local_tokens.contains_key(&res) {
++        // rmuxai patch: deduplicate Current replies against `sent_tokens` rather than
++        // `local_tokens` so tokens arriving concurrently via a Future sub are not dropped.
 +        if interest.mode.is_future() {
 +            if self.face_hat(&dst).local_tokens.contains_key(&res) {
 +                tracing::debug!("Already propagated");

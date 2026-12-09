@@ -385,6 +385,8 @@ impl HatInterestTrait for Hat {
 
         debug_assert!(dst.region.bound().is_south());
 
+        // rmuxai patch: deduplicate Current replies against `sent_tokens` rather than
+        // `local_tokens` so tokens arriving concurrently via a Future sub are not dropped.
         if interest.mode.is_future() {
             if self.face_hat(&dst).local_tokens.contains_key(&res) {
                 tracing::debug!("Already propagated");

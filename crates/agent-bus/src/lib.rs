@@ -27,7 +27,7 @@ pub mod zconfig;
 #[doc(hidden)]
 pub use client::DroppedSignal;
 pub use client::{
-    AliveToken, AliveWatch, CallbackSubscription, Conn, DEFAULT_RESTART_TIMEOUT,
+    AliveTimeoutError, AliveToken, AliveWatch, CallbackSubscription, Conn, DEFAULT_RESTART_TIMEOUT,
     DEFAULT_RPC_TIMEOUT, DELIVER_TIMEOUT, FLEET_TIMEOUT, LOCAL_CONNECT_TIMEOUT, LocalConnector,
     Msg, NoRespondersError, QueryableMatchWatch, RPCClient, RemoteError, RpcClient, SPAWN_TIMEOUT,
     STAGE_TIMEOUT, SubscribeKey, Subscription, TimeoutError, clean_transcript_stream_frame,

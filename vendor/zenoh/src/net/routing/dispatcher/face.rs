@@ -566,6 +566,9 @@ impl Primitives for Face {
     fn send_interest(&self, msg: &mut zenoh_protocol::network::Interest) {
         let ctrl_lock = zlock!(self.tables.ctrl_lock);
         if msg.mode != InterestMode::Final {
+            // rmuxai patch: deliver local current-token declares before dispatching
+            // deferred north-bound Current interests so a fast DeclareFinal cannot
+            // close liveliness_queries before local declares arrive.
             let mut declares = vec![];
             let mut interests = vec![];
             self.interest(

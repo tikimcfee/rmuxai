@@ -281,7 +281,7 @@ impl Face {
             };
 
             let route_interest_res = if msg.mode == InterestMode::Current {
-                // `InterestMode::Current` only queries tokens (validated above).
+                // rmuxai patch: `InterestMode::Current` only queries tokens (validated above).
                 // Emit locally known tokens first and record the exact set on
                 // `CurrentInterest` so upstream replies deduplicate against it
                 // rather than `local_tokens`, and defer the upstream wire

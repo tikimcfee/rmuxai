@@ -325,13 +325,14 @@ fn open_all_kinds(
         .map_err(|e| anyhow::anyhow!("subscribing to events: {e}"))?;
     nc.flush_timeout(SUBSCRIBE_FLUSH_TIMEOUT)
         .map_err(|e| anyhow::anyhow!("subscribing to events: {e}"))?;
-    // Ask once whether this host's bus run holds its token: a get that ends with no reply
-    // says it doesn't, so the stream says it waits rather than looking hung. (The token
-    // coming over the subscription meanwhile still starts it.)
+    // Ask once whether this host's bus run holds its token: a get that ends with no reply,
+    // or times out before this host's token arrives, says it doesn't so the stream says it
+    // waits rather than failing or looking hung. (If this host's token already arrived in
+    // the partial keys before a timeout, treat it as up; the live subscription still starts
+    // it if it arrives later.)
     let pending = start_pending(
         &own_host,
-        nc.alive_now(&subject_alive(&own_host), SUBSCRIBE_FLUSH_TIMEOUT)
-            .map(|held| !held.is_empty()),
+        own_alive_from_check(nc.alive_now(&subject_alive(&own_host), SUBSCRIBE_FLUSH_TIMEOUT)),
     )?;
     Ok(AllKinds {
         sub,
@@ -342,6 +343,20 @@ fn open_all_kinds(
         started: false,
         pending,
     })
+}
+
+/// Interprets the initial own-host [`Conn::alive_now`] check for [`open_all_kinds`]:
+/// a liveliness query timeout preserves any partial keys already collected (treating
+/// empty partial keys as not yet up so the stream emits `waiting`), while a real
+/// session/bus failure is propagated to fail the subscription.
+fn own_alive_from_check(res: anyhow::Result<Vec<String>>) -> anyhow::Result<bool> {
+    match res {
+        Ok(held) => Ok(!held.is_empty()),
+        Err(e) => match e.downcast_ref::<crate::client::AliveTimeoutError>() {
+            Some(t) => Ok(!t.partial_keys.is_empty()),
+            None => Err(e),
+        },
+    }
 }
 
 /// The events a stream starts with, from whether this host's alive token is held now
@@ -1193,6 +1208,36 @@ mod tests {
         );
         assert!(start_pending("h", Ok(true)).unwrap().is_empty());
         let err = start_pending("h", Err(anyhow::anyhow!("session closed"))).unwrap_err();
+        assert_eq!(format!("{err:#}"), "subscribing to events: session closed");
+
+        // A liveliness-get timeout without this host's token emits Waiting rather than
+        // failing the subscription; partial keys that already contain it count as up.
+        let timed_out_empty = Err(crate::client::AliveTimeoutError {
+            key: subject_alive("h"),
+            detail: "Timeout".into(),
+            partial_keys: vec![],
+        }
+        .into());
+        let waiting_evs = start_pending("h", own_alive_from_check(timed_out_empty)).unwrap();
+        assert!(
+            matches!(waiting_evs.front(), Some(BusEvent::Waiting { host, .. }) if host == "h"),
+            "{waiting_evs:?}"
+        );
+
+        let timed_out_partial = Err(crate::client::AliveTimeoutError {
+            key: subject_alive("h"),
+            detail: "Timeout".into(),
+            partial_keys: vec![subject_alive("h")],
+        }
+        .into());
+        assert!(
+            start_pending("h", own_alive_from_check(timed_out_partial))
+                .unwrap()
+                .is_empty()
+        );
+
+        let non_timeout = Err(anyhow::anyhow!("session closed"));
+        let err = start_pending("h", own_alive_from_check(non_timeout)).unwrap_err();
         assert_eq!(format!("{err:#}"), "subscribing to events: session closed");
     }
 

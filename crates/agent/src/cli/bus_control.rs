@@ -645,6 +645,27 @@ impl Drop for RemoteEventGuard {
 /// liveliness (`rmux/*/alive`). Own-host `Put` messages are explicitly
 /// excluded so own-host events originate exclusively from `HostVersionFunnel`
 /// strictly after `host_ver` bumps.
+/// Extracts initial alive host names from [`Conn::alive_now`], keeping any
+/// hosts already received in [`agent_bus::AliveTimeoutError::partial_keys`]
+/// when a slow route causes the liveliness query to time out.
+fn initial_alive_hosts_from_check(res: anyhow::Result<Vec<String>>) -> BTreeSet<String> {
+    let alive_keys = match res {
+        Ok(keys) => keys,
+        Err(e) => e
+            .downcast_ref::<agent_bus::AliveTimeoutError>()
+            .map(|t| t.partial_keys.clone())
+            .unwrap_or_default(),
+    };
+    let mut initial_alive = BTreeSet::new();
+    for k in alive_keys {
+        let h = host_of_key(&k, "alive");
+        if !h.is_empty() {
+            initial_alive.insert(h.to_string());
+        }
+    }
+    initial_alive
+}
+
 struct RemoteEventsHub {
     inner: Arc<RemoteEventsInner>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -670,15 +691,9 @@ impl RemoteEventsHub {
         let mut sub = nc.subscribe_keys(&keys)?;
         nc.flush_timeout(SUBSCRIBE_FLUSH_TIMEOUT)?;
 
-        let mut initial_alive = BTreeSet::new();
-        if let Ok(alive_keys) = nc.alive_now(&subject_alive("*"), SUBSCRIBE_FLUSH_TIMEOUT) {
-            for k in alive_keys {
-                let h = host_of_key(&k, "alive");
-                if !h.is_empty() {
-                    initial_alive.insert(h.to_string());
-                }
-            }
-        }
+        let initial_alive = initial_alive_hosts_from_check(
+            nc.alive_now(&subject_alive("*"), SUBSCRIBE_FLUSH_TIMEOUT),
+        );
 
         let inner = Arc::new(RemoteEventsInner {
             next_id: AtomicU64::new(1),
@@ -7748,5 +7763,21 @@ mod tests {
         drop(w);
         drop(r);
         srv.stop();
+    }
+
+    #[test]
+    fn initial_alive_hosts_from_check_keeps_partial_keys_on_timeout() {
+        let timeout_err = Err(agent_bus::AliveTimeoutError {
+            key: subject_alive("*"),
+            detail: "Timeout".into(),
+            partial_keys: vec![subject_alive("hub"), subject_alive("leaf")],
+        }
+        .into());
+        assert_eq!(
+            initial_alive_hosts_from_check(timeout_err),
+            BTreeSet::from(["hub".to_string(), "leaf".to_string()])
+        );
+
+        assert!(initial_alive_hosts_from_check(Err(anyhow::anyhow!("session closed"))).is_empty());
     }
 }

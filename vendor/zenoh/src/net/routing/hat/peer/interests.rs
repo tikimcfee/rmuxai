@@ -203,9 +203,9 @@ impl HatInterestTrait for Hat {
                     .unwrap_or_default(),
             );
             if msg.mode == InterestMode::Current {
-                // Defer sending stateless Current interests upstream until local
-                // current-token declares have been delivered to the caller so a
-                // fast DeclareFinal cannot close the query first.
+                // rmuxai patch: defer sending stateless Current interests upstream
+                // until local current-token declares have been delivered to the caller
+                // so a fast DeclareFinal cannot close the query first.
                 send_interest(&dst.primitives, out_msg);
             } else {
                 out_msg.with_mut(|m| dst.primitives.send_interest(m));
@@ -622,6 +622,8 @@ impl HatInterestTrait for Hat {
 
         debug_assert!(dst.region.bound().is_south());
 
+        // rmuxai patch: deduplicate Current replies against `sent_tokens` rather than
+        // `local_tokens` so tokens arriving concurrently via a Future sub are not dropped.
         if interest.mode.is_future() {
             if self.face_hat(&dst).local_tokens.contains_key(&res) {
                 tracing::debug!("Already propagated");

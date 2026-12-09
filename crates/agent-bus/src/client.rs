@@ -140,6 +140,18 @@ pub struct TimeoutError {
     pub timeout: Duration,
 }
 
+/// Returned by [`Conn::alive_now`] / [`Conn::alive_now_ctx`] when Zenoh's
+/// liveliness query timed out before every route finalized. Carries the
+/// `partial_keys` already collected before the timeout so best-effort callers
+/// do not lose them.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("asking for liveliness on {key}: {detail}")]
+pub struct AliveTimeoutError {
+    pub key: String,
+    pub detail: String,
+    pub partial_keys: Vec<String>,
+}
+
 /// Reports whether `err` is [`NoRespondersError`] (nothing serves the host's op).
 pub fn is_no_responders(err: &anyhow::Error) -> bool {
     err.chain()
@@ -911,12 +923,16 @@ impl Conn {
 
     /// The liveliness tokens held on `key` now (`"*"` keys allowed), by their keys: a
     /// liveliness get, which ends when every route has answered (none held: empty). `bound`
-    /// only caps a bus that never answers; it is no interval.
+    /// only caps a bus that never answers; it is no interval. If `bound` elapses before
+    /// every route finalizes, returns [`AliveTimeoutError`] carrying any partial keys
+    /// already collected before the timeout.
     pub fn alive_now(&self, key: &str, bound: Duration) -> anyhow::Result<Vec<String>> {
         self.alive_now_ctx(&Context::background(), key, bound)
     }
 
-    /// [`Conn::alive_now`] cancellable through `ctx` (e.g. bridge shutdown).
+    /// [`Conn::alive_now`] cancellable through `ctx` (e.g. bridge shutdown). Returns
+    /// [`AliveTimeoutError`] with any partial keys already collected if `bound` elapses
+    /// before all routes finalize.
     pub fn alive_now_ctx(
         &self,
         ctx: &Context,
@@ -945,11 +961,7 @@ impl Conn {
                             Err(e) => {
                                 let msg =
                                     String::from_utf8_lossy(&e.payload().to_bytes()).into_owned();
-                                let detail = clean(&msg);
-                                let detail = if detail.is_empty() { "error" } else { &detail };
-                                return Err(anyhow::anyhow!(
-                                    "asking for liveliness on {key}: {detail}"
-                                ));
+                                return Err(liveliness_reply_error(key, &msg, keys));
                             }
                         },
                         Err(_) => return Ok(keys),
@@ -2295,6 +2307,24 @@ pub fn clean_transcript_stream_frame(frame: &mut TranscriptStreamFrame) {
     }
 }
 
+fn liveliness_reply_error(key: &str, raw_msg: &str, partial_keys: Vec<String>) -> anyhow::Error {
+    let detail = clean(raw_msg);
+    if detail.eq_ignore_ascii_case("timeout") {
+        return AliveTimeoutError {
+            key: key.to_string(),
+            detail,
+            partial_keys,
+        }
+        .into();
+    }
+    let detail = if detail.is_empty() {
+        "error".to_string()
+    } else {
+        detail
+    };
+    anyhow::anyhow!("asking for liveliness on {key}: {detail}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2366,6 +2396,36 @@ mod tests {
         assert!(
             !remote.to_string().contains("agent bus status"),
             "remote host should not get own-host hint: {remote}"
+        );
+    }
+
+    #[test]
+    fn liveliness_reply_error_preserves_partial_keys_on_timeout() {
+        let partial = vec!["rmux/hub/alive".to_string(), "rmux/leaf/alive".to_string()];
+        let err = liveliness_reply_error("rmux/*/alive", "Timeout", partial.clone());
+        let timeout = err
+            .downcast_ref::<AliveTimeoutError>()
+            .expect("timeout reply must produce AliveTimeoutError");
+        assert_eq!(timeout.key, "rmux/*/alive");
+        assert_eq!(timeout.detail, "Timeout");
+        assert_eq!(timeout.partial_keys, partial);
+        assert_eq!(
+            format!("{err:#}"),
+            "asking for liveliness on rmux/*/alive: Timeout"
+        );
+
+        let non_timeout = liveliness_reply_error("rmux/*/alive", "router closed", vec![]);
+        assert!(non_timeout.downcast_ref::<AliveTimeoutError>().is_none());
+        assert_eq!(
+            format!("{non_timeout:#}"),
+            "asking for liveliness on rmux/*/alive: router closed"
+        );
+
+        let empty = liveliness_reply_error("rmux/*/alive", "", vec![]);
+        assert!(empty.downcast_ref::<AliveTimeoutError>().is_none());
+        assert_eq!(
+            format!("{empty:#}"),
+            "asking for liveliness on rmux/*/alive: error"
         );
     }
 }
