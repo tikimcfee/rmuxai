@@ -949,6 +949,8 @@ pub fn serve_bus(
         store: Arc::clone(ctx.store()?),
         service: Some(Arc::clone(ctx.service()?)),
         max_event_out_bytes: super::bus_control::DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES,
+        #[cfg(test)]
+        sock_sndbuf: None,
     };
     let mut control_server = match super::bus_control::ControlServer::start_with_lock(
         &control_path,

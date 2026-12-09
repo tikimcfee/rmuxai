@@ -153,6 +153,8 @@ pub(crate) struct ControlServerConfig {
     pub store: Arc<Store>,
     pub service: Option<Arc<AgentService>>,
     pub max_event_out_bytes: usize,
+    #[cfg(test)]
+    pub sock_sndbuf: Option<libc::c_int>,
 }
 
 /// Shared handle allowing `agent bus status` to query whether `control.sock`
@@ -999,6 +1001,23 @@ struct ControlShared {
     next_conn_id: AtomicU64,
     #[cfg(test)]
     status: ControlStatusHandle,
+    #[cfg(test)]
+    sock_sndbuf: Option<libc::c_int>,
+    #[cfg(test)]
+    max_recv_bytes_per_iter: usize,
+}
+
+impl ControlShared {
+    fn recv_bytes_per_iter(&self) -> usize {
+        #[cfg(test)]
+        {
+            self.max_recv_bytes_per_iter
+        }
+        #[cfg(not(test))]
+        {
+            MAX_CONTROL_RECV_BYTES_PER_ITER
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1039,6 +1058,10 @@ fn run_control_server(
         next_conn_id: AtomicU64::new(1),
         #[cfg(test)]
         status,
+        #[cfg(test)]
+        sock_sndbuf: cfg.sock_sndbuf,
+        #[cfg(test)]
+        max_recv_bytes_per_iter: MAX_CONTROL_RECV_BYTES_PER_ITER,
     });
 
     shared.focus.clear_stale_on_start();
@@ -1283,7 +1306,7 @@ fn prepare_slow_closing(
 }
 
 /// Returns `true` when a connection that already hit `read_eof` with an empty
-/// `out_buf` can safely close.
+/// (or unwritable) `out_buf` can safely close.
 ///
 /// Lock order is strictly `rpc_workers` then `inbox.mu` (reverse of the RPC
 /// worker's push-reply-then-decrement order) so a reply pushed right before a
@@ -1292,13 +1315,20 @@ fn should_exit_on_read_eof(
     rpc_workers: &(Mutex<usize>, Condvar),
     inbox: &ConnInbox,
     sock: &UnixStream,
+    write_closed: bool,
 ) -> bool {
     let in_flight = *rpc_workers.0.lock().unwrap_or_else(|e| e.into_inner());
     let (subscribed, has_pending_replies) = {
         let st = inbox.mu.lock().unwrap_or_else(|e| e.into_inner());
         (st.subscribed, !st.rpc_replies.is_empty())
     };
-    in_flight == 0 && !has_pending_replies && (!subscribed || is_peer_write_closed(sock))
+    if in_flight != 0 {
+        return false;
+    }
+    if write_closed {
+        return true;
+    }
+    !has_pending_replies && (!subscribed || is_peer_write_closed(sock))
 }
 
 fn handle_control_conn(
@@ -1321,6 +1351,20 @@ fn handle_control_conn_with_hook<F: FnMut()>(
 ) {
     if configure_nosigpipe(&sock).is_err() {
         return;
+    }
+    #[cfg(test)]
+    if let Some(bytes) = shared.sock_sndbuf {
+        // SAFETY: valid setsockopt on owned UnixStream fd for tests mimicking
+        // smaller macOS AF_UNIX send buffers.
+        unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&raw const bytes).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
     }
     let Ok((conn_wake_rd, conn_wake_wr)) = nonblocking_pipe() else {
         return;
@@ -1354,6 +1398,7 @@ fn handle_control_conn_with_hook<F: FnMut()>(
     let mut out_bytes: usize = 0;
     let mut out_event_bytes: usize = 0;
     let mut read_eof = false;
+    let mut write_closed = false;
     let mut close_after_flush = false;
 
     let push_out = |out_buf: &mut VecDeque<OutFrame>,
@@ -1378,6 +1423,59 @@ fn handle_control_conn_with_hook<F: FnMut()>(
             is_event,
         });
         Ok(())
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    let flush_out_buf = |sock: &UnixStream,
+                         out_buf: &mut VecDeque<OutFrame>,
+                         out_bytes: &mut usize,
+                         out_event_bytes: &mut usize,
+                         write_closed: &mut bool,
+                         local_guard: &mut Option<LocalEventGuard>,
+                         remote_guard: &mut Option<RemoteEventGuard>,
+                         inbox: &ConnInbox| {
+        if *write_closed {
+            return;
+        }
+        while let Some(front) = out_buf.front_mut() {
+            match send_nosigpipe(sock, &front.bytes[front.off..]) {
+                Ok(0) => {
+                    *write_closed = true;
+                    break;
+                }
+                Ok(n) => {
+                    front.off += n;
+                    *out_bytes = out_bytes.saturating_sub(n);
+                    if front.is_event {
+                        *out_event_bytes = out_event_bytes.saturating_sub(n);
+                    }
+                    if front.off >= front.bytes.len() {
+                        out_buf.pop_front();
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    *write_closed = true;
+                    break;
+                }
+            }
+        }
+        if *write_closed {
+            // Peer read side is gone (`EPIPE`/`ECONNRESET`): discard queued
+            // outbound frames and stop event delivery, but do NOT exit `'conn`
+            // yet while `!read_eof` so any remaining complete buffered request
+            // lines are still read and executed for their side effects.
+            out_buf.clear();
+            *out_bytes = 0;
+            *out_event_bytes = 0;
+            *local_guard = None;
+            *remote_guard = None;
+            let mut st = inbox.mu.lock().unwrap_or_else(|e| e.into_inner());
+            st.subscribed = false;
+            st.events.clear();
+            st.event_bytes = 0;
+        }
     };
 
     #[allow(clippy::too_many_arguments)]
@@ -1425,7 +1523,24 @@ fn handle_control_conn_with_hook<F: FnMut()>(
         if stop.load(Ordering::SeqCst) {
             break 'conn;
         }
-        if close_after_flush {
+
+        // Pre-flush `out_buf` before moving new `inbox` events into it so that
+        // when `POLLOUT` wakes us with freed socket space, already-queued
+        // bytes drain first and do not falsely trigger `max_event_out_bytes`.
+        if !out_buf.is_empty() && !write_closed {
+            flush_out_buf(
+                &sock,
+                &mut out_buf,
+                &mut out_bytes,
+                &mut out_event_bytes,
+                &mut write_closed,
+                &mut local_guard,
+                &mut remote_guard,
+                &inbox,
+            );
+        }
+
+        if close_after_flush || write_closed {
             let mut st = inbox.mu.lock().unwrap_or_else(|e| e.into_inner());
             st.rpc_replies.clear();
             st.events.clear();
@@ -1507,26 +1622,20 @@ fn handle_control_conn_with_hook<F: FnMut()>(
         }
 
         // 2. Non-blocking write flush of `out_buf`.
-        while let Some(front) = out_buf.front_mut() {
-            match send_nosigpipe(&sock, &front.bytes[front.off..]) {
-                Ok(0) => break 'conn,
-                Ok(n) => {
-                    front.off += n;
-                    out_bytes = out_bytes.saturating_sub(n);
-                    if front.is_event {
-                        out_event_bytes = out_event_bytes.saturating_sub(n);
-                    }
-                    if front.off >= front.bytes.len() {
-                        out_buf.pop_front();
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(_) => break 'conn,
-            }
+        if !out_buf.is_empty() && !write_closed {
+            flush_out_buf(
+                &sock,
+                &mut out_buf,
+                &mut out_bytes,
+                &mut out_event_bytes,
+                &mut write_closed,
+                &mut local_guard,
+                &mut remote_guard,
+                &inbox,
+            );
         }
 
-        if close_after_flush && out_buf.is_empty() {
+        if close_after_flush && (out_buf.is_empty() || write_closed) {
             break 'conn;
         }
 
@@ -1534,7 +1643,10 @@ fn handle_control_conn_with_hook<F: FnMut()>(
         // queued replies, in-flight RPCs, pending replies in `inbox`, or an
         // active event stream whose peer read side is still open
         // (`shutdown(SHUT_WR)`).
-        if read_eof && out_buf.is_empty() && should_exit_on_read_eof(&rpc_workers, &inbox, &sock) {
+        if read_eof
+            && (out_buf.is_empty() || write_closed)
+            && should_exit_on_read_eof(&rpc_workers, &inbox, &sock, write_closed)
+        {
             break 'conn;
         }
 
@@ -1544,7 +1656,7 @@ fn handle_control_conn_with_hook<F: FnMut()>(
         if stop.load(Ordering::SeqCst) {
             break 'conn;
         }
-        if !close_after_flush {
+        if !close_after_flush && !write_closed {
             let st = inbox.mu.lock().unwrap_or_else(|e| e.into_inner());
             if st.slow_overflow || !st.rpc_replies.is_empty() || !st.events.is_empty() {
                 continue 'conn;
@@ -1555,9 +1667,18 @@ fn handle_control_conn_with_hook<F: FnMut()>(
         // waits after read EOF / slow-closing so XNU's sticky half-close
         // `POLLHUP` never spins). Zero timers, zero sleeps.
         #[cfg(target_os = "macos")]
-        if (read_eof || close_after_flush) && !out_buf.is_empty() {
+        if (read_eof || close_after_flush) && !out_buf.is_empty() && !write_closed {
             match wait_write_or_wake_macos(&sock, conn_wake_rd.as_raw_fd()) {
-                Ok(true) => break 'conn,
+                Ok(true) => {
+                    if close_after_flush {
+                        break 'conn;
+                    }
+                    write_closed = true;
+                    out_buf.clear();
+                    out_bytes = 0;
+                    out_event_bytes = 0;
+                    continue 'conn;
+                }
                 Ok(false) => continue 'conn,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue 'conn,
                 Err(_) => break 'conn,
@@ -1568,17 +1689,21 @@ fn handle_control_conn_with_hook<F: FnMut()>(
         if !read_eof && !close_after_flush {
             sock_events |= libc::POLLIN;
         }
-        if !out_buf.is_empty() {
+        if !out_buf.is_empty() && !write_closed {
             sock_events |= libc::POLLOUT;
         }
         #[cfg(target_os = "macos")]
-        let sock_fd = if (read_eof || close_after_flush) && out_buf.is_empty() {
+        let sock_fd = if (read_eof || close_after_flush) && (out_buf.is_empty() || write_closed) {
             -1
         } else {
             sock.as_raw_fd()
         };
         #[cfg(not(target_os = "macos"))]
-        let sock_fd = sock.as_raw_fd();
+        let sock_fd = if read_eof && write_closed {
+            -1
+        } else {
+            sock.as_raw_fd()
+        };
 
         let mut fds = [
             libc::pollfd {
@@ -1592,7 +1717,7 @@ fn handle_control_conn_with_hook<F: FnMut()>(
                 revents: 0,
             },
         ];
-        // SAFETY: valid 2-element pollfd array on owned open fds (or -1 on macOS idle read_eof).
+        // SAFETY: valid 2-element pollfd array on owned open fds (or -1 when socket wait is unneeded).
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
         if rc < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
@@ -1603,38 +1728,48 @@ fn handle_control_conn_with_hook<F: FnMut()>(
         if stop.load(Ordering::SeqCst) {
             break 'conn;
         }
-        if (fds[0].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+        if (fds[0].revents & libc::POLLNVAL) != 0 {
             break 'conn;
         }
-        // Never set `read_eof` from POLLHUP: on macOS `shutdown(SHUT_WR)`
-        // raises POLLHUP alongside unread POLLIN bytes, and on both platforms
-        // a full `close()` may leave complete unread request lines buffered in
-        // the kernel. Only treat POLLHUP as disconnect once we are no longer
-        // reading incoming lines.
+        // Never set `read_eof` from POLLHUP or break on POLLERR while unread
+        // request bytes may still sit in the socket buffer: on macOS
+        // `shutdown(SHUT_WR)` raises POLLHUP alongside unread POLLIN bytes,
+        // and on both platforms a full `close()` may raise POLLHUP/POLLERR
+        // while complete request lines remain buffered in the kernel. Only
+        // treat POLLHUP/POLLERR as write-side close once we are done reading.
         if (read_eof || close_after_flush)
-            && (fds[0].revents & libc::POLLHUP) != 0
-            && is_peer_write_closed(&sock)
+            && ((fds[0].revents & libc::POLLERR) != 0
+                || ((fds[0].revents & libc::POLLHUP) != 0 && is_peer_write_closed(&sock)))
         {
-            break 'conn;
+            if close_after_flush {
+                break 'conn;
+            }
+            write_closed = true;
+            out_buf.clear();
+            out_bytes = 0;
+            out_event_bytes = 0;
+            continue 'conn;
         }
 
-        // 4. Read incoming NDJSON request lines non-blockingly on POLLIN or
-        // POLLHUP, bounded per outer iteration so a flood cannot hold off stop.
-        // `read_eof` is set strictly when `recv` returns 0.
-        if !read_eof && !close_after_flush && (fds[0].revents & (libc::POLLIN | libc::POLLHUP)) != 0
+        // 4. Read incoming NDJSON request lines non-blockingly on POLLIN,
+        // POLLHUP, or POLLERR, bounded per outer iteration so a flood cannot
+        // hold off stop. `read_eof` is set strictly when `recv` returns 0 (or
+        // a terminal recv error after buffered bytes drain).
+        if !read_eof
+            && !close_after_flush
+            && (fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0
         {
             let mut tmp = [0u8; 4096];
             let mut bytes_this_iter = 0usize;
+            let recv_cap = shared.recv_bytes_per_iter();
             loop {
                 if stop.load(Ordering::SeqCst) {
                     break 'conn;
                 }
-                if bytes_this_iter >= MAX_CONTROL_RECV_BYTES_PER_ITER {
+                if bytes_this_iter >= recv_cap {
                     break;
                 }
-                let want = tmp
-                    .len()
-                    .min(MAX_CONTROL_RECV_BYTES_PER_ITER - bytes_this_iter);
+                let want = tmp.len().min(recv_cap - bytes_this_iter);
                 // SAFETY: non-blocking recv on owned socket fd into stack buffer.
                 let n = unsafe {
                     libc::recv(
@@ -1668,13 +1803,15 @@ fn handle_control_conn_with_hook<F: FnMut()>(
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .subscribed = false;
-                                let _ = push_out(
-                                    &mut out_buf,
-                                    &mut out_bytes,
-                                    &mut out_event_bytes,
-                                    Arc::from(line),
-                                    false,
-                                );
+                                if !write_closed {
+                                    let _ = push_out(
+                                        &mut out_buf,
+                                        &mut out_bytes,
+                                        &mut out_event_bytes,
+                                        Arc::from(line),
+                                        false,
+                                    );
+                                }
                                 close_after_flush = true;
                                 read_buf.clear();
                             }
@@ -1699,13 +1836,15 @@ fn handle_control_conn_with_hook<F: FnMut()>(
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .subscribed = false;
-                            let _ = push_out(
-                                &mut out_buf,
-                                &mut out_bytes,
-                                &mut out_event_bytes,
-                                Arc::from(line),
-                                false,
-                            );
+                            if !write_closed {
+                                let _ = push_out(
+                                    &mut out_buf,
+                                    &mut out_bytes,
+                                    &mut out_event_bytes,
+                                    Arc::from(line),
+                                    false,
+                                );
+                            }
                             close_after_flush = true;
                             break;
                         }
@@ -1725,28 +1864,30 @@ fn handle_control_conn_with_hook<F: FnMut()>(
                             &mut remote_guard,
                             &mut produced,
                         );
-                        for (bytes, is_event) in produced {
-                            if let Err((limit, what)) = push_out(
-                                &mut out_buf,
-                                &mut out_bytes,
-                                &mut out_event_bytes,
-                                Arc::from(bytes),
-                                is_event,
-                            ) {
-                                enter_slow_closing(
-                                    &mut local_guard,
-                                    &mut remote_guard,
-                                    &inbox,
-                                    &conn_cancel,
+                        if !write_closed {
+                            for (bytes, is_event) in produced {
+                                if let Err((limit, what)) = push_out(
                                     &mut out_buf,
                                     &mut out_bytes,
                                     &mut out_event_bytes,
-                                    &mut close_after_flush,
-                                    what == "outbound event queue",
-                                    limit,
-                                    what,
-                                );
-                                break;
+                                    Arc::from(bytes),
+                                    is_event,
+                                ) {
+                                    enter_slow_closing(
+                                        &mut local_guard,
+                                        &mut remote_guard,
+                                        &inbox,
+                                        &conn_cancel,
+                                        &mut out_buf,
+                                        &mut out_bytes,
+                                        &mut out_event_bytes,
+                                        &mut close_after_flush,
+                                        what == "outbound event queue",
+                                        limit,
+                                        what,
+                                    );
+                                    break;
+                                }
                             }
                         }
                         if close_after_flush {
@@ -1767,7 +1908,12 @@ fn handle_control_conn_with_hook<F: FnMut()>(
                     if err.kind() == io::ErrorKind::WouldBlock {
                         break;
                     }
-                    break 'conn;
+                    read_eof = true;
+                    write_closed = true;
+                    out_buf.clear();
+                    out_bytes = 0;
+                    out_event_bytes = 0;
+                    break;
                 }
             }
         }
@@ -1906,18 +2052,26 @@ fn dispatch_control_line(
             if std::thread::Builder::new()
                 .name("bus-control-rpc".into())
                 .spawn(move || {
-                    struct RpcWorkerGuard(Arc<(Mutex<usize>, Condvar)>);
+                    struct RpcWorkerGuard {
+                        workers: Arc<(Mutex<usize>, Condvar)>,
+                        wake_wr: Arc<OwnedFd>,
+                    }
                     impl Drop for RpcWorkerGuard {
                         fn drop(&mut self) {
-                            let (lock, cv) = &*self.0;
+                            let (lock, cv) = &*self.workers;
                             let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
                             *n = n.saturating_sub(1);
                             if *n == 0 {
                                 cv.notify_all();
+                                drop(n);
+                                wake_fd(self.wake_wr.as_raw_fd());
                             }
                         }
                     }
-                    let _guard = RpcWorkerGuard(workers_cl);
+                    let _guard = RpcWorkerGuard {
+                        workers: workers_cl,
+                        wake_wr: Arc::clone(&inbox_cl.wake_wr),
+                    };
                     let resp = execute_control_rpc(
                         req_id,
                         &shared_cl,
@@ -2764,6 +2918,7 @@ mod tests {
                 store: Arc::clone(&self.store),
                 service: None,
                 max_event_out_bytes,
+                sock_sndbuf: None,
             }
         }
     }
@@ -3604,22 +3759,22 @@ mod tests {
         let node = ControlTestNode::start_single("hub", busd);
         let sock_path = control_socket_path(&node.bus_dir);
         let lock_path = control_lock_path(&node.bus_dir);
-        let small_limit = 2048usize;
-        let mut srv = ControlServer::start_with_lock(
-            &sock_path,
-            Some(&lock_path),
-            node.control_cfg(small_limit),
-        )
-        .unwrap();
+        let small_limit = 4096usize;
+        let mut cfg = node.control_cfg(small_limit);
+        // Shrink server-side AF_UNIX SO_SNDBUF to mimic macOS's small (~8 KiB)
+        // unix socket buffers on Linux as well, proving slow detection keys on
+        // our bounded userspace queue rather than assuming large Linux buffers.
+        cfg.sock_sndbuf = Some(4096);
+        let mut srv = ControlServer::start_with_lock(&sock_path, Some(&lock_path), cfg).unwrap();
         let status = srv.status_handle();
 
         // Subtest A (M1 + L2): client stops reading while many small events
         // (~200 bytes each, far smaller than `small_limit`) saturate the kernel
-        // socket buffer and overflow the 2048-byte outbound event queue. A
+        // socket buffer and overflow the 4096-byte outbound event queue. A
         // pipelined re-subscribe must NOT reset `slow_overflow`. When the
         // client resumes reading, every single line is complete, valid NDJSON
         // (no mid-line truncation) and the final line before EOF is
-        // `ControlClosingEvent { reason: "slow_subscriber", limit_bytes: 2048 }`.
+        // `ControlClosingEvent { reason: "slow_subscriber", limit_bytes: 4096 }`.
         let (mut w, mut r) = connect_client(&sock_path);
         shrink_rcvbuf(&w, 4096);
         send_req(
@@ -3641,10 +3796,10 @@ mod tests {
         let mut batch_idx = 0usize;
         while status.slow_closing_count() < 1 {
             assert!(
-                batch_idx < 128,
-                "expected many small events to trigger slow_closing within 128 batches"
+                batch_idx < 512,
+                "expected many small events to trigger slow_closing within 512 batches"
             );
-            let batch = 64u64;
+            let batch = 8u64;
             for i in 0..batch {
                 publish_status(
                     &node.nc,
@@ -3713,13 +3868,16 @@ mod tests {
         assert_eq!(closing.ev, CONTROL_EV_CLOSING);
         assert_eq!(closing.reason, CONTROL_CLOSE_SLOW_SUBSCRIBER);
         assert_eq!(closing.limit_bytes, small_limit as u64);
-        assert!(closing.message.contains("2048"), "{closing:?}");
+        assert!(closing.message.contains("4096"), "{closing:?}");
         assert_eq!(status.wait_active_conns(0, TEST_TIMEOUT), 0);
         drop(w);
         drop(r);
 
         // Subtest B: a client that NEVER reads at all cannot stall a healthy
-        // subscriber or hold `srv.stop()`.
+        // subscriber or hold `srv.stop()`, even when both clients run with
+        // small (~4–8 KiB) macOS-sized kernel buffers. Each published batch
+        // (8 small events, ~1.6 KiB) stays well below `small_limit` (4 KiB)
+        // while the healthy subscriber drains every batch.
         let (mut stuck_w, stuck_r) = connect_client(&sock_path);
         shrink_rcvbuf(&stuck_w, 4096);
         send_req(
@@ -3730,6 +3888,7 @@ mod tests {
             },
         );
         let (mut ok_w, mut ok_r) = connect_client(&sock_path);
+        shrink_rcvbuf(&ok_w, 4096);
         send_req(
             &mut ok_w,
             &ControlRequest {
@@ -3747,13 +3906,14 @@ mod tests {
         let target_slow = status.slow_closing_count() + 1;
         let mut batch_b = 0usize;
         while status.slow_closing_count() < target_slow {
-            assert!(batch_b < 128, "stuck client failed to trigger slow_closing");
-            for i in 0..64u64 {
+            assert!(batch_b < 512, "stuck client failed to trigger slow_closing");
+            let batch = 8u64;
+            for i in 0..batch {
                 publish_status(
                     &node.nc,
                     &StatusEvent {
                         host: "hub".into(),
-                        agent: format!("s-{}", (batch_b as u64) * 64 + i),
+                        agent: format!("s-{}", (batch_b as u64) * batch + i),
                         status: "processing".into(),
                         detail: "small-payload-for-never-reader".into(),
                         at,
@@ -3763,10 +3923,10 @@ mod tests {
                 .unwrap();
             }
             node.nc.flush().unwrap();
-            // Keep healthy reader draining as we publish so it never overflows.
-            ver += 64;
+            // Keep healthy reader draining each <2 KiB batch so its queue never overflows.
+            ver += batch;
             assert_eq!(node.host_ver.wait_ver(ver, TEST_TIMEOUT), ver);
-            let want_agent = format!("s-{}", (batch_b as u64) * 64 + 63);
+            let want_agent = format!("s-{}", (batch_b as u64) * batch + (batch - 1));
             let _ = wait_bus_event(
                 &mut ok_r,
                 |e| matches!(e.event, KindedEvent::Status(ref s) if s.agent == want_agent),
@@ -4261,8 +4421,12 @@ mod tests {
             assert_eq!(ev.bus_instance, node.host_ver.bus_instance());
         }
 
-        // 3. M2: full `close()` with an unread request still processes the
-        //    complete request line received before EOF.
+        // 3. M2: full `close()` on an accepted connection with unread buffered
+        //    requests still processes every complete request line for its side
+        //    effects even when replies cannot be written. Complete one `hello`
+        //    first so `accept()` + macOS `getpeereid()` finish before peer
+        //    `close()` (XNU returns `ENOTCONN` from `getpeereid` if a peer
+        //    closes before `accept()`).
         {
             agent_fleet::client_focus::set(
                 &node.store,
@@ -4284,16 +4448,38 @@ mod tests {
                 agent_bus::subscribe_client_focus(&node.nc, "hub", "wall-fire-forget").unwrap();
             node.nc.flush().unwrap();
 
-            let mut sock = UnixStream::connect(&sock_path).unwrap();
+            let (mut sock, mut reader) = connect_client(&sock_path);
             send_req(
                 &mut sock,
                 &ControlRequest {
-                    id: 20,
-                    op: ControlOp::FocusClear {
-                        client: "wall-fire-forget".into(),
+                    id: 19,
+                    op: ControlOp::Hello {
+                        client: "fire-forget".into(),
                     },
                 },
             );
+            assert!(read_response(&mut reader, "handshake before full close").ok);
+            drop(reader);
+
+            let mut pipelined = serde_json::to_vec(&ControlRequest {
+                id: 20,
+                op: ControlOp::Hello {
+                    client: "unreadable-reply".into(),
+                },
+            })
+            .unwrap();
+            pipelined.push(b'\n');
+            pipelined.extend(
+                serde_json::to_vec(&ControlRequest {
+                    id: 21,
+                    op: ControlOp::FocusClear {
+                        client: "wall-fire-forget".into(),
+                    },
+                })
+                .unwrap(),
+            );
+            pipelined.push(b'\n');
+            sock.write_all(&pipelined).unwrap();
             // Full close immediately without reading any reply.
             drop(sock);
 
@@ -4500,6 +4686,8 @@ mod tests {
             max_event_out_bytes: 512,
             next_conn_id: AtomicU64::new(1),
             status,
+            sock_sndbuf: None,
+            max_recv_bytes_per_iter: MAX_CONTROL_RECV_BYTES_PER_ITER,
         });
 
         let (_wake_rd, wake_wr) = nonblocking_pipe().unwrap();
@@ -4586,12 +4774,12 @@ mod tests {
 
         inbox.push_rpc_reply(br#"{"id":2,"ok":true}"#.to_vec());
         assert!(
-            !should_exit_on_read_eof(&rpc_workers, &inbox, &server_sock),
+            !should_exit_on_read_eof(&rpc_workers, &inbox, &server_sock, false),
             "B1: must not exit on half-close while an async RPC reply sits undrained in inbox"
         );
         inbox.mu.lock().unwrap().rpc_replies.clear();
         assert!(
-            should_exit_on_read_eof(&rpc_workers, &inbox, &server_sock),
+            should_exit_on_read_eof(&rpc_workers, &inbox, &server_sock, false),
             "may exit on half-close once in_flight == 0 and inbox rpc_replies is empty"
         );
         drop(peer_sock);
@@ -4702,6 +4890,8 @@ mod tests {
             max_event_out_bytes: DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES,
             next_conn_id: AtomicU64::new(1),
             status,
+            sock_sndbuf: None,
+            max_recv_bytes_per_iter: MAX_CONTROL_RECV_BYTES_PER_ITER,
         });
 
         let (server_sock, _silent_client) = UnixStream::pair().unwrap();
@@ -4786,5 +4976,123 @@ mod tests {
         drop(w);
         drop(r);
         srv.stop();
+    }
+
+    #[test]
+    fn control_sock_close_with_unread_requests_survives_epipe_across_chunks() {
+        // Deterministically forces the exact close-with-unread-data race on
+        // every OS: client writes two requests (`hello` + `focus_clear`) and
+        // closes its socket BEFORE `handle_control_conn_with_hook` starts. With
+        // `max_recv_bytes_per_iter = 64`, Iteration 1 reads `hello` + part of
+        // `focus_clear`, Iteration 2's reply flush hits EPIPE/ECONNRESET on
+        // `hello`'s reply, and the loop must still drain chunk 2 and execute
+        // `focus_clear` for its side effect before closing.
+        let busd = require_busd();
+        let node = ControlTestNode::start_single("hub", busd);
+        agent_fleet::client_focus::set(
+            &node.store,
+            &ClientFocus {
+                host: "hub".into(),
+                target_host: "hub".into(),
+                client: "wall-epipe".into(),
+                ns: "agents".into(),
+                terminal: "term-epipe".into(),
+                session: "term-epipe".into(),
+                agent: None,
+                for_bot: None,
+                at: time_now(),
+                cleared: false,
+            },
+        )
+        .unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (stop_ctx, stop_cancel) = Context::with_cancel(&Context::background());
+        let status = ControlStatusHandle::new(
+            Arc::new(AtomicBool::new(true)),
+            Arc::new((Mutex::new(0usize), Condvar::new())),
+        );
+        let remote_hub = Arc::new(
+            RemoteEventsHub::start(&node.nc, "hub", stop_ctx.clone(), status.clone()).unwrap(),
+        );
+        let shared = Arc::new(ControlShared {
+            own_host: "hub".into(),
+            bus_dir: node.bus_dir.clone(),
+            stream_socket: node
+                .bus_dir
+                .join("stream.sock")
+                .to_string_lossy()
+                .into_owned(),
+            nc: node.nc.clone(),
+            rpc: Arc::clone(&node.rpc),
+            host_ver: Arc::clone(&node.host_ver),
+            local_hub: LocalEventsHub::new(&node.funnel.fanout()),
+            remote_hub: Arc::clone(&remote_hub),
+            focus: FocusRegistry {
+                owners: Mutex::new(HashMap::new()),
+                bus_instance: node.host_ver.bus_instance().to_string(),
+                own_host: "hub".into(),
+                bus_dir: node.bus_dir.clone(),
+                default_termd_namespace: "agents".into(),
+                store: Arc::clone(&node.store),
+                service: None,
+                nc: node.nc.clone(),
+            },
+            max_event_out_bytes: DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES,
+            next_conn_id: AtomicU64::new(1),
+            status,
+            sock_sndbuf: None,
+            max_recv_bytes_per_iter: 64,
+        });
+
+        let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
+        let mut req1 = serde_json::to_vec(&ControlRequest {
+            id: 1,
+            op: ControlOp::Hello {
+                client: "epipe-test".into(),
+            },
+        })
+        .unwrap();
+        req1.push(b'\n');
+        assert!(req1.len() < 64, "req1 must fit in first 64-byte chunk");
+        let mut req2 = serde_json::to_vec(&ControlRequest {
+            id: 2,
+            op: ControlOp::FocusClear {
+                client: "wall-epipe".into(),
+            },
+        })
+        .unwrap();
+        req2.push(b'\n');
+        assert!(
+            req1.len() + req2.len() > 64,
+            "req2 must spill into second recv chunk after EPIPE on req1 reply"
+        );
+        client_sock.write_all(&req1).unwrap();
+        client_sock.write_all(&req2).unwrap();
+        drop(client_sock);
+
+        let mut focus_sub =
+            agent_bus::subscribe_client_focus(&node.nc, "hub", "wall-epipe").unwrap();
+        node.nc.flush().unwrap();
+
+        handle_control_conn_with_hook(1, server_sock, shared, stop, stop_ctx, || {});
+
+        let (wait_ctx, _c) = Context::with_timeout(&Context::background(), TEST_TIMEOUT);
+        let cleared = focus_sub
+            .next(&wait_ctx)
+            .expect("focus_clear in second chunk after EPIPE must still execute");
+        assert!(
+            cleared.client == "wall-epipe" && cleared.cleared,
+            "{cleared:?}"
+        );
+        drop(focus_sub);
+        assert!(
+            agent_fleet::client_focus::get(&node.store, "hub", "wall-epipe")
+                .unwrap()
+                .cleared
+        );
+
+        stop_cancel.cancel();
+        remote_hub.join();
     }
 }
