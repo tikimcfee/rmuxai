@@ -1,7 +1,7 @@
 # rmuxai architecture
 
 How the `agent` tool works, for people changing it. For using it, see
-[`README.md`](../README.md) (people) and [`CLAUDE.md`](../CLAUDE.md)
+[`README.md`](../README.md) (people) and [`AGENTS.md`](../AGENTS.md)
 (agents). For any command's flags and
 behavior, `agent help <command>` is the reference: its examples are tested,
 so it stays current where this file can drift.
