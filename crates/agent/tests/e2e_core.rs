@@ -358,40 +358,28 @@ fn e2e_adopt_and_cleanup_leaves_the_session() {
     h.run(&["session", "kill", "dev-shell"]).ok("session kill");
 }
 
-// cleanup --ended (--dry-run first), export and export --json.
+// cleanup --ended (--dry-run first) and manage view --local --only agents --json.
 #[test]
-fn e2e_cleanup_ended_and_export() {
+fn e2e_cleanup_ended_and_manage_view() {
     require_termd!();
     let h = Host::new("hub");
     spawn_shell(&h, "w");
     spawn_shell(&h, "done");
 
-    let o = h.run(&["export", "--json"]).ok("export --json");
+    let o = h
+        .run(&["manage", "view", "--local", "--only", "agents", "--json"])
+        .ok("manage view --json");
     let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
-    assert_eq!(
-        (&v["type"], &v["host"]),
-        (&"snapshot".into(), &"hub".into()),
-        "{}",
-        o.stdout
-    );
-    let names: Vec<&str> = v["agents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|a| a["name"].as_str().unwrap())
-        .collect();
+    assert_eq!(v["host"], "hub", "{}", o.stdout);
+    let agents = v["hosts"][0]["agents"].as_array().unwrap();
+    let names: Vec<&str> = agents.iter().map(|a| a["name"].as_str().unwrap()).collect();
     assert_eq!(names.len(), 2, "{}", o.stdout);
     assert!(
         names.contains(&"w") && names.contains(&"done"),
         "{}",
         o.stdout
     );
-    let w = v["agents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["name"] == "w")
-        .unwrap();
+    let w = agents.iter().find(|a| a["name"] == "w").unwrap();
     assert_eq!(
         (&w["backend"], &w["session"], &w["namespace"], &w["live"]),
         (
@@ -400,15 +388,6 @@ fn e2e_cleanup_ended_and_export() {
             &serde_json::Value::from(h.ns.as_str()),
             &true.into()
         )
-    );
-    let o = h.run(&["export"]).ok("export");
-    assert!(
-        o.stdout.starts_with(&format!(
-            "Store {} (this binary's): events up to ",
-            h.data_dir().display()
-        )),
-        "{}",
-        o.stdout
     );
 
     h.run(&["report", "ended", "--as", "done"])

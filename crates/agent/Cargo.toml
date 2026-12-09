@@ -34,7 +34,6 @@ agent-transcript.workspace = true
 agent-discovery.workspace = true
 agent-claudereg.workspace = true
 agent-allowcmd.workspace = true
-agent-export.workspace = true
 agent-manage.workspace = true
 agent-dream.workspace = true
 agent-roster.workspace = true

@@ -259,8 +259,6 @@ fn test_host_names_match_ignoring_case() {
         remote && sr.host == "Dev-Box-M2",
         "spawn_target = {sr:?}, {remote}"
     );
-    let hosts = super::export::export_host_list(&env.ctx, "dev-box-m2,LOCAL,Dev-Box-M2").unwrap();
-    assert_eq!(hosts, vec!["Dev-Box-M2"]);
 }
 
 // --force skips send's dialog check, so it's refused inside agents (and to

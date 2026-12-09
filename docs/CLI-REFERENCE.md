@@ -687,7 +687,7 @@ host's bus serves `manage` to its peers); `changed` (`friction`, `roster`,
 `history`, `tasks`, `decisions`, `usage`, `practice`, `restart`, `sessions`,
 `data`, `jobs`, `findings`, or `state`, emitted directly at each write site and
 `history` at exit for mutating commands); `message` (a message step recorded on
-its destination host, in `agent export`'s `MessageLine` shape); `alive` (a
+its destination host, in `MessageLine` shape); `alive` (a
 host's bus up or down, one `up` line per host already up at the start); and
 `connected` with a `reason`: `start` (this host's own bus run's alive
 token came over the stream: it works end to end), `reconnected` (the link
@@ -699,33 +699,6 @@ the start and again whenever it goes down, with a hint on stderr. It exits
 `ended` (`gone`, event `TerminalClosed`) by `agent bus run` at once, with
 termd 1.8 and on. Not published: agy and Kimi sessions no agent owns.
 `docs/ARCHITECTURE.md` ("Every kind of event") has the keys and payloads.
-
-### Export, for displays and scripts
-
-```bash
-agent export                          # the tree for a person: stores, agents, transcripts
-agent export --json --follow          # a snapshot, then one JSON line per change, until Ctrl-C
-agent export --json --follow --since 1234   # resume after event 1234
-agent export --json --all             # include departed (cleaned up) agents
-```
-
-Export reads only, runs no backend CLI, and logs one command-log row per
-run, so many followers are cheap. Its status is the last hook report, not
-the resolved status `agent status` shows. It also reads the stores of other
-`agent` binaries that the `g3d-termd` `agent-*` sessions point at (a worktree's
-`./bin/agent`), read-only. To coordinate, use `wait` and `_result`; export
-is for programs that draw or log the tree. `docs/ARCHITECTURE.md` ("Export")
-has the JSON shapes. Each agent carries `model` (its spawn/resume `--model`
-when set, else the model its current transcript last used; omitted when
-unknown). A departed agent's `session_id` is the one its
-transcript's path names. `resumable` says whether `agent resume` would
-continue an agent (claude or agy, not adopted, with a session, ended);
-with `--hosts`, the other host works it out, and the field is absent
-(unknown) from a host on an older `agent`. Messages are `message` lines
-(held, typed, delivered, unsent; slash commands left out), each recorded
-by the host whose agent got it and keyed by `msg` (`host:n`) across its
-steps; the snapshot's `messages` has each host's newest 50, and `--follow
---hosts` passes on the lines those hosts publish on the bus.
 
 ### Sessions: every agent session on the host
 
@@ -815,12 +788,11 @@ transmit on surviving peer links).
 Nothing in it is a second record: the store keeps only which sessions a
 person untracked and the token cache. `--departed` also appends departed
 (cleaned up) agents to the `agents` slice (`live: false`, `ended_at` set,
-`resumable: false`, reusing `agent-export`'s departed-agent builder; older
+`resumable: false`, via `agent_service::departed_agents`; older
 peers ignore it): at most one row per departed name (its newest ended run,
 excluding names that are live again), capped at the newest 200 by `ended_at`
-with `departed_omitted` counting any left out. Unlike `agent export --all`,
-which lists every ended run (multiple rows when a name was reused), `manage
-view` keys by `name@host`; legacy rows from pre-runs stores have an empty
+with `departed_omitted` counting any left out. Departed rows are keyed by
+`name@host`; legacy rows from pre-runs stores have an empty
 `ended_at` and still `live: false`. `--hosts h1,h2` asks only those hosts
 (this host only if named; fleet tasks/decisions stay included as before). `untrack` makes `manage view` leave a
 session out (`--untracked` shows them); the transcript stays, the harness can

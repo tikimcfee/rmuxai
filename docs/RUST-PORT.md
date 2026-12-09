@@ -27,7 +27,6 @@ The workspace is the repository root (`crates/`). Each crate is one or more Go p
 | `agent-discovery` | `discovery` |
 | `agent-backend` | `backend`, `backend/namedagents` |
 | `agent-bus` | `natsbus` (client, contract, identity, RPC, events); the server stays Go (`agent-busd`, whose source is in the old gomuxai repository) |
-| `agent-export` | `export` |
 | `agent-service` | `service`, `watcher` |
 | `agent` | `cli`, `cmd/agent` (the binary) |
 

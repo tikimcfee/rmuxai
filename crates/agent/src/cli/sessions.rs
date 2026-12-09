@@ -99,7 +99,7 @@ Claude ones whose project folder, named for the directory the session
 started in, could match.
 
 Workgroup agents come from this binary's store and the stores its termd
-sessions point at, live and departed, as agent export --all reads them.
+sessions point at, live and departed.
 This host only. --json prints each session as docs/EVENTS.md describes a
 Session: the "session" line agent transcript opens with."#,
     example: r#"  agent sessions
@@ -535,7 +535,7 @@ pub(crate) fn workgroup_agents(ctx: &Ctx) -> anyhow::Result<Vec<discovery::Agent
             }
             let path_env = termd.session_env(&sess, "PATH");
             let first = path_env.split(':').next().unwrap_or("");
-            let other_dir = super::export::data_dir_for(first);
+            let other_dir = data_dir_for(first);
             if other_dir.is_empty() {
                 continue;
             }
@@ -618,6 +618,32 @@ pub(crate) fn workgroup_agents(ctx: &Ctx) -> anyhow::Result<Vec<discovery::Agent
     }
 
     Ok(agents)
+}
+
+/// Resolves a binary dir or data dir from a session's `PATH` to the directory
+/// holding its `rmuxai.db`, or `""` if none exists.
+fn data_dir_for(p: &str) -> String {
+    if p.is_empty() {
+        return String::new();
+    }
+    let p = filepath::eval_symlinks(p).unwrap_or_else(|_| p.to_string());
+    let mut cands = vec![
+        p.clone(),
+        filepath::join(&[p.as_str(), agent_base::config::STORAGE_DIR_NAME]),
+    ];
+    if std::fs::metadata(&p).is_ok_and(|i| !i.is_dir()) {
+        cands = vec![filepath::join(&[
+            filepath::dir(&p).as_str(),
+            agent_base::config::STORAGE_DIR_NAME,
+        ])];
+    }
+    for c in cands {
+        if std::fs::metadata(filepath::join(&[c.as_str(), "rmuxai.db"])).is_ok_and(|i| !i.is_dir())
+        {
+            return c;
+        }
+    }
+    String::new()
 }
 
 /// Prints the sessions for a person: one line each, newest first, with each

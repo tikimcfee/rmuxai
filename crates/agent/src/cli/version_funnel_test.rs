@@ -1781,3 +1781,161 @@ fn test_store_backstop_emits_exact_slice_names_across_all_eight_slices() {
     watcher.stop();
     funnel.stop();
 }
+
+/// Stage 5d: with the 30 s ReplyCache TTL removed, non-event-covered inputs
+/// (`usage.json`, live agent transcript files on disk, and untriggered
+/// `History`/`Data` slices such as a SIGKILLed CLI write to `command_log`) must
+/// never be served stale even on repeated `fresh: false` `OP_MANAGE` reads.
+#[test]
+fn test_manage_reply_cache_never_serves_stale_files_or_untriggered_slices() {
+    let Some(bus) = TestBus::start_as("local") else {
+        return;
+    };
+    let mut env = TestEnv::setup_cli_private();
+    let home = crate::cli::testenv::temp_dir("manage-cache-home-");
+    env.set_env("HOME", home.path());
+    env.set_env("CLAUDE_CONFIG_DIR", home.path().join(".claude"));
+
+    let transcript = home.path().join("cache-worker.jsonl");
+    std::fs::write(&transcript, "{\"type\":\"user\"}\n").unwrap();
+    let initial_len = std::fs::metadata(&transcript).unwrap().len() as i64;
+
+    let usage_path = home.path().join(agent_manage::llm_usage::SNAPSHOT_PATH);
+    std::fs::create_dir_all(usage_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &usage_path,
+        r#"{"captured_at":"2026-12-09T10:00:00Z","source":"live","claude":{"plan":"max","session":{"pct":10}}}"#,
+    )
+    .unwrap();
+
+    env.store()
+        .create_agent(&Agent {
+            name: "cache-worker".into(),
+            session_name: "agent-cache-worker".into(),
+            backend: "claude".into(),
+            created_at: StoreTime::now(),
+            ..Default::default()
+        })
+        .unwrap();
+    env.store()
+        .set_state(&agent_store::StateEntry {
+            agent_name: "cache-worker".into(),
+            key: "_transcript".into(),
+            value: transcript.to_string_lossy().into_owned(),
+            updated_at: StoreTime::now(),
+        })
+        .unwrap();
+
+    let host_ver = Arc::new(HostVersionState::new());
+    let handler = Arc::new(
+        bus_handler_with_restart_and_version(&env.ctx, None, Some(Arc::clone(&host_ver)))
+            .expect("bus handler"),
+    );
+    let rpc = serve_rpc(&bus.conn, "local", handler, &[OP_MANAGE]).unwrap();
+    let client = RpcClient::new(bus.conn.clone(), DEFAULT_RPC_TIMEOUT);
+    let rctx = Context::background();
+
+    // 1. `only: [Agents]`: cached while transcript is untouched; growing the
+    //    transcript file on disk (zero bus events, fresh: false) misses cache
+    //    and returns the new `transcript_size`.
+    let agents_req = ManageRequest {
+        only: vec![Slice::Agents],
+        ..Default::default()
+    };
+    let a1 = client.manage(&rctx, "local", &agents_req).unwrap();
+    let cw1 = a1
+        .agents
+        .iter()
+        .find(|a| a.name == "cache-worker")
+        .expect("cache-worker in a1");
+    assert_eq!(cw1.transcript_size, initial_len);
+    std::fs::write(
+        &transcript,
+        "{\"type\":\"user\"}\n{\"type\":\"assistant\",\"text\":\"more bytes\"}\n",
+    )
+    .unwrap();
+    let grown_len = std::fs::metadata(&transcript).unwrap().len() as i64;
+    assert!(grown_len > initial_len);
+    let a2 = client.manage(&rctx, "local", &agents_req).unwrap();
+    let cw2 = a2
+        .agents
+        .iter()
+        .find(|a| a.name == "cache-worker")
+        .expect("cache-worker in a2");
+    assert_eq!(
+        cw2.transcript_size, grown_len,
+        "on-disk transcript growth must bypass ReplyCache without a bus event or fresh:true"
+    );
+
+    // 2. `only: [Usage]`: rewriting `usage.json` without `agent bus announce usage`
+    //    misses cache and returns the updated snapshot immediately.
+    let usage_req = ManageRequest {
+        only: vec![Slice::Usage],
+        ..Default::default()
+    };
+    let u1 = client.manage(&rctx, "local", &usage_req).unwrap();
+    assert_eq!(
+        u1.llm_usage
+            .as_ref()
+            .and_then(|u| u.claude.as_ref())
+            .map(|c| c.session.pct),
+        Some(10)
+    );
+    std::fs::write(
+        &usage_path,
+        r#"{"captured_at":"2026-12-09T11:00:00Z","source":"live","claude":{"plan":"max","session":{"pct":75}}}"#,
+    )
+    .unwrap();
+    let u2 = client.manage(&rctx, "local", &usage_req).unwrap();
+    assert_eq!(
+        u2.llm_usage
+            .as_ref()
+            .and_then(|u| u.claude.as_ref())
+            .map(|c| c.session.pct),
+        Some(75),
+        "on-disk usage.json update must bypass ReplyCache without announce usage or fresh:true"
+    );
+
+    // 3. `only: [History]` and `only: [Data]` are uncached: a direct SQLite
+    //    write to `command_log` (simulating a SIGKILLed CLI writer, zero bus
+    //    events) is immediately visible on the next `fresh: false` read.
+    let hist_req = ManageRequest {
+        only: vec![Slice::History],
+        ..Default::default()
+    };
+    let data_req = ManageRequest {
+        only: vec![Slice::Data],
+        ..Default::default()
+    };
+    let h1 = client.manage(&rctx, "local", &hist_req).unwrap();
+    let d1 = client.manage(&rctx, "local", &data_req).unwrap();
+    let prev_hist = h1.history.len();
+    let prev_cmd_rows = d1.data.tables.get("command_log").copied().unwrap_or(0);
+
+    let external = Store::open(&env.ctx.cfg().database_path).unwrap();
+    let mut rec = agent_store::CommandRecord {
+        host: "local".into(),
+        agent: "sigkilled".into(),
+        args: vec!["send".into(), "worker".into(), "ping".into()],
+        started_at: StoreTime::now(),
+        duration_ms: 5,
+        exit_code: 0,
+        ..Default::default()
+    };
+    external.log_command(&mut rec).unwrap();
+
+    let h2 = client.manage(&rctx, "local", &hist_req).unwrap();
+    assert_eq!(
+        h2.history.len(),
+        prev_hist + 1,
+        "untriggered command_log write must appear immediately in History slice"
+    );
+    let d2 = client.manage(&rctx, "local", &data_req).unwrap();
+    assert_eq!(
+        d2.data.tables.get("command_log").copied().unwrap_or(0),
+        prev_cmd_rows + 1,
+        "untriggered command_log write must appear immediately in Data slice"
+    );
+
+    rpc.stop();
+}

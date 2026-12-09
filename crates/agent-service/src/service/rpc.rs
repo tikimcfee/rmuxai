@@ -10,8 +10,8 @@ use agent_base::gostd::{filepath, strconv};
 use agent_base::types::resumable;
 use agent_bus::{
     AgentInfo, CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse, Context,
-    DeliverResponse, FleetHost, FleetRequest, FrictionRequest, FrictionResponse, Handler,
-    KeysRequest, KeysResponse, ListRequest, ListResponse, LogsRequest, LogsResponse,
+    DeliverResponse, FileWatch, FleetHost, FleetRequest, FrictionRequest, FrictionResponse,
+    Handler, KeysRequest, KeysResponse, ListRequest, ListResponse, LogsRequest, LogsResponse,
     MAX_STATE_REPLY, MESSAGE_LINES_KEPT, OP_CLEANUP, OP_FLEET, OP_LOGS, OP_RESTART, OP_RESUME,
     OP_REVIVE, OP_TEMPLATE, OP_TRANSCRIPT, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS,
     RESPONSE_DENY, RespondRequest, RestartRequest, RestartResponse, ResumeRequest, ResumeResponse,
@@ -50,6 +50,15 @@ pub type FleetFn = Box<dyn Fn(&Context, FleetRequest) -> Result<FleetHost> + Sen
 /// The manage op's logic, which lives in the CLI.
 pub type ManageFn =
     Box<dyn Fn(&Context, agent_wire::ManageRequest) -> Result<agent_wire::HostView> + Send + Sync>;
+/// Pre-call cacheability and file-watch probe for `OP_MANAGE`.
+pub type ManageCachePreFn =
+    Box<dyn Fn(&agent_wire::ManageRequest) -> Option<Vec<FileWatch>> + Send + Sync>;
+/// Post-call file-watch extractor for `OP_MANAGE`.
+pub type ManageCachePostFn = Box<
+    dyn Fn(&agent_wire::ManageRequest, Option<&serde_json::value::RawValue>) -> Vec<FileWatch>
+        + Send
+        + Sync,
+>;
 /// The roster op's logic, which lives in the CLI (over `agent-roster`).
 pub type RosterFn = Box<
     dyn Fn(&Context, agent_roster::RosterRequest) -> Result<agent_roster::HostRoster> + Send + Sync,
@@ -101,6 +110,8 @@ pub struct RpcExtras {
     pub fleet: Option<FleetFn>,
     pub template: Option<TemplateFn>,
     pub manage: Option<ManageFn>,
+    pub manage_cache_pre: Option<ManageCachePreFn>,
+    pub manage_cache_post: Option<ManageCachePostFn>,
     pub roster: Option<RosterFn>,
     pub index: Option<IndexFn>,
     pub spawn_brief: Option<SpawnBriefFn>,
@@ -197,6 +208,35 @@ impl Handler for RpcHandler {
             bail!("this host's bus doesn't serve {}", agent_bus::OP_MANAGE);
         };
         manage(ctx, req).map_err(remote_err)
+    }
+
+    fn manage_cache_pre(&self, raw: &[u8]) -> Option<Vec<FileWatch>> {
+        let f = self.x.manage_cache_pre.as_ref()?;
+        let req: agent_wire::ManageRequest = if raw.is_empty() {
+            Default::default()
+        } else {
+            serde_json::from_slice(raw).ok()?
+        };
+        f(&req)
+    }
+
+    fn manage_cache_post(
+        &self,
+        raw: &[u8],
+        reply: Option<&serde_json::value::RawValue>,
+    ) -> Vec<FileWatch> {
+        let Some(f) = self.x.manage_cache_post.as_ref() else {
+            return Vec::new();
+        };
+        let req: agent_wire::ManageRequest = if raw.is_empty() {
+            Default::default()
+        } else {
+            match serde_json::from_slice(raw) {
+                Ok(r) => r,
+                Err(_) => return Vec::new(),
+            }
+        };
+        f(&req, reply)
     }
 
     fn roster(

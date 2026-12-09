@@ -1082,26 +1082,37 @@ fn e2e_legacy_empty_namespace_row_resolves_to_agents_under_caller_override() {
         dry.stdout
     );
 
-    // 4. export under `--termd-ns alt` (B1 + M1): reports both `legacy`
+    // 4. manage view under `--termd-ns alt` (B1 + M1): reports both `legacy`
     //    (namespace="agents", attached=true) and `helper` (namespace="alt",
     //    attached=true).
-    let exp = host
-        .run(&["--termd-ns", "alt", "export", "--json"])
-        .ok("export --json under --termd-ns alt");
-    let snap: serde_json::Value = serde_json::from_str(&exp.stdout).expect("export json");
-    let exp_agents = snap["agents"].as_array().expect("export agents array");
-    let exp_legacy = exp_agents
+    let mv = host
+        .run(&[
+            "--termd-ns",
+            "alt",
+            "manage",
+            "view",
+            "--local",
+            "--only",
+            "agents",
+            "--json",
+        ])
+        .ok("manage view --json under --termd-ns alt");
+    let snap: serde_json::Value = serde_json::from_str(&mv.stdout).expect("manage view json");
+    let mv_agents = snap["hosts"][0]["agents"]
+        .as_array()
+        .expect("manage view agents array");
+    let mv_legacy = mv_agents
         .iter()
         .find(|a| a["name"].as_str() == Some("legacy"))
-        .unwrap_or_else(|| panic!("legacy missing from export: {snap}"));
-    assert_eq!(exp_legacy["namespace"].as_str(), Some("agents"));
-    assert_eq!(exp_legacy["attached"].as_bool(), Some(true));
-    let exp_helper = exp_agents
+        .unwrap_or_else(|| panic!("legacy missing from manage view: {snap}"));
+    assert_eq!(mv_legacy["namespace"].as_str(), Some("agents"));
+    assert_eq!(mv_legacy["attached"].as_bool(), Some(true));
+    let mv_helper = mv_agents
         .iter()
         .find(|a| a["name"].as_str() == Some("helper"))
-        .unwrap_or_else(|| panic!("helper missing from export: {snap}"));
-    assert_eq!(exp_helper["namespace"].as_str(), Some("alt"));
-    assert_eq!(exp_helper["attached"].as_bool(), Some(true));
+        .unwrap_or_else(|| panic!("helper missing from manage view: {snap}"));
+    assert_eq!(mv_helper["namespace"].as_str(), Some("alt"));
+    assert_eq!(mv_helper["attached"].as_bool(), Some(true));
 
     // 5. resume `legc` under `--termd-ns alt`: relaunches in `"agents"` (NEVER
     //    duplicating into `"alt"`) and persists `namespace = "agents"`.

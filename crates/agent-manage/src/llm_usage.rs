@@ -8,16 +8,19 @@ pub use agent_wire::{
     ClaudeLimits, ExtraUsage, Limit, LlmUsage, MoneyUsage, QuotaBar, QuotaBars, SNAPSHOT_PATH,
 };
 
+/// Path to llm-exp's cached usage snapshot (`$HOME/` [`SNAPSHOT_PATH`]), or
+/// `None` when `$HOME` is unset or empty.
+pub fn snapshot_path() -> Option<std::path::PathBuf> {
+    let home = std::env::var("HOME").ok().filter(|h| !h.is_empty())?;
+    Some(std::path::Path::new(&home).join(SNAPSHOT_PATH))
+}
+
 /// `read_snapshot` reads the snapshot llm-exp caches for its usage widget, when this host
 /// has one (`$HOME/` [`SNAPSHOT_PATH`]). Only the file is read: no provider is asked and no
 /// credential touched. A file that can't be read gives an [`LlmUsage`] saying why; no file
 /// (or no `$HOME`) gives `None`. `agent manage view` and the roster both read it here.
 pub fn read_snapshot() -> Option<LlmUsage> {
-    let home = std::env::var("HOME").ok().filter(|h| !h.is_empty())?;
-    let path = std::path::Path::new(&home)
-        .join(SNAPSHOT_PATH)
-        .to_string_lossy()
-        .into_owned();
+    let path = snapshot_path()?.to_string_lossy().into_owned();
     match std::fs::read(&path) {
         Ok(data) => Some(LlmUsage::parse(&path, &data)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,

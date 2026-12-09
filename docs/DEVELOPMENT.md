@@ -184,11 +184,11 @@ cargo test -p <crate>
   spawn-time launch flags changed, respawn, `agent resume`, or `agent revive`
   them to pick up the new launch command, and run `agent skill install` if the
   skill text or hook registration changed.
-- External displays consume `agent export --json --follow`,
-  `agent transcript <session> --follow`, `agent fleet --json`, and
-  `<store>/logs/<name>.log`. Keep their wire shapes (`docs/ARCHITECTURE.md`
-  "Export", `docs/FLEET.md`, `docs/EVENTS.md`) and `Config::log_path` stable, or
-  coordinate breaking changes across consumers.
+- External displays consume `control.sock` (`view` / `events_subscribe` /
+  `agent manage view --json`), `agent transcript <session> --follow`,
+  `agent fleet --json`, and `<store>/logs/<name>.log`. Keep their wire shapes
+  (`docs/ARCHITECTURE.md`, `docs/FLEET.md`, `docs/EVENTS.md`) and
+  `Config::log_path` stable, or coordinate breaking changes across consumers.
 
 ## One-step recipes
 

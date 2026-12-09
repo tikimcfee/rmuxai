@@ -64,10 +64,9 @@ below them in this list:
 | Crate / dir | What it does |
 |---|---|
 | `crates/agent` | `main.rs` (`cli::execute`, `cli::exit::exit_code`) and `cli/`: one module per command (or group), cobra-compatible command lookup and pflag-compatible flag parsing (`command.rs`, `flags.rs`, `help.rs`, `root.rs`), `Ctx`, remote routing (`remote.rs`, `remote_ops.rs`), output and exit codes (`output.rs`, `exit.rs`), and the command log (`history.rs`). |
-| `crates/agent-manager-core` | The UI-free shared fleet model (`Model`, `Effect`, `MessageLog`, sorting/filtering, task/decision pages and offers carrying both CLI `Command` and typed `Action` via `Offer::action`/`Command::action`/`Confirm::action`, text sanitization, and `follow.rs` bus-stream bookkeeping), consumed by the wall (`glyph3d-rs`). Subprocess CLI execution (`runner`: `AgentCli`, `Follower`, `run_cli`, `read_*`, `follow_bus*`) is gated behind the `cli-runner` Cargo feature (enabled by default; `--no-default-features` compiles with zero `std::process::Command` code while `ItemAnswer`/`Ended` live in `follow` and `Output` in `commands`, all re-exported from `runner` under `cli-runner`). Downstream consumers that set `default-features = false` and use `runner` / `AgentCli` enable `cli-runner` explicitly (`features = ["cli-runner"]`). Tracks which slices visible UI wants (`agents` default), updates tool-level, `UserPromptSubmit`, and `held`-count events in place (refreshing wanted host slices with `fresh: true` on `Stop`/`SessionStart`, `usage` included as the fallback for hosts that don't announce, `agents` on `waiting`, and one host's `usage` alone on `Changed{usage}`; a failed read without `agents` leaves that host as shown rather than unreachable; `tasks`, `decisions` and `usage` wanted again read `fresh: true`, again after a covering whole read that may have answered from peers' cache), selectively re-reads validated single tasks or decisions on `Changed{tasks|decisions, id}` via `agent task/decide show --json -- <id>` (bounded concurrency, not held by a whole-view read running meanwhile, falling back to fleet slice refresh when `id` is empty or above cap, and refreshing fleet slices when the store host comes back up), stages UI decision answers in a clean display terminal via `agent stage` (without pressing Enter, so the person confirms on the CLI's person path, never `ui_direct`), and deduplicates per-host message backlogs with bounded first-sight emission. |
+| `crates/agent-manager-core` | Pure, zero-subprocess UI-free shared fleet model (`Model`, `Effect`, `MessageLog`, sorting/filtering, task/decision pages and offers carrying both CLI `Command` and typed `Action` via `Offer::action`/`Command::action`/`Confirm::action`, `ItemRead::to_rpc`/`ItemRead::answer`, `BusLine::from_kinded`, `Model::on_event`/`on_event_at`, text sanitization, and `follow.rs` bus-stream bookkeeping), consumed by the wall (`glyph3d-rs`). Tracks which slices visible UI wants (`agents` default), updates tool-level, `UserPromptSubmit`, and `held`-count events in place (refreshing wanted host slices with `fresh: true` on `Stop`/`SessionStart`, `usage` included as the fallback for hosts that don't announce, `agents` on `waiting`, and one host's `usage` alone on `Changed{usage}`; a failed read without `agents` leaves that host as shown rather than unreachable; `tasks`, `decisions` and `usage` wanted again read `fresh: true`), selectively re-reads validated single tasks or decisions on `Changed{tasks|decisions, id}` via `OP_TASKS` (bounded concurrency, not held by a whole-view read running meanwhile, falling back to fleet slice refresh when `id` is empty or above cap, and refreshing fleet slices when the store host comes back up), stages UI decision answers in a clean display terminal via `OP_STAGE` (without pressing Enter, so the person confirms on the CLI's person path, never `ui_direct`), and deduplicates per-host message backlogs with bounded first-sight emission. |
 | `crates/agent-fleet` | Fleet features ([`docs/FLEET.md`](FLEET.md)): canonical host-read builder (`snapshot.rs`: `build_host_snapshot`, `CanonicalHost::into_fleet_host`, `CanonicalHost::into_host_view`) shared by `OP_FLEET` and `OP_MANAGE`, cross-host `fleet` view and baseline `--report` (`fleet.rs`), host `focus` and `--follow` (`focus.rs`), `templates.json` management (`templates.rs`) and `template` RPC handler (`template_op.rs`), handoff lookup, staleness, and re-brief (`handoff.rs`), heavy-job runner `run` with Linux systemd scopes (`run.rs`, `run/`), and `skill` installer/viewer (`skill.rs`). |
 | `crates/agent-service` | `AgentService` (`service/`): spawn, adopt, resume, revive, send, handover, submit checks, held-message delivery, capture, cleanup, status resolution (`status_info`), canonical departed-agent resolution (`departed.rs`), message-line formatting (`message_lines.rs`), reports, hooks, permission/trust/dialog answers, shared `skill_text` and agent briefing (`instructions.rs`), friction link helpers, and `RpcHandler` (`rpc.rs`); plus `watcher` (`watcher.rs`, the `agent watch` loop). |
-| `crates/agent-export` | The tree `agent export` prints (`export.rs`): a snapshot across stores and hosts, kept current from agent events, sessions, and transcripts, opening stores read-only. |
 | `crates/agent-manage` | Manager view rules, session classification (`SessionState`, `classify`, `is_stale`), `llm-exp` cached plan-limit reading (`llm_usage.rs`), and `human_*` formatters, re-exporting the wire types (`View`, `HostView`, `Slice`, `AgentRow`, `MessageLine`, `SessionRow`, `FrictionRow`, `HistoryRow`, `DataReport`, `LlmUsage`, `TaskRow`/`TaskDetail`, `DecisionRow`/`DecisionDetail`) from `agent-wire`. |
 | `crates/agent-bus` | Bus client and RPC server behind plain blocking functions (`zenoh`, `tokio` and `rustls` stay internal; depends on `agent-wire`, not `agent-manage`): contract (`contract.rs`: key expressions, ops, wire types), identity and trust bundles (`identity.rs`), the router and client configuration with all of the bus's security policy (`zconfig.rs`), local client and `RpcClient` (`client.rs`), `RpcServer` (`rpc.rs`), monotonic host version state and FIFO self-host event funnel (`version.rs`: `HostVersionState`, `HostVersionFunnel`), status and focus events and `wait` (`events.rs`), and `agent-busd` child management (`daemon.rs`). |
 | `crates/agent-wire` | Zero-I/O wire contract crate (`chrono`, `serde`, `serde_json` only): shared `Time`, name validation, RPC envelope/request/response types, bus event structs (`MessageLine`, `FocusEvent`, `ClientFocus`, `StatusEvent`, `ChangedEvent`, etc.), fleet/manage view projections (`FleetHost`, `FleetAgent`, `HostView`, `AgentRow`, `SessionRow`, `FrictionRow`, `HistoryRow`, `Slice`), and local control-plane types. |
@@ -1489,194 +1488,31 @@ for the current turn, at the parser's `pos`: where the reply's line will
 land. A Stop that delivers held messages empties `_result` (the turn goes
 on), so it makes none.
 
-## Export
+## Agent events and message lines
 
-`agent export` (`crates/agent/src/cli/export.rs`,
-`crates/agent-export`) is the supported feed of the agent tree for displays:
-what they would otherwise read from the database's tables, which aren't an
-interface.
+Displays consume the live fleet state over `control.sock` (`view` / `OP_MANAGE`
+and `events_subscribe`) or `agent manage view --json` + `agent events --all-kinds`.
+Underneath, the store keeps append-only `agent_events` and `runs` rows:
 
-### Where it comes from
-
-- **Agent events.** Spawn, cleanup (and a failed spawn's cleanup), and
-  every recorded status report append a row to `agent_events` in the same
-  transaction as the write it describes, so an event is there exactly when
-  its change is. Ids only grow (`AUTOINCREMENT`, and SQLite commits one
-  writer at a time), so a follower tails `id > cursor`. A status event
-  carries the report; `tool_input` only for a `waiting` report, since every
-  tool call's input would bloat the table. The newest 20000 are kept
-  (pruned every 100th insert, like the command log).
-- **Messages.** Each step of a message to one of this host's agents is an
-  agent event of kind `message` (the line below): `held` in the
-  transaction that stores the pending row, `delivered` in the one where a
-  hook claims it, and `typed`, `delivered` (held ones typed ahead of it, or
-  by the deliverer, `agent deliver` or `agent watch`) or `unsent` once the
-  typing is done, since a claim before typing is undone if typing fails.
-  The receiving host records it, whether the send was local or came over
-  the bus (its `send` op), and publishes the same line on
-  `rmux/<host>/message`. Slash commands get none. Only this binary's own
-  store's lines are read: another binary's store numbers its messages on
-  its own, and its `msg` ids would collide with these.
-- **Runs.** Spawn opens one, cleanup closes it with the last status, end
-  reason and transcript, so `--all` lists departed agents without the
-  command log.
-  A store from before runs has its departed agents rebuilt from the command
-  log's spawns (newest per name, `run` 0) and `logs/<name>.transcripts`.
-- **The snapshot** reads agents, runs, the reserved status keys, and the
-  newest event id in one read transaction, so the snapshot holds every
-  event up to its cursor and none after.
-- **Status** is the last report, not `status_info`: export reads no session
-  registry, process tree or screen, so any number of followers cost a
-  query every 250ms each. Known differences from `agent status`: an
-  interrupted permission prompt stays `waiting`, a crashed CLI keeps its
-  last status (`attached` stays true: the shell is still there) where
-  `status` says `ended (gone)`, a CLI started anew in the pane shows only
-  once a status check has adopted it, and with several queued prompts
-  `detail` describes the newest, not the one on screen. A status event
-  whose session id differs from the agent's last, with no transcript,
-  empties the agent's `transcript` fields: the old file isn't the new
-  session's.
-- **Sessions and transcripts** are checked every second: `g3d-termd`
-  `status` (terminal ids) and a stat of each live agent's
-  transcript. A change is a `changed` line with `reason` `session` or
-  `transcript`.
-- **Model** (`agent_discovery::agent_model`, shared with `fleet` and the
-  bus's `list` op) is the agent's spawn or resume `--model` (`_model`, what
-  `status -v` shows) when set, else the model its current session's
-  transcript last used, read backwards from the transcript's tail so a
-  mid-session `/model` change wins without reading the whole file. `--follow`
-  re-derives it on `spawned` and `status` events and when `poll_sessions`
-  notices a `session` or `transcript` change, with no separate poll.
-- **Other stores.** An agent spawned by another binary is recorded in that
-  binary's store. For each `agent-*` session no read store records, export
-  asks `g3d-termd` (op `env`, preferring `source == "request"`) for the
-  session's `PATH` (spawn puts the binary's dir first),
-  opens `<dir>/.rmuxai/rmuxai.db` read-only, and adds it (a `store` line
-  while following). `--store` adds one up front. A store written by an
-  older binary has no `agent_events`: `--follow` checks its `PRAGMA
-  data_version`, re-reads it when that moved, and sends a `changed` line
-  (no `id`) per agent that changed, or a whole `store` line when agents
-  came or went, since nothing says whether they were spawned or cleaned up. Sessions still unmatched are listed as `unrecorded`.
-- **Other hosts** (`--hosts all|h1,h2`) come from the bus's `list` op:
-  the host's resolved status and its `end_reason` and `detail`, and
-  `model`, `session_id`, `cwd`, `attached` and `resumable` as that host works
-  them out; no `store` or transcript fields. A host that predates those fields
-  (before `list` carried them) leaves them out, and **absent means
-  unknown**: `attached` and `resumable` are then missing, not `false`.
-  `--follow` lists them again every 30s and sends a `host` line when one
-  changed. Export's lists ask for the host's newest 50 message lines too
-  (`ListRequest.messages`); the reply then carries them in `messages`,
-  absent from a host that predates them (unknown). Every other `list`
-  caller leaves them out, and gets none.
-  While following, export subscribes to `rmux/<host>/message` for each
-  host it follows and passes their lines on, dropping one whose `msg` or
-  `to` names another host than its key (as focus events are checked); a
-  re-list passes on any line the bus didn't bring, and none goes out
-  twice.
-- **Resumable** is whether `agent resume` would continue the agent, by
-  resume's own rules (`types::resumable`, which `AgentService::resume_refusal`
-  gives the reasons for): a claude or agy agent rmuxai started (not
-  adopted), with a session id, that has ended, and still has a record. For
-  this host's agents export applies them to what it knows: the last report
-  says `ended`, or the session is gone (where `agent status` says
-  `ended (gone)`); the session id is `_session_id`, else the transcript
-  path's. Another host's comes from its `list`, which uses the resolved
-  status and the newest transcript's session id. A departed agent is never
-  resumable.
-
-### The stream
-
-Without `--follow`, `--json` prints the snapshot, indented. With it, every
-line is one compact JSON object; the first is the snapshot, unless
-`--since <id>` resumes (only when the store still keeps every event after
-`<id>`; otherwise it starts with a snapshot and says so on stderr). A
-follower keys agents by `host` + `store` + `name`, and `run` tells two
-runs of one name apart.
-
-The stream grows: new line types (as `message` lines came) and new fields
-are added without notice, and nothing already there changes meaning. A
-reader skips a line whose `type` it doesn't know and ignores fields it
-doesn't know; failing on either breaks it the day the next one lands.
-
-Every agent object has the same fields:
-
-```json
-{"name":"lead-t1","host":"laptop","kind":"termd","namespace":"agents","run":12,"parent":"lead","backend":"claude","model":"claude-sonnet-4-6",
- "session":"agent-lead-t1","store":"/home/user/rmuxai/bin/.rmuxai","cwd":"/home/user/rmuxai",
- "created_at":"2026-10-24T14:00:00.5Z","live":true,"attached":true,"resumable":false,
- "status":"waiting","event":"PermissionRequest","detail":"permission: Bash: rm -rf build","tool":"Bash",
- "tool_input":"{\"command\":\"rm -rf build\"}","status_at":"2026-10-24T14:01:02.25Z",
- "session_id":"5f0c…","transcript":"/home/user/.claude/projects/-home-user-rmuxai/5f0c….jsonl",
- "dialect":"claude","transcript_size":48211,"transcript_mtime":"2026-10-24T14:01:02.3Z"}
-```
-
-`kind` is `termd` for every agent, and `namespace` names this host's
-`g3d-termd` namespace (default `agents`). Absent fields are empty: `parent` for a person's agent,
-`model` when unknown, `ended_at` while live, `namespace`, `store` and the transcript fields for another
-host's agents. For another host that predates them, absent means unknown:
-`model`, `attached`, `resumable`, `end_reason`, `detail`, `session_id` and `cwd`
-are then left out, and `attached` and `resumable` are never `false` for
-"don't know". This host's agents always carry `attached` and
-`resumable`.
-`end_reason` is set beside `"status":"ended"`. A departed agent (`live:
-false`, `ended_at` set) keeps its last report's event and detail, and its
-status is `ended (closed)`, unless that report had already ended it with a
-reason, which it keeps.
-Runs don't record the session id, so a departed agent's `session_id` is
-the one its transcript's path names (`agent_transcript::session_id_from_path`).
-
-| `type` | Fields | When |
-|---|---|---|
-| `snapshot` | `host`, `stores` (`dir`, `this`, `cursor`, `events`, `error`), `hosts` (`host`, `agents`, `error`), `agents`, `unrecorded` (`session`, `store`), `messages` (message lines: each host's newest 50, oldest first) | first |
-| `spawned` | `id`, `store`, `at`, `agent` | spawn recorded an agent |
-| `changed` | `id` (for an agent event), `store`, `at`, `reason` (`status`, `session`, `transcript`), `agent` | an agent changed; the whole agent, as now |
-| `removed` | `id`, `store`, `at`, `agent` (departed) | cleanup deleted the record |
-| `store` | `store`, `agents` | a store found while following, or agents came or went in a store without events: replace its agents |
-| `host` | `host`, `agents` | another host's agents changed: replace them |
-| `unrecorded` | `sessions` | the unmatched sessions changed: replace the list |
-| `message` | `id`, `msg`, `origin`, `from`, `to`, `at`, `state`, `via`, `preview` | a message to an agent took a step, on this host or one followed |
-
-```json
-{"type":"spawned","id":3,"store":"/home/user/rmuxai/bin/.rmuxai","at":"2026-10-24T14:00:00.5Z","agent":{"name":"lead-t1","live":true,"attached":true,…}}
-{"type":"changed","id":4,"store":"/home/user/rmuxai/bin/.rmuxai","at":"2026-10-24T14:00:03.1Z","reason":"status","agent":{"name":"lead-t1","status":"processing","event":"PreToolUse","detail":"Bash: cargo test",…}}
-{"type":"changed","store":"/home/user/rmuxai/bin/.rmuxai","at":"2026-10-24T14:00:04Z","reason":"transcript","agent":{"name":"lead-t1","transcript_size":51003,…}}
-{"type":"removed","id":29,"store":"/home/user/rmuxai/bin/.rmuxai","at":"2026-10-24T14:02:00Z","agent":{"name":"lead-t1","live":false,"attached":false,"ended_at":"2026-10-24T14:02:00Z",…}}
-{"type":"store","store":{"dir":"/home/user/.local/bin/.rmuxai","cursor":0,"events":false},"agents":[…]}
-{"type":"host","host":{"host":"hub","agents":2},"agents":[…]}
-{"type":"unrecorded","sessions":[{"session":"agent-stray"}]}
-{"type":"message","id":31,"msg":"hub:12","origin":"laptop","from":"lead@laptop","to":"lead-t1@hub","at":"2026-10-24T14:02:01Z","state":"held","via":"bus","preview":"run the tests"}
-```
-
-A `message` line is one step of a message, recorded by the host whose
-agent it was for:
-
-- `msg` is `"<recording host>:<n>"`, `n` the message's id there: the same
-  for every line of one message (a `held` line, later a `delivered` one),
-  and unique across hosts. Keep the latest state per `msg`.
-- `state`: `typed` (into the agent's terminal), `held` (for a busy agent),
-  `delivered` (a held one handed over: by the Stop, PostToolBatch or
-  PostInvocation hook, the deliverer, `agent deliver`, `agent watch`, or
-  typed ahead of a later send; a superseded one riding along with its
-  replacement too), or `unsent` (typed, but its Enter didn't submit it:
-  `agent status` shows `unsent:`; no line follows when it is submitted).
-- `from` is who its `[from ...]` tag says sent it: `name@host` for an
-  agent, `person@host`, `claude-session@host` (another AI CLI's,
-  `<tool>-session@host`) for a sender with no agent record. A message with
-  no tag (a spawn's first message) says the sender its row records.
-  `origin` is the sending host, and `via` is `local` or `bus`.
-- `preview` is its first 120 characters after the tag, with colors and
-  cursor moves removed and every other control character dropped
-  (`sanitize_terminal`): never the whole message.
-- `id` is the recording host's agent event id. For this host's lines it is
-  the store's cursor, so `--since` resumes over them. A line from another
-  host carries that host's own id, which isn't this store's cursor:
-  `--since` doesn't resume those, and a follower that restarts gets them
-  back from the snapshot's `messages`.
-
-Every status report is a line, even one superseded before the follower
-read it (a prompt answered within 250ms still shows as `waiting`).
-Without `--json`, `--follow` prints a line of text per change, and skips
-transcript growth.
+- **Agent events.** Spawn, cleanup (and a failed spawn's cleanup), and every
+  recorded status report append a row to `agent_events` in the same transaction
+  as the write it describes. The newest 20000 are kept (pruned every 100th
+  insert, like the command log).
+- **Runs.** Spawn opens one, cleanup closes it with the last status, end reason
+  and transcript, so `agent manage view --departed` (`agent_service::departed_agents`)
+  lists departed agents without scanning the command log.
+- **Message lines (`MessageLine`).** Each step of a message to one of this
+  host's agents records an `agent_events` row of kind `message` and publishes
+  the same `MessageLine` on `rmux/<host>/message`:
+  - `msg` is `"<recording host>:<n>"`, `n` the message's id there (unique across
+    hosts; keep the latest state per `msg`).
+  - `state`: `typed`, `held`, `delivered`, or `unsent`.
+  - `from`: `name@host`, `person@host`, or `<tool>-session@host`; `origin` is
+    the sending host; `via` is `local` or `bus`.
+  - `preview`: first 120 characters after the tag, sanitized via
+    `sanitize_terminal`.
+  - `HostView::messages` carries the host's newest 50 message lines (oldest
+    first) for snapshot backlogs.
 
 ## Sessions
 
@@ -1880,9 +1716,8 @@ from older peers that ignore `only`):
   descending, then `name` ascending, and capped at `DEPARTED_LIMIT` (200)
   before building rows, with `HostView::departed_omitted` counting any left
   out.
-  Unlike `agent export --all`, which lists every ended run, `manage view` keys
-  by `name@host`; legacy rows from pre-runs stores with no run record have an
-  empty `ended_at` and still `live: false`.
+  Departed rows are keyed by `name@host`; legacy rows from pre-runs stores with
+  no run record have an empty `ended_at` and still `live: false`.
 - **sessions**: the `agent sessions` index (`new_index`, `select`, `resolve`),
   each row given a `SessionState` by `agent_manage::classify` (a live status:
   `running`; no transcript on disk: `missing`; `ended (gone)`: `dormant`; any
@@ -1929,18 +1764,19 @@ sessions, 100 commands, at most 200 departed agents when `--departed`, and a
 peer that doesn't answer is `reachable: false` with why. Serving a view logs no
 command.
 
-`serve_rpc` reuses a `manage` reply for the same request bytes for
-`MANAGE_REPLY_TTL` (30s), answering at once without a worker thread: a
-display (such as the wall) or script may ask repeatedly, and each answer lists and token-counts
-hundreds of sessions, which a phone paid for in CPU and memory. Event-triggered
-reads pass `--fresh` (`Request::fresh = true`), which bypasses the reply cache
-lookup and refreshes the canonical cached entry for subsequent plain refreshes;
-older peers ignore `fresh`. Serving any
-op outside `CACHE_KEEPING_OPS` (list, status, capture, logs, fleet, manage,
-roster, state, screen, which only read, and input, which changes nothing a
-`manage` view shows) drops the cached replies when it finishes, and a reply computed across such
-an op isn't kept (a generation count), so a view refreshed after an action
-sees it. At most 8 distinct requests are kept.
+`serve_rpc` reuses cacheable `manage` replies purely until invalidated (zero
+TTL / zero timers; bounded at 8 distinct requests with FIFO eviction). Replies
+covering non-event-tracked inputs (`Sessions`, `Data`, `History`, and `Agents`
+with `departed: true`) bypass `ReplyCache` and are computed fresh per request so
+untriggered tables (`command_log`, `roster_*`, `scripts`, `session_usage`),
+backups/logs, and transcript scans are never served stale. Cacheable subsets of
+`{Agents (departed: false), Friction, Usage}` attach `FileWatch` `(len, mtime)`
+stamps for live agent transcripts and `llm-exp`'s `usage-snapshot.json` (checked
+on hit and re-verified before store to prevent TOCTOU races), while SQLite
+changes invalidate immediately via `HostVersionFunnel` + `StoreBackstop` and any
+state-changing RPC outside `CACHE_KEEPING_OPS`. Event-triggered reads may still
+pass `--fresh` (`Request::fresh = true`) to bypass lookup and refresh the
+canonical entry.
 
 The static musl builds (`make arm64`, the phone) allocate with mimalloc
 (`#[global_allocator]` in agent's and agent-busd's `main.rs`, only on
@@ -2199,8 +2035,8 @@ increments `host_ver` by 1; `HostVersionFunnel` invokes
 `message`, `session`, `focus`, `focus/*`, every `changed` kind except
 `restart`, plus queue overflow and store-backstop bumps conservatively;
 `changed(restart)` is an in-memory phase notice and leaves the reply cache
-warm) — keeping cached `OP_MANAGE` replies (bounded by `MANAGE_REPLY_TTL` =
-30s) fresh without coupling `HostVersionState` to `ReplyCache.generation`. If
+warm) — keeping cached `OP_MANAGE` replies purely event-invalidated (zero TTL)
+without coupling `HostVersionState` to `ReplyCache.generation`. If
 the funnel's subscription fails unexpectedly while running, it logs an error to
 stderr and surfaces `stopped: <reason>` in `BusInfo::version_funnel_status`
 (`agent bus status`, both text and `--json` `version_funnel`).
@@ -3776,7 +3612,7 @@ skip when there is none.
   - `agent-busd`: its command line, files, stdin protocol, parent death and
     linking (`crates/agent-busd/tests/`).
   - `agent-backend`, `agent-transcript` (against fixtures in
-    `crates/agent-transcript/testdata/`), `agent-discovery`, `agent-export`,
+    `crates/agent-transcript/testdata/`), `agent-discovery`,
     `agent-claudereg`, `agent-allowcmd`, `agent-termd`, `agent-store`, and
     `agent-base`.
 - **`g3d-termd`** is used by `agent-termd`, `agent-service`, and CLI tests that

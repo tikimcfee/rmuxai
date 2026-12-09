@@ -3,9 +3,10 @@
 //! trait the service implements.
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, Once};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use agent_base::gostd::strconv::quote;
 use serde::Serialize;
@@ -31,6 +32,60 @@ use crate::contract::{
     validate_host, validate_transcript_session_id,
 };
 use crate::runtime::{CancelFn, Context};
+
+/// Snapshot of one file's existence, byte length, and modification timestamp,
+/// used to validate event-invalidated [`RpcServer`] `OP_MANAGE` cache entries
+/// against non-event-covered disk files (such as `usage.json` or agent
+/// transcripts) without any TTL or timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileStamp {
+    Missing,
+    Present {
+        len: u64,
+        mtime_secs: i64,
+        mtime_nanos: u32,
+    },
+}
+
+impl FileStamp {
+    /// Stats `path` and returns its current [`FileStamp`].
+    pub fn read(path: &Path) -> Self {
+        match std::fs::metadata(path) {
+            Ok(info) => match info.modified() {
+                Ok(modified) => {
+                    let dt: chrono::DateTime<chrono::Utc> = modified.into();
+                    Self::Present {
+                        len: info.len(),
+                        mtime_secs: dt.timestamp(),
+                        mtime_nanos: dt.timestamp_subsec_nanos(),
+                    }
+                }
+                Err(_) => Self::Missing,
+            },
+            Err(_) => Self::Missing,
+        }
+    }
+}
+
+/// One file path and expected [`FileStamp`] attached to a cached `OP_MANAGE` reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileWatch {
+    pub path: PathBuf,
+    pub stamp: FileStamp,
+}
+
+impl FileWatch {
+    /// Stats `path` right now and wraps the resulting [`FileStamp`].
+    pub fn now(path: PathBuf) -> Self {
+        let stamp = FileStamp::read(&path);
+        Self { path, stamp }
+    }
+
+    /// Returns `true` if the file on disk still matches `self.stamp`.
+    pub fn matches_disk(&self) -> bool {
+        FileStamp::read(&self.path) == self.stamp
+    }
+}
 
 /// Bounds the remote requests a bus serves at once; more get a `"busy"` reply.
 /// `index` searches count against [`MAX_INDEX_IN_FLIGHT`] instead, and local
@@ -86,6 +141,22 @@ pub trait Handler: Send + Sync + 'static {
         _req: agent_wire::ManageRequest,
     ) -> anyhow::Result<agent_wire::HostView> {
         anyhow::bail!("this host's bus doesn't serve {OP_MANAGE}")
+    }
+    /// Pre-call cacheability and file-watch check for `OP_MANAGE`.
+    ///
+    /// - `None`: bypasses `ReplyCache` (computed fresh per request).
+    /// - `Some(watches)`: cacheable; `watches` are fixed files stamped *before*
+    ///   the handler runs so any concurrent write during computation is caught.
+    ///
+    /// Defaults to `Some(Vec::new())` for handlers whose state is wholly
+    /// event- or RPC-invalidated.
+    fn manage_cache_pre(&self, _req: &[u8]) -> Option<Vec<FileWatch>> {
+        Some(Vec::new())
+    }
+    /// Post-call file watches extracted from a freshly computed `OP_MANAGE`
+    /// reply (for example each live agent's transcript path, size, and mtime).
+    fn manage_cache_post(&self, _req: &[u8], _reply: Option<&RawValue>) -> Vec<FileWatch> {
+        Vec::new()
     }
     fn roster(
         &self,
@@ -928,12 +999,6 @@ impl ServerState {
     }
 }
 
-/// How long a `manage` reply is reused for the same request. A display (such as
-/// the wall) or script on another host may ask repeatedly, and each answer lists
-/// and token-counts up to hundreds of sessions: a phone pays for that in CPU and
-/// memory.
-pub const MANAGE_REPLY_TTL: Duration = Duration::from_secs(30);
-
 // The ops known to change nothing a manage reply shows; any other op served
 // drops the cached manage replies when it finishes, so a caller that
 // refreshes after an action (a send, a spawn, a resume) sees what the action
@@ -956,37 +1021,82 @@ const CACHE_KEEPING_OPS: &[&str] = &[
 // MAX_CACHED_REPLIES bounds the distinct manage requests kept at once.
 const MAX_CACHED_REPLIES: usize = 8;
 
+/// One cached `OP_MANAGE` reply plus the disk file stamps that must still match
+/// on reuse.
+struct CachedReply {
+    watches: Vec<FileWatch>,
+    data: Option<Box<RawValue>>,
+}
+
 /// The manage replies `serve_rpc` reuses, keyed by the request's bytes.
+///
+/// Purely event-invalidated (no TTL, no timer): cleared when a state-changing
+/// RPC finishes or [`RpcServer::invalidate_manage_cache`] is called (from the
+/// host version funnel / store backstop). Any non-event-covered disk files
+/// attached in `watches` are re-statted on hit so stale file data is never
+/// served. Bounded at [`MAX_CACHED_REPLIES`] with FIFO eviction.
 #[derive(Default)]
 struct ReplyCache {
-    /// Bumped when a state-changing op finishes: a reply computed across a bump
-    /// may predate the change, and isn't kept.
+    /// Bumped when a state-changing op or event invalidates the cache: a reply
+    /// computed across a bump may predate the change and is not stored.
     generation: u64,
-    replies: HashMap<Vec<u8>, (Instant, Option<Box<RawValue>>)>,
+    order: VecDeque<Vec<u8>>,
+    replies: HashMap<Vec<u8>, CachedReply>,
 }
 
 impl ReplyCache {
     fn get(&self, req: &[u8]) -> Option<Option<Box<RawValue>>> {
-        let (at, data) = self.replies.get(req)?;
-        (at.elapsed() < MANAGE_REPLY_TTL).then(|| data.clone())
+        let entry = self.replies.get(req)?;
+        if entry.watches.iter().all(FileWatch::matches_disk) {
+            Some(entry.data.clone())
+        } else {
+            None
+        }
     }
 
-    fn put(&mut self, req: &[u8], generation: u64, data: Option<Box<RawValue>>) {
+    fn put(
+        &mut self,
+        req: &[u8],
+        generation: u64,
+        watches: Vec<FileWatch>,
+        data: Option<Box<RawValue>>,
+    ) {
         if generation != self.generation {
             return;
         }
-        self.replies
-            .retain(|_, (at, _)| at.elapsed() < MANAGE_REPLY_TTL);
-        if self.replies.len() >= MAX_CACHED_REPLIES && !self.replies.contains_key(req) {
+        // Re-verify all watched files right before inserting so a concurrent
+        // disk write while the handler ran never poisons the cache.
+        if !watches.iter().all(FileWatch::matches_disk) {
             return;
         }
-        self.replies.insert(req.to_vec(), (Instant::now(), data));
+        if !self.replies.contains_key(req) {
+            while self.replies.len() >= MAX_CACHED_REPLIES {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.replies.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            self.order.push_back(req.to_vec());
+        }
+        self.replies
+            .insert(req.to_vec(), CachedReply { watches, data });
     }
 
     fn invalidate(&mut self) {
         self.generation += 1;
+        self.order.clear();
         self.replies.clear();
     }
+}
+
+fn merge_watches(mut pre: Vec<FileWatch>, post: Vec<FileWatch>) -> Vec<FileWatch> {
+    for w in post {
+        if !pre.iter().any(|existing| existing.path == w.path) {
+            pre.push(w);
+        }
+    }
+    pre
 }
 
 /// Checks whether a raw `OP_MANAGE` request asked to bypass the reply cache
@@ -1116,8 +1226,15 @@ impl RpcServer {
         } else {
             (false, None)
         };
+        let store_key = canonical_key.as_deref().unwrap_or(data);
+        let pre_watches = if cached {
+            self.handler.manage_cache_pre(store_key)
+        } else {
+            None
+        };
         if cached
             && !bypass_cache
+            && pre_watches.is_some()
             && let Some(hit) = self
                 .cache
                 .lock()
@@ -1187,11 +1304,18 @@ impl RpcServer {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .invalidate();
-        } else if cached && resp.error.is_empty() {
-            let key = canonical_key.as_deref().unwrap_or(data);
+        } else if cached
+            && resp.error.is_empty()
+            && let Some(pre) = pre_watches
+        {
+            let post = self
+                .handler
+                .manage_cache_post(store_key, resp.data.as_deref());
+            let watches = merge_watches(pre, post);
             self.cache.lock().unwrap_or_else(|e| e.into_inner()).put(
-                key,
+                store_key,
                 generation,
+                watches,
                 resp.data.clone(),
             );
         }
@@ -1261,9 +1385,9 @@ impl Drop for RpcServer {
 /// through `handler` with a [`Context`] that says who called
 /// ([`Context::caller`]: the key's verified host).
 /// Before a handler runs, every `name@host` its request claims for the caller
-/// gets the verified host in place of the claimed one ([`vouch`]). A `manage`
-/// reply is reused for the same request for [`MANAGE_REPLY_TTL`], until an op
-/// that may change state is served.
+/// gets the verified host in place of the claimed one ([`vouch`]). Cacheable
+/// `manage` replies are reused purely until invalidated by an event, store
+/// backstop bump, state-changing RPC, or watched file change (zero TTL).
 pub fn serve_rpc<S: AsRef<str>>(
     nc: &Conn,
     host: &str,
@@ -1332,8 +1456,15 @@ pub fn serve_rpc<S: AsRef<str>>(
             } else {
                 (false, None)
             };
+            let pre_watches = if cached {
+                let key = canonical_key.as_deref().unwrap_or(&msg.data);
+                handler_cl.manage_cache_pre(key)
+            } else {
+                None
+            };
             if cached
                 && !bypass_cache
+                && pre_watches.is_some()
                 && let Some(data) = cache_cl.lock().unwrap().get(&msg.data)
             {
                 reply(
@@ -1382,12 +1513,17 @@ pub fn serve_rpc<S: AsRef<str>>(
                 let resp = serve_one(&ctx_worker, &*handler_worker, op, runner, &msg.data);
                 if !reads {
                     cache_worker.lock().unwrap().invalidate();
-                } else if cached && resp.error.is_empty() {
+                } else if cached
+                    && resp.error.is_empty()
+                    && let Some(pre) = pre_watches
+                {
                     let key = canonical_key.as_deref().unwrap_or(&msg.data);
+                    let post = handler_worker.manage_cache_post(key, resp.data.as_deref());
+                    let watches = merge_watches(pre, post);
                     cache_worker
                         .lock()
                         .unwrap()
-                        .put(key, generation, resp.data.clone());
+                        .put(key, generation, watches, resp.data.clone());
                 }
                 reply(&msg, resp);
                 let (lock, cvar) = &*state_worker;
@@ -1635,6 +1771,57 @@ mod tests {
         assert!(CACHE_KEEPING_OPS.contains(&OP_PRACTICE));
         assert!(CACHE_KEEPING_OPS.contains(&OP_TRANSCRIPT));
         assert!(!CACHE_KEEPING_OPS.contains(&OP_SEND));
+    }
+
+    #[test]
+    fn test_reply_cache_fifo_eviction_and_file_watch_freshness() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("watched.json");
+        std::fs::write(&file, b"v1").unwrap();
+
+        let mut cache = ReplyCache::default();
+        let gen0 = cache.generation;
+        let payload = |n: usize| Some(RawValue::from_string(format!("{{\"n\":{n}}}")).unwrap());
+
+        // 1. Watched file: hits while unchanged, misses immediately when file changes on disk.
+        let watch_v1 = FileWatch::now(file.clone());
+        cache.put(b"k-watch", gen0, vec![watch_v1.clone()], payload(1));
+        assert_eq!(cache.get(b"k-watch").unwrap().unwrap().get(), r#"{"n":1}"#);
+        std::fs::write(&file, b"v2-longer").unwrap();
+        assert!(
+            cache.get(b"k-watch").is_none(),
+            "file mutation on disk must miss ReplyCache immediately without TTL"
+        );
+
+        // 2. TOCTOU guard: `put` skips storing when a pre-call watch no longer matches disk.
+        cache.put(b"k-stale-put", gen0, vec![watch_v1], payload(2));
+        assert!(
+            cache.get(b"k-stale-put").is_none(),
+            "put must reject stale pre-call FileWatch"
+        );
+
+        // 3. Generation guard + FIFO eviction at MAX_CACHED_REPLIES (no TTL).
+        cache.invalidate();
+        let gen1 = cache.generation;
+        assert_eq!(gen1, gen0 + 1);
+        cache.put(b"k-old-gen", gen0, Vec::new(), payload(99));
+        assert!(cache.get(b"k-old-gen").is_none());
+
+        for i in 0..=MAX_CACHED_REPLIES {
+            let key = format!("k-{i}");
+            cache.put(key.as_bytes(), gen1, Vec::new(), payload(i));
+        }
+        assert!(
+            cache.get(b"k-0").is_none(),
+            "oldest key must be FIFO-evicted once MAX_CACHED_REPLIES is exceeded"
+        );
+        for i in 1..=MAX_CACHED_REPLIES {
+            let key = format!("k-{i}");
+            assert!(
+                cache.get(key.as_bytes()).is_some(),
+                "recent key {key} should remain cached"
+            );
+        }
     }
 
     #[test]

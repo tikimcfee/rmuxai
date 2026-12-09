@@ -32,7 +32,6 @@ Agents:
   attach      Open an agent's session in this terminal
   list        List the agents on this host (or another)
   cleanup     Stop agents and delete their records
-  export      Print the agent tree for a program to read, and follow its changes
   sessions    List the agent sessions on this host, spawned by agent or not: the newest 25, or filtered
 
 Fleet:

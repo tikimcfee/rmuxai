@@ -58,8 +58,6 @@ The types are in `crates/agent-transcript/src/events.rs`; the Session is
   - `--requests` adds the model-request channel; it is off by default. Request events
     number their own `seq` from 0, so a conversation event has the same `seq` with or
     without it.
-- `agent export` is unchanged: the set of agents as recorded now, plus `--follow` for changes
-  to that set.
 
 ## Framing
 

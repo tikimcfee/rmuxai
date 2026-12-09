@@ -12,7 +12,7 @@ pub const DOC: Doc = Doc {
     short: "Say what each status and end reason means",
     long: r#"Statuses prints every status an agent or session can have, and every end
 reason a status of ended carries, with what each means. agent status,
-agent list, agent wait, agent sessions and agent export all use these words;
+agent list, agent wait, agent sessions and agent manage all use these words;
 --json prints the end reason as "end_reason"."#,
     example: "  agent statuses",
     args: ArgRule::None,

@@ -124,14 +124,14 @@ unless --untracked. --departed also includes departed (cleaned up) agents in
 the agents slice (live: false, ended_at set, resumable: false): one row per
 departed name (its newest ended run, omitting names that are live again),
 capped at the newest 200 by ended_at (departed_omitted counts any left out).
-Unlike "agent export --all", which lists every ended run, view keys by name;
-legacy rows from stores without a runs table have an empty ended_at and
-still live: false. An older peer ignores --departed. --only selects specific
-slices (agents, sessions, friction, history, data, usage, tasks, decisions)
-so callers can refresh one part without scanning the rest; an older peer
-ignores it and this host trims its reply. Fleet tasks and decisions are
-fetched from the task store host through the tasks op (refused with --host).
---fresh bypasses peers' 30s manage reply cache (for event-triggered reads).
+Departed rows are keyed by name (newest ended run per name); legacy rows from
+stores without a runs table have an empty ended_at and still live: false. An
+older peer ignores --departed. --only selects specific slices (agents,
+sessions, friction, history, data, usage, tasks, decisions) so callers can
+refresh one part without scanning the rest; an older peer ignores it and this
+host trims its reply. Fleet tasks and decisions are fetched from the task store
+host through the tasks op (refused with --host). --fresh bypasses peers' manage
+reply cache (for event-triggered reads).
 --host shows one host; --hosts asks only the listed comma-separated hosts
 (this host only if named, unknown hosts as unreachable rows); --local this
 host only. A peer that doesn't answer (its bus is down, not linked, on an
@@ -921,6 +921,75 @@ pub(crate) fn local_host_with_version(
 
     let llm = if wants_usage { llm_usage::read_snapshot() } else { None };
     Ok(snap.into_host_view(slices, sessions, omitted, usage_pending, data, llm))
+}
+
+/// Pre-call cacheability & file-watch probe for `OP_MANAGE`'s event-invalidated
+/// `ReplyCache` (no TTL).
+///
+/// Slices whose inputs are not fully covered by SQLite triggers and bus events
+/// (`Sessions` — transcript directory scan / token counting / wall-clock
+/// staleness; `Data` — `backups/`/`logs/`/`briefs/`, transcript footprints, and
+/// untriggered `table_counts()` including `command_log`/`roster_*`; `History` —
+/// untriggered `command_log`; and `Agents` with `departed: true`) return `None`
+/// and are computed fresh per request. Cacheable subsets of `{Agents, Friction,
+/// Usage}` attach `usage.json`'s pre-call `FileStamp` when `Usage` is requested.
+pub(crate) fn manage_cache_pre(req: &Request) -> Option<Vec<agent_bus::FileWatch>> {
+    if req.wants(Slice::Sessions)
+        || req.wants(Slice::Data)
+        || req.wants(Slice::History)
+        || (req.wants(Slice::Agents) && req.departed)
+    {
+        return None;
+    }
+    let mut watches = Vec::new();
+    if req.wants(Slice::Usage)
+        && let Some(path) = llm_usage::snapshot_path()
+    {
+        watches.push(agent_bus::FileWatch::now(path));
+    }
+    Some(watches)
+}
+
+/// Post-call file-watch extractor for `OP_MANAGE`: attaches each live agent's
+/// transcript path with the exact `(transcript_size, transcript_mtime)` already
+/// observed during snapshot assembly so any subsequent on-disk transcript
+/// growth invalidates the cached reply without a timer or SQLite query on hit.
+pub(crate) fn manage_cache_post(
+    req: &Request,
+    reply: Option<&serde_json::value::RawValue>,
+) -> Vec<agent_bus::FileWatch> {
+    if !req.wants(Slice::Agents) {
+        return Vec::new();
+    }
+    let Some(raw) = reply else {
+        return Vec::new();
+    };
+    let Ok(hv) = serde_json::from_str::<HostView>(raw.get()) else {
+        return Vec::new();
+    };
+    let mut watches = Vec::new();
+    for a in hv.agents {
+        if a.transcript.is_empty() {
+            continue;
+        }
+        let stamp = if a.transcript_size == 0 && a.transcript_mtime.is_empty() {
+            agent_bus::FileStamp::Missing
+        } else if let Ok(t) = agent_wire::Time::parse_rfc3339(&a.transcript_mtime) {
+            let utc = t.utc().0;
+            agent_bus::FileStamp::Present {
+                len: a.transcript_size.max(0) as u64,
+                mtime_secs: utc.timestamp(),
+                mtime_nanos: utc.timestamp_subsec_nanos(),
+            }
+        } else {
+            agent_bus::FileStamp::read(Path::new(&a.transcript))
+        };
+        watches.push(agent_bus::FileWatch {
+            path: std::path::PathBuf::from(a.transcript),
+            stamp,
+        });
+    }
+    watches
 }
 
 fn footprint_of(index: &discovery::Index) -> BTreeMap<String, Footprint> {
@@ -2018,7 +2087,7 @@ pub const PRUNE: Doc = Doc {
 older than --older-than (a duration back from now: 30d, 2w; or a local
 date):
   command_log       agent history's records
-  agent_events      status events (what agent export --follow replays)
+  agent_events      status and message events
   runs              runs of agents that were cleaned up
   session_reports   last reports of ended sessions no agent owns
   messages          delivered or failed messages (never held ones)

@@ -2,7 +2,7 @@ Prune deletes what this host recorded about things that are over and
 older than --older-than (a duration back from now: 30d, 2w; or a local
 date):
   command_log       agent history's records
-  agent_events      status events (what agent export --follow replays)
+  agent_events      status and message events
   runs              runs of agents that were cleaned up
   session_reports   last reports of ended sessions no agent owns
   messages          delivered or failed messages (never held ones)

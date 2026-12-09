@@ -191,7 +191,7 @@ macro_rules! commands {
 
 commands! {
     // revive and restart are new in the Rust build, like run below.
-    agents "Agents:" { spawn adopt resume revive restart handoff compact snapshot attach list cleanup export sessions }
+    agents "Agents:" { spawn adopt resume revive restart handoff compact snapshot attach list cleanup sessions }
     fleet "Fleet:" { fleet focus stage template manage dream findings roster index practice }
     messages "Messages:" { send queue deliver watch }
     status "Status and waiting:" {

@@ -370,11 +370,9 @@ impl Action {
     /// Maps this action to its typed bus RPC call `(op, target, payload)` so callers
     /// on `control.sock` never hand-build JSON payloads.
     ///
-    /// Works without the `cli-runner` feature. [`Action::DecideAnswer`] returns
-    /// [`ActionRpcError::UnsupportedOp`] directing callers to [`Action::StageDecideAnswer`]
-    /// because direct decision answers require a person proof that `control.sock`
-    /// cannot supply. Local-only manage/friction ops not yet wired also return
-    /// [`ActionRpcError::UnsupportedOp`].
+    /// [`Action::DecideAnswer`] returns [`ActionRpcError::UnsupportedOp`] directing
+    /// callers to [`Action::StageDecideAnswer`] because direct decision answers
+    /// require a person proof that `control.sock` cannot supply.
     pub fn to_rpc(&self) -> Result<ActionRpc, ActionRpcError> {
         match self {
             Action::Resume { host, agent } => Ok(ActionRpc {

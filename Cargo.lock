@@ -31,7 +31,6 @@ dependencies = [
  "agent-claudereg",
  "agent-discovery",
  "agent-dream",
- "agent-export",
  "agent-fleet",
  "agent-index",
  "agent-manage",
@@ -201,24 +200,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "tempfile",
-]
-
-[[package]]
-name = "agent-export"
-version = "0.2.0"
-dependencies = [
- "agent-base",
- "agent-bus",
- "agent-discovery",
- "agent-store",
- "agent-termd",
- "agent-transcript",
- "anyhow",
- "chrono",
- "rusqlite",
- "serde",
- "serde_json",
  "tempfile",
 ]
 

@@ -265,107 +265,45 @@ fn test_manage_view_of_a_host_without_the_op() {
 }
 
 #[test]
-fn test_agent_row_export_round_trip_and_parity() {
+fn test_agent_row_round_trip_and_live_manage_view() {
     crate::require_termd!();
-    // 1. Pure fixture round-trip: every wall-relevant field of export::Agent <-> AgentRow.
-    let exp = agent_export::Agent {
+    // 1. Pure fixture round-trip: every wall-relevant field of AgentRow.
+    let row = agent_manage::AgentRow {
         name: "worker".into(),
-        host: "hub".into(),
-        kind: agent_export::KIND_TERMD.into(),
         parent: "lead".into(),
         backend: "claude".into(),
         model: "claude-opus-5-5".into(),
         session: "agent-worker".into(),
         namespace: "agents".into(),
-        cwd: "/home/user/dev/app".into(),
-        created_at: Time::parse_rfc3339("2026-12-04T09:00:00Z").unwrap(),
-        live: true,
-        attached: Some(true),
-        resumable: Some(false),
         status: "waiting".into(),
         end_reason: String::new(),
-        event: "PermissionRequest".into(),
         detail: "permission: Bash: cargo test".into(),
+        event: "PermissionRequest".into(),
         tool: "Bash".into(),
         tool_input: r#"{"command":"cargo test"}"#.into(),
-        status_at: Time::parse_rfc3339("2026-12-04T10:01:02.25Z").unwrap(),
-        session_id: "5f0c1234-1111-2222-3333-444455556666".into(),
-        transcript: "/home/user/.claude/projects/-home-user-dev-app/5f0c1234.jsonl".into(),
-        dialect: "claude".into(),
-        transcript_size: 48_211,
-        transcript_mtime: Time::parse_rfc3339("2026-12-04T10:01:02.5Z").unwrap(),
-        adopted: false,
-        ..agent_export::Agent::default()
-    };
-
-    let row = agent_manage::AgentRow {
-        name: exp.name.clone(),
-        parent: exp.parent.clone(),
-        backend: exp.backend.clone(),
-        model: exp.model.clone(),
-        session: exp.session.clone(),
-        namespace: exp.namespace.clone(),
-        status: exp.status.clone(),
-        end_reason: exp.end_reason.clone(),
-        detail: exp.detail.clone(),
-        event: exp.event.clone(),
-        tool: exp.tool.clone(),
-        tool_input: exp.tool_input.clone(),
-        since: exp.status_at.utc().format_rfc3339_nano(),
-        status_at: exp.status_at.utc().format_rfc3339_nano(),
-        created_at: exp.created_at.utc().format_rfc3339_nano(),
+        since: "2026-12-04T10:01:02.25Z".into(),
+        status_at: "2026-12-04T10:01:02.25Z".into(),
+        created_at: "2026-12-04T09:00:00Z".into(),
         ended_at: String::new(),
         held: 0,
-        session_id: exp.session_id.clone(),
-        transcript: exp.transcript.clone(),
-        harness: exp.dialect.clone(),
-        transcript_size: exp.transcript_size,
-        transcript_mtime: exp.transcript_mtime.utc().format_rfc3339_nano(),
-        cwd: exp.cwd.clone(),
+        session_id: "5f0c1234-1111-2222-3333-444455556666".into(),
+        transcript: "/home/user/.claude/projects/-home-user-dev-app/5f0c1234.jsonl".into(),
+        harness: "claude".into(),
+        transcript_size: 48_211,
+        transcript_mtime: "2026-12-04T10:01:02.5Z".into(),
+        cwd: "/home/user/dev/app".into(),
         flags: Vec::new(),
-        live: exp.live,
-        attached: exp.attached,
-        resumable: exp.resumable.unwrap_or(false),
-        adopted: exp.adopted,
+        live: true,
+        attached: Some(true),
+        resumable: false,
+        adopted: false,
     };
     let wire = serde_json::to_string(&row).unwrap();
     let decoded: agent_manage::AgentRow = serde_json::from_str(&wire).unwrap();
     assert_eq!(decoded, row);
 
-    let back = agent_export::Agent {
-        name: decoded.name,
-        host: exp.host.clone(),
-        kind: agent_export::KIND_TERMD.into(),
-        parent: decoded.parent,
-        backend: decoded.backend,
-        model: decoded.model,
-        session: decoded.session,
-        namespace: decoded.namespace,
-        cwd: decoded.cwd,
-        created_at: Time::parse_rfc3339(&decoded.created_at).unwrap(),
-        live: decoded.live,
-        attached: decoded.attached,
-        resumable: Some(decoded.resumable),
-        status: decoded.status,
-        end_reason: decoded.end_reason,
-        event: decoded.event,
-        detail: decoded.detail,
-        tool: decoded.tool,
-        tool_input: decoded.tool_input,
-        status_at: Time::parse_rfc3339(&decoded.status_at).unwrap(),
-        session_id: decoded.session_id,
-        transcript: decoded.transcript,
-        dialect: decoded.harness,
-        transcript_size: decoded.transcript_size,
-        transcript_mtime: Time::parse_rfc3339(&decoded.transcript_mtime).unwrap(),
-        adopted: decoded.adopted,
-        ..agent_export::Agent::default()
-    };
-    assert_eq!(back, exp);
-
-    // 2. Live store parity: agent export --json vs agent manage view --local --only agents --json.
-    // Use an agy agent with a live termd session and transcript file on disk so both export
-    // (last hook report) and manage view (resolved status) observe the same live waiting state.
+    // 2. Live store check: `agent manage view --local --only agents --json`
+    // populates all agent fields, transcript metadata, and message backlog.
     let (mut env, home) = setup_sessions();
     let transcript = format!("{home}/.gemini/antigravity-cli/brain/sess-a/transcript.jsonl");
     std::fs::create_dir_all(format!("{home}/.gemini/antigravity-cli/brain/sess-a")).unwrap();
@@ -409,42 +347,34 @@ fn test_agent_row_export_round_trip_and_parity() {
     }];
     env.store().record_agent_events(&mut evs).unwrap();
 
-    let exp_out = run(&mut env, &["export", "--json"]);
-    let snap: agent_export::Snapshot = serde_json::from_str(&exp_out).unwrap();
-    let exp_w = snap.agents.iter().find(|a| a.name == "helper").unwrap();
     let h = view(&mut env, &["--local", "--only", "agents"]);
     let row_w = h.agents.iter().find(|a| a.name == "helper").unwrap();
 
-    assert_eq!(row_w.name, exp_w.name);
-    assert_eq!(row_w.parent, exp_w.parent);
-    assert_eq!(row_w.backend, exp_w.backend);
-    assert_eq!(row_w.session, exp_w.session);
-    assert_eq!(row_w.namespace, exp_w.namespace);
-    assert_eq!(row_w.cwd, exp_w.cwd);
-    assert_eq!(row_w.live, exp_w.live);
-    assert_eq!(row_w.attached, exp_w.attached);
+    assert_eq!(row_w.name, "helper");
+    assert_eq!(row_w.parent, "worker");
+    assert_eq!(row_w.backend, "agy");
+    assert_eq!(row_w.session, "agent-helper");
+    assert!(!row_w.namespace.is_empty());
+    assert_eq!(row_w.cwd, "/home/user/dev/app");
+    assert!(row_w.live);
     assert_eq!(row_w.attached, Some(true));
-    assert_eq!(row_w.status, exp_w.status);
-    assert_eq!(row_w.session_id, exp_w.session_id);
-    assert_eq!(row_w.transcript, exp_w.transcript);
-    assert_eq!(row_w.harness, exp_w.dialect);
+    assert_eq!(row_w.status, "waiting");
+    assert_eq!(row_w.session_id, "sess-a");
+    assert_eq!(row_w.transcript, transcript);
     assert_eq!(row_w.harness, "agy");
-    assert_eq!(row_w.transcript_size, exp_w.transcript_size);
     assert!(row_w.transcript_size > 0);
     assert!(!row_w.transcript_mtime.is_empty());
-    assert_eq!(row_w.tool, exp_w.tool);
-    assert_eq!(row_w.tool_input, exp_w.tool_input);
-    assert_eq!(row_w.event, exp_w.event);
+    assert_eq!(row_w.tool, "Bash");
+    assert_eq!(row_w.tool_input, r#"{"command":"echo hi"}"#);
+    assert_eq!(row_w.event, "PermissionRequest");
     assert!(!row_w.status_at.is_empty());
     assert!(!row_w.created_at.is_empty());
 
     assert_eq!(h.messages.len(), 1);
-    assert_eq!(snap.messages.len(), 1);
-    assert_eq!(h.messages[0].msg, snap.messages[0].msg);
-    assert_eq!(h.messages[0].from, snap.messages[0].from);
-    assert_eq!(h.messages[0].to, snap.messages[0].to);
-    assert_eq!(h.messages[0].state, snap.messages[0].state);
-    assert_eq!(h.messages[0].preview, snap.messages[0].preview);
+    assert_eq!(h.messages[0].from, "lead@hub");
+    assert!(h.messages[0].to.starts_with("helper@"));
+    assert_eq!(h.messages[0].state, agent_bus::MESSAGE_HELD);
+    assert_eq!(h.messages[0].preview, "run the tests");
 }
 
 #[test]
@@ -1189,12 +1119,7 @@ fn test_manage_view_departed_and_recorded_ended_round_trip_and_older_peer() {
     assert!(without.agents.iter().any(|a| a.name == "ended-rec"));
     assert!(!without.agents.iter().any(|a| a.name == "gone"));
 
-    // With --departed: round-trip parity against `agent export --json --all` for BOTH agents.
-    let exp_out = run(&mut env, &["export", "--json", "--all"]);
-    let snap: agent_export::Snapshot = serde_json::from_str(&exp_out).unwrap();
-    let exp_rec = snap.agents.iter().find(|a| a.name == "ended-rec" && a.live).unwrap();
-    let exp_gone = snap.agents.iter().find(|a| a.name == "gone" && !a.live).unwrap();
-
+    // With --departed: returns recorded-ended (live: true) and departed (live: false) cleanly.
     let with_dep = view(&mut env, &["--local", "--only", "agents", "--departed"]);
     let row_rec = with_dep.agents.iter().find(|a| a.name == "ended-rec").unwrap();
     let row_gone = with_dep.agents.iter().find(|a| a.name == "gone").unwrap();
@@ -1203,52 +1128,33 @@ fn test_manage_view_departed_and_recorded_ended_round_trip_and_older_peer() {
     assert!(reborn_rows[0].live);
 
     // Recorded-ended agent: live == true, status == ended, ended_at empty, resumable == true.
-    assert!(row_rec.live && exp_rec.live);
+    assert!(row_rec.live);
     assert_eq!(row_rec.status, "ended");
-    assert_eq!(row_rec.status, exp_rec.status);
     assert_eq!(row_rec.end_reason, "quit");
-    assert_eq!(row_rec.end_reason, exp_rec.end_reason);
     assert_eq!(row_rec.ended_at, "");
-    assert!(exp_rec.ended_at.is_zero());
     assert_eq!(row_rec.attached, Some(false));
-    assert_eq!(row_rec.attached, exp_rec.attached);
     assert!(row_rec.resumable);
-    assert_eq!(Some(row_rec.resumable), exp_rec.resumable);
-    assert_eq!(row_rec.parent, exp_rec.parent);
-    assert_eq!(row_rec.backend, exp_rec.backend);
-    assert_eq!(row_rec.model, exp_rec.model);
-    assert_eq!(row_rec.session, exp_rec.session);
-    assert_eq!(row_rec.namespace, exp_rec.namespace);
-    assert_eq!(row_rec.cwd, exp_rec.cwd);
-    assert_eq!(row_rec.session_id, exp_rec.session_id);
-    assert_eq!(row_rec.transcript, exp_rec.transcript);
-    assert_eq!(row_rec.harness, exp_rec.dialect);
-    assert_eq!(row_rec.transcript_size, exp_rec.transcript_size);
-    assert_eq!(row_rec.created_at, exp_rec.created_at.utc().format_rfc3339_nano());
+    assert_eq!(row_rec.backend, "claude");
+    assert_eq!(row_rec.model, "claude-opus-5-5");
+    assert_eq!(row_rec.session, "agent-ended-rec");
+    assert!(!row_rec.namespace.is_empty());
+    assert_eq!(row_rec.harness, "claude");
+    assert!(row_rec.transcript_size > 0);
+    assert!(!row_rec.created_at.is_empty());
 
     // Departed agent: live == false, ended_at set, resumable == false, attached == Some(false).
-    assert!(!row_gone.live && !exp_gone.live);
+    assert!(!row_gone.live);
     assert_eq!(row_gone.status, "ended");
-    assert_eq!(row_gone.status, exp_gone.status);
     assert_eq!(row_gone.end_reason, "closed");
-    assert_eq!(row_gone.end_reason, exp_gone.end_reason);
     assert!(!row_gone.ended_at.is_empty());
-    assert_eq!(row_gone.ended_at, exp_gone.ended_at.utc().format_rfc3339_nano());
     assert_eq!(row_gone.attached, Some(false));
-    assert_eq!(row_gone.attached, exp_gone.attached);
     assert!(!row_gone.resumable);
-    assert_eq!(Some(row_gone.resumable), exp_gone.resumable);
-    assert_eq!(row_gone.parent, exp_gone.parent);
-    assert_eq!(row_gone.backend, exp_gone.backend);
-    assert_eq!(row_gone.model, exp_gone.model);
-    assert_eq!(row_gone.session, exp_gone.session);
-    assert_eq!(row_gone.namespace, exp_gone.namespace);
-    assert_eq!(row_gone.cwd, exp_gone.cwd);
-    assert_eq!(row_gone.session_id, exp_gone.session_id);
-    assert_eq!(row_gone.transcript, exp_gone.transcript);
-    assert_eq!(row_gone.harness, exp_gone.dialect);
-    assert_eq!(row_gone.transcript_size, exp_gone.transcript_size);
-    assert_eq!(row_gone.created_at, exp_gone.created_at.utc().format_rfc3339_nano());
+    assert_eq!(row_gone.backend, "agy");
+    assert_eq!(row_gone.session, "agent-gone");
+    assert!(!row_gone.namespace.is_empty());
+    assert_eq!(row_gone.harness, "agy");
+    assert!(row_gone.transcript_size > 0);
+    assert!(!row_gone.created_at.is_empty());
 
     // Plain-text summary separates departed count from live count.
     let text = run(&mut env, &["manage", "view", "--local", "--only", "agents", "--departed"]);

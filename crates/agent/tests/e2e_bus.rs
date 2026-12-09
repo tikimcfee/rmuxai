@@ -232,9 +232,8 @@ fn e2e_fleet_focus_template_two_hosts() {
 }
 
 // A message sent from the laptop to an agent on the hub is recorded on the
-// hub, which received it (via bus, from the laptop), in its export's
-// snapshot and its list reply; and an export following the hub from the
-// laptop sees the line the hub publishes as it records it.
+// hub (in its `manage view --only agents` backlog) and streamed to a follower
+// running `agent events --json --all-kinds --all-hosts` on the laptop.
 #[test]
 fn e2e_message_lines_two_hosts() {
     require_termd!();
@@ -249,16 +248,14 @@ fn e2e_message_lines_two_hosts() {
     hub.run(&["report", "idle", "--as", "w"]).ok("report");
 
     let mut follow = laptop.start(
-        "export",
-        &["export", "--json", "--follow", "--hosts", "all"],
+        "events",
+        &["events", "--json", "--all-kinds", "--all-hosts"],
     );
-    wait_for("the export to follow", || {
-        let s = follow.stderr();
-        let ok = s.contains("Following the agent tree");
+    wait_for("events stream connected", || {
+        let s = follow.stdout();
+        let ok = s.contains("\"kind\":\"connected\"");
         (s, ok)
     });
-    let snap = json(follow.stdout().lines().next().unwrap());
-    assert_eq!(snap["messages"], serde_json::json!([]), "{snap}");
 
     laptop
         .run(&["send", "w@hub", "; echo remote-$((40+2))"])
@@ -267,7 +264,6 @@ fn e2e_message_lines_two_hosts() {
 
     let want = |l: &serde_json::Value| {
         (
-            l["type"].clone(),
             l["origin"].clone(),
             l["from"].clone(),
             l["to"].clone(),
@@ -275,7 +271,6 @@ fn e2e_message_lines_two_hosts() {
             l["via"].clone(),
             l["preview"].clone(),
         ) == (
-            "message".into(),
             "laptop".into(),
             "person@laptop".into(),
             "w@hub".into(),
@@ -284,45 +279,49 @@ fn e2e_message_lines_two_hosts() {
             "; echo remote-$((40+2))".into(),
         )
     };
-    // Recorded on the hub.
-    let o = hub.run(&["export", "--json"]).ok("export on the hub");
-    let lines = json(&o.stdout)["messages"].clone();
+    // Recorded on the hub in `manage view --local --only agents --json`.
+    let o = hub
+        .run(&["manage", "view", "--local", "--only", "agents", "--json"])
+        .ok("manage view on the hub");
+    let lines = json(&o.stdout)["hosts"][0]["messages"].clone();
     let recorded = lines.as_array().cloned().unwrap_or_default();
     assert!(
         recorded.len() == 1 && want(&recorded[0]),
-        "hub's snapshot messages: {lines}"
+        "hub's manage view messages: {lines}"
     );
     let msg = recorded[0]["msg"].as_str().unwrap().to_string();
     assert!(msg.starts_with("hub:"), "{msg}");
 
-    // Followed from the laptop, as the hub's bus published it.
-    let out = wait_for("the message line on the laptop", || {
+    // Followed from the laptop via `agent events --all-kinds --all-hosts`.
+    let out = wait_for("the message event on the laptop", || {
         let s = follow.stdout();
-        let ok = s.contains("\"type\":\"message\"");
+        let ok = s.contains("\"kind\":\"message\"");
         (s, ok)
     });
     let line = out
         .lines()
         .map(json)
-        .find(|l| l["type"] == "message")
+        .find(|l| l["kind"] == "message")
         .unwrap();
     assert!(want(&line) && line["msg"] == msg.as_str(), "{line}");
     let code = follow.stop(libc::SIGINT);
     assert!(
         code == 0 || code == -libc::SIGINT,
-        "export --follow on SIGINT: {code}"
+        "events --all-kinds on SIGINT: {code}"
     );
 
-    // And in the hub's list, so a new follower's snapshot has it.
+    // And visible from the laptop via `manage view --hosts hub --only agents --json`.
     let o = laptop
-        .run(&["export", "--json", "--hosts", "hub"])
-        .ok("export --hosts");
-    let lines = json(&o.stdout)["messages"].clone();
+        .run(&[
+            "manage", "view", "--hosts", "hub", "--only", "agents", "--json",
+        ])
+        .ok("manage view --hosts hub");
+    let lines = json(&o.stdout)["hosts"][0]["messages"].clone();
     assert!(
         lines
             .as_array()
             .is_some_and(|ls| ls.len() == 1 && want(&ls[0])),
-        "laptop's snapshot messages: {lines}"
+        "laptop's manage view messages: {lines}"
     );
 }
 

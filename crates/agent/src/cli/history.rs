@@ -225,7 +225,6 @@ pub const READS: &[&str] = &[
     "logs",
     "transcript",
     "sessions",
-    "export",
     "history",
     "fleet",
     "state get",

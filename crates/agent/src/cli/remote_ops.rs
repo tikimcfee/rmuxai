@@ -103,6 +103,8 @@ fn bus_handler_with_opts(
                 let stamp = manage_ver.as_ref().map(|v| v.snapshot());
                 super::manage::local_host_with_version(&manage_share.quiet_ctx(), &req, stamp)
             })),
+            manage_cache_pre: Some(Box::new(super::manage::manage_cache_pre)),
+            manage_cache_post: Some(Box::new(super::manage::manage_cache_post)),
             roster: Some(Box::new(move |_c, _req| {
                 super::roster::local_roster(&roster_share.quiet_ctx())
             })),

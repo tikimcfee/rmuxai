@@ -5,7 +5,6 @@ resume
 attach
 list
 cleanup
-export
 sessions
 send
 queue

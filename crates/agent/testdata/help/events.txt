@@ -14,8 +14,7 @@ owns only while the host's bus serves manage to its peers); changed
 (friction, roster, history, tasks, or decisions after a command that
 changes something, with optional id; usage after agent bus announce
 usage); message (each step of a message to an
-agent: held, typed, delivered, or unsent, matching agent export's message
-line); alive (a host's bus up or down: one up line per host already up at
+agent: held, typed, delivered, or unsent, as MessageLine); alive (a host's bus up or down: one up line per host already up at
 the start); and connected, with a reason: start (this host's agent bus run
 is up and the stream works end to end), reconnected (the link to this
 host's bus came back) or dropped (this reader fell behind). On each,
