@@ -2151,6 +2151,7 @@ fn remote_not_found_pins_agent_not_found_display() {
     let no_resp: anyhow::Error = NoRespondersError {
         host: "leaf".into(),
         op: OP_STATUS.into(),
+        hint: None,
     }
     .into();
     assert!(!is_remote_agent_not_found(&no_resp, "worker"));

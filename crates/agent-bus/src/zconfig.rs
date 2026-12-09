@@ -658,7 +658,7 @@ pub fn leaf_acl(self_host: &str, hub: &LinkPeer, remote_ops: &[String]) -> Value
     if leaf_serves_stream {
         self_served.push(stream_served_of(self_host));
     }
-    // Broad `rpc/**` deny blocks both verified and legacy/malformed keys for self.
+    // Broad `rpc/**` deny blocks any RPC key shape for self (including malformed keys).
     let mut self_deny_served = vec![
         key(&[self_host, "rpc", "**"]),
         key(&[self_host, "focus", "*"]),

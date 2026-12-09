@@ -104,16 +104,29 @@ pub struct RemoteError {
 
 /// Returned when no bus answered a request for `host` and `op`: nothing serves
 /// it, or a link's access-control list refused it.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error(
-    "no bus answering for host {} (is its bus running and linked, and does it allow {}?)",
-    quote(.host),
-    quote(.op)
-)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoRespondersError {
     pub host: String,
     pub op: String,
+    pub hint: Option<String>,
 }
+
+impl std::fmt::Display for NoRespondersError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "no bus answering for host {} (is its bus running and linked, and does it allow {}?)",
+            quote(&self.host),
+            quote(&self.op),
+        )?;
+        if let Some(hint) = &self.hint {
+            write!(f, "; {hint}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for NoRespondersError {}
 
 /// Returned when `host` did not reply to `op` before `timeout` elapsed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -555,13 +568,37 @@ enum GetError {
 }
 
 impl GetError {
-    fn into_error(self, host: &str, op: &str, timeout: Duration) -> anyhow::Error {
+    fn into_error(
+        self,
+        host: &str,
+        op: &str,
+        timeout: Duration,
+        own_host: &str,
+        own_caller: &str,
+    ) -> anyhow::Error {
         match self {
-            Self::Unanswered => NoRespondersError {
-                host: host.to_string(),
-                op: op.to_string(),
+            Self::Unanswered => {
+                let target_is_own = !host.is_empty()
+                    && (host.eq_ignore_ascii_case(own_host)
+                        || host.eq_ignore_ascii_case(own_caller));
+                let identity = if !own_caller.is_empty() {
+                    own_caller
+                } else {
+                    own_host
+                };
+                let hint = target_is_own.then(|| {
+                    format!(
+                        "run `agent bus status` to check this host's bus and identity name (calling as {})",
+                        quote(identity)
+                    )
+                });
+                NoRespondersError {
+                    host: host.to_string(),
+                    op: op.to_string(),
+                    hint,
+                }
+                .into()
             }
-            .into(),
             Self::Timeout | Self::Context(ContextError::DeadlineExceeded) => TimeoutError {
                 host: host.to_string(),
                 op: op.to_string(),
@@ -597,7 +634,7 @@ pub struct Conn {
     host: Arc<str>,
     /// The name this host's calls give as their caller: its bus identity's
     /// (the bus dir's `host` file), which the access lists know it by, so a
-    /// config spelling it otherwise can't send every call to the legacy key.
+    /// config spelling it otherwise isn't refused by the local access list.
     caller: Arc<str>,
 }
 
@@ -702,7 +739,7 @@ impl Conn {
         self.get(&Context::background(), subject, payload.into(), timeout)
             .map_err(|e| {
                 let (host, op) = host_op(subject);
-                e.into_error(host, op, timeout)
+                e.into_error(host, op, timeout, &self.host, &self.caller)
             })
     }
 
@@ -1594,7 +1631,8 @@ impl RpcClient {
         let (call_ctx, cancel) = Context::with_timeout(ctx, timeout);
         let res = self.nc.call_op(&call_ctx, host, OP_SCREEN, data, timeout);
         cancel.cancel();
-        let msg = res.map_err(|e| e.into_error(host, OP_SCREEN, timeout))?;
+        let msg = res
+            .map_err(|e| e.into_error(host, OP_SCREEN, timeout, &self.nc.host, &self.nc.caller))?;
         let remote_err = |m: &str| -> anyhow::Error {
             RemoteError {
                 host: host.to_string(),
@@ -2243,7 +2281,8 @@ impl RpcClient {
         let (call_ctx, cancel) = Context::with_timeout(ctx, self.timeout);
         let res = self.nc.call_op(&call_ctx, host, op, data, self.timeout);
         cancel.cancel();
-        let msg = res.map_err(|e| e.into_error(host, op, self.timeout))?;
+        let msg =
+            res.map_err(|e| e.into_error(host, op, self.timeout, &self.nc.host, &self.nc.caller))?;
 
         let resp: RPCResponse = serde_json::from_slice(&msg.data)
             .map_err(|e| anyhow::anyhow!("malformed {op} reply from host {}: {e}", quote(host)))?;
@@ -2399,5 +2438,48 @@ mod tests {
         clean_agent_info(&mut dirty);
         assert_eq!(dirty.namespace, "agents[31m");
         assert_eq!(dirty.session, "agent-w");
+    }
+
+    #[test]
+    fn unanswered_for_own_host_adds_bus_status_and_identity_hint() {
+        // Exact match, case mismatch, and config-vs-identity mismatch all hint.
+        for (target, own_host, own_caller) in [
+            ("laptop", "laptop", "laptop"),
+            ("Laptop", "laptop", "laptop"),
+            ("cfg-name", "cfg-name", "id-name"),
+            ("id-name", "cfg-name", "id-name"),
+        ] {
+            let err = GetError::Unanswered.into_error(
+                target,
+                "status",
+                Duration::from_secs(1),
+                own_host,
+                own_caller,
+            );
+            assert!(
+                is_no_responders(&err),
+                "must remain NoRespondersError: {err}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("agent bus status") && msg.contains(&quote(own_caller)),
+                "expected bus status + identity hint for target={target:?}: {msg}"
+            );
+            assert_eq!(format!("{err:#}"), msg);
+        }
+
+        // Remote host gets no own-host hint.
+        let remote = GetError::Unanswered.into_error(
+            "phone",
+            "status",
+            Duration::from_secs(1),
+            "laptop",
+            "laptop",
+        );
+        assert!(is_no_responders(&remote));
+        assert!(
+            !remote.to_string().contains("agent bus status"),
+            "remote host should not get own-host hint: {remote}"
+        );
     }
 }

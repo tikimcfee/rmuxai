@@ -253,12 +253,10 @@ itself, so the serving host knows which host asked: the host in `[from
 name@host]`, `spawned_by`, a staged terminal's `RMUXAI_STAGED_BY`, the
 command log's `input` rows and the index's query log is that verified
 host (a host reached through the hub is as verified as the hub); the
-agent name is what the caller says. A call from an `agent` that predates
-this (or through a hub that does) is still served for one release, its
-host taken as claimed and marked `(host not verified)` in a message's
-tag, a staged terminal's provenance and those logs. Replies
-aren't signed in v1. Status events are hints that `wait` confirms with a
-real status check. Text from other hosts is stripped of terminal control
+agent name is what the caller says. Only verified calls are served
+(historical store or log entries from earlier releases can still carry
+`(host not verified)`). Replies aren't signed in v1. Status events are
+hints that `wait` confirms with a real status check. Text from other hosts is stripped of terminal control
 sequences; `capture --raw` and `--json` get the other host's cells and
 draw them here, so no escape sequence from it is ever printed.
 

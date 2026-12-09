@@ -1187,6 +1187,7 @@ fn test_calls_name_their_verified_caller() {
         "rmux/*/rpc/*/laptop",
         "rmux/*/rpc/status/laptop",
         "rmux/**/laptop",
+        "rmux/phone/rpc/*/laptop",
         "rmux/phone/rpc/status/laptop/x",
         "rmux/phone/rpc/status/Laptop",
         // An op off the hub's list, even as itself.

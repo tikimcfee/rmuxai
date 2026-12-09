@@ -157,9 +157,8 @@ pub fn subject_rpc_any_caller(host: &str, op: &str) -> String {
 }
 
 /// The verified caller a call's key names: the host chunk of
-/// `rmux/<host>/rpc/<op>/<caller>`. Keys missing the caller chunk (the retired
-/// 4-segment legacy key `rmux/<host>/rpc/<op>`), keys with extra chunks, or a
-/// caller chunk that isn't a valid host name are refused.
+/// `rmux/<host>/rpc/<op>/<caller>`. Keys missing the caller chunk, keys with
+/// extra chunks, or a caller chunk that isn't a valid host name are refused.
 pub fn rpc_caller_of(key: &str) -> anyhow::Result<&str> {
     let mut parts = key.split('/');
     let (Some(SUBJECT_ROOT), Some(_host), Some("rpc"), Some(_op), Some(caller), None) = (

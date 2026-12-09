@@ -2035,8 +2035,7 @@ never cleared or closed. On `--id` reuse, an existing draft is cleared with
 validated in both the CLI and the bus op (`validate_stage_text`: 1..=4096
 characters, no control bytes). Over the bus (`stage` op), the serving host sets
 `RMUXAI_STAGED_BY` from the request's validated foreign `name@host` sender, its
-host the verified caller's (with no sender, `person@<verified host>`; from an
-older caller on the legacy key, the claim marked `(host not verified)`), and
+host the verified caller's (with no sender, `person@<verified host>`), and
 never trusts a caller-supplied attribution.
 
 ### Heavy jobs (`agent run`)
@@ -2454,8 +2453,8 @@ link, as they bind an event's host (a peer may only put under `rmux/<its host>/.
 - A caller calls `rmux/<target>/rpc/<op>/<caller>` (`subject_rpc_from`), `<caller>` being
   the name in its bus dir's identity (the `host` file, `identity_host`), which the access
   lists know it by, whatever spelling its config uses; a file that doesn't hold a host name
-  (`validate_host`) is passed over for the config's host. Calls on the retired 4-segment
-  key `rmux/<target>/rpc/<op>` are refused by the access lists and are no longer served.
+  (`validate_host`) is passed over for the config's host. Calls without a `<caller>` segment
+  are refused by the access lists and not served.
 - A trusted peer may not bear this host's name, or one it had (`host.previous`), in any case:
   `trust_peer`, `rename_peer` and the router's `check_names` refuse it, since its calls would
   name this host as their caller.
@@ -2474,7 +2473,7 @@ link, as they bind an event's host (a peer may only put under `rmux/<its host>/.
   `friction`'s `by` (link, unlink, resolve: the entry's `linked_by`, `resolved_by`; none
   given: `person@<host>`); `input` `open`'s `from` (the command log's `input open`/`close`
   rows; none given: `person@<host>`); and the `index` op's `host` (its query log's).
-  On the new key, `send`'s origin (export's message lines) is the verified host too. Agent
+  `send`'s origin (export's message lines) is the verified host too. Agent
   names stay the caller's claim.
 - A `send` message from a bus caller starts with a tag of one of `send`'s forms and one space
   (`[from name@host] `, `[from a person on host] `, `[from a Claude session on host] `, `[from
@@ -2496,7 +2495,7 @@ link, as they bind an event's host (a peer may only put under `rmux/<its host>/.
   closes only an entry its own links tie to that one.
 - A `screen` stream's and an `input` session's id is no bearer token: the handler records the
   host that opened it (`RpcHandler`'s `openers`) and refuses `next`, `close`, `send`,
-  `take`, `resize` and `release` from any other (a legacy opener's only from legacy callers).
+  `take`, `resize` and `release` from any other.
 - `keys`, `input` `send` and a spawn's task carry text the bus can't vet: a `[from ...]` typed
   through them is just text.
 
@@ -3538,10 +3537,10 @@ made at the first `open`, with a hook writing each close to the command log;
 `agent screen NAME` runs one in-process for this host's agent) holds one termd
 connection per session, its own, dialed with an explicit `HELLO.client` name
 (`rmuxai-input/<device>`, where `<device>` is the bus-verified caller host for
-remote ops, `"unverified"` for legacy-key callers without a verified host —
-never caller-supplied `from` or the serving host's own name — or this host for
-local `agent screen`; screen relays dial as `rmuxai-screen/<device>` under the
-same rule, and automated writers explicitly pass
+remote ops, falling back defensively to `"unverified"` if no caller host is
+present — never caller-supplied `from` or the serving host's own name — or this
+host for local `agent screen`; screen relays dial as `rmuxai-screen/<device>`
+under the same rule, and automated writers explicitly pass
 `rmuxai-auto/{send,deliver,keys,approve,stage}`
 through `_as` dial variants, `Options.client`, and `Ops::with_client`, never a
 thread-local). Each input session subscribes to the terminal (by legacy `agent`

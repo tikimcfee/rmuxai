@@ -86,7 +86,7 @@ impl TaskCaller {
     }
 
     /// Caller constructed by a bus RPC handler from `ctx.caller()` and the wire
-    /// [`TaskRequest`]. A missing or legacy `Caller` yields `verified_host: None`.
+    /// [`TaskRequest`]. A missing `Caller` (or one with `host: None`) yields `verified_host: None`.
     pub fn from_bus(bus_caller: Option<&Caller>, req: &TaskRequest) -> Self {
         Self {
             verified_host: bus_caller.and_then(|c| c.host.clone()),
@@ -95,7 +95,7 @@ impl TaskCaller {
         }
     }
 
-    /// Legacy unverified caller (`verified_host: None`), for tests and legacy paths.
+    /// Unverified caller (`verified_host: None`), for tests and defensive paths.
     pub fn unverified(agent: impl Into<String>, proof: Option<AnswerProof>) -> Self {
         Self {
             verified_host: None,

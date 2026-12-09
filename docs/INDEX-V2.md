@@ -1139,8 +1139,8 @@ miss rule reads state, never the explain text.
 
 **Misses.** The answering host logs every search it answers (for itself or
 another host) in its query log, with the host that asked (the one the bus
-verified, from the call's key; marked `(host not verified)` when an older
-agent asked on the legacy key) and the agent that asked (as it claims), and
+verified, from the call's key; historical entries can still carry
+`(host not verified)`) and the agent that asked (as it claims), and
 why it found nothing useful when it didn't: no hits; or, when the reranker
 scored it and nothing was pinned (a name defined, a rare identifier's
 files, a label), a best score under 0.5. The reranker's score is its
