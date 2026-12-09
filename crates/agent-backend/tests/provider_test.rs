@@ -435,3 +435,56 @@ fn test_agy_launch_command_trust_workspace_settings() {
     let v2: serde_json::Value = serde_json::from_str(&quoted2).unwrap();
     assert_eq!(v2["trustedWorkspaces"], serde_json::json!([canon_real]));
 }
+
+#[test]
+fn test_agy_sign_in_prompt_detection() {
+    let agy = namedagents::new_agy_backend();
+    let sr = agy
+        .as_sign_in_reader()
+        .expect("agy implements SignInReader");
+
+    // Live capture of agy 1.5.27 when keyring auth is unavailable.
+    let live_login = "\
+▄▀▀▄
+▀▀▀▀▀▀
+▀▀▀▀▀▀▀▀
+  ▄▀▀    ▀▀▄
+ ▄▀▀      ▀▀▄
+ Welcome to the Antigravity CLI. You are currently not signed in.
+ Select login method:
+ > 1. Google OAuth
+2. Use a Google Cloud project
+↑/↓ Navigate · enter Select
+";
+    assert_eq!(
+        sr.sign_in_prompt(live_login).as_deref(),
+        Some("Select login method")
+    );
+
+    // ANSI escapes around the login screen still match.
+    let ansi_login = "\x1b[1m Select login method:\x1b[0m\n > 1. Google OAuth\n 2. Use a Google Cloud project\n \x1b[2m↑/↓ Navigate · enter Select\x1b[0m\n";
+    assert_eq!(
+        sr.sign_in_prompt(ansi_login).as_deref(),
+        Some("Select login method")
+    );
+
+    // Transient startup splash while keyring sign-in is still in progress MUST NOT match.
+    let signing_in = "\
+ Welcome to the Antigravity CLI. You are currently not signed in.
+ ⣷  Signing in...
+";
+    assert_eq!(sr.sign_in_prompt(signing_in), None);
+
+    // Sign-in text quoted above agy's active prompt MUST NOT match.
+    let rule = "─".repeat(40);
+    let quoted = format!("{live_login}\n{rule}\n> \n{rule}\n? for shortcuts\n");
+    assert_eq!(sr.sign_in_prompt(&quoted), None);
+
+    // Dead agy whose login frame sits above a shell prompt MUST NOT match.
+    let exited = format!("{live_login}\nsh-5.2$ \n");
+    assert_eq!(sr.sign_in_prompt(&exited), None);
+
+    // Workspace trust prompt is not a sign-in prompt.
+    let trust = "Accessing workspace:\n\n/tmp/work\n\nDo you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit\n  ↑/↓ Navigate · enter Confirm\n";
+    assert_eq!(sr.sign_in_prompt(trust), None);
+}

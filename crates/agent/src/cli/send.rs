@@ -2,7 +2,7 @@
 use agent_bus::SendRequest;
 use agent_service::{
     AGENT_STATUS_UNKNOWN, AGENT_STATUS_WAITING, AgentStatus, Context, SendOptions, SendResult,
-    dialog_title, is_slash_command, one_line,
+    dialog_title, is_slash_command, one_line, sign_in_prompt_detail,
 };
 
 use super::command::{ArgRule, Def, Doc};
@@ -432,6 +432,10 @@ pub(crate) fn print_sent(ctx: &Ctx, name: &str, res: &SendResult) -> anyhow::Res
         if dialog_title(&res.status, &res.detail).is_some() {
             ctx.hint(format!(
                 "agent deny {name} closes the dialog (Esc); agent approve {name} picks its highlighted option (Enter)"
+            ));
+        } else if sign_in_prompt_detail(&res.status, &res.detail).is_some() {
+            ctx.hint(format!(
+                "a person must sign it in first: agent attach {name} opens its session"
             ));
         } else if res.status == AGENT_STATUS_WAITING {
             ctx.hint(format!(

@@ -318,8 +318,9 @@ impl AgentService {
             return Ok(false);
         };
         let trusts = provider.as_trust_prompter().is_some();
+        let sign_in_capable = provider.as_sign_in_reader().is_some();
         let dialogs = provider.as_dialog_reader().is_some();
-        if !trusts && !dialogs {
+        if !trusts && !sign_in_capable && !dialogs {
             return Ok(false);
         }
         if let Some(sc) = self.submit_checker(agent) {
@@ -336,8 +337,9 @@ impl AgentService {
             }
         }
         let trust = self.trust_prompt_on_screen(agent).is_some();
+        let sign_in = self.sign_in_prompt_on_screen(agent).is_some();
         let dialog = self.dialog_on_screen(agent).is_some();
-        if !trust && !dialog {
+        if !trust && !sign_in && !dialog {
             return Ok(false);
         }
         let from = if opts.spawned_by.is_empty() {
@@ -355,7 +357,7 @@ impl AgentService {
         };
         self.create_held_message(&mut msg)
             .context("holding the first message")?;
-        if dialog {
+        if dialog || sign_in {
             let _ = self.start_deliverer(&agent.name); // best effort: a send or agent deliver types it too
         }
         Ok(true)

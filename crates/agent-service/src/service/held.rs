@@ -178,6 +178,7 @@ pub(crate) fn turn_over(reported: Option<&StatusInfo>) -> bool {
 /// heldUntilDialog is when a message held for an agent at a dialog (see
 /// dialog.rs) is delivered.
 const HELD_UNTIL_DIALOG: &str = "its dialog is gone and it has been at its prompt for 10s";
+const HELD_UNTIL_SIGN_IN: &str = "a person signs it in and it is at its prompt";
 
 /// maxHeldCount bounds how many held messages are counted.
 pub(crate) const MAX_HELD_COUNT: i64 = 1000;
@@ -548,23 +549,29 @@ impl AgentService {
             ..Default::default()
         };
         let mut dialog = false;
+        let mut sign_in = false;
         if let Ok(info) = self.status_info(&agent.name) {
             if info.is_termd_dir_unknown() {
                 bail!("{}", info.detail);
             }
             dialog = info.is_dialog();
+            sign_in = info.is_sign_in_prompt();
             res.status = info.status;
             res.detail = info.detail;
         }
         if res.status == AGENT_STATUS_ENDED {
             return Err(self.ended_err(agent));
         }
-        if dialog {
+        if dialog || sign_in {
             // No turn runs, so no hook will deliver it: the deliverer types
-            // it once the dialog is gone (never touch the dialog).
+            // it once the dialog/sign-in is gone (never touch the screen).
             let mut res = self.hold(ctx, agent, res, message, opts)?;
             if res.held {
-                res.held_until = HELD_UNTIL_DIALOG.to_string();
+                res.held_until = if sign_in {
+                    HELD_UNTIL_SIGN_IN.to_string()
+                } else {
+                    HELD_UNTIL_DIALOG.to_string()
+                };
             }
             return Ok(res);
         }
