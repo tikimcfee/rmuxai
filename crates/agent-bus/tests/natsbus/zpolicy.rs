@@ -1265,12 +1265,53 @@ fn test_retired_screen_input_and_view_keys_blocked_by_acl() {
     assert_refused(&laptop_c, "rmux/hub/rpc/screen/laptop", "retired screen op");
     assert_refused(&laptop_c, "rmux/hub/rpc/input/laptop", "retired input op");
 
-    // Retired `rmux/<host>/view/*` tokens no longer cross links either.
+    // Retired `rmux/<host>/view/*` tokens are blocked across links, while
+    // `rmux/<host>/alive` crosses normally (positive control confirming
+    // liveliness propagation before asserting no view token arrived).
+    let hub_alive_sub = hub_c
+        .liveliness()
+        .declare_subscriber("rmux/laptop/alive")
+        .history(true)
+        .wait()
+        .unwrap();
+    let hub_view_sub = hub_c
+        .liveliness()
+        .declare_subscriber("rmux/*/view/*")
+        .history(true)
+        .wait()
+        .unwrap();
+
     let _own_view = laptop_c
         .liveliness()
         .declare_token("rmux/laptop/view/v1")
         .wait()
         .unwrap();
+    let _own_alive = laptop_c
+        .liveliness()
+        .declare_token("rmux/laptop/alive")
+        .wait()
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + LINK;
+    loop {
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !rem.is_zero(),
+            "positive control rmux/laptop/alive never reached hub"
+        );
+        let s = hub_alive_sub.recv_timeout(rem).unwrap().unwrap();
+        if s.key_expr().as_str() == "rmux/laptop/alive"
+            && s.kind() == zenoh::sample::SampleKind::Put
+        {
+            break;
+        }
+    }
+
+    let leaked_sub = drain_keys(&hub_view_sub);
+    assert!(
+        leaked_sub.is_empty(),
+        "retired view token reached hub subscriber: {leaked_sub:?}"
+    );
     let replies = hub_c
         .liveliness()
         .get("rmux/*/view/*")

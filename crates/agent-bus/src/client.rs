@@ -1224,9 +1224,9 @@ impl RpcClient {
 
     /// Asks a remote host for cells (`grid: true`, never `raw: true`) so the caller can render
     /// SGR locally from `resp.grid` without ever printing escape sequences from the remote host.
-    /// When the remote host predates grid capture (`resp.grid.is_none()`), `resp.output` is
-    /// returned sanitized of control characters.
-    pub fn capture_raw(
+    /// `resp.output` is always sanitized of control characters (used as the plain-text fallback
+    /// when the remote host predates grid capture and omits `resp.grid`).
+    pub fn capture_cells(
         &self,
         ctx: &Context,
         ref_: &AgentRef,
@@ -1239,9 +1239,7 @@ impl RpcClient {
             grid: true,
         };
         let mut resp: CaptureResponse = self.call_agent(ctx, ref_, OP_CAPTURE, &req)?;
-        if resp.grid.is_none() {
-            resp.output = clean(&resp.output);
-        }
+        resp.output = clean(&resp.output);
         Ok(resp)
     }
 
@@ -1254,8 +1252,8 @@ impl RpcClient {
         ctx: &Context,
         ref_: &AgentRef,
         lines: i64,
-    ) -> anyhow::Result<serde_json::Value> {
-        let resp = self.capture_raw(ctx, ref_, lines)?;
+    ) -> anyhow::Result<Box<serde_json::value::RawValue>> {
+        let resp = self.capture_cells(ctx, ref_, lines)?;
         let Some(g) = resp.grid else {
             anyhow::bail!(
                 "{} sent text, not cells: its agent or g3d-termd predates grid capture (termd protocol 1.7); plain capture still works",

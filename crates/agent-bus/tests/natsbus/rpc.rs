@@ -58,14 +58,12 @@ fn test_rpc_all_ops_round_trip() {
     );
 
     // --raw asks for cells (`grid: true`, never `raw: true`) so the caller draws SGR locally.
-    let raw_resp = client.capture_raw(&ctx, &w, 20).unwrap();
-    let g = raw_resp.grid.expect("expected grid JSON from host");
-    assert_eq!(g["grid"][0]["runs"][0]["text"], "screen of worker");
-    assert_eq!(
-        g["grid"][0]["runs"][1]["attrs"],
-        serde_json::json!(["bold"])
-    );
-    assert!(g["cursor"].is_object());
+    let cells_resp = client.capture_cells(&ctx, &w, 20).unwrap();
+    let g_raw = cells_resp.grid.expect("expected grid JSON from host");
+    let g: g3d_wire::CaptureGridReply = serde_json::from_str(g_raw.get()).unwrap();
+    assert_eq!(g.grid[0].runs[0].text, "screen of worker");
+    assert_eq!(g.grid[0].runs[1].attrs, vec![g3d_wire::GridAttr::Bold]);
+    assert!(g.cursor.is_some());
     assert_eq!(
         fake.last(),
         Some(RecordedReq::Capture(CaptureRequest {
@@ -78,14 +76,25 @@ fn test_rpc_all_ops_round_trip() {
     let out = client.capture(&ctx, &w, 20).unwrap();
     assert_eq!(out, "screen of worker");
 
-    // --json gets the cells as opaque JSON (`serde_json::Value`).
-    let g2 = client.capture_grid(&ctx, &w, 20).unwrap();
-    assert_eq!(g2, g);
+    // --json gets the cells as raw JSON (`Box<RawValue>`).
+    let g2_raw = client.capture_grid(&ctx, &w, 20).unwrap();
+    assert_eq!(g2_raw.get(), g_raw.get());
+
+    // `capture_cells` always sanitizes `output`, even when `grid` is also present.
+    let dirty = AgentRef::new("dirtygrid", "h1");
+    let dirty_resp = client.capture_cells(&ctx, &dirty, 20).unwrap();
+    assert!(dirty_resp.grid.is_some());
+    assert!(
+        !dirty_resp.output.contains('\x1b') && !dirty_resp.output.contains('\x07'),
+        "control chars survived capture_cells with grid: {:?}",
+        dirty_resp.output
+    );
+    assert!(dirty_resp.output.contains("hi"), "{:?}", dirty_resp.output);
 
     // A host that predates grid capture: --raw gets its sanitized plain text (never asked for
     // raw), and --json says why it has nothing.
     let old = AgentRef::new("oldhost", "h1");
-    let old_raw = client.capture_raw(&ctx, &old, 20).unwrap();
+    let old_raw = client.capture_cells(&ctx, &old, 20).unwrap();
     assert!(old_raw.grid.is_none());
     assert_eq!(old_raw.output, "a   b bold\n");
     let err = client.capture_grid(&ctx, &old, 20).unwrap_err().to_string();
@@ -1184,41 +1193,79 @@ fn test_rpc_never_falls_back_to_the_legacy_key() {
     );
 }
 
-// `CaptureResponse.grid` switched from `Option<g3d_wire::CaptureGridReply>` to
-// `Option<serde_json::Value>` must be wire-identical against a recorded reply
-// from an older host.
+// `CaptureResponse.grid` carries termd's `CaptureGridReply` as raw JSON
+// (`Option<Box<serde_json::value::RawValue>>`) and is byte-identical on the
+// wire to a typed `Option<g3d_wire::CaptureGridReply>` in both directions.
 #[test]
-fn test_capture_response_grid_wire_compat_with_recorded_old_reply() {
-    let recorded_old_reply = r##"{"output":"","grid":{"rows":2,"cols":80,"grid":[{"runs":[{"text":"plain    gap"}]},{"wrapped":true,"runs":[{"text":"red","fg":1,"bg":"#0a0b0c","underline_color":9,"attrs":["bold","underline_curly"]}]}],"cursor":{"row":1,"col":3,"visible":true}}}"##;
-    let parsed: CaptureResponse = serde_json::from_str(recorded_old_reply).unwrap();
-    assert_eq!(parsed.output, "");
-    let grid = parsed.grid.as_ref().expect("expected grid JSON");
-    assert_eq!(grid["rows"], 2);
-    assert_eq!(grid["cols"], 80);
-    assert_eq!(grid["grid"][1]["wrapped"], true);
-    assert_eq!(grid["grid"][1]["runs"][0]["fg"], 1);
-    assert_eq!(grid["grid"][1]["runs"][0]["bg"], "#0a0b0c");
-    assert_eq!(
-        grid["grid"][1]["runs"][0]["attrs"],
-        serde_json::json!(["bold", "underline_curly"])
-    );
-    assert_eq!(grid["cursor"]["col"], 3);
+fn test_capture_response_grid_wire_compat() {
+    #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    struct OldCaptureResponse {
+        #[serde(default)]
+        output: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grid: Option<g3d_wire::CaptureGridReply>,
+    }
 
-    // Re-serializing produces identical JSON structure.
-    let reencoded: serde_json::Value = serde_json::to_value(&parsed).unwrap();
-    let original: serde_json::Value = serde_json::from_str(recorded_old_reply).unwrap();
-    assert_eq!(reencoded, original);
+    let sample_grid: g3d_wire::CaptureGridReply = serde_json::from_str(
+        r##"{"rows":2,"cols":80,"grid":[{"runs":[{"text":"plain    gap"}]},{"wrapped":true,"runs":[{"text":"red","fg":1,"bg":"#0a0b0c","underline_color":9,"attrs":["bold","underline_curly"]}]}],"cursor":{"row":1,"col":3,"visible":true}}"##,
+    )
+    .unwrap();
+    let old_with_grid = OldCaptureResponse {
+        output: String::new(),
+        grid: Some(sample_grid.clone()),
+    };
 
-    // Absence of `grid` omits the field cleanly, matching older hosts.
-    let plain_only = CaptureResponse {
+    // Old -> new -> bytes: typed wire bytes decode into `CaptureResponse` and
+    // re-encode byte-for-byte identically.
+    let old_bytes = serde_json::to_vec(&old_with_grid).unwrap();
+    let new_from_old: CaptureResponse = serde_json::from_slice(&old_bytes).unwrap();
+    assert_eq!(new_from_old.output, "");
+    let raw_grid = new_from_old
+        .grid
+        .as_deref()
+        .expect("expected raw grid JSON");
+    let decoded_grid: g3d_wire::CaptureGridReply = serde_json::from_str(raw_grid.get()).unwrap();
+    assert_eq!(decoded_grid, sample_grid);
+    assert_eq!(serde_json::to_vec(&new_from_old).unwrap(), old_bytes);
+
+    // New -> bytes -> old: `CaptureResponse` built with `to_raw_value` emits
+    // identical wire bytes and decodes into the typed struct.
+    let new_with_grid = CaptureResponse {
+        output: String::new(),
+        grid: Some(serde_json::value::to_raw_value(&sample_grid).unwrap()),
+    };
+    let new_bytes = serde_json::to_vec(&new_with_grid).unwrap();
+    assert_eq!(new_bytes, old_bytes);
+    let old_from_new: OldCaptureResponse = serde_json::from_slice(&new_bytes).unwrap();
+    assert_eq!(old_from_new, old_with_grid);
+
+    // Plain-only (`grid: None`): both directions omit `grid` identically, and
+    // an explicit `"grid": null` decodes as `None`.
+    let old_plain = OldCaptureResponse {
         output: "plain".into(),
         grid: None,
     };
-    let plain_json: serde_json::Value = serde_json::to_value(&plain_only).unwrap();
-    assert_eq!(plain_json, serde_json::json!({"output": "plain"}));
+    let old_plain_bytes = serde_json::to_vec(&old_plain).unwrap();
+    let new_plain = CaptureResponse {
+        output: "plain".into(),
+        grid: None,
+    };
+    let new_plain_bytes = serde_json::to_vec(&new_plain).unwrap();
+    assert_eq!(new_plain_bytes, old_plain_bytes);
+    assert_eq!(
+        serde_json::from_slice::<CaptureResponse>(&old_plain_bytes).unwrap(),
+        new_plain
+    );
+    assert_eq!(
+        serde_json::from_slice::<OldCaptureResponse>(&new_plain_bytes).unwrap(),
+        old_plain
+    );
+    let null_grid: CaptureResponse =
+        serde_json::from_str(r#"{"output":"plain","grid":null}"#).unwrap();
+    assert_eq!(null_grid, new_plain);
 }
 
-// Mixed-version behavior: a Stage 4a-3 `RpcServer` refuses `screen`/`input` in
+// Mixed-version behavior: `RpcServer` refuses retired `screen`/`input` in
 // `serve_rpc`, and an older peer calling `rmux/<host>/rpc/screen/<caller>` or
 // `rmux/<host>/rpc/input/<caller>` receives no responders (`NoRespondersError`).
 #[test]

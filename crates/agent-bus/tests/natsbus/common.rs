@@ -638,7 +638,7 @@ impl Handler for FakeRpc {
             });
         }
         if req.grid {
-            let grid = serde_json::json!({
+            let grid = serde_json::value::to_raw_value(&serde_json::json!({
                 "rows": 1, "cols": 80,
                 "grid": [{"runs": [
                     {"text": format!("screen of {}", req.agent)},
@@ -646,9 +646,14 @@ impl Handler for FakeRpc {
                     {"text": "\u{1b}[2J\u{7}x"}
                 ]}],
                 "cursor": {"row": 0, "col": 3, "visible": true}
-            });
+            }))?;
+            let output = if req.agent == "dirtygrid" {
+                "\x1b]0;title\x07hi\x1b[2J".to_string()
+            } else {
+                String::new()
+            };
             return Ok(CaptureResponse {
-                output: String::new(),
+                output,
                 grid: Some(grid),
             });
         }

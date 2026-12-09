@@ -709,16 +709,27 @@ pub struct CaptureRequest {
     pub grid: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CaptureResponse {
     #[serde(default, deserialize_with = "null_default")]
     pub output: String,
     /// The screen as cells (termd's `CaptureGridReply` JSON), when the request asked for `grid`
-    /// and this host's termd has grid capture. Carried as opaque JSON so `agent-bus` stays
-    /// independent of `g3d-wire`; the asker parses and draws it itself.
+    /// and this host's termd has grid capture. Carried as raw JSON (`RawValue`) so `agent-bus`
+    /// stays independent of `g3d-wire` and does not materialize a JSON value tree from an
+    /// untrusted peer; the asker parses and draws it itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub grid: Option<serde_json::Value>,
+    pub grid: Option<Box<serde_json::value::RawValue>>,
 }
+
+impl PartialEq for CaptureResponse {
+    fn eq(&self, other: &Self) -> bool {
+        self.output == other.output
+            && self.grid.as_deref().map(serde_json::value::RawValue::get)
+                == other.grid.as_deref().map(serde_json::value::RawValue::get)
+    }
+}
+
+impl Eq for CaptureResponse {}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendRequest {

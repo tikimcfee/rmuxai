@@ -707,11 +707,9 @@ pub fn run_settings(
     if changed("non-agent-namespaces") || !args.non_agent_namespaces.is_empty() {
         let _ = parse_non_agent_namespaces_value(&args.non_agent_namespaces)?;
     }
-    let mut from_saved = false;
     if args.saved
         && let Some(s) = load_bus_settings(ctx)?
     {
-        from_saved = true;
         if !changed("listen") {
             args.listen = s.listen;
         }
@@ -732,10 +730,6 @@ pub fn run_settings(
                 None => String::new(),
             };
         }
-    }
-    if !from_saved && !changed("remote-ops") {
-        args.remote_ops
-            .retain(|op| !RETIRED_REMOTE_OPS.contains(&op.as_str()));
     }
     let task_store = if args.task_store.is_empty() {
         None
@@ -865,8 +859,7 @@ pub fn serve_bus(
         .iter()
         .copied()
         .filter(|&op| {
-            !RETIRED_REMOTE_OPS.contains(&op)
-                && (op != agent_bus::OP_TASKS || serve_tasks)
+            (op != agent_bus::OP_TASKS || serve_tasks)
                 && (op != agent_bus::OP_PRACTICE || serve_practice)
         })
         .collect();
@@ -1381,9 +1374,6 @@ pub fn start_settings(
         {
             from = "; saved settings, with the flags given".to_string();
         }
-    } else if !changed("remote-ops") {
-        s.remote_ops
-            .retain(|op| !RETIRED_REMOTE_OPS.contains(&op.as_str()));
     }
     check_bus_settings(&s)?;
     Ok((s, from))
@@ -2184,7 +2174,7 @@ pub(crate) fn left_out_ops(remote_ops: &[String]) -> Option<String> {
     let missing: Vec<&str> = agent_bus::DEFAULT_REMOTE_OPS
         .iter()
         .copied()
-        .filter(|op| !RETIRED_REMOTE_OPS.contains(op) && !remote_ops.iter().any(|o| o == op))
+        .filter(|op| !remote_ops.iter().any(|o| o == op))
         .collect();
     if missing.is_empty() {
         return None;

@@ -291,7 +291,7 @@ impl Handler for RpcHandler {
         {
             return Ok(CaptureResponse {
                 output: String::new(),
-                grid: Some(serde_json::to_value(&g)?),
+                grid: Some(serde_json::value::to_raw_value(&g)?),
             });
         }
         let out = self

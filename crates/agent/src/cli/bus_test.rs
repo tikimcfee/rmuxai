@@ -1415,30 +1415,23 @@ fn left_out_ops_names_what_a_saved_list_lacks() {
         .map(|s| s.to_string())
         .collect();
     assert_eq!(left_out_ops(&all), None);
-    let without_retired: Vec<String> = all
-        .iter()
-        .filter(|o| !RETIRED_REMOTE_OPS.contains(&o.as_str()))
-        .cloned()
-        .collect();
-    assert_eq!(
-        left_out_ops(&without_retired),
-        None,
-        "retired ops must not be reported as missing"
-    );
     // An older running bus that still advertises retired ops (`screen`, `input`)
     // while missing `stream` must get a restart suggestion with retired ops
     // filtered out so the suggested command won't fail check_bus_settings.
-    let old: Vec<String> = all
+    let mut old: Vec<String> = all
         .iter()
         .filter(|o| *o != agent_bus::OP_STREAM)
         .cloned()
         .collect();
+    let mut expected = old.clone();
+    expected.push(agent_bus::OP_STREAM.to_string());
+    old.extend(RETIRED_REMOTE_OPS.iter().map(|s| s.to_string()));
     let line = left_out_ops(&old).unwrap();
     assert!(
         line.starts_with(&format!(
             "  not served to peers (the default serves them): {}; ",
             agent_bus::OP_STREAM
-        )) && line.ends_with(&format!("--remote-ops {}\n", without_retired.join(",")))
+        )) && line.ends_with(&format!("--remote-ops {}\n", expected.join(",")))
             && !line.contains("screen")
             && !line.contains("input"),
         "{line}"

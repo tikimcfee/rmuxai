@@ -1,4 +1,5 @@
 //! `agent capture` (Go: internal/cli/capture.go).
+use agent_base::gostd::strconv::quote;
 use agent_service::Context;
 
 use super::command::{ArgRule, Def, Doc};
@@ -76,11 +77,12 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
 
     if args.json {
         let grid = if remote {
-            let raw_val = call_remote(ctx, &r.host, |c| {
+            let raw_grid = call_remote(ctx, &r.host, |c| {
                 c.capture_grid(&Context::background(), &r, args.lines)
             })?;
-            let mut g: g3d_wire::CaptureGridReply = serde_json::from_value(raw_val)
-                .map_err(|e| anyhow::anyhow!("malformed grid capture from {}: {e}", r.host))?;
+            let mut g: g3d_wire::CaptureGridReply = serde_json::from_str(raw_grid.get()).map_err(
+                |e| anyhow::anyhow!("malformed grid capture from {}: {e}", quote(&r.host)),
+            )?;
             agent_termd::clean_grid(&mut g);
             g
         } else {
@@ -100,13 +102,14 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let output = if remote {
         if args.raw {
             let resp = call_remote(ctx, &r.host, |c| {
-                c.capture_raw(&Context::background(), &r, args.lines)
+                c.capture_cells(&Context::background(), &r, args.lines)
             })?;
             match resp.grid {
-                Some(raw_val) => {
-                    let g: g3d_wire::CaptureGridReply = serde_json::from_value(raw_val).map_err(
-                        |e| anyhow::anyhow!("malformed grid capture from {}: {e}", r.host),
-                    )?;
+                Some(raw_grid) => {
+                    let g: g3d_wire::CaptureGridReply = serde_json::from_str(raw_grid.get())
+                        .map_err(|e| {
+                            anyhow::anyhow!("malformed grid capture from {}: {e}", quote(&r.host))
+                        })?;
                     agent_termd::grid_styled(&g)
                 }
                 None => resp.output,
@@ -195,16 +198,15 @@ mod capture_test {
         assert!(res.is_err(), "capture of no agent");
     }
 
-    // A recorded `CaptureResponse` JSON reply from an older host (whose `grid`
-    // field was typed as `g3d_wire::CaptureGridReply`) decodes identically
-    // through `agent_bus::CaptureResponse` (`Option<serde_json::Value>`) and
-    // renders/cleans cleanly via `agent_termd::{grid_styled, clean_grid}`.
+    // A `CaptureResponse` JSON reply carrying a `g3d_wire::CaptureGridReply`
+    // decodes through `agent_bus::CaptureResponse` (`Option<Box<RawValue>>`)
+    // and renders/cleans via `agent_termd::{grid_styled, clean_grid}`.
     #[test]
     fn remote_capture_grid_wire_compat_with_recorded_old_reply() {
         let recorded_old_reply = r##"{"output":"","grid":{"rows":2,"cols":80,"grid":[{"runs":[{"text":"plain    gap"}]},{"runs":[{"text":"red","fg":1,"attrs":["bold"]},{"text":"\u001b[2J\u0007x"}]}],"cursor":{"row":1,"col":4,"visible":true}}}"##;
         let resp: agent_bus::CaptureResponse = serde_json::from_str(recorded_old_reply).unwrap();
-        let grid_val = resp.grid.expect("expected grid JSON");
-        let mut g: g3d_wire::CaptureGridReply = serde_json::from_value(grid_val).unwrap();
+        let grid_raw = resp.grid.expect("expected grid JSON");
+        let mut g: g3d_wire::CaptureGridReply = serde_json::from_str(grid_raw.get()).unwrap();
         assert_eq!(
             agent_termd::grid_styled(&g),
             "plain    gap\n\x1b[0;1;31mred\x1b[0m[2Jx\n"
