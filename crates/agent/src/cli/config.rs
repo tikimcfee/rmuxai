@@ -18,16 +18,18 @@ pub const DOC: Doc = Doc {
 warnings from loading it, and each effective setting with its provenance
 (flag, env, config, or default).
 
-Precedence is flag > env > config > default. CLI flags override config.json
-for one run: boolean flags negate with --flag=false (e.g. --quiet=false,
---no-protect=false, --no-limit-ok=false), and string flags clear a configured
-value with an empty string (e.g. --effort "", --model "", --for-bot "",
---usage-budget "").
+Precedence is flag > env > config > default (except `host`, where an explicit
+`"host"` in config.json overrides `AGENT_HOST`). CLI flags override
+config.json for one run: boolean flags negate with --flag=false (e.g.
+--quiet=false), and string flags clear a configured value with an empty string
+(e.g. --effort "", --model "", --for-bot "", --usage-budget "", --memory-max "").
 
 When agent bus run is running, edits to <data dir>/config.json apply live to
-the bus (spawn.*, manage.*, tasks.*, run.*, focus.*, quiet, timeouts, and
-transcript dirs); startup-fixed keys (host, database_path, log_dir, state_dir,
-termd_namespace, and binary paths) require a bus restart.
+the bus (spawn.*, manage.*, run.*, focus.*, quiet, display_namespace,
+default_scrollback, startup_delay, submit_wait, and transcript dirs);
+startup-fixed keys (host, database_path, log_dir, state_dir, termd_namespace,
+termd_binary, g3d_binary, agent_binary, backend, session_prefix, and tasks.*)
+require a bus restart.
 
 For remote spawns (agent spawn name@host), the target host's own
 spawn.models and spawn.effort apply when --model / --effort are omitted; the
@@ -57,7 +59,6 @@ pub fn def() -> Def {
 struct ConfigReport {
     path: String,
     exists: bool,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
     settings: Vec<SettingEntry>,
 }
@@ -93,7 +94,7 @@ fn opt_str_value(v: &Option<String>) -> serde_json::Value {
 fn build_report(ctx: &Ctx) -> ConfigReport {
     let cfg = ctx.cfg();
     let meta = &ctx.config_meta;
-    let defaults = config::default_config();
+    let defaults = config::static_default_config();
 
     let path = if !meta.path.is_empty() {
         meta.path.clone()
@@ -125,14 +126,14 @@ fn build_report(ctx: &Ctx) -> ConfigReport {
         "backend",
         json!(cfg.backend),
         json!(defaults.backend),
-        ctx.changed("backend") || !ctx.globals.backend.is_empty(),
+        !ctx.globals.backend.is_empty(),
     );
     push("host", json!(cfg.host), json!(defaults.host), false);
     push(
         "termd_namespace",
         json!(cfg.termd_namespace),
         json!(defaults.termd_namespace),
-        ctx.changed("termd-ns") || !ctx.globals.termd_ns.is_empty(),
+        !ctx.globals.termd_ns.is_empty(),
     );
     push(
         "display_namespace",
@@ -194,18 +195,6 @@ fn build_report(ctx: &Ctx) -> ConfigReport {
         "run.memory_swap_max",
         json!(cfg.run.memory_swap_max),
         json!(defaults.run.memory_swap_max),
-        false,
-    );
-    push(
-        "run.protect_termd",
-        json!(cfg.run.protect_termd),
-        json!(defaults.run.protect_termd),
-        false,
-    );
-    push(
-        "run.no_limit_ok",
-        json!(cfg.run.no_limit_ok),
-        json!(defaults.run.no_limit_ok),
         false,
     );
     for (slot, count) in &cfg.run.slots {
@@ -314,9 +303,17 @@ fn build_report(ctx: &Ctx) -> ConfigReport {
     }
 }
 
-fn format_display_value(v: &serde_json::Value) -> String {
+fn format_display_value(key: &str, v: &serde_json::Value) -> String {
+    let is_discovery_dir = matches!(
+        key,
+        "claude_projects_dir" | "agy_brain_dir" | "kimi_sessions_dir"
+    );
     match v {
+        serde_json::Value::Null if is_discovery_dir => "(auto)".to_string(),
         serde_json::Value::Null => "(unset)".to_string(),
+        serde_json::Value::String(s) if s.is_empty() && is_discovery_dir => {
+            "(disabled)".to_string()
+        }
         serde_json::Value::String(s) if s.is_empty() => "(unset)".to_string(),
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Bool(b) => b.to_string(),
@@ -360,17 +357,32 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let vals: Vec<String> = report
         .settings
         .iter()
-        .map(|s| format_display_value(&s.value))
+        .map(|s| format_display_value(&s.key, &s.value))
         .collect();
-    let val_w = vals
+    let val_w = vals.iter().map(|v| v.len()).max().unwrap_or(5).max(5);
+    let src_w = report
+        .settings
         .iter()
-        .map(|v| v.len())
+        .map(|s| s.source.len())
         .max()
-        .unwrap_or(5)
-        .max(5);
-    let _ = writeln!(out, "{:<key_w$}  {:<val_w$}  SOURCE", "KEY", "VALUE");
-    for (entry, val) in report.settings.iter().zip(vals.iter()) {
-        let _ = writeln!(out, "{:<key_w$}  {:<val_w$}  {}", entry.key, val, entry.source);
+        .unwrap_or(6)
+        .max(6);
+    let defs: Vec<String> = report
+        .settings
+        .iter()
+        .map(|s| format_display_value(&s.key, &s.default))
+        .collect();
+    let _ = writeln!(
+        out,
+        "{:<key_w$}  {:<val_w$}  {:<src_w$}  DEFAULT",
+        "KEY", "VALUE", "SOURCE"
+    );
+    for ((entry, val), def) in report.settings.iter().zip(vals.iter()).zip(defs.iter()) {
+        let _ = writeln!(
+            out,
+            "{:<key_w$}  {:<val_w$}  {:<src_w$}  {}",
+            entry.key, val, entry.source, def
+        );
     }
     ctx.write_out(&out)
 }

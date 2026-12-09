@@ -103,16 +103,17 @@ pub fn rpc_handler(
 pub fn rpc_handler_with_version(
     service: Arc<AgentService>,
     store: Arc<Store>,
-    cfg: Config,
+    _cfg: Config,
     build: HostBuild,
     host_ver: Option<Arc<agent_bus::HostVersionState>>,
 ) -> FleetFn {
     Box::new(move |_ctx, req| {
         let version_stamp = host_ver.as_ref().map(|v| v.snapshot());
+        let live_cfg = service.live_config();
         local_with_version(
             &service,
             &store,
-            &cfg,
+            &live_cfg,
             &build,
             &Options {
                 report: req.report,

@@ -2,16 +2,18 @@ Config prints the resolved <data dir>/config.json path, any unknown-key
 warnings from loading it, and each effective setting with its provenance
 (flag, env, config, or default).
 
-Precedence is flag > env > config > default. CLI flags override config.json
-for one run: boolean flags negate with --flag=false (e.g. --quiet=false,
---no-protect=false, --no-limit-ok=false), and string flags clear a configured
-value with an empty string (e.g. --effort "", --model "", --for-bot "",
---usage-budget "").
+Precedence is flag > env > config > default (except `host`, where an explicit
+`"host"` in config.json overrides `AGENT_HOST`). CLI flags override
+config.json for one run: boolean flags negate with --flag=false (e.g.
+--quiet=false), and string flags clear a configured value with an empty string
+(e.g. --effort "", --model "", --for-bot "", --usage-budget "", --memory-max "").
 
 When agent bus run is running, edits to <data dir>/config.json apply live to
-the bus (spawn.*, manage.*, tasks.*, run.*, focus.*, quiet, timeouts, and
-transcript dirs); startup-fixed keys (host, database_path, log_dir, state_dir,
-termd_namespace, and binary paths) require a bus restart.
+the bus (spawn.*, manage.*, run.*, focus.*, quiet, display_namespace,
+default_scrollback, startup_delay, submit_wait, and transcript dirs);
+startup-fixed keys (host, database_path, log_dir, state_dir, termd_namespace,
+termd_binary, g3d_binary, agent_binary, backend, session_prefix, and tasks.*)
+require a bus restart.
 
 For remote spawns (agent spawn name@host), the target host's own
 spawn.models and spawn.effort apply when --model / --effort are omitted; the

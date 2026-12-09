@@ -197,12 +197,12 @@ pub struct Args {
     pub memory_swap_max: String,
     #[arg(
         long = "no-limit-ok",
-        help = "Run the job even where a limit given can't be applied (saying so; config: run.no_limit_ok)"
+        help = "Run the job even where a limit given can't be applied (saying so)"
     )]
     pub no_limit_ok: bool,
     #[arg(
         long = "no-protect",
-        help = "Don't ask systemd to kill g3d-termd's units last (config: run.protect_termd)"
+        help = "Don't ask systemd to kill g3d-termd's units last"
     )]
     pub no_protect: bool,
     #[arg(
@@ -606,33 +606,45 @@ fn run_job(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     }
     let run_cfg = &ctx.cfg().run;
     let size = |s: &str| (!s.is_empty()).then(|| s.to_string());
-    opts.memory_high = size(if ctx.changed("memory-high") || !args.memory_high.is_empty() {
-        &args.memory_high
-    } else {
-        &run_cfg.memory_high
-    });
-    opts.memory_max = size(if ctx.changed("memory-max") || !args.memory_max.is_empty() {
-        &args.memory_max
-    } else {
-        &run_cfg.memory_max
-    });
-    opts.memory_swap_max = size(
-        if ctx.changed("memory-swap-max") || !args.memory_swap_max.is_empty() {
-            &args.memory_swap_max
+    let mut config_limit_keys: Vec<&'static str> = Vec::new();
+    let pick_limit = |flag_name: &str,
+                      flag_val: &str,
+                      cfg_key: &'static str,
+                      cfg_val: &str,
+                      from_cfg: &mut Vec<&'static str>| {
+        if ctx.changed(flag_name) || !flag_val.is_empty() {
+            size(flag_val)
         } else {
-            &run_cfg.memory_swap_max
-        },
+            let v = size(cfg_val);
+            if v.is_some() {
+                from_cfg.push(cfg_key);
+            }
+            v
+        }
+    };
+    opts.memory_high = pick_limit(
+        "memory-high",
+        &args.memory_high,
+        "run.memory_high",
+        &run_cfg.memory_high,
+        &mut config_limit_keys,
     );
-    opts.no_limit_ok = if ctx.changed("no-limit-ok") || args.no_limit_ok {
-        args.no_limit_ok
-    } else {
-        run_cfg.no_limit_ok
-    };
-    opts.protect_termd = if ctx.changed("no-protect") || args.no_protect {
-        !args.no_protect
-    } else {
-        run_cfg.protect_termd
-    };
+    opts.memory_max = pick_limit(
+        "memory-max",
+        &args.memory_max,
+        "run.memory_max",
+        &run_cfg.memory_max,
+        &mut config_limit_keys,
+    );
+    opts.memory_swap_max = pick_limit(
+        "memory-swap-max",
+        &args.memory_swap_max,
+        "run.memory_swap_max",
+        &run_cfg.memory_swap_max,
+        &mut config_limit_keys,
+    );
+    opts.no_limit_ok = args.no_limit_ok;
+    opts.protect_termd = !args.no_protect;
     opts.quiet = ctx.quiet();
     let slot_name = args.slot.trim();
     if !slot_name.is_empty() {
@@ -694,6 +706,16 @@ fn run_job(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         let _ = job_pub.flush(agent_bus::DEFAULT_FLUSH_TIMEOUT);
     }));
 
+    let annotate_limit_err = |e: anyhow::Error| -> anyhow::Error {
+        if config_limit_keys.is_empty() {
+            e
+        } else {
+            anyhow::anyhow!(
+                "{e:#} (limits from config.json: {}; override with --memory-* \"\" or --no-limit-ok)",
+                config_limit_keys.join(", ")
+            )
+        }
+    };
     let finished = if !task_id.is_empty() {
         let ts = resolve_task_source_dir(ctx, task_id, &args.dir, &args.store, &cwd)?;
         opts.source_dir = ts.source_dir;
@@ -707,16 +729,27 @@ fn run_job(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
                 local_changes: s.has_local_changes,
             })
         };
-        let finished = job::start_with_source_sampler(ctx.store()?, &opts, Some(&sampler))?;
+        let finished = job::start_with_source_sampler(ctx.store()?, &opts, Some(&sampler))
+            .map_err(&annotate_limit_err)?;
         report_task_check(ctx, task_id, &args.store, &finished.job);
         finished
     } else {
-        job::start(ctx.store()?, &opts)?
+        job::start(ctx.store()?, &opts).map_err(&annotate_limit_err)?
     };
     let j = &finished.job;
     let why = if j.not_run {
         // The note says why; it starts "not run: ".
-        format!("job {} ({}) {}", j.id, j.script, j.note)
+        if config_limit_keys.is_empty() {
+            format!("job {} ({}) {}", j.id, j.script, j.note)
+        } else {
+            format!(
+                "job {} ({}) {} (from config.json: {}; override with --memory-* \"\" or --no-limit-ok)",
+                j.id,
+                j.script,
+                j.note,
+                config_limit_keys.join(", ")
+            )
+        }
     } else if let Some(sig) = finished.stopped_by {
         format!(
             "job {} ({}) stopped: agent run got {}; it exited {}",

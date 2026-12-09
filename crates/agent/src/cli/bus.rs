@@ -1232,14 +1232,34 @@ pub fn serve_bus(
         None
     };
     // Event-driven config file watcher: reloads `<data dir>/config.json` live
-    // into the running bus without timers or polling.
-    let (config_watcher, config_watcher_status) = {
+    // into the running bus without timers or polling. Disabled when the bus was
+    // started with `--backend-config`, so data-dir edits cannot overwrite the
+    // explicit file's settings.
+    let (config_watcher, config_watcher_status) = if !ctx.globals.backend_config.is_empty() {
+        (
+            None,
+            super::store_watch::ConfigWatcherStatus::disabled("--backend-config"),
+        )
+    } else {
         let status = super::store_watch::ConfigWatcherStatus::new_running();
         let data_dir_cfg = data_dir.to_string_lossy().into_owned();
         let svc_cfg = Arc::clone(ctx.service()?);
         let invalidate_cfg = Arc::clone(&invalidate_manage);
         let status_cb = status.clone();
         let log_cb = super::bus_gone::stderr_log();
+        let initial_file_cfg = agent_base::config::load_from_data_dir_with_meta(&data_dir_cfg)
+            .map(|l| l.config)
+            .unwrap_or_else(|_| svc_cfg.config().clone());
+        let reload_state = Arc::new(Mutex::new(super::store_watch::BusConfigReloadState::new(
+            initial_file_cfg,
+            ctx.changed("quiet").then_some(ctx.globals.quiet),
+        )));
+        let reload_state_cb = Arc::clone(&reload_state);
+        let svc_post = Arc::clone(&svc_cfg);
+        let data_dir_post = data_dir_cfg.clone();
+        let inv_post = Arc::clone(&invalidate_cfg);
+        let status_post = status.clone();
+        let log_post = super::bus_gone::stderr_log();
         match super::store_watch::ConfigFileWatcher::start(
             &data_dir,
             status.clone(),
@@ -1247,13 +1267,26 @@ pub fn serve_bus(
                 super::store_watch::reload_bus_config(
                     &data_dir_cfg,
                     &svc_cfg,
+                    &reload_state_cb,
                     invalidate_cfg.as_ref(),
                     &status_cb,
                     log_cb.as_ref(),
                 );
             }),
         ) {
-            Ok(w) => (Some(w), status),
+            Ok(w) => {
+                // Reload once right after arming the OS watch to catch any edit
+                // that landed between `Ctx::setup` and watcher startup.
+                super::store_watch::reload_bus_config(
+                    &data_dir_post,
+                    &svc_post,
+                    &reload_state,
+                    inv_post.as_ref(),
+                    &status_post,
+                    log_post.as_ref(),
+                );
+                (Some(w), status)
+            }
             Err(e) => {
                 let reason = format!("{e:#}");
                 eprintln!(

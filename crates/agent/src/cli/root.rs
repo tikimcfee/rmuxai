@@ -855,9 +855,10 @@ impl Ctx {
         let (mut cfg, meta) = if !self.globals.backend_config.is_empty() {
             // `--backend-config` may be a custom backend definition file whose
             // schema includes backend fields (`command`, `args`, etc.), so
-            // unknown app-config keys are never warned here.
-            let loaded = config::load_from_file_with_meta(&self.globals.backend_config)
-                .context("loading config")?;
+            // unknown app-config keys are cleared and never warned here.
+            let mut loaded = config::load_from_file_with_meta(&self.globals.backend_config)
+                .with_context(|| format!("loading config {}", self.globals.backend_config))?;
+            loaded.meta.unknown_keys.clear();
             (loaded.config, loaded.meta)
         } else if let Some(c) = &self.base_cfg {
             let mut cfg = c.clone();

@@ -241,6 +241,7 @@ pub const READS: &[&str] = &[
     "practice status",
     "practice proposals",
     "bus ops",
+    "config",
     "decide list",
     "decide show",
     "bus status",

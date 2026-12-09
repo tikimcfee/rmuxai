@@ -104,33 +104,16 @@ pub const VALID_SPAWN_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "ma
 pub const MAX_RUN_SLOT_COUNT: usize = 64;
 
 /// `agent run` configuration (`Config.run`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunConfig {
     /// Host-wide shared run slots (`name -> max concurrent runs`, each in `1..=64`).
     pub slots: std::collections::BTreeMap<String, usize>,
-    /// Default `MemoryHigh` for job scopes (systemd size syntax; `""` = 75% of RAM).
+    /// Default `MemoryHigh` for job scopes (systemd size syntax, excluding `"infinity"`; `""` = 75% of RAM).
     pub memory_high: String,
-    /// Default `MemoryMax` for job scopes (systemd size syntax; `""` = 85% of RAM).
+    /// Default `MemoryMax` for job scopes (systemd size syntax, excluding `"infinity"`; `""` = 85% of RAM).
     pub memory_max: String,
-    /// Default `MemorySwapMax` for job scopes (systemd size syntax; `""` = `"0"`).
+    /// Default `MemorySwapMax` for job scopes (systemd size syntax, excluding `"infinity"`; `""` = `"0"`).
     pub memory_swap_max: String,
-    /// Ask systemd to kill `g3d-termd` units last (`ManagedOOMPreference=avoid`). Default `true`.
-    pub protect_termd: bool,
-    /// Run jobs even when an explicit memory limit cannot be applied. Default `false`.
-    pub no_limit_ok: bool,
-}
-
-impl Default for RunConfig {
-    fn default() -> Self {
-        Self {
-            slots: std::collections::BTreeMap::new(),
-            memory_high: String::new(),
-            memory_max: String::new(),
-            memory_swap_max: String::new(),
-            protect_termd: true,
-            no_limit_ok: false,
-        }
-    }
 }
 
 impl RunConfig {
@@ -219,11 +202,9 @@ impl ManageConfig {
 
     /// Parses `usage_budget` into milliseconds (`0` when empty/zero).
     pub fn usage_budget_ms(&self) -> anyhow::Result<i64> {
-        if self.usage_budget.trim().is_empty() {
+        let Some(d) = parse_config_duration("manage.usage_budget", &self.usage_budget)? else {
             return Ok(0);
-        }
-        validate_config_duration("manage.usage_budget", &self.usage_budget)?;
-        let d = crate::gostd::time::parse_duration(self.usage_budget.trim())?;
+        };
         if d.is_zero() {
             Ok(0)
         } else {
@@ -355,10 +336,14 @@ fn parse_decimal(s: &str) -> Option<f64> {
     if ok { s.parse().ok() } else { None }
 }
 
-/// Validates a `run.memory_*` size string (empty is valid and means unset/default).
+/// Validates a `run.memory_*` size string (empty is valid and means unset/default;
+/// `"infinity"` is refused in `config.json` and allowed only via CLI flags).
 pub fn validate_config_memory_size(key: &str, s: &str) -> anyhow::Result<()> {
     if s.is_empty() {
         return Ok(());
+    }
+    if s == "infinity" {
+        anyhow::bail!("{key}: \"infinity\" is only allowed via the CLI flag, not {CONFIG_FILE}");
     }
     parse_memory_size(s, 100u64 << 30).map_err(|e| anyhow::anyhow!("{key}: {e}"))?;
     Ok(())
@@ -384,11 +369,12 @@ pub fn validate_config_host(key: &str, host: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Validates a non-negative Go duration string stored in `config.json` (empty = unset).
-pub fn validate_config_duration(key: &str, s: &str) -> anyhow::Result<()> {
+/// Parses a non-negative Go duration string (empty = `None`), naming `key` on error.
+/// Shared by `manage.usage_budget` in `config.json` and `agent manage view --usage-budget`.
+pub fn parse_config_duration(key: &str, s: &str) -> anyhow::Result<Option<Duration>> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     if trimmed.starts_with('-') {
         anyhow::bail!(
@@ -396,7 +382,14 @@ pub fn validate_config_duration(key: &str, s: &str) -> anyhow::Result<()> {
             crate::gostd::strconv::quote(s)
         );
     }
-    crate::gostd::time::parse_duration(trimmed).map_err(|e| anyhow::anyhow!("{key}: {e}"))?;
+    let d =
+        crate::gostd::time::parse_duration(trimmed).map_err(|e| anyhow::anyhow!("{key}: {e}"))?;
+    Ok(Some(d))
+}
+
+/// Validates a non-negative Go duration string stored in `config.json` (empty = unset).
+pub fn validate_config_duration(key: &str, s: &str) -> anyhow::Result<()> {
+    let _ = parse_config_duration(key, s)?;
     Ok(())
 }
 
@@ -445,12 +438,27 @@ pub fn validate_config_model(key: &str, model: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Validates `focus.for_bot` (empty = unset; mirrors `agent_bus::validate_bot`).
+/// Validates `focus.for_bot` (empty = unset; mirrors `agent_wire::validate_bot`:
+/// 1..=64 ASCII bytes of `[A-Za-z0-9_-]`, starting with a letter or digit).
 pub fn validate_config_bot(bot: &str) -> anyhow::Result<()> {
     if bot.is_empty() {
         return Ok(());
     }
-    validate_termd_name("focus.for_bot", bot)
+    let ok = bot.len() <= 64
+        && bot
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && bot
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !ok {
+        anyhow::bail!(
+            "focus.for_bot: invalid bot name {}: use 1 to 64 letters, digits, '-' and '_', starting with a letter or digit",
+            crate::gostd::strconv::quote(bot)
+        );
+    }
+    Ok(())
 }
 
 /// Validates a `run.slots` slot name: 1..=64 ASCII bytes of `[A-Za-z0-9._-]`,
@@ -832,6 +840,32 @@ pub fn agent_binary_path() -> String {
         return String::new();
     };
     filepath::eval_symlinks(&exe).unwrap_or(exe)
+}
+
+/// Built-in default [`Config`] without applying environment variable overrides
+/// (`AGENT_HOST`, `RMUXAI_TERMD_NS`, `RMUXAI_DISPLAY_NS`, `G3D_TERMD_BIN`,
+/// `G3D_BIN`). Used by `agent config` so the `DEFAULT` column reflects static
+/// defaults rather than ambient environment variables.
+pub fn static_default_config() -> Config {
+    let base_dir = get_storage_dir();
+    let bus_dir = filepath::join(&[base_dir.as_str(), "bus"]);
+    let host = read_trimmed(&filepath::join(&[bus_dir.as_str(), "host"]))
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(system_host);
+    Config {
+        backend: String::new(),
+        database_path: filepath::join(&[base_dir.as_str(), "rmuxai.db"]),
+        log_dir: filepath::join(&[base_dir.as_str(), "logs"]),
+        state_dir: filepath::join(&[base_dir.as_str(), "state"]),
+        session_prefix: "agent-".to_string(),
+        default_scrollback: 500,
+        startup_delay: DEFAULT_STARTUP_DELAY,
+        submit_wait: DEFAULT_SUBMIT_WAIT,
+        agent_binary: agent_binary_path(),
+        host,
+        termd_namespace: DEFAULT_TERMD_NAMESPACE.to_string(),
+        ..Default::default()
+    }
 }
 
 /// A Config with sensible defaults. Backend is intentionally empty: it must
@@ -1338,30 +1372,6 @@ impl Config {
                         json_kind(v)
                     ),
                 }
-            } else if equal_fold(k, "protect_termd") {
-                match v {
-                    Value::Null => {}
-                    Value::Bool(b) => {
-                        self.run.protect_termd = *b;
-                        if let Some(m) = meta.as_deref_mut() {
-                            m.set_keys.insert("run.protect_termd".to_string());
-                        }
-                    }
-                    _ => {
-                        anyhow::bail!("run.protect_termd: expected boolean (got {})", json_kind(v))
-                    }
-                }
-            } else if equal_fold(k, "no_limit_ok") {
-                match v {
-                    Value::Null => {}
-                    Value::Bool(b) => {
-                        self.run.no_limit_ok = *b;
-                        if let Some(m) = meta.as_deref_mut() {
-                            m.set_keys.insert("run.no_limit_ok".to_string());
-                        }
-                    }
-                    _ => anyhow::bail!("run.no_limit_ok: expected boolean (got {})", json_kind(v)),
-                }
             } else if let Some(m) = meta.as_deref_mut() {
                 m.unknown_keys.push(format!("run.{k}"));
             }
@@ -1518,24 +1528,33 @@ impl Config {
                 };
                 for (backend, model_val) in models {
                     validate_config_backend_key(backend)?;
+                    let norm_backend = backend.to_ascii_lowercase();
                     match model_val {
                         Value::Null => {
-                            self.spawn.models.remove(backend);
+                            self.spawn
+                                .models
+                                .retain(|k, _| !equal_fold(k, &norm_backend));
                         }
                         Value::String(s) => {
                             let trimmed = s.trim();
                             if !trimmed.is_empty() {
-                                validate_config_model(&format!("spawn.models.{backend}"), trimmed)?;
+                                validate_config_model(
+                                    &format!("spawn.models.{norm_backend}"),
+                                    trimmed,
+                                )?;
                             }
                             self.spawn
                                 .models
-                                .insert(backend.clone(), trimmed.to_string());
+                                .retain(|k, _| !equal_fold(k, &norm_backend));
+                            self.spawn
+                                .models
+                                .insert(norm_backend.clone(), trimmed.to_string());
                             if let Some(m) = meta.as_deref_mut() {
-                                m.set_keys.insert(format!("spawn.models.{backend}"));
+                                m.set_keys.insert(format!("spawn.models.{norm_backend}"));
                             }
                         }
                         _ => anyhow::bail!(
-                            "spawn.models.{backend}: expected string (got {})",
+                            "spawn.models.{norm_backend}: expected string (got {})",
                             json_kind(model_val)
                         ),
                     }
@@ -1608,44 +1627,64 @@ impl Config {
         }
     }
 
+    /// Returns the names of restart-required keys that differ between `self`
+    /// and `other`.
+    pub fn restart_required_diff(&self, other: &Config) -> Vec<&'static str> {
+        let mut diff = Vec::new();
+        if other.host != self.host {
+            diff.push("host");
+        }
+        if other.database_path != self.database_path {
+            diff.push("database_path");
+        }
+        if other.log_dir != self.log_dir {
+            diff.push("log_dir");
+        }
+        if other.state_dir != self.state_dir {
+            diff.push("state_dir");
+        }
+        if other.termd_namespace != self.termd_namespace {
+            diff.push("termd_namespace");
+        }
+        if other.termd_binary != self.termd_binary {
+            diff.push("termd_binary");
+        }
+        if other.g3d_binary != self.g3d_binary {
+            diff.push("g3d_binary");
+        }
+        if other.agent_binary != self.agent_binary {
+            diff.push("agent_binary");
+        }
+        if other.backend != self.backend {
+            diff.push("backend");
+        }
+        if other.session_prefix != self.session_prefix {
+            diff.push("session_prefix");
+        }
+        if other.tasks != self.tasks {
+            diff.push("tasks");
+        }
+        diff
+    }
+
     /// Merges a freshly reloaded [`Config`] into a running bus's active config:
     /// applies every live-reloadable setting from `next`, preserves all
-    /// restart-required identity/path fields from `self`, and returns the merged
-    /// config plus the names of any restart-required keys whose values differed.
+    /// restart-required identity/path/policy fields from `self`, and returns
+    /// the merged config plus the names of any restart-required keys whose
+    /// values differed from `self`.
     pub fn merge_live_reload(&self, mut next: Config) -> (Config, Vec<&'static str>) {
-        let mut restart_required = Vec::new();
-        if next.host != self.host {
-            restart_required.push("host");
-            next.host = self.host.clone();
-        }
-        if next.database_path != self.database_path {
-            restart_required.push("database_path");
-            next.database_path = self.database_path.clone();
-        }
-        if next.log_dir != self.log_dir {
-            restart_required.push("log_dir");
-            next.log_dir = self.log_dir.clone();
-        }
-        if next.state_dir != self.state_dir {
-            restart_required.push("state_dir");
-            next.state_dir = self.state_dir.clone();
-        }
-        if next.termd_namespace != self.termd_namespace {
-            restart_required.push("termd_namespace");
-            next.termd_namespace = self.termd_namespace.clone();
-        }
-        if next.termd_binary != self.termd_binary {
-            restart_required.push("termd_binary");
-            next.termd_binary = self.termd_binary.clone();
-        }
-        if next.g3d_binary != self.g3d_binary {
-            restart_required.push("g3d_binary");
-            next.g3d_binary = self.g3d_binary.clone();
-        }
-        if next.agent_binary != self.agent_binary {
-            restart_required.push("agent_binary");
-            next.agent_binary = self.agent_binary.clone();
-        }
+        let restart_required = self.restart_required_diff(&next);
+        next.host = self.host.clone();
+        next.database_path = self.database_path.clone();
+        next.log_dir = self.log_dir.clone();
+        next.state_dir = self.state_dir.clone();
+        next.termd_namespace = self.termd_namespace.clone();
+        next.termd_binary = self.termd_binary.clone();
+        next.g3d_binary = self.g3d_binary.clone();
+        next.agent_binary = self.agent_binary.clone();
+        next.backend = self.backend.clone();
+        next.session_prefix = self.session_prefix.clone();
+        next.tasks = self.tasks.clone();
         (next, restart_required)
     }
 
@@ -1927,10 +1966,9 @@ mod stage_text_tests {
 
     #[test]
     fn settings_schema_validation_unknown_keys_and_live_reload() {
-        let defaults = super::default_config();
+        let defaults = super::static_default_config();
         assert!(!defaults.quiet);
-        assert!(defaults.run.protect_termd);
-        assert!(!defaults.run.no_limit_ok);
+        assert_eq!(defaults.default_scrollback, 500);
         assert_eq!(defaults.run.memory_high, "");
         assert_eq!(defaults.run.memory_max, "");
         assert_eq!(defaults.run.memory_swap_max, "");
@@ -1943,7 +1981,7 @@ mod stage_text_tests {
         assert!(defaults.spawn.models.is_empty());
         assert_eq!(defaults.focus.for_bot, "");
 
-        let mut cfg = super::default_config();
+        let mut cfg = super::static_default_config();
         let mut meta = super::ConfigMeta::default();
         cfg.unmarshal_json_with_meta(
             br#"{
@@ -1969,7 +2007,7 @@ mod stage_text_tests {
                 },
                 "spawn": {
                     "effort": "high",
-                    "models": {"claude": "opus", "agy": "gemini-3.8-flash-medium"},
+                    "models": {"Claude": "opus", "agy": "gemini-3.8-flash-medium"},
                     "unknown_spawn": 1
                 },
                 "focus": {
@@ -1989,8 +2027,6 @@ mod stage_text_tests {
         assert_eq!(cfg.run.memory_high, "20G");
         assert_eq!(cfg.run.memory_max, "24G");
         assert_eq!(cfg.run.memory_swap_max, "0");
-        assert!(!cfg.run.protect_termd);
-        assert!(cfg.run.no_limit_ok);
         assert_eq!(cfg.run.slot_count("heavy"), Some(2));
         assert_eq!(cfg.manage.stale_days, 7);
         assert_eq!(cfg.manage.history, 50);
@@ -2009,8 +2045,6 @@ mod stage_text_tests {
             "run.memory_high",
             "run.memory_max",
             "run.memory_swap_max",
-            "run.protect_termd",
-            "run.no_limit_ok",
             "run.slots.heavy",
             "manage.stale_days",
             "manage.history",
@@ -2028,8 +2062,11 @@ mod stage_text_tests {
                 meta.set_keys
             );
         }
+        // `run.protect_termd` and `run.no_limit_ok` are flag-only (unknown keys in config).
         for unknown in [
             "unknown_top",
+            "run.protect_termd",
+            "run.no_limit_ok",
             "run.unknown_run",
             "manage.unknown_manage",
             "spawn.unknown_spawn",
@@ -2044,22 +2081,26 @@ mod stage_text_tests {
             );
         }
 
-        // Null unsets nested model entry and leaves other fields intact.
+        // Null unsets nested model entry case-insensitively ("Claude" removed by "claude": null).
         cfg.unmarshal_json(br#"{"spawn":{"models":{"claude":null}}}"#)
             .unwrap();
         assert_eq!(cfg.spawn.model_for("claude"), None);
         assert_eq!(cfg.spawn.model_for("agy"), Some("gemini-3.8-flash-medium"));
 
-        // Bad values fail fast naming the dotted key.
+        // Bad values fail fast naming the dotted key (including "infinity" in config and dotted/leading-dash bot names).
         for (raw, needle) in [
             (r#"{"quiet":"yes"}"#, "quiet"),
             (r#"{"run":{"memory_high":"bogus"}}"#, "run.memory_high"),
+            (r#"{"run":{"memory_high":"infinity"}}"#, "run.memory_high"),
+            (r#"{"run":{"memory_max":"infinity"}}"#, "run.memory_max"),
+            (
+                r#"{"run":{"memory_swap_max":"infinity"}}"#,
+                "run.memory_swap_max",
+            ),
             (
                 r#"{"run":{"memory_high":"24G","memory_max":"16G"}}"#,
                 "run.memory_high",
             ),
-            (r#"{"run":{"protect_termd":1}}"#, "run.protect_termd"),
-            (r#"{"run":{"no_limit_ok":"true"}}"#, "run.no_limit_ok"),
             (r#"{"manage":{"stale_days":-1}}"#, "manage.stale_days"),
             (r#"{"manage":{"history":-2}}"#, "manage.history"),
             (r#"{"manage":{"backup_keep":-3}}"#, "manage.backup_keep"),
@@ -2078,8 +2119,10 @@ mod stage_text_tests {
                 "spawn.models.claude",
             ),
             (r#"{"focus":{"for_bot":"bad bot!"}}"#, "focus.for_bot"),
+            (r#"{"focus":{"for_bot":"my.bot"}}"#, "focus.for_bot"),
+            (r#"{"focus":{"for_bot":"-bot"}}"#, "focus.for_bot"),
         ] {
-            let mut c = super::default_config();
+            let mut c = super::static_default_config();
             let err = c
                 .unmarshal_json(raw.as_bytes())
                 .expect_err(&format!("expected error for {raw}"));
@@ -2090,22 +2133,40 @@ mod stage_text_tests {
             );
         }
 
-        // Live reload merge keeps startup-fixed keys and applies live keys.
-        let mut startup = super::default_config();
+        // Live reload merge keeps startup-fixed keys (`host`, `termd_namespace`, `backend`, `session_prefix`, `tasks`) and applies live keys.
+        let mut startup = super::static_default_config();
         startup.host = "hub-start".into();
         startup.termd_namespace = "agents".into();
+        startup.backend = "claude".into();
+        startup.session_prefix = "agent-".into();
         let mut next = startup.clone();
         next.host = "hub-new".into();
         next.termd_namespace = "other-ns".into();
+        next.backend = "agy".into();
+        next.session_prefix = "custom-".into();
+        next.tasks.floors.design = "person".into();
         next.spawn.effort = "xhigh".into();
         next.manage.stale_days = 30;
         let (merged, restart_req) = startup.merge_live_reload(next.clone());
         assert_eq!(merged.host, "hub-start");
         assert_eq!(merged.termd_namespace, "agents");
+        assert_eq!(merged.backend, "claude");
+        assert_eq!(merged.session_prefix, "agent-");
+        assert_eq!(merged.tasks.floors.design, "relay");
         assert_eq!(merged.spawn.effort, "xhigh");
         assert_eq!(merged.manage.stale_days, 30);
-        assert!(restart_req.contains(&"host"));
-        assert!(restart_req.contains(&"termd_namespace"));
+        for key in [
+            "host",
+            "termd_namespace",
+            "backend",
+            "session_prefix",
+            "tasks",
+        ] {
+            assert!(
+                restart_req.contains(&key),
+                "expected {key} in restart_req, got {restart_req:?}"
+            );
+        }
         assert!(startup.manage_cache_affected(&merged));
 
         let mut spawn_only = merged.clone();

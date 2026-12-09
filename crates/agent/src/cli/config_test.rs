@@ -18,20 +18,46 @@ fn config_command_defaults_json_and_human() {
     res.unwrap();
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["exists"], false);
-    assert!(v.get("warnings").is_none());
+    assert_eq!(
+        v["warnings"],
+        serde_json::json!([]),
+        "warnings array must always be serialized in --json"
+    );
     let settings = v["settings"].as_array().unwrap();
     let find = |k: &str| settings.iter().find(|s| s["key"] == k).unwrap();
     assert_eq!(find("quiet")["value"], false);
     assert_eq!(find("quiet")["source"], "default");
-    assert_eq!(find("run.protect_termd")["value"], true);
+    assert_eq!(find("default_scrollback")["default"], 500);
     assert_eq!(find("manage.stale_days")["value"], 14);
     assert_eq!(find("manage.history")["value"], 200);
     assert_eq!(find("manage.backup_keep")["value"], 0);
+    assert!(
+        settings
+            .iter()
+            .all(|s| s["key"] != "run.protect_termd" && s["key"] != "run.no_limit_ok"),
+        "protect_termd and no_limit_ok must stay flag-only"
+    );
 
     let (human, res) = env.run(&["config"]);
     res.unwrap();
     assert!(human.contains("not found; using defaults"), "{human}");
-    assert!(human.contains("manage.stale_days"), "{human}");
+    assert!(
+        human.contains("DEFAULT"),
+        "human table must include DEFAULT column:\n{human}"
+    );
+    assert!(
+        human.contains("claude_projects_dir") && human.contains("(auto)"),
+        "{human}"
+    );
+
+    // `Some("")` for discovery dir renders as `(disabled)` distinct from `None` `(auto)`.
+    write_config(&env, r#"{"claude_projects_dir":""}"#);
+    let (human2, res) = env.run(&["config"]);
+    res.unwrap();
+    assert!(
+        human2.contains("(disabled)") && human2.contains("(auto)"),
+        "expected (disabled) value and (auto) default for claude_projects_dir:\n{human2}"
+    );
 }
 
 #[test]
@@ -43,20 +69,24 @@ fn config_command_precedence_and_unknown_key_warning_even_when_quiet() {
             "quiet": true,
             "backend": "claude",
             "unknown_top_key": 42,
-            "run": {"memory_max": "24G", "protect_termd": false, "bogus_run": 1},
+            "run": {"memory_high": "20G", "memory_max": "24G", "memory_swap_max": "0", "protect_termd": false, "bogus_run": 1},
             "manage": {"stale_days": 7, "history": 50, "hosts": ["hub"], "usage_budget": "1s", "backup_keep": 3},
             "spawn": {"effort": "high", "models": {"claude": "opus"}},
             "focus": {"for_bot": "phone"}
         }"#,
     );
 
-    // Unknown keys warn on stderr EVEN when `quiet: true` in config.json.
+    // Unknown keys warn on stderr EVEN when `quiet: true` in config.json (including flag-only run.protect_termd).
     let (out, res) = env.run(&["config", "--json"]);
     res.unwrap();
     let err = env.take_err();
     assert!(
         err.contains("unknown config key \"unknown_top_key\""),
         "expected warning even with quiet:true, got: {err}"
+    );
+    assert!(
+        err.contains("unknown config key \"run.protect_termd\""),
+        "expected warning for flag-only run.protect_termd, got: {err}"
     );
     assert!(
         err.contains("unknown config key \"run.bogus_run\""),
@@ -77,8 +107,9 @@ fn config_command_precedence_and_unknown_key_warning_even_when_quiet() {
     assert_eq!(find("quiet")["source"], "config");
     assert_eq!(find("backend")["value"], "claude");
     assert_eq!(find("backend")["source"], "config");
+    assert_eq!(find("run.memory_high")["value"], "20G");
     assert_eq!(find("run.memory_max")["value"], "24G");
-    assert_eq!(find("run.protect_termd")["value"], false);
+    assert_eq!(find("run.memory_swap_max")["value"], "0");
     assert_eq!(find("manage.stale_days")["value"], 7);
     assert_eq!(find("manage.backup_keep")["value"], 3);
     assert_eq!(find("spawn.effort")["value"], "high");
@@ -95,10 +126,20 @@ fn config_command_precedence_and_unknown_key_warning_even_when_quiet() {
     assert_eq!(find2("quiet")["source"], "flag");
     assert_eq!(find2("backend")["value"], "agy");
     assert_eq!(find2("backend")["source"], "flag");
+
+    // Empty `--backend ""` or `--termd-ns ""` does NOT falsely report `source: "flag"`.
+    let (out3, res3) = env.run(&["config", "--json", "--backend", "", "--termd-ns", ""]);
+    res3.unwrap();
+    let v3: serde_json::Value = serde_json::from_str(&out3).unwrap();
+    let settings3 = v3["settings"].as_array().unwrap();
+    let find3 = |k: &str| settings3.iter().find(|s| s["key"] == k).unwrap();
+    assert_eq!(find3("backend")["value"], "claude");
+    assert_eq!(find3("backend")["source"], "config");
+    assert_eq!(find3("termd_namespace")["source"], "default");
 }
 
 #[test]
-fn backend_config_file_does_not_emit_unknown_key_warnings() {
+fn backend_config_file_has_no_unknown_warnings_and_names_file_on_error() {
     let mut env = TestEnv::new();
     let be_path = env.dir.path().join("custom-backend.json");
     std::fs::write(
@@ -107,12 +148,29 @@ fn backend_config_file_does_not_emit_unknown_key_warnings() {
     )
     .unwrap();
     let be_str = be_path.to_string_lossy().into_owned();
-    let (_out, res) = env.run(&["config", "--backend-config", &be_str, "--json"]);
+    let (out, res) = env.run(&["config", "--backend-config", &be_str, "--json"]);
     res.unwrap();
     let err = env.take_err();
     assert!(
         !err.contains("unknown config key"),
-        "--backend-config must not warn on backend fields: {err}"
+        "--backend-config must not warn on stderr: {err}"
+    );
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        v["warnings"],
+        serde_json::json!([]),
+        "--backend-config must not leak unknown-key warnings into JSON: {v}"
+    );
+
+    // Invalid value in `--backend-config` names BOTH the file path and dotted key.
+    let bad_path = env.dir.path().join("bad-app.json");
+    std::fs::write(&bad_path, r#"{"manage":{"stale_days":-5}}"#).unwrap();
+    let bad_str = bad_path.to_string_lossy().into_owned();
+    let (_out, res) = env.run(&["config", "--backend-config", &bad_str]);
+    let err = format!("{:#}", res.expect_err("negative stale_days must fail"));
+    assert!(
+        err.contains("bad-app.json") && err.contains("manage.stale_days"),
+        "expected file path and key in error, got: {err}"
     );
 }
 
@@ -205,6 +263,9 @@ fn focus_for_bot_from_config_override_clear_and_non_set_ops() {
 fn manage_view_and_backup_config_precedence_and_overrides() {
     let mut env = TestEnv::new();
     env.no_bus();
+    env.ctx
+        .set_termd(Arc::new(super::friction_links::friction_links_test::NoTerm));
+
     // Seed 3 command-log rows so `--history` / `manage.history` visibly truncates.
     for cmd in ["list", "status", "version"] {
         let mut rec = agent_store::CommandRecord {
@@ -215,54 +276,101 @@ fn manage_view_and_backup_config_precedence_and_overrides() {
         env.store().log_command(&mut rec).unwrap();
     }
 
+    // Seed an old Claude transcript so `manage.stale_days` visibly flags it stale.
+    let proj_dir = env.dir.path().join("claude-projects").join("-tmp-work");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let tx_path = proj_dir.join("11111111-1111-1111-1111-111111111111.jsonl");
+    std::fs::write(
+        &tx_path,
+        "{\"type\":\"user\",\"cwd\":\"/tmp/work\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
+    )
+    .unwrap();
+    // Set mtime to 10 days ago.
+    let ten_days_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(10 * 86400);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&tx_path)
+        .unwrap()
+        .set_modified(ten_days_ago)
+        .unwrap();
+    let claude_dir_str = env
+        .dir
+        .path()
+        .join("claude-projects")
+        .to_string_lossy()
+        .into_owned();
+
     write_config(
         &env,
-        r#"{
-            "manage": {
-                "history": 1,
-                "hosts": ["local"],
-                "stale_days": 5,
-                "usage_budget": "500ms",
-                "backup_keep": 1
-            }
-        }"#,
+        &format!(
+            r#"{{
+                "claude_projects_dir": {claude_dir_str:?},
+                "agy_brain_dir": "",
+                "kimi_sessions_dir": "",
+                "manage": {{
+                    "history": 1,
+                    "hosts": ["local"],
+                    "stale_days": 5,
+                    "usage_budget": "500us",
+                    "backup_keep": 1
+                }}
+            }}"#
+        ),
     );
 
-    // `manage.history: 1` limits history to 1 row; `manage.hosts: ["local"]` avoids bus dial.
-    let (out, res) = env.run(&["manage", "view", "--only", "history", "--json"]);
+    // `manage.history: 1` limits history; `manage.stale_days: 5` flags the 10-day-old session stale;
+    // `manage.usage_budget: "500us"` parses cleanly with the unified Go duration parser.
+    let (out, res) = env.run(&["manage", "view", "--only", "history,sessions", "--json"]);
     res.unwrap();
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["hosts"].as_array().unwrap().len(), 1);
     assert_eq!(v["hosts"][0]["history"].as_array().unwrap().len(), 1);
+    let sessions = v["hosts"][0]["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "expected seeded session: {v}");
+    assert_eq!(
+        sessions[0]["stale"], true,
+        "manage.stale_days=5 must flag 10d session stale"
+    );
 
-    // `--history 3` overrides `manage.history: 1`, and `--local` does NOT conflict with `manage.hosts`.
+    // `--stale-days 0` overrides `manage.stale_days: 5`; `--history 3` overrides `manage.history: 1`;
+    // `--local` does NOT conflict with `manage.hosts`.
     let (out, res) = env.run(&[
         "manage",
         "view",
         "--local",
         "--history",
         "3",
+        "--stale-days",
+        "0",
+        "--usage-budget",
+        "0",
         "--only",
-        "history",
+        "history,sessions",
         "--json",
     ]);
     res.unwrap();
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["hosts"][0]["history"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        v["hosts"][0]["sessions"][0]["stale"], false,
+        "--stale-days 0 must override manage.stale_days=5"
+    );
 
-    // `--hosts ""` clears `manage.hosts` without erroring (falls back to local + trusted peers).
-    let (_out, res) = env.run(&[
-        "manage",
-        "view",
-        "--hosts",
-        "",
-        "--usage-budget",
-        "",
-        "--only",
-        "agents",
-        "--json",
-    ]);
-    res.unwrap();
+    // `--hosts ""` clears `manage.hosts`, and `+2s` / `""` both parse cleanly for `--usage-budget`.
+    for budget in ["+2s", ""] {
+        let (_out, res) = env.run(&[
+            "manage",
+            "view",
+            "--hosts",
+            "",
+            "--usage-budget",
+            budget,
+            "--only",
+            "agents",
+            "--json",
+        ]);
+        res.unwrap_or_else(|e| panic!("--usage-budget {budget:?} failed: {e:#}"));
+    }
 
     // `manage.backup_keep: 1` deletes older backups automatically; `--keep 0` overrides to keep all.
     let (_out, res) = env.run(&["manage", "backup"]);
@@ -293,7 +401,7 @@ fn manage_view_and_backup_config_precedence_and_overrides() {
 }
 
 #[test]
-fn run_config_limits_no_limit_ok_and_flag_overrides() {
+fn run_config_limits_and_flag_overrides() {
     let mut env = TestEnv::new();
     env.no_bus();
     env.ctx.run_systemd = Some(String::new()); // force no-scope path without touching host systemd
@@ -302,37 +410,76 @@ fn run_config_limits_no_limit_ok_and_flag_overrides() {
     std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
     let script_str = script.to_string_lossy().into_owned();
 
-    // With `run.memory_max` set and `run.no_limit_ok: false`, no-scope run refuses.
+    // All three `run.memory_*` keys set in config -> no-scope run refuses and names all three keys.
     write_config(
         &env,
-        r#"{"run":{"memory_max":"24G","protect_termd":false,"no_limit_ok":false}}"#,
+        r#"{"run":{"memory_high":"20G","memory_max":"24G","memory_swap_max":"0"}}"#,
     );
     let (_out, res) = env.run(&["run", &script_str]);
-    let err = res.expect_err("configured memory_max without scope or no_limit_ok must fail");
-    assert!(
-        format!("{err:#}").contains("not run") || format!("{err:#}").contains("24G"),
-        "unexpected error: {err:#}"
+    let err = format!(
+        "{:#}",
+        res.expect_err("configured limits without scope must fail")
     );
+    for key in ["run.memory_high", "run.memory_max", "run.memory_swap_max"] {
+        assert!(err.contains(key), "limit error must name {key}, got: {err}");
+    }
 
-    // `--memory-max ""` clears configured memory_max so the job runs plainly.
-    let (_out, res) = env.run(&["run", "--memory-max", "", &script_str]);
-    res.expect("--memory-max '' must clear configured limit and succeed");
+    // Clearing all three with `--memory-* ""` restores default no-scope run.
+    let (_out, res) = env.run(&[
+        "run",
+        "--memory-high",
+        "",
+        "--memory-max",
+        "",
+        "--memory-swap-max",
+        "",
+        &script_str,
+    ]);
+    res.expect("clearing all three configured memory limits must succeed");
 
-    // `run.no_limit_ok: true` allows the job to run even with `run.memory_max` set.
-    write_config(
-        &env,
-        r#"{"run":{"memory_max":"24G","protect_termd":false,"no_limit_ok":true}}"#,
-    );
+    // CLI `--no-limit-ok` overrides failure (flag-only); CLI `--memory-max infinity` is accepted.
+    let (_out, res) = env.run(&[
+        "run",
+        "--memory-max",
+        "infinity",
+        "--no-limit-ok",
+        &script_str,
+    ]);
+    res.expect("--memory-max infinity --no-limit-ok must succeed via CLI flag");
+
+    // `run.no_limit_ok: true` in config.json is ignored (flag-only), so run still fails.
+    write_config(&env, r#"{"run":{"memory_max":"24G","no_limit_ok":true}}"#);
     let (_out, res) = env.run(&["run", &script_str]);
-    res.expect("config run.no_limit_ok:true must allow running without scope");
-
-    // `--no-limit-ok=false` negates `run.no_limit_ok: true` and refuses again.
-    let (_out, res) = env.run(&["run", "--no-limit-ok=false", &script_str]);
-    res.expect_err("--no-limit-ok=false must override config run.no_limit_ok:true");
+    res.expect_err("run.no_limit_ok in config.json must be ignored (flag-only)");
 }
 
 #[test]
-fn spawn_local_and_remote_config_defaults_and_provenance() {
+fn spawn_local_remote_resume_and_conflict_config_behavior() {
+    let mut env = TestEnv::new();
+    env.ctx
+        .set_termd(Arc::new(super::friction_links::friction_links_test::NoTerm));
+
+    // Explicit `--effort high` against configured `agy` model-with-effort names `spawn.models.agy`.
+    write_config(
+        &env,
+        r#"{
+            "backend": "agy",
+            "spawn": {
+                "models": {"agy": "gemini-3.8-flash-medium"}
+            }
+        }"#,
+    );
+    let (_out, res) = env.run(&["spawn", "conflict1", "--effort", "high"]);
+    let err = format!(
+        "{:#}",
+        res.expect_err("explicit --effort + model-with-effort must fail")
+    );
+    assert!(
+        err.contains("spawn.models.agy"),
+        "conflict error must name config key spawn.models.agy, got: {err}"
+    );
+
+    // Now test live local, resume, and remote spawns with a real test termd.
     let mut env = TestEnv::with_termd();
     write_config(
         &env,
@@ -369,10 +516,33 @@ fn spawn_local_and_remote_config_defaults_and_provenance() {
         "empty flags must clear config defaults, got:\n{out}"
     );
 
-    // 4. Remote spawn: caller's config (`opus` / `high`) does NOT apply; target host's
+    // 4. `--resume <transcript>` must NOT apply config.json `spawn.models` / `spawn.effort`.
+    let resume_dir = env.dir.path().join("resume-proj");
+    std::fs::create_dir_all(&resume_dir).unwrap();
+    let resume_cwd = resume_dir.to_string_lossy().into_owned();
+    let tx_file = env
+        .dir
+        .path()
+        .join("22222222-2222-2222-2222-222222222222.jsonl");
+    std::fs::write(
+        &tx_file,
+        format!(
+            "{{\"type\":\"user\",\"cwd\":{resume_cwd:?},\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n"
+        ),
+    )
+    .unwrap();
+    let tx_str = tx_file.to_string_lossy().into_owned();
+    let (out, res) = env.run(&["spawn", "w-resumed", "--resume", &tx_str]);
+    res.unwrap_or_else(|e| panic!("resume spawn: {e:#}"));
+    assert!(
+        !out.contains("It runs on model") && !out.contains("It runs at effort"),
+        "--resume must not pick up config.json spawn.models/effort, got:\n{out}"
+    );
+
+    // 5. Remote spawn: caller's config (`opus` / `high`) does NOT apply; target host's
     //    live config (`sonnet` / `low`) applies and prints `(<host> config)`.
     if env.serve_as_h1().is_none() {
-        return; // skip remote check if agent-busd isn't built in this environment
+        return;
     }
     let mut remote_live = env.service().config().clone();
     remote_live.spawn.effort = "low".into();
@@ -398,6 +568,5 @@ fn spawn_local_and_remote_config_defaults_and_provenance() {
         "remote spawn with --model must show (--model) and (h1 config), got:\n{out}"
     );
 
-    // Ensure `Arc` import stays clean across feature sets.
     let _ = Arc::strong_count(env.service());
 }

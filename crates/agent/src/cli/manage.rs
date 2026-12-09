@@ -278,16 +278,10 @@ pub fn run_view(ctx: &Ctx, args: &ViewArgs) -> anyhow::Result<()> {
     } else {
         manage_cfg.usage_budget.as_str()
     };
-    let budget = if raw_budget.is_empty() {
-        0
-    } else {
-        let d = parse_duration(raw_budget)
-            .with_context(|| format!("--usage-budget {raw_budget}"))?;
-        if d.is_zero() {
-            0
-        } else {
-            d.as_millis().max(1) as i64
-        }
+    let budget = match agent_base::config::parse_config_duration("--usage-budget", raw_budget)? {
+        None => 0,
+        Some(d) if d.is_zero() => 0,
+        Some(d) => d.as_millis().max(1) as i64,
     };
     let stale_days = if ctx.changed("stale-days") {
         args.stale_days
@@ -1346,37 +1340,6 @@ fn data_report(
         backups: list_backups(ctx),
         untracked,
     })
-}
-
-/// A duration as Go writes one (`2s`, `500ms`, `1m30s`), or whole days or
-/// weeks (`30d`, `2w`).
-fn parse_duration(v: &str) -> anyhow::Result<Duration> {
-    let v = v.trim();
-    let mut total = 0f64;
-    let mut rest = v;
-    if rest.is_empty() {
-        anyhow::bail!("give a duration (2s, 500ms, 30d)");
-    }
-    while !rest.is_empty() {
-        let digits = rest.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(rest.len());
-        let n: f64 = rest[..digits]
-            .parse()
-            .map_err(|_| anyhow::anyhow!("{v:?} isn't a duration (2s, 500ms, 30d)"))?;
-        rest = &rest[digits..];
-        let unit_len = rest.find(|c: char| c.is_ascii_digit() || c == '.').unwrap_or(rest.len());
-        let secs = match &rest[..unit_len] {
-            "ms" => 0.001,
-            "s" => 1.0,
-            "m" => 60.0,
-            "h" => 3600.0,
-            "d" => 86400.0,
-            "w" => 7.0 * 86400.0,
-            u => anyhow::bail!("{v:?}: unknown unit {u:?} (ms, s, m, h, d, w)"),
-        };
-        total += n * secs;
-        rest = &rest[unit_len..];
-    }
-    Ok(Duration::from_secs_f64(total))
 }
 
 /// The view for a person: a summary per host.

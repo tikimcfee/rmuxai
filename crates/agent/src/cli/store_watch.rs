@@ -1486,6 +1486,7 @@ mod ref_platform {
 
 #[derive(Default)]
 struct ConfigStatusState {
+    disabled: Option<String>,
     stopped: Option<String>,
     last_error: Option<String>,
 }
@@ -1504,10 +1505,24 @@ impl ConfigWatcherStatus {
         }
     }
 
+    pub fn disabled(reason: impl Into<String>) -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(ConfigStatusState {
+                    disabled: Some(reason.into()),
+                    stopped: None,
+                    last_error: None,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
     pub fn stopped(reason: impl Into<String>) -> Self {
         Self {
             inner: Arc::new((
                 Mutex::new(ConfigStatusState {
+                    disabled: None,
                     stopped: Some(reason.into()),
                     last_error: None,
                 }),
@@ -1545,6 +1560,9 @@ impl ConfigWatcherStatus {
     }
 
     fn label_from(g: &ConfigStatusState) -> String {
+        if let Some(reason) = g.disabled.as_deref() {
+            return format!("disabled ({reason})");
+        }
         if let Some(reason) = g.stopped.as_deref() {
             return format!("stopped: {reason}");
         }
@@ -1626,12 +1644,14 @@ impl ConfigFileWatcher {
     ) -> anyhow::Result<Self> {
         let data_dir = data_dir.as_ref().to_path_buf();
         let config_path = data_dir.join(agent_base::config::CONFIG_FILE);
-        let initial_snap = snapshot_config_file(&config_path);
 
         let (ctrl_rd, ctrl_wr) = nonblocking_pipe().context("creating config watcher ctrl pipe")?;
         let ctrl_wr = Arc::new(ctrl_wr);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let state = config_platform::ConfigWatchState::arm(&data_dir, ctrl_rd.as_raw_fd())?;
+        // Snapshot strictly after arming the OS watch so no edit in the startup
+        // window is missed.
+        let initial_snap = snapshot_config_file(&config_path);
 
         let stop_t = Arc::clone(&stop_flag);
         let status_t = status.clone();
@@ -1681,31 +1701,72 @@ impl Drop for ConfigFileWatcher {
     }
 }
 
+/// Reload state tracked across `<data dir>/config.json` edits in `serve_bus`:
+/// - `prev_file_cfg` records the last successfully loaded file config (without
+///   startup flag overrides) so restart-required notices fire ONLY when a
+///   restart-required key in `config.json` actually changes.
+/// - `quiet_override` preserves a startup `-q` / `--quiet=false` CLI override.
+pub(crate) struct BusConfigReloadState {
+    pub(crate) prev_file_cfg: agent_base::config::Config,
+    pub(crate) quiet_override: Option<bool>,
+}
+
+impl BusConfigReloadState {
+    pub(crate) fn new(
+        prev_file_cfg: agent_base::config::Config,
+        quiet_override: Option<bool>,
+    ) -> Self {
+        Self {
+            prev_file_cfg,
+            quiet_override,
+        }
+    }
+}
+
 /// Reloads `<data dir>/config.json` into `svc`'s live config overlay,
-/// invalidating the manage view cache when manage-affecting keys change,
-/// keeping the previous valid config on parse/validation errors, and logging
-/// unknown keys or restart-required changes via `log`.
+/// validating `termd_namespace`/`display_namespace`, invalidating the manage
+/// view cache when manage-affecting keys change, keeping the previous valid
+/// config on parse/validation errors, re-applying startup flag overrides, and
+/// logging unknown keys or newly changed restart-required keys via `log`.
 pub(crate) fn reload_bus_config(
     data_dir: &str,
     svc: &agent_service::AgentService,
+    state: &Mutex<BusConfigReloadState>,
     invalidate_manage: &(dyn Fn() + Send + Sync),
     status: &ConfigWatcherStatus,
     log: &(dyn Fn(&str) + Send + Sync),
 ) {
     match agent_base::config::load_from_data_dir_with_meta(data_dir) {
-        Ok(loaded) => {
+        Ok(mut loaded) => {
+            if let Err(e) = loaded.config.validate_termd() {
+                let msg = format!("{e:#}");
+                log(&format!(
+                    "agent bus: config reload failed (keeping previous config): {msg}"
+                ));
+                status.set_error(msg);
+                return;
+            }
             for key in &loaded.meta.unknown_keys {
                 log(&format!(
                     "agent bus: {}: unknown config key {:?} (ignored)",
                     loaded.meta.path, key
                 ));
             }
+            let restart_changed = {
+                let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+                let diff = g.prev_file_cfg.restart_required_diff(&loaded.config);
+                g.prev_file_cfg = loaded.config.clone();
+                if let Some(q) = g.quiet_override {
+                    loaded.config.quiet = q;
+                }
+                diff
+            };
             let prev = svc.live_config();
-            let restart_required = svc.update_live_config(loaded.config.clone());
-            if !restart_required.is_empty() {
+            let _ = svc.update_live_config(loaded.config.clone());
+            if !restart_changed.is_empty() {
                 log(&format!(
                     "agent bus: config reloaded; restart bus to apply: {}",
-                    restart_required.join(", ")
+                    restart_changed.join(", ")
                 ));
             }
             if prev.manage_cache_affected(&loaded.config) {
@@ -1731,9 +1792,10 @@ mod config_platform {
 
     use super::*;
 
-    const CONFIG_WATCH_MASK: u32 = libc::IN_MODIFY
-        | libc::IN_CLOSE_WRITE
-        | libc::IN_CREATE
+    // React only to completed writes (`IN_CLOSE_WRITE`), renames, deletes, and
+    // self/overflow events — NOT `IN_CREATE` / `IN_MODIFY` — so in-place writes
+    // are not read mid-write.
+    const CONFIG_WATCH_MASK: u32 = libc::IN_CLOSE_WRITE
         | libc::IN_MOVED_TO
         | libc::IN_MOVED_FROM
         | libc::IN_DELETE
@@ -1963,10 +2025,16 @@ mod config_platform {
                 File::open(data_dir).with_context(|| format!("opening {}", data_dir.display()))?;
             register_vnode(kq.as_raw_fd(), &dir_fd, 1)?;
             let config_path = data_dir.join(agent_base::config::CONFIG_FILE);
-            let file_fd = File::open(&config_path).ok();
-            if let Some(ref f) = file_fd {
-                let _ = register_vnode(kq.as_raw_fd(), f, 2);
-            }
+            let file_fd = match File::open(&config_path) {
+                Ok(f) => {
+                    register_vnode(kq.as_raw_fd(), &f, 2)?;
+                    Some(f)
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    return Err(e).with_context(|| format!("opening {}", config_path.display()));
+                }
+            };
             Ok(Self {
                 kq,
                 config_path,
@@ -1975,12 +2043,22 @@ mod config_platform {
             })
         }
 
-        fn rearm_file(&mut self) {
-            if let Ok(f) = File::open(&self.config_path) {
-                let _ = register_vnode(self.kq.as_raw_fd(), &f, 2);
-                self.file_fd = Some(f);
-            } else {
-                self.file_fd = None;
+        fn rearm_file(&mut self, status: &ConfigWatcherStatus) {
+            match File::open(&self.config_path) {
+                Ok(f) => match register_vnode(self.kq.as_raw_fd(), &f, 2) {
+                    Ok(()) => self.file_fd = Some(f),
+                    Err(e) => {
+                        self.file_fd = None;
+                        status.set_stopped(format!("re-arm failed: {e:#}"));
+                    }
+                },
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    self.file_fd = None;
+                }
+                Err(e) => {
+                    self.file_fd = None;
+                    status.set_stopped(format!("re-arm open failed: {e}"));
+                }
             }
         }
     }
@@ -2032,7 +2110,7 @@ mod config_platform {
                 break;
             }
             if saw_vnode {
-                state.rearm_file();
+                state.rearm_file(status);
                 check_cfg();
             }
         }
@@ -2824,16 +2902,26 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn config_file_watcher_live_reloads_and_preserves_valid_config_on_error() {
+        let _ = crate::cli::testenv::isolate();
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().to_string_lossy().into_owned();
         let db_path = dir.path().join("rmuxai.db");
         let cfg_path = dir.path().join(agent_base::config::CONFIG_FILE);
 
-        let mut startup = agent_base::config::default_config();
+        let atomic_write = |body: &str| {
+            let tmp = dir
+                .path()
+                .join(format!(".config-{}.tmp", uuid::Uuid::new_v4()));
+            std::fs::write(&tmp, body).unwrap();
+            std::fs::rename(&tmp, &cfg_path).unwrap();
+        };
+
+        let mut startup = agent_base::config::static_default_config();
         startup.database_path = db_path.to_string_lossy().into_owned();
         startup.log_dir = dir.path().join("logs").to_string_lossy().into_owned();
         startup.state_dir = dir.path().join("state").to_string_lossy().into_owned();
         startup.host = "hub-start".into();
+        startup.quiet = true; // simulate `-q` passed at bus startup
 
         let store = Arc::new(Store::open(&startup.database_path).unwrap());
         let termd: Arc<dyn agent_termd::Ops> =
@@ -2846,6 +2934,20 @@ mod tests {
             "test-build",
         ));
 
+        // Disabled status helper for `--backend-config`.
+        assert_eq!(
+            super::ConfigWatcherStatus::disabled("--backend-config").label(),
+            "disabled (--backend-config)"
+        );
+
+        let initial_file = agent_base::config::load_from_data_dir_with_meta(&data_dir)
+            .unwrap()
+            .config;
+        let reload_state = Arc::new(Mutex::new(super::BusConfigReloadState::new(
+            initial_file,
+            Some(true), // startup `-q` flag override must survive reloads
+        )));
+
         let status = super::ConfigWatcherStatus::new_running();
         let invalidations = Arc::new(AtomicUsize::new(0));
         let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -2854,6 +2956,7 @@ mod tests {
         let watcher = {
             let data_dir_cb = data_dir.clone();
             let svc_cb = Arc::clone(&svc);
+            let state_cb = Arc::clone(&reload_state);
             let inv_cb = Arc::clone(&invalidations);
             let logs_cb = Arc::clone(&logs);
             let status_cb = status.clone();
@@ -2864,6 +2967,7 @@ mod tests {
                     super::reload_bus_config(
                         &data_dir_cb,
                         &svc_cb,
+                        &state_cb,
                         &|| {
                             inv_cb.fetch_add(1, Ordering::AcqRel);
                         },
@@ -2879,27 +2983,22 @@ mod tests {
         };
         assert_eq!(status.label(), "running");
 
-        // 1. Create config.json from scratch -> live reloads & invalidates manage cache.
-        std::fs::write(
-            &cfg_path,
-            r#"{"spawn":{"effort":"high"},"manage":{"stale_days":7}}"#,
-        )
-        .unwrap();
+        // 1. Create config.json via atomic rename -> live reloads, preserves startup
+        //    `-q` override even though file sets quiet:false, invalidates manage cache.
+        atomic_write(r#"{"quiet":false,"spawn":{"effort":"high"},"manage":{"stale_days":7}}"#);
         rx.recv_timeout(WAIT)
             .expect("watcher must fire on config.json create");
         assert_eq!(svc.live_config().spawn.effort, "high");
         assert_eq!(svc.live_config().manage.stale_days, 7);
+        assert!(
+            svc.live_config().quiet,
+            "startup -q flag override must survive live reload"
+        );
         assert_eq!(invalidations.load(Ordering::Acquire), 1);
         assert_eq!(status.label(), "running");
 
         // 2. Atomic rename replacement with unknown key -> updates live config & logs warning.
-        let tmp_path = dir.path().join(".config.json.tmp");
-        std::fs::write(
-            &tmp_path,
-            r#"{"spawn":{"effort":"xhigh"},"manage":{"stale_days":7},"bogus_key":1}"#,
-        )
-        .unwrap();
-        std::fs::rename(&tmp_path, &cfg_path).unwrap();
+        atomic_write(r#"{"spawn":{"effort":"xhigh"},"manage":{"stale_days":7},"bogus_key":1}"#);
         rx.recv_timeout(WAIT)
             .expect("watcher must fire on atomic rename");
         assert_eq!(svc.live_config().spawn.effort, "xhigh");
@@ -2914,7 +3013,7 @@ mod tests {
         );
 
         // 3. Invalid JSON -> keeps previous valid config, status shows error.
-        std::fs::write(&cfg_path, "{not valid json").unwrap();
+        atomic_write("{not valid json");
         rx.recv_timeout(WAIT)
             .expect("watcher must fire on invalid edit");
         assert_eq!(
@@ -2929,27 +3028,61 @@ mod tests {
             "status must report reload error"
         );
 
-        // 4. Valid JSON editing restart-required `host` + live `spawn.effort` ->
-        //    preserves startup host, applies live field, logs restart notice, clears error.
-        std::fs::write(
-            &cfg_path,
-            r#"{"host":"renamed-host","spawn":{"effort":"medium"}}"#,
-        )
-        .unwrap();
+        // 4. Invalid `display_namespace` -> rejected by validate_termd(), keeps prior valid config.
+        atomic_write(r#"{"display_namespace":"bad/ns","spawn":{"effort":"low"}}"#);
+        rx.recv_timeout(WAIT)
+            .expect("watcher must fire on invalid display_namespace");
+        assert_eq!(
+            svc.live_config().spawn.effort,
+            "xhigh",
+            "invalid display_namespace must keep previous valid config"
+        );
+        assert!(
+            status
+                .wait_label(|l| l.starts_with("error:"), WAIT)
+                .starts_with("error:"),
+            "status must report validate_termd error"
+        );
+
+        // 5. Valid JSON editing restart-required `host` & `tasks.floors` + live `spawn.effort` ->
+        //    preserves startup host and tasks, applies live field, logs restart notice once, clears error.
+        logs.lock().unwrap().clear();
+        atomic_write(
+            r#"{"host":"renamed-host","tasks":{"floors":{"design":"person"}},"spawn":{"effort":"medium"}}"#,
+        );
         rx.recv_timeout(WAIT)
             .expect("watcher must fire on recovery edit");
         assert_eq!(svc.live_config().host, "hub-start");
+        assert_eq!(svc.live_config().tasks.floors.design, "relay");
         assert_eq!(svc.live_config().spawn.effort, "medium");
         assert_eq!(status.wait_label(|l| l == "running", WAIT), "running");
         assert!(
-            logs.lock()
-                .unwrap()
-                .iter()
-                .any(|l| l.contains("restart bus to apply: host")),
-            "expected restart-required notice"
+            logs.lock().unwrap().iter().any(|l| {
+                l.contains("restart bus to apply:") && l.contains("host") && l.contains("tasks")
+            }),
+            "expected restart-required notice for host and tasks, got: {:?}",
+            logs.lock().unwrap()
         );
 
-        // 5. Delete config.json -> reverts live-reloadable settings to defaults.
+        // 6. Another live-only edit keeping the same `host`/`tasks` must NOT re-log restart notice.
+        logs.lock().unwrap().clear();
+        atomic_write(
+            r#"{"host":"renamed-host","tasks":{"floors":{"design":"person"}},"spawn":{"effort":"low"}}"#,
+        );
+        rx.recv_timeout(WAIT)
+            .expect("watcher must fire on second live edit");
+        assert_eq!(svc.live_config().spawn.effort, "low");
+        assert!(
+            !logs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("restart bus to apply:")),
+            "unchanged restart-required keys must not spam restart notices: {:?}",
+            logs.lock().unwrap()
+        );
+
+        // 7. Delete config.json -> reverts live-reloadable settings to defaults.
         std::fs::remove_file(&cfg_path).unwrap();
         rx.recv_timeout(WAIT).expect("watcher must fire on delete");
         assert_eq!(svc.live_config().spawn.effort, "");

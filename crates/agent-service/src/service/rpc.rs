@@ -566,6 +566,7 @@ impl Handler for RpcHandler {
                 spawned_by: req.spawned_by.clone(),
                 cwd,
                 model: resolved_model.model.clone(),
+                model_from_config: resolved_model.model_source == "config",
                 effort: resolved_model.effort.clone(),
                 assigned_work: brief_out.markdown,
                 ..Default::default()
@@ -714,7 +715,8 @@ impl AgentService {
             self.state_value(&a.name, super::status::STATE_KEY_MODEL)
         };
         let session_id = self.last_session_id(&a.name);
-        let model = self.agent_model_with_cfg(a, &spawn_model, &session_id, &self.cfg);
+        let live_cfg = self.live_config();
+        let model = self.agent_model_with_cfg(a, &spawn_model, &session_id, &live_cfg);
         let staleness = self.agent_staleness(a, status == AGENT_STATUS_ENDED);
         let mut info = AgentInfo {
             name: a.name.clone(),

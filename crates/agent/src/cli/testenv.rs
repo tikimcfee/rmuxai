@@ -177,6 +177,11 @@ pub fn isolate() -> &'static Isolation {
             std::env::set_var("TZ", "UTC");
             std::env::remove_var("AGENT_NAME");
             std::env::remove_var("AGENT_HOST");
+            std::env::remove_var("AI_AGENT");
+            std::env::remove_var("CLAUDECODE");
+            std::env::remove_var("RMUXAI_TERMD_NS");
+            std::env::remove_var("RMUXAI_DISPLAY_NS");
+            std::env::remove_var("G3D_BIN");
             // The index's configuration and query log follow HOME (under
             // the temp dir), never a person's own: no store, config or log
             // of theirs steers or receives a test's commands.

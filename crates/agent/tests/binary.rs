@@ -1007,6 +1007,46 @@ fn run_slot_cli_rejects_invalid_config_slots() {
 }
 
 #[test]
+fn config_cli_env_source_and_static_defaults() {
+    let b = Bin::new();
+    let o = b.run_as(
+        b.dir.path(),
+        &[("RMUXAI_DISPLAY_NS", "test-wall")],
+        &["config", "--json"],
+    );
+    assert_eq!(o.code, 0, "stderr: {}", o.stderr);
+    let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["exists"], false);
+    assert_eq!(v["warnings"], serde_json::json!([]));
+    let settings = v["settings"].as_array().unwrap();
+    let dn = settings
+        .iter()
+        .find(|s| s["key"] == "display_namespace")
+        .unwrap();
+    assert_eq!(dn["value"], "test-wall");
+    assert_eq!(dn["source"], "env");
+    assert_eq!(
+        dn["default"], "",
+        "built-in default must not reflect RMUXAI_DISPLAY_NS env var"
+    );
+
+    // Bad value in <data dir>/config.json fails naming both file and dotted key.
+    std::fs::create_dir_all(b.data_dir()).unwrap();
+    std::fs::write(
+        b.data_dir().join("config.json"),
+        r#"{"run":{"memory_max":"infinity"}}"#,
+    )
+    .unwrap();
+    let o = b.run(&["config", "--json"]);
+    assert_eq!(o.code, 1);
+    assert!(
+        o.stderr.contains("config.json") && o.stderr.contains("run.memory_max"),
+        "expected file path and key in error, got: {}",
+        o.stderr
+    );
+}
+
+#[test]
 fn run_promotes_scripts_to_run_by_name() {
     let b = Bin::new();
     let ok = b.script("ok.sh", "echo \"ok: $*\"\n", false);

@@ -44,12 +44,18 @@ pub(crate) fn check_model_names_no_effort(
     backend_name: &str,
     model: &str,
     effort: &str,
+    model_from_config: bool,
 ) -> anyhow::Result<()> {
     if let Some(named) = agent_roster::EFFORTS
         .iter()
         .find(|e| model.ends_with(&format!("-{e}")))
     {
         let base = &model[..model.len() - named.len() - 1];
+        if model_from_config {
+            anyhow::bail!(
+                "configured model {model} (from config.json spawn.models.{backend_name}) already names effort {named}, and --effort says {effort}: for {backend_name}, pass a base model (--model {base} --effort {effort}) or clear it (--model \"\" --effort {effort})"
+            );
+        }
         anyhow::bail!(
             "model {model} already names effort {named}, and --effort says {effort}: for {backend_name}, give the model without it (--model {base} --effort {effort})"
         );
@@ -130,7 +136,8 @@ pub fn resolve_spawn_model_and_effort(
             .is_some_and(|ec| {
                 !model.is_empty()
                     && ec.model_at_effort(&model, &cfg.spawn.effort).is_some()
-                    && check_model_names_no_effort(backend, &model, &cfg.spawn.effort).is_err()
+                    && check_model_names_no_effort(backend, &model, &cfg.spawn.effort, false)
+                        .is_err()
             });
         if conflicts_with_model {
             (String::new(), "")

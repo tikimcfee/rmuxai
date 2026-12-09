@@ -338,4 +338,4 @@ detection, fleet internals, the bus, and macOS signing are in
 
 ### How work lands
 
-Work lands in batches: a stage or feature is built on one integration branch and reviewed, checked, landed and installed once. While iterating, run `make lint` and `cargo test -p <crates you touched>`. Don't run the full suite yourself before the recorded check; `rmuxai-check` is the one full run, after the batch review. A clean rebase needs no rerun.
+Work lands in batches: a stage or feature is built on one integration branch and reviewed, checked, landed and installed once. While iterating, run `make lint` and `cargo test -p <crates you touched>`. A lane that adds or renames a command or flag also runs `cargo test -p agent --lib bus_events_test && cargo test -p agent --test help_fixtures` (the cross-command checks), even though it otherwise runs only its own tests. Don't run the full suite yourself before the recorded check; `rmuxai-check` is the one full run, after the batch review. A clean rebase needs no rerun.

@@ -154,7 +154,8 @@ fn local_host(svc: &AgentService, report: bool) -> anyhow::Result<FleetHost> {
         report,
         ..Default::default()
     };
-    fleet::local(svc, svc.storage(), svc.config(), &host_build(), &opts)
+    let live_cfg = svc.live_config();
+    fleet::local(svc, svc.storage(), &live_cfg, &host_build(), &opts)
 }
 
 #[cfg(test)]

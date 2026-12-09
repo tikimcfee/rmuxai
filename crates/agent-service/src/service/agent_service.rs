@@ -182,6 +182,9 @@ pub struct SpawnOptions {
     /// Model is the model the CLI runs on (its --model), "" for its
     /// default; backends that take one only (backend.ModelChooser).
     pub model: String,
+    /// True when `model` came from `<data dir>/config.json` (`spawn.models.<backend>`),
+    /// so conflict errors with an explicit `--effort` name the config key.
+    pub model_from_config: bool,
     /// Effort is the reasoning effort the CLI runs at (its --effort, one of
     /// agent_roster::EFFORTS), "" for its default; backends that take one
     /// only (backend.EffortChooser).
@@ -648,7 +651,12 @@ impl AgentService {
             && !opts.effort.is_empty()
             && ec.model_at_effort(&opts.model, &opts.effort).is_some()
         {
-            check_model_names_no_effort(&opts.backend, &opts.model, &opts.effort)?;
+            check_model_names_no_effort(
+                &opts.backend,
+                &opts.model,
+                &opts.effort,
+                opts.model_from_config,
+            )?;
         }
         self.spawn_with_provider(
             ctx,

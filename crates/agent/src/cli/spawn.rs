@@ -467,6 +467,10 @@ fn spawn_as(
         (String::new(), Default::default())
     };
 
+    // When resuming or continuing an existing session (`--resume` / `--continue`),
+    // do not apply config.json `spawn.models` / `spawn.effort` defaults so the
+    // resumed session keeps its own model and effort unless overridden by flag.
+    let resuming = !resume.is_empty();
     let (effective_model, model_source, effective_effort, effort_source) = match pick_source {
         Some(src) => (
             args.model.clone(),
@@ -481,8 +485,8 @@ fn spawn_as(
                 &backend,
                 &args.model,
                 &args.effort,
-                !ctx.changed("model"),
-                !ctx.changed("effort"),
+                !resuming && !ctx.changed("model"),
+                !resuming && !ctx.changed("effort"),
             );
             let msrc = match resolved.model_source {
                 "request" => "--model",
@@ -509,6 +513,7 @@ fn spawn_as(
         resume: resume.clone(),
         cwd: session_dir,
         model: effective_model.clone(),
+        model_from_config: model_source == "config",
         effort: effective_effort.clone(),
         assigned_work: task_brief.markdown,
         role: args.role.clone(),
