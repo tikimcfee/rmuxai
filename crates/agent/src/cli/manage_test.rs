@@ -297,6 +297,9 @@ fn test_agent_row_round_trip_and_live_manage_view() {
         attached: Some(true),
         resumable: false,
         adopted: false,
+        restart_state: String::new(),
+        restart_gen: 0,
+        restart_error: String::new(),
     };
     let wire = serde_json::to_string(&row).unwrap();
     let decoded: agent_manage::AgentRow = serde_json::from_str(&wire).unwrap();

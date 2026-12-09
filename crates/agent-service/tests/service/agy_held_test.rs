@@ -1480,3 +1480,242 @@ fn test_agy_send_now_mid_turn_advances_turn_at_for_wait_next() {
         "wait --next should immediately see the completed --now turn"
     );
 }
+
+#[test]
+fn test_agy_subagent_hooks_isolated_from_parent_while_keeping_guardrails() {
+    require_termd!();
+    let mut env = setup_test_env();
+    env.cfg_mut().agent_binary = "/opt/x/agent".into();
+    let o = Arc::new(AgyOverrides {
+        name: "agy".into(),
+        launch_command_with_hooks: Some(Box::new(|_, _| "true".to_string())),
+        append_prompt_flag: Some(Box::new(|_, (cmd, _)| cmd)),
+        ..Default::default()
+    });
+    env.backends.register_factory("agy", move |_| {
+        Box::new(AgyFake::new(
+            namedagents::new_agy_backend_with_config(AgyConfig::default()),
+            &o,
+        ))
+    });
+    env.service
+        .spawn(
+            &bg(),
+            SpawnOptions {
+                name: "agyparent".into(),
+                backend: "agy".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let brain = env.dir().join("agy-brain");
+    let parent_conv = "parent-conv-1";
+    let sub1_conv = "subagent-conv-1";
+    let sub2_conv = "subagent-conv-2";
+    let fresh_conv = "fresh-top-conv-2";
+
+    let mk_transcript = |id: &str| {
+        let dir = brain.join(id).join(".system_generated").join("logs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("transcript_full.jsonl");
+        std::fs::write(&path, "").unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let parent_t = mk_transcript(parent_conv);
+    let sub1_t = mk_transcript(sub1_conv);
+    let sub2_t = mk_transcript(sub2_conv);
+    let fresh_t = mk_transcript(fresh_conv);
+
+    // Wire agy subagent descriptors: parent -> sub1 -> sub2 (nested).
+    let parent_subs = brain
+        .join(parent_conv)
+        .join(".system_generated")
+        .join("subagents");
+    std::fs::create_dir_all(&parent_subs).unwrap();
+    std::fs::write(
+        parent_subs.join(format!("{sub1_conv}.json")),
+        format!(r#"{{"conversationId":"{sub1_conv}","state":"SUBAGENT_STATE_ALIVE"}}"#),
+    )
+    .unwrap();
+    let sub1_subs = brain
+        .join(sub1_conv)
+        .join(".system_generated")
+        .join("subagents");
+    std::fs::create_dir_all(&sub1_subs).unwrap();
+    std::fs::write(
+        sub1_subs.join(format!("{sub2_conv}.json")),
+        format!(r#"{{"conversationId":"{sub2_conv}","state":"SUBAGENT_STATE_ALIVE"}}"#),
+    )
+    .unwrap();
+
+    // Parent enters processing and records its own session + transcript.
+    let parent_pre = serde_json::json!({
+        "conversationId": parent_conv,
+        "transcriptPath": parent_t,
+        "invocationNum": 0,
+    })
+    .to_string();
+    agy_hook(&env, "agyparent", "PreInvocation", &parent_pre);
+    assert_eq!(
+        env.service.status("agyparent").unwrap(),
+        AGENT_STATUS_PROCESSING
+    );
+    assert_eq!(
+        env.state_value("agyparent", STATE_KEY_SESSION_ID),
+        parent_conv
+    );
+
+    // Queue a held message while the parent is processing.
+    let send_res = env
+        .service
+        .send(
+            &bg(),
+            "agyparent",
+            "[from lead@h] stay for parent",
+            SendOptions {
+                from: "lead@h".into(),
+                urgency: "soon".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(send_res.held, "message should be held while parent is busy");
+
+    // Direct subagent fires PostInvocation (must NOT steal held message) and
+    // Stop(fullyIdle=true) (must NOT mark parent idle or append to .transcripts).
+    let sub1_post = serde_json::json!({
+        "conversationId": sub1_conv,
+        "transcriptPath": sub1_t,
+    })
+    .to_string();
+    let spawn_id = env.state_value("agyparent", STATE_KEY_SPAWN_ID);
+    let (post_out, post_res) = env.service.handle_hook(
+        "agyparent",
+        &spawn_id,
+        "PostInvocation",
+        sub1_post.as_bytes(),
+    );
+    post_res.unwrap();
+    assert!(
+        post_out.is_none(),
+        "subagent PostInvocation must not steal parent's held message: {post_out:?}"
+    );
+    let sub1_stop = serde_json::json!({
+        "conversationId": sub1_conv,
+        "transcriptPath": sub1_t,
+        "fullyIdle": true,
+        "terminationReason": "NO_TOOL_CALL",
+    })
+    .to_string();
+    let (stop_out, stop_res) =
+        env.service
+            .handle_hook("agyparent", &spawn_id, "Stop", sub1_stop.as_bytes());
+    stop_res.unwrap();
+    assert!(stop_out.is_none());
+
+    // Grandchild subagent Stop(fullyIdle=true) is also isolated.
+    let sub2_stop = serde_json::json!({
+        "conversationId": sub2_conv,
+        "transcriptPath": sub2_t,
+        "fullyIdle": true,
+        "terminationReason": "NO_TOOL_CALL",
+    })
+    .to_string();
+    env.service
+        .handle_hook("agyparent", &spawn_id, "Stop", sub2_stop.as_bytes())
+        .1
+        .unwrap();
+
+    // Parent remains processing, still bound to parent_conv, with held message intact
+    // and only the parent transcript recorded.
+    assert_eq!(
+        env.service.status("agyparent").unwrap(),
+        AGENT_STATUS_PROCESSING,
+        "subagent Stop(fullyIdle=true) must not flip busy parent to idle"
+    );
+    assert_eq!(
+        env.state_value("agyparent", STATE_KEY_SESSION_ID),
+        parent_conv
+    );
+    assert_eq!(env.state_value("agyparent", STATE_KEY_TRANSCRIPT), parent_t);
+    assert_eq!(env.service.held_count("agyparent"), 1);
+    let refs: Vec<String> = env
+        .service
+        .transcripts("agyparent")
+        .into_iter()
+        .map(|r| r.path)
+        .collect();
+    assert_eq!(refs, vec![parent_t.clone()]);
+
+    // PreToolUse guardrails (practice stop-by-pid deny) MUST still apply to subagents!
+    let data_dir = std::path::PathBuf::from(env.service.data_dir());
+    let store_src = env.dir().join("practice-src");
+    std::fs::create_dir_all(store_src.join("rules")).unwrap();
+    std::fs::create_dir_all(store_src.join("hooks")).unwrap();
+    std::fs::write(
+        store_src.join("practice.toml"),
+        "schema_version = 1\nstore_id = \"agy-sub-test\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        store_src.join("rules/10-core.md"),
+        "---\nid: 10-core\nscope: global\ntrigger: always\nharnesses: [agy]\npriority: 10\n---\n\n# Core\nBase.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        store_src.join("hooks/policies.toml"),
+        "schema_version = 1\n\n[policies.stop-by-pid]\nenabled = true\naction = \"deny\"\nharnesses = [\"agy\"]\nkind = \"shell_guard\"\nreason = \"Stop processes by PID only.\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        store_src.join("INDEX.md"),
+        "# Index\n- rules/10-core.md\n- stop-by-pid\n",
+    )
+    .unwrap();
+    agent_practice::snapshot::publish(&store_src, &data_dir, false).unwrap();
+
+    let sub1_pkill = serde_json::json!({
+        "conversationId": sub1_conv,
+        "transcriptPath": sub1_t,
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "pkill -9 foo"}},
+    })
+    .to_string();
+    let (guard_out, guard_res) =
+        env.service
+            .handle_hook("agyparent", &spawn_id, "PreToolUse", sub1_pkill.as_bytes());
+    guard_res.unwrap();
+    let guard_str = String::from_utf8(guard_out.expect("subagent pkill must be denied")).unwrap();
+    assert!(
+        guard_str.contains("\"deny\"") && guard_str.contains("Stop processes by PID only."),
+        "expected PreToolUse deny guardrail for subagent, got: {guard_str}"
+    );
+    // Still isolated: subagent PreToolUse did not clobber session or transcripts.
+    assert_eq!(
+        env.state_value("agyparent", STATE_KEY_SESSION_ID),
+        parent_conv
+    );
+
+    // Legitimate top-level conversation switch (e.g. /clear) has NO subagent descriptor
+    // and continues to update parent status/session/transcripts normally.
+    let fresh_stop = serde_json::json!({
+        "conversationId": fresh_conv,
+        "transcriptPath": fresh_t,
+        "fullyIdle": true,
+        "terminationReason": "NO_TOOL_CALL",
+    })
+    .to_string();
+    agy_hook(&env, "agyparent", "Stop", &fresh_stop);
+    assert_eq!(env.service.status("agyparent").unwrap(), AGENT_STATUS_IDLE);
+    assert_eq!(
+        env.state_value("agyparent", STATE_KEY_SESSION_ID),
+        fresh_conv
+    );
+    let refs_after: Vec<String> = env
+        .service
+        .transcripts("agyparent")
+        .into_iter()
+        .map(|r| r.path)
+        .collect();
+    assert_eq!(refs_after, vec![parent_t, fresh_t]);
+}

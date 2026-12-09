@@ -1265,6 +1265,8 @@ fn read_transcripts(svc: &AgentService, name: &str, n: i64) -> (Vec<LogsSession>
         return (Vec::new(), "no transcript recorded for it".to_string());
     }
     let mut sessions: Vec<LogsSession> = Vec::new();
+    let mut seen_sessions: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
     let mut total: i64 = 0;
     for r in refs.iter().rev() {
         if total >= n {
@@ -1286,6 +1288,14 @@ fn read_transcripts(svc: &AgentService, name: &str, n: i64) -> (Vec<LogsSession>
                 );
             }
         };
+        let dedupe_key = if !f.session.session_id.is_empty() {
+            (f.session.harness.clone(), f.session.session_id.clone())
+        } else {
+            (f.session.harness.clone(), r.path.clone())
+        };
+        if !seen_sessions.insert(dedupe_key) {
+            continue;
+        }
         let mut events = transcript::latest(&f.events);
         let keep = (n - total) as usize;
         if events.len() > keep {

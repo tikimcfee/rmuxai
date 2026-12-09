@@ -214,6 +214,33 @@ fn test_transcripts_outlive_cleanup() {
 }
 
 #[test]
+fn test_read_transcript_refs_dedupes_interleaved_preserving_latest() {
+    let dir = tempfile::Builder::new()
+        .prefix("agent-service-refs-")
+        .tempdir()
+        .unwrap();
+    let list = dir.path().join("worker.transcripts");
+    std::fs::write(
+        &list,
+        "agy\t/t/parent.jsonl\n\
+         agy\t/t/sub1.jsonl\n\
+         agy\t/t/parent.jsonl\n\
+         agy\t/t/sub2.jsonl\n\
+         agy\t/t/parent.jsonl\n\
+         agy\t/t/sub1.jsonl\n\
+         agy\t/t/parent.jsonl\n",
+    )
+    .unwrap();
+    let refs = agent_service::read_transcript_refs(list.to_str().unwrap());
+    let paths: Vec<&str> = refs.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec!["/t/sub2.jsonl", "/t/sub1.jsonl", "/t/parent.jsonl"],
+        "must dedupe globally while preserving each path at its latest position so .last() stays active"
+    );
+}
+
+#[test]
 fn test_report_hook_unknown_agent() {
     require_termd!();
     let env = setup_test_env();

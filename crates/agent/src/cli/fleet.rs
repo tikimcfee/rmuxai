@@ -28,6 +28,8 @@ Each flag is decided from the store and the CLIs' own records:
   stuck: 3 held, oldest 12m       3 or more held messages, or one older than 10 minutes
   ended (quit), still recorded    ended, and not cleaned up
   name mismatch: session is "x"   the CLI's session name or title isn't the agent's name
+  restart failed (gen N): ...     the agent's last turn-boundary restart failed
+  restart interrupted (gen N)     a scheduled restart was interrupted by bus shutdown
 
 A peer that doesn't answer (its bus is down, not linked, or doesn't list
 fleet in its --remote-ops) is shown as unreachable, with why. With no bus

@@ -29,29 +29,30 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use agent_backend::namedagents::agy_footer_running_tasks;
 use agent_base::types::resumable_backend;
 use agent_base::util::{ExitWatch, wait_exits};
+pub use agent_bus::DEFAULT_RESTART_TIMEOUT;
 use agent_bus::{
-    AGENT_CHANGE_REMOVED, AgentRef, CHANGED_RESTART, CancelFn, ChangedEvent, Conn, Context,
-    DEFAULT_RPC_TIMEOUT, RestartRequest, RestartResponse, RpcClient, SPAWN_TIMEOUT, SendRequest,
-    StatusEvent, SubscribeKey, Subscription, Time as BusTime, decode_agent_change,
-    decode_status_event, is_canceled, parse_agent_ref, publish_changed, publish_status,
-    subject_lifecycle, subject_status,
+    AGENT_CHANGE_REMOVED, AgentRef, CHANGED_JOBS, CHANGED_RESTART, CHANGED_STORE, CancelFn,
+    ChangedEvent, Conn, Context, DEFAULT_RPC_TIMEOUT, RestartRequest, RestartResponse, RpcClient,
+    SPAWN_TIMEOUT, SendRequest, StatusEvent, SubscribeKey, Subscription, Time as BusTime,
+    decode_agent_change, decode_changed_event, decode_status_event, is_canceled, parse_agent_ref,
+    publish_changed, publish_status, subject_changed, subject_lifecycle, subject_status,
 };
-use agent_fleet::handoff;
+use agent_fleet::{handoff, run as fleet_run};
 use agent_practice::materialize::{ApplyOptions, execute_apply, is_harness_applied_at};
 use agent_practice::snapshot::load_active;
-use agent_service::{AGENT_STATUS_ENDED, AGENT_STATUS_IDLE, AGENT_STATUS_WAITING, SendOptions};
-use agent_store::{Agent, StateEntry, Time};
+use agent_service::{
+    AGENT_STATUS_ENDED, AGENT_STATUS_IDLE, AGENT_STATUS_WAITING, SendOptions, StatusInfo, one_line,
+};
+use agent_store::{Agent, StateEntry, Store, Time};
 use anyhow::Context as _;
 
 use super::bus_gone::Log;
 use super::handoff::{handoff_prompt, resolve_handoff_target};
 use super::revive::{format_sender_tag, resume_and_rebrief_after_stop, revive_agent_local};
 use super::root::{Ctx, CtxShare};
-
-/// Default failure-bound timeout waiting for a busy turn to end (10 minutes).
-pub const DEFAULT_RESTART_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Failure-bound timeout waiting for `/exit` to produce `ended`.
 const EXIT_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -64,7 +65,13 @@ const PID_REAP_TIMEOUT: Duration = Duration::from_secs(5);
 const SUBSCRIBE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Non-terminal phases that cannot outlive the `serve_bus` process owning them.
-const NON_TERMINAL_PHASES: &[&str] = &["waiting_turn_end", "handoff", "stopping", "restarting"];
+const NON_TERMINAL_PHASES: &[&str] = &[
+    "waiting_turn_end",
+    "waiting_jobs",
+    "handoff",
+    "stopping",
+    "restarting",
+];
 
 /// Host-local controller executing event-driven turn-boundary restarts (`OP_RESTART`).
 pub struct RestartController {
@@ -119,6 +126,7 @@ impl RestartController {
         for a in agents {
             let phase = svc.restart_state(&a.name);
             if NON_TERMINAL_PHASES.contains(&phase.as_str()) {
+                let _ = svc.set_restart_error(&a.name, "interrupted by previous bus exit");
                 self.set_phase(svc, &a.name, "interrupted");
                 (self.log)(&format!(
                     "restart {}: cleared orphaned non-terminal phase {phase:?} from previous bus run -> interrupted",
@@ -238,23 +246,32 @@ impl RestartController {
             generation,
         };
 
-        // Subscribe to status + lifecycle events and flush BEFORE checking live
-        // status or returning for `detach: true`. This guarantees a `--self`
-        // caller's `Stop -> idle` hook can NEVER slip past before the watch is armed.
+        // Subscribe to status + lifecycle + changed (for CHANGED_JOBS) events
+        // and flush BEFORE checking live status or returning for `detach: true`.
+        // This guarantees a `--self` caller's `Stop -> idle` hook or a
+        // finishing `agent run` job can NEVER slip past before the watch is armed.
         let keys = [
             SubscribeKey::Put(subject_status(&self.host, &name)),
             SubscribeKey::Put(subject_lifecycle(&self.host, &name)),
+            SubscribeKey::Put(subject_changed(&self.host)),
         ];
         let sub = self.nc.subscribe_keys(&keys)?;
         self.nc.flush_timeout(SUBSCRIBE_FLUSH_TIMEOUT)?;
 
-        self.set_phase(svc, &name, "waiting_turn_end");
-
-        let timeout = if req.timeout_ms > 0 {
-            Duration::from_millis(req.timeout_ms)
+        // Clear any prior failed/interrupted error as this new generation takes over.
+        let _ = svc.set_restart_error(&name, "");
+        let initial_phase = if !req.now
+            && let Ok(st) = svc.status_info(&name)
+            && st.status == AGENT_STATUS_IDLE
+            && let Some(bg) = active_background_work(&qctx, &name, &st)
+        {
+            bg.phase()
         } else {
-            DEFAULT_RESTART_TIMEOUT
+            "waiting_turn_end"
         };
+        self.set_phase(svc, &name, initial_phase);
+
+        let explicit_timeout = (req.timeout_ms > 0).then(|| Duration::from_millis(req.timeout_ms));
 
         if req.detach {
             let ctrl = Arc::clone(self);
@@ -274,7 +291,7 @@ impl RestartController {
                         handoff_cl,
                         old_practice_ver,
                         old_cli_cl,
-                        timeout,
+                        explicit_timeout,
                     ) {
                         Ok(resp) => {
                             let summary = if resp.skipped {
@@ -331,7 +348,7 @@ impl RestartController {
             return Ok(RestartResponse {
                 name,
                 generation,
-                phase: "waiting_turn_end".to_string(),
+                phase: initial_phase.to_string(),
                 detached: true,
                 skipped: false,
                 skip_reason: String::new(),
@@ -344,7 +361,7 @@ impl RestartController {
             });
         }
 
-        // Synchronous path: cancelled by `rpc.stop()` (via `rpc_ctx`) or `timeout`.
+        // Synchronous path: cancelled by `rpc.stop()` (via `rpc_ctx`) or timeout.
         let _guard = guard;
         self.drive_restart(
             rpc_ctx,
@@ -354,8 +371,9 @@ impl RestartController {
             explicit_handoff,
             old_practice_ver,
             old_cli_version,
-            timeout,
+            explicit_timeout,
         )
+        .with_context(|| format!("restart {name} (gen {generation}) failed"))
     }
 
     /// Notifies `requested_by` about detached restart outcomes (skipping self on
@@ -422,29 +440,45 @@ impl RestartController {
         explicit_handoff: Option<String>,
         old_practice_ver: u64,
         old_cli_version: String,
-        timeout: Duration,
+        explicit_timeout: Option<Duration>,
     ) -> anyhow::Result<RestartResponse> {
         let qctx = self.share.quiet_ctx();
         let svc = qctx.service()?;
         let name = req.agent.trim();
-        let (wait_ctx, _cancel) = Context::with_timeout(parent_ctx, timeout);
+        // Detached restarts without an explicit `--timeout` wait unbounded on
+        // bus events (only cancelled by bus shutdown or agent removal).
+        // Synchronous restarts stay bounded by `DEFAULT_RESTART_TIMEOUT`.
+        let (bounded_ctx, _cancel);
+        let turn_wait_ctx: &Context = if req.detach && explicit_timeout.is_none() {
+            parent_ctx
+        } else {
+            let bound = explicit_timeout.unwrap_or(DEFAULT_RESTART_TIMEOUT);
+            let pair = Context::with_timeout(parent_ctx, bound);
+            bounded_ctx = pair.0;
+            _cancel = pair.1;
+            &bounded_ctx
+        };
 
         let res = self.drive_restart_inner(
             &qctx,
-            &wait_ctx,
+            parent_ctx,
+            turn_wait_ctx,
             &mut sub,
             req,
             generation,
             explicit_handoff,
             old_practice_ver,
             old_cli_version,
-            timeout,
+            explicit_timeout,
         );
         let _ = sub.unsubscribe();
         if let Err(ref e) = res {
             if is_canceled(e) {
+                let _ = svc.set_restart_error(name, "interrupted by bus shutdown");
                 self.set_phase(svc, name, "interrupted");
             } else {
+                let reason = one_line(&format!("{e:#}"));
+                let _ = svc.set_restart_error(name, &reason);
                 self.set_phase(svc, name, "failed");
             }
         }
@@ -455,14 +489,15 @@ impl RestartController {
     fn drive_restart_inner(
         &self,
         qctx: &Ctx,
-        wait_ctx: &Context,
+        parent_ctx: &Context,
+        turn_wait_ctx: &Context,
         sub: &mut Subscription,
         req: &RestartRequest,
         generation: u64,
         explicit_handoff: Option<String>,
         old_practice_ver: u64,
         old_cli_version: String,
-        timeout: Duration,
+        explicit_timeout: Option<Duration>,
     ) -> anyhow::Result<RestartResponse> {
         let svc = qctx.service()?;
         let name = req.agent.trim();
@@ -506,12 +541,34 @@ impl RestartController {
                 } else {
                     BusTime(current.updated_at.0)
                 };
-                if wait_for_turn_end(sub, wait_ctx, name, &guard_at, &self.log)? {
+                if wait_for_turn_end(sub, turn_wait_ctx, name, &guard_at, &self.log)? {
                     already_ended = true;
                     break;
                 }
                 // Re-verify live status after waking: another caller's `send`
                 // may have started a new turn in the gap (M3).
+                continue;
+            }
+
+            if !req.now
+                && let Some(bg) = active_background_work(qctx, name, &current)
+            {
+                let phase = bg.phase();
+                let desc = bg.describe();
+                self.set_phase(svc, name, phase);
+                (self.log)(&format!(
+                    "restart {name} (gen {generation}): waiting on background work ({desc})"
+                ));
+                let guard_at = if current.updated_at.is_zero() {
+                    agent_bus::time_now()
+                } else {
+                    BusTime(current.updated_at.0)
+                };
+                if wait_for_background_clear(sub, turn_wait_ctx, name, &guard_at, &self.log)? {
+                    already_ended = true;
+                    break;
+                }
+                // Re-verify live status and remaining background work on wake.
                 continue;
             }
 
@@ -521,6 +578,7 @@ impl RestartController {
             // than stopping an agent we cannot bring back.
             let agent_now = svc.agent(name)?;
             if let Some(reason) = restart_missing_cwd_reason(qctx, &agent_now) {
+                let _ = svc.set_restart_error(name, "");
                 self.set_phase(svc, name, "skipped");
                 return Ok(skipped_response(
                     name.to_string(),
@@ -533,8 +591,12 @@ impl RestartController {
             }
 
             // 2b. Optional unattended handoff turn once idle (or `--now`).
+            // Always bounded even when the prior detached turn-end wait was unbounded.
             if !handoff_done {
                 self.set_phase(svc, name, "handoff");
+                let handoff_bound = explicit_timeout.unwrap_or(DEFAULT_RESTART_TIMEOUT);
+                let (handoff_ctx, _handoff_cancel) =
+                    Context::with_timeout(parent_ctx, handoff_bound);
                 let handoff_path =
                     resolve_handoff_target(qctx, name, explicit_handoff.as_deref().unwrap_or(""))?;
                 let handoff_str = handoff_path.to_string_lossy().into_owned();
@@ -542,7 +604,7 @@ impl RestartController {
                 let msg = format_sender_tag(qctx, caller, &prompt);
                 let sent_at = agent_bus::time_now();
                 svc.send(
-                    wait_ctx,
+                    &handoff_ctx,
                     name,
                     &msg,
                     SendOptions {
@@ -555,8 +617,14 @@ impl RestartController {
                         ..Default::default()
                     },
                 )?;
-                let ended =
-                    wait_for_sent_turn_end(sub, wait_ctx, name, &sent_at, "handoff", &self.log)?;
+                let ended = wait_for_sent_turn_end(
+                    sub,
+                    &handoff_ctx,
+                    name,
+                    &sent_at,
+                    "handoff",
+                    &self.log,
+                )?;
                 if handoff_path.is_file() {
                     if qctx
                         .store()?
@@ -595,7 +663,9 @@ impl RestartController {
                 // matching step 4's H1 never-strand contract) so a concurrent
                 // bus stop or turn-wait deadline never strands an agent we
                 // already asked to exit.
-                let exit_bound = EXIT_WAIT_TIMEOUT.min(timeout.max(Duration::from_secs(1)));
+                let exit_bound = explicit_timeout.map_or(EXIT_WAIT_TIMEOUT, |t| {
+                    EXIT_WAIT_TIMEOUT.min(t.max(Duration::from_secs(1)))
+                });
                 let (exit_ctx, _exit_cancel) =
                     Context::with_timeout(&Context::background(), exit_bound);
                 match wait_for_ended(sub, &exit_ctx, name) {
@@ -641,6 +711,7 @@ impl RestartController {
         if !stopped_by_controller {
             let agent_now = svc.agent(name)?;
             if let Some(reason) = restart_missing_cwd_reason(qctx, &agent_now) {
+                let _ = svc.set_restart_error(name, "");
                 self.set_phase(svc, name, "skipped");
                 return Ok(skipped_response(
                     name.to_string(),
@@ -684,6 +755,7 @@ impl RestartController {
 
         let after_agent = svc.agent(name)?;
         let after = svc.agent_staleness(&after_agent, false);
+        let _ = svc.set_restart_error(name, "");
         self.set_phase(svc, name, "restarted");
 
         Ok(RestartResponse {
@@ -755,6 +827,108 @@ pub(crate) fn restart_missing_cwd_reason(ctx: &Ctx, agent: &Agent) -> Option<Str
     None
 }
 
+/// Active background work that prevents restarting an otherwise-idle agent
+/// until it finishes (unless `--now` is passed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BackgroundWait {
+    /// Active `agent run` job(s) started by this agent (`job.by == name`).
+    Jobs(Vec<(i64, String)>),
+    /// Live agy terminal footer still reports `N task(s)` running.
+    AgyScreenTasks(usize),
+}
+
+impl BackgroundWait {
+    pub(crate) fn phase(&self) -> &'static str {
+        match self {
+            Self::Jobs(_) => "waiting_jobs",
+            Self::AgyScreenTasks(_) => "waiting_turn_end",
+        }
+    }
+
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            Self::Jobs(jobs) => format_jobs_summary(jobs),
+            Self::AgyScreenTasks(n) => format!("{n} agy background task(s) on screen"),
+        }
+    }
+}
+
+/// Formats one or more running `agent run` jobs compactly for logs and CLI output.
+pub(crate) fn format_jobs_summary(jobs: &[(i64, String)]) -> String {
+    let fmt_one = |(id, script): &(i64, String)| -> String {
+        let label = Path::new(script)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(script.as_str());
+        if label.is_empty() {
+            format!("job #{id}")
+        } else {
+            format!("job #{id} ({label})")
+        }
+    };
+    match jobs {
+        [] => String::new(),
+        [one] => fmt_one(one),
+        [a, b] => format!("2 jobs ({}, {})", fmt_one(a), fmt_one(b)),
+        many => format!("{} jobs ({}, …)", many.len(), fmt_one(&many[0])),
+    }
+}
+
+/// Returns live `agent run` jobs started by `name` (settled so dead runners do
+/// not block restarts).
+pub(crate) fn active_agent_jobs(store: &Store, name: &str) -> Vec<(i64, String)> {
+    let Ok(jobs) = fleet_run::list(store, false) else {
+        return Vec::new();
+    };
+    jobs.into_iter()
+        .filter(|j| j.running() && j.by == name)
+        .map(|j| (j.id, j.script))
+        .collect()
+}
+
+/// Returns the running background task count shown in an `agy` agent's visible
+/// footer, or `0` for other backends / unreadable screens.
+pub(crate) fn agy_screen_running_tasks(svc: &agent_service::AgentService, name: &str) -> usize {
+    let Ok(agent) = svc.agent(name) else {
+        return 0;
+    };
+    if agent.backend != "agy" {
+        return 0;
+    }
+    let Ok(ops) = svc.ops_for(&agent) else {
+        return 0;
+    };
+    let Ok(screen) = ops.capture(&agent.session_name, 0) else {
+        return 0;
+    };
+    agy_footer_running_tasks(&screen).unwrap_or(0)
+}
+
+/// Checks whether an otherwise-idle agent still has active background work
+/// (`agent run` jobs or agy footer tasks) that should finish before `/exit`.
+pub(crate) fn active_background_work(
+    ctx: &Ctx,
+    name: &str,
+    status: &StatusInfo,
+) -> Option<BackgroundWait> {
+    if let Ok(store) = ctx.store() {
+        let jobs = active_agent_jobs(store, name);
+        if !jobs.is_empty() {
+            return Some(BackgroundWait::Jobs(jobs));
+        }
+    }
+    if status.status == AGENT_STATUS_IDLE
+        && let Ok(svc) = ctx.service()
+    {
+        let n = agy_screen_running_tasks(svc, name);
+        if n > 0 {
+            return Some(BackgroundWait::AgyScreenTasks(n));
+        }
+    }
+    None
+}
+
 /// Waits on `sub` until `name` reports `idle` (returns `Ok(false)`) or `ended`
 /// (returns `Ok(true)`). Permission prompts (`waiting`) keep waiting rather
 /// than silently cancelling the scheduled restart (M1); stale `idle` events
@@ -771,24 +945,73 @@ fn wait_for_turn_end(
         let msg = sub
             .next_msg_ctx(ctx)
             .with_context(|| format!("waiting for {name}'s turn to end"))?;
-        if let Ok(ev) = decode_status_event(&msg) {
-            match ev.status.as_str() {
-                "processing" => seen_processing = true,
-                "idle" => {
-                    if seen_processing || ev.at.is_zero() || ev.at.0 > guard_at.0 {
+        if msg.subject.ends_with("/status") {
+            if let Ok(ev) = decode_status_event(&msg) {
+                match ev.status.as_str() {
+                    "processing" => seen_processing = true,
+                    "idle" => {
+                        if seen_processing || ev.at.is_zero() || ev.at.0 > guard_at.0 {
+                            return Ok(false);
+                        }
+                    }
+                    "ended" => return Ok(true),
+                    "waiting" => {
+                        log(&format!(
+                            "restart {name}: paused on permission prompt ({}); continuing to wait for turn end",
+                            ev.detail
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        } else if msg.subject.ends_with("/lifecycle")
+            && let Ok(ev) = decode_agent_change(&msg)
+            && ev.change == AGENT_CHANGE_REMOVED
+        {
+            anyhow::bail!("agent {name} was cleaned up while waiting to restart");
+        }
+    }
+}
+
+/// Waits event-driven on `sub` until either `CHANGED_JOBS` / `CHANGED_STORE`
+/// fires, `name`'s status changes (new turn or exit), or `name` is removed.
+/// Returns `Ok(true)` if `name` ended, `Ok(false)` to re-verify live state.
+fn wait_for_background_clear(
+    sub: &mut Subscription,
+    ctx: &Context,
+    name: &str,
+    guard_at: &BusTime,
+    log: &Log,
+) -> anyhow::Result<bool> {
+    loop {
+        let msg = sub
+            .next_msg_ctx(ctx)
+            .with_context(|| format!("waiting for {name}'s background work to finish"))?;
+        if msg.subject.ends_with("/changed") {
+            if let Ok(ev) = decode_changed_event(&msg)
+                && (ev.what == CHANGED_JOBS || ev.what == CHANGED_STORE)
+            {
+                return Ok(false);
+            }
+        } else if msg.subject.ends_with("/status") {
+            if let Ok(ev) = decode_status_event(&msg) {
+                match ev.status.as_str() {
+                    "ended" => return Ok(true),
+                    "processing" | "waiting" => {
+                        if ev.status == "waiting" {
+                            log(&format!(
+                                "restart {name}: paused on prompt ({}); continuing to wait",
+                                ev.detail
+                            ));
+                        }
                         return Ok(false);
                     }
+                    "idle" if ev.at.is_zero() || ev.at.0 > guard_at.0 => return Ok(false),
+                    _ => {}
                 }
-                "ended" => return Ok(true),
-                "waiting" => {
-                    log(&format!(
-                        "restart {name}: paused on permission prompt ({}); continuing to wait for turn end",
-                        ev.detail
-                    ));
-                }
-                _ => {}
             }
-        } else if let Ok(ev) = decode_agent_change(&msg)
+        } else if msg.subject.ends_with("/lifecycle")
+            && let Ok(ev) = decode_agent_change(&msg)
             && ev.change == AGENT_CHANGE_REMOVED
         {
             anyhow::bail!("agent {name} was cleaned up while waiting to restart");
@@ -814,24 +1037,27 @@ pub(crate) fn wait_for_sent_turn_end(
         let msg = sub
             .next_msg_ctx(ctx)
             .with_context(|| format!("waiting for {name}'s {action_label} turn to end"))?;
-        if let Ok(ev) = decode_status_event(&msg) {
-            match ev.status.as_str() {
-                "processing" => seen_processing = true,
-                "idle" => {
-                    if seen_processing || ev.at.is_zero() || ev.at.0 >= sent_at.0 {
-                        return Ok(false);
+        if msg.subject.ends_with("/status") {
+            if let Ok(ev) = decode_status_event(&msg) {
+                match ev.status.as_str() {
+                    "processing" => seen_processing = true,
+                    "idle" => {
+                        if seen_processing || ev.at.is_zero() || ev.at.0 >= sent_at.0 {
+                            return Ok(false);
+                        }
                     }
+                    "ended" => return Ok(true),
+                    "waiting" => {
+                        log(&format!(
+                            "{action_label} {name}: paused on prompt ({}); continuing to wait for turn end",
+                            ev.detail
+                        ));
+                    }
+                    _ => {}
                 }
-                "ended" => return Ok(true),
-                "waiting" => {
-                    log(&format!(
-                        "{action_label} {name}: paused on prompt ({}); continuing to wait for turn end",
-                        ev.detail
-                    ));
-                }
-                _ => {}
             }
-        } else if let Ok(ev) = decode_agent_change(&msg)
+        } else if msg.subject.ends_with("/lifecycle")
+            && let Ok(ev) = decode_agent_change(&msg)
             && ev.change == AGENT_CHANGE_REMOVED
         {
             anyhow::bail!("agent {name} was cleaned up during {action_label}");
@@ -845,11 +1071,14 @@ fn wait_for_ended(sub: &mut Subscription, ctx: &Context, name: &str) -> anyhow::
         let msg = sub
             .next_msg_ctx(ctx)
             .with_context(|| format!("waiting for {name} to exit"))?;
-        if let Ok(ev) = decode_status_event(&msg) {
-            if ev.status == "ended" {
+        if msg.subject.ends_with("/status") {
+            if let Ok(ev) = decode_status_event(&msg)
+                && ev.status == "ended"
+            {
                 return Ok(());
             }
-        } else if let Ok(ev) = decode_agent_change(&msg)
+        } else if msg.subject.ends_with("/lifecycle")
+            && let Ok(ev) = decode_agent_change(&msg)
             && ev.change == AGENT_CHANGE_REMOVED
         {
             anyhow::bail!("agent {name} was cleaned up during restart");

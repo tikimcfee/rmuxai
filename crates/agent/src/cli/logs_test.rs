@@ -1553,3 +1553,67 @@ fn test_redact_event_round3_backstop_prefix_percent_uri_and_structural_gaps() {
     assert!(!val_wire.contains(&trailing_blob), "backstop leaked base64 object key");
     assert!(val_wire.contains("[redacted: image, base64, 36000 bytes of base64]"));
 }
+
+#[test]
+fn test_logs_dedupes_repeated_interleaved_agy_sessions() {
+    crate::require_termd!();
+    let mut env = setup_logs();
+    let dir = temp_dir("agent-logs-agy-dedupe-");
+    let brain = dir.path().join("brain");
+
+    let mk_agy = |id: &str, filename: &str, prompt: &str, reply: &str| {
+        let log_dir = brain.join(id).join(".system_generated").join("logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let path = log_dir.join(filename).to_string_lossy().into_owned();
+        let body = format!(
+            "{{\"step_index\":0,\"source\":\"USER\",\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-09T10:00:00Z\",\"content\":\"{prompt}\"}}\n\
+             {{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-09T10:00:05Z\",\"content\":\"{reply}\"}}\n"
+        );
+        write_test_file(&path, &body);
+        path
+    };
+
+    let parent_full = mk_agy("sess-parent", "transcript_full.jsonl", "run audit", "parent done");
+    let parent_compact = mk_agy("sess-parent", "transcript.jsonl", "run audit", "parent done");
+    let sub_full = mk_agy("sess-sub1", "transcript_full.jsonl", "check files", "sub done");
+
+    // Simulate historical interleaved `.transcripts` spamming (parent & sub1 repeated 15x,
+    // plus a second path pointing at the same `sess-parent` conversation).
+    let mut list = String::new();
+    for _ in 0..15 {
+        list.push_str(&format!("agy\t{parent_full}\n"));
+        list.push_str(&format!("agy\t{sub_full}\n"));
+    }
+    list.push_str(&format!("agy\t{parent_compact}\n"));
+    list.push_str(&format!("agy\t{parent_full}\n"));
+    write_test_file(&env.cfg.transcripts_path("worker"), &list);
+
+    // `--talk` must print each unique session once (4 talk events total, not 60+).
+    let (res, out, hints) = run_words(&mut env, &["logs", "worker", "--talk", "--lines", "200"]);
+    res.unwrap();
+    assert!(
+        hints.contains("talk events 1-4 of 4"),
+        "expected exactly 4 unique talk events, got hints={hints:?}\nout:\n{out}"
+    );
+    assert_eq!(out.matches("run audit").count(), 1, "parent prompt repeated:\n{out}");
+    assert_eq!(out.matches("parent done").count(), 1, "parent reply repeated:\n{out}");
+    assert_eq!(out.matches("check files").count(), 1, "sub prompt repeated:\n{out}");
+    assert_eq!(out.matches("sub done").count(), 1, "sub reply repeated:\n{out}");
+    assert_eq!(
+        out.matches("--- session ").count(),
+        1,
+        "expected a single session boundary between the 2 unique sessions:\n{out}"
+    );
+
+    // `--json` must emit strictly 2 session headers.
+    let (res, json_out, _) = run_words(&mut env, &["logs", "worker", "--json", "--lines", "200"]);
+    res.unwrap();
+    let session_headers = json_out
+        .lines()
+        .filter(|l| l.contains(r#""type":"session""#))
+        .count();
+    assert_eq!(
+        session_headers, 2,
+        "expected exactly 2 deduplicated sessions in --json:\n{json_out}"
+    );
+}

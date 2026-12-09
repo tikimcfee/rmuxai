@@ -207,6 +207,7 @@ pub fn run_state_set(ctx: &Ctx, args: &StateSetArgs) -> anyhow::Result<()> {
         agent_service::STATE_KEY_LAUNCH_SPEC
             | agent_service::STATE_KEY_RESTART_GEN
             | agent_service::STATE_KEY_RESTART_STATE
+            | agent_service::STATE_KEY_RESTART_ERROR
     ) {
         anyhow::bail!(
             "state key {} is managed internally by rmuxai and cannot be set with `agent state set`",

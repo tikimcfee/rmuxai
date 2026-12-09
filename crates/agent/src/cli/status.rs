@@ -143,7 +143,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     // A message Enter failed to submit sits in its input box: say so even
     // without -v, since nothing reaches it until someone presses Enter.
     let (mut unsubmitted, mut unchecked) = (None, None);
-    let (mut restart_state, mut restart_gen) = (String::new(), 0u64);
+    let (mut restart_state, mut restart_gen, mut restart_error) = (String::new(), 0u64, String::new());
     if !remote {
         let svc = ctx.service()?;
         unsubmitted = svc.unsubmitted(&r.name);
@@ -151,6 +151,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         unchecked = svc.unchecked(&r.name).filter(|(why, _)| !why.is_empty());
         restart_state = svc.restart_state(&r.name);
         restart_gen = svc.restart_gen(&r.name);
+        restart_error = svc.restart_error(&r.name);
     }
 
     if args.json {
@@ -184,6 +185,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
             unchecked_at: unchecked.as_ref().map(|(_, at)| *at),
             restart_state: restart_state.clone(),
             restart_gen,
+            restart_error: restart_error.clone(),
         };
         return ctx.print_json(&out);
     }
@@ -194,11 +196,16 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         out += &format!("  means:  {}\n", wrap(&status_meaning(&info)));
         out += &format!("  source: {}\n", info.source);
         if !restart_state.is_empty() {
-            if restart_gen > 0 {
-                out += &format!("  restart: {restart_state} (gen {restart_gen})\n");
+            let mut line = if restart_gen > 0 {
+                format!("  restart: {restart_state} (gen {restart_gen})")
             } else {
-                out += &format!("  restart: {restart_state}\n");
+                format!("  restart: {restart_state}")
+            };
+            if !restart_error.is_empty() {
+                line += &format!(": {restart_error}");
             }
+            out += &line;
+            out.push('\n');
         }
         if !info.model.is_empty() {
             out += &format!("  model:  {}\n", info.model);
@@ -428,6 +435,8 @@ struct StatusJsonOut {
     restart_state: String,
     #[serde(skip_serializing_if = "is_zero_u64")]
     restart_gen: u64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    restart_error: String,
 }
 
 fn is_zero(n: &usize) -> bool {

@@ -549,3 +549,31 @@ fn test_agy_coalesced_batch_and_interrupt_output() {
         serde_json::json!({"decision": "deny", "reason": "stop now"})
     );
 }
+
+#[test]
+fn test_agy_footer_running_tasks() {
+    let tasks_idle = agy_tasks_screen(
+        &["All set."],
+        "",
+        "? for shortcuts                       Gemini 4 Argon · high · 1 task(s) · /tasks",
+    );
+    assert_eq!(namedagents::agy_footer_running_tasks(&tasks_idle), Some(1));
+
+    let ansi_multi = agy_tasks_screen(
+        &["Working."],
+        "",
+        "? for shortcuts\x1b[39m               \x1b[2mGemini 4 Argon · high · 3 task(s) · /tasks\x1b[0m",
+    );
+    assert_eq!(namedagents::agy_footer_running_tasks(&ansi_multi), Some(3));
+
+    let plain_idle = agy_screen(
+        &["Done."],
+        "",
+        "? for shortcuts                                            Gemini 4 Argon · high",
+    );
+    assert_eq!(namedagents::agy_footer_running_tasks(&plain_idle), None);
+
+    // Mentioning `· 2 task(s)` in chat prose without a ruled footer must not trigger.
+    let prose_only = "Some reply mentioning · 2 task(s) · /tasks\n";
+    assert_eq!(namedagents::agy_footer_running_tasks(prose_only), None);
+}

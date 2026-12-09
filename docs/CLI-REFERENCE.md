@@ -507,13 +507,19 @@ agent snapshot restore ID [--apply]              # dry-run by default; --apply r
 
 Each host's `agent bus run` hosts a single event-driven `RestartController`
 (`OP_RESTART`): it runs optional `--apply-practice` before stopping the agent,
-subscribes to the agent's bus status and lifecycle subjects before inspecting
-status or returning for `--self`/`--detach`, waits event-driven for idle
-(continuing through mid-turn permission prompts, with failure-bound timeouts
-only), re-verifies idle before sending `/exit`, drains exiting CLI PIDs via OS
-events (`ExitWatch`), and relaunches unconditionally with preserved
-`_launch_spec` and latest `practice_ver` / CLI version. In bulk selectors
-(`--stale*`, `--all`), busy targets detach immediately and the calling agent
+subscribes to the agent's bus status, lifecycle, and host changed (`CHANGED_JOBS`)
+subjects before inspecting status or returning for `--self`/`--detach`, waits
+event-driven for idle and any running background jobs or subagents (`agent run`
+jobs, Claude `background_tasks`, agy background tasks — continuing through
+mid-turn permission prompts; unbounded on scheduled/detached waits unless
+`--timeout` is set, while handoff, `/exit`, PID reap and relaunch stay bounded),
+re-verifies idle and zero running jobs before sending `/exit`, drains exiting
+CLI PIDs via OS events (`ExitWatch`), and relaunches unconditionally with
+preserved `_launch_spec` and latest `practice_ver` / CLI version. In bulk
+selectors (`--stale*`, `--all`), busy targets (including agents with running
+background jobs or subagents) detach immediately with output stating what each
+agent is waiting on, any recorded failed/interrupted restarts on scoped hosts
+are surfaced in the output (and flagged in `agent fleet`), and the calling agent
 is always scheduled last with `--detach` so it never deadlocks waiting on
 itself.
 

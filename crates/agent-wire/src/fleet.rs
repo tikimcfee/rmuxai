@@ -816,6 +816,26 @@ pub struct FleetAgent {
     /// True when this agent was adopted from a person's existing terminal session.
     #[serde(default, skip_serializing_if = "is_false")]
     pub adopted: bool,
+    /// Current or last turn-boundary restart phase (`waiting_turn_end`,
+    /// `waiting_jobs`, `handoff`, `stopping`, `restarting`, `restarted`,
+    /// `skipped`, `failed`, `interrupted`), empty when never restarted.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub restart_state: String,
+    /// Monotonic turn-boundary restart generation (0 if never restarted).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub restart_gen: u64,
+    /// One-line error or interruption detail for the last failed/interrupted
+    /// restart, empty otherwise.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub restart_error: String,
 }
 
 impl Default for FleetAgent {
@@ -857,6 +877,9 @@ impl Default for FleetAgent {
             cli_version: String::new(),
             cli_stale: false,
             adopted: false,
+            restart_state: String::new(),
+            restart_gen: 0,
+            restart_error: String::new(),
         }
     }
 }
@@ -1349,6 +1372,15 @@ pub struct AgentRow {
     pub resumable: bool,
     #[serde(default)]
     pub adopted: bool,
+    /// Current or last turn-boundary restart phase, empty when never restarted.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub restart_state: String,
+    /// Monotonic turn-boundary restart generation (0 if never restarted).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub restart_gen: u64,
+    /// One-line error or interruption detail for the last failed/interrupted restart.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub restart_error: String,
 }
 
 impl Default for AgentRow {
@@ -1382,6 +1414,9 @@ impl Default for AgentRow {
             attached: None,
             resumable: false,
             adopted: false,
+            restart_state: String::new(),
+            restart_gen: 0,
+            restart_error: String::new(),
         }
     }
 }

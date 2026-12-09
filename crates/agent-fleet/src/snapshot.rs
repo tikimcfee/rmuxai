@@ -584,6 +584,9 @@ fn build_live_fleet_agent(
     };
 
     let staleness = service.agent_staleness(a, status == AGENT_STATUS_ENDED.as_str());
+    let restart_state = service.restart_state(&a.name);
+    let restart_gen = service.restart_gen(&a.name);
+    let restart_error = service.restart_error(&a.name);
     let (transcript_size, transcript_mtime) = stat_transcript(&transcript);
     let harness = transcript_harness(&a.backend, &transcript).to_string();
     let attached = live_sessions.map(|s| s.contains(&a.session_name));
@@ -631,6 +634,9 @@ fn build_live_fleet_agent(
         cli_version: staleness.cli_version,
         cli_stale: staleness.cli_stale,
         adopted: a.adopted,
+        restart_state,
+        restart_gen,
+        restart_error,
     };
     fa.flags = agent_flags(&fa, now);
     Ok(fa)
@@ -695,6 +701,9 @@ fn fleet_agent_to_row(a: FleetAgent) -> AgentRow {
         attached: a.attached,
         resumable: a.resumable.unwrap_or(false),
         adopted: a.adopted,
+        restart_state: a.restart_state,
+        restart_gen: a.restart_gen,
+        restart_error: a.restart_error,
     }
 }
 
