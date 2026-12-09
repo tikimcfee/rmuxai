@@ -34,7 +34,7 @@ Run the full check suite before committing:
 ```bash
 make build                                                 # bin/agent and bin/agent-busd
 make lint                                                  # cargo fmt --all --check (make fmt formats), then clippy -D warnings
-make test                                                  # builds agent-busd, then cargo test --workspace
+make test                                                  # builds agent-busd, then cargo nextest run --workspace + doctests (fallback: cargo test)
 ```
 
 Tests that need a real bus locate `agent-busd` via

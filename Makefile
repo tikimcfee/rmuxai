@@ -29,9 +29,15 @@ build:
 
 # Build agent-busd first so the tests that need a real bus (`agent_bus::installed_busd()`)
 # find the workspace build in `$(CARGO_TARGET_DIR)/debug/agent-busd` (`AGENT_BUSD` overrides).
+# Uses cargo-nextest (honoring `.config/nextest.toml`'s slow-timeout) plus doctests when
+# installed, falling back to plain `cargo test --workspace` otherwise.
 test:
 	$(CARGO) build -p agent-busd
-	$(CARGO) test --workspace
+	@if command -v cargo-nextest >/dev/null 2>&1; then \
+	  $(CARGO) nextest run --workspace && $(CARGO) test --workspace --doc; \
+	else \
+	  $(CARGO) test --workspace; \
+	fi
 
 # Formatting first: it takes a second and needs no build (make fmt fixes it).
 lint:

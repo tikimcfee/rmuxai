@@ -1,3 +1,8 @@
+[profile.default]
+# Slowest real test under heavy load is ~12.4 s; warn at 30 s and terminate at
+# 90 s so a hung test fails the run instead of wedging rmuxai-check indefinitely.
+slow-timeout = { period = "30s", terminate-after = 3 }
+
 # Prioritize slow integration suites so 5–8 s tests start at t = 0 instead of
 # running as a tail straggler after alphabetical binaries finish.
 [[profile.default.overrides]]
