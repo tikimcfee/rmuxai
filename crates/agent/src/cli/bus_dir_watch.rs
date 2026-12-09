@@ -10,7 +10,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub(crate) use agent_bus::{check_socket_path_len, max_socket_path_len};
+pub(crate) use agent_bus::check_socket_path_len;
 
 /// Guard that removes a bound Unix socket on drop only if it is still the exact
 /// socket (`dev`, `ino`) we created.

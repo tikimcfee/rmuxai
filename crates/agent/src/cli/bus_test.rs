@@ -365,10 +365,15 @@ fn bus_start_and_run_reject_overlong_socket_dir_up_front() {
     let long_data_dir = base
         .path()
         .join("d".repeat(agent_bus::max_socket_path_len()));
-    let mut cfg = agent_base::config::Config::default();
-    cfg.host = "local".into();
-    cfg.database_path = long_data_dir.join("rmuxai.db").to_string_lossy().into_owned();
-    cfg.agent_binary = "/opt/my agent/agent".into();
+    let cfg = agent_base::config::Config {
+        host: "local".into(),
+        database_path: long_data_dir
+            .join("rmuxai.db")
+            .to_string_lossy()
+            .into_owned(),
+        agent_binary: "/opt/my agent/agent".into(),
+        ..Default::default()
+    };
     let ctx = Ctx::new(Box::new(std::io::sink()), Box::new(std::io::sink()));
     ctx.set_cfg(cfg.clone());
     let s = BusSettings {
