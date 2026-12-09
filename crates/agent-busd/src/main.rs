@@ -231,6 +231,10 @@ fn launched_by(ppid: i32) -> String {
 }
 
 fn run_checked(cli: &CliArgs, parent_pid: i32) -> anyhow::Result<()> {
+    // Check `bus.sock` against `sockaddr_un.sun_path` before touching the dir
+    // or starting Zenoh so an overlong `--dir` fails fast with a clear error
+    // instead of Zenoh's bare SUN_LEN failure (frictions #80, #101).
+    agent_bus::check_bus_socket_path_len(&cli.dir)?;
     check_bus_dir(&cli.dir)?;
     validate_host(&cli.host)?;
     init_logging(&cli.dir)?;
@@ -1829,5 +1833,58 @@ mod tests {
         let _ = cli.close().await;
         let _ = leaf.close().await;
         let _ = hub.close().await;
+    }
+
+    #[test]
+    fn overlong_dir_fails_up_front_before_touching_files() {
+        let base = tempfile::Builder::new()
+            .prefix("busd-sunlen-")
+            .tempdir()
+            .unwrap();
+        let pad = "a".repeat(agent_bus::max_socket_path_len());
+        let long_dir = base.path().join(&pad);
+        std::fs::create_dir_all(&long_dir).unwrap();
+        std::fs::set_permissions(&long_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let cli = CliArgs {
+            dir: long_dir.clone(),
+            host: "test-host".into(),
+            listen: String::new(),
+            remote_ops: None,
+            no_stdio: true,
+            parent_pid: 0,
+            lease_ms: None,
+            keep_alive: None,
+            backoff_init_ms: None,
+            backoff_max_ms: None,
+        };
+        let err = run_checked(&cli, 0).expect_err("overlong --dir must fail up front");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("bus.sock")
+                && msg.contains("Unix socket limit")
+                && msg.contains("108 on Linux")
+                && msg.contains("104 on macOS")
+                && msg.contains("--dir"),
+            "unexpected error: {msg}"
+        );
+        // Must fail before creating bus.log or busd.lock.
+        assert!(!long_dir.join(BUS_LOG_FILE).exists());
+        assert!(!long_dir.join(BUSD_LOCK_FILE).exists());
+
+        // Through `run` with `--no-stdio`, busd.err records the clear message and exits 1.
+        let code = run(&[
+            "--dir".into(),
+            long_dir.to_string_lossy().into_owned(),
+            "--host".into(),
+            "test-host".into(),
+            "--no-stdio".into(),
+        ]);
+        assert_eq!(code, 1);
+        let err_file = std::fs::read_to_string(long_dir.join(BUSD_ERR_FILE)).unwrap();
+        assert!(
+            err_file.contains("bus.sock") && err_file.contains("Unix socket limit"),
+            "busd.err = {err_file}"
+        );
     }
 }
