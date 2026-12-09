@@ -1,6 +1,7 @@
 //! Port of `tests/natsbus/rpc_test.go`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use agent_bus::{
@@ -1602,7 +1603,9 @@ fn test_dispatch_local_with_slot_does_not_decrement_or_underflow_local_budget() 
     let Some(bus) = crate::common::TestBus::start() else {
         return;
     };
-    struct PracticeManageHandler;
+    struct PracticeManageHandler {
+        manage_calls: Arc<AtomicUsize>,
+    }
     impl agent_bus::Handler for PracticeManageHandler {
         fn list(
             &self,
@@ -1670,6 +1673,7 @@ fn test_dispatch_local_with_slot_does_not_decrement_or_underflow_local_budget() 
             _: &Context,
             req: agent_wire::ManageRequest,
         ) -> anyhow::Result<agent_wire::HostView> {
+            self.manage_calls.fetch_add(1, Ordering::SeqCst);
             Ok(agent_wire::HostView {
                 host: "h1".into(),
                 reachable: true,
@@ -1677,22 +1681,46 @@ fn test_dispatch_local_with_slot_does_not_decrement_or_underflow_local_budget() 
                 ..Default::default()
             })
         }
+        fn manage_cache_pre(&self, _req: &[u8]) -> Option<Vec<agent_bus::FileWatch>> {
+            // Practice slice is uncached; returning None guarantees every
+            // dispatch executes past the cache check through the slot/guard path.
+            None
+        }
     }
 
+    let manage_calls = Arc::new(AtomicUsize::new(0));
     let srv = agent_bus::serve_rpc(
         &bus.conn,
         "h1",
-        Arc::new(PracticeManageHandler),
+        Arc::new(PracticeManageHandler {
+            manage_calls: Arc::clone(&manage_calls),
+        }),
         &[agent_bus::OP_MANAGE, agent_bus::OP_LIST],
     )
     .unwrap();
     let ctx = Context::background();
 
+    let assert_free_local_slots = |expected_free: usize, why: &str| {
+        let mut held = Vec::with_capacity(expected_free);
+        for i in 0..expected_free {
+            held.push(
+                srv.acquire_local_slot()
+                    .unwrap_or_else(|e| panic!("{why}: slot {i}/{expected_free} failed: {e}")),
+            );
+        }
+        let full_err = srv
+            .acquire_local_slot()
+            .err()
+            .unwrap_or_else(|| panic!("{why}: expected busy after {expected_free} free slots"));
+        assert!(full_err.contains("busy:"), "{why}: {full_err}");
+        drop(held);
+    };
+
     // Exact overlapping sequence that wedged the hub bus in release builds:
-    // 1. Request A acquires a local slot and runs `dispatch_local_with_slot(OP_MANAGE)`.
+    // 1. Request A acquires a local slot and runs an uncached `dispatch_local_with_slot(OP_MANAGE)`.
     // 2. Request B acquires a second local slot while A is still holding its slot.
     // 3. Request A drops its slot.
-    // 4. Request B runs `dispatch_local_with_slot(OP_MANAGE)` (with eager
+    // 4. Request B runs an uncached `dispatch_local_with_slot(OP_MANAGE)` (with eager
     //    `need_slot.then_some(WorkerGuard { .. })`, step 1 dropped `local_in_flight`
     //    1 -> 0, step 2 raised 0 -> 1, step 3 dropped 1 -> 0, and step 4 underflowed
     //    `0 - 1` -> panic in debug / `usize::MAX` in release!).
@@ -1702,21 +1730,18 @@ fn test_dispatch_local_with_slot_does_not_decrement_or_underflow_local_budget() 
             &slot_a,
             &ctx,
             agent_bus::OP_MANAGE,
-            br#"{"only":["practice"]}"#,
+            br#"{"only":["practice"],"fresh":true}"#,
         )
         .unwrap();
-
-    // While `slot_a` is still held, exactly `MAX_LOCAL_IN_FLIGHT - 1` slots remain.
-    let mut others = Vec::with_capacity(agent_bus::MAX_LOCAL_IN_FLIGHT - 1);
-    for _ in 0..(agent_bus::MAX_LOCAL_IN_FLIGHT - 1) {
-        others.push(srv.acquire_local_slot().unwrap());
-    }
-    let full_err = srv
-        .acquire_local_slot()
-        .err()
-        .expect("slot_a must still occupy 1 slot after dispatch_local_with_slot");
-    assert!(full_err.contains("busy:"), "{full_err}");
-    drop(others);
+    assert_eq!(
+        manage_calls.load(Ordering::SeqCst),
+        1,
+        "first dispatch must bypass cache and reach handler"
+    );
+    assert_free_local_slots(
+        agent_bus::MAX_LOCAL_IN_FLIGHT - 1,
+        "slot_a must still occupy 1 slot after first dispatch_local_with_slot",
+    );
 
     let slot_b = srv.acquire_local_slot().unwrap();
     drop(slot_a);
@@ -1725,16 +1750,34 @@ fn test_dispatch_local_with_slot_does_not_decrement_or_underflow_local_budget() 
             &slot_b,
             &ctx,
             agent_bus::OP_MANAGE,
-            br#"{"only":["practice"]}"#,
+            br#"{"only":["practice"],"fresh":true}"#,
         )
         .unwrap();
+    assert_eq!(
+        manage_calls.load(Ordering::SeqCst),
+        2,
+        "second overlapping dispatch must bypass cache and run the slot/guard path"
+    );
+    assert_free_local_slots(
+        agent_bus::MAX_LOCAL_IN_FLIGHT - 1,
+        "slot_b must still occupy 1 slot after second dispatch_local_with_slot",
+    );
     drop(slot_b);
 
-    // Subsequent local calls must succeed (no wedged "busy: 32 local requests already in flight")
-    // and `srv.stop()` must drain immediately (`active_workers == 0`).
+    // Re-check full slot count after both overlapping slots drop: exactly
+    // `MAX_LOCAL_IN_FLIGHT` slots must be available (`local_in_flight == 0`).
+    assert_free_local_slots(
+        agent_bus::MAX_LOCAL_IN_FLIGHT,
+        "local_in_flight must return to 0 after dropping slot_a and slot_b",
+    );
+
+    // Subsequent local calls must succeed, leave the full budget free, and let
+    // `srv.stop()` drain immediately (`active_workers == 0`).
     let _ = srv.dispatch_local(&ctx, agent_bus::OP_LIST, b"{}").unwrap();
-    let _slot_c = srv.acquire_local_slot().unwrap();
-    drop(_slot_c);
+    assert_free_local_slots(
+        agent_bus::MAX_LOCAL_IN_FLIGHT,
+        "local_in_flight must return to 0 after dispatch_local",
+    );
     srv.stop();
 }
 

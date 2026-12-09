@@ -967,6 +967,14 @@ fn decode<T: Default + DeserializeOwned>(op: &str, data: &[u8]) -> anyhow::Resul
     serde_json::from_slice(data).map_err(|e| anyhow::anyhow!("malformed {op} request: {e}"))
 }
 
+/// Which concurrency budget a guard holds alongside `active_workers`.
+#[derive(Clone, Copy)]
+enum SlotKind {
+    LocalSlot,
+    LocalOp(&'static str),
+    RemoteOp(&'static str),
+}
+
 struct ServerState {
     stopped: bool,
     in_flight: usize,
@@ -980,6 +988,8 @@ struct ServerState {
     /// don't count.
     transcript_in_flight: usize,
     active_workers: usize,
+    /// Ensures a counter-underflow clamp is logged at most once per server.
+    clamp_warned: bool,
 }
 
 impl ServerState {
@@ -1000,6 +1010,105 @@ impl ServerState {
             OP_TRANSCRIPT => (&mut self.transcript_in_flight, MAX_TRANSCRIPT_IN_FLIGHT),
             _ => (&mut self.local_in_flight, MAX_LOCAL_IN_FLIGHT),
         }
+    }
+
+    /// Decrements the slot counter named by `kind` and `active_workers` with
+    /// saturation so release builds can never wrap to `usize::MAX`. Returns
+    /// `Some((debug_msg, first_warning))` when a counter was already `0`, with
+    /// `first_warning` populated only on the first clamp for this server.
+    fn release_slot_locked(&mut self, kind: SlotKind) -> Option<(String, Option<String>)> {
+        let (slot_name, op, slot_clamped) = match kind {
+            SlotKind::LocalSlot => {
+                let clamped = self.local_in_flight == 0;
+                self.local_in_flight = self.local_in_flight.saturating_sub(1);
+                ("local_in_flight", None, clamped)
+            }
+            SlotKind::LocalOp(op) => {
+                let slot_name = match op {
+                    OP_INDEX => "index_in_flight",
+                    OP_TRANSCRIPT => "transcript_in_flight",
+                    _ => "local_in_flight",
+                };
+                let count = self.local_budget(op).0;
+                let clamped = *count == 0;
+                *count = count.saturating_sub(1);
+                (slot_name, Some(op), clamped)
+            }
+            SlotKind::RemoteOp(op) => {
+                let slot_name = match op {
+                    OP_INDEX => "index_in_flight",
+                    OP_TRANSCRIPT => "transcript_in_flight",
+                    _ => "in_flight",
+                };
+                let count = self.budget(op).0;
+                let clamped = *count == 0;
+                *count = count.saturating_sub(1);
+                (slot_name, Some(op), clamped)
+            }
+        };
+        let active_clamped = self.active_workers == 0;
+        self.active_workers = self.active_workers.saturating_sub(1);
+
+        if !slot_clamped && !active_clamped {
+            return None;
+        }
+        let what = match (slot_clamped, active_clamped) {
+            (true, true) => format!("{slot_name} and active_workers underflow"),
+            (true, false) => format!("{slot_name} underflow"),
+            (false, true) => "active_workers underflow".to_string(),
+            (false, false) => unreachable!(),
+        };
+        let debug_msg = match op {
+            Some(op) => format!("{what} for {op}"),
+            None => what,
+        };
+        let warn = if !self.clamp_warned {
+            self.clamp_warned = true;
+            Some(format!("bus: {debug_msg}; clamped to 0"))
+        } else {
+            None
+        };
+        Some((debug_msg, warn))
+    }
+}
+
+/// Releases one slot from `state`, waking `RpcServer::stop()` when
+/// `active_workers` hits `0`. Logs once per server (outside the lock) if a
+/// counter clamp fires, and asserts in debug builds.
+fn release_slot(state: &(Mutex<ServerState>, Condvar), kind: SlotKind) {
+    let (lock, cvar) = state;
+    let clamped = {
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let clamped = st.release_slot_locked(kind);
+        if st.active_workers == 0 {
+            cvar.notify_all();
+        }
+        clamped
+    };
+    if let Some((_, Some(msg))) = &clamped {
+        eprintln!("{msg}");
+    }
+    debug_assert!(
+        clamped.is_none(),
+        "{}",
+        clamped
+            .as_ref()
+            .map(|(d, _)| d.as_str())
+            .unwrap_or_default()
+    );
+}
+
+/// RAII guard for a remote `serve_rpc` worker thread; releasing on drop keeps
+/// the op budget and `active_workers` balanced on normal exit, spawn failure,
+/// and unwind.
+struct RemoteWorkerGuard {
+    state: Arc<(Mutex<ServerState>, Condvar)>,
+    op: &'static str,
+}
+
+impl Drop for RemoteWorkerGuard {
+    fn drop(&mut self) {
+        release_slot(&self.state, SlotKind::RemoteOp(self.op));
     }
 }
 
@@ -1137,15 +1246,7 @@ pub struct LocalSlotGuard<'a> {
 
 impl Drop for LocalSlotGuard<'_> {
     fn drop(&mut self) {
-        let (lock, cvar) = self.state;
-        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        debug_assert!(st.local_in_flight > 0, "local_in_flight underflow");
-        st.local_in_flight = st.local_in_flight.saturating_sub(1);
-        debug_assert!(st.active_workers > 0, "active_workers underflow");
-        st.active_workers = st.active_workers.saturating_sub(1);
-        if st.active_workers == 0 {
-            cvar.notify_all();
-        }
+        release_slot(self.state, SlotKind::LocalSlot);
     }
 }
 
@@ -1243,10 +1344,22 @@ impl RpcServer {
             return Ok(hit);
         }
 
+        struct LocalWorkerGuard<'a> {
+            state: &'a (Mutex<ServerState>, Condvar),
+            op: &'static str,
+        }
+        impl Drop for LocalWorkerGuard<'_> {
+            fn drop(&mut self) {
+                release_slot(self.state, SlotKind::LocalOp(self.op));
+            }
+        }
+
         // Ops sharing `local_in_flight` skip taking a second slot when the
-        // caller already holds a `LocalSlotGuard` for this request.
+        // caller already holds a `LocalSlotGuard` for this request. Construct
+        // the guard inside the same branch that increments the counters so a
+        // guard can never exist (or drop) without a matching increment.
         let need_slot = !has_local_slot || matches!(static_op, OP_INDEX | OP_TRANSCRIPT);
-        if need_slot {
+        let _guard = if need_slot {
             let (lock, _) = &*self.state;
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             if st.stopped {
@@ -1263,37 +1376,13 @@ impl RpcServer {
             }
             *count += 1;
             st.active_workers += 1;
-        }
-
-        struct WorkerGuard<'a> {
-            state: &'a (Mutex<ServerState>, Condvar),
-            op: &'static str,
-        }
-        impl Drop for WorkerGuard<'_> {
-            fn drop(&mut self) {
-                let (lock, cvar) = self.state;
-                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                let count = st.local_budget(self.op).0;
-                debug_assert!(*count > 0, "local_budget underflow for {}", self.op);
-                *count = count.saturating_sub(1);
-                debug_assert!(
-                    st.active_workers > 0,
-                    "active_workers underflow for {}",
-                    self.op
-                );
-                st.active_workers = st.active_workers.saturating_sub(1);
-                if st.active_workers == 0 {
-                    cvar.notify_all();
-                }
-            }
-        }
-        // Lazy `then` (never `then_some`): constructing `WorkerGuard` eagerly
-        // when `need_slot == false` drops it immediately and underflows
-        // `local_in_flight` / `active_workers`.
-        let _guard = need_slot.then(|| WorkerGuard {
-            state: &self.state,
-            op: static_op,
-        });
+            Some(LocalWorkerGuard {
+                state: &self.state,
+                op: static_op,
+            })
+        } else {
+            None
+        };
 
         let (call_ctx, call_cancel) = Context::with_cancel(ctx);
         let cancel_on_stop = call_cancel.clone();
@@ -1423,6 +1512,7 @@ pub fn serve_rpc<S: AsRef<str>>(
             index_in_flight: 0,
             transcript_in_flight: 0,
             active_workers: 0,
+            clamp_warned: false,
         }),
         Condvar::new(),
     ));
@@ -1480,9 +1570,9 @@ pub fn serve_rpc<S: AsRef<str>>(
                 );
                 return;
             }
-            {
+            let worker_guard = {
                 let (lock, _) = &*state_cl;
-                let mut st = lock.lock().unwrap();
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                 let stopped = st.stopped;
                 let (count, max) = st.budget(op);
                 if *count >= max {
@@ -1506,22 +1596,32 @@ pub fn serve_rpc<S: AsRef<str>>(
                 }
                 *count += 1;
                 st.active_workers += 1;
-            }
+                RemoteWorkerGuard {
+                    state: Arc::clone(&state_cl),
+                    op,
+                }
+            };
 
-            let state_worker = Arc::clone(&state_cl);
             let handler_worker = Arc::clone(&handler_cl);
             let ctx_worker = ctx_cl.with_caller(caller);
             let cache_worker = Arc::clone(&cache_cl);
-            std::thread::spawn(move || {
-                let generation = cache_worker.lock().unwrap().generation;
+            if let Err(e) = std::thread::Builder::new().spawn(move || {
+                let _guard = worker_guard;
+                let generation = cache_worker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .generation;
                 let resp = serve_one(&ctx_worker, &*handler_worker, op, runner, &msg.data);
                 if !reads {
-                    cache_worker.lock().unwrap().invalidate();
+                    cache_worker
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .invalidate();
                 } else if cached
                     && resp.error.is_empty()
                     && let Some(watches) = pre_watches
                 {
-                    cache_worker.lock().unwrap().put(
+                    cache_worker.lock().unwrap_or_else(|e| e.into_inner()).put(
                         &cache_key,
                         generation,
                         watches,
@@ -1529,14 +1629,11 @@ pub fn serve_rpc<S: AsRef<str>>(
                     );
                 }
                 reply(&msg, resp);
-                let (lock, cvar) = &*state_worker;
-                let mut st = lock.lock().unwrap();
-                *st.budget(op).0 -= 1;
-                st.active_workers -= 1;
-                if st.active_workers == 0 {
-                    cvar.notify_all();
-                }
-            });
+            }) {
+                // `worker_guard` was moved into the closure and dropped when
+                // `spawn` returned `Err`, releasing the slot and `active_workers`.
+                eprintln!("bus: spawning {op} worker thread failed: {e}");
+            }
         };
         // Serve only the verified-caller key `rmux/<host>/rpc/<op>/*`.
         let subj = subject_rpc_any_caller(host, op);
@@ -2058,5 +2155,127 @@ mod tests {
             ..Default::default()
         };
         assert!(check_stage_request(&bare_from).is_err());
+    }
+
+    #[test]
+    fn test_release_slot_locked_clamps_and_warns_once() {
+        let mut st = ServerState {
+            stopped: false,
+            in_flight: 1,
+            local_in_flight: 1,
+            index_in_flight: 1,
+            transcript_in_flight: 1,
+            active_workers: 4,
+            clamp_warned: false,
+        };
+
+        // Balanced decrements never clamp or warn.
+        assert!(st.release_slot_locked(SlotKind::LocalSlot).is_none());
+        assert!(
+            st.release_slot_locked(SlotKind::LocalOp(OP_INDEX))
+                .is_none()
+        );
+        assert!(
+            st.release_slot_locked(SlotKind::RemoteOp(OP_TRANSCRIPT))
+                .is_none()
+        );
+        assert!(
+            st.release_slot_locked(SlotKind::RemoteOp(OP_LIST))
+                .is_none()
+        );
+        assert_eq!(st.in_flight, 0);
+        assert_eq!(st.local_in_flight, 0);
+        assert_eq!(st.index_in_flight, 0);
+        assert_eq!(st.transcript_in_flight, 0);
+        assert_eq!(st.active_workers, 0);
+        assert!(!st.clamp_warned);
+
+        // First clamp at 0 saturates both counters and emits a single warning.
+        let (debug_msg, warn) = st
+            .release_slot_locked(SlotKind::LocalSlot)
+            .expect("clamping at 0 must report underflow");
+        assert!(debug_msg.contains("local_in_flight"), "{debug_msg}");
+        assert!(debug_msg.contains("active_workers"), "{debug_msg}");
+        let warn = warn.expect("first clamp must produce a warning");
+        assert!(warn.contains("clamped to 0"), "{warn}");
+        assert_eq!(st.local_in_flight, 0);
+        assert_eq!(st.active_workers, 0);
+        assert!(st.clamp_warned);
+
+        // Subsequent clamps still report debug_msg but do not log again.
+        let (debug_msg2, warn2) = st
+            .release_slot_locked(SlotKind::LocalOp(OP_MANAGE))
+            .expect("second clamp must still report underflow");
+        assert!(debug_msg2.contains("for manage"), "{debug_msg2}");
+        assert!(warn2.is_none(), "second clamp must not re-warn: {warn2:?}");
+
+        // Single-counter clamp names only the counter that actually clamped.
+        let mut st_single = ServerState {
+            stopped: false,
+            in_flight: 0,
+            local_in_flight: 0,
+            index_in_flight: 0,
+            transcript_in_flight: 0,
+            active_workers: 1,
+            clamp_warned: false,
+        };
+        let (debug_single, warn_single) = st_single
+            .release_slot_locked(SlotKind::LocalOp(OP_LIST))
+            .expect("local_in_flight at 0 must clamp");
+        assert_eq!(debug_single, "local_in_flight underflow for list");
+        assert!(warn_single.is_some());
+        assert_eq!(st_single.local_in_flight, 0);
+        assert_eq!(st_single.active_workers, 0);
+    }
+
+    #[test]
+    fn test_remote_worker_guard_releases_budget_and_wakes_stop_on_panic() {
+        let state = Arc::new((
+            Mutex::new(ServerState {
+                stopped: false,
+                in_flight: 1,
+                local_in_flight: 0,
+                index_in_flight: 1,
+                transcript_in_flight: 1,
+                active_workers: 3,
+                clamp_warned: false,
+            }),
+            Condvar::new(),
+        ));
+
+        let g_list = RemoteWorkerGuard {
+            state: Arc::clone(&state),
+            op: OP_LIST,
+        };
+        let g_index = RemoteWorkerGuard {
+            state: Arc::clone(&state),
+            op: OP_INDEX,
+        };
+        let g_transcript = RemoteWorkerGuard {
+            state: Arc::clone(&state),
+            op: OP_TRANSCRIPT,
+        };
+
+        drop(g_index);
+        drop(g_transcript);
+
+        let panicked = std::thread::spawn(move || {
+            let _guard = g_list;
+            panic!("simulated remote worker unwind");
+        });
+
+        let (lock, cvar) = &*state;
+        let mut st = lock.lock().unwrap();
+        while st.active_workers > 0 {
+            st = cvar.wait(st).unwrap();
+        }
+        assert_eq!(st.in_flight, 0);
+        assert_eq!(st.index_in_flight, 0);
+        assert_eq!(st.transcript_in_flight, 0);
+        assert_eq!(st.active_workers, 0);
+        assert!(!st.clamp_warned);
+        drop(st);
+
+        assert!(panicked.join().is_err());
     }
 }
