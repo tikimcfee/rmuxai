@@ -1412,6 +1412,12 @@ pub struct AgentRow {
     /// One-line error or interruption detail for the last failed/interrupted restart.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub restart_error: String,
+    /// Practice revision the agent started on (0 if unset).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub practice_ver: u64,
+    /// True when the host's active practice revision is newer than the agent's.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub practice_stale: bool,
 }
 
 impl Default for AgentRow {
@@ -1448,6 +1454,8 @@ impl Default for AgentRow {
             restart_state: String::new(),
             restart_gen: 0,
             restart_error: String::new(),
+            practice_ver: 0,
+            practice_stale: false,
         }
     }
 }

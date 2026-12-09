@@ -705,6 +705,8 @@ fn fleet_agent_to_row(a: FleetAgent) -> AgentRow {
         restart_state: a.restart_state,
         restart_gen: a.restart_gen,
         restart_error: a.restart_error,
+        practice_ver: a.practice_ver,
+        practice_stale: a.practice_stale,
     }
 }
 

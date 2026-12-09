@@ -89,6 +89,25 @@ fn absolute_path(path: &Path) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("{} isn't valid UTF-8", path.display()))
 }
 
+/// Validates a repository-relative path before passing it after `--`.
+fn validate_rel_path(rel: &str) -> Result<()> {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.starts_with('-')
+        || rel.contains('\\')
+        || rel.contains('\0')
+    {
+        bail!("invalid relative path {rel:?}");
+    }
+    for comp in Path::new(rel).components() {
+        match comp {
+            std::path::Component::Normal(_) => {}
+            _ => bail!("invalid relative path {rel:?}: traversal forbidden"),
+        }
+    }
+    Ok(())
+}
+
 impl GitWriter<'_> {
     /// The same writes, each bounded by `timeout` instead.
     pub fn with_timeout(self, timeout: Duration) -> Self {
@@ -126,6 +145,73 @@ impl GitWriter<'_> {
     /// deleted files; what git ignores stays out.
     pub fn stage_all(&self) -> Result<()> {
         self.run(&["add", "-A"], None).map(drop)
+    }
+
+    /// Validates `rel_paths` are safe repository-relative paths and stages
+    /// only those paths (`git add -- <paths...>`).
+    pub fn stage_paths(&self, rel_paths: &[&str]) -> Result<()> {
+        if rel_paths.is_empty() {
+            bail!("stage_paths requires at least one relative path");
+        }
+        for p in rel_paths {
+            validate_rel_path(p)?;
+        }
+        let mut args: Vec<&str> = vec!["add", "--"];
+        args.extend_from_slice(rel_paths);
+        self.run(&args, None).map(drop)
+    }
+
+    /// Commits ONLY `rel_paths` (`git commit --only -q -F - -- <paths...>`)
+    /// with optional author/committer attribution, leaving any unrelated staged
+    /// index entries untouched. Returns the new HEAD revision id.
+    pub fn commit_paths_with_author(
+        &self,
+        rel_paths: &[&str],
+        message: &str,
+        author_name: &str,
+        author_email: &str,
+    ) -> Result<String> {
+        if rel_paths.is_empty() {
+            bail!("commit_paths_with_author requires at least one path");
+        }
+        for p in rel_paths {
+            validate_rel_path(p)?;
+        }
+        if message.trim().is_empty() {
+            bail!("a commit needs a message");
+        }
+        let root = self.src.root();
+        let mut args: Vec<&str> = vec!["commit", "-q", "-F", "-", "--only", "--"];
+        args.extend_from_slice(rel_paths);
+        let label = format!("git {}", args.join(" "));
+        let mut cmd = write_cmd(root, &args);
+        if !author_name.trim().is_empty() {
+            cmd.env("GIT_AUTHOR_NAME", author_name.trim());
+            cmd.env("GIT_COMMITTER_NAME", author_name.trim());
+        }
+        if !author_email.trim().is_empty() {
+            cmd.env("GIT_AUTHOR_EMAIL", author_email.trim());
+            cmd.env("GIT_COMMITTER_EMAIL", author_email.trim());
+        }
+        let out = run_output_capped(
+            cmd,
+            Some(message.as_bytes().to_vec()),
+            self.timeout,
+            &label,
+            LISTING_CAP,
+        )?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let msg = if err.trim().is_empty() {
+                String::from_utf8_lossy(&out.stdout).into_owned()
+            } else {
+                err.into_owned()
+            };
+            bail!("{label} in {}: {}", root.display(), msg.trim());
+        }
+        self.src
+            .head()?
+            .ok_or_else(|| anyhow::anyhow!("no HEAD after committing"))
     }
 
     /// Commits what is staged with `message` (given on stdin, so any text

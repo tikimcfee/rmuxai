@@ -300,6 +300,8 @@ fn test_agent_row_round_trip_and_live_manage_view() {
         restart_state: String::new(),
         restart_gen: 0,
         restart_error: String::new(),
+        practice_ver: 0,
+        practice_stale: false,
     };
     let wire = serde_json::to_string(&row).unwrap();
     let decoded: agent_manage::AgentRow = serde_json::from_str(&wire).unwrap();

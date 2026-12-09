@@ -898,6 +898,15 @@ fn has_enclosing_git_marker(canon: &Path) -> Result<bool> {
     Ok(false)
 }
 
+/// Structured commit metadata returned by [`GitSource::commits_between`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitDetail {
+    pub sha: String,
+    pub author: String,
+    pub at: String,
+    pub subject: String,
+}
+
 /// Git-backed implementation of [`Source`].
 #[derive(Debug, Clone)]
 pub struct GitSource {
@@ -1429,6 +1438,114 @@ impl GitSource {
             "--",
         ])?;
         Ok(z_split(&out).map(str::to_string).collect())
+    }
+
+    /// Resolves a tag, branch, or revision expression to its full 40-hex
+    /// commit SHA (`rev-parse --verify -q <rev>^{commit}`), or `Ok(None)` if
+    /// no such commit exists.
+    pub fn resolve_commit(&self, rev: &str) -> Result<Option<String>> {
+        let rev = rev.trim();
+        if rev.is_empty() || rev.starts_with('-') {
+            bail!("invalid revision {rev:?}");
+        }
+        let spec = format!("{rev}^{{commit}}");
+        Ok(self
+            .readonly_maybe(&["rev-parse", "--verify", "-q", "--end-of-options", &spec])?
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()))
+    }
+
+    /// Tracked paths under `paths` (or all paths if `paths` is empty) whose
+    /// tree entry differs between `from` and `to`.
+    pub fn diff_names_between(&self, from: &str, to: &str, paths: &[&str]) -> Result<Vec<String>> {
+        let from = check_revision_id(from, "from revision")?;
+        let to = check_revision_id(to, "to revision")?;
+        let mut args: Vec<&str> = vec![
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            "--end-of-options",
+            &from,
+            &to,
+            "--",
+        ];
+        args.extend_from_slice(paths);
+        let out = self.readonly(&args)?;
+        Ok(z_split(&out).map(str::to_string).collect())
+    }
+
+    /// Commits reachable from `include` and not from `exclude` (`exclude..include`),
+    /// newest first, capped at `limit`.
+    pub fn commits_between(
+        &self,
+        exclude: &str,
+        include: &str,
+        limit: usize,
+    ) -> Result<Vec<CommitDetail>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let exclude = check_revision_id(exclude, "exclude revision")?;
+        let include = check_revision_id(include, "include revision")?;
+        let range = format!("{exclude}..{include}");
+        let limit_s = limit.to_string();
+        let out = self.readonly(&[
+            "log",
+            "-n",
+            &limit_s,
+            "--format=%H%x1f%an%x1f%aI%x1f%s",
+            "--end-of-options",
+            &range,
+            "--",
+        ])?;
+        let mut commits = Vec::new();
+        for line in out.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let mut parts = line.splitn(4, '\x1f');
+            let Some(sha) = parts.next() else {
+                continue;
+            };
+            let author = parts.next().unwrap_or_default();
+            let at = parts.next().unwrap_or_default();
+            let subject = parts.next().unwrap_or_default();
+            commits.push(CommitDetail {
+                sha: sha.to_string(),
+                author: author.to_string(),
+                at: at.to_string(),
+                subject: subject.to_string(),
+            });
+        }
+        Ok(commits)
+    }
+
+    /// Returns any paths among `rel_paths` that have staged, unstaged, or
+    /// untracked changes in this work tree (empty when all named paths are clean).
+    pub fn dirty_paths(&self, rel_paths: &[&str]) -> Result<Vec<String>> {
+        if rel_paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut args: Vec<&str> = vec!["status", "--porcelain=v1", "-z", "--"];
+        args.extend_from_slice(rel_paths);
+        let out = self.readonly(&args)?;
+        let mut dirty = Vec::new();
+        let mut iter = z_split(&out);
+        while let Some(entry) = iter.next() {
+            if entry.len() < 4 {
+                continue;
+            }
+            let status = &entry[..2];
+            let path = &entry[3..];
+            if status.contains('R') || status.contains('C') {
+                let _ = iter.next();
+            }
+            dirty.push(path.to_string());
+        }
+        Ok(dirty)
     }
 
     /// Rename detection for this repository: on a partial clone exact

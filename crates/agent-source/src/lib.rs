@@ -84,9 +84,9 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 
 pub use git::{
-    GitSource, GitWriter, LISTING_CAP, LOCAL_OP_TIMEOUT, MIN_GIT_NO_LAZY_FETCH, REFRESH_TIMEOUT,
-    WRITE_OP_TIMEOUT, check_revision_id, claimed_main_checkout, is_missing_object_err,
-    is_timeout_err, normalize_remote,
+    CommitDetail, GitSource, GitWriter, LISTING_CAP, LOCAL_OP_TIMEOUT, MIN_GIT_NO_LAZY_FETCH,
+    REFRESH_TIMEOUT, WRITE_OP_TIMEOUT, check_revision_id, claimed_main_checkout,
+    is_missing_object_err, is_timeout_err, normalize_remote,
 };
 
 /// Capability proving an interactive person authorized a network refresh

@@ -240,6 +240,8 @@ mod tests {
             restart_state: "failed".into(),
             restart_gen: 5,
             restart_error: "exit timed out".into(),
+            practice_ver: 8,
+            practice_stale: true,
         };
         let back: AgentRow = serde_json::from_str(&serde_json::to_string(&full).unwrap()).unwrap();
         assert_eq!(back, full);
