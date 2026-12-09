@@ -1428,7 +1428,7 @@ fn job_captures_stdout_and_stderr_to_output_log_in_both_modes() {
 fn job_with_background_grandchild_inheriting_pipes_does_not_hang() {
     let e = Env::new();
     // Background child sleeps with inherited stdout/stderr; runner must still
-    // finish promptly after the main script exits (within DRAIN_TIMEOUT).
+    // finish promptly once the main script exits (event-driven EAGAIN drain).
     e.script(
         "bg.sh",
         "#!/bin/sh\necho 'before bg'\nsleep 30 &\necho $! > bg.pid\nexit 0\n",
