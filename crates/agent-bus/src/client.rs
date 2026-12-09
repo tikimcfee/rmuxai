@@ -32,12 +32,13 @@ use crate::contract::{
     KeysRequest, KeysResponse, LOCAL_PROBE, ListRequest, ListResponse, LogsRequest, LogsResponse,
     OP_CAPTURE, OP_CLEANUP, OP_FLEET, OP_FRICTION, OP_INDEX, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE,
     OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE, OP_ROSTER, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE,
-    OP_STATUS, OP_STREAM, OP_TEMPLATE, ProbeRequest, ProbeResponse, RESPONSE_DELIVER, RPCResponse,
-    RespondRequest, RestartRequest, RestartResponse, ResumeRequest, ResumeResponse, ReviveRequest,
-    ReviveResponse, STAGE_STAGE, SUBJECT_ROOT, SendRequest, SendResponse, SpawnRequest,
-    SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest,
-    StatusResponse, TEMPLATE_RESUME, TEMPLATE_START, TemplateRequest, TemplateResponse,
-    subject_local, subject_rpc_from, validate_host,
+    OP_STATUS, OP_STREAM, OP_TEMPLATE, OP_TRANSCRIPT, ProbeRequest, ProbeResponse,
+    RESPONSE_DELIVER, RPCResponse, RespondRequest, RestartRequest, RestartResponse, ResumeRequest,
+    ResumeResponse, ReviveRequest, ReviveResponse, STAGE_STAGE, SUBJECT_ROOT, SendRequest,
+    SendResponse, SpawnRequest, SpawnResponse, StageRequest, StageResponse, StateRequest,
+    StateResponse, StatusRequest, StatusResponse, TEMPLATE_RESUME, TEMPLATE_START, TemplateRequest,
+    TemplateResponse, TranscriptRequest, TranscriptResponse, subject_local, subject_rpc_from,
+    validate_host,
 };
 use crate::daemon::BUS_URL_FILE;
 use crate::runtime::{Context, ContextError, block_on};
@@ -1422,6 +1423,20 @@ impl RpcClient {
         Ok(resp)
     }
 
+    /// Reads one bounded, serving-host-scrubbed page of a remote agent's
+    /// transcript (`OP_TRANSCRIPT`), sanitizing every string in the reply.
+    pub fn transcript(
+        &self,
+        ctx: &Context,
+        ref_: &AgentRef,
+        mut req: TranscriptRequest,
+    ) -> anyhow::Result<TranscriptResponse> {
+        req.agent = ref_.name.clone();
+        let mut resp: TranscriptResponse = self.call_agent(ctx, ref_, OP_TRANSCRIPT, &req)?;
+        clean_transcript_response(&mut resp);
+        Ok(resp)
+    }
+
     /// Reads a remote agent's state, one key or (`req.key` empty) every key,
     /// with every string sanitized. Values come redacted by the host.
     pub fn state(
@@ -2030,6 +2045,29 @@ fn clean_fleet_agent_tool_input(a: &mut agent_wire::FleetAgent) {
     }
     for c in &mut a.children {
         clean_fleet_agent_tool_input(c);
+    }
+}
+
+fn clean_transcript_response(resp: &mut TranscriptResponse) {
+    resp.agent = clean(&resp.agent);
+    let s = &mut resp.session;
+    s.session_id = clean(&s.session_id);
+    s.harness = clean(&s.harness);
+    s.project = clean(&s.project);
+    s.title = clean(&s.title);
+    s.agent_name = clean(&s.agent_name);
+    s.model = clean(&s.model);
+    s.version = clean(&s.version);
+    s.git_branch = clean(&s.git_branch);
+    s.status = clean(&s.status);
+    s.end_reason = clean(&s.end_reason);
+    s.continued_in = clean(&s.continued_in);
+    if let Some(p) = &mut s.parent_session {
+        p.session_id = clean(&p.session_id);
+        p.tool_id = clean(&p.tool_id);
+    }
+    for ev in &mut resp.events {
+        clean_json(ev);
     }
 }
 

@@ -10,8 +10,9 @@ use agent_bus::{
     KeysResponse, ListRequest, ListResponse, LogsRequest, LogsResponse, Msg, Observation,
     PeerBundle, RespondRequest, ResumeRequest, ResumeResponse, SendRequest, SendResponse,
     SpawnRequest, SpawnResponse, StateEntryInfo, StateRequest, StateResponse, StatusEvent,
-    StatusRequest, StatusResponse, Time, WaitOptions, connect_local, init_identity, publish_status,
-    start_daemon, subject_rpc_from, subject_status, trust_peer,
+    StatusRequest, StatusResponse, Time, TranscriptRequest, TranscriptResponse, TranscriptSession,
+    WaitOptions, connect_local, init_identity, publish_status, start_daemon, subject_rpc_from,
+    subject_status, trust_peer,
 };
 use tempfile::TempDir;
 
@@ -522,6 +523,7 @@ pub enum RecordedReq {
     /// A manage request, by its `sessions`.
     Manage(i64),
     State(StateRequest),
+    Transcript(TranscriptRequest),
 }
 
 pub const LAZY_DELAY: Duration = Duration::from_millis(200);
@@ -757,6 +759,39 @@ impl Handler for FakeRpc {
             scrubbed: true,
             parts: req.parts(),
             ..Default::default()
+        })
+    }
+
+    fn transcript(
+        &self,
+        ctx: &Context,
+        req: TranscriptRequest,
+    ) -> anyhow::Result<TranscriptResponse> {
+        self.record(RecordedReq::Transcript(req.clone()));
+        self.check(ctx, &req.agent)?;
+        Ok(TranscriptResponse {
+            agent: format!("{}\x1b[31m", req.agent),
+            session: TranscriptSession {
+                session_id: "sess\x1b]0;evil\x07-1".into(),
+                harness: "claude".into(),
+                project: "proj\x07".into(),
+                title: "hi \x1b[2Jthere".into(),
+                size: 512,
+                ..Default::default()
+            },
+            events: vec![serde_json::json!({
+                "id": "e1",
+                "op": "add",
+                "kind": "say",
+                "at": 0,
+                "say": {"text": "hello \x1b]52;c;evil\x07world\nline2"},
+            })],
+            from: req.from,
+            next_from: 0,
+            size: 512,
+            truncated: false,
+            eof: true,
+            scrubbed: true,
         })
     }
 

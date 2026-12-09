@@ -7,9 +7,12 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agent_base::gostd::os::PathError;
+use agent_base::gostd::os::{PathError, errno_text};
 use agent_base::gostd::{filepath, strconv};
-use agent_bus::Context;
+use agent_bus::{
+    Context, MAX_TRANSCRIPT_REPLY, TRANSCRIPT_OMITTED_REASON, TranscriptParentSession,
+    TranscriptRequest, TranscriptResponse, TranscriptSession,
+};
 use agent_discovery::{self as discovery, Agent as DiscoveryAgent, Index, Live, Report, Session};
 use agent_service::{STATE_KEY_EVENT, STATE_KEY_RESULT, STATE_KEY_SESSION_ID, STATE_KEY_STATUS, STATE_KEY_TRANSCRIPT};
 use agent_store::{Store, Time};
@@ -1516,6 +1519,916 @@ impl Drop for Interrupt {
             }
         }
     }
+}
+
+/// Serves `OP_TRANSCRIPT`: returns one bounded, serving-host-scrubbed page of
+/// a store-registered agent's current transcript.
+///
+/// Security invariants:
+/// - Agent name is validated via `validate_agent_name` and resolved strictly
+///   through `svc.transcripts(&req.agent)` (never `resolve_transcript`, raw
+///   paths, or session discovery).
+/// - Scrubbing (`Shape { scrub: true }`, `logs::redact_event`, `logs::redact_line`)
+///   runs unconditionally on the serving host before serialization.
+/// - No raw host filesystem path (`path`, `workgroup.store`, `cwd`, `PathError`)
+///   appears in any reply or error.
+/// - Serialized JSON size is strictly `<= max_bytes.min(MAX_TRANSCRIPT_REPLY)`.
+///   Source lines are committed atomically (never split across pages); if a
+///   single event/line alone exceeds one page budget, a small marker record
+///   (`omitted: true`, `omitted_bytes`, `omitted_reason`) is returned in its
+///   place so `next_from` always advances.
+pub fn serve_transcript(
+    ctx: &Ctx,
+    _c: &Context,
+    req: TranscriptRequest,
+) -> anyhow::Result<TranscriptResponse> {
+    agent_service::validate_agent_name(&req.agent)?;
+    if req.from < -1 {
+        anyhow::bail!("transcript request's from ({}) must be -1 or more", req.from);
+    }
+    if req.until < -1 {
+        anyhow::bail!("transcript request's until ({}) must be -1 or more", req.until);
+    }
+    if req.until >= 0 && req.until <= req.from {
+        anyhow::bail!(
+            "transcript request's until ({}) must be greater than from ({})",
+            req.until,
+            req.from
+        );
+    }
+    let results = Results::parse(
+        if req.results.is_empty() { "whole" } else { &req.results },
+        req.talk && req.results.is_empty(),
+    )?;
+    let shape = Shape {
+        talk: req.talk,
+        results,
+        scrub: true,
+    };
+    let max_bytes = if req.max_bytes == 0 {
+        MAX_TRANSCRIPT_REPLY
+    } else {
+        req.max_bytes.min(MAX_TRANSCRIPT_REPLY)
+    };
+
+    let svc = ctx.service()?;
+    let refs = svc.transcripts(&req.agent);
+    if refs.is_empty() {
+        return match svc.agent(&req.agent) {
+            Ok(_) => anyhow::bail!("agent {} has no transcript yet", req.agent),
+            Err(e) if e.downcast_ref::<agent_service::AgentNotFoundError>().is_some() => Err(e),
+            Err(_) => anyhow::bail!(
+                "no agent named {} on host {}",
+                strconv::quote(&req.agent),
+                ctx.cfg().host
+            ),
+        };
+    }
+    let tref = refs.last().expect("non-empty refs");
+
+    let f = std::fs::File::open(&tref.path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => {
+            anyhow::anyhow!("agent {}'s transcript file is not available", req.agent)
+        }
+        _ => anyhow::anyhow!("can't read transcript for agent {}: {}", req.agent, errno_text(&e)),
+    })?;
+    let info = f.metadata().map_err(|e| {
+        anyhow::anyhow!("can't stat transcript for agent {}: {}", req.agent, errno_text(&e))
+    })?;
+    if info.is_dir() {
+        anyhow::bail!("agent {}'s transcript is not a regular file", req.agent);
+    }
+    let end = info.len() as i64;
+    let mtime = info
+        .modified()
+        .ok()
+        .map(DateTime::<Utc>::from)
+        .map(|dt| agent_bus::Time(dt.fixed_offset()))
+        .unwrap_or_else(agent_bus::Time::zero);
+
+    check_parseable(&f, end).map_err(|e| {
+        anyhow::anyhow!("agent {}'s transcript is not parseable: {e:#}", req.agent)
+    })?;
+    check_line_start(&f, req.from, end)?;
+
+    let boxed_reader = svc.transcript_reader(&tref.backend);
+    let reader: &dyn Reader = match boxed_reader.as_deref() {
+        Some(r) => r,
+        None => match harness_reader(&tref.backend) {
+            Some(r) => r,
+            None => {
+                let mut head = vec![0u8; (end.max(0) as usize).min(TRANSCRIPT_HEAD)];
+                let (n, err) = read_at_full(&f, &mut head, 0);
+                if let Some(e) = err {
+                    anyhow::bail!("can't read transcript for agent {}: {}", req.agent, errno_text(&e));
+                }
+                transcript::detect(&head[..n])
+            }
+        },
+    };
+
+    // Store status for this agent only (never scans session directories).
+    let (store_status, store_end_reason, store_status_at, store_model) = match svc.status_info(&req.agent) {
+        Ok(st) => (
+            st.status.to_string(),
+            st.end_reason.as_str().to_string(),
+            if st.updated_at.is_zero() {
+                agent_bus::Time::zero()
+            } else {
+                agent_bus::Time(st.updated_at.0)
+            },
+            st.model,
+        ),
+        Err(_) => (
+            discovery::STATUS_ENDED.to_string(),
+            "closed".to_string(),
+            agent_bus::Time::zero(),
+            String::new(),
+        ),
+    };
+
+    let build_session = |p: &Parser| -> TranscriptSession {
+        let m = p.session();
+        let session_id = if !m.session_id.is_empty() {
+            m.session_id
+        } else {
+            transcript::session_id_from_path(&tref.path)
+        };
+        let harness = if !m.harness.is_empty() {
+            m.harness
+        } else {
+            reader.harness().to_string()
+        };
+        let project = if !m.project.is_empty() && !m.project.contains('/') {
+            m.project
+        } else if !m.cwd.is_empty() {
+            let base = filepath::base(&m.cwd);
+            if base == "/" || base == "." {
+                String::new()
+            } else {
+                base
+            }
+        } else {
+            String::new()
+        };
+        let model = if !m.model.is_empty() {
+            m.model
+        } else {
+            store_model.clone()
+        };
+        TranscriptSession {
+            session_id,
+            harness,
+            size: end,
+            mtime,
+            project,
+            title: super::logs::redact_line(&m.title),
+            agent_name: super::logs::redact_line(&m.agent_name),
+            model,
+            version: m.version,
+            git_branch: m.git_branch,
+            status: store_status.clone(),
+            end_reason: store_end_reason.clone(),
+            status_at: store_status_at,
+            parent_session: m.parent_session.map(|ps| TranscriptParentSession {
+                session_id: ps.session_id,
+                tool_id: ps.tool_id,
+            }),
+            continued_in: m.continued_in,
+        }
+    };
+
+    let mut popts = transcript::file_options(reader.harness(), &tref.path);
+    popts.requests = req.requests;
+    let mut p = reader.new_parser(popts);
+    let mut finals = Finals::new();
+    let mut turn: Option<TurnRef> = None;
+    let mut turn_at: Option<DateTime<FixedOffset>> = None;
+
+    // Measure initial empty response envelope to derive our working event budget.
+    // Final exact verification after parsing re-checks against `max_bytes` in
+    // case session metadata (title/model/branch) grew while reading.
+    let initial_envelope = empty_transcript_envelope(&req.agent, build_session(&p), req.from, end)?;
+    if initial_envelope > max_bytes {
+        anyhow::bail!(
+            "transcript request's max_bytes ({max_bytes}) is too small for the response envelope ({initial_envelope} bytes)"
+        );
+    }
+    // Reserve modest headroom for session metadata fields discovered during parse.
+    let working_event_budget = max_bytes.saturating_sub(initial_envelope);
+
+    let mut committed: Vec<CommittedLine> = Vec::new();
+    let mut used_event_bytes: usize = 0;
+    let mut committed_event_count: usize = 0;
+    let mut truncated = false;
+
+    let mut dead: Option<HashSet<String>> = (req.until >= 0).then(HashSet::new);
+    let mut window_lines: Vec<BufferedLine> = Vec::new();
+    let mut window_tail_bytes: usize = 0;
+    let mut window_has_non_empty = false;
+    let mut window_overflowed = false;
+
+    let mut cur_line: Option<BufferedLine> = None;
+
+    let mut buf = vec![0u8; 256 << 10];
+    let mut pending: Vec<u8> = Vec::new();
+    let mut off: i64 = 0;
+    let mut stopped_early = false;
+
+    while off < end && !stopped_early {
+        let want = (buf.len() as i64).min(end - off) as usize;
+        let (n, err) = read_at_full(&f, &mut buf[..want], off as u64);
+        off += n as i64;
+        pending.extend_from_slice(&buf[..n]);
+        let start = p.pos().at;
+        let events = p.feed(&pending);
+        let consumed = (p.pos().at - start) as usize;
+        pending.drain(..consumed);
+
+        for raw in events {
+            let e = finals.merge(raw);
+            if e.kind != transcript::KIND_REQUEST
+                && let Some(t) = &e.turn
+                && turn.as_ref().is_none_or(|prev| prev.id != t.id)
+            {
+                turn = Some(t.clone());
+                turn_at = e.time();
+            }
+            if e.abandoned
+                && let Some(d) = &mut dead
+            {
+                d.insert(e.id.clone());
+            }
+            if (req.from >= 0 && e.at <= req.from) || (req.until >= 0 && e.at >= req.until) {
+                continue;
+            }
+            if cur_line.as_ref().is_some_and(|l| l.at != e.at) {
+                let finished = cur_line.take().unwrap();
+                if req.until >= 0 {
+                    push_window_line(
+                        finished,
+                        max_bytes,
+                        &mut window_lines,
+                        &mut window_tail_bytes,
+                        &mut window_has_non_empty,
+                        &mut window_overflowed,
+                    );
+                } else if commit_buffered_line(
+                    finished,
+                    working_event_budget,
+                    &mut committed,
+                    &mut used_event_bytes,
+                    &mut committed_event_count,
+                )? == LineFit::Overflow
+                {
+                    truncated = true;
+                    stopped_early = true;
+                    break;
+                }
+            }
+            let line_buf = cur_line.get_or_insert_with(|| BufferedLine {
+                at: e.at,
+                events: Vec::new(),
+            });
+            if let Some(shaped) = shape.apply(e) {
+                line_buf.events.push(BufferedEvent::from_event(shaped, max_bytes)?);
+            }
+        }
+
+        if let Some(e) = err {
+            anyhow::bail!("can't read transcript for agent {}: {}", req.agent, errno_text(&e));
+        }
+        if n == 0 {
+            break;
+        }
+    }
+
+    if !stopped_early
+        && let Some(finished) = cur_line.take()
+    {
+        if req.until >= 0 {
+            push_window_line(
+                finished,
+                max_bytes,
+                &mut window_lines,
+                &mut window_tail_bytes,
+                &mut window_has_non_empty,
+                &mut window_overflowed,
+            );
+        } else if commit_buffered_line(
+            finished,
+            working_event_budget,
+            &mut committed,
+            &mut used_event_bytes,
+            &mut committed_event_count,
+        )? == LineFit::Overflow
+        {
+            truncated = true;
+        }
+    }
+
+    // For `--until` windows, apply `dead` (branches abandoned after `until`)
+    // now that we've scanned to EOF, then pack lines against the page budget.
+    if req.until >= 0 {
+        let dead = dead.unwrap_or_default();
+        for mut line in window_lines {
+            for ev in &mut line.events {
+                if dead.contains(ev.id()) {
+                    ev.mark_abandoned()?;
+                }
+            }
+            if commit_buffered_line(
+                line,
+                working_event_budget,
+                &mut committed,
+                &mut used_event_bytes,
+                &mut committed_event_count,
+            )? == LineFit::Overflow
+            {
+                truncated = true;
+                break;
+            }
+        }
+        if !truncated && window_overflowed {
+            truncated = true;
+        }
+    }
+
+    // Include Claude Stop-hook provisional reply at EOF when reading without `until`.
+    let mut provisional_ev: Option<BufferedEvent> = None;
+    if req.until < 0
+        && !truncated
+        && reader.harness() == discovery::HARNESS_CLAUDE
+        && let Some(prov) = provisional_event_for_agent(
+            ctx,
+            &req.agent,
+            &tref.path,
+            &mut finals,
+            &p,
+            turn.as_ref(),
+            turn_at,
+        )
+        && let Some(shaped) = shape.apply(prov)
+    {
+        let be = BufferedEvent::from_event(shaped, max_bytes)?;
+        let need = be.raw_bytes() + usize::from(committed_event_count > 0);
+        if !be.is_oversized() && used_event_bytes + need <= working_event_budget {
+            provisional_ev = Some(be);
+        } else if committed_event_count > 0 {
+            // Defer to a fresh page starting at `next_from` so we don't omit needlessly.
+            truncated = true;
+        } else {
+            // Empty page: emit the provisional event's omitted marker so we never stall.
+            provisional_ev = Some(be);
+        }
+    }
+
+    let session = build_session(&p);
+    finalize_transcript_page(
+        &req.agent,
+        session,
+        req.from,
+        req.until,
+        end,
+        max_bytes,
+        committed,
+        provisional_ev,
+        truncated,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineFit {
+    Committed,
+    Overflow,
+}
+
+struct EventMeta {
+    id: String,
+    op: String,
+    seq: usize,
+    at: i64,
+    line: usize,
+    ts: String,
+    turn: Option<TurnRef>,
+    agent: String,
+    abandoned: bool,
+    kind: String,
+}
+
+impl EventMeta {
+    fn from_event(e: &Event) -> Self {
+        Self {
+            id: e.id.clone(),
+            op: e.op.clone(),
+            seq: e.seq,
+            at: e.at,
+            line: e.line,
+            ts: e.ts.clone(),
+            turn: e.turn.clone(),
+            agent: e.agent.clone(),
+            abandoned: e.abandoned,
+            kind: e.kind.clone(),
+        }
+    }
+
+    fn base_map(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut obj = serde_json::Map::new();
+        obj.insert("id".into(), serde_json::Value::String(self.id.clone()));
+        obj.insert("op".into(), serde_json::Value::String(self.op.clone()));
+        obj.insert("seq".into(), serde_json::json!(self.seq));
+        obj.insert("at".into(), serde_json::json!(self.at));
+        obj.insert("line".into(), serde_json::json!(self.line));
+        if !self.ts.is_empty() {
+            obj.insert("ts".into(), serde_json::Value::String(self.ts.clone()));
+        }
+        if let Some(turn) = &self.turn {
+            obj.insert("turn".into(), serde_json::to_value(turn).unwrap_or(serde_json::Value::Null));
+        }
+        if !self.agent.is_empty() {
+            obj.insert("agent".into(), serde_json::Value::String(self.agent.clone()));
+        }
+        if self.abandoned {
+            obj.insert("abandoned".into(), serde_json::Value::Bool(true));
+        }
+        obj.insert("kind".into(), serde_json::Value::String(self.kind.clone()));
+        obj
+    }
+
+    fn to_omitted_marker(&self, raw_bytes: usize) -> (serde_json::Value, usize) {
+        let mut obj = self.base_map();
+        obj.insert("omitted".into(), serde_json::Value::Bool(true));
+        obj.insert("omitted_bytes".into(), serde_json::json!(raw_bytes));
+        obj.insert(
+            "omitted_reason".into(),
+            serde_json::Value::String(TRANSCRIPT_OMITTED_REASON.to_string()),
+        );
+        let val = serde_json::Value::Object(obj);
+        let len = serde_json::to_vec(&val).map_or(0, |b| b.len());
+        (val, len)
+    }
+
+    fn to_omitted_line_marker(&self, event_count: usize, total_bytes: usize) -> (serde_json::Value, usize) {
+        let mut obj = self.base_map();
+        obj.insert("omitted".into(), serde_json::Value::Bool(true));
+        obj.insert("omitted_events".into(), serde_json::json!(event_count));
+        obj.insert("omitted_bytes".into(), serde_json::json!(total_bytes));
+        obj.insert(
+            "omitted_reason".into(),
+            serde_json::Value::String(TRANSCRIPT_OMITTED_REASON.to_string()),
+        );
+        let val = serde_json::Value::Object(obj);
+        let len = serde_json::to_vec(&val).map_or(0, |b| b.len());
+        (val, len)
+    }
+}
+
+enum BufferedEvent {
+    Full {
+        meta: EventMeta,
+        val: serde_json::Value,
+        raw_bytes: usize,
+    },
+    Oversized {
+        meta: EventMeta,
+        raw_bytes: usize,
+    },
+}
+
+impl BufferedEvent {
+    fn from_event(e: Event, max_bytes: usize) -> anyhow::Result<Self> {
+        let meta = EventMeta::from_event(&e);
+        let val = serde_json::to_value(&e)?;
+        let raw_bytes = serde_json::to_vec(&val)?.len();
+        if raw_bytes > max_bytes {
+            Ok(Self::Oversized { meta, raw_bytes })
+        } else {
+            Ok(Self::Full { meta, val, raw_bytes })
+        }
+    }
+
+    fn id(&self) -> &str {
+        match self {
+            Self::Full { meta, .. } | Self::Oversized { meta, .. } => &meta.id,
+        }
+    }
+
+    fn raw_bytes(&self) -> usize {
+        match self {
+            Self::Full { raw_bytes, .. } | Self::Oversized { raw_bytes, .. } => *raw_bytes,
+        }
+    }
+
+    fn is_oversized(&self) -> bool {
+        matches!(self, Self::Oversized { .. })
+    }
+
+    fn mark_abandoned(&mut self) -> anyhow::Result<()> {
+        match self {
+            Self::Full { meta, val, raw_bytes } => {
+                if !meta.abandoned {
+                    meta.abandoned = true;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("abandoned".into(), serde_json::Value::Bool(true));
+                    }
+                    *raw_bytes = serde_json::to_vec(val)?.len();
+                }
+            }
+            Self::Oversized { meta, .. } => {
+                meta.abandoned = true;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct BufferedLine {
+    at: i64,
+    events: Vec<BufferedEvent>,
+}
+
+struct FittedEvent {
+    meta: EventMeta,
+    val: serde_json::Value,
+    len: usize,
+    raw_bytes: usize,
+    is_marker: bool,
+}
+
+struct CommittedLine {
+    at: i64,
+    /// Events committed for this source line (may be empty if filtered out by
+    /// `Shape::apply`; `at` still advances `next_from`).
+    events: Vec<FittedEvent>,
+}
+
+fn push_window_line(
+    line: BufferedLine,
+    max_bytes: usize,
+    window_lines: &mut Vec<BufferedLine>,
+    window_tail_bytes: &mut usize,
+    window_has_non_empty: &mut bool,
+    window_overflowed: &mut bool,
+) {
+    if *window_overflowed {
+        return;
+    }
+    let non_empty = !line.events.is_empty();
+    if non_empty {
+        if *window_has_non_empty {
+            let line_bytes: usize = line.events.iter().map(BufferedEvent::raw_bytes).sum();
+            *window_tail_bytes = window_tail_bytes.saturating_add(line_bytes);
+            if *window_tail_bytes > max_bytes {
+                // Lines after the first non-empty line already exceed max_bytes,
+                // so the page is guaranteed to truncate inside `window_lines`.
+                *window_overflowed = true;
+                window_lines.push(line);
+                return;
+            }
+        } else {
+            *window_has_non_empty = true;
+        }
+    }
+    window_lines.push(line);
+}
+
+fn commit_buffered_line(
+    line: BufferedLine,
+    event_budget: usize,
+    committed: &mut Vec<CommittedLine>,
+    used_event_bytes: &mut usize,
+    committed_event_count: &mut usize,
+) -> anyhow::Result<LineFit> {
+    if line.events.is_empty() {
+        committed.push(CommittedLine {
+            at: line.at,
+            events: Vec::new(),
+        });
+        return Ok(LineFit::Committed);
+    }
+
+    let any_oversized = line.events.iter().any(BufferedEvent::is_oversized);
+    let commas = line.events.len() - usize::from(*committed_event_count == 0);
+    let raw_sum: usize = line.events.iter().map(BufferedEvent::raw_bytes).sum();
+    let need = raw_sum.saturating_add(commas);
+
+    if !any_oversized && used_event_bytes.saturating_add(need) <= event_budget {
+        let fitted = line
+            .events
+            .into_iter()
+            .map(|be| match be {
+                BufferedEvent::Full { meta, val, raw_bytes } => FittedEvent {
+                    meta,
+                    val,
+                    len: raw_bytes,
+                    raw_bytes,
+                    is_marker: false,
+                },
+                BufferedEvent::Oversized { .. } => unreachable!(),
+            })
+            .collect::<Vec<_>>();
+        *used_event_bytes += need;
+        *committed_event_count += fitted.len();
+        committed.push(CommittedLine {
+            at: line.at,
+            events: fitted,
+        });
+        return Ok(LineFit::Committed);
+    }
+
+    // If this page already holds at least one event, stop before this line so
+    // it starts cleanly on the next page instead of omitting needlessly.
+    if *committed_event_count > 0 {
+        return Ok(LineFit::Overflow);
+    }
+
+    // First non-empty line on an empty page exceeds budget: replace the
+    // oversized event(s) with compact omitted markers so paging always progresses.
+    let (fitted, bytes) = fit_first_line(line.events, event_budget)?;
+    *used_event_bytes += bytes;
+    *committed_event_count += fitted.len();
+    committed.push(CommittedLine {
+        at: line.at,
+        events: fitted,
+    });
+    Ok(LineFit::Committed)
+}
+
+/// Fits a single source line onto an otherwise empty page within `event_budget`,
+/// replacing oversized events (largest first) with compact marker records so
+/// paging always progresses past large events.
+fn fit_first_line(
+    events: Vec<BufferedEvent>,
+    event_budget: usize,
+) -> anyhow::Result<(Vec<FittedEvent>, usize)> {
+    let raw_total: usize = events.iter().map(BufferedEvent::raw_bytes).sum();
+    let mut items: Vec<FittedEvent> = Vec::with_capacity(events.len());
+    for be in events {
+        match be {
+            BufferedEvent::Full { meta, val, raw_bytes } => {
+                items.push(FittedEvent {
+                    meta,
+                    val,
+                    len: raw_bytes,
+                    raw_bytes,
+                    is_marker: false,
+                });
+            }
+            BufferedEvent::Oversized { meta, raw_bytes } => {
+                let (marker, mlen) = meta.to_omitted_marker(raw_bytes);
+                items.push(FittedEvent {
+                    meta,
+                    val: marker,
+                    len: mlen,
+                    raw_bytes,
+                    is_marker: true,
+                });
+            }
+        }
+    }
+    let array_bytes = |list: &[FittedEvent]| -> usize {
+        let sum: usize = list.iter().map(|e| e.len).sum();
+        sum.saturating_add(list.len().saturating_sub(1))
+    };
+
+    loop {
+        let total = array_bytes(&items);
+        if total <= event_budget {
+            return Ok((items, total));
+        }
+        // Replace the largest non-marker event with its omitted marker.
+        let largest = items
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| !e.is_marker)
+            .max_by_key(|(_, e)| e.len)
+            .map(|(i, _)| i);
+        match largest {
+            Some(idx) => {
+                let raw_bytes = items[idx].raw_bytes;
+                let (marker, mlen) = items[idx].meta.to_omitted_marker(raw_bytes);
+                items[idx].val = marker;
+                items[idx].len = mlen;
+                items[idx].is_marker = true;
+            }
+            None => {
+                // Every event is already a marker and the line still has too
+                // many events to fit: collapse the line to one marker record.
+                let count = items.len();
+                let first_meta = items.remove(0).meta;
+                let (marker, mlen) = first_meta.to_omitted_line_marker(count, raw_total);
+                if mlen > event_budget {
+                    anyhow::bail!(
+                        "transcript request's max_bytes is too small to fit one page record ({mlen} bytes needed)"
+                    );
+                }
+                return Ok((
+                    vec![FittedEvent {
+                        meta: first_meta,
+                        val: marker,
+                        len: mlen,
+                        raw_bytes: raw_total,
+                        is_marker: true,
+                    }],
+                    mlen,
+                ));
+            }
+        }
+    }
+}
+
+fn empty_transcript_envelope(
+    agent: &str,
+    session: TranscriptSession,
+    from: i64,
+    size: i64,
+) -> anyhow::Result<usize> {
+    let probe = TranscriptResponse {
+        agent: agent.to_string(),
+        session,
+        events: Vec::new(),
+        from,
+        next_from: size.max(from),
+        size,
+        truncated: true,
+        eof: true,
+        scrubbed: true,
+    };
+    Ok(serde_json::to_vec(&probe)?.len())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_transcript_page(
+    agent: &str,
+    session: TranscriptSession,
+    from: i64,
+    until: i64,
+    end: i64,
+    max_bytes: usize,
+    mut committed: Vec<CommittedLine>,
+    mut provisional_ev: Option<BufferedEvent>,
+    mut truncated: bool,
+) -> anyhow::Result<TranscriptResponse> {
+    let build_resp = |committed: &[CommittedLine],
+                      prov: Option<&serde_json::Value>,
+                      truncated: bool|
+     -> TranscriptResponse {
+        let mut events: Vec<serde_json::Value> = committed
+            .iter()
+            .flat_map(|l| l.events.iter().map(|e| e.val.clone()))
+            .collect();
+        if let Some(p) = prov {
+            events.push(p.clone());
+        }
+        let next_from = committed.last().map(|l| l.at).unwrap_or(from);
+        let eof = !truncated && (until < 0 || until >= end);
+        TranscriptResponse {
+            agent: agent.to_string(),
+            session: session.clone(),
+            events,
+            from,
+            next_from,
+            size: end,
+            truncated,
+            eof,
+            scrubbed: true,
+        }
+    };
+
+    let empty_len = empty_transcript_envelope(agent, session.clone(), from, end)?;
+    if empty_len > max_bytes {
+        anyhow::bail!(
+            "transcript request's max_bytes ({max_bytes}) is too small for the response envelope ({empty_len} bytes)"
+        );
+    }
+    let exact_event_budget = max_bytes - empty_len;
+
+    // Resolve provisional event (converting to marker if it's the sole item and oversized).
+    let mut prov_val: Option<serde_json::Value> = match provisional_ev.take() {
+        Some(BufferedEvent::Full { val, raw_bytes, meta }) => {
+            if raw_bytes <= exact_event_budget {
+                Some(val)
+            } else if committed.iter().any(|l| !l.events.is_empty()) {
+                truncated = true;
+                None
+            } else {
+                let (marker, mlen) = meta.to_omitted_marker(raw_bytes);
+                if mlen > exact_event_budget {
+                    anyhow::bail!(
+                        "transcript request's max_bytes ({max_bytes}) is too small to fit one page record"
+                    );
+                }
+                Some(marker)
+            }
+        }
+        Some(BufferedEvent::Oversized { meta, raw_bytes }) => {
+            if committed.iter().any(|l| !l.events.is_empty()) {
+                truncated = true;
+                None
+            } else {
+                let (marker, mlen) = meta.to_omitted_marker(raw_bytes);
+                if mlen > exact_event_budget {
+                    anyhow::bail!(
+                        "transcript request's max_bytes ({max_bytes}) is too small to fit one page record"
+                    );
+                }
+                Some(marker)
+            }
+        }
+        None => None,
+    };
+
+    // Exact serialized length check: if session metadata grew during parsing,
+    // pop trailing whole lines (or re-fit the sole remaining line once) until
+    // the encoded reply is strictly `<= max_bytes`.
+    let mut refitted_single = false;
+    loop {
+        let resp = build_resp(&committed, prov_val.as_ref(), truncated);
+        let actual_len = serde_json::to_vec(&resp)?.len();
+        if actual_len <= max_bytes {
+            return Ok(resp);
+        }
+        let non_empty_count = committed.iter().filter(|l| !l.events.is_empty()).count();
+        if prov_val.is_some() && non_empty_count > 0 {
+            prov_val = None;
+            truncated = true;
+            continue;
+        }
+        if non_empty_count > 1 {
+            while let Some(popped) = committed.pop() {
+                if !popped.events.is_empty() {
+                    break;
+                }
+            }
+            truncated = true;
+            continue;
+        }
+        if non_empty_count == 1 && !refitted_single {
+            refitted_single = true;
+            let idx = committed.iter().position(|l| !l.events.is_empty()).unwrap();
+            let line = std::mem::take(&mut committed[idx].events);
+            let as_buf: Vec<BufferedEvent> = line
+                .into_iter()
+                .map(|e| {
+                    if e.is_marker {
+                        BufferedEvent::Oversized {
+                            meta: e.meta,
+                            raw_bytes: e.raw_bytes,
+                        }
+                    } else {
+                        BufferedEvent::Full {
+                            meta: e.meta,
+                            val: e.val,
+                            raw_bytes: e.raw_bytes,
+                        }
+                    }
+                })
+                .collect();
+            let (refitted, _) = fit_first_line(as_buf, exact_event_budget)?;
+            committed[idx].events = refitted;
+            continue;
+        }
+        anyhow::bail!(
+            "transcript request's max_bytes ({max_bytes}) is too small for the response envelope"
+        );
+    }
+}
+
+fn provisional_event_for_agent(
+    ctx: &Ctx,
+    agent: &str,
+    path: &str,
+    finals: &mut Finals,
+    p: &Parser,
+    turn: Option<&TurnRef>,
+    turn_at: Option<DateTime<FixedOffset>>,
+) -> Option<Event> {
+    let turn = turn?;
+    let store = ctx.store().ok()?;
+    let entries = store.list_state(agent).ok()?;
+    let mut result = None;
+    let mut current = false;
+    for e in entries {
+        if e.key == STATE_KEY_RESULT {
+            result = Some(e);
+        } else if e.key == STATE_KEY_TRANSCRIPT {
+            current = same_path(&e.value, path);
+        }
+    }
+    let result = result?;
+    if result.value.is_empty() || !current {
+        return None;
+    }
+    if let Some(turn_at) = turn_at
+        && result.updated_at.0 < turn_at
+    {
+        return None;
+    }
+    let pos = p.pos();
+    let ts = result.updated_at.utc().format_rfc3339_nano();
+    let mut e = finals.provisional(&turn.id, &result.value, &ts, pos)?;
+    e.seq = pos.seq;
+    Some(e)
 }
 
 #[cfg(test)]

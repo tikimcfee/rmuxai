@@ -629,3 +629,152 @@ fn test_fit_logs_head() {
     );
     assert_eq!(fit_logs_head(&big, 60, false).output, "");
 }
+
+/// End-to-end `OP_TRANSCRIPT` over a real scratch bus: serving-host scrubbing,
+/// zero host filesystem paths, multi-page + oversized-event progression,
+/// store-only agent rejection, and `--remote-ops` narrowing.
+#[test]
+fn test_remote_transcript_over_bus_scrubbed_paginated_and_narrowed() {
+    crate::require_termd!();
+    let mut env = setup_logs();
+    crate::require_bus!(env.serve_as_h1());
+    let dir = temp_dir("agent-cli-tx-remote-");
+    let dir_str = dir.path().to_string_lossy().into_owned();
+    let path = dir
+        .path()
+        .join("remote-sess.jsonl")
+        .to_string_lossy()
+        .into_owned();
+    let tok = format!("{}{}", ["gh", "p_"].concat(), "RemoteBus0123456789abcde");
+    let img_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB";
+    let lines = [
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u1",
+            "sessionId": "remote-sess",
+            "cwd": "/home/user/remote-proj",
+            "timestamp": "2026-08-01T12:00:00Z",
+            "message": {"role": "user", "content": [
+                {"type": "text", "text": format!("token {tok}")},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": img_b64}},
+            ]},
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "uuid": "a1",
+            "timestamp": "2026-08-01T12:00:01Z",
+            "message": {"role": "assistant", "content": [
+                {"type": "text", "text": "B".repeat(3500)},
+            ]},
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "uuid": "a2",
+            "timestamp": "2026-08-01T12:00:02Z",
+            "message": {"role": "assistant", "stop_reason": "end_turn", "content": [
+                {"type": "text", "text": "done"},
+            ]},
+        }),
+    ];
+    let body = lines
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    write_test_file(&path, &body);
+    hook_transcript(&env, &path);
+
+    let ctx = Context::background();
+    let target = agent_bus::AgentRef::new("worker", "h1");
+
+    // Paginate over the bus with tight max_bytes: middle oversized event turns
+    // into a compact marker and paging completes cleanly to eof=true.
+    let mut from = -1i64;
+    let mut got_events = Vec::new();
+    let cap = 1200usize;
+    for step in 0..10 {
+        let resp = super::remote::call_remote(&env.ctx, "h1", |c| {
+            c.transcript(
+                &ctx,
+                &target,
+                agent_bus::TranscriptRequest {
+                    from,
+                    max_bytes: cap,
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+        assert!(resp.scrubbed, "step {step} must be scrubbed");
+        let wire = serde_json::to_string(&resp).unwrap();
+        assert!(
+            wire.len() <= cap,
+            "step {step} exceeded cap: {}",
+            wire.len()
+        );
+        for forbidden in [&tok, &img_b64.to_string(), &dir_str, &path] {
+            assert!(
+                !wire.contains(forbidden.as_str()),
+                "leaked {forbidden:?}: {wire}"
+            );
+        }
+        assert_eq!(resp.session.project, "remote-proj");
+        got_events.extend(resp.events);
+        if resp.eof {
+            assert!(!resp.truncated);
+            break;
+        }
+        assert!(resp.next_from > from);
+        from = resp.next_from;
+        assert!(step < 9, "remote pagination did not finish");
+    }
+    assert_eq!(got_events.len(), 3);
+    assert!(
+        got_events[0]
+            .pointer("/prompt/text")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.contains("[redacted: token]"))
+    );
+    assert_eq!(got_events[1]["omitted"], true);
+    assert_eq!(
+        got_events[1]["omitted_reason"],
+        agent_bus::TRANSCRIPT_OMITTED_REASON
+    );
+    assert_eq!(
+        got_events[2].pointer("/say/text").and_then(|v| v.as_str()),
+        Some("done")
+    );
+
+    // Unknown agent rejected over the bus without leaking paths.
+    let err = format!(
+        "{:#}",
+        super::remote::call_remote(&env.ctx, "h1", |c| {
+            c.transcript(
+                &ctx,
+                &agent_bus::AgentRef::new("nobody", "h1"),
+                agent_bus::TranscriptRequest::default(),
+            )
+        })
+        .unwrap_err()
+    );
+    assert!(err.contains("not found"), "{err}");
+    assert!(
+        !err.contains(&dir_str) && !err.contains(&env.cfg.log_dir),
+        "{err}"
+    );
+
+    // Narrowed --remote-ops without OP_TRANSCRIPT refuses remote callers.
+    let mut env2 = setup_logs();
+    let without: Vec<&str> = agent_bus::DEFAULT_REMOTE_OPS
+        .iter()
+        .copied()
+        .filter(|&op| op != agent_bus::OP_TRANSCRIPT)
+        .collect();
+    crate::require_bus!(env2.serve_as_h1_with(&without));
+    let err2 = super::remote::call_remote(&env2.ctx, "h1", |c| {
+        c.transcript(&ctx, &target, agent_bus::TranscriptRequest::default())
+    })
+    .unwrap_err();
+    assert!(super::remote::is_no_responders(&err2), "{err2:#}");
+}

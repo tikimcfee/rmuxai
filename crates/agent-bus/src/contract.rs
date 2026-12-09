@@ -16,7 +16,9 @@ pub use agent_wire::{
     ChangedEvent, FleetAgent, FleetFinding, FleetFriction, FleetHandoff, FleetHost, FleetJob,
     FleetLongSession, FleetReport, FleetRequest, FleetView, FocusEvent, LINE_MESSAGE,
     MESSAGE_DELIVERED, MESSAGE_HELD, MESSAGE_LINES_KEPT, MESSAGE_PREVIEW_CHARS, MESSAGE_TYPED,
-    MESSAGE_UNSENT, MessageLine, RPCResponse, SessionEvent, StatusEvent, VIA_BUS, VIA_LOCAL,
+    MESSAGE_UNSENT, MessageLine, RPCResponse, SessionEvent, StatusEvent, TRANSCRIPT_OFFSET_NONE,
+    TRANSCRIPT_OMITTED_REASON, TranscriptParentSession, TranscriptRequest, TranscriptResponse,
+    TranscriptSession, VIA_BUS, VIA_LOCAL,
 };
 
 use crate::gotime::Time;
@@ -76,6 +78,8 @@ pub const OP_RESTART: &str = "restart";
 /// `rmux/<target>/stream/open/<caller>`). Terminal-agnostic transport gated on
 /// `rmux/<host>/serves/stream` and `--remote-ops`.
 pub const OP_STREAM: &str = "stream";
+/// Bounded, serving-host-scrubbed windowed transcript reads for a store-registered agent.
+pub const OP_TRANSCRIPT: &str = "transcript";
 
 /// Bounds an `index` answer: hits are cut to fit, the provenance kept.
 pub const MAX_INDEX_REPLY: usize = 512 << 10;
@@ -109,6 +113,7 @@ pub const ALL_OPS: &[&str] = &[
     OP_REVIVE,
     OP_RESTART,
     OP_STREAM,
+    OP_TRANSCRIPT,
 ];
 
 /// Ops a bus serves to other hosts unless configured otherwise: every op.
@@ -1142,6 +1147,9 @@ impl LogsRequest {
 }
 
 pub const MAX_LOGS_REPLY: usize = 512 << 10;
+
+/// Bounds one `OP_TRANSCRIPT` reply in encoded JSON bytes (matches [`MAX_LOGS_REPLY`]).
+pub const MAX_TRANSCRIPT_REPLY: usize = 512 << 10;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogsResponse {

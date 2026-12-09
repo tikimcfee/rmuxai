@@ -10,6 +10,7 @@ pub mod fleet;
 pub mod rpc;
 mod serde_helpers;
 pub mod time;
+pub mod transcript;
 pub mod validate;
 
 pub use control::{
@@ -39,6 +40,10 @@ pub use fleet::{
 };
 pub use rpc::RPCResponse;
 pub use time::Time;
+pub use transcript::{
+    TRANSCRIPT_OFFSET_NONE, TRANSCRIPT_OMITTED_REASON, TranscriptParentSession, TranscriptRequest,
+    TranscriptResponse, TranscriptSession,
+};
 pub use validate::{
     WireError, is_valid_name, validate_agent, validate_bot, validate_client, validate_host,
     validate_terminal,
@@ -553,5 +558,84 @@ mod tests {
         let back: RPCResponse = serde_json::from_str(&raw).unwrap();
         assert_eq!(back.error, "");
         assert_eq!(back.data.unwrap().get(), "42");
+    }
+
+    #[test]
+    fn transcript_wire_defaults_and_round_trip() {
+        let minimal: TranscriptRequest = serde_json::from_str(r#"{"agent":"lead"}"#).unwrap();
+        assert_eq!(minimal.agent, "lead");
+        assert_eq!(minimal.from, TRANSCRIPT_OFFSET_NONE);
+        assert_eq!(minimal.until, TRANSCRIPT_OFFSET_NONE);
+        assert_eq!(minimal.max_bytes, 0);
+        assert!(!minimal.talk);
+        assert_eq!(minimal.results, "");
+        assert!(!minimal.requests);
+        assert_eq!(
+            serde_json::to_string(&minimal).unwrap(),
+            r#"{"agent":"lead"}"#
+        );
+
+        // Explicit nulls for from/until also decode to -1.
+        let nulls: TranscriptRequest =
+            serde_json::from_str(r#"{"agent":"lead","from":null,"until":null,"results":null}"#)
+                .unwrap();
+        assert_eq!(nulls, minimal);
+
+        let full_req = TranscriptRequest {
+            agent: "lead".into(),
+            from: 1024,
+            until: 4096,
+            max_bytes: 32768,
+            talk: true,
+            results: "once".into(),
+            requests: true,
+        };
+        let raw_req = serde_json::to_string(&full_req).unwrap();
+        let back_req: TranscriptRequest = serde_json::from_str(&raw_req).unwrap();
+        assert_eq!(back_req, full_req);
+
+        let at = Time::date_utc(2026, 12, 9, 1, 0, 0, 0);
+        let resp = TranscriptResponse {
+            agent: "lead".into(),
+            session: TranscriptSession {
+                session_id: "sess-1".into(),
+                harness: "claude".into(),
+                size: 8192,
+                mtime: at,
+                project: "rmuxai".into(),
+                title: "fix bug".into(),
+                agent_name: "lead".into(),
+                model: "claude-opus-4".into(),
+                version: "2.1.0".into(),
+                git_branch: "main".into(),
+                status: "idle".into(),
+                end_reason: String::new(),
+                status_at: at,
+                parent_session: Some(TranscriptParentSession {
+                    session_id: "parent-1".into(),
+                    tool_id: "toolu_1".into(),
+                }),
+                continued_in: "sess-2".into(),
+            },
+            events: vec![serde_json::json!({"id":"e1","op":"add","kind":"say","at":0})],
+            from: -1,
+            next_from: 0,
+            size: 8192,
+            truncated: false,
+            eof: true,
+            scrubbed: true,
+        };
+        let raw_resp = serde_json::to_string(&resp).unwrap();
+        // Path-free by construction: no path/store/cwd keys exist on TranscriptSession.
+        let val: serde_json::Value = serde_json::from_str(&raw_resp).unwrap();
+        let sess_obj = val["session"].as_object().unwrap();
+        for forbidden in ["path", "store", "cwd", "workgroup"] {
+            assert!(
+                !sess_obj.contains_key(forbidden),
+                "TranscriptSession must not serialize {forbidden:?}: {raw_resp}"
+            );
+        }
+        let back_resp: TranscriptResponse = serde_json::from_str(&raw_resp).unwrap();
+        assert_eq!(back_resp, resp);
     }
 }

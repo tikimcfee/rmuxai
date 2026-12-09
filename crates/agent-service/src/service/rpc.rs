@@ -13,13 +13,13 @@ use agent_bus::{
     DeliverResponse, FleetHost, FleetRequest, FrictionRequest, FrictionResponse, Handler,
     KeysRequest, KeysResponse, ListRequest, ListResponse, LogsRequest, LogsResponse,
     MAX_STATE_REPLY, MESSAGE_LINES_KEPT, OP_CLEANUP, OP_FLEET, OP_LOGS, OP_RESTART, OP_RESUME,
-    OP_REVIVE, OP_TEMPLATE, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS, RESPONSE_DENY,
-    RespondRequest, RestartRequest, RestartResponse, ResumeRequest, ResumeResponse, ReviveRequest,
-    ReviveResponse, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, SendRequest, SendResponse, SpawnRequest,
-    SpawnResponse, SpawnTaskStatus, StageDisplay, StageRequest, StageResponse, StagedInfo,
-    StagedTerminalInfo, StateEntryInfo, StateRequest, StateResponse, StatusRequest, StatusResponse,
-    TaskArtifactKind, TaskReply, TaskRequest, TemplateRequest, TemplateResponse, parse_agent_ref,
-    validate_task_id,
+    OP_REVIVE, OP_TEMPLATE, OP_TRANSCRIPT, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS,
+    RESPONSE_DENY, RespondRequest, RestartRequest, RestartResponse, ResumeRequest, ResumeResponse,
+    ReviveRequest, ReviveResponse, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, SendRequest, SendResponse,
+    SpawnRequest, SpawnResponse, SpawnTaskStatus, StageDisplay, StageRequest, StageResponse,
+    StagedInfo, StagedTerminalInfo, StateEntryInfo, StateRequest, StateResponse, StatusRequest,
+    StatusResponse, TaskArtifactKind, TaskReply, TaskRequest, TemplateRequest, TemplateResponse,
+    TranscriptRequest, TranscriptResponse, parse_agent_ref, validate_task_id,
 };
 use agent_store::Agent;
 
@@ -34,6 +34,9 @@ use super::user_home_dir;
 
 /// The logs op's logic, which lives in the CLI.
 pub type LogsFn = Box<dyn Fn(&Context, LogsRequest) -> Result<LogsResponse> + Send + Sync>;
+/// The bounded transcript RPC's logic, which lives in the CLI.
+pub type TranscriptFn =
+    Box<dyn Fn(&Context, TranscriptRequest) -> Result<TranscriptResponse> + Send + Sync>;
 /// The resume op's logic, which lives in the CLI.
 pub type ResumeFn = Box<dyn Fn(&Context, ResumeRequest) -> Result<ResumeResponse> + Send + Sync>;
 /// The cleanup op's logic, which lives in the CLI.
@@ -119,6 +122,7 @@ impl AgentService {
 #[derive(Default)]
 pub struct RpcExtras {
     pub logs: Option<LogsFn>,
+    pub transcript: Option<TranscriptFn>,
     pub resume: Option<ResumeFn>,
     pub cleanup: Option<CleanupFn>,
     pub revive: Option<ReviveFn>,
@@ -162,6 +166,13 @@ impl Handler for RpcHandler {
             bail!("this host's bus doesn't serve {OP_LOGS}");
         };
         logs(ctx, req).map_err(remote_err)
+    }
+
+    fn transcript(&self, ctx: &Context, req: TranscriptRequest) -> Result<TranscriptResponse> {
+        let Some(transcript) = &self.x.transcript else {
+            bail!("this host's bus doesn't serve {OP_TRANSCRIPT}");
+        };
+        transcript(ctx, req).map_err(remote_err)
     }
 
     fn resume(&self, ctx: &Context, req: ResumeRequest) -> Result<ResumeResponse> {

@@ -20,16 +20,16 @@ use crate::contract::{
     CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse, DeliverResponse,
     FRICTION_ACTIONS, FRICTION_GET, FRICTION_LIST, FRICTION_LIST_STATUSES, FRICTION_RESOLVE,
     FleetHost, FleetRequest, FrictionRequest, FrictionResponse, KeysRequest, KeysResponse,
-    ListRequest, ListResponse, LogsRequest, LogsResponse, OP_CAPTURE, OP_CLEANUP, OP_FLEET,
-    OP_FRICTION, OP_INDEX, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_PRACTICE, OP_RESPOND,
-    OP_RESTART, OP_RESUME, OP_REVIVE, OP_ROSTER, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS,
-    OP_STREAM, OP_TASKS, OP_TEMPLATE, PracticeReply, PracticeRequest, RESPONSE_DELIVER,
-    RPCResponse, RespondRequest, RestartRequest, RestartResponse, ResumeRequest, ResumeResponse,
-    ReviveRequest, ReviveResponse, STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE,
-    SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageRequest, StageResponse,
-    StateRequest, StateResponse, StatusRequest, StatusResponse, TEMPLATE_ACTIONS, TEMPLATE_LIST,
-    TaskReply, TaskRequest, TemplateRequest, TemplateResponse, parse_agent_ref, validate_agent,
-    validate_host,
+    ListRequest, ListResponse, LogsRequest, LogsResponse, MAX_TRANSCRIPT_REPLY, OP_CAPTURE,
+    OP_CLEANUP, OP_FLEET, OP_FRICTION, OP_INDEX, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_PRACTICE,
+    OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE, OP_ROSTER, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE,
+    OP_STATUS, OP_STREAM, OP_TASKS, OP_TEMPLATE, OP_TRANSCRIPT, PracticeReply, PracticeRequest,
+    RESPONSE_DELIVER, RPCResponse, RespondRequest, RestartRequest, RestartResponse, ResumeRequest,
+    ResumeResponse, ReviveRequest, ReviveResponse, STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST,
+    STAGE_STAGE, SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageRequest,
+    StageResponse, StateRequest, StateResponse, StatusRequest, StatusResponse, TEMPLATE_ACTIONS,
+    TEMPLATE_LIST, TaskReply, TaskRequest, TemplateRequest, TemplateResponse, TranscriptRequest,
+    TranscriptResponse, parse_agent_ref, validate_agent, validate_host,
 };
 use crate::runtime::{CancelFn, Context};
 
@@ -50,6 +50,11 @@ pub const MAX_LOCAL_IN_FLIGHT: usize = 32;
 /// embedder (one GPU shared with its own searches), and a slow one must
 /// never starve `status` or `send`. More get a `"busy"` reply.
 pub const MAX_INDEX_IN_FLIGHT: usize = 3;
+
+/// Bounds `transcript` reads a bus serves at once, apart from [`MAX_IN_FLIGHT`]:
+/// parsing a large transcript is CPU/IO work and must never starve `status`,
+/// `send`, or `manage`. More get a `"busy"` reply.
+pub const MAX_TRANSCRIPT_IN_FLIGHT: usize = 8;
 
 /// Executes RPC ops on the local host, one method per op (`RPCHandler` in Go).
 pub trait Handler: Send + Sync + 'static {
@@ -124,6 +129,15 @@ pub trait Handler: Send + Sync + 'static {
     fn restart(&self, _ctx: &Context, _req: RestartRequest) -> anyhow::Result<RestartResponse> {
         anyhow::bail!("this host's bus doesn't serve {OP_RESTART}")
     }
+    /// Reads one bounded, serving-host-scrubbed page of a store-registered
+    /// agent's transcript (`OP_TRANSCRIPT`).
+    fn transcript(
+        &self,
+        _ctx: &Context,
+        _req: TranscriptRequest,
+    ) -> anyhow::Result<TranscriptResponse> {
+        anyhow::bail!("this host's bus doesn't serve {OP_TRANSCRIPT}")
+    }
 }
 
 type OpRunner = fn(&Context, &dyn Handler, &[u8]) -> anyhow::Result<Option<Box<RawValue>>>;
@@ -151,6 +165,7 @@ const RPC_OPS: &[(&str, OpRunner)] = &[
     (OP_CLEANUP, run_cleanup),
     (OP_REVIVE, run_revive),
     (OP_RESTART, run_restart),
+    (OP_TRANSCRIPT, run_transcript),
 ];
 
 fn find_op(op: &str) -> Option<(&'static str, OpRunner)> {
@@ -487,6 +502,46 @@ fn run_logs(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Optio
         anyhow::bail!("logs request's lines must be at least 1");
     }
     encode_opt(OP_LOGS, h.logs(ctx, req)?)
+}
+
+fn run_transcript(
+    ctx: &Context,
+    h: &dyn Handler,
+    data: &[u8],
+) -> anyhow::Result<Option<Box<RawValue>>> {
+    let mut req: TranscriptRequest = decode(OP_TRANSCRIPT, data)?;
+    validate_agent(&req.agent)?;
+    if req.from < -1 {
+        anyhow::bail!(
+            "transcript request's from ({}) must be -1 or more",
+            req.from
+        );
+    }
+    if req.until < -1 {
+        anyhow::bail!(
+            "transcript request's until ({}) must be -1 or more",
+            req.until
+        );
+    }
+    if req.until >= 0 && req.until <= req.from {
+        anyhow::bail!(
+            "transcript request's until ({}) must be greater than from ({})",
+            req.until,
+            req.from
+        );
+    }
+    if !req.results.is_empty() && !matches!(req.results.as_str(), "whole" | "once" | "none") {
+        anyhow::bail!(
+            "transcript request's results {} must be whole, once, or none",
+            quote(&req.results)
+        );
+    }
+    req.max_bytes = if req.max_bytes == 0 {
+        MAX_TRANSCRIPT_REPLY
+    } else {
+        req.max_bytes.min(MAX_TRANSCRIPT_REPLY)
+    };
+    encode_opt(OP_TRANSCRIPT, h.transcript(ctx, req)?)
 }
 
 fn run_state(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
@@ -832,6 +887,8 @@ struct ServerState {
     /// `index` searches in flight, which `in_flight` and `local_in_flight`
     /// don't count.
     index_in_flight: usize,
+    /// `transcript` reads in flight, which `in_flight` doesn't count.
+    transcript_in_flight: usize,
     active_workers: usize,
 }
 
@@ -840,6 +897,7 @@ impl ServerState {
     fn budget(&mut self, op: &str) -> (&mut usize, usize) {
         match op {
             OP_INDEX => (&mut self.index_in_flight, MAX_INDEX_IN_FLIGHT),
+            OP_TRANSCRIPT => (&mut self.transcript_in_flight, MAX_TRANSCRIPT_IN_FLIGHT),
             _ => (&mut self.in_flight, MAX_IN_FLIGHT),
         }
     }
@@ -876,6 +934,7 @@ const CACHE_KEEPING_OPS: &[&str] = &[
     OP_INDEX,
     OP_TASKS,
     OP_PRACTICE,
+    OP_TRANSCRIPT,
 ];
 
 // MAX_CACHED_REPLIES bounds the distinct manage requests kept at once.
@@ -1148,6 +1207,7 @@ pub fn serve_rpc<S: AsRef<str>>(
             in_flight: 0,
             local_in_flight: 0,
             index_in_flight: 0,
+            transcript_in_flight: 0,
             active_workers: 0,
         }),
         Condvar::new(),
@@ -1209,6 +1269,7 @@ pub fn serve_rpc<S: AsRef<str>>(
                     drop(st);
                     let what = match op {
                         OP_INDEX => "index ",
+                        OP_TRANSCRIPT => "transcript ",
                         _ => "",
                     };
                     reply(
@@ -1521,7 +1582,123 @@ mod tests {
         assert!(CACHE_KEEPING_OPS.contains(&OP_STATUS));
         assert!(CACHE_KEEPING_OPS.contains(&OP_TASKS));
         assert!(CACHE_KEEPING_OPS.contains(&OP_PRACTICE));
+        assert!(CACHE_KEEPING_OPS.contains(&OP_TRANSCRIPT));
         assert!(!CACHE_KEEPING_OPS.contains(&OP_SEND));
+    }
+
+    #[test]
+    fn test_transcript_request_validation_and_clamp() {
+        struct CapHandler(Mutex<Option<TranscriptRequest>>);
+        impl Handler for CapHandler {
+            fn list(&self, _: &Context, _: ListRequest) -> anyhow::Result<ListResponse> {
+                unreachable!()
+            }
+            fn status(&self, _: &Context, _: StatusRequest) -> anyhow::Result<StatusResponse> {
+                unreachable!()
+            }
+            fn capture(&self, _: &Context, _: CaptureRequest) -> anyhow::Result<CaptureResponse> {
+                unreachable!()
+            }
+            fn send(&self, _: &Context, _: SendRequest) -> anyhow::Result<Option<SendResponse>> {
+                unreachable!()
+            }
+            fn respond(&self, _: &Context, _: RespondRequest) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            fn deliver(&self, _: &Context, _: RespondRequest) -> anyhow::Result<DeliverResponse> {
+                unreachable!()
+            }
+            fn keys(&self, _: &Context, _: KeysRequest) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            fn spawn(&self, _: &Context, _: SpawnRequest) -> anyhow::Result<SpawnResponse> {
+                unreachable!()
+            }
+            fn friction(
+                &self,
+                _: &Context,
+                _: FrictionRequest,
+            ) -> anyhow::Result<FrictionResponse> {
+                unreachable!()
+            }
+            fn logs(&self, _: &Context, _: LogsRequest) -> anyhow::Result<LogsResponse> {
+                unreachable!()
+            }
+            fn resume(&self, _: &Context, _: ResumeRequest) -> anyhow::Result<ResumeResponse> {
+                unreachable!()
+            }
+            fn transcript(
+                &self,
+                _: &Context,
+                req: TranscriptRequest,
+            ) -> anyhow::Result<TranscriptResponse> {
+                *self.0.lock().unwrap() = Some(req.clone());
+                Ok(TranscriptResponse {
+                    agent: req.agent,
+                    scrubbed: true,
+                    eof: true,
+                    ..Default::default()
+                })
+            }
+        }
+
+        let ctx = Context::background();
+        let h = CapHandler(Mutex::new(None));
+
+        // Invalid agent names (path traversal, paths, empty) are rejected.
+        for bad in [
+            br#"{}"#.as_slice(),
+            br#"{"agent":""}"#,
+            br#"{"agent":"../../etc/passwd"}"#,
+            br#"{"agent":"/tmp/foo.jsonl"}"#,
+            br#"{"agent":"foo.jsonl"}"#,
+            br#"{"agent":"a/b"}"#,
+        ] {
+            assert!(
+                run_transcript(&ctx, &h, bad).is_err(),
+                "accepted bad agent: {}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+
+        // Invalid offsets and results modes are rejected.
+        for bad in [
+            br#"{"agent":"worker","from":-2}"#.as_slice(),
+            br#"{"agent":"worker","until":-2}"#,
+            br#"{"agent":"worker","from":100,"until":100}"#,
+            br#"{"agent":"worker","from":100,"until":50}"#,
+            br#"{"agent":"worker","results":"bogus"}"#,
+        ] {
+            assert!(
+                run_transcript(&ctx, &h, bad).is_err(),
+                "accepted bad request: {}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+
+        // Omitted from/until default to -1; max_bytes 0 and > MAX_TRANSCRIPT_REPLY clamp.
+        run_transcript(&ctx, &h, br#"{"agent":"worker"}"#).unwrap();
+        let got = h.0.lock().unwrap().take().unwrap();
+        assert_eq!(got.from, -1);
+        assert_eq!(got.until, -1);
+        assert_eq!(got.max_bytes, MAX_TRANSCRIPT_REPLY);
+
+        run_transcript(&ctx, &h, br#"{"agent":"worker","max_bytes":99999999}"#).unwrap();
+        let got = h.0.lock().unwrap().take().unwrap();
+        assert_eq!(got.max_bytes, MAX_TRANSCRIPT_REPLY);
+
+        run_transcript(
+            &ctx,
+            &h,
+            br#"{"agent":"worker","from":0,"until":100,"max_bytes":4096,"talk":true,"results":"none"}"#,
+        )
+        .unwrap();
+        let got = h.0.lock().unwrap().take().unwrap();
+        assert_eq!(got.from, 0);
+        assert_eq!(got.until, 100);
+        assert_eq!(got.max_bytes, 4096);
+        assert!(got.talk);
+        assert_eq!(got.results, "none");
     }
 
     #[test]

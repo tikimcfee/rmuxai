@@ -24,6 +24,25 @@ pub(crate) fn is_zero_u64(n: &u64) -> bool {
     *n == 0
 }
 
+pub(crate) fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
+}
+
+pub(crate) fn default_neg_one() -> i64 {
+    -1
+}
+
+pub(crate) fn is_neg_one(n: &i64) -> bool {
+    *n == -1
+}
+
+pub(crate) fn null_neg_one<'de, D>(d: D) -> Result<i64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<i64>::deserialize(d)?.unwrap_or(-1))
+}
+
 pub(crate) fn default_task_priority() -> i32 {
     2
 }

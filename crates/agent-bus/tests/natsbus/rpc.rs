@@ -6,11 +6,12 @@ use std::time::{Duration, Instant};
 use agent_bus::{
     ALL_OPS, AgentRef, Caller, CaptureRequest, CaptureResponse, Context, DEFAULT_REMOTE_OPS,
     FRICTION_LINK, FRICTION_RESOLVE, FRICTION_UNLINK, FrictionEntry, FrictionRef, FrictionRequest,
-    KeysRequest, KeysResponse, LogsRequest, OP_CAPTURE, OP_FRICTION, OP_KEYS, OP_LIST, OP_RESPOND,
-    OP_SEND, OP_SPAWN, OP_STATE, OP_STATUS, RESPONSE_DENY, RPCResponse, RemoteError,
-    RespondRequest, ResumeRequest, ResumeResponse, RpcClient, RpcServer, SendRequest, SpawnRequest,
-    SpawnResponse, StateRequest, StatusRequest, StatusResponse, connect_local, is_no_responders,
-    serve_rpc, subject_rpc_from,
+    KeysRequest, KeysResponse, LogsRequest, MAX_TRANSCRIPT_IN_FLIGHT, MAX_TRANSCRIPT_REPLY,
+    OP_CAPTURE, OP_FRICTION, OP_KEYS, OP_LIST, OP_RESPOND, OP_SEND, OP_SPAWN, OP_STATE, OP_STATUS,
+    OP_TRANSCRIPT, RESPONSE_DENY, RPCResponse, RemoteError, RespondRequest, ResumeRequest,
+    ResumeResponse, RpcClient, RpcServer, SendRequest, SpawnRequest, SpawnResponse, StateRequest,
+    StatusRequest, StatusResponse, TranscriptRequest, TranscriptResponse, connect_local,
+    is_no_responders, serve_rpc, subject_rpc_from,
 };
 
 use crate::common::{self, FakeRpc, LAZY_DELAY, RecordedReq, TestBus};
@@ -1689,4 +1690,232 @@ fn test_call_raw_sanitizes_json_and_rejects_stream() {
     );
 
     srv.stop();
+}
+
+#[test]
+fn test_rpc_transcript_round_trip_sanitization_and_narrowed_ops() {
+    let Some((_bus, fake, client, _srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
+        return;
+    };
+    let ctx = Context::background();
+    let w = worker();
+
+    let resp = client
+        .transcript(
+            &ctx,
+            &w,
+            TranscriptRequest {
+                agent: "ignored".into(),
+                from: -1,
+                until: -1,
+                max_bytes: 0,
+                talk: true,
+                results: "none".into(),
+                requests: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        fake.last(),
+        Some(RecordedReq::Transcript(TranscriptRequest {
+            agent: "worker".into(),
+            from: -1,
+            until: -1,
+            max_bytes: MAX_TRANSCRIPT_REPLY,
+            talk: true,
+            results: "none".into(),
+            requests: false,
+        }))
+    );
+    assert!(resp.scrubbed && resp.eof && !resp.truncated);
+    assert_eq!(resp.agent, "worker[31m");
+    assert_eq!(resp.session.session_id, "sess]0;evil-1");
+    assert_eq!(resp.session.project, "proj");
+    assert_eq!(resp.session.title, "hi [2Jthere");
+    // Newlines are kept while ESC / BEL are stripped inside nested event JSON.
+    let say_text = resp.events[0]
+        .pointer("/say/text")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    assert!(
+        !say_text.contains('\x1b') && !say_text.contains('\x07'),
+        "{say_text:?}"
+    );
+    assert!(
+        say_text.contains("hello ") && say_text.contains("\nline2"),
+        "{say_text:?}"
+    );
+
+    // Bad window rejected before handler runs.
+    let err = client
+        .transcript(
+            &ctx,
+            &w,
+            TranscriptRequest {
+                from: 100,
+                until: 50,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("greater than from"), "{err:#}");
+
+    // Narrowed server omitting OP_TRANSCRIPT answers NoRespondersError.
+    let without: Vec<&str> = DEFAULT_REMOTE_OPS
+        .iter()
+        .copied()
+        .filter(|&op| op != OP_TRANSCRIPT)
+        .collect();
+    let Some((_bus2, _fake2, client2, _srv2)) = serve_fake(&without, Duration::ZERO) else {
+        return;
+    };
+    let err = client2
+        .transcript(&ctx, &w, TranscriptRequest::default())
+        .unwrap_err();
+    assert!(
+        is_no_responders(&err),
+        "expected NoRespondersError: {err:#}"
+    );
+}
+
+#[test]
+fn test_rpc_transcript_in_flight_budget_isolated_from_status() {
+    use std::sync::mpsc;
+
+    struct BlockingTranscript {
+        entered: mpsc::Sender<()>,
+        release: (std::sync::Mutex<bool>, std::sync::Condvar),
+    }
+
+    impl agent_bus::Handler for BlockingTranscript {
+        fn list(
+            &self,
+            _: &Context,
+            _: agent_bus::ListRequest,
+        ) -> anyhow::Result<agent_bus::ListResponse> {
+            unreachable!()
+        }
+        fn status(&self, _: &Context, _: StatusRequest) -> anyhow::Result<StatusResponse> {
+            Ok(StatusResponse {
+                status: "idle".into(),
+                ..Default::default()
+            })
+        }
+        fn capture(&self, _: &Context, _: CaptureRequest) -> anyhow::Result<CaptureResponse> {
+            unreachable!()
+        }
+        fn send(
+            &self,
+            _: &Context,
+            _: SendRequest,
+        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+            unreachable!()
+        }
+        fn respond(&self, _: &Context, _: RespondRequest) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn deliver(
+            &self,
+            _: &Context,
+            _: RespondRequest,
+        ) -> anyhow::Result<agent_bus::DeliverResponse> {
+            unreachable!()
+        }
+        fn keys(&self, _: &Context, _: KeysRequest) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn spawn(&self, _: &Context, _: SpawnRequest) -> anyhow::Result<SpawnResponse> {
+            unreachable!()
+        }
+        fn friction(
+            &self,
+            _: &Context,
+            _: FrictionRequest,
+        ) -> anyhow::Result<agent_bus::FrictionResponse> {
+            unreachable!()
+        }
+        fn logs(&self, _: &Context, _: LogsRequest) -> anyhow::Result<agent_bus::LogsResponse> {
+            unreachable!()
+        }
+        fn resume(&self, _: &Context, _: ResumeRequest) -> anyhow::Result<ResumeResponse> {
+            unreachable!()
+        }
+        fn transcript(
+            &self,
+            _: &Context,
+            req: TranscriptRequest,
+        ) -> anyhow::Result<TranscriptResponse> {
+            let _ = self.entered.send(());
+            let (lock, cv) = &self.release;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            Ok(TranscriptResponse {
+                agent: req.agent,
+                scrubbed: true,
+                eof: true,
+                ..Default::default()
+            })
+        }
+    }
+
+    let Some(bus) = TestBus::start() else {
+        return;
+    };
+    let (tx, rx) = mpsc::channel();
+    let h = Arc::new(BlockingTranscript {
+        entered: tx,
+        release: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+    });
+    let _srv = serve_rpc(&bus.conn, "h1", h.clone(), ALL_OPS).unwrap();
+
+    // Fill all MAX_TRANSCRIPT_IN_FLIGHT slots with blocked requests.
+    let mut workers = Vec::with_capacity(MAX_TRANSCRIPT_IN_FLIGHT);
+    for _ in 0..MAX_TRANSCRIPT_IN_FLIGHT {
+        let c = RpcClient::new(bus.connect_another(), Duration::from_secs(10));
+        workers.push(std::thread::spawn(move || {
+            c.transcript(
+                &Context::background(),
+                &worker(),
+                TranscriptRequest::default(),
+            )
+            .unwrap()
+        }));
+    }
+    for _ in 0..MAX_TRANSCRIPT_IN_FLIGHT {
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("transcript worker did not enter handler");
+    }
+
+    // One more transcript call is immediately rejected as busy.
+    let probe = RpcClient::new(bus.connect_another(), Duration::from_secs(5));
+    let err = probe
+        .transcript(
+            &Context::background(),
+            &worker(),
+            TranscriptRequest::default(),
+        )
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains(&format!(
+            "busy: {MAX_TRANSCRIPT_IN_FLIGHT} transcript requests already in flight"
+        )),
+        "{err:#}"
+    );
+
+    // Status uses the separate MAX_IN_FLIGHT budget and still answers immediately.
+    let st = probe.status(&Context::background(), &worker()).unwrap();
+    assert_eq!(st.status, "idle");
+
+    // Release all blocked transcript requests and verify clean completion.
+    {
+        let (lock, cv) = &h.release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    for w in workers {
+        assert!(w.join().unwrap().eof);
+    }
 }

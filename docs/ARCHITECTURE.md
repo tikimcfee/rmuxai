@@ -2507,7 +2507,7 @@ forgeries crossing when the hub's list is off too.
 
 The bus serves local clients every op (`ALL_OPS`). Peers get `--remote-ops`, default
 `DEFAULT_REMOTE_OPS`, which is `ALL_OPS` too:
-`list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream`.
+`list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream,transcript`.
 A shorter `--remote-ops` narrows what peers may call, and the access list enforces it.
 A list saved in `bus/settings.json` by an earlier `agent` stays as saved: `agent bus start`
 saves the whole list it ran with, so a new op (`state`, say) reaches peers only once that
@@ -2530,7 +2530,11 @@ host's bus restarts with it (`agent bus restart --remote-ops <its list>,state`),
   `keys`, and the error says what to run there) and `error` for its `--json` output. A host
   from before `terminal` refuses such a request as one for an agent with no name. Serving
   `keys` lets every linked peer type into a person's own shells too.
-- `logs`, `fleet` and `state` only read, like `capture` and `list`.
+- `logs`, `transcript`, `fleet` and `state` only read, like `capture` and `list`. `transcript`
+  serves bounded, serving-host-scrubbed pages of a store-registered agent's current transcript
+  (validated via `validate_agent_name` and `svc.transcripts`; never raw paths or session IDs,
+  never exposing host filesystem paths in replies or errors, and capped at `MAX_TRANSCRIPT_REPLY`
+  = 512 KB with line-atomic paging and compact omitted markers for oversized single events).
 - `index` only reads: a search of the host's index (docs/INDEX-V2.md, "Across hosts"),
   or a show, tree or related of one of its ids (by id or old id, never a path), answered
   by its warm search process or cold in the bus's own, from at most
@@ -2559,7 +2563,8 @@ host's bus restarts with it (`agent bus restart --remote-ops <its list>,state`),
 at most 32 requests in flight across ops (more get an immediate `"busy: 32
 requests already in flight"` reply; `index` has a budget of its own,
 `MAX_INDEX_IN_FLIGHT` = 3, so searches that share the host's GPU with its own
-never starve `status` or `send`), with handler panics caught via
+never starve `status` or `send`, and `transcript` has `MAX_TRANSCRIPT_IN_FLIGHT`
+= 8 so large transcript parses never starve `status`, `send`, or `manage`), with handler panics caught via
 `catch_unwind` and turned into `"internal error in <op>: ..."` replies. Both
 `serve_rpc` and `RpcServer::stop` flush (a round trip through the router, see
 [Key expressions](#key-expressions)), so queryables are declared before `serve_rpc`
@@ -2598,6 +2603,7 @@ read the input line's dim text (`capture_styled`).
 | `keys` | `KeysRequest` (`agent`: text, then a key) → none; with `terminal` (and `ns`, `text`, `enter`; no agent or key) → `KeysResponse` (`typed`, `reason`: `no_terminal`/`input_full`) | `keys name@host`, `keys --terminal T --host H` | no |
 | `spawn` | `SpawnRequest` (`agent`, `backend`, `cwd`, `task_file`, `task_content`, `spawned_by`, `model`) → `SpawnResponse` (`name`, `session`, `backend`, `spawned_by`, `cwd`, `task_file`, `model`, `status`, `end_reason`) | `spawn name@host`, `spawn --host H` | no |
 | `logs` | `LogsRequest` (`agent`, `lines`, `full`, `json`, `terminal`, `talk`, `grep`, `start`, `since`: RFC 3339) → `LogsResponse` (`output`: what `agent logs` prints there, `hint`: its stderr hint, `truncated`: bytes left out, `scrubbed`: redacted there, `parts`: it read talk, grep, start and since) | `logs name@host` | yes |
+| `transcript` | `TranscriptRequest` (`agent`, `from` default `-1`, `until` default `-1`, `max_bytes`, `talk`, `results`, `requests`) → `TranscriptResponse` (`agent`, path-free `session`, scrubbed `events`, `from`, `next_from`, `size`, `truncated`, `eof`, `scrubbed`); store-validated agent only, capped at `MAX_TRANSCRIPT_REPLY` (512 KB) | `RpcClient::transcript` / `control.sock` | yes |
 | `state` | `StateRequest` (`agent`, `key`: one key, or empty for all) → `StateResponse` (`entries`: `key`, `value` redacted, `updated_at`; `keys`: the keys set, when the one asked for isn't; `redacted`: keys whose values had secrets replaced; `cut`, `truncated`: keys cut to fit `MAX_STATE_REPLY` and bytes left out) | `state get name@host`, `state list name@host` | yes |
 | `resume` | `ResumeRequest` (`agent`, `resumed_by`) → `ResumeResponse` (`name`, `session`, `backend`, `session_id`, `cwd`, `held`, `status`, `end_reason`) | `resume name@host` | no |
 | `cleanup` | `CleanupRequest` (`agent`, `cleaned_by`: vouched `name@host`, empty for a person) → `CleanupResponse` (`output`: the lines `agent cleanup` printed there, `cleaned`: whether it went through in full); the serving host refuses the asking agent itself and a caller whose host the bus couldn't verify, clears focus in the asker's name, and logs a command row (`cleanup NAME`, its agent field the asker: `name@host`, or `person@host`, the host the verified one) | `cleanup name@host` | yes |
@@ -2609,9 +2615,9 @@ read the input line's dim text (`capture_styled`).
 | `index` | the index's own JSON, `agent_index::remote::Ask` (`query`, `queries`, `kind`, `project`, `limit`, `corpus`, `lexical`, `rerank`, `caller_project`, `who`, `host`) → `Answer` (`indexed`: false from a host with no index; `result`: the search's answer, each file hit with its `blob`; `projects`: each hit's project's `path`, `root`, `root_path`, `rel`, `branch`, `head`, `synced_at`, `synced_commit`; `left_out`, `cut`, `hint`, `miss`), cut to `MAX_INDEX_REPLY` (512 KB) by hits, never the provenance | `index search` on a host with no index, or `--host` | yes |
 
 `rpc::tests::test_all_ops_matches_rpc_ops` (`crates/agent-bus/src/rpc.rs`)
-keeps `ALL_OPS` and the server's op table in step. `logs`, `resume`, `cleanup`,
+keeps `ALL_OPS` and the server's op table in step. `logs`, `transcript`, `resume`, `cleanup`,
 `fleet`, and `template` run logic outside `agent-service` (`logs::serve_logs`,
-`resume::resume_agent`, `cleanup::serve_cleanup`, `fleet::local_host`, and
+`transcript::serve_transcript`, `resume::resume_agent`, `cleanup::serve_cleanup`, `fleet::local_host`, and
 `template::serve_template` in
 `crates/agent/src/cli/`, backed by `agent_fleet::fleet` and
 `agent_fleet::template_op`), so `RpcHandler` takes them as

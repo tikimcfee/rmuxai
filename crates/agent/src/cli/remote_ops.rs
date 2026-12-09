@@ -54,6 +54,8 @@ fn bus_handler_with_opts(
 ) -> anyhow::Result<RpcHandler> {
     let share = ctx.share()?;
     let logs_share = share.clone();
+    let transcript_share = share.clone();
+    let transcript_svc = Arc::clone(&svc);
     let cleanup_share = share.clone();
     let revive_share = share.clone();
     let template_share = share.clone();
@@ -81,6 +83,10 @@ fn bus_handler_with_opts(
         svc,
         RpcExtras {
             logs: Some(Box::new(move |c, req| serve_logs(&logs_share, c, req))),
+            transcript: Some(Box::new(move |c, req| {
+                let qctx = transcript_share.quiet_ctx_with_service(Arc::clone(&transcript_svc));
+                super::transcript::serve_transcript(&qctx, c, req)
+            })),
             resume: Some(Box::new(move |c, req| serve_resume(&share, c, req))),
             cleanup: Some(Box::new(move |c, req| {
                 serve_cleanup(&cleanup_share, c, req)
