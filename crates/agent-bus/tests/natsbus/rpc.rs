@@ -1391,6 +1391,11 @@ fn test_rpc_malformed_requests() {
         (OP_FRICTION, r#"{"action":"get"}"#, "names no ids"),
         (
             OP_FRICTION,
+            r#"{"action":"list","status":"open,opne"}"#,
+            "status \"opne\" isn't one of",
+        ),
+        (
+            OP_FRICTION,
             r#"{"action":"resolve","status":"resolved"}"#,
             "names no entry",
         ),

@@ -18,23 +18,23 @@ use crate::contract::{
 };
 use crate::contract::{
     CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse, DeliverResponse,
-    FRICTION_ACTIONS, FRICTION_GET, FRICTION_LIST, FRICTION_RESOLVE, FleetHost, FleetRequest,
-    FrictionRequest, FrictionResponse, INPUT_ACTIONS, INPUT_CLOSE, INPUT_OPEN, INPUT_RELEASE,
-    INPUT_RESIZE, INPUT_SEND, INPUT_TAKE, INPUT_VIEWPORT, InputOpened, InputRequest, InputSent,
-    InputSize, KeysRequest, KeysResponse, ListRequest, ListResponse, LogsRequest, LogsResponse,
-    MAX_INPUT_BATCH, MAX_INPUT_DIM, MAX_INPUT_ITEMS, MAX_INPUT_LEASE_BYTES, OP_CAPTURE, OP_CLEANUP,
-    OP_FLEET, OP_FRICTION, OP_INDEX, OP_INPUT, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_PRACTICE,
-    OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE, OP_ROSTER, OP_SCREEN, OP_SEND, OP_SPAWN,
-    OP_STAGE, OP_STATE, OP_STATUS, OP_STREAM, OP_TASKS, OP_TEMPLATE, PracticeReply,
-    PracticeRequest, RESPONSE_DELIVER, RPCResponse, RespondRequest, RestartRequest,
-    RestartResponse, ResumeRequest, ResumeResponse, ReviveRequest, ReviveResponse, SCREEN_ACTIONS,
-    SCREEN_CLOSE, SCREEN_LIST, SCREEN_NEXT, SCREEN_OPEN, SCREEN_REPAINT, SCREEN_VIEW,
-    STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, ScreenAttachment, ScreenFrames,
-    ScreenList, ScreenOpened, ScreenRequest, ScreenView, SendRequest, SendResponse, SpawnRequest,
-    SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest,
-    StatusResponse, TEMPLATE_ACTIONS, TEMPLATE_LIST, TaskReply, TaskRequest, TemplateRequest,
-    TemplateResponse, parse_agent_ref, subject_rpc, validate_agent, validate_host,
-    validate_viewer_id,
+    FRICTION_ACTIONS, FRICTION_GET, FRICTION_LIST, FRICTION_LIST_STATUSES, FRICTION_RESOLVE,
+    FleetHost, FleetRequest, FrictionRequest, FrictionResponse, INPUT_ACTIONS, INPUT_CLOSE,
+    INPUT_OPEN, INPUT_RELEASE, INPUT_RESIZE, INPUT_SEND, INPUT_TAKE, INPUT_VIEWPORT, InputOpened,
+    InputRequest, InputSent, InputSize, KeysRequest, KeysResponse, ListRequest, ListResponse,
+    LogsRequest, LogsResponse, MAX_INPUT_BATCH, MAX_INPUT_DIM, MAX_INPUT_ITEMS,
+    MAX_INPUT_LEASE_BYTES, OP_CAPTURE, OP_CLEANUP, OP_FLEET, OP_FRICTION, OP_INDEX, OP_INPUT,
+    OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_PRACTICE, OP_RESPOND, OP_RESTART, OP_RESUME,
+    OP_REVIVE, OP_ROSTER, OP_SCREEN, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_STREAM,
+    OP_TASKS, OP_TEMPLATE, PracticeReply, PracticeRequest, RESPONSE_DELIVER, RPCResponse,
+    RespondRequest, RestartRequest, RestartResponse, ResumeRequest, ResumeResponse, ReviveRequest,
+    ReviveResponse, SCREEN_ACTIONS, SCREEN_CLOSE, SCREEN_LIST, SCREEN_NEXT, SCREEN_OPEN,
+    SCREEN_REPAINT, SCREEN_VIEW, STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE,
+    ScreenAttachment, ScreenFrames, ScreenList, ScreenOpened, ScreenRequest, ScreenView,
+    SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageRequest, StageResponse,
+    StateRequest, StateResponse, StatusRequest, StatusResponse, TEMPLATE_ACTIONS, TEMPLATE_LIST,
+    TaskReply, TaskRequest, TemplateRequest, TemplateResponse, parse_agent_ref, subject_rpc,
+    validate_agent, validate_host, validate_viewer_id,
 };
 use crate::runtime::{CancelFn, Context};
 
@@ -1212,6 +1212,17 @@ fn check_friction_request(req: &FrictionRequest) -> anyhow::Result<()> {
         return Ok(());
     }
     if req.action == FRICTION_LIST {
+        // Kind and filer are left unchecked: a newer caller may ask for a
+        // kind this host hasn't heard of, and simply gets none.
+        for s in req.status.split(',').map(str::trim) {
+            if !s.is_empty() && !FRICTION_LIST_STATUSES.contains(&s) {
+                anyhow::bail!(
+                    "friction list request's status {} isn't one of {}",
+                    quote(s),
+                    FRICTION_LIST_STATUSES.join(", ")
+                );
+            }
+        }
         return Ok(());
     }
     if req.id < 1 {

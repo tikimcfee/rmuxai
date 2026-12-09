@@ -25,13 +25,14 @@ pub struct RemoteListFilter<'a> {
 }
 
 /// The host a --host or an `N@HOST` names, in its own spelling, or None when
-/// it is this host.
-pub fn other_host(ctx: &Ctx, host: &str) -> Option<String> {
+/// it is this host; an error for a name no host can have.
+pub fn other_host(ctx: &Ctx, host: &str) -> anyhow::Result<Option<String>> {
+    agent_bus::validate_host(host)?;
     let host = canonical_host(ctx, host);
     if host.eq_ignore_ascii_case(&ctx.cfg().host) {
-        None
+        Ok(None)
     } else {
-        Some(host)
+        Ok(Some(host))
     }
 }
 
@@ -103,15 +104,40 @@ pub fn run_remote_list(
         },
     )?;
     if json {
+        if resp.more > 0 {
+            ctx.notice(format!(
+                "{} more on {host} not shown: narrow it with --status, --kind or --by",
+                resp.more
+            ));
+        }
         return ctx.write_out(&format!("{}\n", gojson::marshal(&resp.entries)?));
     }
-    ctx.write_out(&format_remote_list(host, &resp.entries, resp.more, &Time::now()))
+    let every = filter.status == "all" && filter.kind.is_empty() && filter.by.is_empty();
+    ctx.write_out(&format_remote_list(
+        host,
+        &resp.entries,
+        resp.more,
+        every,
+        &Time::now(),
+    ))
 }
 
 /// The text list --host prints: which host, its table, and what was left out.
-pub fn format_remote_list(host: &str, entries: &[FrictionEntry], more: i64, now: &Time) -> String {
+/// `every` is a list that asked for every entry.
+pub fn format_remote_list(
+    host: &str,
+    entries: &[FrictionEntry],
+    more: i64,
+    every: bool,
+    now: &Time,
+) -> String {
     if entries.is_empty() {
-        return format!("No entries on host {host} match (agent friction list --host {host} --status all lists every one).\n");
+        if every {
+            return format!("The friction box on host {host} is empty.\n");
+        }
+        return format!(
+            "No entries on host {host} match (agent friction list --host {host} --status all lists every one).\n"
+        );
     }
     let mut b = format!("Friction on host {host} (agent friction show N@{host} shows one):\n");
     let markers: HashMap<i64, String> = entries.iter().map(|e| (e.id, remote_marker(e))).collect();
@@ -150,7 +176,7 @@ pub fn run_remote_show(ctx: &Ctx, id: i64, host: &str, json: bool) -> anyhow::Re
 }
 
 /// What show prints for another host's entry: what its friction op serves
-/// (no detail, command or votes, which stay on that host).
+/// (no detail, attached command or who voted, which stay on that host).
 pub fn format_remote_show(asked: i64, host: &str, e: &FrictionEntry) -> String {
     let mut b = String::new();
     if e.requested.is_some() {
@@ -162,13 +188,12 @@ pub fn format_remote_show(asked: i64, host: &str, e: &FrictionEntry) -> String {
         e.id, host, e.kind, e.status, e.votes, e.summary
     );
     if !e.filed_by.is_empty() {
-        let _ = writeln!(
-            b,
-            "Filed by {} on {}, {}",
-            e.filed_by,
-            host,
-            stamp(&Time(e.created_at.0))
-        );
+        let when = if e.created_at.is_zero() {
+            String::new()
+        } else {
+            format!(", {}", stamp(&Time(e.created_at.0)))
+        };
+        let _ = writeln!(b, "Filed by {} on {host}{when}", e.filed_by);
     }
     let closed = match e.status.as_str() {
         FRICTION_RESOLVED => "Resolved by",

@@ -2087,6 +2087,16 @@ pub const FRICTION_RESOLVE: &str = "resolve";
 /// "unknown friction action".
 pub const FRICTION_LIST: &str = "list";
 
+/// The words a friction list's `status` may hold, comma-separated.
+pub const FRICTION_LIST_STATUSES: &[&str] = &[
+    "open",
+    "accepted",
+    "resolved",
+    "wontfix",
+    "duplicate",
+    "all",
+];
+
 /// The most entries one friction list answer carries; `more` counts the rest.
 pub const MAX_FRICTION_LIST: usize = 500;
 

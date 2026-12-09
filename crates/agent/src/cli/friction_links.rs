@@ -24,7 +24,7 @@ use serde::Serialize;
 use super::command::{ArgRule, Def, Doc};
 use super::friction::{friction_caller, get_friction, note_part, stamp};
 use super::history::clip;
-use super::remote::canonical_host;
+use super::remote::{call_remote, canonical_host};
 use super::root::Ctx;
 
 /// Bounds each host's answer when show, list and links check linked entries;
@@ -232,8 +232,7 @@ pub fn remote_friction(
     req: FrictionRequest,
 ) -> anyhow::Result<FrictionResponse> {
     let action = req.action.clone();
-    let bus = open_friction_bus(ctx, Duration::ZERO);
-    bus.call(host, req).map_err(|e| {
+    call_remote(ctx, host, |c| c.friction(&Context::background(), host, req)).map_err(|e| {
         if is_refusal(&e) && format!("{e:#}").contains("unknown friction action") {
             anyhow::anyhow!(
                 "{host} doesn't serve friction {action}: its agent is older than this one (agent fleet shows each host's build)"

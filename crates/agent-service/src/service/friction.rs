@@ -25,9 +25,10 @@ pub fn friction_is_open(status: &str) -> bool {
 }
 
 /// The statuses a friction list request's comma-separated `status` selects:
-/// open and accepted when it is empty, every status (none) for "all".
+/// open and accepted when it is empty, every status (none) for "all". The bus
+/// has checked each word (FRICTION_LIST_STATUSES); repeats count once.
 fn list_statuses(status: &str) -> Vec<String> {
-    let parts: Vec<&str> = status
+    let mut parts: Vec<&str> = status
         .split(',')
         .map(str::trim)
         .filter(|p| !p.is_empty())
@@ -38,6 +39,8 @@ fn list_statuses(status: &str) -> Vec<String> {
     if parts.contains(&"all") {
         return Vec::new();
     }
+    parts.sort_unstable();
+    parts.dedup();
     parts.into_iter().map(str::to_string).collect()
 }
 

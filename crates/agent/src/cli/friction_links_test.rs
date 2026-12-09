@@ -905,4 +905,90 @@ fn friction_list_and_show_another_host() {
     assert!(e.contains("no friction #9 on h1"), "a missing entry: {e}");
     let out = local.must(&["friction", "show", "1@local"]);
     want_in("show 1@local", &out, &["#1 other, open, +0: a local one"]);
+
+    // Filters: by filer, several statuses, every status; this host's name in
+    // any case (another host's is matched in any case only when this host
+    // trusts it directly, which the test net's leaves don't), and names no
+    // host can have.
+    let out = local.must(&["friction", "show", "1@LOCAL"]);
+    want_in("show 1@LOCAL", &out, &["#1 other, open, +0: a local one"]);
+    let out = local.must(&["friction", "list", "--host", "h1", "--by", "nobody"]);
+    want_in("list --by nobody", &out, &["No entries on host h1 match"]);
+    let out = local.must(&[
+        "friction",
+        "list",
+        "--host",
+        "h1",
+        "--status",
+        "open,resolved",
+    ]);
+    want_in(
+        "list open,resolved",
+        &out,
+        &["spawn hangs", "send --now times out"],
+    );
+    let out = local.must(&["friction", "list", "--host", "h1", "--all"]);
+    want_in("list --all", &out, &["spawn hangs", "send --now times out"]);
+    let shown: FrictionEntry =
+        serde_json::from_str(&local.must(&["friction", "show", "#2@h1", "--json"])).unwrap();
+    assert!(
+        shown.id == 2 && shown.kind == "help" && !shown.filed_by.is_empty(),
+        "show #2@h1 --json = {shown:?}"
+    );
+    for args in [
+        &["friction", "list", "--host", "h.1"][..],
+        &["friction", "show", "1@h.1"][..],
+    ] {
+        let e = local.err(args);
+        assert!(e.contains("invalid host name"), "{args:?}: {e}");
+    }
+    let e = local.err(&["friction", "list", "--host", "h1", "--kind", "bgu"]);
+    assert!(e.contains("unknown kind \"bgu\""), "a kind typo: {e}");
+}
+
+/// A list answers at most MAX_FRICTION_LIST entries and counts the rest, in
+/// text and (on stderr) with --json; a status no host knows is refused.
+#[test]
+fn friction_list_another_host_is_capped() {
+    let Some(net) = net() else { return };
+    let _env = agent_name("");
+    let (mut local, h1) = (net.host("local"), net.host("h1"));
+    let store = h1.h.env.store();
+    for i in 0..agent_bus::MAX_FRICTION_LIST + 2 {
+        let mut f = Friction {
+            uid: format!("h1-cap-{i}"),
+            host: "h1".into(),
+            filed_by: "lead".into(),
+            kind: "other".into(),
+            summary: format!("entry {i}"),
+            status: FRICTION_OPEN.into(),
+            ..Default::default()
+        };
+        store.add_friction(&mut f).unwrap();
+    }
+    let out = local.must(&["friction", "list", "--host", "h1"]);
+    want_in(
+        "list over the cap",
+        &out,
+        &["(2 more not shown: narrow it with --status, --kind or --by)"],
+    );
+    local.h.env.take_err();
+    let out = local.must(&["friction", "list", "--host", "h1", "--json"]);
+    let err = local.h.env.take_err();
+    let listed: Vec<FrictionEntry> = serde_json::from_str(&out).unwrap();
+    assert_eq!(listed.len(), agent_bus::MAX_FRICTION_LIST);
+    assert!(err.contains("2 more on h1 not shown"), "stderr: {err}");
+
+    let resp =
+        h1.h.env
+            .ctx
+            .service()
+            .unwrap()
+            .serve_friction(&FrictionRequest {
+                action: agent_bus::FRICTION_LIST.into(),
+                status: "open,open,open".into(),
+                ..Default::default()
+            })
+            .unwrap();
+    assert_eq!(resp.entries.len(), agent_bus::MAX_FRICTION_LIST);
 }
