@@ -480,7 +480,7 @@ fn serve_cleanup(
 ) -> anyhow::Result<CleanupResponse> {
     let out = SharedBuf::default();
     let ctx = share.ctx(out.writer(), Box::new(std::io::sink()));
-    let caller = c.caller().map(|caller| caller.host.as_deref());
+    let caller = c.caller().map(|caller| caller.host.as_str());
     let cleaned = super::cleanup::serve_cleanup(&ctx, &req.agent, &req.cleaned_by, caller)?;
     Ok(CleanupResponse {
         output: out.contents(),

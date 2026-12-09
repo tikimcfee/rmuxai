@@ -501,12 +501,6 @@ fn test_remote_cleanup() {
         "self cleanup over the bus: {resp:?}"
     );
     assert!(env.store().get_agent("lead").unwrap().is_some());
-    // A caller whose host the bus couldn't verify is refused: the op stops
-    // agents, and no agent that predates verified callers sends it.
-    let err = super::cleanup::serve_cleanup(&env.ctx, "lead", "lead@laptop", Some(None))
-        .expect_err("unverified caller");
-    assert!(format!("{err:#}").contains("verified"), "{err:#}");
-    assert!(env.store().get_agent("lead").unwrap().is_some());
     // Another host's agent of that name is someone else: it may. It had
     // focus, so focus is cleared, by the asker, not this host's bus.
     agent_fleet::focus::set(env.store(), None, &host, "lead", "user").unwrap();

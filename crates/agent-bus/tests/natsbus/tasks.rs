@@ -139,7 +139,7 @@ impl Handler for TasksFakeHandler {
             TaskAction::Create(c) => {
                 let host = caller
                     .as_ref()
-                    .and_then(|c| c.host.as_deref())
+                    .map(|c| c.host.as_str())
                     .unwrap_or("unverified");
                 Ok(TaskReply::Item(TaskItem {
                     id: format!("{}-t1", self.store_host),
@@ -155,9 +155,9 @@ impl Handler for TasksFakeHandler {
                 }))
             }
             TaskAction::DecideAnswer(ans) => {
-                if caller.as_ref().and_then(|c| c.host.as_deref()).is_none() {
+                if caller.is_none() {
                     anyhow::bail!(
-                        "cannot answer decision {} from an unverified legacy caller",
+                        "cannot answer decision {} without a verified bus caller",
                         ans.id
                     );
                 }

@@ -116,8 +116,8 @@ pub struct Ask {
     pub who: String,
     /// The host that asks, for the log. The serving host's bus puts the
     /// caller's verified host here (the call's key names it, and the access
-    /// lists let a host call only as itself), or, from an older agent on the
-    /// legacy key, the claimed one marked `(host not verified)`.
+    /// lists let a host call only as itself). Historical query-log entries
+    /// written by earlier releases can still carry `(host not verified)`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub host: String,
 }

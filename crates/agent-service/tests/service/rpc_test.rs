@@ -300,28 +300,61 @@ fn test_stage_remote_rejects_spoofed_host_and_ignores_caller_by() {
         .map(|t| t.by.as_str());
     assert_eq!(by, Some("lead@workstation"));
 
-    // A caller on the legacy key: what it claims, marked unverified.
-    let mut legacy = wire.clone();
-    legacy.id = "prov-legacy".to_string();
-    let unverified = agent_bus::Caller::unverified();
-    let resp = env
-        .service
-        .stage_remote(&legacy, Some(&unverified))
-        .unwrap();
-    let by = resp
-        .terminals
-        .iter()
-        .find(|t| t.id == "prov-legacy")
-        .map(|t| t.by.clone());
-    assert_eq!(by.as_deref(), Some("lead@workstation (host not verified)"));
+    let close = agent_bus::StageRequest {
+        action: agent_bus::STAGE_CLOSE.to_string(),
+        ns: "default".to_string(),
+        id: "prov-check".to_string(),
+        ..Default::default()
+    };
+    assert!(env.service.stage_remote(&close, None).unwrap().closed);
+}
 
-    for id in ["prov-check", "prov-legacy"] {
-        let close = agent_bus::StageRequest {
-            action: agent_bus::STAGE_CLOSE.to_string(),
-            ns: "default".to_string(),
-            id: id.to_string(),
-            ..Default::default()
-        };
-        assert!(env.service.stage_remote(&close, None).unwrap().closed);
-    }
+#[test]
+fn test_historical_unverified_state_and_message_entries_read_cleanly() {
+    use agent_store::{Agent, StateEntry, Time};
+
+    let env = setup_test_env();
+    let agent = Agent {
+        name: "legacy-worker".to_string(),
+        session_name: "agent-legacy-worker".to_string(),
+        backend: "claude".to_string(),
+        spawned_by: "lead@old-host".to_string(),
+        created_at: Time::now(),
+        ..Default::default()
+    };
+    env.store.create_agent(&agent).unwrap();
+    // Historical SQLite state entry written by earlier releases before Stage 4b.
+    let marker = format!("lead@old-host {}", agent_bus::HOST_NOT_VERIFIED);
+    env.store
+        .set_state(&StateEntry {
+            agent_name: "legacy-worker".to_string(),
+            key: "spawned_by_unverified".to_string(),
+            value: marker.clone(),
+            updated_at: Time::now(),
+        })
+        .unwrap();
+
+    // Reading state, listing agents, and inspecting status must display the
+    // historical entry without crashing.
+    let got = env
+        .store
+        .get_state("legacy-worker", "spawned_by_unverified")
+        .unwrap()
+        .expect("historical spawned_by_unverified entry");
+    assert_eq!(got.value, marker);
+    let all_state = env.store.list_state("legacy-worker").unwrap();
+    assert!(
+        all_state
+            .iter()
+            .any(|e| e.key == "spawned_by_unverified" && e.value == marker),
+        "historical state entry missing from list_state: {all_state:?}"
+    );
+    let listed = env.service.list().unwrap();
+    let found = listed
+        .iter()
+        .find(|a| a.name == "legacy-worker")
+        .expect("agent with historical spawned_by_unverified state must list cleanly");
+    assert_eq!(found.spawned_by, "lead@old-host");
+    let info = env.service.status_info("legacy-worker").unwrap();
+    assert!(!info.status.is_empty());
 }

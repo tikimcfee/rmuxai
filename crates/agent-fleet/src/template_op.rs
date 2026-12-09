@@ -148,7 +148,6 @@ fn handle_start(
             ..Default::default()
         },
     )?;
-    service.mark_unverified_parent(ctx, &spawned.name, &spawned.spawned_by);
     // What resume checks: this host started the agent from this template.
     service
         .storage()
