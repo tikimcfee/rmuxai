@@ -132,7 +132,7 @@ pub fn local_agents(
     cfg: &Config,
     opts: &Options,
 ) -> Result<Vec<FleetAgent>> {
-    let now = opts.now.unwrap_or_else(Time::now);
+    let now = opts.now.unwrap_or_else(agent_bus::time_now);
     collect_canonical_agents(service, store, cfg, now, opts.session_name.as_deref())
 }
 
@@ -277,7 +277,7 @@ pub fn gather(
     hosts: &[String],
     opts: &Options,
 ) -> FleetView {
-    let at = opts.now.unwrap_or_else(Time::now);
+    let at = opts.now.unwrap_or_else(agent_bus::time_now);
     let Some(rpc) = rpc else {
         return FleetView {
             at,

@@ -966,7 +966,7 @@ impl Ctx {
                 host: cfg.host.clone(),
                 what: what.to_string(),
                 id: id.to_string(),
-                at: agent_bus::Time::now(),
+                at: agent_bus::time_now(),
             },
         );
     }

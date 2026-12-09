@@ -53,7 +53,7 @@ pub type RestartFn = Box<dyn Fn(&Context, RestartRequest) -> Result<RestartRespo
 pub type FleetFn = Box<dyn Fn(&Context, FleetRequest) -> Result<FleetHost> + Send + Sync>;
 /// The manage op's logic, which lives in the CLI.
 pub type ManageFn =
-    Box<dyn Fn(&Context, agent_manage::Request) -> Result<agent_manage::HostView> + Send + Sync>;
+    Box<dyn Fn(&Context, agent_wire::ManageRequest) -> Result<agent_wire::HostView> + Send + Sync>;
 /// The roster op's logic, which lives in the CLI (over `agent-roster`).
 pub type RosterFn = Box<
     dyn Fn(&Context, agent_roster::RosterRequest) -> Result<agent_roster::HostRoster> + Send + Sync,
@@ -105,12 +105,18 @@ impl AgentService {
         if spawned_by.is_empty() || !ctx.caller().is_some_and(|c| c.host.is_none()) {
             return;
         }
-        let _ = self.storage().set_state(&agent_store::StateEntry {
-            agent_name: agent.to_string(),
-            key: STATE_KEY_SPAWNED_BY_UNVERIFIED.to_string(),
-            value: format!("{spawned_by} {}", agent_bus::HOST_NOT_VERIFIED),
-            updated_at: agent_store::Time::now(),
-        });
+        if self
+            .storage()
+            .set_state(&agent_store::StateEntry {
+                agent_name: agent.to_string(),
+                key: STATE_KEY_SPAWNED_BY_UNVERIFIED.to_string(),
+                value: format!("{spawned_by} {}", agent_bus::HOST_NOT_VERIFIED),
+                updated_at: agent_store::Time::now(),
+            })
+            .is_ok()
+        {
+            self.publish_changed_id(agent_bus::CHANGED_STATE, agent);
+        }
     }
 }
 
@@ -666,7 +672,11 @@ impl Handler for RpcHandler {
         template(ctx, req).map_err(remote_err)
     }
 
-    fn manage(&self, ctx: &Context, req: agent_manage::Request) -> Result<agent_manage::HostView> {
+    fn manage(
+        &self,
+        ctx: &Context,
+        req: agent_wire::ManageRequest,
+    ) -> Result<agent_wire::HostView> {
         let Some(manage) = &self.x.manage else {
             bail!("this host's bus doesn't serve {}", agent_bus::OP_MANAGE);
         };

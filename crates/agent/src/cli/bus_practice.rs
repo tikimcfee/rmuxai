@@ -22,9 +22,8 @@ use std::time::Duration;
 
 use agent_bus::{
     CHANGED_PRACTICE, CancelFn, ChangedEvent, Conn, Context, DEFAULT_RPC_TIMEOUT, Msg, OP_PRACTICE,
-    PracticeReply, PracticeRequest, RpcClient, SubscribeKey, Time, decode_changed_event,
-    host_of_key, is_canceled, practice_store_hosts, publish_changed, subject_changed,
-    subject_serves,
+    PracticeReply, PracticeRequest, RpcClient, SubscribeKey, decode_changed_event, host_of_key,
+    is_canceled, practice_store_hosts, publish_changed, subject_changed, subject_serves,
 };
 use agent_practice::snapshot::{
     SnapshotMeta, install_bundle_with_options, load_active_meta, load_host_config,
@@ -62,7 +61,7 @@ pub fn publish_practice_changed(nc: &Conn, host: &str, practice_ver: u64) {
         host: host.to_string(),
         what: CHANGED_PRACTICE.to_string(),
         id: format!("v{practice_ver}"),
-        at: Time::now(),
+        at: agent_bus::time_now(),
     };
     if publish_changed(nc, &ev).is_ok() {
         let _ = nc.flush();

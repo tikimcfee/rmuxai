@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use agent_base::gostd::strconv::quote;
-use agent_bus::{ClientFocus, Context, Time};
+use agent_bus::{ClientFocus, Context};
 use agent_fleet::client_focus;
 
 use super::focus::Args;
@@ -106,7 +106,7 @@ fn target(ctx: &Ctx, args: &Args, this: &str, name: Option<&str>) -> anyhow::Res
         target_host: this.to_string(),
         client: args.client.clone(),
         for_bot,
-        at: Time::now(),
+        at: agent_bus::time_now(),
         ..Default::default()
     };
     let Some(name) = name else {

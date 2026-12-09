@@ -18,10 +18,8 @@
 //! `OP_MANAGE` reply cache without coupling `HostVersionState` to
 //! `ReplyCache.generation`). No timers, sleeps, or polling loops are used.
 
-#[cfg(any(test, feature = "test-seams"))]
-use std::sync::Condvar;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 #[cfg(any(test, feature = "test-seams"))]
 use std::time::Instant;
@@ -29,11 +27,13 @@ use std::time::Instant;
 use anyhow::Context as _;
 use uuid::Uuid;
 
-use crate::client::{Conn, SubscribeKey, Subscription};
+use crate::client::{Conn, Msg, SubscribeKey, Subscription};
 use crate::contract::{
-    subject_all_status, subject_changed, subject_client_focus, subject_focus, subject_lifecycle,
-    subject_message, subject_session, validate_host,
+    CHANGED_DATA, CHANGED_FRICTION, CHANGED_HISTORY, CHANGED_PRACTICE, CHANGED_SESSIONS,
+    CHANGED_STATE, CHANGED_USAGE, subject_all_status, subject_changed, subject_client_focus,
+    subject_focus, subject_lifecycle, subject_message, subject_session, validate_host,
 };
+use crate::events::decode_changed_event;
 use crate::runtime::{CancelFn, Context};
 
 /// Bounds the initial subscription flush so `agent-busd` registers all seven
@@ -44,9 +44,81 @@ const SUBSCRIBE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 /// after canceling its context.
 const STOP_WAIT: Duration = Duration::from_secs(2);
 
+/// Event delivered synchronously to [`BumpHook`] on the FIFO funnel thread
+/// immediately after each `host_ver` increment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VersionBump {
+    /// New monotonic `host_ver` after the bump.
+    pub host_ver: u64,
+    /// True when the event (or a queue overflow) can change an `OP_MANAGE`
+    /// [`agent_wire::HostView`] reply and should invalidate the manage reply
+    /// cache.
+    pub invalidates_manage: bool,
+}
+
 /// Callback invoked synchronously on the FIFO funnel thread immediately after
 /// each `host_ver` increment.
-pub type BumpHook = Arc<dyn Fn(u64) + Send + Sync>;
+pub type BumpHook = Arc<dyn Fn(VersionBump) + Send + Sync>;
+
+/// Live health of a [`HostVersionFunnel`], readable from `agent bus status`.
+#[derive(Clone)]
+pub struct FunnelStatus {
+    inner: Arc<(Mutex<Option<String>>, Condvar)>,
+}
+
+impl FunnelStatus {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new((Mutex::new(None), Condvar::new())),
+        }
+    }
+
+    fn set_stopped(&self, reason: String) {
+        let (lock, cvar) = &*self.inner;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(reason);
+        cvar.notify_all();
+    }
+
+    /// `"running"` while healthy, or `"stopped: <reason>"` if the subscription
+    /// ended unexpectedly.
+    pub fn label(&self) -> String {
+        let (lock, _) = &*self.inner;
+        match lock.lock().unwrap_or_else(|e| e.into_inner()).as_deref() {
+            None => "running".to_string(),
+            Some(reason) => format!("stopped: {reason}"),
+        }
+    }
+
+    /// True while no unexpected subscription failure has been recorded.
+    pub fn is_running(&self) -> bool {
+        let (lock, _) = &*self.inner;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+    }
+
+    /// Waits on a condition variable until the funnel records an unexpected
+    /// stop or `timeout` elapses, returning the reason if stopped.
+    #[cfg(any(test, feature = "test-seams"))]
+    #[doc(hidden)]
+    pub fn wait_stopped(&self, timeout: Duration) -> Option<String> {
+        let (lock, cvar) = &*self.inner;
+        let deadline = Instant::now() + timeout;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.is_none() {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next, res) = cvar
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+            if res.timed_out() {
+                break;
+            }
+        }
+        guard.clone()
+    }
+}
 
 /// Per-bus-instance monotonic host state version `(bus_instance, host_ver)`.
 ///
@@ -89,7 +161,10 @@ impl HostVersionState {
     }
 
     /// Monotonically advances `host_ver` by 1 and returns the new version.
-    pub fn bump(&self) -> u64 {
+    ///
+    /// Production callers must not bump directly: [`HostVersionFunnel`] is the
+    /// sole writer.
+    pub(crate) fn bump_inner(&self) -> u64 {
         #[cfg(any(test, feature = "test-seams"))]
         {
             let (lock, cvar) = &self.notify;
@@ -103,6 +178,13 @@ impl HostVersionState {
         {
             self.host_ver.fetch_add(1, Ordering::AcqRel) + 1
         }
+    }
+
+    /// Test-only seam to advance `host_ver` without a live funnel.
+    #[cfg(any(test, feature = "test-seams"))]
+    #[doc(hidden)]
+    pub fn bump(&self) -> u64 {
+        self.bump_inner()
     }
 
     /// Waits on a condition variable until `host_ver >= min_ver` or `timeout`
@@ -167,6 +249,7 @@ pub struct HostVersionFunnel {
     cancel: CancelFn,
     done: Mutex<Option<mpsc::Receiver<()>>>,
     stopped: AtomicBool,
+    status: FunnelStatus,
 }
 
 impl HostVersionFunnel {
@@ -180,18 +263,51 @@ impl HostVersionFunnel {
     ) -> anyhow::Result<Self> {
         validate_host(host)?;
         let keys = own_host_version_keys(host);
-        let mut sub = nc
+        let sub = nc
             .subscribe_keys(&keys)
             .context("subscribing host version funnel to own-host events")?;
         nc.flush_timeout(SUBSCRIBE_FLUSH_TIMEOUT)
             .context("flushing host version funnel subscriptions")?;
+        Self::spawn_funnel(host, sub, state, on_bump)
+    }
 
+    /// Test-only seam that runs the funnel on a pre-created [`Subscription`]
+    /// (for example a bounded-capacity subscription to deterministically test
+    /// overflow handling or subscription closure without sleeps).
+    #[cfg(feature = "test-seams")]
+    #[doc(hidden)]
+    pub fn start_with_sub(
+        host: &str,
+        sub: Subscription,
+        state: Arc<HostVersionState>,
+        on_bump: Option<BumpHook>,
+    ) -> anyhow::Result<Self> {
+        validate_host(host)?;
+        Self::spawn_funnel(host, sub, state, on_bump)
+    }
+
+    fn spawn_funnel(
+        host: &str,
+        mut sub: Subscription,
+        state: Arc<HostVersionState>,
+        on_bump: Option<BumpHook>,
+    ) -> anyhow::Result<Self> {
+        let prefix = format!("rmux/{host}/");
+        let status = FunnelStatus::new();
+        let status_bg = status.clone();
         let (ctx, cancel) = Context::with_cancel(&Context::background());
         let (done_tx, done_rx) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("agent-bus-host-ver".to_string())
             .spawn(move || {
-                run_funnel(&ctx, &mut sub, &state, on_bump.as_ref());
+                run_funnel(
+                    &ctx,
+                    &prefix,
+                    &mut sub,
+                    &state,
+                    on_bump.as_ref(),
+                    &status_bg,
+                );
                 let _ = sub.unsubscribe();
                 let _ = done_tx.send(());
             });
@@ -203,7 +319,19 @@ impl HostVersionFunnel {
             cancel,
             done: Mutex::new(Some(done_rx)),
             stopped: AtomicBool::new(false),
+            status,
         })
+    }
+
+    /// Cloneable handle reporting `"running"` or `"stopped: <reason>"`.
+    pub fn status_handle(&self) -> FunnelStatus {
+        self.status.clone()
+    }
+
+    /// `"running"` while healthy, or `"stopped: <reason>"` if the subscription
+    /// ended unexpectedly.
+    pub fn status_label(&self) -> String {
+        self.status.label()
     }
 
     /// Cancels the funnel subscription and waits briefly for its worker thread
@@ -226,25 +354,80 @@ impl Drop for HostVersionFunnel {
     }
 }
 
+/// Returns whether a bus event delivered to [`HostVersionFunnel`] can affect
+/// an `OP_MANAGE` (`HostView`) reply.
+///
+/// `HostView` carries agents (status, lifecycle, state), messages, sessions,
+/// friction, history, data, LLM usage, and practice revision/drift. Focus,
+/// client focus, roster, tasks, decisions, jobs, findings, and restart-phase
+/// notices do not appear in `HostView`, so they bump `host_ver` without
+/// invalidating the manage reply cache. Malformed `changed` payloads fail safe
+/// by returning `true`.
+pub(crate) fn event_invalidates_manage(prefix: &str, msg: &Msg) -> bool {
+    let Some(rest) = msg.subject.strip_prefix(prefix) else {
+        return true;
+    };
+    if rest == "focus" || rest.starts_with("focus/") {
+        return false;
+    }
+    if rest == "changed" {
+        let Ok(ev) = decode_changed_event(msg) else {
+            return true;
+        };
+        return matches!(
+            ev.what.as_str(),
+            CHANGED_FRICTION
+                | CHANGED_HISTORY
+                | CHANGED_USAGE
+                | CHANGED_PRACTICE
+                | CHANGED_SESSIONS
+                | CHANGED_DATA
+                | CHANGED_STATE
+        );
+    }
+    true
+}
+
 fn run_funnel(
     ctx: &Context,
+    prefix: &str,
     sub: &mut Subscription,
     state: &HostVersionState,
     on_bump: Option<&BumpHook>,
+    status: &FunnelStatus,
 ) {
-    while let Ok(_msg) = sub.next_msg_ctx(ctx) {
-        // If the subscription queue dropped a burst before this event,
-        // bump once for the missed interval as well so consumers never
-        // see a stale version or stale cached reply across an overflow.
-        if sub.take_dropped() {
-            let ver = state.bump();
-            if let Some(cb) = on_bump {
-                cb(ver);
+    loop {
+        match sub.next_msg_ctx(ctx) {
+            Ok(msg) => {
+                // If the subscription queue dropped a burst before this event,
+                // bump once for the missed interval as well and conservatively
+                // invalidate the manage reply cache.
+                if sub.take_dropped() {
+                    let ver = state.bump_inner();
+                    if let Some(cb) = on_bump {
+                        cb(VersionBump {
+                            host_ver: ver,
+                            invalidates_manage: true,
+                        });
+                    }
+                }
+                let invalidates_manage = event_invalidates_manage(prefix, &msg);
+                let ver = state.bump_inner();
+                if let Some(cb) = on_bump {
+                    cb(VersionBump {
+                        host_ver: ver,
+                        invalidates_manage,
+                    });
+                }
             }
-        }
-        let ver = state.bump();
-        if let Some(cb) = on_bump {
-            cb(ver);
+            Err(e) => {
+                if !ctx.is_done() {
+                    let reason = format!("{e:#}");
+                    eprintln!("agent bus: version funnel stopped unexpectedly: {reason}");
+                    status.set_stopped(reason);
+                }
+                break;
+            }
         }
     }
 }

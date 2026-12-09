@@ -1,12 +1,13 @@
 //! Canonical fleet and manager wire structs: `FleetHost`/`FleetAgent` (`OP_FLEET`),
 //! `HostView`/`AgentRow` (`OP_MANAGE`), slices, token/LLM usage, and task/decision rows.
 //!
-//! Stage 5a keeps two projections in `agent-wire` — [`FleetHost`] (tree `agents`,
-//! `spawned_by`, `friction: Option<FleetFriction>`, plus additive `friction_rows`)
-//! for `OP_FLEET`, and [`HostView`] (flat `agents`, `parent`, `friction: Vec<FrictionRow>`)
-//! for `OP_MANAGE` — both built by the single canonical builder in `agent-fleet`, so
-//! existing callers remain byte-compatible. Stage 5d collapses [`HostView`]/[`AgentRow`]
-//! into [`FleetHost`]/[`FleetAgent`] once every consumer reads `agent-wire`.
+//! Two projections live here — [`FleetHost`] (tree `agents`, `spawned_by`,
+//! `friction: Option<FleetFriction>`, plus additive `friction_rows`) for `OP_FLEET`,
+//! and [`HostView`] (flat `agents`, `parent`, `friction: Vec<FrictionRow>`) for
+//! `OP_MANAGE` — both built by the single canonical builder in `agent-fleet` so
+//! existing callers remain byte-compatible.
+//! TODO(5d): collapse [`HostView`]/[`AgentRow`] into [`FleetHost`]/[`FleetAgent`]
+//! once every consumer reads `agent-wire`.
 
 use std::collections::BTreeMap;
 
@@ -266,7 +267,7 @@ pub struct LlmUsage {
 }
 
 /// One limit: the share used, and when it resets.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Limit {
     #[serde(default)]
     pub pct: i64,
@@ -313,7 +314,7 @@ pub struct ExtraUsage {
 }
 
 /// A plan's quota windows (GLM, Kimi Code, agy).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuotaBars {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub plan: String,
@@ -321,7 +322,7 @@ pub struct QuotaBars {
     pub bars: Vec<QuotaBar>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuotaBar {
     #[serde(default)]
     pub label: String,
@@ -453,9 +454,10 @@ pub struct FleetView {
 /// Carries the `OP_FLEET` projection (nested `agents` tree, `spawned_by`,
 /// `friction: Option<FleetFriction>`) plus additive fields (`bus_instance`,
 /// `host_ver`, `slices`, `departed_omitted`, `client_focus`, `messages`,
-/// `sessions`, `friction_rows`, `history`, `data`, `llm_usage`) so Stage 5d
-/// can collapse [`HostView`] into [`FleetHost`] once every consumer reads
-/// `agent-wire`.
+/// `sessions`, `friction_rows`, `history`, `data`, `llm_usage`).
+///
+/// Note: `Eq` is intentionally not derived because `llm_usage` holds `f64`
+/// dollar amounts (`ExtraUsage`, `MoneyUsage`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FleetHost {
     #[serde(default, deserialize_with = "null_default")]
@@ -536,6 +538,8 @@ pub struct FleetHost {
     pub friction: Option<FleetFriction>,
     /// Detailed friction rows (separate key from `friction` summary object so
     /// existing `OP_FLEET` decoders stay byte-compatible).
+    /// TODO(5d): unify `friction` summary and `friction_rows` once legacy
+    /// `OP_FLEET` decoders are retired.
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -617,8 +621,7 @@ pub struct FleetFinding {
 /// One agent in a [`FleetHost`].
 ///
 /// Carries the full union of `OP_FLEET` and `OP_MANAGE` agent fields so both
-/// projections share one canonical builder in `agent-fleet` and Stage 5d can
-/// retire [`AgentRow`].
+/// projections share one canonical builder in `agent-fleet`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FleetAgent {
     #[serde(default, deserialize_with = "null_default")]
@@ -1070,7 +1073,7 @@ pub struct ManageView {
 /// One host's `OP_MANAGE` projection (flat `agents`, `parent`, `friction` array).
 ///
 /// Built from the same canonical builder in `agent-fleet` as [`FleetHost`].
-/// Stage 5d collapses [`HostView`] and [`AgentRow`] into [`FleetHost`] and
+/// TODO(5d): collapse [`HostView`] and [`AgentRow`] into [`FleetHost`] and
 /// [`FleetAgent`] once every consumer reads `agent-wire`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct HostView {
@@ -1210,9 +1213,9 @@ impl HostView {
 
 /// One recorded (or, with `--departed`, departed) agent in [`HostView`].
 ///
-/// Stage 5d collapses [`AgentRow`] into [`FleetAgent`] once every consumer reads
-/// `agent-wire`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// TODO(5d): collapse [`AgentRow`] into [`FleetAgent`] once every consumer
+/// reads `agent-wire`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRow {
     #[serde(default)]
     pub name: String,
@@ -1389,7 +1392,7 @@ impl SessionState {
 
 /// One harness session: a transcript, or an agent's session whose transcript
 /// is missing.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRow {
     #[serde(default)]
     pub session_id: String,
@@ -1447,7 +1450,7 @@ impl SessionRow {
 }
 
 /// A friction entry.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrictionRow {
     #[serde(default)]
     pub id: i64,
@@ -1473,7 +1476,7 @@ pub struct FrictionRow {
 }
 
 /// One run of the `agent` command.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryRow {
     #[serde(default)]
     pub at: String,
@@ -1491,7 +1494,7 @@ pub struct HistoryRow {
 }
 
 /// What a host's agent data takes on disk.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DataReport {
     /// The store's directory (`.rmuxai`).
     #[serde(default)]
@@ -1528,7 +1531,7 @@ pub struct Footprint {
 }
 
 /// A database backup `agent manage backup` made.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Backup {
     #[serde(default)]
     pub path: String,

@@ -329,7 +329,7 @@ fn test_events_all_kinds_prints_each_kind() {
     let (dir, host) = (bus.dir.path().to_path_buf(), bus.host.clone());
     env.ctx
         .set_bus_connect(move || agent_bus::connect_local(&dir, &host));
-    let at = agent_bus::Time::now();
+    let at = agent_bus::time_now();
     let publish_all = || {
         let c = &bus.conn;
         agent_bus::publish_status(

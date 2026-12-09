@@ -43,7 +43,7 @@ pub fn set(store: &Store, rec: &ClientFocus) -> Result<()> {
 /// Clears `client`'s focus on this host and returns the cleared record.
 pub fn clear(store: &Store, host: &str, client: &str) -> Result<ClientFocus> {
     validate_client(client)?;
-    let rec = ClientFocus::cleared(host, client, Time::now());
+    let rec = ClientFocus::cleared(host, client, agent_bus::time_now());
     set(store, &rec)?;
     Ok(rec)
 }
@@ -81,7 +81,7 @@ mod tests {
             session: format!("agent-{agent}"),
             agent: Some(agent.into()),
             for_bot: None,
-            at: Time::now(),
+            at: agent_bus::time_now(),
             cleared: false,
         }
     }

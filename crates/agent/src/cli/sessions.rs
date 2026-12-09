@@ -413,82 +413,210 @@ fn wire_utc_or_none(t: agent_bus::Time) -> Option<DateTime<Utc>> {
     (!t.is_zero()).then(|| t.0.with_timezone(&Utc))
 }
 
+fn store_utc_or_none(t: &agent_store::Time) -> Option<DateTime<Utc>> {
+    (!t.is_zero()).then(|| t.0.with_timezone(&Utc))
+}
+
 /// Reads every live agent (resolved status via `AgentService::status_info`) and
-/// every historical ended run in this host's store, with the transcript history
-/// each name recorded, for `agent sessions`, `agent transcript`, and `agent manage`.
+/// every historical ended run in this host's store — plus any other `agent`
+/// binary's store discovered from unrecorded agent sessions in `termd` — with
+/// the transcript history each name recorded, for `agent sessions`, `agent
+/// transcript`, and `agent manage`.
 pub(crate) fn workgroup_agents(ctx: &Ctx) -> anyhow::Result<Vec<discovery::Agent>> {
     let data_dir = ctx.data_dir();
     let own = filepath::clean(&data_dir);
-    if !std::path::Path::new(&ctx.cfg().database_path).exists() {
-        return Ok(Vec::new());
-    }
-    let svc = ctx.service()?;
-    let store = ctx.store()?;
+    let own_real = filepath::clean(&filepath::eval_symlinks(&own).unwrap_or_else(|_| own.clone()));
     let cfg = ctx.cfg();
     let dirs = session_dirs(ctx);
-    let live = fleet::local_agents(svc, store, cfg, &fleet::Options::default())?;
-    let ended = agent_service::ended_runs_for_discovery(
-        store,
-        &own,
-        svc.agent_namespace(),
-        &dirs,
-    )?;
 
-    let mut history: HashMap<String, Vec<String>> = HashMap::new();
-    let mut history_for = |name: &str| -> Vec<String> {
-        if let Some(h) = history.get(name) {
+    let mut agents = Vec::new();
+    let mut recorded_sessions: HashSet<String> = HashSet::new();
+    let mut seen_stores: HashSet<String> = HashSet::new();
+    seen_stores.insert(own.clone());
+    seen_stores.insert(own_real);
+
+    let mut history: HashMap<(String, String), Vec<String>> = HashMap::new();
+    let mut history_for = |store_dir: &str, name: &str| -> Vec<String> {
+        let key = (store_dir.to_string(), name.to_string());
+        if let Some(h) = history.get(&key) {
             return h.clone();
         }
-        let list = cfg.transcripts_path(name);
+        // Another binary's store keeps its transcript list beside its database,
+        // under `logs/<name>.transcripts`.
+        let list = if store_dir == own {
+            cfg.transcripts_path(name)
+        } else {
+            filepath::join(&[store_dir, "logs", &format!("{name}.transcripts")])
+        };
         let refs: Vec<String> = agent_service::read_transcript_refs(&list)
             .into_iter()
             .map(|r| r.path)
             .collect();
-        history.insert(name.to_string(), refs.clone());
+        history.insert(key, refs.clone());
         refs
     };
 
-    let mut agents = Vec::with_capacity(live.len() + ended.len());
-    for a in live {
-        let hist = history_for(&a.name);
-        agents.push(discovery::Agent {
-            name: a.name,
-            parent: a.spawned_by,
-            store: own.clone(),
-            host: cfg.host.clone(),
-            backend: a.backend,
-            live: true,
-            created_at: wire_utc_or_none(a.created_at),
-            ended_at: None,
-            status: a.status,
-            end_reason: a.end_reason,
-            event: a.event,
-            status_at: wire_utc_or_none(a.status_at),
-            session_id: a.session_id,
-            transcript: a.transcript,
-            history: hist,
-        });
+    if std::path::Path::new(&cfg.database_path).exists() {
+        let svc = ctx.service()?;
+        let store = ctx.store()?;
+        let live = fleet::local_agents(svc, store, cfg, &fleet::Options::default())?;
+        let ended = agent_service::ended_runs_for_discovery(
+            store,
+            &own,
+            svc.agent_namespace(),
+            &dirs,
+        )?;
+        agents.reserve(live.len() + ended.len());
+        for a in live {
+            if !a.session.is_empty() {
+                recorded_sessions.insert(a.session.clone());
+            }
+            let hist = history_for(&own, &a.name);
+            agents.push(discovery::Agent {
+                name: a.name,
+                parent: a.spawned_by,
+                store: own.clone(),
+                host: cfg.host.clone(),
+                backend: a.backend,
+                live: true,
+                created_at: wire_utc_or_none(a.created_at),
+                ended_at: None,
+                status: a.status,
+                end_reason: a.end_reason,
+                event: a.event,
+                status_at: wire_utc_or_none(a.status_at),
+                session_id: a.session_id,
+                transcript: a.transcript,
+                history: hist,
+            });
+        }
+        for d in ended {
+            let hist = history_for(&own, &d.name);
+            agents.push(discovery::Agent {
+                name: d.name,
+                parent: d.parent,
+                store: own.clone(),
+                host: cfg.host.clone(),
+                backend: d.backend,
+                live: false,
+                created_at: wire_utc_or_none(d.created_at),
+                ended_at: wire_utc_or_none(d.ended_at),
+                status: d.status,
+                end_reason: d.end_reason,
+                event: d.event,
+                status_at: wire_utc_or_none(d.status_at),
+                session_id: d.session_id,
+                transcript: d.transcript,
+                history: hist,
+            });
+        }
     }
-    for d in ended {
-        let hist = history_for(&d.name);
-        agents.push(discovery::Agent {
-            name: d.name,
-            parent: d.parent,
-            store: own.clone(),
-            host: cfg.host.clone(),
-            backend: d.backend,
-            live: false,
-            created_at: wire_utc_or_none(d.created_at),
-            ended_at: wire_utc_or_none(d.ended_at),
-            status: d.status,
-            end_reason: d.end_reason,
-            event: d.event,
-            status_at: wire_utc_or_none(d.status_at),
-            session_id: d.session_id,
-            transcript: d.transcript,
-            history: hist,
-        });
+
+    // Discover other binaries' stores on this host from unrecorded agent
+    // sessions in termd (matching `export`'s `find_stores`/`session_store`
+    // path: each spawn puts its binary's dir first on the session's PATH).
+    if let Ok(termd) = ctx.termd()
+        && let Ok(mut sess_names) = termd.session_names()
+    {
+        sess_names.sort();
+        let ns = {
+            let n = termd.namespace();
+            if !n.is_empty() {
+                n.to_string()
+            } else if !cfg.termd_namespace.is_empty() {
+                cfg.termd_namespace.clone()
+            } else {
+                agent_base::config::DEFAULT_TERMD_NAMESPACE.to_string()
+            }
+        };
+        for sess in sess_names {
+            if !sess.starts_with(&cfg.session_prefix) || recorded_sessions.contains(&sess) {
+                continue;
+            }
+            let path_env = termd.session_env(&sess, "PATH");
+            let first = path_env.split(':').next().unwrap_or("");
+            let other_dir = super::export::data_dir_for(first);
+            if other_dir.is_empty() {
+                continue;
+            }
+            let other_clean = filepath::clean(&other_dir);
+            if !seen_stores.insert(other_clean.clone()) {
+                continue;
+            }
+            let other_db = filepath::join(&[other_clean.as_str(), "rmuxai.db"]);
+            let Ok(other_store) = agent_store::Store::open_read_only(&other_db) else {
+                continue;
+            };
+            if let Ok(tree) = other_store.read_tree(false) {
+                let mut state: HashMap<&str, HashMap<&str, &agent_store::StateEntry>> =
+                    HashMap::new();
+                for e in &tree.state {
+                    state
+                        .entry(e.agent_name.as_str())
+                        .or_default()
+                        .insert(e.key.as_str(), e);
+                }
+                for rec in &tree.agents {
+                    if !rec.session_name.is_empty() {
+                        recorded_sessions.insert(rec.session_name.clone());
+                    }
+                    let keys = state.get(rec.name.as_str());
+                    let value = |k: &str| -> String {
+                        keys.and_then(|m| m.get(k))
+                            .map(|e| e.value.clone())
+                            .unwrap_or_default()
+                    };
+                    let (status, status_at) = match keys.and_then(|m| m.get("_status")) {
+                        Some(e) => (e.value.clone(), store_utc_or_none(&e.updated_at)),
+                        None => (String::new(), None),
+                    };
+                    let hist = history_for(&other_clean, &rec.name);
+                    agents.push(discovery::Agent {
+                        name: rec.name.clone(),
+                        parent: rec.spawned_by.clone(),
+                        store: other_clean.clone(),
+                        host: cfg.host.clone(),
+                        backend: rec.backend.clone(),
+                        live: true,
+                        created_at: store_utc_or_none(&rec.created_at),
+                        ended_at: None,
+                        status,
+                        end_reason: value("_end_reason"),
+                        event: value("_event"),
+                        status_at,
+                        session_id: value("_session_id"),
+                        transcript: value("_transcript"),
+                        history: hist,
+                    });
+                }
+            }
+            if let Ok(ended) =
+                agent_service::ended_runs_for_discovery(&other_store, &other_clean, &ns, &dirs)
+            {
+                for d in ended {
+                    let hist = history_for(&other_clean, &d.name);
+                    agents.push(discovery::Agent {
+                        name: d.name,
+                        parent: d.parent,
+                        store: other_clean.clone(),
+                        host: cfg.host.clone(),
+                        backend: d.backend,
+                        live: false,
+                        created_at: wire_utc_or_none(d.created_at),
+                        ended_at: wire_utc_or_none(d.ended_at),
+                        status: d.status,
+                        end_reason: d.end_reason,
+                        event: d.event,
+                        status_at: wire_utc_or_none(d.status_at),
+                        session_id: d.session_id,
+                        transcript: d.transcript,
+                        history: hist,
+                    });
+                }
+            }
+        }
     }
+
     Ok(agents)
 }
 

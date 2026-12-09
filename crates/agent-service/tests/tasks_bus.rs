@@ -205,7 +205,7 @@ fn real_service_tasks_over_bus_vouches_host_refuses_legacy_and_publishes_changed
                 host: "hub".into(),
                 what: "interest-probe".into(),
                 id: String::new(),
-                at: agent_bus::Time::now(),
+                at: agent_bus::time_now(),
             },
         )
         .unwrap();

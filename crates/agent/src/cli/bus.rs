@@ -388,6 +388,9 @@ pub struct BusInfo {
     /// Live install watcher health when `task_store` is on: `"running"` or `"stopped: <reason>"`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub install_watcher_status: String,
+    /// Live host-version funnel health: `"running"` or `"stopped: <reason>"`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub version_funnel_status: String,
     /// Absolute path of the multiplexed screen bridge socket (`<data dir>/bus/mux.sock`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub mux_socket: String,
@@ -422,6 +425,7 @@ impl Default for BusInfo {
             non_agent_namespaces: true,
             non_agent_namespaces_setting: None,
             install_watcher_status: String::new(),
+            version_funnel_status: String::new(),
             mux_socket: String::new(),
             mux_serving: false,
             stream_socket: String::new(),
@@ -828,6 +832,25 @@ pub fn serve_bus(
     // hold the task store role; peers are limited to --remote-ops by the link
     // permissions agent-busd sets.
     let host_ver = Arc::new(agent_bus::HostVersionState::new());
+    let manage_invalidator: Arc<OnceLock<Arc<dyn Fn() + Send + Sync>>> = Arc::new(OnceLock::new());
+    let inv_slot = Arc::clone(&manage_invalidator);
+    // Subscribe to all seven own-host event keys and flush before accepting any
+    // RPC traffic, starting watchers, or declaring `alive`, so every subsequent
+    // state change bumps `host_ver` and invalidates `OP_MANAGE`'s reply cache
+    // in FIFO order when relevant.
+    let version_funnel = agent_bus::HostVersionFunnel::start(
+        &nc,
+        &host,
+        Arc::clone(&host_ver),
+        Some(Arc::new(move |ev| {
+            if ev.invalidates_manage
+                && let Some(invalidate) = inv_slot.get()
+            {
+                invalidate();
+            }
+        })),
+    )?;
+    let version_funnel_status = version_funnel.status_handle();
     let restart_ctrl = super::bus_restart::RestartController::new(
         host.clone(),
         nc.clone(),
@@ -855,16 +878,11 @@ pub fn serve_bus(
         .collect();
     let rpc_handler: Arc<dyn agent_bus::Handler> = Arc::clone(&handler) as _;
     let rpc = agent_bus::serve_rpc(&nc, &host, rpc_handler, &served_ops)?;
-    // Subscribe to all seven own-host event keys and flush before declaring
-    // `alive` so every subsequent state change bumps `host_ver` and invalidates
-    // `OP_MANAGE`'s reply cache in FIFO order.
     let invalidate_manage = rpc.manage_cache_invalidator();
-    let version_funnel = agent_bus::HostVersionFunnel::start(
-        &nc,
-        &host,
-        Arc::clone(&host_ver),
-        Some(Arc::new(move |_| invalidate_manage())),
-    )?;
+    let _ = manage_invalidator.set(Arc::clone(&invalidate_manage));
+    if host_ver.host_ver() > 1 {
+        invalidate_manage();
+    }
 
     let peers = agent_bus::load_peers(cfg.bus_dir()).unwrap_or_default();
     let trusted: Vec<String> = peers.iter().map(|p| p.host.clone()).collect();
@@ -1041,6 +1059,7 @@ pub fn serve_bus(
         let (host, trusted) = (host.clone(), trusted.clone());
         let (remote_ops, listen) = (args.remote_ops.clone(), args.listen.clone());
         let host_ver_info = Arc::clone(&host_ver);
+        let funnel_status_info = version_funnel_status.clone();
         let installs_ref = installs.as_ref().map(Arc::clone);
         let install_err = install_watcher_err.clone();
         let mux_flag = mux_serving_flag.clone();
@@ -1049,6 +1068,7 @@ pub fn serve_bus(
         let stream_sock = stream_socket_str.clone();
         move || {
             let (bus_instance, current_host_ver) = host_ver_info.snapshot();
+            let version_funnel_status = funnel_status_info.label();
             let install_watcher_status = match (&installs_ref, &install_err) {
                 (Some(w), _) => w.status_label(),
                 (None, Some(err)) => format!("stopped: {err}"),
@@ -1076,6 +1096,7 @@ pub fn serve_bus(
                 non_agent_namespaces: serve_non_agent_namespaces,
                 non_agent_namespaces_setting,
                 install_watcher_status,
+                version_funnel_status,
                 mux_socket: mux_sock.clone(),
                 mux_serving,
                 stream_socket: stream_sock.clone(),
@@ -1108,6 +1129,7 @@ pub fn serve_bus(
                 claims.stop();
             }
             gone.stop();
+            rpc.stop();
             version_funnel.stop();
             return Err(e);
         }
@@ -1193,8 +1215,8 @@ pub fn serve_bus(
     }
     let _ = status_sub.unsubscribe();
     let _ = client_focus_sub.unsubscribe();
-    version_funnel.stop();
     rpc.stop();
+    version_funnel.stop();
     handler.stop();
     nc.close();
     d.shutdown();
@@ -2123,6 +2145,9 @@ struct BusStatusOut {
     /// Install watcher status when task_store is on ("running" or "stopped: ...").
     #[serde(skip_serializing_if = "String::is_empty")]
     install_watcher: String,
+    /// Host-version funnel status ("running" or "stopped: ...").
+    #[serde(skip_serializing_if = "String::is_empty")]
+    version_funnel: String,
     /// Absolute path of the multiplexed screen socket (`<data dir>/bus/mux.sock`),
     /// present whenever the bus is set up.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -2250,6 +2275,7 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         }
         .to_string();
         out.install_watcher = info.install_watcher_status;
+        out.version_funnel = info.version_funnel_status;
         out.mux_socket = if info.mux_socket.is_empty() {
             default_mux_socket
         } else {
@@ -2370,6 +2396,9 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
     }
     if !info.install_watcher_status.is_empty() {
         out += &format!("  install watcher: {}\n", info.install_watcher_status);
+    }
+    if !info.version_funnel_status.is_empty() {
+        out += &format!("  version funnel: {}\n", info.version_funnel_status);
     }
     if let Some(unit) = super::bus_service::running_unit(ctx) {
         out += &format!("  run by systemd unit {unit} (agent bus service)\n");

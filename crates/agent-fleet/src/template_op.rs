@@ -164,6 +164,7 @@ fn handle_start(
                 spawned.name, tmpl.name
             )
         })?;
+    service.publish_changed_id(agent_bus::CHANGED_STATE, &spawned.name);
 
     Ok(TemplateResponse {
         templates: Vec::new(),

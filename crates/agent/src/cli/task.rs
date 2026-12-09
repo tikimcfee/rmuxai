@@ -835,7 +835,12 @@ pub fn run_check(ctx: &Ctx, args: &CheckArgs) -> anyhow::Result<()> {
     if job_id <= 0 {
         anyhow::bail!("--job requires a positive job ID, got {job_id}");
     }
-    let Some(j) = agent_fleet::run::show(ctx.store()?, job_id)? else {
+    let Some(j) = agent_fleet::run::show_with_hook(
+        ctx.store()?,
+        job_id,
+        Some(&|id| ctx.publish_changed(agent_bus::CHANGED_JOBS, &id.to_string())),
+    )?
+    else {
         anyhow::bail!("no local job {job_id} (agent run --list --all lists them)");
     };
     if j.running() {

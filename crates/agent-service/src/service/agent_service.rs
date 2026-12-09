@@ -540,30 +540,6 @@ impl AgentService {
             Err(err)
         };
 
-        if internal.replacing.is_some() {
-            // Its old run is closed; what described it would mislead the new one.
-            if let Err(e) = self.clear_run_state(&opts.name) {
-                return abort(e);
-            }
-        }
-
-        if !opts.state.is_empty() {
-            let now = Time::now();
-            let entries: Vec<agent_store::StateEntry> = opts
-                .state
-                .iter()
-                .map(|(k, v)| agent_store::StateEntry {
-                    agent_name: opts.name.clone(),
-                    key: k.clone(),
-                    value: v.clone(),
-                    updated_at: now,
-                })
-                .collect();
-            if let Err(e) = self.storage.set_states(&entries) {
-                return abort(e.context("storing its state"));
-            }
-        }
-
         let init_msg = init_message(opts, |f| provider.init_message(f));
         let (launch_cmd, prompt_in_launch) =
             match self.launch_command(opts, provider, &init_msg, resolved_practice) {
@@ -977,6 +953,39 @@ impl AgentService {
                 let _ = self.tmux.kill_session(session_name);
             }
             return Err(e.context("storing agent"));
+        }
+        let rollback = |err: anyhow::Error| -> Result<Agent> {
+            if internal.existing_session.is_empty() {
+                let _ = self.tmux.kill_session(session_name);
+            }
+            if internal.replacing.is_none() {
+                let _ = self.storage.delete_agent(&opts.name);
+                let _ = remove_all(&self.cfg.agent_dir(&opts.name));
+            }
+            Err(err)
+        };
+        if internal.replacing.is_some() {
+            // Its old run is closed; what described it would mislead the new one.
+            if let Err(e) = self.clear_run_state(&opts.name) {
+                return rollback(e);
+            }
+        }
+        if !opts.state.is_empty() {
+            let now = Time::now();
+            let entries: Vec<agent_store::StateEntry> = opts
+                .state
+                .iter()
+                .map(|(k, v)| agent_store::StateEntry {
+                    agent_name: opts.name.clone(),
+                    key: k.clone(),
+                    value: v.clone(),
+                    updated_at: now,
+                })
+                .collect();
+            if let Err(e) = self.storage.set_states(&entries) {
+                return rollback(e.context("storing its state"));
+            }
+            self.publish_changed_id(agent_bus::CHANGED_STATE, &opts.name);
         }
         if internal.replacing.is_some() {
             self.publish_run_replaced(&opts.name, &agent.session_name);

@@ -7,11 +7,10 @@ use std::time::{Duration, Instant};
 use agent_bus::{
     AGENT_CHANGE_SPAWNED, AgentChangeEvent, AllKinds, BusEvent, CHANGED_FRICTION,
     CONNECTED_DROPPED, CONNECTED_RECONNECTED, CONNECTED_START, ChangedEvent, LINE_MESSAGE,
-    MESSAGE_HELD, MessageLine, SessionEvent, StatusEvent, SubscribeKey, Time, VIA_LOCAL,
-    all_kinds_keys, publish_agent_change, publish_changed, publish_message_line, publish_session,
-    publish_status, subject_alive, subject_changed, subject_lifecycle, subject_message,
-    subject_session, subject_status, subscribe_all_kinds, subscribe_all_kinds_hosts,
-    subscribe_all_kinds_with,
+    MESSAGE_HELD, MessageLine, SessionEvent, StatusEvent, SubscribeKey, VIA_LOCAL, all_kinds_keys,
+    publish_agent_change, publish_changed, publish_message_line, publish_session, publish_status,
+    subject_alive, subject_changed, subject_lifecycle, subject_message, subject_session,
+    subject_status, subscribe_all_kinds, subscribe_all_kinds_hosts, subscribe_all_kinds_with,
 };
 
 use crate::common::{BusHost, TEST_HOST, TestBus, linked_pair, settle_link};
@@ -63,7 +62,7 @@ fn status(host: &str, agent: &str) -> StatusEvent {
         agent: agent.into(),
         status: "idle".into(),
         event: "Stop".into(),
-        at: Time::now(),
+        at: agent_bus::time_now(),
         ..Default::default()
     }
 }
@@ -93,7 +92,7 @@ fn test_each_kind_is_published_and_read_back() {
     let ev = next_event(&mut sub, Duration::from_secs(5), &mut errs).unwrap();
     assert!(is_alive(&ev, TEST_HOST, true), "{ev:?}");
 
-    let at = Time::now();
+    let at = agent_bus::time_now();
     let change = AgentChangeEvent {
         host: TEST_HOST.into(),
         agent: "worker".into(),
@@ -396,7 +395,7 @@ fn test_alive_of_a_linked_host() {
         origin: "hub".into(),
         from: "lead@hub".into(),
         to: "worker@leaf".into(),
-        at: Time::now(),
+        at: agent_bus::time_now(),
         state: MESSAGE_HELD.into(),
         via: agent_bus::VIA_BUS.into(),
         preview: "check the build".into(),
@@ -423,7 +422,7 @@ fn test_all_kinds_filters_messages_by_agent_and_rejects_forged() {
     let mut sub = subscribe_all_kinds(&bus.conn, TEST_HOST, "worker").unwrap();
     until(&mut sub, "start", |ev| is_connected(ev, CONNECTED_START));
 
-    let at = Time::now();
+    let at = agent_bus::time_now();
     // Message to another agent is filtered out when watching a single agent.
     let other_msg = MessageLine {
         r#type: LINE_MESSAGE.into(),
@@ -548,7 +547,7 @@ fn test_subscribe_all_kinds_hosts_receives_only_named_hosts() {
         holder.wait_matching(&subject_message(h), timeout).unwrap();
     }
 
-    let at = Time::now();
+    let at = agent_bus::time_now();
     // Publish all 5 kinds on unnamed hosts (h3 and TEST_HOST) BEFORE named hosts,
     // then publish all 5 kinds on h1 and a sentinel status on h2.
     for h in ["h3", TEST_HOST, "h1"] {

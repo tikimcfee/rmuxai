@@ -15,7 +15,7 @@ use agent_bus::{
     DEFAULT_REMOTE_OPS, NoRespondersError, OP_LIST, OP_STATUS, RemoteError, RpcServer, StatusEvent,
     Subscription, TaskAction, TaskClaimRequest, TaskCreateRequest, TaskDetail, TaskItem,
     TaskLandCheck, TaskNoteKind, TaskRefInput, TaskReply, TaskRequest, TaskState,
-    TaskUpdateRequest, Time as BusTime, TimeoutError, decode_agent_change, decode_changed_event,
+    TaskUpdateRequest, TimeoutError, decode_agent_change, decode_changed_event,
     publish_agent_change, publish_status, serve_rpc, subject_alive, subject_changed,
     subject_lifecycle,
 };
@@ -573,7 +573,7 @@ fn cleanup_failed_spawn_and_parent_confirm_and_release_with_note() {
             agent: "w-failed".into(),
             change: AGENT_CHANGE_REMOVED.into(),
             reason: AGENT_CHANGE_REASON_FAILED_SPAWN.into(),
-            at: BusTime::now(),
+            at: agent_bus::time_now(),
             ..Default::default()
         },
     )
@@ -736,7 +736,7 @@ fn hold_events_and_unresolvable_owners_never_release() {
             agent: "w-replaced".into(),
             change: AGENT_CHANGE_REMOVED.into(),
             reason: AGENT_CHANGE_REASON_REPLACED.into(),
-            at: BusTime::now(),
+            at: agent_bus::time_now(),
             ..Default::default()
         },
     )
@@ -748,7 +748,7 @@ fn hold_events_and_unresolvable_owners_never_release() {
             agent: "w-replaced".into(),
             change: AGENT_CHANGE_SPAWNED.into(),
             reason: String::new(),
-            at: BusTime::now(),
+            at: agent_bus::time_now(),
             ..Default::default()
         },
     )
@@ -939,7 +939,7 @@ fn legacy_removal_without_reason_and_confirmation_guards() {
         "host": "leaf",
         "agent": "old-gone",
         "change": AGENT_CHANGE_REMOVED,
-        "at": BusTime::now(),
+        "at": agent_bus::time_now(),
     });
     net.leaf("leaf")
         .conn
@@ -977,7 +977,7 @@ fn legacy_removal_without_reason_and_confirmation_guards() {
         "host": "leaf",
         "agent": "old-alive",
         "change": AGENT_CHANGE_REMOVED,
-        "at": BusTime::now(),
+        "at": agent_bus::time_now(),
     });
     net.leaf("leaf")
         .conn
@@ -1007,7 +1007,7 @@ fn legacy_removal_without_reason_and_confirmation_guards() {
             agent: "false-alarm".into(),
             status: "ended".into(),
             end_reason: END_PARENT.as_str().into(),
-            at: BusTime::now(),
+            at: agent_bus::time_now(),
             ..Default::default()
         },
     )
@@ -1290,7 +1290,7 @@ fn reconcile_on_start_alive_up_reconnected_and_dropped() {
                 agent: "blocker".into(),
                 change: AGENT_CHANGE_REMOVED.into(),
                 reason: AGENT_CHANGE_REASON_CLEANUP.into(),
-                at: BusTime::now(),
+                at: agent_bus::time_now(),
                 ..Default::default()
             },
         )
@@ -1306,7 +1306,7 @@ fn reconcile_on_start_alive_up_reconnected_and_dropped() {
                     host: "hub".into(),
                     agent: format!("noise{i}"),
                     status: "idle".into(),
-                    at: BusTime::now(),
+                    at: agent_bus::time_now(),
                     ..Default::default()
                 },
             )
@@ -1733,7 +1733,7 @@ fn claim_provenance_recorded_reset_and_holds_preassigned_remote() {
             host: "leaf".into(),
             agent: "soon-spawned".into(),
             status: "idle".into(),
-            at: BusTime::now(),
+            at: agent_bus::time_now(),
             ..Default::default()
         },
     )
@@ -1882,7 +1882,7 @@ fn failed_reconcile_list_retries_on_next_event_and_dropped_clears_host_up() {
             host: "leaf".into(),
             agent: "bystander".into(),
             status: "idle".into(),
-            at: BusTime::now(),
+            at: agent_bus::time_now(),
             ..Default::default()
         },
     )
@@ -1952,7 +1952,7 @@ fn failed_reconcile_list_retries_on_next_event_and_dropped_clears_host_up() {
                 agent: "drop-blocker".into(),
                 change: AGENT_CHANGE_REMOVED.into(),
                 reason: AGENT_CHANGE_REASON_CLEANUP.into(),
-                at: BusTime::now(),
+                at: agent_bus::time_now(),
                 ..Default::default()
             },
         )
@@ -1967,7 +1967,7 @@ fn failed_reconcile_list_retries_on_next_event_and_dropped_clears_host_up() {
                     host: "hub".into(),
                     agent: format!("flood{i}"),
                     status: "idle".into(),
-                    at: BusTime::now(),
+                    at: agent_bus::time_now(),
                     ..Default::default()
                 },
             )

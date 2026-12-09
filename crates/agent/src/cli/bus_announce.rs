@@ -61,7 +61,7 @@ pub fn run_bus_announce(ctx: &Ctx, args: &BusAnnounceArgs) -> anyhow::Result<()>
         host: host.clone(),
         what: what.to_string(),
         id: String::new(),
-        at: agent_bus::Time::now(),
+        at: agent_bus::time_now(),
     };
     let publisher = ctx.bus_publisher();
     let res = publisher

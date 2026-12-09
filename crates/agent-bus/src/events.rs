@@ -158,14 +158,14 @@ pub use agent_wire::{BusEvent, CONNECTED_DROPPED, CONNECTED_RECONNECTED, CONNECT
 fn waiting(host: &str) -> BusEvent {
     BusEvent::Waiting {
         host: host.to_string(),
-        at: Time::now(),
+        at: crate::gotime::now(),
     }
 }
 
 fn connected(reason: &str) -> BusEvent {
     BusEvent::Connected {
         reason: reason.to_string(),
-        at: Time::now(),
+        at: crate::gotime::now(),
     }
 }
 
@@ -415,7 +415,7 @@ impl AllKinds {
             let line = self.hosts.matches(alive_host).then(|| BusEvent::Alive {
                 host: alive_host.to_string(),
                 up,
-                at: Time::now(),
+                at: crate::gotime::now(),
             });
             // Connected goes ahead of the alive line that brought it; waiting after the
             // alive line that says this host's bus went.

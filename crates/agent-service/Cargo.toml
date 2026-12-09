@@ -18,7 +18,6 @@ agent-backend.workspace = true
 agent-discovery.workspace = true
 agent-wire.workspace = true
 agent-bus.workspace = true
-agent-manage.workspace = true
 agent-roster.workspace = true
 agent-dream.workspace = true
 agent-practice.workspace = true

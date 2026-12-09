@@ -1123,7 +1123,7 @@ fn local_tree_sections_render_and_baseline_report() {
 
 fn single_view(h: FleetHost) -> FleetView {
     FleetView {
-        at: Time::now(),
+        at: agent_bus::time_now(),
         hosts: vec![h],
     }
 }

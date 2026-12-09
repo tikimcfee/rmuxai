@@ -512,7 +512,7 @@ fn state_transition_matrix_and_events() {
         Some(AnswerProof::Relayed {
             from_host: "phone".into(),
             msg_ref: "hub:99".into(),
-            msg_created_at: BusTime::now(),
+            msg_created_at: agent_bus::time_now(),
         }),
     );
     let TaskReply::DecisionAnswered(ans) = env
@@ -1070,7 +1070,7 @@ fn decision_floors_levels_proofs_and_legacy_refusal() {
                 Some(AnswerProof::Relayed {
                     from_host: "phone".into(),
                     msg_ref: "hub:1".into(),
-                    msg_created_at: BusTime::now(),
+                    msg_created_at: agent_bus::time_now(),
                 }),
             ),
             TaskAction::DecideAnswer(DecisionAnswerRequest {
@@ -1103,7 +1103,7 @@ fn decision_floors_levels_proofs_and_legacy_refusal() {
                 Some(AnswerProof::Relayed {
                     from_host: "phone".into(),
                     msg_ref: "  ".into(),
-                    msg_created_at: BusTime::now(),
+                    msg_created_at: agent_bus::time_now(),
                 }),
             ),
             TaskAction::DecideAnswer(DecisionAnswerRequest {
@@ -1123,7 +1123,7 @@ fn decision_floors_levels_proofs_and_legacy_refusal() {
                 Some(AnswerProof::Relayed {
                     from_host: "phone".into(),
                     msg_ref: "hub:10".into(),
-                    msg_created_at: BusTime::now(),
+                    msg_created_at: agent_bus::time_now(),
                 }),
             ),
             TaskAction::DecideAnswer(DecisionAnswerRequest {
@@ -1142,7 +1142,7 @@ fn decision_floors_levels_proofs_and_legacy_refusal() {
                 Some(AnswerProof::Relayed {
                     from_host: "phone".into(),
                     msg_ref: "hub:10".into(),
-                    msg_created_at: BusTime::now(),
+                    msg_created_at: agent_bus::time_now(),
                 }),
             ),
             TaskAction::DecideAnswer(DecisionAnswerRequest {
@@ -1161,7 +1161,7 @@ fn decision_floors_levels_proofs_and_legacy_refusal() {
         Some(AnswerProof::Relayed {
             from_host: "phone".into(),
             msg_ref: "hub:1842".into(),
-            msg_created_at: BusTime::now(),
+            msg_created_at: agent_bus::time_now(),
         }),
     );
     assert!(
@@ -1607,7 +1607,7 @@ fn service_schema_version_refusal_and_preexisting_signed_decision_checks() {
         Some(AnswerProof::Relayed {
             from_host: "phone".into(),
             msg_ref: "hub:77".into(),
-            msg_created_at: BusTime::now(),
+            msg_created_at: agent_bus::time_now(),
         }),
     );
     assert!(
@@ -1937,7 +1937,7 @@ fn concurrent_set_needs_person_vs_relayed_answer_never_races() {
                     Some(AnswerProof::Relayed {
                         from_host: "phone".into(),
                         msg_ref: format!("hub:{}", round + 1),
-                        msg_created_at: BusTime::now(),
+                        msg_created_at: agent_bus::time_now(),
                     }),
                 );
                 b2.wait();
@@ -2602,7 +2602,7 @@ fn raised_floor_after_ask_enforced_at_answer() {
         Some(AnswerProof::Relayed {
             from_host: "phone".into(),
             msg_ref: "hub:50".into(),
-            msg_created_at: BusTime::now(),
+            msg_created_at: agent_bus::time_now(),
         }),
     );
     let err = raised_svc
@@ -2910,7 +2910,7 @@ fn identity_text_validation_on_legacy_caller_and_wire_fields() {
                     Some(AnswerProof::Relayed {
                         from_host: "phone".into(),
                         msg_ref: bad_ref.into(),
-                        msg_created_at: BusTime::now(),
+                        msg_created_at: agent_bus::time_now(),
                     }),
                 ),
                 TaskAction::DecideAnswer(DecisionAnswerRequest {
@@ -2934,7 +2934,7 @@ fn identity_text_validation_on_legacy_caller_and_wire_fields() {
                     Some(AnswerProof::Relayed {
                         from_host: bad_host.into(),
                         msg_ref: "hub:99".into(),
-                        msg_created_at: BusTime::now(),
+                        msg_created_at: agent_bus::time_now(),
                     }),
                 ),
                 TaskAction::DecideAnswer(DecisionAnswerRequest {
@@ -2957,7 +2957,7 @@ fn identity_text_validation_on_legacy_caller_and_wire_fields() {
                 Some(AnswerProof::Relayed {
                     from_host: "phone".into(),
                     msg_ref: "hub:99".into(),
-                    msg_created_at: BusTime::now(),
+                    msg_created_at: agent_bus::time_now(),
                 }),
             ),
             TaskAction::DecideAnswer(DecisionAnswerRequest {
@@ -2983,7 +2983,7 @@ fn identity_text_validation_on_legacy_caller_and_wire_fields() {
                 Some(AnswerProof::Relayed {
                     from_host: "phone".into(),
                     msg_ref: "hub:99".into(),
-                    msg_created_at: BusTime::now(),
+                    msg_created_at: agent_bus::time_now(),
                 }),
             ),
             TaskAction::DecideAnswer(DecisionAnswerRequest {
@@ -3610,7 +3610,7 @@ fn no_job_green_requires_person_proof_and_refuses_agents_and_relays() {
         Some(AnswerProof::Relayed {
             from_host: "phone".into(),
             msg_ref: "hub:1".into(),
-            msg_created_at: BusTime::now(),
+            msg_created_at: agent_bus::time_now(),
         }),
     );
     let err = env.run(&relayed, no_job_req()).unwrap_err();
@@ -3624,7 +3624,7 @@ fn no_job_green_requires_person_proof_and_refuses_agents_and_relays() {
         Some(AnswerProof::Relayed {
             from_host: "phone".into(),
             msg_ref: "hub:1".into(),
-            msg_created_at: BusTime::now(),
+            msg_created_at: agent_bus::time_now(),
         }),
     );
     let err = env.run(&relayed_empty_agent, no_job_req()).unwrap_err();
@@ -5074,7 +5074,7 @@ fn decide_record_earlier_person_message_and_floor_enforcement() {
     // 1. d15 case: person message predates the question by hours; decide record succeeds
     // in one transaction, sets recorded_after_fact = true, stores verbatim answer + optional
     // relayer commentary note, and emits CHANGED_DECISIONS.
-    let earlier = BusTime(BusTime::now().0 - chrono::Duration::hours(3));
+    let earlier = BusTime(agent_bus::time_now().0 - chrono::Duration::hours(3));
     let relayed_earlier = TaskCaller::local(
         "hub",
         "lead",

@@ -558,7 +558,7 @@ fn test_hosts() {
         session: "agent-far".to_string(),
         spawned_by: "lead".to_string(),
         status: "idle".to_string(),
-        created_at: BusTime::now(),
+        created_at: agent_bus::time_now(),
         ..AgentInfo::default()
     }];
     let snap = tr.snapshot(&ctx).unwrap();
@@ -977,7 +977,7 @@ fn test_message_lines() {
         origin: "box".into(),
         from: "lead@box".into(),
         to: "far@hub".into(),
-        at: BusTime::now(),
+        at: agent_bus::time_now(),
         state: "typed".into(),
         via: VIA_BUS.into(),
         preview: "hi".into(),

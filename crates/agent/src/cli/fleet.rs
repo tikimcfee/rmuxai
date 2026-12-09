@@ -3,7 +3,7 @@
 //! answers op `fleet` with (remote_ops.rs).
 use std::time::Duration;
 
-use agent_bus::{FleetHost, FleetView, RpcClient, Time};
+use agent_bus::{FleetHost, FleetView, RpcClient};
 use agent_fleet::fleet;
 use agent_service::AgentService;
 
@@ -90,7 +90,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
             local_host(ctx.service()?, args.report)?
         };
         FleetView {
-            at: Time::now(),
+            at: agent_bus::time_now(),
             hosts: vec![one],
         }
     };

@@ -549,7 +549,7 @@ impl Waiter<'_> {
                         next = true;
                         after = obs.reported_at;
                         if after.is_zero() {
-                            after = BusTime::now();
+                            after = agent_bus::time_now();
                         }
                     }
                 }

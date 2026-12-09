@@ -67,7 +67,7 @@ pub fn set(
         host: host.to_string(),
         agent: rec.name,
         session: rec.session_name,
-        at: Time::now(),
+        at: agent_bus::time_now(),
         by: by.to_string(),
     };
     let json = serde_json::to_string(&ev).context("encoding focus event")?;
@@ -90,7 +90,7 @@ pub fn clear(
         host: host.to_string(),
         agent: String::new(),
         session: String::new(),
-        at: Time::now(),
+        at: agent_bus::time_now(),
         by: by.to_string(),
     };
     let json = serde_json::to_string(&ev).context("encoding focus event")?;

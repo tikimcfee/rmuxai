@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::serde_helpers::{is_zero_i64, null_default};
+use crate::serde_helpers::{is_zero_i64, lenient_time, null_default};
 use crate::time::Time;
 use crate::validate::{
     WireError, validate_agent, validate_bot, validate_client, validate_host, validate_terminal,
@@ -356,7 +356,12 @@ pub struct MessageLine {
     #[serde(default, deserialize_with = "null_default")]
     pub to: String,
     /// RFC 3339 timestamp when this step was recorded (omitted when zero).
-    #[serde(default, skip_serializing_if = "Time::is_zero")]
+    /// Malformed strings from a peer decode leniently to [`Time::zero()`].
+    #[serde(
+        default,
+        deserialize_with = "lenient_time",
+        skip_serializing_if = "Time::is_zero"
+    )]
     pub at: Time,
     /// [`MESSAGE_TYPED`], [`MESSAGE_HELD`], [`MESSAGE_DELIVERED`] or
     /// [`MESSAGE_UNSENT`].

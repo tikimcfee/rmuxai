@@ -810,7 +810,7 @@ impl Handler for FakeRpc {
             entries: vec![StateEntryInfo {
                 key: "progress".to_string(),
                 value: "3/5 \x1b]0;evil\x07files\nnext line".to_string(),
-                updated_at: Time::now(),
+                updated_at: agent_bus::time_now(),
             }],
             redacted: vec!["progress".to_string()],
             ..Default::default()
@@ -1041,7 +1041,7 @@ pub fn publish(nc: &Conn, agent: &str, status: &str) {
             host: TEST_HOST.to_string(),
             agent: agent.to_string(),
             status: status.to_string(),
-            at: Time::now(),
+            at: agent_bus::time_now(),
             ..Default::default()
         },
     )
@@ -1083,7 +1083,7 @@ impl StatusSource {
     }
 
     pub fn send(&self) {
-        self.state.lock().unwrap().sent_at = Time::now();
+        self.state.lock().unwrap().sent_at = agent_bus::time_now();
     }
 
     pub fn start_turn(&self) {
@@ -1100,7 +1100,7 @@ impl StatusSource {
         let mut st = self.state.lock().unwrap();
         st.status = status.to_string();
         st.reported = status.to_string();
-        st.reported_at = Time::now();
+        st.reported_at = agent_bus::time_now();
     }
 
     pub fn reported_at(&self) -> Time {

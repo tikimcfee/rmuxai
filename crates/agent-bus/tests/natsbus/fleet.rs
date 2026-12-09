@@ -758,7 +758,7 @@ fn test_daemon_pipeless_lifecycle_links_errors_and_stop_pid() {
         &FocusEvent {
             host: "leaf".to_string(),
             agent: "lead".to_string(),
-            at: Time::now(),
+            at: agent_bus::time_now(),
             ..Default::default()
         },
     )

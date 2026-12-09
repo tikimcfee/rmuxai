@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_bus::{
-    AgentRef, Context, SendRequest, SubscribeKey, Time as BusTime, subject_lifecycle,
+    AgentRef, Context, SendRequest, SubscribeKey, subject_lifecycle,
     subject_status,
 };
 use agent_fleet::handoff;
@@ -189,7 +189,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let prompt = handoff_prompt((!target_path.is_empty()).then_some(target_path.as_str()));
     let caller = ctx.caller_agent();
     let message = mark_sender(ctx, &caller, &prompt);
-    let sent_at = BusTime::now();
+    let sent_at = agent_bus::time_now();
 
     let held = if remote {
         let from = sender_id(ctx);

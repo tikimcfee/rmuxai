@@ -204,8 +204,8 @@ mod tests {
     }
 
     /// Golden wire-compatibility test: an older consumer decoding `MessageLine`
-    /// with `at: String` and without `type` (as `glyph3d-rs` pinned before 5c
-    /// does) reads `agent_wire::MessageLine` JSON seamlessly.
+    /// with `at: String` and without `type` reads `agent_wire::MessageLine`
+    /// JSON seamlessly.
     #[test]
     fn message_line_wire_readable_by_old_string_at_decoder() {
         #[derive(Debug, PartialEq, Eq, Deserialize)]
@@ -279,21 +279,105 @@ mod tests {
     }
 
     #[test]
+    fn malformed_message_line_at_decodes_leniently_inside_host_view() {
+        let raw = r#"{
+            "host": "workstation",
+            "reachable": true,
+            "messages": [
+                {"msg": "workstation:1", "from": "a@workstation", "to": "b@workstation", "at": "not-a-timestamp", "preview": "bad"},
+                {"msg": "workstation:2", "from": "a@workstation", "to": "b@workstation", "at": "2026-99-99T00:00:00Z", "preview": "oob"},
+                {"msg": "workstation:3", "from": "a@workstation", "to": "b@workstation", "at": null, "preview": "null"},
+                {"msg": "workstation:4", "from": "a@workstation", "to": "b@workstation", "at": "2026-12-08T18:30:05Z", "preview": "good"}
+            ]
+        }"#;
+        let hv: HostView = serde_json::from_str(raw).unwrap();
+        assert_eq!(hv.messages.len(), 4);
+        assert!(hv.messages[0].at.is_zero());
+        assert_eq!(hv.messages[0].preview, "bad");
+        assert!(hv.messages[1].at.is_zero());
+        assert_eq!(hv.messages[1].preview, "oob");
+        assert!(hv.messages[2].at.is_zero());
+        assert_eq!(hv.messages[2].preview, "null");
+        assert_eq!(hv.messages[3].at, Time::date_utc(2026, 12, 8, 18, 30, 5, 0));
+    }
+
+    #[test]
     fn control_envelopes_and_kinded_events_round_trip() {
         let at = Time::date_utc(2026, 12, 8, 19, 0, 0, 0);
 
-        let req = ControlRequest {
-            id: 1,
-            op: ControlOp::Hello {
-                client: "wall".into(),
+        let all_requests = vec![
+            ControlRequest {
+                id: 1,
+                op: ControlOp::Hello {
+                    client: "wall".into(),
+                },
             },
-        };
-        let req_json = serde_json::to_string(&req).unwrap();
-        assert!(req_json.contains(r#""op":"hello""#), "{req_json}");
-        assert!(req_json.contains(r#""id":1"#), "{req_json}");
-        let req_back: ControlRequest = serde_json::from_str(&req_json).unwrap();
-        assert_eq!(req_back.id, 1);
-        assert!(matches!(req_back.op, ControlOp::Hello { ref client } if client == "wall"));
+            ControlRequest {
+                id: 2,
+                op: ControlOp::Rpc {
+                    target: "workstation".into(),
+                    rpc: "manage".into(),
+                    payload: Some(serde_json::json!({
+                        "only": ["agents"],
+                        "fresh": true,
+                        "departed": true,
+                        "departed_limit": 50
+                    })),
+                },
+            },
+            ControlRequest {
+                id: 3,
+                op: ControlOp::Rpc {
+                    target: "all".into(),
+                    rpc: "fleet".into(),
+                    payload: None,
+                },
+            },
+            ControlRequest {
+                id: 4,
+                op: ControlOp::EventsSubscribe {
+                    hosts: vec!["workstation".into(), "laptop-2".into()],
+                },
+            },
+            ControlRequest {
+                id: 5,
+                op: ControlOp::FocusSet {
+                    client: "wall".into(),
+                    target_host: "workstation".into(),
+                    ns: "agents".into(),
+                    terminal: "agent-lead".into(),
+                    session: "agent-lead".into(),
+                    agent: Some("lead".into()),
+                    for_bot: Some("bot".into()),
+                },
+            },
+            ControlRequest {
+                id: 6,
+                op: ControlOp::FocusClear {
+                    client: "wall".into(),
+                },
+            },
+        ];
+        for req in all_requests {
+            let req_json = serde_json::to_string(&req).unwrap();
+            let req_back: ControlRequest = serde_json::from_str(&req_json)
+                .unwrap_or_else(|e| panic!("failed to decode {req_json}: {e}"));
+            assert_eq!(req_back, req, "round-trip mismatch for {req_json}");
+        }
+
+        // Verify explicit `payload: null` decodes to `None`.
+        let null_payload: ControlRequest = serde_json::from_str(
+            r#"{"id":7,"op":"rpc","target":"hub","rpc":"fleet","payload":null}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            null_payload.op,
+            ControlOp::Rpc {
+                target: "hub".into(),
+                rpc: "fleet".into(),
+                payload: None,
+            }
+        );
 
         let hello = ControlHelloData {
             local_host: "workstation".into(),
@@ -306,17 +390,36 @@ mod tests {
         let resp = ControlResponse {
             id: 1,
             ok: true,
+            bus_instance: "uuid-1".into(),
             host_ver: 5,
             error: String::new(),
             data: Some(raw_hello),
         };
         let resp_json = serde_json::to_string(&resp).unwrap();
+        assert!(
+            resp_json.contains(r#""bus_instance":"uuid-1""#),
+            "{resp_json}"
+        );
         let resp_back: ControlResponse = serde_json::from_str(&resp_json).unwrap();
         assert!(resp_back.ok);
+        assert_eq!(resp_back.bus_instance, "uuid-1");
         assert_eq!(resp_back.host_ver, 5);
         let hello_back: ControlHelloData =
             serde_json::from_str(resp_back.data.unwrap().get()).unwrap();
         assert_eq!(hello_back, hello);
+
+        // Remote RPC reply omits bus_instance and host_ver (0) on the envelope.
+        let remote_resp = ControlResponse {
+            id: 2,
+            ok: true,
+            bus_instance: String::new(),
+            host_ver: 0,
+            error: String::new(),
+            data: None,
+        };
+        let remote_json = serde_json::to_string(&remote_resp).unwrap();
+        assert!(!remote_json.contains("bus_instance"), "{remote_json}");
+        assert!(!remote_json.contains("host_ver"), "{remote_json}");
 
         let ev = ControlEvent {
             ev: CONTROL_EV_BUS.into(),

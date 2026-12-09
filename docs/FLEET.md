@@ -38,12 +38,18 @@ agent fleet --report       # the baseline numbers
 
 | Field | From |
 |---|---|
-| `host`, `bus_instance`, `host_ver`, `build`, `reachable` | the reply; `(bus_instance, host_ver)` is the serving bus's monotonic state version captured before reading SQLite (omitted when read locally without a bus); `reachable: false` with `error` when the host didn't answer `fleet` |
-| `agents[]` | the store's agents, as a tree by `spawned_by`: `name`, `session`, `namespace`, `spawned_by`, `backend`, `model` (its spawn/resume `--model` if set, else the model its current session's transcript last used), `status`, `end_reason`, `detail`, `since` (when the status began), `held`, `oldest_held`, `session_id`, `session_name`, `cwd`, `live`, `attached`, `resumable`, `flags[]`, `children[]` |
-| `focus` | the host's focus (below) |
+| `host`, `bus_instance`, `host_ver`, `build`, `build_revision`, `local_changes`, `reachable`, `error` | the reply; `(bus_instance, host_ver)` is the serving bus's monotonic state version captured as a lower bound before reading SQLite (omitted when read locally without a bus; bus events are not stamped); `reachable: false` with `error` when the host didn't answer `fleet` |
+| `agents[]` | the store's agents, as a tree by `spawned_by`: `name`, `session`, `namespace`, `spawned_by`, `backend`, `model` (its spawn/resume `--model` if set, else the model its current session's transcript last used), `effort`, `status`, `end_reason`, `detail`, `event`, `tool`, `tool_input` (redacted, ≤4 KiB while `waiting`), `since` (when the status began), `status_at`, `created_at`, `ended_at`, `held`, `oldest_held`, `session_id`, `session_name`, `transcript`, `harness`, `transcript_size`, `transcript_mtime`, `cwd`, `flags[]`, `children[]`, `live` (omitted when `true`), `attached`, `resumable`, `practice_ver`, `practice_stale`, `cli_version`, `cli_stale`, `adopted` |
+| `departed_omitted` | count of departed agents left out when departed rows were requested and capped |
+| `focus`, `client_focus[]` | the host's focus and display clients' focus records (below) |
 | `jobs[]` | running `agent run` jobs: `id`, `script`, `by`, `started_at`, `unit`, `memory_max` |
-| `handoffs[]` | handoff docs older than their repo's last commit: `agent`, `path`, `doc_at`, `commit_at` |
-| `friction` | `open`, `by_kind` |
+| `handoffs[]` | handoff docs older than their repo's last commit (or unreadable, with `error`): `agent`, `path`, `doc_at`, `commit_at`, `error` |
+| `friction`, `friction_rows[]` | summary `open`, `by_kind`, plus optional detailed `FrictionRow`s |
+| `findings[]` | open findings (`agent findings`), oldest first: `id`, `project`, `kind`, `summary`, `owner` |
+| `practice_ver`, `practice_applied_ver`, `practice_drift` | active cached/published practice revision, last applied revision, and whether they differ |
+| `messages[]` | the host's newest 50 `MessageLine`s |
+| `report` | baseline metrics when requested with `--report` |
+| `slices[]`, `sessions[]`, `sessions_omitted`, `usage_pending`, `history[]`, `data`, `llm_usage` | optional slice fields populated when requested (omitted when empty) |
 
 Flags on an agent, each decided from the fields above:
 

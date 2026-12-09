@@ -1,5 +1,4 @@
-//! Wire envelopes for `<bus_dir>/control.sock` (Stage 5b server; types defined
-//! here in Stage 5a so `agent-wire` is the single wire contract).
+//! Wire envelopes for `<bus_dir>/control.sock`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -8,7 +7,7 @@ use crate::events::KindedEvent;
 use crate::serde_helpers::{is_zero_u64, null_default, raw_value_present};
 
 /// One NDJSON request line sent from a local client to `control.sock`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlRequest {
     pub id: u64,
     #[serde(flatten)]
@@ -16,7 +15,7 @@ pub struct ControlRequest {
 }
 
 /// Operation payload inside [`ControlRequest`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ControlOp {
     Hello {
@@ -35,12 +34,8 @@ pub enum ControlOp {
         #[serde(default, deserialize_with = "null_default")]
         rpc: String,
         /// Existing bus RPC request payload (optional / omitted for empty requests).
-        #[serde(
-            default,
-            deserialize_with = "raw_value_present",
-            skip_serializing_if = "Option::is_none"
-        )]
-        payload: Option<Box<RawValue>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        payload: Option<serde_json::Value>,
     },
     EventsSubscribe {
         /// Host names to subscribe to; empty means every host (`"*"`).
@@ -95,7 +90,20 @@ pub enum ControlOp {
 pub struct ControlResponse {
     pub id: u64,
     pub ok: bool,
-    /// Serving host's current `host_ver` when applicable (0 when omitted).
+    /// Serving host's `bus_instance` UUID when [`Self::host_ver`] applies to
+    /// the local host (for example `hello`, `focus_set`, `focus_clear`, or a
+    /// local `rpc`); empty when omitted or when an `rpc` targeted a remote
+    /// host (read `(bus_instance, host_ver)` from the inner reply payload
+    /// instead so local and remote versions are never conflated).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub bus_instance: String,
+    /// Serving host's current `host_ver` when applicable; `0` when omitted or
+    /// when an `rpc` targeted a remote host (use the inner payload's
+    /// `(bus_instance, host_ver)` instead).
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub host_ver: u64,
     #[serde(

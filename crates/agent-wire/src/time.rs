@@ -6,8 +6,7 @@ use std::ops::{Add, Sub};
 use std::time::Duration;
 
 use chrono::{
-    DateTime, Datelike, FixedOffset, Local, NaiveDate, NaiveDateTime, TimeDelta, TimeZone,
-    Timelike, Utc,
+    DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, TimeDelta, TimeZone, Timelike, Utc,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -35,11 +34,6 @@ impl Time {
     /// Go's zero time, `0001-01-01T00:00:00Z`.
     pub fn zero() -> Self {
         Self(utc_offset().from_utc_datetime(&zero_naive()))
-    }
-
-    /// `time.Now()`: now, in the local zone's offset.
-    pub fn now() -> Self {
-        Self(Local::now().fixed_offset())
     }
 
     /// `time.Date(..., time.UTC)`.
@@ -245,12 +239,6 @@ impl From<Time> for DateTime<FixedOffset> {
 
 impl From<DateTime<Utc>> for Time {
     fn from(t: DateTime<Utc>) -> Self {
-        Self(t.fixed_offset())
-    }
-}
-
-impl From<DateTime<Local>> for Time {
-    fn from(t: DateTime<Local>) -> Self {
         Self(t.fixed_offset())
     }
 }

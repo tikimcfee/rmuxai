@@ -13,7 +13,7 @@
 //!   `parent`, `friction: Vec<FrictionRow>`, plus additive fields) for
 //!   `OP_MANAGE`.
 //!
-//! Stage 5d collapses these two projections into one shape once every consumer
+//! TODO(5d): collapse these two projections into one shape once every consumer
 //! reads `agent-wire` directly.
 
 use std::collections::{HashMap, HashSet};
@@ -141,7 +141,7 @@ impl CanonicalHost {
     /// agents, `spawned_by`, `friction: Option<FleetFriction>`, plus additive
     /// `bus_instance`, `host_ver`, `client_focus`, and enriched `FleetAgent` fields).
     ///
-    /// Stage 5d collapses [`HostView`] into [`FleetHost`] once every consumer
+    /// TODO(5d): collapse [`HostView`] into [`FleetHost`] once every consumer
     /// reads `agent-wire`.
     pub fn into_fleet_host(self) -> FleetHost {
         let live_agents: Vec<FleetAgent> = self.agents.into_iter().filter(|a| a.live).collect();
@@ -183,7 +183,7 @@ impl CanonicalHost {
     /// `AgentRow` with `parent`, `friction: Vec<FrictionRow>`, plus additive
     /// `bus_instance`, `host_ver`, `build_revision`, `local_changes`, `practice_*`).
     ///
-    /// Stage 5d collapses [`HostView`] and [`AgentRow`] into [`FleetHost`] and
+    /// TODO(5d): collapse [`HostView`] and [`AgentRow`] into [`FleetHost`] and
     /// [`FleetAgent`] once every consumer reads `agent-wire`.
     pub fn into_host_view(
         self,
@@ -230,7 +230,7 @@ pub fn build_host_snapshot(
     build: &HostBuild,
     opts: &HostReadOptions,
 ) -> Result<CanonicalHost> {
-    let now = opts.now.unwrap_or_else(Time::now);
+    let now = opts.now.unwrap_or_else(agent_bus::time_now);
     let (bus_instance, host_ver) = opts
         .version_stamp
         .clone()

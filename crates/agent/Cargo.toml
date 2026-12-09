@@ -27,6 +27,7 @@ agent-store.workspace = true
 agent-termd.workspace = true
 agent-fleet.workspace = true
 agent-service.workspace = true
+agent-wire.workspace = true
 agent-bus.workspace = true
 agent-backend.workspace = true
 agent-transcript.workspace = true

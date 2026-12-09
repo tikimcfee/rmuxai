@@ -944,7 +944,10 @@ impl AgentService {
     /// `"stopped: <reason>"`) in `task_meta` so `task config show` can surface it.
     pub fn set_install_watcher_status(&self, status: &str) -> Result<()> {
         let store_host = self.store_host()?;
-        self.storage.set_install_watcher_status(&store_host, status)
+        self.storage
+            .set_install_watcher_status(&store_host, status)?;
+        self.publish_changed(agent_bus::CHANGED_TASKS);
+        Ok(())
     }
 
     fn tasks_config_show(&self) -> Result<TaskReply> {

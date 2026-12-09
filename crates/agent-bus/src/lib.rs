@@ -53,7 +53,7 @@ pub use events::{
     subscribe_all_kinds, subscribe_all_kinds_hosts, subscribe_all_kinds_hosts_with,
     subscribe_all_kinds_with, subscribe_focus, subscribe_message_lines, wait, wait_observation,
 };
-pub use gotime::Time;
+pub use gotime::{Time, now as time_now};
 pub use identity::{
     ErrNoIdentity, Identity, PeerBundle, SameKeysError, canonical_host, check_rename,
     identity_host, init_identity, is_no_identity, load_identity, load_peers, previous_hosts,
@@ -71,4 +71,6 @@ pub use stream::{
     StreamTargetConfig,
 };
 pub use tasks_client::task_store_hosts;
-pub use version::{BumpHook, HostVersionFunnel, HostVersionState, own_host_version_keys};
+pub use version::{
+    BumpHook, FunnelStatus, HostVersionFunnel, HostVersionState, VersionBump, own_host_version_keys,
+};

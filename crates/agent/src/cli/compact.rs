@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use agent_bus::{
-    AgentRef, Context, SendRequest, SubscribeKey, Time as BusTime, subject_lifecycle,
+    AgentRef, Context, SendRequest, SubscribeKey, subject_lifecycle,
     subject_status,
 };
 use agent_service::{AGENT_STATUS_PROCESSING, AGENT_STATUS_WAITING, SendOptions};
@@ -133,7 +133,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         None
     };
 
-    let sent_at = BusTime::now();
+    let sent_at = agent_bus::time_now();
     let held = if remote {
         let from = sender_id(ctx);
         let resp = call_remote(ctx, &r.host, |rpc| {

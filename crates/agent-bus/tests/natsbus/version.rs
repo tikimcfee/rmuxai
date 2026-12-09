@@ -6,11 +6,14 @@ use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use agent_bus::{
-    AGENT_CHANGE_SPAWNED, AgentChangeEvent, CHANGED_FRICTION, ChangedEvent, ClientFocus, Context,
-    DEFAULT_RPC_TIMEOUT, FleetHost, FleetRequest, FocusEvent, Handler, HostVersionFunnel,
-    HostVersionState, MessageLine, OP_FLEET, OP_MANAGE, RpcClient, SessionEvent, StatusEvent, Time,
-    publish_agent_change, publish_changed, publish_client_focus, publish_focus,
-    publish_message_line, publish_session, publish_status, serve_rpc,
+    AGENT_CHANGE_SPAWNED, AgentChangeEvent, CHANGED_DATA, CHANGED_DECISIONS, CHANGED_FINDINGS,
+    CHANGED_FRICTION, CHANGED_HISTORY, CHANGED_JOBS, CHANGED_PRACTICE, CHANGED_RESTART,
+    CHANGED_ROSTER, CHANGED_SESSIONS, CHANGED_STATE, CHANGED_TASKS, CHANGED_USAGE, ChangedEvent,
+    ClientFocus, Context, DEFAULT_RPC_TIMEOUT, FleetHost, FleetRequest, FocusEvent, Handler,
+    HostVersionFunnel, HostVersionState, MessageLine, OP_FLEET, OP_MANAGE, RpcClient, SessionEvent,
+    StatusEvent, VersionBump, own_host_version_keys, publish_agent_change, publish_changed,
+    publish_client_focus, publish_focus, publish_message_line, publish_session, publish_status,
+    serve_rpc, time_now,
 };
 
 use crate::common::{TEST_HOST, TestBus};
@@ -138,8 +141,8 @@ fn test_funnel_bumps_exact_plus_one_for_all_seven_own_host_subjects_and_ignores_
         &bus.conn,
         TEST_HOST,
         Arc::clone(&state),
-        Some(Arc::new(move |ver| {
-            let _ = tx.send(ver);
+        Some(Arc::new(move |ev| {
+            let _ = tx.send(ev.host_ver);
         })),
     )
     .expect("start host version funnel");
@@ -151,7 +154,7 @@ fn test_funnel_bumps_exact_plus_one_for_all_seven_own_host_subjects_and_ignores_
             host: TEST_HOST.into(),
             agent: "worker".into(),
             status: "idle".into(),
-            at: Time::now(),
+            at: time_now(),
             ..Default::default()
         },
     )
@@ -166,7 +169,7 @@ fn test_funnel_bumps_exact_plus_one_for_all_seven_own_host_subjects_and_ignores_
             host: TEST_HOST.into(),
             agent: "worker".into(),
             change: AGENT_CHANGE_SPAWNED.into(),
-            at: Time::now(),
+            at: time_now(),
             ..Default::default()
         },
     )
@@ -181,7 +184,7 @@ fn test_funnel_bumps_exact_plus_one_for_all_seven_own_host_subjects_and_ignores_
             host: TEST_HOST.into(),
             agent: "worker".into(),
             session: "agent-worker".into(),
-            at: Time::now(),
+            at: time_now(),
             by: "tester".into(),
         },
     )
@@ -201,7 +204,7 @@ fn test_funnel_bumps_exact_plus_one_for_all_seven_own_host_subjects_and_ignores_
             session: "agent-worker".into(),
             agent: Some("worker".into()),
             for_bot: None,
-            at: Time::now(),
+            at: time_now(),
             cleared: false,
         },
     )
@@ -213,7 +216,7 @@ fn test_funnel_bumps_exact_plus_one_for_all_seven_own_host_subjects_and_ignores_
     publish_message_line(
         &bus.conn,
         &MessageLine {
-            at: Time::now(),
+            at: time_now(),
             msg: format!("{TEST_HOST}:1"),
             from: "lead".into(),
             to: format!("worker@{TEST_HOST}"),
@@ -235,7 +238,7 @@ fn test_funnel_bumps_exact_plus_one_for_all_seven_own_host_subjects_and_ignores_
             session_id: "sess-1".into(),
             agent: "worker".into(),
             status: "idle".into(),
-            at: Time::now(),
+            at: time_now(),
             ..Default::default()
         },
     )
@@ -250,7 +253,7 @@ fn test_funnel_bumps_exact_plus_one_for_all_seven_own_host_subjects_and_ignores_
             host: TEST_HOST.into(),
             what: CHANGED_FRICTION.into(),
             id: "1".into(),
-            at: Time::now(),
+            at: time_now(),
         },
     )
     .unwrap();
@@ -265,7 +268,7 @@ fn test_funnel_bumps_exact_plus_one_for_all_seven_own_host_subjects_and_ignores_
             host: "other-host".into(),
             agent: "peer".into(),
             status: "idle".into(),
-            at: Time::now(),
+            at: time_now(),
             ..Default::default()
         },
     )
@@ -276,7 +279,7 @@ fn test_funnel_bumps_exact_plus_one_for_all_seven_own_host_subjects_and_ignores_
             host: "other-host".into(),
             what: CHANGED_FRICTION.into(),
             id: "99".into(),
-            at: Time::now(),
+            at: time_now(),
         },
     )
     .unwrap();
@@ -286,7 +289,7 @@ fn test_funnel_bumps_exact_plus_one_for_all_seven_own_host_subjects_and_ignores_
             host: TEST_HOST.into(),
             what: CHANGED_FRICTION.into(),
             id: "sentinel".into(),
-            at: Time::now(),
+            at: time_now(),
         },
     )
     .unwrap();
@@ -323,9 +326,11 @@ fn test_funnel_on_bump_invalidates_manage_cache_without_coupling_host_ver() {
         &bus.conn,
         TEST_HOST,
         Arc::clone(&state),
-        Some(Arc::new(move |ver| {
-            invalidate();
-            let _ = tx.send(ver);
+        Some(Arc::new(move |ev| {
+            if ev.invalidates_manage {
+                invalidate();
+            }
+            let _ = tx.send(ev.host_ver);
         })),
     )
     .unwrap();
@@ -363,7 +368,7 @@ fn test_funnel_on_bump_invalidates_manage_cache_without_coupling_host_ver() {
             host: TEST_HOST.into(),
             what: CHANGED_FRICTION.into(),
             id: "1".into(),
-            at: Time::now(),
+            at: time_now(),
         },
     )
     .unwrap();
@@ -390,6 +395,359 @@ fn test_funnel_on_bump_invalidates_manage_cache_without_coupling_host_ver() {
     assert_eq!(manage_calls.load(Ordering::SeqCst), 3);
     assert_eq!(v2_again.host_ver, 2);
 
-    funnel.stop();
     rpc.stop();
+    funnel.stop();
+}
+
+#[test]
+fn test_selective_manage_cache_invalidation_only_on_manage_visible_events() {
+    let Some(bus) = TestBus::start() else {
+        return;
+    };
+    let state = Arc::new(HostVersionState::new());
+    let manage_calls = Arc::new(AtomicUsize::new(0));
+    let fleet_calls = Arc::new(AtomicUsize::new(0));
+    let handler = Arc::new(VersionedReadHandler {
+        host: TEST_HOST.into(),
+        version: Arc::clone(&state),
+        manage_calls: Arc::clone(&manage_calls),
+        fleet_calls: Arc::clone(&fleet_calls),
+    });
+
+    let rpc = serve_rpc(&bus.conn, TEST_HOST, handler, &[OP_MANAGE, OP_FLEET]).unwrap();
+    let invalidate = rpc.manage_cache_invalidator();
+    let (tx, rx) = mpsc::channel::<VersionBump>();
+    let funnel = HostVersionFunnel::start(
+        &bus.conn,
+        TEST_HOST,
+        Arc::clone(&state),
+        Some(Arc::new(move |ev| {
+            if ev.invalidates_manage {
+                invalidate();
+            }
+            let _ = tx.send(ev);
+        })),
+    )
+    .unwrap();
+
+    let client = RpcClient::new(bus.conn.clone(), DEFAULT_RPC_TIMEOUT);
+    let ctx = Context::background();
+    let req = agent_wire::ManageRequest::default();
+
+    // Populate ReplyCache.
+    let v1 = client.manage(&ctx, TEST_HOST, &req).unwrap();
+    assert_eq!(manage_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(v1.host_ver, 1);
+
+    // Events NOT shown in HostView: focus, client focus, and changed(roster|tasks|decisions|findings|jobs|restart).
+    // Each bumps host_ver by +1 with invalidates_manage == false and keeps OP_MANAGE cache hot.
+    let mut expected_ver = 1u64;
+    publish_focus(
+        &bus.conn,
+        &FocusEvent {
+            host: TEST_HOST.into(),
+            agent: "worker".into(),
+            session: "agent-worker".into(),
+            at: time_now(),
+            by: "tester".into(),
+        },
+    )
+    .unwrap();
+    bus.conn.flush().unwrap();
+    expected_ver += 1;
+    let bump = rx.recv_timeout(EVENT_WAIT).expect("focus bump");
+    assert_eq!(
+        bump,
+        VersionBump {
+            host_ver: expected_ver,
+            invalidates_manage: false,
+        }
+    );
+
+    publish_client_focus(
+        &bus.conn,
+        &ClientFocus {
+            host: TEST_HOST.into(),
+            target_host: TEST_HOST.into(),
+            client: "wall".into(),
+            ns: "agents".into(),
+            terminal: "agent-worker".into(),
+            session: "agent-worker".into(),
+            agent: Some("worker".into()),
+            for_bot: None,
+            at: time_now(),
+            cleared: false,
+        },
+    )
+    .unwrap();
+    bus.conn.flush().unwrap();
+    expected_ver += 1;
+    let bump = rx.recv_timeout(EVENT_WAIT).expect("client focus bump");
+    assert_eq!(
+        bump,
+        VersionBump {
+            host_ver: expected_ver,
+            invalidates_manage: false,
+        }
+    );
+
+    for what in [
+        CHANGED_ROSTER,
+        CHANGED_TASKS,
+        CHANGED_DECISIONS,
+        CHANGED_FINDINGS,
+        CHANGED_JOBS,
+        CHANGED_RESTART,
+    ] {
+        publish_changed(
+            &bus.conn,
+            &ChangedEvent {
+                host: TEST_HOST.into(),
+                what: what.into(),
+                id: "1".into(),
+                at: time_now(),
+            },
+        )
+        .unwrap();
+        bus.conn.flush().unwrap();
+        expected_ver += 1;
+        let bump = rx
+            .recv_timeout(EVENT_WAIT)
+            .unwrap_or_else(|e| panic!("{what} bump: {e}"));
+        assert_eq!(
+            bump,
+            VersionBump {
+                host_ver: expected_ver,
+                invalidates_manage: false,
+            },
+            "changed({what}) must bump host_ver without invalidating OP_MANAGE cache"
+        );
+    }
+
+    // OP_MANAGE still hits ReplyCache!
+    let still_cached = client.manage(&ctx, TEST_HOST, &req).unwrap();
+    assert_eq!(
+        manage_calls.load(Ordering::SeqCst),
+        1,
+        "non-manage events must not invalidate OP_MANAGE ReplyCache"
+    );
+    assert_eq!(still_cached.host_ver, 1);
+
+    // Every changed kind shown in HostView MUST invalidate ReplyCache immediately.
+    let mut expected_manage_calls = 1usize;
+    for what in [
+        CHANGED_FRICTION,
+        CHANGED_HISTORY,
+        CHANGED_USAGE,
+        CHANGED_PRACTICE,
+        CHANGED_SESSIONS,
+        CHANGED_DATA,
+        CHANGED_STATE,
+    ] {
+        publish_changed(
+            &bus.conn,
+            &ChangedEvent {
+                host: TEST_HOST.into(),
+                what: what.into(),
+                id: "1".into(),
+                at: time_now(),
+            },
+        )
+        .unwrap();
+        bus.conn.flush().unwrap();
+        expected_ver += 1;
+        let bump = rx
+            .recv_timeout(EVENT_WAIT)
+            .unwrap_or_else(|e| panic!("{what} bump: {e}"));
+        assert_eq!(
+            bump,
+            VersionBump {
+                host_ver: expected_ver,
+                invalidates_manage: true,
+            },
+            "changed({what}) must invalidate OP_MANAGE cache"
+        );
+        let refreshed = client.manage(&ctx, TEST_HOST, &req).unwrap();
+        expected_manage_calls += 1;
+        assert_eq!(
+            manage_calls.load(Ordering::SeqCst),
+            expected_manage_calls,
+            "changed({what}) must force OP_MANAGE cache miss"
+        );
+        assert_eq!(refreshed.host_ver, expected_ver);
+    }
+
+    rpc.stop();
+    funnel.stop();
+}
+
+#[test]
+fn test_funnel_overflow_bumps_and_invalidates_manage_cache() {
+    let Some(bus) = TestBus::start() else {
+        return;
+    };
+    let state = Arc::new(HostVersionState::new());
+    let keys = own_host_version_keys(TEST_HOST);
+    let sub = bus.conn.subscribe_keys_with(&keys, 2).unwrap();
+    let dropped_sig = sub.dropped_signal();
+    bus.conn.flush().unwrap();
+
+    // Publish 5 focus events (which individually have invalidates_manage == false)
+    // before the funnel drains the bounded capacity-2 channel, guaranteeing drops.
+    for i in 0..5 {
+        publish_focus(
+            &bus.conn,
+            &FocusEvent {
+                host: TEST_HOST.into(),
+                agent: format!("w{i}"),
+                session: format!("agent-w{i}"),
+                at: time_now(),
+                by: "tester".into(),
+            },
+        )
+        .unwrap();
+    }
+    bus.conn.flush().unwrap();
+    assert!(
+        dropped_sig.wait_count(3, EVENT_WAIT),
+        "bounded capacity-2 sub should drop at least 3 of 5 queued events"
+    );
+
+    let (tx, rx) = mpsc::channel::<VersionBump>();
+    let funnel = HostVersionFunnel::start_with_sub(
+        TEST_HOST,
+        sub,
+        Arc::clone(&state),
+        Some(Arc::new(move |ev| {
+            let _ = tx.send(ev);
+        })),
+    )
+    .unwrap();
+
+    // 1 overflow bump (invalidates_manage == true) + 2 delivered focus events = ver 4.
+    let seen = state.wait_ver(4, EVENT_WAIT);
+    assert_eq!(seen, 4);
+    let bumps: Vec<VersionBump> = (0..3)
+        .map(|_| rx.recv_timeout(EVENT_WAIT).expect("bump"))
+        .collect();
+    assert_eq!(
+        bumps[0],
+        VersionBump {
+            host_ver: 2,
+            invalidates_manage: true,
+        },
+        "overflow must conservatively invalidate OP_MANAGE cache even for focus bursts"
+    );
+    assert!(!bumps[1].invalidates_manage);
+    assert!(!bumps[2].invalidates_manage);
+
+    funnel.stop();
+}
+
+#[test]
+fn test_funnel_unexpected_subscription_close_reports_stopped_status() {
+    let Some(bus) = TestBus::start() else {
+        return;
+    };
+    let state = Arc::new(HostVersionState::new());
+    let sub = bus
+        .conn
+        .subscribe_keys(&own_host_version_keys(TEST_HOST))
+        .unwrap();
+    bus.conn.flush().unwrap();
+
+    let funnel = HostVersionFunnel::start_with_sub(TEST_HOST, sub, Arc::clone(&state), None)
+        .expect("start funnel");
+    let status = funnel.status_handle();
+    assert_eq!(status.label(), "running");
+    assert!(status.is_running());
+
+    // Closing the underlying connection without calling funnel.stop() causes
+    // next_msg_ctx to fail unexpectedly; the funnel must record stopped status.
+    bus.conn.close();
+    let reason = status
+        .wait_stopped(EVENT_WAIT)
+        .expect("funnel should record unexpected stop when connection closes");
+    assert!(!reason.is_empty());
+    assert!(
+        status.label().starts_with("stopped: "),
+        "got {:?}",
+        status.label()
+    );
+    assert!(!status.is_running());
+    funnel.stop();
+}
+
+#[test]
+fn test_bus_restart_assigns_fresh_bus_instance_and_resets_host_ver() {
+    let Some(bus) = TestBus::start() else {
+        return;
+    };
+    let client = RpcClient::new(bus.conn.clone(), DEFAULT_RPC_TIMEOUT);
+    let ctx = Context::background();
+
+    // First bus instance: bump to host_ver == 2 and verify replies carry (inst1, 2).
+    let state1 = Arc::new(HostVersionState::new());
+    let inst1 = state1.bus_instance().to_string();
+    let funnel1 =
+        HostVersionFunnel::start(&bus.conn, TEST_HOST, Arc::clone(&state1), None).unwrap();
+    let handler1 = Arc::new(VersionedReadHandler {
+        host: TEST_HOST.into(),
+        version: Arc::clone(&state1),
+        manage_calls: Arc::new(AtomicUsize::new(0)),
+        fleet_calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let rpc1 = serve_rpc(&bus.conn, TEST_HOST, handler1, &[OP_MANAGE, OP_FLEET]).unwrap();
+
+    publish_changed(
+        &bus.conn,
+        &ChangedEvent {
+            host: TEST_HOST.into(),
+            what: CHANGED_FRICTION.into(),
+            id: "1".into(),
+            at: time_now(),
+        },
+    )
+    .unwrap();
+    bus.conn.flush().unwrap();
+    assert_eq!(state1.wait_ver(2, EVENT_WAIT), 2);
+
+    let m1 = client
+        .manage(&ctx, TEST_HOST, &agent_wire::ManageRequest::default())
+        .unwrap();
+    let f1 = client
+        .fleet(&ctx, TEST_HOST, FleetRequest::default())
+        .unwrap();
+    assert_eq!((m1.bus_instance.as_str(), m1.host_ver), (inst1.as_str(), 2));
+    assert_eq!((f1.bus_instance.as_str(), f1.host_ver), (inst1.as_str(), 2));
+
+    rpc1.stop();
+    funnel1.stop();
+
+    // Simulated bus restart: fresh HostVersionState gets a distinct bus_instance
+    // and starts host_ver back at 1.
+    let state2 = Arc::new(HostVersionState::new());
+    let inst2 = state2.bus_instance().to_string();
+    assert_ne!(inst1, inst2, "restart must mint a new bus_instance UUID");
+    let funnel2 =
+        HostVersionFunnel::start(&bus.conn, TEST_HOST, Arc::clone(&state2), None).unwrap();
+    let handler2 = Arc::new(VersionedReadHandler {
+        host: TEST_HOST.into(),
+        version: Arc::clone(&state2),
+        manage_calls: Arc::new(AtomicUsize::new(0)),
+        fleet_calls: Arc::new(AtomicUsize::new(0)),
+    });
+    let rpc2 = serve_rpc(&bus.conn, TEST_HOST, handler2, &[OP_MANAGE, OP_FLEET]).unwrap();
+
+    let m2 = client
+        .manage(&ctx, TEST_HOST, &agent_wire::ManageRequest::default())
+        .unwrap();
+    let f2 = client
+        .fleet(&ctx, TEST_HOST, FleetRequest::default())
+        .unwrap();
+    assert_eq!((m2.bus_instance.as_str(), m2.host_ver), (inst2.as_str(), 1));
+    assert_eq!((f2.bus_instance.as_str(), f2.host_ver), (inst2.as_str(), 1));
+
+    rpc2.stop();
+    funnel2.stop();
 }

@@ -399,6 +399,8 @@ impl Inner {
             );
             return;
         }
+        self.service
+            .publish_changed_id(agent_bus::CHANGED_STATE, &msg.receiver_id);
         self.clear_state(msg.id);
     }
 

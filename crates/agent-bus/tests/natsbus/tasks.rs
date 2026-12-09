@@ -10,8 +10,8 @@ use agent_bus::{
     ALL_OPS, AnswerProof, BusEvent, CHANGED_DECISIONS, CHANGED_TASKS, Caller, ChangedEvent,
     Context, DecisionAnswerRequest, Handler, OP_LIST, OP_TASKS, RPCResponse, RpcClient, TaskAction,
     TaskCreateRequest, TaskDecisionFloors, TaskItem, TaskReply, TaskRequest, TaskState,
-    TaskStoreInfo, TaskWhereReply, Time, is_no_responders, publish_changed, serve_rpc,
-    subject_alive, subject_rpc, subject_serves, subscribe_all_kinds, task_store_hosts,
+    TaskStoreInfo, TaskWhereReply, is_no_responders, publish_changed, serve_rpc, subject_alive,
+    subject_rpc, subject_serves, subscribe_all_kinds, task_store_hosts,
 };
 
 use crate::common::{BusHost, linked_pair, require_busd, settle_link, wait_interest, wait_linked};
@@ -370,7 +370,7 @@ fn test_changed_tasks_and_decisions_cross_link_with_id() {
             host: "hub".into(),
             what: "interest-probe".into(),
             id: String::new(),
-            at: Time::now(),
+            at: agent_bus::time_now(),
         };
         publish_changed(&pair.hub_conn, &probe).unwrap();
         let _ = pair.hub_conn.flush();
@@ -382,7 +382,7 @@ fn test_changed_tasks_and_decisions_cross_link_with_id() {
         }
     }
 
-    let at = Time::now();
+    let at = agent_bus::time_now();
     let task_ev = ChangedEvent {
         host: "hub".into(),
         what: CHANGED_TASKS.into(),

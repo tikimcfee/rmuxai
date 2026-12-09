@@ -697,7 +697,9 @@ every kind, each `--json` line with a `kind`: `status`; `agent` (spawned,
 removed); `session` (a Claude session's SessionStart, UserPromptSubmit,
 Stop, SessionEnd or Notification; a session no agent owns only while this
 host's bus serves `manage` to its peers); `changed` (`friction`, `roster`,
-`history`, `tasks`, `decisions`, or `usage`); `message` (a message step recorded on
+`history`, `tasks`, `decisions`, `usage`, `practice`, `restart`, `sessions`,
+`data`, `jobs`, `findings`, or `state`, emitted directly at each write site and
+`history` at exit for mutating commands); `message` (a message step recorded on
 its destination host, in `agent export`'s `MessageLine` shape); `alive` (a
 host's bus up or down, one `up` line per host already up at the start); and
 `connected` with a `reason`: `start` (this host's own bus run's alive

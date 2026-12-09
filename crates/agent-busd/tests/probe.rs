@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use agent_bus::{
     AllKinds, BusEvent, Conn, Identity, LOCAL_PROBE, PROBE_REASON_NETWORK, PROBE_REASON_WAKE,
-    PeerBundle, ProbeRequest, StatusEvent, Time, connect_local, init_identity, is_no_responders,
+    PeerBundle, ProbeRequest, StatusEvent, connect_local, init_identity, is_no_responders,
     publish_status, subject_alive, subject_local, subject_status, subscribe_all_kinds, trust_peer,
 };
 use serde::Deserialize;
@@ -614,7 +614,7 @@ fn peer_closed_while_asleep_wake_probe_relinks() {
             host: "hub".to_string(),
             agent: "probe-check".to_string(),
             status: "idle".to_string(),
-            at: Time::now(),
+            at: agent_bus::time_now(),
             ..Default::default()
         },
     )
@@ -807,7 +807,7 @@ fn network_probe_on_healthy_link_does_not_redial() {
             host: "hub".to_string(),
             agent: "healthy-check".to_string(),
             status: "idle".to_string(),
-            at: Time::now(),
+            at: agent_bus::time_now(),
             ..Default::default()
         },
     )

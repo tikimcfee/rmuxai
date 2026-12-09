@@ -198,7 +198,7 @@ fn publish_store_changes(ctx: &Ctx, host: &str, logged: bool) {
             host: host.to_string(),
             what: agent_bus::CHANGED_HISTORY.to_string(),
             id: String::new(),
-            at: agent_bus::Time::now(),
+            at: agent_bus::time_now(),
         },
     );
 }

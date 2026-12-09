@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Deserializer};
 
+use crate::time::Time;
+
 pub(crate) fn default_true() -> bool {
     true
 }
@@ -46,4 +48,18 @@ where
 {
     let raw = Box::<serde_json::value::RawValue>::deserialize(d)?;
     Ok(Some(raw))
+}
+
+/// Deserializes a [`Time`] from an RFC 3339 string, decoding `null`, `""`, or
+/// any malformed string leniently to [`Time::zero()`] so a bad timestamp from
+/// a peer never fails decoding an entire snapshot.
+pub(crate) fn lenient_time<'de, D>(d: D) -> Result<Time, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let s: Option<String> = Option::deserialize(d)?;
+    Ok(match s.as_deref() {
+        None | Some("") => Time::zero(),
+        Some(s) => Time::parse_rfc3339(s).unwrap_or_else(|_| Time::zero()),
+    })
 }

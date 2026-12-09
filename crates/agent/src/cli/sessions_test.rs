@@ -403,3 +403,145 @@ fn test_tab_align() {
         "WHEN              H       TITLE\n2026-10-25 13:35  claude  Fix it\n"
     );
 }
+
+/// Two stores on the same host (this binary's store and a second binary's store
+/// discovered via termd's session PATH) both attribute their helpers in
+/// `agent sessions`, `agent transcript`, and the `OP_MANAGE` sessions slice.
+#[test]
+fn test_sessions_transcript_and_manage_attribute_other_binary_store() {
+    crate::require_termd!();
+    let (mut env, home) = setup_sessions();
+
+    // Create a second agent binary directory with its own `.rmuxai/rmuxai.db`
+    // and one live helper (`other-helper`) running in this host's termd.
+    let other_bin_dir = env.dir.path().join("other-bin");
+    let other_store_dir = other_bin_dir.join(".rmuxai");
+    std::fs::create_dir_all(&other_store_dir).unwrap();
+    let other_db = other_store_dir.join("rmuxai.db");
+    let other_store = agent_store::Store::open(&other_db).unwrap();
+    let other_transcript = claude_transcript(
+        &home,
+        "sess-other",
+        "/home/user/shop",
+        "Other binary's helper",
+        Duration::from_secs(120),
+    );
+    other_store
+        .create_agent(&Agent {
+            name: "other-helper".into(),
+            session_name: "rpc-cli-other-helper".into(),
+            backend: "claude".into(),
+            cwd: "/home/user/shop".into(),
+            created_at: Time::now(),
+            ..Default::default()
+        })
+        .unwrap();
+    other_store
+        .set_states(&[
+            agent_store::StateEntry {
+                agent_name: "other-helper".into(),
+                key: "_status".into(),
+                value: "idle".into(),
+                updated_at: Time::now(),
+            },
+            agent_store::StateEntry {
+                agent_name: "other-helper".into(),
+                key: "_session_id".into(),
+                value: "sess-other".into(),
+                updated_at: Time::now(),
+            },
+            agent_store::StateEntry {
+                agent_name: "other-helper".into(),
+                key: "_transcript".into(),
+                value: other_transcript.clone(),
+                updated_at: Time::now(),
+            },
+        ])
+        .unwrap();
+
+    // Start a real termd session for `other-helper` whose PATH starts with
+    // `other_bin_dir` (matching what `agent spawn` sets).
+    let termd = Arc::clone(env.ctx.termd().unwrap());
+    let mut sess_env = HashMap::new();
+    sess_env.insert(
+        "PATH".to_string(),
+        format!("{}:/usr/bin:/bin", other_bin_dir.display()),
+    );
+    termd
+        .create_session("rpc-cli-other-helper", &sess_env)
+        .unwrap();
+
+    // 1. `agent sessions --json` attributes BOTH `worker` (own store) and
+    //    `other-helper` (second binary's store).
+    let got = run_sessions_json(&mut env, &[]);
+    let own_sess = got
+        .iter()
+        .find(|s| s.session_id == "sess-w")
+        .expect("own helper session");
+    assert_eq!(
+        own_sess.workgroup.as_ref().map(|w| w.name.as_str()),
+        Some("worker")
+    );
+    let other_sess = got
+        .iter()
+        .find(|s| s.session_id == "sess-other")
+        .expect("other binary helper session");
+    let other_wg = other_sess
+        .workgroup
+        .as_ref()
+        .expect("other-helper must be attributed to its workgroup");
+    assert_eq!(other_wg.name, "other-helper");
+    assert_eq!(
+        filepath::eval_symlinks(&other_wg.store).unwrap_or_else(|_| other_wg.store.clone()),
+        filepath::eval_symlinks(other_store_dir.to_string_lossy().as_ref())
+            .unwrap_or_else(|_| other_store_dir.to_string_lossy().into_owned()),
+    );
+
+    // 2. `agent transcript` attributes both helpers (own store and other binary's store).
+    for (arg, want_agent, want_sid) in [
+        ("worker", "worker", "sess-w"),
+        ("sess-w", "worker", "sess-w"),
+        ("sess-other", "other-helper", "sess-other"),
+        (other_transcript.as_str(), "other-helper", "sess-other"),
+    ] {
+        let (res, out, _) = run_words(&mut env, &["transcript", arg]);
+        res.unwrap_or_else(|e| panic!("transcript {arg}: {e:#}"));
+        let first_line = out.lines().next().expect("session header line");
+        let val: serde_json::Value = serde_json::from_str(first_line).unwrap();
+        assert_eq!(val["type"], "session", "transcript {arg}: {first_line}");
+        assert_eq!(val["session_id"], want_sid, "transcript {arg}: {first_line}");
+        assert_eq!(
+            val["workgroup"]["name"], want_agent,
+            "transcript {arg} must attribute {want_agent}: {first_line}"
+        );
+    }
+
+    // 3. `OP_MANAGE` sessions slice (`agent manage view --local --only sessions --json`)
+    //    attributes both helpers.
+    let (res, out, _) = run_words(
+        &mut env,
+        &["manage", "view", "--local", "--only", "sessions", "--json"],
+    );
+    res.unwrap_or_else(|e| panic!("manage view --local --only sessions: {e:#}"));
+    let view: agent_manage::View = serde_json::from_str(&out).unwrap();
+    assert_eq!(view.hosts.len(), 1);
+    let sessions = &view.hosts[0].sessions;
+    assert_eq!(
+        sessions
+            .iter()
+            .find(|s| s.session_id == "sess-w")
+            .map(|s| s.agent.as_str()),
+        Some("worker"),
+        "OP_MANAGE sessions must attribute own store helper: {sessions:?}"
+    );
+    assert_eq!(
+        sessions
+            .iter()
+            .find(|s| s.session_id == "sess-other")
+            .map(|s| s.agent.as_str()),
+        Some("other-helper"),
+        "OP_MANAGE sessions must attribute other binary's store helper: {sessions:?}"
+    );
+
+    let _ = termd.kill_session("rpc-cli-other-helper");
+}

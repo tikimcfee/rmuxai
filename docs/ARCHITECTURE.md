@@ -1867,14 +1867,19 @@ from older peers that ignore `only`):
   (`transcript`, `harness`, `transcript_size`, `transcript_mtime`), and status
   details (`event`, `tool`, `tool_input` when waiting — redacted via
   `agent_dream::scrub::redact` and capped at 4 KiB, `status_at`, `created_at`),
-  plus the host's newest 50 `messages` (`MessageLine`, via
-  `agent_service::message_line`). With `--departed` (`Request::departed`),
-  `build_host_snapshot` appends departed (cleaned up) agents via
-  `agent_service::departed_agents` (`live: false`, `resumable: false`,
-  `ended_at` set): one row per departed name (its newest ended run, skipping
-  names that are live again, skipping the `command_log` scan when `runs`
-  exists), capped at `DEPARTED_LIMIT` (200) newest by `ended_at` before
-  building rows, with `HostView::departed_omitted` counting any left out.
+  plus the host's newest 50 `messages` (`agent_wire::MessageLine`, via
+  `agent_service::message_line`; `at` serializes as RFC 3339 and is omitted
+  when zero, decoding malformed peer timestamps leniently to zero, and empty
+  `type`, `origin`, `state`, `via`, `preview` and zero `id` are omitted on the
+  wire). With `--departed` (`Request::departed`), `build_host_snapshot` appends
+  departed (cleaned up) agents via `agent_service::departed_agents`
+  (`live: false`, `resumable: false`, `ended_at` set): one row per departed
+  name (its newest ended run, skipping names that are live again, skipping the
+  `command_log` scan when `runs` exists), ordered deterministically by
+  `ended_at` descending, then `created_at` descending, then run `id`
+  descending, then `name` ascending, and capped at `DEPARTED_LIMIT` (200)
+  before building rows, with `HostView::departed_omitted` counting any left
+  out.
   Unlike `agent export --all`, which lists every ended run, `manage view` keys
   by `name@host`; legacy rows from pre-runs stores with no run record have an
   empty `ended_at` and still `live: false`.
@@ -2171,21 +2176,46 @@ callbacks) on threads of its own, never Zenoh's.
 
 Each `agent bus run` process owns one `agent_bus::HostVersionState`
 (`crates/agent-bus/src/version.rs`): a random UUID v4 `bus_instance` chosen at
-startup and a monotonic `host_ver` starting at `1`. Before declaring
-`rmux/<host>/alive`, `serve_bus` starts one `HostVersionFunnel` subscribing on
-a single FIFO Zenoh subscription to all seven own-host event keys
+startup and a monotonic `host_ver` starting at `1`. Before calling
+`handler.watch_bus`, `agent_bus::serve_rpc`, or declaring `rmux/<host>/alive`,
+`serve_bus` starts one `HostVersionFunnel` subscribing on a single FIFO Zenoh
+subscription to all seven own-host event keys
 (`rmux/<host>/{agent/*/status, agent/*/lifecycle, focus, focus/*, message,
 session, changed}`), flushing the subscription registration before accepting
-traffic. Every host-state mutation publishes its matching event directly at the
-write site; each delivered own-host event increments `host_ver` by 1 and invokes
-`RpcServer::invalidate_manage_cache` so cached `OP_MANAGE` replies (otherwise
-bounded by `MANAGE_REPLY_TTL` = 30s) invalidate immediately without coupling
-`HostVersionState` to `ReplyCache.generation`. `OP_FLEET`, `OP_MANAGE`, and
-`BusInfo` (`rmux/<host>/local/bus`, printed by `agent bus status --json`) all
-stamp `(bus_instance, host_ver)` captured **before** reading SQLite so a
-snapshot's version is never newer than its contents. Read-only queries and
-read-path usage cache updates (`set_session_usage`) publish no bus event and
-never bump `host_ver`.
+traffic. On shutdown, `rpc.stop()` finishes before `version_funnel.stop()`.
+
+Every host-state mutation publishes its matching event directly at the write
+site. Each delivered own-host event (and any subscription queue overflow)
+increments `host_ver` by 1; `HostVersionFunnel` invokes
+`RpcServer::invalidate_manage_cache` only when the event can change an
+`OP_MANAGE` (`HostView`) reply (`agent/*/status`, `agent/*/lifecycle`,
+`message`, `session`, `changed` for `friction`, `history`, `usage`, `practice`,
+`sessions`, `data`, or `state`, plus queue overflow conservatively — not
+`focus`, `focus/*`, or `changed` for `roster`, `tasks`, `decisions`,
+`findings`, `jobs`, or `restart`), keeping cached `OP_MANAGE` replies (bounded
+by `MANAGE_REPLY_TTL` = 30s) fresh without coupling `HostVersionState` to
+`ReplyCache.generation`. If the funnel's subscription fails unexpectedly while
+running, it logs an error to stderr and surfaces `stopped: <reason>` in
+`BusInfo::version_funnel_status` (`agent bus status`, both text and `--json`
+`version_funnel`).
+
+Only snapshot replies (`OP_FLEET` `FleetHost`, `OP_MANAGE` `HostView`) and
+`BusInfo` (`rmux/<host>/local/bus`, printed by `agent bus status --json`) carry
+`(bus_instance, host_ver)`; bus events on `rmux/<host>/...` are not
+version-stamped. Snapshot handlers capture `(bus_instance, host_ver)`
+**before** reading SQLite, so the stamp is a **lower bound** on the state in
+the snapshot: two snapshots stamped with equal `(bus_instance, host_ver)` may
+differ in content if a concurrent write committed in SQLite before its bus
+event reached the funnel, until the next bump arrives. Any local pushed event
+stream (such as `control.sock`) must therefore emit from the funnel **after**
+the bump as the sole refetch trigger.
+
+Pure read-only queries and read-path usage cache fills (`set_session_usage`)
+publish no bus event and never bump `host_ver`. Read commands that lazily
+settle state in SQLite — marking a dead job `gone` (`agent run --list`/`--show`,
+`agent task check --job`, `OP_FLEET`) or updating stale remote friction-link
+metadata (`agent friction list`/`links`) — do publish their write-site
+`changed` event (`jobs` / `friction`) and bump `host_ver`.
 
 ### Key expressions
 
@@ -3784,8 +3814,8 @@ fails the command), JSON, fields only grow. The keys are in `crates/agent-bus/sr
 | `rmux/<host>/agent/<name>/status` | `StatusEvent` (above; also carries sanitized, length-bounded optional `session_id` and `transcript`; never `tool_input`, which is served redacted and capped via `OP_MANAGE`) | every recorded report |
 | `rmux/<host>/agent/<name>/lifecycle` | `{host, agent, change: "spawned"\|"removed", reason?, at}` | the service, after the store commits an agent's spawned or removed event: spawn, a failed spawn's removal, cleanup; a resume or revive closes the run and opens the next, so it publishes removed then spawned |
 | `rmux/<host>/session` | `{host, harness: "claude", session_id, event, status, agent?, at}` | the global Claude hook (`handle_claude_hook`), when it records a session's report for SessionStart, UserPromptSubmit, Stop, SessionEnd or Notification; `status` as the report records it, `agent` when an agent owns the session. A session no agent owns (a person's own) is published only while this host's bus serves `manage` to linked hosts (below) |
-| `rmux/<host>/changed` | `{host, what: "friction"\|"roster"\|"history"\|"tasks"\|"decisions"\|"usage", id?, at}` | after a run of a command that writes friction (`friction add`, `+1`, `accept`, `resolve`, `link`, `unlink`, `dream friction accept\|dup\|link`, `dream limitation`) or the roster (`roster set`, `note`, `enable`, `disable`, `remove`, `pick --save`, `dream roster note`); the remote halves of friction link, unlink and resolve (`serve_friction`); `service/tasks.rs` after any task or decision mutation (`tasks` / `decisions`, with optional `id` for the mutated task or decision); `history` for each command log row of a command that changes something; and `usage` from `agent bus announce usage`, which llm-exp's usage widget runs after it rewrites its snapshot (the host's `llm_usage`; this host's key only, never recorded in the command log; with no bus running it publishes nothing and exits 0) |
-| `rmux/<host>/message` | `MessageLine` (`{type: "message", id, msg, origin, from, to, at, state, via, preview}`) | the service, on every message step (`typed`, `held`, `delivered`, `unsent`) recorded on the destination host |
+| `rmux/<host>/changed` | `{host, what: "friction"\|"roster"\|"history"\|"tasks"\|"decisions"\|"usage"\|"practice"\|"restart"\|"sessions"\|"data"\|"jobs"\|"findings"\|"state", id?, at}` | directly at each write site: `friction` (`cli/friction.rs`, `cli/friction_links.rs`, `cli/dream*.rs`, `service/friction.rs`, `bus trust --renames`); `roster` (`cli/roster.rs`, `cli/dream*.rs`); `tasks` / `decisions` (`service/tasks.rs`, including task config and install-watcher status); `usage` (`agent bus announce usage`); `practice` (`practice publish`, `practice sync` / `PracticeWatcher`, `practice apply --apply`, and turn-boundary restart apply); `restart` (`RestartController` phase transitions); `sessions` (`manage untrack`/`track`); `data` (`manage backup`/`prune`, `brief set`/`clear`, `run --promote`/`--unpromote`); `jobs` (`agent_fleet::run` create/end/gone, including lazy settle during `run --list`/`--show`, `task check --job`, and `OP_FLEET`); `findings` (`cli/findings.rs`, `cli/dream*.rs`); `state` (`cli/state.rs`, `cli/handoff.rs`, `spawn`/`revive`/`bus_restart` handoff state, `template_op`, `mark_unverified_parent`, `bus trust --renames`, `watcher` `fail_message`, and `held.rs` error rollbacks); and `history` from `cli/history.rs::record_command` at exit for mutating CLI commands (producing a second bump after the write-site event) plus `serve_cleanup`, `bus_stream`, and `service/input.rs` inside `agent bus run` |
+| `rmux/<host>/message` | `MessageLine` (`{type?: "message", id?, msg, origin?, from, to, at?, state?, via?, preview?}`; empty strings, zero `id`, and zero `at` are omitted on the wire) | the service, on every message step (`typed`, `held`, `delivered`, `unsent`) recorded on the destination host |
 | `rmux/<host>/alive` | a liveliness token, no payload | `agent bus run`, for as long as it runs |
 | `rmux/<host>/serves/<what>` | a liveliness token | a host advertising what it serves: `index` (when configured for pg and `index` is in `--remote-ops`) and `tasks` (when the task store role is on and `tasks` is in `--remote-ops`, declared alongside the `tasks` RPC queryable) |
 | `rmux/<host>/view/<id>` | a liveliness token | a live terminal viewer (`Conn::declare_viewer` / `ViewerToken`, `<id>` 1–64 chars `[A-Za-z0-9_-]`), watched by serving hosts to reap watched `screen` streams and `input` sessions immediately when the viewer exits |

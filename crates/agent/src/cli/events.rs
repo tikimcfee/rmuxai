@@ -487,7 +487,7 @@ mod events_test {
         let ev = StatusEvent {
             host: "peer".to_string(),
             agent: "worker".to_string(),
-            at: agent_bus::Time::now(),
+            at: agent_bus::time_now(),
             status: "idle\x1b[2J".to_string(),
             event: "Stop\x1b]52;c;ZWNobyBwd25lZA==\x07".to_string(),
             tool: "Bash\r\nfake line".to_string(),
@@ -996,7 +996,7 @@ mod events_test {
             origin: bus.host.clone(),
             from: format!("lead@{}", bus.host),
             to: format!("worker@{}", bus.host),
-            at: agent_bus::Time::now(),
+            at: agent_bus::time_now(),
             state: agent_bus::MESSAGE_TYPED.into(),
             via: agent_bus::VIA_LOCAL.into(),
             preview: "build green".into(),
@@ -1096,7 +1096,7 @@ mod events_test {
             .wait_matching(&agent_bus::subject_status("h2", "done"), timeout)
             .unwrap();
 
-        let at = agent_bus::Time::now();
+        let at = agent_bus::time_now();
         // Publish on unnamed host h3 and local BEFORE named h1 and sentinel h2.
         for (hst, ag) in [("h3", "ignored"), ("local", "ignored-local"), ("h1", "w1"), ("h2", "done")] {
             agent_bus::publish_status(
@@ -1132,6 +1132,85 @@ mod events_test {
                     "unnamed host event leaked into --hosts h1,h2 stream: {line}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn kind_json_matches_agent_wire_kinded_event_for_every_bus_event() {
+        let at = agent_wire::Time::date_utc(2026, 12, 8, 19, 15, 0, 0);
+        let events = vec![
+            BusEvent::Waiting {
+                host: "workstation".into(),
+                at,
+            },
+            BusEvent::Connected {
+                reason: agent_wire::CONNECTED_START.into(),
+                at,
+            },
+            BusEvent::Status(StatusEvent {
+                host: "workstation".into(),
+                agent: "lead".into(),
+                status: "idle".into(),
+                event: "Stop".into(),
+                at,
+                ..Default::default()
+            }),
+            BusEvent::Agent(agent_wire::AgentChangeEvent {
+                host: "workstation".into(),
+                agent: "lead".into(),
+                change: agent_wire::AGENT_CHANGE_SPAWNED.into(),
+                namespace: "agents".into(),
+                session: "agent-lead".into(),
+                at,
+                ..Default::default()
+            }),
+            BusEvent::Session(agent_wire::SessionEvent {
+                host: "workstation".into(),
+                harness: "claude".into(),
+                session_id: "sess-1".into(),
+                event: "Stop".into(),
+                status: "idle".into(),
+                agent: "lead".into(),
+                at,
+            }),
+            BusEvent::Changed(agent_wire::ChangedEvent {
+                host: "workstation".into(),
+                what: agent_wire::CHANGED_FRICTION.into(),
+                id: "7".into(),
+                at,
+            }),
+            BusEvent::Message(agent_wire::MessageLine {
+                r#type: agent_wire::LINE_MESSAGE.into(),
+                id: 3,
+                msg: "workstation:1".into(),
+                origin: "workstation".into(),
+                from: "person@workstation".into(),
+                to: "lead@workstation".into(),
+                at,
+                state: agent_wire::MESSAGE_TYPED.into(),
+                via: agent_wire::VIA_LOCAL.into(),
+                preview: "hello".into(),
+            }),
+            BusEvent::Alive {
+                host: "workstation".into(),
+                up: true,
+                at,
+            },
+        ];
+
+        for ev in &events {
+            let cli_json = kind_json(ev).expect("kind_json");
+            let wire_ev = agent_wire::KindedEvent::from(ev);
+            let wire_json = serde_json::to_string(&wire_ev).expect("KindedEvent to_string");
+            let cli_val: serde_json::Value = serde_json::from_str(&cli_json).unwrap();
+            let wire_val: serde_json::Value = serde_json::from_str(&wire_json).unwrap();
+            assert_eq!(
+                cli_val, wire_val,
+                "cli Kinded JSON diverged from agent_wire::KindedEvent\ncli:  {cli_json}\nwire: {wire_json}"
+            );
+            let decoded: agent_wire::KindedEvent =
+                serde_json::from_str(&cli_json).expect("decode cli Kinded JSON as KindedEvent");
+            assert_eq!(decoded, wire_ev);
         }
     }
 }

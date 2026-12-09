@@ -159,7 +159,7 @@ mod tests {
             session: "agent-helper".into(),
             agent: Some("helper".into()),
             for_bot: Some("phone".into()),
-            at: Time::now(),
+            at: crate::gotime::now(),
             cleared: false,
         }
     }
@@ -217,7 +217,7 @@ mod tests {
         assert!(r.validate().is_err());
         r.terminal = "term-12".into();
         r.validate().unwrap();
-        let c = ClientFocus::cleared("laptop", "wall", Time::now());
+        let c = ClientFocus::cleared("laptop", "wall", crate::gotime::now());
         c.validate().unwrap();
         let mut bad = rec();
         bad.for_bot = Some("no such/bot".into());

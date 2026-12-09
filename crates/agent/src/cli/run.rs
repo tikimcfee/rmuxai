@@ -589,7 +589,7 @@ fn run_job(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
                 host: job_host.clone(),
                 what: agent_bus::CHANGED_JOBS.to_string(),
                 id: id.to_string(),
-                at: agent_bus::Time::now(),
+                at: agent_bus::time_now(),
             },
         );
         // Flush promptly so long-running jobs announce start immediately rather

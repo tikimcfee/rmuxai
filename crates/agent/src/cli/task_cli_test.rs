@@ -14,8 +14,8 @@ use agent_base::config::TaskCheckConfig;
 use agent_bus::{
     AnswerKind, DaemonConfig, Decision, DecisionDetail, DecisionKind, DecisionNeeds, DecisionNote,
     DecisionOption, DecisionStatus, OP_TASKS, ProofKind, TaskDetail, TaskInstall,
-    TaskInstallSource, TaskItem, TaskNote, TaskNoteKind, TaskRef, TaskState, Time as BusTime,
-    start_daemon, subject_serves,
+    TaskInstallSource, TaskItem, TaskNote, TaskNoteKind, TaskRef, TaskState, start_daemon,
+    subject_serves,
 };
 use agent_service::new_rpc_handler;
 use agent_store::{
@@ -2096,14 +2096,14 @@ fn display_sanitizes_single_line_indents_multiline_and_truncates_utf8_safely() {
         recommendation: "A\nFakeRec".into(),
         needs: DecisionNeeds::Relay,
         asked_by: "lead@hub\nfake".into(),
-        asked_at: BusTime::now(),
+        asked_at: agent_bus::time_now(),
         status: DecisionStatus::Answered,
         answer_verbatim: "First answer line\nSecond answer line\x1b[31m!".into(),
         answer_kind: AnswerKind::Verbatim,
         chosen_option: "A\nX".into(),
         answered_by: "lead@hub\nfake".into(),
         answered_host: "hub\nfake".into(),
-        answered_at: BusTime::now(),
+        answered_at: agent_bus::time_now(),
         proof_kind: Some(ProofKind::Relayed),
         relayed_from_host: "phone\nfake".into(),
         relayed_msg_ref: "hub:1\nfake".into(),
@@ -2125,7 +2125,7 @@ fn display_sanitizes_single_line_indents_multiline_and_truncates_utf8_safely() {
             author: "lead@hub\nfake".into(),
             host: "hub\nfake".into(),
             body: "Note line 1\nNote line 2".into(),
-            created_at: BusTime::now(),
+            created_at: agent_bus::time_now(),
         }],
         shared_msg_decisions: vec![],
     });
@@ -2153,8 +2153,8 @@ fn display_sanitizes_single_line_indents_multiline_and_truncates_utf8_safely() {
         source: "source\nfake".into(),
         owner: "lead@hub\nfake".into(),
         created_by: "lead@hub".into(),
-        created_at: BusTime::now(),
-        updated_at: BusTime::now(),
+        created_at: agent_bus::time_now(),
+        updated_at: agent_bus::time_now(),
         version: 1,
         ..Default::default()
     };
@@ -2176,7 +2176,7 @@ fn display_sanitizes_single_line_indents_multiline_and_truncates_utf8_safely() {
             revision: multibyte_sha.into(),
             subject: "subj\nfake".into(),
             verified_on: "hub\nfake".into(),
-            verified_at: BusTime::now(),
+            verified_at: agent_bus::time_now(),
             published: true,
             source_url: String::new(),
             is_head: true,
@@ -2185,7 +2185,7 @@ fn display_sanitizes_single_line_indents_multiline_and_truncates_utf8_safely() {
             item_id: "hub-t1".into(),
             host: "hub\nfake".into(),
             build_revision: multibyte_sha.into(),
-            installed_at: BusTime::now(),
+            installed_at: agent_bus::time_now(),
             source: TaskInstallSource::Manual,
         }],
         notes: vec![TaskNote {
@@ -2195,7 +2195,7 @@ fn display_sanitizes_single_line_indents_multiline_and_truncates_utf8_safely() {
             author: "lead@hub\nfake".into(),
             body: "Task note 1\nTask note 2".into(),
             meta: Default::default(),
-            created_at: BusTime::now(),
+            created_at: agent_bus::time_now(),
         }],
         artifacts: vec![],
         children: vec![],

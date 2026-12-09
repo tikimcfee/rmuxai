@@ -311,6 +311,7 @@ pub fn revive_agent_local(
             value: path.clone(),
             updated_at: Time::now(),
         })?;
+        ctx.publish_changed(agent_bus::CHANGED_STATE, name);
         out_resp.handoff_path = path.clone();
     }
     if no_brief {
@@ -341,7 +342,7 @@ pub(crate) fn resume_and_rebrief_after_stop(
     caller: &str,
 ) -> anyhow::Result<ReviveResponse> {
     let svc = ctx.service()?;
-    let stopped_at = Some(agent_bus::Time::now());
+    let stopped_at = Some(agent_bus::time_now());
     let resp = resume_agent(ctx, c, name, false, false)?;
     let mut out_resp = ReviveResponse {
         name: name.to_string(),
@@ -363,6 +364,7 @@ pub(crate) fn resume_and_rebrief_after_stop(
             value: path.to_string(),
             updated_at: Time::now(),
         })?;
+        ctx.publish_changed(agent_bus::CHANGED_STATE, name);
         out_resp.handoff_path = path.to_string();
     }
     if no_brief {

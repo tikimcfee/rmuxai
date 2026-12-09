@@ -525,6 +525,7 @@ impl AgentService {
                     let _ = self
                         .storage
                         .abort_failed_send(msg_id, &res.superseded_ids, &claimed);
+                    self.publish_changed_id(agent_bus::CHANGED_STATE, &agent.name);
                 }
                 Err(err)
             }
@@ -617,6 +618,7 @@ impl AgentService {
                 let _ = self
                     .storage
                     .abort_failed_send(msg_id, &res.superseded_ids, &[]);
+                self.publish_changed_id(agent_bus::CHANGED_STATE, &agent.name);
             }
             return Err(err);
         }
@@ -916,6 +918,7 @@ impl AgentService {
                     None => claimed,
                 };
                 let _ = self.storage.requeue_batch(&to_requeue);
+                self.publish_changed_id(agent_bus::CHANGED_STATE, &agent.name);
                 (0, String::new(), Err(err))
             }
         }

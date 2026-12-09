@@ -10,7 +10,7 @@ use agent_service::{
     trust_prompt_folder, validate_effort, validate_model,
 };
 use agent_fleet::handoff;
-use agent_store::{Agent, StateEntry, Time};
+use agent_store::Agent;
 
 use super::attach::attach_session;
 use super::revive::handoff_file;
@@ -469,6 +469,11 @@ fn spawn_as(ctx: &Ctx, args: &Args, backend: &str) -> anyhow::Result<()> {
         effort: args.effort.clone(),
         assigned_work: task_brief.markdown,
         role: args.role.clone(),
+        state: if handoff_doc.is_empty() {
+            Vec::new()
+        } else {
+            vec![(handoff::STATE_KEY_HANDOFF.to_string(), handoff_doc.clone())]
+        },
         ..Default::default()
     };
 
@@ -533,12 +538,6 @@ fn spawn_as(ctx: &Ctx, args: &Args, backend: &str) -> anyhow::Result<()> {
         out += &agy_reports(&name, svc.capture(&name, 0, false).ok().as_deref());
     }
     if !handoff_doc.is_empty() {
-        ctx.store()?.set_state(&StateEntry {
-            agent_name: name.clone(),
-            key: handoff::STATE_KEY_HANDOFF.to_string(),
-            value: handoff_doc.clone(),
-            updated_at: Time::now(),
-        })?;
         out += &format!(
             "Its handoff doc is {handoff_doc} (state key handoff; agent revive re-briefs it from there).\n"
         );

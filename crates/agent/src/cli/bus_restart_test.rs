@@ -516,7 +516,7 @@ fn turn_boundary_restart_survives_waiting_prompt_re_verifies_idle_and_upgrades_p
             status: "waiting".into(),
             event: "PreToolUse".into(),
             detail: "Bash: cargo test".into(),
-            at: BusTime::now(),
+            at: agent_bus::time_now(),
             ..Default::default()
         },
     )
@@ -529,7 +529,7 @@ fn turn_boundary_restart_survives_waiting_prompt_re_verifies_idle_and_upgrades_p
             agent: "worker".into(),
             status: "processing".into(),
             event: "PostToolUse".into(),
-            at: BusTime::now(),
+            at: agent_bus::time_now(),
             ..Default::default()
         },
     )
@@ -556,7 +556,7 @@ fn turn_boundary_restart_survives_waiting_prompt_re_verifies_idle_and_upgrades_p
             agent: "worker".into(),
             status: "idle".into(),
             event: "Stop".into(),
-            at: BusTime::now(),
+            at: agent_bus::time_now(),
             ..Default::default()
         },
     )
@@ -582,7 +582,7 @@ fn turn_boundary_restart_survives_waiting_prompt_re_verifies_idle_and_upgrades_p
             status: "ended".into(),
             end_reason: "quit".into(),
             event: "SessionEnd".into(),
-            at: BusTime::now(),
+            at: agent_bus::time_now(),
             ..Default::default()
         },
     )
@@ -685,7 +685,7 @@ fn self_restart_detached_catches_stop_idle_and_reconciles_orphaned_phases_on_bus
             agent: "lead".into(),
             status: "idle".into(),
             event: "Stop".into(),
-            at: BusTime::now(),
+            at: agent_bus::time_now(),
             ..Default::default()
         },
     )
@@ -709,7 +709,7 @@ fn self_restart_detached_catches_stop_idle_and_reconciles_orphaned_phases_on_bus
             status: "ended".into(),
             end_reason: "quit".into(),
             event: "SessionEnd".into(),
-            at: BusTime::now(),
+            at: agent_bus::time_now(),
             ..Default::default()
         },
     )
@@ -1348,7 +1348,7 @@ fn restart_with_handoff_allows_new_path_and_writes_before_exit() {
             agent: "worker".into(),
             status: "processing".into(),
             event: "PreInvocation".into(),
-            at: BusTime::now(),
+            at: agent_bus::time_now(),
             ..Default::default()
         },
     )
@@ -1360,7 +1360,7 @@ fn restart_with_handoff_allows_new_path_and_writes_before_exit() {
             agent: "worker".into(),
             status: "idle".into(),
             event: "Stop".into(),
-            at: BusTime::now(),
+            at: agent_bus::time_now(),
             ..Default::default()
         },
     )
@@ -1384,7 +1384,7 @@ fn restart_with_handoff_allows_new_path_and_writes_before_exit() {
             status: "ended".into(),
             end_reason: "quit".into(),
             event: "SessionEnd".into(),
-            at: BusTime::now(),
+            at: agent_bus::time_now(),
             ..Default::default()
         },
     )
@@ -1539,7 +1539,7 @@ fn bus_stop_cancels_pre_exit_as_interrupted_and_completes_post_exit_relaunch() {
             status: "ended".into(),
             end_reason: "quit".into(),
             event: "SessionEnd".into(),
-            at: BusTime::now(),
+            at: agent_bus::time_now(),
             ..Default::default()
         },
     )

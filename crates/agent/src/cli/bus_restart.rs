@@ -134,7 +134,7 @@ impl RestartController {
             host: self.host.clone(),
             what: CHANGED_RESTART.to_string(),
             id: format!("{name}:{phase}"),
-            at: BusTime::now(),
+            at: agent_bus::time_now(),
         };
         if publish_changed(&self.nc, &ev).is_ok() {
             let _ = self.nc.flush();
@@ -476,7 +476,7 @@ impl RestartController {
             if !req.now && current.status != AGENT_STATUS_IDLE {
                 self.set_phase(svc, name, "waiting_turn_end");
                 let guard_at = if current.updated_at.is_zero() {
-                    BusTime::now()
+                    agent_bus::time_now()
                 } else {
                     BusTime(current.updated_at.0)
                 };
@@ -497,7 +497,7 @@ impl RestartController {
                 let handoff_str = handoff_path.to_string_lossy().into_owned();
                 let prompt = handoff_prompt(Some(&handoff_str));
                 let msg = format_sender_tag(qctx, caller, &prompt);
-                let sent_at = BusTime::now();
+                let sent_at = agent_bus::time_now();
                 svc.send(
                     wait_ctx,
                     name,
@@ -515,12 +515,18 @@ impl RestartController {
                 let ended =
                     wait_for_sent_turn_end(sub, wait_ctx, name, &sent_at, "handoff", &self.log)?;
                 if handoff_path.is_file() {
-                    let _ = qctx.store()?.set_state(&StateEntry {
-                        agent_name: name.to_string(),
-                        key: handoff::STATE_KEY_HANDOFF.to_string(),
-                        value: handoff_str.clone(),
-                        updated_at: Time::now(),
-                    });
+                    if qctx
+                        .store()?
+                        .set_state(&StateEntry {
+                            agent_name: name.to_string(),
+                            key: handoff::STATE_KEY_HANDOFF.to_string(),
+                            value: handoff_str.clone(),
+                            updated_at: Time::now(),
+                        })
+                        .is_ok()
+                    {
+                        qctx.publish_changed(agent_bus::CHANGED_STATE, name);
+                    }
                     effective_handoff = Some(handoff_str);
                 }
                 handoff_done = true;
@@ -777,7 +783,7 @@ fn mark_session_stopped_if_gone(ctx: &Ctx, nc: &Conn, host: &str, name: &str) {
             status: AGENT_STATUS_ENDED.to_string(),
             end_reason: "gone".to_string(),
             event: "restart_stop".to_string(),
-            at: BusTime::now(),
+            at: agent_bus::time_now(),
             ..Default::default()
         },
     );
@@ -808,7 +814,7 @@ fn apply_active_practice_if_needed(ctx: &Ctx, backend: &str) -> anyhow::Result<(
         "claude" | "agy" | "aider" => vec![backend.to_string()],
         _ => return Ok(()),
     };
-    execute_apply(
+    let plan = execute_apply(
         &active,
         &data_dir,
         &ApplyOptions {
@@ -824,5 +830,9 @@ fn apply_active_practice_if_needed(ctx: &Ctx, backend: &str) -> anyhow::Result<(
             force: false,
         },
     )?;
+    ctx.publish_changed(
+        agent_bus::CHANGED_PRACTICE,
+        &format!("v{}", plan.practice_ver),
+    );
     Ok(())
 }
