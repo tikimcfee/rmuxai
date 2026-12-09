@@ -10,21 +10,313 @@ use crate::sessions::SessionLine;
 use crate::tasks;
 use crate::text::clean_line;
 
-/// An `agent` command: its arguments, without the binary.
+/// A typed manager action carried alongside CLI [`Command::args`] on every offer and
+/// confirmation produced by [`crate::commands`], so RPC consumers can dispatch without
+/// reparsing argv while CLI consumers keep reading [`Command::args`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// `agent resume <agent>` (when `host` is `None`) or `agent resume <agent>@<host>`.
+    Resume { host: Option<String>, agent: String },
+    /// `agent revive <agent>` (local host only).
+    Revive { agent: String },
+    /// `agent cleanup <agent>` (local host only).
+    Cleanup { agent: String },
+    /// `agent logs <agent[@host]> --lines <lines>`.
+    Logs {
+        host: Option<String>,
+        agent: String,
+        lines: usize,
+    },
+    /// `agent manage untrack [--force] <keys...>` (local host only).
+    Untrack { keys: Vec<String>, force: bool },
+    /// `agent manage track <keys...>` (local host only).
+    Track { keys: Vec<String> },
+    /// `agent friction resolve <id> --note <note>` (local host only).
+    FrictionResolve { id: i64, note: String },
+    /// `agent manage backup` (local host only).
+    Backup,
+    /// `agent manage prune --older-than <days>d [--dry-run]` (local host only).
+    Prune { days: u32, dry_run: bool },
+    /// `agent task claim [--as=<owner>] -- <id>`.
+    TaskClaim {
+        id: String,
+        as_owner: Option<String>,
+    },
+    /// `agent task update --release [--note=<note>] -- <id>`.
+    TaskRelease { id: String, note: Option<String> },
+    /// `agent task update --unblock [--note=<note>] -- <id>`.
+    TaskUnblock { id: String, note: Option<String> },
+    /// `agent task done [--note=<note>] -- <id>`.
+    TaskDone { id: String, note: Option<String> },
+    /// `agent task update --state=<state> [--note=<note>] -- <id>`.
+    TaskUpdateState {
+        id: String,
+        state: String,
+        note: Option<String>,
+    },
+    /// `agent task block --reason=<reason> -- <id>`.
+    TaskBlock { id: String, reason: String },
+    /// Inner `agent decide answer [--option=<opt>] -- <id> <text>` run by a person in a terminal.
+    DecideAnswer {
+        id: String,
+        option: Option<String>,
+        text: String,
+    },
+    /// `agent stage -- '<agent decide answer ...>'` staging a decision answer in a display terminal.
+    StageDecideAnswer {
+        id: String,
+        option: Option<String>,
+        text: String,
+    },
+}
+
+impl Action {
+    /// Derives the exact `agent` CLI arguments (without the binary) for this action.
+    pub fn to_args(&self) -> Vec<String> {
+        let target_addr = |host: &Option<String>, agent: &str| match host {
+            Some(h) => format!("{agent}@{h}"),
+            None => agent.to_string(),
+        };
+        match self {
+            Action::Resume { host, agent } => {
+                vec!["resume".to_string(), target_addr(host, agent)]
+            }
+            Action::Revive { agent } => vec!["revive".to_string(), agent.clone()],
+            Action::Cleanup { agent } => vec!["cleanup".to_string(), agent.clone()],
+            Action::Logs { host, agent, lines } => vec![
+                "logs".to_string(),
+                target_addr(host, agent),
+                "--lines".to_string(),
+                lines.to_string(),
+            ],
+            Action::Untrack { keys, force } => {
+                let mut args = vec!["manage".to_string(), "untrack".to_string()];
+                if *force {
+                    args.push("--force".to_string());
+                }
+                args.extend(keys.iter().cloned());
+                args
+            }
+            Action::Track { keys } => {
+                let mut args = vec!["manage".to_string(), "track".to_string()];
+                args.extend(keys.iter().cloned());
+                args
+            }
+            Action::FrictionResolve { id, note } => vec![
+                "friction".to_string(),
+                "resolve".to_string(),
+                id.to_string(),
+                "--note".to_string(),
+                note.clone(),
+            ],
+            Action::Backup => vec!["manage".to_string(), "backup".to_string()],
+            Action::Prune { days, dry_run } => {
+                let mut args = vec![
+                    "manage".to_string(),
+                    "prune".to_string(),
+                    "--older-than".to_string(),
+                    format!("{days}d"),
+                ];
+                if *dry_run {
+                    args.push("--dry-run".to_string());
+                }
+                args
+            }
+            Action::TaskClaim { id, as_owner } => {
+                let mut args = vec!["task".to_string(), "claim".to_string()];
+                if let Some(owner) = as_owner {
+                    args.push(format!("--as={owner}"));
+                }
+                args.push("--".to_string());
+                args.push(id.clone());
+                args
+            }
+            Action::TaskRelease { id, note } => {
+                let mut args = vec![
+                    "task".to_string(),
+                    "update".to_string(),
+                    "--release".to_string(),
+                ];
+                if let Some(note) = note {
+                    args.push(format!("--note={note}"));
+                }
+                args.push("--".to_string());
+                args.push(id.clone());
+                args
+            }
+            Action::TaskUnblock { id, note } => {
+                let mut args = vec![
+                    "task".to_string(),
+                    "update".to_string(),
+                    "--unblock".to_string(),
+                ];
+                if let Some(note) = note {
+                    args.push(format!("--note={note}"));
+                }
+                args.push("--".to_string());
+                args.push(id.clone());
+                args
+            }
+            Action::TaskDone { id, note } => {
+                let mut args = vec!["task".to_string(), "done".to_string()];
+                if let Some(note) = note {
+                    args.push(format!("--note={note}"));
+                }
+                args.push("--".to_string());
+                args.push(id.clone());
+                args
+            }
+            Action::TaskUpdateState { id, state, note } => {
+                let mut args = vec![
+                    "task".to_string(),
+                    "update".to_string(),
+                    format!("--state={state}"),
+                ];
+                if let Some(note) = note {
+                    args.push(format!("--note={note}"));
+                }
+                args.push("--".to_string());
+                args.push(id.clone());
+                args
+            }
+            Action::TaskBlock { id, reason } => vec![
+                "task".to_string(),
+                "block".to_string(),
+                format!("--reason={reason}"),
+                "--".to_string(),
+                id.clone(),
+            ],
+            Action::DecideAnswer { id, option, text } => {
+                let mut args = vec!["decide".to_string(), "answer".to_string()];
+                if let Some(opt) = option {
+                    args.push(format!("--option={opt}"));
+                }
+                args.push("--".to_string());
+                args.push(id.clone());
+                args.push(text.clone());
+                args
+            }
+            Action::StageDecideAnswer { id, option, text } => {
+                let inner_line = command_line(
+                    &Action::DecideAnswer {
+                        id: id.clone(),
+                        option: option.clone(),
+                        text: text.clone(),
+                    }
+                    .to_args(),
+                );
+                vec!["stage".to_string(), "--".to_string(), inner_line]
+            }
+        }
+    }
+
+    /// Wraps this action in a [`Command`] whose [`Command::args`] are derived from it.
+    pub fn to_command(&self) -> Command {
+        Command::from_action(self.clone())
+    }
+}
+
+/// An `agent` command: its arguments, without the binary, optionally carrying the typed
+/// [`Action`] it was built from.
+///
+/// When built via [`Command::from_action`] (or `commands::*`), [`Self::args`] is derived from
+/// the [`Action`] at construction; editing [`Self::args`] afterwards does not update
+/// [`Self::action`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Command {
     pub args: Vec<String>,
+    action: Option<Action>,
 }
 
 impl Command {
     pub fn new<S: AsRef<str>>(args: &[S]) -> Command {
         Command {
             args: args.iter().map(|s| s.as_ref().to_string()).collect(),
+            action: None,
         }
+    }
+    /// Builds a command from a typed [`Action`], deriving [`Self::args`] from it so the
+    /// typed representation and CLI argv share one source of truth.
+    pub fn from_action(action: Action) -> Command {
+        let args = action.to_args();
+        Command {
+            args,
+            action: Some(action),
+        }
+    }
+    /// The typed action this command represents, if built by `commands::*` or
+    /// [`Command::from_action`]. Editing [`Self::args`] directly does not update this value.
+    pub fn action(&self) -> Option<&Action> {
+        self.action.as_ref()
     }
     /// As a person would type it.
     pub fn line(&self) -> String {
         command_line(&self.args)
+    }
+}
+
+/// What a command did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Output {
+    pub command: Command,
+    /// `None` if it didn't run or was killed by a signal.
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub elapsed_ms: u128,
+    /// Why it couldn't start, or that it wasn't run (fixture mode).
+    pub error: String,
+}
+
+impl Output {
+    pub fn ok(&self) -> bool {
+        self.code == Some(0)
+    }
+
+    /// One line: the command and how it ended.
+    pub fn summary(&self) -> String {
+        let end = match (self.code, self.error.is_empty()) {
+            (_, false) => self.error.clone(),
+            (Some(c), true) => format!("exit {c}"),
+            (None, true) => "killed".to_string(),
+        };
+        format!("{} → {end} ({}ms)", self.command.line(), self.elapsed_ms)
+    }
+
+    /// A short title: how it ended, and the start of the command.
+    pub fn headline(&self) -> String {
+        let end = match (self.code, self.error.is_empty()) {
+            (_, false) if self.error.starts_with("not run") => "not run".to_string(),
+            (_, false) => "couldn't run".to_string(),
+            (Some(0), true) => "done".to_string(),
+            (Some(c), true) => format!("failed (exit {c})"),
+            (None, true) => "killed".to_string(),
+        };
+        format!("{end}: {}", crate::clip(&self.command.line(), 56))
+    }
+
+    /// Everything it printed, for a person.
+    pub fn text(&self) -> String {
+        let mut s = String::new();
+        if !self.error.is_empty() {
+            s.push_str(&self.error);
+            s.push('\n');
+        }
+        if !self.stdout.trim().is_empty() {
+            s.push_str(self.stdout.trim_end());
+            s.push('\n');
+        }
+        if !self.stderr.trim().is_empty() {
+            if !s.is_empty() {
+                s.push('\n');
+            }
+            s.push_str(self.stderr.trim_end());
+            s.push('\n');
+        }
+        if s.is_empty() {
+            s.push_str("(no output)\n");
+        }
+        s
     }
 }
 
@@ -41,6 +333,9 @@ impl Offer {
             Offer::Ready(c) => Some(c),
             Offer::Off(_) => None,
         }
+    }
+    pub fn action(&self) -> Option<&Action> {
+        self.command().and_then(Command::action)
     }
     pub fn why_off(&self) -> Option<&str> {
         match self {
@@ -59,6 +354,12 @@ pub struct Confirm {
     /// The confirming button's text.
     pub yes: String,
     pub command: Command,
+}
+
+impl Confirm {
+    pub fn action(&self) -> Option<&Action> {
+        self.command.action()
+    }
 }
 
 fn local_only(view: &View, host: usize, what: &str) -> Option<String> {
@@ -101,6 +402,7 @@ pub fn agent_offers(view: &View, host: usize, agent: usize) -> AgentOffers {
     let h = &view.hosts[host];
     let a = &h.agents[agent];
     let ended = a.status == "ended";
+    let remote_host = (!is_local(view, host)).then(|| h.host.clone());
     let resume = if !h.reachable {
         Offer::Off(format!("{} didn't answer", h.host))
     } else if !a.live {
@@ -117,7 +419,10 @@ pub fn agent_offers(view: &View, host: usize, agent: usize) -> AgentOffers {
     } else if !a.resumable {
         Offer::Off("agent resume can't continue it (no session to resume)".to_string())
     } else {
-        Offer::Ready(Command::new(&["resume", &address(view, host, a)]))
+        Offer::Ready(Command::from_action(Action::Resume {
+            host: remote_host.clone(),
+            agent: a.name.clone(),
+        }))
     };
     let revive = if let Some(why) = local_only(view, host, "revive") {
         Offer::Off(why)
@@ -133,23 +438,26 @@ pub fn agent_offers(view: &View, host: usize, agent: usize) -> AgentOffers {
             a.backend
         ))
     } else {
-        Offer::Ready(Command::new(&["revive", &a.name]))
+        Offer::Ready(Command::from_action(Action::Revive {
+            agent: a.name.clone(),
+        }))
     };
     let cleanup = if !a.live {
         Offer::Off("departed: already cleaned up".to_string())
     } else {
         match local_only(view, host, "cleanup") {
             Some(why) => Offer::Off(why),
-            None => Offer::Ready(Command::new(&["cleanup", &a.name])),
+            None => Offer::Ready(Command::from_action(Action::Cleanup {
+                agent: a.name.clone(),
+            })),
         }
     };
     let logs = if h.reachable {
-        Offer::Ready(Command::new(&[
-            "logs",
-            &address(view, host, a),
-            "--lines",
-            "40",
-        ]))
+        Offer::Ready(Command::from_action(Action::Logs {
+            host: remote_host,
+            agent: a.name.clone(),
+            lines: 40,
+        }))
     } else {
         Offer::Off(format!("{} didn't answer", h.host))
     };
@@ -317,17 +625,13 @@ pub fn untrack_confirm(view: &View, lines: &[SessionLine], title: &str) -> Resul
             "\n{elsewhere} on other hosts are left out: untracking works on this host only.\n"
         ));
     }
-    let mut args = vec!["manage".to_string(), "untrack".to_string()];
-    if !running.is_empty() {
-        // It refuses a running session unless told; the body above said they are running.
-        args.push("--force".to_string());
-    }
-    args.extend(keys);
+    // It refuses a running session unless told; the body above said they are running.
+    let force = !running.is_empty();
     Ok(Confirm {
         title: title.to_string(),
         body,
         yes: "Stop tracking".to_string(),
-        command: Command { args },
+        command: Command::from_action(Action::Untrack { keys, force }),
     })
 }
 
@@ -354,9 +658,7 @@ pub fn track(view: &View, lines: &[SessionLine]) -> Offer {
     if keys.is_empty() {
         return Offer::Off("no untracked session of this host is selected".to_string());
     }
-    let mut args = vec!["manage".to_string(), "track".to_string()];
-    args.extend(keys);
-    Offer::Ready(Command { args })
+    Offer::Ready(Command::from_action(Action::Track { keys }))
 }
 
 /// `agent friction resolve`, which needs a note and an entry of this host still open.
@@ -372,13 +674,10 @@ pub fn friction_resolve(view: &View, host: usize, index: usize, note: &str) -> O
     if note.is_empty() {
         return Offer::Off("write a note saying how it was resolved".to_string());
     }
-    Offer::Ready(Command::new(&[
-        "friction",
-        "resolve",
-        &f.id.to_string(),
-        "--note",
-        note,
-    ]))
+    Offer::Ready(Command::from_action(Action::FrictionResolve {
+        id: f.id,
+        note: note.to_string(),
+    }))
 }
 
 /// The question before resolving an entry linked to others, which resolves them too.
@@ -412,22 +711,22 @@ pub fn backup(view: &View) -> Offer {
     }
     match local_only(view, crate::local_index(view), "backup") {
         Some(why) => Offer::Off(why),
-        None => Offer::Ready(Command::new(&["manage", "backup"])),
+        None => Offer::Ready(Command::from_action(Action::Backup)),
     }
 }
 
 pub fn prune_dry_run(days: u32) -> Command {
-    Command::new(&[
-        "manage",
-        "prune",
-        "--older-than",
-        &format!("{days}d"),
-        "--dry-run",
-    ])
+    Command::from_action(Action::Prune {
+        days,
+        dry_run: true,
+    })
 }
 
 pub fn prune(days: u32) -> Command {
-    Command::new(&["manage", "prune", "--older-than", &format!("{days}d")])
+    Command::from_action(Action::Prune {
+        days,
+        dry_run: false,
+    })
 }
 
 /// The question after a dry run, quoting what it said it would delete.
@@ -503,14 +802,11 @@ pub fn task_claim(view: &View, index: usize, as_owner: &str) -> Offer {
         let ids: Vec<&str> = blocking.iter().map(|d| d.id.as_str()).collect();
         return Offer::Off(format!("blocked by open decision(s): {}", ids.join(", ")));
     }
-    let mut args = vec!["task".to_string(), "claim".to_string()];
     let owner = as_owner.trim();
-    if !owner.is_empty() {
-        args.push(format!("--as={owner}"));
-    }
-    args.push("--".to_string());
-    args.push(t.id.clone());
-    Offer::Ready(Command { args })
+    Offer::Ready(Command::from_action(Action::TaskClaim {
+        id: t.id.clone(),
+        as_owner: (!owner.is_empty()).then(|| owner.to_string()),
+    }))
 }
 
 /// `agent task update --release [--note=<note>] -- <id>`: clears ownership (moves `in_progress -> open`).
@@ -522,18 +818,11 @@ pub fn task_release(view: &View, index: usize, note: &str) -> Offer {
     if t.owner.is_empty() {
         return Offer::Off(format!("{} has no owner to release", t.id));
     }
-    let mut args = vec![
-        "task".to_string(),
-        "update".to_string(),
-        "--release".to_string(),
-    ];
     let note = note.trim();
-    if !note.is_empty() {
-        args.push(format!("--note={note}"));
-    }
-    args.push("--".to_string());
-    args.push(t.id.clone());
-    Offer::Ready(Command { args })
+    Offer::Ready(Command::from_action(Action::TaskRelease {
+        id: t.id.clone(),
+        note: (!note.is_empty()).then(|| note.to_string()),
+    }))
 }
 
 /// `agent task update --state=<target> -- <id>` / `--unblock -- <id>` / `agent task done -- <id>`,
@@ -553,7 +842,9 @@ pub fn task_update_state(view: &View, index: usize, target: &str, note: &str) ->
     } else {
         t.prev_state.as_str()
     };
-    let mut args = match (t.state.as_str(), target) {
+    let note = note.trim();
+    let note = (!note.is_empty()).then(|| note.to_string());
+    let action = match (t.state.as_str(), target) {
         (_, "blocked") => {
             return Offer::Off("use block with a reason or decision to block a task".to_string());
         }
@@ -583,47 +874,41 @@ pub fn task_update_state(view: &View, index: usize, target: &str, note: &str) ->
                     ids.join(", ")
                 ));
             }
-            vec![
-                "task".to_string(),
-                "update".to_string(),
-                "--unblock".to_string(),
-            ]
+            Action::TaskUnblock {
+                id: t.id.clone(),
+                note,
+            }
         }
-        ("blocked", "cancelled") => vec![
-            "task".to_string(),
-            "update".to_string(),
-            "--state=cancelled".to_string(),
-        ],
+        ("blocked", "cancelled") => Action::TaskUpdateState {
+            id: t.id.clone(),
+            state: "cancelled".to_string(),
+            note,
+        },
         ("blocked", other) => {
             return Offer::Off(format!(
                 "unblock {} first (restores {prev}) before moving to {other}",
                 t.id
             ));
         }
-        ("in_progress" | "review" | "green" | "landed" | "installed", "done") => {
-            vec!["task".to_string(), "done".to_string()]
-        }
+        ("in_progress" | "review" | "green" | "landed" | "installed", "done") => Action::TaskDone {
+            id: t.id.clone(),
+            note,
+        },
         ("open", "in_progress" | "cancelled")
         | ("in_progress", "open" | "review" | "cancelled")
         | ("review", "in_progress" | "cancelled")
         | ("green", "in_progress" | "review" | "cancelled")
         | ("landed", "in_progress")
-        | ("done" | "cancelled", "open") => vec![
-            "task".to_string(),
-            "update".to_string(),
-            format!("--state={target}"),
-        ],
+        | ("done" | "cancelled", "open") => Action::TaskUpdateState {
+            id: t.id.clone(),
+            state: target.to_string(),
+            note,
+        },
         (from, to) => {
             return Offer::Off(format!("cannot move {} from {from} to {to}", t.id));
         }
     };
-    let note = note.trim();
-    if !note.is_empty() {
-        args.push(format!("--note={note}"));
-    }
-    args.push("--".to_string());
-    args.push(t.id.clone());
-    Offer::Ready(Command { args })
+    Offer::Ready(Command::from_action(action))
 }
 
 /// `agent task block --reason=<reason> -- <id>`: blocks an active task with a manual reason.
@@ -639,13 +924,10 @@ pub fn task_block(view: &View, index: usize, reason: &str) -> Offer {
     if reason.is_empty() {
         return Offer::Off("enter a reason for blocking".to_string());
     }
-    Offer::Ready(Command::new(&[
-        "task",
-        "block",
-        &format!("--reason={reason}"),
-        "--",
-        &t.id,
-    ]))
+    Offer::Ready(Command::from_action(Action::TaskBlock {
+        id: t.id.clone(),
+        reason: reason.to_string(),
+    }))
 }
 
 /// Confirmation before cancelling a task.
@@ -697,14 +979,11 @@ pub fn decide_answer_command(
             keys.join(", ")
         ));
     }
-    let mut args = vec!["decide".to_string(), "answer".to_string()];
-    if !opt.is_empty() {
-        args.push(format!("--option={opt}"));
-    }
-    args.push("--".to_string());
-    args.push(d.id.clone());
-    args.push(text.to_string());
-    Ok(Command { args })
+    Ok(Command::from_action(Action::DecideAnswer {
+        id: d.id.clone(),
+        option: (!opt.is_empty()).then(|| opt.to_string()),
+        text: text.to_string(),
+    }))
 }
 
 /// `agent stage -- '<agent decide answer ...>'`: stages the exact CLI answer command in a
@@ -731,7 +1010,7 @@ pub fn decide_answer(view: &View, index: usize, option: &str, text: &str) -> Off
             stdin_args.push("--stdin".to_string());
             stdin_args.push("--".to_string());
             stdin_args.push(d.id.clone());
-            Command { args: stdin_args }.line()
+            command_line(&stdin_args)
         } else {
             inner_line
         };
@@ -744,7 +1023,12 @@ pub fn decide_answer(view: &View, index: usize, option: &str, text: &str) -> Off
             "no active display (no_display); copy and run in a terminal:\n{inner_line}"
         ));
     }
-    Offer::Ready(Command::new(&["stage", "--", &inner_line]))
+    let opt = option.trim();
+    Offer::Ready(Command::from_action(Action::StageDecideAnswer {
+        id: d.id.clone(),
+        option: (!opt.is_empty()).then(|| opt.to_string()),
+        text: text.trim().to_string(),
+    }))
 }
 
 /// Confirmation before staging a decision answer in a display terminal.
@@ -1271,6 +1555,427 @@ mod tests {
             !confirm.body.contains("gone-helper"),
             "departed helper leaked into cleanup confirm: {}",
             confirm.body
+        );
+    }
+
+    fn assert_action(cmd: &Command, expected: Action) {
+        assert_eq!(cmd.action(), Some(&expected));
+        assert_eq!(expected.to_command(), *cmd);
+    }
+
+    #[test]
+    fn typed_actions_cover_every_offer_confirm_and_builder_with_round_trip_args() {
+        let v = v();
+        assert_eq!(Command::new(&["list"]).action(), None);
+        assert_eq!(Offer::Off("nope".into()).action(), None);
+
+        // 1. Agent offers (local + remote) + cleanup_confirm.
+        let docs = agent_offers(&v, 0, idx(&v, 0, "lead-docs"));
+        assert_action(
+            docs.resume.command().unwrap(),
+            Action::Resume {
+                host: None,
+                agent: "lead-docs".into(),
+            },
+        );
+        assert_action(
+            docs.revive.command().unwrap(),
+            Action::Revive {
+                agent: "lead-docs".into(),
+            },
+        );
+        assert_action(
+            docs.cleanup.command().unwrap(),
+            Action::Cleanup {
+                agent: "lead-docs".into(),
+            },
+        );
+        assert_action(
+            docs.logs.command().unwrap(),
+            Action::Logs {
+                host: None,
+                agent: "lead-docs".into(),
+                lines: 40,
+            },
+        );
+        let cc = cleanup_confirm(&v, 0, idx(&v, 0, "lead-docs")).unwrap();
+        assert_action(
+            &cc.command,
+            Action::Cleanup {
+                agent: "lead-docs".into(),
+            },
+        );
+        assert_eq!(cc.action(), docs.cleanup.action());
+
+        let mut v_remote = v.clone();
+        v_remote.hosts[2].agents[1].backend = "claude".into();
+        v_remote.hosts[2].agents[1].resumable = true;
+        let remote_o = agent_offers(&v_remote, 2, 1);
+        assert_action(
+            remote_o.resume.command().unwrap(),
+            Action::Resume {
+                host: Some("phone".into()),
+                agent: "phone-shell-ui".into(),
+            },
+        );
+        assert_action(
+            remote_o.logs.command().unwrap(),
+            Action::Logs {
+                host: Some("phone".into()),
+                agent: "phone-shell-ui".into(),
+                lines: 40,
+            },
+        );
+        assert_eq!(
+            remote_o.resume.action().unwrap().to_command().line(),
+            "agent resume phone-shell-ui@phone"
+        );
+        assert_eq!(
+            remote_o.logs.action().unwrap().to_command().line(),
+            "agent logs phone-shell-ui@phone --lines 40"
+        );
+
+        // 2. Sessions: untrack_confirm (with & without --force) and track.
+        let ls = sessions::lines(&v, &Filter::default(), &Order::default());
+        let running: Vec<SessionLine> = ls
+            .iter()
+            .filter(|l| l.row(&v).state == SessionState::Running)
+            .copied()
+            .collect();
+        let uc_force = untrack_confirm(&v, &running, "Stop?").unwrap();
+        let Some(Action::Untrack {
+            keys: force_keys,
+            force: true,
+        }) = uc_force.action().cloned()
+        else {
+            panic!("expected force untrack action: {:?}", uc_force.action());
+        };
+        assert!(!force_keys.is_empty());
+        assert_action(
+            &uc_force.command,
+            Action::Untrack {
+                keys: force_keys,
+                force: true,
+            },
+        );
+
+        let nr = not_running(&v, &ls);
+        let uc_plain = untrack_confirm(&v, &nr, "Stop?").unwrap();
+        let Some(Action::Untrack {
+            keys: plain_keys,
+            force: false,
+        }) = uc_plain.action().cloned()
+        else {
+            panic!("expected plain untrack action: {:?}", uc_plain.action());
+        };
+        assert!(!plain_keys.is_empty());
+        assert_action(
+            &uc_plain.command,
+            Action::Untrack {
+                keys: plain_keys,
+                force: false,
+            },
+        );
+
+        let untracked_ls = sessions::lines(
+            &v,
+            &Filter {
+                show_untracked: true,
+                ..Filter::default()
+            },
+            &Order::default(),
+        );
+        let tr = track(&v, &untracked_ls);
+        let Some(Action::Track { keys: track_keys }) = tr.action().cloned() else {
+            panic!("expected track action: {:?}", tr.action());
+        };
+        assert!(!track_keys.is_empty());
+        assert_action(tr.command().unwrap(), Action::Track { keys: track_keys });
+
+        // 3. Friction resolve + friction_confirm.
+        let i34 = v.hosts[0].friction.iter().position(|f| f.id == 34).unwrap();
+        let fr = friction_resolve(&v, 0, i34, "  fixed in abc  ");
+        assert_action(
+            fr.command().unwrap(),
+            Action::FrictionResolve {
+                id: 34,
+                note: "fixed in abc".into(),
+            },
+        );
+        let fc = friction_confirm(&v, 0, i34, fr.command().unwrap().clone()).unwrap();
+        assert_action(
+            &fc.command,
+            Action::FrictionResolve {
+                id: 34,
+                note: "fixed in abc".into(),
+            },
+        );
+        assert_eq!(fc.action(), fr.action());
+
+        // 4. Backup, prune_dry_run, prune, prune_confirm.
+        let bk = backup(&v);
+        assert_action(bk.command().unwrap(), Action::Backup);
+        assert_eq!(
+            bk.action().unwrap().to_command().line(),
+            "agent manage backup"
+        );
+
+        let pd = prune_dry_run(30);
+        assert_action(
+            &pd,
+            Action::Prune {
+                days: 30,
+                dry_run: true,
+            },
+        );
+        let pr = prune(30);
+        assert_action(
+            &pr,
+            Action::Prune {
+                days: 30,
+                dry_run: false,
+            },
+        );
+        let pc = prune_confirm(&v, 30, "rows");
+        assert_action(
+            &pc.command,
+            Action::Prune {
+                days: 30,
+                dry_run: false,
+            },
+        );
+        assert_eq!(pc.action(), pr.action());
+
+        // 5. Tasks: task_offers, claim, release (with & without note), unblock, done,
+        //    update_state (including blocked -> cancelled), block, cancel_confirm.
+        let find_t = |id: &str| v.tasks.iter().position(|t| t.id == id).unwrap();
+        let open_i = find_t("hub-t3");
+        let prog_i = find_t("hub-t2");
+        let blk_i = find_t("hub-t4");
+
+        let open_offers = task_offers(&v, open_i);
+        assert_action(
+            open_offers.claim.command().unwrap(),
+            Action::TaskClaim {
+                id: "hub-t3".into(),
+                as_owner: None,
+            },
+        );
+        assert_action(
+            open_offers.cancel.command().unwrap(),
+            Action::TaskUpdateState {
+                id: "hub-t3".into(),
+                state: "cancelled".into(),
+                note: None,
+            },
+        );
+
+        let prog_offers = task_offers(&v, prog_i);
+        assert_action(
+            prog_offers.release.command().unwrap(),
+            Action::TaskRelease {
+                id: "hub-t2".into(),
+                note: None,
+            },
+        );
+        assert_action(
+            prog_offers.to_review.command().unwrap(),
+            Action::TaskUpdateState {
+                id: "hub-t2".into(),
+                state: "review".into(),
+                note: None,
+            },
+        );
+        assert_action(
+            prog_offers.done.command().unwrap(),
+            Action::TaskDone {
+                id: "hub-t2".into(),
+                note: None,
+            },
+        );
+        assert_action(
+            prog_offers.cancel.command().unwrap(),
+            Action::TaskUpdateState {
+                id: "hub-t2".into(),
+                state: "cancelled".into(),
+                note: None,
+            },
+        );
+
+        assert_action(
+            task_claim(&v, open_i, " builder@hub ").command().unwrap(),
+            Action::TaskClaim {
+                id: "hub-t3".into(),
+                as_owner: Some("builder@hub".into()),
+            },
+        );
+        assert_action(
+            task_release(&v, prog_i, " handing off ").command().unwrap(),
+            Action::TaskRelease {
+                id: "hub-t2".into(),
+                note: Some("handing off".into()),
+            },
+        );
+        assert_action(
+            task_update_state(&v, prog_i, "done", "shipped")
+                .command()
+                .unwrap(),
+            Action::TaskDone {
+                id: "hub-t2".into(),
+                note: Some("shipped".into()),
+            },
+        );
+        assert_action(
+            task_block(&v, open_i, "waiting on upstream")
+                .command()
+                .unwrap(),
+            Action::TaskBlock {
+                id: "hub-t3".into(),
+                reason: "waiting on upstream".into(),
+            },
+        );
+        let tcc = task_cancel_confirm(&v, prog_i, "superseded").unwrap();
+        assert_action(
+            &tcc.command,
+            Action::TaskUpdateState {
+                id: "hub-t2".into(),
+                state: "cancelled".into(),
+                note: Some("superseded".into()),
+            },
+        );
+
+        // Blocked -> cancelled (even while a blocking decision is open) + unblock once cleared.
+        assert_action(
+            task_update_state(&v, blk_i, "cancelled", "dropped")
+                .command()
+                .unwrap(),
+            Action::TaskUpdateState {
+                id: "hub-t4".into(),
+                state: "cancelled".into(),
+                note: Some("dropped".into()),
+            },
+        );
+        let mut v_unblk = v.clone();
+        v_unblk.decisions.retain(|d| d.id != "hub-d1");
+        let unblk_offers = task_offers(&v_unblk, blk_i);
+        assert_action(
+            unblk_offers.unblock.command().unwrap(),
+            Action::TaskUnblock {
+                id: "hub-t4".into(),
+                note: None,
+            },
+        );
+        let tu = task_update_state(&v_unblk, blk_i, "unblock", "ready");
+        assert_action(
+            tu.command().unwrap(),
+            Action::TaskUnblock {
+                id: "hub-t4".into(),
+                note: Some("ready".into()),
+            },
+        );
+        assert_eq!(
+            tu.action().unwrap().to_command().line(),
+            "agent task update --unblock --note=ready -- hub-t4"
+        );
+
+        // 6. Decisions: decide_answer_command, decide_answer, decide_answer_confirm.
+        let d1 = v.decisions.iter().position(|d| d.id == "hub-d1").unwrap();
+        let dac = decide_answer_command(&v, d1, "A", "Ship edges first.").unwrap();
+        assert_action(
+            &dac,
+            Action::DecideAnswer {
+                id: "hub-d1".into(),
+                option: Some("A".into()),
+                text: "Ship edges first.".into(),
+            },
+        );
+        let da = decide_answer(&v, d1, "A", "it's $(rm -rf /); `id`");
+        assert_action(
+            da.command().unwrap(),
+            Action::StageDecideAnswer {
+                id: "hub-d1".into(),
+                option: Some("A".into()),
+                text: "it's $(rm -rf /); `id`".into(),
+            },
+        );
+        let daconf = decide_answer_confirm(&v, d1, "", "Ship it").unwrap();
+        assert_action(
+            &daconf.command,
+            Action::StageDecideAnswer {
+                id: "hub-d1".into(),
+                option: None,
+                text: "Ship it".into(),
+            },
+        );
+    }
+
+    #[test]
+    fn output_formats_ok_summary_headline_and_text() {
+        let cmd = Command::new(&["manage", "backup"]);
+        let ok = Output {
+            command: cmd.clone(),
+            code: Some(0),
+            stdout: "saved\n".into(),
+            stderr: String::new(),
+            elapsed_ms: 12,
+            error: String::new(),
+        };
+        assert!(ok.ok());
+        assert_eq!(ok.summary(), "agent manage backup → exit 0 (12ms)");
+        assert_eq!(ok.headline(), "done: agent manage backup");
+        assert_eq!(ok.text(), "saved\n");
+
+        let fail = Output {
+            command: cmd.clone(),
+            code: Some(2),
+            stdout: "out\n".into(),
+            stderr: "err\n".into(),
+            elapsed_ms: 5,
+            error: String::new(),
+        };
+        assert!(!fail.ok());
+        assert_eq!(fail.summary(), "agent manage backup → exit 2 (5ms)");
+        assert_eq!(fail.headline(), "failed (exit 2): agent manage backup");
+        assert_eq!(fail.text(), "out\n\nerr\n");
+
+        let killed = Output {
+            command: cmd.clone(),
+            code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            elapsed_ms: 3,
+            error: String::new(),
+        };
+        assert!(!killed.ok());
+        assert_eq!(killed.summary(), "agent manage backup → killed (3ms)");
+        assert_eq!(killed.headline(), "killed: agent manage backup");
+        assert_eq!(killed.text(), "(no output)\n");
+
+        let not_run = Output {
+            command: cmd.clone(),
+            code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            elapsed_ms: 0,
+            error: "not run: fixture".into(),
+        };
+        assert!(!not_run.ok());
+        assert_eq!(not_run.headline(), "not run: agent manage backup");
+        assert_eq!(not_run.text(), "not run: fixture\n");
+
+        let cant_run = Output {
+            command: cmd,
+            code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            elapsed_ms: 1,
+            error: "couldn't run agent: ENOENT".into(),
+        };
+        assert!(!cant_run.ok());
+        assert_eq!(cant_run.headline(), "couldn't run: agent manage backup");
+        assert_eq!(
+            cant_run.summary(),
+            "agent manage backup → couldn't run agent: ENOENT (1ms)"
         );
     }
 }

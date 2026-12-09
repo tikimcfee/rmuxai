@@ -9,6 +9,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = ["cli-runner"]
+cli-runner = []
+
 [dependencies]
 agent-manage.workspace = true
 chrono.workspace = true

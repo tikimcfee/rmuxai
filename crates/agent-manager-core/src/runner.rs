@@ -16,7 +16,10 @@ use agent_manage::{
 };
 
 use crate::commands::Command;
+pub use crate::commands::Output;
+pub(crate) use crate::follow::normalize_hosts;
 use crate::follow::{BusLine, HostRead, ItemKind, ItemRead, ViewRead, is_valid_item_id};
+pub use crate::follow::{Ended, ItemAnswer};
 
 /// The arguments that read the whole view: this host and every linked peer, untracked
 /// sessions included, at most 2s spent counting tokens.
@@ -32,25 +35,6 @@ pub const VIEW_ARGS: &[&str] = &[
 /// The arguments that follow the bus: every kind of line, every host.
 /// `-q` keeps its start notice off stderr, so stderr holds only what went wrong.
 pub const FOLLOW_ARGS: &[&str] = &["-q", "events", "--all-hosts", "--json", "--all-kinds"];
-
-/// Splits comma-separated host entries, trims whitespace, drops empty entries,
-/// and deduplicates while preserving order.
-pub(crate) fn normalize_hosts<I, S>(hosts: I) -> Vec<String>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    let mut out = Vec::new();
-    for h in hosts {
-        for part in h.as_ref().split(',') {
-            let name = part.trim();
-            if !name.is_empty() && !out.iter().any(|x| x == name) {
-                out.push(name.to_string());
-            }
-        }
-    }
-    out
-}
 
 /// Builds `agent events` arguments for following the bus: `--all-hosts` when `hosts` is
 /// empty, or `--hosts h1,h2` when the host restricts the stream to specific hosts.
@@ -204,71 +188,6 @@ impl AgentCli {
     }
 }
 
-/// What a command did.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Output {
-    pub command: Command,
-    /// `None` if it didn't run or was killed by a signal.
-    pub code: Option<i32>,
-    pub stdout: String,
-    pub stderr: String,
-    pub elapsed_ms: u128,
-    /// Why it couldn't start, or that it wasn't run (fixture mode).
-    pub error: String,
-}
-
-impl Output {
-    pub fn ok(&self) -> bool {
-        self.code == Some(0)
-    }
-
-    /// One line: the command and how it ended.
-    pub fn summary(&self) -> String {
-        let end = match (self.code, self.error.is_empty()) {
-            (_, false) => self.error.clone(),
-            (Some(c), true) => format!("exit {c}"),
-            (None, true) => "killed".to_string(),
-        };
-        format!("{} → {end} ({}ms)", self.command.line(), self.elapsed_ms)
-    }
-
-    /// A short title: how it ended, and the start of the command.
-    pub fn headline(&self) -> String {
-        let end = match (self.code, self.error.is_empty()) {
-            (_, false) if self.error.starts_with("not run") => "not run".to_string(),
-            (_, false) => "couldn't run".to_string(),
-            (Some(0), true) => "done".to_string(),
-            (Some(c), true) => format!("failed (exit {c})"),
-            (None, true) => "killed".to_string(),
-        };
-        format!("{end}: {}", crate::clip(&self.command.line(), 56))
-    }
-
-    /// Everything it printed, for a person.
-    pub fn text(&self) -> String {
-        let mut s = String::new();
-        if !self.error.is_empty() {
-            s.push_str(&self.error);
-            s.push('\n');
-        }
-        if !self.stdout.trim().is_empty() {
-            s.push_str(self.stdout.trim_end());
-            s.push('\n');
-        }
-        if !self.stderr.trim().is_empty() {
-            if !s.is_empty() {
-                s.push('\n');
-            }
-            s.push_str(self.stderr.trim_end());
-            s.push('\n');
-        }
-        if s.is_empty() {
-            s.push_str("(no output)\n");
-        }
-        s
-    }
-}
-
 /// Runs `agent` with `prefix_args` before `command`'s arguments, waiting for it.
 pub fn run_with_prefix(
     agent: Option<&Path>,
@@ -418,14 +337,6 @@ pub fn read_view_opts(cli: &AgentCli, slices: &[Slice], fresh: bool) -> Result<V
     run_view_cmd(cli, slices, None, fresh, cli.departed)
 }
 
-/// What a single-item read (`agent task show <id> --json` or `agent decide show <id> --json`)
-/// returns to [`crate::Model::item_read_done`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ItemAnswer {
-    Task(Box<TaskDetail>),
-    Decision(Box<DecisionDetail>),
-}
-
 /// Builds the CLI arguments for a single-item [`ItemRead`].
 pub fn item_args(read: &ItemRead) -> Vec<String> {
     match read.kind {
@@ -536,15 +447,6 @@ fn read_host_view_opts_with(
         return Ok(v);
     }
     run_view_cmd(cli, slices, Some(host), fresh, departed)
-}
-
-/// How a bus stream ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Ended {
-    pub why: String,
-    /// It had connected: its subscription closed, so starting it again is worth it. One
-    /// that never connected (an `agent` without `--all-kinds`, no bus) would only fail again.
-    pub connected: bool,
 }
 
 /// The running bus stream (`agent events … --all-kinds`); dropping it kills and reaps the child.
@@ -1542,5 +1444,27 @@ mod tests {
         );
 
         std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn runner_reexports_match_canonical_types() {
+        let out: Output = crate::commands::Output {
+            command: Command::new(&["list"]),
+            code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+            elapsed_ms: 1,
+            error: String::new(),
+        };
+        assert!(out.ok());
+
+        let end: Ended = crate::follow::Ended {
+            why: "closed".into(),
+            connected: true,
+        };
+        assert!(end.connected);
+
+        let ans: ItemAnswer = crate::follow::ItemAnswer::Task(Box::default());
+        assert!(matches!(ans, ItemAnswer::Task(_)));
     }
 }
