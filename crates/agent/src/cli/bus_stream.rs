@@ -1298,7 +1298,7 @@ impl BusServiceResolver {
         Self {
             own_host,
             serve_non_agent_namespaces,
-            serve_remote_transcript: true,
+            serve_remote_transcript: false,
             svc,
             bus: None,
             build_id,

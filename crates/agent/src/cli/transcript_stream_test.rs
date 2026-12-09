@@ -413,7 +413,19 @@ fn resolver_allowlist_store_only_symlink_fifo_and_command_log() {
     let _termd_guard = agent_termd::testing::setup();
     let dir = short_tempdir();
     let (_cfg, store, _termd, svc) = make_svc(dir.path(), "hub");
-    let resolver = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc));
+    // Fail-closed default (Low #3): a fresh resolver without
+    // `with_serve_remote_transcript(true)` refuses remote callers with NotReady.
+    let fail_closed = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc));
+    assert_eq!(
+        fail_closed
+            .connect("leaf", "transcript/worker")
+            .err()
+            .unwrap()
+            .code,
+        StreamErrorCode::NotReady
+    );
+    let resolver = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc))
+        .with_serve_remote_transcript(true);
 
     // Invalid transcript agent names return Refused.
     for bad in [
@@ -772,6 +784,7 @@ fn bounded_scrubbed_shape_matches_op_transcript_and_refuses_requests() {
     register_transcript(&svc, "worker", "claude", &tx_path);
 
     let resolver = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc))
+        .with_serve_remote_transcript(true)
         .with_max_transcript_line_bytes(line_cap);
 
     // `requests: true` must be refused with terminal `error` frame.
@@ -926,7 +939,9 @@ fn remote_stream_pending_transcript_live_append_and_clean_end() {
     let hub_conn = connect_local(&bus.hub_dir, "hub").unwrap();
     let _hub_alive = hub_conn.declare_alive(&subject_alive("hub")).unwrap();
     let hub_resolver = Arc::new(
-        BusServiceResolver::new("hub".into(), false, Arc::clone(&svc)).with_bus(hub_conn.clone()),
+        BusServiceResolver::new("hub".into(), false, Arc::clone(&svc))
+            .with_serve_remote_transcript(true)
+            .with_bus(hub_conn.clone()),
     );
     let hub_sock = stream_socket_path(&bus.hub_dir);
     let mut hub_srv = StreamServer::start_with_lock(
@@ -1135,7 +1150,9 @@ fn provisional_stop_hook_and_session_token_reconnect_and_validation() {
 
     let hub_conn = connect_local(&bus.hub_dir, "hub").unwrap();
     let hub_resolver = Arc::new(
-        BusServiceResolver::new("hub".into(), false, Arc::clone(&svc)).with_bus(hub_conn.clone()),
+        BusServiceResolver::new("hub".into(), false, Arc::clone(&svc))
+            .with_serve_remote_transcript(true)
+            .with_bus(hub_conn.clone()),
     );
     let hub_sock = stream_socket_path(&bus.hub_dir);
     let mut hub_srv = StreamServer::start_with_lock(
@@ -1357,7 +1374,8 @@ fn session_changed_on_stale_token_clear_truncate_rewrite_and_midstream_symlink()
     );
     register_transcript(&svc, "worker", "claude", &tx1);
 
-    let resolver = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc));
+    let resolver = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc))
+        .with_serve_remote_transcript(true);
 
     // A. Stale `session_token` on reconnect emits `session_changed` + EOF even
     //    when `from` is past the current file's length.
@@ -1486,8 +1504,11 @@ fn session_changed_on_stale_token_clear_truncate_rewrite_and_midstream_symlink()
             Some(TranscriptStreamFrame::Event(_))
         ));
 
-        fs::remove_file(&tx3).unwrap();
-        symlink(&tx1, &tx3).unwrap();
+        // Atomic symlink replacement (POSIX `symlink` + `rename` with zero
+        // missing-file window) must deterministically yield `refused`.
+        let tmp_link = dir.path().join("sess-c-link.tmp");
+        symlink(&tx1, &tmp_link).unwrap();
+        fs::rename(&tmp_link, &tx3).unwrap();
         let rest = read_all_frames(&mut r);
         if let Some(cb) = resolved.on_close {
             cb("eof", Duration::from_millis(1));
@@ -1498,6 +1519,48 @@ fn session_changed_on_stale_token_clear_truncate_rewrite_and_midstream_symlink()
                 Some(TranscriptStreamFrame::Error(e)) if e.code == "refused"
             ),
             "expected refused error on mid-stream symlink swap, got {rest:?}"
+        );
+    }
+
+    // E. Mid-stream removal of the active transcript file deterministically yields `not_found`.
+    {
+        let tx4 = dir.path().join("sess-d.jsonl");
+        append_lines(
+            &tx4,
+            &[claude_user_line(
+                "u4",
+                "before remove",
+                "2026-08-01T12:03:00Z",
+            )],
+        );
+        register_transcript(&svc, "worker", "claude", &tx4);
+
+        let resolved = resolver.connect("leaf", "transcript/worker").unwrap();
+        let mut s = resolved.stream;
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(&start_line_bytes(&TranscriptStreamStart::default()))
+            .unwrap();
+        let mut r = BufReader::new(s);
+        assert!(matches!(
+            read_frame(&mut r),
+            Some(TranscriptStreamFrame::Session(_))
+        ));
+        assert!(matches!(
+            read_frame(&mut r),
+            Some(TranscriptStreamFrame::Event(_))
+        ));
+
+        fs::remove_file(&tx4).unwrap();
+        let rest = read_all_frames(&mut r);
+        if let Some(cb) = resolved.on_close {
+            cb("eof", Duration::from_millis(1));
+        }
+        assert!(
+            matches!(
+                rest.last(),
+                Some(TranscriptStreamFrame::Error(e)) if e.code == "not_found"
+            ),
+            "expected not_found error on mid-stream removal, got {rest:?}"
         );
     }
 }
@@ -1522,6 +1585,7 @@ fn slow_reader_backpressure_is_lossless_and_close_joins_cleanly() {
 
     let (bp_tx, bp_rx) = mpsc::sync_channel::<()>(1);
     let resolver = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc))
+        .with_serve_remote_transcript(true)
         .with_tailer_hooks(TailerTestHooks {
             on_backpressure: Some(Arc::new(move || {
                 let _ = bp_tx.try_send(());
@@ -1786,6 +1850,7 @@ fn remote_cli_transcript_paged_and_follow_over_bus_and_local_keeps_full_shape() 
 
     let hub_resolver = Arc::new(
         BusServiceResolver::new("hub".into(), false, Arc::clone(&hub_svc))
+            .with_serve_remote_transcript(true)
             .with_bus(hub_conn.clone()),
     );
     let hub_sock = stream_socket_path(&hub_bus_dir);
@@ -2510,6 +2575,7 @@ fn exact_at_seq_resume_mid_line_against_real_tailer() {
         "type": "assistant",
         "uuid": "a-multi",
         "parentUuid": "u1",
+        "promptId": "p1",
         "sessionId": "sess-midline",
         "timestamp": "2026-08-01T12:00:01Z",
         "message": {
@@ -2525,14 +2591,32 @@ fn exact_at_seq_resume_mid_line_against_real_tailer() {
     append_lines(
         &tx_path,
         &[
-            claude_user_line("u1", "first prompt", "2026-08-01T12:00:00Z"),
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u1",
+                "promptId": "p1",
+                "sessionId": "sess-midline",
+                "cwd": "/home/user/secret-repo",
+                "timestamp": "2026-08-01T12:00:00Z",
+                "message": {"role": "user", "content": "first prompt"},
+            }),
             multi_block_assistant,
-            claude_user_line("u2", "second prompt", "2026-08-01T12:00:02Z"),
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u2",
+                "parentUuid": "a-multi",
+                "promptId": "p2",
+                "sessionId": "sess-midline",
+                "cwd": "/home/user/secret-repo",
+                "timestamp": "2026-08-01T12:00:02Z",
+                "message": {"role": "user", "content": "second prompt"},
+            }),
         ],
     );
     register_transcript(&svc, "worker", "claude", &tx_path);
 
-    let resolver = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc));
+    let resolver = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc))
+        .with_serve_remote_transcript(true);
 
     // Stream 1: read Session, Line 1, then ONLY the FIRST event of multi-event
     // Line 2, and cut the stream immediately mid-line!
@@ -2668,6 +2752,103 @@ fn exact_at_seq_resume_mid_line_against_real_tailer() {
             "expected bad_request for {bad:?}, got {f:?}"
         );
     }
+
+    // Claude prompt rewind line mid-cut: append an assistant reply (`a2-branch`)
+    // under `u2`, then a rewound user prompt (`u-rewind`, branching off `a-multi`)
+    // so the rewind line emits `[add prompt u-rewind, update abandoned u2, update
+    // abandoned a2-branch]` all sharing one `at` and strictly increasing `seq`s.
+    // Cutting right after `rewind_s0` and resuming at `(rewind_at, rewind_s0)`
+    // must deliver ONLY the remaining slim abandon updates with zero loss or dups!
+    append_lines(
+        &tx_path,
+        &[
+            serde_json::json!({
+                "type": "assistant",
+                "uuid": "a2-branch",
+                "parentUuid": "u2",
+                "promptId": "p2",
+                "sessionId": "sess-midline",
+                "timestamp": "2026-08-01T12:00:02Z",
+                "message": {
+                    "role": "assistant",
+                    "stop_reason": "end_turn",
+                    "content": [
+                        {"type": "thinking", "thinking": "branch thought"},
+                        {"type": "text", "text": "branch answer"},
+                    ],
+                },
+            }),
+            serde_json::json!({
+                "type": "user",
+                "uuid": "u-rewind",
+                "parentUuid": "a-multi",
+                "promptId": "p3",
+                "sessionId": "sess-midline",
+                "cwd": "/home/user/secret-repo",
+                "timestamp": "2026-08-01T12:00:03Z",
+                "message": {"role": "user", "content": "rewound branch"},
+            }),
+        ],
+    );
+    let full_rewind_frames = {
+        let res = resolver.connect("leaf", "transcript/worker").unwrap();
+        let mut sr = res.stream;
+        sr.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        sr.write_all(&start_line_bytes(&TranscriptStreamStart::default()))
+            .unwrap();
+        let frames = read_all_frames(&mut BufReader::new(sr));
+        res.on_close.unwrap()("eof", Duration::from_millis(1));
+        frames
+    };
+    let all_rewind_events: Vec<&serde_json::Map<String, serde_json::Value>> = full_rewind_frames
+        .iter()
+        .filter_map(|f| match f {
+            TranscriptStreamFrame::Event(m) => Some(m),
+            _ => None,
+        })
+        .collect();
+    let rewind_at = all_rewind_events.last().unwrap()["at"].as_i64().unwrap();
+    let rewind_line_events: Vec<&serde_json::Map<String, serde_json::Value>> = all_rewind_events
+        .iter()
+        .copied()
+        .filter(|m| m["at"].as_i64() == Some(rewind_at))
+        .collect();
+    assert!(
+        rewind_line_events.len() >= 3,
+        "rewind line should emit new prompt + >=2 abandon updates sharing at={rewind_at}: {rewind_line_events:?}"
+    );
+    let rewind_s0 = rewind_line_events[0]["seq"].as_i64().unwrap();
+
+    // Resume mid-rewind-line right after `rewind_s0`!
+    let res_rw = resolver.connect("leaf", "transcript/worker").unwrap();
+    let mut s_rw = res_rw.stream;
+    s_rw.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    s_rw.write_all(&start_line_bytes(&TranscriptStreamStart {
+        from: rewind_at,
+        from_seq: rewind_s0,
+        ..Default::default()
+    }))
+    .unwrap();
+    let frames_rw = read_all_frames(&mut BufReader::new(s_rw));
+    res_rw.on_close.unwrap()("eof", Duration::from_millis(1));
+    let got_rw: Vec<&serde_json::Map<String, serde_json::Value>> = frames_rw
+        .iter()
+        .filter_map(|f| match f {
+            TranscriptStreamFrame::Event(m) => Some(m),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        got_rw,
+        &rewind_line_events[1..],
+        "mid-rewind-line resume must emit exact remaining slim abandon updates"
+    );
+    assert!(
+        got_rw
+            .iter()
+            .all(|m| m["abandoned"] == true && m["op"] == "update"),
+        "remaining rewind events must be slim abandon updates: {got_rw:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2701,6 +2882,11 @@ fn local_splice_paused_client_after_tailer_end_does_not_busy_spin() {
                 on_exit: Some(Arc::new(move || {
                     let _ = tailer_exit_tx.try_send(());
                 })),
+                // Match `svc_rcvbuf` on the tailer's `svc_end` so macOS XNU
+                // (`unpst_sendspace = 8 KiB` default) lets the tailer flush the
+                // remaining ~25 KiB + `End` into the socketpair and close `svc_end`
+                // while `s2c` stays full behind the paused client.
+                svc_sndbuf: Some(128 * 1024),
                 ..Default::default()
             },
         ),
@@ -2990,6 +3176,7 @@ fn disconnect_cleanup_joins_tailer_and_frees_slot_local_and_remote() {
 
     let hub_resolver = Arc::new(
         BusServiceResolver::new("hub".into(), false, Arc::clone(&hub_svc))
+            .with_serve_remote_transcript(true)
             .with_bus(hub_conn.clone())
             .with_on_close_notify(Arc::new(move |why| {
                 let _ = close_tx.send(why.to_string());
@@ -3137,6 +3324,7 @@ fn unrelated_log_dir_writes_do_not_trigger_disk_cycles() {
 
     let cycles = Arc::new(AtomicUsize::new(0));
     let resolver = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc))
+        .with_serve_remote_transcript(true)
         .with_tailer_hooks(TailerTestHooks {
             disk_cycles: Some(Arc::clone(&cycles)),
             ..Default::default()
@@ -3244,7 +3432,8 @@ fn protocol_errors_unknown_fields_in_dont_follow_and_case_normalization() {
         "expected ELOOP watching symlink path, got: {watch_err:?}"
     );
 
-    let resolver = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc));
+    let resolver = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc))
+        .with_serve_remote_transcript(true);
 
     // L6: unknown JSON field in start frame rejected with `bad_request`.
     {
@@ -3328,8 +3517,9 @@ fn protocol_errors_unknown_fields_in_dont_follow_and_case_normalization() {
     })
     .unwrap();
     let conn = connect_local(bus_dir.path(), "hub").unwrap();
-    let bus_resolver =
-        BusServiceResolver::new("hub".into(), false, Arc::clone(&svc)).with_bus(conn.clone());
+    let bus_resolver = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc))
+        .with_serve_remote_transcript(true)
+        .with_bus(conn.clone());
 
     let res = bus_resolver
         .connect("leaf", "transcript/mixedcase")
@@ -3403,4 +3593,201 @@ fn protocol_errors_unknown_fields_in_dont_follow_and_case_normalization() {
     res.on_close.unwrap()("eof", Duration::from_millis(1));
     conn.close();
     d.shutdown();
+}
+
+// ---------------------------------------------------------------------------
+// 16. Missing parent directory watcher upgrade in Phase 1 and Phase 2 (no bus)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn missing_parent_dir_upgrades_watch_in_phase1_and_phase2() {
+    crate::require_termd!();
+    let _termd_guard = agent_termd::testing::setup();
+
+    // --- Part A: Phase 1 missing `list_dir` + 2-level nested missing transcript dir ---
+    // No bus attached (`bus: None`): ONLY OS filesystem watch upgrades can wake the tailer!
+    {
+        let dir = short_tempdir();
+        let (cfg, store, termd, svc) = make_svc(dir.path(), "hub");
+        create_live_agent(&store, &termd, "worker", "claude");
+        // Remove `log_dir` so `list_dir` does NOT exist yet when follow starts.
+        let log_dir = PathBuf::from(&cfg.log_dir);
+        fs::remove_dir_all(&log_dir).unwrap();
+        assert!(!log_dir.exists());
+
+        let (park_tx, park_rx) = mpsc::channel::<()>();
+        let resolver = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc))
+            .with_serve_remote_transcript(true)
+            .with_tailer_hooks(TailerTestHooks {
+                on_phase1_park: Some(Arc::new(move || {
+                    let _ = park_tx.send(());
+                })),
+                ..Default::default()
+            });
+
+        let res = resolver.connect("leaf", "transcript/worker").unwrap();
+        let mut s = res.stream;
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(&start_line_bytes(&TranscriptStreamStart::default()))
+            .unwrap();
+        let mut r = BufReader::new(s);
+
+        // 1. Tailer parks on `dir` waiting for `log_dir` to appear.
+        park_rx
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("Phase 1 never parked watching missing log_dir ancestor");
+
+        // 2. Create empty `log_dir` -> fallback watch MUST upgrade onto `log_dir`
+        //    and re-park waiting for `worker.transcripts`!
+        fs::create_dir(&log_dir).unwrap();
+        park_rx
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("Phase 1 did not upgrade watch when log_dir appeared");
+
+        // 3. Register a transcript path inside a 2-level NOT-YET-CREATED dir
+        //    `<tmp>/nested/sub/sess.jsonl` -> tailer wakes on `worker.transcripts`
+        //    and installs a fallback watch on `<tmp>` for `nested`.
+        let nested = dir.path().join("nested");
+        let sub = nested.join("sub");
+        let tx_path = sub.join("sess.jsonl");
+        register_transcript(&svc, "worker", "claude", &tx_path);
+        park_rx
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("Phase 1 did not switch watch to missing nested transcript dir");
+
+        // 4. Create `nested`, wait for upgrade onto `nested` watching `sub`;
+        //    then create `sub`, wait for upgrade onto `sub` watching `sess.jsonl`.
+        fs::create_dir(&nested).unwrap();
+        park_rx
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("Phase 1 did not upgrade watch from <tmp> to <tmp>/nested");
+        fs::create_dir(&sub).unwrap();
+        park_rx
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("Phase 1 did not upgrade watch from <tmp>/nested to <tmp>/nested/sub");
+
+        // 5. Finally create `sess.jsonl` with Line 1 -> stream immediately enters
+        //    Phase 2 and delivers opening `Session` + Line 1, then live Line 2!
+        append_lines(
+            &tx_path,
+            &[claude_user_line(
+                "u1",
+                "first after mkdir",
+                "2026-08-01T12:00:00Z",
+            )],
+        );
+        assert!(matches!(
+            read_frame(&mut r),
+            Some(TranscriptStreamFrame::Session(_))
+        ));
+        let ev1 = match read_frame(&mut r).expect("expected first event after dir creation") {
+            TranscriptStreamFrame::Event(m) => m,
+            other => panic!("expected first event, got {other:?}"),
+        };
+        assert_eq!(ev1["prompt"]["text"], "first after mkdir");
+
+        append_lines(
+            &tx_path,
+            &[claude_assistant_line(
+                "a1",
+                "u1",
+                "second live append",
+                "2026-08-01T12:00:01Z",
+            )],
+        );
+        loop {
+            match read_frame(&mut r).expect("stream ended before second append") {
+                TranscriptStreamFrame::Event(m) if m["kind"] == "say" => {
+                    assert_eq!(m["say"]["text"], "second live append");
+                    break;
+                }
+                TranscriptStreamFrame::Session(_) => continue,
+                other => panic!("unexpected frame waiting for second append: {other:?}"),
+            }
+        }
+
+        drop(r);
+        res.on_close.unwrap()("peer_closed", Duration::from_millis(1));
+    }
+
+    // --- Part B: Phase 2 missing `list_dir` upgrade (`_transcript` fallback, no bus) ---
+    {
+        let dir = short_tempdir();
+        let (cfg, store, termd, svc) = make_svc(dir.path(), "hub");
+        create_live_agent(&store, &termd, "worker2", "claude");
+        let log_dir = PathBuf::from(&cfg.log_dir);
+        fs::remove_dir_all(&log_dir).unwrap();
+        assert!(!log_dir.exists());
+
+        // Seed transcript via `_transcript` state key so Phase 2 starts while
+        // `log_dir` still does not exist!
+        let tx_a = dir.path().join("sess-a.jsonl");
+        append_lines(
+            &tx_a,
+            &[claude_user_line(
+                "u-a",
+                "phase2 initial",
+                "2026-08-01T12:00:00Z",
+            )],
+        );
+        set_state(
+            &store,
+            "worker2",
+            STATE_KEY_TRANSCRIPT,
+            &tx_a.to_string_lossy(),
+        );
+
+        let (rearm_tx, rearm_rx) = mpsc::channel::<()>();
+        let resolver = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc))
+            .with_serve_remote_transcript(true)
+            .with_tailer_hooks(TailerTestHooks {
+                on_rearm: Some(Arc::new(move || {
+                    let _ = rearm_tx.send(());
+                })),
+                ..Default::default()
+            });
+
+        let res = resolver.connect("leaf", "transcript/worker2").unwrap();
+        let mut s = res.stream;
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(&start_line_bytes(&TranscriptStreamStart::default()))
+            .unwrap();
+        let mut r = BufReader::new(s);
+        assert!(matches!(
+            read_frame(&mut r),
+            Some(TranscriptStreamFrame::Session(_))
+        ));
+        assert!(matches!(
+            read_frame(&mut r),
+            Some(TranscriptStreamFrame::Event(_))
+        ));
+
+        // 1. Create empty `log_dir` -> Phase 2's fallback watch on `dir` MUST
+        //    trigger a re-arm upgrading onto `log_dir`!
+        fs::create_dir(&log_dir).unwrap();
+        rearm_rx
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("Phase 2 did not re-arm/upgrade watch when log_dir appeared");
+
+        // 2. Now write `<log_dir>/worker2.transcripts` pointing to a new transcript
+        //    file -> upgraded `log_dir` watch wakes Phase 2 immediately and emits
+        //    `SessionChanged` (still with `bus: None`)!
+        let tx_b = dir.path().join("sess-b.jsonl");
+        append_lines(
+            &tx_b,
+            &[claude_user_line(
+                "u-b",
+                "switched session",
+                "2026-08-01T12:00:05Z",
+            )],
+        );
+        register_transcript(&svc, "worker2", "claude", &tx_b);
+
+        let rest = read_all_frames(&mut r);
+        res.on_close.unwrap()("eof", Duration::from_millis(1));
+        assert!(
+            matches!(rest.last(), Some(TranscriptStreamFrame::SessionChanged(_))),
+            "upgraded Phase 2 list_dir watch must emit SessionChanged on new transcript: {rest:?}"
+        );
+    }
 }

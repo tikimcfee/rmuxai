@@ -17,9 +17,7 @@
 //! Zero poll intervals, zero timers, zero `thread::sleep`.
 
 use std::collections::VecDeque;
-#[cfg(not(target_os = "linux"))]
-use std::ffi::OsStr;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
@@ -73,6 +71,47 @@ pub(crate) struct TailerTestHooks {
     pub(crate) disk_cycles: Option<Arc<std::sync::atomic::AtomicUsize>>,
     /// Fired after `run_transcript_tailer` drops `svc_end` and exits.
     pub(crate) on_exit: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Fired right before Phase 1 enters `poll(2)` (after installing/upgrading
+    /// `pending_watcher` and re-checking disk).
+    pub(crate) on_phase1_park: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Fired right after Phase 2 successfully re-arms `watcher` (e.g., when a
+    /// fallback grandparent watch upgrades to the newly created `list_dir`).
+    pub(crate) on_rearm: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Optional `SO_SNDBUF` override on the tailer's `svc_end` socket.
+    pub(crate) svc_sndbuf: Option<libc::c_int>,
+}
+
+/// Minimum socketpair buffer size (`64 KiB`) for `svc_end -> bus_end` so macOS
+/// (whose XNU `AF_UNIX` `SOCK_STREAM` default `sendspace`/`recvspace` is 8 KiB)
+/// matches `splice_local_stream`'s `BUF_CAP` and does not stall short final
+/// bursts in `drain_and_close`.
+const MIN_TAIL_SOCK_BUF: libc::c_int = 64 * 1024;
+
+fn raise_unix_sock_buf(fd: RawFd, opt: libc::c_int, min_bytes: libc::c_int) {
+    let mut cur: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: valid owned socket fd and c_int output buffer.
+    let ok = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            opt,
+            (&raw mut cur).cast(),
+            &raw mut len,
+        ) == 0
+    };
+    if !ok || cur < min_bytes {
+        // SAFETY: valid owned socket fd and c_int buffer size option.
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                opt,
+                (&raw const min_bytes).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
 }
 
 /// Maximum byte length of the 1-line JSON `TranscriptStreamStart` frame.
@@ -162,6 +201,21 @@ pub(crate) fn open_transcript_stream_with_line_cap(
             StreamErrorCode::Refused,
             format!("configuring transcript stream socket: {}", errno_text(&e)),
         ));
+    }
+    raise_unix_sock_buf(svc_end.as_raw_fd(), libc::SO_SNDBUF, MIN_TAIL_SOCK_BUF);
+    raise_unix_sock_buf(bus_end.as_raw_fd(), libc::SO_RCVBUF, MIN_TAIL_SOCK_BUF);
+    #[cfg(test)]
+    if let Some(sz) = hooks.svc_sndbuf {
+        // SAFETY: valid owned UnixStream fd and c_int SO_SNDBUF size.
+        unsafe {
+            libc::setsockopt(
+                svc_end.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&raw const sz).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
     }
     let (stop_rd, stop_wr) = nonblocking_pipe().map_err(|e| {
         StreamDialError::new(
@@ -407,6 +461,43 @@ fn send_watcher_error_and_close(
 // OS filesystem watcher (shared Linux inotify / macOS kqueue, zero timers)
 // ---------------------------------------------------------------------------
 
+/// Walks up from `dir` to the deepest existing directory, returning
+/// `(existing_dir, filter_name, fallback_child)`:
+/// - If `dir.is_dir()` is true: `(dir, target_name, None)`.
+/// - Otherwise: walks up until an existing ancestor is found and returns
+///   `(ancestor, Some(missing_child_name), Some(missing_child_path))`.
+///   Watching `ancestor` for `missing_child_name` sets `watch_dead` as soon as
+///   `missing_child_path` appears (and `needs_upgrade()` catches creation that
+///   raced ahead of watch installation) so the caller upgrades to the real dir.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn resolve_watch_dir<'a>(
+    dir: &'a Path,
+    target_name: Option<&'a OsStr>,
+) -> (&'a Path, Option<OsString>, Option<std::path::PathBuf>) {
+    if dir.is_dir() {
+        return (dir, target_name.map(OsStr::to_os_string), None);
+    }
+    let mut cur = dir;
+    while let Some(parent) = cur.parent() {
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if parent.is_dir() {
+            return (
+                parent,
+                cur.file_name().map(OsStr::to_os_string),
+                Some(cur.to_path_buf()),
+            );
+        }
+        cur = parent;
+    }
+    (
+        Path::new("/"),
+        cur.file_name().map(OsStr::to_os_string),
+        Some(cur.to_path_buf()),
+    )
+}
+
 /// Process-wide shared Linux `inotify` demultiplexer:
 /// - Uses ONE `inotify` instance across all active transcript tailers so up to
 ///   128+ concurrent tailers never exhaust `fs.inotify.max_user_instances`
@@ -414,8 +505,13 @@ fn send_watcher_error_and_close(
 /// - Filters directory events by target filename BEFORE waking any tailer pipe,
 ///   so unrelated writes in `<log_dir>` (~765 entries on a busy hub) never wake
 ///   parked tailers at all.
-/// - Watches transcript file paths with `IN_DONT_FOLLOW` so symlink swaps fail
-///   with `ELOOP` (`refused`).
+/// - Watches transcript file paths with `IN_DONT_FOLLOW` so symlink swaps never
+///   dereference a symlink target (and `lstat` rejects non-regular files with
+///   `ELOOP` / `refused`).
+/// - Serializes `inotify_add_watch` / `inotify_rm_watch` via `op_lock` outside
+///   `table`, keeping `demux_loop` completely unblocked during path lookups, and
+///   tracks pending `inotify_rm_watch` `IN_IGNORED` drains so a stale `IN_IGNORED`
+///   cannot remove a newly re-added watch on `wd` reuse.
 #[cfg(target_os = "linux")]
 mod linux_inotify {
     use std::collections::HashMap;
@@ -423,12 +519,13 @@ mod linux_inotify {
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
     use super::super::bus_sock::{drain_fd, wake_fd};
     use super::super::watch::nonblocking_pipe;
+    use super::resolve_watch_dir;
 
     const FLAG_RELEVANT: u8 = 1;
     const FLAG_DEAD: u8 = 2;
@@ -436,6 +533,9 @@ mod linux_inotify {
     struct WatchSub {
         id: u64,
         filter_name: Option<OsString>,
+        /// When true (fallback watch on an ancestor of a not-yet-created dir),
+        /// any match sets `FLAG_DEAD` so the tailer upgrades onto the real dir.
+        upgrade_on_match: bool,
         wake_wr: Arc<OwnedFd>,
         flags: Arc<AtomicU8>,
     }
@@ -444,11 +544,23 @@ mod linux_inotify {
         subs: Vec<WatchSub>,
     }
 
+    #[derive(Default)]
+    struct TableState {
+        slots: HashMap<libc::c_int, WatchSlot>,
+        /// Count of in-flight `inotify_rm_watch` removals per `wd` whose kernel
+        /// `IN_IGNORED` event has not yet been drained by `demux_loop`.
+        pending_rm_ignored: HashMap<libc::c_int, u32>,
+    }
+
     struct SharedInotify {
         fd: OwnedFd,
         next_id: AtomicU64,
         dead: AtomicBool,
-        table: Mutex<HashMap<libc::c_int, WatchSlot>>,
+        /// Serializes `inotify_add_watch` and `inotify_rm_watch` without
+        /// blocking `demux_loop` (which only acquires `table`). Lock order is
+        /// always `op_lock` -> `table`.
+        op_lock: Mutex<()>,
+        table: Mutex<TableState>,
     }
 
     static SHARED: Mutex<Option<Arc<SharedInotify>>> = Mutex::new(None);
@@ -474,7 +586,8 @@ mod linux_inotify {
                 fd,
                 next_id: AtomicU64::new(1),
                 dead: AtomicBool::new(false),
-                table: Mutex::new(HashMap::new()),
+                op_lock: Mutex::new(()),
+                table: Mutex::new(TableState::default()),
             });
             let bg = Arc::clone(&shared);
             std::thread::Builder::new()
@@ -489,20 +602,22 @@ mod linux_inotify {
             path: &Path,
             mask: u32,
             filter_name: Option<OsString>,
+            upgrade_on_match: bool,
             wake_wr: Arc<OwnedFd>,
             flags: Arc<AtomicU8>,
         ) -> io::Result<(libc::c_int, u64)> {
             let cpath = CString::new(path.as_os_str().as_bytes())
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
-            let mut table = self
-                .table
+            let _op = self
+                .op_lock
                 .lock()
-                .map_err(|_| io::Error::other("inotify table lock poisoned"))?;
+                .map_err(|_| io::Error::other("inotify op lock poisoned"))?;
             if self.dead.load(Ordering::Acquire) {
                 return Err(io::Error::other("shared inotify watcher stopped"));
             }
             // SAFETY: valid open inotify fd and NUL-terminated path; IN_MASK_ADD
             // preserves existing subscribers' bits when two watchers share a wd.
+            // Runs outside `table.lock()` so VFS path lookup never stalls `demux_loop`.
             let wd = unsafe {
                 libc::inotify_add_watch(
                     self.fd.as_raw_fd(),
@@ -514,12 +629,18 @@ mod linux_inotify {
                 return Err(io::Error::last_os_error());
             }
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let mut table = self
+                .table
+                .lock()
+                .map_err(|_| io::Error::other("inotify table lock poisoned"))?;
             let slot = table
+                .slots
                 .entry(wd)
                 .or_insert_with(|| WatchSlot { subs: Vec::new() });
             slot.subs.push(WatchSub {
                 id,
                 filter_name,
+                upgrade_on_match,
                 wake_wr,
                 flags,
             });
@@ -527,20 +648,36 @@ mod linux_inotify {
         }
 
         fn remove_watch(&self, wd: libc::c_int, id: u64) {
-            let Ok(mut table) = self.table.lock() else {
+            let Ok(_op) = self.op_lock.lock() else {
                 return;
             };
-            let remove_wd = if let Some(slot) = table.get_mut(&wd) {
-                slot.subs.retain(|s| s.id != id);
-                slot.subs.is_empty()
-            } else {
-                false
+            let remove_wd = {
+                let Ok(mut table) = self.table.lock() else {
+                    return;
+                };
+                let empty = if let Some(slot) = table.slots.get_mut(&wd) {
+                    slot.subs.retain(|s| s.id != id);
+                    slot.subs.is_empty()
+                } else {
+                    false
+                };
+                if empty {
+                    table.slots.remove(&wd);
+                    *table.pending_rm_ignored.entry(wd).or_insert(0) += 1;
+                }
+                empty
             };
             if remove_wd {
-                table.remove(&wd);
                 // SAFETY: valid open inotify fd and watch descriptor.
-                unsafe {
-                    libc::inotify_rm_watch(self.fd.as_raw_fd(), wd);
+                let rc = unsafe { libc::inotify_rm_watch(self.fd.as_raw_fd(), wd) };
+                if rc < 0
+                    && let Ok(mut table) = self.table.lock()
+                    && let Some(cnt) = table.pending_rm_ignored.get_mut(&wd)
+                {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        table.pending_rm_ignored.remove(&wd);
+                    }
                 }
             }
         }
@@ -550,7 +687,7 @@ mod linux_inotify {
             let Ok(mut table) = self.table.lock() else {
                 return;
             };
-            for slot in table.values() {
+            for slot in table.slots.values() {
                 for sub in &slot.subs {
                     let prev = sub
                         .flags
@@ -560,7 +697,8 @@ mod linux_inotify {
                     }
                 }
             }
-            table.clear();
+            table.slots.clear();
+            table.pending_rm_ignored.clear();
         }
 
         fn dispatch_chunk(&self, buf: &[u8], hdr_size: usize) {
@@ -582,7 +720,7 @@ mod linux_inotify {
                     break;
                 }
                 if (ev.mask & libc::IN_Q_OVERFLOW) != 0 {
-                    for slot in table.values() {
+                    for slot in table.slots.values() {
                         for sub in &slot.subs {
                             let prev = sub
                                 .flags
@@ -595,6 +733,21 @@ mod linux_inotify {
                     off += step;
                     continue;
                 }
+                if (ev.mask & libc::IN_IGNORED) != 0 {
+                    // Consume any `IN_IGNORED` generated by our own prior
+                    // `inotify_rm_watch` without disturbing a newly re-added
+                    // watch if the kernel reused `ev.wd`.
+                    if let Some(cnt) = table.pending_rm_ignored.get_mut(&ev.wd)
+                        && *cnt > 0
+                    {
+                        *cnt -= 1;
+                        if *cnt == 0 {
+                            table.pending_rm_ignored.remove(&ev.wd);
+                        }
+                        off += step;
+                        continue;
+                    }
+                }
                 let name_slice = &buf[off + hdr_size..off + step];
                 let end = name_slice
                     .iter()
@@ -603,7 +756,7 @@ mod linux_inotify {
                 let ev_name = &name_slice[..end];
 
                 let is_dead = (ev.mask & WATCH_DEAD_MASK) != 0;
-                if let Some(slot) = table.get(&ev.wd) {
+                if let Some(slot) = table.slots.get(&ev.wd) {
                     for sub in &slot.subs {
                         let matched = is_dead
                             || sub
@@ -611,7 +764,7 @@ mod linux_inotify {
                                 .as_ref()
                                 .is_none_or(|want| ev_name == want.as_bytes());
                         if matched {
-                            let bits = if is_dead {
+                            let bits = if is_dead || sub.upgrade_on_match {
                                 FLAG_RELEVANT | FLAG_DEAD
                             } else {
                                 FLAG_RELEVANT
@@ -624,7 +777,7 @@ mod linux_inotify {
                     }
                 }
                 if (ev.mask & libc::IN_IGNORED) != 0 {
-                    table.remove(&ev.wd);
+                    table.slots.remove(&ev.wd);
                 }
                 off += step;
             }
@@ -682,6 +835,10 @@ mod linux_inotify {
         wake_wr: Arc<OwnedFd>,
         flags: Arc<AtomicU8>,
         handles: Vec<(libc::c_int, u64)>,
+        /// When watching an ancestor of a missing directory, holds the missing
+        /// child path so `needs_upgrade()` catches creation that raced ahead of
+        /// `inotify_add_watch`.
+        fallback_child: Option<PathBuf>,
         watch_dead: bool,
     }
 
@@ -695,15 +852,23 @@ mod linux_inotify {
                 wake_wr: Arc::new(wake_wr),
                 flags: Arc::new(AtomicU8::new(0)),
                 handles: Vec::new(),
+                fallback_child: None,
                 watch_dead: false,
             })
         }
 
-        fn add(&mut self, path: &Path, mask: u32, filter_name: Option<OsString>) -> io::Result<()> {
+        fn add(
+            &mut self,
+            path: &Path,
+            mask: u32,
+            filter_name: Option<OsString>,
+            upgrade_on_match: bool,
+        ) -> io::Result<()> {
             let h = self.shared.add_watch(
                 path,
                 mask,
                 filter_name,
+                upgrade_on_match,
                 Arc::clone(&self.wake_wr),
                 Arc::clone(&self.flags),
             )?;
@@ -712,13 +877,10 @@ mod linux_inotify {
         }
 
         pub(super) fn watch_dir(dir: &Path, target_name: Option<&OsStr>) -> io::Result<Self> {
-            let (watch_dir, filter_name) = if dir.is_dir() {
-                (dir, target_name.map(OsStr::to_os_string))
-            } else {
-                let parent = dir.parent().unwrap_or_else(|| Path::new("/"));
-                (parent, dir.file_name().map(OsStr::to_os_string))
-            };
+            let (watch_dir, filter_name, fallback_child) = resolve_watch_dir(dir, target_name);
+            let is_fallback = fallback_child.is_some();
             let mut w = Self::new_empty()?;
+            w.fallback_child = fallback_child;
             w.add(
                 watch_dir,
                 libc::IN_CREATE
@@ -728,6 +890,7 @@ mod linux_inotify {
                     | libc::IN_DELETE_SELF
                     | libc::IN_MOVE_SELF,
                 filter_name,
+                is_fallback,
             )?;
             Ok(w)
         }
@@ -751,6 +914,7 @@ mod linux_inotify {
                     | libc::IN_MOVE_SELF
                     | libc::IN_DONT_FOLLOW,
                 None,
+                false,
             )?;
             let md = std::fs::symlink_metadata(path)?;
             if !md.file_type().is_file() {
@@ -761,33 +925,31 @@ mod linux_inotify {
                     parent,
                     libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF,
                     path.file_name().map(OsStr::to_os_string),
+                    false,
                 )?;
             }
             // Also watch `<log_dir>/<agent>.transcripts` (filtered to this
             // agent's exact filename) so mid-stream `/clear` or respawn
             // switches wake immediately without waking on unrelated log writes.
+            // If `<log_dir>` does not exist yet, watch its nearest existing
+            // ancestor with `upgrade_on_match = true` so the watcher upgrades
+            // onto `<log_dir>` as soon as it is created.
             if let Some(list_dir) = list_path.parent() {
-                if list_dir.is_dir() {
-                    w.add(
-                        list_dir,
-                        libc::IN_CREATE
-                            | libc::IN_MOVED_TO
-                            | libc::IN_MODIFY
-                            | libc::IN_CLOSE_WRITE
-                            | libc::IN_DELETE_SELF
-                            | libc::IN_MOVE_SELF,
-                        list_path.file_name().map(OsStr::to_os_string),
-                    )?;
-                } else if let Some(gp) = list_dir.parent().filter(|p| p.is_dir()) {
-                    w.add(
-                        gp,
-                        libc::IN_CREATE
-                            | libc::IN_MOVED_TO
-                            | libc::IN_DELETE_SELF
-                            | libc::IN_MOVE_SELF,
-                        list_dir.file_name().map(OsStr::to_os_string),
-                    )?;
-                }
+                let (watch_dir, filter_name, fallback_child) =
+                    resolve_watch_dir(list_dir, list_path.file_name());
+                let is_fallback = fallback_child.is_some();
+                w.fallback_child = fallback_child;
+                w.add(
+                    watch_dir,
+                    libc::IN_CREATE
+                        | libc::IN_MOVED_TO
+                        | libc::IN_MODIFY
+                        | libc::IN_CLOSE_WRITE
+                        | libc::IN_DELETE_SELF
+                        | libc::IN_MOVE_SELF,
+                    filter_name,
+                    is_fallback,
+                )?;
             }
             Ok(w)
         }
@@ -796,13 +958,23 @@ mod linux_inotify {
             self.wake_rd.as_raw_fd()
         }
 
+        /// True when a fallback ancestor watch's target directory now exists
+        /// on disk (e.g., created concurrently with watch installation) and the
+        /// watcher must be upgraded onto the real directory.
+        pub(super) fn needs_upgrade(&self) -> bool {
+            self.fallback_child.as_deref().is_some_and(Path::is_dir)
+        }
+
         /// Drains pending wake notifications. Returns `(relevant, watch_dead)`.
         /// Drains the wake pipe BEFORE swapping `flags` to 0 so concurrent
         /// demux wakes can never be lost.
         pub(super) fn drain(&mut self) -> (bool, bool) {
             drain_fd(self.wake_rd.as_raw_fd());
             let bits = self.flags.swap(0, Ordering::SeqCst);
-            if (bits & FLAG_DEAD) != 0 || self.shared.dead.load(Ordering::Acquire) {
+            if (bits & FLAG_DEAD) != 0
+                || self.shared.dead.load(Ordering::Acquire)
+                || self.needs_upgrade()
+            {
                 self.watch_dead = true;
             }
             let relevant = (bits & FLAG_RELEVANT) != 0 || self.watch_dead;
@@ -832,11 +1004,15 @@ struct TranscriptFileWatcher {
     /// Watched transcript path + `(dev, ino)` to ignore unrelated sibling
     /// writes on `dir_fd`.
     file_identity: Option<(std::path::PathBuf, u64, u64)>,
-    /// Target path watched via directory `watch_dir` (or missing `list_path`
-    /// watched via `list_dir_fd`) so unrelated writes in `<log_dir>` do not
-    /// trigger a full cycle.
+    /// Target path watched via directory `watch_dir` (or missing `list_path` /
+    /// missing `list_dir` ancestor watched via `list_dir_fd`) so unrelated
+    /// writes in `<log_dir>` do not trigger a full cycle.
     pending_target: Option<std::path::PathBuf>,
-    upgrade_list_on_appear: bool,
+    /// When true, `pending_target` appearing sets `watch_dead = true` so the
+    /// tailer upgrades onto the newly created directory or `<agent>.transcripts`.
+    upgrade_on_appear: bool,
+    /// Missing directory child being waited on via an ancestor fallback watch.
+    fallback_child: Option<std::path::PathBuf>,
     watch_dead: bool,
 }
 
@@ -903,14 +1079,9 @@ impl TranscriptFileWatcher {
     }
 
     fn watch_dir(dir: &Path, target_name: Option<&OsStr>) -> io::Result<Self> {
-        let (watch_dir, pending_target) = if dir.is_dir() {
-            (dir, target_name.map(|n| dir.join(n)))
-        } else {
-            (
-                dir.parent().unwrap_or_else(|| Path::new("/")),
-                Some(dir.to_path_buf()),
-            )
-        };
+        let (watch_dir, filter_name, fallback_child) = resolve_watch_dir(dir, target_name);
+        let upgrade_on_appear = fallback_child.is_some();
+        let pending_target = filter_name.map(|n| watch_dir.join(n));
         let dir_fd = Self::open_evtonly(watch_dir, false)?;
         let kq_fd = Self::make_kqueue()?;
         Self::register_vnode(kq_fd.as_raw_fd(), dir_fd.as_raw_fd())?;
@@ -922,7 +1093,8 @@ impl TranscriptFileWatcher {
             kq_fd,
             file_identity: None,
             pending_target,
-            upgrade_list_on_appear: false,
+            upgrade_on_appear,
+            fallback_child,
             watch_dead: false,
         })
     }
@@ -943,26 +1115,22 @@ impl TranscriptFileWatcher {
         };
         // When `<agent>.transcripts` already exists, watch only its own vnode
         // so unrelated writes in `<log_dir>` do not fire `list_dir_fd` wakes.
-        let (list_fd, list_dir_fd, pending_target, upgrade_list_on_appear) =
+        let (list_fd, list_dir_fd, pending_target, upgrade_on_appear, fallback_child) =
             match Self::open_evtonly(list_path, false) {
                 Ok(lfd) => {
                     Self::register_vnode(kq_fd.as_raw_fd(), lfd.as_raw_fd())?;
-                    (Some(lfd), None, None, false)
+                    (Some(lfd), None, None, false, None)
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    let watch_parent = list_path.parent().and_then(|p| {
-                        if p.is_dir() {
-                            Some(p)
-                        } else {
-                            p.parent().filter(|gp| gp.is_dir())
-                        }
-                    });
-                    if let Some(p) = watch_parent {
-                        let ldfd = Self::open_evtonly(p, false)?;
+                    if let Some(list_dir) = list_path.parent() {
+                        let (watch_dir, filter_name, fb) =
+                            resolve_watch_dir(list_dir, list_path.file_name());
+                        let ldfd = Self::open_evtonly(watch_dir, false)?;
                         Self::register_vnode(kq_fd.as_raw_fd(), ldfd.as_raw_fd())?;
-                        (None, Some(ldfd), Some(list_path.to_path_buf()), true)
+                        let target = filter_name.map(|n| watch_dir.join(n));
+                        (None, Some(ldfd), target, true, fb)
                     } else {
-                        (None, None, None, false)
+                        (None, None, None, false, None)
                     }
                 }
                 Err(e) => return Err(e),
@@ -979,13 +1147,24 @@ impl TranscriptFileWatcher {
             kq_fd,
             file_identity,
             pending_target,
-            upgrade_list_on_appear,
+            upgrade_on_appear,
+            fallback_child,
             watch_dead: false,
         })
     }
 
     fn raw_fd(&self) -> RawFd {
         self.kq_fd.as_raw_fd()
+    }
+
+    fn needs_upgrade(&self) -> bool {
+        self.fallback_child.as_deref().is_some_and(Path::is_dir)
+            || (self.list_dir_fd.is_some()
+                && self.fallback_child.is_none()
+                && self
+                    .pending_target
+                    .as_deref()
+                    .is_some_and(|p| std::fs::symlink_metadata(p).is_ok()))
     }
 
     fn drain(&mut self) -> (bool, bool) {
@@ -1057,6 +1236,9 @@ impl TranscriptFileWatcher {
                             Some(target) => {
                                 if std::fs::symlink_metadata(target).is_ok() {
                                     relevant = true;
+                                    if self.upgrade_on_appear {
+                                        self.watch_dead = true;
+                                    }
                                 }
                             }
                             None => relevant = true,
@@ -1067,7 +1249,7 @@ impl TranscriptFileWatcher {
                         Some(target) => {
                             if std::fs::symlink_metadata(target).is_ok() {
                                 relevant = true;
-                                if self.upgrade_list_on_appear {
+                                if self.upgrade_on_appear {
                                     self.watch_dead = true;
                                 }
                             }
@@ -1081,6 +1263,10 @@ impl TranscriptFileWatcher {
             if (rc as usize) < evs.len() {
                 break;
             }
+        }
+        if self.needs_upgrade() {
+            self.watch_dead = true;
+            relevant = true;
         }
         (relevant, self.watch_dead)
     }
@@ -1105,6 +1291,9 @@ impl TranscriptFileWatcher {
     }
     fn raw_fd(&self) -> RawFd {
         -1
+    }
+    fn needs_upgrade(&self) -> bool {
+        false
     }
     fn drain(&mut self) -> (bool, bool) {
         (false, false)
@@ -1645,7 +1834,7 @@ fn run_transcript_tailer(
                         let watch_key = tpath.as_os_str().to_os_string();
                         if pending_watcher
                             .as_ref()
-                            .is_none_or(|(k, _)| *k != watch_key)
+                            .is_none_or(|(k, w)| *k != watch_key || w.needs_upgrade())
                         {
                             match TranscriptFileWatcher::watch_dir(pdir, tpath.file_name()) {
                                 Ok(w) => {
@@ -1726,7 +1915,7 @@ fn run_transcript_tailer(
                 let watch_key = OsString::from(&transcripts_list_path);
                 if pending_watcher
                     .as_ref()
-                    .is_none_or(|(k, _)| *k != watch_key)
+                    .is_none_or(|(k, w)| *k != watch_key || w.needs_upgrade())
                 {
                     match TranscriptFileWatcher::watch_dir(list_dir, list_name) {
                         Ok(w) => {
@@ -1750,6 +1939,10 @@ fn run_transcript_tailer(
                 }
             }
 
+            #[cfg(test)]
+            if let Some(ref cb) = hooks.on_phase1_park {
+                cb();
+            }
             loop {
                 let fs_fd = pending_watcher.as_ref().map_or(-1, |(_, w)| w.raw_fd());
                 match poll_peer_or_wake(
@@ -2047,7 +2240,7 @@ fn run_transcript_tailer(
     let mut read_buf = vec![0u8; 64 << 10];
     let mut scanner = BoundedLineScanner::new(max_line_bytes);
     let mut need_disk_check = true;
-    let mut need_rearm_watch = false;
+    let mut need_rearm_watch = watcher.needs_upgrade();
     #[cfg(test)]
     let mut backpressured_reported = false;
 
@@ -2139,8 +2332,12 @@ fn run_transcript_tailer(
             if need_rearm_watch {
                 match TranscriptFileWatcher::watch_file(Path::new(&tref.path), &f, &list_path_buf) {
                     Ok(w) => {
+                        let still_needs_upgrade = w.needs_upgrade();
                         watcher = w;
-                        need_rearm_watch = false;
+                        need_rearm_watch = still_needs_upgrade;
+                        if still_needs_upgrade {
+                            need_disk_check = true;
+                        }
                     }
                     Err(e) => {
                         send_watcher_error_and_close(
@@ -2154,11 +2351,29 @@ fn run_transcript_tailer(
                         return;
                     }
                 }
-                // Refresh size/mtime after arming the replacement watch so no
-                // write between `symlink_metadata` and re-arm can slip past.
+                // Re-check store transcript list and file size after arming the
+                // replacement watch so no switch or write between `5a`/`5b` and
+                // re-arm can slip past.
+                if let Some(latest_ref) = svc.transcripts(&agent).last()
+                    && latest_ref.path != tref.path
+                {
+                    let frame = quick_switch_frame(
+                        &svc,
+                        &agent,
+                        &latest_ref.path,
+                        &latest_ref.backend,
+                        None,
+                    );
+                    send_terminal_and_close(&svc_end, &mut out, frame, stop_rd.as_raw_fd(), &stop);
+                    return;
+                }
                 if let Ok(md2) = f.metadata() {
                     cur_len = md2.len() as i64;
                     mtime = file_mtime(&md2);
+                }
+                #[cfg(test)]
+                if let Some(ref cb) = hooks.on_rearm {
+                    cb();
                 }
             }
             let read_to = p.pos().at + scanner.buffered_bytes() as i64;
