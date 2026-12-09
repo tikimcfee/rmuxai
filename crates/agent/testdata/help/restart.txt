@@ -8,11 +8,12 @@ For each target agent, the target host's bus controller (`RestartController`):
      stopping the agent so an apply failure never strands a running agent.
   2. Subscribes to the agent's status, lifecycle, and host changed events
      (`CHANGED_JOBS`) before inspecting status.
-  3. If the agent is mid-turn (processing) or has running background jobs or
-     subagents (`agent run` jobs, Claude `background_tasks`, agy background
-     tasks), waits event-driven for them to finish, continuing through
-     mid-turn permission prompts, unless --now is passed. Already-ended agents
-     revive directly.
+  3. If the agent is mid-turn (processing, including background subagent turns)
+     or has running `agent run` jobs, waits event-driven for them to finish
+     (continuing through mid-turn permission prompts, and holding OS `ExitWatch`
+     descriptors on blocking job processes so a killed runner wakes and settles
+     immediately), unless --now is passed. Already-ended agents revive directly.
+     Visible agy footer task counts are shown as an informational note only.
   4. With --with-handoff, asks the agent to update its handoff doc and waits
      for that turn to finish.
   5. Re-verifies idle and zero running jobs, sends `/exit`, waits event-driven
@@ -20,19 +21,22 @@ For each target agent, the target host's bus controller (`RestartController`):
      unconditionally on its own conversation with its persisted `_launch_spec`,
      fresh rules/CLI, and re-brief from its handoff doc.
 
-Self-restart (`--self`) & bulk scheduling:
+Self-restart (`--self`), bulk scheduling, and cancellation:
   An agent (including a lead) can restart itself cleanly with `agent restart
   --self`. The bus controller arms its turn-end watch BEFORE returning so the
   caller finishes its turn, triggers `Stop -> idle`, and is restarted and
   re-briefed automatically.
   In bulk mode (`--stale-practice`, `--stale-cli`, `--stale`, or `--all`),
-  idle/ended targets with no running jobs restart synchronously while busy
-  targets (or agents with running background jobs/subagents) are scheduled
-  detached immediately with no short turn-wait deadline (pass --timeout to cap
-  the wait; /exit, handoff, PID reap and relaunch stay bounded). The output
-  names what each waiting agent is waiting on, plus any failed or interrupted
-  restarts recorded on the scoped hosts, and the calling agent is ALWAYS
-  scheduled last with `--detach`.
+  the host controller restarts idle/ended targets with no running jobs
+  synchronously and detaches busy targets (or agents with running `agent run`
+  jobs) with no short turn-wait deadline (pass --timeout to cap the wait;
+  /exit, handoff, PID reap and relaunch stay bounded). The output names what
+  each waiting agent is waiting on, plus any failed or interrupted restarts
+  recorded on the scoped hosts, and the calling agent is ALWAYS scheduled last
+  with `--detach`.
+  An in-flight pre-exit wait can be aborted with `agent restart --cancel
+  <name[@host]>` or superseded immediately with `agent restart --now
+  <name[@host]>`. Once `/exit` or relaunch has begun, cancellation is refused.
   Targeting `--host <H>` or `--fleet` requires a filter (`--stale*` or `--all`)
   so fresh agents are never restarted accidentally.
 
@@ -40,12 +44,14 @@ Use `--dry-run` to preview targets, staleness, and planned actions without
 changing anything.
 
 Usage:
-  agent restart <name[@host]> | --self | --stale-practice | --stale-cli | --stale | --all [--host <H> | --fleet] [flags]
+  agent restart <name[@host]> | --self | --cancel <name[@host]> | --stale-practice | --stale-cli | --stale | --all [--host <H> | --fleet] [flags]
 
 Examples:
   agent restart helper
   agent restart helper@hub --with-handoff
   agent restart --self --handoff docs/lanes/lead.md
+  agent restart --cancel helper
+  agent restart --now helper
   agent restart --stale-practice --dry-run
   agent restart --stale-practice
   agent restart --stale --fleet --dry-run
@@ -55,6 +61,7 @@ Examples:
 Flags:
       --all                Select every resumable agent in scope (this host, --host <H>, or --fleet), even if not stale
       --apply-practice     Run non-destructive practice apply on the target host before stopping/relaunching
+      --cancel             Cancel an in-flight pre-exit restart for an agent without starting a new one
       --detach             Return as soon as the host controller has armed its turn-end watch
       --dry-run            Preview which agents would be restarted or skipped without changing anything
       --fleet              Scope bulk restart (--stale* or --all) across all live linked hosts
@@ -63,7 +70,7 @@ Flags:
       --host string        Scope bulk restart (--stale* or --all) to a specific host
       --json               Print the restart plan or results as JSON
       --no-brief           Revive restarted agents without sending a re-brief
-      --now                Skip waiting for a busy turn to finish (and force-stop if /exit times out)
+      --now                Skip waiting for a busy turn to finish (supersedes a waiting restart and force-stops if /exit times out)
       --self               Restart the calling agent itself at the end of its current turn (always detached)
       --stale              Select agents stale on either practice_ver or harness CLI version
       --stale-cli          Select agents whose harness CLI version differs from the installed CLI

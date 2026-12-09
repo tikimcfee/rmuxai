@@ -17,7 +17,7 @@ use crate::sessions::{Session, list, sort_sessions, stub_at};
 pub struct Index {
     pub(crate) j: Joined,
     by_key: HashMap<String, usize>,
-    by_id: HashMap<String, usize>,
+    by_id: HashMap<String, Vec<usize>>,
 }
 
 /// Lists the sessions in `dirs` and joins them to `agents`, as
@@ -48,7 +48,8 @@ impl Index {
             self.by_key.insert(path_key(s), i);
             self.by_id
                 .entry(id_key(&s.harness, &s.session_id))
-                .or_insert(i);
+                .or_default()
+                .push(i);
         }
     }
 
@@ -63,11 +64,21 @@ impl Index {
         self.by_key.get(canon_key).map(|&i| &self.j.sessions[i])
     }
 
-    /// Returns the indexed stub matching `(harness, session_id)`, if any, in O(1).
+    /// Returns the first indexed stub matching `(harness, session_id)`, if any, in O(1).
     pub fn get_by_id(&self, harness: &str, session_id: &str) -> Option<&Session> {
         self.by_id
             .get(&id_key(harness, session_id))
+            .and_then(|v| v.first())
             .map(|&i| &self.j.sessions[i])
+    }
+
+    /// Returns every indexed stub matching `(harness, session_id)` without
+    /// scanning or cloning unrelated sessions.
+    pub fn get_all_by_id(&self, harness: &str, session_id: &str) -> Vec<&Session> {
+        self.by_id
+            .get(&id_key(harness, session_id))
+            .map(|v| v.iter().map(|&i| &self.j.sessions[i]).collect())
+            .unwrap_or_default()
     }
 
     /// Names every harness a session has: [`HARNESSES`], and the backend of a
@@ -120,7 +131,7 @@ impl Index {
                 cur = self
                     .by_id
                     .get(&id_key(&self.j.sessions[i].harness, &parent.session_id))
-                    .copied();
+                    .and_then(|v| v.first().copied());
             }
         }
         idx.sort_unstable();
@@ -183,7 +194,11 @@ impl Index {
             let Some(ref parent) = s.parent_session else {
                 return i;
             };
-            let Some(&p) = self.by_id.get(&id_key(&s.harness, &parent.session_id)) else {
+            let Some(p) = self
+                .by_id
+                .get(&id_key(&s.harness, &parent.session_id))
+                .and_then(|v| v.first().copied())
+            else {
                 return i;
             };
             if !seen.insert(p) {

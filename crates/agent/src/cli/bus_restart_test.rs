@@ -68,6 +68,7 @@ const FAKE_AGY_IDLE_SCREEN: &str = "\
 /// whenever a line (such as `/exit`, `/compact`, or a handoff prompt) is typed.
 struct EventOps {
     sessions: Mutex<HashMap<String, bool>>,
+    screens: Mutex<HashMap<String, String>>,
     typed_tx: Mutex<mpsc::Sender<(String, String)>>,
     typed_log: Mutex<Vec<(String, String)>>,
 }
@@ -78,11 +79,19 @@ impl EventOps {
         (
             Arc::new(Self {
                 sessions: Mutex::new(HashMap::new()),
+                screens: Mutex::new(HashMap::new()),
                 typed_tx: Mutex::new(tx),
                 typed_log: Mutex::new(Vec::new()),
             }),
             rx,
         )
+    }
+
+    fn set_screen(&self, session: &str, text: &str) {
+        self.screens
+            .lock()
+            .unwrap()
+            .insert(session.to_string(), text.to_string());
     }
 
     fn record(&self, session: &str, text: &str) {
@@ -151,11 +160,23 @@ impl Ops for EventOps {
         self.record(name, text);
         Ok(())
     }
-    fn capture(&self, _session: &str, _lines: i32) -> anyhow::Result<String> {
-        Ok(FAKE_AGY_IDLE_SCREEN.to_string())
+    fn capture(&self, session: &str, _lines: i32) -> anyhow::Result<String> {
+        Ok(self
+            .screens
+            .lock()
+            .unwrap()
+            .get(session)
+            .cloned()
+            .unwrap_or_else(|| FAKE_AGY_IDLE_SCREEN.to_string()))
     }
-    fn capture_styled(&self, _session: &str, _lines: i32) -> anyhow::Result<String> {
-        Ok(FAKE_AGY_IDLE_SCREEN.to_string())
+    fn capture_styled(&self, session: &str, _lines: i32) -> anyhow::Result<String> {
+        Ok(self
+            .screens
+            .lock()
+            .unwrap()
+            .get(session)
+            .cloned()
+            .unwrap_or_else(|| FAKE_AGY_IDLE_SCREEN.to_string()))
     }
     fn pane_pids(&self) -> anyhow::Result<HashMap<i32, String>> {
         Ok(HashMap::new())
@@ -2239,4 +2260,399 @@ fn detached_restart_unbounded_default_and_explicit_timeout_records_error() {
         get_state(&store, "capped", STATE_KEY_RESTART_ERROR),
         "interrupted by bus shutdown"
     );
+}
+
+#[test]
+fn restart_agy_footer_info_cancel_supersede_controller_detach_and_skip_clear() {
+    let Some(host) = BusHost::start("hub", "", None) else {
+        eprintln!("skipping: no agent-busd binary");
+        return;
+    };
+
+    let src = host.data.join("store-src");
+    seed_practice_store(&src, "Rule v1.");
+    publish(&src, &host.data, false).unwrap();
+
+    // 1. M1: idle `agy` agent whose visible footer shows `· 2 task(s) · /tasks`.
+    //    CLI dry-run and live output print the informational note, while the
+    //    controller MUST NOT block or detach on the screen-scrape.
+    spawn_agy_with_transcript(&host, "agyinfo", "", false, None);
+    let agy_sess = host.cfg.session_name("agyinfo");
+    let _ = recv_typed_matching(&host.typed_rx, &agy_sess, "launch.sh");
+    set_state(
+        &host.store,
+        "agyinfo",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_IDLE.as_str(),
+    );
+    set_state(&host.store, "agyinfo", STATE_KEY_PRACTICE_VER, "1");
+    host.ops.set_screen(
+        &agy_sess,
+        "────────────────────\n> \n────────────────────\n? for shortcuts · 2 task(s) · /tasks\n",
+    );
+
+    // 2. M2: busy worker for --cancel, --now supersede, and point-of-no-return tests.
+    spawn_agy_with_transcript(&host, "worker", "", false, None);
+    let worker_sess = host.cfg.session_name("worker");
+    let _ = recv_typed_matching(&host.typed_rx, &worker_sess, "launch.sh");
+    set_state(
+        &host.store,
+        "worker",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_PROCESSING.as_str(),
+    );
+    set_state(&host.store, "worker", STATE_KEY_PRACTICE_VER, "1");
+
+    // 3. L6: agent with a deleted cwd and stale prior `_restart_state = "failed"` / error.
+    spawn_agy_with_transcript(&host, "gonecwd", "", false, None);
+    let gone_sess = host.cfg.session_name("gonecwd");
+    let _ = recv_typed_matching(&host.typed_rx, &gone_sess, "launch.sh");
+    set_state(
+        &host.store,
+        "gonecwd",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_IDLE.as_str(),
+    );
+    set_state(&host.store, "gonecwd", STATE_KEY_PRACTICE_VER, "1");
+    set_state(&host.store, "gonecwd", STATE_KEY_RESTART_STATE, "failed");
+    set_state(
+        &host.store,
+        "gonecwd",
+        STATE_KEY_RESTART_ERROR,
+        "stale error from prior run",
+    );
+    fs::remove_dir_all(host.data.join("work/gonecwd")).unwrap();
+
+    seed_practice_store(&src, "Rule v2.");
+    publish(&src, &host.data, false).unwrap();
+
+    // --- L6: pre-check skip clears stale `_restart_state` / `_restart_error` ---
+    let (res, skip_out, err) = host.run_cli("", &["restart", "gonecwd"]);
+    assert!(res.is_ok(), "missing-cwd skip failed: {res:?}\n{err}");
+    assert!(
+        skip_out.contains("Skipped gonecwd:"),
+        "expected skip message: {skip_out}"
+    );
+    assert_eq!(
+        get_state(&host.store, "gonecwd", STATE_KEY_RESTART_STATE),
+        "skipped",
+        "pre-check skip must clear old failed state"
+    );
+    assert_eq!(
+        get_state(&host.store, "gonecwd", STATE_KEY_RESTART_ERROR),
+        "",
+        "pre-check skip must clear old restart error"
+    );
+
+    // --- M1: dry-run shows informational agy note and plans immediate restart (not detach) ---
+    let (res, dry_out, err) = host.run_cli("", &["restart", "--stale-practice", "--dry-run"]);
+    assert!(res.is_ok(), "dry-run failed: {res:?}\n{err}");
+    assert!(
+        dry_out.contains("agyinfo@hub")
+            && dry_out.contains("would-restart-now")
+            && dry_out.contains("agy shows 2 background tasks"),
+        "M1 dry-run must show informational note without blocking/detaching:\n{dry_out}"
+    );
+
+    // --- M1 + L2: controller runs `agyinfo` synchronously under `detach_if_busy: true` ---
+    let mut changed_sub = host.conn.subscribe(&subject_changed("hub")).unwrap();
+    host.conn.flush().unwrap();
+
+    let ctrl_l2 = Arc::clone(&host.restart_ctrl);
+    let agy_handle = std::thread::spawn(move || {
+        ctrl_l2.handle(
+            &Context::background(),
+            agent_bus::RestartRequest {
+                agent: "agyinfo".into(),
+                detach: false,
+                detach_if_busy: true,
+                ..Default::default()
+            },
+        )
+    });
+    // Controller did NOT wait on the agy footer: it immediately sent `/exit`.
+    recv_typed_matching(&host.typed_rx, &agy_sess, "/exit");
+    set_state(
+        &host.store,
+        "agyinfo",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_ENDED.as_str(),
+    );
+    host.ops.remove_session(&agy_sess);
+    publish_status(
+        &host.conn,
+        &StatusEvent {
+            host: "hub".into(),
+            agent: "agyinfo".into(),
+            status: "ended".into(),
+            end_reason: "quit".into(),
+            event: "SessionEnd".into(),
+            at: agent_bus::time_now(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    host.conn.flush().unwrap();
+    let agy_resp = agy_handle.join().unwrap().unwrap();
+    assert!(!agy_resp.detached, "idle agyinfo must run synchronously");
+    assert_eq!(agy_resp.phase, "restarted");
+    assert_eq!(
+        get_state(&host.store, "agyinfo", STATE_KEY_PRACTICE_VER),
+        "2"
+    );
+
+    // --- L2: controller detaches busy `worker` itself under `detach_if_busy: true` ---
+    let busy_resp = host
+        .restart_ctrl
+        .handle(
+            &Context::background(),
+            agent_bus::RestartRequest {
+                agent: "worker".into(),
+                detach: false,
+                detach_if_busy: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        busy_resp.detached && busy_resp.phase == "waiting_turn_end",
+        "controller must detach busy agent under detach_if_busy: {busy_resp:?}"
+    );
+    assert_eq!(busy_resp.generation, 1);
+
+    // --- M2: `agent restart --cancel worker` aborts the unbounded detached wait ---
+    let (res, cancel_out, err) = host.run_cli("", &["restart", "--cancel", "worker"]);
+    assert!(res.is_ok(), "--cancel failed: {res:?}\n{err}");
+    assert!(
+        cancel_out.contains("Cancelled restart for worker (gen 1)."),
+        "unexpected --cancel output: {cancel_out}"
+    );
+    assert_eq!(
+        get_state(&host.store, "worker", STATE_KEY_RESTART_STATE),
+        "cancelled"
+    );
+    assert_eq!(
+        get_state(&host.store, "worker", STATE_KEY_RESTART_ERROR),
+        ""
+    );
+    // Cancelled restart must NOT trigger a failure/interrupted flag in `agent fleet`.
+    let (res, fleet_out, err) = host.run_cli("", &["fleet", "--host", "hub"]);
+    assert!(res.is_ok(), "fleet failed: {res:?}\n{err}");
+    assert!(
+        !fleet_out.contains("restart failed") && !fleet_out.contains("restart interrupted"),
+        "cancelled/skipped restarts must not be flagged as failures in fleet:\n{fleet_out}"
+    );
+    // Second `--cancel` with nothing in flight reports cleanly.
+    let (res, none_out, err) = host.run_cli("", &["restart", "--cancel", "worker"]);
+    assert!(res.is_ok(), "idempotent --cancel failed: {res:?}\n{err}");
+    assert!(
+        none_out.contains("No restart in progress for worker."),
+        "unexpected second --cancel output: {none_out}"
+    );
+
+    // --- M2: `agent restart --now worker` supersedes an in-flight detached wait ---
+    let (res, _, err) = host.run_cli("", &["restart", "--detach", "worker"]);
+    assert!(res.is_ok(), "re-schedule worker failed: {res:?}\n{err}");
+    wait_restart_phase(&mut changed_sub, "worker", "waiting_turn_end");
+    assert_eq!(get_state(&host.store, "worker", STATE_KEY_RESTART_GEN), "2");
+
+    // `--now` cancels gen 2 cleanly (without gen 2 clobbering gen 3's state) and restarts as gen 3.
+    let (res, now_out, err) = host.run_cli("", &["restart", "--now", "worker"]);
+    assert!(res.is_ok(), "--now supersede failed: {res:?}\n{err}");
+    assert!(
+        now_out.contains("Restarted worker (gen 3, phase restarted"),
+        "expected gen 3 restart after superseding gen 2: {now_out}"
+    );
+    assert_eq!(get_state(&host.store, "worker", STATE_KEY_RESTART_GEN), "3");
+    assert_eq!(
+        get_state(&host.store, "worker", STATE_KEY_RESTART_STATE),
+        "restarted"
+    );
+    assert_eq!(
+        get_state(&host.store, "worker", STATE_KEY_PRACTICE_VER),
+        "2"
+    );
+
+    // --- M2: once `/exit` has been sent (`stopping`), `--cancel` and `--now` are refused ---
+    spawn_agy_with_transcript(&host, "exiting", "", false, None);
+    let exit_sess = host.cfg.session_name("exiting");
+    let _ = recv_typed_matching(&host.typed_rx, &exit_sess, "launch.sh");
+    set_state(
+        &host.store,
+        "exiting",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_IDLE.as_str(),
+    );
+    set_state(&host.store, "exiting", STATE_KEY_PRACTICE_VER, "1");
+
+    let (res, _, err) = host.run_cli("", &["restart", "--detach", "exiting"]);
+    assert!(res.is_ok(), "schedule exiting failed: {res:?}\n{err}");
+    recv_typed_matching(&host.typed_rx, &exit_sess, "/exit");
+    wait_restart_phase(&mut changed_sub, "exiting", "stopping");
+
+    let (cancel_late, _, _) = host.run_cli("", &["restart", "--cancel", "exiting"]);
+    assert!(
+        cancel_late
+            .unwrap_err()
+            .to_string()
+            .contains("already stopping/restarting"),
+        "cancel past /exit must be refused"
+    );
+    let (now_late, _, _) = host.run_cli("", &["restart", "--now", "exiting"]);
+    assert!(
+        now_late
+            .unwrap_err()
+            .to_string()
+            .contains("already stopping/restarting"),
+        "--now past /exit must be refused"
+    );
+
+    // Complete `exiting`'s shutdown so the detached worker finishes cleanly.
+    set_state(
+        &host.store,
+        "exiting",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_ENDED.as_str(),
+    );
+    host.ops.remove_session(&exit_sess);
+    publish_status(
+        &host.conn,
+        &StatusEvent {
+            host: "hub".into(),
+            agent: "exiting".into(),
+            status: "ended".into(),
+            end_reason: "quit".into(),
+            event: "SessionEnd".into(),
+            at: agent_bus::time_now(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    host.conn.flush().unwrap();
+    wait_restart_phase(&mut changed_sub, "exiting", "restarted");
+
+    let _ = changed_sub.unsubscribe();
+    host.stop();
+}
+
+#[test]
+fn restart_m3_sigkilled_job_runner_wakes_via_exitwatch_and_publishes_changed_jobs() {
+    let Some(host) = BusHost::start("hub", "", None) else {
+        eprintln!("skipping: no agent-busd binary");
+        return;
+    };
+
+    let src = host.data.join("store-src");
+    seed_practice_store(&src, "Rule v1.");
+    publish(&src, &host.data, false).unwrap();
+
+    spawn_agy_with_transcript(&host, "sigkilljob", "", false, None);
+    let sess = host.cfg.session_name("sigkilljob");
+    let _ = recv_typed_matching(&host.typed_rx, &sess, "launch.sh");
+    set_state(
+        &host.store,
+        "sigkilljob",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_IDLE.as_str(),
+    );
+    set_state(&host.store, "sigkilljob", STATE_KEY_PRACTICE_VER, "1");
+
+    // Spawn a real child process blocked on piped stdin (no sleep) as the job runner.
+    let mut runner = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let runner_pid = runner.id() as i64;
+    let runner_start = fleet_run::process_start(runner_pid).expect("live child start time");
+    let mut live_job = Job {
+        script: "/tmp/heavy-check.sh".into(),
+        path: "/tmp/heavy-check.sh".into(),
+        by: "sigkilljob".into(),
+        host: "hub".into(),
+        cwd: host.data.to_string_lossy().into_owned(),
+        pid: 0,
+        runner_pid,
+        runner_start,
+        started_at: Time::now(),
+        ..Default::default()
+    };
+    host.store.create_job(&mut live_job).unwrap();
+    let job_id = live_job.id;
+
+    seed_practice_store(&src, "Rule v2.");
+    publish(&src, &host.data, false).unwrap();
+
+    let mut changed_sub = host.conn.subscribe(&subject_changed("hub")).unwrap();
+    host.conn.flush().unwrap();
+
+    let (res, _, err) = host.run_cli("", &["restart", "--detach", "sigkilljob"]);
+    assert!(res.is_ok(), "detached restart failed: {res:?}\n{err}");
+    wait_restart_phase(&mut changed_sub, "sigkilljob", "waiting_jobs");
+
+    // SIGKILL the runner directly — NO `finish_job`, NO manual `CHANGED_JOBS`.
+    // The controller's `ExitWatch` must wake immediately, settle the dead job
+    // via `list_with_hook` (publishing `CHANGED_JOBS`), and proceed to `/exit`.
+    // SAFETY: `runner_pid` is the live child process we just spawned.
+    let rc = unsafe { libc::kill(runner_pid as libc::pid_t, libc::SIGKILL) };
+    assert_eq!(rc, 0, "SIGKILL on test runner child failed");
+
+    // Wait for both `CHANGED_JOBS` (published by `list_with_hook`) and `/exit`.
+    let want_job_id = job_id.to_string();
+    let (ctx, _cancel) = Context::with_timeout(&Context::background(), WAIT_TIMEOUT);
+    let mut saw_changed_jobs = false;
+    while !saw_changed_jobs {
+        let msg = changed_sub
+            .next_msg_ctx(&ctx)
+            .expect("expected CHANGED_JOBS after SIGKILLing job runner");
+        if let Ok(ev) = decode_changed_event(&msg)
+            && ev.what == CHANGED_JOBS
+            && ev.id == want_job_id
+        {
+            saw_changed_jobs = true;
+        }
+    }
+    recv_typed_matching(&host.typed_rx, &sess, "/exit");
+
+    // Reap the killed child cleanly.
+    let _ = runner.wait();
+
+    // Verify the job was settled as gone in the store.
+    let settled = host.store.get_job(job_id).unwrap().unwrap();
+    assert!(
+        settled.found_gone_at.is_some(),
+        "killed runner job must be settled with found_gone_at: {settled:?}"
+    );
+
+    // Finish the agent shutdown and confirm restart completes to practice v2.
+    set_state(
+        &host.store,
+        "sigkilljob",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_ENDED.as_str(),
+    );
+    host.ops.remove_session(&sess);
+    publish_status(
+        &host.conn,
+        &StatusEvent {
+            host: "hub".into(),
+            agent: "sigkilljob".into(),
+            status: "ended".into(),
+            end_reason: "quit".into(),
+            event: "SessionEnd".into(),
+            at: agent_bus::time_now(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    host.conn.flush().unwrap();
+    wait_restart_phase(&mut changed_sub, "sigkilljob", "restarted");
+    assert_eq!(
+        get_state(&host.store, "sigkilljob", STATE_KEY_PRACTICE_VER),
+        "2"
+    );
+
+    let _ = changed_sub.unsubscribe();
+    host.stop();
 }

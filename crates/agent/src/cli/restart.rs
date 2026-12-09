@@ -24,7 +24,7 @@ use super::root::Ctx;
 use super::task_route::local_verified_host;
 
 pub const DOC: Doc = Doc {
-    use_line: "restart <name[@host]> | --self | --stale-practice | --stale-cli | --stale | --all [--host <H> | --fleet]",
+    use_line: "restart <name[@host]> | --self | --cancel <name[@host]> | --stale-practice | --stale-cli | --stale | --all [--host <H> | --fleet]",
     short: "Restart agents at their turn boundary with handoff preservation and fresh rules/CLI",
     long: r#"Restart brings one or more agents onto the latest Practice Store version,
 installed harness CLI version, or refreshed session state cleanly at a turn
@@ -36,11 +36,12 @@ For each target agent, the target host's bus controller (`RestartController`):
      stopping the agent so an apply failure never strands a running agent.
   2. Subscribes to the agent's status, lifecycle, and host changed events
      (`CHANGED_JOBS`) before inspecting status.
-  3. If the agent is mid-turn (processing) or has running background jobs or
-     subagents (`agent run` jobs, Claude `background_tasks`, agy background
-     tasks), waits event-driven for them to finish, continuing through
-     mid-turn permission prompts, unless --now is passed. Already-ended agents
-     revive directly.
+  3. If the agent is mid-turn (processing, including background subagent turns)
+     or has running `agent run` jobs, waits event-driven for them to finish
+     (continuing through mid-turn permission prompts, and holding OS `ExitWatch`
+     descriptors on blocking job processes so a killed runner wakes and settles
+     immediately), unless --now is passed. Already-ended agents revive directly.
+     Visible agy footer task counts are shown as an informational note only.
   4. With --with-handoff, asks the agent to update its handoff doc and waits
      for that turn to finish.
   5. Re-verifies idle and zero running jobs, sends `/exit`, waits event-driven
@@ -48,19 +49,22 @@ For each target agent, the target host's bus controller (`RestartController`):
      unconditionally on its own conversation with its persisted `_launch_spec`,
      fresh rules/CLI, and re-brief from its handoff doc.
 
-Self-restart (`--self`) & bulk scheduling:
+Self-restart (`--self`), bulk scheduling, and cancellation:
   An agent (including a lead) can restart itself cleanly with `agent restart
   --self`. The bus controller arms its turn-end watch BEFORE returning so the
   caller finishes its turn, triggers `Stop -> idle`, and is restarted and
   re-briefed automatically.
   In bulk mode (`--stale-practice`, `--stale-cli`, `--stale`, or `--all`),
-  idle/ended targets with no running jobs restart synchronously while busy
-  targets (or agents with running background jobs/subagents) are scheduled
-  detached immediately with no short turn-wait deadline (pass --timeout to cap
-  the wait; /exit, handoff, PID reap and relaunch stay bounded). The output
-  names what each waiting agent is waiting on, plus any failed or interrupted
-  restarts recorded on the scoped hosts, and the calling agent is ALWAYS
-  scheduled last with `--detach`.
+  the host controller restarts idle/ended targets with no running jobs
+  synchronously and detaches busy targets (or agents with running `agent run`
+  jobs) with no short turn-wait deadline (pass --timeout to cap the wait;
+  /exit, handoff, PID reap and relaunch stay bounded). The output names what
+  each waiting agent is waiting on, plus any failed or interrupted restarts
+  recorded on the scoped hosts, and the calling agent is ALWAYS scheduled last
+  with `--detach`.
+  An in-flight pre-exit wait can be aborted with `agent restart --cancel
+  <name[@host]>` or superseded immediately with `agent restart --now
+  <name[@host]>`. Once `/exit` or relaunch has begun, cancellation is refused.
   Targeting `--host <H>` or `--fleet` requires a filter (`--stale*` or `--all`)
   so fresh agents are never restarted accidentally.
 
@@ -69,6 +73,8 @@ changing anything."#,
     example: r#"  agent restart helper
   agent restart helper@hub --with-handoff
   agent restart --self --handoff docs/lanes/lead.md
+  agent restart --cancel helper
+  agent restart --now helper
   agent restart --stale-practice --dry-run
   agent restart --stale-practice
   agent restart --stale --fleet --dry-run
@@ -124,9 +130,14 @@ pub struct Args {
     pub dry_run: bool,
     #[arg(
         long = "now",
-        help = "Skip waiting for a busy turn to finish (and force-stop if /exit times out)"
+        help = "Skip waiting for a busy turn to finish (supersedes a waiting restart and force-stops if /exit times out)"
     )]
     pub now: bool,
+    #[arg(
+        long = "cancel",
+        help = "Cancel an in-flight pre-exit restart for an agent without starting a new one"
+    )]
+    pub cancel: bool,
     #[arg(
         long = "handoff",
         value_name = "string",
@@ -175,6 +186,32 @@ fn restart_args(_cmd: &Cmd, m: &ArgMatches, args: &[String]) -> anyhow::Result<(
     if !f.host.trim().is_empty() && f.fleet {
         anyhow::bail!("choose either --host <H> or --fleet, not both");
     }
+    if f.cancel {
+        if has_bulk
+            || f.now
+            || f.dry_run
+            || f.with_handoff
+            || !f.handoff.trim().is_empty()
+            || f.apply_practice
+            || f.no_brief
+            || f.detach
+            || f.timeout.is_some()
+        {
+            anyhow::bail!(
+                "--cancel only takes `<name[@host]>` (or `--self`) and `--json`, not restart options or bulk selectors"
+            );
+        }
+        if f.self_agent {
+            if !args.is_empty() {
+                anyhow::bail!("--self cannot be combined with an agent name");
+            }
+            return Ok(());
+        }
+        if args.len() != 1 {
+            anyhow::bail!("--cancel requires one agent (`agent restart --cancel <name[@host]>`) or `--self`");
+        }
+        return Ok(());
+    }
     if f.self_agent {
         if !args.is_empty() || has_bulk {
             anyhow::bail!("--self cannot be combined with an agent name or bulk selectors");
@@ -201,7 +238,7 @@ fn restart_args(_cmd: &Cmd, m: &ArgMatches, args: &[String]) -> anyhow::Result<(
     }
     if args.len() != 1 {
         anyhow::bail!(
-            "specify one agent (`agent restart <name[@host]>`), `--self`, or a bulk selector (`--stale-practice`, `--stale-cli`, `--stale`, `--all`)"
+            "specify one agent (`agent restart <name[@host]>`), `--self`, `--cancel <name[@host]>`, or a bulk selector (`--stale-practice`, `--stale-cli`, `--stale`, `--all`)"
         );
     }
     Ok(())
@@ -351,6 +388,29 @@ fn run_single(
         format!("{name}@{host}")
     };
 
+    if args.cancel {
+        let req = RestartRequest {
+            agent: name.to_string(),
+            cancel: true,
+            requested_by: requested_by.to_string(),
+            ..Default::default()
+        };
+        let resp = send_restart_rpc(ctx, &own_host, host, req)?;
+        if args.json {
+            return ctx.print_json(&resp);
+        }
+        if !resp.error.is_empty() {
+            anyhow::bail!("cancel restart {label} failed: {}", resp.error);
+        }
+        if resp.skipped {
+            return ctx.write_out(&format!("No restart in progress for {label}.\n"));
+        }
+        return ctx.write_out(&format!(
+            "Cancelled restart for {label} (gen {}).\n",
+            resp.generation
+        ));
+    }
+
     let local_cand = if host == own_host {
         local_candidate_for(ctx, &own_host, name)
     } else {
@@ -389,12 +449,14 @@ fn run_single(
             let wait_why = (!args.now)
                 .then(|| local_cand.as_ref().and_then(waiting_reason))
                 .flatten();
-            let detail = match (&wait_why, &local_cand) {
+            let agy_note = local_cand.as_ref().and_then(agy_screen_note);
+            let base = match (&wait_why, &local_cand) {
                 (Some(w), Some(c)) => combine_detail(Some(w.as_str()), &format_drift(c)),
                 (Some(w), None) => w.clone(),
                 (None, Some(c)) => format_drift(c),
                 (None, None) => String::new(),
             };
+            let detail = combine_detail(agy_note.as_deref(), &base);
             (
                 RestartReportEntry {
                     host: host.to_string(),
@@ -456,6 +518,8 @@ fn run_single(
         no_brief: args.no_brief,
         apply_practice: args.apply_practice,
         detach,
+        detach_if_busy: false,
+        cancel: false,
         timeout_ms,
         reason: if args.self_agent {
             "self".to_string()
@@ -467,6 +531,9 @@ fn run_single(
     let resp = send_restart_rpc(ctx, &own_host, host, req)?;
     if args.json {
         return ctx.print_json(&resp);
+    }
+    if let Some(note) = local_cand.as_ref().and_then(agy_screen_note) {
+        ctx.write_out(&format!("Note ({label}): {note}.\n"))?;
     }
     if !resp.error.is_empty() {
         anyhow::bail!(
@@ -607,16 +674,19 @@ fn run_bulk(
 
     for c in ordered {
         let is_self = !caller.is_empty() && c.name == caller && c.host == own_host;
-        // In bulk mode, busy targets (mid-turn, waiting on a prompt, or
-        // running background jobs/subagents) detach immediately so one long
-        // turn or heavy job never stalls the loop or prevents scheduling
-        // `--self` last (M7).
+        // In bulk mode, the host controller is the single authority deciding
+        // whether a target detaches (`detach_if_busy`, L2): idle/ended agents
+        // with no running jobs restart synchronously while busy agents detach
+        // immediately so one long turn or heavy job never stalls the loop or
+        // prevents scheduling `--self` last.
         let wait_why = (!args.now).then(|| waiting_reason(&c)).flatten();
+        let agy_note = agy_screen_note(&c);
         let is_busy = wait_why.is_some();
-        let detach = args.detach || is_self || is_busy;
+        let force_detach = args.detach || is_self;
         let drift_detail = format_drift(&c);
 
         if args.dry_run {
+            let would_detach = force_detach || is_busy;
             let action = if is_self {
                 "would-restart-self-last"
             } else if c.status == AGENT_STATUS_ENDED.as_str() {
@@ -630,18 +700,19 @@ fn run_bulk(
             } else {
                 "would-restart-now"
             };
-            if detach {
+            if would_detach {
                 report.scheduled += 1;
             } else {
                 report.restarted += 1;
             }
-            let detail = combine_detail(wait_why.as_deref(), &drift_detail);
+            let base = combine_detail(wait_why.as_deref(), &drift_detail);
+            let detail = combine_detail(agy_note.as_deref(), &base);
             report.entries.push(RestartReportEntry {
                 host: c.host,
                 name: c.name,
                 action: action.to_string(),
                 generation: 0,
-                detached: detach,
+                detached: would_detach,
                 detail,
             });
             continue;
@@ -654,7 +725,9 @@ fn run_bulk(
             with_handoff: args.with_handoff,
             no_brief: args.no_brief,
             apply_practice: args.apply_practice,
-            detach,
+            detach: force_detach,
+            detach_if_busy: !force_detach && !args.now,
+            cancel: false,
             timeout_ms,
             reason: if filtering_stale {
                 "stale".to_string()
@@ -700,10 +773,16 @@ fn run_bulk(
                 } else {
                     report.restarted += 1;
                 }
-                let detail = if resp.detached {
+                let base_detail = if resp.detached {
                     match &wait_why {
                         Some(why) => format!("{why} ({drift_detail})"),
                         None if is_self => format!("waiting for own turn end ({drift_detail})"),
+                        None if resp.phase == "waiting_jobs" => {
+                            format!("waiting on running jobs ({drift_detail})")
+                        }
+                        None if resp.phase == "waiting_turn_end" => {
+                            format!("waiting on active turn ({drift_detail})")
+                        }
                         None => format!("scheduled ({drift_detail})"),
                     }
                 } else {
@@ -712,6 +791,7 @@ fn run_bulk(
                         resp.old_practice_ver, resp.new_practice_ver
                     )
                 };
+                let detail = combine_detail(agy_note.as_deref(), &base_detail);
                 report.entries.push(RestartReportEntry {
                     host: c.host,
                     name: c.name,
@@ -1020,7 +1100,7 @@ fn order_candidates(list: Vec<Candidate>, own_host: &str, caller: &str) -> Vec<C
             d
         };
         let readiness_rank = |c: &Candidate| -> u8 {
-            if c.status == "idle" && c.running_jobs.is_empty() && c.agy_screen_tasks == 0 {
+            if c.status == "idle" && c.running_jobs.is_empty() {
                 0
             } else if c.status == "ended" {
                 1
@@ -1067,9 +1147,7 @@ fn waiting_reason(c: &Candidate) -> Option<String> {
             parts.push("prompt".to_string());
         }
     } else if c.status == "idle" {
-        if c.agy_screen_tasks > 0 {
-            parts.push(format!("{} background task(s)", c.agy_screen_tasks));
-        }
+        // agy footer task counts are informational only (see `agy_screen_note`).
     } else if !c.status.is_empty() {
         parts.push(format!("status={}", c.status));
     }
@@ -1078,6 +1156,13 @@ fn waiting_reason(c: &Candidate) -> Option<String> {
     } else {
         Some(format!("waiting on {}", parts.join("; ")))
     }
+}
+
+/// Informational CLI note when an idle `agy` screen footer still shows running
+/// tasks. Does not block or detach a restart because agy emits no hook when a
+/// background task ends without a new turn (M1).
+fn agy_screen_note(c: &Candidate) -> Option<String> {
+    (c.agy_screen_tasks > 0).then(|| format!("agy shows {} background tasks", c.agy_screen_tasks))
 }
 
 fn prior_failure_of(c: &Candidate) -> Option<RestartPriorFailure> {

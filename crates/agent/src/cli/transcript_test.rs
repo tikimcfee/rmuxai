@@ -6923,3 +6923,143 @@ fn test_serve_transcript_session_id_only_attributes_unrecorded_continuation_and_
         "another store's continuation must never attribute to this host's store"
     );
 }
+
+#[test]
+fn test_find_own_store_owner_stops_at_other_store_boundary() {
+    let (env, root, claude_dir, _agy_dir, _kimi_dir) = env_with_session_dirs();
+    let proj_dir = claude_dir.join("-home-user-xstore");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+
+    // Case 1 (direct cross-store takeover):
+    // Own-store agent `local-a` owns `cross1` (`continued_in -> cross2`).
+    // Foreign-store agent `foreign-b` owns `cross2` (`continued_in -> cross3`),
+    // and `cross2` has subagent `agent-sub-cross2`. `cross3` is unrecorded.
+    // Querying `cross2`, `cross3`, or `agent-sub-cross2` MUST return `None`.
+    let cross1 = proj_dir.join("cross1.jsonl");
+    let cross2 = proj_dir.join("cross2.jsonl");
+    let cross3 = proj_dir.join("cross3.jsonl");
+    write_test_file(
+        cross1.to_str().unwrap(),
+        "{\"type\":\"user\",\"uuid\":\"c1\",\"sessionId\":\"cross1\",\"cwd\":\"/home/user/xstore\",\"timestamp\":\"2026-08-01T11:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"c1\"}}\n\
+         {\"type\":\"continued-in\",\"continuedInSessionId\":\"cross2\",\"sessionId\":\"cross1\",\"timestamp\":\"2026-08-01T11:00:05Z\"}\n",
+    );
+    write_test_file(
+        cross2.to_str().unwrap(),
+        "{\"type\":\"user\",\"uuid\":\"c2\",\"sessionId\":\"cross2\",\"cwd\":\"/home/user/xstore\",\"timestamp\":\"2026-08-01T11:01:00Z\",\"message\":{\"role\":\"user\",\"content\":\"c2\"}}\n\
+         {\"type\":\"continued-in\",\"continuedInSessionId\":\"cross3\",\"sessionId\":\"cross2\",\"timestamp\":\"2026-08-01T11:01:05Z\"}\n",
+    );
+    write_test_file(
+        cross3.to_str().unwrap(),
+        "{\"type\":\"user\",\"uuid\":\"c3\",\"sessionId\":\"cross3\",\"cwd\":\"/home/user/xstore\",\"timestamp\":\"2026-08-01T11:02:00Z\",\"message\":{\"role\":\"user\",\"content\":\"c3\"}}\n",
+    );
+    let sub_dir = proj_dir.join("cross2").join("subagents");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    write_test_file(
+        sub_dir.join("agent-sub-cross2.jsonl").to_str().unwrap(),
+        "{\"type\":\"user\",\"uuid\":\"sc2\",\"sessionId\":\"cross2\",\"cwd\":\"/home/user/xstore\",\"timestamp\":\"2026-08-01T11:01:30Z\",\"message\":{\"role\":\"user\",\"content\":\"sub\"}}\n",
+    );
+    write_test_file(
+        sub_dir.join("agent-sub-cross2.meta.json").to_str().unwrap(),
+        r#"{"agentType":"Explore","description":"Sub","toolUseId":"toolu_sc2","finished":true}"#,
+    );
+
+    // Case 2 (multi-hop cross-store takeover):
+    // Own-store `local-a` owns `mid1` -> unowned `mid2` -> foreign `mid3` -> unowned `mid4`.
+    // `mid2` belongs to `local-a`, while `mid3` and `mid4` MUST return `None`.
+    let mid1 = proj_dir.join("mid1.jsonl");
+    let mid2 = proj_dir.join("mid2.jsonl");
+    let mid3 = proj_dir.join("mid3.jsonl");
+    let mid4 = proj_dir.join("mid4.jsonl");
+    write_test_file(
+        mid1.to_str().unwrap(),
+        "{\"type\":\"user\",\"uuid\":\"m1\",\"sessionId\":\"mid1\",\"cwd\":\"/home/user/xstore\",\"timestamp\":\"2026-08-01T11:10:00Z\",\"message\":{\"role\":\"user\",\"content\":\"m1\"}}\n\
+         {\"type\":\"continued-in\",\"continuedInSessionId\":\"mid2\",\"sessionId\":\"mid1\",\"timestamp\":\"2026-08-01T11:10:05Z\"}\n",
+    );
+    write_test_file(
+        mid2.to_str().unwrap(),
+        "{\"type\":\"user\",\"uuid\":\"m2\",\"sessionId\":\"mid2\",\"cwd\":\"/home/user/xstore\",\"timestamp\":\"2026-08-01T11:11:00Z\",\"message\":{\"role\":\"user\",\"content\":\"m2\"}}\n\
+         {\"type\":\"continued-in\",\"continuedInSessionId\":\"mid3\",\"sessionId\":\"mid2\",\"timestamp\":\"2026-08-01T11:11:05Z\"}\n",
+    );
+    write_test_file(
+        mid3.to_str().unwrap(),
+        "{\"type\":\"user\",\"uuid\":\"m3\",\"sessionId\":\"mid3\",\"cwd\":\"/home/user/xstore\",\"timestamp\":\"2026-08-01T11:12:00Z\",\"message\":{\"role\":\"user\",\"content\":\"m3\"}}\n\
+         {\"type\":\"continued-in\",\"continuedInSessionId\":\"mid4\",\"sessionId\":\"mid3\",\"timestamp\":\"2026-08-01T11:12:05Z\"}\n",
+    );
+    write_test_file(
+        mid4.to_str().unwrap(),
+        "{\"type\":\"user\",\"uuid\":\"m4\",\"sessionId\":\"mid4\",\"cwd\":\"/home/user/xstore\",\"timestamp\":\"2026-08-01T11:13:00Z\",\"message\":{\"role\":\"user\",\"content\":\"m4\"}}\n",
+    );
+
+    let other_store_dir = root.path().join("foreign-store");
+    std::fs::create_dir_all(&other_store_dir).unwrap();
+    let agents = vec![
+        agent_discovery::Agent {
+            name: "local-a".into(),
+            store: env.ctx.data_dir(),
+            backend: "claude".into(),
+            live: true,
+            transcript: cross1.to_string_lossy().into_owned(),
+            history: vec![mid1.to_string_lossy().into_owned()],
+            ..Default::default()
+        },
+        agent_discovery::Agent {
+            name: "foreign-b".into(),
+            store: other_store_dir.to_string_lossy().into_owned(),
+            backend: "claude".into(),
+            live: true,
+            transcript: cross2.to_string_lossy().into_owned(),
+            history: vec![mid3.to_string_lossy().into_owned()],
+            ..Default::default()
+        },
+    ];
+    let own_index = OwnStoreIndex::build(&env.ctx.data_dir(), &agents);
+    let dirs = session_dirs(&env.ctx);
+    let mut idx = discovery::new_index(&dirs, &agents);
+
+    for sid in ["cross2", "cross3", "agent-sub-cross2", "mid3", "mid4"] {
+        let stub = idx.get_by_id("claude", sid).cloned().unwrap();
+        assert_eq!(
+            find_own_store_owner(&env.ctx, &own_index, &mut idx, &stub, None),
+            None,
+            "session {sid} at or past foreign store boundary must return None (unhinted)"
+        );
+        assert_eq!(
+            find_own_store_owner(&env.ctx, &own_index, &mut idx, &stub, Some("local-a")),
+            None,
+            "session {sid} at or past foreign store boundary must return None (hinted)"
+        );
+    }
+
+    // Sanity check: `mid2` BEFORE the foreign boundary still belongs to `local-a`.
+    let mid2_stub = idx.get_by_id("claude", "mid2").cloned().unwrap();
+    assert_eq!(
+        find_own_store_owner(&env.ctx, &own_index, &mut idx, &mid2_stub, None).as_deref(),
+        Some("local-a"),
+        "continuation before foreign boundary must still attribute to local-a"
+    );
+}
+
+#[test]
+fn test_continued_in_cache_evicts_oldest_half_and_keeps_recently_used() {
+    let mut map: HashMap<String, ContinuedInEntry> = HashMap::new();
+    let entry = |cid: &str, last_used: u64| ContinuedInEntry {
+        size: 100,
+        mtime_nanos: 1000,
+        continued_in: cid.to_string(),
+        last_used,
+    };
+    insert_continued_in_cache(&mut map, 4, "k1".into(), entry("c1", 1));
+    insert_continued_in_cache(&mut map, 4, "k2".into(), entry("c2", 2));
+    insert_continued_in_cache(&mut map, 4, "k3".into(), entry("c3", 3));
+    insert_continued_in_cache(&mut map, 4, "k4".into(), entry("c4", 4));
+    // Touch k1 so k2 and k3 are the oldest half.
+    map.get_mut("k1").unwrap().last_used = 10;
+
+    insert_continued_in_cache(&mut map, 4, "k5".into(), entry("c5", 11));
+    assert_eq!(map.len(), 3, "must evict oldest half, not clear wholesale");
+    assert!(map.contains_key("k1"), "recently-used k1 must survive");
+    assert!(map.contains_key("k4"), "newer k4 must survive");
+    assert!(map.contains_key("k5"), "newly inserted k5 must exist");
+    assert!(!map.contains_key("k2"), "oldest k2 must be evicted");
+    assert!(!map.contains_key("k3"), "second-oldest k3 must be evicted");
+}

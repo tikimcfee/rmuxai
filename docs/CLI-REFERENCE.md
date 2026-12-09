@@ -495,6 +495,8 @@ agent's `_launch_spec` at original spawn are preserved on that host).
 ```bash
 agent restart helper                             # wait for turn end, /exit, revive on latest rules/CLI
 agent restart --self --handoff docs/lanes/me.md  # arm bus watch, finish turn, auto-restart & re-brief
+agent restart --cancel helper                    # abort an in-flight pre-exit restart wait
+agent restart --now helper                       # restart immediately (supersedes a waiting restart)
 agent restart --stale-practice --dry-run         # preview stale agents (self scheduled last)
 agent restart --stale-practice                   # restart all stale agents on this host
 agent restart --stale --fleet --apply-practice   # fleet-wide stale restart with practice apply
@@ -509,19 +511,23 @@ Each host's `agent bus run` hosts a single event-driven `RestartController`
 (`OP_RESTART`): it runs optional `--apply-practice` before stopping the agent,
 subscribes to the agent's bus status, lifecycle, and host changed (`CHANGED_JOBS`)
 subjects before inspecting status or returning for `--self`/`--detach`, waits
-event-driven for idle and any running background jobs or subagents (`agent run`
-jobs, Claude `background_tasks`, agy background tasks — continuing through
-mid-turn permission prompts; unbounded on scheduled/detached waits unless
-`--timeout` is set, while handoff, `/exit`, PID reap and relaunch stay bounded),
-re-verifies idle and zero running jobs before sending `/exit`, drains exiting
-CLI PIDs via OS events (`ExitWatch`), and relaunches unconditionally with
-preserved `_launch_spec` and latest `practice_ver` / CLI version. In bulk
-selectors (`--stale*`, `--all`), busy targets (including agents with running
-background jobs or subagents) detach immediately with output stating what each
-agent is waiting on, any recorded failed/interrupted restarts on scoped hosts
-are surfaced in the output (and flagged in `agent fleet`), and the calling agent
-is always scheduled last with `--detach` so it never deadlocks waiting on
-itself.
+event-driven for idle and any running `agent run` jobs (continuing through
+mid-turn permission prompts, holding OS `ExitWatch` descriptors on blocking job
+processes so a killed runner wakes and settles immediately via `CHANGED_JOBS`,
+and waiting unbounded on scheduled/detached waits unless `--timeout` is set,
+while handoff, `/exit`, PID reap and relaunch stay bounded), re-verifies idle
+and zero running jobs before sending `/exit`, drains exiting CLI PIDs via OS
+events (`ExitWatch`), and relaunches unconditionally with preserved
+`_launch_spec` and latest `practice_ver` / CLI version. Visible `agy` footer
+task counts are printed as an informational CLI note only and do not block the
+controller. An in-flight pre-exit wait can be aborted with `--cancel` or
+superseded with `--now` (once `/exit` or relaunch starts, cancellation is
+refused). In bulk selectors (`--stale*`, `--all`), the host controller restarts
+idle/ended agents with no running jobs synchronously and detaches busy targets
+with output stating what each agent is waiting on; any recorded
+failed/interrupted restarts on scoped hosts are surfaced in the output (and
+flagged in `agent fleet`), and the calling agent is always scheduled last with
+`--detach` so it never deadlocks waiting on itself.
 
 ## Coordination patterns, continued
 

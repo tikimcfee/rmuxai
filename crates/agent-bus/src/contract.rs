@@ -1320,6 +1320,16 @@ pub struct RestartRequest {
     /// its own turn and trigger the restart).
     #[serde(default, skip_serializing_if = "is_false")]
     pub detach: bool,
+    /// Ask the host controller to decide whether to detach: if the agent is
+    /// currently mid-turn or has running background jobs (and `!now`), arm the
+    /// watch and return immediately with `detached: true`; otherwise run
+    /// synchronously.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub detach_if_busy: bool,
+    /// Cancel an in-flight pre-exit restart for `agent` without starting a new
+    /// one (`agent restart --cancel`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cancel: bool,
     /// Failure-bound timeout in milliseconds (0 = host default).
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub timeout_ms: u64,
@@ -1344,8 +1354,9 @@ pub struct RestartResponse {
     pub name: String,
     #[serde(default)]
     pub generation: u64,
-    /// `"waiting_turn_end"`, `"handoff"`, `"stopping"`, `"restarting"`,
-    /// `"restarted"`, `"skipped"`, or `"failed"`.
+    /// `"waiting_turn_end"`, `"waiting_jobs"`, `"handoff"`, `"stopping"`,
+    /// `"restarting"`, `"restarted"`, `"skipped"`, `"cancelled"`,
+    /// `"interrupted"`, or `"failed"`.
     #[serde(default, deserialize_with = "null_default")]
     pub phase: String,
     #[serde(default, skip_serializing_if = "is_false")]

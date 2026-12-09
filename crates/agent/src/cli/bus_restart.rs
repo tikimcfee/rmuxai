@@ -24,27 +24,33 @@
 //!   (`pidfd_open` / `kqueue`) only on the agent's CLI/launch processes (not
 //!   unrelated background jobs/MCP servers).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use agent_backend::namedagents::agy_footer_running_tasks;
 use agent_base::types::resumable_backend;
 use agent_base::util::{ExitWatch, wait_exits};
-pub use agent_bus::DEFAULT_RESTART_TIMEOUT;
 use agent_bus::{
     AGENT_CHANGE_REMOVED, AgentRef, CHANGED_JOBS, CHANGED_RESTART, CHANGED_STORE, CancelFn,
-    ChangedEvent, Conn, Context, DEFAULT_RPC_TIMEOUT, RestartRequest, RestartResponse, RpcClient,
-    SPAWN_TIMEOUT, SendRequest, StatusEvent, SubscribeKey, Subscription, Time as BusTime,
-    decode_agent_change, decode_changed_event, decode_status_event, is_canceled, parse_agent_ref,
-    publish_changed, publish_status, subject_changed, subject_lifecycle, subject_status,
+    ChangedEvent, Conn, Context, ContextError, DEFAULT_RPC_TIMEOUT, RestartRequest,
+    RestartResponse, RpcClient, SPAWN_TIMEOUT, SendRequest, StatusEvent, SubscribeKey,
+    Subscription, Time as BusTime, decode_agent_change, decode_changed_event, decode_status_event,
+    is_canceled, parse_agent_ref, publish_changed, publish_status, subject_changed,
+    subject_lifecycle, subject_status,
+};
+pub use agent_bus::{
+    DEFAULT_RESTART_TIMEOUT, RESTART_EXIT_WAIT_TIMEOUT as EXIT_WAIT_TIMEOUT,
+    RESTART_PID_REAP_TIMEOUT as PID_REAP_TIMEOUT,
 };
 use agent_fleet::{handoff, run as fleet_run};
 use agent_practice::materialize::{ApplyOptions, execute_apply, is_harness_applied_at};
 use agent_practice::snapshot::load_active;
 use agent_service::{
-    AGENT_STATUS_ENDED, AGENT_STATUS_IDLE, AGENT_STATUS_WAITING, SendOptions, StatusInfo, one_line,
+    AGENT_STATUS_ENDED, AGENT_STATUS_IDLE, AGENT_STATUS_WAITING, SendOptions, one_line,
 };
 use agent_store::{Agent, StateEntry, Store, Time};
 use anyhow::Context as _;
@@ -54,15 +60,11 @@ use super::handoff::{handoff_prompt, resolve_handoff_target};
 use super::revive::{format_sender_tag, resume_and_rebrief_after_stop, revive_agent_local};
 use super::root::{Ctx, CtxShare};
 
-/// Failure-bound timeout waiting for `/exit` to produce `ended`.
-const EXIT_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Failure-bound timeout waiting for exiting CLI processes to reap via OS
-/// `pidfd_open` / `kqueue` events.
-const PID_REAP_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// Bounds the subscription flush before returning to a caller or checking status.
 const SUBSCRIBE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Bounds waiting for a cancelled/superseded pre-exit generation to unwind.
+const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Non-terminal phases that cannot outlive the `serve_bus` process owning them.
 const NON_TERMINAL_PHASES: &[&str] = &[
@@ -73,12 +75,119 @@ const NON_TERMINAL_PHASES: &[&str] = &[
     "restarting",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelDisposition {
+    /// Explicit `agent restart --cancel <name>`.
+    UserCancelled,
+    /// Superseded by a newer `agent restart --now <name>` request.
+    Superseded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CancelResult {
+    Cancelled,
+    AlreadyFinished,
+    PointOfNoReturn(u64),
+    TimedOut(u64),
+}
+
+struct SlotState {
+    /// `true` while still in pre-exit phases (`waiting_turn_end`, `waiting_jobs`,
+    /// `handoff`) and safe to cancel/supersede without stranding an exiting agent.
+    cancellable: bool,
+    disposition: Option<CancelDisposition>,
+    finished: bool,
+    aborted_by_cancel: bool,
+}
+
+struct InFlightSlot {
+    generation: u64,
+    cancel: CancelFn,
+    state: Mutex<SlotState>,
+    done: Condvar,
+}
+
+impl InFlightSlot {
+    fn new(generation: u64, cancel: CancelFn) -> Self {
+        Self {
+            generation,
+            cancel,
+            state: Mutex::new(SlotState {
+                cancellable: true,
+                disposition: None,
+                finished: false,
+                aborted_by_cancel: false,
+            }),
+            done: Condvar::new(),
+        }
+    }
+
+    /// Atomically transitions past the point of no return (right before `/exit`,
+    /// `stop_session`, or reviving an already-ended agent). Returns `false` if
+    /// another caller already cancelled or superseded this generation.
+    fn try_enter_point_of_no_return(&self) -> bool {
+        let mut st = self.state.lock().unwrap();
+        if st.disposition.is_some() {
+            return false;
+        }
+        st.cancellable = false;
+        true
+    }
+
+    fn disposition(&self) -> Option<CancelDisposition> {
+        self.state.lock().unwrap().disposition
+    }
+
+    fn mark_aborted_by_cancel(&self) {
+        self.state.lock().unwrap().aborted_by_cancel = true;
+    }
+
+    /// Requests cancellation with `disp` and waits for the generation to unwind.
+    /// Calls `cancel.cancel()` outside `self.state` to avoid any lock inversion
+    /// with `Context::on_done` callbacks.
+    fn cancel_and_wait(&self, disp: CancelDisposition, timeout: Duration) -> CancelResult {
+        let should_cancel = {
+            let mut st = self.state.lock().unwrap();
+            if st.finished {
+                return CancelResult::AlreadyFinished;
+            }
+            if !st.cancellable {
+                return CancelResult::PointOfNoReturn(self.generation);
+            }
+            if st.disposition.is_none() {
+                st.disposition = Some(disp);
+                true
+            } else {
+                false
+            }
+        };
+        if should_cancel {
+            self.cancel.cancel();
+        }
+        let deadline = Instant::now() + timeout;
+        let mut st = self.state.lock().unwrap();
+        while !st.finished {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return CancelResult::TimedOut(self.generation);
+            }
+            let (guard, _) = self.done.wait_timeout(st, left).unwrap();
+            st = guard;
+        }
+        if st.aborted_by_cancel {
+            CancelResult::Cancelled
+        } else {
+            CancelResult::AlreadyFinished
+        }
+    }
+}
+
 /// Host-local controller executing event-driven turn-boundary restarts (`OP_RESTART`).
 pub struct RestartController {
     host: String,
     nc: Conn,
     share: CtxShare,
-    in_flight: Mutex<HashMap<String, u64>>,
+    in_flight: Mutex<HashMap<String, Arc<InFlightSlot>>>,
     stop_ctx: Context,
     stop_cancel: CancelFn,
     workers: Mutex<Vec<std::thread::JoinHandle<()>>>,
@@ -88,15 +197,25 @@ pub struct RestartController {
 struct InFlightGuard {
     ctrl: Arc<RestartController>,
     agent: String,
-    generation: u64,
+    slot: Arc<InFlightSlot>,
 }
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        let mut map = self.ctrl.in_flight.lock().unwrap();
-        if map.get(&self.agent).copied() == Some(self.generation) {
-            map.remove(&self.agent);
+        // Remove from `in_flight` BEFORE waking waiters on `slot.done` so a
+        // superseding `--now` caller sees an empty map slot immediately on wake.
+        {
+            let mut map = self.ctrl.in_flight.lock().unwrap();
+            if map
+                .get(&self.agent)
+                .is_some_and(|s| s.generation == self.slot.generation)
+            {
+                map.remove(&self.agent);
+            }
         }
+        let mut st = self.slot.state.lock().unwrap();
+        st.finished = true;
+        self.slot.done.notify_all();
     }
 }
 
@@ -162,15 +281,73 @@ impl RestartController {
         }
     }
 
+    /// Cancels an in-flight pre-exit restart for `name` (`agent restart --cancel`).
+    fn handle_cancel(
+        &self,
+        svc: &agent_service::AgentService,
+        name: &str,
+    ) -> anyhow::Result<RestartResponse> {
+        let agent = svc.agent(name)?;
+        let is_ended_now = svc
+            .status_info(name)
+            .is_ok_and(|i| i.status == AGENT_STATUS_ENDED);
+        let before = svc.agent_staleness(&agent, is_ended_now);
+        loop {
+            let slot = self.in_flight.lock().unwrap().get(name).cloned();
+            let Some(slot) = slot else {
+                return Ok(skipped_response(
+                    name.to_string(),
+                    0,
+                    "no restart in progress".to_string(),
+                    String::new(),
+                    before.practice_ver,
+                    before.cli_version,
+                ));
+            };
+            match slot.cancel_and_wait(CancelDisposition::UserCancelled, CANCEL_WAIT_TIMEOUT) {
+                CancelResult::Cancelled => {
+                    return Ok(RestartResponse {
+                        name: name.to_string(),
+                        generation: slot.generation,
+                        phase: "cancelled".to_string(),
+                        detached: false,
+                        skipped: false,
+                        skip_reason: String::new(),
+                        handoff_path: String::new(),
+                        old_practice_ver: before.practice_ver,
+                        new_practice_ver: before.practice_ver,
+                        old_cli_version: before.cli_version.clone(),
+                        new_cli_version: before.cli_version,
+                        error: String::new(),
+                    });
+                }
+                CancelResult::AlreadyFinished => continue,
+                CancelResult::PointOfNoReturn(active_gen) => {
+                    anyhow::bail!(
+                        "restart for {name} (gen {active_gen}) is already stopping/restarting and cannot be cancelled"
+                    );
+                }
+                CancelResult::TimedOut(active_gen) => {
+                    anyhow::bail!(
+                        "timed out waiting for restart of {name} (gen {active_gen}) to cancel"
+                    );
+                }
+            }
+        }
+    }
+
     /// Handles one `OP_RESTART` request on this host.
     pub fn handle(
         self: &Arc<Self>,
         rpc_ctx: &Context,
-        req: RestartRequest,
+        mut req: RestartRequest,
     ) -> anyhow::Result<RestartResponse> {
         let name = req.agent.trim().to_string();
         let qctx = self.share.quiet_ctx();
         let svc = qctx.service()?;
+        if req.cancel {
+            return self.handle_cancel(svc, &name);
+        }
         let agent = svc.agent(&name)?;
         if agent.adopted {
             return Err(svc.adopted_resume_error(&agent));
@@ -192,8 +369,13 @@ impl RestartController {
 
         // Never stop or schedule a restart for an agent whose resume working
         // directory no longer exists: `revive`/`resume` would fail and leave
-        // the agent stranded.
+        // the agent stranded. Clear any stale prior failure/interruption state
+        // when no generation is currently in flight (L6).
         if let Some(reason) = restart_missing_cwd_reason(&qctx, &agent) {
+            if !self.in_flight.lock().unwrap().contains_key(&name) {
+                let _ = svc.set_restart_error(&name, "");
+                self.set_phase(svc, &name, "skipped");
+            }
             return Ok(skipped_response(
                 name,
                 0,
@@ -231,19 +413,46 @@ impl RestartController {
         };
 
         // Serialize per-agent restarts and allocate a monotonic generation.
-        let generation = {
-            let mut map = self.in_flight.lock().unwrap();
-            if let Some(&active_gen) = map.get(&name) {
-                anyhow::bail!("restart already in progress for {name} (gen {active_gen})");
+        // `--now` cancels and supersedes any in-flight pre-exit wait through
+        // its per-generation cancel context (M2).
+        let (generation, slot, gen_ctx) = loop {
+            let existing = {
+                let mut map = self.in_flight.lock().unwrap();
+                if let Some(active) = map.get(&name) {
+                    Some(Arc::clone(active))
+                } else {
+                    let next = svc.bump_restart_gen(&name)?;
+                    let (gen_ctx, gen_cancel) = Context::with_cancel(&self.stop_ctx);
+                    let slot = Arc::new(InFlightSlot::new(next, gen_cancel));
+                    map.insert(name.clone(), Arc::clone(&slot));
+                    break (next, slot, gen_ctx);
+                }
+            };
+            let active = existing.unwrap();
+            if !req.now {
+                anyhow::bail!(
+                    "restart already in progress for {name} (gen {}); pass --now to supersede or --cancel to abort",
+                    active.generation
+                );
             }
-            let next = svc.bump_restart_gen(&name)?;
-            map.insert(name.clone(), next);
-            next
+            match active.cancel_and_wait(CancelDisposition::Superseded, CANCEL_WAIT_TIMEOUT) {
+                CancelResult::Cancelled | CancelResult::AlreadyFinished => continue,
+                CancelResult::PointOfNoReturn(active_gen) => {
+                    anyhow::bail!(
+                        "restart for {name} (gen {active_gen}) is already stopping/restarting and cannot be superseded"
+                    );
+                }
+                CancelResult::TimedOut(active_gen) => {
+                    anyhow::bail!(
+                        "timed out waiting for superseded restart of {name} (gen {active_gen}) to cancel"
+                    );
+                }
+            }
         };
         let guard = InFlightGuard {
             ctrl: Arc::clone(self),
             agent: name.clone(),
-            generation,
+            slot: Arc::clone(&slot),
         };
 
         // Subscribe to status + lifecycle + changed (for CHANGED_JOBS) events
@@ -258,14 +467,33 @@ impl RestartController {
         let sub = self.nc.subscribe_keys(&keys)?;
         self.nc.flush_timeout(SUBSCRIBE_FLUSH_TIMEOUT)?;
 
+        // Inspect live state once under the armed subscription so the controller
+        // is the single authority deciding `detach_if_busy` (L2) and initial phase.
+        let live_status = svc.status_info(&name).ok();
+        let live_jobs = qctx
+            .store()
+            .ok()
+            .map(|s| active_agent_jobs_with_hook(s, &self.nc, &self.host, &name))
+            .unwrap_or_default();
+        let needs_wait = !req.now
+            && match live_status.as_ref().map(|s| &s.status) {
+                Some(s) if *s == AGENT_STATUS_ENDED => false,
+                Some(s) if *s == AGENT_STATUS_IDLE => !live_jobs.is_empty(),
+                Some(_) => true,
+                None => false,
+            };
+        let detach = req.detach || (req.detach_if_busy && needs_wait);
+        req.detach = detach;
+
         // Clear any prior failed/interrupted error as this new generation takes over.
         let _ = svc.set_restart_error(&name, "");
         let initial_phase = if !req.now
-            && let Ok(st) = svc.status_info(&name)
-            && st.status == AGENT_STATUS_IDLE
-            && let Some(bg) = active_background_work(&qctx, &name, &st)
+            && live_status
+                .as_ref()
+                .is_some_and(|st| st.status == AGENT_STATUS_IDLE)
+            && !live_jobs.is_empty()
         {
-            bg.phase()
+            "waiting_jobs"
         } else {
             "waiting_turn_end"
         };
@@ -273,18 +501,21 @@ impl RestartController {
 
         let explicit_timeout = (req.timeout_ms > 0).then(|| Duration::from_millis(req.timeout_ms));
 
-        if req.detach {
+        if detach {
             let ctrl = Arc::clone(self);
             let req_cl = req.clone();
             let handoff_cl = explicit_handoff.clone();
             let old_cli_cl = old_cli_version.clone();
             let name_cl = name.clone();
+            let slot_cl = Arc::clone(&slot);
             let handle = std::thread::Builder::new()
                 .name(format!("restart-{name}"))
                 .spawn(move || {
                     let _guard = guard;
                     match ctrl.drive_restart(
-                        &ctrl.stop_ctx,
+                        &gen_ctx,
+                        None,
+                        &slot_cl,
                         sub,
                         &req_cl,
                         generation,
@@ -315,9 +546,30 @@ impl RestartController {
                         }
                         Err(e) => {
                             if is_canceled(&e) {
-                                (ctrl.log)(&format!(
-                                    "restart {name_cl} (gen {generation}) interrupted by bus shutdown"
-                                ));
+                                match slot_cl.disposition() {
+                                    Some(CancelDisposition::Superseded) => {
+                                        (ctrl.log)(&format!(
+                                            "restart {name_cl} (gen {generation}) superseded by a newer --now request"
+                                        ));
+                                    }
+                                    Some(CancelDisposition::UserCancelled) => {
+                                        let summary = format!(
+                                            "restart {name_cl} (gen {generation}) cancelled"
+                                        );
+                                        (ctrl.log)(&summary);
+                                        ctrl.notify_requester(
+                                            &req_cl.requested_by,
+                                            &name_cl,
+                                            &summary,
+                                            false,
+                                        );
+                                    }
+                                    None => {
+                                        (ctrl.log)(&format!(
+                                            "restart {name_cl} (gen {generation}) interrupted by bus shutdown"
+                                        ));
+                                    }
+                                }
                             } else {
                                 let summary =
                                     format!("restart {name_cl} (gen {generation}) failed: {e:#}");
@@ -361,10 +613,17 @@ impl RestartController {
             });
         }
 
-        // Synchronous path: cancelled by `rpc.stop()` (via `rpc_ctx`) or timeout.
+        // Synchronous path: cancelled by `rpc.stop()` / caller timeout (via
+        // `rpc_ctx`), bus shutdown (`stop_ctx`), or `--cancel`/`--now` (`slot`).
+        let _rpc_done = rpc_ctx.on_done({
+            let cancel = slot.cancel.clone();
+            move || cancel.cancel()
+        });
         let _guard = guard;
         self.drive_restart(
-            rpc_ctx,
+            &gen_ctx,
+            Some(rpc_ctx),
+            &slot,
             sub,
             &req,
             generation,
@@ -434,6 +693,8 @@ impl RestartController {
     fn drive_restart(
         &self,
         parent_ctx: &Context,
+        rpc_ctx: Option<&Context>,
+        slot: &InFlightSlot,
         mut sub: Subscription,
         req: &RestartRequest,
         generation: u64,
@@ -446,8 +707,8 @@ impl RestartController {
         let svc = qctx.service()?;
         let name = req.agent.trim();
         // Detached restarts without an explicit `--timeout` wait unbounded on
-        // bus events (only cancelled by bus shutdown or agent removal).
-        // Synchronous restarts stay bounded by `DEFAULT_RESTART_TIMEOUT`.
+        // bus events (cancelled by `--cancel`, `--now`, bus shutdown, or agent
+        // removal). Synchronous restarts stay bounded by `DEFAULT_RESTART_TIMEOUT`.
         let (bounded_ctx, _cancel);
         let turn_wait_ctx: &Context = if req.detach && explicit_timeout.is_none() {
             parent_ctx
@@ -463,6 +724,7 @@ impl RestartController {
             &qctx,
             parent_ctx,
             turn_wait_ctx,
+            slot,
             &mut sub,
             req,
             generation,
@@ -474,8 +736,28 @@ impl RestartController {
         let _ = sub.unsubscribe();
         if let Err(ref e) = res {
             if is_canceled(e) {
-                let _ = svc.set_restart_error(name, "interrupted by bus shutdown");
-                self.set_phase(svc, name, "interrupted");
+                match slot.disposition() {
+                    Some(CancelDisposition::Superseded) => {
+                        // A newer `--now` generation is taking over immediately;
+                        // leave `_restart_state` / `_restart_error` to it.
+                        slot.mark_aborted_by_cancel();
+                    }
+                    Some(CancelDisposition::UserCancelled) => {
+                        slot.mark_aborted_by_cancel();
+                        let _ = svc.set_restart_error(name, "");
+                        self.set_phase(svc, name, "cancelled");
+                    }
+                    None => {
+                        if rpc_ctx.is_some_and(|c| c.err() == Some(ContextError::DeadlineExceeded))
+                        {
+                            let _ = svc.set_restart_error(name, "caller RPC timed out");
+                            self.set_phase(svc, name, "failed");
+                        } else {
+                            let _ = svc.set_restart_error(name, "interrupted by bus shutdown");
+                            self.set_phase(svc, name, "interrupted");
+                        }
+                    }
+                }
             } else {
                 let reason = one_line(&format!("{e:#}"));
                 let _ = svc.set_restart_error(name, &reason);
@@ -491,6 +773,7 @@ impl RestartController {
         qctx: &Ctx,
         parent_ctx: &Context,
         turn_wait_ctx: &Context,
+        slot: &InFlightSlot,
         sub: &mut Subscription,
         req: &RestartRequest,
         generation: u64,
@@ -551,25 +834,52 @@ impl RestartController {
             }
 
             if !req.now
-                && let Some(bg) = active_background_work(qctx, name, &current)
+                && let Ok(store) = qctx.store()
             {
-                let phase = bg.phase();
-                let desc = bg.describe();
-                self.set_phase(svc, name, phase);
-                (self.log)(&format!(
-                    "restart {name} (gen {generation}): waiting on background work ({desc})"
-                ));
-                let guard_at = if current.updated_at.is_zero() {
-                    agent_bus::time_now()
-                } else {
-                    BusTime(current.updated_at.0)
-                };
-                if wait_for_background_clear(sub, turn_wait_ctx, name, &guard_at, &self.log)? {
-                    already_ended = true;
-                    break;
+                let jobs = active_agent_jobs_with_hook(store, &self.nc, &self.host, name);
+                if !jobs.is_empty() {
+                    let job_pairs: Vec<(i64, String)> =
+                        jobs.iter().map(|j| (j.id, j.script.clone())).collect();
+                    let desc = format_jobs_summary(&job_pairs);
+                    self.set_phase(svc, name, "waiting_jobs");
+                    (self.log)(&format!(
+                        "restart {name} (gen {generation}): waiting on background work ({desc})"
+                    ));
+                    // Hold an OS ExitWatch (pidfd / kqueue) on each blocking job's
+                    // process so a SIGKILLed runner wakes immediately (M3).
+                    let (watches, primary_exited) = open_job_exit_watches(&jobs);
+                    let after_jobs = active_agent_jobs_with_hook(store, &self.nc, &self.host, name);
+                    if after_jobs.is_empty() {
+                        continue;
+                    }
+                    if primary_exited
+                        && (after_jobs.len() != jobs.len()
+                            || after_jobs
+                                .iter()
+                                .zip(jobs.iter())
+                                .any(|(a, b)| a.id != b.id))
+                    {
+                        continue;
+                    }
+                    let guard_at = if current.updated_at.is_zero() {
+                        agent_bus::time_now()
+                    } else {
+                        BusTime(current.updated_at.0)
+                    };
+                    if wait_for_background_clear(
+                        sub,
+                        turn_wait_ctx,
+                        name,
+                        &guard_at,
+                        &watches,
+                        &self.log,
+                    )? {
+                        already_ended = true;
+                        break;
+                    }
+                    // Re-verify live status and remaining background jobs on wake.
+                    continue;
                 }
-                // Re-verify live status and remaining background work on wake.
-                continue;
             }
 
             // Re-check resume working directory right before triggering a
@@ -649,6 +959,13 @@ impl RestartController {
                 continue;
             }
 
+            // Point of no return: commit to stopping before issuing `/exit` or
+            // `stop_session` so a concurrent `--cancel` / `--now` never races
+            // with shutdown/relaunch (M2).
+            if !slot.try_enter_point_of_no_return() {
+                return Err(ContextError::Canceled.into());
+            }
+
             // 3. Re-verified idle (or `--now`): perform graceful stop.
             self.set_phase(svc, name, "stopping");
             let watches = open_pid_watches(&svc.pane_cli_pids(name));
@@ -721,6 +1038,11 @@ impl RestartController {
                     old_practice_ver,
                     old_cli_version,
                 ));
+            }
+            // Already-ended path skips step 3, so mark the point of no return
+            // right before relaunch.
+            if !slot.try_enter_point_of_no_return() {
+                return Err(ContextError::Canceled.into());
             }
         }
 
@@ -827,30 +1149,18 @@ pub(crate) fn restart_missing_cwd_reason(ctx: &Ctx, agent: &Agent) -> Option<Str
     None
 }
 
-/// Active background work that prevents restarting an otherwise-idle agent
-/// until it finishes (unless `--now` is passed).
+/// One live `agent run` job blocking a restart, along with its OS process IDs
+/// for `ExitWatch` wakeups.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum BackgroundWait {
-    /// Active `agent run` job(s) started by this agent (`job.by == name`).
-    Jobs(Vec<(i64, String)>),
-    /// Live agy terminal footer still reports `N task(s)` running.
-    AgyScreenTasks(usize),
-}
-
-impl BackgroundWait {
-    pub(crate) fn phase(&self) -> &'static str {
-        match self {
-            Self::Jobs(_) => "waiting_jobs",
-            Self::AgyScreenTasks(_) => "waiting_turn_end",
-        }
-    }
-
-    pub(crate) fn describe(&self) -> String {
-        match self {
-            Self::Jobs(jobs) => format_jobs_summary(jobs),
-            Self::AgyScreenTasks(n) => format!("{n} agy background task(s) on screen"),
-        }
-    }
+pub(crate) struct ActiveJob {
+    pub id: i64,
+    pub script: String,
+    /// Primary liveness PID checked by `agent_fleet::run::is_running`
+    /// (`job.pid` once spawned, else `job.runner_pid`).
+    pub primary_pid: Option<i32>,
+    /// Runner PID when distinct from `primary_pid`, so SIGKILLing the runner
+    /// also wakes the wait immediately.
+    pub runner_pid: Option<i32>,
 }
 
 /// Formats one or more running `agent run` jobs compactly for logs and CLI output.
@@ -876,7 +1186,7 @@ pub(crate) fn format_jobs_summary(jobs: &[(i64, String)]) -> String {
 }
 
 /// Returns live `agent run` jobs started by `name` (settled so dead runners do
-/// not block restarts).
+/// not block restarts). Used by CLI dry-run / candidate inspection.
 pub(crate) fn active_agent_jobs(store: &Store, name: &str) -> Vec<(i64, String)> {
     let Ok(jobs) = fleet_run::list(store, false) else {
         return Vec::new();
@@ -887,8 +1197,88 @@ pub(crate) fn active_agent_jobs(store: &Store, name: &str) -> Vec<(i64, String)>
         .collect()
 }
 
+/// Returns live `agent run` jobs started by `name`, settling any dead runners
+/// through `list_with_hook` so `CHANGED_JOBS` is published on the bus for every
+/// job found gone (M3).
+fn active_agent_jobs_with_hook(store: &Store, nc: &Conn, host: &str, name: &str) -> Vec<ActiveJob> {
+    let on_gone = |job_id: i64| {
+        let ev = ChangedEvent {
+            host: host.to_string(),
+            what: CHANGED_JOBS.to_string(),
+            id: job_id.to_string(),
+            at: agent_bus::time_now(),
+        };
+        if publish_changed(nc, &ev).is_ok() {
+            let _ = nc.flush();
+        }
+    };
+    let Ok(jobs) = fleet_run::list_with_hook(store, false, Some(&on_gone)) else {
+        return Vec::new();
+    };
+    jobs.into_iter()
+        .filter(|j| j.running() && j.by == name)
+        .map(|j| {
+            let primary_pid = if j.pid > 0 {
+                i32::try_from(j.pid).ok()
+            } else if j.runner_pid > 0 {
+                i32::try_from(j.runner_pid).ok()
+            } else {
+                None
+            };
+            let runner_pid = if j.runner_pid > 0 && Some(j.runner_pid) != primary_pid.map(i64::from)
+            {
+                i32::try_from(j.runner_pid).ok()
+            } else {
+                None
+            };
+            ActiveJob {
+                id: j.id,
+                script: j.script,
+                primary_pid,
+                runner_pid,
+            }
+        })
+        .collect()
+}
+
+/// Opens non-exited OS `ExitWatch` handles (`pidfd` / `kqueue`) for each
+/// blocking job's process. Returns `(live_watches, any_primary_already_exited)`.
+fn open_job_exit_watches(jobs: &[ActiveJob]) -> (Vec<ExitWatch>, bool) {
+    let mut watches = Vec::new();
+    let mut seen = HashSet::new();
+    let mut primary_exited = false;
+    let now = Instant::now();
+    for job in jobs {
+        if let Some(pid) = job.primary_pid
+            && seen.insert(pid)
+        {
+            match ExitWatch::open(pid) {
+                Ok(Some(w)) => {
+                    if w.wait_until(now).unwrap_or(false) {
+                        primary_exited = true;
+                    } else {
+                        watches.push(w);
+                    }
+                }
+                Ok(None) => primary_exited = true,
+                Err(_) => {}
+            }
+        }
+        if let Some(rpid) = job.runner_pid
+            && seen.insert(rpid)
+            && let Ok(Some(w)) = ExitWatch::open(rpid)
+            && !w.wait_until(now).unwrap_or(false)
+        {
+            watches.push(w);
+        }
+    }
+    (watches, primary_exited)
+}
+
 /// Returns the running background task count shown in an `agy` agent's visible
-/// footer, or `0` for other backends / unreadable screens.
+/// footer, or `0` for other backends / unreadable screens. Informational only
+/// for CLI output (never blocks the controller, since agy emits no hook when a
+/// background task ends without a new turn).
 pub(crate) fn agy_screen_running_tasks(svc: &agent_service::AgentService, name: &str) -> usize {
     let Ok(agent) = svc.agent(name) else {
         return 0;
@@ -905,28 +1295,29 @@ pub(crate) fn agy_screen_running_tasks(svc: &agent_service::AgentService, name: 
     agy_footer_running_tasks(&screen).unwrap_or(0)
 }
 
-/// Checks whether an otherwise-idle agent still has active background work
-/// (`agent run` jobs or agy footer tasks) that should finish before `/exit`.
-pub(crate) fn active_background_work(
-    ctx: &Ctx,
-    name: &str,
-    status: &StatusInfo,
-) -> Option<BackgroundWait> {
-    if let Ok(store) = ctx.store() {
-        let jobs = active_agent_jobs(store, name);
-        if !jobs.is_empty() {
-            return Some(BackgroundWait::Jobs(jobs));
+fn make_wake_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: `fds` is a valid 2-element array for pipe(2).
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: both descriptors were just created by pipe(2).
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    for fd in [read_fd.as_raw_fd(), write_fd.as_raw_fd()] {
+        // SAFETY: setting FD_CLOEXEC and O_NONBLOCK on freshly created pipe fds.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+            let fl = libc::fcntl(fd, libc::F_GETFL);
+            if fl >= 0 {
+                let _ = libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+            }
         }
     }
-    if status.status == AGENT_STATUS_IDLE
-        && let Ok(svc) = ctx.service()
-    {
-        let n = agy_screen_running_tasks(svc, name);
-        if n > 0 {
-            return Some(BackgroundWait::AgyScreenTasks(n));
-        }
-    }
-    None
+    Ok((read_fd, write_fd))
 }
 
 /// Waits on `sub` until `name` reports `idle` (returns `Ok(false)`) or `ended`
@@ -973,10 +1364,85 @@ fn wait_for_turn_end(
     }
 }
 
-/// Waits event-driven on `sub` until either `CHANGED_JOBS` / `CHANGED_STORE`
-/// fires, `name`'s status changes (new turn or exit), or `name` is removed.
-/// Returns `Ok(true)` if `name` ended, `Ok(false)` to re-verify live state.
+/// Waits event-driven on `sub` AND any `ExitWatch` descriptors for blocking
+/// job processes until either a watched PID exits, `CHANGED_JOBS` /
+/// `CHANGED_STORE` fires, `name`'s status changes (new turn or exit), or `name`
+/// is removed. Returns `Ok(true)` if `name` ended, `Ok(false)` to re-verify
+/// live state.
 fn wait_for_background_clear(
+    sub: &mut Subscription,
+    ctx: &Context,
+    name: &str,
+    guard_at: &BusTime,
+    watches: &[ExitWatch],
+    log: &Log,
+) -> anyhow::Result<bool> {
+    if watches.is_empty() {
+        return wait_for_background_events(sub, ctx, name, guard_at, log);
+    }
+    let Ok((read_fd, write_fd)) = make_wake_pipe() else {
+        return wait_for_background_events(sub, ctx, name, guard_at, log);
+    };
+    let (wait_ctx, wait_cancel) = Context::with_cancel(ctx);
+    let pid_exited = AtomicBool::new(false);
+    let read_raw = read_fd.as_raw_fd();
+    let watch_fds: Vec<RawFd> = watches.iter().map(ExitWatch::raw_fd).collect();
+
+    std::thread::scope(|scope| {
+        let pid_exited_ref = &pid_exited;
+        let wait_cancel_ref = &wait_cancel;
+        scope.spawn(move || {
+            let mut pfds = Vec::with_capacity(1 + watch_fds.len());
+            pfds.push(libc::pollfd {
+                fd: read_raw,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            for &fd in &watch_fds {
+                pfds.push(libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+            loop {
+                for p in &mut pfds {
+                    p.revents = 0;
+                }
+                // SAFETY: `pfds` holds open descriptors that outlive this
+                // scoped thread (`read_fd` and `watches`).
+                let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+                if rc < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if pfds[0].revents != 0 {
+                    break;
+                }
+                if pfds[1..].iter().any(|p| p.revents != 0) {
+                    pid_exited_ref.store(true, Ordering::Release);
+                    wait_cancel_ref.cancel();
+                    break;
+                }
+            }
+        });
+
+        let res = match wait_for_background_events(sub, &wait_ctx, name, guard_at, log) {
+            Ok(ended) => Ok(ended),
+            Err(_) if pid_exited.load(Ordering::Acquire) && !ctx.is_done() => Ok(false),
+            Err(e) => Err(e),
+        };
+        let byte: u8 = 1;
+        // SAFETY: `write_fd` is an open non-blocking pipe write end; waking
+        // `poll(2)` ensures the scoped thread exits immediately before join.
+        let _ = unsafe { libc::write(write_fd.as_raw_fd(), (&raw const byte).cast(), 1) };
+        res
+    })
+}
+
+fn wait_for_background_events(
     sub: &mut Subscription,
     ctx: &Context,
     name: &str,
