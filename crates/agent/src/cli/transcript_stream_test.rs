@@ -3615,15 +3615,28 @@ fn missing_parent_dir_upgrades_watch_in_phase1_and_phase2() {
         fs::remove_dir_all(&log_dir).unwrap();
         assert!(!log_dir.exists());
 
-        let (park_tx, park_rx) = mpsc::channel::<()>();
+        let (park_tx, park_rx) = mpsc::channel::<PathBuf>();
         let resolver = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc))
             .with_serve_remote_transcript(true)
             .with_tailer_hooks(TailerTestHooks {
-                on_phase1_park: Some(Arc::new(move || {
-                    let _ = park_tx.send(());
+                on_phase1_park: Some(Arc::new(move |watched| {
+                    let _ = park_tx.send(watched.to_path_buf());
                 })),
                 ..Default::default()
             });
+
+        let wait_parked_on = |want: &Path, label: &str| {
+            let deadline = Instant::now() + TEST_TIMEOUT;
+            loop {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                let got = park_rx
+                    .recv_timeout(rem)
+                    .unwrap_or_else(|e| panic!("{label}: timed out waiting for {want:?}: {e}"));
+                if got == want {
+                    return;
+                }
+            }
+        };
 
         let res = resolver.connect("leaf", "transcript/worker").unwrap();
         let mut s = res.stream;
@@ -3633,38 +3646,62 @@ fn missing_parent_dir_upgrades_watch_in_phase1_and_phase2() {
         let mut r = BufReader::new(s);
 
         // 1. Tailer parks on `dir` waiting for `log_dir` to appear.
-        park_rx
-            .recv_timeout(TEST_TIMEOUT)
-            .expect("Phase 1 never parked watching missing log_dir ancestor");
+        wait_parked_on(
+            dir.path(),
+            "Phase 1 never parked watching missing log_dir ancestor",
+        );
 
         // 2. Create empty `log_dir` -> fallback watch MUST upgrade onto `log_dir`
         //    and re-park waiting for `worker.transcripts`!
         fs::create_dir(&log_dir).unwrap();
-        park_rx
-            .recv_timeout(TEST_TIMEOUT)
-            .expect("Phase 1 did not upgrade watch when log_dir appeared");
+        wait_parked_on(
+            &log_dir,
+            "Phase 1 did not upgrade watch when log_dir appeared",
+        );
 
-        // 3. Register a transcript path inside a 2-level NOT-YET-CREATED dir
-        //    `<tmp>/nested/sub/sess.jsonl` -> tailer wakes on `worker.transcripts`
-        //    and installs a fallback watch on `<tmp>` for `nested`.
+        // 3. Deterministically exercise the 2-syscall `open(O_CREAT)` -> `write()`
+        //    race on `<log_dir>/worker.transcripts` (which on macOS kqueue requires
+        //    upgrading from `dir_fd` to a file vnode watch when `worker.transcripts`
+        //    appears empty before its first line is written):
+        //    3a. Create 0-byte `worker.transcripts`, wait for Phase 1 to wake and
+        //        re-park on the empty file (`log_dir`).
+        let list_path = PathBuf::from(svc.config().transcripts_path("worker"));
+        let mut list_f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&list_path)
+            .unwrap();
+        wait_parked_on(
+            &log_dir,
+            "Phase 1 did not re-park after empty worker.transcripts creation",
+        );
+
+        //    3b. Now write the transcript path inside a 2-level NOT-YET-CREATED dir
+        //        `<tmp>/nested/sub/sess.jsonl` into the already-open file -> tailer
+        //        MUST wake on the write (no bus!) and switch to watching `<tmp>` for `nested`.
         let nested = dir.path().join("nested");
         let sub = nested.join("sub");
         let tx_path = sub.join("sess.jsonl");
-        register_transcript(&svc, "worker", "claude", &tx_path);
-        park_rx
-            .recv_timeout(TEST_TIMEOUT)
-            .expect("Phase 1 did not switch watch to missing nested transcript dir");
+        writeln!(list_f, "claude\t{}", tx_path.to_string_lossy()).unwrap();
+        list_f.flush().unwrap();
+        drop(list_f);
+        wait_parked_on(
+            dir.path(),
+            "Phase 1 did not wake on write to pre-created worker.transcripts and switch watch to <tmp>",
+        );
 
         // 4. Create `nested`, wait for upgrade onto `nested` watching `sub`;
         //    then create `sub`, wait for upgrade onto `sub` watching `sess.jsonl`.
         fs::create_dir(&nested).unwrap();
-        park_rx
-            .recv_timeout(TEST_TIMEOUT)
-            .expect("Phase 1 did not upgrade watch from <tmp> to <tmp>/nested");
+        wait_parked_on(
+            &nested,
+            "Phase 1 did not upgrade watch from <tmp> to <tmp>/nested",
+        );
         fs::create_dir(&sub).unwrap();
-        park_rx
-            .recv_timeout(TEST_TIMEOUT)
-            .expect("Phase 1 did not upgrade watch from <tmp>/nested to <tmp>/nested/sub");
+        wait_parked_on(
+            &sub,
+            "Phase 1 did not upgrade watch from <tmp>/nested to <tmp>/nested/sub",
+        );
 
         // 5. Finally create `sess.jsonl` with Line 1 -> stream immediately enters
         //    Phase 2 and delivers opening `Session` + Line 1, then live Line 2!
@@ -3680,9 +3717,12 @@ fn missing_parent_dir_upgrades_watch_in_phase1_and_phase2() {
             read_frame(&mut r),
             Some(TranscriptStreamFrame::Session(_))
         ));
-        let ev1 = match read_frame(&mut r).expect("expected first event after dir creation") {
-            TranscriptStreamFrame::Event(m) => m,
-            other => panic!("expected first event, got {other:?}"),
+        let ev1 = loop {
+            match read_frame(&mut r).expect("expected first event after dir creation") {
+                TranscriptStreamFrame::Event(m) => break m,
+                TranscriptStreamFrame::Session(_) => continue,
+                other => panic!("expected first event, got {other:?}"),
+            }
         };
         assert_eq!(ev1["prompt"]["text"], "first after mkdir");
 

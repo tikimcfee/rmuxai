@@ -59,6 +59,9 @@ use super::transcript::{
 };
 use super::watch::nonblocking_pipe;
 
+#[cfg(test)]
+pub(crate) type Phase1ParkHook = Arc<dyn Fn(&Path) + Send + Sync>;
+
 /// Test-only observation hooks for deterministic synchronization (zero sleeps,
 /// zero `yield_now` polling loops).
 #[cfg(test)]
@@ -72,8 +75,8 @@ pub(crate) struct TailerTestHooks {
     /// Fired after `run_transcript_tailer` drops `svc_end` and exits.
     pub(crate) on_exit: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Fired right before Phase 1 enters `poll(2)` (after installing/upgrading
-    /// `pending_watcher` and re-checking disk).
-    pub(crate) on_phase1_park: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// `pending_watcher` and re-checking disk), passing the watched directory.
+    pub(crate) on_phase1_park: Option<Phase1ParkHook>,
     /// Fired right after Phase 2 successfully re-arms `watcher` (e.g., when a
     /// fallback grandparent watch upgrades to the newly created `list_dir`).
     pub(crate) on_rearm: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -839,6 +842,8 @@ mod linux_inotify {
         /// child path so `needs_upgrade()` catches creation that raced ahead of
         /// `inotify_add_watch`.
         fallback_child: Option<PathBuf>,
+        #[cfg(test)]
+        watched_dir: PathBuf,
         watch_dead: bool,
     }
 
@@ -853,6 +858,8 @@ mod linux_inotify {
                 flags: Arc::new(AtomicU8::new(0)),
                 handles: Vec::new(),
                 fallback_child: None,
+                #[cfg(test)]
+                watched_dir: PathBuf::new(),
                 watch_dead: false,
             })
         }
@@ -881,6 +888,10 @@ mod linux_inotify {
             let is_fallback = fallback_child.is_some();
             let mut w = Self::new_empty()?;
             w.fallback_child = fallback_child;
+            #[cfg(test)]
+            {
+                w.watched_dir = watch_dir.to_path_buf();
+            }
             w.add(
                 watch_dir,
                 libc::IN_CREATE
@@ -958,6 +969,11 @@ mod linux_inotify {
             self.wake_rd.as_raw_fd()
         }
 
+        #[cfg(test)]
+        pub(super) fn watched_dir(&self) -> &Path {
+            &self.watched_dir
+        }
+
         /// True when a fallback ancestor watch's target directory now exists
         /// on disk (e.g., created concurrently with watch installation) and the
         /// watcher must be upgraded onto the real directory.
@@ -1013,6 +1029,8 @@ struct TranscriptFileWatcher {
     upgrade_on_appear: bool,
     /// Missing directory child being waited on via an ancestor fallback watch.
     fallback_child: Option<std::path::PathBuf>,
+    #[cfg(test)]
+    watched_dir: std::path::PathBuf,
     watch_dead: bool,
 }
 
@@ -1080,14 +1098,41 @@ impl TranscriptFileWatcher {
 
     fn watch_dir(dir: &Path, target_name: Option<&OsStr>) -> io::Result<Self> {
         let (watch_dir, filter_name, fallback_child) = resolve_watch_dir(dir, target_name);
-        let upgrade_on_appear = fallback_child.is_some();
         let pending_target = filter_name.map(|n| watch_dir.join(n));
-        let dir_fd = Self::open_evtonly(watch_dir, false)?;
         let kq_fd = Self::make_kqueue()?;
-        Self::register_vnode(kq_fd.as_raw_fd(), dir_fd.as_raw_fd())?;
+        // On macOS kqueue, EVFILT_VNODE on a directory fires on `open(O_CREAT)`
+        // (entry creation) but NOT on subsequent `write(2)` to that file. When
+        // waiting on a target file (e.g., `<log_dir>/<agent>.transcripts`) in an
+        // existing directory:
+        // - If the file already exists (e.g., created 0-byte before its first
+        //   line was written), watch the file vnode directly so `write(2)` wakes
+        //   Phase 1 immediately.
+        // - Otherwise watch the directory with `upgrade_on_appear = true` so the
+        //   moment `open(O_CREAT)` creates the file, Phase 1 upgrades onto the
+        //   file vnode if it is still empty.
+        let (file_fd, dir_fd, upgrade_on_appear) = if fallback_child.is_none()
+            && let Some(ref target) = pending_target
+        {
+            match Self::open_evtonly(target, false) {
+                Ok(ffd) => {
+                    Self::register_vnode(kq_fd.as_raw_fd(), ffd.as_raw_fd())?;
+                    (Some(ffd), None, false)
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let dfd = Self::open_evtonly(watch_dir, false)?;
+                    Self::register_vnode(kq_fd.as_raw_fd(), dfd.as_raw_fd())?;
+                    (None, Some(dfd), true)
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            let dfd = Self::open_evtonly(watch_dir, false)?;
+            Self::register_vnode(kq_fd.as_raw_fd(), dfd.as_raw_fd())?;
+            (None, Some(dfd), fallback_child.is_some())
+        };
         Ok(Self {
-            file_fd: None,
-            dir_fd: Some(dir_fd),
+            file_fd,
+            dir_fd,
             list_fd: None,
             list_dir_fd: None,
             kq_fd,
@@ -1095,6 +1140,8 @@ impl TranscriptFileWatcher {
             pending_target,
             upgrade_on_appear,
             fallback_child,
+            #[cfg(test)]
+            watched_dir: watch_dir.to_path_buf(),
             watch_dead: false,
         })
     }
@@ -1149,6 +1196,11 @@ impl TranscriptFileWatcher {
             pending_target,
             upgrade_on_appear,
             fallback_child,
+            #[cfg(test)]
+            watched_dir: path
+                .parent()
+                .unwrap_or_else(|| Path::new("/"))
+                .to_path_buf(),
             watch_dead: false,
         })
     }
@@ -1157,14 +1209,19 @@ impl TranscriptFileWatcher {
         self.kq_fd.as_raw_fd()
     }
 
+    #[cfg(test)]
+    fn watched_dir(&self) -> &Path {
+        &self.watched_dir
+    }
+
     fn needs_upgrade(&self) -> bool {
         self.fallback_child.as_deref().is_some_and(Path::is_dir)
-            || (self.list_dir_fd.is_some()
+            || (self.upgrade_on_appear
                 && self.fallback_child.is_none()
                 && self
                     .pending_target
                     .as_deref()
-                    .is_some_and(|p| std::fs::symlink_metadata(p).is_ok()))
+                    .is_some_and(|p| std::fs::metadata(p).is_ok()))
     }
 
     fn drain(&mut self) -> (bool, bool) {
@@ -1236,7 +1293,12 @@ impl TranscriptFileWatcher {
                             Some(target) => {
                                 if std::fs::symlink_metadata(target).is_ok() {
                                     relevant = true;
-                                    if self.upgrade_on_appear {
+                                    let can_upgrade = if self.fallback_child.is_some() {
+                                        target.is_dir()
+                                    } else {
+                                        std::fs::metadata(target).is_ok()
+                                    };
+                                    if self.upgrade_on_appear && can_upgrade {
                                         self.watch_dead = true;
                                     }
                                 }
@@ -1249,7 +1311,12 @@ impl TranscriptFileWatcher {
                         Some(target) => {
                             if std::fs::symlink_metadata(target).is_ok() {
                                 relevant = true;
-                                if self.upgrade_on_appear {
+                                let can_upgrade = if self.fallback_child.is_some() {
+                                    target.is_dir()
+                                } else {
+                                    std::fs::metadata(target).is_ok()
+                                };
+                                if self.upgrade_on_appear && can_upgrade {
                                     self.watch_dead = true;
                                 }
                             }
@@ -1291,6 +1358,10 @@ impl TranscriptFileWatcher {
     }
     fn raw_fd(&self) -> RawFd {
         -1
+    }
+    #[cfg(test)]
+    fn watched_dir(&self) -> &Path {
+        Path::new("")
     }
     fn needs_upgrade(&self) -> bool {
         false
@@ -1940,8 +2011,10 @@ fn run_transcript_tailer(
             }
 
             #[cfg(test)]
-            if let Some(ref cb) = hooks.on_phase1_park {
-                cb();
+            if let Some(ref cb) = hooks.on_phase1_park
+                && let Some((_, ref w)) = pending_watcher
+            {
+                cb(w.watched_dir());
             }
             loop {
                 let fs_fd = pending_watcher.as_ref().map_or(-1, |(_, w)| w.raw_fd());
