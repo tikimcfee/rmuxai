@@ -10,7 +10,8 @@
 //!   line each runs, and what a confirmation names.
 //! - [`follow`] reads the bus's lines: what changed, and which host and slices to read again.
 //! - [`messages`] keeps each host's recent message backlog merged with live `message` events.
-//! - [`runner`] runs the host-configured `agent` binary (or reads a fixture) off the UI thread.
+//! - `runner` (behind the `cli-runner` feature, on by default) runs the host-configured
+//!   `agent` binary (or reads a fixture) off the UI thread.
 //! - [`fixture`] builds a realistic [`View`] for tests.
 
 pub mod agents;
@@ -23,6 +24,7 @@ pub mod friction;
 pub mod history;
 pub mod layout;
 pub mod messages;
+#[cfg(feature = "cli-runner")]
 pub mod runner;
 pub mod sessions;
 pub mod sort;
@@ -37,6 +39,7 @@ pub use agent_manage::{
     human_bytes, human_tokens,
 };
 pub use messages::MessageLog;
+#[cfg(feature = "cli-runner")]
 pub use runner::{AgentCli, Follower};
 pub use state::Model;
 

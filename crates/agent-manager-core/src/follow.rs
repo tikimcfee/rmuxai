@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use agent_manage::{MessageLine, Slice};
+use agent_manage::{DecisionDetail, MessageLine, Slice, TaskDetail};
 use serde::Deserialize;
 
 /// One status event: what an agent reported (not the resolved status; a host read corrects it).
@@ -211,6 +211,34 @@ pub enum Follow {
     Ended(String),
 }
 
+/// How a bus stream ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ended {
+    pub why: String,
+    /// It had connected: its subscription closed, so starting it again is worth it. One
+    /// that never connected (an `agent` without `--all-kinds`, no bus) would only fail again.
+    pub connected: bool,
+}
+
+/// Splits comma-separated host entries, trims whitespace, drops empty entries,
+/// and deduplicates while preserving order.
+pub(crate) fn normalize_hosts<I, S>(hosts: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out = Vec::new();
+    for h in hosts {
+        for part in h.as_ref().split(',') {
+            let name = part.trim();
+            if !name.is_empty() && !out.iter().any(|x| x == name) {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
+}
+
 /// A whole-view read to start, numbered so its answer is applied only where nothing newer
 /// about the same `(host, slice)` was applied first.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -305,6 +333,14 @@ pub struct ItemRead {
     pub seq: u64,
     pub kind: ItemKind,
     pub id: String,
+}
+
+/// What a single-item read (`agent task show <id> --json` or `agent decide show <id> --json`)
+/// returns to [`crate::Model::item_read_done`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItemAnswer {
+    Task(Box<TaskDetail>),
+    Decision(Box<DecisionDetail>),
 }
 
 /// Which reads run, and which answer each `(host, slice)` or fleet item shows.
@@ -629,5 +665,14 @@ mod tests {
             ItemKind::Task,
             &format!("{}-t1", "a".repeat(65))
         ));
+    }
+
+    #[test]
+    fn normalize_hosts_splits_trims_and_deduplicates() {
+        assert_eq!(
+            normalize_hosts([" hub , laptop ", "", "phone,hub", "  "]),
+            vec!["hub", "laptop", "phone"]
+        );
+        assert!(normalize_hosts::<_, &str>([]).is_empty());
     }
 }

@@ -13,17 +13,16 @@ use agent_manage::{
 use chrono::{DateTime, Local, Utc};
 
 use crate::agents::{self, AgentKey, AgentLine};
-use crate::commands::{self, Command, Confirm, Offer};
+use crate::commands::{self, Command, Confirm, Offer, Output};
 use crate::decisions::{self, DecisionLine};
 use crate::follow::{
-    BusLine, Follow, HostRead, ItemKind, ItemRead, MAX_IN_FLIGHT_ITEM_READS, Reads, ViewRead,
-    is_valid_item_id,
+    BusLine, Ended, Follow, HostRead, ItemAnswer, ItemKind, ItemRead, MAX_IN_FLIGHT_ITEM_READS,
+    Reads, ViewRead, is_valid_item_id, normalize_hosts,
 };
 use crate::friction::{self, FrictionKey, FrictionLine};
 use crate::history::{self, HistoryKey, HistoryLine};
 use crate::layout::Layout;
 use crate::messages::{LiveIngest, MessageLog};
-use crate::runner::{ItemAnswer, Output};
 use crate::sessions::{self, Filter, SessionKey, SessionLine, Totals};
 use crate::sort::Orders;
 use crate::tasks::{self, TaskFilter, TaskLine};
@@ -359,7 +358,7 @@ impl Model {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        self.hosts = crate::runner::normalize_hosts(hosts);
+        self.hosts = normalize_hosts(hosts);
         self
     }
 
@@ -401,7 +400,7 @@ impl Model {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let next = crate::runner::normalize_hosts(hosts);
+        let next = normalize_hosts(hosts);
         if next == self.hosts {
             return Effect::None;
         }
@@ -1509,7 +1508,7 @@ impl Model {
     /// The bus stream ended. Whether to start it again now: only one that had connected,
     /// and only once until a stream proves itself with a real event. Otherwise the
     /// status line says why it stopped, and a person's refresh starts it again.
-    pub fn bus_ended(&mut self, end: &crate::runner::Ended) -> bool {
+    pub fn bus_ended(&mut self, end: &Ended) -> bool {
         if !self.follow {
             self.following = Follow::Off;
             return false;
@@ -4006,8 +4005,8 @@ mod tests {
         );
     }
 
-    fn end(connected: bool) -> crate::runner::Ended {
-        crate::runner::Ended {
+    fn end(connected: bool) -> Ended {
+        Ended {
             why: "the stream ended; it last said: Error: subscription closed".into(),
             connected,
         }
