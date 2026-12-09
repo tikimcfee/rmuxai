@@ -15,9 +15,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
@@ -302,11 +302,22 @@ fn link_via_relay(hub: &Host, laptop: &Host) -> TcpRelay {
     relay
 }
 
+/// Outcome of a bounded [`PtyChild::wait_exit`] call, including the exact
+/// `ExitStatus` (code or terminating signal), the PTY's termios captured
+/// immediately after the child exited while the master fd is still open, and
+/// all PTY output collected.
+struct PtyExit {
+    status: ExitStatus,
+    termios: Option<libc::termios>,
+    output: String,
+}
+
 /// Real PTY running an `agent attach` or `agent resume --attach` child process
 /// with event-driven output observation (zero sleeps).
 struct PtyChild {
     master: Option<File>,
-    child: Child,
+    child: Option<Child>,
+    pid: i32,
     chunks: mpsc::Receiver<Vec<u8>>,
     collected: Vec<u8>,
     drain: Option<JoinHandle<()>>,
@@ -378,9 +389,11 @@ impl PtyChild {
             }
         });
 
+        let pid = child.id() as i32;
         Self {
             master: Some(master),
-            child,
+            child: Some(child),
+            pid,
             chunks,
             collected: Vec::new(),
             drain: Some(drain),
@@ -388,7 +401,20 @@ impl PtyChild {
     }
 
     fn pid(&self) -> i32 {
-        self.child.id() as i32
+        self.pid
+    }
+
+    fn master_termios(&self) -> Option<libc::termios> {
+        let m = self.master.as_ref()?;
+        // SAFETY: tcgetattr on owned open PTY master fd.
+        unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(m.as_raw_fd(), &mut t) == 0 {
+                Some(t)
+            } else {
+                None
+            }
+        }
     }
 
     fn output_len(&self) -> usize {
@@ -425,8 +451,44 @@ impl PtyChild {
         m.flush().unwrap();
     }
 
-    fn wait_exit(mut self) -> (i32, String) {
-        let status = self.child.wait().expect("wait child");
+    /// Waits for the child to exit, bounded by [`EVENT_TIMEOUT`] (zero sleeps:
+    /// blocks on `Child::wait` in a helper thread and aborts the child with
+    /// `SIGKILL` if the guard expires). Captures the PTY's termios before
+    /// closing the master fd so tests can verify terminal restoration.
+    fn wait_exit(mut self) -> PtyExit {
+        let mut child = self.child.take().expect("child already waited");
+        let pid = self.pid;
+        let (tx, rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let res = child.wait();
+            let _ = tx.send(res);
+        });
+        let status = match rx.recv_timeout(EVENT_TIMEOUT) {
+            Ok(res) => {
+                let _ = waiter.join();
+                res.expect("wait child")
+            }
+            Err(_) => {
+                // SAFETY: terminating our own hung direct test child after timeout.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                let _ = waiter.join();
+                drop(self.master.take());
+                if let Some(h) = self.drain.take() {
+                    let _ = h.join();
+                }
+                while let Ok(chunk) = self.chunks.try_recv() {
+                    self.collected.extend_from_slice(&chunk);
+                }
+                panic!(
+                    "timed out after {:?} waiting for child pid {pid} to exit; collected:\n{}",
+                    EVENT_TIMEOUT,
+                    String::from_utf8_lossy(&self.collected)
+                );
+            }
+        };
+        let termios = self.master_termios();
         drop(self.master.take());
         if let Some(h) = self.drain.take() {
             let _ = h.join();
@@ -434,22 +496,131 @@ impl PtyChild {
         while let Ok(chunk) = self.chunks.try_recv() {
             self.collected.extend_from_slice(&chunk);
         }
-        (
-            status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&self.collected).into_owned(),
-        )
+        PtyExit {
+            status,
+            termios,
+            output: String::from_utf8_lossy(&self.collected).into_owned(),
+        }
     }
 }
 
 impl Drop for PtyChild {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         drop(self.master.take());
         if let Some(h) = self.drain.take() {
             let _ = h.join();
         }
     }
+}
+
+/// Returns the single direct child PID of `parent_pid` (used to locate the
+/// `g3d --fd` child spawned by `agent attach` once `g3d` is already live).
+#[cfg(target_os = "linux")]
+fn direct_child_pid(parent_pid: i32) -> i32 {
+    let children_path = format!("/proc/{parent_pid}/task/{parent_pid}/children");
+    if let Ok(text) = std::fs::read_to_string(&children_path)
+        && let Some(pid) = text
+            .split_whitespace()
+            .filter_map(|s| s.parse::<i32>().ok())
+            .next()
+    {
+        return pid;
+    }
+    for entry in std::fs::read_dir("/proc").expect("read /proc").flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        if let Some((_, rest)) = stat.rsplit_once(')') {
+            let mut fields = rest.split_whitespace();
+            let _state = fields.next();
+            if let Some(ppid) = fields.next().and_then(|s| s.parse::<i32>().ok())
+                && ppid == parent_pid
+            {
+                return pid;
+            }
+        }
+    }
+    panic!("no direct child process found for parent pid {parent_pid}");
+}
+
+#[cfg(not(target_os = "linux"))]
+fn direct_child_pid(parent_pid: i32) -> i32 {
+    let out = Command::new("ps")
+        .args(["-eo", "pid=,ppid="])
+        .output()
+        .expect("run ps");
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some(pid), Some(ppid)) = (
+            parts.next().and_then(|s| s.parse::<i32>().ok()),
+            parts.next().and_then(|s| s.parse::<i32>().ok()),
+        ) && ppid == parent_pid
+        {
+            return pid;
+        }
+    }
+    panic!("no direct child process found for parent pid {parent_pid}");
+}
+
+fn is_cooked_termios(t: &libc::termios) -> bool {
+    (t.c_lflag & (libc::ICANON | libc::ECHO)) == (libc::ICANON | libc::ECHO)
+}
+
+fn run_termd_upgrade(h: &Host) {
+    let g3d_bin = agent_termd::attach_binary("", "").expect("find g3d");
+    let up = Command::new(&g3d_bin)
+        .args(["--ns", &h.ns, "upgrade"])
+        .env("G3D_TERMD_DIR", h.termd_dir())
+        .env_remove("G3D_TERMD_SOCKET")
+        .output()
+        .expect("run g3d upgrade");
+    assert!(
+        up.status.success(),
+        "g3d upgrade failed: {}",
+        String::from_utf8_lossy(&up.stderr)
+    );
+}
+
+fn setup_resumable_claude_agent(hub: &Host, name: &str) -> bool {
+    hub.run(&["hooks", "install"]).ok("hooks install");
+    hub.run(&["spawn", name, "--backend", "claude"])
+        .ok("spawn claude");
+    let sid = hub.state(name, "_session_id");
+    assert!(!sid.is_empty(), "missing _session_id");
+
+    let cwd = hub.work().to_string_lossy().into_owned();
+    let project = cwd.replace(['/', '.', '_'], "-");
+    let proj_dir = hub.claude_dir().join("projects").join(project);
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let transcript = proj_dir.join(format!("{sid}.jsonl"));
+    std::fs::write(
+        &transcript,
+        claude_transcript(&sid, &cwd, "list files", "Done."),
+    )
+    .unwrap();
+    let transcript_str = transcript.to_string_lossy().into_owned();
+
+    let session = format!("agent-{name}");
+    let mut watcher = connect_termd(&socket_path(hub), "watcher");
+    if !daemon_has_1_10(&watcher) {
+        return false;
+    }
+    subscribe(&mut watcher, &session, Role::Watch, None, None);
+
+    hub.run(&["state", "set", name, "_transcript", &transcript_str])
+        .ok("state set _transcript");
+    hub.run(&["report", "ended", "--as", name, "--end-reason", "quit"])
+        .ok("report ended");
+    hub.run(&["session", "kill", &session]).ok("session kill");
+    wait_event(&mut watcher, |ev| matches!(ev, Event::Closed { .. }));
+    true
 }
 
 // 1. Remote PTY attach round-trip over stream.sock + g3d --fd:
@@ -494,8 +665,13 @@ fn e2e_remote_attach_pty_type_output_detach_restores_size_and_owner() {
     pty.wait_output_since(mark, |s| s.contains("STREAM_ATTACH_OK_42"));
 
     pty.write_all(b"\x1c\x1c");
-    let (code, output) = pty.wait_exit();
-    assert_eq!(code, 0, "clean detach must exit 0; pty output:\n{output}");
+    let exit = pty.wait_exit();
+    assert_eq!(
+        exit.status.code(),
+        Some(0),
+        "clean detach must exit 0; pty output:\n{}",
+        exit.output
+    );
 
     let mut reinstated = false;
     let mut restored = false;
@@ -611,18 +787,7 @@ fn e2e_remote_attach_termd_upgrade_redials_and_reattaches() {
     let mark = pty.output_len();
 
     // Upgrade remote scratch termd in place while the bus link stays up.
-    let g3d_bin = agent_termd::attach_binary("", "").expect("find g3d");
-    let up = Command::new(&g3d_bin)
-        .args(["--ns", &hub.ns, "upgrade"])
-        .env("G3D_TERMD_DIR", hub.termd_dir())
-        .env_remove("G3D_TERMD_SOCKET")
-        .output()
-        .expect("run g3d upgrade");
-    assert!(
-        up.status.success(),
-        "g3d upgrade failed: {}",
-        String::from_utf8_lossy(&up.stderr)
-    );
+    run_termd_upgrade(&hub);
 
     // Confirm upgraded brain generation and wait for redialed transient owner.
     let mut watcher2 = connect_termd(&socket_path(&hub), "watcher2");
@@ -654,10 +819,12 @@ fn e2e_remote_attach_termd_upgrade_redials_and_reattaches() {
     pty.wait_output_since(after_mark, |s| s.contains("AFTER_TERMD_UPGRADE_99"));
 
     pty.write_all(b"\x1c\x1c");
-    let (code, output) = pty.wait_exit();
+    let exit = pty.wait_exit();
     assert_eq!(
-        code, 0,
-        "clean detach after upgrade redial must exit 0; pty:\n{output}"
+        exit.status.code(),
+        Some(0),
+        "clean detach after upgrade redial must exit 0; pty:\n{}",
+        exit.output
     );
 }
 
@@ -719,10 +886,13 @@ fn e2e_remote_attach_link_drop_redials_on_watch_links_and_handles_signals() {
     unsafe {
         libc::kill(pty.pid(), libc::SIGTERM);
     }
-    let (code, output) = pty.wait_exit();
+    let exit = pty.wait_exit();
     assert_eq!(
-        code, 0,
-        "SIGTERM forwarded to attached g3d must exit 0; pty:\n{output}"
+        exit.status.code(),
+        Some(0),
+        "SIGTERM forwarded to attached g3d must exit 0; status={:?}, pty:\n{}",
+        exit.status,
+        exit.output
     );
 
     // Second attach: cut link, take durable ownership from another client on
@@ -743,14 +913,19 @@ fn e2e_remote_attach_link_drop_redials_on_watch_links_and_handles_signals() {
 
     relay.restore();
     laptop.run(&["bus", "probe"]).ok("bus probe owned redial");
-    let (code_owned, out_owned) = pty_owned.wait_exit();
+    let exit_owned = pty_owned.wait_exit();
     assert_eq!(
-        code_owned, 4,
-        "redial after another client took ownership must exit 4 (never steal); pty:\n{out_owned}"
+        exit_owned.status.code(),
+        Some(4),
+        "redial after another client took ownership must exit 4 (never steal); pty:\n{}",
+        exit_owned.output
     );
     assert!(
-        out_owned.contains("hint: agent attach --force w@hub"),
-        "expected --force hint on exit-4 redial; pty:\n{out_owned}"
+        exit_owned
+            .output
+            .contains("hint: agent attach --force w@hub"),
+        "expected --force hint on exit-4 redial; pty:\n{}",
+        exit_owned.output
     );
     let info = term_info(&mut other_owner, "agent-w");
     assert_eq!((info.cols, info.rows), (100, 30));
@@ -760,7 +935,8 @@ fn e2e_remote_attach_link_drop_redials_on_watch_links_and_handles_signals() {
     );
     drop(other_owner);
 
-    // Third attach: cut link, then send SIGINT while waiting -> exits 130 cleanly.
+    // Third attach: cut link, then send SIGINT while waiting -> genuine SIGINT
+    // signal death after cleanup (L6).
     let mut pty2 = PtyChild::spawn(laptop.command(&["attach", "w@hub"]), 70, 22);
     wait_event(
         &mut watcher,
@@ -774,11 +950,13 @@ fn e2e_remote_attach_link_drop_redials_on_watch_links_and_handles_signals() {
     unsafe {
         libc::kill(pty2.pid(), libc::SIGINT);
     }
-    let (code2, output2) = pty2.wait_exit();
+    let exit2 = pty2.wait_exit();
     assert_eq!(
-        code2,
-        128 + libc::SIGINT,
-        "SIGINT while waiting must exit 130; pty:\n{output2}"
+        exit2.status.signal(),
+        Some(libc::SIGINT),
+        "SIGINT while waiting must terminate by SIGINT; status={:?}, pty:\n{}",
+        exit2.status,
+        exit2.output
     );
 }
 
@@ -861,41 +1039,10 @@ fn e2e_remote_resume_attach_over_stream_sock() {
     let laptop = Host::new_isolated_termd("laptop");
     link_direct(&hub, &laptop);
 
-    hub.run(&["hooks", "install"]).ok("hooks install");
-    hub.run(&["spawn", "c", "--backend", "claude"])
-        .ok("spawn claude");
-    let sid = hub.state("c", "_session_id");
-    assert!(!sid.is_empty(), "missing _session_id");
-
-    let cwd = hub.work().to_string_lossy().into_owned();
-    let project = cwd.replace(['/', '.', '_'], "-");
-    let proj_dir = hub.claude_dir().join("projects").join(project);
-    std::fs::create_dir_all(&proj_dir).unwrap();
-    let transcript = proj_dir.join(format!("{sid}.jsonl"));
-    std::fs::write(
-        &transcript,
-        claude_transcript(&sid, &cwd, "list files", "Done."),
-    )
-    .unwrap();
-    let transcript_str = transcript.to_string_lossy().into_owned();
-
-    // Wait for FAKE_CLAUDE prompt via termd output/capture-free wait: subscribe
-    // as watcher on `agent-c` so we observe its exit cleanly on `Event::Closed`.
-    let mut watcher = connect_termd(&socket_path(&hub), "watcher");
-    if !daemon_has_1_10(&watcher) {
+    if !setup_resumable_claude_agent(&hub, "c") {
         eprintln!("skipping: scratch g3d-termd predates protocol 1.10");
         return;
     }
-    subscribe(&mut watcher, "agent-c", Role::Watch, None, None);
-
-    // Record ended (quit) and kill the session so `agent-c` is gone, waiting on Event::Closed.
-    hub.run(&["state", "set", "c", "_transcript", &transcript_str])
-        .ok("state set _transcript");
-    hub.run(&["report", "ended", "--as", "c", "--end-reason", "quit"])
-        .ok("report ended");
-    hub.run(&["session", "kill", "agent-c"])
-        .ok("session kill agent-c");
-    wait_event(&mut watcher, |ev| matches!(ev, Event::Closed { .. }));
 
     // Resume from laptop with --attach on a 72x24 PTY.
     let mut pty = PtyChild::spawn(laptop.command(&["resume", "c@hub", "--attach"]), 72, 24);
@@ -919,9 +1066,315 @@ fn e2e_remote_resume_attach_over_stream_sock() {
     pty.wait_output_since(mark, |s| s.contains("REMOTE_RESUMED_OK_88"));
 
     pty.write_all(b"\x1c\x1c");
-    let (code, output) = pty.wait_exit();
+    let exit = pty.wait_exit();
     assert_eq!(
-        code, 0,
-        "clean detach after remote resume --attach must exit 0; pty:\n{output}"
+        exit.status.code(),
+        Some(0),
+        "clean detach after remote resume --attach must exit 0; pty:\n{}",
+        exit.output
+    );
+}
+
+// 6. Local bus restart path (L7): stopping laptop's own bus closes both the
+//    active stream and watch_links (EOF -> bus_down), attach parks purely on
+//    BusDirWatcher, and restarting laptop's bus reconnects watch_links and
+//    redials seamlessly.
+#[test]
+fn e2e_remote_attach_local_bus_restart_reconnects_via_bus_dir_watcher() {
+    require_termd!();
+    require_busd!();
+    let hub = Host::new_isolated_termd("hub");
+    let laptop = Host::new_isolated_termd("laptop");
+    link_direct(&hub, &laptop);
+
+    hub.run(&["spawn", "w", "--backend", "shell"]).ok("spawn");
+    let mut watcher = connect_termd(&socket_path(&hub), "watcher");
+    if !daemon_has_1_10(&watcher) {
+        eprintln!("skipping: scratch g3d-termd predates protocol 1.10");
+        return;
+    }
+    subscribe(&mut watcher, "agent-w", Role::Watch, None, None);
+
+    let mut pty = PtyChild::spawn(laptop.command(&["attach", "w@hub"]), 70, 22);
+    wait_event(
+        &mut watcher,
+        |ev| matches!(ev, Event::Owner { owner: Some(o), .. } if o.transient),
+    );
+    pty.wait_ready();
+    let mark = pty.output_len();
+
+    // Stop the LOCAL bus on laptop: stream.sock closes -> watch_links EOF ->
+    // attach parks on BusDirWatcher waiting for local bus restart.
+    laptop.run(&["bus", "stop"]).ok("laptop bus stop");
+    laptop.bus_started.set(false);
+    pty.wait_output_since(mark, |s| {
+        s.contains("bus_down") && s.contains("waiting for hub link up")
+    });
+    let wait_mark = pty.output_len();
+
+    // Restart laptop's local bus -> BusDirWatcher fires -> watch_links
+    // reconnects -> link up -> redial succeeds.
+    bus_start(&laptop, &[]);
+    pty.wait_output_since(wait_mark, |s| s.contains("\x1b[H\x1b[2J"));
+
+    let io_mark = pty.output_len();
+    pty.write_all(b"echo AFTER_LOCAL_BUS_RESTART_55\r");
+    pty.wait_output_since(io_mark, |s| s.contains("AFTER_LOCAL_BUS_RESTART_55"));
+
+    pty.write_all(b"\x1c\x1c");
+    let exit = pty.wait_exit();
+    assert_eq!(
+        exit.status.code(),
+        Some(0),
+        "clean detach after local bus restart must exit 0; pty:\n{}",
+        exit.output
+    );
+}
+
+// 7. Durable (`resume --attach`) redial after both a bus link drop and a remote
+//    g3d-termd upgrade (L7).
+#[test]
+fn e2e_remote_resume_attach_durable_redials_on_link_drop_and_termd_upgrade() {
+    require_termd!();
+    require_busd!();
+    let hub = Host::new_isolated_termd("hub");
+    let laptop = Host::new_isolated_termd("laptop");
+    let relay = link_via_relay(&hub, &laptop);
+
+    if !setup_resumable_claude_agent(&hub, "c") {
+        eprintln!("skipping: scratch g3d-termd predates protocol 1.10");
+        return;
+    }
+
+    let mut pty = PtyChild::spawn(laptop.command(&["resume", "c@hub", "--attach"]), 72, 24);
+    pty.wait_output_since(0, |s| {
+        s.contains("Resumed agent c@hub (session agent-c, backend claude)")
+            && s.contains("\x1b[H\x1b[2J")
+    });
+
+    // Drop and recover the bus link: durable resume --attach must wait on
+    // watch_links and redial with --if-vacant, keeping durable ownership.
+    let link_mark = pty.output_len();
+    relay.cut();
+    pty.wait_output_since(link_mark, |s| s.contains("waiting for hub link up"));
+    let wait_mark = pty.output_len();
+
+    relay.restore();
+    laptop.run(&["bus", "probe"]).ok("bus probe durable");
+    pty.wait_output_since(wait_mark, |s| s.contains("\x1b[H\x1b[2J"));
+
+    let mut check = connect_termd(&socket_path(&hub), "check-link");
+    let owner = term_info(&mut check, "agent-c")
+        .owner
+        .expect("durable owner after link redial");
+    assert!(
+        !owner.transient,
+        "durable resume --attach redial must keep durable ownership, got {owner:?}"
+    );
+    drop(check);
+
+    let io_mark = pty.output_len();
+    pty.write_all(b"echo DURABLE_LINK_REDIAL_OK\r");
+    pty.wait_output_since(io_mark, |s| s.contains("DURABLE_LINK_REDIAL_OK"));
+
+    // Upgrade remote g3d-termd while durable resume --attach is active: must
+    // immediately redial and stay interactive.
+    let up_mark = pty.output_len();
+    run_termd_upgrade(&hub);
+    pty.wait_output_since(up_mark, |s| {
+        s.find("cannot reconnect over --fd")
+            .is_some_and(|pos| s[pos..].contains("\x1b[H\x1b[2J"))
+    });
+
+    let io_mark2 = pty.output_len();
+    pty.write_all(b"echo DURABLE_UPGRADE_REDIAL_OK\r");
+    pty.wait_output_since(io_mark2, |s| s.contains("DURABLE_UPGRADE_REDIAL_OK"));
+
+    pty.write_all(b"\x1c\x1c");
+    let exit = pty.wait_exit();
+    assert_eq!(
+        exit.status.code(),
+        Some(0),
+        "clean detach after durable redials must exit 0; pty:\n{}",
+        exit.output
+    );
+}
+
+// 8. g3d dying by a signal (SIGQUIT sent directly to child g3d): agent attach
+//    restores saved cooked termios (L5) and terminates by SIGQUIT (L6).
+#[test]
+fn e2e_remote_attach_g3d_signal_death_restores_termios_and_exits_by_signal() {
+    require_termd!();
+    require_busd!();
+    let hub = Host::new_isolated_termd("hub");
+    let laptop = Host::new_isolated_termd("laptop");
+    link_direct(&hub, &laptop);
+
+    hub.run(&["spawn", "w", "--backend", "shell"]).ok("spawn");
+    let mut watcher = connect_termd(&socket_path(&hub), "watcher");
+    if !daemon_has_1_10(&watcher) {
+        eprintln!("skipping: scratch g3d-termd predates protocol 1.10");
+        return;
+    }
+    subscribe(&mut watcher, "agent-w", Role::Watch, None, None);
+
+    let mut pty = PtyChild::spawn(laptop.command(&["attach", "w@hub"]), 70, 22);
+    wait_event(
+        &mut watcher,
+        |ev| matches!(ev, Event::Owner { owner: Some(o), .. } if o.transient),
+    );
+    pty.wait_ready();
+
+    // Confirm g3d actually put the PTY into raw mode before killing it.
+    let raw = pty.master_termios().expect("master termios while attached");
+    assert_eq!(
+        raw.c_lflag & libc::ICANON,
+        0,
+        "expected g3d to put PTY in raw mode (ICANON=0)"
+    );
+
+    // Send SIGQUIT directly to the child `g3d` process (which does not catch
+    // SIGQUIT, so g3d dies without running its own tty cleanup).
+    let g3d_pid = direct_child_pid(pty.pid());
+    // SAFETY: signaling the direct child g3d pid owned by our test process.
+    unsafe {
+        libc::kill(g3d_pid, libc::SIGQUIT);
+    }
+
+    let exit = pty.wait_exit();
+    assert_eq!(
+        exit.status.signal(),
+        Some(libc::SIGQUIT),
+        "agent attach must exit by SIGQUIT after g3d dies by SIGQUIT; status={:?}, pty:\n{}",
+        exit.status,
+        exit.output
+    );
+    let restored = exit.termios.expect("master termios after g3d signal death");
+    assert!(
+        is_cooked_termios(&restored),
+        "expected agent attach to restore cooked termios (ICANON|ECHO), got c_lflag={:#x}",
+        restored.c_lflag
+    );
+}
+
+// 9. SIGINT sent to `agent attach` while attached: forwarded to child g3d,
+//    saved cooked termios restored (L5), and `agent attach` exits by SIGINT (L6).
+#[test]
+fn e2e_remote_attach_sigint_while_attached_restores_termios_and_exits_by_signal() {
+    require_termd!();
+    require_busd!();
+    let hub = Host::new_isolated_termd("hub");
+    let laptop = Host::new_isolated_termd("laptop");
+    link_direct(&hub, &laptop);
+
+    hub.run(&["spawn", "w", "--backend", "shell"]).ok("spawn");
+    let mut watcher = connect_termd(&socket_path(&hub), "watcher");
+    if !daemon_has_1_10(&watcher) {
+        eprintln!("skipping: scratch g3d-termd predates protocol 1.10");
+        return;
+    }
+    subscribe(&mut watcher, "agent-w", Role::Watch, None, None);
+
+    let mut pty = PtyChild::spawn(laptop.command(&["attach", "w@hub"]), 70, 22);
+    wait_event(
+        &mut watcher,
+        |ev| matches!(ev, Event::Owner { owner: Some(o), .. } if o.transient),
+    );
+    pty.wait_ready();
+
+    let raw = pty.master_termios().expect("master termios while attached");
+    assert_eq!(
+        raw.c_lflag & libc::ICANON,
+        0,
+        "expected g3d to put PTY in raw mode (ICANON=0)"
+    );
+
+    // Send SIGINT to `agent attach` itself while g3d is attached.
+    // SAFETY: sending SIGINT to our direct test child pid.
+    unsafe {
+        libc::kill(pty.pid(), libc::SIGINT);
+    }
+
+    let exit = pty.wait_exit();
+    assert_eq!(
+        exit.status.signal(),
+        Some(libc::SIGINT),
+        "SIGINT while attached must terminate agent attach by SIGINT; status={:?}, pty:\n{}",
+        exit.status,
+        exit.output
+    );
+    let restored = exit.termios.expect("master termios after SIGINT");
+    assert!(
+        is_cooked_termios(&restored),
+        "expected agent attach to restore cooked termios (ICANON|ECHO), got c_lflag={:#x}",
+        restored.c_lflag
+    );
+}
+
+// 10. Per-link-epoch immediate redial cap (M1 + L5 + L7): 3 remote g3d-termd
+//     upgrades within one link epoch succeed interactively; the 4th upgrade
+//     without a watch_links transition fails loud with exit 75, names the
+//     per-link-epoch limit, tells the user to re-run `agent attach`, and
+//     restores cooked termios.
+#[test]
+fn e2e_remote_attach_per_epoch_upgrades_succeed_three_times_then_exit_75() {
+    require_termd!();
+    require_busd!();
+    let hub = Host::new_isolated_termd("hub");
+    let laptop = Host::new_isolated_termd("laptop");
+    link_direct(&hub, &laptop);
+
+    hub.run(&["spawn", "w", "--backend", "shell"]).ok("spawn");
+    let mut watcher = connect_termd(&socket_path(&hub), "watcher");
+    if !daemon_has_1_10(&watcher) {
+        eprintln!("skipping: scratch g3d-termd predates protocol 1.10");
+        return;
+    }
+    subscribe(&mut watcher, "agent-w", Role::Watch, None, None);
+
+    let mut pty = PtyChild::spawn(laptop.command(&["attach", "w@hub"]), 70, 22);
+    wait_event(
+        &mut watcher,
+        |ev| matches!(ev, Event::Owner { owner: Some(o), .. } if o.transient),
+    );
+    pty.wait_ready();
+
+    // First 3 upgrades on the same link epoch each redial immediately and work.
+    for i in 1..=3 {
+        let mark = pty.output_len();
+        run_termd_upgrade(&hub);
+        pty.wait_output_since(mark, |s| {
+            s.find("cannot reconnect over --fd")
+                .is_some_and(|pos| s[pos..].contains("\x1b[H\x1b[2J"))
+        });
+        let io_mark = pty.output_len();
+        let token = format!("EPOCH_UPGRADE_OK_{i}");
+        pty.write_all(format!("echo {token}\r").as_bytes());
+        pty.wait_output_since(io_mark, |s| s.contains(&token));
+    }
+
+    // 4th upgrade on the same link epoch hits MAX_IMMEDIATE_REDIALS (3) and
+    // exits 75 loudly with the per-link-epoch cause and cooked termios restored.
+    run_termd_upgrade(&hub);
+    let exit = pty.wait_exit();
+    assert_eq!(
+        exit.status.code(),
+        Some(75),
+        "4th upgrade in one link epoch must exit 75; status={:?}, pty:\n{}",
+        exit.status,
+        exit.output
+    );
+    assert!(
+        exit.output
+            .contains("per-link-epoch immediate redial limit")
+            && exit.output.contains("agent attach w@hub"),
+        "expected per-link-epoch exit-75 message; pty:\n{}",
+        exit.output
+    );
+    let restored = exit.termios.expect("master termios after exit 75");
+    assert!(
+        is_cooked_termios(&restored),
+        "expected cooked termios restored on exit 75, got c_lflag={:#x}",
+        restored.c_lflag
     );
 }
