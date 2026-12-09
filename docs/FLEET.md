@@ -280,10 +280,12 @@ agent revive helper --handoff docs/lanes/helper.md
 `revive` is `resume` plus the handover: it continues the agent's own conversation
 (claude or agy), or, when a person already restarted the CLI in the agent's pane, takes
 that running session as the agent's without launching anything. Then it sends the
-re-brief: where its handoff doc is and that it should read it and carry on. The
-handoff doc is the agent's state key `handoff` (set by `spawn --handoff FILE` or
-`agent state set`), else `docs/lanes/<name>.md` under its cwd when that exists; with
-none, the re-brief says only that it was revived.
+re-brief: where its handoff doc is and that it should read it and carry on, and
+that it need not message or announce itself unless it was mid-task or has
+something to report. The handoff doc is the agent's state key `handoff` (set by
+`spawn --handoff FILE` or `agent state set`), else `docs/lanes/<name>.md` under
+its cwd when that exists; with none, the re-brief says that it was revived and
+not to announce itself unless mid-task or reporting.
 
 Revive never kills what it hasn't identified. It decides from the pane:
 

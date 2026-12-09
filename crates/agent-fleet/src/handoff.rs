@@ -245,11 +245,18 @@ fn latest_revision_at(dir: &Path) -> Result<Option<Time>> {
     Ok(Some(Time::from(dt).utc()))
 }
 
+/// Tells revived agents not to send a noisy "back and ready" reply (which
+/// otherwise floods the requester during bulk fleet restarts) unless they
+/// were mid-task or have something substantive to report.
+const REBRIEF_QUIET_NOTE: &str =
+    "Do not message or announce yourself unless you were mid-task or have something to report.";
+
 /// Builds the plain re-brief message sent to a revived agent.
 ///
 /// With a handoff document, tells the agent it was revived on its own
 /// conversation, names the handoff doc, and asks it to read it and carry on;
 /// without a doc, says only that it was revived on its own conversation.
+/// Always reminds it not to announce itself unless mid-task or reporting.
 pub fn rebrief(name: &str, handoff: Option<&Path>) -> String {
     let who = if name.is_empty() {
         "You were revived on your own conversation.".to_string()
@@ -258,9 +265,9 @@ pub fn rebrief(name: &str, handoff: Option<&Path>) -> String {
     };
     match handoff {
         Some(path) => format!(
-            "{who} Your handoff doc is {}: read it and carry on.",
+            "{who} Your handoff doc is {}: read it and carry on. {REBRIEF_QUIET_NOTE}",
             path.display()
         ),
-        None => who,
+        None => format!("{who} {REBRIEF_QUIET_NOTE}"),
     }
 }

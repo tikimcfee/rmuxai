@@ -492,8 +492,9 @@ quitting to re-login):
 `revive` then sends a re-brief pointing at `--handoff <file>` (saved as state
 key `handoff`), else the existing `handoff` state key (from `spawn --handoff`
 or `state set`), else `docs/lanes/<name>.md` in the agent's directory when
-that file exists (with none, the re-brief says only that it was revived), and
-appends the compact `## Assigned work` block for the agent's non-terminal tasks
+that file exists (telling the agent not to message or announce itself unless it
+was mid-task or has something to report), and appends the compact
+`## Assigned work` block for the agent's non-terminal tasks
 (including `in_progress` items held across `ended (gone)`) plus any decisions
 answered while it was stopped (`--no-brief` skips the re-brief).
 Any caller may revive any agent, itself included (to take over a CLI

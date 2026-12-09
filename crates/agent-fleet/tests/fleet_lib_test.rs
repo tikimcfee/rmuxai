@@ -553,6 +553,10 @@ fn handoff_rebrief_messages() {
     );
     assert!(with_doc.contains("read it"), "{with_doc}");
     assert!(
+        with_doc.contains("Do not message or announce yourself unless you were mid-task or have something to report."),
+        "with_doc should suppress noisy ready pings: {with_doc}"
+    );
+    assert!(
         !with_doc.contains('\n'),
         "keep rebrief single-line: {with_doc}"
     );
@@ -560,6 +564,10 @@ fn handoff_rebrief_messages() {
     let without_doc = handoff::rebrief("helper", None);
     assert!(without_doc.contains("helper"), "{without_doc}");
     assert!(without_doc.contains("revived"), "{without_doc}");
+    assert!(
+        without_doc.contains("Do not message or announce yourself unless you were mid-task or have something to report."),
+        "without_doc should suppress noisy ready pings: {without_doc}"
+    );
     assert!(
         !without_doc.contains("handoff"),
         "without a doc, rebrief should not mention a handoff doc: {without_doc}"

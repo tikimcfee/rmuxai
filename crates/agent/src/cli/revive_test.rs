@@ -156,7 +156,7 @@ fn test_revive_resumes_and_rebriefs() {
     );
     assert_eq!(launched_resume(env, "lead"), ids[0]);
     let want = format!(
-        "You (lead) were revived on your own conversation. Your handoff doc is {lane}: read it and carry on."
+        "You (lead) were revived on your own conversation. Your handoff doc is {lane}: read it and carry on. Do not message or announce yourself unless you were mid-task or have something to report."
     );
     let held = env.store().get_pending_messages("lead", 10).unwrap();
     assert!(
