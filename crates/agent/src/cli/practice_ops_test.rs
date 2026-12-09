@@ -708,9 +708,61 @@ fn control_sock_peer_caller_enforces_agent_ancestor_refusal_and_person_allow() {
     .unwrap();
 
     // 1. Connecting while our PID is an ancestor of agent `helper-1`:
+    //    - `OP_VIEW` and `OP_MANAGE` report `editable: false` on both the view
+    //      and every item (per-connection caller identity).
     //    - `practice_propose` succeeds and attributes to `helper-1@hub` (NOT `person@hub`).
     //    - `practice_edit`, `accept`, and `decline` are all refused with `agent-caller:`.
+    let view_practice = |client: &mut SockClient| -> agent_wire::PracticeView {
+        let resp = client.call(ControlOp::Rpc {
+            target: "hub".into(),
+            rpc: OP_VIEW.into(),
+            payload: Some(
+                serde_json::to_value(ManageViewRequest {
+                    manage: agent_manage::Request {
+                        only: vec![Slice::Practice],
+                        ..Default::default()
+                    },
+                    local: true,
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+        });
+        assert!(resp.ok, "{}", resp.error);
+        let mv: ManageView = serde_json::from_str(resp.data.unwrap().get()).unwrap();
+        mv.hosts[0]
+            .practice
+            .clone()
+            .expect("OP_VIEW HostView.practice")
+    };
+    let manage_practice = |client: &mut SockClient| -> agent_wire::PracticeView {
+        let resp = client.call(ControlOp::Rpc {
+            target: "hub".into(),
+            rpc: agent_bus::OP_MANAGE.into(),
+            payload: Some(
+                serde_json::to_value(agent_manage::Request {
+                    only: vec![Slice::Practice],
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+        });
+        assert!(resp.ok, "{}", resp.error);
+        let hv: agent_wire::HostView = serde_json::from_str(resp.data.unwrap().get()).unwrap();
+        hv.practice.expect("OP_MANAGE HostView.practice")
+    };
+
     let mut agent_client = SockClient::connect(&sock_path);
+    for pv in [
+        view_practice(&mut agent_client),
+        manage_practice(&mut agent_client),
+    ] {
+        assert!(!pv.editable, "agent caller must see editable:false");
+        assert!(
+            pv.items.iter().all(|i| !i.editable),
+            "agent caller must see item.editable:false for every item"
+        );
+    }
     let prop_resp = agent_client.call(ControlOp::Rpc {
         target: "hub".into(),
         rpc: OP_PRACTICE_PROPOSE.into(),
@@ -780,9 +832,19 @@ fn control_sock_peer_caller_enforces_agent_ancestor_refusal_and_person_allow() {
     }
 
     // 2. Remove the agent record so a new connection from this plain process
-    //    resolves as `PeerCaller::Person` -> `decline` succeeds!
+    //    resolves as `PeerCaller::Person` -> `editable: true` and `decline` succeeds!
     env.ctx.store().unwrap().delete_agent("helper-1").unwrap();
     let mut person_client = SockClient::connect(&sock_path);
+    for pv in [
+        view_practice(&mut person_client),
+        manage_practice(&mut person_client),
+    ] {
+        assert!(pv.editable, "person caller must see editable:true");
+        assert!(
+            pv.items.iter().any(|i| i.editable),
+            "person caller must see editable items"
+        );
+    }
     let decl_ok = person_client.call(ControlOp::Rpc {
         target: "hub".into(),
         rpc: OP_PRACTICE_PROPOSAL_ANSWER.into(),
@@ -798,10 +860,14 @@ fn control_sock_peer_caller_enforces_agent_ancestor_refusal_and_person_allow() {
     assert!(decl_ok.ok, "{}", decl_ok.error);
 
     // 3. N2: Person-started Claude session (`CLAUDECODE=1`, no `AGENT_NAME`, no agent
-    //    record) may propose, comment, and withdraw attributed to `claude-session@hub`,
-    //    while `practice_edit`, `accept`, and `decline` still fail with `agent-caller:`.
+    //    record) sees `editable: false`, may propose, comment, and withdraw attributed
+    //    to `claude-session@hub`, while `practice_edit`, `accept`, and `decline` still
+    //    fail with `agent-caller:`.
     vars.set("CLAUDECODE", "1");
     let mut claude_client = SockClient::connect(&sock_path);
+    let claude_pv = view_practice(&mut claude_client);
+    assert!(!claude_pv.editable, "AI session caller must see editable:false");
+    assert!(claude_pv.items.iter().all(|i| !i.editable));
     let claude_prop = claude_client.call(ControlOp::Rpc {
         target: "hub".into(),
         rpc: OP_PRACTICE_PROPOSE.into(),

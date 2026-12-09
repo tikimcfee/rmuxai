@@ -1521,8 +1521,9 @@ fn read_peer_agent_env(pid: i32) -> Result<PeerAgentEnv, String> {
 /// Lazy per-connection peer caller resolver for `control.sock`.
 ///
 /// Captures only `peer_pid` at accept (one `getsockopt`, zero `/proc` or termd
-/// lookups on read-only connections), resolving and caching `PeerCaller` on the
-/// first practice write op (`OP_PRACTICE_*`).
+/// lookups on non-practice connections), resolving and caching `PeerCaller` on
+/// the first practice write op (`OP_PRACTICE_*`) or `Slice::Practice` read
+/// (`OP_VIEW` / `OP_MANAGE`).
 struct ConnPeerCaller {
     peer_pid: Option<i32>,
     resolved: std::sync::OnceLock<super::practice::PeerCaller>,
@@ -1552,13 +1553,54 @@ impl ConnPeerCaller {
     }
 }
 
+/// Extracts `[pid, ...ancestors]` from a `ProcTree` snapshot, failing closed
+/// if `pid` itself is absent from the process tree (e.g. a peer that exited
+/// after connecting on macOS, where there is no `/proc/<pid>/environ` read to
+/// fail closed later).
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn peer_chain_from_tree(tree: &agent_base::util::ProcTree, pid: i32) -> Result<Vec<i32>, String> {
+    if !tree.contains_key(&pid) {
+        return Err(format!("peer pid {pid} not found in process tree"));
+    }
+    let mut chain = tree.ancestors(pid);
+    if chain.first().copied() != Some(pid) {
+        chain.insert(0, pid);
+    }
+    Ok(chain)
+}
+
+/// Resolves `[peer_pid, ...ancestors]` for a live peer process, failing closed
+/// if the process tree cannot be read or (on macOS / non-Linux) if `pid` is
+/// missing from the live process tree.
+fn peer_ancestors_live(pid: i32) -> Result<Vec<i32>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut chain = agent_base::util::proc_ancestors(pid)
+            .map_err(|e| format!("proc_ancestors({pid}): {e:#}"))?;
+        // `proc_ancestors(pid)` starts at `pid`'s parent; prepend `pid` itself
+        // so `AgentService::caller_agent` inspects `pid`'s own cgroup leaf and
+        // pane. (A dead Linux pid also fails closed in `read_peer_agent_env`.)
+        if chain.first().copied() != Some(pid) {
+            chain.insert(0, pid);
+        }
+        Ok(chain)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let tree = agent_base::util::read_proc_tree()
+            .map_err(|e| format!("read_proc_tree({pid}): {e:#}"))?;
+        peer_chain_from_tree(&tree, pid)
+    }
+}
+
 /// Resolves caller identity for `peer_pid`:
 /// `[peer_pid, ...proc_ancestors(peer_pid)]` -> `AgentService::caller_agent` ->
 /// peer `AGENT_NAME`/`CLAUDECODE`/`AI_AGENT`.
 ///
 /// Fails closed (`PeerCaller::Unknown`) if `peer_pid` is missing, the ancestor
-/// walk fails, `/proc/<pid>/environ` is unreadable (Linux), or the local service
-/// check fails. Person-started AI sessions (`CLAUDECODE` / `AI_AGENT` without
+/// walk fails, `peer_pid` is absent from the process tree (macOS dead peer),
+/// `/proc/<pid>/environ` is unreadable (Linux), or the local service check
+/// fails. Person-started AI sessions (`CLAUDECODE` / `AI_AGENT` without
 /// `AGENT_NAME`) resolve to `PeerCaller::AiSession(<label>)` matching
 /// `caller_actor` so propose/comment/withdraw succeed while edit/accept/decline
 /// remain refused.
@@ -1570,15 +1612,10 @@ fn resolve_peer_caller_for_pid(
     let Some(pid) = peer_pid else {
         return PeerCaller::Unknown("peer pid unavailable on control.sock".into());
     };
-    let mut chain = match agent_base::util::proc_ancestors(pid) {
+    let chain = match peer_ancestors_live(pid) {
         Ok(c) => c,
-        Err(e) => return PeerCaller::Unknown(format!("proc_ancestors({pid}): {e:#}")),
+        Err(reason) => return PeerCaller::Unknown(reason),
     };
-    // `proc_ancestors(pid)` starts at `pid`'s parent; prepend `pid` itself so
-    // `AgentService::caller_agent` inspects `pid`'s own cgroup leaf and pane.
-    if chain.first().copied() != Some(pid) {
-        chain.insert(0, pid);
-    }
     let Some(share) = shared.ctx_share.as_ref() else {
         return PeerCaller::Unknown("control server has no local service context".into());
     };
@@ -2714,7 +2751,7 @@ fn execute_control_rpc(
     }
 
     if target.is_empty() {
-        return dispatch_local_response(id, shared, ctx, rpc, &payload_bytes);
+        return dispatch_local_response(id, shared, peer_caller, ctx, rpc, &payload_bytes);
     }
 
     if target == "tasks" {
@@ -2741,7 +2778,7 @@ fn execute_control_rpc(
             }
         };
         if store_host.eq_ignore_ascii_case(&shared.own_host) {
-            return dispatch_local_response(id, shared, ctx, rpc, &payload_bytes);
+            return dispatch_local_response(id, shared, peer_caller, ctx, rpc, &payload_bytes);
         }
         return dispatch_remote_response(id, shared, ctx, &store_host, rpc, &payload_bytes);
     }
@@ -2759,7 +2796,7 @@ fn execute_control_rpc(
                 ..Default::default()
             };
         }
-        return dispatch_all_response(id, shared, ctx, rpc, &payload_bytes);
+        return dispatch_all_response(id, shared, peer_caller, ctx, rpc, &payload_bytes);
     }
 
     if let Err(e) = validate_host(target) {
@@ -2772,7 +2809,7 @@ fn execute_control_rpc(
     }
     let host = canonical_host(&shared.bus_dir, &shared.own_host, target);
     if host.eq_ignore_ascii_case(&shared.own_host) {
-        dispatch_local_response(id, shared, ctx, rpc, &payload_bytes)
+        dispatch_local_response(id, shared, peer_caller, ctx, rpc, &payload_bytes)
     } else {
         dispatch_remote_response(id, shared, ctx, &host, rpc, &payload_bytes)
     }
@@ -2966,8 +3003,21 @@ fn run_local_only_op(
                 version_stamp: Some(version_stamp),
                 rpc: Some((shared.rpc.as_ref(), slot)),
             };
-            let view = super::manage::assemble_view(&qctx, &req, None, Some(live_bus))
+            let mut view = super::manage::assemble_view(&qctx, &req, None, Some(live_bus))
                 .map_err(|e| format!("{e:#}"))?;
+            if req.manage.wants(agent_wire::Slice::Practice)
+                && view.hosts.iter().any(|h| h.practice.is_some())
+                && !matches!(
+                    peer_caller.resolve(shared),
+                    super::practice::PeerCaller::Person
+                )
+            {
+                for h in &mut view.hosts {
+                    if let Some(p) = h.practice.as_mut() {
+                        mark_practice_view_read_only(p);
+                    }
+                }
+            }
             let raw = serde_json::value::to_raw_value(&view)
                 .map_err(|e| format!("encoding {OP_VIEW} reply: {e}"))?;
             check_view_reply_limit(raw.get().len(), MAX_CONTROL_RESP_LINE)?;
@@ -3166,9 +3216,57 @@ fn run_local_only_op(
     }
 }
 
+fn mark_practice_view_read_only(view: &mut agent_wire::PracticeView) {
+    view.editable = false;
+    for item in &mut view.items {
+        item.editable = false;
+    }
+}
+
+/// For direct local `OP_MANAGE` calls over `control.sock` that asked for
+/// `Slice::Practice`, reflects the per-connection caller identity in
+/// `PracticeView.editable` / `PracticeItem.editable` (keeping `editable: false`
+/// for agent, AI-session, and unknown callers without resolving `peer_caller`
+/// on non-practice reads).
+fn apply_peer_practice_editable_raw(
+    shared: &ControlShared,
+    peer_caller: &ConnPeerCaller,
+    rpc: &str,
+    payload_bytes: &[u8],
+    data: Option<Box<serde_json::value::RawValue>>,
+) -> Option<Box<serde_json::value::RawValue>> {
+    if rpc != agent_bus::OP_MANAGE {
+        return data;
+    }
+    let wants_practice = !payload_bytes.is_empty()
+        && serde_json::from_slice::<agent_wire::ManageRequest>(payload_bytes)
+            .is_ok_and(|r| r.wants(agent_wire::Slice::Practice));
+    if !wants_practice {
+        return data;
+    }
+    let raw = data?;
+    if matches!(
+        peer_caller.resolve(shared),
+        super::practice::PeerCaller::Person
+    ) {
+        return Some(raw);
+    }
+    let Ok(mut hv) = serde_json::from_str::<agent_wire::HostView>(raw.get()) else {
+        return Some(raw);
+    };
+    if let Some(p) = hv.practice.as_mut() {
+        mark_practice_view_read_only(p);
+        if let Ok(reencoded) = serde_json::value::to_raw_value(&hv) {
+            return Some(reencoded);
+        }
+    }
+    Some(raw)
+}
+
 fn dispatch_local_response(
     id: u64,
     shared: &ControlShared,
+    peer_caller: &ConnPeerCaller,
     ctx: &Context,
     rpc: &str,
     payload_bytes: &[u8],
@@ -3181,7 +3279,7 @@ fn dispatch_local_response(
             bus_instance,
             host_ver,
             error: String::new(),
-            data,
+            data: apply_peer_practice_editable_raw(shared, peer_caller, rpc, payload_bytes, data),
         },
         Err(err) => ControlResponse {
             id,
@@ -3263,6 +3361,7 @@ fn resolve_tasks_target(
 fn dispatch_all_response(
     id: u64,
     shared: &ControlShared,
+    peer_caller: &ConnPeerCaller,
     ctx: &Context,
     rpc: &str,
     payload_bytes: &[u8],
@@ -3345,7 +3444,13 @@ fn dispatch_all_response(
             Ok(Ok(data)) => ControlHostResult {
                 ok: true,
                 error: String::new(),
-                data,
+                data: apply_peer_practice_editable_raw(
+                    shared,
+                    peer_caller,
+                    rpc,
+                    payload_bytes,
+                    data,
+                ),
             },
             Ok(Err(err)) => ControlHostResult {
                 ok: false,
@@ -8152,5 +8257,20 @@ mod tests {
 
         // Current process always succeeds (reads live std::env::var).
         assert!(read_peer_agent_env(std::process::id() as i32).is_ok());
+    }
+
+    #[test]
+    fn peer_chain_from_tree_fails_closed_for_dead_pid() {
+        let tree = agent_base::util::parse_proc_tree("  1 0\n 10 1\n 20 10\n 30 20\n");
+        // Dead / missing peer pid must fail closed (so macOS resolves it as
+        // PeerCaller::Unknown rather than falling open to PeerCaller::Person).
+        let err = peer_chain_from_tree(&tree, 99999)
+            .expect_err("dead peer pid absent from ProcTree must fail closed");
+        assert!(err.contains("not found in process tree"), "{err}");
+
+        // Live pid prepends itself ahead of its parent chain.
+        assert_eq!(peer_chain_from_tree(&tree, 30).unwrap(), vec![30, 20, 10]);
+        // Live orphan (parent == 1) is still present in the tree and succeeds.
+        assert_eq!(peer_chain_from_tree(&tree, 10).unwrap(), vec![10]);
     }
 }

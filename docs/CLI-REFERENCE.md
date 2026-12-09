@@ -1019,16 +1019,19 @@ agent friction add "<summary>" --practice <file>     # cite a practice file for 
   plugin (`agent practice hook`).
 - **Practice View & Proposals:** displays read the store via opt-in
   `Slice::Practice` (`HostView.practice`) on the existing `view`/`manage` op
-  (computed fresh per request from `HEAD`; scrubbed with `editable: false` for
-  remote peers; only sent to peers advertising `serves/practice-view`) and
-  mutate via local `control.sock` ops `practice_edit`, `practice_propose`, and
-  `practice_proposal_answer` (capability `"practice"`). The daemon resolves
-  the `control.sock` peer caller lazily on the first practice write op
+  (computed fresh per request from `HEAD`, serving every editable `.md`/`.toml`
+  store file as an item; scrubbed with `editable: false` for remote peers,
+  `editable: false` for non-person `control.sock` callers, and only sent to
+  peers advertising `serves/practice-view`) and mutate via local `control.sock`
+  ops `practice_edit`, `practice_propose`, and `practice_proposal_answer`
+  (capability `"practice"`). The daemon resolves the `control.sock` peer caller
+  lazily on the first practice read (`Slice::Practice`) or write op
   (`SO_PEERCRED` / `LOCAL_PEERPID` → `[pid, ...proc_ancestors(pid)]` →
   `AgentService::caller_agent` → peer environment on Linux, failing closed on
-  unreadable `/proc/<pid>/environ`; macOS relies on `LOCAL_PEERPID` +
-  `proc_ancestors` + `caller_agent` because non-root peers cannot read another
-  process's environ). Person-started AI CLI sessions (`CLAUDECODE` / `AI_AGENT`
+  unreadable `/proc/<pid>/environ`; macOS checks `LOCAL_PEERPID` in the live
+  `ps` process tree — failing closed as `Unknown` if the peer pid exited — and
+  relies on `proc_ancestors` + `caller_agent` because non-root peers cannot
+  read another process's environ). Person-started AI CLI sessions (`CLAUDECODE` / `AI_AGENT`
   without `AGENT_NAME`) may propose, comment, and withdraw under their session
   label (`claude-session`, etc.), while `practice_edit`, `accept`, and
   `decline` remain strictly person-only. Proposals live in the hub task DB
