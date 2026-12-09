@@ -45,10 +45,11 @@ const SUBSCRIBE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 const STOP_WAIT: Duration = Duration::from_secs(2);
 
 /// Event delivered synchronously to [`BumpHook`] on the FIFO funnel thread
-/// immediately after each `host_ver` increment.
+/// immediately before each `host_ver` increment so manage-cache invalidation
+/// precedes visibility of the new `host_ver`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VersionBump {
-    /// New monotonic `host_ver` after the bump.
+    /// New monotonic `host_ver` about to be published by this bump.
     pub host_ver: u64,
     /// True when the event (or a queue overflow) can change an `OP_MANAGE`
     /// [`agent_wire::HostView`] reply and should invalidate the manage reply
@@ -56,13 +57,13 @@ pub struct VersionBump {
     pub invalidates_manage: bool,
 }
 
-/// Callback invoked synchronously on the FIFO funnel thread immediately after
+/// Callback invoked synchronously on the FIFO funnel thread immediately before
 /// each `host_ver` increment.
 pub type BumpHook = Arc<dyn Fn(VersionBump) + Send + Sync>;
 
-/// One own-host event fanned out by [`HostVersionFunnel`] strictly after
-/// [`HostVersionState`] advances and any [`BumpHook`] (such as `OP_MANAGE`
-/// cache invalidation) finishes.
+/// One own-host event fanned out by [`HostVersionFunnel`] strictly after any
+/// [`BumpHook`] (such as `OP_MANAGE` cache invalidation) finishes and
+/// [`HostVersionState`] advances.
 #[derive(Debug, Clone)]
 pub struct FunnelEvent {
     pub bus_instance: String,
@@ -511,16 +512,17 @@ fn run_funnel(
         match sub.next_msg_ctx(ctx) {
             Ok(msg) => {
                 // If the subscription queue dropped a burst before this event,
-                // bump once for the missed interval as well and conservatively
-                // invalidate the manage reply cache, then notify listeners.
+                // invalidate the manage reply cache before bumping `host_ver`,
+                // then notify listeners with `Connected(dropped)`.
                 if sub.take_dropped() {
-                    let ver = state.bump_inner();
+                    let next_ver = state.host_ver() + 1;
                     if let Some(cb) = on_bump {
                         cb(VersionBump {
-                            host_ver: ver,
+                            host_ver: next_ver,
                             invalidates_manage: true,
                         });
                     }
+                    let ver = state.bump_inner();
                     fanout.emit(&FunnelEvent {
                         bus_instance: state.bus_instance().to_string(),
                         host_ver: ver,
@@ -531,20 +533,36 @@ fn run_funnel(
                     });
                 }
                 let invalidates_manage = event_invalidates_manage(prefix, &msg);
-                let ver = state.bump_inner();
+                let next_ver = state.host_ver() + 1;
                 if let Some(cb) = on_bump {
                     cb(VersionBump {
-                        host_ver: ver,
+                        host_ver: next_ver,
                         invalidates_manage,
                     });
                 }
-                if let Some(Ok(event)) = crate::events::decode_kinded_event(&msg) {
-                    fanout.emit(&FunnelEvent {
-                        bus_instance: state.bus_instance().to_string(),
-                        host_ver: ver,
-                        event,
-                    });
-                }
+                let ver = state.bump_inner();
+                let event = match crate::events::decode_kinded_event(&msg) {
+                    Some(Ok(event)) => event,
+                    Some(Err(e)) => {
+                        eprintln!(
+                            "agent bus: version funnel failed to decode {}: {e:#}",
+                            msg.subject
+                        );
+                        agent_wire::KindedEvent::Connected {
+                            reason: crate::events::CONNECTED_DROPPED.to_string(),
+                            at: crate::gotime::now(),
+                        }
+                    }
+                    None => agent_wire::KindedEvent::Connected {
+                        reason: crate::events::CONNECTED_DROPPED.to_string(),
+                        at: crate::gotime::now(),
+                    },
+                };
+                fanout.emit(&FunnelEvent {
+                    bus_instance: state.bus_instance().to_string(),
+                    host_ver: ver,
+                    event,
+                });
             }
             Err(e) => {
                 if !ctx.is_done() {

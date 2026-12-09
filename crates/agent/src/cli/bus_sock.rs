@@ -273,9 +273,22 @@ impl ActiveConns {
     pub(crate) fn enter(&self) -> ConnGuard {
         let mut n = self.state.0.lock().unwrap();
         *n += 1;
+        self.state.1.notify_all();
         ConnGuard {
             conns: self.clone(),
         }
+    }
+
+    pub(crate) fn try_enter(&self, max: usize) -> Option<ConnGuard> {
+        let mut n = self.state.0.lock().unwrap();
+        if *n >= max {
+            return None;
+        }
+        *n += 1;
+        self.state.1.notify_all();
+        Some(ConnGuard {
+            conns: self.clone(),
+        })
     }
 
     pub(crate) fn wait_zero(&self) {
@@ -651,4 +664,76 @@ pub(crate) fn is_peer_write_closed(sock: &UnixStream) -> bool {
     {
         false
     }
+}
+
+/// On macOS, waits for either `sock` to become writable (or report peer read
+/// close via `EV_EOF`) or `wake_rd` to become readable, without spinning on a
+/// permanent `POLLHUP` left by peer `shutdown(SHUT_WR)`. Returns `Ok(true)`
+/// when `EVFILT_WRITE` observed `EV_EOF` (peer closed its read side).
+#[cfg(target_os = "macos")]
+pub(crate) fn wait_write_or_wake_macos(sock: &UnixStream, wake_rd: RawFd) -> io::Result<bool> {
+    // SAFETY: scratch kqueue fd waiting for write readiness or wake pipe.
+    let kq_raw = unsafe { libc::kqueue() };
+    if kq_raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: freshly created owned kqueue fd.
+    let kq = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(kq_raw) };
+    let changes = [
+        libc::kevent {
+            ident: sock.as_raw_fd() as usize,
+            filter: libc::EVFILT_WRITE,
+            flags: libc::EV_ADD | libc::EV_ONESHOT,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        },
+        libc::kevent {
+            ident: wake_rd as usize,
+            filter: libc::EVFILT_READ,
+            flags: libc::EV_ADD | libc::EV_ONESHOT,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        },
+    ];
+    let mut events = [
+        libc::kevent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        },
+        libc::kevent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        },
+    ];
+    // SAFETY: valid kevent arrays on owned kqueue fd, blocking until an event arrives.
+    let rc = unsafe {
+        libc::kevent(
+            kq.as_raw_fd(),
+            changes.as_ptr(),
+            changes.len() as libc::c_int,
+            events.as_mut_ptr(),
+            events.len() as libc::c_int,
+            std::ptr::null(),
+        )
+    };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut peer_closed = false;
+    for ev in &events[..(rc as usize)] {
+        if ev.filter == libc::EVFILT_WRITE && (ev.flags & libc::EV_EOF) != 0 {
+            peer_closed = true;
+        }
+    }
+    Ok(peer_closed)
 }

@@ -374,6 +374,7 @@ fn test_funnel_on_bump_invalidates_manage_cache_without_coupling_host_ver() {
     .unwrap();
     bus.conn.flush().unwrap();
     assert_eq!(rx.recv_timeout(EVENT_WAIT).expect("changed bump"), 2);
+    assert_eq!(state.wait_ver(2, EVENT_WAIT), 2);
 
     let v2 = client
         .manage(&ctx, TEST_HOST, &agent_wire::ManageRequest::default())
@@ -498,6 +499,7 @@ fn test_selective_manage_cache_invalidation_only_on_manage_visible_events() {
             invalidates_manage: true,
         }
     );
+    assert_eq!(state.wait_ver(expected_ver, EVENT_WAIT), expected_ver);
     let refreshed = client.manage(&ctx, TEST_HOST, &req).unwrap();
     expected_manage_calls += 1;
     assert_eq!(manage_calls.load(Ordering::SeqCst), expected_manage_calls);
@@ -529,6 +531,7 @@ fn test_selective_manage_cache_invalidation_only_on_manage_visible_events() {
             invalidates_manage: true,
         }
     );
+    assert_eq!(state.wait_ver(expected_ver, EVENT_WAIT), expected_ver);
     let refreshed = client.manage(&ctx, TEST_HOST, &req).unwrap();
     expected_manage_calls += 1;
     assert_eq!(manage_calls.load(Ordering::SeqCst), expected_manage_calls);
@@ -571,6 +574,7 @@ fn test_selective_manage_cache_invalidation_only_on_manage_visible_events() {
             },
             "changed({what}) must invalidate OP_MANAGE cache"
         );
+        assert_eq!(state.wait_ver(expected_ver, EVENT_WAIT), expected_ver);
         let refreshed = client.manage(&ctx, TEST_HOST, &req).unwrap();
         expected_manage_calls += 1;
         assert_eq!(
@@ -764,11 +768,19 @@ fn test_funnel_fanout_delivers_strictly_post_bump_and_overflow_dropped() {
     let state = Arc::new(HostVersionState::new());
     let last_on_bump = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let last_on_bump_cb = Arc::clone(&last_on_bump);
+    let state_pre_chk = Arc::clone(&state);
     let funnel = HostVersionFunnel::start(
         &bus.conn,
         TEST_HOST,
         Arc::clone(&state),
         Some(Arc::new(move |b| {
+            // L1 invariant: on_bump (manage cache invalidation) runs strictly
+            // BEFORE `host_ver` advances to `b.host_ver`.
+            assert_eq!(
+                state_pre_chk.host_ver(),
+                b.host_ver - 1,
+                "on_bump must run before host_ver advances"
+            );
             last_on_bump_cb.store(b.host_ver, Ordering::SeqCst);
         })),
     )
@@ -902,6 +914,28 @@ fn test_funnel_fanout_delivers_strictly_post_bump_and_overflow_dropped() {
     assert!(matches!(got[4].event, agent_wire::KindedEvent::Message(_)));
     assert!(matches!(got[5].event, agent_wire::KindedEvent::Session(_)));
     assert!(matches!(got[6].event, agent_wire::KindedEvent::Changed(_)));
+
+    // L3: malformed payload on an own-host event subject still bumps host_ver
+    // and emits a `Connected { reason: "dropped" }` resync hint to subscribers.
+    bus.conn
+        .publish(
+            &agent_bus::subject_changed(TEST_HOST),
+            b"{not-json".to_vec(),
+        )
+        .unwrap();
+    bus.conn.flush().unwrap();
+    assert_eq!(state.wait_ver(9, EVENT_WAIT), 9);
+    let bad_ev = ev_rx
+        .recv_timeout(EVENT_WAIT)
+        .expect("decode failure resync event");
+    assert_eq!(bad_ev.host_ver, 9);
+    assert!(
+        matches!(
+            bad_ev.event,
+            agent_wire::KindedEvent::Connected { ref reason, .. } if reason == agent_bus::CONNECTED_DROPPED
+        ),
+        "decode failure must emit Connected(dropped) resync hint, got {bad_ev:?}"
+    );
     funnel.stop();
 
     // Overflow case: bounded sub drops a burst and fanout emits

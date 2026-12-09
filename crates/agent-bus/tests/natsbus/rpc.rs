@@ -1516,10 +1516,11 @@ fn test_dispatch_local_reuses_cache_budget_caller_and_rejects_stream() {
         "write op must invalidate ReplyCache"
     );
 
-    // Shared MAX_IN_FLIGHT budget is enforced across dispatch_local calls.
+    // Separate MAX_LOCAL_IN_FLIGHT budget is enforced across dispatch_local calls
+    // without consuming the remote MAX_IN_FLIGHT slots.
     let (block_ctx, block_cancel) = Context::with_cancel(&Context::background());
     let mut holders = Vec::new();
-    for _ in 0..agent_bus::MAX_IN_FLIGHT {
+    for _ in 0..agent_bus::MAX_LOCAL_IN_FLIGHT {
         let srv_cl = Arc::clone(&srv);
         let c_cl = block_ctx.clone();
         holders.push(std::thread::spawn(move || {
@@ -1530,7 +1531,7 @@ fn test_dispatch_local_reuses_cache_budget_caller_and_rejects_stream() {
         let (lock, cv) = &h.slow_in;
         let mut n = lock.lock().unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while *n < agent_bus::MAX_IN_FLIGHT {
+        while *n < agent_bus::MAX_LOCAL_IN_FLIGHT {
             let rem = deadline.saturating_duration_since(Instant::now());
             assert!(!rem.is_zero(), "only {} slow calls started", *n);
             let (next, _) = cv.wait_timeout(n, rem).unwrap();
@@ -1540,7 +1541,22 @@ fn test_dispatch_local_reuses_cache_budget_caller_and_rejects_stream() {
     let busy_err = srv
         .dispatch_local(&ctx, agent_bus::OP_STATUS, br#"{"agent":"worker"}"#)
         .unwrap_err();
-    assert!(busy_err.contains("busy:"), "{busy_err}");
+    assert!(
+        busy_err.contains("busy:") && busy_err.contains("local"),
+        "{busy_err}"
+    );
+    // Remote RPC over the bus must still succeed while local slots are full.
+    let remote_client = RpcClient::new(bus.conn.clone(), agent_bus::DEFAULT_RPC_TIMEOUT);
+    let remote_status = remote_client
+        .status(
+            &ctx,
+            &agent_bus::AgentRef {
+                name: "worker".into(),
+                host: "h1".into(),
+            },
+        )
+        .expect("remote status must not be starved by local dispatch_local budget");
+    assert_eq!(remote_status.status, "idle");
     block_cancel.cancel();
     for th in holders {
         th.join().unwrap();

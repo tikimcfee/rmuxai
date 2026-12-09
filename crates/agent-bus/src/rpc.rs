@@ -33,9 +33,17 @@ use crate::contract::{
 };
 use crate::runtime::{CancelFn, Context};
 
-/// Bounds the requests a bus serves at once; more get a `"busy"` reply.
-/// `index` searches count against [`MAX_INDEX_IN_FLIGHT`] instead.
+/// Bounds the remote requests a bus serves at once; more get a `"busy"` reply.
+/// `index` searches count against [`MAX_INDEX_IN_FLIGHT`] instead, and local
+/// in-process `control.sock` dispatch uses [`MAX_LOCAL_IN_FLIGHT`].
 pub const MAX_IN_FLIGHT: usize = 32;
+
+/// Bounds local in-process RPC requests ([`RpcServer::dispatch_local`]) served
+/// at once, separate from [`MAX_IN_FLIGHT`] so local `control.sock` load can
+/// never exhaust the remote-serving slots. `index` searches still count
+/// against [`MAX_INDEX_IN_FLIGHT`] because all searches share the host's
+/// single embedder/reranker GPU.
+pub const MAX_LOCAL_IN_FLIGHT: usize = 32;
 
 /// Bounds the `index` searches a bus serves at once, apart from
 /// [`MAX_IN_FLIGHT`]: each may take a second or two of the host's reranker and
@@ -818,17 +826,30 @@ fn decode<T: Default + DeserializeOwned>(op: &str, data: &[u8]) -> anyhow::Resul
 struct ServerState {
     stopped: bool,
     in_flight: usize,
-    /// `index` searches in flight, which `in_flight` doesn't count.
+    /// Local `control.sock` requests in flight ([`RpcServer::dispatch_local`]),
+    /// separate from remote `in_flight` so local load cannot starve peers.
+    local_in_flight: usize,
+    /// `index` searches in flight, which `in_flight` and `local_in_flight`
+    /// don't count.
     index_in_flight: usize,
     active_workers: usize,
 }
 
 impl ServerState {
-    /// The count `op` is held to, and its most.
+    /// The count remote `op` is held to, and its most.
     fn budget(&mut self, op: &str) -> (&mut usize, usize) {
         match op {
             OP_INDEX => (&mut self.index_in_flight, MAX_INDEX_IN_FLIGHT),
             _ => (&mut self.in_flight, MAX_IN_FLIGHT),
+        }
+    }
+
+    /// The count local `op` ([`RpcServer::dispatch_local`]) is held to, and its
+    /// most.
+    fn local_budget(&mut self, op: &str) -> (&mut usize, usize) {
+        match op {
+            OP_INDEX => (&mut self.index_in_flight, MAX_INDEX_IN_FLIGHT),
+            _ => (&mut self.local_in_flight, MAX_LOCAL_IN_FLIGHT),
         }
     }
 }
@@ -927,9 +948,10 @@ pub struct RpcServer {
 impl RpcServer {
     /// Dispatches an RPC request directly in-process against this server's
     /// [`Handler`] with zero `bus.sock` reconnects, reusing the `OP_MANAGE`
-    /// reply cache, in-flight budget, panic guard, and `vouch` rules as
+    /// reply cache, panic guard, and `vouch` rules as
     /// `Caller::verified(&self.host)` (for UID-verified local `control.sock`
-    /// peers).
+    /// peers), bounded by its own [`MAX_LOCAL_IN_FLIGHT`] budget so local load
+    /// can never exhaust the remote [`MAX_IN_FLIGHT`] slots.
     pub fn dispatch_local(
         &self,
         ctx: &Context,
@@ -974,11 +996,11 @@ impl RpcServer {
             if st.stopped {
                 return Err("bus RPC server is stopping".to_string());
             }
-            let (count, max) = st.budget(static_op);
+            let (count, max) = st.local_budget(static_op);
             if *count >= max {
                 let what = match static_op {
                     OP_INDEX => "index ",
-                    _ => "",
+                    _ => "local ",
                 };
                 return Err(format!("busy: {max} {what}requests already in flight"));
             }
@@ -994,7 +1016,7 @@ impl RpcServer {
             fn drop(&mut self) {
                 let (lock, cvar) = self.state;
                 let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                *st.budget(self.op).0 -= 1;
+                *st.local_budget(self.op).0 -= 1;
                 st.active_workers -= 1;
                 if st.active_workers == 0 {
                     cvar.notify_all();
@@ -1124,6 +1146,7 @@ pub fn serve_rpc<S: AsRef<str>>(
         Mutex::new(ServerState {
             stopped: false,
             in_flight: 0,
+            local_in_flight: 0,
             index_in_flight: 0,
             active_workers: 0,
         }),

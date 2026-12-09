@@ -19,38 +19,46 @@
 //!   newer connection that reclaimed the same client name.
 //!
 //! Every connection enforces a bounded outbound queue; a slow subscriber (or
-//! one that stops reading) is immediately unsubscribed, receives a best-effort
-//! non-blocking `{"ev":"closing","reason":"slow_subscriber",...}` frame, and
-//! is disconnected so a stalled client can never hold a server thread or grow
-//! memory without limit.
+//! one that stops reading) is immediately unsubscribed, keeps only the
+//! unwritten tail of any partially-written frame plus a terminal
+//! `{"ev":"closing","reason":"slow_subscriber",...}` frame, and flushes it on
+//! `POLLOUT` (bounded memory, zero timers, immediately wakeable on server
+//! shutdown) so a client that resumes reading sees whole NDJSON lines followed
+//! by the closing event. Active connections are capped at [`MAX_CONTROL_CONNS`]
+//! (`64`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use agent_base::gostd::strconv::quote;
 use agent_base::util::sanitize_terminal;
 use agent_bus::{
-    CONNECTED_DROPPED, CONNECTED_START, CancelFn, ClientFocus, Conn, Context, FunnelEvent,
-    FunnelFanout, FunnelGuard, HostVersionState, OP_STREAM, OP_TASKS, RpcClient, RpcServer,
-    SubscribeKey, canonical_host, decode_kinded_event, host_of_key, kinded_event_host, load_peers,
-    publish_client_focus, subject_alive, subject_all_status, subject_changed, subject_client_focus,
-    subject_focus, subject_lifecycle, subject_message, subject_session, task_store_hosts,
-    validate_bot, validate_client, validate_host, validate_terminal,
+    CONNECTED_DROPPED, CONNECTED_START, CancelFn, ClientFocus, Conn, Context, DEFAULT_RPC_TIMEOUT,
+    FLEET_TIMEOUT, FunnelEvent, FunnelFanout, FunnelGuard, HostVersionState, OP_CAPTURE, OP_FLEET,
+    OP_INDEX, OP_LIST, OP_LOGS, OP_MANAGE, OP_ROSTER, OP_STATE, OP_STATUS, OP_STREAM, OP_TASKS,
+    RpcClient, RpcServer, SubscribeKey, canonical_host, decode_kinded_event, host_of_key,
+    kinded_event_host, load_peers, publish_client_focus, subject_alive, subject_all_status,
+    subject_changed, subject_client_focus, subject_focus, subject_lifecycle, subject_message,
+    subject_session, task_store_hosts, validate_bot, validate_client, validate_host,
+    validate_terminal,
 };
 use agent_service::AgentService;
 use agent_store::Store;
 use agent_wire::{
-    CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_EV_BUS, CONTROL_EV_CLOSING, ControlClosingEvent,
-    ControlEvent, ControlHelloData, ControlHostResult, ControlOp, ControlRequest, ControlResponse,
-    KindedEvent,
+    CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_CLOSE_TOO_MANY_CONNECTIONS, CONTROL_EV_BUS,
+    CONTROL_EV_CLOSING, ControlClosingEvent, ControlEvent, ControlHelloData, ControlHostResult,
+    ControlOp, ControlRequest, ControlResponse, KindedEvent,
 };
 
+#[cfg(target_os = "macos")]
+use super::bus_sock::wait_write_or_wake_macos;
 use super::bus_sock::{
     AcceptLoopConfig, AcceptLoopHooks, ActiveConns, LockAttempt, bind_socket_labeled,
     bus_dir_file_path, check_socket_dir_labeled, configure_nosigpipe, drain_fd,
@@ -70,20 +78,44 @@ pub(crate) const BUS_CONTROL_LOCK_FILE: &str = "control.lock";
 /// Maximum length of a single incoming NDJSON request line on `control.sock`.
 pub(crate) const MAX_CONTROL_REQ_LINE: usize = 64 * 1024;
 
+/// Maximum incoming bytes processed per outer `recv` iteration on a single
+/// connection so a flood (e.g. bare newlines) cannot starve shutdown checks or
+/// outbound flushing.
+const MAX_CONTROL_RECV_BYTES_PER_ITER: usize = 64 * 1024;
+
 /// Maximum length of a single outgoing NDJSON response line on `control.sock`.
 pub(crate) const MAX_CONTROL_RESP_LINE: usize = 16 * 1024 * 1024;
 
 /// Default maximum buffered outbound event bytes per `control.sock` subscriber
-/// before dropping it as a slow subscriber.
+/// before transitioning it to slow-subscriber close.
+///
+/// Also acts as the implicit per-event frame ceiling: a single encoded event
+/// line larger than `max_event_out_bytes` cannot fit inside the subscriber's
+/// outbound event queue and triggers the same `slow_subscriber` closing notice.
+/// Normal bus events carry compact metadata (status, lifecycle, focus, message
+/// preview, session, changed), well under a few KiB.
 pub(crate) const DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES: usize = 256 * 1024;
 
 /// Hard ceiling on total queued outbound bytes (RPC replies + events) per
 /// connection so a client that never reads cannot exhaust memory.
 const MAX_CONTROL_TOTAL_OUT_BYTES: usize = 32 * 1024 * 1024;
 
+/// Maximum concurrent client connections accepted on `control.sock`.
+/// Connections beyond this cap receive a `ControlClosingEvent` with
+/// `reason: "too_many_connections"` and are closed immediately.
+pub(crate) const MAX_CONTROL_CONNS: usize = 64;
+
 /// Bounds concurrent in-flight RPC workers spawned for a single `control.sock`
 /// connection.
 const MAX_CONTROL_RPC_IN_FLIGHT_PER_CONN: usize = 16;
+
+/// Bounds remote peer fan-out worker threads per `target: "all"` RPC request.
+const MAX_ALL_FANOUT_PARALLELISM: usize = 8;
+
+/// Read-only bus RPC ops allowed with `target: "all"` fan-out.
+pub(crate) const CONTROL_ALL_TARGET_OPS: &[&str] = &[
+    OP_MANAGE, OP_FLEET, OP_LIST, OP_STATUS, OP_ROSTER, OP_STATE, OP_LOGS, OP_CAPTURE, OP_INDEX,
+];
 
 /// Bounds initial remote-event subscription flush.
 const SUBSCRIBE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -124,19 +156,67 @@ pub(crate) struct ControlServerConfig {
 }
 
 /// Shared handle allowing `agent bus status` to query whether `control.sock`
-/// is actively serving without holding [`ControlServer`].
+/// is actively serving and healthy without holding [`ControlServer`].
 #[derive(Clone)]
 pub(crate) struct ControlStatusHandle {
     serving: Arc<AtomicBool>,
+    remote_events_err: Arc<(Mutex<Option<String>>, Condvar)>,
     #[cfg(test)]
     serving_notify: Arc<(Mutex<bool>, Condvar)>,
     #[cfg(test)]
     conn_state: Arc<(Mutex<usize>, Condvar)>,
+    #[cfg(test)]
+    slow_closing: Arc<(Mutex<usize>, Condvar)>,
 }
 
 impl ControlStatusHandle {
+    fn new(
+        serving: Arc<AtomicBool>,
+        #[allow(unused_variables)] conn_state: Arc<(Mutex<usize>, Condvar)>,
+    ) -> Self {
+        #[cfg(test)]
+        let initial = serving.load(Ordering::SeqCst);
+        Self {
+            serving,
+            remote_events_err: Arc::new((Mutex::new(None), Condvar::new())),
+            #[cfg(test)]
+            serving_notify: Arc::new((Mutex::new(initial), Condvar::new())),
+            #[cfg(test)]
+            conn_state,
+            #[cfg(test)]
+            slow_closing: Arc::new((Mutex::new(0usize), Condvar::new())),
+        }
+    }
+
     pub(crate) fn is_serving(&self) -> bool {
-        self.serving.load(Ordering::SeqCst)
+        self.serving.load(Ordering::SeqCst) && self.remote_events_error().is_none()
+    }
+
+    /// `"serving"` while healthy, `"stopped"` while not serving, or
+    /// `"degraded: remote events stopped: <reason>"` if the remote event hub
+    /// subscription failed unexpectedly.
+    pub(crate) fn status_label(&self) -> String {
+        if !self.serving.load(Ordering::SeqCst) {
+            return "stopped".to_string();
+        }
+        match self.remote_events_error() {
+            None => "serving".to_string(),
+            Some(reason) => format!("degraded: remote events stopped: {reason}"),
+        }
+    }
+
+    fn remote_events_error(&self) -> Option<String> {
+        self.remote_events_err
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn set_remote_events_err(&self, reason: String) {
+        let (lock, cv) = &*self.remote_events_err;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
+        cv.notify_all();
     }
 
     fn set_serving(&self, val: bool) {
@@ -147,6 +227,41 @@ impl ControlStatusHandle {
             *lock.lock().unwrap_or_else(|e| e.into_inner()) = val;
             cv.notify_all();
         }
+    }
+
+    #[cfg(test)]
+    fn note_slow_closing(&self) {
+        let (lock, cv) = &*self.slow_closing;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *g += 1;
+        cv.notify_all();
+    }
+
+    #[cfg(test)]
+    fn slow_closing_count(&self) -> usize {
+        *self
+            .slow_closing
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[cfg(test)]
+    fn wait_degraded(&self, timeout: Duration) -> Option<String> {
+        let (lock, cv) = &*self.remote_events_err;
+        let deadline = std::time::Instant::now() + timeout;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while g.is_none() {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            let (next, res) = cv.wait_timeout(g, rem).unwrap_or_else(|e| e.into_inner());
+            g = next;
+            if res.timed_out() {
+                break;
+            }
+        }
+        g.clone()
     }
 
     #[cfg(test)]
@@ -223,20 +338,16 @@ impl ControlServer {
                     LockAttempt::Contended(_) => unreachable!(),
                 });
                 let (listener, socket_file) = bind_socket_labeled(sock_path, "bus control")?;
+                let serving = Arc::new(AtomicBool::new(true));
+                let conn_state = Arc::new((Mutex::new(0usize), Condvar::new()));
+                let status =
+                    ControlStatusHandle::new(Arc::clone(&serving), Arc::clone(&conn_state));
                 let remote_hub = Arc::new(RemoteEventsHub::start(
                     &cfg.nc,
                     &cfg.own_host,
                     stop_ctx.clone(),
+                    status.clone(),
                 )?);
-                let serving = Arc::new(AtomicBool::new(true));
-                let conn_state = Arc::new((Mutex::new(0usize), Condvar::new()));
-                let status = ControlStatusHandle {
-                    serving: Arc::clone(&serving),
-                    #[cfg(test)]
-                    serving_notify: Arc::new((Mutex::new(true), Condvar::new())),
-                    #[cfg(test)]
-                    conn_state: Arc::clone(&conn_state),
-                };
 
                 let stop_cl = Arc::clone(&stop);
                 let status_cl = status.clone();
@@ -249,6 +360,7 @@ impl ControlServer {
                             listener,
                             cfg,
                             remote_hub,
+                            status_cl.clone(),
                             accept_wake_rd,
                             accept_wake_wr_cl,
                             conn_state,
@@ -281,13 +393,8 @@ impl ControlServer {
                 );
                 let serving = Arc::new(AtomicBool::new(false));
                 let conn_state = Arc::new((Mutex::new(0usize), Condvar::new()));
-                let status = ControlStatusHandle {
-                    serving: Arc::clone(&serving),
-                    #[cfg(test)]
-                    serving_notify: Arc::new((Mutex::new(false), Condvar::new())),
-                    #[cfg(test)]
-                    conn_state: Arc::clone(&conn_state),
-                };
+                let status =
+                    ControlStatusHandle::new(Arc::clone(&serving), Arc::clone(&conn_state));
                 let stop_main = Arc::clone(&stop);
                 let status_cl = status.clone();
                 let sock_owned = sock_path.to_path_buf();
@@ -332,6 +439,7 @@ impl ControlServer {
                             &cfg.nc,
                             &cfg.own_host,
                             stop_ctx.clone(),
+                            status_cl.clone(),
                         ) {
                             Ok(hub) => Arc::new(hub),
                             Err(e) => {
@@ -349,6 +457,7 @@ impl ControlServer {
                             listener,
                             cfg,
                             remote_hub,
+                            status_cl.clone(),
                             accept_wake_rd,
                             accept_wake_wr_cl,
                             conn_state,
@@ -395,7 +504,90 @@ impl Drop for ControlServer {
     }
 }
 
-type RemoteEventListener = Arc<dyn Fn(&ControlEvent) + Send + Sync>;
+type LocalEventListener = Arc<dyn Fn(&Arc<[u8]>) + Send + Sync>;
+
+struct LocalEventsInner {
+    next_id: AtomicU64,
+    listeners: Mutex<HashMap<u64, LocalEventListener>>,
+}
+
+struct LocalEventGuard {
+    inner: Arc<LocalEventsInner>,
+    id: u64,
+}
+
+impl Drop for LocalEventGuard {
+    fn drop(&mut self) {
+        self.inner
+            .listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
+}
+
+/// Single shared listener on [`FunnelFanout`] that encodes each post-bump
+/// own-host [`ControlEvent`] once (and skips encoding completely when zero
+/// control subscribers are attached) before sharing the `Arc<[u8]>` line across
+/// every registered subscriber.
+struct LocalEventsHub {
+    inner: Arc<LocalEventsInner>,
+    _funnel_guard: FunnelGuard,
+}
+
+impl LocalEventsHub {
+    fn new(funnel_fanout: &FunnelFanout) -> Self {
+        let inner = Arc::new(LocalEventsInner {
+            next_id: AtomicU64::new(1),
+            listeners: Mutex::new(HashMap::new()),
+        });
+        let inner_bg = Arc::clone(&inner);
+        let guard = funnel_fanout.register(Arc::new(move |ev: &FunnelEvent| {
+            let snapshot: Vec<LocalEventListener> = inner_bg
+                .listeners
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .cloned()
+                .collect();
+            if snapshot.is_empty() {
+                return;
+            }
+            let ce = ControlEvent {
+                ev: CONTROL_EV_BUS.to_string(),
+                bus_instance: ev.bus_instance.clone(),
+                host_ver: ev.host_ver,
+                event: ev.event.clone(),
+            };
+            let Some(line) = encode_event_line(&ce) else {
+                return;
+            };
+            let line: Arc<[u8]> = Arc::from(line);
+            for cb in snapshot {
+                cb(&line);
+            }
+        }));
+        Self {
+            inner,
+            _funnel_guard: guard,
+        }
+    }
+
+    fn register(&self, listener: LocalEventListener) -> LocalEventGuard {
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, listener);
+        LocalEventGuard {
+            inner: Arc::clone(&self.inner),
+            id,
+        }
+    }
+}
+
+type RemoteEventListener = Arc<dyn Fn(Option<&str>, &Arc<[u8]>) + Send + Sync>;
 
 struct RemoteEventsInner {
     next_id: AtomicU64,
@@ -428,7 +620,12 @@ struct RemoteEventsHub {
 }
 
 impl RemoteEventsHub {
-    fn start(nc: &Conn, own_host: &str, stop_ctx: Context) -> anyhow::Result<Self> {
+    fn start(
+        nc: &Conn,
+        own_host: &str,
+        stop_ctx: Context,
+        status: ControlStatusHandle,
+    ) -> anyhow::Result<Self> {
         let keys = vec![
             SubscribeKey::Put(subject_all_status("*")),
             SubscribeKey::Put(subject_lifecycle("*", "*")),
@@ -463,50 +660,76 @@ impl RemoteEventsHub {
         let thread = std::thread::Builder::new()
             .name("bus-control-events".into())
             .spawn(move || {
-                while let Ok(msg) = sub.next_msg_ctx(&stop_ctx) {
-                    if sub.take_dropped() {
-                        emit_remote(
-                            &inner_bg,
-                            &ControlEvent {
-                                ev: CONTROL_EV_BUS.to_string(),
-                                bus_instance: String::new(),
-                                host_ver: 0,
-                                event: KindedEvent::Connected {
-                                    reason: CONNECTED_DROPPED.to_string(),
-                                    at: agent_bus::time_now(),
+                loop {
+                    match sub.next_msg_ctx(&stop_ctx) {
+                        Ok(msg) => {
+                            if sub.take_dropped() {
+                                emit_remote(
+                                    &inner_bg,
+                                    &ControlEvent {
+                                        ev: CONTROL_EV_BUS.to_string(),
+                                        bus_instance: String::new(),
+                                        host_ver: 0,
+                                        event: KindedEvent::Connected {
+                                            reason: CONNECTED_DROPPED.to_string(),
+                                            at: agent_bus::time_now(),
+                                        },
+                                    },
+                                );
+                            }
+                            // Exclude all own-host Put subjects; only own-host
+                            // liveliness (`rmux/<own>/alive`) and remote hosts
+                            // pass through this subscription.
+                            if msg.subject != own_alive && msg.subject.starts_with(&own_prefix) {
+                                continue;
+                            }
+                            let Some(Ok(event)) = decode_kinded_event(&msg) else {
+                                continue;
+                            };
+                            if let KindedEvent::Alive { ref host, up, .. } = event {
+                                let mut alive = inner_bg
+                                    .alive_hosts
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if up {
+                                    alive.insert(host.clone());
+                                } else {
+                                    alive.remove(host);
+                                }
+                            }
+                            emit_remote(
+                                &inner_bg,
+                                &ControlEvent {
+                                    ev: CONTROL_EV_BUS.to_string(),
+                                    bus_instance: String::new(),
+                                    host_ver: 0,
+                                    event,
                                 },
-                            },
-                        );
-                    }
-                    // Exclude all own-host Put subjects; only own-host
-                    // liveliness (`rmux/<own>/alive`) and remote hosts
-                    // pass through this subscription.
-                    if msg.subject != own_alive && msg.subject.starts_with(&own_prefix) {
-                        continue;
-                    }
-                    let Some(Ok(event)) = decode_kinded_event(&msg) else {
-                        continue;
-                    };
-                    if let KindedEvent::Alive { ref host, up, .. } = event {
-                        let mut alive = inner_bg
-                            .alive_hosts
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        if up {
-                            alive.insert(host.clone());
-                        } else {
-                            alive.remove(host);
+                            );
+                        }
+                        Err(e) => {
+                            if !stop_ctx.is_done() {
+                                let reason = format!("{e:#}");
+                                eprintln!(
+                                    "agent bus: control remote events subscription stopped unexpectedly: {reason}"
+                                );
+                                status.set_remote_events_err(reason);
+                                emit_remote(
+                                    &inner_bg,
+                                    &ControlEvent {
+                                        ev: CONTROL_EV_BUS.to_string(),
+                                        bus_instance: String::new(),
+                                        host_ver: 0,
+                                        event: KindedEvent::Connected {
+                                            reason: CONNECTED_DROPPED.to_string(),
+                                            at: agent_bus::time_now(),
+                                        },
+                                    },
+                                );
+                            }
+                            break;
                         }
                     }
-                    emit_remote(
-                        &inner_bg,
-                        &ControlEvent {
-                            ev: CONTROL_EV_BUS.to_string(),
-                            bus_instance: String::new(),
-                            host_ver: 0,
-                            event,
-                        },
-                    );
                 }
                 let _ = sub.unsubscribe();
             })
@@ -556,16 +779,27 @@ fn emit_remote(inner: &RemoteEventsInner, ev: &ControlEvent) {
         .values()
         .cloned()
         .collect();
+    if snapshot.is_empty() {
+        return;
+    }
+    let Some(line) = encode_event_line(ev) else {
+        return;
+    };
+    let line: Arc<[u8]> = Arc::from(line);
+    let host = kinded_event_host(&ev.event);
     for cb in snapshot {
-        cb(ev);
+        cb(host, &line);
     }
 }
 
 /// Serializes client focus mutations and ownership tracking so a closing
 /// connection can never clobber a newer connection that reclaimed the same
-/// `client` name.
+/// `client` name or an out-of-band CLI (`agent focus --client` / `cleanup`)
+/// update, and stale control-owned records left by a crashed bus are cleared
+/// on start.
 struct FocusRegistry {
     owners: Mutex<HashMap<String, u64>>,
+    bus_instance: String,
     own_host: String,
     bus_dir: PathBuf,
     default_termd_namespace: String,
@@ -658,9 +892,10 @@ impl FocusRegistry {
         };
         rec.validate()?;
 
+        let owner = self.owner_tag(conn_id);
         let pub_res = {
             let mut owners = self.owners.lock().unwrap_or_else(|e| e.into_inner());
-            agent_fleet::client_focus::set(&self.store, &rec)?;
+            agent_fleet::client_focus::set_control_owned(&self.store, &rec, &owner)?;
             owners.insert(rec.client.clone(), conn_id);
             publish_client_focus(&self.nc, &rec)
         };
@@ -668,6 +903,10 @@ impl FocusRegistry {
             let _ = self.nc.flush_timeout(FOCUS_FLUSH_TIMEOUT);
         }
         Ok(rec)
+    }
+
+    fn owner_tag(&self, conn_id: u64) -> String {
+        format!("{}:{conn_id}", self.bus_instance)
     }
 
     fn clear(&self, client: &str) -> anyhow::Result<ClientFocus> {
@@ -689,19 +928,45 @@ impl FocusRegistry {
         if clients.is_empty() {
             return;
         }
+        let owner = self.owner_tag(conn_id);
         let mut published = false;
         {
             let mut owners = self.owners.lock().unwrap_or_else(|e| e.into_inner());
             for client in clients {
                 if owners.get(client).copied() == Some(conn_id) {
                     owners.remove(client);
-                    if let Ok(rec) =
-                        agent_fleet::client_focus::clear(&self.store, &self.own_host, client)
-                        && publish_client_focus(&self.nc, &rec).is_ok()
+                    if let Ok(Some(rec)) = agent_fleet::client_focus::clear_if_control_owner(
+                        &self.store,
+                        &self.own_host,
+                        client,
+                        &owner,
+                    ) && publish_client_focus(&self.nc, &rec).is_ok()
                     {
                         published = true;
                     }
                 }
+            }
+        }
+        if published {
+            let _ = self.nc.flush_timeout(FOCUS_FLUSH_TIMEOUT);
+        }
+    }
+
+    /// Clears stale control-owned focus rows left behind by a prior bus
+    /// instance (e.g. after a `SIGKILL`), while leaving CLI-written focus
+    /// records untouched.
+    fn clear_stale_on_start(&self) {
+        let Ok(cleared) = agent_fleet::client_focus::clear_stale_control_owned(
+            &self.store,
+            &self.own_host,
+            &self.bus_instance,
+        ) else {
+            return;
+        };
+        let mut published = false;
+        for rec in cleared {
+            if publish_client_focus(&self.nc, &rec).is_ok() {
+                published = true;
             }
         }
         if published {
@@ -717,11 +982,13 @@ struct ControlShared {
     nc: Conn,
     rpc: Arc<RpcServer>,
     host_ver: Arc<HostVersionState>,
-    funnel_fanout: FunnelFanout,
+    local_hub: LocalEventsHub,
     remote_hub: Arc<RemoteEventsHub>,
     focus: FocusRegistry,
     max_event_out_bytes: usize,
     next_conn_id: AtomicU64,
+    #[cfg(test)]
+    status: ControlStatusHandle,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -729,6 +996,7 @@ fn run_control_server(
     listener: UnixListener,
     cfg: ControlServerConfig,
     remote_hub: Arc<RemoteEventsHub>,
+    #[allow(unused_variables)] status: ControlStatusHandle,
     accept_wake_rd: OwnedFd,
     accept_wake_wr: Arc<OwnedFd>,
     conn_state: Arc<(Mutex<usize>, Condvar)>,
@@ -736,6 +1004,8 @@ fn run_control_server(
     stop_ctx: Context,
 ) {
     let _ = listener.set_nonblocking(true);
+    let bus_instance = cfg.host_ver.bus_instance().to_string();
+    let local_hub = LocalEventsHub::new(&cfg.funnel_fanout);
     let shared = Arc::new(ControlShared {
         own_host: cfg.own_host.clone(),
         bus_dir: cfg.bus_dir.clone(),
@@ -743,10 +1013,11 @@ fn run_control_server(
         nc: cfg.nc.clone(),
         rpc: cfg.rpc,
         host_ver: cfg.host_ver,
-        funnel_fanout: cfg.funnel_fanout,
+        local_hub,
         remote_hub: Arc::clone(&remote_hub),
         focus: FocusRegistry {
             owners: Mutex::new(HashMap::new()),
+            bus_instance,
             own_host: cfg.own_host,
             bus_dir: cfg.bus_dir,
             default_termd_namespace: cfg.default_termd_namespace,
@@ -756,7 +1027,11 @@ fn run_control_server(
         },
         max_event_out_bytes: cfg.max_event_out_bytes.max(1),
         next_conn_id: AtomicU64::new(1),
+        #[cfg(test)]
+        status,
     });
+
+    shared.focus.clear_stale_on_start();
 
     let conns = ActiveConns::with_state(accept_wake_wr, conn_state);
     let mut emfile_reply = CONTROL_EMFILE_REPLY.to_vec();
@@ -793,6 +1068,30 @@ fn run_control_server(
     remote_hub.join();
 }
 
+/// Discards any buffered unread client bytes before closing `sock` after
+/// writing a terminal reply (`close_after_flush` or connection-cap refusal) so
+/// Linux `AF_UNIX` `close()` delivers a clean EOF instead of `ECONNRESET`.
+fn drain_unread_nonblocking(sock: &UnixStream) {
+    let mut buf = [0u8; 4096];
+    let mut drained = 0usize;
+    while drained < MAX_CONTROL_RECV_BYTES_PER_ITER {
+        // SAFETY: non-blocking drain of owned socket fd into stack buffer.
+        let n = unsafe {
+            libc::recv(
+                sock.as_raw_fd(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if n > 0 {
+            drained += n as usize;
+        } else {
+            break;
+        }
+    }
+}
+
 fn spawn_control_conn(
     sock: UnixStream,
     shared: Arc<ControlShared>,
@@ -800,7 +1099,24 @@ fn spawn_control_conn(
     stop_ctx: Context,
     conns: &ActiveConns,
 ) {
-    let guard = conns.enter();
+    let Some(guard) = conns.try_enter(MAX_CONTROL_CONNS) else {
+        if configure_nosigpipe(&sock).is_ok() {
+            let closing = ControlClosingEvent {
+                ev: CONTROL_EV_CLOSING.to_string(),
+                reason: CONTROL_CLOSE_TOO_MANY_CONNECTIONS.to_string(),
+                limit_bytes: 0,
+                message: format!(
+                    "bus control server at connection limit ({MAX_CONTROL_CONNS}); closing connection"
+                ),
+            };
+            if let Ok(mut line) = serde_json::to_vec(&closing) {
+                line.push(b'\n');
+                let _ = send_nosigpipe(&sock, &line);
+            }
+            drain_unread_nonblocking(&sock);
+        }
+        return;
+    };
     let conn_id = shared.next_conn_id.fetch_add(1, Ordering::Relaxed);
     let _ = std::thread::Builder::new()
         .name("bus-control-conn".into())
@@ -811,8 +1127,8 @@ fn spawn_control_conn(
 }
 
 struct ConnInboxState {
-    rpc_replies: VecDeque<Vec<u8>>,
-    events: VecDeque<Vec<u8>>,
+    rpc_replies: VecDeque<Arc<[u8]>>,
+    events: VecDeque<Arc<[u8]>>,
     event_bytes: usize,
     slow_overflow: bool,
     /// `None` => all hosts; `Some(set)` => only those canonical host names.
@@ -838,7 +1154,11 @@ struct ConnInbox {
 }
 
 impl ConnInbox {
-    fn push_event_line(&self, line: Vec<u8>) {
+    /// Queues one pre-encoded event line for this connection. If queueing
+    /// `line` would exceed `max_event_bytes` (including a single event larger
+    /// than `max_event_bytes`), latches `slow_overflow = true`, drops queued
+    /// events, and wakes the connection loop to enter slow-subscriber close.
+    fn push_event_line(&self, line: Arc<[u8]>) {
         let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
         if !st.subscribed || st.slow_overflow {
             return;
@@ -857,14 +1177,14 @@ impl ConnInbox {
 
     fn push_rpc_reply(&self, line: Vec<u8>) {
         let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
-        st.rpc_replies.push_back(line);
+        st.rpc_replies.push_back(Arc::from(line));
         drop(st);
         wake_fd(self.wake_wr.as_raw_fd());
     }
 }
 
 struct OutFrame {
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
     off: usize,
     is_event: bool,
 }
@@ -909,27 +1229,29 @@ fn encode_event_line(ev: &ControlEvent) -> Option<Vec<u8>> {
     Some(v)
 }
 
-/// Immediately unregisters event sources, drops unsent queued frames (keeping
-/// only the unwritten tail of any partially-written frame so the wire stream
-/// stays valid NDJSON), attempts one non-blocking write of the terminal
-/// [`ControlClosingEvent`], and returns so the caller closes the socket without
-/// ever blocking on a client that stopped reading.
-fn flush_slow_closing_nonblocking(
-    sock: &UnixStream,
+/// Rewrites `out_buf` for bounded slow-subscriber shutdown: keeps only the
+/// unwritten tail of any partially-written front frame (plus already-queued
+/// non-event replies when only the event queue overflowed), drops all unsent
+/// event frames, appends the terminal [`ControlClosingEvent`], and recomputes
+/// `out_bytes` / `out_event_bytes`. The caller drops event guards, sets
+/// `close_after_flush = true`, and stays in the existing `poll(2)` loop on
+/// `POLLOUT`, the wake pipe, and `stop` (bounded memory, zero timers).
+fn prepare_slow_closing(
     out_buf: &mut VecDeque<OutFrame>,
+    out_bytes: &mut usize,
+    out_event_bytes: &mut usize,
+    keep_non_event_replies: bool,
     limit_bytes: usize,
     what: &str,
 ) {
-    // Keep any partially-written front frame (`off > 0`) and any already-queued
-    // non-event ControlResponse lines so the client sees its RPC/subscribe reply
-    // ahead of the terminal closing notice, while dropping all unsent event frames.
     let mut kept = VecDeque::new();
+    let mut total = 0usize;
     while let Some(frame) = out_buf.pop_front() {
-        if frame.off > 0 || !frame.is_event {
+        if frame.off > 0 || (keep_non_event_replies && !frame.is_event) {
+            total += frame.bytes.len().saturating_sub(frame.off);
             kept.push_back(frame);
         }
     }
-    *out_buf = kept;
     let closing = ControlClosingEvent {
         ev: CONTROL_EV_CLOSING.to_string(),
         reason: CONTROL_CLOSE_SLOW_SUBSCRIBER.to_string(),
@@ -938,27 +1260,16 @@ fn flush_slow_closing_nonblocking(
     };
     if let Ok(mut bytes) = serde_json::to_vec(&closing) {
         bytes.push(b'\n');
-        out_buf.push_back(OutFrame {
-            bytes,
+        total += bytes.len();
+        kept.push_back(OutFrame {
+            bytes: Arc::from(bytes),
             off: 0,
             is_event: false,
         });
     }
-    while let Some(front) = out_buf.front_mut() {
-        match send_nosigpipe(sock, &front.bytes[front.off..]) {
-            Ok(0) => break,
-            Ok(n) => {
-                front.off += n;
-                if front.off >= front.bytes.len() {
-                    out_buf.pop_front();
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            // WouldBlock or any socket error: stop immediately so a never-reading
-            // client can never hold this server thread.
-            Err(_) => break,
-        }
-    }
+    *out_buf = kept;
+    *out_bytes = total;
+    *out_event_bytes = 0;
 }
 
 fn handle_control_conn(
@@ -995,7 +1306,7 @@ fn handle_control_conn(
 
     let rpc_workers = Arc::new((Mutex::new(0usize), Condvar::new()));
     let mut owned_focus_clients: HashSet<String> = HashSet::new();
-    let mut funnel_guard: Option<FunnelGuard> = None;
+    let mut local_guard: Option<LocalEventGuard> = None;
     let mut remote_guard: Option<RemoteEventGuard> = None;
 
     let mut read_buf: Vec<u8> = Vec::with_capacity(512);
@@ -1008,7 +1319,7 @@ fn handle_control_conn(
     let push_out = |out_buf: &mut VecDeque<OutFrame>,
                     out_bytes: &mut usize,
                     out_event_bytes: &mut usize,
-                    bytes: Vec<u8>,
+                    bytes: Arc<[u8]>,
                     is_event: bool|
      -> Result<(), (usize, &'static str)> {
         if is_event && out_event_bytes.saturating_add(bytes.len()) > shared.max_event_out_bytes {
@@ -1029,6 +1340,42 @@ fn handle_control_conn(
         Ok(())
     };
 
+    #[allow(clippy::too_many_arguments)]
+    let enter_slow_closing = |local_guard: &mut Option<LocalEventGuard>,
+                              remote_guard: &mut Option<RemoteEventGuard>,
+                              inbox: &ConnInbox,
+                              conn_cancel: &CancelFn,
+                              out_buf: &mut VecDeque<OutFrame>,
+                              out_bytes: &mut usize,
+                              out_event_bytes: &mut usize,
+                              close_after_flush: &mut bool,
+                              keep_non_event_replies: bool,
+                              limit_bytes: usize,
+                              what: &str| {
+        *local_guard = None;
+        *remote_guard = None;
+        conn_cancel.cancel();
+        {
+            let mut st = inbox.mu.lock().unwrap_or_else(|e| e.into_inner());
+            st.subscribed = false;
+            st.slow_overflow = true;
+            st.events.clear();
+            st.event_bytes = 0;
+            st.rpc_replies.clear();
+        }
+        prepare_slow_closing(
+            out_buf,
+            out_bytes,
+            out_event_bytes,
+            keep_non_event_replies,
+            limit_bytes,
+            what,
+        );
+        *close_after_flush = true;
+        #[cfg(test)]
+        shared.status.note_slow_closing();
+    };
+
     'conn: loop {
         if stop.load(Ordering::SeqCst) {
             break 'conn;
@@ -1036,65 +1383,84 @@ fn handle_control_conn(
 
         // 1. Drain async RPC replies and subscribed events from `inbox`.
         drain_fd(conn_wake_rd.as_raw_fd());
-        let (rpc_replies, events, slow_overflow) = {
+        if close_after_flush {
             let mut st = inbox.mu.lock().unwrap_or_else(|e| e.into_inner());
-            let replies = std::mem::take(&mut st.rpc_replies);
-            let evs = std::mem::take(&mut st.events);
+            st.rpc_replies.clear();
+            st.events.clear();
             st.event_bytes = 0;
-            (replies, evs, st.slow_overflow)
-        };
-        if slow_overflow {
-            funnel_guard = None;
-            remote_guard = None;
-            inbox
-                .mu
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .subscribed = false;
-            flush_slow_closing_nonblocking(
-                &sock,
-                &mut out_buf,
-                shared.max_event_out_bytes,
-                "outbound event queue",
-            );
-            break 'conn;
-        }
-        for line in rpc_replies {
-            if let Err((limit, what)) = push_out(
-                &mut out_buf,
-                &mut out_bytes,
-                &mut out_event_bytes,
-                line,
-                false,
-            ) {
-                funnel_guard = None;
-                remote_guard = None;
-                inbox
-                    .mu
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .subscribed = false;
-                flush_slow_closing_nonblocking(&sock, &mut out_buf, limit, what);
-                break 'conn;
-            }
-        }
-        for line in events {
-            if let Err((limit, what)) = push_out(
-                &mut out_buf,
-                &mut out_bytes,
-                &mut out_event_bytes,
-                line,
-                true,
-            ) {
-                funnel_guard = None;
-                remote_guard = None;
-                inbox
-                    .mu
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .subscribed = false;
-                flush_slow_closing_nonblocking(&sock, &mut out_buf, limit, what);
-                break 'conn;
+        } else {
+            let (rpc_replies, events, slow_overflow) = {
+                let mut st = inbox.mu.lock().unwrap_or_else(|e| e.into_inner());
+                let replies = std::mem::take(&mut st.rpc_replies);
+                let evs = std::mem::take(&mut st.events);
+                st.event_bytes = 0;
+                (replies, evs, st.slow_overflow)
+            };
+            if slow_overflow {
+                enter_slow_closing(
+                    &mut local_guard,
+                    &mut remote_guard,
+                    &inbox,
+                    &conn_cancel,
+                    &mut out_buf,
+                    &mut out_bytes,
+                    &mut out_event_bytes,
+                    &mut close_after_flush,
+                    true,
+                    shared.max_event_out_bytes,
+                    "outbound event queue",
+                );
+            } else {
+                for line in rpc_replies {
+                    if let Err((limit, what)) = push_out(
+                        &mut out_buf,
+                        &mut out_bytes,
+                        &mut out_event_bytes,
+                        line,
+                        false,
+                    ) {
+                        enter_slow_closing(
+                            &mut local_guard,
+                            &mut remote_guard,
+                            &inbox,
+                            &conn_cancel,
+                            &mut out_buf,
+                            &mut out_bytes,
+                            &mut out_event_bytes,
+                            &mut close_after_flush,
+                            false,
+                            limit,
+                            what,
+                        );
+                        break;
+                    }
+                }
+                if !close_after_flush {
+                    for line in events {
+                        if let Err((limit, what)) = push_out(
+                            &mut out_buf,
+                            &mut out_bytes,
+                            &mut out_event_bytes,
+                            line,
+                            true,
+                        ) {
+                            enter_slow_closing(
+                                &mut local_guard,
+                                &mut remote_guard,
+                                &inbox,
+                                &conn_cancel,
+                                &mut out_buf,
+                                &mut out_bytes,
+                                &mut out_event_bytes,
+                                &mut close_after_flush,
+                                what == "outbound event queue",
+                                limit,
+                                what,
+                            );
+                            break;
+                        }
+                    }
+                }
             }
         }
 
@@ -1122,8 +1488,9 @@ fn handle_control_conn(
             break 'conn;
         }
 
-        // If client half-closed write side (`SHUT_WR`), keep going only while
-        // there are queued replies, in-flight RPCs, or an active event stream.
+        // If client reached EOF on its write side, keep going only while there
+        // are queued replies, in-flight RPCs, or an active event stream whose
+        // peer read side is still open (`shutdown(SHUT_WR)`).
         if read_eof && out_buf.is_empty() {
             let in_flight = *rpc_workers.0.lock().unwrap_or_else(|e| e.into_inner());
             let subscribed = inbox
@@ -1131,21 +1498,33 @@ fn handle_control_conn(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .subscribed;
-            if in_flight == 0 && !subscribed {
+            if in_flight == 0 && (!subscribed || is_peer_write_closed(&sock)) {
                 break 'conn;
             }
         }
 
         // Re-check inbox before parking in `poll(2)` so a wake racing `drain_fd`
         // can never strand an event or RPC reply.
-        {
+        if !close_after_flush {
             let st = inbox.mu.lock().unwrap_or_else(|e| e.into_inner());
             if st.slow_overflow || !st.rpc_replies.is_empty() || !st.events.is_empty() {
                 continue 'conn;
             }
         }
 
-        // 3. Park event-driven on `poll(2)` (zero timers, zero sleeps).
+        // 3. Park event-driven on `poll(2)` (or macOS `kqueue` for write-only
+        // waits after read EOF / slow-closing so XNU's sticky half-close
+        // `POLLHUP` never spins). Zero timers, zero sleeps.
+        #[cfg(target_os = "macos")]
+        if (read_eof || close_after_flush) && !out_buf.is_empty() {
+            match wait_write_or_wake_macos(&sock, conn_wake_rd.as_raw_fd()) {
+                Ok(true) => break 'conn,
+                Ok(false) => continue 'conn,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue 'conn,
+                Err(_) => break 'conn,
+            }
+        }
+
         let mut sock_events: libc::c_short = 0;
         if !read_eof && !close_after_flush {
             sock_events |= libc::POLLIN;
@@ -1154,7 +1533,7 @@ fn handle_control_conn(
             sock_events |= libc::POLLOUT;
         }
         #[cfg(target_os = "macos")]
-        let sock_fd = if read_eof && out_buf.is_empty() {
+        let sock_fd = if (read_eof || close_after_flush) && out_buf.is_empty() {
             -1
         } else {
             sock.as_raw_fd()
@@ -1188,29 +1567,51 @@ fn handle_control_conn(
         if (fds[0].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
             break 'conn;
         }
-        if (fds[0].revents & libc::POLLHUP) != 0 {
-            if is_peer_write_closed(&sock) {
-                break 'conn;
-            }
-            read_eof = true;
+        // Never set `read_eof` from POLLHUP: on macOS `shutdown(SHUT_WR)`
+        // raises POLLHUP alongside unread POLLIN bytes, and on both platforms
+        // a full `close()` may leave complete unread request lines buffered in
+        // the kernel. Only treat POLLHUP as disconnect once we are no longer
+        // reading incoming lines.
+        if (read_eof || close_after_flush)
+            && (fds[0].revents & libc::POLLHUP) != 0
+            && is_peer_write_closed(&sock)
+        {
+            break 'conn;
         }
 
-        // 4. Read incoming NDJSON request lines non-blockingly.
-        if !read_eof && !close_after_flush && (fds[0].revents & libc::POLLIN) != 0 {
+        // 4. Read incoming NDJSON request lines non-blockingly on POLLIN or
+        // POLLHUP, bounded per outer iteration so a flood cannot hold off stop.
+        // `read_eof` is set strictly when `recv` returns 0.
+        if !read_eof && !close_after_flush && (fds[0].revents & (libc::POLLIN | libc::POLLHUP)) != 0
+        {
             let mut tmp = [0u8; 4096];
+            let mut bytes_this_iter = 0usize;
             loop {
+                if stop.load(Ordering::SeqCst) {
+                    break 'conn;
+                }
+                if bytes_this_iter >= MAX_CONTROL_RECV_BYTES_PER_ITER {
+                    break;
+                }
+                let want = tmp
+                    .len()
+                    .min(MAX_CONTROL_RECV_BYTES_PER_ITER - bytes_this_iter);
                 // SAFETY: non-blocking recv on owned socket fd into stack buffer.
                 let n = unsafe {
                     libc::recv(
                         sock.as_raw_fd(),
                         tmp.as_mut_ptr().cast(),
-                        tmp.len(),
+                        want,
                         libc::MSG_DONTWAIT,
                     )
                 };
                 if n > 0 {
+                    bytes_this_iter += n as usize;
                     read_buf.extend_from_slice(&tmp[..n as usize]);
                     loop {
+                        if stop.load(Ordering::SeqCst) {
+                            break 'conn;
+                        }
                         let Some(pos) = read_buf.iter().position(|&b| b == b'\n') else {
                             if read_buf.len() > MAX_CONTROL_REQ_LINE {
                                 let line = encode_response_line(&ControlResponse {
@@ -1221,11 +1622,18 @@ fn handle_control_conn(
                                     ),
                                     ..Default::default()
                                 });
+                                local_guard = None;
+                                remote_guard = None;
+                                inbox
+                                    .mu
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .subscribed = false;
                                 let _ = push_out(
                                     &mut out_buf,
                                     &mut out_bytes,
                                     &mut out_event_bytes,
-                                    line,
+                                    Arc::from(line),
                                     false,
                                 );
                                 close_after_flush = true;
@@ -1245,11 +1653,18 @@ fn handle_control_conn(
                                 error: format!("request line exceeds {MAX_CONTROL_REQ_LINE} bytes"),
                                 ..Default::default()
                             });
+                            local_guard = None;
+                            remote_guard = None;
+                            inbox
+                                .mu
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .subscribed = false;
                             let _ = push_out(
                                 &mut out_buf,
                                 &mut out_bytes,
                                 &mut out_event_bytes,
-                                line,
+                                Arc::from(line),
                                 false,
                             );
                             close_after_flush = true;
@@ -1267,7 +1682,7 @@ fn handle_control_conn(
                             &inbox,
                             &rpc_workers,
                             &mut owned_focus_clients,
-                            &mut funnel_guard,
+                            &mut local_guard,
                             &mut remote_guard,
                             &mut produced,
                         );
@@ -1276,28 +1691,33 @@ fn handle_control_conn(
                                 &mut out_buf,
                                 &mut out_bytes,
                                 &mut out_event_bytes,
-                                bytes,
+                                Arc::from(bytes),
                                 is_event,
                             ) {
-                                funnel_guard = None;
-                                remote_guard = None;
-                                inbox
-                                    .mu
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .subscribed = false;
-                                flush_slow_closing_nonblocking(&sock, &mut out_buf, limit, what);
-                                break 'conn;
+                                enter_slow_closing(
+                                    &mut local_guard,
+                                    &mut remote_guard,
+                                    &inbox,
+                                    &conn_cancel,
+                                    &mut out_buf,
+                                    &mut out_bytes,
+                                    &mut out_event_bytes,
+                                    &mut close_after_flush,
+                                    what == "outbound event queue",
+                                    limit,
+                                    what,
+                                );
+                                break;
                             }
+                        }
+                        if close_after_flush {
+                            break;
                         }
                     }
                     if close_after_flush {
                         break;
                     }
                 } else if n == 0 {
-                    if is_peer_write_closed(&sock) {
-                        break 'conn;
-                    }
                     read_eof = true;
                     break;
                 } else {
@@ -1318,8 +1738,11 @@ fn handle_control_conn(
     // immediately auto-clear owned focus records, then join any canceled RPC
     // worker threads before releasing the connection slot.
     conn_cancel.cancel();
-    drop(funnel_guard);
+    drop(local_guard);
     drop(remote_guard);
+    if close_after_flush {
+        drain_unread_nonblocking(&sock);
+    }
     drop(sock);
     shared
         .focus
@@ -1340,7 +1763,7 @@ fn dispatch_control_line(
     inbox: &Arc<ConnInbox>,
     rpc_workers: &Arc<(Mutex<usize>, Condvar)>,
     owned_focus_clients: &mut HashSet<String>,
-    funnel_guard: &mut Option<FunnelGuard>,
+    local_guard: &mut Option<LocalEventGuard>,
     remote_guard: &mut Option<RemoteEventGuard>,
     out: &mut Vec<(Vec<u8>, bool)>,
 ) {
@@ -1515,18 +1938,22 @@ fn dispatch_control_line(
 
             // Update filter and register listeners BEFORE taking `host_ver.snapshot()`
             // so no own-host event after the reply's `host_ver` can be missed.
+            // Never reset `slow_overflow`: once overflow has latched on this
+            // connection, the main loop transitions to slow-subscriber close.
             {
                 let mut st = inbox.mu.lock().unwrap_or_else(|e| e.into_inner());
+                if st.slow_overflow {
+                    return;
+                }
                 st.hosts_filter = hosts_filter.clone();
                 st.own_host_subscribed = own_host_subscribed;
                 st.subscribed = true;
-                st.slow_overflow = false;
             }
             if own_host_subscribed {
-                if funnel_guard.is_none() {
+                if local_guard.is_none() {
                     let inbox_cl = Arc::clone(inbox);
-                    *funnel_guard = Some(shared.funnel_fanout.register(Arc::new(
-                        move |ev: &FunnelEvent| {
+                    *local_guard =
+                        Some(shared.local_hub.register(Arc::new(move |line: &Arc<[u8]>| {
                             let subscribed = {
                                 let st = inbox_cl.mu.lock().unwrap_or_else(|e| e.into_inner());
                                 st.subscribed && !st.slow_overflow && st.own_host_subscribed
@@ -1534,37 +1961,24 @@ fn dispatch_control_line(
                             if !subscribed {
                                 return;
                             }
-                            let ce = ControlEvent {
-                                ev: CONTROL_EV_BUS.to_string(),
-                                bus_instance: ev.bus_instance.clone(),
-                                host_ver: ev.host_ver,
-                                event: ev.event.clone(),
-                            };
-                            if let Some(line) = encode_event_line(&ce) {
-                                inbox_cl.push_event_line(line);
-                            }
-                        },
-                    )));
+                            inbox_cl.push_event_line(Arc::clone(line));
+                        })));
                 }
             } else {
-                *funnel_guard = None;
+                *local_guard = None;
             }
             if remote_guard.is_none() {
                 let inbox_cl = Arc::clone(inbox);
                 *remote_guard = Some(shared.remote_hub.register(Arc::new(
-                    move |ev: &ControlEvent| {
+                    move |host: Option<&str>, line: &Arc<[u8]>| {
                         let wants = {
                             let st = inbox_cl.mu.lock().unwrap_or_else(|e| e.into_inner());
-                            st.subscribed
-                                && !st.slow_overflow
-                                && st.matches_host(kinded_event_host(&ev.event))
+                            st.subscribed && !st.slow_overflow && st.matches_host(host)
                         };
                         if !wants {
                             return;
                         }
-                        if let Some(line) = encode_event_line(ev) {
-                            inbox_cl.push_event_line(line);
-                        }
+                        inbox_cl.push_event_line(Arc::clone(line));
                     },
                 )));
             }
@@ -1737,6 +2151,17 @@ fn execute_control_rpc(
     }
 
     if target == "tasks" {
+        if rpc != OP_TASKS {
+            return ControlResponse {
+                id,
+                ok: false,
+                error: format!(
+                    "target \"tasks\" only allows RPC op \"{OP_TASKS}\"; refusing {}",
+                    quote(rpc)
+                ),
+                ..Default::default()
+            };
+        }
         let store_host = match resolve_tasks_target(shared, ctx, payload) {
             Ok(h) => h,
             Err(e) => {
@@ -1755,6 +2180,18 @@ fn execute_control_rpc(
     }
 
     if target == "all" {
+        if !CONTROL_ALL_TARGET_OPS.contains(&rpc) {
+            return ControlResponse {
+                id,
+                ok: false,
+                error: format!(
+                    "target \"all\" only allows read ops ({}); refusing {}",
+                    CONTROL_ALL_TARGET_OPS.join(", "),
+                    quote(rpc)
+                ),
+                ..Default::default()
+            };
+        }
         return dispatch_all_response(id, shared, ctx, rpc, &payload_bytes);
     }
 
@@ -1894,20 +2331,61 @@ fn dispatch_all_response(
     }
     let peers: Vec<String> = peer_set.into_iter().collect();
     let client = RpcClient::new(shared.nc.clone(), Duration::ZERO);
+    let local_timeout = match rpc {
+        OP_FLEET | OP_ROSTER => FLEET_TIMEOUT,
+        _ => DEFAULT_RPC_TIMEOUT,
+    };
 
-    let results: BTreeMap<String, ControlHostResult> = std::thread::scope(|s| {
-        let local_handle = s.spawn(|| shared.rpc.dispatch_local(ctx, rpc, payload_bytes));
-        let remote_handles: Vec<(String, _)> = peers
-            .iter()
-            .map(|p| {
-                let host = p.clone();
-                let client_ref = &client;
-                let h = s.spawn(move || client_ref.call_raw(ctx, &host, rpc, payload_bytes));
-                (p.clone(), h)
-            })
-            .collect();
+    let peer_idx = AtomicUsize::new(0);
+    let results_mu: Mutex<BTreeMap<String, ControlHostResult>> = Mutex::new(BTreeMap::new());
+    let worker_count = peers.len().min(MAX_ALL_FANOUT_PARALLELISM);
 
-        let mut map = BTreeMap::new();
+    std::thread::scope(|s| {
+        let local_handle = s.spawn(|| {
+            let (local_ctx, local_cancel) = Context::with_timeout(ctx, local_timeout);
+            let res = shared.rpc.dispatch_local(&local_ctx, rpc, payload_bytes);
+            local_cancel.cancel();
+            res
+        });
+
+        for _ in 0..worker_count {
+            let peers_ref = &peers;
+            let idx_ref = &peer_idx;
+            let client_ref = &client;
+            let results_ref = &results_mu;
+            s.spawn(move || {
+                loop {
+                    let i = idx_ref.fetch_add(1, Ordering::Relaxed);
+                    let Some(host) = peers_ref.get(i) else {
+                        break;
+                    };
+                    let entry = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        client_ref.call_raw(ctx, host, rpc, payload_bytes)
+                    })) {
+                        Ok(Ok(data)) => ControlHostResult {
+                            ok: true,
+                            error: String::new(),
+                            data,
+                        },
+                        Ok(Err(e)) => ControlHostResult {
+                            ok: false,
+                            error: sanitize_terminal(&format!("{e:#}")),
+                            data: None,
+                        },
+                        Err(_) => ControlHostResult {
+                            ok: false,
+                            error: "remote dispatch panicked".to_string(),
+                            data: None,
+                        },
+                    };
+                    results_ref
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(host.clone(), entry);
+                }
+            });
+        }
+
         let local_res = match local_handle.join() {
             Ok(Ok(data)) => ControlHostResult {
                 ok: true,
@@ -1925,30 +2403,12 @@ fn dispatch_all_response(
                 data: None,
             },
         };
-        map.insert(shared.own_host.clone(), local_res);
-
-        for (host, h) in remote_handles {
-            let entry = match h.join() {
-                Ok(Ok(data)) => ControlHostResult {
-                    ok: true,
-                    error: String::new(),
-                    data,
-                },
-                Ok(Err(e)) => ControlHostResult {
-                    ok: false,
-                    error: sanitize_terminal(&format!("{e:#}")),
-                    data: None,
-                },
-                Err(_) => ControlHostResult {
-                    ok: false,
-                    error: "remote dispatch panicked".to_string(),
-                    data: None,
-                },
-            };
-            map.insert(host, entry);
-        }
-        map
+        results_mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(shared.own_host.clone(), local_res);
     });
+    let results = results_mu.into_inner().unwrap_or_else(|e| e.into_inner());
 
     match serde_json::value::to_raw_value(&results) {
         Ok(raw) => ControlResponse {
@@ -1994,6 +2454,27 @@ mod tests {
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
+    fn require_busd() -> PathBuf {
+        installed_busd().expect(
+            "agent-busd binary not found; build it first (`cargo build -p agent-busd` or `make test`)",
+        )
+    }
+
+    fn shrink_rcvbuf(sock: &UnixStream, bytes: libc::c_int) {
+        // Best-effort kernel receive-buffer cap to trigger real mid-line
+        // WouldBlock faster on both Linux and macOS.
+        // SAFETY: valid setsockopt on owned UnixStream fd.
+        unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&raw const bytes).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+
     fn short_tempdir() -> tempfile::TempDir {
         tempfile::Builder::new()
             .prefix("rmux-ctl-")
@@ -2010,11 +2491,13 @@ mod tests {
         held_task_id: String,
         manage_calls: AtomicUsize,
         last_caller: Mutex<Option<Caller>>,
+        last_deadline: Mutex<Option<std::time::Instant>>,
     }
 
     impl Handler for TestRpcHandler {
         fn list(&self, ctx: &Context, _req: ListRequest) -> anyhow::Result<ListResponse> {
             *self.last_caller.lock().unwrap() = ctx.caller().cloned();
+            *self.last_deadline.lock().unwrap() = ctx.deadline();
             Ok(ListResponse {
                 agents: vec![agent_bus::AgentInfo {
                     name: if self.dirty_reply {
@@ -2092,6 +2575,7 @@ mod tests {
 
         fn fleet(&self, ctx: &Context, _: FleetRequest) -> anyhow::Result<FleetHost> {
             *self.last_caller.lock().unwrap() = ctx.caller().cloned();
+            *self.last_deadline.lock().unwrap() = ctx.deadline();
             let (bus_instance, host_ver) = self.host_ver.snapshot();
             Ok(FleetHost {
                 host: self.host.clone(),
@@ -2203,6 +2687,7 @@ mod tests {
                 held_task_id: format!("{host}-t1"),
                 manage_calls: AtomicUsize::new(0),
                 last_caller: Mutex::new(None),
+                last_deadline: Mutex::new(None),
             };
             h.dirty_reply = dirty_reply;
             let handler = Arc::new(h);
@@ -2365,9 +2850,7 @@ mod tests {
 
     #[test]
     fn control_sock_hello_perms_and_lock_handoff() {
-        let Some(busd) = installed_busd() else {
-            return;
-        };
+        let busd = require_busd();
         let node = ControlTestNode::start_single("hub", busd);
         let sock_path = control_socket_path(&node.bus_dir);
         let lock_path = control_lock_path(&node.bus_dir);
@@ -2470,9 +2953,7 @@ mod tests {
 
     #[test]
     fn control_sock_rpc_local_remote_tasks_all_and_errors() {
-        let Some(busd) = installed_busd() else {
-            return;
-        };
+        let busd = require_busd();
         let (hub, leaf) = start_two_node_pair(busd);
         let sock_path = control_socket_path(&hub.bus_dir);
         let lock_path = control_lock_path(&hub.bus_dir);
@@ -2644,7 +3125,10 @@ mod tests {
         drop(hub_tasks_tok);
 
         // 4. `target: "all"` fans out in parallel across hub + laptop + offline peer,
-        //    preserving per-host errors and leaving envelope unstamped.
+        //    preserving per-host errors, leaving envelope unstamped, and giving the
+        //    local leg an op-matched deadline.
+        *hub.handler.last_deadline.lock().unwrap() = None;
+        let before_all_list = std::time::Instant::now();
         send_req(
             &mut w,
             &ControlRequest {
@@ -2661,6 +3145,18 @@ mod tests {
         assert!(
             resp.bus_instance.is_empty() && resp.host_ver == 0,
             "target:all envelope must be unstamped: {resp:?}"
+        );
+        let list_deadline = hub
+            .handler
+            .last_deadline
+            .lock()
+            .unwrap()
+            .expect("local leg of target:all must receive a deadline");
+        assert!(
+            list_deadline >= before_all_list
+                && list_deadline
+                    <= std::time::Instant::now() + DEFAULT_RPC_TIMEOUT + Duration::from_secs(1),
+            "unexpected local list deadline: {list_deadline:?}"
         );
         let map: BTreeMap<String, ControlHostResult> =
             serde_json::from_str(resp.data.unwrap().get()).unwrap();
@@ -2680,6 +3176,72 @@ mod tests {
             "offline peer must preserve per-host error: {:?}",
             map["offline"]
         );
+
+        // `target: "all"` with `fleet` applies FLEET_TIMEOUT to the local leg.
+        *hub.handler.last_deadline.lock().unwrap() = None;
+        let before_all_fleet = std::time::Instant::now();
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 71,
+                op: ControlOp::Rpc {
+                    target: "all".into(),
+                    rpc: OP_FLEET.into(),
+                    payload: None,
+                },
+            },
+        );
+        let fleet_all = read_response(&mut r, "target all fleet");
+        assert!(fleet_all.ok, "{fleet_all:?}");
+        let fleet_deadline = hub
+            .handler
+            .last_deadline
+            .lock()
+            .unwrap()
+            .expect("local fleet leg of target:all must receive a deadline");
+        assert!(
+            fleet_deadline >= before_all_fleet
+                && fleet_deadline
+                    <= std::time::Instant::now() + FLEET_TIMEOUT + Duration::from_secs(1),
+            "unexpected local fleet deadline: {fleet_deadline:?}"
+        );
+
+        // L6: `target: "tasks"` rejects non-tasks ops, and `target: "all"` rejects
+        // mutating ops outside the read-only allowlist.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 72,
+                op: ControlOp::Rpc {
+                    target: "tasks".into(),
+                    rpc: OP_LIST.into(),
+                    payload: None,
+                },
+            },
+        );
+        let resp = read_response(&mut r, "tasks rejects list");
+        assert!(
+            !resp.ok && resp.error.contains("only allows RPC op \"tasks\""),
+            "{resp:?}"
+        );
+        for refused_op in [agent_bus::OP_SEND, OP_TASKS, agent_bus::OP_SPAWN] {
+            send_req(
+                &mut w,
+                &ControlRequest {
+                    id: 73,
+                    op: ControlOp::Rpc {
+                        target: "all".into(),
+                        rpc: refused_op.into(),
+                        payload: None,
+                    },
+                },
+            );
+            let resp = read_response(&mut r, "all rejects mutating op");
+            assert!(
+                !resp.ok && resp.error.contains("only allows read ops"),
+                "expected target:all to refuse {refused_op}, got {resp:?}"
+            );
+        }
 
         // 5. Reject OP_STREAM, unknown ops, and malformed JSON (keeping connection alive).
         send_req(
@@ -2736,9 +3298,7 @@ mod tests {
 
     #[test]
     fn control_sock_events_subscribe_post_bump_ordering_and_remote_events() {
-        let Some(busd) = installed_busd() else {
-            return;
-        };
+        let busd = require_busd();
         let (hub, leaf) = start_two_node_pair(busd);
         let sock_path = control_socket_path(&hub.bus_dir);
         let lock_path = control_lock_path(&hub.bus_dir);
@@ -3001,13 +3561,11 @@ mod tests {
 
     #[test]
     fn control_sock_slow_subscriber_closing_notice_and_never_reading_client() {
-        let Some(busd) = installed_busd() else {
-            return;
-        };
+        let busd = require_busd();
         let node = ControlTestNode::start_single("hub", busd);
         let sock_path = control_socket_path(&node.bus_dir);
         let lock_path = control_lock_path(&node.bus_dir);
-        let small_limit = 512usize;
+        let small_limit = 2048usize;
         let mut srv = ControlServer::start_with_lock(
             &sock_path,
             Some(&lock_path),
@@ -3016,11 +3574,15 @@ mod tests {
         .unwrap();
         let status = srv.status_handle();
 
-        // Subtest A: burst overflows `small_limit` while client is paused ->
-        // server immediately drops connection without blocking on client reads
-        // (verified via `wait_active_conns(0)` WHILE client fd stays open!), and
-        // when client drains the socket it observes `ControlClosingEvent` + EOF.
+        // Subtest A (M1 + L2): client stops reading while many small events
+        // (~200 bytes each, far smaller than `small_limit`) saturate the kernel
+        // socket buffer and overflow the 2048-byte outbound event queue. A
+        // pipelined re-subscribe must NOT reset `slow_overflow`. When the
+        // client resumes reading, every single line is complete, valid NDJSON
+        // (no mid-line truncation) and the final line before EOF is
+        // `ControlClosingEvent { reason: "slow_subscriber", limit_bytes: 2048 }`.
         let (mut w, mut r) = connect_client(&sock_path);
+        shrink_rcvbuf(&w, 4096);
         send_req(
             &mut w,
             &ControlRequest {
@@ -3035,111 +3597,176 @@ mod tests {
             "connected(start)",
         );
 
-        let base_ver = node.host_ver.host_ver();
         let at = time_now();
-        // Publish a ~1.5 MiB burst while keeping the client completely silent
-        // (far exceeding both the kernel Unix socket buffer and `small_limit`)
-        // so the server drops the connection without waiting for client reads.
-        let burst = 384u64;
-        for i in 0..burst {
-            publish_changed(
-                &node.nc,
-                &ChangedEvent {
-                    host: "hub".into(),
-                    what: CHANGED_FRICTION.into(),
-                    id: format!("saturate-{i}-{}", "y".repeat(4000)),
-                    at,
-                },
-            )
-            .unwrap();
+        let mut ver = node.host_ver.host_ver();
+        let mut batch_idx = 0usize;
+        while status.slow_closing_count() < 1 {
+            assert!(
+                batch_idx < 128,
+                "expected many small events to trigger slow_closing within 128 batches"
+            );
+            let batch = 64u64;
+            for i in 0..batch {
+                publish_status(
+                    &node.nc,
+                    &StatusEvent {
+                        host: "hub".into(),
+                        agent: format!("w-{}", (batch_idx as u64) * batch + i),
+                        status: "processing".into(),
+                        detail: "small-payload-for-m1-overflow-test".into(),
+                        at,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            }
+            node.nc.flush().unwrap();
+            ver += batch;
+            assert_eq!(node.host_ver.wait_ver(ver, TEST_TIMEOUT), ver);
+            batch_idx += 1;
         }
-        node.nc.flush().unwrap();
-        assert_eq!(
-            status.wait_active_conns(0, TEST_TIMEOUT),
-            0,
-            "never-reading client must be dropped without holding the server thread"
+        // L2: send a re-subscribe while overflowed; it must NOT clear slow_overflow
+        // or produce a fresh subscribe OK reply.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 99,
+                op: ControlOp::EventsSubscribe { hosts: Vec::new() },
+            },
         );
-        // Wait for the funnel to finish draining Subtest A's burst before
-        // Subtest B subscribes so leftover burst events don't race Subtest B.
-        assert_eq!(
-            node.host_ver.wait_ver(base_ver + burst, TEST_TIMEOUT),
-            base_ver + burst
-        );
-        // Drain client socket until EOF; complete lines must parse cleanly as JSON
-        // (the final chunk before EOF may be truncated if SO_SNDBUF filled mid-line).
+
+        let mut bus_events = 0usize;
+        let mut closing_ev: Option<ControlClosingEvent> = None;
         loop {
             let mut line = String::new();
             let n = r.read_line(&mut line).unwrap();
             if n == 0 {
                 break;
             }
-            if line.ends_with('\n') {
-                let _: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            assert!(
+                line.ends_with('\n'),
+                "slow subscriber received truncated line before EOF: {line:?}"
+            );
+            assert!(
+                closing_ev.is_none(),
+                "received extra frame after terminal ControlClosingEvent: {line:?}"
+            );
+            let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap_or_else(|e| {
+                panic!("corrupted JSON line from slow subscriber {line:?}: {e}")
+            });
+            if v.get("id").and_then(|x| x.as_u64()) == Some(99) {
+                panic!("re-subscribe after slow_overflow must not succeed: {v}");
+            }
+            match v.get("ev").and_then(|x| x.as_str()) {
+                Some(CONTROL_EV_BUS) => bus_events += 1,
+                Some(CONTROL_EV_CLOSING) => {
+                    closing_ev = Some(serde_json::from_value(v).unwrap());
+                }
+                other => panic!("unexpected frame kind {other:?}: {v}"),
             }
         }
+        assert!(
+            bus_events >= 2,
+            "expected multiple small whole events ahead of closing notice, got {bus_events}"
+        );
+        let closing =
+            closing_ev.expect("slow subscriber must receive ControlClosingEvent before EOF");
+        assert_eq!(closing.ev, CONTROL_EV_CLOSING);
+        assert_eq!(closing.reason, CONTROL_CLOSE_SLOW_SUBSCRIBER);
+        assert_eq!(closing.limit_bytes, small_limit as u64);
+        assert!(closing.message.contains("2048"), "{closing:?}");
+        assert_eq!(status.wait_active_conns(0, TEST_TIMEOUT), 0);
         drop(w);
         drop(r);
 
-        // Subtest B: deterministic `ControlClosingEvent` delivery when a single
-        // event line alone exceeds `small_limit` (so SO_SNDBUF is empty and the
-        // non-blocking closing frame is guaranteed to land before EOF).
-        let (mut w2, mut r2) = connect_client(&sock_path);
+        // Subtest B: a client that NEVER reads at all cannot stall a healthy
+        // subscriber or hold `srv.stop()`.
+        let (mut stuck_w, stuck_r) = connect_client(&sock_path);
+        shrink_rcvbuf(&stuck_w, 4096);
         send_req(
-            &mut w2,
+            &mut stuck_w,
+            &ControlRequest {
+                id: 1,
+                op: ControlOp::EventsSubscribe { hosts: Vec::new() },
+            },
+        );
+        let (mut ok_w, mut ok_r) = connect_client(&sock_path);
+        send_req(
+            &mut ok_w,
             &ControlRequest {
                 id: 2,
                 op: ControlOp::EventsSubscribe { hosts: Vec::new() },
             },
         );
-        assert!(read_response(&mut r2, "subtest b subscribe").ok);
+        assert!(read_response(&mut ok_r, "healthy subscribe").ok);
         let _ = wait_bus_event(
-            &mut r2,
+            &mut ok_r,
             |e| matches!(e.event, KindedEvent::Connected { ref reason, .. } if reason == CONNECTED_START),
-            "connected(start) b",
+            "healthy connected(start)",
         );
+
+        let target_slow = status.slow_closing_count() + 1;
+        let mut batch_b = 0usize;
+        while status.slow_closing_count() < target_slow {
+            assert!(batch_b < 128, "stuck client failed to trigger slow_closing");
+            for i in 0..64u64 {
+                publish_status(
+                    &node.nc,
+                    &StatusEvent {
+                        host: "hub".into(),
+                        agent: format!("s-{}", (batch_b as u64) * 64 + i),
+                        status: "processing".into(),
+                        detail: "small-payload-for-never-reader".into(),
+                        at,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            }
+            node.nc.flush().unwrap();
+            // Keep healthy reader draining as we publish so it never overflows.
+            ver += 64;
+            assert_eq!(node.host_ver.wait_ver(ver, TEST_TIMEOUT), ver);
+            let want_agent = format!("s-{}", (batch_b as u64) * 64 + 63);
+            let _ = wait_bus_event(
+                &mut ok_r,
+                |e| matches!(e.event, KindedEvent::Status(ref s) if s.agent == want_agent),
+                "healthy drain",
+            );
+            batch_b += 1;
+        }
+
+        // Healthy client continues receiving new events with zero stall while
+        // never-reading client stays open and unread.
         publish_changed(
             &node.nc,
             &ChangedEvent {
                 host: "hub".into(),
                 what: CHANGED_FRICTION.into(),
-                id: "z".repeat(small_limit + 128),
+                id: "healthy-after-stuck".into(),
                 at,
             },
         )
         .unwrap();
         node.nc.flush().unwrap();
-        assert_eq!(
-            status.wait_active_conns(0, TEST_TIMEOUT),
-            0,
-            "server must drop overflowing subscriber without waiting for client reads"
-        );
-        let closing_v = loop {
-            let v = read_json(&mut r2, "closing event");
-            if v.get("ev").and_then(|x| x.as_str()) == Some(CONTROL_EV_CLOSING) {
-                break serde_json::from_value::<ControlClosingEvent>(v).unwrap();
-            }
-        };
-        assert_eq!(closing_v.ev, CONTROL_EV_CLOSING);
-        assert_eq!(closing_v.reason, CONTROL_CLOSE_SLOW_SUBSCRIBER);
-        assert_eq!(closing_v.limit_bytes, small_limit as u64);
-        assert!(closing_v.message.contains("512"), "{closing_v:?}");
-        let mut eof = String::new();
-        assert_eq!(
-            r2.read_line(&mut eof).unwrap(),
-            0,
-            "EOF must follow closing notice"
+        let _ = wait_bus_event(
+            &mut ok_r,
+            |e| matches!(e.event, KindedEvent::Changed(ref c) if c.id == "healthy-after-stuck"),
+            "healthy sentinel after stuck",
         );
 
-        drop(w2);
-        drop(r2);
+        drop(ok_w);
+        drop(ok_r);
+        // Keep `stuck_w`/`stuck_r` open across `srv.stop()`: server shutdown
+        // wakes the poll loop immediately and joins without hanging.
         srv.stop();
+        drop(stuck_w);
+        drop(stuck_r);
     }
 
     #[test]
     fn control_sock_focus_set_clear_eof_autoclear_and_reclaim_safety() {
-        let Some(busd) = installed_busd() else {
-            return;
-        };
+        let busd = require_busd();
         let node = ControlTestNode::start_single("hub", busd);
         let sock_path = control_socket_path(&node.bus_dir);
         let lock_path = control_lock_path(&node.bus_dir);
@@ -3368,8 +3995,527 @@ mod tests {
             }
         }
 
+        // 5. Low 5: an out-of-band CLI write (`agent focus --client`) replaces
+        //    the row without a `control_owner` marker, so the earlier control
+        //    connection's EOF must leave the CLI record intact.
+        let (mut d_w, mut d_r) = connect_client(&sock_path);
+        send_req(
+            &mut d_w,
+            &ControlRequest {
+                id: 40,
+                op: ControlOp::FocusSet {
+                    client: "wall-cli".into(),
+                    target_host: "hub".into(),
+                    ns: "agents".into(),
+                    terminal: "term-ctl".into(),
+                    session: "term-ctl".into(),
+                    agent: None,
+                    for_bot: None,
+                },
+            },
+        );
+        assert!(read_response(&mut d_r, "focus_set D").ok);
+        let _ = wait_bus_event(
+            &mut obs_r,
+            |e| matches!(e.event, KindedEvent::ClientFocus(ref c) if c.client == "wall-cli" && c.terminal == "term-ctl"),
+            "D focus event",
+        );
+        agent_fleet::client_focus::set(
+            &node.store,
+            &ClientFocus {
+                host: "hub".into(),
+                target_host: "hub".into(),
+                client: "wall-cli".into(),
+                ns: "agents".into(),
+                terminal: "term-cli".into(),
+                session: "term-cli".into(),
+                agent: None,
+                for_bot: None,
+                at: time_now(),
+                cleared: false,
+            },
+        )
+        .unwrap();
+        drop(d_w);
+        drop(d_r);
+        assert_eq!(status.wait_active_conns(1, TEST_TIMEOUT), 1);
+        publish_changed(
+            &node.nc,
+            &ChangedEvent {
+                host: "hub".into(),
+                what: CHANGED_FRICTION.into(),
+                id: "post-cli-overwrite".into(),
+                at: time_now(),
+            },
+        )
+        .unwrap();
+        node.nc.flush().unwrap();
+        loop {
+            let v = read_json(&mut obs_r, "post cli overwrite barrier");
+            if v.get("ev").and_then(|x| x.as_str()) == Some(CONTROL_EV_BUS) {
+                let ev: ControlEvent = serde_json::from_value(v).unwrap();
+                if let KindedEvent::ClientFocus(ref cf) = ev.event {
+                    assert!(
+                        !(cf.client == "wall-cli" && cf.cleared),
+                        "control EOF must not clear CLI-overwritten focus: {cf:?}"
+                    );
+                }
+                if matches!(ev.event, KindedEvent::Changed(ref c) if c.id == "post-cli-overwrite") {
+                    break;
+                }
+            }
+        }
+        let still_cli = agent_fleet::client_focus::get(&node.store, "hub", "wall-cli").unwrap();
+        assert!(
+            !still_cli.cleared && still_cli.terminal == "term-cli",
+            "CLI focus record must survive control EOF: {still_cli:?}"
+        );
+
         drop(obs_w);
         drop(obs_r);
         srv.stop();
+
+        // 6. Low 5 startup cleanup: simulate a SIGKILL'd prior bus leaving a
+        //    control-owned row alongside the CLI-owned `wall-cli` row. Starting
+        //    a fresh ControlServer (new bus_instance) clears & publishes the
+        //    stale control-owned row while leaving `wall-cli` untouched.
+        agent_fleet::client_focus::set_control_owned(
+            &node.store,
+            &ClientFocus {
+                host: "hub".into(),
+                target_host: "hub".into(),
+                client: "wall-stale".into(),
+                ns: "agents".into(),
+                terminal: "term-dead".into(),
+                session: "term-dead".into(),
+                agent: None,
+                for_bot: None,
+                at: time_now(),
+                cleared: false,
+            },
+            "crashed-bus-instance:7",
+        )
+        .unwrap();
+        let mut focus_sub =
+            agent_bus::subscribe_client_focus(&node.nc, "hub", "wall-stale").unwrap();
+        node.nc.flush().unwrap();
+
+        let mut cfg_restart = node.control_cfg(DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES);
+        cfg_restart.host_ver = Arc::new(HostVersionState::new());
+        let mut srv_restart =
+            ControlServer::start_with_lock(&sock_path, Some(&lock_path), cfg_restart).unwrap();
+        let (wait_ctx, _c) = Context::with_timeout(&Context::background(), TEST_TIMEOUT);
+        let cleared_rec = focus_sub
+            .next(&wait_ctx)
+            .expect("stale control-owned focus clear must be published on startup");
+        assert!(
+            cleared_rec.client == "wall-stale" && cleared_rec.cleared,
+            "{cleared_rec:?}"
+        );
+        drop(focus_sub);
+        assert!(
+            agent_fleet::client_focus::get(&node.store, "hub", "wall-stale")
+                .unwrap()
+                .cleared
+        );
+        let manual = agent_fleet::client_focus::get(&node.store, "hub", "wall-cli").unwrap();
+        assert!(
+            !manual.cleared && manual.terminal == "term-cli",
+            "CLI focus record must survive bus restart cleanup: {manual:?}"
+        );
+        srv_restart.stop();
+    }
+
+    #[test]
+    fn control_sock_half_close_and_close_with_unread_requests() {
+        let busd = require_busd();
+        let node = ControlTestNode::start_single("hub", busd);
+        let sock_path = control_socket_path(&node.bus_dir);
+        let lock_path = control_lock_path(&node.bus_dir);
+        let mut srv = ControlServer::start_with_lock(
+            &sock_path,
+            Some(&lock_path),
+            node.control_cfg(DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES),
+        )
+        .unwrap();
+
+        // 1. M2: Write pipelined sync (`hello`) + async (`rpc list`) requests,
+        //    immediately half-close (`shutdown(SHUT_WR)`), then read both
+        //    replies and EOF.
+        {
+            let mut sock = UnixStream::connect(&sock_path).unwrap();
+            sock.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+            let mut payload = serde_json::to_vec(&ControlRequest {
+                id: 1,
+                op: ControlOp::Hello {
+                    client: "half-close".into(),
+                },
+            })
+            .unwrap();
+            payload.push(b'\n');
+            payload.extend(
+                serde_json::to_vec(&ControlRequest {
+                    id: 2,
+                    op: ControlOp::Rpc {
+                        target: String::new(),
+                        rpc: OP_LIST.into(),
+                        payload: None,
+                    },
+                })
+                .unwrap(),
+            );
+            payload.push(b'\n');
+            sock.write_all(&payload).unwrap();
+            sock.shutdown(std::net::Shutdown::Write).unwrap();
+
+            let mut reader = BufReader::new(sock);
+            let r1 = read_response(&mut reader, "hello after SHUT_WR");
+            assert!(r1.ok && r1.id == 1, "{r1:?}");
+            let r2 = read_response(&mut reader, "rpc list after SHUT_WR");
+            assert!(r2.ok && r2.id == 2, "{r2:?}");
+            let mut eof = String::new();
+            assert_eq!(
+                reader.read_line(&mut eof).unwrap(),
+                0,
+                "server must close after flushing replies on SHUT_WR"
+            );
+        }
+
+        // 2. M2: `events_subscribe` followed by `shutdown(SHUT_WR)` keeps
+        //    streaming live events until client closes its read side.
+        {
+            let mut sock = UnixStream::connect(&sock_path).unwrap();
+            sock.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+            send_req(
+                &mut sock,
+                &ControlRequest {
+                    id: 10,
+                    op: ControlOp::EventsSubscribe { hosts: Vec::new() },
+                },
+            );
+            sock.shutdown(std::net::Shutdown::Write).unwrap();
+
+            let mut reader = BufReader::new(sock);
+            let sub_resp = read_response(&mut reader, "subscribe after SHUT_WR");
+            assert!(sub_resp.ok && sub_resp.id == 10, "{sub_resp:?}");
+            let _ = wait_bus_event(
+                &mut reader,
+                |e| matches!(e.event, KindedEvent::Connected { ref reason, .. } if reason == CONNECTED_START),
+                "connected(start) after SHUT_WR",
+            );
+            publish_changed(
+                &node.nc,
+                &ChangedEvent {
+                    host: "hub".into(),
+                    what: CHANGED_FRICTION.into(),
+                    id: "after-half-close".into(),
+                    at: time_now(),
+                },
+            )
+            .unwrap();
+            node.nc.flush().unwrap();
+            let ev = wait_bus_event(
+                &mut reader,
+                |e| matches!(e.event, KindedEvent::Changed(ref c) if c.id == "after-half-close"),
+                "event after SHUT_WR",
+            );
+            assert_eq!(ev.bus_instance, node.host_ver.bus_instance());
+        }
+
+        // 3. M2: full `close()` with an unread request still processes the
+        //    complete request line received before EOF.
+        {
+            agent_fleet::client_focus::set(
+                &node.store,
+                &ClientFocus {
+                    host: "hub".into(),
+                    target_host: "hub".into(),
+                    client: "wall-fire-forget".into(),
+                    ns: "agents".into(),
+                    terminal: "term-ff".into(),
+                    session: "term-ff".into(),
+                    agent: None,
+                    for_bot: None,
+                    at: time_now(),
+                    cleared: false,
+                },
+            )
+            .unwrap();
+            let mut focus_sub =
+                agent_bus::subscribe_client_focus(&node.nc, "hub", "wall-fire-forget").unwrap();
+            node.nc.flush().unwrap();
+
+            let mut sock = UnixStream::connect(&sock_path).unwrap();
+            send_req(
+                &mut sock,
+                &ControlRequest {
+                    id: 20,
+                    op: ControlOp::FocusClear {
+                        client: "wall-fire-forget".into(),
+                    },
+                },
+            );
+            // Full close immediately without reading any reply.
+            drop(sock);
+
+            let (wait_ctx, _c) = Context::with_timeout(&Context::background(), TEST_TIMEOUT);
+            let cleared = focus_sub
+                .next(&wait_ctx)
+                .expect("focus_clear before immediate close must still be processed");
+            assert!(
+                cleared.client == "wall-fire-forget" && cleared.cleared,
+                "{cleared:?}"
+            );
+            drop(focus_sub);
+            assert!(
+                agent_fleet::client_focus::get(&node.store, "hub", "wall-fire-forget")
+                    .unwrap()
+                    .cleared
+            );
+        }
+
+        srv.stop();
+    }
+
+    #[test]
+    fn control_sock_connection_cap_refuses_and_recovers() {
+        let busd = require_busd();
+        let node = ControlTestNode::start_single("hub", busd);
+        let sock_path = control_socket_path(&node.bus_dir);
+        let lock_path = control_lock_path(&node.bus_dir);
+        let mut srv = ControlServer::start_with_lock(
+            &sock_path,
+            Some(&lock_path),
+            node.control_cfg(DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES),
+        )
+        .unwrap();
+        let status = srv.status_handle();
+
+        // Fill all 64 active slots.
+        let mut held: Vec<UnixStream> = Vec::with_capacity(MAX_CONTROL_CONNS);
+        for _ in 0..MAX_CONTROL_CONNS {
+            let s = UnixStream::connect(&sock_path).unwrap();
+            s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+            held.push(s);
+        }
+        assert_eq!(
+            status.wait_active_conns(MAX_CONTROL_CONNS, TEST_TIMEOUT),
+            MAX_CONTROL_CONNS
+        );
+
+        // 65th connection receives a clear `too_many_connections` closing notice + EOF.
+        let extra = UnixStream::connect(&sock_path).unwrap();
+        extra.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        let mut extra_r = BufReader::new(extra);
+        let v = read_json(&mut extra_r, "cap refusal");
+        let closing: ControlClosingEvent = serde_json::from_value(v).unwrap();
+        assert_eq!(closing.ev, CONTROL_EV_CLOSING);
+        assert_eq!(closing.reason, CONTROL_CLOSE_TOO_MANY_CONNECTIONS);
+        assert!(closing.message.contains("64"), "{closing:?}");
+        let mut eof = String::new();
+        assert_eq!(
+            extra_r.read_line(&mut eof).unwrap(),
+            0,
+            "EOF must follow connection-cap refusal"
+        );
+        drop(extra_r);
+
+        // Closing one held connection frees a slot immediately.
+        held.pop();
+        assert_eq!(
+            status.wait_active_conns(MAX_CONTROL_CONNS - 1, TEST_TIMEOUT),
+            MAX_CONTROL_CONNS - 1
+        );
+        let (mut w, mut r) = connect_client(&sock_path);
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 1,
+                op: ControlOp::Hello {
+                    client: "recovered".into(),
+                },
+            },
+        );
+        assert!(read_response(&mut r, "hello after freeing slot").ok);
+
+        drop(w);
+        drop(r);
+        drop(held);
+        srv.stop();
+    }
+
+    #[test]
+    fn control_sock_remote_hub_failure_degrades_status_and_flood_stops_cleanly() {
+        let busd = require_busd();
+        let node = ControlTestNode::start_single("hub", busd);
+        let sock_path = control_socket_path(&node.bus_dir);
+        let lock_path = control_lock_path(&node.bus_dir);
+
+        // Part 1 (L7): use a dedicated connection for ControlServer so closing
+        // it unexpectedly fails `RemoteEventsHub`'s subscription.
+        let nc_ctl = connect_local(&node.bus_dir, "hub").unwrap();
+        let mut cfg = node.control_cfg(DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES);
+        cfg.nc = nc_ctl.clone();
+        let mut srv = ControlServer::start_with_lock(&sock_path, Some(&lock_path), cfg).unwrap();
+        let status = srv.status_handle();
+        assert!(status.is_serving());
+        assert_eq!(status.status_label(), "serving");
+
+        let (mut w, mut r) = connect_client(&sock_path);
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 1,
+                op: ControlOp::EventsSubscribe { hosts: Vec::new() },
+            },
+        );
+        assert!(read_response(&mut r, "l7 subscribe").ok);
+        let _ = wait_bus_event(
+            &mut r,
+            |e| matches!(e.event, KindedEvent::Connected { ref reason, .. } if reason == CONNECTED_START),
+            "l7 connected(start)",
+        );
+
+        nc_ctl.close();
+        let dropped = wait_bus_event(
+            &mut r,
+            |e| matches!(e.event, KindedEvent::Connected { ref reason, .. } if reason == CONNECTED_DROPPED),
+            "l7 connected(dropped)",
+        );
+        assert!(dropped.bus_instance.is_empty() && dropped.host_ver == 0);
+        let reason = status
+            .wait_degraded(TEST_TIMEOUT)
+            .expect("status handle must record remote event hub failure");
+        assert!(!reason.is_empty());
+        assert!(!status.is_serving());
+        let label = status.status_label();
+        assert!(
+            label.starts_with("degraded: remote events stopped: "),
+            "unexpected status label: {label:?}"
+        );
+        let info = crate::cli::bus::BusInfo {
+            control_serving: status.is_serving(),
+            control_status: label.clone(),
+            ..Default::default()
+        };
+        assert_eq!(crate::cli::bus::control_status_label(&info), label);
+
+        drop(w);
+        drop(r);
+        srv.stop();
+
+        // Part 2 (L8): a tight newline flood cannot hold off `ControlServer::stop`.
+        let mut srv2 = ControlServer::start_with_lock(
+            &sock_path,
+            Some(&lock_path),
+            node.control_cfg(DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES),
+        )
+        .unwrap();
+        let st2 = srv2.status_handle();
+        let mut flood_sock = UnixStream::connect(&sock_path).unwrap();
+        assert_eq!(st2.wait_active_conns(1, TEST_TIMEOUT), 1);
+        let flooder = std::thread::spawn(move || {
+            let chunk = vec![b'\n'; 4096];
+            while flood_sock.write_all(&chunk).is_ok() {}
+        });
+        // Stopping the server while the client blasts bare newlines must return promptly.
+        srv2.stop();
+        flooder.join().unwrap();
+    }
+
+    #[test]
+    fn control_sock_resubscribe_does_not_reset_slow_overflow() {
+        let busd = require_busd();
+        let node = ControlTestNode::start_single("hub", busd);
+        let (stop_ctx, stop_cancel) = Context::with_cancel(&Context::background());
+        let status = ControlStatusHandle::new(
+            Arc::new(AtomicBool::new(true)),
+            Arc::new((Mutex::new(0usize), Condvar::new())),
+        );
+        let remote_hub = Arc::new(
+            RemoteEventsHub::start(&node.nc, "hub", stop_ctx.clone(), status.clone()).unwrap(),
+        );
+        let shared = Arc::new(ControlShared {
+            own_host: "hub".into(),
+            bus_dir: node.bus_dir.clone(),
+            stream_socket: node
+                .bus_dir
+                .join("stream.sock")
+                .to_string_lossy()
+                .into_owned(),
+            nc: node.nc.clone(),
+            rpc: Arc::clone(&node.rpc),
+            host_ver: Arc::clone(&node.host_ver),
+            local_hub: LocalEventsHub::new(&node.funnel.fanout()),
+            remote_hub: Arc::clone(&remote_hub),
+            focus: FocusRegistry {
+                owners: Mutex::new(HashMap::new()),
+                bus_instance: node.host_ver.bus_instance().to_string(),
+                own_host: "hub".into(),
+                bus_dir: node.bus_dir.clone(),
+                default_termd_namespace: "agents".into(),
+                store: Arc::clone(&node.store),
+                service: None,
+                nc: node.nc.clone(),
+            },
+            max_event_out_bytes: 512,
+            next_conn_id: AtomicU64::new(1),
+            status,
+        });
+
+        let (_wake_rd, wake_wr) = nonblocking_pipe().unwrap();
+        let inbox = Arc::new(ConnInbox {
+            mu: Mutex::new(ConnInboxState {
+                rpc_replies: VecDeque::new(),
+                events: VecDeque::new(),
+                event_bytes: 0,
+                slow_overflow: true,
+                hosts_filter: None,
+                own_host_subscribed: false,
+                subscribed: false,
+            }),
+            wake_wr: Arc::new(wake_wr),
+            max_event_bytes: 512,
+        });
+        let rpc_workers = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let mut owned_focus = HashSet::new();
+        let mut local_guard = None;
+        let mut remote_guard = None;
+        let mut out = Vec::new();
+        let line = serde_json::to_vec(&ControlRequest {
+            id: 42,
+            op: ControlOp::EventsSubscribe { hosts: Vec::new() },
+        })
+        .unwrap();
+
+        dispatch_control_line(
+            1,
+            &line,
+            &shared,
+            &stop_ctx,
+            &inbox,
+            &rpc_workers,
+            &mut owned_focus,
+            &mut local_guard,
+            &mut remote_guard,
+            &mut out,
+        );
+
+        let st = inbox.mu.lock().unwrap();
+        assert!(
+            st.slow_overflow,
+            "L2: re-subscribe must never clear slow_overflow"
+        );
+        assert!(
+            !st.subscribed,
+            "L2: re-subscribe while overflowed must not re-arm subscription"
+        );
+        drop(st);
+        assert!(local_guard.is_none());
+        assert!(remote_guard.is_none());
+        assert!(out.is_empty());
+
+        stop_cancel.cancel();
+        remote_hub.join();
     }
 }

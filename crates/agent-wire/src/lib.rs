@@ -13,8 +13,9 @@ pub mod time;
 pub mod validate;
 
 pub use control::{
-    CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_EV_BUS, CONTROL_EV_CLOSING, ControlClosingEvent,
-    ControlEvent, ControlHelloData, ControlHostResult, ControlOp, ControlRequest, ControlResponse,
+    CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_CLOSE_TOO_MANY_CONNECTIONS, CONTROL_EV_BUS,
+    CONTROL_EV_CLOSING, ControlClosingEvent, ControlEvent, ControlHelloData, ControlHostResult,
+    ControlOp, ControlRequest, ControlResponse,
 };
 pub use events::{
     AGENT_CHANGE_REASON_CLEANUP, AGENT_CHANGE_REASON_FAILED_SPAWN, AGENT_CHANGE_REASON_REPLACED,

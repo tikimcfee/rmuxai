@@ -2706,21 +2706,27 @@ with `agent_bus::NoRespondersError`, to which the CLI adds the hosts it knows.
 `stream.sock`, sharing `cli/bus_sock.rs` with `bus_stream.rs` for `0700`/`0600`
 socket binding, `SO_PEERCRED`/`getpeereid` UID verification, advisory flock
 handoff on `<bus_dir>/control.lock`, `SocketFile` `(dev, ino)` unlink, and the
-`poll(2)` + `/dev/null` `EMFILE` reserve-FD accept loop). `serve_bus` validates
-`control.sock`'s path length up front alongside `bus.sock` and `stream.sock`,
-stops `control.sock` alongside `stream.sock` before tearing down `nc`, `rpc`,
-and `version_funnel`, and reports `control: serving (<path>)` / `control: stopped
-(<path>)` in `agent bus status` (and `control_socket` / `control` in `--json`).
+`poll(2)` + `/dev/null` `EMFILE` reserve-FD accept loop). Active connections are
+capped at `64` (`MAX_CONTROL_CONNS`); connections beyond the cap receive
+`{"ev":"closing","reason":"too_many_connections","message":...}\n` and are
+closed immediately. Incoming reads are bounded per poll iteration (64 KiB) so a
+client flood cannot hold off shutdown or outbound flushing. `serve_bus`
+validates `control.sock`'s path length up front alongside `bus.sock` and
+`stream.sock`, stops `control.sock` alongside `stream.sock` before tearing down
+`nc`, `rpc`, and `version_funnel`, and reports `control: serving (<path>)`,
+`control: stopped (<path>)`, or `control: degraded: remote events stopped:
+<reason> (<path>)` in `agent bus status` (and `control_socket` / `control` in
+`--json`).
 
 - **Wire contract (`crates/agent-wire/src/control.rs`):**
   - `hello` → `ControlHelloData { local_host, bus_instance, host_ver, stream_socket, capabilities }`, with envelope `(bus_instance, host_ver)` stamped.
   - `rpc { target, rpc, payload }` → rejects `OP_STREAM` (which uses `stream.sock`).
-    - Local (`target == ""` or `canonical_host == own_host`) dispatches in-process via `RpcServer::dispatch_local` reusing `ReplyCache`, `ServerState::budget`, `serve_one`, and `vouch` as `Caller::verified(own_host)` because `control.sock` peers are UID-verified local clients (zero `bus.sock` reconnects), and stamps envelope `(bus_instance, host_ver)`.
+    - Local (`target == ""` or `canonical_host == own_host`) dispatches in-process via `RpcServer::dispatch_local` reusing `ReplyCache`, `serve_one`, and `vouch` as `Caller::verified(own_host)` because `control.sock` peers are UID-verified local clients (zero `bus.sock` reconnects), under its own `MAX_LOCAL_IN_FLIGHT` (32) budget separate from remote `MAX_IN_FLIGHT` (32) so local load cannot starve remote peers, and stamps envelope `(bus_instance, host_ver)`.
     - Remote (`target == "<peer>"`) routes through `serve_bus`'s live `nc` via `RpcClient::call_raw` (honoring op-specific timeouts and sanitizing JSON strings/keys + nested `tool_input` via `clean_json`), leaving envelope `bus_instance`/`host_ver` unstamped (each host body carries its own stamp where the op has one).
-    - `target == "tasks"` resolves the active store via `task_store_hosts` (and `resolve_task_store_for_id` when multiple stores exist and the payload carries an ID), dispatching locally or remotely as resolved.
-    - `target == "all"` fans out in parallel across `own_host` (in-process) and the deduplicated union of trusted and currently alive peers, returning a host-keyed `ControlHostResult` map preserving per-host errors with an unstamped envelope.
-  - `events_subscribe { hosts }` → registers on `HostVersionFunnel::fanout()` (for own-host events, strictly after `host_ver` advances and `on_bump` invalidates the manage cache) and on one shared remote-event + liveliness subscription on `nc` that excludes own-host `Put` subjects. Own-host `ControlEvent` frames carry post-bump `(bus_instance, host_ver)`; remote and liveliness frames omit them. Each connection enforces a bounded outbound queue: on overflow (including a client that stops reading), it unsubscribes immediately, attempts a single non-blocking write of `ControlClosingEvent { ev: "closing", reason: "slow_subscriber", limit_bytes, message }`, and closes the socket so a stalled client never holds a server thread or buffers without limit.
-  - `focus_set` / `focus_clear` → writes `host_state["focus/<client>"]`, publishes `rmux/<host>/focus/<client>`, and tracks `client -> owner_conn_id` under a single mutex so EOF/disconnect immediately auto-clears only clients still owned by the closing connection without clobbering a newer connection's reclaim.
+    - `target == "tasks"` accepts only `OP_TASKS` (`tasks`), resolves the active store via `task_store_hosts` (and `resolve_task_store_for_id` when multiple stores exist and the payload carries an ID), and dispatches locally or remotely as resolved.
+    - `target == "all"` accepts only read-only ops (`manage`, `fleet`, `list`, `status`, `roster`, `state`, `logs`, `capture`, `index`), refusing all other ops clearly. It fans out with bounded parallelism (at most 8 remote workers per call) across `own_host` (in-process with an op-matched deadline: `FLEET_TIMEOUT` for `fleet`/`roster`, `DEFAULT_RPC_TIMEOUT` otherwise) and the deduplicated union of trusted and currently alive peers, returning a host-keyed `ControlHostResult` map preserving per-host errors with an unstamped envelope.
+  - `events_subscribe { hosts }` → registers on a single shared `LocalEventsHub` (listening on `HostVersionFunnel::fanout()` strictly after `on_bump` invalidates the manage cache and `host_ver` advances; decode failures also emit `Connected(dropped)`) and on one shared remote-event + liveliness subscription on `nc` that excludes own-host `Put` subjects (encoding each event once and sharing the serialized line across matching subscribers; unexpected remote subscription failure is logged, emits `Connected(dropped)`, and degrades `agent bus status`). Own-host `ControlEvent` frames carry post-bump `(bus_instance, host_ver)`; remote and liveliness frames omit them. Each connection enforces a bounded outbound event queue (default 256 KiB, which also caps single event size): on overflow, it drops event guards and queued unsent events, keeps only the unwritten tail of any partially-written frame plus `ControlClosingEvent { ev: "closing", reason: "slow_subscriber", limit_bytes, message }`, and stays in the `poll` loop on `POLLOUT` and shutdown (zero timers, bounded memory) so a client that resumes reading sees whole NDJSON lines followed by the closing notice and EOF. Re-subscribing never clears a latched overflow.
+  - `focus_set` / `focus_clear` → writes `host_state["focus/<client>"]` (carrying an internal `control_owner` marker in SQLite only, never on the wire), publishes `rmux/<host>/focus/<client>`, and tracks `client -> owner_conn_id` under a single mutex. On connection EOF, `control.sock` atomically clears only rows still owned by that connection (preserving reclaims by newer connections and out-of-band CLI `agent focus --client` / `agent cleanup` writes); on startup, `control.sock` clears and publishes stale control-owned rows left by a prior crashed bus instance while leaving CLI-written rows untouched.
 
 ### Generic bus byte stream (`stream.sock`)
 

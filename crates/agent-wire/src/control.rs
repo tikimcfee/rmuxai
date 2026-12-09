@@ -175,6 +175,10 @@ pub const CONTROL_EV_CLOSING: &str = "closing";
 /// exceeded its byte limit.
 pub const CONTROL_CLOSE_SLOW_SUBSCRIBER: &str = "slow_subscriber";
 
+/// [`ControlClosingEvent::reason`] when `control.sock` has reached its active
+/// connection limit (`64`).
+pub const CONTROL_CLOSE_TOO_MANY_CONNECTIONS: &str = "too_many_connections";
+
 /// One unsolicited event frame pushed over `control.sock` after
 /// `events_subscribe`, stamped with `(bus_instance, host_ver)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

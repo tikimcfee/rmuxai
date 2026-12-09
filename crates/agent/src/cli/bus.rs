@@ -404,9 +404,14 @@ pub struct BusInfo {
     /// Absolute path of the bus local control socket (`<data dir>/bus/control.sock`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub control_socket: String,
-    /// Whether the bus local control server is actively serving on `control_socket`.
+    /// Whether the bus local control server is actively serving and healthy on
+    /// `control_socket`.
     #[serde(default)]
     pub control_serving: bool,
+    /// Live local control server health: `"serving"`, `"stopped"`, or
+    /// `"degraded: remote events stopped: <reason>"`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub control_status: String,
 }
 
 impl Default for BusInfo {
@@ -432,6 +437,7 @@ impl Default for BusInfo {
             stream_counts: agent_bus::StreamCounts::default(),
             control_socket: String::new(),
             control_serving: false,
+            control_status: String::new(),
         }
     }
 }
@@ -1084,7 +1090,10 @@ pub fn serve_bus(
                 Some(h) => (h.is_serving(), h.counts()),
                 None => (false, agent_bus::StreamCounts::default()),
             };
-            let control_serving = control_handle.as_ref().is_some_and(|h| h.is_serving());
+            let (control_serving, control_status) = match &control_handle {
+                Some(h) => (h.is_serving(), h.status_label()),
+                None => (false, "stopped".to_string()),
+            };
             BusInfo {
                 host: host.clone(),
                 bus_instance,
@@ -1106,6 +1115,7 @@ pub fn serve_bus(
                 stream_counts,
                 control_socket: control_sock.clone(),
                 control_serving,
+                control_status,
             }
         }
     };
@@ -2184,7 +2194,8 @@ struct BusStatusOut {
     /// present whenever the bus is set up.
     #[serde(skip_serializing_if = "String::is_empty")]
     control_socket: String,
-    /// Bus local control server state: `"serving"` or `"stopped"`.
+    /// Bus local control server state: `"serving"`, `"stopped"`, or
+    /// `"degraded: remote events stopped: <reason>"`.
     control: String,
     /// Per trusted peer ssh destination (agent bus ssh): its set destination,
     /// or its name.
@@ -2227,6 +2238,19 @@ fn task_store_status_label(info: &BusInfo) -> &'static str {
         "off (tasks not in --remote-ops)"
     } else {
         "off"
+    }
+}
+
+/// Status label for the local control server in `agent bus status` (text and
+/// `--json`), preferring `info.control_status` and falling back to
+/// `info.control_serving` for older `BusInfo` payloads.
+pub(crate) fn control_status_label(info: &BusInfo) -> &str {
+    if !info.control_status.is_empty() {
+        &info.control_status
+    } else if info.control_serving {
+        "serving"
+    } else {
+        "stopped"
     }
 }
 
@@ -2295,6 +2319,7 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         }
         let info = info?;
         out.task_store = task_store_status_label(&info).to_string();
+        out.control = control_status_label(&info).to_string();
         out.non_agent_namespaces = if info.non_agent_namespaces {
             "on"
         } else {
@@ -2320,12 +2345,6 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         } else {
             info.control_socket
         };
-        out.control = if info.control_serving {
-            "serving"
-        } else {
-            "stopped"
-        }
-        .to_string();
         out.running = true;
         out.bus_instance = info.bus_instance;
         out.host_ver = info.host_ver;
@@ -2395,6 +2414,7 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
             "off (agents only)"
         }
     );
+    let control_label = control_status_label(&info).to_string();
     let stream_sock = if info.stream_socket.is_empty() {
         default_stream_socket
     } else {
@@ -2413,11 +2433,7 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
     } else {
         info.control_socket
     };
-    if info.control_serving {
-        out += &format!("  control: serving ({control_sock})\n");
-    } else {
-        out += &format!("  control: stopped ({control_sock})\n");
-    }
+    out += &format!("  control: {control_label} ({control_sock})\n");
     if !info.install_watcher_status.is_empty() {
         out += &format!("  install watcher: {}\n", info.install_watcher_status);
     }

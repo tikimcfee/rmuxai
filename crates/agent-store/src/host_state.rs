@@ -65,6 +65,22 @@ impl Store {
         Ok(())
     }
 
+    /// Replaces `key`'s value with `new_value` only if its current stored value
+    /// equals `expected_current`. Returns `true` when the row was updated.
+    pub fn compare_and_set_host_state(
+        &self,
+        key: &str,
+        expected_current: &str,
+        new_value: &str,
+    ) -> Result<bool> {
+        let rows = self.exec(
+            "updating host state",
+            "UPDATE host_state SET value = ?, updated_at = ? WHERE key = ? AND value = ?",
+            params![new_value, time_nanos(&Time::now()), key, expected_current],
+        )?;
+        Ok(rows > 0)
+    }
+
     /// delete_host_state removes key; removing a key that isn't set is not an
     /// error.
     pub fn delete_host_state(&self, key: &str) -> Result<()> {

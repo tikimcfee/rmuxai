@@ -337,7 +337,8 @@ checked up front). Viewers dial `stream.sock` directly and speak `g3d-termd`'s
 native protocol end-to-end without bus-side terminal parsing.
 
 `agent bus status` shows `stream: serving (<path>; ...)` / `stream: stopped
-(<path>)` and `control: serving (<path>)` / `control: stopped (<path>)`
+(<path>)` and `control: serving (<path>)` / `control: stopped (<path>)` /
+`control: degraded: remote events stopped: <reason> (<path>)`
 (whenever the bus is set up, including while stopped), and `agent bus status
 --json` includes `"stream_socket"`, `"stream"`, `"stream_counts"` (while
 running), `"control_socket"`, and `"control"`. Remote `termd/<ns>` access
@@ -348,10 +349,14 @@ Each stream open and close is recorded in the target host's command log (`agent
 history`).
 
 `<data dir>/bus/control.sock` (mode `0600`, peer-uid checked, guarded by
-`control.lock`) serves local multiplexed NDJSON fleet control (`hello`, in-process
-local and cross-host `rpc` as verified local host `Caller::verified(own_host)`,
-post-bump `events_subscribe`, and `focus_set`/`focus_clear` with auto-clear on
-EOF).
+`control.lock`, capped at `64` active connections — excess connections receive
+`{"ev":"closing","reason":"too_many_connections",...}` and close) serves local
+multiplexed NDJSON fleet control (`hello`, in-process local and cross-host `rpc`
+as verified local host `Caller::verified(own_host)` — `target: "tasks"` allows
+only `tasks`, and `target: "all"` allows only read ops `manage`, `fleet`,
+`list`, `status`, `roster`, `state`, `logs`, `capture`, `index` — post-bump
+`events_subscribe`, and `focus_set`/`focus_clear` with control-owned auto-clear
+on EOF and stale-record cleanup on start).
 
 ### 5. Answer permission prompts
 
