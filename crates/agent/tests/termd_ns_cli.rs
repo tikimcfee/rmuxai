@@ -756,6 +756,36 @@ fn e2e_non_default_termd_ns_local_resume_and_attach() {
         "clean detach from local resume --attach must exit 0; pty:\n{}",
         exit.output
     );
+
+    // End it a third time and verify `agent revive c --no-brief` (without
+    // `--termd-ns`) also relaunches in `alt_ns` and preserves its namespace.
+    host.run(&["report", "ended", "--as", "c", "--end-reason", "quit"])
+        .ok("report ended third time");
+    kill_terminal_and_wait_closed(&alt_sock, "agent-c");
+    host.run(&["revive", "c", "--no-brief"]).ok("revive c");
+    let mut rev_alt = connect_termd(&alt_sock, "check-alt-revive");
+    let mut rev_def = connect_termd(&def_sock, "check-def-revive");
+    assert!(
+        list_terminals(&mut rev_alt)
+            .iter()
+            .any(|t| t.id == "agent-c"),
+        "revived agent-c missing from {alt_ns}"
+    );
+    assert!(
+        !list_terminals(&mut rev_def)
+            .iter()
+            .any(|t| t.id == "agent-c"),
+        "revived agent-c leaked into default ns {}",
+        host.ns
+    );
+    let fleet_after_rev = host
+        .run(&["fleet", "--json"])
+        .ok("fleet --json after revive");
+    let fleet_rev_json: serde_json::Value =
+        serde_json::from_str(&fleet_after_rev.stdout).expect("fleet json after revive");
+    let fc_rev = find_fleet_agent(&fleet_rev_json, &host.name, "c");
+    assert_eq!(fc_rev["namespace"].as_str(), Some(alt_ns.as_str()));
+    assert_eq!(fc_rev["attached"].as_bool(), Some(true));
 }
 
 // 3. Remote operations over the bus and `stream.sock` for agents in a
@@ -1170,6 +1200,13 @@ fn e2e_non_agent_namespaces_off_allows_stored_agent_ns_and_refuses_default_wall(
     dial_stream_sock_expect_refused(&laptop, "hub", "termd/default");
     dial_stream_sock_expect_refused(&laptop, "hub", "termd/wall");
     dial_stream_sock_expect_refused(&laptop, "hub", "termd/unrecorded-ns");
+
+    // After `w` is cleaned up, `alt_ns` has no stored agent and must
+    // immediately be refused over stream.sock (no stale allow).
+    laptop.run(&["cleanup", "w@hub"]).ok("cleanup w@hub");
+    wait_event(&mut watcher, |ev| matches!(ev, Event::Closed { .. }));
+    drop(watcher);
+    dial_stream_sock_expect_refused(&laptop, "hub", &format!("termd/{alt_ns}"));
 }
 
 // 6. M2 regression: `GoneWatchers` dynamically follows a non-default

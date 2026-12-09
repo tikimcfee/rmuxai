@@ -432,28 +432,46 @@ impl AgentService {
         Ok(agent_termd::ops_as(&ops, client))
     }
 
-    /// Reports whether `ns` is an allowed agent namespace: either this
-    /// service's configured [`Self::agent_namespace`] or a non-reserved
-    /// namespace (`validate_termd_namespace`) that currently holds at least
-    /// one stored agent in this store.
-    pub fn is_stored_agent_namespace(&self, ns: &str) -> bool {
-        if ns == self.agent_namespace() {
-            return true;
-        }
-        if agent_base::config::validate_termd_namespace(ns).is_err() {
+    /// Reports whether `ns` is served when `--non-agent-namespaces` is off:
+    ///
+    /// 1. Empty `ns` resolves to [`agent_base::config::DEFAULT_TERMD_NAMESPACE`]
+    ///    (`"agents"`).
+    /// 2. [`agent_base::config::validate_termd_namespace`] must pass (so
+    ///    `"default"` and `"wall"` are always refused, even if configured as
+    ///    the primary namespace).
+    /// 3. The host's own configured [`Self::agent_namespace`] is always allowed
+    ///    with no stored-agent requirement; any other validated namespace is
+    ///    allowed iff at least one stored agent currently lives in it.
+    ///
+    /// Fails closed (`false`) if the store cannot be read.
+    pub fn is_allowed_agent_namespace(&self, ns: &str) -> bool {
+        let eff = if ns.is_empty() {
+            agent_base::config::DEFAULT_TERMD_NAMESPACE
+        } else {
+            ns
+        };
+        if agent_base::config::validate_termd_namespace(eff).is_err() {
             return false;
+        }
+        if eff == self.agent_namespace() {
+            return true;
         }
         self.storage
             .list_agents()
             .ok()
-            .is_some_and(|agents| agents.iter().any(|a| self.agent_namespace_for(a) == ns))
+            .is_some_and(|agents| agents.iter().any(|a| self.agent_namespace_for(a) == eff))
     }
 
     /// Distinct validated agent namespaces currently in use:
-    /// [`Self::agent_namespace`] plus every validated namespace of a stored
-    /// agent (including `"agents"` when any legacy row has an empty namespace).
+    /// [`Self::agent_namespace`] (when valid) plus every validated namespace of
+    /// a stored agent (including `"agents"` when any legacy row has an empty
+    /// namespace).
     pub fn active_agent_namespaces(&self) -> Vec<String> {
-        let mut out = vec![self.agent_namespace().to_string()];
+        let mut out = Vec::new();
+        let primary = self.agent_namespace();
+        if agent_base::config::validate_termd_namespace(primary).is_ok() {
+            out.push(primary.to_string());
+        }
         if let Ok(agents) = self.storage.list_agents() {
             for a in &agents {
                 let ns = self.agent_namespace_for(a);

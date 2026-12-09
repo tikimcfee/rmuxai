@@ -466,7 +466,7 @@ impl RpcHandler {
     }
 
     fn check_namespace_allowed(&self, ns: &str) -> Result<()> {
-        if self.serve_non_agent_namespaces() || self.s.is_stored_agent_namespace(ns) {
+        if self.serve_non_agent_namespaces() || self.s.is_allowed_agent_namespace(ns) {
             return Ok(());
         }
         bail!(
@@ -856,11 +856,10 @@ impl Handler for RpcHandler {
     }
 
     fn screen_list(&self, _ctx: &Context, req: ScreenRequest) -> Result<ScreenList> {
-        let items = agent_termd::screen::list_terminals_with_allowed(
-            &req.ns,
-            self.serve_non_agent_namespaces(),
-            &self.s.active_agent_namespaces(),
-        )?;
+        let allow_non_agent = self.serve_non_agent_namespaces();
+        let items = agent_termd::screen::list_terminals_with_filter(&req.ns, |cand| {
+            allow_non_agent || self.s.is_allowed_agent_namespace(cand)
+        })?;
         Ok(ScreenList {
             terminals: items
                 .into_iter()

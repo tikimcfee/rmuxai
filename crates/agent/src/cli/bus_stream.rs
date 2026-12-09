@@ -1287,8 +1287,9 @@ fn serve_watch_links(
 /// - Namespace validation: `<ns>` must pass `validate_termd_name` (1..=64 bytes
 ///   of `[A-Za-z0-9._-]`) and explicitly must not be `.` or `..`; invalid names
 ///   return `refused`.
-/// - `--non-agent-namespaces`: when off, only `termd/<agents_namespace>` is
-///   allowed; other valid namespaces return `refused`.
+/// - `--non-agent-namespaces`: when off, only namespaces allowed by
+///   [`agent_service::AgentService::is_allowed_agent_namespace`] are served;
+///   other valid namespaces return `refused`.
 /// - Socket security: delegates to [`agent_termd::dial_raw_socket`] (parent dir
 ///   `O_NOFOLLOW` + owner UID + mode `0700`, bounded non-blocking connect, and
 ///   kernel peer UID verification). Missing sockets return `not_found`; unsafe
@@ -1297,9 +1298,8 @@ fn serve_watch_links(
 ///   reason, duration) in `command_log` (best effort), never stream bytes.
 pub(crate) struct TermdServiceResolver {
     own_host: String,
-    agents_namespace: String,
     serve_non_agent_namespaces: bool,
-    store: Arc<Store>,
+    svc: Arc<agent_service::AgentService>,
     build_id: String,
     on_history: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -1307,24 +1307,23 @@ pub(crate) struct TermdServiceResolver {
 impl TermdServiceResolver {
     pub(crate) fn new(
         own_host: String,
-        agents_namespace: String,
         serve_non_agent_namespaces: bool,
-        store: Arc<Store>,
-        build_id: String,
+        svc: Arc<agent_service::AgentService>,
     ) -> Self {
-        let agents_namespace = if agents_namespace.is_empty() {
-            agent_termd::DEFAULT_NAMESPACE.to_string()
-        } else {
-            agents_namespace
-        };
+        let build_id = svc.build_id().to_string();
         Self {
             own_host,
-            agents_namespace,
             serve_non_agent_namespaces,
-            store,
+            svc,
             build_id,
             on_history: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_build_id(mut self, build_id: String) -> Self {
+        self.build_id = build_id;
+        self
     }
 
     pub(crate) fn with_on_history(mut self, on_history: Arc<dyn Fn() + Send + Sync>) -> Self {
@@ -1376,27 +1375,14 @@ impl ServiceResolver for TermdServiceResolver {
                 format!("{e:#}"),
             ));
         }
-        if !self.serve_non_agent_namespaces && ns != self.agents_namespace {
-            let allowed_agent_ns = agent_base::config::validate_termd_namespace(ns).is_ok()
-                && self.store.list_agents().ok().is_some_and(|agents| {
-                    agents.iter().any(|a| {
-                        let ans = if a.namespace.is_empty() {
-                            agent_base::config::DEFAULT_TERMD_NAMESPACE
-                        } else {
-                            a.namespace.as_str()
-                        };
-                        ans == ns
-                    })
-                });
-            if !allowed_agent_ns {
-                return Err(StreamDialError::new(
-                    StreamErrorCode::Refused,
-                    format!(
-                        "termd namespace {ns:?} is not served on {} (--non-agent-namespaces is off; run `agent bus restart --non-agent-namespaces on`)",
-                        self.own_host
-                    ),
-                ));
-            }
+        if !self.serve_non_agent_namespaces && !self.svc.is_allowed_agent_namespace(ns) {
+            return Err(StreamDialError::new(
+                StreamErrorCode::Refused,
+                format!(
+                    "termd namespace {ns:?} is not served on {} (--non-agent-namespaces is off; run `agent bus restart --non-agent-namespaces on`)",
+                    self.own_host
+                ),
+            ));
         }
 
         let sock_path = agent_termd::socket_path(ns);
@@ -1424,7 +1410,7 @@ impl ServiceResolver for TermdServiceResolver {
 
         let from = if caller.is_empty() { "remote" } else { caller };
         Self::log_command(
-            &self.store,
+            self.svc.storage(),
             &self.own_host,
             &self.build_id,
             self.on_history.as_deref(),
@@ -1438,7 +1424,7 @@ impl ServiceResolver for TermdServiceResolver {
             Duration::ZERO,
         );
 
-        let store = Arc::clone(&self.store);
+        let store = Arc::clone(self.svc.storage());
         let host = self.own_host.clone();
         let build_id = self.build_id.clone();
         let on_history = self.on_history.clone();
@@ -2018,21 +2004,37 @@ mod tests {
     fn termd_resolver_allowlist_namespaces_unsafe_dir_and_audit() {
         let guard = agent_termd::testing::setup();
         let db_dir = short_tempdir();
-        let store = Arc::new(Store::open(db_dir.path().join("rmuxai.db")).unwrap());
-        let resolver_off = TermdServiceResolver::new(
-            "hub".into(),
-            "agents".into(),
-            false,
-            Arc::clone(&store),
-            "test-build".into(),
+        let cfg = agent_base::config::Config {
+            termd_namespace: "agents".into(),
+            database_path: db_dir
+                .path()
+                .join("rmuxai.db")
+                .to_string_lossy()
+                .into_owned(),
+            log_dir: db_dir.path().join("logs").to_string_lossy().into_owned(),
+            state_dir: db_dir.path().join("state").to_string_lossy().into_owned(),
+            session_prefix: "agent-".into(),
+            host: "hub".into(),
+            ..Default::default()
+        };
+        cfg.ensure_dirs().unwrap();
+        let store = Arc::new(Store::open(&cfg.database_path).unwrap());
+        let termd = Arc::new(
+            agent_termd::Client::new(agent_termd::Options {
+                namespace: "agents".into(),
+                ..Default::default()
+            })
+            .unwrap(),
         );
-        let resolver_on = TermdServiceResolver::new(
-            "hub".into(),
-            "agents".into(),
-            true,
+        let svc = Arc::new(agent_service::AgentService::new(
+            cfg,
             Arc::clone(&store),
-            "test-build".into(),
-        );
+            termd,
+            Arc::new(agent_backend::new_registry()),
+            "test-build",
+        ));
+        let resolver_off = TermdServiceResolver::new("hub".into(), false, Arc::clone(&svc));
+        let resolver_on = TermdServiceResolver::new("hub".into(), true, Arc::clone(&svc));
 
         // Non-termd services return not_found.
         for bad in ["", "echo", "ssh", "termd", "../bus.sock", "TERMD/agents"] {
@@ -2073,6 +2075,34 @@ mod tests {
             err.code,
             StreamErrorCode::NotFound,
             "unstarted agents namespace must return not_found, got {err}"
+        );
+
+        // A non-default validated namespace is allowed iff a stored agent lives
+        // in it; deleting that agent immediately returns to refused.
+        let err = resolver_off.connect("leaf", "termd/team-a").err().unwrap();
+        assert_eq!(err.code, StreamErrorCode::Refused, "{err}");
+        store
+            .create_agent(&agent_store::Agent {
+                name: "w".into(),
+                session_name: "agent-w".into(),
+                backend: "shell".into(),
+                namespace: "team-a".into(),
+                created_at: Time::now(),
+                ..Default::default()
+            })
+            .unwrap();
+        let err = resolver_off.connect("leaf", "termd/team-a").err().unwrap();
+        assert_eq!(
+            err.code,
+            StreamErrorCode::NotFound,
+            "stored agent namespace must be allowed (unstarted -> not_found), got {err}"
+        );
+        store.delete_agent("w").unwrap();
+        let err = resolver_off.connect("leaf", "termd/team-a").err().unwrap();
+        assert_eq!(
+            err.code,
+            StreamErrorCode::Refused,
+            "deleted agent namespace must immediately return refused, got {err}"
         );
 
         // Unsafe socket directory (mode 0755) must be refused without leaking
@@ -2134,13 +2164,10 @@ mod tests {
         .unwrap();
 
         let store = Arc::clone(env.ctx.store().unwrap());
-        let resolver: Arc<dyn ServiceResolver> = Arc::new(TermdServiceResolver::new(
-            "hub".into(),
-            ns.clone(),
-            true,
-            Arc::clone(&store),
-            "test-build".into(),
-        ));
+        let resolver: Arc<dyn ServiceResolver> = Arc::new(
+            TermdServiceResolver::new("hub".into(), true, Arc::clone(env.service()))
+                .with_build_id("test-build".into()),
+        );
         let hub_sock = stream_socket_path(hub_dir.path());
         let leaf_sock = stream_socket_path(leaf_dir.path());
         let mut hub_srv = StreamServer::start_with_lock(
@@ -2350,14 +2377,10 @@ mod tests {
         })
         .unwrap();
 
-        let store = Arc::clone(env.ctx.store().unwrap());
-        let resolver: Arc<dyn ServiceResolver> = Arc::new(TermdServiceResolver::new(
-            "leaf-b".into(),
-            ns.clone(),
-            true,
-            store,
-            "test-build".into(),
-        ));
+        let resolver: Arc<dyn ServiceResolver> = Arc::new(
+            TermdServiceResolver::new("leaf-b".into(), true, Arc::clone(env.service()))
+                .with_build_id("test-build".into()),
+        );
         let leaf_a_sock = stream_socket_path(leaf_a_dir.path());
         let leaf_b_sock = stream_socket_path(leaf_b_dir.path());
 

@@ -1537,36 +1537,19 @@ pub fn list_terminals(
     } else {
         agents_ns
     };
-    list_terminals_with_allowed(ns, allow_non_agent, &[agents_ns.to_string()])
+    list_terminals_with_filter(ns, |cand| {
+        allow_non_agent
+            || (agent_base::config::validate_termd_namespace(cand).is_ok() && cand == agents_ns)
+    })
 }
 
-/// Lists terminals in `ns` (or all running namespaces when `ns == "*"`). When
-/// `allow_non_agent` is false, only namespaces listed in
-/// `allowed_agent_namespaces` are permitted (and each must pass
-/// [`agent_base::config::validate_termd_namespace`] unless it is the host's
-/// configured primary agents namespace).
-pub fn list_terminals_with_allowed(
+/// Lists terminals in `ns` (or all running namespaces when `ns == "*"`),
+/// keeping only namespaces for which `is_allowed(ns)` returns `true`.
+pub fn list_terminals_with_filter(
     ns: &str,
-    allow_non_agent: bool,
-    allowed_agent_namespaces: &[String],
+    is_allowed: impl Fn(&str) -> bool,
 ) -> Result<Vec<TerminalInfo>> {
     check_test_server()?;
-    let is_allowed = |cand: &str| -> bool {
-        if allow_non_agent {
-            return true;
-        }
-        if allowed_agent_namespaces.is_empty() {
-            return cand == crate::client::DEFAULT_NAMESPACE;
-        }
-        allowed_agent_namespaces.iter().enumerate().any(|(i, a)| {
-            let eff = if a.is_empty() {
-                crate::client::DEFAULT_NAMESPACE
-            } else {
-                a.as_str()
-            };
-            eff == cand && (i == 0 || agent_base::config::validate_termd_namespace(cand).is_ok())
-        })
-    };
     if ns != "*" {
         validate_termd_name("termd namespace", ns)?;
         if !is_allowed(ns) {

@@ -32,10 +32,11 @@ impl AgentService {
     }
 
     /// Like [`Self::terminal_closed`], scoped to agents whose resolved
-    /// namespace is `ns` (empty defaults to [`Self::agent_namespace`]).
+    /// namespace is `ns` (empty defaults to
+    /// [`agent_base::config::DEFAULT_TERMD_NAMESPACE`]).
     pub fn terminal_closed_in(&self, ns: &str, session: &str) -> Result<Option<String>> {
         let target_ns = if ns.is_empty() {
-            self.agent_namespace()
+            agent_base::config::DEFAULT_TERMD_NAMESPACE
         } else {
             ns
         };
@@ -96,7 +97,8 @@ impl AgentService {
     }
 
     /// Like [`Self::reconcile_terminals`], scoped to agents whose resolved
-    /// namespace is `ns` (empty defaults to [`Self::agent_namespace`]).
+    /// namespace is `ns` (empty defaults to
+    /// [`agent_base::config::DEFAULT_TERMD_NAMESPACE`]).
     pub fn reconcile_terminals_in(
         &self,
         ns: &str,
@@ -108,7 +110,7 @@ impl AgentService {
             Err(e) => return (gone, vec![e]),
         };
         let target_ns = if ns.is_empty() {
-            self.agent_namespace()
+            agent_base::config::DEFAULT_TERMD_NAMESPACE
         } else {
             ns
         };
@@ -342,9 +344,12 @@ mod tests {
         // Empty stored namespace ALWAYS resolves to "agents", never caller's "alt".
         assert_eq!(svc.agent_namespace(), "alt");
         assert_eq!(svc.agent_namespace_for(&legacy), "agents");
-        assert!(svc.is_stored_agent_namespace("agents"));
-        assert!(!svc.is_stored_agent_namespace("default"));
-        assert!(!svc.is_stored_agent_namespace("wall"));
+        assert!(svc.is_allowed_agent_namespace("agents"));
+        assert!(svc.is_allowed_agent_namespace(""));
+        assert!(svc.is_allowed_agent_namespace("alt"));
+        assert!(!svc.is_allowed_agent_namespace("unrecorded"));
+        assert!(!svc.is_allowed_agent_namespace("default"));
+        assert!(!svc.is_allowed_agent_namespace("wall"));
         assert_eq!(
             svc.active_agent_namespaces(),
             vec!["alt".to_string(), "agents".to_string()]
@@ -353,5 +358,61 @@ mod tests {
         let (gone, errs) = svc.reconcile_terminals_in("alt", &BTreeSet::new());
         assert!(errs.is_empty());
         assert!(gone.is_empty());
+
+        // Empty `ns` parameter in `terminal_closed_in` / `reconcile_terminals_in`
+        // defaults to "agents" (not `self.agent_namespace()` "alt"): an agent
+        // in "alt" must NOT be matched when ns == "".
+        let alt_only = Agent {
+            name: "alt-only".into(),
+            session_name: "agent-alt-only".into(),
+            backend: "shell".into(),
+            namespace: "alt".into(),
+            created_at: Time::now(),
+            ..Default::default()
+        };
+        store.create_agent(&alt_only).unwrap();
+        assert_eq!(svc.terminal_closed_in("", "agent-alt-only").unwrap(), None);
+        // Pass "agent-legacy" as present so reconcile doesn't dial "agents",
+        // while leaving "agent-alt-only" absent: empty ns resolves to "agents",
+        // so "alt-only" is skipped rather than falsely marked gone.
+        let present: BTreeSet<String> = ["agent-legacy".to_string()].into_iter().collect();
+        let (gone_def, errs_def) = svc.reconcile_terminals_in("", &present);
+        assert!(errs_def.is_empty());
+        assert!(gone_def.is_empty());
+        assert!(svc.reported_status("alt-only").unwrap().is_none());
+    }
+
+    #[test]
+    fn allow_predicate_always_refuses_reserved_even_if_configured_as_primary() {
+        for reserved in ["default", "wall"] {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join(".rmuxai");
+            let cfg = Config {
+                termd_namespace: reserved.into(),
+                database_path: data.join("rmuxai.db").to_string_lossy().into_owned(),
+                log_dir: data.join("logs").to_string_lossy().into_owned(),
+                state_dir: data.join("state").to_string_lossy().into_owned(),
+                session_prefix: "agent-".into(),
+                host: "h1".into(),
+                ..Default::default()
+            };
+            cfg.ensure_dirs().unwrap();
+            let store = Arc::new(Store::open(&cfg.database_path).unwrap());
+            let svc = AgentService::new(
+                cfg,
+                Arc::clone(&store),
+                Arc::new(EmptyDefaultTerm),
+                Arc::new(agent_backend::new_registry()),
+                "",
+            );
+            assert!(
+                !svc.is_allowed_agent_namespace(reserved),
+                "{reserved:?} must be refused even when configured as primary"
+            );
+            assert!(
+                !svc.active_agent_namespaces().iter().any(|n| n == reserved),
+                "{reserved:?} must not appear in active_agent_namespaces"
+            );
+        }
     }
 }

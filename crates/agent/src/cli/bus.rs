@@ -894,10 +894,8 @@ pub fn serve_bus(
     let stream_resolver: Arc<dyn agent_bus::ServiceResolver> = Arc::new(
         super::bus_stream::TermdServiceResolver::new(
             host.clone(),
-            stream_svc.agent_namespace().to_string(),
             serve_non_agent_namespaces,
-            Arc::clone(ctx.store()?),
-            stream_svc.build_id().to_string(),
+            Arc::clone(&stream_svc),
         )
         .with_on_history(Arc::new(move || {
             stream_svc.publish_changed(agent_bus::CHANGED_HISTORY);
@@ -967,14 +965,13 @@ pub fn serve_bus(
     let mut gone_triggers = Vec::new();
     {
         // A spawn may have started a termd (or a newer one): dial even one found too old.
+        // A removal prunes any non-default namespace watcher that no longer has stored
+        // agents, without starting a watcher on the removed agent's namespace.
         let gone = gone.clone();
         gone_triggers.push(nc.subscribe_callback(
             &agent_bus::subject_lifecycle(&host, "*"),
             move |m| match agent_bus::decode_agent_change(&m) {
-                Ok(ev) if ev.change == agent_bus::AGENT_CHANGE_SPAWNED => {
-                    gone.ensure_spawned_ns(&ev.namespace);
-                }
-                Ok(ev) => gone.ensure_ns(&ev.namespace),
+                Ok(ev) => gone.handle_agent_change(&ev),
                 Err(_) => gone.ensure_all(),
             },
         )?);

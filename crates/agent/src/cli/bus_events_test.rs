@@ -9,7 +9,7 @@ use agent_bus::{StatusEvent, Subscription, decode_status_event};
 use agent_service::{AGENT_STATUS_ENDED, EVENT_TERMINAL_CLOSED, StatusReport};
 use agent_store::{Agent, Time};
 
-use super::bus_gone::GoneWatcher;
+use super::bus_gone::{GoneWatcher, GoneWatchers};
 use super::testenv::{TestBus, TestEnv};
 
 /// The changed events (`what`) published on host's key within `within`.
@@ -1108,4 +1108,187 @@ fn test_bus_probe_cli_and_no_bus() {
     assert_eq!(reply.closed, 0);
     assert!(!reply.transmitted);
     assert!(!reply.redial_woken);
+}
+
+/// N1 regression: `GoneWatchers` starts following a non-default `--termd-ns` on
+/// spawn, keeps watching while another agent remains there, removes and stops
+/// the watcher when the last agent in that namespace is cleaned up, and never
+/// starts a watcher on `AGENT_CHANGE_REMOVED`. Zero sleeps: synchronized on the
+/// lifecycle callback channel.
+#[test]
+fn test_gone_watchers_prunes_alt_ns_on_cleanup_and_never_starts_on_removed() {
+    crate::require_termd!();
+    let bus = crate::require_bus!(TestBus::start());
+    let mut env = TestEnv::with_termd();
+    let (dir, host) = (bus.dir.path().to_path_buf(), bus.host.clone());
+    env.ctx
+        .set_bus_connect(move || agent_bus::connect_local(&dir, &host));
+    let svc = Arc::clone(env.service());
+
+    let default_ns = env.ctx.cfg().termd_namespace.clone();
+    let alt_ns = format!("{default_ns}-prune");
+    let alt_client = agent_termd::testing::new_test_client(&alt_ns);
+    // Start the alt_ns daemon by creating and killing a probe session.
+    alt_client
+        .create_session("probe-init", &std::collections::HashMap::new())
+        .unwrap();
+    alt_client.kill_session("probe-init").unwrap();
+    match agent_termd::follow_terminals(&alt_ns).unwrap() {
+        agent_termd::FollowStart::Following(..) => {}
+        agent_termd::FollowStart::Unsupported { proto } => {
+            eprintln!("skipping: scratch g3d-termd speaks protocol {proto} (< 1.8)");
+            return;
+        }
+        agent_termd::FollowStart::NotRunning => panic!("scratch alt_ns daemon isn't running"),
+    }
+
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let lines = Arc::clone(&log);
+    let watchers = GoneWatchers::new(
+        &default_ns,
+        Arc::clone(&svc),
+        Arc::new(move |l: &str| lines.lock().unwrap().push(l.to_string())),
+    );
+    watchers.ensure_all();
+    assert!(watchers.has_watcher(&default_ns));
+    assert!(!watchers.has_watcher(&alt_ns));
+
+    // Never start a watcher on a removed agent's namespace.
+    watchers.handle_agent_change(&agent_bus::AgentChangeEvent {
+        host: env.ctx.cfg().host.clone(),
+        agent: "ghost".into(),
+        change: agent_bus::AGENT_CHANGE_REMOVED.into(),
+        reason: agent_bus::AGENT_CHANGE_REASON_CLEANUP.into(),
+        namespace: alt_ns.clone(),
+        session: "rpc-cli-ghost".into(),
+        at: Default::default(),
+    });
+    assert!(
+        !watchers.has_watcher(&alt_ns),
+        "AGENT_CHANGE_REMOVED must never start a watcher for {alt_ns}"
+    );
+
+    // Wire `GoneWatchers::handle_agent_change` to the real scratch bus
+    // lifecycle subject and signal after each callback completes (zero sleeps).
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel::<(String, String, String)>();
+    let w_cb = watchers.clone();
+    let _sub = bus
+        .conn
+        .subscribe_callback(
+            &agent_bus::subject_lifecycle(&env.ctx.cfg().host, "*"),
+            move |m| {
+                if let Ok(ev) = agent_bus::decode_agent_change(&m) {
+                    w_cb.handle_agent_change(&ev);
+                    let _ = ev_tx.send((ev.agent, ev.change, ev.namespace));
+                }
+            },
+        )
+        .unwrap();
+    bus.conn.flush().unwrap();
+
+    let wait_change = |want_agent: &str, want_change: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or_else(|| panic!("timed out waiting for {want_change} of {want_agent}"));
+            let (ag, ch, ns) = ev_rx
+                .recv_timeout(rem)
+                .unwrap_or_else(|_| panic!("timed out waiting for {want_change} of {want_agent}"));
+            if ag == want_agent && ch == want_change {
+                return ns;
+            }
+        }
+    };
+
+    // Build a second `AgentService` configured for `alt_ns` (as a separate
+    // `agent --termd-ns <alt_ns> spawn` invocation does), sharing the same
+    // store and scratch bus publisher.
+    let mut alt_cfg = env.ctx.cfg().clone();
+    alt_cfg.termd_namespace = alt_ns.clone();
+    let alt_ops: Arc<dyn agent_termd::Ops> = Arc::new(
+        agent_termd::Client::new(agent_termd::Options {
+            namespace: alt_ns.clone(),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let mut alt_svc = agent_service::AgentService::new(
+        alt_cfg,
+        Arc::clone(svc.storage()),
+        alt_ops,
+        Arc::clone(svc.backends()),
+        svc.build_id(),
+    );
+    let (pub_dir, pub_host) = (bus.dir.path().to_path_buf(), bus.host.clone());
+    alt_svc.set_event_publisher(Some(Box::new(super::root::WarnPublisher(Arc::new(
+        agent_bus::Publisher::new(move || agent_bus::connect_local(&pub_dir, &pub_host)),
+    )))));
+
+    // Spawn two agents in alt_ns: watcher starts and follows alt_ns.
+    let spawn_in_alt = |name: &str| {
+        alt_svc
+            .spawn(
+                &agent_bus::Context::background(),
+                agent_service::SpawnOptions {
+                    name: name.into(),
+                    backend: "shell".into(),
+                    cwd: env.dir.path().to_string_lossy().into_owned(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("spawn {name}: {e:#}"));
+    };
+    spawn_in_alt("a1");
+    assert_eq!(wait_change("a1", agent_bus::AGENT_CHANGE_SPAWNED), alt_ns);
+    assert!(watchers.has_watcher(&alt_ns));
+    assert!(
+        watchers.following_ns(&alt_ns),
+        "watcher should follow {alt_ns}; log={:?}",
+        log.lock().unwrap()
+    );
+
+    spawn_in_alt("a2");
+    assert_eq!(wait_change("a2", agent_bus::AGENT_CHANGE_SPAWNED), alt_ns);
+    assert!(watchers.has_watcher(&alt_ns));
+    assert!(watchers.following_ns(&alt_ns));
+
+    // Clean up a1 while a2 still lives in alt_ns: watcher must stay active.
+    let (_, res) = env.run(&["cleanup", "a1"]);
+    res.unwrap_or_else(|e| panic!("cleanup a1: {e:#}"));
+    assert_eq!(wait_change("a1", agent_bus::AGENT_CHANGE_REMOVED), alt_ns);
+    assert!(
+        watchers.has_watcher(&alt_ns) && watchers.following_ns(&alt_ns),
+        "watcher for {alt_ns} must remain while a2 still lives there"
+    );
+
+    // Clean up a2 (last agent in alt_ns): watcher is removed and stopped,
+    // closing its follow connection while leaving the default ns watcher alone.
+    let (_, res) = env.run(&["cleanup", "a2"]);
+    res.unwrap_or_else(|e| panic!("cleanup a2: {e:#}"));
+    assert_eq!(wait_change("a2", agent_bus::AGENT_CHANGE_REMOVED), alt_ns);
+    assert!(
+        !watchers.has_watcher(&alt_ns),
+        "watcher entry for {alt_ns} must be pruned after last agent cleanup"
+    );
+    assert!(
+        !watchers.following_ns(&alt_ns),
+        "follow thread for {alt_ns} must be stopped after last agent cleanup"
+    );
+    assert!(
+        watchers.has_watcher(&default_ns),
+        "default namespace watcher must never be pruned"
+    );
+
+    // Confirm the alt_ns daemon stayed up (cleanup design) and the follow
+    // socket was closed (only our status connection remains).
+    let st = alt_client.status().unwrap();
+    assert_eq!(
+        st.daemon.connections, 1,
+        "expected only our status connection on {alt_ns} after watcher prune, got {:?}",
+        st.daemon
+    );
+
+    watchers.stop();
+    drop(alt_client);
 }
