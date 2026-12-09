@@ -50,6 +50,7 @@ pub const STATE_KEY_REVIVED_CLI: &str = "_revived_cli";
 /// HeldUntilTrust is when a message held for an agent at its workspace
 /// trust prompt goes in.
 pub const HELD_UNTIL_TRUST: &str = "its workspace trust prompt is answered";
+pub const HELD_UNTIL_SIGN_IN: &str = "a person signs it in";
 
 /// HeldUntilPrompt is when a message held for an agent that wasn't at an
 /// idle prompt with an empty input line goes in, when no hook of its CLI
@@ -521,6 +522,15 @@ impl AgentService {
                     message,
                     from,
                     HELD_UNTIL_TRUST.to_string(),
+                );
+            }
+            if info.is_sign_in_prompt() {
+                return self.hold_rebrief(
+                    &agent,
+                    &info,
+                    message,
+                    from,
+                    HELD_UNTIL_SIGN_IN.to_string(),
                 );
             }
             let at_prompt = info.status == AGENT_STATUS_IDLE || info.status == AGENT_STATUS_ERROR;

@@ -44,7 +44,10 @@ Wrong"). Other hosts and the bus are in `docs/HOSTS.md`, tasks and decisions in
   at spawn. `waiting` means blocked on a person, e.g. a permission prompt,
   the CLI's workspace trust prompt (Claude or agy in a folder it hasn't
   trusted, which runs no hook: read off its screen, tool `trust`, detail
-  `trust: <folder>`), or another dialog Claude shows on its own, at startup
+  `trust: <folder>`), agy's sign-in screen after a reboot when the OS keyring
+  is locked (tool `sign-in`, detail `sign-in: agy is not signed in (Select
+  login method); a person must sign it in`), or another dialog Claude shows
+  on its own, at startup
   or when a turn ends, that no hook reports (an offer, a notice, a picker:
   read off its screen, tool `dialog`, detail `dialog: <title>; Enter
   picks: <option>`). Keys typed then go to the dialog, so `send` holds
@@ -408,6 +411,14 @@ closes it (an offer takes that for "not now"; no turn is cancelled), and
 dialog` names it; `agent key agent-<name> <key>` answers it otherwise.
 Messages held meanwhile go in once it is gone and the agent has been at
 its prompt for 10s.
+
+A CLI sign-in screen (`status -v`: tool `sign-in`, e.g. agy's `"Select login
+method:"` after a reboot) cannot be answered with `approve` or `deny` (both
+refuse, even with `--force`, so nothing picks an OAuth flow unattended) and
+`send --now` refuses to type into it. `agent spawn` prints guidance and exits
+1 while leaving the session alive so a person can sign in with `agent attach
+<name>` (or remove it with `agent cleanup <name>`); held messages deliver
+once signed in.
 
 Claude can queue several prompts (parallel tool calls, or a subagent's, which
 can still be asking after the main turn ends). `status -v` describes the one
@@ -860,7 +871,7 @@ sent. `agent logs` is the same events for a person.
 
 | Symptom | What to do |
 |---------|------------|
-| `waiting` | `status -v` shows the prompt; approve, deny, or ask the person. Tool `trust` is the CLI's workspace trust prompt: approve trusts the folder. Tool `dialog` is a dialog Claude showed on its own (an offer, a notice): `deny` closes it, and held messages go in. |
+| `waiting` | `status -v` shows the prompt; approve, deny, or ask the person. Tool `trust` is the CLI's workspace trust prompt: approve trusts the folder. Tool `sign-in` is the CLI's login screen (e.g. agy after a reboot): `approve`/`deny` refuse; a person signs in via `agent attach <name>` (or removes it with `agent cleanup <name>`). Tool `dialog` is a dialog Claude showed on its own (an offer, a notice): `deny` closes it, and held messages go in. |
 | `send` says a dialog took the message, or `Typed into X without checking ...: its input box never showed the message` | A dialog came up as it typed (or the screen isn't one agent reads): `status -v` and `capture` show it; `deny` closes a dialog, then send again. |
 | `unknown` (non-hook backends) | `capture` to look; coordinate on state or messages instead. |
 | Every agent `unknown`, source `termd-dir`, and `send` says `no termd answers ... in G3D_TERMD_DIR=...` | `G3D_TERMD_DIR` is set (a scratch probe's, say) to a dir with no termd: `unset G3D_TERMD_DIR`. The agents weren't ended. |

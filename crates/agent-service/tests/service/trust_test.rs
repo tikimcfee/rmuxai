@@ -1105,3 +1105,153 @@ fn test_agy_trust_prompt_while_processing_and_background_tasks_running() {
     assert_eq!(info.end_reason, END_QUIT);
     assert_eq!(info.event, EVENT_TRUST_DECLINED);
 }
+
+const AGY_SIGN_IN_SCREEN: &str = "\
+ Welcome to the Antigravity CLI. You are currently not signed in.
+ Select login method:
+ > 1. Google OAuth
+2. Use a Google Cloud project
+↑/↓ Navigate · enter Select
+";
+
+/// Helper: an unreported agy agent with `screen` on its pane (as right after
+/// a reboot before any hook has fired).
+fn agy_unreported(screen: &str) -> (AgentService, Arc<ScreenTerm>, tempfile::TempDir) {
+    init();
+    let dir = tempdir();
+    let db = dir.path().join("test.db");
+    let store = Arc::new(agent_store::Store::open(&db).unwrap());
+    let cfg = agent_base::config::Config {
+        backend: "agy".into(),
+        database_path: db.display().to_string(),
+        log_dir: dir.path().join("logs").display().to_string(),
+        state_dir: dir.path().join("state").display().to_string(),
+        session_prefix: "test-".into(),
+        ..Default::default()
+    };
+    let backends = Arc::new(agent_backend::new_registry());
+    backends.register_factory("agy", |_| {
+        Box::new(agent_backend::namedagents::new_agy_backend())
+    });
+    store
+        .create_agent(&agent_store::Agent {
+            name: "worker".into(),
+            session_name: "test-worker".into(),
+            backend: "agy".into(),
+            cwd: "/tmp/agy-signin-probe".into(),
+            created_at: agent_store::Time::now(),
+            ..Default::default()
+        })
+        .unwrap();
+    let term = Arc::new(ScreenTerm::default());
+    *term.screen.lock().unwrap() = screen.to_string();
+    let mut svc = AgentService::new(
+        cfg,
+        Arc::clone(&store),
+        Arc::clone(&term) as Arc<dyn agent_termd::Ops>,
+        backends,
+        "",
+    );
+    svc.set_deliverer_starter(|_| Ok(()));
+    (svc, term, dir)
+}
+
+// Friction #64: agy spawned after a reboot lands on "Select login method:".
+// Status must report waiting (tool: "sign-in") naming that a person must sign
+// agy in, approve/deny must refuse even with --force, and send --now must
+// refuse without pressing keys.
+#[test]
+fn test_agy_sign_in_screen_is_waiting_and_blocks_approve_and_send() {
+    let (svc, term, _dir) = agy_unreported(AGY_SIGN_IN_SCREEN);
+    let info = svc.status_info("worker").unwrap();
+    assert!(
+        info.status == AGENT_STATUS_WAITING
+            && info.tool == SIGN_IN_TOOL
+            && info.source == STATUS_SOURCE_SCRAPE
+            && info.is_sign_in_prompt()
+            && info.detail.contains("agy is not signed in")
+            && info.detail.contains("Select login method"),
+        "sign-in screen status: {} ({}, tool {:?}, source {})",
+        info.status,
+        info.detail,
+        info.tool,
+        info.source
+    );
+
+    // Neither approve nor deny (even with --force) may press keys on sign-in.
+    for (resp, force) in [
+        (PermissionResponse::Approve, false),
+        (PermissionResponse::Deny, false),
+        (PermissionResponse::Approve, true),
+    ] {
+        let err = svc
+            .respond_permission(
+                "worker",
+                resp,
+                PermissionOptions {
+                    force,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("sign-in screen")
+                && format!("{err:#}").contains("agent attach worker"),
+            "respond({resp:?}, force={force}) err = {err:#}"
+        );
+    }
+    assert!(
+        term.keys.lock().unwrap().is_empty(),
+        "pressed keys on sign-in"
+    );
+
+    // send --now refuses rather than pressing Enter on Google OAuth.
+    let err = svc
+        .send(
+            &bg(),
+            "worker",
+            "hello",
+            SendOptions {
+                now: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("sign-in screen")
+            && format!("{err:#}").contains("agent attach worker"),
+        "send --now on sign-in err = {err:#}"
+    );
+    assert!(
+        term.keys.lock().unwrap().is_empty(),
+        "send typed into sign-in"
+    );
+
+    // A stale processing report (e.g. from a revived/restarted session) must
+    // not hide the sign-in screen either.
+    svc.report(
+        "worker",
+        StatusReport {
+            status: AGENT_STATUS_PROCESSING,
+            event: "PreInvocation".into(),
+            detail: "working".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let info = svc.status_info("worker").unwrap();
+    assert!(
+        info.is_sign_in_prompt() && info.reported_status == AGENT_STATUS_PROCESSING,
+        "stale processing report must not hide sign-in screen: {info:?}"
+    );
+
+    // Transient "Signing in..." splash while keyring auth runs is NOT sign-in waiting.
+    *term.screen.lock().unwrap() =
+        " Welcome to the Antigravity CLI. You are currently not signed in.\n ⣷  Signing in...\n"
+            .to_string();
+    let info = svc.status_info("worker").unwrap();
+    assert!(
+        !info.is_sign_in_prompt(),
+        "transient Signing in... must not be flagged as sign-in prompt: {info:?}"
+    );
+}

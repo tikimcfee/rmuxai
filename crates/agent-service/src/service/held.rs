@@ -548,23 +548,29 @@ impl AgentService {
             ..Default::default()
         };
         let mut dialog = false;
+        let mut sign_in = false;
         if let Ok(info) = self.status_info(&agent.name) {
             if info.is_termd_dir_unknown() {
                 bail!("{}", info.detail);
             }
             dialog = info.is_dialog();
+            sign_in = info.is_sign_in_prompt();
             res.status = info.status;
             res.detail = info.detail;
         }
         if res.status == AGENT_STATUS_ENDED {
             return Err(self.ended_err(agent));
         }
-        if dialog {
+        if dialog || sign_in {
             // No turn runs, so no hook will deliver it: the deliverer types
-            // it once the dialog is gone (never touch the dialog).
+            // it once the dialog/sign-in is gone (never touch the screen).
             let mut res = self.hold(ctx, agent, res, message, opts)?;
             if res.held {
-                res.held_until = HELD_UNTIL_DIALOG.to_string();
+                res.held_until = if sign_in {
+                    super::revive::HELD_UNTIL_SIGN_IN.to_string()
+                } else {
+                    HELD_UNTIL_DIALOG.to_string()
+                };
             }
             return Ok(res);
         }

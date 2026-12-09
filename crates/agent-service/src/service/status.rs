@@ -18,7 +18,8 @@ use super::agent_service::{
     AGENT_STATUS_ENDED, AGENT_STATUS_ERROR, AGENT_STATUS_IDLE, AGENT_STATUS_PROCESSING,
     AGENT_STATUS_UNKNOWN, AGENT_STATUS_WAITING, AgentService, AgentStatus,
 };
-use super::trust::trust_starting;
+use super::dialog::{sign_in_prompt_detail, sign_in_status};
+use super::trust::{trust_backend_name, trust_starting};
 use super::{since, time_from_unix_nano};
 
 // Reserved state keys written by status reporting. The leading underscore
@@ -1019,10 +1020,10 @@ impl AgentService {
     /// unreportedScreenStatus reads the visible pane of a TurnEndReader CLI
     /// with no report to go by (agy before its first hook, or one started
     /// without per-spawn hooks: adopted, or taken over by revive): a
-    /// permission or question dialog is waiting, its idle prompt is idle, its
-    /// input box under a busy footer is processing, and no input box at all
-    /// (something covers it: a survey, a sign-in, the shell) is unknown. None
-    /// for other backends, or when the screen can't be read.
+    /// permission or question dialog or sign-in screen is waiting, its idle
+    /// prompt is idle, its input box under a busy footer is processing, and no
+    /// input box at all (something covers it: a survey, the shell) is unknown.
+    /// None for other backends, or when the screen can't be read.
     fn unreported_screen_status(&self, agent: &Agent) -> Option<StatusInfo> {
         let provider = self.provider(agent).ok()?;
         let te = provider.as_turn_end_reader()?;
@@ -1048,6 +1049,12 @@ impl AgentService {
                 detail: "question: dialog on screen".into(),
                 ..Default::default()
             });
+        }
+        if let Some(prompt) = provider
+            .as_sign_in_reader()
+            .and_then(|sr| sr.sign_in_prompt(&screen))
+        {
+            return Some(sign_in_status(&agent.backend, &prompt));
         }
         if let Some(how) = te.at_prompt(&screen) {
             let mut detail = "at its prompt".to_string();
@@ -1435,6 +1442,14 @@ impl AgentService {
         }
         if info.is_trust_prompt() {
             return self.respond_trust(&agent, info, resp);
+        }
+        if info.is_sign_in_prompt() {
+            let cli = trust_backend_name(&agent.backend);
+            let why = sign_in_prompt_detail(&info.status, &info.detail).unwrap_or_default();
+            bail!(
+                "agent {name} is waiting at {cli}'s sign-in screen: {why} (agent attach {name}, or run `{}` on this host)",
+                agent.backend
+            );
         }
         if info.is_dialog() {
             return self.respond_dialog(&agent, info, resp);

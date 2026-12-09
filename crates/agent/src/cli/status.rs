@@ -261,6 +261,10 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         ctx.hint(format!(
             "agent approve {name} trusts the folder; agent deny {name} declines it, and its CLI exits"
         ));
+    } else if info.is_sign_in_prompt() {
+        ctx.hint(format!(
+            "a person must sign it in: agent attach {name} opens its session, or sign in interactively on this host"
+        ));
     } else if info.is_dialog() {
         ctx.hint(format!(
             "a dialog of its CLI's own, which takes what is typed: agent deny {name} closes it (Esc); agent approve {name} picks its highlighted option (Enter); agent capture {name} shows it"
@@ -338,6 +342,10 @@ fn held_line(ctx: &Ctx, name: &str, remote: bool, info: &StatusInfo) -> anyhow::
     } else if info.is_trust_prompt() {
         format!(
             "  held:   {n}, typed in once the folder is trusted (agent approve {name}) and it is at its prompt"
+        )
+    } else if info.is_sign_in_prompt() {
+        format!(
+            "  held:   {n}, typed in once a person signs it in (agent attach {name}) and it is at its prompt"
         )
     } else if info.is_dialog() {
         format!(

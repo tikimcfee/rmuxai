@@ -29,6 +29,7 @@ fn capabilities(p: &dyn Provider) -> Vec<&'static str> {
     );
     has("CommandAllower", p.as_command_allower().is_some());
     has("TrustPrompter", p.as_trust_prompter().is_some());
+    has("SignInReader", p.as_sign_in_reader().is_some());
     has("ModelChooser", p.as_model_chooser().is_some());
     has("SessionNamer", p.as_session_namer().is_some());
     has("DialogReader", p.as_dialog_reader().is_some());
@@ -75,6 +76,7 @@ fn test_interfaces() {
         "PromptFlagProvider",
         "InstructionsProvider",
         "TrustPrompter",
+        "SignInReader",
         "HookDeliverer",
         "InputReader",
         "TurnEndReader",

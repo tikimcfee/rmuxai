@@ -25,8 +25,8 @@ use agent_backend::{
     HookAllower, HookDeliverer, HookProvider, HookReport, InputReader, InstructionsProvider,
     ModelChooser, NativeStatusProvider, PaneSession, PaneSessionProvider, PermissionResponder,
     PermissionResponse, PromptFlagProvider, PromptHandover, Provider, ProviderConfig,
-    QuestionPrompter, Registry, SpawnHooker, Status, SubmitChecker, TranscriptProvider,
-    TrustPrompter, TurnEndReader,
+    QuestionPrompter, Registry, SignInReader, SpawnHooker, Status, SubmitChecker,
+    TranscriptProvider, TrustPrompter, TurnEndReader,
 };
 use agent_base::await_;
 use agent_base::config::Config;
@@ -959,6 +959,9 @@ impl Provider for AgyFake {
     fn as_trust_prompter(&self) -> Option<&dyn TrustPrompter> {
         Some(self)
     }
+    fn as_sign_in_reader(&self) -> Option<&dyn SignInReader> {
+        Some(self)
+    }
     fn as_model_chooser(&self) -> Option<&dyn ModelChooser> {
         Some(self)
     }
@@ -1058,6 +1061,12 @@ impl TrustPrompter for AgyFake {
     }
     fn decline_trust_keys(&self, screen: &str) -> Option<Vec<String>> {
         self.inner.decline_trust_keys(screen)
+    }
+}
+
+impl SignInReader for AgyFake {
+    fn sign_in_prompt(&self, screen: &str) -> Option<String> {
+        self.inner.sign_in_prompt(screen)
     }
 }
 

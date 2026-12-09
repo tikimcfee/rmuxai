@@ -6,8 +6,8 @@ use agent_bus::{AgentRef, Context, RemoteError, SpawnRequest, SpawnResponse, Spa
 use agent_discovery::{HARNESS_AGY, HARNESS_CLAUDE, STATUS_ENDED, Session};
 use agent_service::{
     AGENT_STATUS_ENDED, AGENT_STATUS_IDLE, AGENT_STATUS_PROCESSING, AGENT_STATUS_WAITING,
-    AgentStatus, SpawnOptions, dialog_title, one_line, trust_backend_name, trust_prompt_folder,
-    validate_effort, validate_model,
+    AgentStatus, SpawnOptions, dialog_title, one_line, sign_in_prompt_detail, trust_backend_name,
+    trust_prompt_folder, validate_effort, validate_model,
 };
 use agent_fleet::handoff;
 use agent_store::{Agent, StateEntry, Time};
@@ -74,6 +74,14 @@ A Claude agent is launched with --settings '{"skillOverrides":
 and would take the keys of the next message. Another dialog Claude shows
 on its own (at startup or between turns) makes the agent waiting, tool
 "dialog"; its first message is held until the dialog is gone.
+
+If agy lands on its sign-in screen ("Select login method:", e.g. after a
+reboot when the OS keyring is locked), the agent is waiting with tool
+"sign-in": approve, deny, and send --now refuse to press keys there, and
+spawn prints instructions and exits 1 (non-zero) while leaving the session
+alive so a person can sign in with "agent attach <name>" or remove it with
+"agent cleanup <name>". With --attach, spawn attaches directly so the person
+can sign in.
 
 --resume continues a Claude or agy session that already exists, as this
 agent, instead of starting a new one: a session you ran in a terminal joins
@@ -535,7 +543,11 @@ fn spawn_as(ctx: &Ctx, args: &Args, backend: &str) -> anyhow::Result<()> {
             "Its handoff doc is {handoff_doc} (state key handoff; agent revive re-briefs it from there).\n"
         );
     }
+    let mut sign_in_needed: Option<String> = None;
     if let Ok(info) = svc.status_info(&name) {
+        if let Some(why) = sign_in_prompt_detail(&info.status, &info.detail) {
+            sign_in_needed = Some(why);
+        }
         out += &spawn_readiness(
             &name,
             &agent.backend,
@@ -551,6 +563,13 @@ fn spawn_as(ctx: &Ctx, args: &Args, backend: &str) -> anyhow::Result<()> {
     ctx.write_out(&out)?;
     if args.attach {
         return attach_session(ctx, &name, &agent.session_name, agent_termd::AttachMode::Durable);
+    }
+    if let Some(why) = sign_in_needed {
+        let cli = trust_backend_name(&agent.backend);
+        anyhow::bail!(
+            "agent {name} is waiting at {cli}'s sign-in screen: {why} (agent attach {name}, or run `{}` on this host; agent cleanup {name} removes it)",
+            agent.backend
+        );
     }
     Ok(())
 }
@@ -838,7 +857,17 @@ fn run_remote_spawn(
     }
     out += &remote_spawn_readiness(r, &resp, !brief_name.is_empty() || !resp.task_file.is_empty());
     out.push('\n');
-    ctx.write_out(&out)
+    ctx.write_out(&out)?;
+    let status = AgentStatus::from(resp.status.as_str());
+    if let Some(why) = sign_in_prompt_detail(&status, &resp.detail) {
+        let cli = trust_backend_name(&resp.backend);
+        anyhow::bail!(
+            "agent {r} is waiting at {cli}'s sign-in screen: {why} (agent attach {r}, or run `{}` on {}; agent cleanup {r} removes it)",
+            resp.backend,
+            r.host
+        );
+    }
+    Ok(())
 }
 
 /// Says the model and effort the agent runs on, if spawn named either ("" if
@@ -1045,6 +1074,21 @@ pub fn spawn_readiness(
         line += ".";
         if r.task {
             line += " Its task waits until the folder is trusted.";
+        }
+        return line;
+    }
+    if let Some(why) = sign_in_prompt_detail(status, detail) {
+        let cli = trust_backend_name(backend_name);
+        let where_run = if r.remote {
+            format!("`{backend_name}` interactively on that host")
+        } else {
+            format!("`{backend_name}` interactively")
+        };
+        let mut line = format!(
+            "It is waiting at {cli}'s sign-in screen: {why} (agent attach {name}, or run {where_run})."
+        );
+        if r.task {
+            line += " Its task waits until it is signed in.";
         }
         return line;
     }

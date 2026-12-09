@@ -238,6 +238,28 @@ fn test_spawn_readiness_names_the_trust_prompt() {
             task,
             "It is waiting at a dialog of Claude's (Teach auto mode about your environment?): agent deny w closes it, agent approve w picks its highlighted option. Its task is held until the dialog is gone.",
         ),
+        // agy's post-reboot sign-in screen (friction #64).
+        (
+            "agy sign-in screen",
+            "agy",
+            "sign-in: agy is not signed in (Select login method); a person must sign it in",
+            none,
+            "It is waiting at agy's sign-in screen: agy is not signed in (Select login method); a person must sign it in (agent attach w, or run `agy` interactively).",
+        ),
+        (
+            "agy sign-in screen, with a task",
+            "agy",
+            "sign-in: agy is not signed in (Select login method); a person must sign it in",
+            task,
+            "It is waiting at agy's sign-in screen: agy is not signed in (Select login method); a person must sign it in (agent attach w, or run `agy` interactively). Its task waits until it is signed in.",
+        ),
+        (
+            "agy sign-in screen, on another host",
+            "agy",
+            "sign-in: agy is not signed in (Select login method); a person must sign it in",
+            remote,
+            "It is waiting at agy's sign-in screen: agy is not signed in (Select login method); a person must sign it in (agent attach w, or run `agy` interactively on that host).",
+        ),
     ];
     for (name, backend, detail, r, want) in tests {
         assert_eq!(
@@ -620,4 +642,79 @@ fn test_local_spawn_cwd() {
         format!("{err:#}").contains("--cwd and --resume don't go together"),
         "--cwd with --resume: err = {err:#}"
     );
+}
+
+#[test]
+fn test_spawn_fails_loudly_when_agy_lands_on_sign_in_screen() {
+    crate::require_termd!();
+    let mut env = TestEnv::with_termd_private();
+    env.change_cfg(|c| {
+        c.backend = "agy".into();
+        c.startup_delay = std::time::Duration::from_secs(1);
+        c.submit_wait = std::time::Duration::from_millis(200);
+    });
+
+    // Register a fake `agy` factory whose launch prints agy's live sign-in
+    // screen and stays open (just as `agy` does after a reboot with a locked
+    // keyring), while reusing AgyBackend's real SignInReader.
+    struct FakeSignInAgy(agent_backend::namedagents::AgyBackend, String);
+    impl agent_backend::Provider for FakeSignInAgy {
+        fn name(&self) -> &str {
+            "agy"
+        }
+        fn launch_command(&self) -> String {
+            self.1.clone()
+        }
+        fn init_message(&self, _: &str) -> String {
+            String::new()
+        }
+        fn exit_command(&self) -> String {
+            String::new()
+        }
+        fn as_turn_end_reader(&self) -> Option<&dyn agent_backend::TurnEndReader> {
+            Some(&self.0)
+        }
+        fn as_input_reader(&self) -> Option<&dyn agent_backend::InputReader> {
+            Some(&self.0)
+        }
+        fn as_sign_in_reader(&self) -> Option<&dyn agent_backend::SignInReader> {
+            Some(&self.0)
+        }
+    }
+
+    let tmp = temp_dir("agent-cli-signin-");
+    let script = tmp.path().join("fake-agy.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\nprintf ' Welcome to the Antigravity CLI. You are currently not signed in.\\n Select login method:\\n > 1. Google OAuth\\n 2. Use a Google Cloud project\\n ↑/↓ Navigate · enter Select\\n'\nexec sleep 60\n",
+    )
+    .unwrap();
+    let launch = format!(
+        "sh {}",
+        agent_base::util::shell_quote(&script.to_string_lossy())
+    );
+    let svc = env.ctx.service().unwrap();
+    svc.backends().register_factory("agy", move |_| {
+        Box::new(FakeSignInAgy(
+            agent_backend::namedagents::new_agy_backend(),
+            launch.clone(),
+        ))
+    });
+
+    let err = spawn::run(&env.ctx, &spawn_args(&["reboot-agy"]))
+        .expect_err("spawn on sign-in screen must return error instead of silent success");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("sign-in screen") && msg.contains("agent attach reboot-agy"),
+        "err = {msg}"
+    );
+    let out = env.take_out();
+    assert!(
+        out.contains("sign-in screen") && out.contains("Select login method"),
+        "out = {out}"
+    );
+    // The session stays alive so a person can attach and sign in (or clean it up).
+    let info = svc.status_info("reboot-agy").unwrap();
+    assert!(info.is_sign_in_prompt(), "status = {info:?}");
+    let _ = svc.cleanup("reboot-agy");
 }
