@@ -218,6 +218,10 @@ impl Action {
 
 /// An `agent` command: its arguments, without the binary, optionally carrying the typed
 /// [`Action`] it was built from.
+///
+/// When built via [`Command::from_action`] (or `commands::*`), [`Self::args`] is derived from
+/// the [`Action`] at construction; editing [`Self::args`] afterwards does not update
+/// [`Self::action`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Command {
     pub args: Vec<String>,
@@ -241,7 +245,7 @@ impl Command {
         }
     }
     /// The typed action this command represents, if built by `commands::*` or
-    /// [`Command::from_action`].
+    /// [`Command::from_action`]. Editing [`Self::args`] directly does not update this value.
     pub fn action(&self) -> Option<&Action> {
         self.action.as_ref()
     }
@@ -1554,6 +1558,11 @@ mod tests {
         );
     }
 
+    fn assert_action(cmd: &Command, expected: Action) {
+        assert_eq!(cmd.action(), Some(&expected));
+        assert_eq!(expected.to_command(), *cmd);
+    }
+
     #[test]
     fn typed_actions_cover_every_offer_confirm_and_builder_with_round_trip_args() {
         let v = v();
@@ -1562,65 +1571,60 @@ mod tests {
 
         // 1. Agent offers (local + remote) + cleanup_confirm.
         let docs = agent_offers(&v, 0, idx(&v, 0, "lead-docs"));
-        assert_eq!(
-            docs.resume.action(),
-            Some(&Action::Resume {
+        assert_action(
+            docs.resume.command().unwrap(),
+            Action::Resume {
                 host: None,
                 agent: "lead-docs".into(),
-            })
+            },
         );
-        assert_eq!(
-            docs.revive.action(),
-            Some(&Action::Revive {
+        assert_action(
+            docs.revive.command().unwrap(),
+            Action::Revive {
                 agent: "lead-docs".into(),
-            })
+            },
         );
-        assert_eq!(
-            docs.cleanup.action(),
-            Some(&Action::Cleanup {
+        assert_action(
+            docs.cleanup.command().unwrap(),
+            Action::Cleanup {
                 agent: "lead-docs".into(),
-            })
+            },
         );
-        assert_eq!(
-            docs.logs.action(),
-            Some(&Action::Logs {
+        assert_action(
+            docs.logs.command().unwrap(),
+            Action::Logs {
                 host: None,
                 agent: "lead-docs".into(),
                 lines: 40,
-            })
+            },
         );
-        for offer in [&docs.resume, &docs.revive, &docs.cleanup, &docs.logs] {
-            let cmd = offer.command().unwrap();
-            let act = offer.action().unwrap();
-            assert_eq!(act.to_command().args, cmd.args);
-            assert_eq!(&act.to_command(), cmd);
-        }
         let cc = cleanup_confirm(&v, 0, idx(&v, 0, "lead-docs")).unwrap();
-        assert_eq!(
-            cc.action(),
-            Some(&Action::Cleanup {
+        assert_action(
+            &cc.command,
+            Action::Cleanup {
                 agent: "lead-docs".into(),
-            })
+            },
         );
+        assert_eq!(cc.action(), docs.cleanup.action());
 
         let mut v_remote = v.clone();
         v_remote.hosts[2].agents[1].backend = "claude".into();
         v_remote.hosts[2].agents[1].resumable = true;
         let remote_o = agent_offers(&v_remote, 2, 1);
-        assert_eq!(
-            remote_o.resume.action(),
-            Some(&Action::Resume {
+        assert_action(
+            remote_o.resume.command().unwrap(),
+            Action::Resume {
                 host: Some("phone".into()),
                 agent: "phone-shell-ui".into(),
-            })
+            },
         );
-        assert_eq!(
-            remote_o.logs.action(),
-            Some(&Action::Logs {
+        assert_action(
+            remote_o.logs.command().unwrap(),
+            Action::Logs {
                 host: Some("phone".into()),
                 agent: "phone-shell-ui".into(),
                 lines: 40,
-            })
+            },
         );
         assert_eq!(
             remote_o.resume.action().unwrap().to_command().line(),
@@ -1639,24 +1643,38 @@ mod tests {
             .copied()
             .collect();
         let uc_force = untrack_confirm(&v, &running, "Stop?").unwrap();
-        assert!(matches!(
-            uc_force.action(),
-            Some(Action::Untrack { keys, force: true }) if !keys.is_empty()
-        ));
-        assert_eq!(
-            uc_force.action().unwrap().to_command().args,
-            uc_force.command.args
+        let Some(Action::Untrack {
+            keys: force_keys,
+            force: true,
+        }) = uc_force.action().cloned()
+        else {
+            panic!("expected force untrack action: {:?}", uc_force.action());
+        };
+        assert!(!force_keys.is_empty());
+        assert_action(
+            &uc_force.command,
+            Action::Untrack {
+                keys: force_keys,
+                force: true,
+            },
         );
 
         let nr = not_running(&v, &ls);
         let uc_plain = untrack_confirm(&v, &nr, "Stop?").unwrap();
-        assert!(matches!(
-            uc_plain.action(),
-            Some(Action::Untrack { keys, force: false }) if !keys.is_empty()
-        ));
-        assert_eq!(
-            uc_plain.action().unwrap().to_command().args,
-            uc_plain.command.args
+        let Some(Action::Untrack {
+            keys: plain_keys,
+            force: false,
+        }) = uc_plain.action().cloned()
+        else {
+            panic!("expected plain untrack action: {:?}", uc_plain.action());
+        };
+        assert!(!plain_keys.is_empty());
+        assert_action(
+            &uc_plain.command,
+            Action::Untrack {
+                keys: plain_keys,
+                force: false,
+            },
         );
 
         let untracked_ls = sessions::lines(
@@ -1668,122 +1686,192 @@ mod tests {
             &Order::default(),
         );
         let tr = track(&v, &untracked_ls);
-        assert!(matches!(
-            tr.action(),
-            Some(Action::Track { keys }) if !keys.is_empty()
-        ));
-        assert_eq!(
-            tr.action().unwrap().to_command().args,
-            tr.command().unwrap().args
-        );
+        let Some(Action::Track { keys: track_keys }) = tr.action().cloned() else {
+            panic!("expected track action: {:?}", tr.action());
+        };
+        assert!(!track_keys.is_empty());
+        assert_action(tr.command().unwrap(), Action::Track { keys: track_keys });
 
         // 3. Friction resolve + friction_confirm.
         let i34 = v.hosts[0].friction.iter().position(|f| f.id == 34).unwrap();
         let fr = friction_resolve(&v, 0, i34, "  fixed in abc  ");
-        assert_eq!(
-            fr.action(),
-            Some(&Action::FrictionResolve {
+        assert_action(
+            fr.command().unwrap(),
+            Action::FrictionResolve {
                 id: 34,
                 note: "fixed in abc".into(),
-            })
+            },
         );
         let fc = friction_confirm(&v, 0, i34, fr.command().unwrap().clone()).unwrap();
+        assert_action(
+            &fc.command,
+            Action::FrictionResolve {
+                id: 34,
+                note: "fixed in abc".into(),
+            },
+        );
         assert_eq!(fc.action(), fr.action());
 
         // 4. Backup, prune_dry_run, prune, prune_confirm.
         let bk = backup(&v);
-        assert_eq!(bk.action(), Some(&Action::Backup));
+        assert_action(bk.command().unwrap(), Action::Backup);
         assert_eq!(
             bk.action().unwrap().to_command().line(),
             "agent manage backup"
         );
 
         let pd = prune_dry_run(30);
-        assert_eq!(
-            pd.action(),
-            Some(&Action::Prune {
+        assert_action(
+            &pd,
+            Action::Prune {
                 days: 30,
                 dry_run: true,
-            })
+            },
         );
         let pr = prune(30);
-        assert_eq!(
-            pr.action(),
-            Some(&Action::Prune {
+        assert_action(
+            &pr,
+            Action::Prune {
                 days: 30,
                 dry_run: false,
-            })
+            },
         );
         let pc = prune_confirm(&v, 30, "rows");
+        assert_action(
+            &pc.command,
+            Action::Prune {
+                days: 30,
+                dry_run: false,
+            },
+        );
         assert_eq!(pc.action(), pr.action());
 
-        // 5. Tasks: claim, release, unblock, done, update_state, block, cancel_confirm.
+        // 5. Tasks: task_offers, claim, release (with & without note), unblock, done,
+        //    update_state (including blocked -> cancelled), block, cancel_confirm.
         let find_t = |id: &str| v.tasks.iter().position(|t| t.id == id).unwrap();
         let open_i = find_t("hub-t3");
         let prog_i = find_t("hub-t2");
         let blk_i = find_t("hub-t4");
 
-        assert_eq!(
-            task_claim(&v, open_i, "").action(),
-            Some(&Action::TaskClaim {
+        let open_offers = task_offers(&v, open_i);
+        assert_action(
+            open_offers.claim.command().unwrap(),
+            Action::TaskClaim {
                 id: "hub-t3".into(),
                 as_owner: None,
-            })
+            },
         );
-        assert_eq!(
-            task_claim(&v, open_i, " builder@hub ").action(),
-            Some(&Action::TaskClaim {
+        assert_action(
+            open_offers.cancel.command().unwrap(),
+            Action::TaskUpdateState {
                 id: "hub-t3".into(),
-                as_owner: Some("builder@hub".into()),
-            })
+                state: "cancelled".into(),
+                note: None,
+            },
         );
-        assert_eq!(
-            task_release(&v, prog_i, " handing off ").action(),
-            Some(&Action::TaskRelease {
+
+        let prog_offers = task_offers(&v, prog_i);
+        assert_action(
+            prog_offers.release.command().unwrap(),
+            Action::TaskRelease {
                 id: "hub-t2".into(),
-                note: Some("handing off".into()),
-            })
+                note: None,
+            },
         );
-        assert_eq!(
-            task_update_state(&v, prog_i, "review", "").action(),
-            Some(&Action::TaskUpdateState {
+        assert_action(
+            prog_offers.to_review.command().unwrap(),
+            Action::TaskUpdateState {
                 id: "hub-t2".into(),
                 state: "review".into(),
                 note: None,
-            })
+            },
         );
-        assert_eq!(
-            task_update_state(&v, prog_i, "done", "shipped").action(),
-            Some(&Action::TaskDone {
+        assert_action(
+            prog_offers.done.command().unwrap(),
+            Action::TaskDone {
+                id: "hub-t2".into(),
+                note: None,
+            },
+        );
+        assert_action(
+            prog_offers.cancel.command().unwrap(),
+            Action::TaskUpdateState {
+                id: "hub-t2".into(),
+                state: "cancelled".into(),
+                note: None,
+            },
+        );
+
+        assert_action(
+            task_claim(&v, open_i, " builder@hub ").command().unwrap(),
+            Action::TaskClaim {
+                id: "hub-t3".into(),
+                as_owner: Some("builder@hub".into()),
+            },
+        );
+        assert_action(
+            task_release(&v, prog_i, " handing off ").command().unwrap(),
+            Action::TaskRelease {
+                id: "hub-t2".into(),
+                note: Some("handing off".into()),
+            },
+        );
+        assert_action(
+            task_update_state(&v, prog_i, "done", "shipped")
+                .command()
+                .unwrap(),
+            Action::TaskDone {
                 id: "hub-t2".into(),
                 note: Some("shipped".into()),
-            })
+            },
         );
-        assert_eq!(
-            task_block(&v, open_i, "waiting on upstream").action(),
-            Some(&Action::TaskBlock {
+        assert_action(
+            task_block(&v, open_i, "waiting on upstream")
+                .command()
+                .unwrap(),
+            Action::TaskBlock {
                 id: "hub-t3".into(),
                 reason: "waiting on upstream".into(),
-            })
+            },
         );
         let tcc = task_cancel_confirm(&v, prog_i, "superseded").unwrap();
-        assert_eq!(
-            tcc.action(),
-            Some(&Action::TaskUpdateState {
+        assert_action(
+            &tcc.command,
+            Action::TaskUpdateState {
                 id: "hub-t2".into(),
                 state: "cancelled".into(),
                 note: Some("superseded".into()),
-            })
+            },
+        );
+
+        // Blocked -> cancelled (even while a blocking decision is open) + unblock once cleared.
+        assert_action(
+            task_update_state(&v, blk_i, "cancelled", "dropped")
+                .command()
+                .unwrap(),
+            Action::TaskUpdateState {
+                id: "hub-t4".into(),
+                state: "cancelled".into(),
+                note: Some("dropped".into()),
+            },
         );
         let mut v_unblk = v.clone();
         v_unblk.decisions.retain(|d| d.id != "hub-d1");
+        let unblk_offers = task_offers(&v_unblk, blk_i);
+        assert_action(
+            unblk_offers.unblock.command().unwrap(),
+            Action::TaskUnblock {
+                id: "hub-t4".into(),
+                note: None,
+            },
+        );
         let tu = task_update_state(&v_unblk, blk_i, "unblock", "ready");
-        assert_eq!(
-            tu.action(),
-            Some(&Action::TaskUnblock {
+        assert_action(
+            tu.command().unwrap(),
+            Action::TaskUnblock {
                 id: "hub-t4".into(),
                 note: Some("ready".into()),
-            })
+            },
         );
         assert_eq!(
             tu.action().unwrap().to_command().line(),
@@ -1793,35 +1881,101 @@ mod tests {
         // 6. Decisions: decide_answer_command, decide_answer, decide_answer_confirm.
         let d1 = v.decisions.iter().position(|d| d.id == "hub-d1").unwrap();
         let dac = decide_answer_command(&v, d1, "A", "Ship edges first.").unwrap();
-        assert_eq!(
-            dac.action(),
-            Some(&Action::DecideAnswer {
+        assert_action(
+            &dac,
+            Action::DecideAnswer {
                 id: "hub-d1".into(),
                 option: Some("A".into()),
                 text: "Ship edges first.".into(),
-            })
+            },
         );
         let da = decide_answer(&v, d1, "A", "it's $(rm -rf /); `id`");
-        assert_eq!(
-            da.action(),
-            Some(&Action::StageDecideAnswer {
+        assert_action(
+            da.command().unwrap(),
+            Action::StageDecideAnswer {
                 id: "hub-d1".into(),
                 option: Some("A".into()),
                 text: "it's $(rm -rf /); `id`".into(),
-            })
-        );
-        assert_eq!(
-            da.action().unwrap().to_command().args,
-            da.command().unwrap().args
+            },
         );
         let daconf = decide_answer_confirm(&v, d1, "", "Ship it").unwrap();
-        assert_eq!(
-            daconf.action(),
-            Some(&Action::StageDecideAnswer {
+        assert_action(
+            &daconf.command,
+            Action::StageDecideAnswer {
                 id: "hub-d1".into(),
                 option: None,
                 text: "Ship it".into(),
-            })
+            },
+        );
+    }
+
+    #[test]
+    fn output_formats_ok_summary_headline_and_text() {
+        let cmd = Command::new(&["manage", "backup"]);
+        let ok = Output {
+            command: cmd.clone(),
+            code: Some(0),
+            stdout: "saved\n".into(),
+            stderr: String::new(),
+            elapsed_ms: 12,
+            error: String::new(),
+        };
+        assert!(ok.ok());
+        assert_eq!(ok.summary(), "agent manage backup → exit 0 (12ms)");
+        assert_eq!(ok.headline(), "done: agent manage backup");
+        assert_eq!(ok.text(), "saved\n");
+
+        let fail = Output {
+            command: cmd.clone(),
+            code: Some(2),
+            stdout: "out\n".into(),
+            stderr: "err\n".into(),
+            elapsed_ms: 5,
+            error: String::new(),
+        };
+        assert!(!fail.ok());
+        assert_eq!(fail.summary(), "agent manage backup → exit 2 (5ms)");
+        assert_eq!(fail.headline(), "failed (exit 2): agent manage backup");
+        assert_eq!(fail.text(), "out\n\nerr\n");
+
+        let killed = Output {
+            command: cmd.clone(),
+            code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            elapsed_ms: 3,
+            error: String::new(),
+        };
+        assert!(!killed.ok());
+        assert_eq!(killed.summary(), "agent manage backup → killed (3ms)");
+        assert_eq!(killed.headline(), "killed: agent manage backup");
+        assert_eq!(killed.text(), "(no output)\n");
+
+        let not_run = Output {
+            command: cmd.clone(),
+            code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            elapsed_ms: 0,
+            error: "not run: fixture".into(),
+        };
+        assert!(!not_run.ok());
+        assert_eq!(not_run.headline(), "not run: agent manage backup");
+        assert_eq!(not_run.text(), "not run: fixture\n");
+
+        let cant_run = Output {
+            command: cmd,
+            code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            elapsed_ms: 1,
+            error: "couldn't run agent: ENOENT".into(),
+        };
+        assert!(!cant_run.ok());
+        assert_eq!(cant_run.headline(), "couldn't run: agent manage backup");
+        assert_eq!(
+            cant_run.summary(),
+            "agent manage backup → couldn't run agent: ENOENT (1ms)"
         );
     }
 }
