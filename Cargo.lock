@@ -290,6 +290,7 @@ name = "agent-manager-core"
 version = "0.2.0"
 dependencies = [
  "agent-manage",
+ "agent-wire",
  "chrono",
  "serde",
  "serde_json",

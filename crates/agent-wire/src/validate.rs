@@ -16,7 +16,7 @@ impl std::error::Error for WireError {}
 
 /// Formats `s` as a double-quoted string matching Go's `strconv.Quote` for
 /// ASCII and control characters in validation error messages.
-fn quote_wire(s: &str) -> String {
+pub(crate) fn quote_wire(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {

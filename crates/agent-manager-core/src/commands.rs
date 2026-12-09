@@ -1,7 +1,16 @@
 //! What each row offers, why an action is off, the `agent` command line it runs, and what a
 //! confirmation names before anything destructive runs.
 
+use std::fmt;
+
 use agent_manage::{AgentRow, SessionState, View};
+use agent_wire::{
+    CleanupRequest, ControlOp, DecisionAnswerRequest, LogsRequest, OP_CLEANUP, OP_LOGS, OP_RESPOND,
+    OP_RESUME, OP_REVIVE, OP_STAGE, OP_TASKS, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS,
+    RESPONSE_DELIVER, RESPONSE_DENY, RespondRequest, ResumeRequest, ReviveRequest, STAGE_STAGE,
+    StageRequest, TaskAction, TaskBlockRequest, TaskClaimRequest, TaskDoneRequest, TaskRequest,
+    TaskState, TaskUpdateRequest,
+};
 
 use crate::decisions;
 use crate::history::command_line;
@@ -9,6 +18,88 @@ use crate::is_local;
 use crate::sessions::SessionLine;
 use crate::tasks;
 use crate::text::clean_line;
+
+/// Target routing for an [`ActionRpc`] sent over `control.sock` (`ControlOp::Rpc`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RpcTarget {
+    /// The local host (`target: ""`).
+    Local,
+    /// A specific peer host (`target: "<host>"`).
+    Host(String),
+    /// The discovered fleet task store (`target: "tasks"`).
+    Tasks,
+}
+
+impl RpcTarget {
+    /// Wire string for [`ControlOp::Rpc::target`].
+    pub fn as_str(&self) -> &str {
+        match self {
+            RpcTarget::Local => "",
+            RpcTarget::Host(h) => h.as_str(),
+            RpcTarget::Tasks => "tasks",
+        }
+    }
+}
+
+/// Typed `(rpc op, target, payload)` produced by [`Action::to_rpc`] and
+/// [`crate::follow::ItemRead::to_rpc`] so callers never hand-assemble bus JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionRpc {
+    pub op: &'static str,
+    pub target: RpcTarget,
+    pub payload: serde_json::Value,
+}
+
+impl ActionRpc {
+    /// Converts this RPC call directly into a [`ControlOp::Rpc`] ready for `control.sock`.
+    pub fn to_control_op(&self) -> ControlOp {
+        ControlOp::Rpc {
+            target: self.target.as_str().to_string(),
+            rpc: self.op.to_string(),
+            payload: Some(self.payload.clone()),
+        }
+    }
+}
+
+/// Why an [`Action`] could not be mapped to a bus RPC call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActionRpcError {
+    /// A field on the action is invalid for the wire contract.
+    InvalidField(String),
+    /// This action requires a local-only `control.sock` op not yet wired.
+    UnsupportedOp {
+        action: &'static str,
+        reason: String,
+    },
+}
+
+impl fmt::Display for ActionRpcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ActionRpcError::InvalidField(msg) => f.write_str(msg),
+            ActionRpcError::UnsupportedOp { action, reason } => {
+                write!(f, "{action}: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ActionRpcError {}
+
+fn host_target(host: &Option<String>) -> RpcTarget {
+    match host.as_deref() {
+        Some(h) if !h.is_empty() => RpcTarget::Host(h.to_string()),
+        _ => RpcTarget::Local,
+    }
+}
+
+fn encode_payload<T: serde::Serialize>(
+    what: &str,
+    v: &T,
+) -> Result<serde_json::Value, ActionRpcError> {
+    serde_json::to_value(v)
+        .map_err(|e| ActionRpcError::InvalidField(format!("encoding {what} payload: {e}")))
+}
 
 /// A typed manager action carried alongside CLI [`Command::args`] on every offer and
 /// confirmation produced by [`crate::commands`], so RPC consumers can dispatch without
@@ -26,6 +117,15 @@ pub enum Action {
         host: Option<String>,
         agent: String,
         lines: usize,
+    },
+    /// `agent approve|deny <agent[@host]> [--always] [--expect <tool>]` (or `deliver`).
+    Respond {
+        host: Option<String>,
+        agent: String,
+        /// One of `agent_wire::RESPONSE_APPROVE`, `RESPONSE_APPROVE_ALWAYS`,
+        /// `RESPONSE_DENY`, or `RESPONSE_DELIVER`.
+        response: String,
+        expect_tool: Option<String>,
     },
     /// `agent manage untrack [--force] <keys...>` (local host only).
     Untrack { keys: Vec<String>, force: bool },
@@ -54,6 +154,8 @@ pub enum Action {
         state: String,
         note: Option<String>,
     },
+    /// `agent task update --note=<note> -- <id>` (note-only update, no state change).
+    TaskNote { id: String, note: String },
     /// `agent task block --reason=<reason> -- <id>`.
     TaskBlock { id: String, reason: String },
     /// Inner `agent decide answer [--option=<opt>] -- <id> <text>` run by a person in a terminal.
@@ -74,8 +176,8 @@ impl Action {
     /// Derives the exact `agent` CLI arguments (without the binary) for this action.
     pub fn to_args(&self) -> Vec<String> {
         let target_addr = |host: &Option<String>, agent: &str| match host {
-            Some(h) => format!("{agent}@{h}"),
-            None => agent.to_string(),
+            Some(h) if !h.is_empty() => format!("{agent}@{h}"),
+            _ => agent.to_string(),
         };
         match self {
             Action::Resume { host, agent } => {
@@ -89,6 +191,30 @@ impl Action {
                 "--lines".to_string(),
                 lines.to_string(),
             ],
+            Action::Respond {
+                host,
+                agent,
+                response,
+                expect_tool,
+            } => {
+                let addr = target_addr(host, agent);
+                let mut args = match response.as_str() {
+                    RESPONSE_APPROVE => vec!["approve".to_string(), addr],
+                    RESPONSE_APPROVE_ALWAYS => {
+                        vec!["approve".to_string(), addr, "--always".to_string()]
+                    }
+                    RESPONSE_DENY => vec!["deny".to_string(), addr],
+                    RESPONSE_DELIVER => vec!["deliver".to_string(), addr],
+                    other => vec![other.to_string(), addr],
+                };
+                if response != RESPONSE_DELIVER
+                    && let Some(tool) = expect_tool.as_deref().filter(|t| !t.is_empty())
+                {
+                    args.push("--expect".to_string());
+                    args.push(tool.to_string());
+                }
+                args
+            }
             Action::Untrack { keys, force } => {
                 let mut args = vec!["manage".to_string(), "untrack".to_string()];
                 if *force {
@@ -179,6 +305,13 @@ impl Action {
                 args.push(id.clone());
                 args
             }
+            Action::TaskNote { id, note } => vec![
+                "task".to_string(),
+                "update".to_string(),
+                format!("--note={note}"),
+                "--".to_string(),
+                id.clone(),
+            ],
             Action::TaskBlock { id, reason } => vec![
                 "task".to_string(),
                 "block".to_string(),
@@ -213,6 +346,252 @@ impl Action {
     /// Wraps this action in a [`Command`] whose [`Command::args`] are derived from it.
     pub fn to_command(&self) -> Command {
         Command::from_action(self.clone())
+    }
+
+    /// Maps this action to its typed bus RPC call `(op, target, payload)` so callers
+    /// on `control.sock` never hand-build JSON payloads.
+    ///
+    /// Works without the `cli-runner` feature. Local-only manage/friction ops not yet
+    /// wired return [`ActionRpcError::UnsupportedOp`].
+    pub fn to_rpc(&self) -> Result<ActionRpc, ActionRpcError> {
+        match self {
+            Action::Resume { host, agent } => Ok(ActionRpc {
+                op: OP_RESUME,
+                target: host_target(host),
+                payload: encode_payload(
+                    OP_RESUME,
+                    &ResumeRequest {
+                        agent: agent.clone(),
+                        resumed_by: String::new(),
+                    },
+                )?,
+            }),
+            Action::Revive { agent } => Ok(ActionRpc {
+                op: OP_REVIVE,
+                target: RpcTarget::Local,
+                payload: encode_payload(
+                    OP_REVIVE,
+                    &ReviveRequest {
+                        agent: agent.clone(),
+                        ..Default::default()
+                    },
+                )?,
+            }),
+            Action::Cleanup { agent } => Ok(ActionRpc {
+                op: OP_CLEANUP,
+                target: RpcTarget::Local,
+                payload: encode_payload(
+                    OP_CLEANUP,
+                    &CleanupRequest {
+                        agent: agent.clone(),
+                        cleaned_by: String::new(),
+                    },
+                )?,
+            }),
+            Action::Logs { host, agent, lines } => {
+                if *lines == 0 {
+                    return Err(ActionRpcError::InvalidField(
+                        "logs lines must be at least 1".to_string(),
+                    ));
+                }
+                let lines = i64::try_from(*lines).map_err(|_| {
+                    ActionRpcError::InvalidField("logs lines out of range".to_string())
+                })?;
+                Ok(ActionRpc {
+                    op: OP_LOGS,
+                    target: host_target(host),
+                    payload: encode_payload(
+                        OP_LOGS,
+                        &LogsRequest {
+                            agent: agent.clone(),
+                            lines,
+                            ..Default::default()
+                        },
+                    )?,
+                })
+            }
+            Action::Respond {
+                host,
+                agent,
+                response,
+                expect_tool,
+            } => {
+                if !matches!(
+                    response.as_str(),
+                    RESPONSE_APPROVE | RESPONSE_APPROVE_ALWAYS | RESPONSE_DENY | RESPONSE_DELIVER
+                ) {
+                    return Err(ActionRpcError::InvalidField(format!(
+                        "invalid respond response {response:?}: expected approve, approve_always, deny or deliver"
+                    )));
+                }
+                Ok(ActionRpc {
+                    op: OP_RESPOND,
+                    target: host_target(host),
+                    payload: encode_payload(
+                        OP_RESPOND,
+                        &RespondRequest {
+                            agent: agent.clone(),
+                            response: response.clone(),
+                            force: false,
+                            expect_tool: expect_tool.clone().unwrap_or_default(),
+                        },
+                    )?,
+                })
+            }
+            Action::TaskClaim { id, as_owner } => Ok(ActionRpc {
+                op: OP_TASKS,
+                target: RpcTarget::Tasks,
+                payload: encode_payload(
+                    OP_TASKS,
+                    &TaskRequest::new(TaskAction::Claim(TaskClaimRequest {
+                        id: id.clone(),
+                        as_owner: as_owner.clone().unwrap_or_default(),
+                        expected_version: None,
+                    })),
+                )?,
+            }),
+            Action::TaskRelease { id, note } => Ok(ActionRpc {
+                op: OP_TASKS,
+                target: RpcTarget::Tasks,
+                payload: encode_payload(
+                    OP_TASKS,
+                    &TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
+                        id: id.clone(),
+                        release: true,
+                        note: note.clone().unwrap_or_default(),
+                        ..Default::default()
+                    }))),
+                )?,
+            }),
+            Action::TaskUnblock { id, note } => Ok(ActionRpc {
+                op: OP_TASKS,
+                target: RpcTarget::Tasks,
+                payload: encode_payload(
+                    OP_TASKS,
+                    &TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
+                        id: id.clone(),
+                        unblock: true,
+                        note: note.clone().unwrap_or_default(),
+                        ..Default::default()
+                    }))),
+                )?,
+            }),
+            Action::TaskDone { id, note } => Ok(ActionRpc {
+                op: OP_TASKS,
+                target: RpcTarget::Tasks,
+                payload: encode_payload(
+                    OP_TASKS,
+                    &TaskRequest::new(TaskAction::Done(TaskDoneRequest {
+                        id: id.clone(),
+                        note: note.clone().unwrap_or_default(),
+                        force_reason: String::new(),
+                    })),
+                )?,
+            }),
+            Action::TaskUpdateState { id, state, note } => {
+                let parsed: TaskState = state
+                    .parse()
+                    .map_err(|e: agent_wire::WireError| ActionRpcError::InvalidField(e.0))?;
+                Ok(ActionRpc {
+                    op: OP_TASKS,
+                    target: RpcTarget::Tasks,
+                    payload: encode_payload(
+                        OP_TASKS,
+                        &TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
+                            id: id.clone(),
+                            state: Some(parsed),
+                            note: note.clone().unwrap_or_default(),
+                            ..Default::default()
+                        }))),
+                    )?,
+                })
+            }
+            Action::TaskNote { id, note } => {
+                if note.trim().is_empty() {
+                    return Err(ActionRpcError::InvalidField(
+                        "task note cannot be empty".to_string(),
+                    ));
+                }
+                Ok(ActionRpc {
+                    op: OP_TASKS,
+                    target: RpcTarget::Tasks,
+                    payload: encode_payload(
+                        OP_TASKS,
+                        &TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
+                            id: id.clone(),
+                            note: note.clone(),
+                            ..Default::default()
+                        }))),
+                    )?,
+                })
+            }
+            Action::TaskBlock { id, reason } => Ok(ActionRpc {
+                op: OP_TASKS,
+                target: RpcTarget::Tasks,
+                payload: encode_payload(
+                    OP_TASKS,
+                    &TaskRequest::new(TaskAction::Block(TaskBlockRequest {
+                        id: id.clone(),
+                        reason: reason.clone(),
+                        ..Default::default()
+                    })),
+                )?,
+            }),
+            Action::DecideAnswer { id, option, text } => Ok(ActionRpc {
+                op: OP_TASKS,
+                target: RpcTarget::Tasks,
+                payload: encode_payload(
+                    OP_TASKS,
+                    &TaskRequest::new(TaskAction::DecideAnswer(DecisionAnswerRequest {
+                        id: id.clone(),
+                        answer_verbatim: text.clone(),
+                        chosen_option: option.clone().unwrap_or_default(),
+                    })),
+                )?,
+            }),
+            Action::StageDecideAnswer { id, option, text } => {
+                let inner_line = command_line(
+                    &Action::DecideAnswer {
+                        id: id.clone(),
+                        option: option.clone(),
+                        text: text.clone(),
+                    }
+                    .to_args(),
+                );
+                Ok(ActionRpc {
+                    op: OP_STAGE,
+                    target: RpcTarget::Local,
+                    payload: encode_payload(
+                        OP_STAGE,
+                        &StageRequest {
+                            action: STAGE_STAGE.to_string(),
+                            text: inner_line,
+                            ..Default::default()
+                        },
+                    )?,
+                })
+            }
+            Action::FrictionResolve { .. } => Err(ActionRpcError::UnsupportedOp {
+                action: "friction_resolve",
+                reason: "requires local-only control.sock op friction_resolve".to_string(),
+            }),
+            Action::Backup => Err(ActionRpcError::UnsupportedOp {
+                action: "manage_backup",
+                reason: "requires local-only control.sock op manage_backup".to_string(),
+            }),
+            Action::Prune { .. } => Err(ActionRpcError::UnsupportedOp {
+                action: "manage_prune",
+                reason: "requires local-only control.sock op manage_prune".to_string(),
+            }),
+            Action::Track { .. } => Err(ActionRpcError::UnsupportedOp {
+                action: "manage_track",
+                reason: "requires local-only control.sock op manage_track".to_string(),
+            }),
+            Action::Untrack { .. } => Err(ActionRpcError::UnsupportedOp {
+                action: "manage_untrack",
+                reason: "requires local-only control.sock op manage_untrack".to_string(),
+            }),
+        }
     }
 }
 
@@ -1976,6 +2355,481 @@ mod tests {
         assert_eq!(
             cant_run.summary(),
             "agent manage backup → couldn't run agent: ENOENT (1ms)"
+        );
+    }
+
+    #[test]
+    fn action_to_rpc_covers_every_variant_and_round_trips() {
+        use agent_wire::{
+            CleanupRequest, ControlRequest, DecisionAnswerRequest, LogsRequest, OP_CLEANUP,
+            OP_LOGS, OP_RESPOND, OP_RESUME, OP_REVIVE, OP_STAGE, OP_TASKS, RESPONSE_APPROVE,
+            RESPONSE_APPROVE_ALWAYS, RESPONSE_DELIVER, RESPONSE_DENY, RespondRequest,
+            ResumeRequest, ReviveRequest, STAGE_STAGE, StageRequest, TaskAction, TaskBlockRequest,
+            TaskClaimRequest, TaskDoneRequest, TaskRequest, TaskState, TaskUpdateRequest,
+        };
+
+        let samples = vec![
+            Action::Resume {
+                host: None,
+                agent: "lead".into(),
+            },
+            Action::Resume {
+                host: Some("laptop-2".into()),
+                agent: "worker".into(),
+            },
+            Action::Revive {
+                agent: "lead".into(),
+            },
+            Action::Cleanup {
+                agent: "worker".into(),
+            },
+            Action::Logs {
+                host: Some("laptop-2".into()),
+                agent: "worker".into(),
+                lines: 40,
+            },
+            Action::Respond {
+                host: None,
+                agent: "lead".into(),
+                response: RESPONSE_APPROVE.into(),
+                expect_tool: Some("Bash".into()),
+            },
+            Action::Respond {
+                host: Some("laptop-2".into()),
+                agent: "worker".into(),
+                response: RESPONSE_DENY.into(),
+                expect_tool: Some("Edit".into()),
+            },
+            Action::Respond {
+                host: None,
+                agent: "lead".into(),
+                response: RESPONSE_APPROVE_ALWAYS.into(),
+                expect_tool: None,
+            },
+            Action::Respond {
+                host: None,
+                agent: "lead".into(),
+                response: RESPONSE_DELIVER.into(),
+                expect_tool: None,
+            },
+            Action::Untrack {
+                keys: vec!["claude:abc".into()],
+                force: true,
+            },
+            Action::Track {
+                keys: vec!["claude:abc".into()],
+            },
+            Action::FrictionResolve {
+                id: 7,
+                note: "fixed".into(),
+            },
+            Action::Backup,
+            Action::Prune {
+                days: 30,
+                dry_run: true,
+            },
+            Action::TaskClaim {
+                id: "hub-t1".into(),
+                as_owner: Some("worker@hub".into()),
+            },
+            Action::TaskRelease {
+                id: "hub-t1".into(),
+                note: Some("handing off".into()),
+            },
+            Action::TaskUnblock {
+                id: "hub-t1".into(),
+                note: None,
+            },
+            Action::TaskDone {
+                id: "hub-t1".into(),
+                note: Some("verified".into()),
+            },
+            Action::TaskUpdateState {
+                id: "hub-t1".into(),
+                state: "review".into(),
+                note: Some("ready".into()),
+            },
+            Action::TaskNote {
+                id: "hub-t1".into(),
+                note: "progress update".into(),
+            },
+            Action::TaskBlock {
+                id: "hub-t1".into(),
+                reason: "waiting on spec".into(),
+            },
+            Action::DecideAnswer {
+                id: "hub-d1".into(),
+                option: Some("A".into()),
+                text: "Ship it".into(),
+            },
+            Action::StageDecideAnswer {
+                id: "hub-d1".into(),
+                option: Some("A".into()),
+                text: "Ship it".into(),
+            },
+        ];
+
+        for (i, action) in samples.iter().enumerate() {
+            // Exhaustive match so any new Action variant must be covered here.
+            match action {
+                Action::Resume { host, agent } => {
+                    let rpc = action.to_rpc().unwrap();
+                    assert_eq!(rpc.op, OP_RESUME);
+                    assert_eq!(
+                        rpc.target,
+                        host.as_ref()
+                            .map_or(RpcTarget::Local, |h| RpcTarget::Host(h.clone()))
+                    );
+                    let decoded: ResumeRequest =
+                        serde_json::from_value(rpc.payload.clone()).unwrap();
+                    assert_eq!(
+                        decoded,
+                        ResumeRequest {
+                            agent: agent.clone(),
+                            resumed_by: String::new(),
+                        }
+                    );
+                    let ctrl = ControlRequest {
+                        id: i as u64 + 1,
+                        op: rpc.to_control_op(),
+                    };
+                    assert_eq!(
+                        serde_json::from_str::<ControlRequest>(
+                            &serde_json::to_string(&ctrl).unwrap()
+                        )
+                        .unwrap(),
+                        ctrl
+                    );
+                }
+                Action::Revive { agent } => {
+                    let rpc = action.to_rpc().unwrap();
+                    assert_eq!(rpc.op, OP_REVIVE);
+                    assert_eq!(rpc.target, RpcTarget::Local);
+                    let decoded: ReviveRequest = serde_json::from_value(rpc.payload).unwrap();
+                    assert_eq!(
+                        decoded,
+                        ReviveRequest {
+                            agent: agent.clone(),
+                            ..Default::default()
+                        }
+                    );
+                }
+                Action::Cleanup { agent } => {
+                    let rpc = action.to_rpc().unwrap();
+                    assert_eq!(rpc.op, OP_CLEANUP);
+                    assert_eq!(rpc.target, RpcTarget::Local);
+                    let decoded: CleanupRequest = serde_json::from_value(rpc.payload).unwrap();
+                    assert_eq!(
+                        decoded,
+                        CleanupRequest {
+                            agent: agent.clone(),
+                            cleaned_by: String::new(),
+                        }
+                    );
+                }
+                Action::Logs { host, agent, lines } => {
+                    let rpc = action.to_rpc().unwrap();
+                    assert_eq!(rpc.op, OP_LOGS);
+                    assert_eq!(
+                        rpc.target,
+                        host.as_ref()
+                            .map_or(RpcTarget::Local, |h| RpcTarget::Host(h.clone()))
+                    );
+                    let decoded: LogsRequest = serde_json::from_value(rpc.payload).unwrap();
+                    assert_eq!(
+                        decoded,
+                        LogsRequest {
+                            agent: agent.clone(),
+                            lines: *lines as i64,
+                            ..Default::default()
+                        }
+                    );
+                }
+                Action::Respond {
+                    host,
+                    agent,
+                    response,
+                    expect_tool,
+                } => {
+                    let rpc = action.to_rpc().unwrap();
+                    assert_eq!(rpc.op, OP_RESPOND);
+                    assert_eq!(
+                        rpc.target,
+                        host.as_ref()
+                            .map_or(RpcTarget::Local, |h| RpcTarget::Host(h.clone()))
+                    );
+                    let decoded: RespondRequest = serde_json::from_value(rpc.payload).unwrap();
+                    assert_eq!(
+                        decoded,
+                        RespondRequest {
+                            agent: agent.clone(),
+                            response: response.clone(),
+                            force: false,
+                            expect_tool: expect_tool.clone().unwrap_or_default(),
+                        }
+                    );
+                }
+                Action::TaskClaim { id, as_owner } => {
+                    let rpc = action.to_rpc().unwrap();
+                    assert_eq!(rpc.op, OP_TASKS);
+                    assert_eq!(rpc.target, RpcTarget::Tasks);
+                    let decoded: TaskRequest = serde_json::from_value(rpc.payload).unwrap();
+                    assert_eq!(
+                        decoded,
+                        TaskRequest::new(TaskAction::Claim(TaskClaimRequest {
+                            id: id.clone(),
+                            as_owner: as_owner.clone().unwrap_or_default(),
+                            expected_version: None,
+                        }))
+                    );
+                }
+                Action::TaskRelease { id, note } => {
+                    let rpc = action.to_rpc().unwrap();
+                    assert_eq!(rpc.op, OP_TASKS);
+                    assert_eq!(rpc.target, RpcTarget::Tasks);
+                    let decoded: TaskRequest = serde_json::from_value(rpc.payload).unwrap();
+                    assert_eq!(
+                        decoded,
+                        TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
+                            id: id.clone(),
+                            release: true,
+                            note: note.clone().unwrap_or_default(),
+                            ..Default::default()
+                        })))
+                    );
+                }
+                Action::TaskUnblock { id, note } => {
+                    let rpc = action.to_rpc().unwrap();
+                    assert_eq!(rpc.op, OP_TASKS);
+                    assert_eq!(rpc.target, RpcTarget::Tasks);
+                    let decoded: TaskRequest = serde_json::from_value(rpc.payload).unwrap();
+                    assert_eq!(
+                        decoded,
+                        TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
+                            id: id.clone(),
+                            unblock: true,
+                            note: note.clone().unwrap_or_default(),
+                            ..Default::default()
+                        })))
+                    );
+                }
+                Action::TaskDone { id, note } => {
+                    let rpc = action.to_rpc().unwrap();
+                    assert_eq!(rpc.op, OP_TASKS);
+                    assert_eq!(rpc.target, RpcTarget::Tasks);
+                    let decoded: TaskRequest = serde_json::from_value(rpc.payload).unwrap();
+                    assert_eq!(
+                        decoded,
+                        TaskRequest::new(TaskAction::Done(TaskDoneRequest {
+                            id: id.clone(),
+                            note: note.clone().unwrap_or_default(),
+                            force_reason: String::new(),
+                        }))
+                    );
+                }
+                Action::TaskUpdateState { id, state, note } => {
+                    let rpc = action.to_rpc().unwrap();
+                    assert_eq!(rpc.op, OP_TASKS);
+                    assert_eq!(rpc.target, RpcTarget::Tasks);
+                    let decoded: TaskRequest = serde_json::from_value(rpc.payload).unwrap();
+                    assert_eq!(
+                        decoded,
+                        TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
+                            id: id.clone(),
+                            state: Some(state.parse::<TaskState>().unwrap()),
+                            note: note.clone().unwrap_or_default(),
+                            ..Default::default()
+                        })))
+                    );
+                }
+                Action::TaskNote { id, note } => {
+                    let rpc = action.to_rpc().unwrap();
+                    assert_eq!(rpc.op, OP_TASKS);
+                    assert_eq!(rpc.target, RpcTarget::Tasks);
+                    let decoded: TaskRequest = serde_json::from_value(rpc.payload).unwrap();
+                    assert_eq!(decoded.from, "");
+                    assert_eq!(decoded.proof, None);
+                    assert_eq!(
+                        decoded,
+                        TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
+                            id: id.clone(),
+                            note: note.clone(),
+                            ..Default::default()
+                        })))
+                    );
+                }
+                Action::TaskBlock { id, reason } => {
+                    let rpc = action.to_rpc().unwrap();
+                    assert_eq!(rpc.op, OP_TASKS);
+                    assert_eq!(rpc.target, RpcTarget::Tasks);
+                    let decoded: TaskRequest = serde_json::from_value(rpc.payload).unwrap();
+                    assert_eq!(
+                        decoded,
+                        TaskRequest::new(TaskAction::Block(TaskBlockRequest {
+                            id: id.clone(),
+                            reason: reason.clone(),
+                            ..Default::default()
+                        }))
+                    );
+                }
+                Action::DecideAnswer { id, option, text } => {
+                    let rpc = action.to_rpc().unwrap();
+                    assert_eq!(rpc.op, OP_TASKS);
+                    assert_eq!(rpc.target, RpcTarget::Tasks);
+                    let decoded: TaskRequest = serde_json::from_value(rpc.payload).unwrap();
+                    assert_eq!(decoded.proof, None, "must never fabricate decision proof");
+                    assert_eq!(
+                        decoded,
+                        TaskRequest::new(TaskAction::DecideAnswer(DecisionAnswerRequest {
+                            id: id.clone(),
+                            answer_verbatim: text.clone(),
+                            chosen_option: option.clone().unwrap_or_default(),
+                        }))
+                    );
+                }
+                Action::StageDecideAnswer { id, option, text } => {
+                    let rpc = action.to_rpc().unwrap();
+                    assert_eq!(rpc.op, OP_STAGE);
+                    assert_eq!(rpc.target, RpcTarget::Local);
+                    let decoded: StageRequest = serde_json::from_value(rpc.payload).unwrap();
+                    assert_eq!(decoded.action, STAGE_STAGE);
+                    assert_eq!(
+                        decoded.text,
+                        command_line(
+                            &Action::DecideAnswer {
+                                id: id.clone(),
+                                option: option.clone(),
+                                text: text.clone(),
+                            }
+                            .to_args()
+                        )
+                    );
+                }
+                Action::Untrack { .. }
+                | Action::Track { .. }
+                | Action::FrictionResolve { .. }
+                | Action::Backup
+                | Action::Prune { .. } => {
+                    assert!(
+                        matches!(action.to_rpc(), Err(ActionRpcError::UnsupportedOp { .. })),
+                        "expected local-only op error for {action:?}"
+                    );
+                }
+            }
+        }
+
+        // Validation errors and CLI arg parity for Action::Respond.
+        assert!(matches!(
+            Action::TaskUpdateState {
+                id: "hub-t1".into(),
+                state: "bogus".into(),
+                note: None,
+            }
+            .to_rpc(),
+            Err(ActionRpcError::InvalidField(_))
+        ));
+        assert!(matches!(
+            Action::Respond {
+                host: None,
+                agent: "lead".into(),
+                response: "bogus".into(),
+                expect_tool: None,
+            }
+            .to_rpc(),
+            Err(ActionRpcError::InvalidField(_))
+        ));
+        assert!(matches!(
+            Action::Logs {
+                host: None,
+                agent: "lead".into(),
+                lines: 0,
+            }
+            .to_rpc(),
+            Err(ActionRpcError::InvalidField(_))
+        ));
+        assert_eq!(
+            Action::Respond {
+                host: Some(String::new()),
+                agent: "lead".into(),
+                response: RESPONSE_APPROVE.into(),
+                expect_tool: Some("Bash".into()),
+            }
+            .to_rpc()
+            .unwrap()
+            .target,
+            RpcTarget::Local
+        );
+        assert_eq!(
+            Action::Respond {
+                host: Some("laptop-2".into()),
+                agent: "worker".into(),
+                response: RESPONSE_DENY.into(),
+                expect_tool: Some("Edit".into()),
+            }
+            .to_args(),
+            vec!["deny", "worker@laptop-2", "--expect", "Edit"]
+        );
+        assert_eq!(
+            Action::Respond {
+                host: None,
+                agent: "lead".into(),
+                response: RESPONSE_APPROVE_ALWAYS.into(),
+                expect_tool: Some("Bash".into()),
+            }
+            .to_args(),
+            vec!["approve", "lead", "--always", "--expect", "Bash"]
+        );
+        assert_eq!(
+            Action::TaskNote {
+                id: "hub-t1".into(),
+                note: "progress update".into(),
+            }
+            .to_args(),
+            vec!["task", "update", "--note=progress update", "--", "hub-t1"]
+        );
+        assert!(matches!(
+            Action::TaskNote {
+                id: "hub-t1".into(),
+                note: "   ".into(),
+            }
+            .to_rpc(),
+            Err(ActionRpcError::InvalidField(_))
+        ));
+    }
+
+    #[test]
+    fn item_read_to_rpc_round_trips_task_and_decision_show() {
+        use crate::follow::{ItemKind, ItemRead};
+        use agent_wire::{OP_TASKS, TaskAction, TaskRequest};
+
+        let tr = ItemRead {
+            seq: 1,
+            kind: ItemKind::Task,
+            id: "hub-t42".into(),
+        };
+        let rpc = tr.to_rpc();
+        assert_eq!(rpc.op, OP_TASKS);
+        assert_eq!(rpc.target, RpcTarget::Tasks);
+        assert_eq!(
+            serde_json::from_value::<TaskRequest>(rpc.payload).unwrap(),
+            TaskRequest::new(TaskAction::Show {
+                id: "hub-t42".into()
+            })
+        );
+
+        let dr = ItemRead {
+            seq: 2,
+            kind: ItemKind::Decision,
+            id: "hub-d7".into(),
+        };
+        let rpc = dr.to_rpc();
+        assert_eq!(rpc.op, OP_TASKS);
+        assert_eq!(rpc.target, RpcTarget::Tasks);
+        assert_eq!(
+            serde_json::from_value::<TaskRequest>(rpc.payload).unwrap(),
+            TaskRequest::new(TaskAction::DecideShow {
+                id: "hub-d7".into()
+            })
         );
     }
 }

@@ -4,15 +4,30 @@
 //! Strictly `serde` + `serde_json` + `chrono` only (zero Zenoh, Tokio, SQLite,
 //! or TLS), mirroring `g3d-wire`.
 
+pub mod actions;
 pub mod control;
 pub mod events;
 pub mod fleet;
 pub mod rpc;
 mod serde_helpers;
+pub mod tasks;
 pub mod time;
 pub mod transcript;
 pub mod validate;
 
+pub use actions::{
+    CleanupRequest, CleanupResponse, DeliverResponse, FRICTION_ACTIONS, FRICTION_GET,
+    FRICTION_LINK, FRICTION_LIST, FRICTION_LIST_STATUSES, FRICTION_RESOLVE, FRICTION_UNLINK,
+    FrictionEntry, FrictionRef, FrictionRequest, FrictionResponse, LogsRequest, LogsResponse,
+    MAX_FRICTION_LIST, MAX_LOGS_REPLY, MAX_TRANSCRIPT_REPLY, OP_CLEANUP, OP_FLEET, OP_FRICTION,
+    OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESUME, OP_REVIVE, OP_STAGE, OP_TASKS, OP_TRANSCRIPT,
+    RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS, RESPONSE_DELIVER, RESPONSE_DENY, RespondRequest,
+    ResumeRequest, ResumeResponse, ReviveRequest, ReviveResponse, STAGE_ACTIONS,
+    STAGE_AMBIGUOUS_DISPLAY, STAGE_BUSY, STAGE_CLOSE, STAGE_DISALLOWED_NS, STAGE_ERROR,
+    STAGE_INPUT_FULL, STAGE_LIST, STAGE_NO_DISPLAY, STAGE_NO_TERMINAL, STAGE_NOT_STAGED,
+    STAGE_STAGE, STAGE_UNANSWERED, StageDisplay, StageRequest, StageResponse, StagedInfo,
+    StagedTerminalInfo,
+};
 pub use control::{
     CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_CLOSE_TOO_MANY_CONNECTIONS, CONTROL_EV_BUS,
     CONTROL_EV_CLOSING, ControlClosingEvent, ControlEvent, ControlHelloData, ControlHostResult,
@@ -40,6 +55,22 @@ pub use fleet::{
     is_all_host_slices, is_all_slices, parse_slices,
 };
 pub use rpc::RPCResponse;
+pub use tasks::{
+    AnswerKind, AnswerProof, Decision, DecisionAnswerReply, DecisionAnswerRequest,
+    DecisionAskRequest, DecisionKind, DecisionListRequest, DecisionNeeds, DecisionNote,
+    DecisionNoteRequest, DecisionOption, DecisionRecordReply, DecisionRecordRequest,
+    DecisionSetNeedsRequest, DecisionStatus, LAND_MATCH_CONTAINED, LAND_MATCH_EXPLICIT,
+    LAND_MATCH_PATCH_ID, LAND_MATCH_SQUASH_PATCH_ID, MAX_CHECK_SCRIPT_BYTES, ProofKind,
+    TASK_DEFAULT_PRIORITY, TASK_SCHEMA_VERSION, TaskAction, TaskArtifact, TaskArtifactInput,
+    TaskArtifactKind, TaskArtifactsRequest, TaskBlockReply, TaskBlockRequest, TaskCheckReply,
+    TaskCheckScriptReply, TaskClaimRequest, TaskConfigReply, TaskConfigSetCheckRequest,
+    TaskConfigSetFloorRequest, TaskConfigSetSourceRequest, TaskCreateRequest, TaskDecisionFloors,
+    TaskDep, TaskDoneRequest, TaskExportMeta, TaskExportRecord, TaskExportReply, TaskImportReply,
+    TaskImportRequest, TaskInstall, TaskInstallSource, TaskItem, TaskLandCheck, TaskListRequest,
+    TaskMarkArtifactsCleanedRequest, TaskNote, TaskNoteKind, TaskReadyRequest,
+    TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRef, TaskRefInput, TaskRegisteredCheck,
+    TaskReply, TaskRequest, TaskState, TaskStoreInfo, TaskUpdateRequest, TaskWhereReply,
+};
 pub use time::Time;
 pub use transcript::{
     TRANSCRIPT_OFFSET_NONE, TRANSCRIPT_OMITTED_REASON, TranscriptParentSession, TranscriptRequest,
@@ -705,5 +736,274 @@ mod tests {
             let back: TranscriptStreamFrame = serde_json::from_str(&line).unwrap();
             assert_eq!(back, frame, "frame line: {line}");
         }
+    }
+
+    #[test]
+    fn action_payload_wire_json_unchanged_and_round_trips() {
+        let at = Time::date_utc(2026, 12, 9, 5, 0, 0, 0);
+
+        let resume_req = ResumeRequest {
+            agent: "lead".into(),
+            resumed_by: String::new(),
+        };
+        assert_eq!(
+            serde_json::to_string(&resume_req).unwrap(),
+            r#"{"agent":"lead"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ResumeRequest>(r#"{"agent":"lead","resumed_by":null}"#).unwrap(),
+            resume_req
+        );
+        let resume_resp = ResumeResponse {
+            name: "lead".into(),
+            namespace: "agents".into(),
+            session: "agent-lead".into(),
+            backend: "claude".into(),
+            session_id: "sess-1".into(),
+            cwd: "/home/user/repo".into(),
+            held: 2,
+            status: "idle".into(),
+            end_reason: String::new(),
+            detail: String::new(),
+        };
+        assert_eq!(
+            serde_json::from_str::<ResumeResponse>(&serde_json::to_string(&resume_resp).unwrap())
+                .unwrap(),
+            resume_resp
+        );
+
+        let revive_req = ReviveRequest {
+            agent: "lead".into(),
+            handoff: String::new(),
+            no_brief: false,
+            revived_by: String::new(),
+        };
+        assert_eq!(
+            serde_json::to_string(&revive_req).unwrap(),
+            r#"{"agent":"lead"}"#
+        );
+        let revive_resp = ReviveResponse {
+            name: "lead".into(),
+            action: "resumed".into(),
+            session: "agent-lead".into(),
+            backend: "claude".into(),
+            session_id: "sess-1".into(),
+            cwd: "/home/user/repo".into(),
+            held: 0,
+            status: "processing".into(),
+            detail: String::new(),
+            handoff_path: "docs/handoff.md".into(),
+            brief_sent: true,
+        };
+        assert_eq!(
+            serde_json::from_str::<ReviveResponse>(&serde_json::to_string(&revive_resp).unwrap())
+                .unwrap(),
+            revive_resp
+        );
+
+        let cleanup_req = CleanupRequest {
+            agent: "worker".into(),
+            cleaned_by: String::new(),
+        };
+        assert_eq!(
+            serde_json::to_string(&cleanup_req).unwrap(),
+            r#"{"agent":"worker"}"#
+        );
+        let cleanup_resp = CleanupResponse {
+            output: "worker: cleaned up\n".into(),
+            cleaned: true,
+        };
+        assert_eq!(
+            serde_json::from_str::<CleanupResponse>(&serde_json::to_string(&cleanup_resp).unwrap())
+                .unwrap(),
+            cleanup_resp
+        );
+
+        let logs_req = LogsRequest {
+            agent: "lead".into(),
+            lines: 40,
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_string(&logs_req).unwrap(),
+            r#"{"agent":"lead","lines":40}"#
+        );
+        assert!(!logs_req.parts());
+        let logs_resp = LogsResponse {
+            output: "ok\n".into(),
+            scrubbed: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::from_str::<LogsResponse>(&serde_json::to_string(&logs_resp).unwrap())
+                .unwrap(),
+            logs_resp
+        );
+
+        let respond_req = RespondRequest {
+            agent: "lead".into(),
+            response: RESPONSE_APPROVE.into(),
+            force: false,
+            expect_tool: "Bash".into(),
+        };
+        assert_eq!(
+            serde_json::to_string(&respond_req).unwrap(),
+            r#"{"agent":"lead","response":"approve","expect_tool":"Bash"}"#
+        );
+        let deliver_resp = DeliverResponse {
+            typed: 1,
+            held: 0,
+            status: "processing".into(),
+        };
+        assert_eq!(
+            serde_json::from_str::<DeliverResponse>(&serde_json::to_string(&deliver_resp).unwrap())
+                .unwrap(),
+            deliver_resp
+        );
+
+        let friction_req = FrictionRequest {
+            action: FRICTION_LIST.into(),
+            status: "open,accepted".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_string(&friction_req).unwrap(),
+            r#"{"action":"list","status":"open,accepted"}"#
+        );
+        let friction_resp = FrictionResponse {
+            entries: vec![FrictionEntry {
+                host: "workstation".into(),
+                id: 12,
+                uid: "u-12".into(),
+                status: "open".into(),
+                kind: "bug".into(),
+                summary: "something broke".into(),
+                votes: 2,
+                created_at: at,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::from_str::<FrictionResponse>(
+                &serde_json::to_string(&friction_resp).unwrap()
+            )
+            .unwrap(),
+            friction_resp
+        );
+
+        let stage_req = StageRequest {
+            action: STAGE_STAGE.into(),
+            text: "agent decide answer -- hub-d1 yes".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_string(&stage_req).unwrap(),
+            r#"{"action":"stage","text":"agent decide answer -- hub-d1 yes"}"#
+        );
+        let stage_resp = StageResponse {
+            host: "workstation".into(),
+            active_ns: "wall".into(),
+            displays: vec![StageDisplay {
+                ns: "wall".into(),
+                kind: "wall".into(),
+                viewer: "glyph3d".into(),
+                running: true,
+                active: true,
+                terminals: 4,
+                staged: 1,
+            }],
+            staged: Some(StagedInfo {
+                ns: "wall".into(),
+                id: "staged-1".into(),
+                created: true,
+                active: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::from_str::<StageResponse>(&serde_json::to_string(&stage_resp).unwrap())
+                .unwrap(),
+            stage_resp
+        );
+
+        let task_req = TaskRequest::new(TaskAction::DecideAnswer(DecisionAnswerRequest {
+            id: "hub-d1".into(),
+            answer_verbatim: "Ship it".into(),
+            chosen_option: "A".into(),
+        }))
+        .with_proof(AnswerProof::Relayed {
+            from_host: "laptop-2".into(),
+            msg_ref: "laptop-2:4".into(),
+            msg_created_at: at,
+        });
+        let task_json = serde_json::to_string(&task_req).unwrap();
+        assert!(
+            task_json.contains(r#""action":"decide_answer""#),
+            "{task_json}"
+        );
+        assert!(task_json.contains(r#""kind":"relayed""#), "{task_json}");
+        assert_eq!(
+            serde_json::from_str::<TaskRequest>(&task_json).unwrap(),
+            task_req
+        );
+
+        // Root `TaskDetail`/`DecisionDetail` remain the manage-view (`fleet`) shapes;
+        // RPC detail replies live under `agent_wire::tasks::{TaskDetail, DecisionDetail}`.
+        let _fleet_td: TaskDetail = fleet::TaskDetail::default();
+        let _fleet_dd: DecisionDetail = fleet::DecisionDetail::default();
+        let rpc_reply = TaskReply::Detail(tasks::TaskDetail {
+            item: TaskItem {
+                id: "hub-t1".into(),
+                title: "Wire".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(
+            serde_json::from_str::<TaskReply>(&serde_json::to_string(&rpc_reply).unwrap()).unwrap(),
+            rpc_reply
+        );
+    }
+
+    #[test]
+    fn check_script_base64_round_trips_and_enforces_limits() {
+        for raw in [
+            b"".as_slice(),
+            b"a",
+            b"ab",
+            b"abc",
+            b"#!/bin/sh\necho 'hello world' \x00\xff\n",
+        ] {
+            let encoded = TaskCheckScriptReply::encode_content(raw);
+            let reply = TaskCheckScriptReply {
+                content_base64: encoded,
+                ..Default::default()
+            };
+            assert_eq!(reply.decode_content().unwrap(), raw);
+        }
+        for bad in [
+            "abc", "ab=c", "====", "a!bc", "AQ==", /* trailing bits? valid: 0x01 */
+            "AB==",
+        ] {
+            let reply = TaskCheckScriptReply {
+                content_base64: bad.into(),
+                ..Default::default()
+            };
+            if bad == "AQ==" {
+                assert_eq!(reply.decode_content().unwrap(), vec![1u8]);
+            } else {
+                assert!(reply.decode_content().is_err(), "expected err for {bad:?}");
+            }
+        }
+        let oversized = TaskCheckScriptReply {
+            content_base64: TaskCheckScriptReply::encode_content(&vec![
+                b'x';
+                MAX_CHECK_SCRIPT_BYTES + 1
+            ]),
+            ..Default::default()
+        };
+        assert!(oversized.decode_content().is_err());
     }
 }

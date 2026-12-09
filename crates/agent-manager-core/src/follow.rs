@@ -335,6 +335,28 @@ pub struct ItemRead {
     pub id: String,
 }
 
+impl ItemRead {
+    /// Maps this item detail read (`task show` / `decide show`) to its typed
+    /// `OP_TASKS` RPC call targeting the fleet task store (`"tasks"`).
+    pub fn to_rpc(&self) -> crate::commands::ActionRpc {
+        let action = match self.kind {
+            ItemKind::Task => agent_wire::TaskAction::Show {
+                id: self.id.clone(),
+            },
+            ItemKind::Decision => agent_wire::TaskAction::DecideShow {
+                id: self.id.clone(),
+            },
+        };
+        let req = agent_wire::TaskRequest::new(action);
+        crate::commands::ActionRpc {
+            op: agent_wire::OP_TASKS,
+            target: crate::commands::RpcTarget::Tasks,
+            payload: serde_json::to_value(&req)
+                .expect("TaskRequest Show/DecideShow serialization cannot fail"),
+        }
+    }
+}
+
 /// What a single-item read (`agent task show <id> --json` or `agent decide show <id> --json`)
 /// returns to [`crate::Model::item_read_done`].
 #[derive(Debug, Clone, PartialEq, Eq)]
