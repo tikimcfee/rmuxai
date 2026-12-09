@@ -1425,6 +1425,9 @@ fn left_out_ops_names_what_a_saved_list_lacks() {
         None,
         "retired ops must not be reported as missing"
     );
+    // An older running bus that still advertises retired ops (`screen`, `input`)
+    // while missing `stream` must get a restart suggestion with retired ops
+    // filtered out so the suggested command won't fail check_bus_settings.
     let old: Vec<String> = all
         .iter()
         .filter(|o| *o != agent_bus::OP_STREAM)
@@ -1435,7 +1438,9 @@ fn left_out_ops_names_what_a_saved_list_lacks() {
         line.starts_with(&format!(
             "  not served to peers (the default serves them): {}; ",
             agent_bus::OP_STREAM
-        )) && line.ends_with(&format!("--remote-ops {}\n", all.join(","))),
+        )) && line.ends_with(&format!("--remote-ops {}\n", without_retired.join(",")))
+            && !line.contains("screen")
+            && !line.contains("input"),
         "{line}"
     );
 }

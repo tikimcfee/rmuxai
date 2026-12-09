@@ -21,8 +21,8 @@ use clap::ArgAction;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::bus_identity::{
-    BusSettings, RETIRED_REMOTE_OPS, check_bus_settings, load_bus_settings,
-    parse_non_agent_namespaces_value, parse_task_store_value, save_bus_settings,
+    BusSettings, RETIRED_REMOTE_OPS, check_bus_settings, clean_parsed_remote_ops,
+    load_bus_settings, parse_non_agent_namespaces_value, parse_task_store_value, save_bus_settings,
     warn_practice_store_missing_op, warn_task_store_missing_op,
 };
 use super::command::{ArgRule, Def, Doc};
@@ -699,15 +699,18 @@ pub fn run_settings(
     changed: &dyn Fn(&str) -> bool,
 ) -> anyhow::Result<BusRunArgs> {
     let mut args = args.clone();
+    clean_parsed_remote_ops(&mut args.remote_ops);
     if changed("task-store") || !args.task_store.is_empty() {
         let _ = parse_task_store_value(&args.task_store)?;
     }
     if changed("non-agent-namespaces") || !args.non_agent_namespaces.is_empty() {
         let _ = parse_non_agent_namespaces_value(&args.non_agent_namespaces)?;
     }
+    let mut from_saved = false;
     if args.saved
         && let Some(s) = load_bus_settings(ctx)?
     {
+        from_saved = true;
         if !changed("listen") {
             args.listen = s.listen;
         }
@@ -728,25 +731,29 @@ pub fn run_settings(
                 None => String::new(),
             };
         }
-        let task_store = if args.task_store.is_empty() {
-            None
-        } else {
-            Some(parse_task_store_value(&args.task_store)?)
-        };
-        let non_agent_namespaces = if args.non_agent_namespaces.is_empty() {
-            None
-        } else {
-            Some(parse_non_agent_namespaces_value(
-                &args.non_agent_namespaces,
-            )?)
-        };
-        check_bus_settings(&BusSettings {
-            listen: args.listen.clone(),
-            remote_ops: args.remote_ops.clone(),
-            task_store,
-            non_agent_namespaces,
-        })?;
     }
+    if !from_saved && !changed("remote-ops") {
+        args.remote_ops
+            .retain(|op| !RETIRED_REMOTE_OPS.contains(&op.as_str()));
+    }
+    let task_store = if args.task_store.is_empty() {
+        None
+    } else {
+        Some(parse_task_store_value(&args.task_store)?)
+    };
+    let non_agent_namespaces = if args.non_agent_namespaces.is_empty() {
+        None
+    } else {
+        Some(parse_non_agent_namespaces_value(
+            &args.non_agent_namespaces,
+        )?)
+    };
+    check_bus_settings(&BusSettings {
+        listen: args.listen.clone(),
+        remote_ops: args.remote_ops.clone(),
+        task_store,
+        non_agent_namespaces,
+    })?;
     Ok(args)
 }
 
@@ -1350,6 +1357,7 @@ pub fn start_settings(
         task_store,
         non_agent_namespaces,
     };
+    clean_parsed_remote_ops(&mut s.remote_ops);
     let mut from = String::new();
     if let Some(saved) = load_bus_settings(ctx)? {
         if !changed("listen") {
@@ -1372,6 +1380,9 @@ pub fn start_settings(
         {
             from = "; saved settings, with the flags given".to_string();
         }
+    } else if !changed("remote-ops") {
+        s.remote_ops
+            .retain(|op| !RETIRED_REMOTE_OPS.contains(&op.as_str()));
     }
     check_bus_settings(&s)?;
     Ok((s, from))
@@ -2177,7 +2188,11 @@ pub(crate) fn left_out_ops(remote_ops: &[String]) -> Option<String> {
     if missing.is_empty() {
         return None;
     }
-    let mut all = remote_ops.to_vec();
+    let mut all: Vec<String> = remote_ops
+        .iter()
+        .filter(|o| !RETIRED_REMOTE_OPS.contains(&o.as_str()))
+        .cloned()
+        .collect();
     all.extend(missing.iter().map(|s| s.to_string()));
     Some(format!(
         "  not served to peers (the default serves them): {}; to serve every op: agent bus restart --remote-ops {}\n",

@@ -332,7 +332,11 @@ impl fmt::Display for BusSettings {
         if !self.listen.is_empty() {
             write!(f, "--listen {} ", self.listen)?;
         }
-        write!(f, "--remote-ops {}", self.remote_ops.join(","))?;
+        if self.remote_ops.is_empty() {
+            write!(f, "--remote-ops \"\"")?;
+        } else {
+            write!(f, "--remote-ops {}", self.remote_ops.join(","))?;
+        }
         if let Some(on) = self.task_store {
             write!(f, " --task-store {}", if on { "on" } else { "off" })?;
         }
@@ -351,6 +355,12 @@ impl fmt::Display for BusSettings {
 /// querying a pre-migration running bus.
 pub(crate) const RETIRED_REMOTE_OPS: &[&str] = &["screen", "input"];
 
+/// Drops empty strings produced when clap parses `--remote-ops ""`
+/// (`value_delimiter = ','` keeps `[""]` for an empty value).
+pub(crate) fn clean_parsed_remote_ops(ops: &mut Vec<String>) {
+    ops.retain(|op| !op.is_empty());
+}
+
 /// Removes any ops in [`RETIRED_REMOTE_OPS`] from `s.remote_ops`, returning
 /// the deduplicated retired op names removed (in first-seen order).
 fn strip_retired_ops(s: &mut BusSettings) -> Vec<String> {
@@ -368,14 +378,28 @@ fn strip_retired_ops(s: &mut BusSettings) -> Vec<String> {
     removed
 }
 
+fn existing_file_mode(path: &str) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .ok()
+        .map(|m| m.permissions().mode() & 0o7777)
+}
+
+/// Replaces only the `"remote_ops"` field inside the parsed JSON object from
+/// `raw`, preserving unknown/extra fields during retired-op migration.
+fn rewrite_migrated_settings_json(raw: &[u8], cleaned_ops: &[String]) -> anyhow::Result<String> {
+    let mut value: serde_json::Value = serde_json::from_slice(raw)?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("remote_ops".to_string(), serde_json::to_value(cleaned_ops)?);
+    }
+    Ok(serde_json::to_string_pretty(&value)? + "\n")
+}
+
 pub fn bus_settings_path(ctx: &Ctx) -> String {
     filepath::join(&[&ctx.cfg().bus_dir(), "settings.json"])
 }
 
-/// Reads the saved settings: None if none were saved. Any retired ops
-/// (`screen`, `input`) are stripped on read, the cleaned file is rewritten
-/// once, and one notice naming them is printed to stderr.
-pub fn load_bus_settings(ctx: &Ctx) -> anyhow::Result<Option<BusSettings>> {
+fn load_bus_settings_inner(ctx: &Ctx, persist: bool) -> anyhow::Result<Option<BusSettings>> {
     let path = bus_settings_path(ctx);
     let data = match os::read_file(&path) {
         Ok(d) => d,
@@ -390,31 +414,61 @@ pub fn load_bus_settings(ctx: &Ctx) -> anyhow::Result<Option<BusSettings>> {
         )
     })?;
     let removed = strip_retired_ops(&mut s);
-    if !removed.is_empty() {
+    if persist && !removed.is_empty() {
         let noun = if removed.len() == 1 { "op" } else { "ops" };
-        match save_bus_settings(ctx, &s) {
-            Ok(()) => {
-                let _ = writeln!(
-                    ctx.err(),
-                    "note: removed retired remote {noun} {} from bus/settings.json (terminal views now use stream)",
-                    removed.join(", ")
-                );
-            }
-            Err(e) => {
-                let _ = writeln!(
-                    ctx.err(),
-                    "note: removed retired remote {noun} {} from bus/settings.json (terminal views now use stream; rewriting {path} failed: {e:#})",
-                    removed.join(", ")
-                );
+        let existing_mode = existing_file_mode(&path);
+        if existing_mode.is_some_and(|m| (m & 0o200) == 0) {
+            let _ = writeln!(
+                ctx.err(),
+                "note: ignoring retired remote {noun} {} in read-only bus/settings.json (terminal views now use stream)",
+                removed.join(", ")
+            );
+        } else {
+            let mode = existing_mode.unwrap_or(0o644);
+            let res = rewrite_migrated_settings_json(&data, &s.remote_ops).and_then(|rewritten| {
+                agent_base::util::write_file_atomic(&path, rewritten.as_bytes(), mode)
+            });
+            match res {
+                Ok(()) => {
+                    let _ = writeln!(
+                        ctx.err(),
+                        "note: removed retired remote {noun} {} from bus/settings.json (terminal views now use stream)",
+                        removed.join(", ")
+                    );
+                }
+                Err(e) => {
+                    let _ = writeln!(
+                        ctx.err(),
+                        "note: ignoring retired remote {noun} {} from bus/settings.json (terminal views now use stream; could not rewrite {path}: {e:#})",
+                        removed.join(", ")
+                    );
+                }
             }
         }
     }
     Ok(Some(s))
 }
 
+/// Reads the saved settings: None if none were saved. Any retired ops
+/// (`screen`, `input`) are stripped on read, the cleaned file is rewritten
+/// once (preserving its file mode and any unknown JSON fields, or left
+/// untouched when read-only), and one notice naming them is printed to stderr.
+pub fn load_bus_settings(ctx: &Ctx) -> anyhow::Result<Option<BusSettings>> {
+    load_bus_settings_inner(ctx, true)
+}
+
+/// Like [`load_bus_settings`], but strips retired ops in memory without
+/// rewriting `bus/settings.json` or emitting migration notices (for read-only
+/// queries and `--dry-run`).
+pub fn load_bus_settings_readonly(ctx: &Ctx) -> anyhow::Result<Option<BusSettings>> {
+    load_bus_settings_inner(ctx, false)
+}
+
 pub fn save_bus_settings(ctx: &Ctx, s: &BusSettings) -> anyhow::Result<()> {
+    let path = bus_settings_path(ctx);
+    let mode = existing_file_mode(&path).unwrap_or(0o644);
     let data = serde_json::to_string_pretty(s)? + "\n";
-    agent_base::util::write_file_atomic(&bus_settings_path(ctx), data.as_bytes(), 0o644)?;
+    agent_base::util::write_file_atomic(&path, data.as_bytes(), mode)?;
     Ok(())
 }
 
@@ -440,10 +494,7 @@ pub fn check_bus_settings(s: &BusSettings) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Asks this host's bus how it runs: None if no bus is running. Any retired
-/// ops (`screen`, `input`) reported by an older running bus are stripped with
-/// one stderr notice naming them.
-pub fn running_bus_settings(ctx: &Ctx) -> anyhow::Result<Option<BusSettings>> {
+fn running_bus_settings_inner(ctx: &Ctx, notify: bool) -> anyhow::Result<Option<BusSettings>> {
     let info = match query_bus(ctx, Duration::from_secs(2)) {
         Err(e) if agent_bus::is_no_bus(&e) => return Ok(None),
         Err(e) => return Err(e),
@@ -456,7 +507,7 @@ pub fn running_bus_settings(ctx: &Ctx) -> anyhow::Result<Option<BusSettings>> {
         non_agent_namespaces: info.non_agent_namespaces_setting,
     };
     let removed = strip_retired_ops(&mut s);
-    if !removed.is_empty() {
+    if notify && !removed.is_empty() {
         let noun = if removed.len() == 1 { "op" } else { "ops" };
         let _ = writeln!(
             ctx.err(),
@@ -465,6 +516,19 @@ pub fn running_bus_settings(ctx: &Ctx) -> anyhow::Result<Option<BusSettings>> {
         );
     }
     Ok(Some(s))
+}
+
+/// Asks this host's bus how it runs: None if no bus is running. Any retired
+/// ops (`screen`, `input`) reported by an older running bus are stripped with
+/// one stderr notice naming them.
+pub fn running_bus_settings(ctx: &Ctx) -> anyhow::Result<Option<BusSettings>> {
+    running_bus_settings_inner(ctx, true)
+}
+
+/// Like [`running_bus_settings`], but strips retired ops quietly (for
+/// `--dry-run` previews).
+pub fn running_bus_settings_readonly(ctx: &Ctx) -> anyhow::Result<Option<BusSettings>> {
+    running_bus_settings_inner(ctx, false)
 }
 
 /// Stops the bus in its session and starts it again with s in the same
@@ -574,6 +638,7 @@ pub fn bus_restart(
     }
     if changed("remote-ops") {
         s.remote_ops = args.remote_ops.clone();
+        clean_parsed_remote_ops(&mut s.remote_ops);
     }
     if changed("task-store") {
         s.task_store = Some(parse_task_store_value(&args.task_store)?);
@@ -602,12 +667,22 @@ pub fn bus_restart(
 /// Restarts a running bus so a trust change takes effect, unless --no-restart,
 /// and says what happened.
 fn apply_trust_change(ctx: &Ctx, no_restart: bool) -> anyhow::Result<()> {
+    if no_restart {
+        return match query_bus(ctx, Duration::from_secs(2)) {
+            Err(e) if agent_bus::is_no_bus(&e) => {
+                ctx.write_out("The bus isn't running; agent bus start applies the change.\n")
+            }
+            Err(e) => ctx.write_out(&format!(
+                "Couldn't ask the bus how it runs ({e:#}): agent bus restart applies the change.\n"
+            )),
+            Ok(_) => ctx.write_out("Restart the bus to apply: agent bus restart\n"),
+        };
+    }
     match running_bus_settings(ctx) {
         Err(e) => ctx.write_out(&format!(
             "Couldn't ask the bus how it runs ({e:#}): agent bus restart applies the change.\n"
         )),
         Ok(None) => ctx.write_out("The bus isn't running; agent bus start applies the change.\n"),
-        Ok(Some(_)) if no_restart => ctx.write_out("Restart the bus to apply: agent bus restart\n"),
         Ok(Some(s)) => {
             if let Err(e) = restart_bus_fn(ctx, &s) {
                 return Err(e.context("the change is saved, but restarting the bus failed"));

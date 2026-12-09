@@ -45,7 +45,7 @@ host), `queue` (use `send`), `revive` (use `resume
 name@host`, or run `revive` on that host), `cleanup --ended` (run it on that
 host).
 The other host's bus serves only its `--remote-ops`, which by default is
-every op (`keys`, `input`, `spawn`, `resume` and `cleanup` included): with
+every op (`keys`, `spawn`, `resume` and `cleanup` included): with
 those, a linked host can type into terminals, start processes there as its
 user, and stop its agents. A host
 narrows the list with `agent bus restart --remote-ops <list>`, and refuses

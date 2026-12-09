@@ -15,7 +15,7 @@ use agent_service::TaskCaller;
 use agent_store::HANDOVER_SENDER;
 
 use super::bus::query_bus;
-use super::bus_identity::load_bus_settings;
+use super::bus_identity::load_bus_settings_readonly;
 use super::remote::canonical_host;
 use super::root::{Ctx, getenv};
 
@@ -92,7 +92,7 @@ pub(crate) fn local_holds_task_store(ctx: &Ctx) -> bool {
     if let Ok(info) = query_bus(ctx, LOCAL_BUS_QUERY_TIMEOUT) {
         return info.task_store;
     }
-    match load_bus_settings(ctx) {
+    match load_bus_settings_readonly(ctx) {
         Ok(Some(saved)) => {
             saved.effective_task_store() && saved.remote_ops.iter().any(|o| o == OP_TASKS)
         }
