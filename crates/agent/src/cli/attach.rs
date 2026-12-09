@@ -3,12 +3,12 @@ use agent_service::AGENT_STATUS_ENDED;
 use agent_termd::{AttachMode, AttachPlan};
 use anyhow::Context as _;
 
+use super::attach_stream::attach_remote;
 use super::command::{ArgRule, Def, Doc};
 use super::exec::exec_into;
 use super::exit::ExitError;
 use super::remote::parse_target;
 use super::root::Ctx;
-use super::ssh::ssh_attach;
 
 /// Exit code when `agent attach` refuses to take a terminal owned by another
 /// client (matches `g3d attach --take --if-vacant`).
@@ -46,27 +46,29 @@ Flags (--no-take, --watch and --force are mutually exclusive):
   --watch    Run "g3d watch": read-only view without typing or resizing
              (Ctrl-C or Ctrl-\ twice stops watching).
 
-agent attach name@host opens an agent on another host. The bus can't carry
-a terminal, so agent runs ssh: ssh -t <destination> <its agent binary>
-attach <name>, forwarding --no-take, --watch or --force if given (after checking
-that host's list reply advertises the flag; with no flag nothing is forwarded,
-so an older host keeps its durable default and a newer host uses the transient
-default). The destination is the host's name unless agent bus ssh <host>
-<destination> set another, and the host says through the bus where its binary
-is. ssh is a separate trust path from the bus (your ssh keys and ~/.ssh/config,
-not the bus's pinned keys), so it needs "ssh <destination>" to work from here;
-if ssh fails, its error is what you see.
+agent attach name@host opens an agent on another host over the bus byte stream
+(<bus_dir>/stream.sock, requiring g3d-termd 1.10 / g3d --fd). It resolves the
+agent's namespace and session through the bus, runs the same 1.9 owner pre-check
+over the stream, and runs local g3d --fd N directly against the remote termd
+with the same --force, --no-take and --watch flags (no SSH required). If the
+remote termd upgrades or the bus link drops (g3d exit 75), attach redials
+automatically on events (immediately when the link stays up for a termd upgrade,
+capped at 3 consecutive restarts, or on the next watch_links link-up event when
+the link drops) using --if-vacant so it never steals ownership taken meanwhile.
+Ctrl-C stops waiting while offline.
 
-Either way this process becomes g3d (or ssh): a signal to it reaches them
-directly, nothing is left behind, and attach exits with g3d's exit code:
-  0  detached cleanly, terminal exited, or namespace left (exiting)
-  1  connection, daemon, I/O or usage error (or 1.8 --restore resize failed)
-  2  invalid g3d command-line arguments
-  3  ownership demotion (another client took the terminal while attached)
-  4  already owned (another client owns the terminal; use --force or --no-take)
+For a local agent, this process becomes g3d directly; for a remote agent, g3d
+runs as a child in this terminal's foreground process group with signals
+forwarded. Either way attach exits with g3d's exit code:
+  0   detached cleanly, terminal exited, or namespace left (exiting)
+  1   connection, daemon, bus, I/O or usage error (or 1.8 --restore resize failed)
+  2   invalid g3d command-line arguments
+  3   ownership demotion (another client took the terminal while attached)
+  4   already owned (another client owns the terminal; use --force or --no-take)
+  75  remote termd kept restarting across consecutive immediate redials
 
 An agent whose session is gone (it ended: a reboot, say) has nothing to
-attach to, and attach says so before running g3d or ssh; agent resume
+attach to, and attach says so before running g3d; agent resume
 <name> --attach (or name@host) starts a claude or agy agent again and
 opens it.
 
@@ -107,7 +109,7 @@ pub struct Args {
 }
 
 impl Args {
-    /// Local attach mode selected by the CLI flags.
+    /// Attach mode selected by the CLI flags.
     pub fn mode(&self) -> AttachMode {
         if self.watch {
             AttachMode::Watch
@@ -115,19 +117,6 @@ impl Args {
             AttachMode::NoTake
         } else {
             AttachMode::Transient { force: self.force }
-        }
-    }
-
-    /// Flag to forward over ssh for a remote `name@host`, if any was given.
-    pub fn remote_flag(&self) -> Option<&'static str> {
-        if self.watch {
-            Some("--watch")
-        } else if self.no_take {
-            Some("--no-take")
-        } else if self.force {
-            Some("--force")
-        } else {
-            None
         }
     }
 }
@@ -139,8 +128,7 @@ pub fn def() -> Def {
 pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let (r, remote) = parse_target(ctx, &args.args[0])?;
     if remote {
-        let extra: Vec<&str> = args.remote_flag().into_iter().collect();
-        return ssh_attach(ctx, &r, "attach", &extra);
+        return attach_remote(ctx, &r, args.mode());
     }
     let svc = ctx.service()?;
     let agent = svc.agent(&r.name)?;

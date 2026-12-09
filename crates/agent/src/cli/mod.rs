@@ -38,6 +38,8 @@ pub mod remote;
 pub mod remote_ops;
 pub mod root;
 
+// Remote `agent attach name@host` / `resume --attach` over bus `stream.sock` + `g3d --fd`.
+mod attach_stream;
 // bus run's watch on the agents namespace: an agent's terminal closing records it gone.
 pub mod bus_gone;
 // bus run's event-driven claim liveness watcher (runs only while serving tasks).

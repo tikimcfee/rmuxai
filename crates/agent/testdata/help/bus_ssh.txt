@@ -1,7 +1,4 @@
-The bus can't carry a terminal, so "agent attach name@host" (and
-"agent resume name@host --attach") runs ssh to that host, and runs the
-host's own agent binary there: ssh -t <destination> <its binary> attach
-<name>. The host says where its binary is, through the bus.
+Record or look up the ssh destination for another host in the fleet.
 
 The destination defaults to the host's name. Set one per host when ssh
 knows it by another name or needs a user: "me@hub.lan", or an alias from
@@ -9,9 +6,10 @@ knows it by another name or needs a user: "me@hub.lan", or an alias from
 config, not a secret, kept in this host's bus/ssh.json; agent bus status
 shows it.
 
-ssh is a separate trust path from the bus: it uses your ssh keys, not the
-bus's pinned ones, so attaching to another host needs ssh to work there
-first ("ssh <destination>" logs in).
+This mapping is for direct ssh access (for example maintenance or when a host's
+--remote-ops omits an op). It no longer drives "agent attach name@host" or
+"agent resume name@host --attach", which now connect over the bus byte stream
+(stream.sock) with g3d --fd.
 
 With only a host, it prints the destination. --clear goes back to the
 default.

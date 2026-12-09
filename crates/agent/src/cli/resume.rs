@@ -72,10 +72,9 @@ name@host: run agent resume on that host for those.
 ownership ("g3d attach --take", unlike "agent attach" on an existing agent,
 which takes a transient lease and restores size on detach).
 
-agent resume name@host --attach runs ssh to that host instead, and its own
-agent resume <name> --attach there, as agent attach name@host does (see
-agent help attach): as you on that host, not through its resume op, and
-it needs ssh to work from here."#,
+agent resume name@host --attach resumes the agent through the host's resume op
+and then attaches to its session over the bus byte stream (stream.sock) with
+g3d --fd in durable --take mode (see agent help attach)."#,
     example: r#"  agent resume lead
   agent resume --all --dry-run   # after a reboot: what --all would resume and skip
   agent resume --all

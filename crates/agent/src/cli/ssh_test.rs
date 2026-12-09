@@ -35,10 +35,11 @@ fn serve_h1_with_binary(env: &mut TestEnv, bin: &str) -> bool {
     env.serve_svc_as("h1", svc, &ops).is_some()
 }
 
-// agent attach name@host runs ssh to the host's destination, running the
-// binary the host names in its list reply, quoted, with attach <name>.
+// Remote attach never invokes ssh: an unlinked host returns a clear "not linked
+// on the bus" error, and a missing local stream.sock reports the stream socket
+// rather than falling back to ssh.
 #[test]
-fn test_attach_remote_runs_ssh() {
+fn test_attach_remote_unlinked_and_no_ssh_fallback() {
     crate::require_termd!();
     let mut env = TestEnv::setup_cli();
     if !serve_h1_with_binary(&mut env, "/home/me/.local/bin/agent") {
@@ -47,49 +48,23 @@ fn test_attach_remote_runs_ssh() {
     }
     let calls = env.stub_exec();
 
-    attach::run(&env.ctx, &attach_args("worker@h1")).unwrap_or_else(|e| panic!("{e:#}"));
-    assert_eq!(
-        *calls.lock().unwrap(),
-        vec![call(
-            "/usr/bin/ssh",
-            &[
-                "ssh",
-                "-t",
-                "--",
-                "h1",
-                "'/home/me/.local/bin/agent' attach 'worker'"
-            ]
-        )]
-    );
-    let hints = env.take_err();
+    // Unlinked host: clear bus error, never ssh.
+    let err = attach::run(&env.ctx, &attach_args("worker@unlinked")).expect_err("unlinked host");
+    let text = format!("{err:#}");
     assert!(
-        hints.contains(r#"it needs "ssh h1" to work from here"#),
-        "no word that this is ssh, not the bus: {hints:?}"
+        text.contains("unlinked is not linked on the bus; link it with agent bus"),
+        "unexpected unlinked error: {text}"
     );
 
-    // A destination set for the host replaces its name.
-    ssh::run_bus_ssh(&env.ctx, &parse_args("bus ssh", &["h1", "me@h1.lan"])).unwrap();
-    calls.lock().unwrap().clear();
-    attach::run(&env.ctx, &attach_args("worker@h1")).unwrap();
-    {
-        let c = calls.lock().unwrap();
-        assert!(
-            c.len() == 1 && c[0].argv[3] == "me@h1.lan",
-            "exec = {c:?}, want ssh to me@h1.lan"
-        );
-    }
+    // Linked host without local stream.sock: refuses with stream socket message, never ssh.
+    let err = attach::run(&env.ctx, &attach_args("worker@h1")).expect_err("no stream.sock");
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("local bus stream socket") && text.contains("stream.sock"),
+        "unexpected missing stream.sock error: {text}"
+    );
 
-    // resume --attach runs that host's own resume --attach.
-    calls.lock().unwrap().clear();
-    resume::run(&env.ctx, &parse_args("resume", &["worker@h1", "--attach"])).unwrap();
-    {
-        let c = calls.lock().unwrap();
-        assert!(
-            c.len() == 1 && c[0].argv[4] == "'/home/me/.local/bin/agent' resume 'worker' --attach",
-            "exec = {c:?}, want ssh running resume 'worker' --attach"
-        );
-    }
-    // The permission flags are still refused for another host's agent.
+    // The permission flags are still refused for another host's agent on resume --attach.
     let err = resume::run(
         &env.ctx,
         &parse_args("resume", &["worker@h1", "--attach", "--skip-permissions"]),
@@ -99,65 +74,54 @@ fn test_attach_remote_runs_ssh() {
         format!("{err:#}").contains("--skip-permissions works only for an agent on this host"),
         "resume --attach --skip-permissions: {err:#}"
     );
+
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "remote attach must never exec ssh: {:?}",
+        calls.lock().unwrap()
+    );
 }
 
-// Attach over ssh refuses, without running ssh: no terminal to hand over,
-// an agent the host doesn't have, a host that doesn't say where its binary
-// is (older), or a path that isn't safe to put on a command line.
+// Remote attach refuses missing agents and pre-1.10 g3d binaries before
+// touching the terminal or opening a stream.
 #[test]
 fn test_attach_remote_refusals() {
     crate::require_termd!();
     let mut env = TestEnv::setup_cli();
     let calls = env.stub_exec();
 
-    for (name, binary, agent, want, terminal) in [
-        (
-            "no terminal",
-            "/opt/agent",
-            "worker",
-            "needs one: run it in a terminal (agent capture worker@h1",
-            false,
-        ),
-        (
-            "no such agent",
-            "/opt/agent",
-            "ghost",
-            r#"agent "ghost" not found on host h1 (1 agent there: agent list --host h1)"#,
-            true,
-        ),
-        (
-            "older host",
-            "",
-            "worker",
-            "h1's agent predates attach over ssh and doesn't say where its binary is",
-            true,
-        ),
-        (
-            "unsafe path",
-            "/opt/my agent;rm -rf ~",
-            "worker",
-            "won't run h1's agent over ssh",
-            true,
-        ),
-        (
-            "relative path",
-            "bin/agent",
-            "worker",
-            "isn't an absolute path",
-            true,
-        ),
-    ] {
-        if !serve_h1_with_binary(&mut env, binary) {
-            eprintln!("skipping: no agent-busd");
-            return;
-        }
-        env.ctx.attach_terminal = Some(terminal);
-        let err = attach::run(&env.ctx, &attach_args(&format!("{agent}@h1"))).expect_err("refused");
-        assert!(
-            format!("{err:#}").contains(want),
-            "{name}: err = {err:#}, want {want:?}"
-        );
+    if !serve_h1_with_binary(&mut env, "/opt/agent") {
+        eprintln!("skipping: no agent-busd");
+        return;
     }
+
+    // Missing agent on remote host.
+    let err = attach::run(&env.ctx, &attach_args("ghost@h1")).expect_err("refused");
+    assert!(
+        format!("{err:#}")
+            .contains(r#"agent "ghost" not found on host h1 (1 agent there: agent list --host h1)"#),
+        "no such agent: {err:#}"
+    );
+
+    // Local g3d binary that predates --fd (1.10).
+    let dir = tempfile::Builder::new()
+        .prefix("old-g3d-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let old_g3d = dir.path().join("g3d");
+    agent_base::util::write_exec_script(
+        &old_g3d,
+        "#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = \"--fd\" ] && exit 2; done\nexit 0\n",
+        0o755,
+    )
+    .unwrap();
+    env.change_cfg(|c| c.g3d_binary = old_g3d.to_string_lossy().into_owned());
+    let err = attach::run(&env.ctx, &attach_args("worker@h1")).expect_err("old g3d refused");
+    assert!(
+        format!("{err:#}").contains("predates --fd (g3d-termd 1.10)"),
+        "old g3d: {err:#}"
+    );
+
     assert!(
         calls.lock().unwrap().is_empty(),
         "ran {:?} despite refusing",
@@ -276,8 +240,7 @@ fn test_validate_agent_binary() {
 }
 
 // Attach to an agent whose session is gone (a reboot ended it) says so, here
-// or over ssh, instead of handing g3d a session it can't find; resume
-// --attach over ssh still runs, since it starts the session first.
+// or on a remote host, instead of handing g3d a session it can't find.
 #[test]
 fn test_attach_session_gone() {
     crate::require_termd!();
@@ -309,14 +272,6 @@ fn test_attach_session_gone() {
         calls.lock().unwrap().is_empty(),
         "exec = {:?}, want none for a gone session",
         calls.lock().unwrap()
-    );
-
-    resume::run(&env.ctx, &parse_args("resume", &["worker@h1", "--attach"]))
-        .unwrap_or_else(|e| panic!("{e:#}"));
-    let c = calls.lock().unwrap();
-    assert!(
-        c.len() == 1 && c[0].path == "/usr/bin/ssh",
-        "resume --attach exec = {c:?}, want ssh"
     );
 }
 
@@ -674,185 +629,6 @@ fn test_attach_local_modes_and_durable_spawn() {
         let c = calls.lock().unwrap();
         assert_eq!(c.len(), 1);
         assert_eq!(&c[0].argv[3..], ["attach", "--take", "rpc-cli-worker"]);
-    }
-}
-
-#[test]
-fn test_attach_remote_flag_forwarding_and_legacy_refusal() {
-    use agent_bus::{AgentInfo, Context, Handler, ListRequest, ListResponse, OP_LIST};
-    use std::sync::Arc;
-
-    struct LegacyAttachHost;
-
-    impl Handler for LegacyAttachHost {
-        fn list(&self, _ctx: &Context, _req: ListRequest) -> anyhow::Result<ListResponse> {
-            Ok(ListResponse {
-                agents: vec![AgentInfo {
-                    name: "worker".into(),
-                    session: "agent-worker".into(),
-                    backend: "claude".into(),
-                    status: "idle".into(),
-                    attached: Some(true),
-                    ..Default::default()
-                }],
-                agent_binary: "/opt/legacy/agent".into(),
-                attach_flags: Vec::new(),
-                ..Default::default()
-            })
-        }
-        fn status(
-            &self,
-            _: &Context,
-            _: agent_bus::StatusRequest,
-        ) -> anyhow::Result<agent_bus::StatusResponse> {
-            anyhow::bail!("unused")
-        }
-        fn capture(
-            &self,
-            _: &Context,
-            _: agent_bus::CaptureRequest,
-        ) -> anyhow::Result<agent_bus::CaptureResponse> {
-            anyhow::bail!("unused")
-        }
-        fn send(
-            &self,
-            _: &Context,
-            _: agent_bus::SendRequest,
-        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
-            anyhow::bail!("unused")
-        }
-        fn respond(&self, _: &Context, _: agent_bus::RespondRequest) -> anyhow::Result<()> {
-            anyhow::bail!("unused")
-        }
-        fn deliver(
-            &self,
-            _: &Context,
-            _: agent_bus::RespondRequest,
-        ) -> anyhow::Result<agent_bus::DeliverResponse> {
-            anyhow::bail!("unused")
-        }
-        fn keys(&self, _: &Context, _: agent_bus::KeysRequest) -> anyhow::Result<()> {
-            anyhow::bail!("unused")
-        }
-        fn spawn(
-            &self,
-            _: &Context,
-            _: agent_bus::SpawnRequest,
-        ) -> anyhow::Result<agent_bus::SpawnResponse> {
-            anyhow::bail!("unused")
-        }
-        fn friction(
-            &self,
-            _: &Context,
-            _: agent_bus::FrictionRequest,
-        ) -> anyhow::Result<agent_bus::FrictionResponse> {
-            anyhow::bail!("unused")
-        }
-        fn logs(
-            &self,
-            _: &Context,
-            _: agent_bus::LogsRequest,
-        ) -> anyhow::Result<agent_bus::LogsResponse> {
-            anyhow::bail!("unused")
-        }
-        fn resume(
-            &self,
-            _: &Context,
-            _: agent_bus::ResumeRequest,
-        ) -> anyhow::Result<agent_bus::ResumeResponse> {
-            anyhow::bail!("unused")
-        }
-    }
-
-    crate::require_termd!();
-    let mut env = TestEnv::setup_cli();
-    if !serve_h1_with_binary(&mut env, "/home/user/.local/bin/agent") {
-        eprintln!("skipping: no agent-busd");
-        return;
-    }
-    let calls = env.stub_exec();
-
-    // Modern host h1 advertises attach_flags: every flag forwards over ssh.
-    for flag in ["--no-take", "--watch", "--force"] {
-        calls.lock().unwrap().clear();
-        let args: attach::Args = parse_args("attach", &["worker@h1", flag]);
-        attach::run(&env.ctx, &args).unwrap_or_else(|e| panic!("{flag}: {e:#}"));
-        assert_eq!(
-            *calls.lock().unwrap(),
-            vec![call(
-                "/usr/bin/ssh",
-                &[
-                    "ssh",
-                    "-t",
-                    "--",
-                    "h1",
-                    &format!("'/home/user/.local/bin/agent' attach 'worker' {flag}"),
-                ]
-            )]
-        );
-    }
-
-    // Legacy host h2 has agent_binary but empty attach_flags:
-    // - bare `agent attach worker@h2` succeeds and forwards nothing;
-    // - any new flag is refused before ssh with a clear predates error.
-    env.serve_handler("h2", Arc::new(LegacyAttachHost), &[OP_LIST])
-        .expect("serve legacy h2");
-    calls.lock().unwrap().clear();
-    attach::run(&env.ctx, &attach_args("worker@h2")).unwrap_or_else(|e| panic!("{e:#}"));
-    assert_eq!(
-        *calls.lock().unwrap(),
-        vec![call(
-            "/usr/bin/ssh",
-            &[
-                "ssh",
-                "-t",
-                "--",
-                "h2",
-                "'/opt/legacy/agent' attach 'worker'"
-            ]
-        )]
-    );
-
-    calls.lock().unwrap().clear();
-    for flag in ["--no-take", "--watch", "--force"] {
-        let args: attach::Args = parse_args("attach", &["worker@h2", flag]);
-        let err = attach::run(&env.ctx, &args).expect_err("legacy host must refuse new flag");
-        let text = format!("{err:#}");
-        assert!(
-            text.contains(&format!("h2's agent predates {flag} on attach")),
-            "{flag}: {text}"
-        );
-    }
-    assert!(
-        calls.lock().unwrap().is_empty(),
-        "must not exec ssh when remote host predates flag"
-    );
-
-    // -q is forwarded before the verb on remote attach (with or without mode
-    // flags) and remote resume --attach, and works against legacy hosts too.
-    for (words, want_remote) in [
-        (
-            &["-q", "attach", "worker@h1"][..],
-            "'/home/user/.local/bin/agent' -q attach 'worker'",
-        ),
-        (
-            &["attach", "worker@h1", "-q", "--watch"][..],
-            "'/home/user/.local/bin/agent' -q attach 'worker' --watch",
-        ),
-        (
-            &["-q", "attach", "worker@h2"][..],
-            "'/opt/legacy/agent' -q attach 'worker'",
-        ),
-        (
-            &["-q", "resume", "worker@h1", "--attach"][..],
-            "'/home/user/.local/bin/agent' -q resume 'worker' --attach",
-        ),
-    ] {
-        calls.lock().unwrap().clear();
-        super::root::run_words(&mut env.ctx, words).unwrap_or_else(|e| panic!("{words:?}: {e:#}"));
-        let c = calls.lock().unwrap();
-        assert_eq!(c.len(), 1, "{words:?}: {c:?}");
-        assert_eq!(c[0].argv[4], want_remote, "{words:?}");
     }
 }
 

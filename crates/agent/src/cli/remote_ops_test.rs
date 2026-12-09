@@ -212,16 +212,14 @@ fn test_remote_resume() {
         );
         assert_eq!(format!("{remote:#}"), want, "resume {name}");
     }
-    // --attach goes over ssh (ssh_test.rs), which needs a terminal: a test
-    // has none.
-    env.ctx.attach_terminal = Some(false);
+    // --attach now runs through the bus resume RPC first (no ssh fallback):
+    // for a non-ended remote agent, the serving host refuses before attaching.
     let err = resume::run(&env.ctx, &parse_args("resume", &["worker@h1", "--attach"]))
-        .expect_err("no terminal");
+        .expect_err("non-ended agent refused by remote resume RPC");
     assert!(
-        format!("{err:#}").contains("over ssh, so it needs one"),
-        "resume --attach of another host's agent with no terminal: {err:#}"
+        format!("{err:#}").contains("h1 couldn't resume worker"),
+        "resume --attach of non-ended remote agent: {err:#}"
     );
-    env.ctx.attach_terminal = None;
 
     let id = "11111111-2222-3333-4444-555555555555";
     let path = claude_transcript(&home, id, &dir, "", std::time::Duration::ZERO);

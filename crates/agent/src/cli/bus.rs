@@ -2163,8 +2163,8 @@ struct BusStatusOut {
     /// Active incoming/outgoing bus byte streams when the bus is running.
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_counts: Option<agent_bus::StreamCounts>,
-    /// Where agent attach name@host runs ssh to, per trusted peer (agent bus
-    /// ssh): its set destination, or its name.
+    /// Per trusted peer ssh destination (agent bus ssh): its set destination,
+    /// or its name.
     ssh: BTreeMap<String, String>,
     /// This host's names before agent bus rename, oldest first; they still
     /// reach it.
@@ -2406,7 +2406,7 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
     let ssh = ssh_by_peer(ctx);
     if !ssh.is_empty() {
         let dests: Vec<String> = ssh.iter().map(|(h, d)| format!("{h} → {d}")).collect();
-        out += &format!("  attach over ssh (agent bus ssh): {}\n", dests.join(", "));
+        out += &format!("  ssh (agent bus ssh): {}\n", dests.join(", "));
     }
     ctx.write_out(&out)
 }

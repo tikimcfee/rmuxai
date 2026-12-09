@@ -566,11 +566,6 @@ pub fn run_remote_resume(
             );
         }
     }
-    if attach {
-        // The bus can't carry a terminal: that host's own resume --attach
-        // runs over ssh.
-        return super::ssh::ssh_attach(ctx, r, "resume", &["--attach"]);
-    }
     let mut req = ResumeRequest::default();
     let me = ctx.caller_agent();
     if !me.is_empty() {
@@ -581,10 +576,10 @@ pub fn run_remote_resume(
         .to_string();
     }
     let res = call_remote(ctx, &r.host, |c| c.resume(&Context::background(), r, req));
-    match res {
-        Ok(resp) => super::resume::print_resumed(ctx, &r.to_string(), &resp),
+    let resp = match res {
+        Ok(resp) => resp,
         Err(e) if e.chain().any(|c| c.downcast_ref::<RemoteError>().is_some()) => {
-            Err(e.context(format!("{} couldn't resume {}", r.host, r.name)))
+            return Err(e.context(format!("{} couldn't resume {}", r.host, r.name)));
         }
         Err(e) => {
             if is_no_responders(&e) {
@@ -593,7 +588,41 @@ pub fn run_remote_resume(
                     r.host
                 ));
             }
-            Err(e)
+            return Err(e);
         }
+    };
+    super::resume::print_resumed(ctx, &r.to_string(), &resp)?;
+    if attach {
+        let ns = if !resp.namespace.is_empty() {
+            resp.namespace
+        } else {
+            resolve_remote_namespace(ctx, r)
+        };
+        return super::attach_stream::attach_remote_session(
+            ctx,
+            &r.to_string(),
+            &r.host,
+            &ns,
+            &resp.session,
+            agent_termd::AttachMode::Durable,
+        );
     }
+    Ok(())
+}
+
+/// Resolves an agent's termd namespace via `list_host` when an older peer's
+/// `ResumeResponse` omitted `namespace`, defaulting to `"agents"`.
+fn resolve_remote_namespace(ctx: &Ctx, r: &AgentRef) -> String {
+    call_remote(ctx, &r.host, |c| {
+        c.list_host(&Context::background(), &r.host)
+    })
+    .ok()
+    .and_then(|list| {
+        list.agents
+            .into_iter()
+            .find(|a| a.name == r.name)
+            .map(|a| a.namespace)
+    })
+    .filter(|ns| !ns.is_empty())
+    .unwrap_or_else(|| agent_termd::DEFAULT_NAMESPACE.to_string())
 }
