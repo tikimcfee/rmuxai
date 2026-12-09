@@ -7,11 +7,13 @@ use std::path::PathBuf;
 
 use agent_base::gostd::filepath;
 use agent_practice::materialize::{
-    ApplyOptions, PlanAction, execute_apply, load_applied_manifest, plan_apply,
+    ApplyOptions, PlanAction, execute_apply, load_applied_manifest, load_applied_manifest_checked,
+    plan_apply,
 };
 use agent_practice::render::{RenderOptions, render_bundle};
 use agent_practice::snapshot::{
-    HostPracticeConfig, load_active, load_host_config, publish, save_host_config,
+    HostPracticeConfig, load_active, load_host_config, load_snapshot_version, publish,
+    save_host_config,
 };
 use agent_practice::store::{CheckIssue, IssueSeverity, PracticeStore, check_repo};
 use anyhow::{Context, bail};
@@ -540,9 +542,16 @@ fn run_sync(ctx: &Ctx, args: &SyncArgs) -> anyhow::Result<()> {
 pub const APPLY_DOC: Doc = Doc {
     use_line: "apply",
     short: "Plan (default) or materialize harness rules, skills, roles, and hooks",
-    long: r#"Apply renders the active practice snapshot into each harness's discovery
-locations (Claude Code, agy plugin, aider conventions) and optionally bridges
-repo-local .agents/skills <-> .claude/skills with .git/info/exclude.
+    long: r#"Apply renders the practice snapshot into harness discovery locations (Claude
+Code, agy plugin, aider conventions), or — with --repo <dir> — materializes
+only that git repository's git-excluded overlay and skill bridges without
+touching any global harness config.
+
+When --repo is given without --global, apply touches nothing global (nor the
+host's applied version) and renders from the host's currently applied snapshot
+so worktree hooks never roll onto an unapplied synced revision. Pass --global
+with --repo to apply both global and repo targets from the active snapshot, or
+--latest with --repo to apply only the repo from the latest active snapshot.
 
 Dry-run by default: prints the exact planned actions and touches nothing.
 Pass --apply to perform the mutations. Existing unmanaged files or skill
@@ -551,7 +560,8 @@ under <data dir>/practice/backups/ before replacement)."#,
     example: r#"  agent practice apply
   agent practice apply --apply
   agent practice apply --harness agy --apply
-  agent practice apply --repo ~/src/myrepo --apply"#,
+  agent practice apply --repo ~/src/myrepo --apply
+  agent practice apply --repo ~/src/myrepo --global --apply"#,
     args: ArgRule::None,
     ..Doc::DEFAULT
 };
@@ -571,9 +581,19 @@ pub struct ApplyArgs {
         long = "repo",
         value_name = "string",
         default_value = "",
-        help = "Bridge .agents/skills <-> .claude/skills in this git repo with .git/info/exclude"
+        help = "Materialize only this git repo's overlay and skill bridges (.git/info/exclude), touching nothing global"
     )]
     pub repo: String,
+    #[arg(
+        long = "global",
+        help = "Also materialize global harness config when combined with --repo"
+    )]
+    pub global: bool,
+    #[arg(
+        long = "latest",
+        help = "With --repo, render from the latest active snapshot even if not yet applied globally"
+    )]
+    pub latest: bool,
     #[arg(
         long = "adopt-existing",
         help = "Back up and adopt existing unmanaged files or skill directories"
@@ -595,10 +615,55 @@ pub fn apply_def() -> Def {
 }
 
 fn run_apply(ctx: &Ctx, args: &ApplyArgs) -> anyhow::Result<()> {
+    if args.latest && args.repo.is_empty() {
+        bail!("--latest applies only with --repo");
+    }
+    if args.latest && args.global {
+        bail!(
+            "--latest cannot be combined with --global (`--global` always applies the latest active snapshot)"
+        );
+    }
     let ddir = data_dir_of(ctx);
     let Some(active) = load_active(&ddir)? else {
         bail!("no active practice snapshot: run `agent practice publish` first");
     };
+    let active_ver = active.meta.practice_ver;
+    let repo_dir = (!args.repo.is_empty()).then(|| expand_tilde(&args.repo));
+    let repo_only = repo_dir.is_some() && !args.global;
+    let snapshot = if repo_only && !args.latest {
+        match load_applied_manifest_checked(&ddir)?.filter(|m| m.practice_ver > 0) {
+            Some(m) => {
+                let snap =
+                    load_snapshot_version(&ddir, m.practice_ver, &m.content_sha256, &m.store_id)?
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "applied practice snapshot v{} is missing on disk (active is v{}); run `agent practice apply --apply` or pass `--latest`",
+                                m.practice_ver,
+                                active_ver
+                            )
+                        })?;
+                if !m.store_id.is_empty() && snap.meta.store_id != m.store_id {
+                    bail!(
+                        "applied practice store {} v{} does not match cached snapshot store {}; run `agent practice apply --apply` or pass `--latest`",
+                        m.store_id,
+                        m.practice_ver,
+                        snap.meta.store_id
+                    );
+                }
+                snap
+            }
+            None => {
+                bail!(
+                    "practice store is not applied globally on this host yet (active: {} v{}); run `agent practice apply --apply` first, or pass `--latest` with `--repo` to apply only this repo from the unapplied snapshot",
+                    active.meta.store_id,
+                    active_ver
+                );
+            }
+        }
+    } else {
+        active
+    };
+
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
@@ -614,7 +679,6 @@ fn run_apply(ctx: &Ctx, args: &ApplyArgs) -> anyhow::Result<()> {
     } else {
         vec![args.harness.clone()]
     };
-    let repo_dir = (!args.repo.is_empty()).then(|| expand_tilde(&args.repo));
 
     let opts = ApplyOptions {
         host: ctx.cfg().host.clone(),
@@ -624,14 +688,15 @@ fn run_apply(ctx: &Ctx, args: &ApplyArgs) -> anyhow::Result<()> {
         agent_skill_markdown,
         harnesses,
         repo_dir,
+        include_global: args.global,
         adopt_existing: args.adopt_existing,
         force: args.force,
     };
 
     let plan = if args.apply {
-        execute_apply(&active, &ddir, &opts)?
+        execute_apply(&snapshot, &ddir, &opts)?
     } else {
-        plan_apply(&active, &ddir, &opts)?
+        plan_apply(&snapshot, &ddir, &opts)?
     };
 
     if args.json {
@@ -639,8 +704,17 @@ fn run_apply(ctx: &Ctx, args: &ApplyArgs) -> anyhow::Result<()> {
     }
 
     let verb = if args.apply { "Applied" } else { "Plan for" };
+    let scope_note = if repo_only {
+        if plan.practice_ver != active_ver {
+            format!(", repo-only; active v{active_ver}")
+        } else {
+            ", repo-only".to_string()
+        }
+    } else {
+        String::new()
+    };
     let mut out = format!(
-        "{verb} {} v{} (harnesses: {}):\n",
+        "{verb} {} v{} (harnesses: {}{scope_note}):\n",
         plan.store_id,
         plan.practice_ver,
         if plan.harnesses.is_empty() {

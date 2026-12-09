@@ -1000,7 +1000,7 @@ agent practice set-source ~/practice-store           # record the authoritative 
 agent practice check [--repo ~/src/myrepo]           # validate schema, INDEX.md coverage, and <20 KB budgets
 agent practice publish                               # publish an immutable monotonic snapshot (vN) and emit changed:practice
 agent practice sync [--from HOST]                    # pull the latest verified snapshot from the hub over OP_PRACTICE
-agent practice apply [--harness claude|agy|aider] [--repo DIR] [--adopt-existing] [--apply]
+agent practice apply [--harness claude|agy|aider] [--repo DIR] [--global] [--latest] [--adopt-existing] [--apply]
 agent practice status [--json]                       # active revision, applied harnesses, drift, stale agents
 agent practice render --harness claude [--role NAME] # deterministic rendered prompt bundle
 ```
@@ -1015,6 +1015,12 @@ agent practice render --harness claude [--role NAME] # deterministic rendered pr
 - `apply` is dry-run by default; pass `--apply` to materialize. Unmanaged
   files or skill directories block until `--adopt-existing` is passed, which
   backs originals up under `.rmuxai/practice/backups/` before adoption.
+  With `--repo DIR`, `apply` materializes **only** that git repository's
+  git-excluded overlay and skill bridges from the host's currently applied
+  snapshot (touching nothing global and leaving the host's applied version
+  unchanged); pass `--global` with `--repo` to apply global + repo together, or
+  `--latest` with `--repo` to render only the repo from the latest unapplied
+  snapshot.
 - `spawn --role <name>` injects `roles/<name>.md` from the active snapshot
   (preserving `_role` across resume) and rejects unknown role names.
 - Every spawned agent records `_practice_ver`, `_practice_sha`, and

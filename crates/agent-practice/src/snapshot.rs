@@ -32,10 +32,10 @@ pub struct HostPracticeConfig {
     pub source: String,
 }
 
-struct PracticeLock(File);
+pub(crate) struct PracticeLock(File);
 
 impl PracticeLock {
-    fn acquire(data_dir: &Path) -> Result<Self> {
+    pub(crate) fn acquire(data_dir: &Path) -> Result<Self> {
         let pdir = practice_dir(data_dir);
         fs::create_dir_all(&pdir).with_context(|| format!("creating {}", pdir.display()))?;
         let _ = fs::set_permissions(&pdir, fs::Permissions::from_mode(0o700));
@@ -133,6 +133,20 @@ pub fn save_host_config(data_dir: impl AsRef<Path>, cfg: &HostPracticeConfig) ->
     write_file_atomic(&config_path(&data_dir), &bytes, 0o600)
 }
 
+fn load_snapshot_dir(snap_dir: PathBuf) -> Result<ActivePractice> {
+    let meta_path = snap_dir.join("meta.json");
+    let meta_bytes =
+        fs::read(&meta_path).with_context(|| format!("reading {}", meta_path.display()))?;
+    let meta: SnapshotMeta = serde_json::from_slice(&meta_bytes)
+        .with_context(|| format!("parsing {}", meta_path.display()))?;
+    let store = PracticeStore::load(&snap_dir)?;
+    Ok(ActivePractice {
+        meta,
+        store,
+        snapshot_dir: snap_dir,
+    })
+}
+
 /// Loads the active published or cached snapshot from `<data_dir>/practice/current`.
 /// Returns `Ok(None)` when no practice snapshot has been published or synced yet.
 pub fn load_active(data_dir: impl AsRef<Path>) -> Result<Option<ActivePractice>> {
@@ -142,17 +156,85 @@ pub fn load_active(data_dir: impl AsRef<Path>) -> Result<Option<ActivePractice>>
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("resolving {}", link.display())),
     };
-    let meta_path = snap_dir.join("meta.json");
-    let meta_bytes =
-        fs::read(&meta_path).with_context(|| format!("reading {}", meta_path.display()))?;
-    let meta: SnapshotMeta = serde_json::from_slice(&meta_bytes)
-        .with_context(|| format!("parsing {}", meta_path.display()))?;
-    let store = PracticeStore::load(&snap_dir)?;
-    Ok(Some(ActivePractice {
-        meta,
-        store,
-        snapshot_dir: snap_dir,
-    }))
+    load_snapshot_dir(snap_dir).map(Some)
+}
+
+/// Loads a specific immutable snapshot version (`<data_dir>/practice/snapshots/v<ver>-<sha>`)
+/// if present on disk. When `content_sha256` is non-empty, looks up the exact
+/// content-addressed directory and verifies its full digest; otherwise scans
+/// `snapshots/` for a directory matching `practice_ver == ver` (and `store_id`
+/// when non-empty). Returns `Ok(None)` when `ver == 0` or no matching snapshot
+/// exists on disk.
+pub fn load_snapshot_version(
+    data_dir: impl AsRef<Path>,
+    ver: u64,
+    content_sha256: &str,
+    store_id: &str,
+) -> Result<Option<ActivePractice>> {
+    if ver == 0 {
+        return Ok(None);
+    }
+    let sdir = snapshots_dir(&data_dir);
+    let short_sha: String = content_sha256.chars().take(12).collect();
+    let exact = sdir.join(snapshot_dir_name(ver, &short_sha));
+    let candidate = match fs::canonicalize(&exact) {
+        Ok(p) => Some(p),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !content_sha256.is_empty() {
+                None
+            } else {
+                let prefix = format!("v{ver}-");
+                let exact_name = format!("v{ver}");
+                let mut found = None;
+                if let Ok(rd) = fs::read_dir(&sdir) {
+                    let mut dirs: Vec<PathBuf> = rd
+                        .flatten()
+                        .filter_map(|entry| {
+                            let name = entry.file_name();
+                            let name_s = name.to_string_lossy();
+                            ((name_s == exact_name || name_s.starts_with(&prefix))
+                                && entry.path().is_dir())
+                            .then(|| entry.path())
+                        })
+                        .collect();
+                    dirs.sort();
+                    for dir in dirs {
+                        if let Ok(canon) = fs::canonicalize(&dir)
+                            && let Ok(meta_bytes) = fs::read(canon.join("meta.json"))
+                            && let Ok(meta) = serde_json::from_slice::<SnapshotMeta>(&meta_bytes)
+                            && meta.practice_ver == ver
+                            && (store_id.is_empty() || meta.store_id == store_id)
+                        {
+                            found = Some(canon);
+                            break;
+                        }
+                    }
+                }
+                found
+            }
+        }
+        Err(e) => return Err(e).with_context(|| format!("resolving {}", exact.display())),
+    };
+    let Some(snap_dir) = candidate else {
+        return Ok(None);
+    };
+    let snap = load_snapshot_dir(snap_dir)?;
+    if snap.meta.practice_ver != ver {
+        bail!(
+            "practice snapshot {} records practice_ver v{}, expected v{ver}",
+            snap.snapshot_dir.display(),
+            snap.meta.practice_ver
+        );
+    }
+    if !content_sha256.is_empty() && snap.meta.content_sha256 != content_sha256 {
+        bail!(
+            "practice snapshot {} sha {} does not match applied sha {}",
+            snap.snapshot_dir.display(),
+            snap.meta.content_sha256,
+            content_sha256
+        );
+    }
+    Ok(Some(snap))
 }
 
 /// Reads only the active snapshot metadata (cheap hot path for `list`/`fleet`).

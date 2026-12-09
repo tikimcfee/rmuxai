@@ -357,6 +357,7 @@ fn spawn_records_practice_ver_dedups_when_applied_and_detects_staleness() {
             agent_skill_markdown: None,
             harnesses: vec!["agy".into()],
             repo_dir: None,
+            include_global: false,
             adopt_existing: true,
             force: false,
         },
@@ -710,6 +711,7 @@ repos = ["demo-core"]
         agent_skill_markdown: None,
         harnesses: vec!["claude".into(), "agy".into()],
         repo_dir: None,
+        include_global: false,
         adopt_existing: true,
         force: false,
     };
@@ -794,8 +796,34 @@ repos = ["demo-core"]
         "managed older repo overlay on disk should not inline duplicate v2 overlay (C3):\n{inst3}"
     );
     assert!(
-        inst3.contains("Repo overlay on disk is v1") && inst3.contains("practice apply --repo"),
-        "expected stale repo overlay note in briefing (C3), got:\n{inst3}"
+        inst3.contains("Repo overlay on disk is v1")
+            && inst3.contains("practice apply --apply")
+            && inst3.contains("practice apply --repo")
+            && inst3.contains("--latest --apply"),
+        "when global is older than active, stale repo overlay note must advise global apply or --latest (D1), got:\n{inst3}"
+    );
+
+    // Once global is applied at v2 (without re-applying `--repo`), the banner
+    // advises plain `practice apply --repo <wt> --apply` (no `--latest` needed).
+    let active_v2 = load_active(&data).unwrap().unwrap();
+    opts.repo_dir = None;
+    execute_apply(&active_v2, &data, &opts).unwrap();
+    svc.spawn(
+        &Context::background(),
+        SpawnOptions {
+            name: "wt-worker-4".into(),
+            backend: "agy".into(),
+            cwd: wt.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let inst4 = fs::read_to_string(data.join("agents/wt-worker-4/instructions.md")).unwrap();
+    assert!(
+        inst4.contains(
+            "Repo overlay on disk is v1; run `/usr/local/bin/agent practice apply --repo"
+        ) && !inst4.contains("--latest"),
+        "when global matches active, stale repo overlay note should advise plain --repo --apply, got:\n{inst4}"
     );
 }
 
