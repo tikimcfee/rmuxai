@@ -36,7 +36,10 @@ use super::{face::FaceState, tables::TablesLock};
 use crate::net::routing::{
     dispatcher::{face::Face, tables::Tables},
     gateway::{register_expr_interest, NodeId, Resource},
-    hat::{DispatcherContext, Remote, RouteCurrentDeclareResult, RouteInterestResult, SendDeclare},
+    hat::{
+        DispatcherContext, Remote, RouteCurrentDeclareResult, RouteInterestResult, SendDeclare,
+        SendInterest,
+    },
     RoutingContext,
 };
 
@@ -46,6 +49,11 @@ pub(crate) struct CurrentInterest {
     pub(crate) src_region: Region,
     pub(crate) src_interest_id: InterestId,
     pub(crate) mode: InterestMode,
+    /// For stateless `InterestMode::Current` token queries, the exact set of
+    /// resources already emitted locally by `send_current_tokens` so
+    /// `propagate_current_token` deduplicates only those (and never drops a
+    /// token that arrived concurrently via a `Future` subscription).
+    pub(crate) sent_tokens: Option<Arc<HashSet<Arc<Resource>>>>,
 }
 
 pub(crate) struct PendingCurrentInterest {
@@ -192,7 +200,7 @@ impl Timed for CurrentInterestCleanup {
 impl Face {
     #[tracing::instrument(
         level = "debug", 
-        skip(self, msg, send_declare),
+        skip(self, msg, send_declare, send_interest),
         fields(
             id = msg.id,
             mode = ?msg.mode,
@@ -201,7 +209,12 @@ impl Face {
         ),
         ret
     )]
-    pub(crate) fn interest(&self, msg: &mut Interest, send_declare: &mut SendDeclare) {
+    pub(crate) fn interest(
+        &self,
+        msg: &mut Interest,
+        send_declare: &mut SendDeclare,
+        send_interest: &mut SendInterest,
+    ) {
         let region = self.state.region;
 
         if region.bound().is_north() && !self.state.whatami.is_peer() {
@@ -267,62 +280,101 @@ impl Face {
                 return;
             };
 
-            let route_interest_res =
-                hats[Region::North].route_interest(ctx.reborrow(), msg, res.clone(), &src);
+            let route_interest_res = if msg.mode == InterestMode::Current {
+                // `InterestMode::Current` only queries tokens (validated above).
+                // Emit locally known tokens first and record the exact set on
+                // `CurrentInterest` so upstream replies deduplicate against it
+                // rather than `local_tokens`, and defer the upstream wire
+                // `Interest` until after those local declares are delivered.
+                let other_token_matches = hats
+                    .values()
+                    .filter(|hat| hat.region() != region)
+                    .flat_map(|hat| {
+                        hat.remote_tokens_matching(ctx.tables, res.as_deref())
+                            .into_iter()
+                    })
+                    .collect::<HashSet<_>>();
+                let sent = hats[region].send_current_tokens(
+                    ctx.reborrow(),
+                    msg,
+                    res.clone(),
+                    other_token_matches,
+                );
+                let sent_tokens = (!sent.is_empty()).then(|| Arc::new(sent));
+                hats[Region::North].route_interest(
+                    ctx.reborrow(),
+                    msg,
+                    res.clone(),
+                    &src,
+                    sent_tokens,
+                    send_interest,
+                )
+            } else {
+                let route_interest_res = hats[Region::North].route_interest(
+                    ctx.reborrow(),
+                    msg,
+                    res.clone(),
+                    &src,
+                    None,
+                    send_interest,
+                );
 
-            if msg.mode.is_current() {
-                if msg.options.subscribers() {
-                    let other_sub_matches = hats
-                        .values()
-                        .filter(|hat| hat.region() != region)
-                        .flat_map(|hat| {
-                            hat.remote_subscribers_matching(ctx.tables, res.as_deref())
-                                .into_iter()
-                        })
-                        .collect::<HashMap<_, _>>();
+                if msg.mode.is_current() {
+                    if msg.options.subscribers() {
+                        let other_sub_matches = hats
+                            .values()
+                            .filter(|hat| hat.region() != region)
+                            .flat_map(|hat| {
+                                hat.remote_subscribers_matching(ctx.tables, res.as_deref())
+                                    .into_iter()
+                            })
+                            .collect::<HashMap<_, _>>();
 
-                    hats[region].send_current_subscribers(
-                        ctx.reborrow(),
-                        msg,
-                        res.clone(),
-                        other_sub_matches,
-                    );
+                        hats[region].send_current_subscribers(
+                            ctx.reborrow(),
+                            msg,
+                            res.clone(),
+                            other_sub_matches,
+                        );
+                    }
+
+                    if msg.options.queryables() {
+                        let other_qabl_matches = hats
+                            .values()
+                            .filter(|hat| hat.region() != region)
+                            .flat_map(|hat| {
+                                hat.remote_queryables_matching(ctx.tables, res.as_deref())
+                                    .into_iter()
+                            })
+                            .collect::<HashMap<_, _>>();
+                        hats[region].send_current_queryables(
+                            ctx.reborrow(),
+                            msg,
+                            res.clone(),
+                            other_qabl_matches,
+                        );
+                    }
+
+                    if msg.options.tokens() {
+                        let other_token_matches = hats
+                            .values()
+                            .filter(|hat| hat.region() != region)
+                            .flat_map(|hat| {
+                                hat.remote_tokens_matching(ctx.tables, res.as_deref())
+                                    .into_iter()
+                            })
+                            .collect::<HashSet<_>>();
+                        let _ = hats[region].send_current_tokens(
+                            ctx.reborrow(),
+                            msg,
+                            res.clone(),
+                            other_token_matches,
+                        );
+                    }
                 }
 
-                if msg.options.queryables() {
-                    let other_qabl_matches = hats
-                        .values()
-                        .filter(|hat| hat.region() != region)
-                        .flat_map(|hat| {
-                            hat.remote_queryables_matching(ctx.tables, res.as_deref())
-                                .into_iter()
-                        })
-                        .collect::<HashMap<_, _>>();
-                    hats[region].send_current_queryables(
-                        ctx.reborrow(),
-                        msg,
-                        res.clone(),
-                        other_qabl_matches,
-                    );
-                }
-
-                if msg.options.tokens() {
-                    let other_token_matches = hats
-                        .values()
-                        .filter(|hat| hat.region() != region)
-                        .flat_map(|hat| {
-                            hat.remote_tokens_matching(ctx.tables, res.as_deref())
-                                .into_iter()
-                        })
-                        .collect::<HashSet<_>>();
-                    hats[region].send_current_tokens(
-                        ctx.reborrow(),
-                        msg,
-                        res.clone(),
-                        other_token_matches,
-                    );
-                }
-            }
+                route_interest_res
+            };
 
             if msg.mode.is_future() {
                 hats[region].register_interest(ctx.reborrow(), msg, res);

@@ -586,12 +586,9 @@ fn hub_liveliness_tokens_survive_simultaneous_leaf_reconnect_storm() {
         for (i, (sub, al, sv)) in leaf_subs.iter_mut().enumerate() {
             let lname = &leaves[i].name;
             let sub_res = wait_for_tokens(sub, al, sv, &all_hosts, &all_hosts, TIMEOUT);
-            let alive_now = leaf_conns[i]
-                .alive_now(&subject_alive("*"), Duration::from_secs(3))
-                .unwrap_or_default();
-            let serves_now = leaf_conns[i]
-                .alive_now(&subject_serves("*", OP_STREAM), Duration::from_secs(3))
-                .unwrap_or_default();
+            let alive_now = leaf_conns[i].alive_now(&subject_alive("*"), Duration::from_secs(3));
+            let serves_now =
+                leaf_conns[i].alive_now(&subject_serves("*", OP_STREAM), Duration::from_secs(3));
             let ping_key = format!("rmux/hub/rpc/status/{lname}");
             let ping_res = leaf_conns[i]
                 .wait_queryable(&ping_key, Duration::from_secs(3))
@@ -601,6 +598,10 @@ fn hub_liveliness_tokens_survive_simultaneous_leaf_reconnect_storm() {
                 "round {round} {lname} failed to re-learn tokens after simultaneous reconnect:\n  sub_err={}\n  alive_now={alive_now:?}\n  serves_now={serves_now:?}\n  hub_ping_rpc={ping_res:?}",
                 sub_res.unwrap_err()
             );
+            let alive_now = alive_now
+                .unwrap_or_else(|e| panic!("round {round} {lname} fresh alive_now error: {e:#}"));
+            let serves_now = serves_now
+                .unwrap_or_else(|e| panic!("round {round} {lname} fresh serves_now error: {e:#}"));
             assert!(
                 alive_now.iter().any(|k| k == "rmux/hub/alive"),
                 "round {round} {lname} fresh alive_now missing rmux/hub/alive: {alive_now:?}"
@@ -793,12 +794,8 @@ fn hub_restart_new_zid_receives_leaf_tokens_and_queryables() {
         &["leaf-1"],
         TIMEOUT,
     );
-    let alive_now = hub3_conn
-        .alive_now(&subject_alive("*"), Duration::from_secs(3))
-        .unwrap_or_default();
-    let serves_now = hub3_conn
-        .alive_now(&subject_serves("*", OP_STREAM), Duration::from_secs(3))
-        .unwrap_or_default();
+    let alive_now = hub3_conn.alive_now(&subject_alive("*"), Duration::from_secs(3));
+    let serves_now = hub3_conn.alive_now(&subject_serves("*", OP_STREAM), Duration::from_secs(3));
     let rpc_res = hub3_conn
         .wait_queryable("rmux/leaf-1/rpc/status/hub", Duration::from_secs(3))
         .and_then(|()| {
@@ -810,6 +807,8 @@ fn hub_restart_new_zid_receives_leaf_tokens_and_queryables() {
         "new hub (new ZID) failed to receive leaf tokens after fast restart:\n  sub_err={}\n  alive_now={alive_now:?}\n  serves_now={serves_now:?}\n  hub_to_leaf_rpc={rpc_res:?}",
         sub_res.unwrap_err()
     );
+    let alive_now = alive_now.unwrap_or_else(|e| panic!("new hub fresh alive_now error: {e:#}"));
+    let serves_now = serves_now.unwrap_or_else(|e| panic!("new hub fresh serves_now error: {e:#}"));
     assert!(
         alive_now.iter().any(|k| k == "rmux/leaf-1/alive"),
         "new hub fresh alive_now missing rmux/leaf-1/alive: {alive_now:?}"

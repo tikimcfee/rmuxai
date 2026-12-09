@@ -38,7 +38,7 @@ use crate::net::routing::{
     gateway::SubscriberInfo,
     hat::{
         DispatcherContext, HatBaseTrait, HatInterestTrait, Remote, RouteCurrentDeclareResult,
-        RouteInterestResult,
+        RouteInterestResult, SendInterest,
     },
     RoutingContext,
 };
@@ -50,6 +50,8 @@ impl HatInterestTrait for Hat {
         _msg: &Interest,
         _res: Option<Arc<Resource>>,
         _remote: &Remote,
+        _sent_tokens: Option<Arc<HashSet<Arc<Resource>>>>,
+        _send_interest: &mut SendInterest,
     ) -> RouteInterestResult {
         unreachable!("north-bound broker hat")
     }
@@ -324,25 +326,21 @@ impl HatInterestTrait for Hat {
         msg: &Interest,
         res: Option<Arc<Resource>>,
         mut other_matches: HashSet<Arc<Resource>>,
-    ) {
+    ) -> HashSet<Arc<Resource>> {
         debug_assert!(self.owns(ctx.src_face));
         debug_assert!(ctx.src_face.region.bound().is_south());
         debug_assert!(!msg.options.aggregate());
 
-        let matches = {
-            // NOTE(regions): we don't exclude inbound tokens from the src face as the API includes
-            // session-local tokens in liveliness queries/subscribers.
-            other_matches.extend(
-                self.owned_faces(ctx.tables)
-                    .flat_map(|face| self.face_hat(face).remote_tokens.values())
-                    .filter(|token| res.as_ref().is_none_or(|res| res.matches(token)))
-                    .cloned(),
-            );
+        // NOTE(regions): we don't exclude inbound tokens from the src face as the API includes
+        // session-local tokens in liveliness queries/subscribers.
+        other_matches.extend(
+            self.owned_faces(ctx.tables)
+                .flat_map(|face| self.face_hat(face).remote_tokens.values())
+                .filter(|token| res.as_ref().is_none_or(|res| res.matches(token)))
+                .cloned(),
+        );
 
-            other_matches.into_iter()
-        };
-
-        for token in matches {
+        for token in &other_matches {
             let id = if msg.mode.is_future() {
                 let face_hat = self.face_hat_mut(ctx.src_face);
 
@@ -354,7 +352,7 @@ impl HatInterestTrait for Hat {
                 TokenId::default()
             };
 
-            let wire_expr = Resource::decl_key(&token, ctx.src_face);
+            let wire_expr = Resource::decl_key(token, ctx.src_face);
             tracing::debug!(dst = %ctx.src_face);
             (ctx.send_declare)(
                 &ctx.src_face.primitives,
@@ -370,6 +368,8 @@ impl HatInterestTrait for Hat {
                 ),
             );
         }
+
+        other_matches
     }
 
     #[tracing::instrument(level = "debug", skip(ctx), ret)]
@@ -385,7 +385,16 @@ impl HatInterestTrait for Hat {
 
         debug_assert!(dst.region.bound().is_south());
 
-        if self.face_hat(&dst).local_tokens.contains_key(&res) {
+        if interest.mode.is_future() {
+            if self.face_hat(&dst).local_tokens.contains_key(&res) {
+                tracing::debug!("Already propagated");
+                return;
+            }
+        } else if interest
+            .sent_tokens
+            .as_ref()
+            .is_some_and(|sent| sent.contains(&res))
+        {
             tracing::debug!("Already propagated");
             return;
         }

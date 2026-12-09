@@ -45,6 +45,8 @@ test:
 # Deterministic unit tests inside excluded vendored crates (own Cargo.lock and target dir).
 test-vendor:
 	CARGO_TARGET_DIR=$(VENDOR_TARGET_DIR) $(CARGO) test --manifest-path vendor/zenoh/Cargo.toml --locked --features test --lib network::tests
+	CARGO_TARGET_DIR=$(VENDOR_TARGET_DIR) $(CARGO) test --manifest-path vendor/zenoh/Cargo.toml --locked --features test --lib net::tests::regions::interest
+	CARGO_TARGET_DIR=$(VENDOR_TARGET_DIR) $(CARGO) test --manifest-path vendor/zenoh/Cargo.toml --locked --features test --lib api::session::tests
 
 # Formatting first: it takes a second and needs no build (make fmt fixes it).
 lint:

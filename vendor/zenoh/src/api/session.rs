@@ -3242,6 +3242,11 @@ impl Primitives for WeakSession {
 
                                 query.callback.call(reply);
                                 return;
+                            } else if m.id == TokenId::default() {
+                                // Stateless `InterestMode::Current` reply arriving after the
+                                // query was finalized, cancelled, or timed out: never fall
+                                // through and register it under token id 0.
+                                return;
                             }
                         }
                         if let Entry::Vacant(e) = state.remote_tokens.entry(m.id) {
@@ -3759,5 +3764,83 @@ impl Closeable for Session {
 
     fn get_closee(&self) -> Self::TClosee {
         self.downgrade()
+    }
+}
+
+#[cfg(all(test, feature = "test"))]
+mod tests {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    use zenoh_config::Config;
+    use zenoh_core::Wait;
+    use zenoh_protocol::network::{
+        declare::{self, Declare, DeclareBody, DeclareToken, TokenId},
+        ext::NodeIdType,
+    };
+
+    use crate::{api::session::open, net::primitives::Primitives};
+
+    #[test]
+    fn test_late_current_token_after_query_close_does_not_register_remote_token() {
+        let mut cfg = Config::default();
+        cfg.listen.endpoints.set(vec![]).unwrap();
+        cfg.connect.endpoints.set(vec![]).unwrap();
+        cfg.scouting.multicast.set_enabled(Some(false)).unwrap();
+        cfg.adminspace.set_enabled(false).unwrap();
+        cfg.plugins_loading.set_enabled(false).unwrap();
+        let session = open(crate::api::config::Config(cfg)).wait().unwrap();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = hits.clone();
+        let _sub = session
+            .liveliness()
+            .declare_subscriber("test/**")
+            .history(true)
+            .callback(move |_| {
+                hits_cb.fetch_add(1, Ordering::SeqCst);
+            })
+            .wait()
+            .unwrap();
+
+        let weak = session.downgrade();
+        // Stateless InterestMode::Current reply (id=0) arriving after liveliness_queries[99]
+        // was already removed must be ignored, not inserted into remote_tokens under id 0.
+        weak.send_declare(&mut Declare {
+            interest_id: Some(99),
+            ext_qos: declare::ext::QoSType::DECLARE,
+            ext_tstamp: None,
+            ext_nodeid: NodeIdType::DEFAULT,
+            body: DeclareBody::DeclareToken(DeclareToken {
+                id: TokenId::default(),
+                wire_expr: "test/stale".into(),
+            }),
+        });
+        assert!(
+            !zread!(session.0.state)
+                .remote_tokens
+                .contains_key(&TokenId::default()),
+            "late Current-only DeclareToken must not pollute remote_tokens[0]"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // A real CurrentFuture DeclareToken (id=1, non-zero) with an interest_id not in
+        // liveliness_queries must still register and invoke liveliness subscribers.
+        weak.send_declare(&mut Declare {
+            interest_id: Some(99),
+            ext_qos: declare::ext::QoSType::DECLARE,
+            ext_tstamp: None,
+            ext_nodeid: NodeIdType::DEFAULT,
+            body: DeclareBody::DeclareToken(DeclareToken {
+                id: 1,
+                wire_expr: "test/live".into(),
+            }),
+        });
+        assert!(zread!(session.0.state).remote_tokens.contains_key(&1));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        session.close().wait().unwrap();
     }
 }

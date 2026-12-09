@@ -37,7 +37,7 @@ use crate::net::routing::{
     gateway::SubscriberInfo,
     hat::{
         DispatcherContext, HatBaseTrait, HatInterestTrait, HatTrait, Remote,
-        RouteCurrentDeclareResult, RouteInterestResult,
+        RouteCurrentDeclareResult, RouteInterestResult, SendInterest,
     },
     RoutingContext,
 };
@@ -84,13 +84,15 @@ impl Hat {
 }
 
 impl HatInterestTrait for Hat {
-    #[tracing::instrument(level = "debug", skip(ctx, msg), fields(%src), ret)]
+    #[tracing::instrument(level = "debug", skip(ctx, msg, sent_tokens, send_interest), fields(%src), ret)]
     fn route_interest(
         &mut self,
         ctx: DispatcherContext,
         msg: &Interest,
         res: Option<Arc<Resource>>,
         src: &Remote,
+        sent_tokens: Option<Arc<HashSet<Arc<Resource>>>>,
+        send_interest: &mut SendInterest,
     ) -> RouteInterestResult {
         use RouteInterestResult::*;
 
@@ -102,6 +104,7 @@ impl HatInterestTrait for Hat {
             src_region: ctx.src_face.region,
             src_interest_id: msg.id,
             mode: msg.mode,
+            sent_tokens,
         });
 
         let interests_timeout = ctx.tables.interests_timeout;
@@ -144,8 +147,8 @@ impl HatInterestTrait for Hat {
             let wire_expr = res
                 .as_ref()
                 .map(|res| Resource::decl_key(res, &mut dst_face));
-            dst_face.primitives.send_interest(RoutingContext::with_expr(
-                &mut Interest {
+            let out_msg = RoutingContext::with_expr(
+                Interest {
                     id,
                     mode: msg.mode,
                     options: msg.options,
@@ -157,7 +160,15 @@ impl HatInterestTrait for Hat {
                 res.as_ref()
                     .map(|res| res.expr().to_string())
                     .unwrap_or_default(),
-            ));
+            );
+            if msg.mode == InterestMode::Current {
+                // Defer sending stateless Current interests upstream until local
+                // current-token declares have been delivered to the caller so a
+                // fast DeclareFinal cannot close the query first.
+                send_interest(&dst_face.primitives, out_msg);
+            } else {
+                out_msg.with_mut(|m| dst_face.primitives.send_interest(m));
+            }
         } else {
             tracing::debug!("Client region is empty");
         }
@@ -309,7 +320,7 @@ impl HatInterestTrait for Hat {
         _msg: &Interest,
         _res: Option<Arc<Resource>>,
         _other_matches: HashSet<Arc<Resource>>,
-    ) {
+    ) -> HashSet<Arc<Resource>> {
         unreachable!("south-bound client hat")
     }
 

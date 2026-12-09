@@ -1,0 +1,959 @@
+diff --git a/src/api/session.rs b/src/api/session.rs
+index ea93d5a..ac9b3c9 100644
+--- a/src/api/session.rs
++++ b/src/api/session.rs
+@@ -3242,6 +3242,11 @@ impl Primitives for WeakSession {
+ 
+                                 query.callback.call(reply);
+                                 return;
++                            } else if m.id == TokenId::default() {
++                                // Stateless `InterestMode::Current` reply arriving after the
++                                // query was finalized, cancelled, or timed out: never fall
++                                // through and register it under token id 0.
++                                return;
+                             }
+                         }
+                         if let Entry::Vacant(e) = state.remote_tokens.entry(m.id) {
+@@ -3761,3 +3766,81 @@ impl Closeable for Session {
+         self.downgrade()
+     }
+ }
++
++#[cfg(all(test, feature = "test"))]
++mod tests {
++    use std::sync::{
++        atomic::{AtomicUsize, Ordering},
++        Arc,
++    };
++
++    use zenoh_config::Config;
++    use zenoh_core::Wait;
++    use zenoh_protocol::network::{
++        declare::{self, Declare, DeclareBody, DeclareToken, TokenId},
++        ext::NodeIdType,
++    };
++
++    use crate::{api::session::open, net::primitives::Primitives};
++
++    #[test]
++    fn test_late_current_token_after_query_close_does_not_register_remote_token() {
++        let mut cfg = Config::default();
++        cfg.listen.endpoints.set(vec![]).unwrap();
++        cfg.connect.endpoints.set(vec![]).unwrap();
++        cfg.scouting.multicast.set_enabled(Some(false)).unwrap();
++        cfg.adminspace.set_enabled(false).unwrap();
++        cfg.plugins_loading.set_enabled(false).unwrap();
++        let session = open(crate::api::config::Config(cfg)).wait().unwrap();
++
++        let hits = Arc::new(AtomicUsize::new(0));
++        let hits_cb = hits.clone();
++        let _sub = session
++            .liveliness()
++            .declare_subscriber("test/**")
++            .history(true)
++            .callback(move |_| {
++                hits_cb.fetch_add(1, Ordering::SeqCst);
++            })
++            .wait()
++            .unwrap();
++
++        let weak = session.downgrade();
++        // Stateless InterestMode::Current reply (id=0) arriving after liveliness_queries[99]
++        // was already removed must be ignored, not inserted into remote_tokens under id 0.
++        weak.send_declare(&mut Declare {
++            interest_id: Some(99),
++            ext_qos: declare::ext::QoSType::DECLARE,
++            ext_tstamp: None,
++            ext_nodeid: NodeIdType::DEFAULT,
++            body: DeclareBody::DeclareToken(DeclareToken {
++                id: TokenId::default(),
++                wire_expr: "test/stale".into(),
++            }),
++        });
++        assert!(
++            !zread!(session.0.state)
++                .remote_tokens
++                .contains_key(&TokenId::default()),
++            "late Current-only DeclareToken must not pollute remote_tokens[0]"
++        );
++        assert_eq!(hits.load(Ordering::SeqCst), 0);
++
++        // A real CurrentFuture DeclareToken (id=1, non-zero) with an interest_id not in
++        // liveliness_queries must still register and invoke liveliness subscribers.
++        weak.send_declare(&mut Declare {
++            interest_id: Some(99),
++            ext_qos: declare::ext::QoSType::DECLARE,
++            ext_tstamp: None,
++            ext_nodeid: NodeIdType::DEFAULT,
++            body: DeclareBody::DeclareToken(DeclareToken {
++                id: 1,
++                wire_expr: "test/live".into(),
++            }),
++        });
++        assert!(zread!(session.0.state).remote_tokens.contains_key(&1));
++        assert_eq!(hits.load(Ordering::SeqCst), 1);
++
++        session.close().wait().unwrap();
++    }
++}
+diff --git a/src/net/routing/dispatcher/face.rs b/src/net/routing/dispatcher/face.rs
+index 0234be6..a6d91f0 100644
+--- a/src/net/routing/dispatcher/face.rs
++++ b/src/net/routing/dispatcher/face.rs
+@@ -567,11 +567,19 @@ impl Primitives for Face {
+         let ctrl_lock = zlock!(self.tables.ctrl_lock);
+         if msg.mode != InterestMode::Final {
+             let mut declares = vec![];
+-            self.interest(msg, &mut |p, m| declares.push((p.clone(), m)));
++            let mut interests = vec![];
++            self.interest(
++                msg,
++                &mut |p, m| declares.push((p.clone(), m)),
++                &mut |p, m| interests.push((p.clone(), m)),
++            );
+             drop(ctrl_lock);
+             for (p, m) in declares {
+                 m.with_mut(|m| p.send_declare(m));
+             }
++            for (p, m) in interests {
++                m.with_mut(|m| p.send_interest(m));
++            }
+         } else {
+             self.interest_final(msg);
+         }
+diff --git a/src/net/routing/dispatcher/interests.rs b/src/net/routing/dispatcher/interests.rs
+index 94c19c0..113a04f 100644
+--- a/src/net/routing/dispatcher/interests.rs
++++ b/src/net/routing/dispatcher/interests.rs
+@@ -36,7 +36,10 @@ use super::{face::FaceState, tables::TablesLock};
+ use crate::net::routing::{
+     dispatcher::{face::Face, tables::Tables},
+     gateway::{register_expr_interest, NodeId, Resource},
+-    hat::{DispatcherContext, Remote, RouteCurrentDeclareResult, RouteInterestResult, SendDeclare},
++    hat::{
++        DispatcherContext, Remote, RouteCurrentDeclareResult, RouteInterestResult, SendDeclare,
++        SendInterest,
++    },
+     RoutingContext,
+ };
+ 
+@@ -46,6 +49,11 @@ pub(crate) struct CurrentInterest {
+     pub(crate) src_region: Region,
+     pub(crate) src_interest_id: InterestId,
+     pub(crate) mode: InterestMode,
++    /// For stateless `InterestMode::Current` token queries, the exact set of
++    /// resources already emitted locally by `send_current_tokens` so
++    /// `propagate_current_token` deduplicates only those (and never drops a
++    /// token that arrived concurrently via a `Future` subscription).
++    pub(crate) sent_tokens: Option<Arc<HashSet<Arc<Resource>>>>,
+ }
+ 
+ pub(crate) struct PendingCurrentInterest {
+@@ -192,7 +200,7 @@ impl Timed for CurrentInterestCleanup {
+ impl Face {
+     #[tracing::instrument(
+         level = "debug", 
+-        skip(self, msg, send_declare),
++        skip(self, msg, send_declare, send_interest),
+         fields(
+             id = msg.id,
+             mode = ?msg.mode,
+@@ -201,7 +209,12 @@ impl Face {
+         ),
+         ret
+     )]
+-    pub(crate) fn interest(&self, msg: &mut Interest, send_declare: &mut SendDeclare) {
++    pub(crate) fn interest(
++        &self,
++        msg: &mut Interest,
++        send_declare: &mut SendDeclare,
++        send_interest: &mut SendInterest,
++    ) {
+         let region = self.state.region;
+ 
+         if region.bound().is_north() && !self.state.whatami.is_peer() {
+@@ -267,62 +280,101 @@ impl Face {
+                 return;
+             };
+ 
+-            let route_interest_res =
+-                hats[Region::North].route_interest(ctx.reborrow(), msg, res.clone(), &src);
+-
+-            if msg.mode.is_current() {
+-                if msg.options.subscribers() {
+-                    let other_sub_matches = hats
+-                        .values()
+-                        .filter(|hat| hat.region() != region)
+-                        .flat_map(|hat| {
+-                            hat.remote_subscribers_matching(ctx.tables, res.as_deref())
+-                                .into_iter()
+-                        })
+-                        .collect::<HashMap<_, _>>();
+-
+-                    hats[region].send_current_subscribers(
+-                        ctx.reborrow(),
+-                        msg,
+-                        res.clone(),
+-                        other_sub_matches,
+-                    );
+-                }
++            let route_interest_res = if msg.mode == InterestMode::Current {
++                // `InterestMode::Current` only queries tokens (validated above).
++                // Emit locally known tokens first and record the exact set on
++                // `CurrentInterest` so upstream replies deduplicate against it
++                // rather than `local_tokens`, and defer the upstream wire
++                // `Interest` until after those local declares are delivered.
++                let other_token_matches = hats
++                    .values()
++                    .filter(|hat| hat.region() != region)
++                    .flat_map(|hat| {
++                        hat.remote_tokens_matching(ctx.tables, res.as_deref())
++                            .into_iter()
++                    })
++                    .collect::<HashSet<_>>();
++                let sent = hats[region].send_current_tokens(
++                    ctx.reborrow(),
++                    msg,
++                    res.clone(),
++                    other_token_matches,
++                );
++                let sent_tokens = (!sent.is_empty()).then(|| Arc::new(sent));
++                hats[Region::North].route_interest(
++                    ctx.reborrow(),
++                    msg,
++                    res.clone(),
++                    &src,
++                    sent_tokens,
++                    send_interest,
++                )
++            } else {
++                let route_interest_res = hats[Region::North].route_interest(
++                    ctx.reborrow(),
++                    msg,
++                    res.clone(),
++                    &src,
++                    None,
++                    send_interest,
++                );
+ 
+-                if msg.options.queryables() {
+-                    let other_qabl_matches = hats
+-                        .values()
+-                        .filter(|hat| hat.region() != region)
+-                        .flat_map(|hat| {
+-                            hat.remote_queryables_matching(ctx.tables, res.as_deref())
+-                                .into_iter()
+-                        })
+-                        .collect::<HashMap<_, _>>();
+-                    hats[region].send_current_queryables(
+-                        ctx.reborrow(),
+-                        msg,
+-                        res.clone(),
+-                        other_qabl_matches,
+-                    );
+-                }
++                if msg.mode.is_current() {
++                    if msg.options.subscribers() {
++                        let other_sub_matches = hats
++                            .values()
++                            .filter(|hat| hat.region() != region)
++                            .flat_map(|hat| {
++                                hat.remote_subscribers_matching(ctx.tables, res.as_deref())
++                                    .into_iter()
++                            })
++                            .collect::<HashMap<_, _>>();
++
++                        hats[region].send_current_subscribers(
++                            ctx.reborrow(),
++                            msg,
++                            res.clone(),
++                            other_sub_matches,
++                        );
++                    }
+ 
+-                if msg.options.tokens() {
+-                    let other_token_matches = hats
+-                        .values()
+-                        .filter(|hat| hat.region() != region)
+-                        .flat_map(|hat| {
+-                            hat.remote_tokens_matching(ctx.tables, res.as_deref())
+-                                .into_iter()
+-                        })
+-                        .collect::<HashSet<_>>();
+-                    hats[region].send_current_tokens(
+-                        ctx.reborrow(),
+-                        msg,
+-                        res.clone(),
+-                        other_token_matches,
+-                    );
++                    if msg.options.queryables() {
++                        let other_qabl_matches = hats
++                            .values()
++                            .filter(|hat| hat.region() != region)
++                            .flat_map(|hat| {
++                                hat.remote_queryables_matching(ctx.tables, res.as_deref())
++                                    .into_iter()
++                            })
++                            .collect::<HashMap<_, _>>();
++                        hats[region].send_current_queryables(
++                            ctx.reborrow(),
++                            msg,
++                            res.clone(),
++                            other_qabl_matches,
++                        );
++                    }
++
++                    if msg.options.tokens() {
++                        let other_token_matches = hats
++                            .values()
++                            .filter(|hat| hat.region() != region)
++                            .flat_map(|hat| {
++                                hat.remote_tokens_matching(ctx.tables, res.as_deref())
++                                    .into_iter()
++                            })
++                            .collect::<HashSet<_>>();
++                        let _ = hats[region].send_current_tokens(
++                            ctx.reborrow(),
++                            msg,
++                            res.clone(),
++                            other_token_matches,
++                        );
++                    }
+                 }
+-            }
++
++                route_interest_res
++            };
+ 
+             if msg.mode.is_future() {
+                 hats[region].register_interest(ctx.reborrow(), msg, res);
+diff --git a/src/net/routing/hat/broker/interests.rs b/src/net/routing/hat/broker/interests.rs
+index c7b48fb..257ca1e 100644
+--- a/src/net/routing/hat/broker/interests.rs
++++ b/src/net/routing/hat/broker/interests.rs
+@@ -38,7 +38,7 @@ use crate::net::routing::{
+     gateway::SubscriberInfo,
+     hat::{
+         DispatcherContext, HatBaseTrait, HatInterestTrait, Remote, RouteCurrentDeclareResult,
+-        RouteInterestResult,
++        RouteInterestResult, SendInterest,
+     },
+     RoutingContext,
+ };
+@@ -50,6 +50,8 @@ impl HatInterestTrait for Hat {
+         _msg: &Interest,
+         _res: Option<Arc<Resource>>,
+         _remote: &Remote,
++        _sent_tokens: Option<Arc<HashSet<Arc<Resource>>>>,
++        _send_interest: &mut SendInterest,
+     ) -> RouteInterestResult {
+         unreachable!("north-bound broker hat")
+     }
+@@ -324,25 +326,21 @@ impl HatInterestTrait for Hat {
+         msg: &Interest,
+         res: Option<Arc<Resource>>,
+         mut other_matches: HashSet<Arc<Resource>>,
+-    ) {
++    ) -> HashSet<Arc<Resource>> {
+         debug_assert!(self.owns(ctx.src_face));
+         debug_assert!(ctx.src_face.region.bound().is_south());
+         debug_assert!(!msg.options.aggregate());
+ 
+-        let matches = {
+-            // NOTE(regions): we don't exclude inbound tokens from the src face as the API includes
+-            // session-local tokens in liveliness queries/subscribers.
+-            other_matches.extend(
+-                self.owned_faces(ctx.tables)
+-                    .flat_map(|face| self.face_hat(face).remote_tokens.values())
+-                    .filter(|token| res.as_ref().is_none_or(|res| res.matches(token)))
+-                    .cloned(),
+-            );
+-
+-            other_matches.into_iter()
+-        };
++        // NOTE(regions): we don't exclude inbound tokens from the src face as the API includes
++        // session-local tokens in liveliness queries/subscribers.
++        other_matches.extend(
++            self.owned_faces(ctx.tables)
++                .flat_map(|face| self.face_hat(face).remote_tokens.values())
++                .filter(|token| res.as_ref().is_none_or(|res| res.matches(token)))
++                .cloned(),
++        );
+ 
+-        for token in matches {
++        for token in &other_matches {
+             let id = if msg.mode.is_future() {
+                 let face_hat = self.face_hat_mut(ctx.src_face);
+ 
+@@ -354,7 +352,7 @@ impl HatInterestTrait for Hat {
+                 TokenId::default()
+             };
+ 
+-            let wire_expr = Resource::decl_key(&token, ctx.src_face);
++            let wire_expr = Resource::decl_key(token, ctx.src_face);
+             tracing::debug!(dst = %ctx.src_face);
+             (ctx.send_declare)(
+                 &ctx.src_face.primitives,
+@@ -370,6 +368,8 @@ impl HatInterestTrait for Hat {
+                 ),
+             );
+         }
++
++        other_matches
+     }
+ 
+     #[tracing::instrument(level = "debug", skip(ctx), ret)]
+@@ -385,7 +385,16 @@ impl HatInterestTrait for Hat {
+ 
+         debug_assert!(dst.region.bound().is_south());
+ 
+-        if self.face_hat(&dst).local_tokens.contains_key(&res) {
++        if interest.mode.is_future() {
++            if self.face_hat(&dst).local_tokens.contains_key(&res) {
++                tracing::debug!("Already propagated");
++                return;
++            }
++        } else if interest
++            .sent_tokens
++            .as_ref()
++            .is_some_and(|sent| sent.contains(&res))
++        {
+             tracing::debug!("Already propagated");
+             return;
+         }
+diff --git a/src/net/routing/hat/client/interests.rs b/src/net/routing/hat/client/interests.rs
+index 293caa3..b587967 100644
+--- a/src/net/routing/hat/client/interests.rs
++++ b/src/net/routing/hat/client/interests.rs
+@@ -37,7 +37,7 @@ use crate::net::routing::{
+     gateway::SubscriberInfo,
+     hat::{
+         DispatcherContext, HatBaseTrait, HatInterestTrait, HatTrait, Remote,
+-        RouteCurrentDeclareResult, RouteInterestResult,
++        RouteCurrentDeclareResult, RouteInterestResult, SendInterest,
+     },
+     RoutingContext,
+ };
+@@ -84,13 +84,15 @@ impl Hat {
+ }
+ 
+ impl HatInterestTrait for Hat {
+-    #[tracing::instrument(level = "debug", skip(ctx, msg), fields(%src), ret)]
++    #[tracing::instrument(level = "debug", skip(ctx, msg, sent_tokens, send_interest), fields(%src), ret)]
+     fn route_interest(
+         &mut self,
+         ctx: DispatcherContext,
+         msg: &Interest,
+         res: Option<Arc<Resource>>,
+         src: &Remote,
++        sent_tokens: Option<Arc<HashSet<Arc<Resource>>>>,
++        send_interest: &mut SendInterest,
+     ) -> RouteInterestResult {
+         use RouteInterestResult::*;
+ 
+@@ -102,6 +104,7 @@ impl HatInterestTrait for Hat {
+             src_region: ctx.src_face.region,
+             src_interest_id: msg.id,
+             mode: msg.mode,
++            sent_tokens,
+         });
+ 
+         let interests_timeout = ctx.tables.interests_timeout;
+@@ -144,8 +147,8 @@ impl HatInterestTrait for Hat {
+             let wire_expr = res
+                 .as_ref()
+                 .map(|res| Resource::decl_key(res, &mut dst_face));
+-            dst_face.primitives.send_interest(RoutingContext::with_expr(
+-                &mut Interest {
++            let out_msg = RoutingContext::with_expr(
++                Interest {
+                     id,
+                     mode: msg.mode,
+                     options: msg.options,
+@@ -157,7 +160,15 @@ impl HatInterestTrait for Hat {
+                 res.as_ref()
+                     .map(|res| res.expr().to_string())
+                     .unwrap_or_default(),
+-            ));
++            );
++            if msg.mode == InterestMode::Current {
++                // Defer sending stateless Current interests upstream until local
++                // current-token declares have been delivered to the caller so a
++                // fast DeclareFinal cannot close the query first.
++                send_interest(&dst_face.primitives, out_msg);
++            } else {
++                out_msg.with_mut(|m| dst_face.primitives.send_interest(m));
++            }
+         } else {
+             tracing::debug!("Client region is empty");
+         }
+@@ -309,7 +320,7 @@ impl HatInterestTrait for Hat {
+         _msg: &Interest,
+         _res: Option<Arc<Resource>>,
+         _other_matches: HashSet<Arc<Resource>>,
+-    ) {
++    ) -> HashSet<Arc<Resource>> {
+         unreachable!("south-bound client hat")
+     }
+ 
+diff --git a/src/net/routing/hat/mod.rs b/src/net/routing/hat/mod.rs
+index 80f7ea6..734d80b 100644
+--- a/src/net/routing/hat/mod.rs
++++ b/src/net/routing/hat/mod.rs
+@@ -107,6 +107,8 @@ impl Sources {
+ 
+ pub(crate) type SendDeclare<'a> = dyn FnMut(&Arc<dyn crate::net::primitives::EPrimitives + Send + Sync>, RoutingContext<Declare>)
+     + 'a;
++pub(crate) type SendInterest<'a> = dyn FnMut(&Arc<dyn crate::net::primitives::EPrimitives + Send + Sync>, RoutingContext<Interest>)
++    + 'a;
+ pub(crate) trait HatTrait:
+     HatBaseTrait + HatInterestTrait + HatPubSubTrait + HatQueriesTrait + HatTokenTrait
+ {
+@@ -366,6 +368,8 @@ pub(crate) trait HatInterestTrait {
+         msg: &Interest,
+         res: Option<Arc<Resource>>,
+         src: &Remote,
++        sent_tokens: Option<Arc<HashSet<Arc<Resource>>>>,
++        send_interest: &mut SendInterest,
+     ) -> RouteInterestResult;
+ 
+     fn route_interest_final(
+@@ -410,7 +414,7 @@ pub(crate) trait HatInterestTrait {
+         msg: &Interest,
+         res: Option<Arc<Resource>>,
+         other_matches: HashSet<Arc<Resource>>,
+-    );
++    ) -> HashSet<Arc<Resource>>;
+ 
+     fn propagate_current_token(
+         &self,
+diff --git a/src/net/routing/hat/peer/interests.rs b/src/net/routing/hat/peer/interests.rs
+index 4e6f4fe..ef6468d 100644
+--- a/src/net/routing/hat/peer/interests.rs
++++ b/src/net/routing/hat/peer/interests.rs
+@@ -42,7 +42,7 @@ use crate::net::routing::{
+     gateway::SubscriberInfo,
+     hat::{
+         DispatcherContext, HatBaseTrait, HatInterestTrait, HatTrait, Remote,
+-        RouteCurrentDeclareResult, RouteInterestResult,
++        RouteCurrentDeclareResult, RouteInterestResult, SendInterest,
+     },
+     RoutingContext,
+ };
+@@ -96,13 +96,15 @@ impl Hat {
+ 
+ impl HatInterestTrait for Hat {
+     #[allow(clippy::incompatible_msrv)]
+-    #[tracing::instrument(level = "debug", skip(ctx, msg), fields(%src), ret)]
++    #[tracing::instrument(level = "debug", skip(ctx, msg, sent_tokens, send_interest), fields(%src), ret)]
+     fn route_interest(
+         &mut self,
+         ctx: DispatcherContext,
+         msg: &Interest,
+         res: Option<Arc<Resource>>,
+         src: &Remote,
++        sent_tokens: Option<Arc<HashSet<Arc<Resource>>>>,
++        send_interest: &mut SendInterest,
+     ) -> RouteInterestResult {
+         use RouteInterestResult::*;
+ 
+@@ -151,6 +153,7 @@ impl HatInterestTrait for Hat {
+             src_region: ctx.src_face.region,
+             src_interest_id: msg.id,
+             mode: msg.mode,
++            sent_tokens,
+         });
+ 
+         for mut dst in dsts {
+@@ -185,8 +188,8 @@ impl HatInterestTrait for Hat {
+                 );
+             }
+             let wire_expr = res.as_ref().map(|res| Resource::decl_key(res, &mut dst));
+-            dst.primitives.send_interest(RoutingContext::with_expr(
+-                &mut Interest {
++            let out_msg = RoutingContext::with_expr(
++                Interest {
+                     id,
+                     mode: msg.mode,
+                     options: msg.options,
+@@ -198,7 +201,15 @@ impl HatInterestTrait for Hat {
+                 res.as_ref()
+                     .map(|res| res.expr().to_string())
+                     .unwrap_or_default(),
+-            ));
++            );
++            if msg.mode == InterestMode::Current {
++                // Defer sending stateless Current interests upstream until local
++                // current-token declares have been delivered to the caller so a
++                // fast DeclareFinal cannot close the query first.
++                send_interest(&dst.primitives, out_msg);
++            } else {
++                out_msg.with_mut(|m| dst.primitives.send_interest(m));
++            }
+         }
+ 
+         if msg.mode.is_current() && Arc::into_inner(interest).is_some() {
+@@ -559,16 +570,14 @@ impl HatInterestTrait for Hat {
+         msg: &Interest,
+         res: Option<Arc<Resource>>,
+         other_matches: HashSet<Arc<Resource>>,
+-    ) {
++    ) -> HashSet<Arc<Resource>> {
+         debug_assert!(self.owns(ctx.src_face));
+         debug_assert_implies!(
+             ctx.src_face.region.bound().is_north(),
+             ctx.src_face.whatami.is_peer()
+         );
+ 
+-        let matches = other_matches.into_iter();
+-
+-        for token in matches {
++        for token in &other_matches {
+             let id = if msg.mode.is_future() {
+                 let face_hat = self.face_hat_mut(ctx.src_face);
+ 
+@@ -580,7 +589,7 @@ impl HatInterestTrait for Hat {
+                 TokenId::default()
+             };
+ 
+-            let wire_expr = Resource::decl_key(&token, ctx.src_face);
++            let wire_expr = Resource::decl_key(token, ctx.src_face);
+             tracing::debug!(dst = %ctx.src_face);
+             (ctx.send_declare)(
+                 &ctx.src_face.primitives,
+@@ -596,6 +605,8 @@ impl HatInterestTrait for Hat {
+                 ),
+             );
+         }
++
++        other_matches
+     }
+ 
+     #[tracing::instrument(level = "debug", skip(ctx), ret)]
+@@ -611,7 +622,16 @@ impl HatInterestTrait for Hat {
+ 
+         debug_assert!(dst.region.bound().is_south());
+ 
+-        if self.face_hat(&dst).local_tokens.contains_key(&res) {
++        if interest.mode.is_future() {
++            if self.face_hat(&dst).local_tokens.contains_key(&res) {
++                tracing::debug!("Already propagated");
++                return;
++            }
++        } else if interest
++            .sent_tokens
++            .as_ref()
++            .is_some_and(|sent| sent.contains(&res))
++        {
+             tracing::debug!("Already propagated");
+             return;
+         }
+diff --git a/src/net/routing/hat/router/interests.rs b/src/net/routing/hat/router/interests.rs
+index 573fce5..0a591b5 100644
+--- a/src/net/routing/hat/router/interests.rs
++++ b/src/net/routing/hat/router/interests.rs
+@@ -30,18 +30,20 @@ use crate::net::routing::{
+     gateway::SubscriberInfo,
+     hat::{
+         DispatcherContext, HatBaseTrait, HatInterestTrait, Remote, RouteCurrentDeclareResult,
+-        RouteInterestResult,
++        RouteInterestResult, SendInterest,
+     },
+ };
+ 
+ impl HatInterestTrait for Hat {
+-    #[tracing::instrument(level = "debug", skip(ctx, _msg), fields(%src), ret)]
++    #[tracing::instrument(level = "debug", skip(ctx, _msg, _sent_tokens, _send_interest), fields(%src), ret)]
+     fn route_interest(
+         &mut self,
+         ctx: DispatcherContext,
+         _msg: &Interest,
+         _res: Option<Arc<Resource>>,
+         src: &Remote,
++        _sent_tokens: Option<Arc<HashSet<Arc<Resource>>>>,
++        _send_interest: &mut SendInterest,
+     ) -> RouteInterestResult {
+         debug_assert!(self.region().bound().is_north());
+         debug_assert!(ctx.src_face.region.bound().is_south());
+@@ -116,9 +118,10 @@ impl HatInterestTrait for Hat {
+         _msg: &Interest,
+         res: Option<Arc<Resource>>,
+         other_matches: HashSet<Arc<Resource>>,
+-    ) {
++    ) -> HashSet<Arc<Resource>> {
+         debug_assert!(self.owns(ctx.src_face));
+         debug_assert!(ctx.src_face.region.bound().is_south());
++        HashSet::new()
+     }
+ 
+     #[tracing::instrument(level = "debug", skip(ctx), ret)]
+diff --git a/src/net/tests/regions/interest.rs b/src/net/tests/regions/interest.rs
+index d0ea312..717e794 100644
+--- a/src/net/tests/regions/interest.rs
++++ b/src/net/tests/regions/interest.rs
+@@ -252,3 +252,250 @@ fn test_current_interest_finalization(mode: WhatAmI) {
+ 
+     assert_eq!(s.recorder().declare_finals().len(), 1)
+ }
++
++/// Test that for `InterestMode::Current` token queries, local current-token declares are
++/// delivered to the requesting session BEFORE the upstream `Interest` is sent on the north-bound
++/// transport — so an immediate upstream `DeclareToken` + `DeclareFinal` cannot close the query
++/// before local declares arrive (nor deadlock on `ctrl_lock`).
++#[test_case::test_matrix([WhatAmI::Client, WhatAmI::Peer])]
++fn test_current_token_declares_precede_upstream_interest(mode: WhatAmI) {
++    use std::sync::{
++        atomic::{AtomicBool, Ordering},
++        Arc, OnceLock,
++    };
++
++    use zenoh_protocol::network::{
++        declare::{Declare, DeclareBody, DeclareFinal},
++        ext::{self, NodeIdType},
++        NetworkBody,
++    };
++    use zenoh_transport::unicast::test_helpers::mock_transport_unicast;
++
++    use crate::net::{primitives::Primitives, routing::dispatcher::face::Face};
++
++    try_init_tracing_subscriber();
++
++    let g = HarnessBuilder::new()
++        .mode(mode)
++        .subregions([Region::Local])
++        .build();
++    let s1 = g.new_session();
++
++    let north_face_cell: Arc<OnceLock<Arc<Face>>> = Arc::new(OnceLock::new());
++    let north_face_cb = north_face_cell.clone();
++    let s1_recorder = s1.recorder_arc();
++    let saw_current_interest = Arc::new(AtomicBool::new(false));
++    let saw_current_interest_cb = saw_current_interest.clone();
++
++    let (mock_transport, _mock_inner) = mock_transport_unicast(
++        zenoh_protocol::core::ZenohIdProto::default(),
++        WhatAmI::Router,
++        Arc::new(move |msg| {
++            if let NetworkBody::Interest(i) = msg.body {
++                if i.mode == InterestMode::Current {
++                    saw_current_interest_cb.store(true, Ordering::SeqCst);
++                    // Local current-token declare (id=0, interest_id=Some(2)) must ALREADY have
++                    // been delivered to s1 before this upstream Interest was sent.
++                    let cur_tokens = s1_recorder.with_messages(|msgs| {
++                        msgs.iter()
++                            .filter(|m| {
++                                matches!(
++                                    m,
++                                    super::Message::Declare(Declare {
++                                        interest_id: Some(2),
++                                        body: DeclareBody::DeclareToken(d),
++                                        ..
++                                    }) if d.id == TokenId::default()
++                                )
++                            })
++                            .count()
++                    });
++                    assert_eq!(
++                        cur_tokens, 1,
++                        "local Current DeclareToken must be delivered before upstream Interest is sent"
++                    );
++
++                    // Synchronously reply with DeclareToken + DeclareFinal on the north face:
++                    // proves ctrl_lock is not held and verifies dedup + ordering.
++                    let north = north_face_cb.get().expect("north face initialized");
++                    north.send_declare(&mut Declare {
++                        interest_id: Some(i.id),
++                        ext_qos: ext::QoSType::DECLARE,
++                        ext_tstamp: None,
++                        ext_nodeid: NodeIdType::DEFAULT,
++                        body: DeclareBody::DeclareToken(DeclareToken {
++                            id: TokenId::default(),
++                            wire_expr: "test/a".into(),
++                        }),
++                    });
++                    north.send_declare(&mut Declare {
++                        interest_id: Some(i.id),
++                        ext_qos: ext::QoSType::DECLARE,
++                        ext_tstamp: None,
++                        ext_nodeid: NodeIdType::DEFAULT,
++                        body: DeclareBody::DeclareFinal(DeclareFinal),
++                    });
++                }
++            }
++        }),
++    );
++
++    let demux = g
++        .gateway
++        .new_transport_unicast(mock_transport, Region::North, Bound::South)
++        .unwrap();
++    let north_face = Arc::new(demux.face.clone());
++    north_face_cell.set(north_face.clone()).unwrap();
++
++    // Register a Future liveliness subscriber and populate a cached north-bound token so it lives
++    // in both `north.remote_tokens` and `s1`'s `local_tokens`.
++    s1.interest(1, InterestMode::Future, InterestOptions::TOKENS, "test/*");
++    north_face.send_declare(&mut Declare {
++        interest_id: None,
++        ext_qos: ext::QoSType::DECLARE,
++        ext_tstamp: None,
++        ext_nodeid: NodeIdType::DEFAULT,
++        body: DeclareBody::DeclareToken(DeclareToken {
++            id: 10,
++            wire_expr: "test/a".into(),
++        }),
++    });
++    assert_eq!(s1.recorder().tokens().len(), 1);
++
++    // Issue Current token query (id=2).
++    s1.interest(2, InterestMode::Current, InterestOptions::TOKENS, "test/*");
++
++    assert!(
++        saw_current_interest.load(Ordering::SeqCst),
++        "upstream Current interest must be dispatched"
++    );
++
++    // Verify exact message order delivered to s1 for interest_id=2:
++    // exactly one DeclareToken(id=0, "test/a") followed by DeclareFinal (no duplicate, no inversion).
++    let query_events: Vec<&'static str> = s1.recorder().with_messages(|msgs| {
++        msgs.iter()
++            .filter_map(|m| match m {
++                super::Message::Declare(Declare {
++                    interest_id: Some(2),
++                    body: DeclareBody::DeclareToken(d),
++                    ..
++                }) => {
++                    assert_eq!(d.id, TokenId::default());
++                    assert_eq!(d.wire_expr.as_str(), "test/a");
++                    Some("token")
++                }
++                super::Message::Declare(Declare {
++                    interest_id: Some(2),
++                    body: DeclareBody::DeclareFinal(_),
++                    ..
++                }) => Some("final"),
++                _ => None,
++            })
++            .collect()
++    });
++    assert_eq!(query_events, vec!["token", "final"]);
++}
++
++/// Test that a token arriving concurrently via a `Future` subscription while a `Current` token
++/// query is in flight is NOT dropped by `propagate_current_token` (even though it is now in
++/// `local_tokens`), while a token that was already emitted by `send_current_tokens` IS
++/// deduplicated.
++#[test]
++fn test_current_token_not_dropped_when_future_token_arrives_inflight() {
++    use zenoh_protocol::network::declare::{Declare, DeclareBody};
++
++    try_init_tracing_subscriber();
++
++    let r = Harness::new_router();
++    let c1 = Harness::new_client();
++    let c2 = Harness::new_client();
++
++    let s1 = c1.new_session();
++    let s2 = c2.new_session();
++
++    let r_face = FaceDef::default()
++        .region(Region::North)
++        .remote_bound(Bound::South)
++        .mode(WhatAmI::Router);
++    let c_face = FaceDef::default()
++        .mode(WhatAmI::Client)
++        .region(Region::default_south(WhatAmI::Client));
++
++    let mut c1_r = Connection {
++        a: &c1,
++        a2b: r_face,
++        b: &r,
++        b2a: c_face,
++    }
++    .establish();
++    c1_r.bi_fwd();
++
++    let mut c2_r = Connection {
++        a: &c2,
++        a2b: r_face,
++        b: &r,
++        b2a: c_face,
++    }
++    .establish();
++    c2_r.bi_fwd();
++
++    // s1 subscribes to Future tokens on "test/*"; s2 declares "test/a" beforehand.
++    s1.interest(1, InterestMode::Future, InterestOptions::TOKENS, "test/*");
++    c1_r.bi_fwd();
++
++    s2.declare_token(None, 1, "test/a");
++    c2_r.bi_fwd();
++    c1_r.bi_fwd();
++    assert_eq!(s1.recorder().tokens().len(), 1);
++
++    // s1 sends Current query (id=2). Do NOT forward c1 -> r yet!
++    s1.interest(2, InterestMode::Current, InterestOptions::TOKENS, "test/*");
++
++    // While query 2 is still in flight on c1 -> r, s2 declares "test/b", and r pushes it
++    // downstream to c1 via the Future subscription (inserting "test/b" into s1's local_tokens).
++    s2.declare_token(None, 2, "test/b");
++    c2_r.bi_fwd();
++    // Forward ONLY r -> c1 so c1 learns "test/b" before r processes query 2.
++    while c1_r.rev_fwd1().is_some() {}
++
++    // Now forward c1 -> r (query 2) and r -> c1 (replies + DeclareFinal).
++    c1_r.bi_fwd();
++
++    let mut query2_tokens: Vec<String> = s1.recorder().with_messages(|msgs| {
++        msgs.iter()
++            .filter_map(|m| match m {
++                super::Message::Declare(Declare {
++                    interest_id: Some(2),
++                    body: DeclareBody::DeclareToken(d),
++                    ..
++                }) => {
++                    assert_eq!(d.id, TokenId::default());
++                    Some(d.wire_expr.as_str().to_string())
++                }
++                _ => None,
++            })
++            .collect()
++    });
++    query2_tokens.sort();
++    assert_eq!(
++        query2_tokens,
++        vec!["test/a".to_string(), "test/b".to_string()],
++        "query 2 must receive test/a once (deduped) and test/b once (not dropped by local_tokens)"
++    );
++
++    let query2_finals = s1.recorder().with_messages(|msgs| {
++        msgs.iter()
++            .filter(|m| {
++                matches!(
++                    m,
++                    super::Message::Declare(Declare {
++                        interest_id: Some(2),
++                        body: DeclareBody::DeclareFinal(_),
++                        ..
++                    })
++                )
++            })
++            .count()
++    });
++    assert_eq!(query2_finals, 1);
++}
+diff --git a/src/net/tests/regions/mod.rs b/src/net/tests/regions/mod.rs
+index 3183efa..2605b44 100644
+--- a/src/net/tests/regions/mod.rs
++++ b/src/net/tests/regions/mod.rs
+@@ -718,6 +718,10 @@ impl MockFace {
+     pub(crate) fn recorder(&self) -> &RecordingPrimitives {
+         &self.recorder
+     }
++
++    pub(crate) fn recorder_arc(&self) -> Arc<RecordingPrimitives> {
++        self.recorder.clone()
++    }
+ }
+ 
+ /// Builder for [`Harness`].

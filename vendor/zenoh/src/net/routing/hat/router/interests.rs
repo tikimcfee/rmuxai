@@ -30,18 +30,20 @@ use crate::net::routing::{
     gateway::SubscriberInfo,
     hat::{
         DispatcherContext, HatBaseTrait, HatInterestTrait, Remote, RouteCurrentDeclareResult,
-        RouteInterestResult,
+        RouteInterestResult, SendInterest,
     },
 };
 
 impl HatInterestTrait for Hat {
-    #[tracing::instrument(level = "debug", skip(ctx, _msg), fields(%src), ret)]
+    #[tracing::instrument(level = "debug", skip(ctx, _msg, _sent_tokens, _send_interest), fields(%src), ret)]
     fn route_interest(
         &mut self,
         ctx: DispatcherContext,
         _msg: &Interest,
         _res: Option<Arc<Resource>>,
         src: &Remote,
+        _sent_tokens: Option<Arc<HashSet<Arc<Resource>>>>,
+        _send_interest: &mut SendInterest,
     ) -> RouteInterestResult {
         debug_assert!(self.region().bound().is_north());
         debug_assert!(ctx.src_face.region.bound().is_south());
@@ -116,9 +118,10 @@ impl HatInterestTrait for Hat {
         _msg: &Interest,
         res: Option<Arc<Resource>>,
         other_matches: HashSet<Arc<Resource>>,
-    ) {
+    ) -> HashSet<Arc<Resource>> {
         debug_assert!(self.owns(ctx.src_face));
         debug_assert!(ctx.src_face.region.bound().is_south());
+        HashSet::new()
     }
 
     #[tracing::instrument(level = "debug", skip(ctx), ret)]
