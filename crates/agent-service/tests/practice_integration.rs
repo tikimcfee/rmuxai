@@ -357,6 +357,7 @@ fn spawn_records_practice_ver_dedups_when_applied_and_detects_staleness() {
             agent_skill_markdown: None,
             harnesses: vec!["agy".into()],
             repo_dir: None,
+            include_global: false,
             adopt_existing: true,
             force: false,
         },
@@ -710,6 +711,7 @@ repos = ["demo-core"]
         agent_skill_markdown: None,
         harnesses: vec!["claude".into(), "agy".into()],
         repo_dir: None,
+        include_global: false,
         adopt_existing: true,
         force: false,
     };

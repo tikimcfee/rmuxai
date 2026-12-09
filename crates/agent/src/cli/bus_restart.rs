@@ -819,6 +819,7 @@ fn apply_active_practice_if_needed(ctx: &Ctx, backend: &str) -> anyhow::Result<(
             agent_skill_markdown: Some(agent_service::skill_text(&ctx.cfg().agent_binary)),
             harnesses,
             repo_dir: None,
+            include_global: false,
             adopt_existing: false,
             force: false,
         },
