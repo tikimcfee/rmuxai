@@ -1662,9 +1662,12 @@ impl AgentService {
                         && explicit != restored
                     {
                         bail!(
-                            "unblock restores prev_state {:?}, conflicting with requested state {:?}",
+                            "`--unblock` restores prev_state {:?}, conflicting with `--state {}`; run `agent task update {} --state {}` or `agent task update {} --unblock`",
                             restored.as_str(),
-                            explicit.as_str()
+                            explicit.as_str(),
+                            ctx.item.id,
+                            restored.as_str(),
+                            ctx.item.id
                         );
                     }
                     restored
@@ -2118,9 +2121,19 @@ impl AgentService {
                         (TaskState::Blocked, dst) => {
                             let expected = effective_prev_state.unwrap_or(TaskState::Open);
                             if dst != expected {
+                                if expected == TaskState::Open && dst == TaskState::InProgress {
+                                    bail!(
+                                        "cannot transition blocked -> {:?}: run `agent task update {} --state open` (or `--unblock`), then `agent task claim {}` (or `--state cancelled`)",
+                                        dst.as_str(),
+                                        ctx.item.id,
+                                        ctx.item.id
+                                    );
+                                }
                                 bail!(
-                                    "cannot transition blocked -> {:?}: unblock restores prev_state {:?} (or cancel)",
+                                    "cannot transition blocked -> {:?}: run `agent task update {} --state {}` (or `--unblock`) to restore prev_state {:?}, or `--state cancelled`",
                                     dst.as_str(),
+                                    ctx.item.id,
+                                    expected.as_str(),
                                     expected.as_str()
                                 );
                             }

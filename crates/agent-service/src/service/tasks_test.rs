@@ -239,8 +239,24 @@ fn state_transition_matrix_and_events() {
     assert_eq!(env.events.take().len(), 1);
 
     // Cannot unblock to wrong state.
+    let err_in_prog = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: t.id.clone(),
+                state: Some(TaskState::InProgress),
+                ..Default::default()
+            })),
+        )
+        .unwrap_err();
+    let msg_in_prog = format!("{err_in_prog:#}");
     assert!(
-        env.run(
+        msg_in_prog.contains(&format!("agent task update {} --state open", t.id))
+            && msg_in_prog.contains(&format!("agent task claim {}", t.id)),
+        "expected exact update/claim command hint for blocked -> in_progress, got: {msg_in_prog}"
+    );
+    let err_review = env
+        .run(
             &c,
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: t.id.clone(),
@@ -248,7 +264,28 @@ fn state_transition_matrix_and_events() {
                 ..Default::default()
             })),
         )
-        .is_err()
+        .unwrap_err();
+    let msg_review = format!("{err_review:#}");
+    assert!(
+        msg_review.contains(&format!("agent task update {} --state open", t.id)),
+        "expected exact update command hint for blocked -> review, got: {msg_review}"
+    );
+    let err_conflict = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: t.id.clone(),
+                state: Some(TaskState::InProgress),
+                unblock: true,
+                ..Default::default()
+            })),
+        )
+        .unwrap_err();
+    let msg_conflict = format!("{err_conflict:#}");
+    assert!(
+        msg_conflict.contains(&format!("agent task update {} --state open", t.id))
+            && msg_conflict.contains("--unblock"),
+        "expected exact update/--unblock hint on conflict, got: {msg_conflict}"
     );
     assert!(env.events.take().is_empty());
 
