@@ -84,35 +84,6 @@ pub type SpawnBriefFn = Box<dyn Fn(&str, &str, &str) -> Result<SpawnBriefOutput>
 pub type SpawnRegisterFn =
     Box<dyn Fn(&Agent, &str, &str, &str) -> SpawnRegisterOutput + Send + Sync>;
 
-/// The state key that marks an agent a peer started over the bus's legacy key
-/// (an older `agent`, or through an older hub): its `spawned_by` host is the
-/// peer's claim, which nobody checked. Its value is that `spawned_by`, marked
-/// [`agent_bus::HOST_NOT_VERIFIED`]. `spawned_by` itself stays as claimed, since
-/// replies are addressed by it.
-pub const STATE_KEY_SPAWNED_BY_UNVERIFIED: &str = "spawned_by_unverified";
-
-impl AgentService {
-    /// Marks `agent` with [`STATE_KEY_SPAWNED_BY_UNVERIFIED`] when `ctx`'s
-    /// caller came on the legacy key and named a parent; best effort.
-    pub fn mark_unverified_parent(&self, ctx: &Context, agent: &str, spawned_by: &str) {
-        if spawned_by.is_empty() || !ctx.caller().is_some_and(|c| c.host.is_none()) {
-            return;
-        }
-        if self
-            .storage()
-            .set_state(&agent_store::StateEntry {
-                agent_name: agent.to_string(),
-                key: STATE_KEY_SPAWNED_BY_UNVERIFIED.to_string(),
-                value: format!("{spawned_by} {}", agent_bus::HOST_NOT_VERIFIED),
-                updated_at: agent_store::Time::now(),
-            })
-            .is_ok()
-        {
-            self.publish_changed_id(agent_bus::CHANGED_STATE, agent);
-        }
-    }
-}
-
 /// RPCExtras serves the ops whose logic lives outside `agent-service`: what
 /// `agent logs` prints, `agent resume`, `agent fleet`, and `agent template`.
 /// The bus's own process supplies them; a `None` entry refuses its op.
@@ -138,9 +109,9 @@ pub struct RpcHandler {
     x: RpcExtras,
 }
 
-/// The host `ctx`'s caller is verified as, if any.
+/// The host `ctx`'s caller is verified as, when called over the bus.
 fn caller_host(ctx: &Context) -> Option<String> {
-    ctx.caller().and_then(|c| c.host.clone())
+    ctx.caller().map(|c| c.host.clone())
 }
 
 /// NewRPCHandler returns an agent_bus::Handler that runs each op on s, the
@@ -318,17 +289,9 @@ impl Handler for RpcHandler {
             inferred
         };
         // The host it came from: the one the bus verified (its tag already
-        // names it), else as the tag or sender says, marked unverified when
-        // it came on the legacy key (export's message lines show it so).
+        // names it), else as the tag or sender says for local calls.
         let origin = match ctx.caller() {
-            Some(agent_bus::Caller {
-                host: Some(verified),
-            }) => verified.clone(),
-            Some(agent_bus::Caller { host: None }) => format!(
-                "{} {}",
-                sender_host(&req.message, &from),
-                agent_bus::HOST_NOT_VERIFIED
-            ),
+            Some(caller) => caller.host.clone(),
             None => sender_host(&req.message, &from),
         };
         let res = self
@@ -573,8 +536,6 @@ impl Handler for RpcHandler {
                 ..Default::default()
             },
         )?;
-        self.s
-            .mark_unverified_parent(ctx, &agent.name, &agent.spawned_by);
         // Compute vouched requester provenance for artifact `created_by`:
         // only trust `req.spawned_by` when `caller_host(ctx)` is bus-verified
         // (`run_spawn` already vouched non-empty `req.spawned_by` to `<agent>@<caller_host>`).
@@ -806,8 +767,8 @@ impl AgentService {
     /// Serves a remote `OP_STAGE` request (`stage`, `list`, `close`), setting
     /// `RMUXAI_STAGED_BY` strictly from the validated bus sender (`name@host`,
     /// its host the one the bus verified: `caller`), and ignoring any
-    /// caller-supplied provenance. An unverified caller's (the legacy key) is
-    /// marked so; with no sender named, a verified caller is `person@host`.
+    /// caller-supplied provenance. With no sender named, a verified bus caller
+    /// is recorded as `person@host`.
     pub fn stage_remote(
         &self,
         req: &StageRequest,
@@ -833,14 +794,10 @@ impl AgentService {
             }
             agent_base::util::sanitize_terminal(&r.to_string())
         } else {
-            match caller.and_then(|c| c.host.as_deref()) {
-                Some(verified) => format!("person@{verified}"),
+            match caller {
+                Some(verified) => format!("person@{}", verified.host),
                 None => "remote".to_string(),
             }
-        };
-        let by = match caller {
-            Some(c) if c.host.is_none() => format!("{by} {}", agent_bus::HOST_NOT_VERIFIED),
-            _ => by,
         };
         self.stage_local(req, &by)
     }

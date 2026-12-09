@@ -1547,7 +1547,7 @@ fn ready_queue_and_task_caller_from_bus_and_read_only_export() {
     assert!(ids.contains(&t_nonblock.id.as_str()));
     assert!(!ids.contains(&t_blocked.id.as_str()));
 
-    // TaskCaller::from_bus handles verified and legacy callers cleanly.
+    // TaskCaller::from_bus handles verified bus callers and missing bus context cleanly.
     let req = TaskRequest::new(TaskAction::List(TaskListRequest::default()))
         .with_from("worker")
         .with_proof(AnswerProof::Person);
@@ -1556,8 +1556,8 @@ fn ready_queue_and_task_caller_from_bus_and_read_only_export() {
     assert_eq!(verified.agent, "worker");
     assert_eq!(verified.proof, Some(AnswerProof::Person));
 
-    let legacy = TaskCaller::from_bus(Some(&Caller::unverified()), &req);
-    assert_eq!(legacy.verified_host, None);
+    let missing = TaskCaller::from_bus(None, &req);
+    assert_eq!(missing.verified_host, None);
 
     // Read-only service opens and exports cleanly.
     let ro_store = Arc::new(open_read_only(&env.db_path).unwrap());

@@ -9,12 +9,12 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use agent_bus::{
-    AGENT_CHANGE_SPAWNED, CHANGED_FINDINGS, CHANGED_HISTORY, CHANGED_STATE, Caller, ChangedEvent,
-    Context, DEFAULT_RPC_TIMEOUT, DecisionKind, DecisionNeeds, FleetHost, FleetRequest,
-    HostVersionFunnel, HostVersionState, OP_FLEET, OP_MANAGE, RPCResponse, RpcClient,
-    TEMPLATE_START, TaskAction, TaskConfigSetCheckRequest, TaskConfigSetFloorRequest, TaskRequest,
-    TemplateRequest, decode_agent_change, decode_changed_event, publish_changed, serve_rpc,
-    subject_changed, subject_lifecycle, subject_local, subject_rpc_from,
+    AGENT_CHANGE_SPAWNED, CHANGED_FINDINGS, CHANGED_HISTORY, CHANGED_STATE, ChangedEvent, Context,
+    DEFAULT_RPC_TIMEOUT, DecisionKind, DecisionNeeds, FleetHost, FleetRequest, HostVersionFunnel,
+    HostVersionState, OP_FLEET, OP_MANAGE, RPCResponse, RpcClient, TEMPLATE_START, TaskAction,
+    TaskConfigSetCheckRequest, TaskConfigSetFloorRequest, TaskRequest, TemplateRequest,
+    decode_agent_change, decode_changed_event, publish_changed, serve_rpc, subject_changed,
+    subject_lifecycle, subject_local, subject_rpc_from,
 };
 use agent_manage::{HostView, Request as ManageRequest, Slice};
 use agent_service::{AGENT_STATUS_ENDED, SendOptions, StatusReport, TaskCaller, watcher};
@@ -661,13 +661,7 @@ fn test_silent_write_sites_and_handoff_publish_changed_events() {
         ..Default::default()
     });
 
-    // 1. `mark_unverified_parent` publishes `CHANGED_STATE` for legacy callers.
-    let legacy_ctx = Context::with_caller(&Context::background(), Caller { host: None });
-    env.service()
-        .mark_unverified_parent(&legacy_ctx, "worker", "lead@old-peer");
-    flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "mark_unverified_parent");
-
-    // 2. `MessageWatcher::fail_message` publishes `CHANGED_STATE` when an ended
+    // 1. `MessageWatcher::fail_message` publishes `CHANGED_STATE` when an ended
     //    agent's pending message is marked failed.
     env.service()
         .report(

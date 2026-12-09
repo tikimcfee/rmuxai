@@ -167,42 +167,26 @@ pub fn rpc_caller_of(key: &str) -> anyhow::Result<&str> {
 }
 
 /// How a log or a display marks a caller's host that nobody checked
-/// (`laptop (host not verified)`), kept for reading historical store entries
-/// and defensive unverified paths.
+/// (`laptop (host not verified)`), kept for reading and displaying historical
+/// store and log entries from earlier releases.
 pub const HOST_NOT_VERIFIED: &str = "(host not verified)";
 
 /// Who called an op, as the serving host's bus knows it: handlers read it from their
-/// [`crate::Context`] ([`crate::Context::caller`]).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// [`crate::Context`] ([`crate::Context::caller`]). Every bus RPC arrives on a
+/// verified-caller key (`rmux/<host>/rpc/<op>/<caller>`), so a bus [`Caller`] always
+/// carries a verified host.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Caller {
     /// The caller's host, verified: the call's key named it ([`subject_rpc_from`]), and the
     /// access-control lists let a host call only with its own name. A call through the hub is
-    /// as verified as the hub, which is trusted as the router. `serve_rpc` always populates
-    /// `Some(host)`; `None` exists only for defensive unverified checks and tests.
-    pub host: Option<String>,
+    /// as verified as the hub, which is trusted as the router.
+    pub host: String,
 }
 
 impl Caller {
     /// A caller whose host the bus verified.
     pub fn verified(host: impl Into<String>) -> Self {
-        Self {
-            host: Some(host.into()),
-        }
-    }
-
-    /// An unverified caller (`host: None`), for defensive fail-closed checks and tests.
-    pub fn unverified() -> Self {
-        Self { host: None }
-    }
-
-    /// How a log or a display names the caller's host, given the host its request claims:
-    /// the verified host, or the claimed one marked [`HOST_NOT_VERIFIED`].
-    pub fn show_host(&self, claimed: &str) -> String {
-        match (&self.host, claimed.is_empty()) {
-            (Some(h), _) => h.clone(),
-            (None, true) => HOST_NOT_VERIFIED.to_string(),
-            (None, false) => format!("{claimed} {HOST_NOT_VERIFIED}"),
-        }
+        Self { host: host.into() }
     }
 }
 

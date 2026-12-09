@@ -39,9 +39,9 @@ pub struct Entry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embed_on: Option<String>,
     /// The host that asked: this one, or another over the bus (the `index`
-    /// op), the one the bus verified (marked `(host not verified)` when an
-    /// older agent asked on the legacy key); `agent` is as the asker claims
-    /// it. Absent from entries written before hosts were logged.
+    /// op), verified by the bus (historical entries from earlier releases can
+    /// still carry `(host not verified)`); `agent` is as the asker claims it.
+    /// Absent from entries written before hosts were logged.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub host: String,
     /// Why a search found nothing useful (`crate::remote::miss`): `no hits`,

@@ -140,24 +140,18 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
 /// went through in full, and writes a command log row naming the asker and
 /// the host the call came from.
 ///
-/// caller is who the bus says called: `None` for this host's own client,
-/// `Some(None)` for a host it couldn't verify (an `agent` that predates
-/// verified callers), which this op refuses: it stops agents, and no such
-/// `agent` sends it.
+/// caller is who the bus says called: `None` for this host's own client, or
+/// `Some(host)` for a verified bus caller.
 pub fn serve_cleanup(
     ctx: &Ctx,
     name: &str,
     cleaned_by: &str,
-    caller: Option<Option<&str>>,
+    caller: Option<&str>,
 ) -> anyhow::Result<bool> {
     let started_at = agent_store::Time::now();
     let start = std::time::Instant::now();
     let host = ctx.cfg().host.clone();
-    let Some(from_host) = caller.unwrap_or(Some(host.as_str())) else {
-        anyhow::bail!(
-            "{host} cleans up its agents only for a caller whose host the bus verified: update the asking host's agent"
-        );
-    };
+    let from_host = caller.unwrap_or(host.as_str());
     // The agent asking, when it is one of this host's: it can't clean
     // itself up.
     let self_name = match cleaned_by.rsplit_once('@') {
