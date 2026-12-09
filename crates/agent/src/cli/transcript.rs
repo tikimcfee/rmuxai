@@ -2525,7 +2525,8 @@ pub(crate) fn open_regular_transcript_checked(
 }
 
 /// Generic `not_found` message returned to remote callers for any nonexistent,
-/// unowned, or mismatched session id so existence is never revealed (P1/L1).
+/// unavailable, or ownership-mismatched session id so existence is never
+/// revealed across mismatch boundaries (L1).
 pub(crate) fn generic_session_not_found(session_id: &str, host: &str) -> String {
     format!(
         "no session named {} on host {host}",
@@ -2748,8 +2749,10 @@ fn verify_session_path_containment(
 
 /// Finds the owning agent name in THIS host's own store (`own_dir`) for `session`
 /// or any ancestor/continuation (`parent_session`, `continued_in`, or own-store
-/// agent transcript history). Returns `None` for unowned personal sessions and
-/// for sessions belonging only to another binary's store (P1/M2).
+/// agent transcript history). Returns `None` for unregistered terminal sessions
+/// and for sessions belonging only to another binary's store (used to gate
+/// `store_owner`, `allow_provisional`, store-owner-only unwritten waits, and
+/// `agent` + `session_id` ownership verification).
 fn find_own_store_owner(
     ctx: &Ctx,
     own_dir: &str,
@@ -2922,13 +2925,14 @@ fn session_belongs_to_agent(
 /// - Agent-only (`session_id.is_empty()`): fast store-only lookup via
 ///   `svc.transcripts(agent)` (zero directory scans).
 /// - Session-id (`!session_id.is_empty()`): strict exact-match lookup in the
-///   serving host's session index (`session_dirs` + `workgroup_agents`), never
-///   accepting prefixes or raw paths, refusing ambiguous matches (both across
-///   harnesses and within a single harness), enforcing P1 for remote callers
-///   (only sessions owned by or descended from an agent in THIS host's own
-///   store; unowned personal sessions stay local-only and return the same
-///   generic `not_found` as unknown ids), and enforcing canonical `session_dirs`
-///   containment (M1/M2).
+///   serving host's session index (`session_dirs` + `workgroup_agents`) for both
+///   local callers and linked remote peers, never accepting prefixes or raw
+///   paths, refusing ambiguous matches (both across harnesses and within a
+///   single harness), enforcing canonical `session_dirs` containment (M1/M2,
+///   skipping containment only for paths registered in THIS host's own store),
+///   allowing unwritten-file waits only when an own-store owner exists, and
+///   returning uniform generic `not_found` / sanitized internal errors remotely
+///   (L1/L2).
 pub(crate) fn resolve_rpc_target(
     ctx: &Ctx,
     agent: &str,
@@ -3022,39 +3026,9 @@ pub(crate) fn resolve_rpc_target(
     if matched.is_empty() {
         return Err(remote_nf());
     }
-
-    // Resolve each matched stub and determine its owner in THIS host's store.
-    let mut candidates: Vec<(Session, Option<String>)> = Vec::with_capacity(matched.len());
-    for found in matched {
-        let live = live_for(ctx, &found.harness);
-        let resolved_list = index.resolve(std::slice::from_ref(&found), &live);
-        let session = if !found.path.is_empty()
-            && let Some(i) = session_at(&resolved_list, &found.path)
-        {
-            resolved_list[i].clone()
-        } else {
-            resolved_list
-                .into_iter()
-                .find(|s| s.harness == found.harness && s.session_id == found.session_id)
-                .unwrap_or(found)
-        };
-        let owner = find_own_store_owner(ctx, &own_dir, &own_agents, &mut index, &session);
-        // P1: remote callers may read only sessions owned by or descended from
-        // an agent in THIS host's own store; unowned and other-store sessions
-        // are invisible to remote callers (uniform `not_found`, never revealing
-        // existence or ambiguity against a person's own sessions).
-        if is_remote && owner.is_none() {
-            continue;
-        }
-        candidates.push((session, owner));
-    }
-
-    if candidates.is_empty() {
-        return Err(remote_nf());
-    }
-    if candidates.len() > 1 {
+    if matched.len() > 1 {
         let mut harnesses: HashSet<&str> = HashSet::new();
-        for (s, _) in &candidates {
+        for s in &matched {
             harnesses.insert(s.harness.as_str());
         }
         if harnesses.len() > 1 {
@@ -3068,7 +3042,25 @@ pub(crate) fn resolve_rpc_target(
             strconv::quote(session_id)
         )));
     }
-    let (session, own_store_owner) = candidates.remove(0);
+    let found = matched.remove(0);
+
+    // Resolve the matched stub and determine its owner in THIS host's store (used
+    // for `store_owner`, `allow_provisional`, store-owner-only unwritten waits,
+    // and `agent` + `session_id` ownership verification; linked peers may read
+    // any indexed session on the serving host by id).
+    let live = live_for(ctx, &found.harness);
+    let resolved_list = index.resolve(std::slice::from_ref(&found), &live);
+    let session = if !found.path.is_empty()
+        && let Some(i) = session_at(&resolved_list, &found.path)
+    {
+        resolved_list[i].clone()
+    } else {
+        resolved_list
+            .into_iter()
+            .find(|s| s.harness == found.harness && s.session_id == found.session_id)
+            .unwrap_or(found)
+    };
+    let own_store_owner = find_own_store_owner(ctx, &own_dir, &own_agents, &mut index, &session);
 
     // Normalize owning agent if caller supplied `agent` too, and verify ownership.
     if !agent.is_empty() {

@@ -288,26 +288,24 @@ reserve) and commits source lines atomically so `next_from` is always a whole-li
   - `control.sock` `Hello` advertises `"transcript_tail"` and `"transcript_session"` in
     `capabilities`.
 
-- **Addressing by `session_id` and remote access policy:**
+- **Addressing by `session_id` and remote access:**
   - `OP_TRANSCRIPT` accepts `agent`, `session_id`, or both (at least one must be non-empty).
   - When `session_id` is empty, lookup remains the fast store-only path (`svc.transcripts(agent)`).
   - When `session_id` is non-empty, the serving host validates it strictly (`1..=96` bytes of
     `[A-Za-z0-9._:-]`, 1..=3 `:`-separated segments each starting with `[A-Za-z0-9]`, no `..`, no
     `.jsonl` suffix) and performs an **exact match only** against the serving host's session index
-    (`session_dirs` + `workgroup_agents`, covering subagent sessions, earlier `continued_in`
-    sessions, and unregistered terminal sessions). An optional `claude:`, `agy:`, or `kimi:` prefix
-    disambiguates multi-harness collisions; ambiguous IDs (both across harnesses and within a single
-    harness) are refused rather than silently picking one.
-  - **Local vs. remote policy:** local callers (through local `control.sock` and local
-    `stream.sock`) may read any exact indexed session on this host, including a person's own
-    unregistered terminal sessions. **Remote callers** (across the bus via `OP_TRANSCRIPT`,
-    `transcript-session/<id>`, or `transcript/<agent>` with `session_id`) may read **only** sessions
-    owned by, or descended from (`continued_in` / `parent_session` subagent tree), an agent in
-    **this host's own store**; a person's own unowned sessions and sessions from other binaries'
-    stores stay local-only. Remote callers receive one uniform generic `not_found` error
-    (`no session named "..." on host ...`) for nonexistent, unowned, other-store, or ownership-mismatched
-    IDs so existence is never revealed, and a fixed generic `"internal error serving transcript"`
-    for internal/OS failures (with full details logged locally).
+    (`session_dirs` + `workgroup_agents`, covering store-owned agents, subagent sessions, earlier
+    `continued_in` sessions, and unregistered terminal sessions). An optional `claude:`, `agy:`, or
+    `kimi:` prefix disambiguates multi-harness collisions; ambiguous IDs (both across harnesses and
+    within a single harness) are refused rather than silently picking one.
+  - **Local and remote access:** both local callers (through local `control.sock` and local
+    `stream.sock`) and linked remote peers (across the bus via `OP_TRANSCRIPT` and
+    `transcript-session/<id>`, gated by `OP_TRANSCRIPT` in `--remote-ops`) may read any exact
+    indexed session on the serving host by ID (including unregistered sessions already indexed
+    fleet-wide). Remote callers receive one uniform generic `not_found` error
+    (`no session named "..." on host ...`) for nonexistent, unavailable, or ownership-mismatched
+    IDs, and a fixed generic `"internal error serving transcript"` for internal/OS failures (with
+    full details logged locally).
   - **Containment and open safety:** prefixes, raw filesystem paths, unindexed IDs, trailing
     symlinks (`O_NOFOLLOW`), FIFOs (`O_NONBLOCK`), and intermediate symlink escapes whose canonical
     path (or nearest existing parent directory when unwritten) leaves `session_dirs` are refused
@@ -323,9 +321,9 @@ reserve) and commits source lines atomically so `next_from` is always a whole-li
 Displays (such as the wall) and `agent transcript name@host --follow` tail a transcript live over
 `<bus_dir>/stream.sock` using either `"transcript/<agent>"` (a store-registered agent's current
 session, or a session owned by `<agent>` when the start frame names `session_id`) or
-`"transcript-session/<id>"` (any exact indexed session `<id>` locally, or any session owned by or
-descended from an agent in this host's own store remotely; fail-fast validated at dial time and
-audited in `command_log`). Waiting for an unwritten transcript (`tail: true`) is permitted only for
+`"transcript-session/<id>"` (any exact indexed session `<id>` on the serving host, including
+subagents, earlier sessions, and unregistered terminal sessions; fail-fast validated at dial time
+and audited in `command_log`). Waiting for an unwritten transcript (`tail: true`) is permitted only for
 live sessions owned by an agent in this host's own store, re-checking canonical parent containment
 before parking and before the first read. Both services work locally on `stream.sock` and remotely
 across the bus (gated by `OP_TRANSCRIPT` in `--remote-ops`), and serve the exact same bounded,

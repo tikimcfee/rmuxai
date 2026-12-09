@@ -2650,34 +2650,46 @@ host's bus restarts with it (`agent bus restart --remote-ops <its list>,state`),
   from before `terminal` refuses such a request as one for an agent with no name. Serving
   `keys` lets every linked peer type into a person's own shells too.
 - `logs`, `transcript`, `fleet` and `state` only read, like `capture` and `list`. `transcript`
-  serves bounded, serving-host-scrubbed pages of a store-registered agent's current transcript
-  (validated via `validate_agent_name` and `svc.transcripts`; never raw paths or session IDs;
-  consistent with `logs`, a cleaned-up agent's registered transcripts remain served with
-  `status: "ended"`, `end_reason: "closed"`). Both local `control.sock` and remote bus callers
-  receive the same bounded shape (full shapes stay in local CLI `agent logs` and `agent transcript`
-  only): `requests: true` is refused, `tool.result.structured` is dropped, and tool/system payload
-  fields (`tool.result.output`, `tool.input`, `tool.detail`, `tool.file.text`, `tool.meta`,
-  `system.data`) are capped at 8 KiB with truncation notes while prompts, replies, thinking, and
-  tool summaries remain intact. It opens transcripts with `O_NOFOLLOW | O_NONBLOCK` and requires
-  `is_file()`, refusing symlinks, FIFOs, devices, and directories. Only session metadata
-  (`TranscriptSession`) and RPC errors are host-path-free; event content itself (tool inputs, Bash
-  commands, prompts, file bodies) can still contain absolute paths and usernames. Scrubbing runs
-  unconditionally on the serving host before capping and serialization, redacting secrets and
-  replacing base64 and literal/percent-encoded data-URI images across prompts, tool calls, nested
-  JSON strings, session titles/names, and any unrecognized `>= 32 KiB` base64 blob backstop.
-  Replies reserve 256 bytes below `MAX_TRANSCRIPT_REPLY` = 512 KB for the enclosing `RPCResponse`,
-  cap raw input lines at 8 MiB, use line-atomic paging with slim abandon-only rewind updates
-  (retaining payload-free framing in Claude's rewind tree and pruning settled tools in agy/Kimi)
-  and compact omitted markers (`docs/EVENTS.md`), carry an opaque `session_token` (`session_changed:
-  true` on a transcript switch so callers restart at `-1`; per-reader Claude provisional reply
-  state is carried inside the token and authenticated with an HMAC-SHA256 tag keyed by a
-  per-process random key — malformed tokens fail, and a bad/stale tag ignores the provisional part
-  while keeping `file_gen` switch detection), and keep a bounded per-process parser checkpoint
-  cache (up to 16 entries and 16 MiB total, LRU eviction, no idle TTL; never populated from
-  caller-supplied seeded provisional state). Checkpoints assume append-only harness logs and detect
-  mutations by `(dev, ino)`, size, a 64-byte head sample, and a 64-byte tail sample only (an
-  in-place rewrite preserving all four can serve stale cached state, which is acceptable for
-  append-only harness transcripts).
+  serves bounded, serving-host-scrubbed pages of either a store-registered agent's current
+  transcript (fast store-only path via `validate_agent_name` and `svc.transcripts`; consistent with
+  `logs`, a cleaned-up agent's registered transcripts remain served with `status: "ended"`,
+  `end_reason: "closed"`) or any exact session in the serving host's session index addressed by
+  `session_id` (both local callers and linked peers, gated by `transcript` in `--remote-ops`;
+  strict grammar validated by `validate_transcript_session_id`, exact match only — never prefixes
+  or raw paths, refusing cross-harness and within-harness ambiguity, with optional `claude:`/`agy:`/`kimi:`
+  disambiguation and ownership verification when both `agent` and `session_id` are given). Every
+  session-id target must resolve inside canonical `session_dirs` (including canonical parent checks
+  on `NotFound`; only paths registered in this host's own store skip containment, never other
+  binaries' stores), and every open uses `O_NOFOLLOW | O_NONBLOCK`, requires `is_file()`, and
+  verifies `fstat(2)` `(dev, ino)` against the checked path to close check-then-open races. Remote
+  callers receive uniform generic `not_found` messages across nonexistent/unavailable/mismatch
+  cases and a fixed `"internal error serving transcript"` string on internal/OS failures (with
+  details logged locally). Both local `control.sock` and remote bus callers receive the same
+  bounded shape (full shapes stay in local CLI `agent logs` and `agent transcript` only):
+  `requests: true` is refused, `tool.result.structured` is dropped, and tool/system payload fields
+  (`tool.result.output`, `tool.input`, `tool.detail`, `tool.file.text`, `tool.meta`, `system.data`)
+  are capped at 8 KiB with truncation notes while prompts, replies, thinking, and tool summaries
+  remain intact. Only session metadata (`TranscriptSession`) and RPC errors are host-path-free;
+  event content itself (tool inputs, Bash commands, prompts, file bodies) can still contain
+  absolute paths and usernames. Scrubbing runs unconditionally on the serving host before capping
+  and serialization, redacting secrets and replacing base64 and literal/percent-encoded data-URI
+  images across prompts, tool calls, nested JSON strings, session titles/names, and any
+  unrecognized `>= 32 KiB` base64 blob backstop. Replies reserve 256 bytes below
+  `MAX_TRANSCRIPT_REPLY` = 512 KB for the enclosing `RPCResponse`, cap raw input lines at 8 MiB,
+  support bounded backward tail paging (`tail: true`, `until`, `first_at`, `has_earlier`, `next_seq`,
+  `from_seq`, newline scans capped at `MAX_SERVE_LINE_BYTES + 64 KiB`, streaming suffix deque, and
+  `@<origin_hex>` mid-file resume echoed on backward pages), use line-atomic paging with slim
+  abandon-only rewind updates (retaining payload-free framing in Claude's rewind tree and pruning
+  settled tools in agy/Kimi) and compact omitted markers (`docs/EVENTS.md`), carry an opaque
+  `session_token` (`session_changed: true` on a transcript switch so callers restart at `-1`;
+  per-reader Claude provisional reply state is carried inside the token and authenticated with an
+  HMAC-SHA256 tag keyed by a per-process random key — malformed tokens fail, and a bad/stale tag
+  ignores the provisional part while keeping `file_gen` switch detection and `@<origin_hex>`), and
+  keep a bounded per-process parser checkpoint cache (up to 16 entries and 16 MiB total, LRU
+  eviction, no idle TTL; never populated from caller-supplied seeded provisional state).
+  Checkpoints assume append-only harness logs and detect mutations by `(dev, ino)`, size, a 64-byte
+  head sample, and a 64-byte tail sample only (an in-place rewrite preserving all four can serve
+  stale cached state, which is acceptable for append-only harness transcripts).
 - `index` only reads: a search of the host's index (docs/INDEX-V2.md, "Across hosts"),
   or a show, tree or related of one of its ids (by id or old id, never a path), answered
   by its warm search process or cold in the bus's own, from at most
@@ -2746,7 +2758,7 @@ read the input line's dim text (`capture_styled`).
 | `keys` | `KeysRequest` (`agent`: text, then a key) → none; with `terminal` (and `ns`, `text`, `enter`; no agent or key) → `KeysResponse` (`typed`, `reason`: `no_terminal`/`input_full`) | `keys name@host`, `keys --terminal T --host H` | no |
 | `spawn` | `SpawnRequest` (`agent`, `backend`, `cwd`, `task_file`, `task_content`, `spawned_by`, `model`) → `SpawnResponse` (`name`, `session`, `backend`, `spawned_by`, `cwd`, `task_file`, `model`, `status`, `end_reason`) | `spawn name@host`, `spawn --host H` | no |
 | `logs` | `LogsRequest` (`agent`, `lines`, `full`, `json`, `terminal`, `talk`, `grep`, `start`, `since`: RFC 3339) → `LogsResponse` (`output`: what `agent logs` prints there, `hint`: its stderr hint, `truncated`: bytes left out, `scrubbed`: redacted there, `parts`: it read talk, grep, start and since) | `logs name@host` | yes |
-| `transcript` | `TranscriptRequest` (`agent`, `from` default `-1`, `until` default `-1`, `max_bytes`, `talk`, `results`, `requests` refused when `true`, `session_token`) → `TranscriptResponse` (`agent`, path-free `session`, scrubbed bounded `events` with `tool.result.structured` dropped and tool/system payloads capped at 8 KiB, `from`, `next_from`, `size`, `truncated`, `eof`, `scrubbed`, HMAC-authenticated `session_token`, `session_changed`); store-validated agent only (cleaned-up agents' registered transcripts remain served), capped at `MAX_TRANSCRIPT_REPLY` (512 KB, 256-byte wrapper reserve) | `RpcClient::transcript` / `control.sock` | yes |
+| `transcript` | `TranscriptRequest` (`agent`, `session_id`, `from` default `-1`, `from_seq` default `-1`, `until` default `-1`, `tail`, `max_bytes`, `talk`, `results`, `requests` refused when `true`, `session_token`) → `TranscriptResponse` (`agent`, path-free `session`, scrubbed bounded `events` with `tool.result.structured` dropped and tool/system payloads capped at 8 KiB, `from`, `first_at`, `has_earlier`, `next_from`, `next_seq`, `size`, `truncated`, `eof`, `scrubbed`, HMAC-authenticated `session_token` with optional `@<origin_hex>`, `session_changed`); resolves store-validated agents (`svc.transcripts`) or exact indexed `session_id`s (local and linked peers, canonical `session_dirs` containment + `fstat (dev, ino)` open check), capped at `MAX_TRANSCRIPT_REPLY` (512 KB, 256-byte wrapper reserve) | `RpcClient::transcript` / `control.sock` | yes |
 | `state` | `StateRequest` (`agent`, `key`: one key, or empty for all) → `StateResponse` (`entries`: `key`, `value` redacted, `updated_at`; `keys`: the keys set, when the one asked for isn't; `redacted`: keys whose values had secrets replaced; `cut`, `truncated`: keys cut to fit `MAX_STATE_REPLY` and bytes left out) | `state get name@host`, `state list name@host` | yes |
 | `resume` | `ResumeRequest` (`agent`, `resumed_by`) → `ResumeResponse` (`name`, `session`, `backend`, `session_id`, `cwd`, `held`, `status`, `end_reason`) | `resume name@host` | no |
 | `cleanup` | `CleanupRequest` (`agent`, `cleaned_by`: vouched `name@host`, empty for a person) → `CleanupResponse` (`output`: the lines `agent cleanup` printed there, `cleaned`: whether it went through in full); the serving host refuses the asking agent itself and a caller whose host the bus couldn't verify, clears focus in the asker's name, and logs a command row (`cleanup NAME`, its agent field the asker: `name@host`, or `person@host`, the host the verified one) | `cleanup name@host` | yes |
@@ -3048,35 +3060,45 @@ over the dialed Unix socket.
   - Silent network drop (blackholed link with no TCP FIN/RST) is bounded by the Zenoh
     transport lease (~8–10 s in default router config), or detected immediately when the
     OS or viewer triggers `LOCAL_PROBE` on wake/network change.
-- **Target service allowlist (`termd/<ns>`, `transcript/<agent>`) and known limit (B7):**
-  - `BusServiceResolver` (`cli/bus_stream.rs`) allows strictly `termd/<ns>` and
-    `transcript/<agent>`, logging every open and close (`stream open|close <service> --from <caller>`)
-    to `command_log` without logging stream payload bytes:
+- **Target service allowlist (`termd/<ns>`, `transcript/<agent>`, `transcript-session/<id>`) and known limit (B7):**
+  - `BusServiceResolver` (`cli/bus_stream.rs`) allows strictly `termd/<ns>`,
+    `transcript/<agent>`, and `transcript-session/<id>`, logging every open and close
+    (`stream open|close <service> --from <caller>`) to `command_log` without logging stream payload
+    bytes:
     - **`termd/<ns>`:** validates `<ns>` with `validate_termd_name` plus explicit rejection of
       `.` and `..`, enforces `--non-agent-namespaces on|off` (`agents` always allowed), and dials
       the local socket via `agent_termd::dial_raw_socket` (`0700` owner-checked directory +
       `O_NOFOLLOW` + kernel peer UID check, never performing a `g3d` handshake).
-    - **`transcript/<agent>`:** validates `<agent>` via `validate_agent_name`, normalizes it to
-      its stored case before bus subjects and state lookups, gates remote callers on `transcript`
+    - **`transcript/<agent>` and `transcript-session/<id>`:** `transcript/<agent>` validates
+      `<agent>` via `validate_agent_name`, normalizes it to its stored case before bus subjects and
+      state lookups, and resolves through `AgentService` (`svc.transcripts` / `svc.agent`, with
+      optional ownership-verified `start.session_id`); `transcript-session/<id>` validates `<id>`
+      with `validate_transcript_session_id` and performs an exact match against the serving host's
+      session index (`session_dirs` + `workgroup_agents`) at dial time for both local callers and
+      linked peers, enforcing canonical `session_dirs` containment (including missing-parent
+      checks; only paths in this host's own store skip containment) and allowing unwritten-file
+      waits only when an own-store owner exists. Both services gate remote callers on `transcript`
       (`OP_TRANSCRIPT`) in `--remote-ops` (the resolver returns `not_ready` when omitted, which
       `LinkTracker::clamp_error_to_gate` clamps to `refused` while `serves/stream` is up so remote
-      followers fail loudly instead of waiting on `watch_links`; local self-dials remain unaffected), resolves the agent strictly through `AgentService`
-      (`svc.transcripts` / `svc.agent`; never raw paths or session IDs), and spawns an event-driven
-      tailer (`cli/transcript_stream.rs`) backed by a `UnixStream::pair()` and a `Drop`-guarded
-      `TailerGuard` in `on_close` so client disconnect, liveliness `DELETE`, or `StreamServer::stop()`
-      immediately wakes `stop_rd` and joins the tailer thread. The tailer serves the exact same
-      bounded, serving-host-scrubbed shape, path-free `TranscriptSession`, `O_NOFOLLOW | O_NONBLOCK`
-      regular-file check, exact `(at, seq)` mid-line resume, and HMAC `session_token` as
-      `OP_TRANSCRIPT`, driven by one `poll(2)` loop over `(svc_end, shared Linux inotify
-      [IN_DONT_FOLLOW] / macOS kqueue [O_NOFOLLOW] filtered to target file + <agent>.transcripts,
-      bus status+lifecycle wake pipe, stop_rd)` with zero poll intervals, loud watcher-failure error
-      frames, strict 1-line start framing, and lossless `OUT_HIGH_WATER` (`128 KiB`) backpressure.
-    - **Local `transcript/<agent>` shortcut on `stream.sock`:** when a local client dials
-      `host == own_host` with `service == "transcript/<agent>"`, `handle_stream_conn` validates
-      the service, enforces the local cap (`MAX_STREAMS_PER_HOST = 64`), dispatches in-process
-      through `BusServiceResolver` (working even when `stream` or `transcript` is omitted from
-      `--remote-ops`), and splices `sock <-> resolved.stream` non-blockingly while forwarding
-      pipelined start bytes (`termd/<ns>` and other self-dials still return `code: "local"`).
+      followers fail loudly instead of waiting on `watch_links`; local self-dials remain
+      unaffected), and spawn an event-driven tailer (`cli/transcript_stream.rs`) backed by a
+      `UnixStream::pair()` and a `Drop`-guarded `TailerGuard` in `on_close` so client disconnect,
+      liveliness `DELETE`, or `StreamServer::stop()` immediately wakes `stop_rd` and joins the
+      tailer thread. The tailer serves the exact same bounded, serving-host-scrubbed shape,
+      path-free `TranscriptSession`, `O_NOFOLLOW | O_NONBLOCK` + `fstat (dev, ino)` regular-file
+      check, bounded `tail: true` opening, exact `(at, seq)` mid-line resume, uniform remote
+      `not_found` / sanitized internal errors, and HMAC `session_token` as `OP_TRANSCRIPT`, driven
+      by one `poll(2)` loop over `(svc_end, shared Linux inotify [IN_DONT_FOLLOW] / macOS kqueue
+      [O_NOFOLLOW] filtered to target file + aux watch, bus status+lifecycle+session wake pipe,
+      stop_rd)` with zero poll intervals, loud watcher-failure error frames, strict 1-line start
+      framing, and lossless `OUT_HIGH_WATER` (`128 KiB`) backpressure.
+    - **Local `transcript/<agent>` and `transcript-session/<id>` shortcut on `stream.sock`:** when
+      a local client dials `host == own_host` with `service == "transcript/<agent>"` or
+      `"transcript-session/<id>"`, `handle_stream_conn` validates the service, enforces the local
+      cap (`MAX_STREAMS_PER_HOST = 64`), dispatches in-process through `BusServiceResolver`
+      (working even when `stream` or `transcript` is omitted from `--remote-ops`), and splices
+      `sock <-> resolved.stream` non-blockingly while forwarding pipelined start bytes
+      (`termd/<ns>` and other self-dials still return `code: "local"`).
   - *Known limit (B7):* `g3d-termd` authenticates connections by local Unix UID, so a
     proxied remote viewer appears to `g3d-termd` under the target bus's UID rather than
     a per-caller OS credential. Authorization of remote peers happens at the bus link

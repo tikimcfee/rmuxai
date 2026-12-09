@@ -4802,9 +4802,7 @@ fn session_stream_security_fail_fast_ownership_and_remote_gating_audit() {
         ("transcript-session/foo.jsonl", StreamErrorCode::BadRequest),
         ("transcript-session/11223344", StreamErrorCode::NotFound), // prefix refused
         ("transcript-session/no-such-id", StreamErrorCode::NotFound),
-        // P1: unowned personal session is invisible remotely with uniform NotFound.
-        (unowned_svc.as_str(), StreamErrorCode::NotFound),
-        ("transcript-session/dupe-id", StreamErrorCode::BadRequest), // ambiguous owned pair
+        ("transcript-session/dupe-id", StreamErrorCode::BadRequest), // ambiguous pair
     ] {
         let err = open_resolver
             .connect("leaf", bad_svc)
@@ -4819,20 +4817,14 @@ fn session_stream_security_fail_fast_ownership_and_remote_gating_audit() {
                 "prefix refusal leaked real id: {err:?}"
             );
         }
-        if bad_svc == unowned_svc {
-            assert_eq!(
-                err.message,
-                format!("no session named \"{real_id}\" on host hub"),
-                "remote unowned refusal must match generic not_found"
-            );
-        }
     }
 
-    // P1: local caller (`"hub"`) CAN read the unowned personal session!
-    {
+    // Both local (`"hub"`) and linked remote (`"leaf"`) callers can read an unowned
+    // indexed terminal session, scrubbed on the serving host.
+    for caller in ["hub", "leaf"] {
         let res = open_resolver
-            .connect("hub", &unowned_svc)
-            .expect("local dial of unowned personal session must succeed");
+            .connect(caller, &unowned_svc)
+            .unwrap_or_else(|e| panic!("caller {caller} dial of unowned session failed: {e:?}"));
         let mut s = res.stream;
         s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
         s.write_all(&start_line_bytes(&TranscriptStreamStart::default()))
@@ -4845,7 +4837,7 @@ fn session_stream_security_fail_fast_ownership_and_remote_gating_audit() {
                 f,
                 TranscriptStreamFrame::Event(m) if m["prompt"]["text"] == "personal local session [redacted: token]"
             )),
-            "local personal session must stream scrubbed events: {frames:?}"
+            "caller {caller}: unowned session must stream scrubbed events: {frames:?}"
         );
     }
 
@@ -4942,10 +4934,11 @@ fn session_stream_security_fail_fast_ownership_and_remote_gating_audit() {
     }
 
     // (3) Real remote `leaf -> hub` dial over Zenoh bus:
-    //     - unowned personal session `real_id` is refused remotely (P1);
+    //     - unowned indexed terminal session `real_id` succeeds remotely, scrubs on
+    //       serving host, omits host paths, and audits in `hub_store`'s `command_log`;
     //     - owned descendant subagent `agent-sub-remote` succeeds remotely, scrubs on
     //       serving host, omits host paths, and audits in `hub_store`'s `command_log`;
-    //     - qualified owned `claude:dupe-id` succeeds remotely.
+    //     - qualified `claude:dupe-id` succeeds remotely.
     let hub_resolver_dyn: Arc<dyn ServiceResolver> = open_resolver.clone();
     let mut hub_srv = StreamServer::start_with_lock(
         &hub_sock,
@@ -4984,18 +4977,42 @@ fn session_stream_security_fail_fast_ownership_and_remote_gating_audit() {
         "hub link up",
     );
 
-    // Unowned personal session refused over real Zenoh bus.
-    let (rep_unowned, _) = dial_raw(
+    // Unowned indexed terminal session streams cleanly over real Zenoh bus with scrubbing & audit.
+    let (rep_unowned, unowned_s) = dial_raw(
         &leaf_sock,
         "hub",
         &unowned_svc,
-        &start_line_bytes(&TranscriptStreamStart::default()),
+        &start_line_bytes(&TranscriptStreamStart {
+            tail: true,
+            ..Default::default()
+        }),
     );
     assert_eq!(
-        rep_unowned["ok"], false,
-        "unowned session must be refused remotely: {rep_unowned}"
+        rep_unowned["ok"], true,
+        "linked peer dial of unowned indexed session must succeed: {rep_unowned}"
     );
-    assert_eq!(rep_unowned["code"], "not_found", "{rep_unowned}");
+    let mut unowned_r = BufReader::new(unowned_s);
+    let unowned_frames = read_all_frames(&mut unowned_r);
+    let unowned_wire = serde_json::to_string(&unowned_frames).unwrap();
+    assert!(
+        !unowned_wire.contains(&secret),
+        "secret leaked across bus on unowned session: {unowned_wire}"
+    );
+    assert!(
+        !unowned_wire.contains(&hub_root_str),
+        "host path leaked across bus on unowned session: {unowned_wire}"
+    );
+    assert!(
+        unowned_frames.iter().any(|f| matches!(
+            f,
+            TranscriptStreamFrame::Event(m) if m["prompt"]["text"] == "personal local session [redacted: token]"
+        )),
+        "expected scrubbed remote unowned session event: {unowned_frames:?}"
+    );
+    assert!(
+        matches!(unowned_frames.last(), Some(TranscriptStreamFrame::End(_))),
+        "ended remote unowned session must emit End: {unowned_frames:?}"
+    );
 
     // Owned descendant subagent streams cleanly over real Zenoh bus with scrubbing & audit.
     let remote_svc = format!("transcript-session/{sub_id}");
@@ -5040,19 +5057,21 @@ fn session_stream_security_fail_fast_ownership_and_remote_gating_audit() {
         TranscriptStreamFrame::Event(m) if m["prompt"]["text"] == "claude dupe"
     )));
 
-    // Verify `command_log` on hub audited the remote `transcript-session/<id>` dial.
+    // Verify `command_log` on hub audited both remote `transcript-session/<id>` dials.
     let logs = hub_store
         .list_commands(&CommandFilter {
             limit: 50,
             ..Default::default()
         })
         .unwrap();
-    assert!(
-        logs.iter().any(|r| {
-            r.host == "hub" && r.args == ["stream", "open", remote_svc.as_str(), "--from", "leaf"]
-        }),
-        "expected hub command_log audit entry for {remote_svc}, got: {logs:?}"
-    );
+    for audited_svc in [unowned_svc.as_str(), remote_svc.as_str()] {
+        assert!(
+            logs.iter().any(|r| {
+                r.host == "hub" && r.args == ["stream", "open", audited_svc, "--from", "leaf"]
+            }),
+            "expected hub command_log audit entry for {audited_svc}, got: {logs:?}"
+        );
+    }
     assert!(
         logs.iter()
             .all(|r| !r.args.iter().any(|a| a.contains(&secret))),

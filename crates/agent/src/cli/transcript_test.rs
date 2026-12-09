@@ -5103,18 +5103,18 @@ fn test_serve_transcript_session_id_security_refusals_and_path_free_errors() {
     }
 }
 
-/// P1 + L1 + L2 + L6:
-/// - Remote callers may read ONLY sessions owned by, or descended from, an agent
-///   in this host's own store; unowned personal sessions stay local-only and
-///   return the exact same generic `not_found` remotely as unknown IDs (P1/L1).
-/// - Remote ownership mismatches (`agent` + another agent's `session_id`) return
-///   the same generic `not_found` remotely without leaking ownership (L1).
+/// Linked-peer session access + L1 + L2 + L6:
+/// - Both local callers and linked remote peers may read any exact indexed
+///   session by `session_id` (including unowned terminal sessions, store-owned
+///   sessions, history, and descendant subagents), scrubbed on the serving host.
+/// - Remote ownership mismatches (`agent` + another/unowned `session_id`) return
+///   the same generic `not_found` remotely as unknown IDs (L1).
 /// - Internal errors return a fixed generic message to remote callers (L2).
 /// - Within-harness duplicate `session_id`s are refused as ambiguous (L6).
 /// - Backward pages echo the caller's tail `@origin` in `session_token` (L6).
 /// - Kimi mid-file `call_id`s stay unique across backward pages (L6).
 #[test]
-fn test_serve_transcript_p1_remote_ownership_l1_l2_and_l6() {
+fn test_serve_transcript_remote_session_access_l1_l2_and_l6() {
     let (env, _root, claude_dir, _agy_dir, kimi_dir) = env_with_session_dirs();
     let proj_a = claude_dir.join("-home-user-proj-a");
     let proj_b = claude_dir.join("-home-user-proj-b");
@@ -5193,14 +5193,14 @@ fn test_serve_transcript_p1_remote_ownership_l1_l2_and_l6() {
     };
     hook_other(&other_path);
 
-    // 3. Unowned personal session (NOT registered in any store).
+    // 3. Unowned terminal session (NOT registered in any store; e.g. direct lead startup).
     let personal_path = proj_a.join("personal-sess.jsonl");
     write_test_file(
         &personal_path.to_string_lossy(),
         &(serde_json::json!({
             "type": "user", "uuid": "u0", "sessionId": "personal-sess",
             "cwd": "/home/user/proj-a", "timestamp": "2026-08-01T12:00:10Z",
-            "message": {"role": "user", "content": "my private terminal session"}
+            "message": {"role": "user", "content": format!("direct terminal session {secret}")}
         })
         .to_string()
             + "\n"),
@@ -5244,8 +5244,7 @@ fn test_serve_transcript_p1_remote_ownership_l1_l2_and_l6() {
     );
     hook_other(&mixed_owned);
 
-    // P1 + L1: remote read of unowned personal session returns exact same generic `not_found`
-    // as an unknown ID (never revealing existence).
+    // L1: unknown ID remotely returns uniform generic `not_found`.
     let unknown_err = format!(
         "{:#}",
         serve_transcript(
@@ -5262,43 +5261,28 @@ fn test_serve_transcript_p1_remote_ownership_l1_l2_and_l6() {
         unknown_err,
         format!("no session named \"unknown-xyz\" on host {host}")
     );
-    let personal_remote_err = format!(
-        "{:#}",
-        serve_transcript(
-            &env.ctx,
-            &remote_caller,
-            TranscriptRequest {
-                session_id: "personal-sess".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap_err()
-    );
-    assert_eq!(
-        personal_remote_err,
-        format!("no session named \"personal-sess\" on host {host}"),
-        "remote unowned session must return uniform generic not_found"
-    );
 
-    // P1: local reads (both Context::background() and Caller::verified(own_host)) SUCCEED
-    // on the same unowned personal session.
-    for local_ctx in [&local_bg, &local_caller] {
-        let local_resp = serve_transcript(
+    // Linked peers AND local callers may read unowned indexed sessions by id,
+    // scrubbed on the serving host with path-free metadata.
+    for caller_ctx in [&local_bg, &local_caller, &remote_caller] {
+        let resp = serve_transcript(
             &env.ctx,
-            local_ctx,
+            caller_ctx,
             TranscriptRequest {
                 session_id: "personal-sess".into(),
                 ..Default::default()
             },
         )
         .unwrap();
+        let wire = serde_json::to_string(&resp).unwrap();
+        assert!(!wire.contains(&secret), "secret leaked: {wire}");
         assert_eq!(
-            local_resp.events[0]["prompt"]["text"],
-            "my private terminal session"
+            resp.events[0]["prompt"]["text"],
+            "direct terminal session [redacted: token]"
         );
     }
 
-    // P1: remote reads of owned current session, owned earlier history session, AND
+    // Remote reads of owned current session, owned earlier history session, AND
     // owned descendant subagent all SUCCEED and scrub on the serving host.
     for (sid, want_text) in [
         ("owned-cur", "current work"),
@@ -5319,88 +5303,67 @@ fn test_serve_transcript_p1_remote_ownership_l1_l2_and_l6() {
         assert_eq!(r.events[0]["prompt"]["text"], want_text, "{sid}");
     }
 
-    // L1: remote ownership mismatch (`worker` asking for `other-owned`) returns the exact
-    // same generic `not_found` (does NOT leak `"does not belong"` remotely); local keeps detail.
-    let remote_mismatch = format!(
-        "{:#}",
-        serve_transcript(
-            &env.ctx,
-            &remote_caller,
-            TranscriptRequest {
-                agent: "worker".into(),
-                session_id: "other-owned".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap_err()
-    );
-    assert_eq!(
-        remote_mismatch,
-        format!("no session named \"other-owned\" on host {host}")
-    );
-    let local_mismatch = format!(
-        "{:#}",
-        serve_transcript(
-            &env.ctx,
-            &local_caller,
-            TranscriptRequest {
-                agent: "worker".into(),
-                session_id: "other-owned".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap_err()
-    );
-    assert!(local_mismatch.contains("does not belong"), "{local_mismatch}");
-
-    // P1 + L6: remote filters out unowned before ambiguity check, so `mixed-dup` resolves
-    // cleanly to the owned session without revealing the unowned personal session exists;
-    // local sees both and refuses as ambiguous.
-    let remote_mixed = serve_transcript(
-        &env.ctx,
-        &remote_caller,
-        TranscriptRequest {
-            session_id: "mixed-dup".into(),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(remote_mixed.events[0]["prompt"]["text"], "owned mixed");
-    let local_mixed_err = format!(
-        "{:#}",
-        serve_transcript(
-            &env.ctx,
-            &local_caller,
-            TranscriptRequest {
-                session_id: "mixed-dup".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap_err()
-    );
-    assert!(
-        local_mixed_err.contains("matches multiple sessions"),
-        "{local_mixed_err}"
-    );
-
-    // L6: within-harness duplicate `same-harness-dup` is refused (both bare and `claude:`).
-    for sid in ["same-harness-dup", "claude:same-harness-dup"] {
-        let err = format!(
+    // L1: remote ownership mismatch (`worker` asking for `other-owned` or unowned
+    // `personal-sess`) returns the exact same generic `not_found` (does NOT leak
+    // `"does not belong"` remotely); local keeps detail.
+    for mismatch_sid in ["other-owned", "personal-sess"] {
+        let remote_mismatch = format!(
+            "{:#}",
+            serve_transcript(
+                &env.ctx,
+                &remote_caller,
+                TranscriptRequest {
+                    agent: "worker".into(),
+                    session_id: mismatch_sid.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+        );
+        assert_eq!(
+            remote_mismatch,
+            format!("no session named \"{mismatch_sid}\" on host {host}")
+        );
+        let local_mismatch = format!(
             "{:#}",
             serve_transcript(
                 &env.ctx,
                 &local_caller,
                 TranscriptRequest {
-                    session_id: sid.into(),
+                    agent: "worker".into(),
+                    session_id: mismatch_sid.into(),
                     ..Default::default()
                 },
             )
             .unwrap_err()
         );
         assert!(
-            err.contains("matches multiple sessions"),
-            "{sid} must be refused as ambiguous: {err}"
+            local_mismatch.contains("does not belong"),
+            "{local_mismatch}"
         );
+    }
+
+    // L6: within-harness duplicates (`mixed-dup`, `same-harness-dup`, and qualified
+    // `claude:same-harness-dup`) are refused as ambiguous for both local and remote callers.
+    for caller_ctx in [&local_caller, &remote_caller] {
+        for sid in ["mixed-dup", "same-harness-dup", "claude:same-harness-dup"] {
+            let err = format!(
+                "{:#}",
+                serve_transcript(
+                    &env.ctx,
+                    caller_ctx,
+                    TranscriptRequest {
+                        session_id: sid.into(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err()
+            );
+            assert!(
+                err.contains("matches multiple sessions"),
+                "{sid} must be refused as ambiguous: {err}"
+            );
+        }
     }
 
     // L2: internal errors are sanitized to a fixed string for remote callers only.
@@ -5577,8 +5540,7 @@ fn test_serve_transcript_p1_remote_ownership_l1_l2_and_l6() {
 /// - `open_regular_transcript_checked` enforces canonical containment + `O_NOFOLLOW`
 ///   + `fstat (dev, ino)` verification (M1).
 /// - Only paths in THIS host's own store (`a.store == own_dir`) skip `session_dirs`
-///   containment; another binary's store listing an outside file is refused even
-///   locally, and other-store sessions are invisible remotely (M2 + P1).
+///   containment; another binary's store listing an outside file is refused (M2).
 #[test]
 fn test_serve_transcript_m1_m2_containment_missing_parent_other_store_and_fstat() {
     use std::os::unix::fs::symlink;
