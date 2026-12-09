@@ -12,8 +12,8 @@ use std::time::Duration;
 use agent_base::gostd::strconv;
 use agent_base::util::shell_quote;
 use agent_bus::{
-    Context, FRICTION_GET, FRICTION_RESOLVE, FrictionEntry, FrictionRequest, FrictionResponse,
-    RemoteError, RpcClient,
+    Conn, Context, FRICTION_GET, FRICTION_RESOLVE, FrictionEntry, FrictionRequest,
+    FrictionResponse, RemoteError, RpcClient,
 };
 use agent_service::{
     close_friction, friction_entry_of, friction_is_open, original_friction, see_friction_peer,
@@ -190,6 +190,7 @@ enum NoConn {
 /// bus. With no bus, every request fails with why.
 struct FrictionBus {
     client: Option<RpcClient>,
+    bus_ctx: Option<Context>,
     err: Option<NoConn>,
 }
 
@@ -197,14 +198,17 @@ fn open_friction_bus(ctx: &Ctx, timeout: Duration) -> FrictionBus {
     match ctx.bus_connect() {
         Ok(nc) => FrictionBus {
             client: Some(RpcClient::new(nc, timeout)),
+            bus_ctx: None,
             err: None,
         },
         Err(e) if agent_bus::is_no_bus(&e) => FrictionBus {
             client: None,
+            bus_ctx: None,
             err: Some(NoConn::NoBus),
         },
         Err(e) => FrictionBus {
             client: None,
+            bus_ctx: None,
             err: Some(NoConn::Failed(format!(
                 "connecting to the agent bus: {e:#}"
             ))),
@@ -213,11 +217,22 @@ fn open_friction_bus(ctx: &Ctx, timeout: Duration) -> FrictionBus {
 }
 
 impl FrictionBus {
+    fn from_borrowed(nc: &Conn, bus_ctx: &Context, timeout: Duration) -> Self {
+        Self {
+            client: Some(RpcClient::new(nc.clone(), timeout)),
+            bus_ctx: Some(bus_ctx.clone()),
+            err: None,
+        }
+    }
+
     fn call(&self, host: &str, req: FrictionRequest) -> anyhow::Result<FrictionResponse> {
         match (&self.err, &self.client) {
             (Some(NoConn::NoBus), _) => Err(agent_bus::ErrNoBus.into()),
             (Some(NoConn::Failed(msg)), _) => Err(anyhow::anyhow!("{msg}")),
-            (None, Some(c)) => c.friction(&Context::background(), host, req),
+            (None, Some(c)) => match &self.bus_ctx {
+                Some(bctx) => c.friction(bctx, host, req),
+                None => c.friction(&Context::background(), host, req),
+            },
             (None, None) => Err(agent_bus::ErrNoBus.into()),
         }
     }
@@ -881,15 +896,37 @@ struct Target {
 /// links in turn (A linked to B linked to C), and prints a line for each.
 /// Entries on hosts it can't reach are listed with what to run.
 pub fn resolve_linked(ctx: &Ctx, f: &Friction) -> anyhow::Result<()> {
+    let mut out = String::new();
+    resolve_linked_live(ctx, f, None, &mut out)?;
+    if !out.is_empty() {
+        ctx.write_out(&out)?;
+    }
+    Ok(())
+}
+
+/// Like [`resolve_linked`], writing lines into `out` and borrowing a live bus
+/// [`Conn`] + cancellation [`Context`] when called from `control.sock`
+/// (zero `bus.sock` reconnects, never closing the borrowed `Conn`).
+pub(crate) fn resolve_linked_live(
+    ctx: &Ctx,
+    f: &Friction,
+    live_bus: Option<(&Conn, &Context, &str)>,
+    out: &mut String,
+) -> anyhow::Result<()> {
     let store = ctx.store()?;
     let links = store.list_friction_links(f.id)?;
     if links.is_empty() {
         return Ok(());
     }
-    let this_host = ctx.cfg().host.clone();
+    let this_host = live_bus
+        .map(|(_, _, h)| h.to_string())
+        .unwrap_or_else(|| ctx.cfg().host.clone());
     let from = friction_entry_of(store, &this_host, f)?;
-    let by = friction_who(ctx);
-    let who = friction_caller(ctx).0;
+    let (who, by) = if live_bus.is_some() {
+        ("user".to_string(), format!("user@{this_host}"))
+    } else {
+        (friction_caller(ctx).0, friction_who(ctx))
+    };
 
     let mut queue: VecDeque<Target> = links
         .into_iter()
@@ -903,7 +940,10 @@ pub fn resolve_linked(ctx: &Ctx, f: &Friction) -> anyhow::Result<()> {
         .collect();
     let mut left: Vec<Target> = Vec::new();
     let mut visited: HashSet<String> = HashSet::from([friction_key(&this_host, f.id)]);
-    let bus = open_friction_bus(ctx, Duration::ZERO);
+    let bus = match live_bus {
+        Some((nc, bctx, _)) => FrictionBus::from_borrowed(nc, bctx, Duration::ZERO),
+        None => open_friction_bus(ctx, Duration::ZERO),
+    };
 
     while let Some(mut t) = queue.pop_front() {
         if !visited.insert(friction_key(&t.host, t.id)) {
@@ -919,10 +959,11 @@ pub fn resolve_linked(ctx: &Ctx, f: &Friction) -> anyhow::Result<()> {
             visited.insert(friction_key(&this_host, g.id));
             if friction_is_open(&g.status) {
                 close_friction(store, &mut g, &f.status, &f.resolution, &who)?;
-                ctx.write_out(&format!(
-                    "Resolved #{} too (linked through another host's entry).\n",
+                let _ = writeln!(
+                    out,
+                    "Resolved #{} too (linked through another host's entry).",
                     g.id
-                ))?;
+                );
             }
             let via = friction_entry_of(store, &this_host, &g)?;
             for r in &via.links {
@@ -954,54 +995,67 @@ pub fn resolve_linked(ctx: &Ctx, f: &Friction) -> anyhow::Result<()> {
         let resp = match resp {
             Err(e) if is_refusal(&e) => {
                 // Its error says what to run.
-                ctx.write_out(&format!("{} didn't resolve {r}: {e:#}.\n", t.host))?;
+                let _ = writeln!(out, "{} didn't resolve {r}: {e:#}.", t.host);
                 continue;
             }
             Err(e) => {
-                ctx.write_out(&format!(
-                    "Couldn't reach {} to resolve {r}: {e:#}.\n",
-                    t.host
-                ))?;
+                let _ = writeln!(out, "Couldn't reach {} to resolve {r}: {e:#}.", t.host);
                 left.push(t);
                 continue;
             }
             Ok(resp) => resp,
         };
         let Some(e) = resp.entries.first() else {
-            ctx.write_out(&format!(
-                "{r} wasn't found: {} has no #{}, so it wasn't resolved (agent friction links shows it).\n",
+            let _ = writeln!(
+                out,
+                "{r} wasn't found: {} has no #{}, so it wasn't resolved (agent friction links shows it).",
                 t.host, t.id
-            ))?;
+            );
             continue;
         };
         let asked_uid = e.requested.as_ref().map_or(&e.uid, |q| &q.uid);
         if !t.uid.is_empty() && *asked_uid != t.uid {
-            ctx.write_out(&format!(
-                "{r} wasn't resolved: it's a different entry there now ({}); agent friction links shows it.\n",
+            let _ = writeln!(
+                out,
+                "{r} wasn't resolved: it's a different entry there now ({}); agent friction links shows it.",
                 clip(&e.summary, 60)
-            ))?;
+            );
             continue;
         }
         visited.insert(friction_key(&t.host, e.id));
         let eref = friction_ref(&t.host, e.id);
         if resp.resolved {
-            ctx.write_out(&format!("Resolved {eref} too.\n"))?;
+            let _ = writeln!(out, "Resolved {eref} too.");
         } else {
-            ctx.write_out(&format!(
-                "{eref} was already {}{}.\n",
+            let _ = writeln!(
+                out,
+                "{eref} was already {}{}.",
                 e.status,
                 by_whom_name(&e.resolved_by)
-            ))?;
+            );
         }
         if let Some(l) = &mut t.link {
             see_friction_peer(l, e, Time::now());
             if store.update_friction_link(l).is_ok() {
-                ctx.publish_changed(agent_bus::CHANGED_FRICTION, &l.friction_id.to_string());
+                if let Some((nc, _, _)) = live_bus {
+                    let _ = agent_bus::publish_changed(
+                        nc,
+                        &agent_bus::ChangedEvent {
+                            host: this_host.clone(),
+                            what: agent_bus::CHANGED_FRICTION.to_string(),
+                            id: l.friction_id.to_string(),
+                            at: agent_bus::time_now(),
+                        },
+                    );
+                    let _ = nc.flush_timeout(Duration::from_secs(1));
+                } else {
+                    ctx.publish_changed(agent_bus::CHANGED_FRICTION, &l.friction_id.to_string());
+                }
             }
         }
         for r in &e.links {
             queue.push_back(Target {
-                host: canonical_host(ctx, &r.host),
+                host: agent_bus::canonical_host(ctx.cfg().bus_dir(), &this_host, &r.host),
                 id: r.id,
                 uid: r.uid.clone(),
                 link: None,
@@ -1011,8 +1065,9 @@ pub fn resolve_linked(ctx: &Ctx, f: &Friction) -> anyhow::Result<()> {
     }
 
     if !left.is_empty() {
-        let mut out = format!(
-            "Left to do, once those hosts' buses answer: agent friction resolve {} --linked\n",
+        let _ = writeln!(
+            out,
+            "Left to do, once those hosts' buses answer: agent friction resolve {} --linked",
             f.id
         );
         for t in &left {
@@ -1024,7 +1079,6 @@ pub fn resolve_linked(ctx: &Ctx, f: &Friction) -> anyhow::Result<()> {
                 resolve_flags(&f.status, &f.resolution)
             );
         }
-        ctx.write_out(&out)?;
     }
     Ok(())
 }

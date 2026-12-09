@@ -266,7 +266,7 @@ fn bus_run_serves_until_stopped() {
             assert_eq!(hello.stream_socket, expected_stream.to_string_lossy());
             assert_eq!(
                 hello.capabilities,
-                vec!["rpc", "events", "focus", "transcript", "view"]
+                vec!["rpc", "events", "focus", "transcript", "view", "manage_ops"]
             );
         }
 

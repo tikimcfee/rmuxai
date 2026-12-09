@@ -3,15 +3,19 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Read as _;
 
+use std::time::Duration;
+
 use agent_base::gostd::{os, strconv};
 use agent_base::util::{self, shell_join};
 use agent_buildinfo as buildinfo;
-use agent_service::friction_is_open;
+use agent_bus::{Conn, Context};
+use agent_service::{friction_entry_of, friction_is_open};
 use agent_store::{
     AttachedCommand, CommandFilter, FRICTION_ACCEPTED, FRICTION_DUPLICATE, FRICTION_OPEN,
     FRICTION_RESOLVED, FRICTION_WONTFIX, Friction, FrictionFilter, FrictionLink, FrictionVote,
     Time, gojson,
 };
+use agent_wire::{FrictionResolveRequest, FrictionResolveResponse};
 use chrono::TimeDelta;
 use serde::Serialize;
 
@@ -19,7 +23,7 @@ use super::command::{ArgRule, Def, Doc};
 use super::exit::ExitError;
 use super::friction_links::{
     LinkView, format_export_links, format_friction_links, format_link_marker, links_of,
-    resolve_linked,
+    resolve_linked, resolve_linked_live,
 };
 use super::history::clip;
 use super::root::{self, Ctx};
@@ -1063,10 +1067,21 @@ pub fn run_friction_resolve(ctx: &Ctx, args: &FrictionResolveArgs) -> anyhow::Re
     if args.linked {
         return resolve_linked_only(ctx, args, &note);
     }
-    if note.is_empty() && args.dup.is_empty() {
-        anyhow::bail!(
-            "--note is required: say how it was fixed, or with --wontfix, why it won't be (or close it with --dup ID)"
-        );
+    if args.dup.is_empty() {
+        if note.is_empty() {
+            anyhow::bail!(
+                "--note is required: say how it was fixed, or with --wontfix, why it won't be (or close it with --dup ID)"
+            );
+        }
+        let f = get_friction(ctx, &args.args[0])?;
+        let req = FrictionResolveRequest {
+            id: f.id,
+            note,
+            wontfix: args.wontfix,
+            only: args.only,
+        };
+        let resp = exec_friction_resolve(ctx, &req, None)?;
+        return ctx.write_out(&resp.output);
     }
     let mut f = get_friction(ctx, &args.args[0])?;
     if f.status != FRICTION_OPEN && f.status != FRICTION_ACCEPTED {
@@ -1078,67 +1093,115 @@ pub fn run_friction_resolve(ctx: &Ctx, args: &FrictionResolveArgs) -> anyhow::Re
         );
     }
 
-    let mut original: Option<Friction> = None;
-    if !args.dup.is_empty() {
-        let mut o = get_friction(ctx, &args.dup)?;
-        // Duplicates stay one level deep: point at the original's original.
-        if o.status == FRICTION_DUPLICATE {
-            o = get_friction(ctx, &o.duplicate_of.to_string())?;
-        }
-        if o.id == f.id {
-            anyhow::bail!("friction #{} can't be a duplicate of itself", f.id);
-        }
-        original = Some(o);
+    let mut o = get_friction(ctx, &args.dup)?;
+    // Duplicates stay one level deep: point at the original's original.
+    if o.status == FRICTION_DUPLICATE {
+        o = get_friction(ctx, &o.duplicate_of.to_string())?;
+    }
+    if o.id == f.id {
+        anyhow::bail!("friction #{} can't be a duplicate of itself", f.id);
     }
 
     let store = ctx.store()?;
-    let mut had_links = false;
-    if original.is_some() {
-        had_links = !store.list_friction_links(f.id)?.is_empty();
-    }
+    let had_links = !store.list_friction_links(f.id)?.is_empty();
 
     let now = Time::now();
     f.updated_at = now;
     f.resolved_at = now;
     f.resolution = note;
     f.resolved_by = friction_caller(ctx).0;
-    if let Some(o) = &original {
-        f.status = FRICTION_DUPLICATE.to_string();
-        f.duplicate_of = o.id;
-    } else if args.wontfix {
-        f.status = FRICTION_WONTFIX.to_string();
-    } else {
-        f.status = FRICTION_RESOLVED.to_string();
-    }
+    f.status = FRICTION_DUPLICATE.to_string();
+    f.duplicate_of = o.id;
     store.update_friction(&f)?;
     ctx.publish_changed(agent_bus::CHANGED_FRICTION, &f.id.to_string());
 
-    if let Some(o) = &original {
-        let votes = match store.get_friction(o.id) {
-            Ok(Some(updated)) => updated.votes,
-            _ => o.votes,
-        };
-        let mut out = format!(
-            "Closed friction #{} as a duplicate of #{} (now +{votes}).\n",
-            f.id, o.id
+    let votes = match store.get_friction(o.id) {
+        Ok(Some(updated)) => updated.votes,
+        _ => o.votes,
+    };
+    let mut out = format!(
+        "Closed friction #{} as a duplicate of #{} (now +{votes}).\n",
+        f.id, o.id
+    );
+    if had_links {
+        let _ = writeln!(out, "Its links to other hosts' entries moved to #{}.", o.id);
+    }
+    ctx.write_out(&out)
+}
+
+/// Shared implementation of `agent friction resolve` (non-`--dup`, non-`--linked`)
+/// and the local-only `control.sock` `friction_resolve` op.
+pub(crate) fn exec_friction_resolve(
+    ctx: &Ctx,
+    req: &FrictionResolveRequest,
+    live_bus: Option<(&Conn, &Context, &str)>,
+) -> anyhow::Result<FrictionResolveResponse> {
+    let note = req.note.trim().to_string();
+    if note.is_empty() {
+        anyhow::bail!(
+            "--note is required: say how it was fixed, or with --wontfix, why it won't be (or close it with --dup ID)"
         );
-        if had_links {
-            let _ = writeln!(out, "Its links to other hosts' entries moved to #{}.", o.id);
-        }
-        return ctx.write_out(&out);
     }
-    if f.status == FRICTION_WONTFIX {
-        ctx.write_out(&format!(
-            "Closed friction #{} ({}) as wontfix.\n",
-            f.id, f.kind
-        ))?;
+    if req.id < 1 {
+        anyhow::bail!(
+            "{} isn't a friction id: ids are numbers, like 12 or #12 (agent friction list shows them)",
+            strconv::quote(&req.id.to_string())
+        );
+    }
+    let mut f = get_friction(ctx, &req.id.to_string())?;
+    if f.status != FRICTION_OPEN && f.status != FRICTION_ACCEPTED {
+        anyhow::bail!(
+            "friction #{} is already closed as {}{}",
+            f.id,
+            f.status,
+            by_whom(&f)
+        );
+    }
+
+    let store = ctx.store()?;
+    let own_host = live_bus
+        .map(|(_, _, h)| h.to_string())
+        .unwrap_or_else(|| ctx.cfg().host.clone());
+    let now = Time::now();
+    f.updated_at = now;
+    f.resolved_at = now;
+    f.resolution = note;
+    f.resolved_by = if live_bus.is_some() {
+        "user".to_string()
     } else {
-        ctx.write_out(&format!("Resolved friction #{} ({}).\n", f.id, f.kind))?;
+        friction_caller(ctx).0
+    };
+    f.status = if req.wontfix {
+        FRICTION_WONTFIX.to_string()
+    } else {
+        FRICTION_RESOLVED.to_string()
+    };
+    store.update_friction(&f)?;
+    if let Some((nc, _, _)) = live_bus {
+        let _ = agent_bus::publish_changed(
+            nc,
+            &agent_bus::ChangedEvent {
+                host: own_host.clone(),
+                what: agent_bus::CHANGED_FRICTION.to_string(),
+                id: f.id.to_string(),
+                at: agent_bus::time_now(),
+            },
+        );
+        let _ = nc.flush_timeout(Duration::from_secs(1));
+    } else {
+        ctx.publish_changed(agent_bus::CHANGED_FRICTION, &f.id.to_string());
     }
-    if args.only {
-        return Ok(());
+
+    let mut out = if f.status == FRICTION_WONTFIX {
+        format!("Closed friction #{} ({}) as wontfix.\n", f.id, f.kind)
+    } else {
+        format!("Resolved friction #{} ({}).\n", f.id, f.kind)
+    };
+    if !req.only {
+        resolve_linked_live(ctx, &f, live_bus, &mut out)?;
     }
-    resolve_linked(ctx, &f)
+    let entry = friction_entry_of(store, &own_host, &f)?;
+    Ok(FrictionResolveResponse { entry, output: out })
 }
 
 /// resolve --linked: passes a closed entry's resolution on to its linked

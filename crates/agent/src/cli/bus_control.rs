@@ -55,7 +55,10 @@ use agent_wire::{
     CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_CLOSE_TOO_MANY_CONNECTIONS, CONTROL_EV_BUS,
     CONTROL_EV_CLOSING, ControlClosingEvent, ControlEvent, ControlHelloData, ControlHostResult,
     ControlOp, ControlRequest, ControlResponse, DEFAULT_VIEW_SESSIONS,
-    DEFAULT_VIEW_USAGE_BUDGET_MS, KindedEvent, ManageViewRequest, OP_VIEW,
+    DEFAULT_VIEW_USAGE_BUDGET_MS, FrictionResolveRequest, KindedEvent, ManageBackupRequest,
+    ManagePruneRequest, ManageTrackRequest, ManageUntrackRequest, ManageViewRequest,
+    OP_FRICTION_RESOLVE, OP_MANAGE_BACKUP, OP_MANAGE_PRUNE, OP_MANAGE_TRACK, OP_MANAGE_UNTRACK,
+    OP_VIEW,
 };
 
 #[cfg(target_os = "macos")]
@@ -122,7 +125,14 @@ pub(crate) const CONTROL_ALL_TARGET_OPS: &[&str] = &[
 /// Local-only `control.sock` RPC ops that execute strictly in-process on this
 /// host and are NEVER registered in `agent_bus::ALL_OPS`, `RpcServer`
 /// queryables, or Zenoh peer ACLs.
-pub(crate) const LOCAL_ONLY_OPS: &[&str] = &[OP_VIEW];
+pub(crate) const LOCAL_ONLY_OPS: &[&str] = &[
+    OP_VIEW,
+    OP_MANAGE_BACKUP,
+    OP_MANAGE_PRUNE,
+    OP_MANAGE_TRACK,
+    OP_MANAGE_UNTRACK,
+    OP_FRICTION_RESOLVE,
+];
 
 /// Bounds initial remote-event subscription flush.
 const SUBSCRIBE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
@@ -131,7 +141,8 @@ const SUBSCRIBE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 const FOCUS_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Capabilities advertised in `Hello` replies.
-const CONTROL_CAPABILITIES: &[&str] = &["rpc", "events", "focus", "transcript", "view"];
+const CONTROL_CAPABILITIES: &[&str] =
+    &["rpc", "events", "focus", "transcript", "view", "manage_ops"];
 
 /// Terminal frame written via the `/dev/null` reserve FD under `EMFILE`.
 const CONTROL_EMFILE_REPLY: &[u8] =
@@ -2589,6 +2600,7 @@ fn run_local_only_op(
     payload_bytes: &[u8],
     version_stamp: (&str, u64),
 ) -> Result<Option<Box<serde_json::value::RawValue>>, String> {
+    let qctx = share.quiet_ctx();
     match rpc {
         OP_VIEW => {
             let mut req: ManageViewRequest = if payload_bytes.is_empty() {
@@ -2607,7 +2619,6 @@ fn run_local_only_op(
             if req.manage.usage_budget_ms <= 0 {
                 req.manage.usage_budget_ms = DEFAULT_VIEW_USAGE_BUDGET_MS;
             }
-            let qctx = share.quiet_ctx();
             let live_bus = super::manage::LiveViewBus {
                 nc: &shared.nc,
                 bus_ctx: ctx,
@@ -2621,6 +2632,95 @@ fn run_local_only_op(
             let raw = serde_json::value::to_raw_value(&view)
                 .map_err(|e| format!("encoding {OP_VIEW} reply: {e}"))?;
             check_view_reply_limit(raw.get().len(), MAX_CONTROL_RESP_LINE)?;
+            Ok(Some(raw))
+        }
+        OP_MANAGE_BACKUP => {
+            let req: ManageBackupRequest = if payload_bytes.is_empty() {
+                ManageBackupRequest::default()
+            } else {
+                serde_json::from_slice(payload_bytes)
+                    .map_err(|e| format!("malformed {OP_MANAGE_BACKUP} request: {e}"))?
+            };
+            let resp =
+                super::manage::exec_backup(&qctx, &req, Some(&shared.nc), Some(&shared.own_host))
+                    .map_err(|e| format!("{e:#}"))?;
+            shared.rpc.invalidate_manage_cache();
+            let raw = serde_json::value::to_raw_value(&resp)
+                .map_err(|e| format!("encoding {OP_MANAGE_BACKUP} reply: {e}"))?;
+            Ok(Some(raw))
+        }
+        OP_MANAGE_PRUNE => {
+            let req: ManagePruneRequest = if payload_bytes.is_empty() {
+                ManagePruneRequest::default()
+            } else {
+                serde_json::from_slice(payload_bytes)
+                    .map_err(|e| format!("malformed {OP_MANAGE_PRUNE} request: {e}"))?
+            };
+            let resp =
+                super::manage::exec_prune(&qctx, &req, Some(&shared.nc), Some(&shared.own_host))
+                    .map_err(|e| format!("{e:#}"))?;
+            if !resp.dry_run && (resp.total_rows > 0 || resp.log_files > 0) {
+                shared.rpc.invalidate_manage_cache();
+            }
+            let raw = serde_json::value::to_raw_value(&resp)
+                .map_err(|e| format!("encoding {OP_MANAGE_PRUNE} reply: {e}"))?;
+            Ok(Some(raw))
+        }
+        OP_MANAGE_TRACK => {
+            let req: ManageTrackRequest = if payload_bytes.is_empty() {
+                ManageTrackRequest::default()
+            } else {
+                serde_json::from_slice(payload_bytes)
+                    .map_err(|e| format!("malformed {OP_MANAGE_TRACK} request: {e}"))?
+            };
+            let resp =
+                super::manage::exec_track(&qctx, &req, Some(&shared.nc), Some(&shared.own_host))
+                    .map_err(|e| format!("{e:#}"))?;
+            if resp.tracked > 0 {
+                shared.rpc.invalidate_manage_cache();
+            }
+            let raw = serde_json::value::to_raw_value(&resp)
+                .map_err(|e| format!("encoding {OP_MANAGE_TRACK} reply: {e}"))?;
+            Ok(Some(raw))
+        }
+        OP_MANAGE_UNTRACK => {
+            let req: ManageUntrackRequest = if payload_bytes.is_empty() {
+                ManageUntrackRequest::default()
+            } else {
+                serde_json::from_slice(payload_bytes)
+                    .map_err(|e| format!("malformed {OP_MANAGE_UNTRACK} request: {e}"))?
+            };
+            let resp = super::manage::exec_untrack(
+                &qctx,
+                &req,
+                Some("a person"),
+                Some(&shared.nc),
+                Some(&shared.own_host),
+            )
+            .map_err(|e| format!("{e:#}"))?;
+            if !resp.dry_run && resp.untracked > 0 {
+                shared.rpc.invalidate_manage_cache();
+            }
+            let raw = serde_json::value::to_raw_value(&resp)
+                .map_err(|e| format!("encoding {OP_MANAGE_UNTRACK} reply: {e}"))?;
+            Ok(Some(raw))
+        }
+        OP_FRICTION_RESOLVE => {
+            let req: FrictionResolveRequest = if payload_bytes.is_empty() {
+                FrictionResolveRequest::default()
+            } else {
+                serde_json::from_slice(payload_bytes)
+                    .map_err(|e| format!("malformed {OP_FRICTION_RESOLVE} request: {e}"))?
+            };
+            let resp = super::friction::exec_friction_resolve(
+                &qctx,
+                &req,
+                Some((&shared.nc, ctx, &shared.own_host)),
+            )
+            .map_err(|e| format!("{e:#}"))?;
+            shared.rpc.invalidate_manage_cache();
+            let raw = serde_json::value::to_raw_value(&resp)
+                .map_err(|e| format!("encoding {OP_FRICTION_RESOLVE} reply: {e}"))?;
             Ok(Some(raw))
         }
         other => Err(format!("unknown local-only RPC op {}", quote(other))),
@@ -2907,6 +3007,7 @@ mod tests {
         held_task_id: String,
         manage_calls: AtomicUsize,
         last_manage_req: Mutex<Option<agent_wire::ManageRequest>>,
+        friction_resolves: AtomicUsize,
         last_caller: Mutex<Option<Caller>>,
         last_deadline: Mutex<Option<std::time::Instant>>,
     }
@@ -2974,7 +3075,28 @@ mod tests {
             anyhow::bail!("unused")
         }
 
-        fn friction(&self, _: &Context, _: FrictionRequest) -> anyhow::Result<FrictionResponse> {
+        fn friction(
+            &self,
+            ctx: &Context,
+            req: FrictionRequest,
+        ) -> anyhow::Result<FrictionResponse> {
+            *self.last_caller.lock().unwrap() = ctx.caller().cloned();
+            if req.action == agent_bus::FRICTION_RESOLVE {
+                self.friction_resolves.fetch_add(1, Ordering::SeqCst);
+                return Ok(FrictionResponse {
+                    resolved: true,
+                    entries: vec![agent_bus::FrictionEntry {
+                        id: req.id,
+                        uid: req.uid,
+                        host: self.host.clone(),
+                        status: req.status,
+                        resolution: req.note,
+                        resolved_by: req.by,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                });
+            }
             anyhow::bail!("unused")
         }
 
@@ -3127,6 +3249,7 @@ mod tests {
                 held_task_id: format!("{host}-t1"),
                 manage_calls: AtomicUsize::new(0),
                 last_manage_req: Mutex::new(None),
+                friction_resolves: AtomicUsize::new(0),
                 last_caller: Mutex::new(None),
                 last_deadline: Mutex::new(None),
             };
@@ -3354,7 +3477,7 @@ mod tests {
         );
         assert_eq!(
             hello.capabilities,
-            vec!["rpc", "events", "focus", "transcript", "view"]
+            vec!["rpc", "events", "focus", "transcript", "view", "manage_ops"]
         );
         drop(w);
         drop(r);
@@ -5967,6 +6090,34 @@ mod tests {
         cfg.serves_tasks = true;
         let mut srv = ControlServer::start_with_lock(&sock_path, Some(&lock_path), cfg).unwrap();
 
+        let (mut w, mut r) = connect_client(&sock_path);
+        let mut next_id = 1u64;
+        for &op in LOCAL_ONLY_OPS {
+            for bad_target in ["all", "tasks", "laptop"] {
+                send_req(
+                    &mut w,
+                    &ControlRequest {
+                        id: next_id,
+                        op: ControlOp::Rpc {
+                            target: bad_target.into(),
+                            rpc: op.into(),
+                            payload: None,
+                        },
+                    },
+                );
+                let resp = read_response(&mut r, "reject non-local target");
+                assert!(!resp.ok, "{op} with target {bad_target:?} must fail");
+                assert!(
+                    resp.error.contains("local-only"),
+                    "{op} with target {bad_target:?}: {}",
+                    resp.error
+                );
+                next_id += 1;
+            }
+        }
+        drop(w);
+        drop(r);
+
         let client = RpcClient::new(leaf.nc.clone(), Duration::from_secs(10));
         for &op in LOCAL_ONLY_OPS {
             let (bctx, _cancel) =
@@ -6150,6 +6301,545 @@ mod tests {
             got_hosts, twelve,
             "bounded worker pool must preserve host order"
         );
+
+        drop(w);
+        drop(r);
+        srv.stop();
+    }
+
+    #[test]
+    fn control_sock_manage_backup_and_prune_round_trip_and_bump_host_ver() {
+        let busd = require_busd();
+        let node = ControlTestNode::start_single("hub", busd);
+
+        // Seed one old command_log record (>60d ago) so prune has real rows to delete.
+        let old_dt = chrono::Utc::now() - chrono::Duration::days(60);
+        let old_ts = agent_store::Time::parse_rfc3339(&old_dt.to_rfc3339()).unwrap();
+        let mut old_cmd = agent_store::CommandRecord {
+            id: 0,
+            started_at: old_ts,
+            duration_ms: 5,
+            host: "hub".into(),
+            agent: String::new(),
+            parent: String::new(),
+            cwd: "/tmp".into(),
+            args: vec!["list".into()],
+            exit_code: 0,
+            error: String::new(),
+            build: String::new(),
+        };
+        node.store.log_command(&mut old_cmd).unwrap();
+        assert_eq!(
+            node.store
+                .list_commands(&agent_store::CommandFilter::default())
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let sock_path = control_socket_path(&node.bus_dir);
+        let lock_path = control_lock_path(&node.bus_dir);
+        let mut cfg = node.control_cfg(DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES);
+        cfg.ctx_share = Some(node_ctx_share(&node));
+        let mut srv = ControlServer::start_with_lock(&sock_path, Some(&lock_path), cfg).unwrap();
+
+        let (mut w, mut r) = connect_client(&sock_path);
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 1,
+                op: ControlOp::EventsSubscribe {
+                    hosts: vec!["hub".into()],
+                },
+            },
+        );
+        let sub_resp = read_response(&mut r, "events_subscribe");
+        assert!(sub_resp.ok);
+        let ver0 = sub_resp.host_ver;
+
+        // Prime OP_MANAGE cache once before mutations.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 2,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: OP_MANAGE.into(),
+                    payload: Some(serde_json::json!({})),
+                },
+            },
+        );
+        let m1 = loop {
+            let v = read_json(&mut r, "prime manage cache");
+            if v.get("id").and_then(|x| x.as_u64()) == Some(2) {
+                break serde_json::from_value::<ControlResponse>(v).unwrap();
+            }
+        };
+        assert!(m1.ok);
+        assert_eq!(node.handler.manage_calls.load(Ordering::SeqCst), 1);
+
+        // 1. manage_backup creates backup file, returns structured Backup, bumps host_ver.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 3,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: OP_MANAGE_BACKUP.into(),
+                    payload: Some(serde_json::json!({"keep": 0})),
+                },
+            },
+        );
+        let mut backup_resp: Option<ControlResponse> = None;
+        let mut backup_ev: Option<ControlEvent> = None;
+        while backup_resp.is_none() || backup_ev.is_none() {
+            let v = read_json(&mut r, "backup resp/event");
+            if v.get("ev").and_then(|x| x.as_str()) == Some(CONTROL_EV_BUS) {
+                let ev: ControlEvent = serde_json::from_value(v).unwrap();
+                if matches!(&ev.event, KindedEvent::Changed(c) if c.what == agent_bus::CHANGED_DATA)
+                {
+                    backup_ev = Some(ev);
+                }
+            } else if v.get("id").and_then(|x| x.as_u64()) == Some(3) {
+                backup_resp = Some(serde_json::from_value(v).unwrap());
+            }
+        }
+        let resp = backup_resp.unwrap();
+        assert!(resp.ok, "{resp:?}");
+        let b: agent_wire::ManageBackupResponse =
+            serde_json::from_str(resp.data.unwrap().get()).unwrap();
+        assert!(
+            Path::new(&b.backup.path).exists(),
+            "backup file missing: {}",
+            b.backup.path
+        );
+        assert!(b.backup.bytes > 0);
+        assert!(b.output.contains("Backed up to"), "{}", b.output);
+        let ver1 = backup_ev.unwrap().host_ver;
+        assert!(ver1 > ver0, "expected host_ver bump: {ver0} -> {ver1}");
+
+        // 2. manage_prune dry_run previews without deleting rows or bumping host_ver.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 4,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: OP_MANAGE_PRUNE.into(),
+                    payload: Some(serde_json::json!({"older_than": "30d", "dry_run": true})),
+                },
+            },
+        );
+        let dry_resp = loop {
+            let v = read_json(&mut r, "prune dry_run");
+            if v.get("id").and_then(|x| x.as_u64()) == Some(4) {
+                break serde_json::from_value::<ControlResponse>(v).unwrap();
+            }
+        };
+        assert!(dry_resp.ok, "{dry_resp:?}");
+        let dry: agent_wire::ManagePruneResponse =
+            serde_json::from_str(dry_resp.data.unwrap().get()).unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.total_rows, 1);
+        assert!(dry.backup.is_none());
+        assert!(dry.output.contains("Would delete"), "{}", dry.output);
+        assert_eq!(
+            node.store
+                .list_commands(&agent_store::CommandFilter::default())
+                .unwrap()
+                .len(),
+            1,
+            "dry_run must not delete rows"
+        );
+        assert_eq!(
+            node.host_ver.host_ver(),
+            ver1,
+            "dry_run must not bump host_ver"
+        );
+
+        // Prime manage cache again before real prune so we can prove invalidation.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 5,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: OP_MANAGE.into(),
+                    payload: Some(serde_json::json!({})),
+                },
+            },
+        );
+        let _ = loop {
+            let v = read_json(&mut r, "manage cache pre-prune");
+            if v.get("id").and_then(|x| x.as_u64()) == Some(5) {
+                break serde_json::from_value::<ControlResponse>(v).unwrap();
+            }
+        };
+        let calls_before_prune = node.handler.manage_calls.load(Ordering::SeqCst);
+
+        // 3. Real manage_prune deletes old row, creates pre-prune backup,
+        //    invalidates manage cache, and publishes CHANGED_DATA.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 6,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: OP_MANAGE_PRUNE.into(),
+                    payload: Some(serde_json::json!({"older_than": "30d", "dry_run": false})),
+                },
+            },
+        );
+        let mut prune_resp: Option<ControlResponse> = None;
+        let mut prune_ev: Option<ControlEvent> = None;
+        while prune_resp.is_none() || prune_ev.is_none() {
+            let v = read_json(&mut r, "prune real resp/event");
+            if v.get("ev").and_then(|x| x.as_str()) == Some(CONTROL_EV_BUS) {
+                let ev: ControlEvent = serde_json::from_value(v).unwrap();
+                if matches!(&ev.event, KindedEvent::Changed(c) if c.what == agent_bus::CHANGED_DATA)
+                    && ev.host_ver > ver1
+                {
+                    prune_ev = Some(ev);
+                }
+            } else if v.get("id").and_then(|x| x.as_u64()) == Some(6) {
+                prune_resp = Some(serde_json::from_value(v).unwrap());
+            }
+        }
+        let resp = prune_resp.unwrap();
+        assert!(resp.ok, "{resp:?}");
+        let pruned: agent_wire::ManagePruneResponse =
+            serde_json::from_str(resp.data.unwrap().get()).unwrap();
+        assert!(!pruned.dry_run);
+        assert_eq!(pruned.total_rows, 1);
+        assert!(pruned.backup.is_some(), "pre-prune backup expected");
+        assert!(
+            pruned.output.contains("Deleted 1 record"),
+            "{}",
+            pruned.output
+        );
+        assert!(
+            node.store
+                .list_commands(&agent_store::CommandFilter::default())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(prune_ev.unwrap().host_ver > ver1);
+
+        // Next OP_MANAGE misses the invalidated cache.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 7,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: OP_MANAGE.into(),
+                    payload: Some(serde_json::json!({})),
+                },
+            },
+        );
+        let _ = loop {
+            let v = read_json(&mut r, "manage cache post-prune");
+            if v.get("id").and_then(|x| x.as_u64()) == Some(7) {
+                break serde_json::from_value::<ControlResponse>(v).unwrap();
+            }
+        };
+        assert!(
+            node.handler.manage_calls.load(Ordering::SeqCst) > calls_before_prune,
+            "manage_prune must invalidate OP_MANAGE cache"
+        );
+
+        drop(w);
+        drop(r);
+        srv.stop();
+    }
+
+    #[test]
+    fn control_sock_manage_untrack_and_track_enforce_force_and_publish_sessions_changed() {
+        let busd = require_busd();
+        let node = ControlTestNode::start_single("hub", busd);
+
+        // Seed a running session recorded in SQLite (session_report status "idle")
+        // with a transcript file inside the isolated claude config dir.
+        let share = node_ctx_share(&node);
+        let iso = super::super::testenv::isolate();
+        let proj_dir = iso
+            .claude_config_dir
+            .join("projects")
+            .join("-tmp-ctl-untrack");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+        let sess_id = format!("ctl-run-{}", std::process::id());
+        let transcript_path = proj_dir.join(format!("{sess_id}.jsonl"));
+        std::fs::write(
+            &transcript_path,
+            format!(
+                "{{\"type\":\"user\",\"sessionId\":\"{sess_id}\",\"cwd\":\"/tmp\",\"message\":{{\"role\":\"user\",\"content\":\"hello\"}}}}\n"
+            ),
+        )
+        .unwrap();
+        // Register this session as live via the per-DB `set_claude_sessions`
+        // test seam so `live_now` classifies it as `SessionState::Running`.
+        let db_path = node
+            ._dir
+            .path()
+            .join("rmuxai.db")
+            .to_string_lossy()
+            .into_owned();
+        let live_id = sess_id.clone();
+        super::super::sessions::set_claude_sessions(
+            &db_path,
+            Arc::new(move || {
+                Ok(HashMap::from([(
+                    live_id.clone(),
+                    agent_base::types::Status::Idle,
+                )]))
+            }),
+        );
+        node.store
+            .record_session_report(&agent_store::SessionReport {
+                session_id: sess_id.clone(),
+                harness: "claude".into(),
+                status: "idle".into(),
+                end_reason: String::new(),
+                event: "Stop".into(),
+                detail: String::new(),
+                transcript: transcript_path.to_string_lossy().into_owned(),
+                at: agent_store::Time::now(),
+            })
+            .unwrap();
+        let sess_key = format!("claude:{sess_id}");
+
+        let sock_path = control_socket_path(&node.bus_dir);
+        let lock_path = control_lock_path(&node.bus_dir);
+        let mut cfg = node.control_cfg(DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES);
+        cfg.ctx_share = Some(share);
+        let mut srv = ControlServer::start_with_lock(&sock_path, Some(&lock_path), cfg).unwrap();
+
+        let (mut w, mut r) = connect_client(&sock_path);
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 1,
+                op: ControlOp::EventsSubscribe {
+                    hosts: vec!["hub".into()],
+                },
+            },
+        );
+        let sub_resp = read_response(&mut r, "events_subscribe");
+        assert!(sub_resp.ok);
+        let ver0 = sub_resp.host_ver;
+
+        // 1. Running session refused without force: true.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 2,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: OP_MANAGE_UNTRACK.into(),
+                    payload: Some(serde_json::json!({"keys": [sess_key], "force": false})),
+                },
+            },
+        );
+        let resp = loop {
+            let v = read_json(&mut r, "untrack running without force");
+            if v.get("id").and_then(|x| x.as_u64()) == Some(2) {
+                break serde_json::from_value::<ControlResponse>(v).unwrap();
+            }
+        };
+        assert!(!resp.ok, "running session must be refused without force");
+        assert!(resp.error.contains("--force"), "{}", resp.error);
+
+        // 2. Running session untracked with force: true; publishes CHANGED_SESSIONS.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 3,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: OP_MANAGE_UNTRACK.into(),
+                    payload: Some(serde_json::json!({"keys": [sess_key], "force": true})),
+                },
+            },
+        );
+        let mut untrack_resp: Option<ControlResponse> = None;
+        let mut untrack_ev: Option<ControlEvent> = None;
+        while untrack_resp.is_none() || untrack_ev.is_none() {
+            let v = read_json(&mut r, "untrack force resp/event");
+            if v.get("ev").and_then(|x| x.as_str()) == Some(CONTROL_EV_BUS) {
+                let ev: ControlEvent = serde_json::from_value(v).unwrap();
+                if matches!(&ev.event, KindedEvent::Changed(c) if c.what == agent_bus::CHANGED_SESSIONS)
+                    && ev.host_ver > ver0
+                {
+                    untrack_ev = Some(ev);
+                }
+            } else if v.get("id").and_then(|x| x.as_u64()) == Some(3) {
+                untrack_resp = Some(serde_json::from_value(v).unwrap());
+            }
+        }
+        let resp = untrack_resp.unwrap();
+        assert!(resp.ok, "{resp:?}");
+        let ur: agent_wire::ManageUntrackResponse =
+            serde_json::from_str(resp.data.unwrap().get()).unwrap();
+        assert_eq!(ur.untracked, 1);
+        let untracked_rows = node.store.untracked_sessions().unwrap();
+        assert_eq!(untracked_rows.len(), 1);
+        assert_eq!(untracked_rows[0].by, "a person");
+        let ver1 = untrack_ev.unwrap().host_ver;
+        assert!(ver1 > ver0);
+
+        // 3. manage_track restores it and publishes CHANGED_SESSIONS.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 4,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: OP_MANAGE_TRACK.into(),
+                    payload: Some(serde_json::json!({"keys": [sess_key]})),
+                },
+            },
+        );
+        let mut track_resp: Option<ControlResponse> = None;
+        let mut track_ev: Option<ControlEvent> = None;
+        while track_resp.is_none() || track_ev.is_none() {
+            let v = read_json(&mut r, "track resp/event");
+            if v.get("ev").and_then(|x| x.as_str()) == Some(CONTROL_EV_BUS) {
+                let ev: ControlEvent = serde_json::from_value(v).unwrap();
+                if matches!(&ev.event, KindedEvent::Changed(c) if c.what == agent_bus::CHANGED_SESSIONS)
+                    && ev.host_ver > ver1
+                {
+                    track_ev = Some(ev);
+                }
+            } else if v.get("id").and_then(|x| x.as_u64()) == Some(4) {
+                track_resp = Some(serde_json::from_value(v).unwrap());
+            }
+        }
+        let resp = track_resp.unwrap();
+        assert!(resp.ok, "{resp:?}");
+        let tr: agent_wire::ManageTrackResponse =
+            serde_json::from_str(resp.data.unwrap().get()).unwrap();
+        assert_eq!(tr.tracked, 1);
+        assert!(node.store.untracked_sessions().unwrap().is_empty());
+        assert!(track_ev.unwrap().host_ver > ver1);
+
+        let _ = std::fs::remove_file(&transcript_path);
+        drop(w);
+        drop(r);
+        srv.stop();
+    }
+
+    #[test]
+    fn control_sock_friction_resolve_resolves_local_and_propagates_to_linked_peer() {
+        let busd = require_busd();
+        let (hub, leaf) = start_two_node_pair(busd);
+
+        // Seed a local friction entry on hub linked to #9@laptop.
+        let now = agent_store::Time::now();
+        let mut f = agent_store::Friction {
+            uid: "hub-f001".into(),
+            host: "hub".into(),
+            filed_by: "user".into(),
+            cwd: "/tmp".into(),
+            build: "dev".into(),
+            created_at: now,
+            updated_at: now,
+            kind: "bug".into(),
+            summary: "local friction with peer link".into(),
+            status: agent_store::FRICTION_OPEN.into(),
+            votes: 1,
+            ..Default::default()
+        };
+        hub.store.add_friction(&mut f).unwrap();
+        let mut link = agent_store::FrictionLink {
+            friction_id: f.id,
+            peer_host: "laptop".into(),
+            peer_id: 9,
+            peer_uid: "laptop-f009".into(),
+            linked_by: "user".into(),
+            linked_at: now,
+            confirmed_at: now,
+            peer_status: agent_store::FRICTION_OPEN.into(),
+            peer_summary: "same bug on laptop".into(),
+            peer_votes: 1,
+            peer_checked_at: now,
+            ..Default::default()
+        };
+        hub.store.add_friction_link(&mut link).unwrap();
+
+        let sock_path = control_socket_path(&hub.bus_dir);
+        let lock_path = control_lock_path(&hub.bus_dir);
+        let mut cfg = hub.control_cfg(DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES);
+        cfg.ctx_share = Some(node_ctx_share(&hub));
+        let mut srv = ControlServer::start_with_lock(&sock_path, Some(&lock_path), cfg).unwrap();
+
+        let (mut w, mut r) = connect_client(&sock_path);
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 1,
+                op: ControlOp::EventsSubscribe {
+                    hosts: vec!["hub".into()],
+                },
+            },
+        );
+        let sub_resp = read_response(&mut r, "events_subscribe");
+        assert!(sub_resp.ok);
+        let ver0 = sub_resp.host_ver;
+
+        // Resolve over hub's control.sock (with bus_connect forbidden): must
+        // resolve locally AND propagate over borrowed nc to laptop#9.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 2,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: OP_FRICTION_RESOLVE.into(),
+                    payload: Some(serde_json::json!({
+                        "id": f.id,
+                        "note": "fixed in stage 5c",
+                    })),
+                },
+            },
+        );
+        let mut res_resp: Option<ControlResponse> = None;
+        let mut res_ev: Option<ControlEvent> = None;
+        while res_resp.is_none() || res_ev.is_none() {
+            let v = read_json(&mut r, "friction_resolve resp/event");
+            if v.get("ev").and_then(|x| x.as_str()) == Some(CONTROL_EV_BUS) {
+                let ev: ControlEvent = serde_json::from_value(v).unwrap();
+                if matches!(&ev.event, KindedEvent::Changed(c) if c.what == CHANGED_FRICTION)
+                    && ev.host_ver > ver0
+                {
+                    res_ev = Some(ev);
+                }
+            } else if v.get("id").and_then(|x| x.as_u64()) == Some(2) {
+                res_resp = Some(serde_json::from_value(v).unwrap());
+            }
+        }
+        let resp = res_resp.unwrap();
+        assert!(resp.ok, "{resp:?}");
+        let fr: agent_wire::FrictionResolveResponse =
+            serde_json::from_str(resp.data.unwrap().get()).unwrap();
+        assert_eq!(fr.entry.id, f.id);
+        assert_eq!(fr.entry.status, agent_store::FRICTION_RESOLVED);
+        assert_eq!(fr.entry.resolution, "fixed in stage 5c");
+        assert_eq!(fr.entry.resolved_by, "user");
+        assert!(
+            fr.output.contains("Resolved #9@laptop too."),
+            "linked peer resolution missing from output: {}",
+            fr.output
+        );
+        assert_eq!(
+            leaf.handler.friction_resolves.load(Ordering::SeqCst),
+            1,
+            "linked peer must receive FRICTION_RESOLVE over live bus"
+        );
+        assert!(res_ev.unwrap().host_ver > ver0);
+
+        let stored = hub.store.get_friction(f.id).unwrap().unwrap();
+        assert_eq!(stored.status, agent_store::FRICTION_RESOLVED);
+        assert_eq!(stored.resolved_by, "user");
 
         drop(w);
         drop(r);

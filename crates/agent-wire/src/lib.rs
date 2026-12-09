@@ -8,6 +8,7 @@ pub mod actions;
 pub mod control;
 pub mod events;
 pub mod fleet;
+pub mod local_ops;
 pub mod rpc;
 mod serde_helpers;
 pub mod tasks;
@@ -54,6 +55,12 @@ pub use fleet::{
     SessionState, Slice, TaskArtifactRow, TaskDepRow, TaskDetail, TaskInstallRow, TaskNoteRow,
     TaskRefRow, TaskRegisteredCheckRow, TaskRow, Tokens, Usage, canonical_slices, host_slices,
     is_all_host_slices, is_all_slices, parse_slices,
+};
+pub use local_ops::{
+    FrictionResolveRequest, FrictionResolveResponse, ManageBackupRequest, ManageBackupResponse,
+    ManagePruneRequest, ManagePruneResponse, ManageTrackRequest, ManageTrackResponse,
+    ManageUntrackRequest, ManageUntrackResponse, OP_FRICTION_RESOLVE, OP_MANAGE_BACKUP,
+    OP_MANAGE_PRUNE, OP_MANAGE_TRACK, OP_MANAGE_UNTRACK,
 };
 pub use rpc::RPCResponse;
 pub use tasks::{
@@ -1077,5 +1084,132 @@ mod tests {
         assert!(null_hosts.hosts.is_empty());
         assert_eq!(null_hosts.manage.only, vec![Slice::Tasks]);
         assert!(null_hosts.local);
+    }
+
+    #[test]
+    fn local_only_manage_and_friction_wire_round_trip() {
+        assert_eq!(OP_MANAGE_BACKUP, "manage_backup");
+        assert_eq!(OP_MANAGE_PRUNE, "manage_prune");
+        assert_eq!(OP_MANAGE_TRACK, "manage_track");
+        assert_eq!(OP_MANAGE_UNTRACK, "manage_untrack");
+        assert_eq!(OP_FRICTION_RESOLVE, "friction_resolve");
+
+        let backup_req = ManageBackupRequest { keep: 5 };
+        assert_eq!(
+            serde_json::from_str::<ManageBackupRequest>(
+                &serde_json::to_string(&backup_req).unwrap()
+            )
+            .unwrap(),
+            backup_req
+        );
+        let backup_resp = ManageBackupResponse {
+            backup: Backup {
+                path: "/var/tmp/rmuxai-20261209-010203.db".into(),
+                bytes: 4096,
+                at: "2026-12-09T01:02:03Z".into(),
+            },
+            removed_backups: 1,
+            freed_bytes: 2048,
+            output: "Backed up.\n".into(),
+        };
+        assert_eq!(
+            serde_json::from_str::<ManageBackupResponse>(
+                &serde_json::to_string(&backup_resp).unwrap()
+            )
+            .unwrap(),
+            backup_resp
+        );
+
+        let prune_req = ManagePruneRequest {
+            older_than: "30d".into(),
+            dry_run: true,
+            logs: true,
+            no_backup: false,
+        };
+        let pj = serde_json::to_string(&prune_req).unwrap();
+        assert!(!pj.contains("no_backup"), "{pj}");
+        assert_eq!(
+            serde_json::from_str::<ManagePruneRequest>(&pj).unwrap(),
+            prune_req
+        );
+        let mut rows = BTreeMap::new();
+        rows.insert("command_log".to_string(), 12);
+        let prune_resp = ManagePruneResponse {
+            dry_run: true,
+            rows,
+            total_rows: 12,
+            log_files: 2,
+            log_bytes: 512,
+            backup: None,
+            output: "Would delete 12 records.\n".into(),
+        };
+        assert_eq!(
+            serde_json::from_str::<ManagePruneResponse>(
+                &serde_json::to_string(&prune_resp).unwrap()
+            )
+            .unwrap(),
+            prune_resp
+        );
+
+        let track_req = ManageTrackRequest {
+            keys: vec!["claude:s1".into()],
+            all: false,
+        };
+        assert_eq!(
+            serde_json::from_str::<ManageTrackRequest>(&serde_json::to_string(&track_req).unwrap())
+                .unwrap(),
+            track_req
+        );
+        assert_eq!(
+            serde_json::from_str::<ManageTrackRequest>(r#"{"keys":null,"all":true}"#).unwrap(),
+            ManageTrackRequest {
+                keys: Vec::new(),
+                all: true,
+            }
+        );
+
+        let untrack_req = ManageUntrackRequest {
+            keys: vec!["claude:s1".into()],
+            force: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::from_str::<ManageUntrackRequest>(
+                &serde_json::to_string(&untrack_req).unwrap()
+            )
+            .unwrap(),
+            untrack_req
+        );
+
+        let fr_req = FrictionResolveRequest {
+            id: 7,
+            note: "fixed".into(),
+            wontfix: false,
+            only: true,
+        };
+        assert_eq!(
+            serde_json::from_str::<FrictionResolveRequest>(
+                &serde_json::to_string(&fr_req).unwrap()
+            )
+            .unwrap(),
+            fr_req
+        );
+        let fr_resp = FrictionResolveResponse {
+            entry: FrictionEntry {
+                id: 7,
+                host: "workstation".into(),
+                status: "resolved".into(),
+                resolution: "fixed".into(),
+                ..Default::default()
+            },
+            output: "Resolved friction #7.\n".into(),
+        };
+        assert_eq!(
+            serde_json::from_str::<FrictionResolveResponse>(
+                &serde_json::to_string(&fr_resp).unwrap()
+            )
+            .unwrap(),
+            fr_resp
+        );
     }
 }

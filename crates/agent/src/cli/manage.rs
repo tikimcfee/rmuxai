@@ -25,6 +25,10 @@ use agent_manage::{
 };
 use agent_store::{Time, Untracked, UsageRow};
 use agent_transcript::UsageScan;
+use agent_wire::{
+    ManageBackupRequest, ManageBackupResponse, ManagePruneRequest, ManagePruneResponse,
+    ManageTrackRequest, ManageTrackResponse, ManageUntrackRequest, ManageUntrackResponse,
+};
 use anyhow::Context as _;
 use chrono::{DateTime, Local, Utc};
 
@@ -1580,18 +1584,67 @@ fn parse_states(v: &str) -> anyhow::Result<Vec<SessionState>> {
         .collect()
 }
 
+fn emit_changed(
+    ctx: &Ctx,
+    live_nc: Option<&Conn>,
+    host_override: Option<&str>,
+    what: &str,
+    id: &str,
+) {
+    if let Some(nc) = live_nc {
+        let host = host_override.unwrap_or(&ctx.cfg().host);
+        let _ = agent_bus::publish_changed(
+            nc,
+            &agent_bus::ChangedEvent {
+                host: host.to_string(),
+                what: what.to_string(),
+                id: id.to_string(),
+                at: agent_bus::time_now(),
+            },
+        );
+        let _ = nc.flush_timeout(Duration::from_secs(1));
+    } else {
+        ctx.publish_changed(what, id);
+    }
+}
+
 pub fn run_untrack(ctx: &Ctx, args: &UntrackArgs) -> anyhow::Result<()> {
-    let states = parse_states(&args.state)?;
-    let before = if args.older_than.is_empty() {
+    let req = ManageUntrackRequest {
+        keys: args.args.clone(),
+        force: args.force,
+        dry_run: args.dry_run,
+        state: args.state.clone(),
+        older_than: args.older_than.clone(),
+        harness: args.harness.clone(),
+        stale: args.stale,
+    };
+    let resp = exec_untrack(ctx, &req, None, None, None)?;
+    ctx.write_out(&resp.output)
+}
+
+/// Shared implementation of `agent manage untrack` and the local-only
+/// `control.sock` `manage_untrack` op.
+pub(crate) fn exec_untrack(
+    ctx: &Ctx,
+    req: &ManageUntrackRequest,
+    by_override: Option<&str>,
+    live_nc: Option<&Conn>,
+    host_override: Option<&str>,
+) -> anyhow::Result<ManageUntrackResponse> {
+    let states = parse_states(&req.state)?;
+    let before = if req.older_than.is_empty() {
         None
     } else {
-        Some(parse_since(&args.older_than, Local::now()).with_context(|| format!("--older-than {}", args.older_than))?)
+        Some(
+            parse_since(&req.older_than, Local::now())
+                .with_context(|| format!("--older-than {}", req.older_than))?,
+        )
     };
-    let filtered = !states.is_empty() || before.is_some() || args.stale || !args.harness.is_empty();
-    if args.args.is_empty() && !filtered {
+    let filtered = !states.is_empty() || before.is_some() || req.stale || !req.harness.is_empty();
+    if req.keys.is_empty() && !filtered {
         anyhow::bail!("name the sessions to untrack, or pick them with --state, --older-than, --stale or --harness");
     }
-    if !args.args.is_empty() && filtered {
+    if !req.keys.is_empty() && filtered {
         anyhow::bail!("name sessions or pick them with flags, not both");
     }
     let rows = all_rows(ctx)?;
@@ -1600,8 +1653,8 @@ pub fn run_untrack(ctx: &Ctx, args: &UntrackArgs) -> anyhow::Result<()> {
     if filtered {
         let matches = |r: &SessionRow| {
             (states.is_empty() || states.contains(&r.state))
-                && (args.harness.is_empty() || r.harness == args.harness)
-                && (!args.stale || r.stale)
+                && (req.harness.is_empty() || r.harness == req.harness)
+                && (!req.stale || r.stale)
                 && before.is_none_or(|b| {
                     DateTime::parse_from_rfc3339(&r.mtime).is_ok_and(|m| m.with_timezone(&Utc) < b)
                 })
@@ -1627,9 +1680,9 @@ pub fn run_untrack(ctx: &Ctx, args: &UntrackArgs) -> anyhow::Result<()> {
             picked.push(r);
         }
     } else {
-        for word in &args.args {
+        for word in &req.keys {
             let r = find_row(&rows, word)?;
-            if r.state == SessionState::Running && !args.force {
+            if r.state == SessionState::Running && !req.force {
                 anyhow::bail!(
                     "{} is running ({}): --force untracks it anyway",
                     r.key(),
@@ -1639,7 +1692,10 @@ pub fn run_untrack(ctx: &Ctx, args: &UntrackArgs) -> anyhow::Result<()> {
             picked.push(r);
             // Its subagents go with it.
             for sub in &rows {
-                if !sub.parent_session.is_empty() && top_of(&rows, sub) == r.key() && !sub.untracked {
+                if !sub.parent_session.is_empty()
+                    && top_of(&rows, sub) == r.key()
+                    && !sub.untracked
+                {
                     picked.push(sub);
                 }
             }
@@ -1649,16 +1705,19 @@ pub fn run_untrack(ctx: &Ctx, args: &UntrackArgs) -> anyhow::Result<()> {
     }
 
     let mut out = String::new();
-    let verb = if args.dry_run { "Would untrack" } else { "Untracked" };
+    let verb = if req.dry_run { "Would untrack" } else { "Untracked" };
+    let bytes: i64 = picked.iter().map(|r| r.size).sum();
     if picked.is_empty() {
         out.push_str("No sessions to untrack.\n");
     } else {
-        let bytes: i64 = picked.iter().map(|r| r.size).sum();
-        if !args.dry_run {
+        if !req.dry_run {
             let store = ctx.store()?;
-            let by = match ctx.caller_agent() {
-                a if a.is_empty() => "a person".to_string(),
-                a => a,
+            let by = match by_override {
+                Some(b) => b.to_string(),
+                None => match ctx.caller_agent() {
+                    a if a.is_empty() => "a person".to_string(),
+                    a => a,
+                },
             };
             for r in &picked {
                 store.untrack_session(&Untracked {
@@ -1670,7 +1729,7 @@ pub fn run_untrack(ctx: &Ctx, args: &UntrackArgs) -> anyhow::Result<()> {
                     at: Time::now(),
                 })?;
             }
-            ctx.publish_changed(agent_bus::CHANGED_SESSIONS, "");
+            emit_changed(ctx, live_nc, host_override, agent_bus::CHANGED_SESSIONS, "");
         }
         const SHOWN: usize = 40;
         for r in picked.iter().take(SHOWN) {
@@ -1700,7 +1759,13 @@ pub fn run_untrack(ctx: &Ctx, args: &UntrackArgs) -> anyhow::Result<()> {
             plural(skipped_running, "running session")
         );
     }
-    ctx.write_out(&out)
+    Ok(ManageUntrackResponse {
+        dry_run: req.dry_run,
+        untracked: picked.len(),
+        bytes,
+        skipped_running,
+        output: out,
+    })
 }
 
 /// The key of the session at the top of `r`'s group: itself, or the session
@@ -1747,21 +1812,41 @@ pub fn track_def() -> Def {
 }
 
 pub fn run_track(ctx: &Ctx, args: &TrackArgs) -> anyhow::Result<()> {
+    let req = ManageTrackRequest {
+        keys: args.args.clone(),
+        all: args.all,
+    };
+    let resp = exec_track(ctx, &req, None, None)?;
+    ctx.write_out(&resp.output)
+}
+
+/// Shared implementation of `agent manage track` and the local-only
+/// `control.sock` `manage_track` op.
+pub(crate) fn exec_track(
+    ctx: &Ctx,
+    req: &ManageTrackRequest,
+    live_nc: Option<&Conn>,
+    host_override: Option<&str>,
+) -> anyhow::Result<ManageTrackResponse> {
     let store = ctx.store()?;
     let untracked = store.untracked_sessions()?;
-    if args.all == !args.args.is_empty() {
+    if req.all == !req.keys.is_empty() {
         anyhow::bail!("name the sessions to track again, or --all for every one");
     }
     let mut picked = Vec::new();
-    if args.all {
+    if req.all {
         picked.extend(untracked.iter());
     } else {
-        for word in &args.args {
+        for word in &req.keys {
             let id = word.split_once(':').map_or(word.as_str(), |(_, id)| id);
             let harness = word.split_once(':').map(|(h, _)| h);
             let found: Vec<_> = untracked
                 .iter()
-                .filter(|u| harness.is_none_or(|h| u.harness == h) && !id.is_empty() && u.session_id.starts_with(id))
+                .filter(|u| {
+                    harness.is_none_or(|h| u.harness == h)
+                        && !id.is_empty()
+                        && u.session_id.starts_with(id)
+                })
                 .collect();
             match found.as_slice() {
                 [one] => picked.push(*one),
@@ -1777,9 +1862,13 @@ pub fn run_track(ctx: &Ctx, args: &TrackArgs) -> anyhow::Result<()> {
         store.track_session(&u.harness, &u.session_id)?;
     }
     if !picked.is_empty() {
-        ctx.publish_changed(agent_bus::CHANGED_SESSIONS, "");
+        emit_changed(ctx, live_nc, host_override, agent_bus::CHANGED_SESSIONS, "");
     }
-    ctx.write_out(&format!("Tracking {} again.\n", plural(picked.len(), "session")))
+    let output = format!("Tracking {} again.\n", plural(picked.len(), "session"));
+    Ok(ManageTrackResponse {
+        tracked: picked.len(),
+        output,
+    })
 }
 
 // `agent manage backup`
@@ -1857,24 +1946,50 @@ fn made_by_backup(path: &str) -> bool {
 }
 
 pub fn run_backup(ctx: &Ctx, args: &BackupArgs) -> anyhow::Result<()> {
+    let req = ManageBackupRequest { keep: args.keep };
+    let resp = exec_backup(ctx, &req, None, None)?;
+    ctx.write_out(&resp.output)
+}
+
+/// Shared implementation of `agent manage backup` and the local-only
+/// `control.sock` `manage_backup` op.
+pub(crate) fn exec_backup(
+    ctx: &Ctx,
+    req: &ManageBackupRequest,
+    live_nc: Option<&Conn>,
+    host_override: Option<&str>,
+) -> anyhow::Result<ManageBackupResponse> {
     let b = backup_now(ctx)?;
     let mut out = format!("Backed up to {} ({}).\n", b.path, human_bytes(b.bytes));
-    if args.keep > 0 {
-        let ours: Vec<Backup> = list_backups(ctx).into_iter().filter(|b| made_by_backup(&b.path)).collect();
-        let mut freed = 0;
-        let mut removed = 0;
-        for old in ours.iter().skip(args.keep as usize) {
+    let mut freed = 0;
+    let mut removed = 0;
+    if req.keep > 0 {
+        let ours: Vec<Backup> = list_backups(ctx)
+            .into_iter()
+            .filter(|b| made_by_backup(&b.path))
+            .collect();
+        for old in ours.iter().skip(req.keep as usize) {
             if std::fs::remove_file(&old.path).is_ok() {
                 freed += old.bytes;
                 removed += 1;
             }
         }
         if removed > 0 {
-            let _ = writeln!(out, "Deleted {} ({}).", plural(removed, "older backup"), human_bytes(freed));
+            let _ = writeln!(
+                out,
+                "Deleted {} ({}).",
+                plural(removed, "older backup"),
+                human_bytes(freed)
+            );
         }
     }
-    ctx.publish_changed(agent_bus::CHANGED_DATA, "");
-    ctx.write_out(&out)
+    emit_changed(ctx, live_nc, host_override, agent_bus::CHANGED_DATA, "");
+    Ok(ManageBackupResponse {
+        backup: b,
+        removed_backups: removed,
+        freed_bytes: freed,
+        output: out,
+    })
 }
 
 // `agent manage prune`
@@ -1934,19 +2049,40 @@ pub fn prune_def() -> Def {
 }
 
 pub fn run_prune(ctx: &Ctx, args: &PruneArgs) -> anyhow::Result<()> {
-    if args.older_than.is_empty() {
+    let req = ManagePruneRequest {
+        older_than: args.older_than.clone(),
+        dry_run: args.dry_run,
+        logs: args.logs,
+        no_backup: args.no_backup,
+    };
+    let resp = exec_prune(ctx, &req, None, None)?;
+    ctx.write_out(&resp.output)
+}
+
+/// Shared implementation of `agent manage prune` and the local-only
+/// `control.sock` `manage_prune` op.
+pub(crate) fn exec_prune(
+    ctx: &Ctx,
+    req: &ManagePruneRequest,
+    live_nc: Option<&Conn>,
+    host_override: Option<&str>,
+) -> anyhow::Result<ManagePruneResponse> {
+    if req.older_than.is_empty() {
         anyhow::bail!("say what counts as old: --older-than 30d (or 2w, or a date)");
     }
-    let before =
-        parse_since(&args.older_than, Local::now()).with_context(|| format!("--older-than {}", args.older_than))?;
+    let before = parse_since(&req.older_than, Local::now())
+        .with_context(|| format!("--older-than {}", req.older_than))?;
     let store = ctx.store()?;
     let cutoff = Time::parse_rfc3339(&before.to_rfc3339()).map_err(|e| anyhow::anyhow!("{e}"))?;
 
     let mut old_logs = Vec::new();
-    if args.logs {
+    if req.logs {
         let names: HashSet<String> = store.list_agents()?.into_iter().map(|a| a.name).collect();
         for (path, size) in departed_logs(&ctx.cfg().log_dir, &names) {
-            let written = std::fs::metadata(&path).and_then(|m| m.modified()).ok().map(DateTime::<Utc>::from);
+            let written = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .ok()
+                .map(DateTime::<Utc>::from);
             if written.is_some_and(|w| w < before) {
                 old_logs.push((path, size));
             }
@@ -1957,51 +2093,79 @@ pub fn run_prune(ctx: &Ctx, args: &PruneArgs) -> anyhow::Result<()> {
     let mut out = String::new();
     let would = store.prune(&cutoff, true)?;
     if would.total() == 0 && old_logs.is_empty() {
-        return ctx.write_out(&format!(
-            "Nothing older than {} to prune.\n",
-            before.with_timezone(&Local).format("%Y-%m-%d %H:%M")
-        ));
+        return Ok(ManagePruneResponse {
+            dry_run: req.dry_run,
+            rows: BTreeMap::new(),
+            total_rows: 0,
+            log_files: 0,
+            log_bytes: 0,
+            backup: None,
+            output: format!(
+                "Nothing older than {} to prune.\n",
+                before.with_timezone(&Local).format("%Y-%m-%d %H:%M")
+            ),
+        });
     }
-    if !args.dry_run && !args.no_backup && would.total() > 0 {
+    let mut backup = None;
+    if !req.dry_run && !req.no_backup && would.total() > 0 {
         let b = backup_now(ctx)?;
         let _ = writeln!(out, "Backed up to {} ({}).", b.path, human_bytes(b.bytes));
+        backup = Some(b);
     }
-    let pruned = if args.dry_run { would } else { store.prune(&cutoff, false)? };
-    let verb = if args.dry_run { "Would delete" } else { "Deleted" };
+    let pruned = if req.dry_run {
+        would
+    } else {
+        store.prune(&cutoff, false)?
+    };
+    let verb = if req.dry_run { "Would delete" } else { "Deleted" };
     for (table, n) in &pruned.rows {
         let _ = writeln!(out, "  {table:<16} {n}");
     }
-    if pruned.total() > 0 {
-        let _ = writeln!(out, "{verb} {}.", plural(pruned.total() as usize, "record"));
+    let total_rows = pruned.total();
+    if total_rows > 0 {
+        let _ = writeln!(out, "{verb} {}.", plural(total_rows as usize, "record"));
     }
+    let mut removed_logs = 0;
     if !old_logs.is_empty() {
-        let mut removed = 0;
-        if !args.dry_run {
+        if !req.dry_run {
             for (path, _) in &old_logs {
                 if std::fs::remove_file(path).is_ok() {
-                    removed += 1;
+                    removed_logs += 1;
                 }
             }
         } else {
-            removed = old_logs.len();
+            removed_logs = old_logs.len();
         }
         let _ = writeln!(
             out,
             "{verb} {} of departed agents ({}).",
-            plural(removed, "log file"),
+            plural(removed_logs, "log file"),
             human_bytes(log_bytes)
         );
     }
-    if !args.dry_run && pruned.total() > 0 {
+    if !req.dry_run && total_rows > 0 {
         let was = file_size(Path::new(&ctx.cfg().database_path));
         store.compact()?;
         let now = file_size(Path::new(&ctx.cfg().database_path));
-        let _ = writeln!(out, "The database is {} (was {}).", human_bytes(now), human_bytes(was));
+        let _ = writeln!(
+            out,
+            "The database is {} (was {}).",
+            human_bytes(now),
+            human_bytes(was)
+        );
     }
-    if !args.dry_run {
-        ctx.publish_changed(agent_bus::CHANGED_DATA, "");
+    if !req.dry_run {
+        emit_changed(ctx, live_nc, host_override, agent_bus::CHANGED_DATA, "");
     }
-    ctx.write_out(&out)
+    Ok(ManagePruneResponse {
+        dry_run: req.dry_run,
+        rows: pruned.rows,
+        total_rows,
+        log_files: removed_logs,
+        log_bytes,
+        backup,
+        output: out,
+    })
 }
 
 #[cfg(test)]

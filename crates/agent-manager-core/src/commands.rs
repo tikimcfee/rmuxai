@@ -5,11 +5,13 @@ use std::fmt;
 
 use agent_manage::{AgentRow, SessionState, View, validate_stage_text};
 use agent_wire::{
-    CleanupRequest, ControlOp, LogsRequest, OP_CLEANUP, OP_LOGS, OP_RESPOND, OP_RESUME, OP_REVIVE,
-    OP_STAGE, OP_TASKS, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS, RESPONSE_DELIVER, RESPONSE_DENY,
-    RespondRequest, ResumeRequest, ReviveRequest, STAGE_STAGE, StageRequest, TaskAction,
-    TaskBlockRequest, TaskClaimRequest, TaskDoneRequest, TaskRequest, TaskState, TaskUpdateRequest,
-    validate_host,
+    CleanupRequest, ControlOp, FrictionResolveRequest, LogsRequest, ManageBackupRequest,
+    ManagePruneRequest, ManageTrackRequest, ManageUntrackRequest, OP_CLEANUP, OP_FRICTION_RESOLVE,
+    OP_LOGS, OP_MANAGE_BACKUP, OP_MANAGE_PRUNE, OP_MANAGE_TRACK, OP_MANAGE_UNTRACK, OP_RESPOND,
+    OP_RESUME, OP_REVIVE, OP_STAGE, OP_TASKS, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS,
+    RESPONSE_DELIVER, RESPONSE_DENY, RespondRequest, ResumeRequest, ReviveRequest, STAGE_STAGE,
+    StageRequest, TaskAction, TaskBlockRequest, TaskClaimRequest, TaskDoneRequest, TaskRequest,
+    TaskState, TaskUpdateRequest, validate_host,
 };
 
 use crate::decisions;
@@ -582,26 +584,94 @@ impl Action {
                     )?,
                 })
             }
-            Action::FrictionResolve { .. } => Err(ActionRpcError::UnsupportedOp {
-                action: "friction_resolve",
-                reason: "requires local-only control.sock op friction_resolve".to_string(),
+            Action::FrictionResolve { id, note } => {
+                if *id < 1 {
+                    return Err(ActionRpcError::InvalidField(format!(
+                        "invalid friction id {id}: expected >= 1"
+                    )));
+                }
+                let trimmed = note.trim();
+                if trimmed.is_empty() {
+                    return Err(ActionRpcError::InvalidField(
+                        "friction resolve note must not be empty".to_string(),
+                    ));
+                }
+                Ok(ActionRpc {
+                    op: OP_FRICTION_RESOLVE,
+                    target: RpcTarget::Local,
+                    payload: encode_payload(
+                        OP_FRICTION_RESOLVE,
+                        &FrictionResolveRequest {
+                            id: *id,
+                            note: trimmed.to_string(),
+                            wontfix: false,
+                            only: false,
+                        },
+                    )?,
+                })
+            }
+            Action::Backup => Ok(ActionRpc {
+                op: OP_MANAGE_BACKUP,
+                target: RpcTarget::Local,
+                payload: encode_payload(OP_MANAGE_BACKUP, &ManageBackupRequest::default())?,
             }),
-            Action::Backup => Err(ActionRpcError::UnsupportedOp {
-                action: "manage_backup",
-                reason: "requires local-only control.sock op manage_backup".to_string(),
-            }),
-            Action::Prune { .. } => Err(ActionRpcError::UnsupportedOp {
-                action: "manage_prune",
-                reason: "requires local-only control.sock op manage_prune".to_string(),
-            }),
-            Action::Track { .. } => Err(ActionRpcError::UnsupportedOp {
-                action: "manage_track",
-                reason: "requires local-only control.sock op manage_track".to_string(),
-            }),
-            Action::Untrack { .. } => Err(ActionRpcError::UnsupportedOp {
-                action: "manage_untrack",
-                reason: "requires local-only control.sock op manage_untrack".to_string(),
-            }),
+            Action::Prune { days, dry_run } => {
+                if *days == 0 {
+                    return Err(ActionRpcError::InvalidField(
+                        "prune days must be at least 1".to_string(),
+                    ));
+                }
+                Ok(ActionRpc {
+                    op: OP_MANAGE_PRUNE,
+                    target: RpcTarget::Local,
+                    payload: encode_payload(
+                        OP_MANAGE_PRUNE,
+                        &ManagePruneRequest {
+                            older_than: format!("{days}d"),
+                            dry_run: *dry_run,
+                            logs: false,
+                            no_backup: false,
+                        },
+                    )?,
+                })
+            }
+            Action::Track { keys } => {
+                if keys.is_empty() {
+                    return Err(ActionRpcError::InvalidField(
+                        "manage track requires at least one session key".to_string(),
+                    ));
+                }
+                Ok(ActionRpc {
+                    op: OP_MANAGE_TRACK,
+                    target: RpcTarget::Local,
+                    payload: encode_payload(
+                        OP_MANAGE_TRACK,
+                        &ManageTrackRequest {
+                            keys: keys.clone(),
+                            all: false,
+                        },
+                    )?,
+                })
+            }
+            Action::Untrack { keys, force } => {
+                if keys.is_empty() {
+                    return Err(ActionRpcError::InvalidField(
+                        "manage untrack requires at least one session key".to_string(),
+                    ));
+                }
+                Ok(ActionRpc {
+                    op: OP_MANAGE_UNTRACK,
+                    target: RpcTarget::Local,
+                    payload: encode_payload(
+                        OP_MANAGE_UNTRACK,
+                        &ManageUntrackRequest {
+                            keys: keys.clone(),
+                            force: *force,
+                            ..Default::default()
+                        },
+                    )?,
+                })
+            }
         }
     }
 }
@@ -2372,11 +2442,14 @@ mod tests {
     #[test]
     fn action_to_rpc_covers_every_variant_and_round_trips() {
         use agent_wire::{
-            CleanupRequest, ControlRequest, LogsRequest, OP_CLEANUP, OP_LOGS, OP_RESPOND,
-            OP_RESUME, OP_REVIVE, OP_STAGE, OP_TASKS, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS,
-            RESPONSE_DELIVER, RESPONSE_DENY, RespondRequest, ResumeRequest, ReviveRequest,
-            STAGE_STAGE, StageRequest, TaskAction, TaskBlockRequest, TaskClaimRequest,
-            TaskDoneRequest, TaskRequest, TaskState, TaskUpdateRequest,
+            CleanupRequest, ControlRequest, FrictionResolveRequest, LogsRequest,
+            ManageBackupRequest, ManagePruneRequest, ManageTrackRequest, ManageUntrackRequest,
+            OP_CLEANUP, OP_FRICTION_RESOLVE, OP_LOGS, OP_MANAGE_BACKUP, OP_MANAGE_PRUNE,
+            OP_MANAGE_TRACK, OP_MANAGE_UNTRACK, OP_RESPOND, OP_RESUME, OP_REVIVE, OP_STAGE,
+            OP_TASKS, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS, RESPONSE_DELIVER, RESPONSE_DENY,
+            RespondRequest, ResumeRequest, ReviveRequest, STAGE_STAGE, StageRequest, TaskAction,
+            TaskBlockRequest, TaskClaimRequest, TaskDoneRequest, TaskRequest, TaskState,
+            TaskUpdateRequest,
         };
 
         let samples = vec![
@@ -2714,14 +2787,70 @@ mod tests {
                         )
                     );
                 }
-                Action::Untrack { .. }
-                | Action::Track { .. }
-                | Action::FrictionResolve { .. }
-                | Action::Backup
-                | Action::Prune { .. } => {
-                    assert!(
-                        matches!(action.to_rpc(), Err(ActionRpcError::UnsupportedOp { .. })),
-                        "expected local-only op error for {action:?}"
+                Action::Untrack { keys, force } => {
+                    let rpc = action.to_rpc().unwrap();
+                    assert_eq!(rpc.op, OP_MANAGE_UNTRACK);
+                    assert_eq!(rpc.target, RpcTarget::Local);
+                    let decoded: ManageUntrackRequest =
+                        serde_json::from_value(rpc.payload).unwrap();
+                    assert_eq!(
+                        decoded,
+                        ManageUntrackRequest {
+                            keys: keys.clone(),
+                            force: *force,
+                            ..Default::default()
+                        }
+                    );
+                }
+                Action::Track { keys } => {
+                    let rpc = action.to_rpc().unwrap();
+                    assert_eq!(rpc.op, OP_MANAGE_TRACK);
+                    assert_eq!(rpc.target, RpcTarget::Local);
+                    let decoded: ManageTrackRequest = serde_json::from_value(rpc.payload).unwrap();
+                    assert_eq!(
+                        decoded,
+                        ManageTrackRequest {
+                            keys: keys.clone(),
+                            all: false,
+                        }
+                    );
+                }
+                Action::FrictionResolve { id, note } => {
+                    let rpc = action.to_rpc().unwrap();
+                    assert_eq!(rpc.op, OP_FRICTION_RESOLVE);
+                    assert_eq!(rpc.target, RpcTarget::Local);
+                    let decoded: FrictionResolveRequest =
+                        serde_json::from_value(rpc.payload).unwrap();
+                    assert_eq!(
+                        decoded,
+                        FrictionResolveRequest {
+                            id: *id,
+                            note: note.trim().to_string(),
+                            wontfix: false,
+                            only: false,
+                        }
+                    );
+                }
+                Action::Backup => {
+                    let rpc = action.to_rpc().unwrap();
+                    assert_eq!(rpc.op, OP_MANAGE_BACKUP);
+                    assert_eq!(rpc.target, RpcTarget::Local);
+                    let decoded: ManageBackupRequest = serde_json::from_value(rpc.payload).unwrap();
+                    assert_eq!(decoded, ManageBackupRequest::default());
+                }
+                Action::Prune { days, dry_run } => {
+                    let rpc = action.to_rpc().unwrap();
+                    assert_eq!(rpc.op, OP_MANAGE_PRUNE);
+                    assert_eq!(rpc.target, RpcTarget::Local);
+                    let decoded: ManagePruneRequest = serde_json::from_value(rpc.payload).unwrap();
+                    assert_eq!(
+                        decoded,
+                        ManagePruneRequest {
+                            older_than: format!("{days}d"),
+                            dry_run: *dry_run,
+                            logs: false,
+                            no_backup: false,
+                        }
                     );
                 }
             }
@@ -2873,6 +3002,44 @@ mod tests {
                 id: "hub-d1".into(),
                 option: None,
                 text: "line1\nline2".into(),
+            }
+            .to_rpc(),
+            Err(ActionRpcError::InvalidField(_))
+        ));
+
+        // Local-only manage/friction validation errors.
+        assert!(matches!(
+            Action::Prune {
+                days: 0,
+                dry_run: true,
+            }
+            .to_rpc(),
+            Err(ActionRpcError::InvalidField(_))
+        ));
+        assert!(matches!(
+            Action::Track { keys: Vec::new() }.to_rpc(),
+            Err(ActionRpcError::InvalidField(_))
+        ));
+        assert!(matches!(
+            Action::Untrack {
+                keys: Vec::new(),
+                force: false,
+            }
+            .to_rpc(),
+            Err(ActionRpcError::InvalidField(_))
+        ));
+        assert!(matches!(
+            Action::FrictionResolve {
+                id: 0,
+                note: "fixed".into(),
+            }
+            .to_rpc(),
+            Err(ActionRpcError::InvalidField(_))
+        ));
+        assert!(matches!(
+            Action::FrictionResolve {
+                id: 7,
+                note: "   ".into(),
             }
             .to_rpc(),
             Err(ActionRpcError::InvalidField(_))
