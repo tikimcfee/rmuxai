@@ -759,7 +759,11 @@ fn run_in_scope(
     kill(pid, libc::SIGCONT);
 
     // The job runs. A SIGTERM or SIGHUP to the runner stops its scope.
+    let stop_fwd = tee.stop_handle();
     let wait_res = wait_for_job(pid, signals, |sig| {
+        if let Some(ref h) = stop_fwd {
+            h.abandon_forwarding();
+        }
         eprintln!(
             "agent run: got {}: stopping job {} ({unit})",
             signal_name(sig),
@@ -1004,7 +1008,11 @@ fn run_plainly(
     job.pid_start = process_start(job.pid).unwrap_or_default();
     store.update_job_launch(job)?;
     let id = job.id;
+    let stop_fwd = tee.stop_handle();
     let res = wait_for_job(pid, signals, |sig| {
+        if let Some(ref h) = stop_fwd {
+            h.abandon_forwarding();
+        }
         eprintln!(
             "agent run: got {}: stopping job {id} (pid {pid})",
             signal_name(sig)
