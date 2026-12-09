@@ -9,6 +9,6 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() {
     if let Err(err) = agent::cli::execute() {
-        std::process::exit(agent::cli::exit::exit_code(&err));
+        agent::cli::exit::exit_process(&err);
     }
 }

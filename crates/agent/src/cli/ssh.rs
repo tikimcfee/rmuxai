@@ -24,8 +24,8 @@ config, not a secret, kept in this host's bus/ssh.json; agent bus status
 shows it.
 
 This mapping is for direct ssh access (for example maintenance or when a host's
---remote-ops omits an op). It no longer drives "agent attach name@host" or
-"agent resume name@host --attach", which now connect over the bus byte stream
+--remote-ops omits an op). It does not drive "agent attach name@host" or
+"agent resume name@host --attach", which connect over the bus byte stream
 (stream.sock) with g3d --fd.
 
 With only a host, it prints the destination. --clear goes back to the

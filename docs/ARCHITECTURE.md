@@ -3745,39 +3745,47 @@ without parsing any terminal frames in the bus and without SSH:
    `--force`/`--no-take` hint (`-q` drops the hint) before touching the tty.
 3. **Stream handoff:** `agent` opens a persistent `watch_links` stream on
    `<bus_dir>/stream.sock` before dialing `{"op":"dial","host":H,"service":"termd/<ns>"}\n`,
-   reads the dial reply byte-by-byte up to `\n` (bounded at 8 KiB, zero
-   `BufReader` read-ahead so no post-`\n` bytes are consumed from the kernel
-   socket buffer), ensures `fd >= 3` (`F_DUPFD_CLOEXEC`), clears `FD_CLOEXEC`
-   only on that fd inside `Command::pre_exec` (resetting signal dispositions
-   and mask to defaults), spawns local `g3d --fd <N> ...` as a foreground child
-   sharing stdin/stdout/stderr and process group, and immediately drops the
-   parent's copy of the stream fd.
+   reads the dial reply byte-by-byte up to `\n` (bounded at 4 KiB matching
+   `bus_stream`, zero `BufReader` read-ahead so no post-`\n` bytes are consumed
+   from the kernel socket buffer), ensures `fd >= 3` (`F_DUPFD_CLOEXEC`),
+   clears `FD_CLOEXEC` only on that fd inside `Command::pre_exec` (resetting
+   signal dispositions to defaults while preserving inherited `SIG_IGN` on
+   `SIGHUP`/`SIGINT`/`SIGQUIT` and unblocking the signal mask), spawns local
+   `g3d --fd <N> ...` as a foreground child sharing stdin/stdout/stderr and
+   process group, and immediately drops the parent's copy of the stream fd.
 4. **Signals & event-driven redial (exit `75`):** While `g3d` runs, a
    single-threaded `poll([sig_rd, watch_sock], -1)` loop continuously drains
    `watch_links` and forwards `SIGTERM`/`SIGHUP`/`SIGINT`/`SIGQUIT` to the
-   child. Any `g3d` exit code other than `75` is propagated directly (via
-   silent `ExitError`, suppressing duplicate `Error:` lines while recording the
-   command log and carrying exit-4 hints). On `g3d` exit `75` (`ERROR restart`
-   or stream EOF):
+   child using the self-pipe as the single source of truth. Saved stdin termios
+   is restored after every non-zero `g3d` exit. Any `g3d` exit code other than
+   `75` is propagated directly (`0` clean detach/exit, `1` error, `2` invalid
+   args, `3` ownership demotion, `4` already owned with `--force`/`--no-take`
+   hint, or `SIGINT`/`SIGTERM`/`SIGHUP`/`SIGQUIT` re-raised via `SIG_DFL` +
+   `kill(getpid(), sig)` after cleanup so the invoking shell observes genuine
+   signal death). On `g3d` exit `75` (`ERROR restart` or stream EOF):
    - When `watch_links` still reports `bus_up && host_up` (for example, a
      remote `g3d-termd` upgrade whose listening socket stays open in `g3d-hold`'s
-     backlog), `agent` redials immediately, bounded structurally by
-     `MAX_IMMEDIATE_REDIALS` (3 consecutive immediate redials without a
-     `watch_links` transition; a 4th fails loud with exit `75`). Any
-     `watch_links` transition resets the counter.
-   - When the host link or local bus is down (or an immediate dial returns
-     `host_offline`, `not_ready`, `bus_down`, or local socket unavailable),
-     `agent` parks purely event-driven on `watch_links` (using `BusDirWatcher`
-     if local `stream.sock` closed during a bus restart) until `link up`
-     arrives (`Ctrl-C` exits cleanly). `timeout` and other refusals fail loud
-     immediately without auto-redial.
+     backlog), `agent` redials immediately, bounded structurally per link epoch
+     by `MAX_IMMEDIATE_REDIALS` (at most 3 immediate redials between
+     `watch_links` transitions; a 4th in the same link epoch fails loud with
+     exit `75`). Any `watch_links` transition resets the counter.
+   - When the host link or local bus is down (or a redial returns
+     `host_offline`, `not_ready`, `bus_down`, local socket unavailable, or
+     EOF/ECONNRESET during a local bus restart), `agent` parks purely
+     event-driven on `watch_links` (using `BusDirWatcher` on local bus restart,
+     and waiting on `BusDirWatcher` before reconnecting if `watch_links` closes
+     before any snapshot) until `link up` arrives (`Ctrl-C` stops waiting and
+     re-raises `SIGINT`). `LinkTracker::open` clamps non-gate link-wait codes
+     to `refused` while its gate shows the host alive and serving, so `timeout`
+     and other refusals fail loud immediately without parking or auto-redialing.
    - Every redial passes `--if-vacant` for both `Transient` (including
      `--force`) and `Durable` modes so a reconnect never steals ownership taken
      meanwhile.
 
 `agent bus ssh <host> [<dest>]` (`crates/agent/src/cli/ssh.rs`, `bus/ssh.json`,
-`BusStatusOut.ssh`) stays as a per-host SSH destination lookup table for direct
-SSH access; it no longer drives `agent attach` or `agent resume --attach`.
+`BusStatusOut.ssh`) is a per-host SSH destination lookup table for direct SSH
+access; `agent attach` and `agent resume --attach` use `stream.sock` with
+`g3d --fd`, not SSH.
 
 ### Status events and wait
 

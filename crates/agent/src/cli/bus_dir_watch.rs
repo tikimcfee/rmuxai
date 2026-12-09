@@ -175,6 +175,16 @@ fn poll_single_wake(wake_fd: RawFd) {
     }
 }
 
+fn poll_single_wake_nodrain(wake_fd: RawFd) {
+    let mut pfd = libc::pollfd {
+        fd: wake_fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: valid 1-element pollfd for owned wake pipe.
+    let _ = unsafe { libc::poll(&mut pfd, 1, -1) };
+}
+
 /// Drains all queued events from a non-blocking Linux inotify fd and returns
 /// `true` if the watch was invalidated (`IN_IGNORED`, `IN_DELETE_SELF`,
 /// `IN_MOVE_SELF`, or `IN_Q_OVERFLOW`, which can drop a queued `IN_IGNORED`)
@@ -315,11 +325,26 @@ impl BusDirWatcher {
     }
 
     pub(crate) fn wait_or_wake(&mut self, wake_fd: RawFd, stop: &AtomicBool) {
+        self.wait_or_wake_inner(wake_fd, stop, true);
+    }
+
+    /// Like [`Self::wait_or_wake`], but leaves `wake_fd` unread so callers
+    /// using a self-pipe as their single source of signal truth consume the
+    /// queued signal bytes themselves.
+    pub(crate) fn wait_or_wake_nodrain(&mut self, wake_fd: RawFd, stop: &AtomicBool) {
+        self.wait_or_wake_inner(wake_fd, stop, false);
+    }
+
+    fn wait_or_wake_inner(&mut self, wake_fd: RawFd, stop: &AtomicBool, drain_wake: bool) {
         if stop.load(Ordering::SeqCst) {
             return;
         }
         let Some(inotify_fd) = self.inotify_fd.as_ref() else {
-            poll_single_wake(wake_fd);
+            if drain_wake {
+                poll_single_wake(wake_fd);
+            } else {
+                poll_single_wake_nodrain(wake_fd);
+            }
             return;
         };
         let mut fds = [
@@ -342,7 +367,7 @@ impl BusDirWatcher {
         {
             self.watch_dead = true;
         }
-        if fds[1].revents != 0 {
+        if drain_wake && fds[1].revents != 0 {
             drain_fd(wake_fd);
         }
     }
@@ -464,11 +489,23 @@ impl BusDirWatcher {
     }
 
     pub(crate) fn wait_or_wake(&mut self, wake_fd: RawFd, stop: &AtomicBool) {
+        self.wait_or_wake_inner(wake_fd, stop, true);
+    }
+
+    pub(crate) fn wait_or_wake_nodrain(&mut self, wake_fd: RawFd, stop: &AtomicBool) {
+        self.wait_or_wake_inner(wake_fd, stop, false);
+    }
+
+    fn wait_or_wake_inner(&mut self, wake_fd: RawFd, stop: &AtomicBool, drain_wake: bool) {
         if stop.load(Ordering::SeqCst) {
             return;
         }
         let Some(kq_fd) = self.kq_fd.as_ref() else {
-            poll_single_wake(wake_fd);
+            if drain_wake {
+                poll_single_wake(wake_fd);
+            } else {
+                poll_single_wake_nodrain(wake_fd);
+            }
             return;
         };
         let mut fds = [
@@ -507,7 +544,7 @@ impl BusDirWatcher {
                 self.watch_dead = true;
             }
         }
-        if fds[1].revents != 0 {
+        if drain_wake && fds[1].revents != 0 {
             drain_fd(wake_fd);
         }
     }
@@ -527,5 +564,11 @@ impl BusDirWatcher {
             return;
         }
         poll_single_wake(wake_fd);
+    }
+    pub(crate) fn wait_or_wake_nodrain(&mut self, wake_fd: RawFd, stop: &AtomicBool) {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        poll_single_wake_nodrain(wake_fd);
     }
 }

@@ -18,6 +18,11 @@ pub struct ExitError {
     /// still printing `hint` (if any), recording the command log, and exiting
     /// with `code`.
     pub silent: bool,
+    /// Optional terminating signal (e.g., `SIGINT`, `SIGTERM`, `SIGHUP`,
+    /// `SIGQUIT`). When set to one of those signals, [`exit_process`] restores
+    /// `SIG_DFL`, unblocks the signal, and re-raises it after cleanup so the
+    /// invoking shell observes genuine signal death.
+    pub signal: Option<i32>,
 }
 
 impl ExitError {
@@ -27,6 +32,7 @@ impl ExitError {
             err,
             hint: None,
             silent: false,
+            signal: None,
         }
     }
 
@@ -36,6 +42,17 @@ impl ExitError {
             err,
             hint: None,
             silent: true,
+            signal: None,
+        }
+    }
+
+    pub fn from_signal(sig: i32, err: anyhow::Error) -> ExitError {
+        ExitError {
+            code: 128 + sig,
+            err,
+            hint: None,
+            silent: true,
+            signal: Some(sig),
         }
     }
 
@@ -77,6 +94,39 @@ pub fn is_silent(err: &anyhow::Error) -> bool {
         .is_some_and(|e| e.silent)
 }
 
+/// Optional terminating signal carried on an [`ExitError`].
+pub fn exit_signal(err: &anyhow::Error) -> Option<i32> {
+    err.chain()
+        .find_map(|e| e.downcast_ref::<ExitError>())
+        .and_then(|e| e.signal)
+}
+
+/// Terminates the process for `err` after `execute` cleanup has completed.
+/// For `SIGINT`, `SIGTERM`, `SIGHUP`, and `SIGQUIT`, restores `SIG_DFL`,
+/// unblocks the signal, and signals this process so shells observe genuine
+/// signal death rather than a synthetic `128 + sig` exit code.
+pub fn exit_process(err: &anyhow::Error) -> ! {
+    #[cfg(unix)]
+    if let Some(sig) = exit_signal(err)
+        && matches!(
+            sig,
+            libc::SIGINT | libc::SIGTERM | libc::SIGHUP | libc::SIGQUIT
+        )
+    {
+        // SAFETY: restoring default disposition, unblocking `sig`, and
+        // signaling our own pid right before process termination.
+        unsafe {
+            libc::signal(sig, libc::SIG_DFL);
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, sig);
+            libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+            libc::kill(libc::getpid(), sig);
+        }
+    }
+    std::process::exit(exit_code(err));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,5 +162,14 @@ mod tests {
         assert_eq!(exit_code(&silent), 3);
         assert!(is_silent(&silent));
         assert_eq!(error_hint(&silent), Some("attach again"));
+        assert_eq!(exit_signal(&silent), None);
+        let sig_err = anyhow::Error::new(ExitError::from_signal(
+            libc::SIGINT,
+            anyhow::anyhow!("interrupted"),
+        ))
+        .context("waiting");
+        assert_eq!(exit_code(&sig_err), 128 + libc::SIGINT);
+        assert!(is_silent(&sig_err));
+        assert_eq!(exit_signal(&sig_err), Some(libc::SIGINT));
     }
 }

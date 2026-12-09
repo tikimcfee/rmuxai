@@ -10,6 +10,7 @@
 //!   in the foreground process group and redials on exit 75 strictly on events
 //!   (never a timer).
 
+use std::cell::Cell;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -30,7 +31,7 @@ use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 
 use super::attach::{ATTACH_OWNED_EXIT_CODE, format_owned_error, gone_attach_error};
-use super::bus_dir_watch::{BusDirWatcher, drain_fd};
+use super::bus_dir_watch::BusDirWatcher;
 use super::bus_stream::stream_socket_path;
 use super::exit::ExitError;
 use super::output::plural;
@@ -38,23 +39,23 @@ use super::remote::{call_remote, is_no_responders, known_hosts, trusted_hosts};
 use super::root::Ctx;
 use super::watch::nonblocking_pipe;
 
-/// Exit code matching `g3d --fd` (`EX_TEMPFAIL`): returned when remote
-/// `g3d-termd` repeatedly drops the stream (`ERROR restart` / EOF) across
-/// [`MAX_IMMEDIATE_REDIALS`] consecutive immediate redials without any
-/// `watch_links` transition in between.
+/// Exit code matching `g3d --fd` (`EX_TEMPFAIL`): returned when remote attach
+/// hits the per-link-epoch immediate redial limit ([`MAX_IMMEDIATE_REDIALS`])
+/// without an intervening `watch_links` transition.
 pub const ATTACH_RECONNECT_EXIT_CODE: i32 = 75;
 
-/// Structural retry bound (not a timer) on consecutive immediate redials when
-/// `g3d --fd` exits 75 while `watch_links` still reports the host link up (for
-/// example, a remote `g3d-termd` crash loop). Any `watch_links` transition for
-/// the host or local bus resets this counter to 0, as does any `g3d` exit code
-/// other than 75. On the `(MAX_IMMEDIATE_REDIALS + 1)`-th consecutive exit 75
-/// without a link transition, `agent attach` fails loud with exit 75.
+/// Structural retry bound (not a timer) per link epoch on immediate redials
+/// when `g3d --fd` exits 75 while `watch_links` still reports the host link up.
+/// At most 3 immediate redials run between `watch_links` transitions (so either
+/// a remote `g3d-termd` crash loop or a 4th remote `g3d-termd` upgrade within
+/// the same link epoch stops here). Any `watch_links` transition for the host
+/// or local bus resets this counter to 0. On the `(MAX_IMMEDIATE_REDIALS + 1)`-th
+/// exit 75 in the same link epoch, `agent attach` fails loud with exit 75.
 pub const MAX_IMMEDIATE_REDIALS: u32 = 3;
 
 /// Maximum byte length of a single JSON line read from `stream.sock` (`dial`
-/// reply or `watch_links` NDJSON event).
-const MAX_STREAM_LINE: usize = 8192;
+/// reply or `watch_links` NDJSON event), matching `bus_stream`'s 4 KiB cap.
+const MAX_STREAM_LINE: usize = 4096;
 
 #[derive(Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -76,7 +77,25 @@ struct DialReply {
 enum DialFailure {
     LocalSocketUnavailable(io::Error),
     Rejected(StreamDialError),
+    Interrupted,
     Io(anyhow::Error),
+}
+
+fn sanitize_one_line(s: &str) -> String {
+    let cleaned = agent_base::util::sanitize_terminal(s);
+    cleaned
+        .chars()
+        .map(|c| {
+            if c == '\n' || c == '\r' || c == '\t' || c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn is_link_wait_code(code: StreamErrorCode) -> bool {
@@ -92,9 +111,12 @@ fn format_dial_error(err: DialFailure, host: &str, ns: &str, sock_path: &Path) -
             "local bus stream socket ({}) is not running ({e}); start or restart the bus with agent bus start / agent bus restart",
             sock_path.display()
         ),
+        DialFailure::Interrupted => {
+            anyhow::anyhow!("interrupted while dialing {host} (termd/{ns})")
+        }
         DialFailure::Io(e) => e.context(format!("dialing terminal stream to {host} (termd/{ns})")),
         DialFailure::Rejected(e) => {
-            let msg = agent_base::util::sanitize_terminal(&e.message);
+            let msg = sanitize_one_line(&e.message);
             match e.code {
                 StreamErrorCode::NoHost => anyhow::anyhow!(
                     "{host} is not linked on the bus; link it with agent bus trust <{host}.pub.json> and agent bus restart"
@@ -204,6 +226,26 @@ pub(crate) fn attach_remote_session(
     session: &str,
     mode: AttachMode,
 ) -> anyhow::Result<()> {
+    attach_remote_session_inner(
+        ctx,
+        target_label,
+        host,
+        ns,
+        session,
+        mode,
+        AttachSignals::install,
+    )
+}
+
+fn attach_remote_session_inner(
+    ctx: &Ctx,
+    target_label: &str,
+    host: &str,
+    ns: &str,
+    session: &str,
+    mode: AttachMode,
+    install_signals: impl FnOnce() -> io::Result<AttachSignals>,
+) -> anyhow::Result<()> {
     validate_remote_target(ns, session)?;
 
     let cfg = ctx.cfg();
@@ -212,7 +254,7 @@ pub(crate) fn attach_remote_session(
     if !probe_g3d_fd_support(&g3d_bin) {
         anyhow::bail!(
             "g3d ({}) predates --fd (g3d-termd 1.10); update g3d to attach over the bus stream",
-            agent_base::util::sanitize_terminal(&g3d_bin.to_string_lossy())
+            sanitize_one_line(&g3d_bin.to_string_lossy())
         );
     }
 
@@ -223,7 +265,7 @@ pub(crate) fn attach_remote_session(
     let (g3d_restore, g3d_if_vacant) = probe_g3d_attach_caps(&g3d_bin, true);
     let probe = match mode {
         AttachMode::Transient { force: false } => {
-            let probe_sock = dial_stream_sock(&sock_path, host, &service)
+            let probe_sock = dial_stream_sock(&sock_path, host, &service, false)
                 .map_err(|e| format_dial_error(e, host, ns, &sock_path))?;
             let (daemon_if_vacant, owner) = probe_attach_stream(probe_sock, session)?;
             AttachProbe {
@@ -261,16 +303,19 @@ pub(crate) fn attach_remote_session(
     let mut watcher = WatchLinksClient::connect(&sock_path, host)
         .map_err(|e| format_dial_error(e, host, ns, &sock_path))?;
 
-    let mut stream = dial_stream_sock(&sock_path, host, &service)
+    let mut stream = dial_stream_sock(&sock_path, host, &service, false)
         .map_err(|e| format_dial_error(e, host, ns, &sock_path))?;
 
     // Drain any initial snapshot already buffered in watch_links so `host_ver`
     // is populated before `g3d` starts.
     watcher.drain_nonblocking();
 
-    let signals = AttachSignals::install().context("installing attach signal handlers")?;
+    let signals = install_signals().context("installing attach signal handlers")?;
 
     let mut redial = false;
+    // TODO(t184): reset `immediate_redials` once `g3d --fd` reports that a
+    // session reached Live before exiting 75, so healthy remote termd upgrades
+    // on a long-lived link do not accumulate against the per-link-epoch cap.
     let mut immediate_redials: u32 = 0;
     let mut last_transition_seq = watcher.transition_seq();
 
@@ -285,7 +330,7 @@ pub(crate) fn attach_remote_session(
 
         let saved_tty = SavedTermios::capture_stdin();
         watcher.note_attached();
-        signals.clear_child_exited();
+        let ignored_mask = signals.ignored_mask();
 
         let mut cmd = Command::new(&bin);
         if let Some((first, rest)) = argv.split_first() {
@@ -293,13 +338,13 @@ pub(crate) fn attach_remote_session(
         }
         // SAFETY: pre_exec only invokes async-signal-safe fcntl/signal/sigprocmask
         // calls to clear FD_CLOEXEC on `raw_fd` and restore default signal state
-        // for the child `g3d` process.
+        // (preserving inherited SIG_IGN on SIGHUP/SIGINT/SIGQUIT) for `g3d`.
         unsafe {
             cmd.pre_exec(move || {
                 if libc::fcntl(raw_fd, libc::F_SETFD, 0) < 0 {
                     return Err(io::Error::last_os_error());
                 }
-                reset_child_signals();
+                reset_child_signals(ignored_mask);
                 Ok(())
             });
         }
@@ -311,28 +356,26 @@ pub(crate) fn attach_remote_session(
         // `stream.sock` fd and closing/detaching `g3d` triggers EOF immediately.
         drop(stream);
 
-        let (status, stop_sig) = wait_child_and_watch(&mut child, &mut watcher, &signals)?;
+        let (status, forwarded_stop_sig) =
+            wait_child_and_watch(&mut child, &mut watcher, &signals)?;
 
-        if stop_sig != 0 {
-            if let Some(sig) = status.signal() {
-                saved_tty.restore();
-                return Err(ExitError::silent(
-                    128 + sig,
-                    anyhow::anyhow!("g3d terminated by signal {sig}"),
-                )
-                .into());
-            }
-            let code = status.code().unwrap_or(1);
-            if code == 0 {
-                return Ok(());
-            }
-            return Err(ExitError::silent(code, anyhow::anyhow!("g3d exited {code}")).into());
+        // Restore saved terminal state after every non-zero `g3d` exit
+        // (including signal death, exit 75 before redial, or exit 1/2/3/4/101).
+        if status.signal().is_some() || status.code() != Some(0) {
+            saved_tty.restore();
         }
 
+        // Drain any stop signal that arrived right as `g3d` exited, before
+        // deciding on any immediate redial.
+        let stop_sig = if forwarded_stop_sig != 0 {
+            forwarded_stop_sig
+        } else {
+            signals.take_stop_signal().unwrap_or(0)
+        };
+
         if let Some(sig) = status.signal() {
-            saved_tty.restore();
-            return Err(ExitError::silent(
-                128 + sig,
+            return Err(ExitError::from_signal(
+                sig,
                 anyhow::anyhow!("g3d terminated by signal {sig}"),
             )
             .into());
@@ -341,6 +384,16 @@ pub(crate) fn attach_remote_session(
         let code = status.code().unwrap_or(1);
         if code == 0 {
             return Ok(());
+        }
+        if stop_sig != 0 {
+            if code == ATTACH_RECONNECT_EXIT_CODE {
+                return Err(ExitError::from_signal(
+                    stop_sig,
+                    anyhow::anyhow!("interrupted by signal {stop_sig} before redial"),
+                )
+                .into());
+            }
+            return Err(ExitError::silent(code, anyhow::anyhow!("g3d exited {code}")).into());
         }
         if code == ATTACH_OWNED_EXIT_CODE {
             let mut err = ExitError::silent(
@@ -369,17 +422,25 @@ pub(crate) fn attach_remote_session(
                 return Err(ExitError::new(
                     ATTACH_RECONNECT_EXIT_CODE,
                     anyhow::anyhow!(
-                        "the remote termd on {host} keeps restarting ({MAX_IMMEDIATE_REDIALS} consecutive reconnects); run agent attach {target_label} again once it is stable"
+                        "reached the per-link-epoch immediate redial limit ({MAX_IMMEDIATE_REDIALS} reconnects on {host} without a link transition — e.g. repeated remote termd restarts or upgrades); run agent attach {target_label} again"
                     ),
                 )
                 .into());
             }
             immediate_redials += 1;
-            match dial_stream_sock(&sock_path, host, &service) {
+            match dial_stream_sock(&sock_path, host, &service, true) {
                 Ok(new_stream) => {
                     stream = new_stream;
                     redial = true;
                     continue;
+                }
+                Err(DialFailure::Interrupted) => {
+                    let sig = signals.take_stop_signal().unwrap_or(libc::SIGINT);
+                    return Err(ExitError::from_signal(
+                        sig,
+                        anyhow::anyhow!("interrupted while redialing {host}"),
+                    )
+                    .into());
                 }
                 Err(DialFailure::Rejected(e)) if is_link_wait_code(e.code) => {
                     watcher.mark_link_down_from_dial(e.code.as_str());
@@ -409,8 +470,8 @@ pub(crate) fn attach_remote_session(
                     if !ctx.quiet() {
                         let _ = writeln!(ctx.err(), "[stopped waiting for {host}]");
                     }
-                    return Err(ExitError::silent(
-                        128 + sig,
+                    return Err(ExitError::from_signal(
+                        sig,
                         anyhow::anyhow!("interrupted while waiting for {host}"),
                     )
                     .into());
@@ -418,11 +479,19 @@ pub(crate) fn attach_remote_session(
                 LinkWaitOutcome::Up => {
                     immediate_redials = 0;
                     last_transition_seq = watcher.transition_seq();
-                    match dial_stream_sock(&sock_path, host, &service) {
+                    match dial_stream_sock(&sock_path, host, &service, true) {
                         Ok(new_stream) => {
                             stream = new_stream;
                             redial = true;
                             break;
+                        }
+                        Err(DialFailure::Interrupted) => {
+                            let sig = signals.take_stop_signal().unwrap_or(libc::SIGINT);
+                            return Err(ExitError::from_signal(
+                                sig,
+                                anyhow::anyhow!("interrupted while redialing {host}"),
+                            )
+                            .into());
                         }
                         Err(DialFailure::Rejected(e)) if is_link_wait_code(e.code) => {
                             watcher.mark_link_down_from_dial(e.code.as_str());
@@ -489,19 +558,31 @@ fn connect_stream_sock_verified(sock_path: &Path) -> Result<UnixStream, DialFail
             e.context(format!("unsafe bus directory {}", dir.display())),
         ));
     }
-    let sock = UnixStream::connect(sock_path).map_err(|e| {
-        if matches!(
-            e.kind(),
-            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-        ) {
-            DialFailure::LocalSocketUnavailable(e)
-        } else {
-            DialFailure::Io(anyhow::anyhow!(
-                "connecting to {}: {e}",
-                sock_path.display()
-            ))
+    let sock = loop {
+        match UnixStream::connect(sock_path) {
+            Ok(s) => break s,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                if STOP_FLAG.load(Ordering::SeqCst) {
+                    return Err(DialFailure::Interrupted);
+                }
+                continue;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Err(DialFailure::LocalSocketUnavailable(e));
+            }
+            Err(e) => {
+                return Err(DialFailure::Io(anyhow::anyhow!(
+                    "connecting to {}: {e}",
+                    sock_path.display()
+                )));
+            }
         }
-    })?;
+    };
     if let Err(e) = agent_termd::verify_peer_creds(&sock) {
         return Err(DialFailure::Io(
             e.context(format!("verifying peer on {}", sock_path.display())),
@@ -561,6 +642,9 @@ fn write_all_nosigpipe(sock: &UnixStream, buf: &[u8]) -> io::Result<()> {
         } else {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
+                if STOP_FLAG.load(Ordering::SeqCst) {
+                    return Err(err);
+                }
                 continue;
             }
             return Err(err);
@@ -599,16 +683,40 @@ fn read_reply_line_exact(sock: &mut UnixStream) -> io::Result<Vec<u8>> {
                 }
                 line.push(b[0]);
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                if STOP_FLAG.load(Ordering::SeqCst) {
+                    return Err(e);
+                }
+                continue;
+            }
             Err(e) => return Err(e),
         }
     }
+}
+
+fn classify_dial_io_error(err: io::Error, action: &str, is_redial: bool) -> DialFailure {
+    if err.kind() == io::ErrorKind::Interrupted && STOP_FLAG.load(Ordering::SeqCst) {
+        return DialFailure::Interrupted;
+    }
+    if is_redial
+        && matches!(
+            err.kind(),
+            io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::WriteZero
+        )
+    {
+        return DialFailure::LocalSocketUnavailable(err);
+    }
+    DialFailure::Io(anyhow::anyhow!("{action}: {err}"))
 }
 
 fn dial_stream_sock(
     sock_path: &Path,
     host: &str,
     service: &str,
+    is_redial: bool,
 ) -> Result<UnixStream, DialFailure> {
     let mut sock = connect_stream_sock_verified(sock_path)?;
     sock.set_nonblocking(false)
@@ -618,16 +726,16 @@ fn dial_stream_sock(
         .map_err(|e| DialFailure::Io(e.into()))?;
     req.push(b'\n');
     write_all_nosigpipe(&sock, &req)
-        .map_err(|e| DialFailure::Io(anyhow::anyhow!("sending stream dial request: {e}")))?;
+        .map_err(|e| classify_dial_io_error(e, "sending stream dial request", is_redial))?;
 
     let line = read_reply_line_exact(&mut sock)
-        .map_err(|e| DialFailure::Io(anyhow::anyhow!("reading stream dial reply: {e}")))?;
+        .map_err(|e| classify_dial_io_error(e, "reading stream dial reply", is_redial))?;
     let reply: DialReply = serde_json::from_slice(&line)
         .map_err(|e| DialFailure::Io(anyhow::anyhow!("parsing stream dial reply: {e}")))?;
     if reply.ok {
         return Ok(sock);
     }
-    let clean_msg = agent_base::util::sanitize_terminal(&reply.message);
+    let clean_msg = sanitize_one_line(&reply.message);
     Err(DialFailure::Rejected(StreamDialError::new(
         StreamErrorCode::parse(&reply.code),
         clean_msg,
@@ -666,6 +774,12 @@ struct WatchLinksClient {
     host_up: bool,
     host_ver: u64,
     seen_initial_host_ver: bool,
+    /// True once the current `watch_links` connection has decoded at least one
+    /// `LinkFeedEvent` snapshot line. An EOF while this is false means the
+    /// server closed before delivering any snapshot; `wait_for_link_up` treats
+    /// that as bus-down and waits on `BusDirWatcher` before reconnecting so it
+    /// never busy-spins.
+    seen_snapshot_event: bool,
     saw_down_since_attach: bool,
     /// Set when `dial` observed a link drop before `watch_links` delivered the
     /// matching `down` event, so a stale pre-drop `up` snapshot cannot wake
@@ -686,6 +800,7 @@ impl WatchLinksClient {
             host_up: true,
             host_ver: 0,
             seen_initial_host_ver: false,
+            seen_snapshot_event: false,
             saw_down_since_attach: false,
             awaiting_down_before_up: false,
             last_down_reason: None,
@@ -724,7 +839,7 @@ impl WatchLinksClient {
         let already_down = !self.host_up || !self.bus_up || self.saw_down_since_attach;
         self.host_up = false;
         self.saw_down_since_attach = true;
-        self.last_down_reason = Some(reason.to_string());
+        self.last_down_reason = Some(sanitize_one_line(reason));
         if !already_down {
             // `LinkTracker::open` observed the drop under the same lock that
             // queued the `down` event to this watcher. Wait past that `down`
@@ -752,6 +867,7 @@ impl WatchLinksClient {
     }
 
     fn apply_event(&mut self, ev: LinkFeedEvent) {
+        self.seen_snapshot_event = true;
         match ev {
             LinkFeedEvent::Bus { up } => {
                 if up != self.bus_up {
@@ -787,7 +903,7 @@ impl WatchLinksClient {
                     self.saw_down_since_attach = true;
                     self.awaiting_down_before_up = false;
                     self.last_down_reason = reason
-                        .map(|r| agent_base::util::sanitize_terminal(&r))
+                        .map(|r| sanitize_one_line(&r))
                         .filter(|r| !r.is_empty())
                         .or_else(|| Some("host_offline".to_string()));
                 } else {
@@ -875,6 +991,7 @@ impl WatchLinksClient {
         signals: &AttachSignals,
     ) -> LinkWaitOutcome {
         let mut dir_watcher: Option<BusDirWatcher> = None;
+        let mut wait_dir_before_connect = false;
 
         loop {
             if let Some(sig) = signals.take_stop_signal() {
@@ -884,6 +1001,11 @@ impl WatchLinksClient {
             if self.sock.is_none() {
                 let dw = dir_watcher.get_or_insert_with(|| BusDirWatcher::open(bus_dir));
                 dw.refresh(bus_dir);
+                if wait_dir_before_connect {
+                    wait_dir_before_connect = false;
+                    dw.wait_or_wake_nodrain(signals.wake_fd(), &STOP_FLAG);
+                    continue;
+                }
                 match open_watch_links_sock(sock_path) {
                     Ok(sock) => {
                         self.sock = Some(sock);
@@ -892,21 +1014,34 @@ impl WatchLinksClient {
                         self.host_up = false;
                         self.host_ver = 0;
                         self.seen_initial_host_ver = false;
+                        self.seen_snapshot_event = false;
                         self.awaiting_down_before_up = false;
-                        dir_watcher = None;
+                        // Keep `dir_watcher` armed until the first snapshot
+                        // arrives so an immediate EOF before any snapshot never
+                        // misses a `stream.sock` unlink/rebind or busy-spins.
+                    }
+                    Err(DialFailure::Interrupted) => {
+                        let sig = signals.take_stop_signal().unwrap_or(libc::SIGINT);
+                        return LinkWaitOutcome::Interrupted(sig);
                     }
                     Err(_) => {
-                        dw.wait_or_wake(signals.wake_fd(), &STOP_FLAG);
+                        dw.wait_or_wake_nodrain(signals.wake_fd(), &STOP_FLAG);
                         continue;
                     }
                 }
             }
 
             self.drain_nonblocking();
+            if self.seen_snapshot_event {
+                dir_watcher = None;
+            }
             if self.sock.is_some() && self.bus_up && self.host_up && !self.awaiting_down_before_up {
                 return LinkWaitOutcome::Up;
             }
             if self.sock.is_none() {
+                if !self.seen_snapshot_event {
+                    wait_dir_before_connect = true;
+                }
                 continue;
             }
             if let Some(sig) = signals.take_stop_signal() {
@@ -931,20 +1066,33 @@ impl WatchLinksClient {
                 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
+                let had_snapshot = self.seen_snapshot_event;
                 self.on_eof();
+                if !had_snapshot {
+                    wait_dir_before_connect = true;
+                }
                 continue;
             }
-            if fds[1].revents != 0 {
-                drain_fd(signals.wake_fd());
-                if let Some(sig) = signals.take_stop_signal() {
-                    return LinkWaitOutcome::Interrupted(sig);
-                }
+            if fds[1].revents != 0
+                && let Some(sig) = signals.take_stop_signal()
+            {
+                return LinkWaitOutcome::Interrupted(sig);
             }
             if fds[0].revents != 0 {
                 if (fds[0].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    let had_snapshot = self.seen_snapshot_event;
                     self.on_eof();
+                    if !had_snapshot {
+                        wait_dir_before_connect = true;
+                    }
                 } else {
                     self.drain_nonblocking();
+                    if self.seen_snapshot_event {
+                        dir_watcher = None;
+                    }
+                    if self.sock.is_none() && !self.seen_snapshot_event {
+                        wait_dir_before_connect = true;
+                    }
                 }
             }
         }
@@ -959,7 +1107,7 @@ fn open_watch_links_sock(sock_path: &Path) -> Result<UnixStream, DialFailure> {
         .map_err(|e| DialFailure::Io(e.into()))?;
     req.push(b'\n');
     write_all_nosigpipe(&sock, &req)
-        .map_err(|e| DialFailure::Io(anyhow::anyhow!("sending watch_links request: {e}")))?;
+        .map_err(|e| classify_dial_io_error(e, "sending watch_links request", false))?;
     sock.set_nonblocking(true)
         .map_err(|e| DialFailure::Io(e.into()))?;
     Ok(sock)
@@ -971,15 +1119,27 @@ fn open_watch_links_sock(sock_path: &Path) -> Result<UnixStream, DialFailure> {
 
 static SIGNAL_LOCK: Mutex<()> = Mutex::new(());
 static SIGNAL_WAKE_WR: AtomicI32 = AtomicI32::new(-1);
-static CHILD_EXITED: AtomicBool = AtomicBool::new(false);
+/// Monotonic flag set by `on_attach_signal` for non-`SIGCHLD` stop signals so
+/// blocking syscalls (`connect`/`send`/`read`/`BusDirWatcher`) break out on
+/// `EINTR`. The self-pipe (`wake_rd`) remains the single source of truth for
+/// which signal(s) were received and consumed.
 static STOP_FLAG: AtomicBool = AtomicBool::new(false);
-static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+const IGN_SIGHUP: u8 = 1 << 0;
+const IGN_SIGINT: u8 = 1 << 1;
+const IGN_SIGQUIT: u8 = 1 << 2;
+
+const fn sig_ignore_bit(sig: libc::c_int) -> u8 {
+    match sig {
+        libc::SIGHUP => IGN_SIGHUP,
+        libc::SIGINT => IGN_SIGINT,
+        libc::SIGQUIT => IGN_SIGQUIT,
+        _ => 0,
+    }
+}
 
 extern "C" fn on_attach_signal(sig: libc::c_int) {
-    if sig == libc::SIGCHLD {
-        CHILD_EXITED.store(true, Ordering::SeqCst);
-    } else {
-        STOP_SIGNAL.store(sig, Ordering::SeqCst);
+    if sig != libc::SIGCHLD {
         STOP_FLAG.store(true, Ordering::SeqCst);
     }
     let fd = SIGNAL_WAKE_WR.load(Ordering::Acquire);
@@ -993,27 +1153,43 @@ extern "C" fn on_attach_signal(sig: libc::c_int) {
 struct AttachSignals {
     _guard: std::sync::MutexGuard<'static, ()>,
     wake_rd: OwnedFd,
-    _wake_wr: OwnedFd,
+    #[cfg_attr(not(test), allow(dead_code))]
+    wake_wr: OwnedFd,
     prev: Vec<(libc::c_int, libc::sigaction)>,
+    ignored_mask: u8,
+    latched_stop: Cell<Option<i32>>,
 }
 
 impl AttachSignals {
     fn install() -> io::Result<Self> {
-        let guard = SIGNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let (wake_rd, wake_wr) = nonblocking_pipe()?;
-        CHILD_EXITED.store(false, Ordering::SeqCst);
-        STOP_FLAG.store(false, Ordering::SeqCst);
-        STOP_SIGNAL.store(0, Ordering::SeqCst);
-        SIGNAL_WAKE_WR.store(wake_wr.as_raw_fd(), Ordering::Release);
-
-        let mut prev = Vec::with_capacity(5);
-        for &(sig, flags) in &[
-            (libc::SIGCHLD, libc::SA_NOCLDSTOP),
+        Self::install_set(&[
+            (libc::SIGCHLD, libc::SA_NOCLDSTOP | libc::SA_RESTART),
             (libc::SIGTERM, 0),
             (libc::SIGHUP, 0),
             (libc::SIGINT, 0),
             (libc::SIGQUIT, 0),
-        ] {
+        ])
+    }
+
+    #[cfg(test)]
+    fn install_child_only() -> io::Result<Self> {
+        // Under plain `cargo test`, sibling unit tests run in the same process
+        // and may install `SIGINT`/`SIGTERM` handlers (e.g., `transcript.rs`).
+        // Installing only `SIGCHLD` with `SA_RESTART` keeps in-process unit
+        // tests completely safe while still driving child-exit wakeups via the
+        // self-pipe.
+        Self::install_set(&[(libc::SIGCHLD, libc::SA_NOCLDSTOP | libc::SA_RESTART)])
+    }
+
+    fn install_set(specs: &[(libc::c_int, libc::c_int)]) -> io::Result<Self> {
+        let guard = SIGNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (wake_rd, wake_wr) = nonblocking_pipe()?;
+        STOP_FLAG.store(false, Ordering::SeqCst);
+        SIGNAL_WAKE_WR.store(wake_wr.as_raw_fd(), Ordering::Release);
+
+        let mut prev = Vec::with_capacity(specs.len());
+        let mut ignored_mask = 0u8;
+        for &(sig, flags) in specs {
             // SAFETY: installing an async-signal-safe sigaction handler and
             // saving the previous disposition to restore on Drop.
             unsafe {
@@ -1021,7 +1197,9 @@ impl AttachSignals {
                 if libc::sigaction(sig, std::ptr::null(), &mut old) != 0 {
                     continue;
                 }
-                if sig == libc::SIGHUP && old.sa_sigaction == libc::SIG_IGN {
+                let ign_bit = sig_ignore_bit(sig);
+                if ign_bit != 0 && old.sa_sigaction == libc::SIG_IGN {
+                    ignored_mask |= ign_bit;
                     continue;
                 }
                 let mut sa: libc::sigaction = std::mem::zeroed();
@@ -1037,8 +1215,10 @@ impl AttachSignals {
         Ok(Self {
             _guard: guard,
             wake_rd,
-            _wake_wr: wake_wr,
+            wake_wr,
             prev,
+            ignored_mask,
+            latched_stop: Cell::new(None),
         })
     }
 
@@ -1046,35 +1226,56 @@ impl AttachSignals {
         self.wake_rd.as_raw_fd()
     }
 
-    fn clear_child_exited(&self) {
-        CHILD_EXITED.store(false, Ordering::SeqCst);
+    fn ignored_mask(&self) -> u8 {
+        self.ignored_mask
     }
 
-    fn take_stop_signal(&self) -> Option<i32> {
-        let sig = STOP_SIGNAL.swap(0, Ordering::SeqCst);
-        if sig != 0 {
-            STOP_FLAG.store(false, Ordering::SeqCst);
-            Some(sig)
-        } else {
-            None
+    #[cfg(test)]
+    fn inject_for_test(&self, sig: libc::c_int) {
+        if sig != libc::SIGCHLD {
+            STOP_FLAG.store(true, Ordering::SeqCst);
         }
+        let byte = [sig as u8];
+        // SAFETY: writing 1 byte to owned non-blocking self-pipe.
+        let _ = unsafe { libc::write(self.wake_wr.as_raw_fd(), byte.as_ptr().cast(), 1) };
     }
 
+    /// Drains all signal bytes currently queued in the self-pipe. The self-pipe
+    /// is the single source of truth across both `wait_child_and_watch` and
+    /// `wait_for_link_up`.
     fn drain_signals(&self) -> Vec<i32> {
         let mut out = Vec::new();
         let mut buf = [0u8; 64];
-        // Read one bounded batch (64 bytes); `poll` wakes immediately if more
-        // signals are queued.
-        // SAFETY: non-blocking read on owned signal wake pipe.
-        let n = unsafe { libc::read(self.wake_rd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-        if n > 0 {
-            for &b in &buf[..n as usize] {
-                out.push(b as i32);
+        loop {
+            // SAFETY: non-blocking read on owned signal wake pipe.
+            let n =
+                unsafe { libc::read(self.wake_rd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n > 0 {
+                for &b in &buf[..n as usize] {
+                    out.push(b as i32);
+                }
+                if (n as usize) < buf.len() {
+                    break;
+                }
+                continue;
+            }
+            if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        out
+    }
+
+    /// Consumes queued signal bytes from the self-pipe and returns the most
+    /// recent non-`SIGCHLD` stop signal, if any.
+    fn take_stop_signal(&self) -> Option<i32> {
+        for sig in self.drain_signals() {
+            if sig != libc::SIGCHLD {
+                self.latched_stop.set(Some(sig));
             }
         }
-        STOP_SIGNAL.store(0, Ordering::SeqCst);
-        STOP_FLAG.store(false, Ordering::SeqCst);
-        out
+        self.latched_stop.take()
     }
 }
 
@@ -1087,15 +1288,14 @@ impl Drop for AttachSignals {
                 let _ = libc::sigaction(sig, &old, std::ptr::null_mut());
             }
         }
-        CHILD_EXITED.store(false, Ordering::SeqCst);
         STOP_FLAG.store(false, Ordering::SeqCst);
-        STOP_SIGNAL.store(0, Ordering::SeqCst);
     }
 }
 
 /// Async-signal-safe reset called in `Command::pre_exec` so child `g3d` starts
-/// with default dispositions and an unblocked signal mask.
-unsafe fn reset_child_signals() {
+/// with default dispositions (preserving inherited `SIG_IGN` on `SIGHUP`,
+/// `SIGINT`, and `SIGQUIT`) and an unblocked signal mask.
+unsafe fn reset_child_signals(ignored_mask: u8) {
     for sig in [
         libc::SIGCHLD,
         libc::SIGTERM,
@@ -1104,6 +1304,9 @@ unsafe fn reset_child_signals() {
         libc::SIGQUIT,
         libc::SIGPIPE,
     ] {
+        if (ignored_mask & sig_ignore_bit(sig)) != 0 {
+            continue;
+        }
         // SAFETY: signal(SIG_DFL) is async-signal-safe in POSIX.
         unsafe {
             libc::signal(sig, libc::SIG_DFL);
@@ -1265,8 +1468,8 @@ mod tests {
             ),
             (
                 "refused",
-                "policy\x07 denied",
-                "refused terminal stream for termd/agents: policy denied",
+                "policy\x07 denied\nforged: line\twith\ttab\x1b[31mred",
+                "refused terminal stream for termd/agents: policy denied forged: line with tab[31mred",
             ),
             ("not_found", "no socket", "is not running on hub"),
             ("too_many", "cap hit", "too many open bus streams"),
@@ -1295,7 +1498,7 @@ mod tests {
                 conn.write_all(&bytes).unwrap();
             });
 
-            let err = dial_stream_sock(&sock_path, "hub", "termd/agents").unwrap_err();
+            let err = dial_stream_sock(&sock_path, "hub", "termd/agents", false).unwrap_err();
             srv.join().unwrap();
             let rendered = format_dial_error(err, "hub", "agents", &sock_path).to_string();
             assert!(
@@ -1303,9 +1506,51 @@ mod tests {
                 "code={code}: rendered={rendered:?}, want {want_substr:?}"
             );
             assert!(
+                !rendered.contains('\n') && !rendered.contains('\r') && !rendered.contains('\t'),
+                "code={code}: newline/tab leaked into {rendered:?}"
+            );
+            assert!(
                 !rendered.chars().any(char::is_control),
                 "code={code}: control char leaked into {rendered:?}"
             );
+        }
+    }
+
+    #[test]
+    fn dial_stream_sock_redial_maps_eof_to_local_socket_unavailable_initial_is_fatal() {
+        let dir = tempfile::Builder::new()
+            .prefix("as-eof-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let sock_path = dir.path().join("stream.sock");
+
+        for is_redial in [false, true] {
+            let _ = std::fs::remove_file(&sock_path);
+            let ln = UnixListener::bind(&sock_path).unwrap();
+            let srv = std::thread::spawn(move || {
+                let (mut conn, _) = ln.accept().unwrap();
+                let mut req = [0u8; 256];
+                let _ = conn.read(&mut req);
+                drop(conn);
+            });
+            let err = dial_stream_sock(&sock_path, "hub", "termd/agents", is_redial).unwrap_err();
+            srv.join().unwrap();
+            if is_redial {
+                assert!(
+                    matches!(err, DialFailure::LocalSocketUnavailable(_)),
+                    "redial EOF must map to LocalSocketUnavailable, got {err:?}"
+                );
+            } else {
+                assert!(
+                    matches!(err, DialFailure::Io(_)),
+                    "initial attach EOF must stay fatal Io, got {err:?}"
+                );
+            }
         }
     }
 
@@ -1320,6 +1565,7 @@ mod tests {
             host_up: true,
             host_ver: 0,
             seen_initial_host_ver: false,
+            seen_snapshot_event: false,
             saw_down_since_attach: false,
             awaiting_down_before_up: false,
             last_down_reason: None,
@@ -1375,7 +1621,211 @@ mod tests {
     }
 
     #[test]
-    fn immediate_redial_bound_exits_75_after_max_consecutive_restarts() {
+    fn watch_links_eof_before_snapshot_parks_on_bus_dir_watcher_without_busy_spin() {
+        let dir = tempfile::Builder::new()
+            .prefix("as-wlspin-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let bus_dir = dir.path().join("bus");
+        std::fs::create_dir_all(&bus_dir).unwrap();
+        std::fs::set_permissions(
+            &bus_dir,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let sock_path = stream_socket_path(&bus_dir);
+
+        // First listener accepts one watch_links connection and closes
+        // immediately (EOF before any snapshot).
+        let ln1 = UnixListener::bind(&sock_path).unwrap();
+        let (first_eof_tx, first_eof_rx) = std::sync::mpsc::channel::<()>();
+        let (rebound_tx, rebound_rx) = std::sync::mpsc::channel::<()>();
+        let sock_path_srv = sock_path.clone();
+        let accepts_on_first = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_cl = std::sync::Arc::clone(&accepts_on_first);
+        let srv = std::thread::spawn(move || {
+            let (mut conn, _) = ln1.accept().unwrap();
+            accepts_cl.fetch_add(1, Ordering::SeqCst);
+            let _ = read_reply_line_exact(&mut conn);
+            drop(conn);
+            let _ = first_eof_tx.send(());
+
+            // Wait for main thread to confirm no busy-spin reconnect happened,
+            // then swap in a healthy listener that emits bus+link up.
+            rebound_rx.recv().unwrap();
+            ln1.set_nonblocking(true).unwrap();
+            assert!(
+                ln1.accept().is_err(),
+                "wait_for_link_up must not busy-spin reconnecting before BusDirWatcher fires"
+            );
+            drop(ln1);
+            let _ = std::fs::remove_file(&sock_path_srv);
+            let ln2 = UnixListener::bind(&sock_path_srv).unwrap();
+            let (mut conn2, _) = ln2.accept().unwrap();
+            let _ = read_reply_line_exact(&mut conn2);
+            conn2
+                .write_all(
+                    b"{\"ev\":\"bus\",\"up\":true}\n{\"ev\":\"link\",\"host\":\"hub\",\"up\":true,\"ver\":1}\n",
+                )
+                .unwrap();
+            // Keep socket open until the waiter thread returns.
+            rebound_rx.recv().unwrap();
+            drop(conn2);
+        });
+
+        let bus_dir_w = bus_dir.clone();
+        let sock_path_w = sock_path.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<bool>();
+        let waiter = std::thread::spawn(move || {
+            let signals = AttachSignals::install_child_only().unwrap();
+            let mut w = WatchLinksClient {
+                sock: None,
+                buf: Vec::new(),
+                target_host: "hub".into(),
+                bus_up: false,
+                host_up: false,
+                host_ver: 0,
+                seen_initial_host_ver: false,
+                seen_snapshot_event: false,
+                saw_down_since_attach: true,
+                awaiting_down_before_up: false,
+                last_down_reason: Some("bus_down".into()),
+                transition_seq: 0,
+            };
+            let up = matches!(
+                w.wait_for_link_up(&bus_dir_w, &sock_path_w, &signals),
+                LinkWaitOutcome::Up
+            );
+            let _ = done_tx.send(up);
+        });
+
+        first_eof_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        // Trigger swap to healthy listener (which checks ln1 had no 2nd accept).
+        rebound_tx.send(()).unwrap();
+        let up = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("wait_for_link_up must reconnect via BusDirWatcher and return Up");
+        assert!(up);
+        let _ = rebound_tx.send(());
+        waiter.join().unwrap();
+        srv.join().unwrap();
+        assert_eq!(accepts_on_first.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn self_pipe_is_single_truth_for_stop_signals_across_sigchld_and_wait() {
+        let signals = AttachSignals::install_child_only().unwrap();
+        signals.inject_for_test(libc::SIGCHLD);
+        signals.inject_for_test(libc::SIGINT);
+        signals.inject_for_test(libc::SIGCHLD);
+        assert_eq!(signals.take_stop_signal(), Some(libc::SIGINT));
+        assert_eq!(signals.take_stop_signal(), None);
+    }
+
+    #[test]
+    fn stop_signal_on_exit_75_aborts_before_immediate_redial() {
+        let dir = tempfile::Builder::new()
+            .prefix("as-stop75-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        std::fs::set_permissions(
+            dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let bus_dir = dir.path().join("bus");
+        std::fs::create_dir_all(&bus_dir).unwrap();
+        std::fs::set_permissions(
+            &bus_dir,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let sock_path = stream_socket_path(&bus_dir);
+        let ln = UnixListener::bind(&sock_path).unwrap();
+
+        // Fake g3d ignores SIGINT and exits 75 once the stream fd closes, so
+        // an injected SIGINT queued in the self-pipe before/at exit must halt
+        // before any immediate redial.
+        let fake_g3d = dir.path().join("fake-g3d");
+        agent_base::util::write_exec_script(
+            &fake_g3d,
+            "#!/bin/sh\n\
+             for a in \"$@\"; do [ \"$a\" = \"--help\" ] && exit 0; done\n\
+             trap '' INT\n\
+             exit 75\n",
+            0o755,
+        )
+        .unwrap();
+
+        let dials = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dials_cl = std::sync::Arc::clone(&dials);
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let srv = std::thread::spawn(move || {
+            let mut watchers = Vec::new();
+            for _ in 0..2 {
+                let (mut conn, _) = ln.accept().unwrap();
+                let line = read_reply_line_exact(&mut conn).unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&line).unwrap();
+                if v["op"] == "watch_links" {
+                    conn.write_all(
+                        b"{\"ev\":\"bus\",\"up\":true}\n{\"ev\":\"link\",\"host\":\"hub\",\"up\":true,\"ver\":1}\n",
+                    )
+                    .unwrap();
+                    watchers.push(conn);
+                } else if v["op"] == "dial" {
+                    dials_cl.fetch_add(1, Ordering::SeqCst);
+                    conn.write_all(b"{\"ok\":true}\n").unwrap();
+                    drop(conn);
+                }
+            }
+            let _ = done_rx.recv();
+            drop(watchers);
+        });
+
+        let mut env = super::super::testenv::TestEnv::new();
+        env.change_cfg(|c| {
+            c.database_path = dir.path().join("rmuxai.db").to_string_lossy().into_owned();
+            c.g3d_binary = fake_g3d.to_string_lossy().into_owned();
+        });
+
+        let err = attach_remote_session_inner(
+            &env.ctx,
+            "worker@hub",
+            "hub",
+            "agents",
+            "agent-worker",
+            AttachMode::NoTake,
+            || {
+                let sigs = AttachSignals::install_child_only()?;
+                sigs.inject_for_test(libc::SIGINT);
+                Ok(sigs)
+            },
+        )
+        .expect_err("stop signal on exit 75 must abort without redial");
+        let _ = done_tx.send(());
+        srv.join().unwrap();
+
+        assert_eq!(
+            super::super::exit::exit_signal(&err),
+            Some(libc::SIGINT),
+            "expected SIGINT signal exit, got {err:#}"
+        );
+        assert_eq!(
+            dials.load(Ordering::SeqCst),
+            1,
+            "must not redial after stop signal arrived on exit 75"
+        );
+    }
+
+    #[test]
+    fn immediate_redial_bound_exits_75_after_max_per_epoch_redials() {
         let dir = tempfile::Builder::new()
             .prefix("as-loop-")
             .tempdir_in("/tmp")
@@ -1448,15 +1898,16 @@ mod tests {
             c.g3d_binary = fake_g3d.to_string_lossy().into_owned();
         });
 
-        let err = attach_remote_session(
+        let err = attach_remote_session_inner(
             &env.ctx,
             "worker@hub",
             "hub",
             "agents",
             "agent-worker",
             AttachMode::NoTake,
+            AttachSignals::install_child_only,
         )
-        .expect_err("crash loop must stop with exit 75");
+        .expect_err("per-epoch redial limit must stop with exit 75");
         let _ = done_tx.send(());
         srv.join().unwrap();
 
@@ -1466,12 +1917,13 @@ mod tests {
         );
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("keeps restarting") && msg.contains("agent attach worker@hub"),
+            msg.contains("per-link-epoch immediate redial limit")
+                && msg.contains("agent attach worker@hub"),
             "unexpected message: {msg:?}"
         );
         let runs = std::fs::read_to_string(&count_file).unwrap();
         let lines: Vec<&str> = runs.lines().collect();
-        // 1 initial run + MAX_IMMEDIATE_REDIALS (3) consecutive immediate redials = 4 total.
+        // 1 initial run + MAX_IMMEDIATE_REDIALS (3) immediate redials = 4 total.
         assert_eq!(
             lines.len(),
             (1 + MAX_IMMEDIATE_REDIALS) as usize,
@@ -1577,13 +2029,14 @@ mod tests {
                 drop(watchers);
             });
 
-            let err = attach_remote_session(
+            let err = attach_remote_session_inner(
                 &env.ctx,
                 "w@hub",
                 "hub",
                 "agents",
                 "agent-w",
                 AttachMode::NoTake,
+                AttachSignals::install_child_only,
             )
             .expect_err("refusal must fail");
             let _ = done_tx.send(());

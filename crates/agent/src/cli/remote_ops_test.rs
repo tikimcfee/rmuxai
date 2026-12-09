@@ -212,7 +212,7 @@ fn test_remote_resume() {
         );
         assert_eq!(format!("{remote:#}"), want, "resume {name}");
     }
-    // --attach now runs through the bus resume RPC first (no ssh fallback):
+    // --attach runs through the bus resume RPC first (no ssh fallback):
     // for a non-ended remote agent, the serving host refuses before attaching.
     let err = resume::run(&env.ctx, &parse_args("resume", &["worker@h1", "--attach"]))
         .expect_err("non-ended agent refused by remote resume RPC");

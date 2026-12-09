@@ -154,13 +154,14 @@ requiring `g3d-termd` 1.10 / `g3d --fd` and `stream` in the target host's
   on `stream.sock`, and runs local `g3d --fd N` as a foreground child with
   signals forwarded. If the remote `g3d-termd` upgrades or the bus link drops
   (`g3d` exit `75`), `attach` redials automatically on events — immediately
-  when the link stays up (capped at 3 consecutive restarts), or on the next
-  `watch_links` link-up event when the link drops — passing `--if-vacant` so it
-  never steals ownership taken meanwhile (`Ctrl-C` stops waiting while offline).
+  when the link stays up (capped per link epoch at 3 immediate redials between
+  `watch_links` transitions), or on the next `watch_links` link-up event when
+  the link drops — passing `--if-vacant` so it never steals ownership taken
+  meanwhile (`Ctrl-C` stops waiting while offline).
 - `resume name@host --attach` calls the remote host's `resume` op over the bus
   and then attaches over `stream.sock` in durable `--take` mode.
 - Hosts not linked on the bus fail with a clear bus error rather than trying
-  SSH. `agent bus ssh <host> [<dest>]` remains as a peer SSH destination lookup
+  SSH. `agent bus ssh <host> [<dest>]` maintains a peer SSH destination lookup
   table (`bus/ssh.json`, shown by `agent bus status`) for direct `ssh` access
   during maintenance or when `--remote-ops` omits an op.
 
