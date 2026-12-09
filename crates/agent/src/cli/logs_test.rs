@@ -1617,3 +1617,49 @@ fn test_logs_dedupes_repeated_interleaved_agy_sessions() {
         "expected exactly 2 deduplicated sessions in --json:\n{json_out}"
     );
 }
+
+#[test]
+fn test_logs_does_not_collapse_custom_backend_distinct_paths_with_same_basename() {
+    crate::require_termd!();
+    let mut env = setup_logs();
+    let dir = temp_dir("agent-logs-custom-dedupe-");
+
+    // Two distinct directories with identical non-`transcript*` filenames and
+    // no embedded `session_id` under a custom (non-built-in) backend.
+    let a_path = dir.path().join("a").join("chat.jsonl");
+    let b_path = dir.path().join("b").join("chat.jsonl");
+    std::fs::create_dir_all(a_path.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(b_path.parent().unwrap()).unwrap();
+    let a_str = a_path.to_string_lossy().into_owned();
+    let b_str = b_path.to_string_lossy().into_owned();
+
+    write_test_file(
+        &a_str,
+        "{\"type\":\"user\",\"uuid\":\"u1\",\"timestamp\":\"2026-12-09T10:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"first custom prompt\"}}\n\
+         {\"type\":\"assistant\",\"uuid\":\"a1\",\"timestamp\":\"2026-12-09T10:00:01Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"first custom reply\"}]}}\n",
+    );
+    write_test_file(
+        &b_str,
+        "{\"type\":\"user\",\"uuid\":\"u2\",\"timestamp\":\"2026-12-09T10:01:00Z\",\"message\":{\"role\":\"user\",\"content\":\"second custom prompt\"}}\n\
+         {\"type\":\"assistant\",\"uuid\":\"a2\",\"timestamp\":\"2026-12-09T10:01:01Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"second custom reply\"}]}}\n",
+    );
+
+    let list = format!("custom\t{a_str}\ncustom\t{b_str}\n");
+    write_test_file(&env.cfg.transcripts_path("worker"), &list);
+
+    let (res, out, _) = run_words(&mut env, &["logs", "worker", "--talk", "--lines", "200"]);
+    res.unwrap();
+    assert!(out.contains("first custom prompt"), "missing /a/chat.jsonl:\n{out}");
+    assert!(out.contains("second custom prompt"), "missing /b/chat.jsonl:\n{out}");
+
+    let (res, json_out, _) = run_words(&mut env, &["logs", "worker", "--json", "--lines", "200"]);
+    res.unwrap();
+    let session_headers = json_out
+        .lines()
+        .filter(|l| l.contains(r#""type":"session""#))
+        .count();
+    assert_eq!(
+        session_headers, 2,
+        "expected both custom backend sessions to remain distinct in --json:\n{json_out}"
+    );
+}

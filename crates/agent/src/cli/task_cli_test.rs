@@ -8455,3 +8455,201 @@ fn task_batch_run_check_update_batch_land_check_squash_and_record_install() {
     assert_eq!(show_state(&c1_id).state, TaskState::Installed);
     assert_eq!(show_state(&c2_id).state, TaskState::Installed);
 }
+
+#[test]
+fn task_batch_standalone_run_dir_basename_proofs_and_single_child_non_ff_squash_land_check() {
+    let env = store_env("hub");
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.remove("AGENT_NAME");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+
+    let (tmp, bare, work) = init_scratch_repo();
+    let work_str = work.to_str().unwrap();
+
+    // Base commit on main in `work` (registered store checkout).
+    std::fs::write(work.join("base.txt"), "base\n").unwrap();
+    run_git(&work, &["add", "base.txt"]);
+    run_git(&work, &["commit", "-m", "base"]);
+    run_git(&work, &["push", "origin", "main"]);
+    let base_sha = run_git(&work, &["rev-parse", "HEAD"]);
+
+    // Clone a separate checkout whose directory basename ("tools-batch-wt")
+    // does NOT match the task source name ("rmuxai"), and whose local commits
+    // are NOT in `work` so `store_src` is `None` during `task check`.
+    let wt = tmp.path().join("tools-batch-wt");
+    run_git(
+        tmp.path(),
+        &["clone", bare.to_str().unwrap(), wt.to_str().unwrap()],
+    );
+    let wt_str = wt.to_str().unwrap();
+
+    // Register check script and `work` as the store's `rmuxai` checkout.
+    let check_script = tmp.path().join("pass.sh");
+    std::fs::write(&check_script, "#!/usr/bin/env sh\nexit 0\n").unwrap();
+    run_cli(
+        &env,
+        &[
+            "run",
+            "--promote",
+            check_script.to_str().unwrap(),
+            "--as",
+            "rmuxai-check",
+        ],
+        Some(true),
+        None,
+    )
+    .unwrap();
+    run_cli(
+        &env,
+        &["task", "config", "checks", "set", "rmuxai", "rmuxai-check"],
+        Some(true),
+        None,
+    )
+    .unwrap();
+    run_cli(
+        &env,
+        &["task", "config", "sources", "set", "rmuxai", work_str],
+        Some(true),
+        None,
+    )
+    .unwrap();
+
+    // Single-child non-FF merge batch inside `wt`:
+    //   base -> child_branch (c1)
+    //   base -> batch_branch --no-ff merge of child_branch (m1, m1 != c1, identical cumulative diff)
+    run_git(&wt, &["checkout", "-b", "child-lane", &base_sha]);
+    std::fs::write(wt.join("feature.txt"), "single child change\n").unwrap();
+    run_git(&wt, &["add", "feature.txt"]);
+    run_git(&wt, &["commit", "-m", "child feature"]);
+    let rev_child = run_git(&wt, &["rev-parse", "HEAD"]);
+
+    run_git(&wt, &["checkout", "-b", "batch-non-ff", &base_sha]);
+    run_git(
+        &wt,
+        &["merge", "--no-ff", "child-lane", "-m", "merge child"],
+    );
+    let rev_parent = run_git(&wt, &["rev-parse", "HEAD"]);
+    assert_ne!(rev_child, rev_parent);
+
+    let create = |title: &str, parent: &str| -> String {
+        let mut args = vec!["task", "create", title, "--source", "rmuxai", "--json"];
+        if !parent.is_empty() {
+            args.push("--parent");
+            args.push(parent);
+        }
+        let out = run_cli(&env, &args, Some(false), None).unwrap();
+        serde_json::from_str::<TaskItem>(&out).unwrap().id
+    };
+    let parent_id = create("Single-child batch", "");
+    let child_id = create("Single child", &parent_id);
+
+    // Put child into review with its head ref, and claim parent WITHOUT
+    // attaching parent's head ref yet.
+    run_cli(&env, &["task", "claim", &parent_id], Some(false), None).unwrap();
+    run_cli(&env, &["task", "claim", &child_id], Some(false), None).unwrap();
+    run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            &child_id,
+            "--source",
+            "rmuxai",
+            "--line",
+            "child-lane",
+            "--revision",
+            &rev_child,
+            "--cwd",
+            wt_str,
+            "--state",
+            "review",
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+
+    // M3: Run `agent run --task <parent> --dir <wt> rmuxai-check` before parent
+    // has a head ref, so `run.rs` records `j.source = "tools-batch-wt"` (the
+    // worktree directory basename) rather than `"rmuxai"`. Then attach parent's
+    // head ref, move parent to `review`, and run `agent task check <parent> --job 1`.
+    // Because `wt` commits are not in `work`, child greening relies on
+    // `collect_batch_child_proofs` not over-filtering by `j.source`.
+    let (res, _err) = run_cli_with_cwd(
+        &env,
+        &wt,
+        &["run", "--task", &parent_id, "--dir", wt_str, "rmuxai-check"],
+    );
+    res.unwrap();
+    let job = env.ctx.store().unwrap().get_job(1).unwrap().unwrap();
+    assert_eq!(job.source, "tools-batch-wt");
+
+    run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            &parent_id,
+            "--source",
+            "rmuxai",
+            "--line",
+            "batch-non-ff",
+            "--revision",
+            &rev_parent,
+            "--cwd",
+            wt_str,
+            "--state",
+            "review",
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+
+    let check_out = run_cli(
+        &env,
+        &["task", "check", &parent_id, "--job", "1"],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(
+        check_out.contains(&child_id),
+        "expected batch child greened when job.source is worktree basename: {check_out}"
+    );
+
+    let show_state = |tid: &str| -> TaskItem {
+        let raw = run_cli(&env, &["task", "show", tid, "--json"], Some(false), None).unwrap();
+        serde_json::from_str::<TaskDetail>(&raw).unwrap().item
+    };
+    assert_eq!(show_state(&parent_id).state, TaskState::Green);
+    assert_eq!(show_state(&child_id).state, TaskState::Green);
+    assert_eq!(show_state(&child_id).green_revision, rev_child);
+
+    // L6: Squash-merge `batch-non-ff` onto `main` and push. Both `parent`
+    // (`m1`) and `child` (`c1`) have identical cumulative diff `main..HEAD`,
+    // yet `land-check` must NOT reject them as ambiguous: it lands `parent`
+    // via `squash_patch_id` and `child` via `batch` together.
+    run_git(&wt, &["checkout", "main"]);
+    run_git(&wt, &["merge", "--squash", "batch-non-ff"]);
+    run_git(&wt, &["commit", "-m", "squash single-child batch"]);
+    run_git(&wt, &["push", "origin", "main"]);
+    let rev_squash = run_git(&wt, &["rev-parse", "HEAD"]);
+
+    let lc_out = run_cli(
+        &env,
+        &["task", "land-check", "--source", "rmuxai", "--dir", wt_str],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(
+        lc_out.contains("2 landed, 0 left"),
+        "expected single-child non-FF squash batch to land cleanly without ambiguity, got:\n{lc_out}"
+    );
+    assert_eq!(show_state(&parent_id).state, TaskState::Landed);
+    assert_eq!(show_state(&parent_id).landed_revision, rev_squash);
+    assert_eq!(show_state(&child_id).state, TaskState::Landed);
+    assert_eq!(show_state(&child_id).landed_revision, rev_squash);
+}

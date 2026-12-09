@@ -1091,7 +1091,6 @@ pub fn run_check(ctx: &Ctx, args: &CheckArgs) -> anyhow::Result<()> {
             &args.store,
             id,
             &j.source_dir,
-            &j.source,
             &j.revision,
         )
     } else {
@@ -1144,15 +1143,14 @@ pub fn run_check(ctx: &Ctx, args: &CheckArgs) -> anyhow::Result<()> {
     }
 }
 
-/// Scans direct `review` children of `parent_id` for `source` and returns
-/// verified `BatchChildProof` entries for those whose head revision is an
-/// ancestor of `checked_rev` inside `source_dir`.
+/// Scans direct `review` children of `parent_id` and returns verified
+/// `BatchChildProof` entries for those whose head revision is an ancestor of
+/// `checked_rev` inside `source_dir`.
 pub(crate) fn collect_batch_child_proofs(
     ctx: &Ctx,
     store_flag: &str,
     parent_id: &str,
     source_dir: &str,
-    source: &str,
     checked_rev: &str,
 ) -> Vec<BatchChildProof> {
     if source_dir.trim().is_empty() || checked_rev.trim().is_empty() {
@@ -1163,7 +1161,6 @@ pub(crate) fn collect_batch_child_proofs(
         store_flag,
         TaskListRequest {
             state: Some(TaskState::Review),
-            source: source.to_string(),
             parent_id: parent_id.to_string(),
             ..Default::default()
         },
@@ -1381,6 +1378,7 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
 
     struct MatchedCandidate {
         id: String,
+        parent_id: String,
         version: i64,
         revision: String,
         match_kind: &'static str,
@@ -1495,6 +1493,7 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
             }) => {
                 matched_candidates.push(MatchedCandidate {
                     id: item.id,
+                    parent_id: item.parent_id.trim().to_string(),
                     version: item.version,
                     revision: rev,
                     match_kind,
@@ -1590,6 +1589,7 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
                 promoted_left_indices.insert(child.left_index);
                 matched_candidates.push(MatchedCandidate {
                     id: child.id,
+                    parent_id: child.parent_id.clone(),
                     version: child.version,
                     revision: child.revision,
                     match_kind: LAND_MATCH_BATCH,
@@ -1605,6 +1605,39 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
                 idx += 1;
                 keep
             });
+        }
+    }
+
+    // If a direct child matched the exact same rewritten published revision as
+    // its batch parent (e.g., a single-child non-FF merge batch squash-merged
+    // onto `main`, where `main..parent` and `main..child` have identical diff
+    // and patch-id) and the child's green_revision is an ancestor of the
+    // parent's green_revision, land the child via `LAND_MATCH_BATCH` rather
+    // than treating parent + child as an ambiguous patch-id collision.
+    let matched_by_id: std::collections::HashMap<String, (String, String)> = matched_candidates
+        .iter()
+        .map(|c| {
+            let eff = if c.landed_revision.is_empty() {
+                c.revision.clone()
+            } else {
+                c.landed_revision.clone()
+            };
+            (c.id.clone(), (c.revision.clone(), eff))
+        })
+        .collect();
+    for cand in &mut matched_candidates {
+        if matches!(
+            cand.match_kind,
+            LAND_MATCH_PATCH_ID | LAND_MATCH_SQUASH_PATCH_ID
+        ) && !cand.parent_id.is_empty()
+            && let Some((parent_green, parent_eff_landed)) = matched_by_id.get(&cand.parent_id)
+            && !parent_eff_landed.is_empty()
+            && cand.landed_revision.eq_ignore_ascii_case(parent_eff_landed)
+            && src.contains(&cand.revision, parent_green).unwrap_or(false)
+        {
+            cand.match_kind = LAND_MATCH_BATCH;
+            cand.batch_parent = cand.parent_id.clone();
+            cand.landed_revision = parent_eff_landed.clone();
         }
     }
 
@@ -1631,6 +1664,7 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
     // the parent in `landed` when validating each child's `LAND_MATCH_BATCH`.
     matched_candidates.sort_by_key(|c| usize::from(c.match_kind == LAND_MATCH_BATCH));
 
+    let mut ambiguous_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     for cand in matched_candidates {
         if matches!(
             cand.match_kind,
@@ -1642,6 +1676,7 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
                 claimants.iter().map(|(_, r)| r.as_str()).collect();
             if distinct_green_revs.len() > 1 {
                 let ids: Vec<&str> = claimants.iter().map(|(id, _)| id.as_str()).collect();
+                ambiguous_ids.insert(cand.id.clone());
                 left.push(LandCheckLeft {
                     id: cand.id,
                     revision: cand.revision,
@@ -1654,6 +1689,17 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
                 });
                 continue;
             }
+        }
+        if cand.match_kind == LAND_MATCH_BATCH && ambiguous_ids.contains(&cand.batch_parent) {
+            left.push(LandCheckLeft {
+                id: cand.id,
+                revision: cand.revision,
+                reason: format!(
+                    "batch parent {} was left in green due to ambiguous patch-id match",
+                    cand.batch_parent,
+                ),
+            });
+            continue;
         }
 
         let req = TaskUpdateRequest {
