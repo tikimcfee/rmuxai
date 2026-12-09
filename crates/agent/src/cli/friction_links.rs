@@ -19,6 +19,7 @@ use agent_service::{
     close_friction, friction_entry_of, friction_is_open, original_friction, see_friction_peer,
 };
 use agent_store::{FRICTION_DUPLICATE, FRICTION_WONTFIX, Friction, FrictionLink, Time, gojson};
+use agent_wire::{FrictionPeerOutcome, FrictionPeerResult, FrictionRef};
 use serde::Serialize;
 
 use super::command::{ArgRule, Def, Doc};
@@ -892,26 +893,19 @@ struct Target {
     via: FrictionEntry,
 }
 
-/// Passes f's resolution on to the entries linked to it, following their
-/// links in turn (A linked to B linked to C), and prints a line for each.
-/// Entries on hosts it can't reach are listed with what to run.
-pub fn resolve_linked(ctx: &Ctx, f: &Friction) -> anyhow::Result<()> {
-    let mut out = String::new();
-    resolve_linked_live(ctx, f, None, &mut out)?;
-    if !out.is_empty() {
-        ctx.write_out(&out)?;
-    }
-    Ok(())
-}
-
-/// Like [`resolve_linked`], writing lines into `out` and borrowing a live bus
-/// [`Conn`] + cancellation [`Context`] when called from `control.sock`
-/// (zero `bus.sock` reconnects, never closing the borrowed `Conn`).
+/// Passes `f`'s resolution on to linked entries across hosts (following links
+/// transitively), streaming output lines through `emit`, collecting structured
+/// per-peer outcomes in `peers` and unreachable targets in `left_refs`, and
+/// borrowing a live bus [`Conn`] + cancellation [`Context`] when called from
+/// `control.sock` (zero `bus.sock` reconnects, never closing the borrowed
+/// `Conn`).
 pub(crate) fn resolve_linked_live(
     ctx: &Ctx,
     f: &Friction,
     live_bus: Option<(&Conn, &Context, &str)>,
-    out: &mut String,
+    peers: &mut Vec<FrictionPeerResult>,
+    left_refs: &mut Vec<FrictionRef>,
+    mut emit: impl FnMut(&str) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let store = ctx.store()?;
     let links = store.list_friction_links(f.id)?;
@@ -945,6 +939,11 @@ pub(crate) fn resolve_linked_live(
         None => open_friction_bus(ctx, Duration::ZERO),
     };
 
+    #[cfg(test)]
+    if let Some(msg) = take_resolve_linked_test_err() {
+        anyhow::bail!("{msg}");
+    }
+
     while let Some(mut t) = queue.pop_front() {
         if !visited.insert(friction_key(&t.host, t.id)) {
             continue;
@@ -959,11 +958,16 @@ pub(crate) fn resolve_linked_live(
             visited.insert(friction_key(&this_host, g.id));
             if friction_is_open(&g.status) {
                 close_friction(store, &mut g, &f.status, &f.resolution, &who)?;
-                let _ = writeln!(
-                    out,
-                    "Resolved #{} too (linked through another host's entry).",
+                peers.push(FrictionPeerResult {
+                    host: this_host.clone(),
+                    id: g.id,
+                    outcome: FrictionPeerOutcome::Resolved,
+                    detail: String::new(),
+                });
+                emit(&format!(
+                    "Resolved #{} too (linked through another host's entry).\n",
                     g.id
-                );
+                ))?;
             }
             let via = friction_entry_of(store, &this_host, &g)?;
             for r in &via.links {
@@ -995,59 +999,98 @@ pub(crate) fn resolve_linked_live(
         let resp = match resp {
             Err(e) if is_refusal(&e) => {
                 // Its error says what to run.
-                let _ = writeln!(out, "{} didn't resolve {r}: {e:#}.", t.host);
+                let detail = format!("{e:#}");
+                peers.push(FrictionPeerResult {
+                    host: t.host.clone(),
+                    id: t.id,
+                    outcome: FrictionPeerOutcome::Refused,
+                    detail: detail.clone(),
+                });
+                emit(&format!("{} didn't resolve {r}: {detail}.\n", t.host))?;
                 continue;
             }
             Err(e) => {
-                let _ = writeln!(out, "Couldn't reach {} to resolve {r}: {e:#}.", t.host);
+                let detail = format!("{e:#}");
+                peers.push(FrictionPeerResult {
+                    host: t.host.clone(),
+                    id: t.id,
+                    outcome: FrictionPeerOutcome::Unreachable,
+                    detail: detail.clone(),
+                });
+                left_refs.push(FrictionRef {
+                    host: t.host.clone(),
+                    id: t.id,
+                    uid: t.uid.clone(),
+                });
+                emit(&format!(
+                    "Couldn't reach {} to resolve {r}: {detail}.\n",
+                    t.host
+                ))?;
                 left.push(t);
                 continue;
             }
             Ok(resp) => resp,
         };
         let Some(e) = resp.entries.first() else {
-            let _ = writeln!(
-                out,
-                "{r} wasn't found: {} has no #{}, so it wasn't resolved (agent friction links shows it).",
+            peers.push(FrictionPeerResult {
+                host: t.host.clone(),
+                id: t.id,
+                outcome: FrictionPeerOutcome::NotFound,
+                detail: String::new(),
+            });
+            emit(&format!(
+                "{r} wasn't found: {} has no #{}, so it wasn't resolved (agent friction links shows it).\n",
                 t.host, t.id
-            );
+            ))?;
             continue;
         };
         let asked_uid = e.requested.as_ref().map_or(&e.uid, |q| &q.uid);
         if !t.uid.is_empty() && *asked_uid != t.uid {
-            let _ = writeln!(
-                out,
-                "{r} wasn't resolved: it's a different entry there now ({}); agent friction links shows it.",
-                clip(&e.summary, 60)
-            );
+            let summary = clip(&e.summary, 60);
+            peers.push(FrictionPeerResult {
+                host: t.host.clone(),
+                id: t.id,
+                outcome: FrictionPeerOutcome::NotFound,
+                detail: format!("different entry ({summary})"),
+            });
+            emit(&format!(
+                "{r} wasn't resolved: it's a different entry there now ({summary}); agent friction links shows it.\n",
+            ))?;
             continue;
         }
         visited.insert(friction_key(&t.host, e.id));
         let eref = friction_ref(&t.host, e.id);
         if resp.resolved {
-            let _ = writeln!(out, "Resolved {eref} too.");
+            peers.push(FrictionPeerResult {
+                host: t.host.clone(),
+                id: e.id,
+                outcome: FrictionPeerOutcome::Resolved,
+                detail: String::new(),
+            });
+            emit(&format!("Resolved {eref} too.\n"))?;
         } else {
-            let _ = writeln!(
-                out,
-                "{eref} was already {}{}.",
+            peers.push(FrictionPeerResult {
+                host: t.host.clone(),
+                id: e.id,
+                outcome: FrictionPeerOutcome::Already,
+                detail: e.status.clone(),
+            });
+            emit(&format!(
+                "{eref} was already {}{}.\n",
                 e.status,
                 by_whom_name(&e.resolved_by)
-            );
+            ))?;
         }
         if let Some(l) = &mut t.link {
             see_friction_peer(l, e, Time::now());
             if store.update_friction_link(l).is_ok() {
                 if let Some((nc, _, _)) = live_bus {
-                    let _ = agent_bus::publish_changed(
+                    super::root::publish_changed_on(
                         nc,
-                        &agent_bus::ChangedEvent {
-                            host: this_host.clone(),
-                            what: agent_bus::CHANGED_FRICTION.to_string(),
-                            id: l.friction_id.to_string(),
-                            at: agent_bus::time_now(),
-                        },
+                        &this_host,
+                        agent_bus::CHANGED_FRICTION,
+                        &l.friction_id.to_string(),
                     );
-                    let _ = nc.flush_timeout(Duration::from_secs(1));
                 } else {
                     ctx.publish_changed(agent_bus::CHANGED_FRICTION, &l.friction_id.to_string());
                 }
@@ -1065,22 +1108,41 @@ pub(crate) fn resolve_linked_live(
     }
 
     if !left.is_empty() {
-        let _ = writeln!(
-            out,
-            "Left to do, once those hosts' buses answer: agent friction resolve {} --linked",
+        emit(&format!(
+            "Left to do, once those hosts' buses answer: agent friction resolve {} --linked\n",
             f.id
-        );
+        ))?;
         for t in &left {
-            let _ = writeln!(
-                out,
-                "  or on {}: agent friction resolve {} {}",
+            emit(&format!(
+                "  or on {}: agent friction resolve {} {}\n",
                 t.host,
                 t.id,
                 resolve_flags(&f.status, &f.resolution)
-            );
+            ))?;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn resolve_linked_test_err_slot() -> &'static std::sync::Mutex<Option<String>> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<String>>> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[cfg(test)]
+pub(crate) fn set_resolve_linked_test_err(msg: Option<String>) {
+    *resolve_linked_test_err_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = msg;
+}
+
+#[cfg(test)]
+fn take_resolve_linked_test_err() -> Option<String> {
+    resolve_linked_test_err_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
 }
 
 /// " (by NAME)", or nothing for no name.

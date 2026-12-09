@@ -57,10 +57,10 @@ pub use fleet::{
     is_all_host_slices, is_all_slices, parse_slices,
 };
 pub use local_ops::{
-    FrictionResolveRequest, FrictionResolveResponse, ManageBackupRequest, ManageBackupResponse,
-    ManagePruneRequest, ManagePruneResponse, ManageTrackRequest, ManageTrackResponse,
-    ManageUntrackRequest, ManageUntrackResponse, OP_FRICTION_RESOLVE, OP_MANAGE_BACKUP,
-    OP_MANAGE_PRUNE, OP_MANAGE_TRACK, OP_MANAGE_UNTRACK,
+    FrictionPeerOutcome, FrictionPeerResult, FrictionResolveRequest, FrictionResolveResponse,
+    ManageBackupRequest, ManageBackupResponse, ManagePruneRequest, ManagePruneResponse,
+    ManageTrackRequest, ManageTrackResponse, ManageUntrackRequest, ManageUntrackResponse,
+    OP_FRICTION_RESOLVE, OP_MANAGE_BACKUP, OP_MANAGE_PRUNE, OP_MANAGE_TRACK, OP_MANAGE_UNTRACK,
 };
 pub use rpc::RPCResponse;
 pub use tasks::{
@@ -1186,6 +1186,7 @@ mod tests {
             note: "fixed".into(),
             wontfix: false,
             only: true,
+            linked: false,
         };
         assert_eq!(
             serde_json::from_str::<FrictionResolveRequest>(
@@ -1193,6 +1194,18 @@ mod tests {
             )
             .unwrap(),
             fr_req
+        );
+        let fr_linked = FrictionResolveRequest {
+            id: 7,
+            linked: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::from_str::<FrictionResolveRequest>(
+                &serde_json::to_string(&fr_linked).unwrap()
+            )
+            .unwrap(),
+            fr_linked
         );
         let fr_resp = FrictionResolveResponse {
             entry: FrictionEntry {
@@ -1202,6 +1215,26 @@ mod tests {
                 resolution: "fixed".into(),
                 ..Default::default()
             },
+            peers: vec![
+                FrictionPeerResult {
+                    host: "laptop-2".into(),
+                    id: 12,
+                    outcome: FrictionPeerOutcome::Unreachable,
+                    detail: "offline".into(),
+                },
+                FrictionPeerResult {
+                    host: "phone".into(),
+                    id: 3,
+                    outcome: FrictionPeerOutcome::Resolved,
+                    detail: String::new(),
+                },
+            ],
+            left: vec![FrictionRef {
+                host: "laptop-2".into(),
+                id: 12,
+                uid: "u12".into(),
+            }],
+            error: String::new(),
             output: "Resolved friction #7.\n".into(),
         };
         assert_eq!(
@@ -1210,6 +1243,36 @@ mod tests {
             )
             .unwrap(),
             fr_resp
+        );
+
+        // L3: `dry_run` is required on the wire for prune and untrack.
+        assert!(
+            serde_json::from_str::<ManagePruneRequest>(r#"{"older_than":"30d"}"#).is_err(),
+            "manage_prune omitting dry_run must be refused"
+        );
+        assert!(
+            serde_json::from_str::<ManageUntrackRequest>(r#"{"keys":["claude:abc"]}"#).is_err(),
+            "manage_untrack omitting dry_run must be refused"
+        );
+        let prune_explicit = ManagePruneRequest {
+            older_than: "30d".into(),
+            dry_run: false,
+            ..Default::default()
+        };
+        let prune_json = serde_json::to_string(&prune_explicit).unwrap();
+        assert!(
+            prune_json.contains(r#""dry_run":false"#),
+            "dry_run=false must always serialize explicitly: {prune_json}"
+        );
+        let untrack_explicit = ManageUntrackRequest {
+            keys: vec!["claude:abc".into()],
+            dry_run: false,
+            ..Default::default()
+        };
+        let untrack_json = serde_json::to_string(&untrack_explicit).unwrap();
+        assert!(
+            untrack_json.contains(r#""dry_run":false"#),
+            "dry_run=false must always serialize explicitly: {untrack_json}"
         );
     }
 }

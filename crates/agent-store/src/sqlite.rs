@@ -35,6 +35,17 @@ use crate::tree::{
 /// their ids, and appended in the same transaction.
 pub type MessageEvents<'a> = &'a mut dyn FnMut(&[Message]) -> Vec<AgentEvent>;
 
+/// Thread-safe handle to interrupt an in-flight SQLite operation on a
+/// [`Store`] (`sqlite3_interrupt`).
+pub struct InterruptHandle(rusqlite::InterruptHandle);
+
+impl InterruptHandle {
+    /// Signals SQLite to interrupt any running statement on the owning store.
+    pub fn interrupt(&self) {
+        self.0.interrupt();
+    }
+}
+
 /// Store implements the Go `Storage` interface (and `SQLiteStorage`'s extra
 /// methods) on SQLite. The Go keeps a connection pool; here one connection
 /// behind a mutex serves a Store, and other processes (hooks, the CLI, the
@@ -102,6 +113,12 @@ impl Store {
 
     pub(crate) fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Returns a thread-safe handle that interrupts an in-flight SQLite query
+    /// or `VACUUM` on this connection (`sqlite3_interrupt`).
+    pub fn interrupt_handle(&self) -> InterruptHandle {
+        InterruptHandle(self.conn().get_interrupt_handle())
     }
 
     /// migrate creates the database schema.

@@ -3,8 +3,6 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Read as _;
 
-use std::time::Duration;
-
 use agent_base::gostd::{os, strconv};
 use agent_base::util::{self, shell_join};
 use agent_buildinfo as buildinfo;
@@ -23,7 +21,7 @@ use super::command::{ArgRule, Def, Doc};
 use super::exit::ExitError;
 use super::friction_links::{
     LinkView, format_export_links, format_friction_links, format_link_marker, links_of,
-    resolve_linked, resolve_linked_live,
+    resolve_linked_live,
 };
 use super::history::clip;
 use super::root::{self, Ctx};
@@ -1065,7 +1063,25 @@ pub fn friction_resolve_def() -> Def {
 pub fn run_friction_resolve(ctx: &Ctx, args: &FrictionResolveArgs) -> anyhow::Result<()> {
     let note = args.note.trim().to_string();
     if args.linked {
-        return resolve_linked_only(ctx, args, &note);
+        if !note.is_empty() || args.wontfix || !args.dup.is_empty() || args.only {
+            anyhow::bail!(
+                "--linked takes no --note, --wontfix, --dup or --only: it passes the entry's own resolution on to its linked entries"
+            );
+        }
+        let f = get_friction(ctx, &args.args[0])?;
+        let req = FrictionResolveRequest {
+            id: f.id,
+            note: String::new(),
+            wontfix: false,
+            only: false,
+            linked: true,
+        };
+        return match exec_friction_resolve_with_sink(ctx, &req, None, |s| ctx.write_out(s)) {
+            Ok(_) => Ok(()),
+            Err(FrictionResolveError::Fatal(e) | FrictionResolveError::Partial { err: e, .. }) => {
+                Err(e)
+            }
+        };
     }
     if args.dup.is_empty() {
         if note.is_empty() {
@@ -1079,9 +1095,14 @@ pub fn run_friction_resolve(ctx: &Ctx, args: &FrictionResolveArgs) -> anyhow::Re
             note,
             wontfix: args.wontfix,
             only: args.only,
+            linked: false,
         };
-        let resp = exec_friction_resolve(ctx, &req, None)?;
-        return ctx.write_out(&resp.output);
+        return match exec_friction_resolve_with_sink(ctx, &req, None, |s| ctx.write_out(s)) {
+            Ok(_) => Ok(()),
+            Err(FrictionResolveError::Fatal(e) | FrictionResolveError::Partial { err: e, .. }) => {
+                Err(e)
+            }
+        };
     }
     let mut f = get_friction(ctx, &args.args[0])?;
     if f.status != FRICTION_OPEN && f.status != FRICTION_ACCEPTED {
@@ -1129,36 +1150,141 @@ pub fn run_friction_resolve(ctx: &Ctx, args: &FrictionResolveArgs) -> anyhow::Re
     ctx.write_out(&out)
 }
 
-/// Shared implementation of `agent friction resolve` (non-`--dup`, non-`--linked`)
-/// and the local-only `control.sock` `friction_resolve` op.
+/// Error returned by [`exec_friction_resolve`]: either a pre-mutation failure
+/// (`Fatal`) or a propagation failure after the local resolve / earlier peers
+/// already ran (`Partial`, preserving everything already done).
+pub(crate) enum FrictionResolveError {
+    Fatal(anyhow::Error),
+    Partial {
+        err: anyhow::Error,
+        response: Box<FrictionResolveResponse>,
+    },
+}
+
+/// Shared buffered entry point for the local-only `control.sock`
+/// `friction_resolve` op (supports both normal resolve and `linked` retry).
 pub(crate) fn exec_friction_resolve(
     ctx: &Ctx,
     req: &FrictionResolveRequest,
     live_bus: Option<(&Conn, &Context, &str)>,
-) -> anyhow::Result<FrictionResolveResponse> {
+) -> Result<FrictionResolveResponse, FrictionResolveError> {
+    let mut output = String::new();
+    match exec_friction_resolve_with_sink(ctx, req, live_bus, |s| {
+        output.push_str(s);
+        Ok(())
+    }) {
+        Ok(mut resp) => {
+            resp.output = output;
+            Ok(resp)
+        }
+        Err(FrictionResolveError::Partial { err, mut response }) => {
+            response.output = output;
+            Err(FrictionResolveError::Partial { err, response })
+        }
+        Err(FrictionResolveError::Fatal(e)) => Err(FrictionResolveError::Fatal(e)),
+    }
+}
+
+/// Shared streaming implementation of `agent friction resolve` (normal and
+/// `--linked`) and `control.sock`'s `friction_resolve` op.
+fn exec_friction_resolve_with_sink(
+    ctx: &Ctx,
+    req: &FrictionResolveRequest,
+    live_bus: Option<(&Conn, &Context, &str)>,
+    mut emit: impl FnMut(&str) -> anyhow::Result<()>,
+) -> Result<FrictionResolveResponse, FrictionResolveError> {
     let note = req.note.trim().to_string();
+    if req.linked {
+        if !note.is_empty() || req.wontfix || req.only {
+            return Err(FrictionResolveError::Fatal(anyhow::anyhow!(
+                "--linked takes no --note, --wontfix, --dup or --only: it passes the entry's own resolution on to its linked entries"
+            )));
+        }
+        if req.id < 1 {
+            return Err(FrictionResolveError::Fatal(anyhow::anyhow!(
+                "{} isn't a friction id: ids are numbers, like 12 or #12 (agent friction list shows them)",
+                strconv::quote(&req.id.to_string())
+            )));
+        }
+        let f = get_friction(ctx, &req.id.to_string()).map_err(FrictionResolveError::Fatal)?;
+        if f.status == FRICTION_DUPLICATE {
+            return Err(FrictionResolveError::Fatal(anyhow::anyhow!(
+                "friction #{} is a duplicate of #{}, which holds its links: agent friction resolve {} --linked",
+                f.id,
+                f.duplicate_of,
+                f.duplicate_of
+            )));
+        }
+        if friction_is_open(&f.status) {
+            return Err(FrictionResolveError::Fatal(anyhow::anyhow!(
+                "friction #{} is still {}: agent friction resolve {} --note \"...\" resolves it and its linked entries",
+                f.id,
+                f.status,
+                f.id
+            )));
+        }
+        let store = ctx.store().map_err(FrictionResolveError::Fatal)?;
+        let links = store
+            .list_friction_links(f.id)
+            .map_err(FrictionResolveError::Fatal)?;
+        if links.is_empty() {
+            return Err(FrictionResolveError::Fatal(anyhow::anyhow!(
+                "friction #{} has no links to other hosts' entries (agent friction link {} ID@HOST makes one)",
+                f.id,
+                f.id
+            )));
+        }
+        let own_host = live_bus
+            .map(|(_, _, h)| h.to_string())
+            .unwrap_or_else(|| ctx.cfg().host.clone());
+        let mut peers = Vec::new();
+        let mut left = Vec::new();
+        let prop_res = resolve_linked_live(ctx, &f, live_bus, &mut peers, &mut left, &mut emit);
+        let entry = friction_entry_of(store, &own_host, &f)
+            .unwrap_or_else(|_| fallback_friction_entry(&own_host, &f));
+        return match prop_res {
+            Ok(()) => Ok(FrictionResolveResponse {
+                entry,
+                peers,
+                left,
+                error: String::new(),
+                output: String::new(),
+            }),
+            Err(err) => Err(FrictionResolveError::Partial {
+                response: Box::new(FrictionResolveResponse {
+                    entry,
+                    peers,
+                    left,
+                    error: format!("{err:#}"),
+                    output: String::new(),
+                }),
+                err,
+            }),
+        };
+    }
+
     if note.is_empty() {
-        anyhow::bail!(
+        return Err(FrictionResolveError::Fatal(anyhow::anyhow!(
             "--note is required: say how it was fixed, or with --wontfix, why it won't be (or close it with --dup ID)"
-        );
+        )));
     }
     if req.id < 1 {
-        anyhow::bail!(
+        return Err(FrictionResolveError::Fatal(anyhow::anyhow!(
             "{} isn't a friction id: ids are numbers, like 12 or #12 (agent friction list shows them)",
             strconv::quote(&req.id.to_string())
-        );
+        )));
     }
-    let mut f = get_friction(ctx, &req.id.to_string())?;
+    let mut f = get_friction(ctx, &req.id.to_string()).map_err(FrictionResolveError::Fatal)?;
     if f.status != FRICTION_OPEN && f.status != FRICTION_ACCEPTED {
-        anyhow::bail!(
+        return Err(FrictionResolveError::Fatal(anyhow::anyhow!(
             "friction #{} is already closed as {}{}",
             f.id,
             f.status,
             by_whom(&f)
-        );
+        )));
     }
 
-    let store = ctx.store()?;
+    let store = ctx.store().map_err(FrictionResolveError::Fatal)?;
     let own_host = live_bus
         .map(|(_, _, h)| h.to_string())
         .unwrap_or_else(|| ctx.cfg().host.clone());
@@ -1176,69 +1302,85 @@ pub(crate) fn exec_friction_resolve(
     } else {
         FRICTION_RESOLVED.to_string()
     };
-    store.update_friction(&f)?;
+    store
+        .update_friction(&f)
+        .map_err(FrictionResolveError::Fatal)?;
     if let Some((nc, _, _)) = live_bus {
-        let _ = agent_bus::publish_changed(
+        super::root::publish_changed_on(
             nc,
-            &agent_bus::ChangedEvent {
-                host: own_host.clone(),
-                what: agent_bus::CHANGED_FRICTION.to_string(),
-                id: f.id.to_string(),
-                at: agent_bus::time_now(),
-            },
+            &own_host,
+            agent_bus::CHANGED_FRICTION,
+            &f.id.to_string(),
         );
-        let _ = nc.flush_timeout(Duration::from_secs(1));
     } else {
         ctx.publish_changed(agent_bus::CHANGED_FRICTION, &f.id.to_string());
     }
 
-    let mut out = if f.status == FRICTION_WONTFIX {
+    let line = if f.status == FRICTION_WONTFIX {
         format!("Closed friction #{} ({}) as wontfix.\n", f.id, f.kind)
     } else {
         format!("Resolved friction #{} ({}).\n", f.id, f.kind)
     };
-    if !req.only {
-        resolve_linked_live(ctx, &f, live_bus, &mut out)?;
+    if let Err(err) = emit(&line) {
+        let entry = friction_entry_of(store, &own_host, &f)
+            .unwrap_or_else(|_| fallback_friction_entry(&own_host, &f));
+        return Err(FrictionResolveError::Partial {
+            response: Box::new(FrictionResolveResponse {
+                entry,
+                peers: Vec::new(),
+                left: Vec::new(),
+                error: format!("{err:#}"),
+                output: String::new(),
+            }),
+            err,
+        });
     }
-    let entry = friction_entry_of(store, &own_host, &f)?;
-    Ok(FrictionResolveResponse { entry, output: out })
+
+    let mut peers = Vec::new();
+    let mut left = Vec::new();
+    if !req.only
+        && let Err(err) = resolve_linked_live(ctx, &f, live_bus, &mut peers, &mut left, &mut emit)
+    {
+        let entry = friction_entry_of(store, &own_host, &f)
+            .unwrap_or_else(|_| fallback_friction_entry(&own_host, &f));
+        return Err(FrictionResolveError::Partial {
+            response: Box::new(FrictionResolveResponse {
+                entry,
+                peers,
+                left,
+                error: format!("{err:#}"),
+                output: String::new(),
+            }),
+            err,
+        });
+    }
+    let entry = friction_entry_of(store, &own_host, &f)
+        .unwrap_or_else(|_| fallback_friction_entry(&own_host, &f));
+    Ok(FrictionResolveResponse {
+        entry,
+        peers,
+        left,
+        error: String::new(),
+        output: String::new(),
+    })
 }
 
-/// resolve --linked: passes a closed entry's resolution on to its linked
-/// entries still open, e.g. once a host that was unreachable when the entry
-/// was resolved answers again.
-fn resolve_linked_only(ctx: &Ctx, args: &FrictionResolveArgs, note: &str) -> anyhow::Result<()> {
-    if !note.is_empty() || args.wontfix || !args.dup.is_empty() || args.only {
-        anyhow::bail!(
-            "--linked takes no --note, --wontfix, --dup or --only: it passes the entry's own resolution on to its linked entries"
-        );
+fn fallback_friction_entry(host: &str, f: &Friction) -> agent_wire::FrictionEntry {
+    agent_wire::FrictionEntry {
+        host: host.to_string(),
+        id: f.id,
+        uid: f.uid.clone(),
+        summary: f.summary.clone(),
+        kind: f.kind.clone(),
+        status: f.status.clone(),
+        votes: f.votes,
+        filed_by: f.filed_by.clone(),
+        resolved_by: f.resolved_by.clone(),
+        resolution: f.resolution.clone(),
+        created_at: agent_wire::Time(f.created_at.0),
+        resolved_at: agent_wire::Time(f.resolved_at.0),
+        ..Default::default()
     }
-    let f = get_friction(ctx, &args.args[0])?;
-    if f.status == FRICTION_DUPLICATE {
-        anyhow::bail!(
-            "friction #{} is a duplicate of #{}, which holds its links: agent friction resolve {} --linked",
-            f.id,
-            f.duplicate_of,
-            f.duplicate_of
-        );
-    }
-    if friction_is_open(&f.status) {
-        anyhow::bail!(
-            "friction #{} is still {}: agent friction resolve {} --note \"...\" resolves it and its linked entries",
-            f.id,
-            f.status,
-            f.id
-        );
-    }
-    let links = ctx.store()?.list_friction_links(f.id)?;
-    if links.is_empty() {
-        anyhow::bail!(
-            "friction #{} has no links to other hosts' entries (agent friction link {} ID@HOST makes one)",
-            f.id,
-            f.id
-        );
-    }
-    resolve_linked(ctx, &f)
 }
 
 /// Reads the entry an id argument ("12" or "#12") names, or says why it

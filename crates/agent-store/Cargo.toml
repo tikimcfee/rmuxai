@@ -6,6 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Test-only barrier hook inside `Store::backup_to` so `agent` tests can verify
+# concurrent reads while a backup holds its SQLite connection without sleeps.
+test-seams = []
+
 [dependencies]
 anyhow.workspace = true
 chrono.workspace = true

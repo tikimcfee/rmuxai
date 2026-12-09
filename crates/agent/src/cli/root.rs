@@ -1313,6 +1313,22 @@ impl Ctx {
     }
 }
 
+/// Best-effort `ChangedEvent` publish directly on an already-connected bus
+/// `Conn`, flushed with a short timeout so subscribers observe the bump
+/// promptly (used by in-process `control.sock` handlers).
+pub(crate) fn publish_changed_on(nc: &agent_bus::Conn, host: &str, what: &str, id: &str) {
+    let _ = agent_bus::publish_changed(
+        nc,
+        &agent_bus::ChangedEvent {
+            host: host.to_string(),
+            what: what.to_string(),
+            id: id.to_string(),
+            at: agent_bus::time_now(),
+        },
+    );
+    let _ = nc.flush_timeout(std::time::Duration::from_secs(1));
+}
+
 /// An environment variable as Go's os.Getenv reads it: "" only if it is unset
 /// or empty. A value that isn't UTF-8 is still set (its bad bytes made
 /// U+FFFD), never "": an AGENT_NAME of stray bytes is still an agent's.

@@ -60,6 +60,8 @@ mimalloc.workspace = true
 [dev-dependencies]
 # Test-only RPC cap/busy observation seams in agent-bus.
 agent-bus = { workspace = true, features = ["test-seams"] }
+# Test-only backup barrier hook in agent-store.
+agent-store = { workspace = true, features = ["test-seams"] }
 # A private termd socket dir for the session and key tests (agent_termd::testing).
 agent-termd = { workspace = true, features = ["testing"] }
 # termd's client, for attach and bus stream end-to-end tests.

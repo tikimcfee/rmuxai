@@ -2568,8 +2568,8 @@ fn dispatch_local_only_response(
             ok: false,
             bus_instance,
             host_ver,
-            error: sanitize_terminal(&err),
-            data: None,
+            error: sanitize_terminal(&err.message),
+            data: err.data,
         },
         Err(panic) => {
             let msg = if let Some(s) = panic.downcast_ref::<&str>() {
@@ -2591,6 +2591,45 @@ fn dispatch_local_only_response(
     }
 }
 
+struct LocalOpError {
+    message: String,
+    data: Option<Box<serde_json::value::RawValue>>,
+}
+
+impl From<String> for LocalOpError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            data: None,
+        }
+    }
+}
+
+/// Opens a dedicated SQLite `Store` connection for long-running maintenance
+/// (`manage_backup` / `manage_prune`) so `VACUUM INTO`, `DELETE`, and `VACUUM`
+/// never hold the bus's single shared `Store` mutex, and wires `ctx`
+/// cancellation to `sqlite3_interrupt`.
+///
+/// The returned `DoneGuard` MUST be dropped before the returned `Store` (Rust
+/// drops tuple elements / locals in reverse declaration order when destructured
+/// as `let (store, _guard) = ...;`).
+fn open_dedicated_store(
+    db_path: &str,
+    ctx: &Context,
+) -> Result<(agent_store::Store, Option<agent_bus::DoneGuard>), LocalOpError> {
+    if let Some(err) = ctx.err() {
+        return Err(err.to_string().into());
+    }
+    let store = agent_store::Store::open(db_path)
+        .map_err(|e| LocalOpError::from(format!("opening dedicated store: {e:#}")))?;
+    let ih = store.interrupt_handle();
+    let guard = ctx.on_done(move || ih.interrupt());
+    if let Some(err) = ctx.err() {
+        return Err(err.to_string().into());
+    }
+    Ok((store, guard))
+}
+
 fn run_local_only_op(
     shared: &ControlShared,
     share: &CtxShare,
@@ -2599,7 +2638,7 @@ fn run_local_only_op(
     rpc: &str,
     payload_bytes: &[u8],
     version_stamp: (&str, u64),
-) -> Result<Option<Box<serde_json::value::RawValue>>, String> {
+) -> Result<Option<Box<serde_json::value::RawValue>>, LocalOpError> {
     let qctx = share.quiet_ctx();
     match rpc {
         OP_VIEW => {
@@ -2641,24 +2680,39 @@ fn run_local_only_op(
                 serde_json::from_slice(payload_bytes)
                     .map_err(|e| format!("malformed {OP_MANAGE_BACKUP} request: {e}"))?
             };
-            let resp =
-                super::manage::exec_backup(&qctx, &req, Some(&shared.nc), Some(&shared.own_host))
-                    .map_err(|e| format!("{e:#}"))?;
+            let (dedicated, _interrupt_guard) =
+                open_dedicated_store(&qctx.cfg().database_path, ctx)?;
+            let resp = super::manage::exec_backup(
+                &qctx,
+                &dedicated,
+                &req,
+                Some(&shared.nc),
+                Some(&shared.own_host),
+            )
+            .map_err(|e| format!("{e:#}"))?;
             shared.rpc.invalidate_manage_cache();
             let raw = serde_json::value::to_raw_value(&resp)
                 .map_err(|e| format!("encoding {OP_MANAGE_BACKUP} reply: {e}"))?;
             Ok(Some(raw))
         }
         OP_MANAGE_PRUNE => {
-            let req: ManagePruneRequest = if payload_bytes.is_empty() {
-                ManagePruneRequest::default()
+            let slice = if payload_bytes.is_empty() {
+                b"{}".as_slice()
             } else {
-                serde_json::from_slice(payload_bytes)
-                    .map_err(|e| format!("malformed {OP_MANAGE_PRUNE} request: {e}"))?
+                payload_bytes
             };
-            let resp =
-                super::manage::exec_prune(&qctx, &req, Some(&shared.nc), Some(&shared.own_host))
-                    .map_err(|e| format!("{e:#}"))?;
+            let req: ManagePruneRequest = serde_json::from_slice(slice)
+                .map_err(|e| format!("malformed {OP_MANAGE_PRUNE} request: {e}"))?;
+            let (dedicated, _interrupt_guard) =
+                open_dedicated_store(&qctx.cfg().database_path, ctx)?;
+            let resp = super::manage::exec_prune(
+                &qctx,
+                &dedicated,
+                &req,
+                Some(&shared.nc),
+                Some(&shared.own_host),
+            )
+            .map_err(|e| format!("{e:#}"))?;
             if !resp.dry_run && (resp.total_rows > 0 || resp.log_files > 0) {
                 shared.rpc.invalidate_manage_cache();
             }
@@ -2684,12 +2738,13 @@ fn run_local_only_op(
             Ok(Some(raw))
         }
         OP_MANAGE_UNTRACK => {
-            let req: ManageUntrackRequest = if payload_bytes.is_empty() {
-                ManageUntrackRequest::default()
+            let slice = if payload_bytes.is_empty() {
+                b"{}".as_slice()
             } else {
-                serde_json::from_slice(payload_bytes)
-                    .map_err(|e| format!("malformed {OP_MANAGE_UNTRACK} request: {e}"))?
+                payload_bytes
             };
+            let req: ManageUntrackRequest = serde_json::from_slice(slice)
+                .map_err(|e| format!("malformed {OP_MANAGE_UNTRACK} request: {e}"))?;
             let resp = super::manage::exec_untrack(
                 &qctx,
                 &req,
@@ -2712,18 +2767,32 @@ fn run_local_only_op(
                 serde_json::from_slice(payload_bytes)
                     .map_err(|e| format!("malformed {OP_FRICTION_RESOLVE} request: {e}"))?
             };
-            let resp = super::friction::exec_friction_resolve(
+            match super::friction::exec_friction_resolve(
                 &qctx,
                 &req,
                 Some((&shared.nc, ctx, &shared.own_host)),
-            )
-            .map_err(|e| format!("{e:#}"))?;
-            shared.rpc.invalidate_manage_cache();
-            let raw = serde_json::value::to_raw_value(&resp)
-                .map_err(|e| format!("encoding {OP_FRICTION_RESOLVE} reply: {e}"))?;
-            Ok(Some(raw))
+            ) {
+                Ok(resp) => {
+                    if !req.linked || !resp.peers.is_empty() {
+                        shared.rpc.invalidate_manage_cache();
+                    }
+                    let raw = serde_json::value::to_raw_value(&resp)
+                        .map_err(|e| format!("encoding {OP_FRICTION_RESOLVE} reply: {e}"))?;
+                    Ok(Some(raw))
+                }
+                Err(super::friction::FrictionResolveError::Partial { err, mut response }) => {
+                    shared.rpc.invalidate_manage_cache();
+                    let message = format!("{err:#}");
+                    response.error = message.clone();
+                    let data = serde_json::value::to_raw_value(&response).ok();
+                    Err(LocalOpError { message, data })
+                }
+                Err(super::friction::FrictionResolveError::Fatal(err)) => {
+                    Err(format!("{err:#}").into())
+                }
+            }
         }
-        other => Err(format!("unknown local-only RPC op {}", quote(other))),
+        other => Err(format!("unknown local-only RPC op {}", quote(other)).into()),
     }
 }
 
@@ -6418,6 +6487,36 @@ mod tests {
         let ver1 = backup_ev.unwrap().host_ver;
         assert!(ver1 > ver0, "expected host_ver bump: {ver0} -> {ver1}");
 
+        // 1b. L3: manage_prune omitting `dry_run` (or omitting payload) is refused.
+        for (req_id, payload) in [
+            (40u64, Some(serde_json::json!({"older_than": "30d"}))),
+            (41u64, None),
+        ] {
+            send_req(
+                &mut w,
+                &ControlRequest {
+                    id: req_id,
+                    op: ControlOp::Rpc {
+                        target: String::new(),
+                        rpc: OP_MANAGE_PRUNE.into(),
+                        payload,
+                    },
+                },
+            );
+            let bad = loop {
+                let v = read_json(&mut r, "prune missing dry_run");
+                if v.get("id").and_then(|x| x.as_u64()) == Some(req_id) {
+                    break serde_json::from_value::<ControlResponse>(v).unwrap();
+                }
+            };
+            assert!(!bad.ok, "omitted dry_run must be refused: {bad:?}");
+            assert!(
+                bad.error.contains("dry_run"),
+                "expected dry_run error, got: {}",
+                bad.error
+            );
+        }
+
         // 2. manage_prune dry_run previews without deleting rows or bumping host_ver.
         send_req(
             &mut w,
@@ -6559,7 +6658,10 @@ mod tests {
         let node = ControlTestNode::start_single("hub", busd);
 
         // Seed a running session recorded in SQLite (session_report status "idle")
-        // with a transcript file inside the isolated claude config dir.
+        // with a transcript file inside the isolated claude config dir. Hold the
+        // shared env read lock so parallel `cargo test` runs that swap HOME /
+        // CLAUDE_CONFIG_DIR cannot race this discovery scan.
+        let _env_guard = super::super::testenv::TestEnv::reads_env();
         let share = node_ctx_share(&node);
         let iso = super::super::testenv::isolate();
         let proj_dir = iso
@@ -6628,6 +6730,77 @@ mod tests {
         assert!(sub_resp.ok);
         let ver0 = sub_resp.host_ver;
 
+        // 0. L3: manage_untrack omitting `dry_run` (or payload) is refused.
+        for (req_id, payload) in [
+            (
+                20u64,
+                Some(serde_json::json!({"keys": [&sess_key], "force": true})),
+            ),
+            (21u64, None),
+        ] {
+            send_req(
+                &mut w,
+                &ControlRequest {
+                    id: req_id,
+                    op: ControlOp::Rpc {
+                        target: String::new(),
+                        rpc: OP_MANAGE_UNTRACK.into(),
+                        payload,
+                    },
+                },
+            );
+            let bad = loop {
+                let v = read_json(&mut r, "untrack missing dry_run");
+                if v.get("id").and_then(|x| x.as_u64()) == Some(req_id) {
+                    break serde_json::from_value::<ControlResponse>(v).unwrap();
+                }
+            };
+            assert!(!bad.ok, "omitted dry_run must be refused: {bad:?}");
+            assert!(
+                bad.error.contains("dry_run"),
+                "expected dry_run error, got: {}",
+                bad.error
+            );
+        }
+
+        // 0b. L7: manage_untrack dry_run previews without modifying store or bumping host_ver.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 22,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: OP_MANAGE_UNTRACK.into(),
+                    payload: Some(serde_json::json!({
+                        "keys": [&sess_key],
+                        "force": true,
+                        "dry_run": true
+                    })),
+                },
+            },
+        );
+        let dry_resp = loop {
+            let v = read_json(&mut r, "untrack dry_run");
+            if v.get("id").and_then(|x| x.as_u64()) == Some(22) {
+                break serde_json::from_value::<ControlResponse>(v).unwrap();
+            }
+        };
+        assert!(dry_resp.ok, "{dry_resp:?}");
+        let dry_ur: agent_wire::ManageUntrackResponse =
+            serde_json::from_str(dry_resp.data.unwrap().get()).unwrap();
+        assert!(dry_ur.dry_run);
+        assert_eq!(dry_ur.untracked, 1);
+        assert!(dry_ur.output.contains("Would untrack"), "{}", dry_ur.output);
+        assert!(
+            node.store.untracked_sessions().unwrap().is_empty(),
+            "dry_run untrack must leave store unchanged"
+        );
+        assert_eq!(
+            node.host_ver.host_ver(),
+            ver0,
+            "dry_run untrack must not bump host_ver"
+        );
+
         // 1. Running session refused without force: true.
         send_req(
             &mut w,
@@ -6636,7 +6809,11 @@ mod tests {
                 op: ControlOp::Rpc {
                     target: String::new(),
                     rpc: OP_MANAGE_UNTRACK.into(),
-                    payload: Some(serde_json::json!({"keys": [sess_key], "force": false})),
+                    payload: Some(serde_json::json!({
+                        "keys": [&sess_key],
+                        "force": false,
+                        "dry_run": false
+                    })),
                 },
             },
         );
@@ -6657,7 +6834,11 @@ mod tests {
                 op: ControlOp::Rpc {
                     target: String::new(),
                     rpc: OP_MANAGE_UNTRACK.into(),
-                    payload: Some(serde_json::json!({"keys": [sess_key], "force": true})),
+                    payload: Some(serde_json::json!({
+                        "keys": [&sess_key],
+                        "force": true,
+                        "dry_run": false
+                    })),
                 },
             },
         );
@@ -6825,6 +7006,17 @@ mod tests {
         assert_eq!(fr.entry.status, agent_store::FRICTION_RESOLVED);
         assert_eq!(fr.entry.resolution, "fixed in stage 5c");
         assert_eq!(fr.entry.resolved_by, "user");
+        assert_eq!(
+            fr.peers,
+            vec![agent_wire::FrictionPeerResult {
+                host: "laptop".into(),
+                id: 9,
+                outcome: agent_wire::FrictionPeerOutcome::Resolved,
+                detail: String::new(),
+            }]
+        );
+        assert!(fr.left.is_empty(), "expected no left peers: {:?}", fr.left);
+        assert!(fr.error.is_empty());
         assert!(
             fr.output.contains("Resolved #9@laptop too."),
             "linked peer resolution missing from output: {}",
@@ -6840,6 +7032,412 @@ mod tests {
         let stored = hub.store.get_friction(f.id).unwrap().unwrap();
         assert_eq!(stored.status, agent_store::FRICTION_RESOLVED);
         assert_eq!(stored.resolved_by, "user");
+
+        drop(w);
+        drop(r);
+        srv.stop();
+    }
+
+    #[test]
+    fn control_sock_manage_backup_uses_dedicated_store_while_serving_concurrent_reads() {
+        let busd = require_busd();
+        let node = ControlTestNode::start_single("hub", busd);
+
+        let sock_path = control_socket_path(&node.bus_dir);
+        let lock_path = control_lock_path(&node.bus_dir);
+        let mut cfg = node.control_cfg(DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES);
+        cfg.ctx_share = Some(node_ctx_share(&node));
+        let mut srv = ControlServer::start_with_lock(&sock_path, Some(&lock_path), cfg).unwrap();
+
+        // Install a barrier inside `Store::backup_to` (invoked while the backup
+        // store's SQLite connection mutex is held). If `manage_backup` mistakenly
+        // used the bus's single shared `Store`, concurrent reads below would block
+        // on that mutex and never complete before release.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let _hook = agent_store::manage::test_seams::set_backup_hook(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .recv_timeout(TEST_TIMEOUT);
+        });
+
+        let (mut bw, mut br) = connect_client(&sock_path);
+        let (mut cw, mut cr) = connect_client(&sock_path);
+
+        // Start `manage_backup` on client A and wait deterministically until
+        // it is inside `Store::backup_to` holding its SQLite connection.
+        send_req(
+            &mut bw,
+            &ControlRequest {
+                id: 1,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: OP_MANAGE_BACKUP.into(),
+                    payload: Some(serde_json::json!({})),
+                },
+            },
+        );
+        entered_rx
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("backup must reach Store::backup_to barrier");
+
+        // While backup is parked holding its connection mutex, client B must
+        // still be served both `list` and `view` on the bus's main Store.
+        send_req(
+            &mut cw,
+            &ControlRequest {
+                id: 2,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: OP_LIST.into(),
+                    payload: Some(serde_json::json!({})),
+                },
+            },
+        );
+        let list_resp = read_response(&mut cr, "concurrent list during backup");
+        assert!(list_resp.ok, "{list_resp:?}");
+
+        send_req(
+            &mut cw,
+            &ControlRequest {
+                id: 3,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: OP_VIEW.into(),
+                    payload: Some(serde_json::json!({"local": true, "only": ["agents"]})),
+                },
+            },
+        );
+        let view_resp = read_response(&mut cr, "concurrent view during backup");
+        assert!(view_resp.ok, "{view_resp:?}");
+
+        // Release the backup barrier and verify backup succeeds cleanly.
+        release_tx.send(()).unwrap();
+        let backup_resp = read_response(&mut br, "backup after release");
+        assert!(backup_resp.ok, "{backup_resp:?}");
+        let br_data: agent_wire::ManageBackupResponse =
+            serde_json::from_str(backup_resp.data.unwrap().get()).unwrap();
+        assert!(std::path::Path::new(&br_data.backup.path).exists());
+
+        drop(_hook);
+        drop(cw);
+        drop(cr);
+        drop(bw);
+        drop(br);
+        srv.stop();
+    }
+
+    #[test]
+    fn control_sock_friction_resolve_edge_cases_peer_down_linked_retry_and_partial_error() {
+        let busd = require_busd();
+        let hub_dir = short_tempdir();
+        let hub_bus = hub_dir.path().join("bus");
+        std::fs::create_dir_all(&hub_bus).unwrap();
+        std::fs::set_permissions(&hub_bus, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let leaf_dir = short_tempdir();
+        let leaf_bus = leaf_dir.path().join("bus");
+        std::fs::create_dir_all(&leaf_bus).unwrap();
+        std::fs::set_permissions(&leaf_bus, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let hub_id = init_identity(&hub_bus, "hub").unwrap();
+        let leaf_id = init_identity(&leaf_bus, "laptop").unwrap();
+        trust_peer(&hub_bus, leaf_id.public_bundle("")).unwrap();
+
+        let hub_d = start_daemon(DaemonConfig {
+            dir: hub_bus.clone(),
+            host: "hub".into(),
+            leaf_listen: "127.0.0.1:0".into(),
+            remote_ops: None,
+            busd_path: Some(busd.clone()),
+        })
+        .unwrap();
+        let hub_leaf_addr = hub_d.leaf_addr().to_string();
+        let hub = ControlTestNode::finish(hub_dir, hub_bus, hub_d, "hub", ALL_OPS, false);
+
+        let now = agent_store::Time::now();
+        let seed_entry = |uid: &str, summary: &str, with_laptop_link: bool| -> i64 {
+            let mut f = agent_store::Friction {
+                uid: uid.into(),
+                host: "hub".into(),
+                filed_by: "user".into(),
+                cwd: "/tmp".into(),
+                build: "dev".into(),
+                created_at: now,
+                updated_at: now,
+                kind: "bug".into(),
+                summary: summary.into(),
+                status: agent_store::FRICTION_OPEN.into(),
+                votes: 1,
+                ..Default::default()
+            };
+            hub.store.add_friction(&mut f).unwrap();
+            if with_laptop_link {
+                let mut link = agent_store::FrictionLink {
+                    friction_id: f.id,
+                    peer_host: "laptop".into(),
+                    peer_id: 9,
+                    peer_uid: "laptop-f009".into(),
+                    linked_by: "user".into(),
+                    linked_at: now,
+                    confirmed_at: now,
+                    peer_status: agent_store::FRICTION_OPEN.into(),
+                    peer_summary: "same bug on laptop".into(),
+                    peer_votes: 1,
+                    peer_checked_at: now,
+                    ..Default::default()
+                };
+                hub.store.add_friction_link(&mut link).unwrap();
+            }
+            f.id
+        };
+
+        let id_only = seed_entry("hub-f101", "only local", true);
+        let id_wontfix = seed_entry("hub-f102", "wontfix item", false);
+        let id_partial = seed_entry("hub-f103", "partial propagation error", true);
+        let id_retry = seed_entry("hub-f104", "peer down then retry", true);
+
+        let sock_path = control_socket_path(&hub.bus_dir);
+        let lock_path = control_lock_path(&hub.bus_dir);
+        let mut cfg = hub.control_cfg(DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES);
+        cfg.ctx_share = Some(node_ctx_share(&hub));
+        let mut srv = ControlServer::start_with_lock(&sock_path, Some(&lock_path), cfg).unwrap();
+
+        let (mut w, mut r) = connect_client(&sock_path);
+
+        // 1. L7: empty note is refused.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 1,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: OP_FRICTION_RESOLVE.into(),
+                    payload: Some(serde_json::json!({"id": id_only, "note": "   "})),
+                },
+            },
+        );
+        let resp = read_response(&mut r, "empty note");
+        assert!(!resp.ok);
+        assert!(resp.error.contains("--note"), "{}", resp.error);
+
+        // 2. L7: `only: true` resolves locally without contacting linked peers.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 2,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: OP_FRICTION_RESOLVE.into(),
+                    payload: Some(serde_json::json!({
+                        "id": id_only,
+                        "note": "local only",
+                        "only": true
+                    })),
+                },
+            },
+        );
+        let resp = read_response(&mut r, "only: true");
+        assert!(resp.ok, "{resp:?}");
+        let fr: agent_wire::FrictionResolveResponse =
+            serde_json::from_str(resp.data.unwrap().get()).unwrap();
+        assert_eq!(fr.entry.status, agent_store::FRICTION_RESOLVED);
+        assert!(fr.peers.is_empty());
+        assert!(fr.left.is_empty());
+
+        // 3. L7: already closed entry is refused.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 3,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: OP_FRICTION_RESOLVE.into(),
+                    payload: Some(serde_json::json!({"id": id_only, "note": "again"})),
+                },
+            },
+        );
+        let resp = read_response(&mut r, "already closed");
+        assert!(!resp.ok);
+        assert!(resp.error.contains("already closed"), "{}", resp.error);
+
+        // 4. L7: `wontfix: true` closes as wontfix.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 4,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: OP_FRICTION_RESOLVE.into(),
+                    payload: Some(serde_json::json!({
+                        "id": id_wontfix,
+                        "note": "not a bug",
+                        "wontfix": true
+                    })),
+                },
+            },
+        );
+        let resp = read_response(&mut r, "wontfix");
+        assert!(resp.ok, "{resp:?}");
+        let fr: agent_wire::FrictionResolveResponse =
+            serde_json::from_str(resp.data.unwrap().get()).unwrap();
+        assert_eq!(fr.entry.status, agent_store::FRICTION_WONTFIX);
+        assert!(fr.output.contains("as wontfix"), "{}", fr.output);
+
+        // 5. L1: propagation error after local resolve returns ok: false + error
+        //    AND data carrying the partial structured FrictionResolveResponse.
+        super::super::friction_links::set_resolve_linked_test_err(Some(
+            "simulated propagation failure".into(),
+        ));
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 5,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: OP_FRICTION_RESOLVE.into(),
+                    payload: Some(serde_json::json!({
+                        "id": id_partial,
+                        "note": "fixed locally before failure"
+                    })),
+                },
+            },
+        );
+        let resp = read_response(&mut r, "partial propagation error");
+        assert!(!resp.ok, "propagation error must set ok: false");
+        assert!(
+            resp.error.contains("simulated propagation failure"),
+            "{}",
+            resp.error
+        );
+        let partial: agent_wire::FrictionResolveResponse =
+            serde_json::from_str(resp.data.expect("partial data must be preserved").get()).unwrap();
+        assert_eq!(partial.entry.id, id_partial);
+        assert_eq!(partial.entry.status, agent_store::FRICTION_RESOLVED);
+        assert!(partial.error.contains("simulated propagation failure"));
+        assert!(partial.output.contains("Resolved friction #"));
+        assert_eq!(
+            hub.store.get_friction(id_partial).unwrap().unwrap().status,
+            agent_store::FRICTION_RESOLVED
+        );
+
+        // 6. M2: peer down -> returns Unreachable in `peers` and peer in `left`.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 6,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: OP_FRICTION_RESOLVE.into(),
+                    payload: Some(serde_json::json!({
+                        "id": id_retry,
+                        "note": "fixed while laptop offline"
+                    })),
+                },
+            },
+        );
+        let resp = read_response(&mut r, "peer down resolve");
+        assert!(resp.ok, "{resp:?}");
+        let fr: agent_wire::FrictionResolveResponse =
+            serde_json::from_str(resp.data.unwrap().get()).unwrap();
+        assert_eq!(fr.entry.status, agent_store::FRICTION_RESOLVED);
+        assert_eq!(fr.peers.len(), 1);
+        assert_eq!(fr.peers[0].host, "laptop");
+        assert_eq!(fr.peers[0].id, 9);
+        assert_eq!(
+            fr.peers[0].outcome,
+            agent_wire::FrictionPeerOutcome::Unreachable
+        );
+        assert_eq!(
+            fr.left,
+            vec![agent_wire::FrictionRef {
+                host: "laptop".into(),
+                id: 9,
+                uid: "laptop-f009".into(),
+            }]
+        );
+
+        // `linked: true` with note is rejected.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 7,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: OP_FRICTION_RESOLVE.into(),
+                    payload: Some(serde_json::json!({
+                        "id": id_retry,
+                        "note": "not allowed",
+                        "linked": true
+                    })),
+                },
+            },
+        );
+        let resp = read_response(&mut r, "linked with note");
+        assert!(!resp.ok);
+        assert!(resp.error.contains("--linked"), "{}", resp.error);
+
+        // Now bring `laptop` online and wait deterministically for its OP_FRICTION
+        // queryable to reach `hub`.
+        trust_peer(
+            &leaf_bus,
+            hub_id.public_bundle(&format!("tls://{hub_leaf_addr}")),
+        )
+        .unwrap();
+        let leaf_d = start_daemon(DaemonConfig {
+            dir: leaf_bus.clone(),
+            host: "laptop".into(),
+            leaf_listen: String::new(),
+            remote_ops: None,
+            busd_path: Some(busd),
+        })
+        .unwrap();
+        let leaf = ControlTestNode::finish(leaf_dir, leaf_bus, leaf_d, "laptop", ALL_OPS, true);
+        hub.nc
+            .wait_queryable(
+                &agent_bus::subject_rpc_from("laptop", agent_wire::OP_FRICTION, "hub"),
+                TEST_TIMEOUT,
+            )
+            .expect("laptop friction queryable on hub");
+
+        // Retry with `linked: true` -> resolves laptop#9 and clears `left`.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 8,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: OP_FRICTION_RESOLVE.into(),
+                    payload: Some(serde_json::json!({
+                        "id": id_retry,
+                        "linked": true
+                    })),
+                },
+            },
+        );
+        let resp = read_response(&mut r, "linked retry");
+        assert!(resp.ok, "{resp:?}");
+        let fr: agent_wire::FrictionResolveResponse =
+            serde_json::from_str(resp.data.unwrap().get()).unwrap();
+        assert_eq!(fr.entry.id, id_retry);
+        assert_eq!(
+            fr.peers,
+            vec![agent_wire::FrictionPeerResult {
+                host: "laptop".into(),
+                id: 9,
+                outcome: agent_wire::FrictionPeerOutcome::Resolved,
+                detail: String::new(),
+            }]
+        );
+        assert!(
+            fr.left.is_empty(),
+            "left must be empty after retry: {:?}",
+            fr.left
+        );
+        assert_eq!(leaf.handler.friction_resolves.load(Ordering::SeqCst), 1);
 
         drop(w);
         drop(r);

@@ -144,6 +144,8 @@ pub enum Action {
     Track { keys: Vec<String> },
     /// `agent friction resolve <id> --note <note>` (local host only).
     FrictionResolve { id: i64, note: String },
+    /// `agent friction resolve <id> --linked` (local host only).
+    FrictionResolveLinked { id: i64 },
     /// `agent manage backup` (local host only).
     Backup,
     /// `agent manage prune --older-than <days>d [--dry-run]` (local host only).
@@ -245,6 +247,12 @@ impl Action {
                 id.to_string(),
                 "--note".to_string(),
                 note.clone(),
+            ],
+            Action::FrictionResolveLinked { id } => vec![
+                "friction".to_string(),
+                "resolve".to_string(),
+                id.to_string(),
+                "--linked".to_string(),
             ],
             Action::Backup => vec!["manage".to_string(), "backup".to_string()],
             Action::Prune { days, dry_run } => {
@@ -606,6 +614,28 @@ impl Action {
                             note: trimmed.to_string(),
                             wontfix: false,
                             only: false,
+                            linked: false,
+                        },
+                    )?,
+                })
+            }
+            Action::FrictionResolveLinked { id } => {
+                if *id < 1 {
+                    return Err(ActionRpcError::InvalidField(format!(
+                        "invalid friction id {id}: expected >= 1"
+                    )));
+                }
+                Ok(ActionRpc {
+                    op: OP_FRICTION_RESOLVE,
+                    target: RpcTarget::Local,
+                    payload: encode_payload(
+                        OP_FRICTION_RESOLVE,
+                        &FrictionResolveRequest {
+                            id: *id,
+                            note: String::new(),
+                            wontfix: false,
+                            only: false,
+                            linked: true,
                         },
                     )?,
                 })
@@ -667,6 +697,7 @@ impl Action {
                         &ManageUntrackRequest {
                             keys: keys.clone(),
                             force: *force,
+                            dry_run: false,
                             ..Default::default()
                         },
                     )?,
@@ -2507,6 +2538,7 @@ mod tests {
                 id: 7,
                 note: "fixed".into(),
             },
+            Action::FrictionResolveLinked { id: 7 },
             Action::Backup,
             Action::Prune {
                 days: 30,
@@ -2828,6 +2860,24 @@ mod tests {
                             note: note.trim().to_string(),
                             wontfix: false,
                             only: false,
+                            linked: false,
+                        }
+                    );
+                }
+                Action::FrictionResolveLinked { id } => {
+                    let rpc = action.to_rpc().unwrap();
+                    assert_eq!(rpc.op, OP_FRICTION_RESOLVE);
+                    assert_eq!(rpc.target, RpcTarget::Local);
+                    let decoded: FrictionResolveRequest =
+                        serde_json::from_value(rpc.payload).unwrap();
+                    assert_eq!(
+                        decoded,
+                        FrictionResolveRequest {
+                            id: *id,
+                            note: String::new(),
+                            wontfix: false,
+                            only: false,
+                            linked: true,
                         }
                     );
                 }
@@ -3044,6 +3094,14 @@ mod tests {
             .to_rpc(),
             Err(ActionRpcError::InvalidField(_))
         ));
+        assert!(matches!(
+            Action::FrictionResolveLinked { id: 0 }.to_rpc(),
+            Err(ActionRpcError::InvalidField(_))
+        ));
+        assert_eq!(
+            Action::FrictionResolveLinked { id: 7 }.to_args(),
+            vec!["friction", "resolve", "7", "--linked"]
+        );
     }
 
     #[test]

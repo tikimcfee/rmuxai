@@ -77,7 +77,7 @@ pub use manage::{Pruned, Untracked, UsageRow};
 pub use models::*;
 pub use roster::{RosterEntry, RosterNote, RosterPick};
 pub use session_reports::{PUBLISHED_SESSION_EVENTS, SessionReport};
-pub use sqlite::{ClaimUpdate, MessageEvents, Store, new_sqlite_storage};
+pub use sqlite::{ClaimUpdate, InterruptHandle, MessageEvents, Store, new_sqlite_storage};
 pub use storage::SQLiteStorage;
 pub use store_seq::{
     SEQ_READER_BUSY_TIMEOUT, SEQ_SLICE_AGENTS, SEQ_SLICE_DECISIONS, SEQ_SLICE_FINDINGS,

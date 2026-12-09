@@ -226,8 +226,11 @@ impl Store {
         let Some(path) = dest.to_str() else {
             bail!("the backup path {} isn't valid UTF-8", dest.display());
         };
-        self.exec("writing the backup", "VACUUM INTO ?", [path])
-            .with_context(|| format!("backing up to {}", dest.display()))?;
+        let conn = self.conn();
+        #[cfg(feature = "test-seams")]
+        test_seams::invoke_backup_hook();
+        conn.execute("VACUUM INTO ?", [path])
+            .with_context(|| format!("writing the backup: backing up to {}", dest.display()))?;
         Ok(())
     }
 
@@ -276,6 +279,41 @@ impl Store {
         self.conn()
             .execute_batch("VACUUM")
             .context("compacting the database")
+    }
+}
+
+#[cfg(feature = "test-seams")]
+pub mod test_seams {
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    type BackupHook = Arc<dyn Fn() + Send + Sync>;
+
+    fn slot() -> &'static Mutex<Option<BackupHook>> {
+        static SLOT: OnceLock<Mutex<Option<BackupHook>>> = OnceLock::new();
+        SLOT.get_or_init(|| Mutex::new(None))
+    }
+
+    /// Guard that clears the installed backup hook on drop.
+    pub struct BackupHookGuard;
+
+    impl Drop for BackupHookGuard {
+        fn drop(&mut self) {
+            *slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    /// Installs a test hook invoked inside [`crate::Store::backup_to`] while
+    /// the backup connection's mutex is held.
+    pub fn set_backup_hook(hook: impl Fn() + Send + Sync + 'static) -> BackupHookGuard {
+        *slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(hook));
+        BackupHookGuard
+    }
+
+    pub(crate) fn invoke_backup_hook() {
+        let hook = slot().lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(h) = hook {
+            h();
+        }
     }
 }
 

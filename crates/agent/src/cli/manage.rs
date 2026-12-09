@@ -1593,16 +1593,7 @@ fn emit_changed(
 ) {
     if let Some(nc) = live_nc {
         let host = host_override.unwrap_or(&ctx.cfg().host);
-        let _ = agent_bus::publish_changed(
-            nc,
-            &agent_bus::ChangedEvent {
-                host: host.to_string(),
-                what: what.to_string(),
-                id: id.to_string(),
-                at: agent_bus::time_now(),
-            },
-        );
-        let _ = nc.flush_timeout(Duration::from_secs(1));
+        super::root::publish_changed_on(nc, host, what, id);
     } else {
         ctx.publish_changed(what, id);
     }
@@ -1618,18 +1609,35 @@ pub fn run_untrack(ctx: &Ctx, args: &UntrackArgs) -> anyhow::Result<()> {
         harness: args.harness.clone(),
         stale: args.stale,
     };
-    let resp = exec_untrack(ctx, &req, None, None, None)?;
-    ctx.write_out(&resp.output)
+    exec_untrack_with_sink(ctx, &req, None, None, None, |s| ctx.write_out(s))?;
+    Ok(())
 }
 
-/// Shared implementation of `agent manage untrack` and the local-only
-/// `control.sock` `manage_untrack` op.
+/// Shared buffered entry point for the local-only `control.sock`
+/// `manage_untrack` op.
 pub(crate) fn exec_untrack(
     ctx: &Ctx,
     req: &ManageUntrackRequest,
     by_override: Option<&str>,
     live_nc: Option<&Conn>,
     host_override: Option<&str>,
+) -> anyhow::Result<ManageUntrackResponse> {
+    let mut output = String::new();
+    let mut resp = exec_untrack_with_sink(ctx, req, by_override, live_nc, host_override, |s| {
+        output.push_str(s);
+        Ok(())
+    })?;
+    resp.output = output;
+    Ok(resp)
+}
+
+fn exec_untrack_with_sink(
+    ctx: &Ctx,
+    req: &ManageUntrackRequest,
+    by_override: Option<&str>,
+    live_nc: Option<&Conn>,
+    host_override: Option<&str>,
+    mut emit: impl FnMut(&str) -> anyhow::Result<()>,
 ) -> anyhow::Result<ManageUntrackResponse> {
     let states = parse_states(&req.state)?;
     let before = if req.older_than.is_empty() {
@@ -1704,11 +1712,10 @@ pub(crate) fn exec_untrack(
         picked.retain(|r| seen.insert(r.key()));
     }
 
-    let mut out = String::new();
     let verb = if req.dry_run { "Would untrack" } else { "Untracked" };
     let bytes: i64 = picked.iter().map(|r| r.size).sum();
     if picked.is_empty() {
-        out.push_str("No sessions to untrack.\n");
+        emit("No sessions to untrack.\n")?;
     } else {
         if !req.dry_run {
             let store = ctx.store()?;
@@ -1733,38 +1740,35 @@ pub(crate) fn exec_untrack(
         }
         const SHOWN: usize = 40;
         for r in picked.iter().take(SHOWN) {
-            let _ = writeln!(
-                out,
-                "  {}  {:<8} {:<16} {}",
+            emit(&format!(
+                "  {}  {:<8} {:<16} {}\n",
                 r.key(),
                 r.state.as_str(),
                 r.project,
                 r.title
-            );
+            ))?;
         }
         if picked.len() > SHOWN {
-            let _ = writeln!(out, "  ... and {} more", picked.len() - SHOWN);
+            emit(&format!("  ... and {} more\n", picked.len() - SHOWN))?;
         }
-        let _ = writeln!(
-            out,
-            "{verb} {} ({} of transcripts, left in place).",
+        emit(&format!(
+            "{verb} {} ({} of transcripts, left in place).\n",
             plural(picked.len(), "session"),
             human_bytes(bytes)
-        );
+        ))?;
     }
     if skipped_running > 0 {
-        let _ = writeln!(
-            out,
-            "Left {} tracked.",
+        emit(&format!(
+            "Left {} tracked.\n",
             plural(skipped_running, "running session")
-        );
+        ))?;
     }
     Ok(ManageUntrackResponse {
         dry_run: req.dry_run,
         untracked: picked.len(),
         bytes,
         skipped_running,
-        output: out,
+        output: String::new(),
     })
 }
 
@@ -1816,17 +1820,33 @@ pub fn run_track(ctx: &Ctx, args: &TrackArgs) -> anyhow::Result<()> {
         keys: args.args.clone(),
         all: args.all,
     };
-    let resp = exec_track(ctx, &req, None, None)?;
-    ctx.write_out(&resp.output)
+    exec_track_with_sink(ctx, &req, None, None, |s| ctx.write_out(s))?;
+    Ok(())
 }
 
-/// Shared implementation of `agent manage track` and the local-only
-/// `control.sock` `manage_track` op.
+/// Shared buffered entry point for the local-only `control.sock`
+/// `manage_track` op.
 pub(crate) fn exec_track(
     ctx: &Ctx,
     req: &ManageTrackRequest,
     live_nc: Option<&Conn>,
     host_override: Option<&str>,
+) -> anyhow::Result<ManageTrackResponse> {
+    let mut output = String::new();
+    let mut resp = exec_track_with_sink(ctx, req, live_nc, host_override, |s| {
+        output.push_str(s);
+        Ok(())
+    })?;
+    resp.output = output;
+    Ok(resp)
+}
+
+fn exec_track_with_sink(
+    ctx: &Ctx,
+    req: &ManageTrackRequest,
+    live_nc: Option<&Conn>,
+    host_override: Option<&str>,
+    mut emit: impl FnMut(&str) -> anyhow::Result<()>,
 ) -> anyhow::Result<ManageTrackResponse> {
     let store = ctx.store()?;
     let untracked = store.untracked_sessions()?;
@@ -1864,10 +1884,10 @@ pub(crate) fn exec_track(
     if !picked.is_empty() {
         emit_changed(ctx, live_nc, host_override, agent_bus::CHANGED_SESSIONS, "");
     }
-    let output = format!("Tracking {} again.\n", plural(picked.len(), "session"));
+    emit(&format!("Tracking {} again.\n", plural(picked.len(), "session")))?;
     Ok(ManageTrackResponse {
         tracked: picked.len(),
-        output,
+        output: String::new(),
     })
 }
 
@@ -1911,18 +1931,73 @@ pub fn backup_def() -> Def {
 /// delete.
 const BACKUP_PREFIX: &str = "rmuxai-";
 
-/// Backs the database up and returns the file.
-fn backup_now(ctx: &Ctx) -> anyhow::Result<Backup> {
+/// Removes a reserved or staged file on drop unless disarmed after commit.
+struct RemoveOnDrop(Option<String>);
+
+impl RemoveOnDrop {
+    fn new(path: String) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Reserves a unique backup destination with `create_new` (atomic on POSIX;
+/// avoids TOCTOU collisions between concurrent backups), writes the SQLite
+/// `VACUUM INTO` snapshot to a private staging file in the same directory, and
+/// atomically renames it into place.
+fn backup_now_on(ctx: &Ctx, store: &agent_store::Store) -> anyhow::Result<Backup> {
+    use std::fs::OpenOptions;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt as _;
+
     let dir = backups_dir(ctx);
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {dir}"))?;
     let stamp = Local::now().format("%Y%m%d-%H%M%S");
-    let mut path = filepath::join(&[dir.as_str(), &format!("{BACKUP_PREFIX}{stamp}.db")]);
-    let mut n = 1;
-    while Path::new(&path).exists() {
-        n += 1;
-        path = filepath::join(&[dir.as_str(), &format!("{BACKUP_PREFIX}{stamp}-{n}.db")]);
-    }
-    ctx.store()?.backup_to(&path)?;
+    let mut n = 1usize;
+    let path = loop {
+        let candidate = if n == 1 {
+            filepath::join(&[dir.as_str(), &format!("{BACKUP_PREFIX}{stamp}.db")])
+        } else {
+            filepath::join(&[dir.as_str(), &format!("{BACKUP_PREFIX}{stamp}-{n}.db")])
+        };
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        match opts.open(&candidate) {
+            Ok(_file) => break candidate,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                n += 1;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("reserving backup path {candidate}"));
+            }
+        }
+    };
+    let mut dest_guard = RemoveOnDrop::new(path.clone());
+    let stage = filepath::join(&[
+        dir.as_str(),
+        &format!(".rmuxai-backup-{}.tmp", uuid::Uuid::new_v4()),
+    ]);
+    let mut stage_guard = RemoveOnDrop::new(stage.clone());
+
+    store.backup_to(&stage)?;
+    std::fs::rename(&stage, &path)
+        .with_context(|| format!("committing backup from {stage} to {path}"))?;
+    stage_guard.disarm();
+    dest_guard.disarm();
+
     Ok(Backup {
         bytes: file_size(Path::new(&path)),
         at: rfc3339(Some(Utc::now())),
@@ -1947,20 +2022,44 @@ fn made_by_backup(path: &str) -> bool {
 
 pub fn run_backup(ctx: &Ctx, args: &BackupArgs) -> anyhow::Result<()> {
     let req = ManageBackupRequest { keep: args.keep };
-    let resp = exec_backup(ctx, &req, None, None)?;
-    ctx.write_out(&resp.output)
+    let store = ctx.store()?;
+    exec_backup_with_sink(ctx, store, &req, None, None, |s| ctx.write_out(s))?;
+    Ok(())
 }
 
-/// Shared implementation of `agent manage backup` and the local-only
-/// `control.sock` `manage_backup` op.
+/// Shared buffered entry point for the local-only `control.sock`
+/// `manage_backup` op. Runs `VACUUM INTO` on `store` (a dedicated connection in
+/// the op path so the bus's main SQLite connection stays responsive).
 pub(crate) fn exec_backup(
     ctx: &Ctx,
+    store: &agent_store::Store,
     req: &ManageBackupRequest,
     live_nc: Option<&Conn>,
     host_override: Option<&str>,
 ) -> anyhow::Result<ManageBackupResponse> {
-    let b = backup_now(ctx)?;
-    let mut out = format!("Backed up to {} ({}).\n", b.path, human_bytes(b.bytes));
+    let mut output = String::new();
+    let mut resp = exec_backup_with_sink(ctx, store, req, live_nc, host_override, |s| {
+        output.push_str(s);
+        Ok(())
+    })?;
+    resp.output = output;
+    Ok(resp)
+}
+
+fn exec_backup_with_sink(
+    ctx: &Ctx,
+    store: &agent_store::Store,
+    req: &ManageBackupRequest,
+    live_nc: Option<&Conn>,
+    host_override: Option<&str>,
+    mut emit: impl FnMut(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<ManageBackupResponse> {
+    let b = backup_now_on(ctx, store)?;
+    emit(&format!(
+        "Backed up to {} ({}).\n",
+        b.path,
+        human_bytes(b.bytes)
+    ))?;
     let mut freed = 0;
     let mut removed = 0;
     if req.keep > 0 {
@@ -1975,12 +2074,11 @@ pub(crate) fn exec_backup(
             }
         }
         if removed > 0 {
-            let _ = writeln!(
-                out,
-                "Deleted {} ({}).",
+            emit(&format!(
+                "Deleted {} ({}).\n",
                 plural(removed, "older backup"),
                 human_bytes(freed)
-            );
+            ))?;
         }
     }
     emit_changed(ctx, live_nc, host_override, agent_bus::CHANGED_DATA, "");
@@ -1988,7 +2086,7 @@ pub(crate) fn exec_backup(
         backup: b,
         removed_backups: removed,
         freed_bytes: freed,
-        output: out,
+        output: String::new(),
     })
 }
 
@@ -2055,24 +2153,44 @@ pub fn run_prune(ctx: &Ctx, args: &PruneArgs) -> anyhow::Result<()> {
         logs: args.logs,
         no_backup: args.no_backup,
     };
-    let resp = exec_prune(ctx, &req, None, None)?;
-    ctx.write_out(&resp.output)
+    let store = ctx.store()?;
+    exec_prune_with_sink(ctx, store, &req, None, None, |s| ctx.write_out(s))?;
+    Ok(())
 }
 
-/// Shared implementation of `agent manage prune` and the local-only
-/// `control.sock` `manage_prune` op.
+/// Shared buffered entry point for the local-only `control.sock`
+/// `manage_prune` op. Runs `backup_now`, `prune`, and `compact` on `store` (a
+/// dedicated connection in the op path so the bus's main SQLite connection
+/// stays responsive).
 pub(crate) fn exec_prune(
     ctx: &Ctx,
+    store: &agent_store::Store,
     req: &ManagePruneRequest,
     live_nc: Option<&Conn>,
     host_override: Option<&str>,
+) -> anyhow::Result<ManagePruneResponse> {
+    let mut output = String::new();
+    let mut resp = exec_prune_with_sink(ctx, store, req, live_nc, host_override, |s| {
+        output.push_str(s);
+        Ok(())
+    })?;
+    resp.output = output;
+    Ok(resp)
+}
+
+fn exec_prune_with_sink(
+    ctx: &Ctx,
+    store: &agent_store::Store,
+    req: &ManagePruneRequest,
+    live_nc: Option<&Conn>,
+    host_override: Option<&str>,
+    mut emit: impl FnMut(&str) -> anyhow::Result<()>,
 ) -> anyhow::Result<ManagePruneResponse> {
     if req.older_than.is_empty() {
         anyhow::bail!("say what counts as old: --older-than 30d (or 2w, or a date)");
     }
     let before = parse_since(&req.older_than, Local::now())
         .with_context(|| format!("--older-than {}", req.older_than))?;
-    let store = ctx.store()?;
     let cutoff = Time::parse_rfc3339(&before.to_rfc3339()).map_err(|e| anyhow::anyhow!("{e}"))?;
 
     let mut old_logs = Vec::new();
@@ -2090,9 +2208,12 @@ pub(crate) fn exec_prune(
     }
     let log_bytes: i64 = old_logs.iter().map(|(_, n)| n).sum();
 
-    let mut out = String::new();
     let would = store.prune(&cutoff, true)?;
     if would.total() == 0 && old_logs.is_empty() {
+        emit(&format!(
+            "Nothing older than {} to prune.\n",
+            before.with_timezone(&Local).format("%Y-%m-%d %H:%M")
+        ))?;
         return Ok(ManagePruneResponse {
             dry_run: req.dry_run,
             rows: BTreeMap::new(),
@@ -2100,16 +2221,17 @@ pub(crate) fn exec_prune(
             log_files: 0,
             log_bytes: 0,
             backup: None,
-            output: format!(
-                "Nothing older than {} to prune.\n",
-                before.with_timezone(&Local).format("%Y-%m-%d %H:%M")
-            ),
+            output: String::new(),
         });
     }
     let mut backup = None;
     if !req.dry_run && !req.no_backup && would.total() > 0 {
-        let b = backup_now(ctx)?;
-        let _ = writeln!(out, "Backed up to {} ({}).", b.path, human_bytes(b.bytes));
+        let b = backup_now_on(ctx, store)?;
+        emit(&format!(
+            "Backed up to {} ({}).\n",
+            b.path,
+            human_bytes(b.bytes)
+        ))?;
         backup = Some(b);
     }
     let pruned = if req.dry_run {
@@ -2119,11 +2241,11 @@ pub(crate) fn exec_prune(
     };
     let verb = if req.dry_run { "Would delete" } else { "Deleted" };
     for (table, n) in &pruned.rows {
-        let _ = writeln!(out, "  {table:<16} {n}");
+        emit(&format!("  {table:<16} {n}\n"))?;
     }
     let total_rows = pruned.total();
     if total_rows > 0 {
-        let _ = writeln!(out, "{verb} {}.", plural(total_rows as usize, "record"));
+        emit(&format!("{verb} {}.\n", plural(total_rows as usize, "record")))?;
     }
     let mut removed_logs = 0;
     if !old_logs.is_empty() {
@@ -2136,23 +2258,21 @@ pub(crate) fn exec_prune(
         } else {
             removed_logs = old_logs.len();
         }
-        let _ = writeln!(
-            out,
-            "{verb} {} of departed agents ({}).",
+        emit(&format!(
+            "{verb} {} of departed agents ({}).\n",
             plural(removed_logs, "log file"),
             human_bytes(log_bytes)
-        );
+        ))?;
     }
     if !req.dry_run && total_rows > 0 {
         let was = file_size(Path::new(&ctx.cfg().database_path));
         store.compact()?;
         let now = file_size(Path::new(&ctx.cfg().database_path));
-        let _ = writeln!(
-            out,
-            "The database is {} (was {}).",
+        emit(&format!(
+            "The database is {} (was {}).\n",
             human_bytes(now),
             human_bytes(was)
-        );
+        ))?;
     }
     if !req.dry_run {
         emit_changed(ctx, live_nc, host_override, agent_bus::CHANGED_DATA, "");
@@ -2164,7 +2284,7 @@ pub(crate) fn exec_prune(
         log_files: removed_logs,
         log_bytes,
         backup,
-        output: out,
+        output: String::new(),
     })
 }
 
