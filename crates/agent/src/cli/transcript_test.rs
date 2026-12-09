@@ -6645,3 +6645,281 @@ fn test_serve_transcript_s5fix_lows_3_4_5_7_8() {
     assert_eq!(mid_res.events[0]["seq"], 2);
     assert_eq!(mid_res.events[1]["seq"], 3);
 }
+
+/// t213 (s5-verify M1): on a `session_id`-only read (`agent == ""`), an
+/// unrecorded `continued_in` continuation (single-hop or multi-hop) or its
+/// subagent still attributes to its own-store owner via `OwnStoreIndex`,
+/// preserves cross-agent and cross-store boundaries, invalidates the
+/// `CONTINUED_IN_CACHE` when a file appends `continued-in`, and keeps personal
+/// sessions unowned.
+#[test]
+fn test_serve_transcript_session_id_only_attributes_unrecorded_continuation_and_subagent() {
+    let (env, root, claude_dir, _agy_dir, _kimi_dir) = env_with_session_dirs();
+    let local_caller = Context::background();
+    let proj_dir = claude_dir.join("-home-user-cont");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+
+    // 1. Own-store agent `worker` owns `s1` (`s1.continued_in == "s2"`).
+    //    `s2` (`s2.continued_in == "s3"`), `s3`, and subagents `agent-sub2`
+    //    (under `s2`) and `agent-sub3` (under `s3`) are NOT yet recorded in
+    //    `worker`'s store/transcript list.
+    let s1_path = proj_dir.join("s1.jsonl");
+    let s2_path = proj_dir.join("s2.jsonl");
+    let s3_path = proj_dir.join("s3.jsonl");
+    write_test_file(
+        s1_path.to_str().unwrap(),
+        "{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"s1\",\"cwd\":\"/home/user/cont\",\"timestamp\":\"2026-08-01T10:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"turn 1\"}}\n\
+         {\"type\":\"continued-in\",\"continuedInSessionId\":\"s2\",\"sessionId\":\"s1\",\"timestamp\":\"2026-08-01T10:01:00Z\"}\n",
+    );
+    write_test_file(
+        s2_path.to_str().unwrap(),
+        "{\"type\":\"user\",\"uuid\":\"u2\",\"sessionId\":\"s2\",\"cwd\":\"/home/user/cont\",\"timestamp\":\"2026-08-01T10:02:00Z\",\"message\":{\"role\":\"user\",\"content\":\"turn 2\"}}\n\
+         {\"type\":\"continued-in\",\"continuedInSessionId\":\"s3\",\"sessionId\":\"s2\",\"timestamp\":\"2026-08-01T10:03:00Z\"}\n",
+    );
+    write_test_file(
+        s3_path.to_str().unwrap(),
+        "{\"type\":\"user\",\"uuid\":\"u3\",\"sessionId\":\"s3\",\"cwd\":\"/home/user/cont\",\"timestamp\":\"2026-08-01T10:04:00Z\",\"message\":{\"role\":\"user\",\"content\":\"turn 3\"}}\n",
+    );
+    let sub2_dir = proj_dir.join("s2").join("subagents");
+    std::fs::create_dir_all(&sub2_dir).unwrap();
+    write_test_file(
+        sub2_dir.join("agent-sub2.jsonl").to_str().unwrap(),
+        "{\"type\":\"user\",\"uuid\":\"su2\",\"sessionId\":\"s2\",\"cwd\":\"/home/user/cont\",\"timestamp\":\"2026-08-01T10:02:30Z\",\"message\":{\"role\":\"user\",\"content\":\"sub2 work\"}}\n",
+    );
+    write_test_file(
+        sub2_dir.join("agent-sub2.meta.json").to_str().unwrap(),
+        r#"{"agentType":"Explore","description":"Sub2","toolUseId":"toolu_sub2","finished":true}"#,
+    );
+    let sub3_dir = proj_dir.join("s3").join("subagents");
+    std::fs::create_dir_all(&sub3_dir).unwrap();
+    write_test_file(
+        sub3_dir.join("agent-sub3.jsonl").to_str().unwrap(),
+        "{\"type\":\"user\",\"uuid\":\"su3\",\"sessionId\":\"s3\",\"cwd\":\"/home/user/cont\",\"timestamp\":\"2026-08-01T10:04:30Z\",\"message\":{\"role\":\"user\",\"content\":\"sub3 work\"}}\n",
+    );
+    write_test_file(
+        sub3_dir.join("agent-sub3.meta.json").to_str().unwrap(),
+        r#"{"agentType":"Explore","description":"Sub3","toolUseId":"toolu_sub3","finished":true}"#,
+    );
+
+    env.store()
+        .create_agent(&agent_store::Agent {
+            name: "worker".into(),
+            session_name: "agent-worker".into(),
+            backend: "claude".into(),
+            cwd: "/home/user/cont".into(),
+            created_at: Time::now(),
+            ..Default::default()
+        })
+        .unwrap();
+    env.store()
+        .set_state(&agent_store::StateEntry {
+            agent_name: "worker".into(),
+            key: agent_service::STATE_KEY_STATUS.into(),
+            value: agent_service::AGENT_STATUS_PROCESSING.to_string(),
+            updated_at: Time::now(),
+        })
+        .unwrap();
+    env.store()
+        .set_state(&agent_store::StateEntry {
+            agent_name: "worker".into(),
+            key: agent_service::STATE_KEY_MODEL.into(),
+            value: "claude-opus-test".into(),
+            updated_at: Time::now(),
+        })
+        .unwrap();
+    record_agent_transcript(&env, "worker", "claude", s1_path.to_str().unwrap());
+
+    // Direct continuation `s2`, multi-hop `s3`, and their subagents `agent-sub2` / `agent-sub3`
+    // MUST all resolve to `store_owner == "worker"`, `response_agent == "worker"`, and live
+    // store model on session-id-only reads (`agent == ""`), while keeping `allow_provisional`
+    // false since none of them is the agent's last recorded transcript path yet.
+    for sid in ["s2", "s3", "agent-sub2", "agent-sub3"] {
+        let target = resolve_rpc_target(&env.ctx, "", sid, true, false)
+            .unwrap_or_else(|e| panic!("resolve_rpc_target({sid}) failed: {e:?}"));
+        assert_eq!(
+            target.store_owner, "worker",
+            "session-id-only {sid} must attribute to own-store owner worker"
+        );
+        assert_eq!(target.response_agent, "worker", "{sid}");
+        assert!(
+            !target.allow_provisional,
+            "unrecorded continuation/subagent {sid} must not steal last recorded session's provisional result"
+        );
+
+        let resp = serve_transcript(
+            &env.ctx,
+            &local_caller,
+            TranscriptRequest {
+                agent: String::new(),
+                session_id: sid.into(),
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("serve_transcript({sid}) failed: {e:#}"));
+        assert_eq!(resp.agent, "worker", "resp.agent for {sid}");
+        assert_eq!(resp.session.session_id, sid, "resp.session.session_id for {sid}");
+        assert_eq!(resp.events.len(), 1, "expected 1 event for {sid}");
+    }
+
+    // 2. Cross-agent boundary: `agent-a` owns `a1` (`continued_in -> b1`),
+    //    `agent-b` directly owns `b1` (`continued_in -> b2` unrecorded).
+    //    Opening `b2` with `agent == ""` attributes to `agent-b` (not `agent-a`),
+    //    and opening `b2` with `agent == "agent-a"` is refused.
+    let a1_path = proj_dir.join("a1.jsonl");
+    let b1_path = proj_dir.join("b1.jsonl");
+    let b2_path = proj_dir.join("b2.jsonl");
+    write_test_file(
+        a1_path.to_str().unwrap(),
+        "{\"type\":\"user\",\"uuid\":\"au1\",\"sessionId\":\"a1\",\"cwd\":\"/home/user/cont\",\"timestamp\":\"2026-08-01T10:10:00Z\",\"message\":{\"role\":\"user\",\"content\":\"a1\"}}\n\
+         {\"type\":\"continued-in\",\"continuedInSessionId\":\"b1\",\"sessionId\":\"a1\",\"timestamp\":\"2026-08-01T10:10:05Z\"}\n",
+    );
+    write_test_file(
+        b1_path.to_str().unwrap(),
+        "{\"type\":\"user\",\"uuid\":\"bu1\",\"sessionId\":\"b1\",\"cwd\":\"/home/user/cont\",\"timestamp\":\"2026-08-01T10:11:00Z\",\"message\":{\"role\":\"user\",\"content\":\"b1\"}}\n\
+         {\"type\":\"continued-in\",\"continuedInSessionId\":\"b2\",\"sessionId\":\"b1\",\"timestamp\":\"2026-08-01T10:11:05Z\"}\n",
+    );
+    write_test_file(
+        b2_path.to_str().unwrap(),
+        "{\"type\":\"user\",\"uuid\":\"bu2\",\"sessionId\":\"b2\",\"cwd\":\"/home/user/cont\",\"timestamp\":\"2026-08-01T10:12:00Z\",\"message\":{\"role\":\"user\",\"content\":\"b2\"}}\n",
+    );
+    for (name, path) in [("agent-a", &a1_path), ("agent-b", &b1_path)] {
+        env.store()
+            .create_agent(&agent_store::Agent {
+                name: name.into(),
+                session_name: format!("agent-{name}"),
+                backend: "claude".into(),
+                cwd: "/home/user/cont".into(),
+                created_at: Time::now(),
+                ..Default::default()
+            })
+            .unwrap();
+        record_agent_transcript(&env, name, "claude", path.to_str().unwrap());
+    }
+    let b2_target = resolve_rpc_target(&env.ctx, "", "b2", true, false).unwrap();
+    assert_eq!(
+        b2_target.store_owner, "agent-b",
+        "closest owning agent agent-b must win over earlier agent-a"
+    );
+    let steal_err = resolve_rpc_target(&env.ctx, "agent-a", "b2", true, false)
+        .err()
+        .expect("agent-a must not claim continuation past agent-b's directly owned b1");
+    assert!(
+        format!("{steal_err:?}").contains("does not belong"),
+        "expected ownership mismatch, got {steal_err:?}"
+    );
+
+    // 3. Cache invalidation & personal unowned session:
+    //    `grow1` (owned by `worker`) initially has NO `continued-in`, and `personal`
+    //    is an unowned personal Claude session. Reading `personal` warms
+    //    `CONTINUED_IN_CACHE` with `""` for `grow1` and keeps `personal` unowned;
+    //    appending `continued-in -> grow2` to `grow1` must invalidate the cache
+    //    on `(size, mtime)` and attribute `grow2` to `worker`.
+    let grow1_path = proj_dir.join("grow1.jsonl");
+    let grow2_path = proj_dir.join("grow2.jsonl");
+    let personal_path = proj_dir.join("personal.jsonl");
+    write_test_file(
+        grow1_path.to_str().unwrap(),
+        "{\"type\":\"user\",\"uuid\":\"g1\",\"sessionId\":\"grow1\",\"cwd\":\"/home/user/cont\",\"timestamp\":\"2026-08-01T10:20:00Z\",\"message\":{\"role\":\"user\",\"content\":\"grow1\"}}\n",
+    );
+    write_test_file(
+        grow2_path.to_str().unwrap(),
+        "{\"type\":\"user\",\"uuid\":\"g2\",\"sessionId\":\"grow2\",\"cwd\":\"/home/user/cont\",\"timestamp\":\"2026-08-01T10:21:00Z\",\"message\":{\"role\":\"user\",\"content\":\"grow2\"}}\n",
+    );
+    write_test_file(
+        personal_path.to_str().unwrap(),
+        "{\"type\":\"user\",\"uuid\":\"p1\",\"sessionId\":\"personal\",\"cwd\":\"/home/user/cont\",\"timestamp\":\"2026-08-01T10:22:00Z\",\"message\":{\"role\":\"user\",\"content\":\"personal\"}}\n",
+    );
+    record_agent_transcript(&env, "worker", "claude", grow1_path.to_str().unwrap());
+
+    let p_target = resolve_rpc_target(&env.ctx, "", "personal", true, false).unwrap();
+    assert_eq!(p_target.store_owner, "");
+    assert_eq!(p_target.response_agent, "");
+    assert!(!p_target.allow_provisional);
+    // Before `continued-in` is appended, `grow2` is still unowned.
+    let g2_before = resolve_rpc_target(&env.ctx, "", "grow2", true, false).unwrap();
+    assert_eq!(g2_before.store_owner, "");
+
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&grow1_path)
+        .unwrap()
+        .write_all(
+            b"{\"type\":\"continued-in\",\"continuedInSessionId\":\"grow2\",\"sessionId\":\"grow1\",\"timestamp\":\"2026-08-01T10:20:30Z\"}\n",
+        )
+        .unwrap();
+    let g2_after = resolve_rpc_target(&env.ctx, "", "grow2", true, false).unwrap();
+    assert_eq!(
+        g2_after.store_owner, "worker",
+        "appending continued-in must invalidate cache and attribute grow2 to worker"
+    );
+
+    // 4. Live own-store agent with `_session_id` recorded but NO `_transcript` yet:
+    let sid_only_1 = proj_dir.join("live-sid-1.jsonl");
+    let sid_only_2 = proj_dir.join("live-sid-2.jsonl");
+    write_test_file(
+        sid_only_1.to_str().unwrap(),
+        "{\"type\":\"user\",\"uuid\":\"ls1\",\"sessionId\":\"live-sid-1\",\"cwd\":\"/home/user/cont\",\"timestamp\":\"2026-08-01T10:30:00Z\",\"message\":{\"role\":\"user\",\"content\":\"ls1\"}}\n\
+         {\"type\":\"continued-in\",\"continuedInSessionId\":\"live-sid-2\",\"sessionId\":\"live-sid-1\",\"timestamp\":\"2026-08-01T10:30:05Z\"}\n",
+    );
+    write_test_file(
+        sid_only_2.to_str().unwrap(),
+        "{\"type\":\"user\",\"uuid\":\"ls2\",\"sessionId\":\"live-sid-2\",\"cwd\":\"/home/user/cont\",\"timestamp\":\"2026-08-01T10:31:00Z\",\"message\":{\"role\":\"user\",\"content\":\"ls2\"}}\n",
+    );
+    env.store()
+        .create_agent(&agent_store::Agent {
+            name: "sidworker".into(),
+            session_name: "agent-sidworker".into(),
+            backend: "claude".into(),
+            cwd: "/home/user/cont".into(),
+            created_at: Time::now(),
+            ..Default::default()
+        })
+        .unwrap();
+    env.store()
+        .set_state(&agent_store::StateEntry {
+            agent_name: "sidworker".into(),
+            key: agent_service::STATE_KEY_SESSION_ID.into(),
+            value: "live-sid-1".into(),
+            updated_at: Time::now(),
+        })
+        .unwrap();
+    let ls2_target = resolve_rpc_target(&env.ctx, "", "live-sid-2", true, false).unwrap();
+    assert_eq!(
+        ls2_target.store_owner, "sidworker",
+        "live own-store agent with _session_id only must still own its continuation"
+    );
+
+    // 5. Cross-store boundary: an agent in ANOTHER binary's store owns `other1`
+    //    (`continued_in -> other2`). `OwnStoreIndex` must NOT attribute `other2`
+    //    to this store (`store_owner == ""`, `allow_provisional == false`).
+    let other1 = proj_dir.join("other1.jsonl");
+    let other2 = proj_dir.join("other2.jsonl");
+    write_test_file(
+        other1.to_str().unwrap(),
+        "{\"type\":\"user\",\"uuid\":\"o1\",\"sessionId\":\"other1\",\"cwd\":\"/home/user/cont\",\"timestamp\":\"2026-08-01T10:40:00Z\",\"message\":{\"role\":\"user\",\"content\":\"o1\"}}\n\
+         {\"type\":\"continued-in\",\"continuedInSessionId\":\"other2\",\"sessionId\":\"other1\",\"timestamp\":\"2026-08-01T10:40:05Z\"}\n",
+    );
+    write_test_file(
+        other2.to_str().unwrap(),
+        "{\"type\":\"user\",\"uuid\":\"o2\",\"sessionId\":\"other2\",\"cwd\":\"/home/user/cont\",\"timestamp\":\"2026-08-01T10:41:00Z\",\"message\":{\"role\":\"user\",\"content\":\"o2\"}}\n",
+    );
+    let other_store_dir = root.path().join("other-store");
+    std::fs::create_dir_all(&other_store_dir).unwrap();
+    let other_agents = vec![agent_discovery::Agent {
+        name: "foreign".into(),
+        store: other_store_dir.to_string_lossy().into_owned(),
+        backend: "claude".into(),
+        live: true,
+        transcript: other1.to_string_lossy().into_owned(),
+        ..Default::default()
+    }];
+    let own_index = OwnStoreIndex::build(&env.ctx.data_dir(), &other_agents);
+    let dirs = session_dirs(&env.ctx);
+    let mut idx = discovery::new_index(&dirs, &other_agents);
+    let other2_stub = idx.get_by_id("claude", "other2").cloned().unwrap();
+    assert_eq!(
+        find_own_store_owner(&env.ctx, &own_index, &mut idx, &other2_stub, None),
+        None,
+        "another store's continuation must never attribute to this host's store"
+    );
+}

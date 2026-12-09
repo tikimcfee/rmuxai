@@ -57,6 +57,19 @@ impl Index {
         self.j.sessions.clone()
     }
 
+    /// Returns the indexed stub whose canonical path equals `canon_key`, if any,
+    /// in O(1) without scanning or canonicalizing unrelated sessions.
+    pub fn get_by_canonical_key(&self, canon_key: &str) -> Option<&Session> {
+        self.by_key.get(canon_key).map(|&i| &self.j.sessions[i])
+    }
+
+    /// Returns the indexed stub matching `(harness, session_id)`, if any, in O(1).
+    pub fn get_by_id(&self, harness: &str, session_id: &str) -> Option<&Session> {
+        self.by_id
+            .get(&id_key(harness, session_id))
+            .map(|&i| &self.j.sessions[i])
+    }
+
     /// Names every harness a session has: [`HARNESSES`], and the backend of a
     /// workgroup agent listed with no transcript (`aider`, say).
     pub fn harnesses(&self) -> Vec<String> {
