@@ -11,7 +11,9 @@ What runs is the job's own copy of what was read,
 record is what ran even if the file changes meanwhile. The script sees that
 copy as $0; AGENT_RUN_SCRIPT holds the original's path, and AGENT_JOB_ID
 the job's id. A script with a #! line runs with the interpreter it names,
-an executable binary as itself, anything else with sh.
+an executable binary as itself, anything else with sh. Combined stdout and
+stderr are streamed live and also saved to <data dir>/jobs/<id>/output.log
+(up to 4 MiB verbatim; larger outputs keep the start and tail).
 
 On Linux the job runs in its own systemd user scope
 (agent-job-<store>-<id>.scope, <store> naming this data dir) with
@@ -64,7 +66,8 @@ state unchanged. If the store is unreachable when the job ends, the job row
 stays local and `agent task check <id> --job <n>` records it later.
 
 --list shows the running jobs (--all: finished ones too), and --show <id>
-one job's record, with the script as it ran. A job whose runner was killed
+one job's record, with the script as it ran and the tail of its saved output
+log (<data dir>/jobs/<id>/output.log). A job whose runner was killed
 shows as ended at a time not known, its exit code unknown.
 
 Usage:
@@ -98,7 +101,7 @@ Flags:
       --no-limit-ok              Run the job even where a limit given can't be applied (saying so)
       --no-protect               Don't ask systemd to kill g3d-termd's units last
       --promote                  Copy the script to the shared scripts dir, to run by name
-      --show int                 Print one job's record, with the script as it ran
+      --show int                 Print one job's record, with the script as it ran and saved output tail
       --store string             With --task or --promote --from-store: target task store host (default: local store or discovered hub)
       --task string              Fleet task ID to record this check against (moves review -> green on exit 0 with no local changes)
       --unpromote string         Remove the script promoted under this name (its file and record; past jobs keep theirs)
