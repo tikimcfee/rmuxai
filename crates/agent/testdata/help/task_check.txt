@@ -7,7 +7,9 @@ The store moves `review -> green` (recording `green_revision`) only when the
 job ran the source's registered promoted check script by name with no arguments,
 exited 0, had no local changes (`local_changes == 0`), matched the task's head
 revision, and the task is in `review`; otherwise it records a `check` note and
-leaves the state unchanged.
+leaves the state unchanged. When a parent batch task moves `review -> green`,
+every direct `review` child for the same source whose head revision is an
+ancestor of the checked revision moves `review -> green` with it.
 
 Usage:
   agent task check <id> --job <n> [flags]

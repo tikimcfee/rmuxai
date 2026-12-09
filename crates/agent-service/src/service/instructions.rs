@@ -210,6 +210,7 @@ pub const AGENT_SAFE_COMMANDS: &[&str] = &[
     "task list",
     "task ready",
     "task show",
+    "task watch",
     "task create",
     "task claim",
     "task update",

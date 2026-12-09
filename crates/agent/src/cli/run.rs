@@ -721,6 +721,23 @@ fn run_job(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
 }
 
 fn report_task_check(ctx: &Ctx, task_id: &str, store_flag: &str, j: &Job) {
+    let batch_children = if !j.not_run
+        && j.exit_code == Some(0)
+        && j.local_changes == 0
+        && !j.source_dir.trim().is_empty()
+        && !j.revision.trim().is_empty()
+    {
+        super::task::collect_batch_child_proofs(
+            ctx,
+            store_flag,
+            task_id,
+            &j.source_dir,
+            &j.source,
+            &j.revision,
+        )
+    } else {
+        Vec::new()
+    };
     let req = TaskRecordCheckRequest {
         item_id: task_id.to_string(),
         job_id: j.id,
@@ -734,6 +751,7 @@ fn report_task_check(ctx: &Ctx, task_id: &str, store_flag: &str, j: &Job) {
         local_changes: j.local_changes,
         exit_code: j.exit_code,
         not_run: j.not_run,
+        batch_children,
     };
     match call_task_op(
         ctx,
@@ -745,8 +763,9 @@ fn report_task_check(ctx: &Ctx, task_id: &str, store_flag: &str, j: &Job) {
         Ok(TaskReply::CheckRecorded(rep)) => {
             if !ctx.quiet() {
                 if rep.moved_to_green {
+                    let batch_summary = super::task::format_batch_check_summary(&rep);
                     ctx.write_err_best_effort(&format!(
-                        "agent run: job {} moved task {} review -> green\n",
+                        "agent run: job {} moved task {} review -> green{batch_summary}\n",
                         j.id,
                         clean_line(&rep.item.id),
                     ));

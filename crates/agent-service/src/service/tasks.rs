@@ -14,28 +14,28 @@ use sha2::{Digest, Sha256};
 use agent_base::config::{TaskCheckConfig, scripts_dir, validate_task_check_entry};
 use agent_base::gostd::filepath;
 use agent_bus::{
-    AnswerKind, AnswerProof, CHANGED_DECISIONS, CHANGED_TASKS, Caller, Decision,
-    DecisionAnswerReply, DecisionAnswerRequest, DecisionAskRequest, DecisionDetail, DecisionKind,
-    DecisionListRequest, DecisionNeeds, DecisionNote, DecisionNoteRequest, DecisionOption,
-    DecisionRecordReply, DecisionRecordRequest, DecisionSetNeedsRequest, DecisionStatus,
-    HOST_NOT_VERIFIED, LAND_MATCH_CONTAINED, LAND_MATCH_EXPLICIT, LAND_MATCH_PATCH_ID,
-    LAND_MATCH_SQUASH_PATCH_ID, MAX_CHECK_SCRIPT_BYTES, ProofKind, TASK_DEFAULT_PRIORITY,
-    TASK_SCHEMA_VERSION, TaskAction, TaskArtifact, TaskArtifactKind, TaskArtifactsRequest,
-    TaskBlockReply, TaskBlockRequest, TaskCheckReply, TaskCheckScriptReply, TaskClaimRequest,
-    TaskConfigReply, TaskConfigSetCheckRequest, TaskConfigSetFloorRequest,
-    TaskConfigSetSourceRequest, TaskCreateRequest, TaskDecisionFloors, TaskDep, TaskDetail,
-    TaskDoneRequest, TaskExportMeta, TaskExportRecord, TaskExportReply, TaskImportReply,
-    TaskImportRequest, TaskInstall, TaskInstallSource, TaskItem, TaskListRequest,
-    TaskMarkArtifactsCleanedRequest, TaskNote, TaskNoteKind, TaskReadyRequest,
-    TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRef, TaskRegisteredCheck, TaskReply,
-    TaskRequest, TaskState, TaskStoreInfo, TaskUpdateRequest, TaskWhereReply, Time as BusTime,
-    validate_agent, validate_host,
+    AnswerKind, AnswerProof, BatchChildProof, BatchGreenedChild, BatchSkippedChild,
+    CHANGED_DECISIONS, CHANGED_TASKS, Caller, Decision, DecisionAnswerReply, DecisionAnswerRequest,
+    DecisionAskRequest, DecisionDetail, DecisionKind, DecisionListRequest, DecisionNeeds,
+    DecisionNote, DecisionNoteRequest, DecisionOption, DecisionRecordReply, DecisionRecordRequest,
+    DecisionSetNeedsRequest, DecisionStatus, HOST_NOT_VERIFIED, LAND_MATCH_BATCH,
+    LAND_MATCH_CONTAINED, LAND_MATCH_EXPLICIT, LAND_MATCH_PATCH_ID, LAND_MATCH_SQUASH_PATCH_ID,
+    MAX_CHECK_SCRIPT_BYTES, ProofKind, TASK_DEFAULT_PRIORITY, TASK_SCHEMA_VERSION, TaskAction,
+    TaskArtifact, TaskArtifactKind, TaskArtifactsRequest, TaskBlockReply, TaskBlockRequest,
+    TaskCheckReply, TaskCheckScriptReply, TaskClaimRequest, TaskConfigReply,
+    TaskConfigSetCheckRequest, TaskConfigSetFloorRequest, TaskConfigSetSourceRequest,
+    TaskCreateRequest, TaskDecisionFloors, TaskDep, TaskDetail, TaskDoneRequest, TaskExportMeta,
+    TaskExportRecord, TaskExportReply, TaskImportReply, TaskImportRequest, TaskInstall,
+    TaskInstallSource, TaskItem, TaskListRequest, TaskMarkArtifactsCleanedRequest, TaskNote,
+    TaskNoteKind, TaskReadyRequest, TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRef,
+    TaskRegisteredCheck, TaskReply, TaskRequest, TaskState, TaskStoreInfo, TaskUpdateRequest,
+    TaskWhereReply, Time as BusTime, validate_agent, validate_host,
 };
 use agent_source::Source as _;
 use agent_store::Time as StoreTime;
 use agent_store::task_items::{
-    DecisionAnswerUpdate, DecisionFilter, DecisionNoteRow, DecisionOptionRow, DecisionRow,
-    MAX_TASK_SEQ, NewDecision, NewTaskArtifact, NewTaskItem, NewTaskNote, NewTaskRef,
+    BatchChildGreenInput, DecisionAnswerUpdate, DecisionFilter, DecisionNoteRow, DecisionOptionRow,
+    DecisionRow, MAX_TASK_SEQ, NewDecision, NewTaskArtifact, NewTaskItem, NewTaskNote, NewTaskRef,
     RegisteredCheck, TaskArtifactFilter, TaskArtifactRow, TaskCheckInput, TaskDepRow,
     TaskDetailRow, TaskInstallRow, TaskItemFilter, TaskItemRow, TaskMeta, TaskNoteRow, TaskRefRow,
     TaskSnapshot, parse_decision_id, parse_task_id,
@@ -916,6 +916,28 @@ impl AgentService {
             .map(|(_, v)| v.clone()))
     }
 
+    /// Opens the store host's registered checkout for `source` when present AND
+    /// when it already has `revision` locally (so an unpushed remote worktree
+    /// commit cleanly falls back to the verified caller's proof instead of
+    /// failing with a missing git object).
+    fn open_store_source_containing(
+        &self,
+        source: &str,
+        revision: &str,
+    ) -> Result<Option<agent_source::LocalSource>> {
+        let Some(dir) = self.effective_source_dir(source)? else {
+            return Ok(None);
+        };
+        let Ok(src) = agent_source::open(std::path::Path::new(&dir)) else {
+            return Ok(None);
+        };
+        if src.contains(revision, revision).unwrap_or(false) {
+            Ok(Some(src))
+        } else {
+            Ok(None)
+        }
+    }
+
     fn current_config_reply(&self) -> Result<TaskConfigReply> {
         let store_host = self.store_host()?;
         let floors = self.configured_floors()?;
@@ -1380,6 +1402,7 @@ impl AgentService {
             && req.owner.is_none()
             && !req.release
             && req.source_ref.is_none()
+            && req.batch_parent.is_none()
             && req.land_check.is_none()
             && req.add_deps.is_empty()
             && req.rm_deps.is_empty()
@@ -1393,6 +1416,165 @@ impl AgentService {
             self.publish_changed_id(CHANGED_TASKS, &item.id);
             return Ok(TaskReply::Item(to_wire_item(item)?));
         }
+
+        // Pre-verify `--batch PARENT` evidence outside the write transaction so
+        // we never open nested SQLite connections or run git commands while
+        // holding a write lock.
+        struct VerifiedBatchGreen {
+            parent_id: String,
+            parent_source: String,
+            parent_revision: String,
+            parent_source_url: String,
+            proof_source_url: String,
+            evidence: ParentCheckEvidence,
+            store_src: Option<agent_source::LocalSource>,
+        }
+        let verified_batch_green: Option<VerifiedBatchGreen> = if let Some(bp) = &req.batch_parent {
+            if req.no_job {
+                bail!("cannot combine --batch with --no-job on {}", req.id);
+            }
+            if req.state != Some(TaskState::Green) {
+                bail!(
+                    "--batch requires `--state green` on {} (moves review -> green citing the parent check job)",
+                    req.id
+                );
+            }
+            let Some(vh) = &caller.verified_host else {
+                bail!(
+                    "review -> green with --batch requires a verified caller host on {}",
+                    req.id
+                );
+            };
+            validate_host(vh)?;
+            let parent_id = bp.parent_id.trim();
+            if parent_id.is_empty() {
+                bail!("batch_parent.parent_id cannot be empty on {}", req.id);
+            }
+            let parent_rev = validate_revision(&bp.parent_revision)?;
+            let proof_source_url = bp.source_url.trim().to_string();
+            validate_single_line_text("batch_parent.source_url", &proof_source_url)?;
+
+            let parent_detail = self
+                .storage
+                .get_task_detail(parent_id)?
+                .ok_or_else(|| anyhow!("batch parent task {parent_id:?} not found"))?;
+            if !matches!(
+                parent_detail.item.state.as_str(),
+                "green" | "landed" | "installed"
+            ) {
+                bail!(
+                    "cannot green {} via batch parent {parent_id}: parent state is {:?}, expected green, landed, or installed",
+                    req.id,
+                    parent_detail.item.state
+                );
+            }
+            let parent_source = parent_detail.item.source.trim().to_string();
+            if parent_source.is_empty() {
+                bail!(
+                    "cannot green {} via batch parent {parent_id}: parent has no source set",
+                    req.id
+                );
+            }
+            if parent_detail.item.green_revision.trim().is_empty()
+                || !parent_detail
+                    .item
+                    .green_revision
+                    .eq_ignore_ascii_case(&parent_rev)
+            {
+                let want: String = parent_detail.item.green_revision.chars().take(12).collect();
+                let got: String = parent_rev.chars().take(12).collect();
+                bail!(
+                    "cannot green {} via batch parent {parent_id}: parent green_revision is {:?}, not {:?}",
+                    req.id,
+                    want,
+                    got
+                );
+            }
+            let Some(evidence) =
+                find_passing_parent_check(&parent_detail, &parent_detail.item.green_revision)
+            else {
+                let short: String = parent_rev.chars().take(12).collect();
+                bail!(
+                    "cannot green {} via batch parent {parent_id}: parent has no recorded passing check job for revision {short}",
+                    req.id
+                );
+            };
+            let parent_source_url = head_ref_for_source(&parent_detail.refs, &parent_source)
+                .map(|r| r.source_url.trim().to_string())
+                .unwrap_or_default();
+            if !parent_source_url.is_empty()
+                && !proof_source_url.is_empty()
+                && !parent_source_url.eq_ignore_ascii_case(&proof_source_url)
+            {
+                bail!(
+                    "cannot green {} via batch parent {parent_id}: source URL {:?} does not match parent head ref URL {:?}",
+                    req.id,
+                    proof_source_url,
+                    parent_source_url
+                );
+            }
+            let store_src = self.open_store_source_containing(&parent_source, &parent_rev)?;
+            Some(VerifiedBatchGreen {
+                parent_id: parent_detail.item.id,
+                parent_source,
+                parent_revision: parent_detail.item.green_revision,
+                parent_source_url,
+                proof_source_url,
+                evidence,
+                store_src,
+            })
+        } else {
+            None
+        };
+
+        // Pre-verify `LAND_MATCH_BATCH` parent landing before entering the write tx.
+        struct VerifiedBatchLand {
+            parent_id: String,
+            parent_source: String,
+            parent_source_url: String,
+            parent_effective_landed_rev: String,
+        }
+        let verified_batch_land: Option<VerifiedBatchLand> = if let Some(lc) = &req.land_check
+            && lc.match_kind.trim() == LAND_MATCH_BATCH
+        {
+            let parent_id = lc.batch_parent.trim();
+            if parent_id.is_empty() {
+                bail!(
+                    "green -> landed with match_kind \"batch\" requires land_check.batch_parent on {}",
+                    req.id
+                );
+            }
+            let parent_detail = self
+                .storage
+                .get_task_detail(parent_id)?
+                .ok_or_else(|| anyhow!("batch parent task {parent_id:?} not found"))?;
+            if !matches!(parent_detail.item.state.as_str(), "landed" | "installed") {
+                bail!(
+                    "green -> landed via batch parent {parent_id} refused on {}: parent state is {:?}, expected landed or installed",
+                    req.id,
+                    parent_detail.item.state
+                );
+            }
+            let eff_rev = parent_detail.item.effective_landed_revision().to_string();
+            if eff_rev.is_empty() {
+                bail!(
+                    "green -> landed via batch parent {parent_id} refused on {}: parent has no landed or green revision",
+                    req.id
+                );
+            }
+            let parent_source = parent_detail.item.source.trim().to_string();
+            let parent_source_url = head_ref_for_source(&parent_detail.refs, &parent_source)
+                .map(|r| r.source_url.trim().to_string())
+                .unwrap_or_default();
+            Some(VerifiedBatchLand {
+                parent_id: parent_detail.item.id,
+                parent_source,
+                parent_source_url,
+                parent_effective_landed_rev: eff_rev,
+            })
+        } else {
+            None
+        };
 
         let (item, _) = self
             .storage
@@ -1690,6 +1872,16 @@ impl AgentService {
                     );
                 }
 
+                if req.batch_parent.is_some()
+                    && (old_state != TaskState::Review || target_state != TaskState::Green)
+                {
+                    bail!(
+                        "--batch requires a review -> green transition on {} (current state is {:?})",
+                        ctx.item.id,
+                        old_state.as_str(),
+                    );
+                }
+
                 if req.land_check.is_some()
                     && (old_state != TaskState::Green || target_state != TaskState::Landed)
                 {
@@ -1823,9 +2015,143 @@ impl AgentService {
                                 }
                                 transition_meta
                                     .insert("no_job".into(), serde_json::json!(true));
+                            } else if let Some(ref bg) = verified_batch_green {
+                                if ctx.item.parent_id != bg.parent_id {
+                                    bail!(
+                                        "cannot green {} via batch parent {}: task parent_id is {:?}",
+                                        ctx.item.id,
+                                        bg.parent_id,
+                                        ctx.item.parent_id,
+                                    );
+                                }
+                                let item_source = ctx.item.source.trim();
+                                if item_source.is_empty()
+                                    || !item_source.eq_ignore_ascii_case(&bg.parent_source)
+                                {
+                                    bail!(
+                                        "cannot green {} via batch parent {}: source {:?} does not match parent source {:?}",
+                                        ctx.item.id,
+                                        bg.parent_id,
+                                        item_source,
+                                        bg.parent_source,
+                                    );
+                                }
+                                let checked_head = head_refs_after
+                                    .iter()
+                                    .find(|r| r.source.eq_ignore_ascii_case(item_source))
+                                    .ok_or_else(|| {
+                                        anyhow!(
+                                            "cannot green {} via batch parent {}: task has no head revision for source {:?}",
+                                            ctx.item.id,
+                                            bg.parent_id,
+                                            item_source,
+                                        )
+                                    })?;
+                                let child_url = checked_head.source_url.trim();
+                                if !child_url.is_empty()
+                                    && !bg.proof_source_url.is_empty()
+                                    && !child_url.eq_ignore_ascii_case(&bg.proof_source_url)
+                                {
+                                    bail!(
+                                        "cannot green {} via batch parent {}: child head ref source URL {:?} does not match checkout URL {:?}",
+                                        ctx.item.id,
+                                        bg.parent_id,
+                                        child_url,
+                                        bg.proof_source_url,
+                                    );
+                                }
+                                if !child_url.is_empty()
+                                    && !bg.parent_source_url.is_empty()
+                                    && !child_url.eq_ignore_ascii_case(&bg.parent_source_url)
+                                {
+                                    bail!(
+                                        "cannot green {} via batch parent {}: child head ref source URL {:?} does not match parent head ref URL {:?}",
+                                        ctx.item.id,
+                                        bg.parent_id,
+                                        child_url,
+                                        bg.parent_source_url,
+                                    );
+                                }
+                                if let Some(ref store_src) = bg.store_src {
+                                    match store_src
+                                        .contains(&checked_head.revision, &bg.parent_revision)
+                                    {
+                                        Ok(true) => {}
+                                        Ok(false) => {
+                                            let child_short: String =
+                                                checked_head.revision.chars().take(12).collect();
+                                            let parent_short: String =
+                                                bg.parent_revision.chars().take(12).collect();
+                                            bail!(
+                                                "cannot green {} via batch parent {}: child head revision {child_short} is not an ancestor of parent checked revision {parent_short}",
+                                                ctx.item.id,
+                                                bg.parent_id,
+                                            );
+                                        }
+                                        Err(e) => {
+                                            bail!(
+                                                "cannot green {} via batch parent {}: verifying ancestry on store checkout failed: {e:#}",
+                                                ctx.item.id,
+                                                bg.parent_id,
+                                            );
+                                        }
+                                    }
+                                }
+                                ctx.item.green_revision = checked_head.revision.clone();
+                                transition_meta.insert(
+                                    "batch_parent".into(),
+                                    serde_json::json!(&bg.parent_id),
+                                );
+                                transition_meta.insert(
+                                    "batch_revision".into(),
+                                    serde_json::json!(&bg.parent_revision),
+                                );
+                                transition_meta.insert(
+                                    "green_revision".into(),
+                                    serde_json::json!(&ctx.item.green_revision),
+                                );
+                                transition_meta.insert(
+                                    "job_ref".into(),
+                                    serde_json::json!(&bg.evidence.job_ref),
+                                );
+                                if let Some(jid) = bg.evidence.job_id {
+                                    transition_meta.insert("job_id".into(), serde_json::json!(jid));
+                                }
+                                if !bg.evidence.job_host.is_empty() {
+                                    transition_meta.insert(
+                                        "job_host".into(),
+                                        serde_json::json!(&bg.evidence.job_host),
+                                    );
+                                }
+                                if !bg.evidence.script.is_empty() {
+                                    transition_meta.insert(
+                                        "script".into(),
+                                        serde_json::json!(&bg.evidence.script),
+                                    );
+                                }
+                                if !bg.evidence.promoted_script.is_empty() {
+                                    transition_meta.insert(
+                                        "promoted_script".into(),
+                                        serde_json::json!(&bg.evidence.promoted_script),
+                                    );
+                                }
+                                if !bg.evidence.sha256.is_empty() {
+                                    transition_meta.insert(
+                                        "sha256".into(),
+                                        serde_json::json!(&bg.evidence.sha256),
+                                    );
+                                }
+                                let parent_short: String =
+                                    bg.parent_revision.chars().take(12).collect();
+                                let child_short: String =
+                                    checked_head.revision.chars().take(12).collect();
+                                transition_default_body = Some(format!(
+                                    "batch check passed via {} (job {}, parent revision {parent_short}, child revision {child_short} is ancestor): moved review -> green",
+                                    bg.parent_id, bg.evidence.job_ref,
+                                ));
                             } else {
                                 bail!(
-                                    "review -> green requires a passing registered check (`agent run --task {} [--dir DIR] <check-script>` or `agent task check {} --job <n>`), or a person passing --no-job --note",
+                                    "review -> green requires a passing registered check (`agent run --task {} [--dir DIR] <check-script>` or `agent task check {} --job <n>`), `--batch <parent>`, or a person passing --no-job --note",
                                     ctx.item.id,
                                     ctx.item.id,
                                 );
@@ -1957,12 +2283,68 @@ impl AgentService {
                                 LAND_MATCH_PATCH_ID => LAND_MATCH_PATCH_ID,
                                 LAND_MATCH_SQUASH_PATCH_ID => LAND_MATCH_SQUASH_PATCH_ID,
                                 LAND_MATCH_EXPLICIT => LAND_MATCH_EXPLICIT,
+                                LAND_MATCH_BATCH => LAND_MATCH_BATCH,
                                 other => bail!(
-                                    "green -> landed refused on {}: invalid land_check.match_kind {:?} (expected contained, patch_id, squash_patch_id, or explicit)",
+                                    "green -> landed refused on {}: invalid land_check.match_kind {:?} (expected contained, patch_id, squash_patch_id, explicit, or batch)",
                                     ctx.item.id,
                                     other,
                                 ),
                             };
+                            if match_kind == LAND_MATCH_BATCH {
+                                let Some(ref bl) = verified_batch_land else {
+                                    bail!(
+                                        "green -> landed with match_kind \"batch\" requires land_check.batch_parent on {}",
+                                        ctx.item.id
+                                    );
+                                };
+                                if ctx.item.parent_id != bl.parent_id {
+                                    bail!(
+                                        "green -> landed via batch parent {} refused on {}: task parent_id is {:?}",
+                                        bl.parent_id,
+                                        ctx.item.id,
+                                        ctx.item.parent_id,
+                                    );
+                                }
+                                if !bl.parent_source.is_empty()
+                                    && !ctx
+                                        .item
+                                        .source
+                                        .trim()
+                                        .eq_ignore_ascii_case(&bl.parent_source)
+                                {
+                                    bail!(
+                                        "green -> landed via batch parent {} refused on {}: source {:?} does not match parent source {:?}",
+                                        bl.parent_id,
+                                        ctx.item.id,
+                                        ctx.item.source,
+                                        bl.parent_source,
+                                    );
+                                }
+                                if !bl.parent_source_url.is_empty()
+                                    && !lc_source_url.eq_ignore_ascii_case(&bl.parent_source_url)
+                                {
+                                    bail!(
+                                        "green -> landed via batch parent {} refused on {}: checkout source URL {:?} does not match parent head ref URL {:?}",
+                                        bl.parent_id,
+                                        ctx.item.id,
+                                        lc_source_url,
+                                        bl.parent_source_url,
+                                    );
+                                }
+                                let raw_landed = lc.landed_revision.trim();
+                                if !raw_landed.eq_ignore_ascii_case(&bl.parent_effective_landed_rev)
+                                {
+                                    bail!(
+                                        "green -> landed via batch parent {} refused on {}: landed_revision {:?} does not match parent effective landed revision {:?}",
+                                        bl.parent_id,
+                                        ctx.item.id,
+                                        raw_landed,
+                                        bl.parent_effective_landed_rev,
+                                    );
+                                }
+                                transition_meta
+                                    .insert("batch_parent".into(), serde_json::json!(&bl.parent_id));
+                            }
                             if match_kind == LAND_MATCH_EXPLICIT && req.note.trim().is_empty() {
                                 bail!(
                                     "green -> landed with --landed-via requires a non-empty --note on {}",
@@ -2039,6 +2421,12 @@ impl AgentService {
                                     }
                                     (LAND_MATCH_EXPLICIT, None) => {
                                         format!("green -> landed via {short}")
+                                    }
+                                    (LAND_MATCH_BATCH, _) => {
+                                        format!(
+                                            "green -> landed via batch {} ({short})",
+                                            lc.batch_parent.trim()
+                                        )
                                     }
                                     (kind, _) => {
                                         format!("green -> landed via {kind} ({short})")
@@ -2641,11 +3029,11 @@ impl AgentService {
                 cwd: req.cwd.trim().to_string(),
                 source_dir: req.source_dir.trim().to_string(),
                 source: req.source.trim().to_string(),
-                revision,
+                revision: revision.clone(),
                 local_changes: req.local_changes,
                 exit_code: req.exit_code,
                 not_run: req.not_run,
-                author,
+                author: author.clone(),
             },
             |source| {
                 lookup_check(&checks, source).map(|c| RegisteredCheck {
@@ -2655,10 +3043,181 @@ impl AgentService {
             },
         )?;
         self.publish_changed_id(CHANGED_TASKS, &item.id);
+
+        let mut batch_greened = Vec::new();
+        let mut batch_skipped = Vec::new();
+        if moved_to_green {
+            let job_ref = format!("{job_host}:{}", req.job_id);
+            let children = self.storage.list_task_items(&TaskItemFilter {
+                parent_id: item.id.clone(),
+                all: false,
+                ..Default::default()
+            })?;
+            if !children.is_empty() {
+                let parent_source = item.source.trim().to_string();
+                let checked_rev = item.green_revision.trim().to_string();
+                let parent_detail = self.storage.get_task_detail(&item.id)?;
+                let parent_source_url = parent_detail
+                    .as_ref()
+                    .and_then(|d| head_ref_for_source(&d.refs, &parent_source))
+                    .map(|r| r.source_url.trim().to_string())
+                    .unwrap_or_default();
+
+                let mut proofs: BTreeMap<String, BatchChildProof> = BTreeMap::new();
+                for p in &req.batch_children {
+                    let cid = p.item_id.trim();
+                    if cid.is_empty() {
+                        continue;
+                    }
+                    if let Ok(validated_rev) = validate_revision(&p.revision) {
+                        proofs.insert(
+                            cid.to_string(),
+                            BatchChildProof {
+                                item_id: cid.to_string(),
+                                revision: validated_rev,
+                                source_url: p.source_url.trim().to_string(),
+                            },
+                        );
+                    }
+                }
+
+                let store_src = self
+                    .open_store_source_containing(&parent_source, &checked_rev)
+                    .ok()
+                    .flatten();
+
+                for child in children {
+                    if child.state != "review" {
+                        batch_skipped.push(BatchSkippedChild {
+                            id: child.id,
+                            reason: format!("state is {}, not review", child.state),
+                        });
+                        continue;
+                    }
+                    let child_source = child.source.trim();
+                    if child_source.is_empty() || !child_source.eq_ignore_ascii_case(&parent_source)
+                    {
+                        batch_skipped.push(BatchSkippedChild {
+                            id: child.id,
+                            reason: format!(
+                                "source {:?} does not match parent source {:?}",
+                                child_source, parent_source
+                            ),
+                        });
+                        continue;
+                    }
+                    let Some(child_detail) = self.storage.get_task_detail(&child.id)? else {
+                        continue;
+                    };
+                    let Some(child_head) = head_ref_for_source(&child_detail.refs, &parent_source)
+                    else {
+                        batch_skipped.push(BatchSkippedChild {
+                            id: child.id,
+                            reason: format!("no head revision ref for source {parent_source:?}"),
+                        });
+                        continue;
+                    };
+                    let child_url = child_head.source_url.trim();
+                    if !parent_source_url.is_empty()
+                        && !child_url.is_empty()
+                        && !child_url.eq_ignore_ascii_case(&parent_source_url)
+                    {
+                        batch_skipped.push(BatchSkippedChild {
+                            id: child.id,
+                            reason: format!(
+                                "head ref source URL {:?} does not match parent URL {:?}",
+                                child_url, parent_source_url
+                            ),
+                        });
+                        continue;
+                    }
+
+                    let short_child: String = child_head.revision.chars().take(12).collect();
+                    let short_parent: String = checked_rev.chars().take(12).collect();
+
+                    let verified_ancestor = if let Some(ref src) = store_src {
+                        match src.contains(&child_head.revision, &checked_rev) {
+                            Ok(true) => Ok(true),
+                            Ok(false) => Err(format!(
+                                "head revision {short_child} is not an ancestor of checked revision {short_parent}"
+                            )),
+                            Err(_) => {
+                                // Store checkout doesn't have the child object yet; fall back to caller proof.
+                                Ok(false)
+                            }
+                        }
+                    } else {
+                        Ok(false)
+                    };
+
+                    let ancestor_ok = match verified_ancestor {
+                        Ok(true) => true,
+                        Err(reason) => {
+                            batch_skipped.push(BatchSkippedChild {
+                                id: child.id,
+                                reason,
+                            });
+                            continue;
+                        }
+                        Ok(false) => proofs.get(&child.id).is_some_and(|p| {
+                            p.revision.eq_ignore_ascii_case(&child_head.revision)
+                                && (child_url.is_empty()
+                                    || p.source_url.is_empty()
+                                    || p.source_url.eq_ignore_ascii_case(child_url))
+                        }),
+                    };
+                    if !ancestor_ok {
+                        batch_skipped.push(BatchSkippedChild {
+                            id: child.id,
+                            reason: format!(
+                                "head revision {short_child} is not verified as an ancestor of checked revision {short_parent}"
+                            ),
+                        });
+                        continue;
+                    }
+
+                    match self
+                        .storage
+                        .record_batch_child_green(&BatchChildGreenInput {
+                            child_id: child.id.clone(),
+                            batch_parent: item.id.clone(),
+                            batch_revision: checked_rev.clone(),
+                            expected_source: parent_source.clone(),
+                            expected_revision: child_head.revision.clone(),
+                            job_ref: job_ref.clone(),
+                            job_id: Some(req.job_id),
+                            job_host: job_host.clone(),
+                            script: req.script.trim().to_string(),
+                            promoted_script: req.promoted_script.trim().to_string(),
+                            sha256: req.sha256.trim().to_string(),
+                            author: author.clone(),
+                            extra_note: String::new(),
+                        })? {
+                        Ok(updated) => {
+                            self.publish_changed_id(CHANGED_TASKS, &updated.id);
+                            batch_greened.push(BatchGreenedChild {
+                                id: updated.id,
+                                revision: updated.green_revision,
+                                version: updated.version,
+                            });
+                        }
+                        Err(skip_reason) => {
+                            batch_skipped.push(BatchSkippedChild {
+                                id: child.id,
+                                reason: skip_reason,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(TaskReply::CheckRecorded(TaskCheckReply {
             item: to_wire_item(item)?,
             moved_to_green,
             reason,
+            batch_greened,
+            batch_skipped,
         }))
     }
 
@@ -3622,4 +4181,95 @@ fn clear_owner(item: &mut TaskItemRow) {
     item.claimed_at = StoreTime::zero();
     item.self_claimed = false;
     item.claim_run_id = 0;
+}
+
+struct ParentCheckEvidence {
+    job_ref: String,
+    job_id: Option<i64>,
+    job_host: String,
+    script: String,
+    promoted_script: String,
+    sha256: String,
+}
+
+fn head_ref_for_source<'a>(refs: &'a [TaskRefRow], source: &str) -> Option<&'a TaskRefRow> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        refs.iter().find(|r| r.is_head)
+    } else {
+        refs.iter()
+            .find(|r| r.is_head && r.source.eq_ignore_ascii_case(trimmed))
+    }
+}
+
+/// Finds the newest passing recorded `check` note on `parent` whose
+/// `green_revision` matches `expected_revision` and carries a non-empty
+/// `job_ref`.
+fn find_passing_parent_check(
+    parent: &TaskDetailRow,
+    expected_revision: &str,
+) -> Option<ParentCheckEvidence> {
+    let want = expected_revision.trim();
+    if want.is_empty() {
+        return None;
+    }
+    for n in parent.notes.iter().rev() {
+        if n.kind != "check" {
+            continue;
+        }
+        if n.meta.get("passed") != Some(&serde_json::Value::Bool(true)) {
+            continue;
+        }
+        let rev_ok = n
+            .meta
+            .get("green_revision")
+            .and_then(|v| v.as_str())
+            .is_some_and(|r| r.eq_ignore_ascii_case(want));
+        if !rev_ok {
+            continue;
+        }
+        let job_ref = n
+            .meta
+            .get("job_ref")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if job_ref.is_empty() {
+            continue;
+        }
+        let job_id = n.meta.get("job_id").and_then(|v| v.as_i64());
+        let job_host = n
+            .meta
+            .get("job_host")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let script = n
+            .meta
+            .get("script")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let promoted_script = n
+            .meta
+            .get("promoted_script")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let sha256 = n
+            .meta
+            .get("sha256")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        return Some(ParentCheckEvidence {
+            job_ref: job_ref.to_string(),
+            job_id,
+            job_host,
+            script,
+            promoted_script,
+            sha256,
+        });
+    }
+    None
 }

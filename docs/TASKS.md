@@ -539,6 +539,20 @@ Phase 2 wires event-driven transitions and automatic briefs on top of the store 
 - `--mark-cleaned ID` marks an artifact cleaned manually.
 - `agent cleanup NAME` prints each agent's cleanup line first, then marks matching uncleaned `agent` artifacts (`name@host`) cleaned in one best-effort store call (`TaskAction::MarkArtifactsCleaned`, restricted to kind `agent` from a bus-verified caller matching `host`, appending an audit note naming the actor), stopping after the first unreachable result for the rest of the run and never failing cleanup if the store is down.
 
+### 6. Batch Tasks (`--parent` + `--batch`)
+- **Parent task as the batch:** a batch integration branch is tracked by one parent task (`--source S --revision <integration-tip> --state review`), while each lane's child task (`--parent PARENT`, same `source`) keeps its own verified head revision ref (`R_child`, preserving `head_ref.revision == green_revision`).
+- **One recorded check greens the batch (`agent run --task PARENT` / `agent task check PARENT --job N`):** when `PARENT` moves `review -> green`, every direct `review` child for the same source and `source_url` whose head revision is an ancestor of `PARENT`'s checked revision moves `review -> green` with it (`green_revision = R_child`, recording a `check` note citing `batch_parent`, `batch_revision`, and `job_ref`, and publishing `CHANGED_TASKS`). Ancestry is checked in the job's `source_dir` (`TaskRecordCheckRequest.batch_children`) and re-verified on the store host's registered checkout whenever it has the commit; non-`review` or non-ancestor children stay untouched and are reported in `batch_skipped`.
+- **Late child recovery (`agent task update CHILD --state green --batch PARENT [--cwd DIR]`):** when a child enters `review` after `PARENT` already passed its recorded check, `--batch PARENT` verifies `CHILD` is a direct child of `PARENT` (same source/URL), `PARENT` is `green`/`landed`/`installed` with a recorded passing check job on `PARENT.green_revision`, and `CHILD`'s head ref is an ancestor of `PARENT.green_revision`, then moves `CHILD` `review -> green` citing `PARENT`'s check `job_ref`.
+- **Landing and installing together:**
+  - On merge / fast-forward landings, `R_child` is an ancestor of `R_parent` and of the published default line, so `agent task land-check --source S` moves `PARENT` and all green children to `landed` together via `contained`.
+  - On squash / patch-id landings, `land-check` lands `PARENT` first (recording rewritten `landed_revision = S`), then moves every green direct child whose `green_revision` is an ancestor of `PARENT.green_revision` using `match_kind = "batch"` (`landed_revision = S`, `batch_parent = PARENT`).
+  - `InstallWatcher` automatically checks every landed `rmuxai` task against `effective_landed_revision()` (`R_child` on merge/ff, `S` on squash), moving `PARENT` and all children `landed -> installed` together.
+  - Manual `agent task record-install PARENT --host H --revision R` auto-propagates to any landed direct child targeting `H` whose effective landed revision is an ancestor of `R`, printing both propagated and skipped children.
+
+### 7. Watching Task Transitions (`agent task watch` & `agent wait --task`)
+- **`agent task watch [id...] [--id ID...] [--source S] [--state S1,S2] [--parent P] [--store H] [--next] [--follow] [--timeout DUR] [--json]`:** zero-polling event-driven wait/stream over local `<bus_dir>/control.sock` (`events_subscribe` + `rpc { target: "tasks" }` on one Unix socket via `poll(2)`, falling back to `bus.sock` `SubscribeKey::Put(subject_changed)` + `SubscribeKey::Alive` when `control.sock` is absent). Subscribes **before** reading the initial snapshot so transitions between startup and subscribe are never missed. Without `--follow`, exits 0 on the first match (or immediately if already in `--state`, unless `--next` is set) and exits 2 on `--timeout`; with `--follow`, streams compact NDJSON (`TaskWatchEvent { at, from_state, item }`) or one-line summaries until Ctrl-C or `--timeout`. Pre-allowed in `AGENT_SAFE_COMMANDS` and classified in `history::READS`.
+- **`agent wait --task ID[,ID...] --for STATE[,STATE...] [--any] [--next] [--follow] [--timeout DUR] [--store H] [--json]`:** reuses the exact same zero-polling task-watch engine behind an explicit `--task` flag (refusing positional agent names and `--interval` so task IDs can never be confused with agent names); without `--any`, blocks until every named task reaches a `--for` state.
+
 ---
 
 ## 9. Shared Model and Wall Plan
@@ -665,6 +679,10 @@ agent task claim hub-t1
 agent task update hub-t1 --source glyph3d-rs --line edges --revision 60c8777e \
     --state review --note "ready for review"
 agent run --task hub-t1 --dir /srv/glyph3d-rs glyph3d-check
+agent task update hub-t2 --state green --batch hub-t1 --cwd /srv/glyph3d-rs
+agent task land-check --source glyph3d-rs --dir /srv/glyph3d-rs
+agent task watch --source glyph3d-rs --state green --timeout 30m
+agent wait --task hub-t1 --for landed --timeout 30m
 agent task update hub-t1 --state landed --cwd /srv/glyph3d-rs
 agent task block hub-t1 --ask "Ship edges before fold?" --opt "A:Edges first" --opt "B:Fold first" --rec "A"
 agent decide list
@@ -717,7 +735,7 @@ auditable provenance (`proof_kind`, `answer_kind`, `answered_by`):
   and running every message-log check except the newer-than-question rule; also
   accepts direct person proof at a terminal).
 
-`task list|ready|show|create|claim|update|check|block|done|artifacts` and
+`task list|ready|show|watch|create|claim|update|check|land-check|install-check|block|done|artifacts` and
 `decide list|show|ask|note|answer|record` are pre-allowed for spawned agents;
 `decide set-needs`, `task export`, `task import`, and `task config` stay prompted.
 `agent run --task <id> [--dir DIR] <check-script>` is the normal way to

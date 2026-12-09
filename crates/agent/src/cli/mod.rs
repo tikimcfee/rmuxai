@@ -94,6 +94,7 @@ mod store_watch;
 mod task_brief;
 mod task_route;
 mod task_source;
+mod task_watch;
 
 #[cfg(test)]
 mod adopt_test;

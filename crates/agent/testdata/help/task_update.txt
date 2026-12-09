@@ -17,14 +17,18 @@ batch squashes), pass `--landed-via <rev> --note "..."` (with optional
 The normal way to move `review -> green` is
 `agent run --task <id> [--dir DIR] <check-script>` (or
 `agent task check <id> --job <n>` to re-send a finished local job row), running
-the source's registered promoted check with no arguments. `--state green
---no-job --note` remains available only for a person at an interactive terminal.
+the source's registered promoted check with no arguments. For a batch child whose
+head revision is an ancestor of its parent batch task's checked revision, pass
+`--state green --batch <parent-id>` to green it citing the parent's passing
+check job. `--state green --no-job --note` remains available only for a person
+at an interactive terminal.
 
 Usage:
   agent task update <id> [flags]
 
 Examples:
   agent task update hub-t1 --source glyph3d-rs --line wall-ui --revision 60c8777e --state review --note "ready for review"
+  agent task update hub-t2 --state green --batch hub-t1 --cwd /srv/glyph3d-rs
   agent task update hub-t1 --state green --no-job --note "checked manually"
   agent task update hub-t1 --state landed --cwd /srv/glyph3d-rs
   agent task update hub-t1 --state landed --landed-via a1b2c3d4 --note "cherry-picked with conflict resolution"
@@ -33,6 +37,7 @@ Examples:
 Flags:
       --add-artifact stringArray   Attach a cleanup artifact as KIND:VALUE (checkout, line, agent, job, friction); repeatable
       --add-dep strings            Add dependency task ID(s) (comma-separated)
+      --batch string               Parent batch task ID whose recorded passing check greens this child (requires --state green)
       --body string                New task body
       --cwd string                 Local source checkout directory for --revision or --state landed (default: current directory, else --source's checkout registered on the store host)
   -h, --help                       help for update

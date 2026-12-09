@@ -8197,3 +8197,261 @@ fn task_land_check_multiset_multiplicity_duplicate_tasks_and_landed_via_refresh(
     assert_eq!(landed.state, TaskState::Landed);
     assert_eq!(landed.landed_revision, rev_remote_new);
 }
+
+#[test]
+fn task_batch_run_check_update_batch_land_check_squash_and_record_install() {
+    let env = store_env("hub");
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.remove("AGENT_NAME");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+
+    let (_tmp, _bare, work) = init_scratch_repo();
+    let work_str = work.to_str().unwrap();
+
+    // Base commit on main.
+    std::fs::write(work.join("base.txt"), "base\n").unwrap();
+    run_git(&work, &["add", "base.txt"]);
+    run_git(&work, &["commit", "-m", "base"]);
+    run_git(&work, &["push", "origin", "main"]);
+    let base_sha = run_git(&work, &["rev-parse", "HEAD"]);
+
+    // Register checkout and promoted check script on the store host.
+    let check_script = _tmp.path().join("pass.sh");
+    std::fs::write(&check_script, "#!/usr/bin/env sh\nexit 0\n").unwrap();
+    run_cli(
+        &env,
+        &[
+            "run",
+            "--promote",
+            check_script.to_str().unwrap(),
+            "--as",
+            "rmuxai-check",
+        ],
+        Some(true),
+        None,
+    )
+    .unwrap();
+    run_cli(
+        &env,
+        &["task", "config", "checks", "set", "rmuxai", "rmuxai-check"],
+        Some(true),
+        None,
+    )
+    .unwrap();
+    run_cli(
+        &env,
+        &["task", "config", "sources", "set", "rmuxai", work_str],
+        Some(true),
+        None,
+    )
+    .unwrap();
+
+    // Create batch branch with two child commits (`c1`, `c2`) and a diverged
+    // sibling branch (`unmerged`).
+    run_git(&work, &["checkout", "-b", "batch-int", &base_sha]);
+    std::fs::write(work.join("c1.txt"), "lane 1\n").unwrap();
+    run_git(&work, &["add", "c1.txt"]);
+    run_git(&work, &["commit", "-m", "lane 1"]);
+    let rev_c1 = run_git(&work, &["rev-parse", "HEAD"]);
+
+    std::fs::write(work.join("c2.txt"), "lane 2\n").unwrap();
+    run_git(&work, &["add", "c2.txt"]);
+    run_git(&work, &["commit", "-m", "lane 2"]);
+    let rev_c2 = run_git(&work, &["rev-parse", "HEAD"]);
+
+    std::fs::write(work.join("batch.txt"), "integration tip\n").unwrap();
+    run_git(&work, &["add", "batch.txt"]);
+    run_git(&work, &["commit", "-m", "integration tip"]);
+    let rev_batch = run_git(&work, &["rev-parse", "HEAD"]);
+
+    run_git(&work, &["checkout", "-b", "unmerged", &base_sha]);
+    std::fs::write(work.join("unmerged.txt"), "not merged\n").unwrap();
+    run_git(&work, &["add", "unmerged.txt"]);
+    run_git(&work, &["commit", "-m", "unmerged"]);
+    let rev_unmerged = run_git(&work, &["rev-parse", "HEAD"]);
+
+    // Leave checkout on `batch-int` (clean) for `agent run --task PARENT`.
+    run_git(&work, &["checkout", "batch-int"]);
+
+    let create = |title: &str, parent: &str| -> String {
+        let mut args = vec![
+            "task",
+            "create",
+            title,
+            "--source",
+            "rmuxai",
+            "--targets",
+            "laptop",
+            "--json",
+        ];
+        if !parent.is_empty() {
+            args.push("--parent");
+            args.push(parent);
+        }
+        let out = run_cli(&env, &args, Some(false), None).unwrap();
+        serde_json::from_str::<TaskItem>(&out).unwrap().id
+    };
+
+    let parent_id = create("Tools batch", "");
+    let c1_id = create("Lane 1", &parent_id);
+    let c2_id = create("Lane 2 (late)", &parent_id);
+    let c3_id = create("Lane 3 (unmerged)", &parent_id);
+
+    for (tid, line_name, rev, st) in [
+        (&parent_id, "batch-int", &rev_batch, "review"),
+        (&c1_id, "batch-int", &rev_c1, "review"),
+        (&c2_id, "batch-int", &rev_c2, ""),
+        (&c3_id, "unmerged", &rev_unmerged, "review"),
+    ] {
+        run_cli(&env, &["task", "claim", tid], Some(false), None).unwrap();
+        let mut args = vec![
+            "task",
+            "update",
+            tid,
+            "--source",
+            "rmuxai",
+            "--line",
+            line_name,
+            "--revision",
+            rev,
+            "--cwd",
+            work_str,
+        ];
+        if !st.is_empty() {
+            args.push("--state");
+            args.push(st);
+        }
+        run_cli(&env, &args, Some(false), None).unwrap();
+    }
+
+    // 1. `agent run --task PARENT --dir <work> rmuxai-check`: moves PARENT +
+    //    ancestor review child `c1` to green; skips `c2` (in_progress) & `c3` (unmerged).
+    let (res, err) = run_cli_with_cwd(
+        &env,
+        &work,
+        &[
+            "run",
+            "--task",
+            &parent_id,
+            "--dir",
+            work_str,
+            "rmuxai-check",
+        ],
+    );
+    res.unwrap();
+    assert!(
+        err.contains(&format!("moved task {parent_id} review -> green")),
+        "stderr = {err}"
+    );
+    assert!(
+        err.contains(&c1_id),
+        "expected batch child in stderr: {err}"
+    );
+
+    let show_state = |tid: &str| -> TaskItem {
+        let raw = run_cli(&env, &["task", "show", tid, "--json"], Some(false), None).unwrap();
+        serde_json::from_str::<TaskDetail>(&raw).unwrap().item
+    };
+    assert_eq!(show_state(&parent_id).state, TaskState::Green);
+    assert_eq!(show_state(&c1_id).state, TaskState::Green);
+    assert_eq!(show_state(&c1_id).green_revision, rev_c1);
+    assert_eq!(show_state(&c2_id).state, TaskState::InProgress);
+    assert_eq!(show_state(&c3_id).state, TaskState::Review);
+
+    // 2. Late child `c2` enters review and goes green via `--batch PARENT`;
+    //    non-ancestor `c3` is refused.
+    run_cli(
+        &env,
+        &["task", "update", &c2_id, "--state", "review"],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    run_cli(
+        &env,
+        &[
+            "task", "update", &c2_id, "--state", "green", "--batch", &parent_id, "--cwd", work_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert_eq!(show_state(&c2_id).state, TaskState::Green);
+    assert_eq!(show_state(&c2_id).green_revision, rev_c2);
+
+    let c3_err = run_cli(
+        &env,
+        &[
+            "task", "update", &c3_id, "--state", "green", "--batch", &parent_id, "--cwd", work_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{c3_err:#}").contains("not an ancestor"),
+        "expected non-ancestor refusal: {c3_err:#}"
+    );
+
+    // 3. Squash-merge `batch-int` onto `main` and push: `land-check` must move
+    //    PARENT (via squash_patch_id) AND both batch children `c1`, `c2` (via
+    //    batch -> landed_revision = rev_squash) to `landed` together!
+    run_git(&work, &["checkout", "main"]);
+    run_git(&work, &["merge", "--squash", "batch-int"]);
+    run_git(&work, &["commit", "-m", "squash batch"]);
+    run_git(&work, &["push", "origin", "main"]);
+    let rev_squash = run_git(&work, &["rev-parse", "HEAD"]);
+
+    let lc_out = run_cli(
+        &env,
+        &[
+            "task",
+            "land-check",
+            "--source",
+            "rmuxai",
+            "--dir",
+            work_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(lc_out.contains("3 landed, 0 left"), "lc_out = {lc_out}");
+    assert_eq!(show_state(&parent_id).state, TaskState::Landed);
+    assert_eq!(show_state(&parent_id).landed_revision, rev_squash);
+    assert_eq!(show_state(&c1_id).state, TaskState::Landed);
+    assert_eq!(show_state(&c1_id).landed_revision, rev_squash);
+    assert_eq!(show_state(&c2_id).state, TaskState::Landed);
+    assert_eq!(show_state(&c2_id).landed_revision, rev_squash);
+
+    // 4. `record-install PARENT` auto-propagates to contained landed children
+    //    `c1` and `c2`, moving all three `landed -> installed` together and
+    //    saying so in output.
+    let ri_out = run_cli(
+        &env,
+        &[
+            "task",
+            "record-install",
+            &parent_id,
+            "--host",
+            "laptop",
+            "--revision",
+            &rev_squash,
+            "--dir",
+            work_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(
+        ri_out.contains("Also recorded on 2 contained batch children"),
+        "ri_out = {ri_out}"
+    );
+    assert!(ri_out.contains(&c1_id), "ri_out = {ri_out}");
+    assert!(ri_out.contains(&c2_id), "ri_out = {ri_out}");
+    assert_eq!(show_state(&parent_id).state, TaskState::Installed);
+    assert_eq!(show_state(&c1_id).state, TaskState::Installed);
+    assert_eq!(show_state(&c2_id).state, TaskState::Installed);
+}

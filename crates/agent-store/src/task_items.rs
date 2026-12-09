@@ -1640,6 +1640,24 @@ pub struct TaskCheckInput {
     pub author: String,
 }
 
+/// Input to [`Store::record_batch_child_green`].
+#[derive(Clone, Debug)]
+pub struct BatchChildGreenInput {
+    pub child_id: String,
+    pub batch_parent: String,
+    pub batch_revision: String,
+    pub expected_source: String,
+    pub expected_revision: String,
+    pub job_ref: String,
+    pub job_id: Option<i64>,
+    pub job_host: String,
+    pub script: String,
+    pub promoted_script: String,
+    pub sha256: String,
+    pub author: String,
+    pub extra_note: String,
+}
+
 impl Store {
     /// Runs `f` inside a `BEGIN IMMEDIATE` write transaction so concurrent
     /// connections wait on `busy_timeout` instead of hitting deferred-upgrade
@@ -2858,6 +2876,165 @@ impl Store {
 
             let updated = require_item_tx(tx, &input.item_id)?;
             Ok((updated, moved_to_green, reason))
+        })
+    }
+
+    /// Moves a direct `review` child of `input.batch_parent` to `green` citing
+    /// the parent batch task's passing recorded check job.
+    ///
+    /// Re-verifies inside the write transaction that the child is still in
+    /// `review`, still has `parent_id == input.batch_parent`, matches
+    /// `input.expected_source`, and still has head revision
+    /// `input.expected_revision`. Returns `Ok(Err(reason))` without mutating
+    /// when a precondition no longer holds (e.g. concurrent edit), or
+    /// `Ok(Ok(updated))` when moved `review -> green`.
+    pub fn record_batch_child_green(
+        &self,
+        input: &BatchChildGreenInput,
+    ) -> Result<std::result::Result<TaskItemRow, String>> {
+        self.in_write_tx(|tx| {
+            check_schema_version_tx(tx)?;
+            let item = require_item_tx(tx, &input.child_id)?;
+            if item.parent_id != input.batch_parent {
+                return Ok(Err(format!(
+                    "parent_id is {:?}, not {:?}",
+                    item.parent_id, input.batch_parent
+                )));
+            }
+            if item.state != "review" {
+                return Ok(Err(format!("state is {}, not review", item.state)));
+            }
+            let item_source = item.source.trim();
+            if item_source.is_empty()
+                || !item_source.eq_ignore_ascii_case(input.expected_source.trim())
+            {
+                return Ok(Err(format!(
+                    "source is {item_source:?}, not {:?}",
+                    input.expected_source
+                )));
+            }
+            let head_refs = query_all(
+                tx,
+                &format!(
+                    "SELECT {TASK_REF_COLUMNS} FROM task_refs WHERE item_id = ? AND is_head = 1 ORDER BY id DESC"
+                ),
+                [&input.child_id],
+                scan_task_ref,
+            )
+            .with_context(|| format!("reading head refs for batch child {}", input.child_id))?;
+            let Some(head) = head_refs
+                .iter()
+                .find(|r| r.source.eq_ignore_ascii_case(item_source))
+            else {
+                return Ok(Err(format!(
+                    "no head revision ref for source {item_source:?}"
+                )));
+            };
+            if !head.revision.eq_ignore_ascii_case(&input.expected_revision) {
+                let got: String = head.revision.chars().take(12).collect();
+                let want: String = input.expected_revision.chars().take(12).collect();
+                return Ok(Err(format!(
+                    "head revision changed to {got} (expected {want})"
+                )));
+            }
+
+            let now = Time::now();
+            let now_str = time_nanos(&now);
+            let changed = tx
+                .execute(
+                    "UPDATE task_items SET state = 'green', green_revision = ?, updated_at = ?, version = version + 1 WHERE id = ? AND state = 'review' AND version = ?",
+                    params![head.revision, now_str, input.child_id, item.version],
+                )
+                .with_context(|| format!("moving batch child {} review -> green", input.child_id))?;
+            if changed == 0 {
+                return Ok(Err("concurrent state/version change".to_string()));
+            }
+
+            let mut meta = BTreeMap::new();
+            meta.insert("batch_parent".into(), serde_json::json!(input.batch_parent));
+            meta.insert(
+                "batch_revision".into(),
+                serde_json::json!(input.batch_revision),
+            );
+            meta.insert("old_state".into(), serde_json::json!("review"));
+            meta.insert("new_state".into(), serde_json::json!("green"));
+            meta.insert("green_revision".into(), serde_json::json!(head.revision));
+            meta.insert("passed".into(), serde_json::json!(true));
+            if !input.job_ref.is_empty() {
+                meta.insert("job_ref".into(), serde_json::json!(input.job_ref));
+            }
+            if let Some(jid) = input.job_id {
+                meta.insert("job_id".into(), serde_json::json!(jid));
+            }
+            if !input.job_host.is_empty() {
+                meta.insert("job_host".into(), serde_json::json!(input.job_host));
+            }
+            if !input.script.is_empty() {
+                meta.insert("script".into(), serde_json::json!(input.script));
+            }
+            if !input.promoted_script.is_empty() {
+                meta.insert(
+                    "promoted_script".into(),
+                    serde_json::json!(input.promoted_script),
+                );
+            }
+            if !input.sha256.is_empty() {
+                meta.insert("sha256".into(), serde_json::json!(input.sha256));
+            }
+
+            let short_parent: String = input.batch_revision.chars().take(12).collect();
+            let short_child: String = head.revision.chars().take(12).collect();
+            let short_sha256: String = input.sha256.chars().take(12).collect();
+            let script_desc = if !input.promoted_script.is_empty() {
+                if short_sha256.is_empty() {
+                    format!("promoted {}", input.promoted_script)
+                } else {
+                    format!("promoted {} sha256={short_sha256}", input.promoted_script)
+                }
+            } else if !input.script.is_empty() {
+                if short_sha256.is_empty() {
+                    input.script.clone()
+                } else {
+                    format!("{} sha256={short_sha256}", input.script)
+                }
+            } else {
+                String::new()
+            };
+            let mut details = Vec::new();
+            if !input.job_ref.is_empty() {
+                details.push(format!("job {}", input.job_ref));
+            }
+            if !script_desc.is_empty() {
+                details.push(script_desc);
+            }
+            if !short_parent.is_empty() {
+                details.push(format!("parent revision {short_parent}"));
+            }
+            details.push(format!("child revision {short_child} is ancestor"));
+            let mut body = format!(
+                "batch check passed via {} ({}): moved review -> green",
+                input.batch_parent,
+                details.join(", "),
+            );
+            if !input.extra_note.trim().is_empty() {
+                body.push_str(": ");
+                body.push_str(input.extra_note.trim());
+            }
+
+            add_note_tx(
+                tx,
+                &input.child_id,
+                &NewTaskNote {
+                    kind: "check".into(),
+                    author: input.author.clone(),
+                    body,
+                    meta,
+                },
+                now,
+            )?;
+
+            let updated = require_item_tx(tx, &input.child_id)?;
+            Ok(Ok(updated))
         })
     }
 

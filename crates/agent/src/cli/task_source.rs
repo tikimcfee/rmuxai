@@ -962,6 +962,7 @@ pub(crate) fn verify_landed(
             match_kind: match_kind.to_string(),
             landed_revision,
             check_job_id: None,
+            batch_parent: String::new(),
         }),
         LandProbeOutcome::NotMatched { reason } => {
             bail!(
@@ -1045,5 +1046,6 @@ pub(crate) fn verify_landed_via(
         match_kind: LAND_MATCH_EXPLICIT.to_string(),
         landed_revision: resolved.id,
         check_job_id,
+        batch_parent: String::new(),
     })
 }

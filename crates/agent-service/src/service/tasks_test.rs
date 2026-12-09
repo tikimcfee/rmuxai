@@ -480,6 +480,7 @@ fn state_transition_matrix_and_events() {
                 local_changes: 0,
                 exit_code: Some(0),
                 not_run: false,
+                ..Default::default()
             }),
         )
         .unwrap()
@@ -3354,6 +3355,7 @@ fn record_check_transitions_review_to_green_and_rejects_unverified_or_non_passin
                 local_changes: 0,
                 exit_code: Some(0),
                 not_run: false,
+                ..Default::default()
             }),
         )
         .unwrap()
@@ -3424,6 +3426,7 @@ fn record_check_transitions_review_to_green_and_rejects_unverified_or_non_passin
         local_changes: 0,
         exit_code: Some(0),
         not_run: false,
+        ..Default::default()
     };
 
     // 1. Legacy unverified caller is refused.
@@ -3770,6 +3773,7 @@ fn green_revision_invalidated_on_new_head_ref_and_enforced_at_landed() {
                 local_changes: 0,
                 exit_code: Some(0),
                 not_run: false,
+                ..Default::default()
             }),
         )
         .unwrap()
@@ -3972,6 +3976,7 @@ fn green_revision_invalidated_on_new_head_ref_and_enforced_at_landed() {
                 local_changes: 0,
                 exit_code: Some(0),
                 not_run: false,
+                ..Default::default()
             }),
         )
         .unwrap()
@@ -4093,6 +4098,7 @@ fn record_check_requires_item_repo_and_only_matches_item_repo_head_ref() {
                 local_changes: 0,
                 exit_code: Some(0),
                 not_run: false,
+                ..Default::default()
             }),
         )
         .unwrap()
@@ -4163,6 +4169,7 @@ fn record_check_requires_item_repo_and_only_matches_item_repo_head_ref() {
                 local_changes: 0,
                 exit_code: Some(0),
                 not_run: false,
+                ..Default::default()
             }),
         )
         .unwrap()
@@ -4212,6 +4219,7 @@ fn record_check_requires_item_repo_and_only_matches_item_repo_head_ref() {
                 local_changes: 0,
                 exit_code: Some(0),
                 not_run: false,
+                ..Default::default()
             }),
         )
         .unwrap()
@@ -4244,6 +4252,7 @@ fn record_check_requires_item_repo_and_only_matches_item_repo_head_ref() {
                 local_changes: 0,
                 exit_code: Some(0),
                 not_run: false,
+                ..Default::default()
             }),
         )
         .unwrap()
@@ -4319,6 +4328,7 @@ fn record_check_enforces_pinned_sha256_when_configured() {
                 local_changes: 0,
                 exit_code: Some(0),
                 not_run: false,
+                ..Default::default()
             }),
         )
         .unwrap()
@@ -4350,6 +4360,7 @@ fn record_check_enforces_pinned_sha256_when_configured() {
                 local_changes: 0,
                 exit_code: Some(0),
                 not_run: false,
+                ..Default::default()
             }),
         )
         .unwrap()
@@ -4561,6 +4572,7 @@ fn task_config_checks_pin_rm_floors_remote_refusal_and_record_check() {
                 local_changes: 0,
                 exit_code: Some(0),
                 not_run: false,
+                ..Default::default()
             }),
         )
         .unwrap()
@@ -4590,6 +4602,7 @@ fn task_config_checks_pin_rm_floors_remote_refusal_and_record_check() {
                 local_changes: 0,
                 exit_code: Some(0),
                 not_run: false,
+                ..Default::default()
             }),
         )
         .unwrap()
@@ -7019,6 +7032,7 @@ fn landed_revision_validation_reopen_clear_and_export_import_roundtrip() {
                     match_kind: "bogus".into(),
                     landed_revision: sha('b'),
                     check_job_id: None,
+                    ..Default::default()
                 }),
                 ..Default::default()
             })),
@@ -7043,6 +7057,7 @@ fn landed_revision_validation_reopen_clear_and_export_import_roundtrip() {
                     match_kind: agent_bus::LAND_MATCH_PATCH_ID.into(),
                     landed_revision: String::new(),
                     check_job_id: None,
+                    ..Default::default()
                 }),
                 ..Default::default()
             })),
@@ -7067,6 +7082,7 @@ fn landed_revision_validation_reopen_clear_and_export_import_roundtrip() {
                     match_kind: agent_bus::LAND_MATCH_EXPLICIT.into(),
                     landed_revision: sha('b'),
                     check_job_id: Some(7),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })),
@@ -7088,6 +7104,7 @@ fn landed_revision_validation_reopen_clear_and_export_import_roundtrip() {
                     match_kind: agent_bus::LAND_MATCH_PATCH_ID.into(),
                     landed_revision: sha('b'),
                     check_job_id: Some(7),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })),
@@ -7113,6 +7130,7 @@ fn landed_revision_validation_reopen_clear_and_export_import_roundtrip() {
                     match_kind: agent_bus::LAND_MATCH_EXPLICIT.into(),
                     landed_revision: sha('b'),
                     check_job_id: Some(99),
+                    ..Default::default()
                 }),
                 note: "conflict-resolved cherry-pick".into(),
                 ..Default::default()
@@ -7169,6 +7187,7 @@ fn landed_revision_validation_reopen_clear_and_export_import_roundtrip() {
                         match_kind: agent_bus::LAND_MATCH_EXPLICIT.into(),
                         landed_revision: sha('c'),
                         check_job_id: Some(100),
+                        ..Default::default()
                     }),
                     note: "correction".into(),
                     ..Default::default()
@@ -7221,4 +7240,299 @@ fn landed_revision_validation_reopen_clear_and_export_import_roundtrip() {
     assert_eq!(reopened.state, TaskState::InProgress);
     assert!(reopened.green_revision.is_empty());
     assert!(reopened.landed_revision.is_empty());
+}
+
+#[test]
+fn batch_record_check_batch_update_and_batch_land_match() {
+    let (_repo_tmp, repo_dir, rev_c1, rev_c2, rev_batch) = init_service_git_repo();
+    // Create an unmerged sibling branch `rev_unmerged` off `rev_c1` so it is NOT an ancestor of `rev_batch`.
+    let git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test")
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&["checkout", "-b", "unmerged", &rev_c1]);
+    std::fs::write(repo_dir.join("unmerged.txt"), "diverged\n").unwrap();
+    git(&["add", "unmerged.txt"]);
+    git(&["commit", "-m", "unmerged change"]);
+    let rev_unmerged = git(&["rev-parse", "HEAD"]);
+    git(&["checkout", "main"]);
+
+    let script_sha = "ab".repeat(32);
+    let env = TaskTestEnv::with_pinned_checks("hub", &[("rmuxai", "rmuxai-check", &script_sha)]);
+    let c = TaskCaller::local("hub", "lead", None);
+    let person = TaskCaller::local("hub", "", Some(AnswerProof::Person));
+
+    env.run(
+        &person,
+        TaskAction::ConfigSetSource(agent_bus::TaskConfigSetSourceRequest {
+            source: "rmuxai".into(),
+            dir: repo_dir.to_string_lossy().into_owned(),
+        }),
+    )
+    .unwrap();
+
+    let mk_task = |title: &str, parent_id: &str| -> agent_bus::TaskItem {
+        let TaskReply::Item(it) = env
+            .run(
+                &c,
+                TaskAction::Create(TaskCreateRequest {
+                    title: title.into(),
+                    source: "rmuxai".into(),
+                    parent_id: parent_id.into(),
+                    target_hosts: vec!["hub".into()],
+                    ..Default::default()
+                }),
+            )
+            .unwrap()
+        else {
+            panic!()
+        };
+        it
+    };
+
+    let parent = mk_task("Batch parent", "");
+    let child_ready = mk_task("Child ready", &parent.id);
+    let child_late = mk_task("Child late (in_progress)", &parent.id);
+    let child_unmerged = mk_task("Child unmerged", &parent.id);
+
+    for (t, rev, state) in [
+        (&parent, &rev_batch, TaskState::Review),
+        (&child_ready, &rev_c1, TaskState::Review),
+        (&child_late, &rev_c2, TaskState::InProgress),
+        (&child_unmerged, &rev_unmerged, TaskState::Review),
+    ] {
+        env.run(
+            &c,
+            TaskAction::Claim(TaskClaimRequest {
+                id: t.id.clone(),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        env.run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: t.id.clone(),
+                state: (state != TaskState::InProgress).then_some(state),
+                source_ref: Some(TaskRefInput {
+                    source: "rmuxai".into(),
+                    line: "batch".into(),
+                    revision: rev.clone(),
+                    subject: t.title.clone(),
+                    published: false,
+                    source_url: "github.com/example/rmuxai".into(),
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap();
+    }
+
+    // 1. Passing recorded check on PARENT moves PARENT + ancestor review child
+    //    `child_ready` to green, while skipping `child_late` (not review) and
+    //    `child_unmerged` (not an ancestor).
+    env.events.take();
+    let TaskReply::CheckRecorded(chk) = env
+        .run(
+            &c,
+            TaskAction::RecordCheck(TaskRecordCheckRequest {
+                item_id: parent.id.clone(),
+                job_id: 77,
+                script: "rmuxai-check".into(),
+                promoted_script: "rmuxai-check".into(),
+                sha256: script_sha.clone(),
+                cwd: "/var/tmp".into(),
+                source_dir: repo_dir.to_string_lossy().into_owned(),
+                source: "rmuxai".into(),
+                revision: rev_batch.clone(),
+                local_changes: 0,
+                exit_code: Some(0),
+                not_run: false,
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(chk.moved_to_green, "reason = {}", chk.reason);
+    assert_eq!(chk.item.state, TaskState::Green);
+    assert_eq!(chk.item.green_revision, rev_batch);
+    assert_eq!(chk.batch_greened.len(), 1, "{:?}", chk.batch_greened);
+    assert_eq!(chk.batch_greened[0].id, child_ready.id);
+    assert_eq!(chk.batch_greened[0].revision, rev_c1);
+    assert_eq!(chk.batch_skipped.len(), 2, "{:?}", chk.batch_skipped);
+    assert!(
+        chk.batch_skipped
+            .iter()
+            .any(|s| s.id == child_late.id && s.reason.contains("not review")),
+        "{:?}",
+        chk.batch_skipped
+    );
+    assert!(
+        chk.batch_skipped
+            .iter()
+            .any(|s| s.id == child_unmerged.id && s.reason.contains("not an ancestor")),
+        "{:?}",
+        chk.batch_skipped
+    );
+
+    // Check child_ready's timeline note cites batch parent and check job.
+    let TaskReply::Detail(ready_det) = env
+        .run(
+            &c,
+            TaskAction::Show {
+                id: child_ready.id.clone(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(ready_det.item.state, TaskState::Green);
+    assert_eq!(ready_det.item.green_revision, rev_c1);
+    let check_note = ready_det
+        .notes
+        .iter()
+        .rev()
+        .find(|n| n.kind == TaskNoteKind::Check)
+        .expect("check note on greened batch child");
+    assert_eq!(check_note.meta.get("batch_parent").unwrap(), &parent.id);
+    assert_eq!(check_note.meta.get("job_ref").unwrap(), "hub:77");
+    assert!(check_note.body.contains("hub:77"), "{}", check_note.body);
+
+    // 2. Late child moves to review, then `--batch PARENT` moves it to green
+    //    citing hub:77; non-ancestor `child_unmerged` is refused.
+    env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: child_late.id.clone(),
+            state: Some(TaskState::Review),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+    let TaskReply::Item(late_green) = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: child_late.id.clone(),
+                state: Some(TaskState::Green),
+                batch_parent: Some(agent_bus::BatchGreenProof {
+                    parent_id: parent.id.clone(),
+                    parent_revision: rev_batch.clone(),
+                    source_url: "github.com/example/rmuxai".into(),
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(late_green.state, TaskState::Green);
+    assert_eq!(late_green.green_revision, rev_c2);
+
+    let err = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: child_unmerged.id.clone(),
+                state: Some(TaskState::Green),
+                batch_parent: Some(agent_bus::BatchGreenProof {
+                    parent_id: parent.id.clone(),
+                    parent_revision: rev_batch.clone(),
+                    source_url: "github.com/example/rmuxai".into(),
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("not an ancestor"), "{err:#}");
+
+    // 3. LAND_MATCH_BATCH requires parent to be landed first, and propagates
+    //    parent's rewritten landed_revision onto the child.
+    let err = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: child_ready.id.clone(),
+                state: Some(TaskState::Landed),
+                land_check: Some(TaskLandCheck {
+                    published_line: "origin/main".into(),
+                    published_tip: sha('f'),
+                    source_url: "github.com/example/rmuxai".into(),
+                    match_kind: agent_bus::LAND_MATCH_BATCH.into(),
+                    landed_revision: sha('f'),
+                    batch_parent: parent.id.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("expected landed or installed"),
+        "{err:#}"
+    );
+
+    // Land parent as a squash commit `sha('f')`, then land child_ready via batch.
+    env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: parent.id.clone(),
+            state: Some(TaskState::Landed),
+            land_check: Some(TaskLandCheck {
+                published_line: "origin/main".into(),
+                published_tip: sha('f'),
+                source_url: "github.com/example/rmuxai".into(),
+                match_kind: agent_bus::LAND_MATCH_SQUASH_PATCH_ID.into(),
+                landed_revision: sha('f'),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+    let TaskReply::Item(child_landed) = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: child_ready.id.clone(),
+                state: Some(TaskState::Landed),
+                land_check: Some(TaskLandCheck {
+                    published_line: "origin/main".into(),
+                    published_tip: sha('f'),
+                    source_url: "github.com/example/rmuxai".into(),
+                    match_kind: agent_bus::LAND_MATCH_BATCH.into(),
+                    landed_revision: sha('f'),
+                    batch_parent: parent.id.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(child_landed.state, TaskState::Landed);
+    assert_eq!(child_landed.green_revision, rev_c1);
+    assert_eq!(child_landed.landed_revision, sha('f'));
 }

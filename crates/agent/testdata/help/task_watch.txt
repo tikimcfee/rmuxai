@@ -1,0 +1,41 @@
+Watch subscribes to task-store change events over the bus (reusing
+control.sock's events_subscribe when available, with no polling) and prints
+matching task transitions.
+
+Without --follow, watch exits 0 on the first matching transition (or
+immediately if a matching task is already in one of the --state values,
+unless --next is set). With --follow, it prints every matching transition
+until Ctrl-C or --timeout.
+
+Without --state, watch snapshots matching tasks at startup and waits for any
+state transition (or newly created matching task). With --timeout, watch
+exits 2 on timeout (matching `agent wait`).
+
+--json prints one compact JSON object per matching transition (NDJSON).
+
+Usage:
+  agent task watch [id...] [flags]
+
+Examples:
+  agent task watch --source rmuxai --state green
+  agent task watch --source rmuxai --state landed,installed --follow
+  agent task watch hub-t1 --state green --timeout 30m
+  agent task watch --parent hub-t10 --state review --json
+
+Flags:
+      --follow             Keep printing matching transitions until Ctrl-C or --timeout
+  -h, --help               help for watch
+      --id strings         Watch only these task ID(s) (comma-separated or repeatable; may also be positional)
+      --json               Print each matching transition as compact JSON
+      --next               Ignore tasks already in --state at startup; wait for a new transition
+      --parent string      Filter by parent batch task ID
+      --source string      Filter by task source name
+      --state strings      Target state(s) to wait for, comma-separated (default: any state transition)
+      --store string       Target task store host (default: auto-resolved)
+      --timeout duration   Give up after this long and exit 2 (default: wait forever)
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

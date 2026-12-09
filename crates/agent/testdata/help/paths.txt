@@ -45,6 +45,7 @@ task done
 task list
 task ready
 task show
+task watch
 task artifacts
 task export
 task import

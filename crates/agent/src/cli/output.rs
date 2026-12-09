@@ -1059,7 +1059,10 @@ mod tests {
                 follow: false,
                 for_: "idle".to_string(),
                 interval: std::time::Duration::from_millis(20),
+                json: false,
                 next: false,
+                store: String::new(),
+                task: Vec::new(),
                 // Only so a failure ends; the Go waits forever.
                 timeout: std::time::Duration::from_secs(60),
                 args: words(&["worker"]),
