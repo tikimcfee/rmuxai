@@ -192,20 +192,20 @@ impl AgentService {
     }
 
     /// screenPromptStatus is the status of an agent whose screen shows a prompt
-    /// no hook reports: its CLI's workspace trust prompt (checked even when
-    /// reported status is processing, because `agy -i` runs its initial turn
-    /// behind an unanswered trust modal and `Stop` with background tasks
-    /// reports processing while the modal blocks the TUI), its CLI's sign-in
-    /// screen, or another dialog (the latter two checked when the resolved
-    /// status takes input: idle, error, unknown, or bare waiting). Waiting, at
-    /// that prompt; None if the screen shows none. Status, send, and
-    /// approve/deny all resolve through `status_info`, so they agree on it.
+    /// no hook reports: its CLI's workspace trust prompt or sign-in screen
+    /// (checked even when reported status is processing, so an `agy -i` turn
+    /// behind an unanswered trust modal, a `Stop` with background tasks, or a
+    /// stale processing report after a restart/revive cannot hide them) or
+    /// another dialog (checked when the resolved status takes input: idle,
+    /// error, unknown, or bare waiting). Waiting, at that prompt; None if the
+    /// screen shows none. Status, send, and approve/deny all resolve through
+    /// `status_info`, so they agree on it.
     pub(crate) fn screen_prompt_status(
         &self,
         agent: &Agent,
         info: &StatusInfo,
     ) -> Option<StatusInfo> {
-        let trust_only = if info.status == AGENT_STATUS_IDLE
+        let skip_dialogs = if info.status == AGENT_STATUS_IDLE
             || info.status == AGENT_STATUS_ERROR
             || info.status == AGENT_STATUS_UNKNOWN
         {
@@ -222,12 +222,8 @@ impl AgentService {
         };
         let provider = self.provider(agent).ok()?;
         let tp = provider.as_trust_prompter();
-        let sr = if trust_only {
-            None
-        } else {
-            provider.as_sign_in_reader()
-        };
-        let dr = if trust_only {
+        let sr = provider.as_sign_in_reader();
+        let dr = if skip_dialogs {
             None
         } else {
             provider.as_dialog_reader()

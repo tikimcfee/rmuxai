@@ -244,14 +244,21 @@ fn test_spawn_readiness_names_the_trust_prompt() {
             "agy",
             "sign-in: agy is not signed in (Select login method); a person must sign it in",
             none,
-            "It is waiting at agy's sign-in screen (agy is not signed in (Select login method); a person must sign it in): a person must sign agy in (agent attach w, or run `agy` interactively).",
+            "It is waiting at agy's sign-in screen: agy is not signed in (Select login method); a person must sign it in (agent attach w, or run `agy` interactively).",
         ),
         (
             "agy sign-in screen, with a task",
             "agy",
             "sign-in: agy is not signed in (Select login method); a person must sign it in",
             task,
-            "It is waiting at agy's sign-in screen (agy is not signed in (Select login method); a person must sign it in): a person must sign agy in (agent attach w, or run `agy` interactively). Its task waits until it is signed in.",
+            "It is waiting at agy's sign-in screen: agy is not signed in (Select login method); a person must sign it in (agent attach w, or run `agy` interactively). Its task waits until it is signed in.",
+        ),
+        (
+            "agy sign-in screen, on another host",
+            "agy",
+            "sign-in: agy is not signed in (Select login method); a person must sign it in",
+            remote,
+            "It is waiting at agy's sign-in screen: agy is not signed in (Select login method); a person must sign it in (agent attach w, or run `agy` interactively on that host).",
         ),
     ];
     for (name, backend, detail, r, want) in tests {

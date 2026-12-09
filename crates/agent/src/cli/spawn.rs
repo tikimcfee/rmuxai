@@ -75,6 +75,14 @@ and would take the keys of the next message. Another dialog Claude shows
 on its own (at startup or between turns) makes the agent waiting, tool
 "dialog"; its first message is held until the dialog is gone.
 
+If agy lands on its sign-in screen ("Select login method:", e.g. after a
+reboot when the OS keyring is locked), the agent is waiting with tool
+"sign-in": approve, deny, and send --now refuse to press keys there, and
+spawn prints instructions and exits 1 (non-zero) while leaving the session
+alive so a person can sign in with "agent attach <name>" or remove it with
+"agent cleanup <name>". With --attach, spawn attaches directly so the person
+can sign in.
+
 --resume continues a Claude or agy session that already exists, as this
 agent, instead of starting a new one: a session you ran in a terminal joins
 the workgroup, and agent send reaches it from then on. It takes what agent
@@ -559,7 +567,7 @@ fn spawn_as(ctx: &Ctx, args: &Args, backend: &str) -> anyhow::Result<()> {
     if let Some(why) = sign_in_needed {
         let cli = trust_backend_name(&agent.backend);
         anyhow::bail!(
-            "agent {name} is waiting at {cli}'s sign-in screen ({why}): a person must sign {cli} in interactively (agent attach {name}, or run `{}` on this host; agent cleanup {name} removes it)",
+            "agent {name} is waiting at {cli}'s sign-in screen: {why} (agent attach {name}, or run `{}` on this host; agent cleanup {name} removes it)",
             agent.backend
         );
     }
@@ -854,8 +862,7 @@ fn run_remote_spawn(
     if let Some(why) = sign_in_prompt_detail(&status, &resp.detail) {
         let cli = trust_backend_name(&resp.backend);
         anyhow::bail!(
-            "agent {r} is waiting at {cli}'s sign-in screen ({why}): a person must sign {cli} in interactively on {} (agent attach {r}, or run `{}` on {}; agent cleanup {r} removes it)",
-            r.host,
+            "agent {r} is waiting at {cli}'s sign-in screen: {why} (agent attach {r}, or run `{}` on {}; agent cleanup {r} removes it)",
             resp.backend,
             r.host
         );
@@ -1072,8 +1079,13 @@ pub fn spawn_readiness(
     }
     if let Some(why) = sign_in_prompt_detail(status, detail) {
         let cli = trust_backend_name(backend_name);
+        let where_run = if r.remote {
+            format!("`{backend_name}` interactively on that host")
+        } else {
+            format!("`{backend_name}` interactively")
+        };
         let mut line = format!(
-            "It is waiting at {cli}'s sign-in screen ({why}): a person must sign {cli} in (agent attach {name}, or run `{backend_name}` interactively)."
+            "It is waiting at {cli}'s sign-in screen: {why} (agent attach {name}, or run {where_run})."
         );
         if r.task {
             line += " Its task waits until it is signed in.";

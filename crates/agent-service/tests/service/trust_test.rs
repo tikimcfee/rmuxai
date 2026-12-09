@@ -1227,6 +1227,24 @@ fn test_agy_sign_in_screen_is_waiting_and_blocks_approve_and_send() {
         "send typed into sign-in"
     );
 
+    // A stale processing report (e.g. from a revived/restarted session) must
+    // not hide the sign-in screen either.
+    svc.report(
+        "worker",
+        StatusReport {
+            status: AGENT_STATUS_PROCESSING,
+            event: "PreInvocation".into(),
+            detail: "working".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let info = svc.status_info("worker").unwrap();
+    assert!(
+        info.is_sign_in_prompt() && info.reported_status == AGENT_STATUS_PROCESSING,
+        "stale processing report must not hide sign-in screen: {info:?}"
+    );
+
     // Transient "Signing in..." splash while keyring auth runs is NOT sign-in waiting.
     *term.screen.lock().unwrap() =
         " Welcome to the Antigravity CLI. You are currently not signed in.\n ⣷  Signing in...\n"

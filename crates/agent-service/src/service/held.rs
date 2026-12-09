@@ -178,7 +178,6 @@ pub(crate) fn turn_over(reported: Option<&StatusInfo>) -> bool {
 /// heldUntilDialog is when a message held for an agent at a dialog (see
 /// dialog.rs) is delivered.
 const HELD_UNTIL_DIALOG: &str = "its dialog is gone and it has been at its prompt for 10s";
-const HELD_UNTIL_SIGN_IN: &str = "a person signs it in and it is at its prompt";
 
 /// maxHeldCount bounds how many held messages are counted.
 pub(crate) const MAX_HELD_COUNT: i64 = 1000;
@@ -568,7 +567,7 @@ impl AgentService {
             let mut res = self.hold(ctx, agent, res, message, opts)?;
             if res.held {
                 res.held_until = if sign_in {
-                    HELD_UNTIL_SIGN_IN.to_string()
+                    super::revive::HELD_UNTIL_SIGN_IN.to_string()
                 } else {
                     HELD_UNTIL_DIALOG.to_string()
                 };

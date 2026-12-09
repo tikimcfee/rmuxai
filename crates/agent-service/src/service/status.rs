@@ -1447,7 +1447,7 @@ impl AgentService {
             let cli = trust_backend_name(&agent.backend);
             let why = sign_in_prompt_detail(&info.status, &info.detail).unwrap_or_default();
             bail!(
-                "agent {name} is waiting at {cli}'s sign-in screen ({why}): a person must sign {cli} in interactively (agent attach {name}, or run `{}` on this host)",
+                "agent {name} is waiting at {cli}'s sign-in screen: {why} (agent attach {name}, or run `{}` on this host)",
                 agent.backend
             );
         }

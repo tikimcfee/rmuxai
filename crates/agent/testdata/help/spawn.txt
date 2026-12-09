@@ -41,6 +41,14 @@ and would take the keys of the next message. Another dialog Claude shows
 on its own (at startup or between turns) makes the agent waiting, tool
 "dialog"; its first message is held until the dialog is gone.
 
+If agy lands on its sign-in screen ("Select login method:", e.g. after a
+reboot when the OS keyring is locked), the agent is waiting with tool
+"sign-in": approve, deny, and send --now refuse to press keys there, and
+spawn prints instructions and exits 1 (non-zero) while leaving the session
+alive so a person can sign in with "agent attach <name>" or remove it with
+"agent cleanup <name>". With --attach, spawn attaches directly so the person
+can sign in.
+
 --resume continues a Claude or agy session that already exists, as this
 agent, instead of starting a new one: a session you ran in a terminal joins
 the workgroup, and agent send reaches it from then on. It takes what agent
