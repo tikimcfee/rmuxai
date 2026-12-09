@@ -24,7 +24,7 @@ use agent_bus::{
     StatusResponse, TEMPLATE_LIST, TEMPLATE_RESUME, TEMPLATE_START, Template, TemplateRequest,
     TemplateResponse, Time, connect_local, is_no_responders, is_timeout, is_unanswered,
     local_network_warning, publish_focus, serve_rpc, start_daemon_pipeless, stop_pid,
-    subject_all_focus, subject_focus, subject_rpc, subscribe_focus,
+    subject_all_focus, subject_focus, subject_rpc_from, subscribe_focus,
 };
 
 use crate::common::{
@@ -235,8 +235,14 @@ fn test_fleet_and_template_contract_json_and_ops() {
     assert!(DEFAULT_REMOTE_OPS.contains(&OP_TEMPLATE));
     assert_eq!(subject_focus("hub"), "rmux/hub/focus");
     assert_eq!(subject_all_focus(), "rmux/*/focus");
-    assert_eq!(subject_rpc("hub", OP_FLEET), "rmux/hub/rpc/fleet");
-    assert_eq!(subject_rpc("hub", OP_TEMPLATE), "rmux/hub/rpc/template");
+    assert_eq!(
+        subject_rpc_from("hub", OP_FLEET, "laptop"),
+        "rmux/hub/rpc/fleet/laptop"
+    );
+    assert_eq!(
+        subject_rpc_from("hub", OP_TEMPLATE, "laptop"),
+        "rmux/hub/rpc/template/laptop"
+    );
 
     // Empty optional fields must be omitted when serialized.
     let req_json = serde_json::to_string(&FleetRequest::default()).unwrap();
@@ -567,7 +573,7 @@ fn test_fleet_unanswered_when_unsubscribed_or_denied_by_remote_ops() {
         1
     );
 
-    // Leaf -> Hub: the hub's access-control list refuses rmux/hub/rpc/fleet from the
+    // Leaf -> Hub: the hub's access-control list refuses rmux/hub/rpc/fleet/leaf from the
     // leaf, so the query ends with no answer — NoRespondersError (TimeoutError, were
     // the link slow), both matched by `is_unanswered`!
     let leaf_client = RpcClient::new(pair.leaf_conn.clone(), Duration::from_millis(150));
@@ -953,10 +959,11 @@ fn test_rpc_null_data_reply_decodes_as_default() {
     let host = bus.host.name.clone();
     let _sub = bus
         .conn
-        .serve(&subject_rpc(&host, "*"), |m| {
-            if m.subject.ends_with("/keys") {
+        .serve(&subject_rpc_from(&host, "*", "*"), |m| {
+            let op = m.subject.split('/').nth(3).unwrap_or("");
+            if op == "keys" {
                 let _ = m.respond(b"{}".to_vec());
-            } else if m.subject.ends_with("/logs") {
+            } else if op == "logs" {
                 // Omitted `data` (not `"data": null`) must still fail `call`.
                 let _ = m.respond(b"{}".to_vec());
             } else {

@@ -18,8 +18,7 @@
 //! certificate's common name, and may do only what the old leafnode permissions allowed: call
 //! ops on any host (the hub's own only when listed in `remote_ops`), and only as itself (its
 //! name as the call key's last chunk, `rmux/<host>/rpc/<op>/<caller>`, which the serving host
-//! takes as the caller's verified host; or, for one release, the legacy `rmux/<host>/rpc/<op>`,
-//! which names no caller), open generic byte streams (`rmux/<target>/stream/open/<caller>`)
+//! takes as the caller's verified host), open generic byte streams (`rmux/<target>/stream/open/<caller>`)
 //! only as itself when `stream` is in the target's `remote_ops`, put and subscribe only on its
 //! own stream direction keys (`rmux/<target>/s/<caller>/<id>/{c2s,s2c}`), publish events
 //! (status, lifecycle, focus, messages, sessions, store changes) under its own name only, hold
@@ -352,8 +351,7 @@ fn permission_rule(
 }
 
 /// What local clients may do: anything, but call ops only as this host (`self_host` as the
-/// caller in [`subject_rpc_from`](crate::contract::subject_rpc_from)'s key, or the legacy key,
-/// which names no caller).
+/// caller in [`subject_rpc_from`](crate::contract::subject_rpc_from)'s key).
 fn local_policy(self_host: &str) -> (Vec<Value>, Value, Value) {
     let others: Vec<&str> = ALL_MESSAGES
         .iter()
@@ -440,28 +438,26 @@ fn stream_served_of(host: &str) -> String {
 /// tokens held, and follow them.
 const ALIVE_FOLLOW: [&str; 2] = ["liveliness_query", "declare_liveliness_subscriber"];
 
-/// What a host answers queries on: its ops, every caller's and the legacy keys, as one
+/// What a host answers queries on: its verified-caller ops (`rmux/<host>/rpc/*/*`), as one
 /// whole-host key (each host enforces its own list and callers on ingress), and its display
 /// clients' current focus records, which any linked host may read, as it may follow their
 /// changes.
 fn served_of(host: &str) -> Vec<String> {
-    vec![key(&[host, "rpc", "**"]), key(&[host, "focus", "*"])]
+    vec![key(&[host, "rpc", "*", "*"]), key(&[host, "focus", "*"])]
 }
 
-/// The calls `caller` may make, on any host and op: with its own name as the caller
-/// (`rmux/*/rpc/*/<caller>`), or on the legacy key, which names none.
-// TODO(verified-caller): drop the legacy key here and in ops_of one release after branch
-// verified-caller.
+/// The calls `caller` may make, on any host and op: always with its own name as the caller
+/// (`rmux/*/rpc/*/<caller>`).
 fn calls_as(caller: &str) -> Vec<String> {
-    vec![key(&["*", "rpc", "*", caller]), key(&["*", "rpc", "*"])]
+    vec![key(&["*", "rpc", "*", caller])]
 }
 
-/// The calls of RPC `ops` on `host` by `caller` (`"*"`: any caller), and on their legacy keys.
+/// The calls of RPC `ops` on `host` by `caller` (`"*"`: any caller).
 /// `OP_STREAM` is served on `rmux/<host>/stream/open/*`, not under `rpc/`, so it is skipped here.
 fn ops_of(host: &str, ops: &[String], caller: &str) -> Vec<String> {
     ops.iter()
         .filter(|op| op.as_str() != OP_STREAM)
-        .flat_map(|op| [key(&[host, "rpc", op, caller]), key(&[host, "rpc", op])])
+        .map(|op| key(&[host, "rpc", op, caller]))
         .collect()
 }
 
@@ -475,10 +471,9 @@ pub fn hub_acl(self_host: &str, peers: &[LinkPeer], remote_ops: &[String]) -> Va
     let hub_serves_stream = has_stream(remote_ops);
     for (i, p) in peers.iter().enumerate() {
         let id = format!("peer{i}");
-        // Ops p may call, always as itself (its name as the call's last chunk, or the legacy
-        // key): the hub's listed ones, and any op on the other linked hosts (each enforces
-        // its own list); stream open queries under the same rule; and any host's display-client
-        // focus records.
+        // Ops p may call, always as itself (its name as the call's last chunk): the hub's
+        // listed ones, and any op on the other linked hosts (each enforces its own list);
+        // stream open queries under the same rule; and any host's display-client focus records.
         let mut callable = ops_of(self_host, remote_ops, &p.host);
         if hub_serves_stream {
             callable.push(key(&[self_host, "stream", "open", &p.host]));
@@ -486,7 +481,6 @@ pub fn hub_acl(self_host: &str, peers: &[LinkPeer], remote_ops: &[String]) -> Va
         callable.extend(peers.iter().filter(|q| q.host != p.host).flat_map(|q| {
             [
                 key(&[&q.host, "rpc", "*", &p.host]),
-                key(&[&q.host, "rpc", "*"]),
                 key(&[&q.host, "stream", "open", &p.host]),
             ]
         }));
@@ -569,7 +563,7 @@ pub fn hub_acl(self_host: &str, peers: &[LinkPeer], remote_ops: &[String]) -> Va
             ),
             // Who serves ops (the hub's, and the other linked hosts'), so p's router knows
             // where to route its calls. Whole-host keys: every caller's queryable
-            // (rmux/hub/rpc/status/*) and a wildcard one (rmux/hub/rpc/*) must reach p too,
+            // (rmux/hub/rpc/status/*) and a wildcard one (rmux/hub/rpc/*/*) must reach p too,
             // and the hub's ingress query rule above still refuses ops off its list.
             rule(
                 &format!("{id}-out-serve"),
@@ -655,8 +649,8 @@ pub fn leaf_acl(self_host: &str, hub: &LinkPeer, remote_ops: &[String]) -> Value
         callable.push(stream_served_of(self_host));
     }
     callable.push(key(&[self_host, "focus", "*"]));
-    // This host's calls go out with its own name only (or on the legacy key), its stream opens
-    // as itself, and its reads of any host's client focus.
+    // This host's calls go out with its own name only, its stream opens as itself, and its
+    // reads of any host's client focus.
     let mut calls = calls_as(self_host);
     calls.push(key(&["*", "stream", "open", self_host]));
     calls.push(key(&["*", "focus", "*"]));
@@ -664,7 +658,11 @@ pub fn leaf_acl(self_host: &str, hub: &LinkPeer, remote_ops: &[String]) -> Value
     if leaf_serves_stream {
         self_served.push(stream_served_of(self_host));
     }
-    let mut self_deny_served = served_of(self_host);
+    // Broad `rpc/**` deny blocks both verified and legacy/malformed keys for self.
+    let mut self_deny_served = vec![
+        key(&[self_host, "rpc", "**"]),
+        key(&[self_host, "focus", "*"]),
+    ];
     self_deny_served.push(stream_served_of(self_host));
 
     // Stream data keys for leaf self_host.

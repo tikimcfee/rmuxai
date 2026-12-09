@@ -33,8 +33,8 @@ use crate::contract::{
     ScreenAttachment, ScreenFrames, ScreenList, ScreenOpened, ScreenRequest, ScreenView,
     SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageRequest, StageResponse,
     StateRequest, StateResponse, StatusRequest, StatusResponse, TEMPLATE_ACTIONS, TEMPLATE_LIST,
-    TaskReply, TaskRequest, TemplateRequest, TemplateResponse, parse_agent_ref, subject_rpc,
-    validate_agent, validate_host, validate_viewer_id,
+    TaskReply, TaskRequest, TemplateRequest, TemplateResponse, parse_agent_ref, validate_agent,
+    validate_host, validate_viewer_id,
 };
 use crate::runtime::{CancelFn, Context};
 
@@ -1468,9 +1468,9 @@ impl Drop for RpcServer {
 }
 
 /// Answers requests for each op in `allowed_ops` on `subject_rpc_from(host,
-/// op, caller)` for every caller, and on the legacy `subject_rpc(host, op)`,
-/// running them through `handler` with a [`Context`] that says who called
-/// ([`Context::caller`]: the key's verified host, or none on the legacy key).
+/// op, caller)` for every caller (`rmux/<host>/rpc/<op>/*`), running them
+/// through `handler` with a [`Context`] that says who called
+/// ([`Context::caller`]: the key's verified host).
 /// Before a handler runs, every `name@host` its request claims for the caller
 /// gets the verified host in place of the claimed one ([`vouch`]). A `manage`
 /// reply is reused for the same request for [`MANAGE_REPLY_TTL`], until an op
@@ -1514,7 +1514,7 @@ pub fn serve_rpc<S: AsRef<str>>(
     ));
     let cache = Arc::new(Mutex::new(ReplyCache::default()));
 
-    let mut subs: Vec<CallbackSubscription> = Vec::with_capacity(2 * ops.len());
+    let mut subs: Vec<CallbackSubscription> = Vec::with_capacity(ops.len());
     for (op, runner) in ops {
         let state_cl = Arc::clone(&state);
         let handler_cl = Arc::clone(&handler);
@@ -1525,12 +1525,11 @@ pub fn serve_rpc<S: AsRef<str>>(
 
         // A query not answered here (the server stopping) is dropped, and its
         // caller hears at once.
-        let serve_query = Arc::new(move |msg: Msg| {
+        let serve_query = move |msg: Msg| {
             // Who calls: the host the key names, which every link's access-control list
-            // lets only that host name; none on the legacy key.
+            // lets only that host name.
             let caller = match rpc_caller_of(&msg.subject) {
-                Ok(Some(h)) => Caller::verified(h),
-                Ok(None) => Caller::unverified(),
+                Ok(h) => Caller::verified(h),
                 Err(e) => {
                     reply(
                         &msg,
@@ -1633,21 +1632,17 @@ pub fn serve_rpc<S: AsRef<str>>(
                     cvar.notify_all();
                 }
             });
-        });
-        // Every caller's key, and the legacy key for callers and hubs that predate it.
-        // TODO(verified-caller): stop serving the legacy key one release after branch
-        // verified-caller.
-        for subj in [subject_rpc_any_caller(host, op), subject_rpc(host, op)] {
-            let serve_query = Arc::clone(&serve_query);
-            match nc.serve(&subj, move |msg| serve_query(msg)) {
-                Ok(s) => subs.push(s),
-                Err(e) => {
-                    for mut s in subs {
-                        let _ = s.unsubscribe();
-                    }
-                    cancel.cancel();
-                    anyhow::bail!("serving {subj}: {e}");
+        };
+        // Serve only the verified-caller key `rmux/<host>/rpc/<op>/*`.
+        let subj = subject_rpc_any_caller(host, op);
+        match nc.serve(&subj, serve_query) {
+            Ok(s) => subs.push(s),
+            Err(e) => {
+                for mut s in subs {
+                    let _ = s.unsubscribe();
                 }
+                cancel.cancel();
+                anyhow::bail!("serving {subj}: {e}");
             }
         }
     }

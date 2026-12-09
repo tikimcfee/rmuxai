@@ -432,7 +432,7 @@ impl LlmUsage {
     }
 }
 
-/// Request payload for `OP_FLEET` (`rmux/<host>/rpc/fleet`).
+/// Request payload for `OP_FLEET` (`rmux/<host>/rpc/fleet/<caller>`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FleetRequest {
     #[serde(default, skip_serializing_if = "is_false")]
@@ -973,7 +973,7 @@ pub struct FleetLongSession {
     pub compactions: i64,
 }
 
-/// Request payload for `OP_MANAGE` (`rmux/<host>/rpc/manage`).
+/// Request payload for `OP_MANAGE` (`rmux/<host>/rpc/manage/<caller>`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManageRequest {
     /// Only the newest N sessions (each with its subagents); 0 means all.

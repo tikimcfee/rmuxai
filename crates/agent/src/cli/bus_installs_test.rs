@@ -13,7 +13,7 @@ use agent_bus::{
     AnswerProof, DEFAULT_RPC_TIMEOUT, FleetHost, FleetRequest, Handler, OP_FLEET, TaskAction,
     TaskConfigSetSourceRequest, TaskCreateRequest, TaskDetail, TaskInstallSource, TaskItem,
     TaskLandCheck, TaskRefInput, TaskReply, TaskRequest, TaskState, TaskUpdateRequest, serve_rpc,
-    subject_alive, subject_rpc,
+    subject_alive, subject_rpc_any_caller,
 };
 use agent_service::{AgentService, TaskCaller};
 use agent_termd::{Ops, Session};
@@ -672,11 +672,11 @@ fn install_watcher_skips_older_peer_without_build_revision_and_explains_in_task_
 
     let item = store.create_landed_task("Legacy peer", "rmuxai", &repo.rev_task, &["oldpeer"]);
 
-    // Respond directly on rmux/oldpeer/rpc/fleet with an older peer's JSON that
+    // Respond directly on rmux/oldpeer/rpc/fleet/* with an older peer's JSON that
     // omits the additive `build_revision` and `local_changes` fields.
     let peer_conn = bus.connect();
     let mut legacy_sub = peer_conn
-        .serve(&subject_rpc("oldpeer", OP_FLEET), |msg| {
+        .serve(&subject_rpc_any_caller("oldpeer", OP_FLEET), |msg| {
             let legacy_json = br#"{"data":{"host":"oldpeer","build":"c7253f9","reachable":true}}"#;
             let _ = msg.respond(legacy_json.to_vec());
         })

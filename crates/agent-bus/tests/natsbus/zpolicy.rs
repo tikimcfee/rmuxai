@@ -77,16 +77,20 @@ fn test_routers_link_and_calls_cross_both_ways() {
     let net = Net::new(&["laptop"]);
     let hub_c = net.hub.client();
     let leaf_c = net.leaves[0].client();
-    let _a = serve(&hub_c, "rmux/hub/rpc/status", "hub-status");
-    let _b = serve(&leaf_c, "rmux/laptop/rpc/status", "laptop-status");
+    let _a = serve(&hub_c, "rmux/hub/rpc/status/*", "hub-status");
+    let _b = serve(&leaf_c, "rmux/laptop/rpc/status/*", "laptop-status");
 
-    let got = call_until(&leaf_c, "rmux/hub/rpc/status", "hub-status", LINK);
+    let got = call_until(&leaf_c, "rmux/hub/rpc/status/laptop", "hub-status", LINK);
     assert_eq!(got, vec!["hub-status"]);
-    let got = call_until(&hub_c, "rmux/laptop/rpc/status", "laptop-status", LINK);
+    let got = call_until(&hub_c, "rmux/laptop/rpc/status/hub", "laptop-status", LINK);
     assert_eq!(got, vec!["laptop-status"]);
 
     // Nobody serves it: no answer, at once, not after the timeout.
-    let (got, took) = call(&leaf_c, "rmux/ghost/rpc/list", Duration::from_secs(5));
+    let (got, took) = call(
+        &leaf_c,
+        "rmux/ghost/rpc/list/laptop",
+        Duration::from_secs(5),
+    );
     assert!(got.is_empty());
     assert!(
         took < Duration::from_secs(1),
@@ -245,16 +249,13 @@ fn test_hub_refuses_a_compromised_leaf() {
     let mallory = net.leaves[0].client();
     let phone_c = net.leaves[1].client();
 
-    let _hub_status = serve(&hub_c, "rmux/hub/rpc/status", "hub");
-    let _hub_keys = serve(&hub_c, "rmux/hub/rpc/keys", "hub-keys");
+    let _hub_status = serve(&hub_c, "rmux/hub/rpc/status/*", "hub");
+    let _hub_keys = serve(&hub_c, "rmux/hub/rpc/keys/*", "hub-keys");
     let _hub_local = serve(&hub_c, "rmux/hub/local/bus", "hub-local");
-    let _phone_status = serve(&phone_c, "rmux/phone/rpc/status", "phone");
+    let _phone_status = serve(&phone_c, "rmux/phone/rpc/status/*", "phone");
     // mallory serves other hosts' ops, to catch their calls or answer in their place.
-    // (`**`: every caller's key, and the legacy one.)
     let (_m1, caught_hub) = serve_counting(&mallory, "rmux/hub/rpc/**", "forged");
     let (_m2, caught_phone) = serve_counting(&mallory, "rmux/phone/rpc/**", "forged");
-    let _hub_status_by = serve(&hub_c, "rmux/hub/rpc/status/*", "hub");
-    let _phone_status_by = serve(&phone_c, "rmux/phone/rpc/status/*", "phone");
 
     let hub_events = hub_c
         .declare_subscriber("rmux/*/agent/*/status")
@@ -269,28 +270,27 @@ fn test_hub_refuses_a_compromised_leaf() {
 
     // Allowed things work first, so the refusals below aren't a link that never came up.
     // (mallory's own calls also reach its own forged queryables, on its own router.)
-    assert!(call_until(&mallory, "rmux/hub/rpc/status", "hub", LINK).contains(&"hub".into()));
+    assert!(
+        call_until(&mallory, "rmux/hub/rpc/status/laptop", "hub", LINK).contains(&"hub".into())
+    );
     assert_eq!(
-        call_until(&phone_c, "rmux/hub/rpc/status", "hub", LINK),
+        call_until(&phone_c, "rmux/hub/rpc/status/phone", "hub", LINK),
         vec!["hub"]
     );
-    assert_eq!(
-        call_until(&hub_c, "rmux/phone/rpc/status", "phone", LINK),
-        vec!["phone"]
-    );
-    assert!(call_until(&mallory, "rmux/phone/rpc/status", "phone", LINK).contains(&"phone".into()));
-    caught_hub.store(0, Ordering::SeqCst);
-    caught_phone.store(0, Ordering::SeqCst);
-
-    // Calls for the hub and phone reach only them: mallory neither answers nor sees them.
     assert_eq!(
         call_until(&hub_c, "rmux/phone/rpc/status/hub", "phone", LINK),
         vec!["phone"]
     );
+    assert!(
+        call_until(&mallory, "rmux/phone/rpc/status/laptop", "phone", LINK)
+            .contains(&"phone".into())
+    );
+    caught_hub.store(0, Ordering::SeqCst);
+    caught_phone.store(0, Ordering::SeqCst);
+
+    // Calls for the hub and phone reach only them: mallory neither answers nor sees them.
     for _ in 0..5 {
-        assert_eq!(call(&hub_c, "rmux/hub/rpc/status", LINK).0, vec!["hub"]);
-        assert_eq!(call(&phone_c, "rmux/hub/rpc/status", LINK).0, vec!["hub"]);
-        assert_eq!(call(&hub_c, "rmux/phone/rpc/status", LINK).0, vec!["phone"]);
+        assert_eq!(call(&hub_c, "rmux/hub/rpc/status/hub", LINK).0, vec!["hub"]);
         assert_eq!(
             call(&phone_c, "rmux/hub/rpc/status/phone", LINK).0,
             vec!["hub"]
@@ -313,7 +313,8 @@ fn test_hub_refuses_a_compromised_leaf() {
 
     // An op the hub doesn't serve to peers, and its local subjects: no answer, at once.
     for key in [
-        "rmux/hub/rpc/keys",
+        "rmux/hub/rpc/keys/laptop",
+        "rmux/hub/rpc/status",
         "rmux/hub/local/bus",
         "rmux/hub/local/flush",
     ] {
@@ -525,17 +526,18 @@ fn test_leaf_refuses_its_ops_off_the_list_and_calls_as_itself() {
     let net = Net::new(&["laptop"]);
     let hub_c = net.hub.client();
     let leaf_c = net.leaves[0].client();
-    let _ok = serve(&leaf_c, "rmux/laptop/rpc/status", "laptop");
-    let _keys = serve(&leaf_c, "rmux/laptop/rpc/keys", "laptop-keys");
-    let _spawn = serve(&leaf_c, "rmux/laptop/rpc/spawn", "laptop-spawn");
+    let _ok = serve(&leaf_c, "rmux/laptop/rpc/status/*", "laptop");
+    let _keys = serve(&leaf_c, "rmux/laptop/rpc/keys/*", "laptop-keys");
+    let _spawn = serve(&leaf_c, "rmux/laptop/rpc/spawn/*", "laptop-spawn");
     assert_eq!(
-        call_until(&hub_c, "rmux/laptop/rpc/status", "laptop", LINK),
+        call_until(&hub_c, "rmux/laptop/rpc/status/hub", "laptop", LINK),
         vec!["laptop"]
     );
     for key in [
-        "rmux/laptop/rpc/keys",
-        "rmux/laptop/rpc/spawn",
-        "rmux/laptop/rpc/resume",
+        "rmux/laptop/rpc/keys/hub",
+        "rmux/laptop/rpc/spawn/hub",
+        "rmux/laptop/rpc/resume/hub",
+        "rmux/laptop/rpc/status",
     ] {
         let (got, took) = call(&hub_c, key, Duration::from_secs(5));
         assert!(got.is_empty(), "the hub got an answer on {key}: {got:?}");
@@ -545,11 +547,11 @@ fn test_leaf_refuses_its_ops_off_the_list_and_calls_as_itself() {
         );
     }
     // The hub serving laptop's own ops gets none of laptop's calls.
-    let (_fake, caught) = serve_counting(&hub_c, "rmux/laptop/rpc/*", "forged");
+    let (_fake, caught) = serve_counting(&hub_c, "rmux/laptop/rpc/*/*", "forged");
     std::thread::sleep(Duration::from_millis(300));
     for _ in 0..5 {
         assert_eq!(
-            call(&leaf_c, "rmux/laptop/rpc/status", LINK).0,
+            call(&leaf_c, "rmux/laptop/rpc/status/laptop", LINK).0,
             vec!["laptop"]
         );
     }
@@ -610,9 +612,9 @@ fn test_three_hosts_relay_calls_and_events_through_the_hub() {
     let net = Net::new(&["laptop", "phone"]);
     let laptop = net.leaves[0].client();
     let phone = net.leaves[1].client();
-    let _p = serve(&phone, "rmux/phone/rpc/list", "phone-list");
+    let _p = serve(&phone, "rmux/phone/rpc/list/*", "phone-list");
     assert_eq!(
-        call_until(&laptop, "rmux/phone/rpc/list", "phone-list", LINK),
+        call_until(&laptop, "rmux/phone/rpc/list/laptop", "phone-list", LINK),
         vec!["phone-list"]
     );
     let events = laptop
@@ -943,24 +945,27 @@ fn test_a_hub_with_no_trusted_peers_listens_and_refuses_everyone() {
 
 #[test]
 fn test_wildcard_queryables_cross_and_ops_off_the_list_stay_refused() {
-    // A host may serve all its ops on one wildcard queryable (rmux/<host>/rpc/*): it must be
-    // reachable across the link, while ops off each host's list are still refused.
+    // A host may serve all its verified ops on one wildcard queryable (rmux/<host>/rpc/*/*):
+    // it must be reachable across the link, while ops off each host's list and the retired
+    // legacy 4-segment keys are refused.
     let net = Net::new(&["laptop"]);
     let hub_c = net.hub.client();
     let leaf_c = net.leaves[0].client();
-    let _h = serve(&hub_c, "rmux/hub/rpc/*", "hub");
-    let _l = serve(&leaf_c, "rmux/laptop/rpc/*", "laptop");
+    let _h = serve(&hub_c, "rmux/hub/rpc/*/*", "hub");
+    let _l = serve(&leaf_c, "rmux/laptop/rpc/*/*", "laptop");
     assert_eq!(
-        call_until(&leaf_c, "rmux/hub/rpc/status", "hub", LINK),
+        call_until(&leaf_c, "rmux/hub/rpc/status/laptop", "hub", LINK),
         vec!["hub"]
     );
     assert_eq!(
-        call_until(&hub_c, "rmux/laptop/rpc/send", "laptop", LINK),
+        call_until(&hub_c, "rmux/laptop/rpc/send/hub", "laptop", LINK),
         vec!["laptop"]
     );
     for (c, key) in [
-        (&leaf_c, "rmux/hub/rpc/keys"),
-        (&hub_c, "rmux/laptop/rpc/spawn"),
+        (&leaf_c, "rmux/hub/rpc/keys/laptop"),
+        (&leaf_c, "rmux/hub/rpc/status"),
+        (&hub_c, "rmux/laptop/rpc/spawn/hub"),
+        (&hub_c, "rmux/laptop/rpc/send"),
     ] {
         let (got, took) = call(c, key, Duration::from_secs(5));
         assert!(got.is_empty(), "{key} answered across the link: {got:?}");
@@ -1047,7 +1052,7 @@ fn test_calls_and_events_cross_again_after_the_hub_restarts() {
     let listen = tls_addr(first_hub.as_ref().unwrap());
     let leaf_router = leaf.router(&[hub.bundle(&format!("tls://{listen}"))], None);
     let leaf_c = leaf.client();
-    let _l = serve(&leaf_c, "rmux/laptop/rpc/status", "laptop");
+    let _l = serve(&leaf_c, "rmux/laptop/rpc/status/*", "laptop");
     let leaf_events = leaf_c
         .declare_subscriber("rmux/hub/agent/*/status")
         .wait()
@@ -1062,14 +1067,14 @@ fn test_calls_and_events_cross_again_after_the_hub_restarts() {
             "round {round}: the leaf never relinked"
         );
         let hub_c = hub.client();
-        let _h = serve(&hub_c, "rmux/hub/rpc/status", "hub");
+        let _h = serve(&hub_c, "rmux/hub/rpc/status/*", "hub");
         assert_eq!(
-            call_until(&leaf_c, "rmux/hub/rpc/status", "hub", LINK),
+            call_until(&leaf_c, "rmux/hub/rpc/status/laptop", "hub", LINK),
             vec!["hub"],
             "round {round}: leaf -> hub"
         );
         assert_eq!(
-            call_until(&hub_c, "rmux/laptop/rpc/status", "laptop", LINK),
+            call_until(&hub_c, "rmux/laptop/rpc/status/hub", "laptop", LINK),
             vec!["laptop"],
             "round {round}: hub -> leaf"
         );
@@ -1133,11 +1138,15 @@ fn test_calls_name_their_verified_caller() {
     let hub_c = net.hub.client();
     let mallory = net.leaves[0].client();
     let phone_c = net.leaves[1].client();
-    // Catch-all queryables (`**`), so a refusal below is the access list's, not a key that
-    // nothing serves.
-    let _hub_status = serve_echo_key(&hub_c, "rmux/hub/rpc/status/**");
-    let _hub_keys = serve_echo_key(&hub_c, "rmux/hub/rpc/keys/**");
-    let _phone_status = serve_echo_key(&phone_c, "rmux/phone/rpc/status/**");
+    // Serve both the verified-caller queryables (`/*`) and local retired legacy keys,
+    // so every refusal below (including the retired 4-segment legacy keys) is enforced
+    // by the access list even when a local queryable exists.
+    let _hub_status = serve_echo_key(&hub_c, "rmux/hub/rpc/status/*");
+    let _hub_status_legacy = serve_echo_key(&hub_c, "rmux/hub/rpc/status");
+    let _hub_keys = serve_echo_key(&hub_c, "rmux/hub/rpc/keys/*");
+    let _hub_keys_legacy = serve_echo_key(&hub_c, "rmux/hub/rpc/keys");
+    let _phone_status = serve_echo_key(&phone_c, "rmux/phone/rpc/status/*");
+    let _phone_status_legacy = serve_echo_key(&phone_c, "rmux/phone/rpc/status");
 
     // As itself, mallory reaches the hub and, through it, phone: each sees laptop as the
     // caller. phone calls the hub as itself, and the hub calls phone as itself.
@@ -1154,9 +1163,13 @@ fn test_calls_name_their_verified_caller() {
         );
     }
 
-    // Naming another caller, or a wildcard, is refused: mallory's by the hub's list (its
-    // own router has none), and each local client's by its own host's.
+    // Naming another caller, a wildcard, or the retired legacy 4-segment key is refused:
+    // mallory's by the hub's list (its own router has none), and each local client's by
+    // its own host's.
     for key in [
+        "rmux/hub/rpc/status",
+        "rmux/phone/rpc/status",
+        "rmux/hub/rpc/keys",
         "rmux/hub/rpc/status/phone",
         "rmux/hub/rpc/status/hub",
         "rmux/hub/rpc/status/*",
@@ -1181,18 +1194,28 @@ fn test_calls_name_their_verified_caller() {
     ] {
         assert_refused(&mallory, key, "mallory");
     }
-    for key in ["rmux/hub/rpc/status/laptop", "rmux/hub/rpc/status/*"] {
+    for key in [
+        "rmux/hub/rpc/status",
+        "rmux/hub/rpc/status/laptop",
+        "rmux/hub/rpc/status/*",
+    ] {
         assert_refused(&phone_c, key, "phone's local client");
     }
-    for key in ["rmux/phone/rpc/status/laptop", "rmux/phone/rpc/status/*"] {
+    for key in [
+        "rmux/phone/rpc/status",
+        "rmux/phone/rpc/status/laptop",
+        "rmux/phone/rpc/status/*",
+    ] {
         assert_refused(&hub_c, key, "the hub's local client");
     }
 
     // A second local client (not the session serving, whose calls to its own queryables
-    // never reach the router) calls its own host only as that host.
+    // never reach the router) calls its own host only as that host, never on the legacy key.
     let hub_c2 = net.hub.client();
     let phone_c2 = net.leaves[1].client();
     for key in [
+        "rmux/hub/rpc/status",
+        "rmux/hub/rpc/keys",
         "rmux/hub/rpc/keys/phone",
         "rmux/hub/rpc/keys/laptop",
         "rmux/hub/rpc/keys/*",
@@ -1203,6 +1226,7 @@ fn test_calls_name_their_verified_caller() {
     let key = "rmux/hub/rpc/keys/hub";
     assert_eq!(call_until(&hub_c2, key, key, LINK), vec![key.to_string()]);
     for key in [
+        "rmux/phone/rpc/status",
         "rmux/phone/rpc/status/hub",
         "rmux/phone/rpc/status/laptop",
         "rmux/phone/rpc/status/*",

@@ -144,15 +144,6 @@ pub fn validate_agent(name: &str) -> anyhow::Result<()> {
 // Subjects are Zenoh key expressions: `/`-separated chunks, `*` matching one chunk and `**`
 // any number. Replies travel back on the query's own path, so there are no inboxes.
 
-/// The legacy key of `op` on `host`, `rmux/<host>/rpc/<op>`: a call there names no caller, so
-/// the serving host can't verify who asks. Hosts still serve it, and callers fall back to it
-/// when [`subject_rpc_from`] is unanswered (an older host or hub).
-// TODO(verified-caller): remove the legacy key, its queryables, its ACL rules and the
-// fallback one release after branch verified-caller.
-pub fn subject_rpc(host: &str, op: &str) -> String {
-    format!("{SUBJECT_ROOT}/{host}/rpc/{op}")
-}
-
 /// The key `caller` calls `op` on `host` by, `rmux/<host>/rpc/<op>/<caller>`: every link's
 /// access-control list lets a host call only with its own name there, so the serving host
 /// takes the key's last chunk as the caller's verified host.
@@ -165,31 +156,29 @@ pub fn subject_rpc_any_caller(host: &str, op: &str) -> String {
     subject_rpc_from(host, op, "*")
 }
 
-/// The caller a call's key names: `Some` with the host chunk of
-/// `rmux/<host>/rpc/<op>/<caller>`, `None` for the legacy `rmux/<host>/rpc/<op>`. A last chunk
-/// that isn't a host name is an error: it is never a verified host.
-pub fn rpc_caller_of(key: &str) -> anyhow::Result<Option<&str>> {
+/// The verified caller a call's key names: the host chunk of
+/// `rmux/<host>/rpc/<op>/<caller>`. Keys missing the caller chunk (the retired
+/// 4-segment legacy key `rmux/<host>/rpc/<op>`), keys with extra chunks, or a
+/// caller chunk that isn't a valid host name are refused.
+pub fn rpc_caller_of(key: &str) -> anyhow::Result<&str> {
     let mut parts = key.split('/');
-    let (Some(SUBJECT_ROOT), Some(_host), Some("rpc"), Some(_op)) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        anyhow::bail!("{} isn't a call's key", quote(key));
+    let (Some(SUBJECT_ROOT), Some(_host), Some("rpc"), Some(_op), Some(caller), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        anyhow::bail!("{} isn't a verified call's key", quote(key));
     };
-    let caller = parts.next();
-    if parts.next().is_some() {
-        anyhow::bail!("{} isn't a call's key", quote(key));
-    }
-    match caller {
-        None => Ok(None),
-        Some(c) => {
-            validate_host(c).map_err(|e| anyhow::anyhow!("the caller in {}: {e}", quote(key)))?;
-            Ok(Some(c))
-        }
-    }
+    validate_host(caller).map_err(|e| anyhow::anyhow!("the caller in {}: {e}", quote(key)))?;
+    Ok(caller)
 }
 
-/// How a log or a display marks a caller's host that nobody checked (a call on the legacy
-/// key): `laptop (host not verified)`.
+/// How a log or a display marks a caller's host that nobody checked
+/// (`laptop (host not verified)`), kept for reading historical store entries
+/// and defensive unverified paths.
 pub const HOST_NOT_VERIFIED: &str = "(host not verified)";
 
 /// Who called an op, as the serving host's bus knows it: handlers read it from their
@@ -198,9 +187,8 @@ pub const HOST_NOT_VERIFIED: &str = "(host not verified)";
 pub struct Caller {
     /// The caller's host, verified: the call's key named it ([`subject_rpc_from`]), and the
     /// access-control lists let a host call only with its own name. A call through the hub is
-    /// as verified as the hub, which is trusted as the router. `None`: a call on the legacy
-    /// key ([`subject_rpc`]), from an older host or through an older hub, whose host nobody
-    /// checked.
+    /// as verified as the hub, which is trusted as the router. `serve_rpc` always populates
+    /// `Some(host)`; `None` exists only for defensive unverified checks and tests.
     pub host: Option<String>,
 }
 
@@ -212,7 +200,7 @@ impl Caller {
         }
     }
 
-    /// A caller on the legacy key: its host is what it claims.
+    /// An unverified caller (`host: None`), for defensive fail-closed checks and tests.
     pub fn unverified() -> Self {
         Self { host: None }
     }
@@ -2279,7 +2267,7 @@ pub struct Template {
     pub problem: String,
 }
 
-/// Request payload for `OP_TEMPLATE` (`rmux/<host>/rpc/template`).
+/// Request payload for `OP_TEMPLATE` (`rmux/<host>/rpc/template/<caller>`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TemplateRequest {
     #[serde(default, deserialize_with = "null_default")]
@@ -2327,7 +2315,7 @@ pub const STAGE_INPUT_FULL: &str = "input_full";
 pub const STAGE_UNANSWERED: &str = "unanswered";
 pub const STAGE_ERROR: &str = "error";
 
-/// Request payload for [`OP_STAGE`] (`rmux/<host>/rpc/stage`).
+/// Request payload for [`OP_STAGE`] (`rmux/<host>/rpc/stage/<caller>`).
 ///
 /// `from` carries the bus sender (`name@host`); any caller-supplied `by` is
 /// omitted from the wire type so serde ignores it.
@@ -5722,5 +5710,33 @@ mod task_contract_tests {
         ))
         .unwrap();
         assert_eq!(v1_rec_inst.build_revision, sha);
+    }
+
+    #[test]
+    fn rpc_caller_of_requires_verified_caller_chunk() {
+        assert_eq!(
+            rpc_caller_of("rmux/hub/rpc/status/laptop").unwrap(),
+            "laptop"
+        );
+        assert_eq!(
+            rpc_caller_of("rmux/workstation/rpc/tasks/laptop-2").unwrap(),
+            "laptop-2"
+        );
+        // Retired 4-segment legacy key, wildcards, extra chunks, and bad host names are refused.
+        for bad in [
+            "rmux/hub/rpc/status",
+            "rmux/hub/rpc/status/",
+            "rmux/hub/rpc/status/*",
+            "rmux/hub/rpc/status/**",
+            "rmux/hub/rpc/status/laptop/extra",
+            "rmux/hub/rpc/status/bad host",
+            "rmux/hub/other/status/laptop",
+            "other/hub/rpc/status/laptop",
+        ] {
+            assert!(
+                rpc_caller_of(bad).is_err(),
+                "expected rpc_caller_of({bad:?}) to fail"
+            );
+        }
     }
 }

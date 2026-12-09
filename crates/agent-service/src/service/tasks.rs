@@ -62,8 +62,7 @@ impl std::error::Error for TaskNotFoundError {}
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskCaller {
     /// Bus-verified host of the caller (`Some(local_host)` for local CLI calls
-    /// on the store host; `None` for calls arriving on the legacy unverified
-    /// bus key `rmux/<host>/rpc/tasks`).
+    /// on the store host; `None` only for defensive unverified checks/tests).
     pub verified_host: Option<String>,
     /// Claimed agent name (bare name or `name@host`; empty for a person).
     /// Always vouched against `verified_host` before recording.

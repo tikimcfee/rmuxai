@@ -14,7 +14,7 @@ use agent_bus::{
     HostVersionFunnel, HostVersionState, OP_FLEET, OP_MANAGE, RPCResponse, RpcClient,
     TEMPLATE_START, TaskAction, TaskConfigSetCheckRequest, TaskConfigSetFloorRequest, TaskRequest,
     TemplateRequest, decode_agent_change, decode_changed_event, publish_changed, serve_rpc,
-    subject_changed, subject_lifecycle, subject_local, subject_rpc,
+    subject_changed, subject_lifecycle, subject_local, subject_rpc_from,
 };
 use agent_manage::{HostView, Request as ManageRequest, Slice};
 use agent_service::{AGENT_STATUS_ENDED, SendOptions, StatusReport, TaskCaller, watcher};
@@ -1020,7 +1020,11 @@ fn test_op_fleet_and_op_manage_golden_wire_shapes_with_version_stamp() {
     // Query raw OP_FLEET JSON envelope directly over the bus.
     let fleet_msg = bus
         .conn
-        .request(&subject_rpc("local", OP_FLEET), b"{}".to_vec(), WAIT)
+        .request(
+            &subject_rpc_from("local", OP_FLEET, bus.conn.caller()),
+            b"{}".to_vec(),
+            WAIT,
+        )
         .unwrap();
     let fleet_env: RPCResponse = serde_json::from_slice(&fleet_msg.data).unwrap();
     assert!(
@@ -1056,7 +1060,11 @@ fn test_op_fleet_and_op_manage_golden_wire_shapes_with_version_stamp() {
     .unwrap();
     let manage_msg = bus
         .conn
-        .request(&subject_rpc("local", OP_MANAGE), manage_req, WAIT)
+        .request(
+            &subject_rpc_from("local", OP_MANAGE, bus.conn.caller()),
+            manage_req,
+            WAIT,
+        )
         .unwrap();
     let manage_env: RPCResponse = serde_json::from_slice(&manage_msg.data).unwrap();
     assert!(

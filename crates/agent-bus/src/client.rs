@@ -8,13 +8,12 @@
 //! [`Context`]. Callbacks run on threads of our own, never on Zenoh's, which
 //! can stall the session if blocked.
 
-use std::collections::HashSet;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-#[cfg(feature = "test-seams")]
-use std::sync::Condvar;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+#[cfg(feature = "test-seams")]
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use agent_base::gostd::strconv::quote;
@@ -42,7 +41,7 @@ use crate::contract::{
     ScreenAttachment, ScreenFrames, ScreenList, ScreenOpened, ScreenRequest, ScreenView,
     SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageRequest, StageResponse,
     StateRequest, StateResponse, StatusRequest, StatusResponse, TEMPLATE_RESUME, TEMPLATE_START,
-    TemplateRequest, TemplateResponse, subject_local, subject_rpc, subject_rpc_from, subject_view,
+    TemplateRequest, TemplateResponse, subject_local, subject_rpc_from, subject_view,
     validate_host,
 };
 use crate::daemon::BUS_URL_FILE;
@@ -72,25 +71,6 @@ pub const SCREEN_NEXT_TIMEOUT: Duration = SCREEN_POLL.saturating_add(Duration::f
 
 /// Local connect timeout: hooks call `connect_local` on every agent event.
 pub const LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
-
-/// Set once a process has said its own bus answered only on the legacy key.
-static LEGACY_WARNED: AtomicBool = AtomicBool::new(false);
-
-/// The `(bus url, caller, host)` triples whose `host` has answered on its
-/// verified key in this process. [`Conn::call_op`] never falls back to the
-/// legacy key for them. It lives for the process rather than the [`Conn`]: a
-/// local bus reconnect makes a new `Conn`, and the reconnect window is exactly
-/// when a host's verified queryable can be missing for a moment while the link
-/// comes back. Falling back then opened screen streams unverified, and the next
-/// call on the verified key was refused as another caller's. The url and caller
-/// are part of the key so scratch buses in one test process don't share it.
-static VERIFIED_HOSTS: LazyLock<Mutex<HashSet<(String, String, String)>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
-
-/// Bounds [`VERIFIED_HOSTS`]. A host talks to a handful of peers; a test binary
-/// opening many scratch buses could grow it, so it is cleared when full (the
-/// cost is one more legacy fallback for a host until it answers verified again).
-const MAX_VERIFIED_HOSTS: usize = 4096;
 
 /// Bounds [`Conn::flush`].
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -778,18 +758,7 @@ impl Conn {
 
     /// One call of `op` on `host`: on the key that names this host as the
     /// caller ([`subject_rpc_from`]), which the serving host takes as its
-    /// verified caller, then, only when nothing answered it (a host, or a hub
-    /// on the way, that predates it), once on the legacy key, which names no
-    /// caller. Both fail at once when unanswered, so falling back costs a
-    /// round trip.
-    ///
-    /// A host that has answered on its verified key in this process (see
-    /// [`VERIFIED_HOSTS`]) never falls back: an unanswered verified call there
-    /// is returned as unanswered, for the caller's own reconnect handling. A
-    /// host downgraded below verified callers then stays unanswered until this
-    /// process restarts.
-    // TODO(verified-caller): drop the fallback one release after branch
-    // verified-caller.
+    /// verified caller.
     fn call_op(
         &self,
         ctx: &Context,
@@ -799,65 +768,7 @@ impl Conn {
         timeout: Duration,
     ) -> Result<Msg, GetError> {
         let key = subject_rpc_from(host, op, &self.caller);
-        let res = self.get(ctx, &key, payload.clone(), timeout);
-        match res {
-            // Any answer on the verified key, an error reply included, came
-            // from a queryable serving it.
-            Ok(_) | Err(GetError::ErrorReply(_)) => {
-                self.mark_verified(host);
-                res
-            }
-            Err(GetError::Unanswered) if self.is_verified(host) => res,
-            Err(GetError::Unanswered) => {
-                let legacy = self.get(ctx, &subject_rpc(host, op), payload, timeout);
-                // This host's own bus is current with this agent, so only the
-                // legacy key answering there means something here is off: a
-                // bus that predates the caller's key, or a caller name its
-                // list doesn't know.
-                if legacy.is_ok()
-                    && (host.eq_ignore_ascii_case(&self.host)
-                        || host.eq_ignore_ascii_case(&self.caller))
-                    && !LEGACY_WARNED.swap(true, Ordering::Relaxed)
-                {
-                    eprintln!(
-                        "bus: this host's own bus answered {op} only on the legacy key, unverified: restart it with this agent (agent bus restart), and check its name ({}) is this host's",
-                        self.caller
-                    );
-                }
-                legacy
-            }
-            r => r,
-        }
-    }
-
-    fn verified_key(&self, host: &str) -> (String, String, String) {
-        (
-            self.url.to_string(),
-            self.caller.to_string(),
-            host.to_ascii_lowercase(),
-        )
-    }
-
-    /// Whether `host` has answered on its verified key in this process.
-    fn is_verified(&self, host: &str) -> bool {
-        let key = self.verified_key(host);
-        VERIFIED_HOSTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&key)
-    }
-
-    /// Remembers that `host` answered on its verified key.
-    fn mark_verified(&self, host: &str) {
-        let key = self.verified_key(host);
-        let mut set = VERIFIED_HOSTS.lock().unwrap_or_else(|e| e.into_inner());
-        if set.contains(&key) {
-            return;
-        }
-        if set.len() >= MAX_VERIFIED_HOSTS {
-            set.clear();
-        }
-        set.insert(key);
+        self.get(ctx, &key, payload, timeout)
     }
 
     /// Subscribes to `subject`, for reading with [`Subscription::next_msg`].
