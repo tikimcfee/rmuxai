@@ -1396,3 +1396,58 @@ fn memory_limit_kills_the_job_not_the_runner() {
         ("64M", "0")
     );
 }
+
+#[test]
+fn job_captures_stdout_and_stderr_to_output_log_in_both_modes() {
+    let e = Env::new();
+    e.script(
+        "noisy.sh",
+        "#!/bin/sh\necho 'stdout line 1'\necho 'stderr failure detail' >&2\nexit 7\n",
+        true,
+    );
+    for systemd in modes() {
+        let f = run::start(&e.store, &e.opts("noisy.sh", &[], systemd)).unwrap();
+        assert_eq!(f.exit_code, 7, "systemd {systemd}");
+        let log_path = run::job_output_log(&e.data_dir(), f.job.id);
+        let text = std::fs::read_to_string(&log_path).expect("output.log written");
+        assert!(
+            text.contains("stdout line 1") && text.contains("stderr failure detail"),
+            "systemd {systemd}: output.log = {text:?}"
+        );
+        assert_eq!(mode(Path::new(&log_path)), 0o600);
+        let tail = run::read_job_output_tail(&e.data_dir(), f.job.id, 50, 4096)
+            .unwrap()
+            .expect("tail present");
+        assert!(tail.text.contains("stdout line 1"));
+        assert!(tail.text.contains("stderr failure detail"));
+        assert!(!tail.truncated_for_display);
+    }
+}
+
+#[test]
+fn job_with_background_grandchild_inheriting_pipes_does_not_hang() {
+    let e = Env::new();
+    // Background child sleeps with inherited stdout/stderr; runner must still
+    // finish promptly after the main script exits (within DRAIN_TIMEOUT).
+    e.script(
+        "bg.sh",
+        "#!/bin/sh\necho 'before bg'\nsleep 30 &\necho $! > bg.pid\nexit 0\n",
+        true,
+    );
+    let started = Instant::now();
+    let f = run::start(&e.store, &e.opts("bg.sh", &[], false)).unwrap();
+    let elapsed = started.elapsed();
+    if let Ok(bg_pid) = e.read("bg.pid").trim().parse::<libc::pid_t>() {
+        // SAFETY: terminates the test's own sleep process by exact PID.
+        unsafe { libc::kill(bg_pid, libc::SIGTERM) };
+    }
+    assert_eq!(f.exit_code, 0);
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "runner hung waiting for background grandchild: {elapsed:?}"
+    );
+    let tail = run::read_job_output_tail(&e.data_dir(), f.job.id, 50, 4096)
+        .unwrap()
+        .expect("output log written");
+    assert!(tail.text.contains("before bg"), "tail = {:?}", tail.text);
+}

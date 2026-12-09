@@ -1057,3 +1057,77 @@ fn task_source_ignores_caller_git_env_vars() {
     assert_eq!(show["state"], "green", "task detail = {show}");
     assert_eq!(show["green_revision"], real_sha);
 }
+
+#[test]
+fn run_show_displays_saved_output_log_and_json_fields() {
+    let b = Bin::new();
+    b.script(
+        "fail_noisy.sh",
+        "#!/bin/sh\necho 'step 1 ok'\necho 'FAILED: flaky_test panicked' >&2\nexit 101\n",
+        true,
+    );
+    b.script(
+        "many_lines.sh",
+        "#!/bin/sh\ni=1\nwhile [ $i -le 130 ]; do\n  echo \"row $i\"\n  i=$((i+1))\ndone\n",
+        true,
+    );
+
+    // 1. Failing job preserves stdout+stderr in jobs/1/output.log and shows it in --show.
+    let o = b.run(&["run", "--no-protect", "fail_noisy.sh"]);
+    assert_eq!(o.code, 101);
+    assert!(o.stdout.contains("step 1 ok\n"), "stdout = {}", o.stdout);
+    assert!(
+        o.stderr.contains("FAILED: flaky_test panicked\n"),
+        "stderr = {}",
+        o.stderr
+    );
+    let log_path = b.data_dir().join("jobs/1/output.log");
+    assert!(log_path.is_file(), "output.log missing at {:?}", log_path);
+
+    let show = b.run(&["run", "--show", "1"]);
+    assert_eq!(show.code, 0, "{}", show.stderr);
+    assert!(
+        show.stdout
+            .contains(&format!("Output:   {}", log_path.display()))
+            && show.stdout.contains("Output:\n")
+            && show.stdout.contains("step 1 ok")
+            && show.stdout.contains("FAILED: flaky_test panicked"),
+        "--show text:\n{}",
+        show.stdout
+    );
+
+    let show_json = b.run(&["run", "--show", "1", "--json"]);
+    assert_eq!(show_json.code, 0, "{}", show_json.stderr);
+    let v: serde_json::Value = serde_json::from_str(&show_json.stdout).unwrap();
+    assert_eq!(v["exit_code"], 101);
+    assert_eq!(v["output_log"], log_path.to_string_lossy().as_ref());
+    assert!(v["output_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(v["output_truncated"], false);
+    let tail = v["output_tail"].as_str().unwrap();
+    assert!(tail.contains("step 1 ok") && tail.contains("FAILED: flaky_test panicked"));
+
+    // 2. Output longer than 100 lines shows a bounded tail and names the full log path.
+    let o2 = b.run(&["run", "--no-protect", "many_lines.sh"]);
+    assert_eq!(o2.code, 0, "{}", o2.stderr);
+    let show2 = b.run(&["run", "--show", "2"]);
+    assert_eq!(show2.code, 0, "{}", show2.stderr);
+    assert!(
+        show2.stdout.contains("Output (last 100 lines of ")
+            && show2.stdout.contains("row 130\n")
+            && !show2.stdout.contains("row 1\n"),
+        "--show 2 text:\n{}",
+        show2.stdout
+    );
+    let show2_json: serde_json::Value =
+        serde_json::from_str(&b.run(&["run", "--show", "2", "--json"]).stdout).unwrap();
+    assert_eq!(show2_json["output_truncated"], true);
+
+    // 3. Removing output.log (simulating a pre-change job) still shows cleanly with no error.
+    std::fs::remove_file(&log_path).unwrap();
+    let legacy = b.run(&["run", "--show", "1"]);
+    assert_eq!(legacy.code, 0, "{}", legacy.stderr);
+    assert!(!legacy.stdout.contains("Output:"), "{}", legacy.stdout);
+    let legacy_json: serde_json::Value =
+        serde_json::from_str(&b.run(&["run", "--show", "1", "--json"]).stdout).unwrap();
+    assert!(legacy_json.get("output_log").is_none());
+}
