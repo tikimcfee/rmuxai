@@ -100,6 +100,11 @@ those APIs and drop this patch (and the `connect/retry` 1 ms override in
 `zenoh/`), with one patch on top. The root `Cargo.toml` puts it in place with
 `[patch.crates-io]`, alongside `zenoh-link-tls`, and pins `zenoh` with `=1.10.2`.
 
+**Push-scan note:** `vendor/zenoh/DEFAULT_CONFIG.json5` holds upstream example
+RFC 1918 private-LAN addresses (`192.168/16`) and is byte-identical to the
+published `zenoh` 1.10.2 file, so a `push-scan` hit there is expected and not a
+leak.
+
 ### 1. Clear removed `NodeIndex`es from cached routing trees (`zenoh-trees-recycled-nodeindex.patch`, ours)
 
 **Why.** In Zenoh 1.10.2 router link-state mode, existing declarations (liveliness tokens,
