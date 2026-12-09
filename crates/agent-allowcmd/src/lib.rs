@@ -3,4 +3,6 @@
 
 mod allowcmd;
 
-pub use allowcmd::{Checker, LookPathFn, SendFileGuard, literal_words, look_path};
+pub use allowcmd::{
+    Checker, LookPathFn, ROOT_FLAGS, SEND_VALUE_FLAGS, SendFileGuard, literal_words, look_path,
+};

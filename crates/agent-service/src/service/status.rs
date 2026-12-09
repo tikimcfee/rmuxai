@@ -633,10 +633,12 @@ impl AgentService {
             .as_ref()
             .filter(|d| d.action != agent_practice::guard::GuardAction::Deny)
             .and_then(|d| d.output.clone());
+        let (send_deny, send_ask) = self.send_file_guard_decisions(provider.as_ref(), &hr);
         let approval = guard_deny
             .or_else(|| self.confined_decision(name, provider.as_ref(), &hr))
+            .or(send_deny)
             .or(guard_non_deny)
-            .or_else(|| self.send_file_guard_decision(provider.as_ref(), &hr))
+            .or(send_ask)
             .or_else(|| self.hook_approval(name, provider.as_ref(), &hr));
         let is_agy_idle_stop = hr.event == "Stop"
             && hr.status == Status::Idle

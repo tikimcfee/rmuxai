@@ -45,7 +45,7 @@ const LEADING_FLAGS: &[&str] = &["-q", "--quiet"];
 // x.json and creates the store it names), so they are refused anywhere, as
 // "--flag" or "--flag=value". Neither the Go's pflag nor the Rust's clap
 // accepts an abbreviated long flag, so no prefix of these needs refusing.
-const ROOT_FLAGS: &[&str] = &["--backend", "--backend-config", "--termd-ns"];
+pub const ROOT_FLAGS: &[&str] = &["--backend", "--backend-config", "--termd-ns"];
 
 // root_flag: whether word is one of ROOT_FLAGS as the CLI would read it.
 fn root_flag(word: &str) -> bool {
@@ -80,8 +80,8 @@ impl SendFileGuard {
 }
 
 // Value-taking long flags on `agent send` other than `--file`, so a value like
-// `--key -f` is not mistaken for `-f`.
-const SEND_VALUE_FLAGS: &[&str] = &["--key", "--supersede", "--urgency"];
+// `--key -f` is not mistaken for `-f`. Kept public for CLI drift tests.
+pub const SEND_VALUE_FLAGS: &[&str] = &["--key", "--supersede", "--urgency"];
 
 // Checks `-f`/`--file` and `--stdin` arguments on `agent send`.
 // Pre-allows `-f`/`--file` only when the resolved real path (following
@@ -104,6 +104,23 @@ fn evaluate_send_file_args(args: &[String], cwd: &str) -> SendFileGuard {
         }
         if SEND_VALUE_FLAGS.contains(&arg) {
             i += 2;
+            continue;
+        }
+        // Root flags are accepted by clap after the subcommand and take a
+        // hyphen-allowed value (so `--termd-ns -- -f ~/.ssh/x` consumes `--`
+        // as `--termd-ns`'s value, NOT as end-of-options — r16 H1).
+        if ROOT_FLAGS.contains(&arg) {
+            verdict = verdict.merge(SendFileGuard::Ask(format!(
+                "root flag {arg:?} after send requires approval"
+            )));
+            i += 2;
+            continue;
+        }
+        if root_flag(arg) {
+            verdict = verdict.merge(SendFileGuard::Ask(format!(
+                "root flag {arg:?} after send requires approval"
+            )));
+            i += 1;
             continue;
         }
         if arg == "-f" || arg == "--file" {
@@ -161,11 +178,10 @@ fn expand_tilde(raw: &str) -> Option<String> {
 }
 
 fn has_shell_expansion(raw: &str) -> bool {
-    raw.contains('$')
-        || raw.contains('`')
-        || raw.contains('*')
-        || raw.contains('?')
-        || raw.contains('[')
+    raw.contains([
+        '$', '`', '*', '?', '[', ']', '{', '}', '(', ')', '!', '^', '#',
+    ]) || raw.starts_with('=')
+        || raw.get(1..).is_some_and(|rest| rest.contains('~'))
 }
 
 fn evaluate_send_file_path(raw: &str, cwd: &str) -> SendFileGuard {
@@ -215,6 +231,14 @@ fn evaluate_send_file_path(raw: &str, cwd: &str) -> SendFileGuard {
     if is_sensitive_path(&lexical) {
         return SendFileGuard::Deny(format!(
             "send --file {raw:?} targets a protected credential path"
+        ));
+    }
+    // `/dev/*` (e.g. `/dev/stdin`, `/dev/fd/N`) and `/proc/*` (e.g.
+    // `/proc/self/cwd/...`) resolve differently in the hook process than in
+    // the agent's shell, so never auto-allow them (r16 L3).
+    if lexical.starts_with("/dev") || lexical.starts_with("/proc") {
+        return SendFileGuard::Ask(format!(
+            "send --file {raw:?} targets a process-dependent path under /dev or /proc"
         ));
     }
     let real = match std::fs::canonicalize(&full) {
@@ -365,6 +389,27 @@ fn is_env_assignment(word: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+/// If `seg` invokes a POSIX shell with `-c` (e.g. `sh -c '...'`, `bash -lc '...'`),
+/// returns the script string argument so the guard can inspect it recursively.
+fn extract_shell_c_script(seg: &[String]) -> Option<&str> {
+    let shell_idx = seg.iter().position(|w| {
+        let base = Path::new(w).file_name().and_then(|s| s.to_str());
+        matches!(base, Some("sh" | "bash" | "zsh" | "dash" | "ksh" | "ash"))
+    })?;
+    let mut i = shell_idx + 1;
+    while i < seg.len() {
+        let a = seg[i].as_str();
+        if a == "--" {
+            break;
+        }
+        if a == "-c" || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('c')) {
+            return seg.get(i + 1).map(String::as_str);
+        }
+        i += 1;
+    }
+    None
+}
+
 // Refuses overly broad cwd roots (`/` or `$HOME` or any ancestor of `$HOME`)
 // so launching an agent from `$HOME` or `/` does not auto-allow arbitrary
 // dotfiles or system files under cwd.
@@ -501,47 +546,60 @@ impl Checker {
         }
     }
 
-    /// Inspects `command` (including forms with `~`, `$VAR`, or shell chains
-    /// that `literal_words` rejects) for any `agent send -f/--file`/`--stdin`
-    /// invocation, returning `Deny` for credential stores and `Ask` for paths
-    /// outside `{cwd, /tmp, /var/tmp}` or stdin flags.
+    /// Inspects `command` (including forms with `~`, `$VAR`, wrappers like
+    /// `timeout`/`env -i`/`sh -c`, or shell chains that `literal_words`
+    /// rejects) for any `agent send -f/--file`/`--stdin` invocation, returning
+    /// `Deny` for credential stores and `Ask` for paths outside
+    /// `{cwd, /tmp, /var/tmp}` or stdin flags.
     pub fn check_send_file_guard(&self, command: &str, cwd: &str) -> SendFileGuard {
+        self.check_send_file_guard_depth(command, cwd, 0)
+    }
+
+    fn check_send_file_guard_depth(&self, command: &str, cwd: &str, depth: usize) -> SendFileGuard {
+        if depth > 4 {
+            return SendFileGuard::Allow;
+        }
         let mut verdict = SendFileGuard::Allow;
         let prog_name = Path::new(&self.program).file_name();
-        for seg in scan_shell_segments(command) {
-            let mut idx = 0;
-            while idx < seg.len() {
-                let w = seg[idx].as_str();
-                if is_env_assignment(w) || matches!(w, "env" | "command" | "exec") {
-                    idx += 1;
+        let segments = scan_shell_segments(command);
+        // If there are multiple shell segments (e.g. `cd /etc && agent send ...`
+        // or `(cd ...; ...)`), do not trust `cwd` for relative `-f` paths (r16 M3).
+        let effective_cwd = if segments.len() > 1 { "" } else { cwd };
+        for seg in &segments {
+            // Inspect `sh|bash|zsh|dash|ksh -c <script>` recursively (r16 M1).
+            if let Some(script) = extract_shell_c_script(seg) {
+                verdict = verdict.merge(self.check_send_file_guard_depth(script, "", depth + 1));
+            }
+            // Scan every token index for `agent` (covers wrappers like
+            // `timeout 30`, `nice`, `nohup`, `time`, `stdbuf -o0`, `env -i`).
+            for idx in 0..seg.len() {
+                let prog = &seg[idx];
+                if prog.starts_with('-') || is_env_assignment(prog) {
                     continue;
                 }
-                break;
-            }
-            let Some(prog) = seg.get(idx) else {
-                continue;
-            };
-            let matches_prog = self.same_program(prog, cwd).is_ok()
-                || expand_tilde(prog).is_some_and(|exp| self.same_program(&exp, cwd).is_ok())
-                || (prog_name.is_some() && Path::new(prog).file_name() == prog_name);
-            if !matches_prog {
-                continue;
-            }
-            let mut rest = &seg[idx + 1..];
-            while let Some(first) = rest.first() {
-                let f = first.as_str();
-                if LEADING_FLAGS.contains(&f) {
-                    rest = &rest[1..];
-                } else if ROOT_FLAGS.contains(&f) {
-                    rest = if rest.len() >= 2 { &rest[2..] } else { &[] };
-                } else if root_flag(f) {
-                    rest = &rest[1..];
-                } else {
-                    break;
+                let matches_prog = self.same_program(prog, effective_cwd).is_ok()
+                    || expand_tilde(prog)
+                        .is_some_and(|exp| self.same_program(&exp, effective_cwd).is_ok())
+                    || (prog_name.is_some() && Path::new(prog).file_name() == prog_name);
+                if !matches_prog {
+                    continue;
                 }
-            }
-            if rest.first().map(String::as_str) == Some("send") {
-                verdict = verdict.merge(evaluate_send_file_args(&rest[1..], cwd));
+                let mut rest = &seg[idx + 1..];
+                while let Some(first) = rest.first() {
+                    let f = first.as_str();
+                    if LEADING_FLAGS.contains(&f) {
+                        rest = &rest[1..];
+                    } else if ROOT_FLAGS.contains(&f) {
+                        rest = if rest.len() >= 2 { &rest[2..] } else { &[] };
+                    } else if root_flag(f) {
+                        rest = &rest[1..];
+                    } else {
+                        break;
+                    }
+                }
+                if rest.first().map(String::as_str) == Some("send") {
+                    verdict = verdict.merge(evaluate_send_file_args(&rest[1..], effective_cwd));
+                }
             }
         }
         verdict
@@ -1469,6 +1527,15 @@ mod tests {
             format!("{bin_s} send helper -f \"$HOME/.ssh/id_x\""),
             format!("{bin_s} send helper -f={}", ssh_link.display()),
             format!("true && {bin_s} send helper -f ~/.ssh/id_x"),
+            // r16 H1: root value flag + `--` must not hide `-f`
+            format!("{bin_s} send helper --termd-ns -- -f ~/.ssh/id_x"),
+            format!("{bin_s} send helper --backend -- -f ~/.ssh/id_x"),
+            // r16 M1: wrappers and `sh -c`
+            format!("timeout 30 {bin_s} send helper -f ~/.ssh/id_x"),
+            format!("env -i {bin_s} send helper -f ~/.ssh/id_x"),
+            format!("nice -n 5 {bin_s} send helper -f ~/.ssh/id_x"),
+            format!("sh -c '{bin_s} send helper -f ~/.ssh/id_x'"),
+            format!("bash -lc '{bin_s} send helper -f ~/.ssh/id_x'"),
         ] {
             assert!(
                 matches!(
@@ -1479,6 +1546,11 @@ mod tests {
                 checker.check_send_file_guard(&deny_cmd, &cwd_s)
             );
         }
+        // r16 M2: brace expansion with a literal decoy file named `{a,b}` must Ask.
+        let brace_dir = tmp_dir.path().join("brace");
+        std::fs::create_dir_all(&brace_dir).unwrap();
+        let brace_decoy = brace_dir.join("{a,b}");
+        std::fs::write(&brace_decoy, "decoy").unwrap();
         for ask_cmd in [
             format!("{bin_s} send helper -f /etc/hosts"),
             format!("{bin_s} send helper --stdin"),
@@ -1486,6 +1558,12 @@ mod tests {
             format!("{bin_s} send helper -f -"),
             format!("{bin_s} send helper -f does-not-exist.md"),
             format!("{bin_s} send helper -f $SOME_SECRET_PATH"),
+            format!("{bin_s} send helper -f {}", brace_decoy.display()),
+            // r16 M3: earlier `cd` invalidates relative cwd check
+            format!("cd /etc && {bin_s} send helper -f report.md"),
+            // r16 L3: /dev/stdin and /proc/self/* must never auto-allow
+            format!("{bin_s} send helper -f /dev/stdin"),
+            format!("{bin_s} send helper -f /proc/self/cmdline"),
         ] {
             assert!(
                 matches!(
