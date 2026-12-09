@@ -160,6 +160,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
                 value: p.to_string_lossy().into_owned(),
                 updated_at: Time::now(),
             })?;
+            ctx.publish_changed(agent_bus::CHANGED_STATE, &r.name);
         }
         p.to_string_lossy().into_owned()
     };
@@ -243,13 +244,20 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         };
 
         // Persist handoff path once the file actually exists on disk (M9).
-        if !remote && !target_path.is_empty() && Path::new(&target_path).is_file() {
-            let _ = ctx.store()?.set_state(&StateEntry {
-                agent_name: r.name.clone(),
-                key: handoff::STATE_KEY_HANDOFF.to_string(),
-                value: target_path.clone(),
-                updated_at: Time::now(),
-            });
+        if !remote
+            && !target_path.is_empty()
+            && Path::new(&target_path).is_file()
+            && ctx
+                .store()?
+                .set_state(&StateEntry {
+                    agent_name: r.name.clone(),
+                    key: handoff::STATE_KEY_HANDOFF.to_string(),
+                    value: target_path.clone(),
+                    updated_at: Time::now(),
+                })
+                .is_ok()
+        {
+            ctx.publish_changed(agent_bus::CHANGED_STATE, &r.name);
         }
     }
 

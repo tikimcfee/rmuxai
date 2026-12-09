@@ -39,6 +39,7 @@ pub(crate) fn input_relay_with_close(
     let store = Arc::clone(svc.storage());
     let host = svc.cfg.host.clone();
     let build_id = svc.build_id.clone();
+    let events = svc.events.clone();
     Relay::with_hook(
         input_limits(),
         Some(Box::new(move |c| {
@@ -46,7 +47,14 @@ pub(crate) fn input_relay_with_close(
             let mut args = vec!["input".into(), "close".into(), c.label.agent.clone()];
             args.extend(["--from".into(), c.label.from.clone()]);
             args.extend(["--why".into(), c.why.to_string()]);
-            log(&store, &host, &build_id, args, c.open_for);
+            log(
+                &store,
+                &host,
+                &build_id,
+                events.as_deref(),
+                args,
+                c.open_for,
+            );
         })),
     )
 }
@@ -113,6 +121,7 @@ pub fn open_input_target(
         svc.storage(),
         &svc.cfg.host,
         &svc.build_id,
+        svc.events.as_deref(),
         args,
         Duration::ZERO,
     );
@@ -162,8 +171,15 @@ pub fn input_items(items: &[InputItem]) -> Result<Vec<Item>> {
         .collect()
 }
 
-/// Writes a row in the command log, best effort.
-fn log(store: &Store, host: &str, build_id: &str, args: Vec<String>, took: Duration) {
+/// Writes a row in the command log and publishes `CHANGED_HISTORY`, best effort.
+fn log(
+    store: &Store,
+    host: &str,
+    build_id: &str,
+    events: Option<&dyn super::events::EventPublisher>,
+    args: Vec<String>,
+    took: Duration,
+) {
     let mut rec = CommandRecord {
         started_at: Time::now(),
         duration_ms: took.as_millis() as i64,
@@ -172,7 +188,16 @@ fn log(store: &Store, host: &str, build_id: &str, args: Vec<String>, took: Durat
         build: build_id.to_owned(),
         ..Default::default()
     };
-    let _ = store.log_command(&mut rec);
+    if store.log_command(&mut rec).is_ok()
+        && let Some(events) = events
+    {
+        let _ = events.publish_changed(&agent_bus::ChangedEvent {
+            host: host.to_owned(),
+            what: agent_bus::CHANGED_HISTORY.to_string(),
+            id: String::new(),
+            at: agent_bus::Time::now(),
+        });
+    }
 }
 
 #[cfg(test)]
@@ -188,6 +213,7 @@ mod tests {
             &store,
             "hub",
             "abc1234-dirty",
+            None,
             vec!["input".into(), "open".into(), "worker".into()],
             Duration::from_millis(5),
         );

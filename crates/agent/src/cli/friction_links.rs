@@ -362,12 +362,37 @@ fn check_friction_links(
             Some(Err(e)) => (None, Some(e)),
             None => (None, None),
         };
+        let before = (
+            l.peer_id,
+            l.peer_uid.clone(),
+            l.peer_status.clone(),
+            l.peer_summary.clone(),
+            l.peer_resolution.clone(),
+            l.confirmed_at.is_zero(),
+        );
         let v = judge_link(ctx, f, &mut l, resp, err, now);
+        let changed = (
+            l.peer_id,
+            l.peer_uid.as_str(),
+            l.peer_status.as_str(),
+            l.peer_summary.as_str(),
+            l.peer_resolution.as_str(),
+            l.confirmed_at.is_zero(),
+        ) != (
+            before.0,
+            before.1.as_str(),
+            before.2.as_str(),
+            before.3.as_str(),
+            before.4.as_str(),
+            before.5,
+        );
         if err.is_none()
             && v.state != LINK_NOT_FOUND
             && let Some(store) = store
+            && store.update_friction_link(&l).is_ok()
+            && changed
         {
-            let _ = store.update_friction_link(&l);
+            ctx.publish_changed(agent_bus::CHANGED_FRICTION, &l.friction_id.to_string());
         }
         views.push(v);
     }
@@ -667,6 +692,7 @@ pub fn run_friction_link(ctx: &Ctx, args: &FrictionLinkArgs) -> anyhow::Result<(
         }
         Err(e) => {
             store.add_friction_link(&mut l)?;
+            ctx.publish_changed(agent_bus::CHANGED_FRICTION, &f.id.to_string());
             let mut out = format!(
                 "Linked #{} to {} on this host only: couldn't reach {host} ({e:#}).\n",
                 f.id,
@@ -705,6 +731,7 @@ pub fn run_friction_link(ctx: &Ctx, args: &FrictionLinkArgs) -> anyhow::Result<(
     }
     ctx.write_out(&out)?;
     store.add_friction_link(&mut l)?;
+    ctx.publish_changed(agent_bus::CHANGED_FRICTION, &f.id.to_string());
     let mut out = format!(
         "Linked #{} and {} {}\nThey're the same problem: resolving either resolves both.\n",
         f.id,
@@ -735,6 +762,9 @@ pub fn run_friction_unlink(ctx: &Ctx, args: &FrictionUnlinkArgs) -> anyhow::Resu
         );
     }
     let had = ctx.store()?.delete_friction_link(f.id, &host, id)?;
+    if had {
+        ctx.publish_changed(agent_bus::CHANGED_FRICTION, &f.id.to_string());
+    }
     let r = friction_ref(&host, id);
     let bus = open_friction_bus(ctx, Duration::ZERO);
     let res = bus.call(
@@ -965,7 +995,9 @@ pub fn resolve_linked(ctx: &Ctx, f: &Friction) -> anyhow::Result<()> {
         }
         if let Some(l) = &mut t.link {
             see_friction_peer(l, e, Time::now());
-            let _ = store.update_friction_link(l);
+            if store.update_friction_link(l).is_ok() {
+                ctx.publish_changed(agent_bus::CHANGED_FRICTION, &l.friction_id.to_string());
+            }
         }
         for r in &e.links {
             queue.push_back(Target {

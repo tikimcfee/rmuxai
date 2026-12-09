@@ -636,12 +636,14 @@ fn trust_renamed(ctx: &Ctx, renames: &str, no_restart: bool, b: PeerBundle) -> a
     })?;
     let mut updated = Vec::new();
     if n.agents > 0 {
+        ctx.publish_changed(agent_bus::CHANGED_STATE, "");
         updated.push(format!(
             "the spawned_by of {}",
             plural(n.agents as usize, "agent")
         ));
     }
     if n.friction_links > 0 {
+        ctx.publish_changed(agent_bus::CHANGED_FRICTION, "");
         updated.push(plural(n.friction_links as usize, "friction link"));
     }
     if !moved.is_empty() {

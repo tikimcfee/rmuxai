@@ -320,7 +320,10 @@ pub fn build_host_snapshot(
 
         focus_ev = focus::get(store)?;
         client_focus_rows = client_focus::list(store)?;
-        jobs = run::list(store, false)?
+        let on_gone = |id: i64| {
+            service.publish_changed_id(agent_bus::CHANGED_JOBS, &id.to_string());
+        };
+        jobs = run::list_with_hook(store, false, Some(&on_gone))?
             .into_iter()
             .map(|j| FleetJob {
                 id: j.id,

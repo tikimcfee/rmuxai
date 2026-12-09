@@ -75,8 +75,12 @@ pub fn unit_name(data_dir: &str, id: i64) -> String {
     format!("{UNIT_PREFIX}{}-{id}.scope", store_tag(data_dir))
 }
 
+/// Optional callback invoked with a job's id right after it is created,
+/// launched, ended, or settled as gone.
+pub type OnJobChange = std::sync::Arc<dyn Fn(i64) + Send + Sync>;
+
 /// StartOptions is one `agent run`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct StartOptions {
     /// A script's path (relative to cwd), or a promoted script's name.
     pub script: String,
@@ -123,6 +127,22 @@ pub struct StartOptions {
     /// Leave out the line start prints when the job starts. Problems are
     /// printed regardless.
     pub quiet: bool,
+    /// Optional hook notified with `job.id` after each `jobs` table write.
+    pub on_job_change: Option<OnJobChange>,
+}
+
+impl std::fmt::Debug for StartOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StartOptions")
+            .field("script", &self.script)
+            .field("args", &self.args)
+            .field("by", &self.by)
+            .field("host", &self.host)
+            .field("cwd", &self.cwd)
+            .field("quiet", &self.quiet)
+            .field("has_on_job_change", &self.on_job_change.is_some())
+            .finish()
+    }
 }
 
 impl StartOptions {
@@ -156,6 +176,7 @@ impl StartOptions {
             cgroup_root: "/sys/fs/cgroup".to_string(),
             protect_termd: true,
             quiet: false,
+            on_job_change: None,
         }
     }
 }
@@ -331,13 +352,20 @@ pub fn start_with_source_sampler(
         ..Default::default()
     };
     store.create_job(&mut job)?;
+    notify_job_change(opts.on_job_change.as_deref(), job.id);
     // From here a SIGTERM or SIGHUP is noted, not fatal: the job is stopped
     // (or never started) and its end recorded.
     let signals = JobSignals::new();
     let copy = match write_job_copy(&opts.data_dir, job.id, &content) {
         Ok(p) => p,
         Err(e) => {
-            end_not_run(store, &mut job, None, format!("not run: {e:#}"))?;
+            end_not_run(
+                store,
+                &mut job,
+                None,
+                format!("not run: {e:#}"),
+                opts.on_job_change.as_deref(),
+            )?;
             return Err(e);
         }
     };
@@ -357,7 +385,7 @@ pub fn start_with_source_sampler(
         None
     };
     if let Some(sig) = signals.caught() {
-        return stopped_before_start(store, job, sig, protect);
+        return stopped_before_start(store, job, sig, protect, opts.on_job_change.as_deref());
     }
 
     let outcome = if use_systemd {
@@ -384,7 +412,13 @@ pub fn start_with_source_sampler(
                 let msg = format!(
                     "{flags} can't be applied: {why}; nothing ran (--no-limit-ok runs it without limits)"
                 );
-                end_not_run(store, &mut job, None, format!("not run: {msg}"))?;
+                end_not_run(
+                    store,
+                    &mut job,
+                    None,
+                    format!("not run: {msg}"),
+                    opts.on_job_change.as_deref(),
+                )?;
                 bail!("job {}: {msg}", job.id);
             }
             if failed || !opts.quiet {
@@ -395,7 +429,13 @@ pub fn start_with_source_sampler(
             }
             add_note(&mut job, &format!("{why}: ran plainly, no memory limits"));
             if let Some(sig) = signals.caught() {
-                return stopped_before_start(store, job, sig, protect);
+                return stopped_before_start(
+                    store,
+                    job,
+                    sig,
+                    protect,
+                    opts.on_job_change.as_deref(),
+                );
             }
             run_plainly(store, &mut job, &argv, &env, exec_cwd, &signals)?
         }
@@ -447,12 +487,19 @@ pub fn start_with_source_sampler(
     job.ended_at = Some(Time::now());
     job.exit_code = Some(code);
     store.record_job_end(&job)?;
+    notify_job_change(opts.on_job_change.as_deref(), job.id);
     Ok(Finished {
         job,
         exit_code: code,
         protect,
         stopped_by,
     })
+}
+
+fn notify_job_change(cb: Option<&(dyn Fn(i64) + Send + Sync)>, id: i64) {
+    if let Some(f) = cb {
+        f(id);
+    }
 }
 
 /// add_note appends to a job's note.
@@ -465,12 +512,20 @@ fn add_note(job: &mut Job, note: &str) {
 }
 
 /// end_not_run records that job ended without its script having started.
-fn end_not_run(store: &Store, job: &mut Job, code: Option<i32>, note: String) -> Result<()> {
+fn end_not_run(
+    store: &Store,
+    job: &mut Job,
+    code: Option<i32>,
+    note: String,
+    on_job_change: Option<&(dyn Fn(i64) + Send + Sync)>,
+) -> Result<()> {
     job.not_run = true;
     job.note = note;
     job.exit_code = code;
     job.ended_at = Some(Time::now());
-    store.record_job_end(job)
+    store.record_job_end(job)?;
+    notify_job_change(on_job_change, job.id);
+    Ok(())
 }
 
 /// stopped_before_start ends a job a stop signal came for before its script
@@ -480,6 +535,7 @@ fn stopped_before_start(
     mut job: Job,
     sig: i32,
     protect: Option<ProtectReport>,
+    on_job_change: Option<&(dyn Fn(i64) + Send + Sync)>,
 ) -> Result<Finished> {
     let code = 128 + sig;
     let note = format!(
@@ -487,7 +543,7 @@ fn stopped_before_start(
         signal_name(sig)
     );
     eprintln!("agent run: job {}: {note}", job.id);
-    end_not_run(store, &mut job, Some(code), note)?;
+    end_not_run(store, &mut job, Some(code), note, on_job_change)?;
     Ok(Finished {
         job,
         exit_code: code,
@@ -619,7 +675,13 @@ fn run_in_scope(
                     }
                     kill(pid, libc::SIGKILL);
                     let _ = wait_pid(pid, 0);
-                    let f = stopped_before_start(store, std::mem::take(job), sig, None)?;
+                    let f = stopped_before_start(
+                        store,
+                        std::mem::take(job),
+                        sig,
+                        None,
+                        opts.on_job_change.as_deref(),
+                    )?;
                     *job = f.job;
                     return Ok(Scoped::Done {
                         code: f.exit_code,
@@ -663,7 +725,13 @@ fn run_in_scope(
                     signal_name(sig)
                 );
                 eprintln!("agent run: job {}: {note}", job.id);
-                end_not_run(store, job, Some(128 + sig), note)?;
+                end_not_run(
+                    store,
+                    job,
+                    Some(128 + sig),
+                    note,
+                    opts.on_job_change.as_deref(),
+                )?;
                 return Ok(Scoped::Done {
                     code: 128 + sig,
                     stopped_by: None,
@@ -696,7 +764,13 @@ fn run_in_scope(
             "{}; nothing ran (--no-limit-ok runs it anyway)",
             what.join("; ")
         );
-        end_not_run(store, job, None, format!("not run: {msg}"))?;
+        end_not_run(
+            store,
+            job,
+            None,
+            format!("not run: {msg}"),
+            opts.on_job_change.as_deref(),
+        )?;
         bail!("job {}: {msg}", job.id);
     }
     for p in &check.problems {
@@ -711,7 +785,13 @@ fn run_in_scope(
     if !continued_elsewhere && let Some(sig) = signals.caught() {
         kill(pid, libc::SIGKILL);
         let _ = wait_pid(pid, 0);
-        let f = stopped_before_start(store, std::mem::take(job), sig, None)?;
+        let f = stopped_before_start(
+            store,
+            std::mem::take(job),
+            sig,
+            None,
+            opts.on_job_change.as_deref(),
+        )?;
         *job = f.job;
         return Ok(Scoped::Done {
             code: f.exit_code,
@@ -725,6 +805,7 @@ fn run_in_scope(
     job.memory_max = check.recorded[1].clone();
     job.memory_swap_max = check.recorded[2].clone();
     store.update_job_launch(job)?;
+    notify_job_change(opts.on_job_change.as_deref(), job.id);
     if !opts.quiet {
         eprintln!(
             "agent run: job {} in {unit} ({})",
@@ -1043,7 +1124,7 @@ pub const GONE_NOTE: &str = "its runner was killed: found no longer running, so 
 /// settle records, for a job recorded as running that isn't any more (its
 /// runner was killed), that it was found so, now. Its end time stays
 /// unknown, and its exit code.
-fn settle(store: &Store, job: &mut Job) -> Result<()> {
+fn settle(store: &Store, job: &mut Job, on_gone: Option<&dyn Fn(i64)>) -> Result<()> {
     if job.running() && !is_running(job) {
         let now = Time::now();
         let mut found = job.clone();
@@ -1052,6 +1133,9 @@ fn settle(store: &Store, job: &mut Job) -> Result<()> {
             found.found_gone_at = Some(now);
             found.exit_code = None;
             *job = found;
+            if let Some(cb) = on_gone {
+                cb(job.id);
+            }
         } else if let Some(j) = store.get_job(job.id)? {
             // Its runner recorded the end meanwhile.
             *job = j;
@@ -1063,9 +1147,14 @@ fn settle(store: &Store, job: &mut Job) -> Result<()> {
 /// list returns the running jobs (all: every job), oldest first, having
 /// settled the ones whose runner died.
 pub fn list(store: &Store, all: bool) -> Result<Vec<Job>> {
+    list_with_hook(store, all, None)
+}
+
+/// Same as [`list`], calling `on_gone(job_id)` for each job settled as gone.
+pub fn list_with_hook(store: &Store, all: bool, on_gone: Option<&dyn Fn(i64)>) -> Result<Vec<Job>> {
     let mut jobs = store.list_jobs(all)?;
     for j in jobs.iter_mut() {
-        settle(store, j)?;
+        settle(store, j, on_gone)?;
     }
     if !all {
         jobs.retain(|j| j.running());
@@ -1075,10 +1164,19 @@ pub fn list(store: &Store, all: bool) -> Result<Vec<Job>> {
 
 /// show returns one job's record, settled as list does.
 pub fn show(store: &Store, id: i64) -> Result<Option<Job>> {
+    show_with_hook(store, id, None)
+}
+
+/// Same as [`show`], calling `on_gone(job_id)` if the job was settled as gone.
+pub fn show_with_hook(
+    store: &Store,
+    id: i64,
+    on_gone: Option<&dyn Fn(i64)>,
+) -> Result<Option<Job>> {
     let Some(mut job) = store.get_job(id)? else {
         return Ok(None);
     };
-    settle(store, &mut job)?;
+    settle(store, &mut job, on_gone)?;
     Ok(Some(job))
 }
 

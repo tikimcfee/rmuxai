@@ -694,7 +694,9 @@ fn run_apply(ctx: &Ctx, args: &ApplyArgs) -> anyhow::Result<()> {
     };
 
     let plan = if args.apply {
-        execute_apply(&snapshot, &ddir, &opts)?
+        let p = execute_apply(&snapshot, &ddir, &opts)?;
+        ctx.publish_changed(agent_bus::CHANGED_PRACTICE, &format!("v{}", p.practice_ver));
+        p
     } else {
         plan_apply(&snapshot, &ddir, &opts)?
     };

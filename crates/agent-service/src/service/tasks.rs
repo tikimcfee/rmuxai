@@ -1064,6 +1064,7 @@ impl AgentService {
         let _ = self
             .storage
             .set_task_check(&store_host, source, script, req.pin)?;
+        self.publish_changed_id(CHANGED_TASKS, "");
         Ok(TaskReply::Config(self.current_config_reply()?))
     }
 
@@ -1074,6 +1075,7 @@ impl AgentService {
             bail!("invalid source name {source:?}");
         }
         self.storage.remove_task_check(&store_host, source)?;
+        self.publish_changed_id(CHANGED_TASKS, "");
         Ok(TaskReply::Config(self.current_config_reply()?))
     }
 
@@ -1124,6 +1126,7 @@ impl AgentService {
         let floor = parse_valid_floor(kind, req.floor.as_str())?;
         self.storage
             .set_task_floor(&store_host, kind, floor.as_str())?;
+        self.publish_changed_id(CHANGED_TASKS, "");
         Ok(TaskReply::Config(self.current_config_reply()?))
     }
 

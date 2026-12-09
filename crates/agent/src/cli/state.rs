@@ -220,6 +220,7 @@ pub fn run_state_set(ctx: &Ctx, args: &StateSetArgs) -> anyhow::Result<()> {
         value: value.clone(),
         updated_at: Time::now(),
     })?;
+    ctx.publish_changed(agent_bus::CHANGED_STATE, &name);
 
     ctx.write_out(&format!("Set {name}.{key} = {}.\n", quote(value)))
 }
@@ -417,6 +418,7 @@ pub fn run_state_clear(ctx: &Ctx, args: &StateClearArgs) -> anyhow::Result<()> {
             return Err(missing_key(ctx, &name, key));
         }
         store.delete_state_key(&name, key)?;
+        ctx.publish_changed(agent_bus::CHANGED_STATE, &name);
         return ctx.write_out(&format!("Cleared {name}.{key}.\n"));
     }
 
@@ -429,6 +431,9 @@ pub fn run_state_clear(ctx: &Ctx, args: &StateClearArgs) -> anyhow::Result<()> {
         }
         store.delete_state_key(&name, &e.key)?;
         cleared += 1;
+    }
+    if cleared > 0 {
+        ctx.publish_changed(agent_bus::CHANGED_STATE, &name);
     }
 
     let mut line = format!("Cleared {} for agent {name}", plural(cleared, "key"));

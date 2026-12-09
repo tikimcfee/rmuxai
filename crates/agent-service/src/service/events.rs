@@ -65,7 +65,7 @@ impl AgentService {
     /// SetEventPublisher makes report publish a StatusEvent for every status it
     /// records. None (the default) publishes nothing.
     pub fn set_event_publisher(&mut self, p: Option<Box<dyn EventPublisher>>) {
-        self.events = p;
+        self.events = p.map(std::sync::Arc::from);
     }
 
     /// publishStatus announces a recorded report on the bus. Best-effort: the

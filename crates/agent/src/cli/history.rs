@@ -181,72 +181,27 @@ pub fn record_command(ctx: &Ctx, args: &[String], start: SystemTime, run_err: Op
     publish_store_changes(ctx, &cfg.host, logged);
 }
 
-/// Announces on the bus (`rmux/<host>/changed`) what this run changed in the
-/// store, best-effort, for readers that redraw on events (the manager):
-/// friction and roster after a run of a command that writes them, and
-/// history when the run's command log row was written and its command
-/// changes something (not a read: run_reads). The run's publisher
-/// connects only if there is something to say, and the run flushes it as it
-/// exits.
+/// Announces on the bus (`rmux/<host>/changed`) when this run wrote a
+/// command-log row for a command that changes something (not a read:
+/// `run_reads`). Store mutations for friction, roster, sessions, data, jobs,
+/// findings, state, practice, tasks, and decisions publish directly at their
+/// write sites so each write emits once regardless of how it was invoked.
 fn publish_store_changes(ctx: &Ctx, host: &str, logged: bool) {
     let path = ctx.path.as_str();
-    if path.is_empty() {
-        return; // a line that didn't parse ran nothing
-    }
-    let save = path == "roster pick" && ctx.changed("save");
-    let mut whats = Vec::new();
-    if FRICTION_WRITES.contains(&path) {
-        whats.push(agent_bus::CHANGED_FRICTION);
-    }
-    if ROSTER_WRITES.contains(&path) || save {
-        whats.push(agent_bus::CHANGED_ROSTER);
-    }
-    if logged && !run_reads(ctx, path) {
-        whats.push(agent_bus::CHANGED_HISTORY);
-    }
-    if whats.is_empty() {
+    if path.is_empty() || !logged || run_reads(ctx, path) {
         return;
     }
     let publisher = super::root::WarnPublisher(Arc::clone(ctx.bus_publisher()));
-    let at = agent_bus::Time::now();
-    for what in whats {
-        let _ = agent_service::EventPublisher::publish_changed(
-            &publisher,
-            &agent_bus::ChangedEvent {
-                host: host.to_string(),
-                what: what.to_string(),
-                id: String::new(),
-                at,
-            },
-        );
-    }
+    let _ = agent_service::EventPublisher::publish_changed(
+        &publisher,
+        &agent_bus::ChangedEvent {
+            host: host.to_string(),
+            what: agent_bus::CHANGED_HISTORY.to_string(),
+            id: String::new(),
+            at: agent_bus::Time::now(),
+        },
+    );
 }
-
-/// The commands that write friction (entries, votes, links): the remote
-/// halves of link, unlink and resolve publish from the bus's handler.
-pub const FRICTION_WRITES: &[&str] = &[
-    "friction add",
-    "friction +1",
-    "friction accept",
-    "friction resolve",
-    "friction link",
-    "friction unlink",
-    "dream friction accept",
-    "dream friction dup",
-    "dream friction link",
-    // A dream's own limitations are filed as friction.
-    "dream limitation",
-];
-
-/// The commands that write the roster ("roster pick" too, with --save).
-pub const ROSTER_WRITES: &[&str] = &[
-    "roster set",
-    "roster note",
-    "roster enable",
-    "roster disable",
-    "roster remove",
-    "dream roster note",
-];
 
 // Every command is classified here, for history's changed events: READS,
 // WRITES, or DEPENDS (its flags or arguments decide: run_reads). A group that

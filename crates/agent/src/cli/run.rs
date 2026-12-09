@@ -579,6 +579,23 @@ fn run_job(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     opts.no_limit_ok = args.no_limit_ok;
     opts.protect_termd = !args.no_protect;
     opts.quiet = ctx.quiet();
+    let job_pub = std::sync::Arc::clone(ctx.bus_publisher());
+    let job_host = ctx.cfg().host.clone();
+    opts.on_job_change = Some(std::sync::Arc::new(move |id| {
+        let publisher = super::root::WarnPublisher(std::sync::Arc::clone(&job_pub));
+        let _ = agent_service::EventPublisher::publish_changed(
+            &publisher,
+            &agent_bus::ChangedEvent {
+                host: job_host.clone(),
+                what: agent_bus::CHANGED_JOBS.to_string(),
+                id: id.to_string(),
+                at: agent_bus::Time::now(),
+            },
+        );
+        // Flush promptly so long-running jobs announce start immediately rather
+        // than waiting until `agent run` exits.
+        let _ = job_pub.flush(agent_bus::DEFAULT_FLUSH_TIMEOUT);
+    }));
 
     let finished = if !task_id.is_empty() {
         let ts = resolve_task_source_dir(ctx, task_id, &args.dir, &args.store, &cwd)?;
@@ -694,7 +711,8 @@ fn report_task_check(ctx: &Ctx, task_id: &str, store_flag: &str, j: &Job) {
 }
 
 fn run_list(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
-    let jobs = job::list(ctx.store()?, args.all)?;
+    let on_gone = |id: i64| ctx.publish_changed(agent_bus::CHANGED_JOBS, &id.to_string());
+    let jobs = job::list_with_hook(ctx.store()?, args.all, Some(&on_gone))?;
     if args.json {
         return ctx.print_json(&jobs);
     }
@@ -727,7 +745,8 @@ fn run_list(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
 }
 
 fn run_show(ctx: &Ctx, args: &Args, id: i64) -> anyhow::Result<()> {
-    let Some(j) = job::show(ctx.store()?, id)? else {
+    let on_gone = |gid: i64| ctx.publish_changed(agent_bus::CHANGED_JOBS, &gid.to_string());
+    let Some(j) = job::show_with_hook(ctx.store()?, id, Some(&on_gone))? else {
         anyhow::bail!("no job {id} (agent run --list --all lists them)");
     };
     if args.json {
@@ -841,6 +860,9 @@ fn run_promote(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         args.force,
     )?;
     let (name, sha) = (&p.script.name, short_sha(&p.script.sha256));
+    if !matches!(p.outcome, job::PromoteOutcome::Unchanged) {
+        ctx.publish_changed(agent_bus::CHANGED_DATA, name);
+    }
     let line = match p.outcome {
         job::PromoteOutcome::New => format!(
             "Promoted {} as {name} (sha256 {sha}): agent run {name} runs it.\n",
@@ -942,6 +964,9 @@ pub(crate) fn promote_fetched_check_script(
         force,
     )?;
     let sha = short_sha(&p.script.sha256);
+    if !matches!(p.outcome, job::PromoteOutcome::Unchanged) {
+        ctx.publish_changed(agent_bus::CHANGED_DATA, &p.script.name);
+    }
     let clean_name = clean_line(&p.script.name);
     let clean_store = clean_line(&script.store_host);
     let clean_source = clean_line(&script.source);
@@ -1008,6 +1033,7 @@ fn run_unpromote(ctx: &Ctx, name: &str, force: bool) -> anyhow::Result<()> {
         );
     }
     let u = job::unpromote(ctx.store()?, &ctx.data_dir(), name)?;
+    ctx.publish_changed(agent_bus::CHANGED_DATA, name);
     let what = match (&u.record, &u.file) {
         (Some(r), Some(f)) => format!(
             "Removed the script promoted as {name} (sha256 {}) and its file {f}",

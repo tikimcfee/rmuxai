@@ -652,13 +652,17 @@ pub fn run_roster_pick(ctx: &Ctx, args: &RosterPickArgs) -> anyhow::Result<()> {
     let rest = &rest[..rest.len().min(2)];
     let saved = match &save {
         None => None,
-        Some(name) => Some(agent_roster::save_pick(
-            ctx.store()?,
-            name,
-            first,
-            &opts.task,
-            &friction_caller(ctx).0,
-        )?),
+        Some(name) => {
+            let p = agent_roster::save_pick(
+                ctx.store()?,
+                name,
+                first,
+                &opts.task,
+                &friction_caller(ctx).0,
+            )?;
+            ctx.publish_changed(agent_bus::CHANGED_ROSTER, name);
+            Some(p)
+        }
     };
     if args.json {
         return ctx.print_json(&PickResult {
@@ -1040,6 +1044,7 @@ pub(crate) fn roster_note_by(ctx: &Ctx, args: &RosterNoteArgs, by: String) -> an
             supersedes: args.supersedes,
         },
     )?;
+    ctx.publish_changed(agent_bus::CHANGED_ROSTER, &n.id.to_string());
     let mut out = format!(
         "Noted #{} on {key}: {} on {}, from {}",
         n.id, n.verdict, n.task, n.source
@@ -1129,8 +1134,9 @@ pub fn run_roster_set(ctx: &Ctx, args: &RosterSetArgs) -> anyhow::Result<()> {
     };
     let (e, created) =
         agent_roster::set_entry(ctx.store()?, &key, &changes, &friction_caller(ctx).0)?;
-    let verb = if created { "Added" } else { "Updated" };
     let key = Key::of_entry(&e);
+    ctx.publish_changed(agent_bus::CHANGED_ROSTER, &key.to_string());
+    let verb = if created { "Added" } else { "Updated" };
     let mut out = format!("{verb} {key}.\n");
     if e.tasks.is_empty() {
         let _ = writeln!(
@@ -1200,6 +1206,7 @@ fn switch(ctx: &Ctx, args: &RosterEntryArgs, on: bool) -> anyhow::Result<()> {
     let key = entry_key(&args.args[0])?;
     let e = agent_roster::set_enabled(ctx.store()?, &key, on, &friction_caller(ctx).0)?;
     let key = Key::of_entry(&e);
+    ctx.publish_changed(agent_bus::CHANGED_ROSTER, &key.to_string());
     let out = if on {
         format!("Enabled {key}: pick offers it when its CLI is on PATH.\n")
     } else {
@@ -1219,6 +1226,7 @@ pub fn run_roster_disable(ctx: &Ctx, args: &RosterEntryArgs) -> anyhow::Result<(
 pub fn run_roster_remove(ctx: &Ctx, args: &RosterEntryArgs) -> anyhow::Result<()> {
     let key = entry_key(&args.args[0])?;
     agent_roster::remove_entry(ctx.store()?, &key)?;
+    ctx.publish_changed(agent_bus::CHANGED_ROSTER, &key.to_string());
     ctx.write_out(&format!(
         "Removed {key}; its notes stay, listed under the roster.\nNext: agent roster set {key} brings it back.\n"
     ))

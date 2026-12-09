@@ -1465,6 +1465,7 @@ pub fn run_untrack(ctx: &Ctx, args: &UntrackArgs) -> anyhow::Result<()> {
                     at: Time::now(),
                 })?;
             }
+            ctx.publish_changed(agent_bus::CHANGED_SESSIONS, "");
         }
         const SHOWN: usize = 40;
         for r in picked.iter().take(SHOWN) {
@@ -1570,6 +1571,9 @@ pub fn run_track(ctx: &Ctx, args: &TrackArgs) -> anyhow::Result<()> {
     for u in &picked {
         store.track_session(&u.harness, &u.session_id)?;
     }
+    if !picked.is_empty() {
+        ctx.publish_changed(agent_bus::CHANGED_SESSIONS, "");
+    }
     ctx.write_out(&format!("Tracking {} again.\n", plural(picked.len(), "session")))
 }
 
@@ -1664,6 +1668,7 @@ pub fn run_backup(ctx: &Ctx, args: &BackupArgs) -> anyhow::Result<()> {
             let _ = writeln!(out, "Deleted {} ({}).", plural(removed, "older backup"), human_bytes(freed));
         }
     }
+    ctx.publish_changed(agent_bus::CHANGED_DATA, "");
     ctx.write_out(&out)
 }
 
@@ -1787,6 +1792,9 @@ pub fn run_prune(ctx: &Ctx, args: &PruneArgs) -> anyhow::Result<()> {
         store.compact()?;
         let now = file_size(Path::new(&ctx.cfg().database_path));
         let _ = writeln!(out, "The database is {} (was {}).", human_bytes(now), human_bytes(was));
+    }
+    if !args.dry_run {
+        ctx.publish_changed(agent_bus::CHANGED_DATA, "");
     }
     ctx.write_out(&out)
 }

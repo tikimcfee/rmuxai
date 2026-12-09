@@ -145,7 +145,7 @@ pub struct AgentService {
     pub(crate) tmux: Arc<dyn Ops>,
     pub(crate) backends: Arc<Registry>,
     /// None: no bus
-    pub(crate) events: Option<Box<dyn EventPublisher>>,
+    pub(crate) events: Option<Arc<dyn EventPublisher>>,
     /// deliverer, if set, replaces how a deliverer process is started
     /// (start_deliverer).
     pub(crate) deliverer: Option<DelivererStarter>,

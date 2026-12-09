@@ -792,12 +792,6 @@ fn test_every_command_is_classified_read_or_write() {
     for p in agent_service::DREAM_READ_COMMANDS {
         assert_eq!(class_of(p), Some(Class::Read), "{p}");
     }
-    for p in super::history::FRICTION_WRITES
-        .iter()
-        .chain(super::history::ROSTER_WRITES)
-    {
-        assert_eq!(class_of(p), Some(Class::Write), "{p}");
-    }
 }
 
 fn live(name: &str) -> Agent {

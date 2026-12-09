@@ -328,6 +328,7 @@ pub fn run_friction_add(ctx: &Ctx, args: &FrictionAddArgs) -> anyhow::Result<()>
         ..Default::default()
     };
     store.add_friction(&mut f)?;
+    ctx.publish_changed(agent_bus::CHANGED_FRICTION, &f.id.to_string());
     ctx.write_out(&format!(
         "Filed friction #{} ({}){}.\n",
         f.id,
@@ -398,6 +399,7 @@ pub fn run_friction_vote(ctx: &Ctx, args: &FrictionVoteArgs) -> anyhow::Result<(
         v.note = note.trim().to_string();
     }
     ctx.store()?.add_friction_vote(&mut v)?;
+    ctx.publish_changed(agent_bus::CHANGED_FRICTION, &f.id.to_string());
     ctx.write_out(&format!(
         "Voted on friction #{} ({}, now +{}{dup_note}){}.\n",
         f.id,
@@ -975,6 +977,7 @@ pub fn run_friction_accept(ctx: &Ctx, args: &FrictionAcceptArgs) -> anyhow::Resu
     f.accepted_at = now;
     f.accept_note = args.note.trim().to_string();
     ctx.store()?.update_friction(&f)?;
+    ctx.publish_changed(agent_bus::CHANGED_FRICTION, &f.id.to_string());
     ctx.write_out(&format!(
         "Accepted friction #{} ({}): {}\n",
         f.id,
@@ -1108,6 +1111,7 @@ pub fn run_friction_resolve(ctx: &Ctx, args: &FrictionResolveArgs) -> anyhow::Re
         f.status = FRICTION_RESOLVED.to_string();
     }
     store.update_friction(&f)?;
+    ctx.publish_changed(agent_bus::CHANGED_FRICTION, &f.id.to_string());
 
     if let Some(o) = &original {
         let votes = match store.get_friction(o.id) {

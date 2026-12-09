@@ -374,6 +374,7 @@ pub fn run_add(ctx: &Ctx, args: &AddArgs) -> anyhow::Result<()> {
             "Finding #{id} says that already (agent findings show {id}).\n"
         ));
     }
+    ctx.publish_changed(agent_bus::CHANGED_FINDINGS, &id.to_string());
     let routed = route(ctx, id, &format!("filed by {}", f.filed_by))?;
     ctx.write_out(&format!("Filed finding #{id}. {routed}\n"))
 }
@@ -583,6 +584,7 @@ pub fn run_resolve(ctx: &Ctx, args: &ResolveArgs) -> anyhow::Result<()> {
     let by = if caller.is_empty() { "user".to_string() } else { caller };
     ctx.store()?
         .resolve_finding(f.id, status, &by, note, args.duplicate)?;
+    ctx.publish_changed(agent_bus::CHANGED_FINDINGS, &f.id.to_string());
     let told = tell_owner(ctx, &f, &by, status, note, args.duplicate);
     ctx.write_out(&format!("Finding #{} is {status}.{told}\n", f.id))
 }
@@ -713,6 +715,7 @@ pub fn run_owner(ctx: &Ctx, args: &OwnerArgs) -> anyhow::Result<()> {
             owners.insert(owner_key(&project), agent.to_string());
             ctx.store()?
                 .set_host_state(HOST_KEY_OWNERS, &serde_json::to_string(&owners)?)?;
+            ctx.publish_changed(agent_bus::CHANGED_FINDINGS, &owner_key(&project));
             let routed = route_waiting(ctx, &project)?;
             ctx.write_out(&format!("{agent} owns {dir}'s findings.{routed}\n"))
         }
@@ -722,6 +725,7 @@ pub fn run_owner(ctx: &Ctx, args: &OwnerArgs) -> anyhow::Result<()> {
             owners.remove(&owner_key(&project));
             ctx.store()?
                 .set_host_state(HOST_KEY_OWNERS, &serde_json::to_string(&owners)?)?;
+            ctx.publish_changed(agent_bus::CHANGED_FINDINGS, &owner_key(&project));
             ctx.write_out(&format!("{dir}'s findings go to the agent working there.\n"))
         }
         _ => anyhow::bail!("owner takes nothing, set <dir> <agent>, or clear <dir>"),
@@ -952,6 +956,7 @@ pub(crate) fn route(ctx: &Ctx, id: i64, filed: &str) -> anyhow::Result<String> {
     match sent {
         Ok(_) => {
             store.route_finding(id, &owner)?;
+            ctx.publish_changed(agent_bus::CHANGED_FINDINGS, &id.to_string());
             Ok(format!("Sent to {owner} ({why})."))
         }
         Err(e) => Ok(format!(
@@ -1113,6 +1118,7 @@ pub fn run_dream_finding(ctx: &Ctx, args: &AddArgs) -> anyhow::Result<()> {
             "Finding #{id} says that already (agent findings show {id}).\n"
         ));
     }
+    ctx.publish_changed(agent_bus::CHANGED_FINDINGS, &id.to_string());
     ctx.store()?.append_dream_diary(
         d.id,
         &format!(

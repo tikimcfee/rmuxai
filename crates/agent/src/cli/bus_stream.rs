@@ -1301,6 +1301,7 @@ pub(crate) struct TermdServiceResolver {
     serve_non_agent_namespaces: bool,
     store: Arc<Store>,
     build_id: String,
+    on_history: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl TermdServiceResolver {
@@ -1322,10 +1323,23 @@ impl TermdServiceResolver {
             serve_non_agent_namespaces,
             store,
             build_id,
+            on_history: None,
         }
     }
 
-    fn log_command(store: &Store, host: &str, build_id: &str, args: Vec<String>, took: Duration) {
+    pub(crate) fn with_on_history(mut self, on_history: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.on_history = Some(on_history);
+        self
+    }
+
+    fn log_command(
+        store: &Store,
+        host: &str,
+        build_id: &str,
+        on_history: Option<&(dyn Fn() + Send + Sync)>,
+        args: Vec<String>,
+        took: Duration,
+    ) {
         let mut rec = CommandRecord {
             started_at: Time::now(),
             duration_ms: took.as_millis() as i64,
@@ -1334,7 +1348,11 @@ impl TermdServiceResolver {
             build: build_id.to_owned(),
             ..Default::default()
         };
-        let _ = store.log_command(&mut rec);
+        if store.log_command(&mut rec).is_ok()
+            && let Some(cb) = on_history
+        {
+            cb();
+        }
     }
 }
 
@@ -1396,6 +1414,7 @@ impl ServiceResolver for TermdServiceResolver {
             &self.store,
             &self.own_host,
             &self.build_id,
+            self.on_history.as_deref(),
             vec![
                 "stream".into(),
                 "open".into(),
@@ -1409,6 +1428,7 @@ impl ServiceResolver for TermdServiceResolver {
         let store = Arc::clone(&self.store);
         let host = self.own_host.clone();
         let build_id = self.build_id.clone();
+        let on_history = self.on_history.clone();
         let service_owned = service.to_owned();
         let from_owned = from.to_owned();
         let on_close = Some(Box::new(move |why: &str, took: Duration| {
@@ -1416,6 +1436,7 @@ impl ServiceResolver for TermdServiceResolver {
                 &store,
                 &host,
                 &build_id,
+                on_history.as_deref(),
                 vec![
                     "stream".into(),
                     "close".into(),

@@ -187,7 +187,9 @@ pub fn serve_cleanup(
             build: agent_buildinfo::id(),
             ..Default::default()
         };
-        let _ = store.log_command(&mut rec); // best effort, as every command log row
+        if store.log_command(&mut rec).is_ok() {
+            ctx.publish_changed(agent_bus::CHANGED_HISTORY, "");
+        }
     }
     Ok(res? == 0)
 }

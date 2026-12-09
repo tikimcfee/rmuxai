@@ -880,14 +880,19 @@ pub fn serve_bus(
     // Serve the generic credit-windowed bus byte stream on `<data dir>/bus/stream.sock`
     // alongside the bus, stopping cleanly when `serve_bus` stops.
     let stream_lock = super::bus_stream::stream_lock_path(std::path::Path::new(&cfg.bus_dir()));
-    let stream_resolver: Arc<dyn agent_bus::ServiceResolver> =
-        Arc::new(super::bus_stream::TermdServiceResolver::new(
+    let stream_svc = Arc::clone(ctx.service()?);
+    let stream_resolver: Arc<dyn agent_bus::ServiceResolver> = Arc::new(
+        super::bus_stream::TermdServiceResolver::new(
             host.clone(),
-            ctx.service()?.agent_namespace().to_string(),
+            stream_svc.agent_namespace().to_string(),
             serve_non_agent_namespaces,
             Arc::clone(ctx.store()?),
-            ctx.service()?.build_id().to_string(),
-        ));
+            stream_svc.build_id().to_string(),
+        )
+        .with_on_history(Arc::new(move || {
+            stream_svc.publish_changed(agent_bus::CHANGED_HISTORY);
+        })),
+    );
     let stream_cfg = super::bus_stream::StreamServerConfig {
         own_host: host.clone(),
         bus_dir: std::path::PathBuf::from(cfg.bus_dir()),

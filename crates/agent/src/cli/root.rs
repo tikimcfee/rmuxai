@@ -955,6 +955,22 @@ impl Ctx {
         })
     }
 
+    /// Announces a store/host-state change on `rmux/<host>/changed`, best-effort
+    /// (lazy connect on first publish; flushed when the command exits).
+    pub fn publish_changed(&self, what: &str, id: &str) {
+        let Some(cfg) = self.cfg.get() else { return };
+        let publisher = WarnPublisher(Arc::clone(self.bus_publisher()));
+        let _ = agent_service::EventPublisher::publish_changed(
+            &publisher,
+            &agent_bus::ChangedEvent {
+                host: cfg.host.clone(),
+                what: what.to_string(),
+                id: id.to_string(),
+                at: agent_bus::Time::now(),
+            },
+        );
+    }
+
     /// What a Ctx for work off this command's thread needs: the bus's RPC
     /// handler, which serves each request with a Ctx of its own (Go: the
     /// package's shared state, which every goroutine reads). It opens the

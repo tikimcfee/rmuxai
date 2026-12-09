@@ -119,6 +119,7 @@ pub fn run_brief_set(ctx: &Ctx, args: &BriefSetArgs) -> anyhow::Result<()> {
         created_at: Time::now(),
     };
     store.set_task(&brief)?;
+    ctx.publish_changed(agent_bus::CHANGED_DATA, name);
 
     let verb = if existing.is_some() {
         "Updated"
@@ -306,6 +307,7 @@ pub fn run_brief_clear(ctx: &Ctx, args: &BriefClearArgs) -> anyhow::Result<()> {
     let name = &args.args[0];
     get_brief(ctx, name)?;
     ctx.store()?.delete_task(name)?;
+    ctx.publish_changed(agent_bus::CHANGED_DATA, name);
     ctx.write_out(&format!("Removed brief {name}.\n"))
 }
 
