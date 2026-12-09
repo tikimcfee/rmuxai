@@ -127,6 +127,7 @@ pub struct LinkPeer {
 
 /// The router configuration for this host (see the module docs).
 pub fn router_config(spec: &RouterSpec<'_>) -> anyhow::Result<zenoh::Config> {
+    check_bus_socket_path_len(spec.dir)?;
     zenoh::Config::from_json5(&router_json(spec)?.to_string())
         .map_err(|e| anyhow::anyhow!("bus router config: {e}"))
 }
@@ -233,6 +234,7 @@ pub fn router_json(spec: &RouterSpec<'_>) -> anyhow::Result<Value> {
 
 /// A local client's session: a client of this host's router, over its unix socket.
 pub fn client_config(dir: &Path) -> anyhow::Result<zenoh::Config> {
+    check_bus_socket_path_len(dir)?;
     let cfg = json!({
         "mode": "client",
         "connect": { "endpoints": [local_locator(dir)], "timeout_ms": 0, "exit_on_failure": true },
@@ -880,5 +882,35 @@ mod tests {
         let bus_err = format!("{:#}", check_bus_socket_path_len(&long_dir).unwrap_err());
         assert!(bus_err.contains(BUS_SOCKET_FILE), "{bus_err}");
         assert!(bus_err.contains("Unix socket limit"), "{bus_err}");
+
+        // `router_config` and `client_config` enforce the same check up front.
+        let root = tempfile::tempdir().unwrap();
+        let mut real_long = root.path().to_path_buf();
+        while local_socket(&real_long).as_os_str().len() <= max {
+            real_long.push("nested-bus-dir-segment");
+        }
+        std::fs::create_dir_all(&real_long).unwrap();
+        let id = crate::identity::init_identity(&real_long, "host-long").unwrap();
+        let sock_str = local_socket(&real_long).display().to_string();
+        let r_err = format!(
+            "{:#}",
+            router_config(&RouterSpec {
+                dir: &real_long,
+                id: &id,
+                peers: &[],
+                listen: None,
+                remote_ops: None,
+            })
+            .unwrap_err()
+        );
+        assert!(
+            r_err.contains(&sock_str) && r_err.contains("Unix socket limit"),
+            "{r_err}"
+        );
+        let c_err = format!("{:#}", client_config(&real_long).unwrap_err());
+        assert!(
+            c_err.contains(&sock_str) && c_err.contains("Unix socket limit"),
+            "{c_err}"
+        );
     }
 }
