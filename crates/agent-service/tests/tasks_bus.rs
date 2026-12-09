@@ -2,8 +2,8 @@
 //! real linked `agent-busd` routers (hub <-> leaf):
 //! - leaf -> hub `OP_TASKS` records the verified leaf host (`worker@leaf`),
 //!   rewriting a forged `from` host (`worker@hub`);
-//! - legacy-key `decide_answer` is refused by `AgentService::tasks` with its
-//!   exact error message returned to the caller;
+//! - retired legacy-key `decide_answer` (`rmux/hub/rpc/tasks`) is refused
+//!   immediately by the bus ACL + unserved queryable (`NoRespondersError`);
 //! - real `AgentService::tasks` publishes `ChangedEvent { what: "tasks" | "decisions", id }`
 //!   that crosses the hub <-> leaf link.
 
@@ -19,10 +19,10 @@ use agent_base::await_;
 use agent_base::config::Config;
 use agent_bus::{
     ALL_OPS, AnswerProof, BusEvent, CHANGED_DECISIONS, CHANGED_TASKS, ChangedEvent, Context,
-    DaemonConfig, DecisionAnswerRequest, DecisionAskRequest, OP_TASKS, Publisher, RPCResponse,
-    RpcClient, StatusEvent, TaskAction, TaskCreateRequest, TaskReply, TaskRequest, connect_local,
+    DaemonConfig, DecisionAnswerRequest, DecisionAskRequest, OP_TASKS, Publisher, RpcClient,
+    StatusEvent, TaskAction, TaskCreateRequest, TaskReply, TaskRequest, connect_local,
     init_identity, installed_busd, is_no_responders, serve_rpc, start_daemon, subject_alive,
-    subject_rpc, subject_serves, subscribe_all_kinds, trust_peer,
+    subject_serves, subscribe_all_kinds, trust_peer,
 };
 use agent_service::{AgentService, EventPublisher, new_rpc_handler};
 use agent_store::Store;
@@ -282,24 +282,23 @@ fn real_service_tasks_over_bus_vouches_host_refuses_legacy_and_publishes_changed
         }
     }
 
-    // 3. Legacy-key `decide_answer` on `rmux/hub/rpc/tasks` is refused by real
-    // AgentService::tasks and returns its error message to the caller.
+    // 3. Retired 4-segment legacy-key `decide_answer` on `rmux/hub/rpc/tasks` is
+    // refused immediately by the bus ACL + unserved queryable (`NoRespondersError`).
     let legacy_answer = TaskRequest::new(TaskAction::DecideAnswer(DecisionAnswerRequest {
         id: dec.id.clone(),
         answer_verbatim: "Spoofed legacy approval".into(),
         ..Default::default()
     }))
     .with_proof(AnswerProof::Person);
-    let raw = leaf_conn
+    let err = leaf_conn
         .request(
-            &subject_rpc("hub", OP_TASKS),
+            &format!("rmux/hub/rpc/{OP_TASKS}"),
             serde_json::to_vec(&legacy_answer).unwrap(),
             Duration::from_secs(5),
         )
-        .expect("legacy-key request gets RPCResponse");
-    let resp: RPCResponse = serde_json::from_slice(&raw.data).unwrap();
+        .unwrap_err();
     assert!(
-        resp.error.contains("unverified legacy caller") && resp.error.contains(&dec.id),
-        "expected service legacy refusal, got {resp:?}"
+        is_no_responders(&err),
+        "expected legacy-key request to be refused with NoRespondersError, got {err:#}"
     );
 }

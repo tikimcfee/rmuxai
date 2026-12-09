@@ -389,11 +389,10 @@ fn test_spawn_canceled_during_startup_leaves_nothing() {
     }
 }
 
-// A spawn on the bus's legacy key (an older agent) keeps the parent it
-// claims, since replies go to it, and the agent is marked: nobody checked
-// that parent's host.
+// A spawn on the retired 4-segment legacy key `rmux/h1/rpc/spawn` is refused
+// immediately (ACL drop + unserved) and spawns nothing.
 #[test]
-fn test_rpc_spawn_on_the_legacy_key_marks_its_parent_unverified() {
+fn test_rpc_spawn_on_the_legacy_key_is_refused() {
     require_termd!();
     let env = setup_test_env();
     let bus = crate::require_bus!();
@@ -406,27 +405,21 @@ fn test_rpc_spawn_on_the_legacy_key_marks_its_parent_unverified() {
         spawned_by: "lead@laptop".into(),
         ..Default::default()
     };
-    let msg = bus
+    let err = bus
         .connect()
         .request(
-            &agent_bus::subject_rpc("h1", agent_bus::OP_SPAWN),
+            &format!("rmux/h1/rpc/{}", agent_bus::OP_SPAWN),
             serde_json::to_vec(&req).unwrap(),
-            Duration::from_secs(60),
+            Duration::from_secs(5),
         )
-        .unwrap();
-    let resp: agent_bus::RPCResponse = serde_json::from_slice(&msg.data).unwrap();
-    assert_eq!(resp.error, "");
-    let a = env.store.get_agent("olds").unwrap().expect("spawned");
-    assert_eq!(a.spawned_by, "lead@laptop");
-    let mark = env
-        .store
-        .get_state("olds", STATE_KEY_SPAWNED_BY_UNVERIFIED)
-        .unwrap()
-        .map(|e| e.value);
-    assert_eq!(
-        mark.as_deref(),
-        Some("lead@laptop (host not verified)"),
-        "want the agent marked"
+        .unwrap_err();
+    assert!(
+        agent_bus::is_no_responders(&err),
+        "legacy spawn key should be refused: {err:#}"
+    );
+    assert!(
+        env.store.get_agent("olds").unwrap().is_none(),
+        "refused legacy spawn must not create an agent"
     );
 }
 

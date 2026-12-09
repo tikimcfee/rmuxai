@@ -12,7 +12,7 @@ use agent_bus::{
     ResumeResponse, ScreenFrames, ScreenOpened, ScreenRequest, SendRequest, SendResponse,
     SpawnRequest, SpawnResponse, StateEntryInfo, StateRequest, StateResponse, StatusEvent,
     StatusRequest, StatusResponse, Time, WaitOptions, connect_local, init_identity, publish_status,
-    start_daemon, subject_rpc, subject_status, trust_peer,
+    start_daemon, subject_rpc_from, subject_status, trust_peer,
 };
 use tempfile::TempDir;
 
@@ -462,7 +462,7 @@ pub fn answer_all(
     answer: impl Fn(&Msg) -> String + Send + Sync + 'static,
 ) -> CallbackSubscription {
     let sub = nc
-        .serve(&subject_rpc(host, "*"), move |m| {
+        .serve(&subject_rpc_from(host, "*", "*"), move |m| {
             let reply = answer(&m);
             let _ = m.respond(reply.into_bytes());
         })
@@ -473,7 +473,7 @@ pub fn answer_all(
 
 pub fn request_once(nc: &Conn, host: &str, op: &str) -> anyhow::Result<String> {
     let msg = nc.request(
-        &subject_rpc(host, op),
+        &subject_rpc_from(host, op, nc.caller()),
         b"{}".to_vec(),
         Duration::from_secs(1),
     )?;
@@ -485,7 +485,7 @@ pub fn request(nc: &Conn, host: &str, op: &str) -> anyhow::Result<String> {
     let mut last_err: Option<anyhow::Error> = None;
     await_::poll(Duration::from_secs(5), || {
         match nc.request(
-            &subject_rpc(host, op),
+            &subject_rpc_from(host, op, nc.caller()),
             b"{}".to_vec(),
             Duration::from_millis(200),
         ) {

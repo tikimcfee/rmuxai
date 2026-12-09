@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 use agent_base::await_;
 use agent_bus::{
     ALL_OPS, AnswerProof, BusEvent, CHANGED_DECISIONS, CHANGED_TASKS, Caller, ChangedEvent,
-    Context, DecisionAnswerRequest, Handler, OP_LIST, OP_TASKS, RPCResponse, RpcClient, TaskAction,
+    Context, DecisionAnswerRequest, Handler, OP_LIST, OP_TASKS, RpcClient, TaskAction,
     TaskCreateRequest, TaskDecisionFloors, TaskItem, TaskReply, TaskRequest, TaskState,
     TaskStoreInfo, TaskWhereReply, is_no_responders, publish_changed, serve_rpc, subject_alive,
-    subject_rpc, subject_serves, subscribe_all_kinds, task_store_hosts,
+    subject_serves, subscribe_all_kinds, task_store_hosts,
 };
 
 use crate::common::{BusHost, linked_pair, require_busd, settle_link, wait_interest, wait_linked};
@@ -255,32 +255,27 @@ fn test_tasks_leaf_to_hub_vouch_legacy_refusal_and_no_role_no_responders() {
     assert_eq!(seen[0].0, Some(Caller::verified("leaf")));
     assert_eq!(seen[0].1.from, "worker@leaf");
 
-    // 3. Legacy-key `decide_answer` (directly on `rmux/hub/rpc/tasks`) delivers
-    // Caller::unverified() and returns the service's refusal error text verbatim.
+    // 3. Retired 4-segment legacy key `rmux/hub/rpc/tasks` is rejected immediately
+    // by the bus ACL (and no longer served), never reaching `hub_handler`.
     let legacy_req = TaskRequest::new(TaskAction::DecideAnswer(DecisionAnswerRequest {
         id: "hub-d1".into(),
         answer_verbatim: "Approved".into(),
         ..Default::default()
     }))
     .with_proof(AnswerProof::Person);
-    let raw_msg = pair
+    let err = pair
         .leaf_conn
         .request(
-            &subject_rpc("hub", OP_TASKS),
+            &format!("rmux/hub/rpc/{OP_TASKS}"),
             serde_json::to_vec(&legacy_req).unwrap(),
             Duration::from_secs(5),
         )
-        .expect("legacy-key request should receive RPCResponse");
-    let rpc_resp: RPCResponse = serde_json::from_slice(&raw_msg.data).unwrap();
+        .unwrap_err();
     assert!(
-        rpc_resp
-            .error
-            .contains("cannot answer decision hub-d1 from an unverified legacy caller"),
-        "expected legacy refusal in RPCResponse, got {rpc_resp:?}"
+        is_no_responders(&err),
+        "legacy key must be rejected with NoRespondersError, got: {err:#}"
     );
-    let seen = hub_handler.take_seen();
-    assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0].0, Some(Caller::unverified()));
+    assert!(hub_handler.take_seen().is_empty());
 
     // 4. Leaf without the task-store role gives NoRespondersError (not an error reply),
     // naming `bus/settings.json` and `agent bus restart --remote-ops ...`.

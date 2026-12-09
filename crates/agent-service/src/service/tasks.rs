@@ -62,8 +62,7 @@ impl std::error::Error for TaskNotFoundError {}
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskCaller {
     /// Bus-verified host of the caller (`Some(local_host)` for local CLI calls
-    /// on the store host; `None` for calls arriving on the legacy unverified
-    /// bus key `rmux/<host>/rpc/tasks`).
+    /// on the store host; `None` only for defensive unverified checks/tests).
     pub verified_host: Option<String>,
     /// Claimed agent name (bare name or `name@host`; empty for a person).
     /// Always vouched against `verified_host` before recording.
@@ -87,7 +86,7 @@ impl TaskCaller {
     }
 
     /// Caller constructed by a bus RPC handler from `ctx.caller()` and the wire
-    /// [`TaskRequest`]. A missing or legacy `Caller` yields `verified_host: None`.
+    /// [`TaskRequest`]. A missing `Caller` (or one with `host: None`) yields `verified_host: None`.
     pub fn from_bus(bus_caller: Option<&Caller>, req: &TaskRequest) -> Self {
         Self {
             verified_host: bus_caller.and_then(|c| c.host.clone()),
@@ -96,7 +95,7 @@ impl TaskCaller {
         }
     }
 
-    /// Legacy unverified caller (`verified_host: None`), for tests and legacy paths.
+    /// Unverified caller (`verified_host: None`), for tests and defensive paths.
     pub fn unverified(agent: impl Into<String>, proof: Option<AnswerProof>) -> Self {
         Self {
             verified_host: None,

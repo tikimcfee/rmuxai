@@ -392,16 +392,15 @@ fn test_template_start_from_another_host() {
 
     // A request carrying a command, directory, brief and backend of its own:
     // the hub reads none of them.
-    let bus = h.hub.bus().unwrap();
+    let leaf_conn = h.leaf.ctx.bus_connect().unwrap();
     let raw = serde_json::json!({
         "action": "start", "template": "other", "from": "lead@leaf",
         "cwd": "/", "backend": "agy", "brief": "/etc/hostname", "model": "x",
         "command": "rm -rf /", "name": "evil", "state": {"template": "evil"},
     });
-    let reply = bus
-        .conn
+    let reply = leaf_conn
         .request(
-            &agent_bus::subject_rpc("hub", "template"),
+            &agent_bus::subject_rpc_from("hub", "template", leaf_conn.caller()),
             raw.to_string(),
             Duration::from_secs(20),
         )
@@ -445,6 +444,7 @@ fn test_template_start_from_another_host() {
     // own agents.
     agent_bus::init_identity(h.hub.cfg.bus_dir(), "alpha").unwrap();
     agent_bus::rename_identity(h.hub.cfg.bus_dir(), "alpha", "hub").unwrap();
+    let bus = h.hub.bus().unwrap();
     let rpc = RpcClient::new(bus.connect(), Duration::from_secs(20));
     for (from, want) in [
         ("lead@hub", "names an agent on this host (hub)"),

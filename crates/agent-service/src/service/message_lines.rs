@@ -109,8 +109,8 @@ impl AgentService {
                 s => format!("{s}@{host}"),
             },
         };
-        // Sent on the legacy key: the host is the sender's claim, and the
-        // line says so (its origin is marked already).
+        // Historical entry whose origin was recorded unverified: preserve the
+        // marker on the rendered sender line when not already present.
         let sender = if origin.ends_with(HOST_NOT_VERIFIED) && !sender.ends_with(HOST_NOT_VERIFIED)
         {
             format!("{sender} {HOST_NOT_VERIFIED}")

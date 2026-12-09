@@ -16583,6 +16583,7 @@ mod tests {
             let no_resp_err: anyhow::Error = agent_bus::NoRespondersError {
                 host: host.into(),
                 op: "input".into(),
+                hint: None,
             }
             .into();
             let malformed_err =
@@ -16870,6 +16871,7 @@ mod tests {
             let no_resp_err: anyhow::Error = agent_bus::NoRespondersError {
                 host: host.into(),
                 op: "screen".into(),
+                hint: None,
             }
             .into();
             let local_err = anyhow::anyhow!(

@@ -13,7 +13,7 @@ use agent_bus::{
     RespondRequest, ResumeRequest, ResumeResponse, RpcClient, RpcServer, SCREEN_CLOSE, SCREEN_LIST,
     SCREEN_NEXT, SCREEN_OPEN, SCREEN_REPAINT, SCREEN_VIEW, ScreenOpened, ScreenRequest, ScreenView,
     SendRequest, SpawnRequest, SpawnResponse, StateRequest, StatusRequest, StatusResponse,
-    connect_local, is_no_responders, serve_rpc, subject_rpc, subject_rpc_from,
+    connect_local, is_no_responders, serve_rpc, subject_rpc_from,
 };
 
 use crate::common::{self, FakeRpc, LAZY_DELAY, RecordedReq, TestBus};
@@ -1434,7 +1434,7 @@ fn test_rpc_malformed_requests() {
     for (op, body, want) in cases {
         let msg = other
             .request(
-                &subject_rpc("h1", op),
+                &subject_rpc_from("h1", op, other.caller()),
                 body.as_bytes().to_vec(),
                 Duration::from_secs(2),
             )
@@ -1727,8 +1727,9 @@ fn test_rpc_callers_are_named_as_their_bus_identity() {
 
 // An identity host file that doesn't hold a host name is never a caller name:
 // the config's host is used (as this bus knows it, verified). One that holds
-// another host's name is taken (it's what the lists would know), so here, on
-// a bus that isn't that host's, the call goes legacy, unverified.
+// another host's name is taken (it's what the lists would know), so on a bus
+// that isn't that host's the call is refused by the access list with no
+// legacy fallback.
 #[test]
 fn test_rpc_a_bad_identity_name_falls_back_to_the_configs() {
     let Some(_) = common::require_busd() else {
@@ -1738,22 +1739,30 @@ fn test_rpc_a_bad_identity_name_falls_back_to_the_configs() {
     let fake = FakeRpc::new();
     let _srv = serve_rpc(&bus.conn, "h1", fake.clone(), ALL_OPS).unwrap();
     let host_file = bus.host.dir().join("host");
-    for (content, want) in [
-        ("a/b\n", Caller::verified("Mixed")),
-        ("x y\n", Caller::verified("Mixed")),
-        ("*\n", Caller::verified("Mixed")),
-        ("**\n", Caller::verified("Mixed")),
-        ("Mixed\nextra\n", Caller::verified("Mixed")),
-        ("\u{feff}Mixed\n", Caller::verified("Mixed")),
-        ("", Caller::verified("Mixed")),
-        ("Other\n", Caller::unverified()),
+    for content in [
+        "a/b\n",
+        "x y\n",
+        "*\n",
+        "**\n",
+        "Mixed\nextra\n",
+        "\u{feff}Mixed\n",
+        "",
     ] {
         std::fs::write(&host_file, content).unwrap();
         let conn = connect_local(bus.host.dir(), "Mixed").unwrap();
         let client = RpcClient::new(conn, Duration::from_secs(3));
         client.list(&Context::background(), "h1").unwrap();
-        assert_eq!(fake.last_caller(), Some(want), "host file {content:?}");
+        assert_eq!(
+            fake.last_caller(),
+            Some(Caller::verified("Mixed")),
+            "host file {content:?}"
+        );
     }
+    std::fs::write(&host_file, "Other\n").unwrap();
+    let conn = connect_local(bus.host.dir(), "Mixed").unwrap();
+    let client = RpcClient::new(conn, Duration::from_secs(3));
+    let err = client.list(&Context::background(), "h1").unwrap_err();
+    assert!(is_no_responders(&err), "host file Other: {err:#}");
 }
 
 // A link or unlink comes from the caller's own entry: naming another host's
@@ -1795,10 +1804,10 @@ fn test_rpc_friction_links_come_from_the_callers_entries() {
     );
 }
 
-// The legacy key (an older caller, or a call through an older hub) is still
-// served, with no verified caller: a send's tag stays as claimed, marked.
+// The retired 4-segment legacy key `rmux/<host>/rpc/<op>` is neither allowed
+// by the ACL nor served by `serve_rpc`: calls fail immediately as unanswered.
 #[test]
-fn test_rpc_legacy_key_is_served_unverified() {
+fn test_rpc_legacy_key_is_refused() {
     let Some((bus, fake, _client, _srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
         return;
     };
@@ -1808,24 +1817,18 @@ fn test_rpc_legacy_key_is_served_unverified() {
         from: "lead@laptop".to_string(),
         ..Default::default()
     };
-    let msg = bus
+    let start = Instant::now();
+    let err = bus
         .connect_another()
         .request(
-            &subject_rpc("h1", OP_SEND),
+            &format!("rmux/h1/rpc/{OP_SEND}"),
             serde_json::to_vec(&req).unwrap(),
             Duration::from_secs(5),
         )
-        .unwrap();
-    let resp: RPCResponse = serde_json::from_slice(&msg.data).unwrap();
-    assert_eq!(resp.error, "");
-    match fake.last() {
-        Some(RecordedReq::Send(got)) => {
-            assert_eq!(got.message, "[from lead@laptop] (host not verified) hi");
-            assert_eq!(got.from, "lead@laptop");
-        }
-        other => panic!("unexpected recorded req: {other:?}"),
-    }
-    assert_eq!(fake.last_caller(), Some(Caller::unverified()));
+        .unwrap_err();
+    assert!(is_no_responders(&err), "legacy key: {err:#}");
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(fake.last(), None);
 }
 
 // A local client calls only as its own host: a key naming another caller, or
@@ -1863,19 +1866,19 @@ fn test_rpc_local_clients_call_only_as_their_host() {
     assert_eq!(fake.last_caller(), Some(Caller::verified("test")));
 }
 
-// A caller against a host that serves only the legacy key (an older agent)
-// asks on the new key, hears at once that nothing serves it, and asks once
-// more on the legacy key.
+// `RpcClient` calls only the verified-caller key `rmux/<host>/rpc/<op>/<caller>`
+// and never falls back to the retired 4-segment legacy key `rmux/<host>/rpc/<op>`,
+// even when a queryable is listening on the legacy key.
 #[test]
-fn test_rpc_falls_back_to_the_legacy_key_once() {
+fn test_rpc_never_falls_back_to_the_legacy_key() {
     let Some(bus) = TestBus::start() else {
         return;
     };
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen_cl = Arc::clone(&seen);
-    let _old = bus
+    let _legacy = bus
         .conn
-        .serve(&subject_rpc("old", "*"), move |m| {
+        .serve("rmux/old/rpc/*", move |m| {
             seen_cl.lock().unwrap().push(m.subject.clone());
             let data = serde_json::value::to_raw_value(&StatusResponse {
                 status: "idle".to_string(),
@@ -1890,89 +1893,15 @@ fn test_rpc_falls_back_to_the_legacy_key_once() {
         })
         .unwrap();
     bus.conn.flush().unwrap();
-    let client = RpcClient::new(bus.connect_another(), Duration::ZERO);
-    let ctx = Context::background();
-    let start = Instant::now();
-    let st = client.status(&ctx, &AgentRef::new("w", "old")).unwrap();
-    assert_eq!(st.status, "idle");
-    assert!(
-        start.elapsed() < Duration::from_secs(1),
-        "falling back took {:?}",
-        start.elapsed()
-    );
-    assert_eq!(*seen.lock().unwrap(), vec!["rmux/old/rpc/status"]);
-
-    // Nobody serves either key: both fail at once.
-    let start = Instant::now();
-    let err = client
-        .status(&ctx, &AgentRef::new("w", "ghost"))
-        .unwrap_err();
-    assert!(is_no_responders(&err), "{err:#}");
-    assert!(start.elapsed() < Duration::from_secs(1));
-}
-
-// A host that has answered on its verified key never falls back to the legacy
-// key again, even from a new connection (a local bus reconnect): with its
-// verified queryable missing for a moment, as while a link comes back, the call
-// is unanswered rather than sent to the legacy key, where it would be served as
-// an unverified caller.
-#[test]
-fn test_rpc_verified_host_never_falls_back_to_the_legacy_key() {
-    let Some(bus) = TestBus::start() else {
-        return;
-    };
-    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let answer = |seen: Arc<std::sync::Mutex<Vec<String>>>| {
-        move |m: agent_bus::Msg| {
-            seen.lock().unwrap().push(m.subject.clone());
-            let data = serde_json::value::to_raw_value(&StatusResponse {
-                status: "idle".to_string(),
-                ..Default::default()
-            })
-            .unwrap();
-            let resp = RPCResponse {
-                error: String::new(),
-                data: Some(data),
-            };
-            let _ = m.respond(serde_json::to_vec(&resp).unwrap());
-        }
-    };
-    let verified = bus
-        .conn
-        .serve(
-            &subject_rpc_from("flip", "*", "*"),
-            answer(Arc::clone(&seen)),
-        )
-        .unwrap();
-    let _legacy = bus
-        .conn
-        .serve(&subject_rpc("flip", "*"), answer(Arc::clone(&seen)))
-        .unwrap();
-    bus.conn.flush().unwrap();
 
     let client = RpcClient::new(bus.connect_another(), Duration::ZERO);
     let ctx = Context::background();
-    let st = client.status(&ctx, &AgentRef::new("w", "flip")).unwrap();
-    assert_eq!(st.status, "idle");
-    {
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 1, "{seen:?}");
-        assert!(seen[0].starts_with("rmux/flip/rpc/status/"), "{seen:?}");
+    for host in ["old", "ghost"] {
+        let start = Instant::now();
+        let err = client.status(&ctx, &AgentRef::new("w", host)).unwrap_err();
+        assert!(is_no_responders(&err), "{host}: {err:#}");
+        assert!(start.elapsed() < Duration::from_secs(1), "{host}");
     }
-
-    // The verified queryable goes away; the legacy one still answers.
-    drop(verified);
-    bus.conn.flush().unwrap();
-    seen.lock().unwrap().clear();
-
-    let err = client
-        .status(&ctx, &AgentRef::new("w", "flip"))
-        .unwrap_err();
-    assert!(is_no_responders(&err), "{err:#}");
-    // A new connection to the same bus (a reconnect) remembers it too.
-    let again = RpcClient::new(bus.connect_another(), Duration::ZERO);
-    let err = again.status(&ctx, &AgentRef::new("w", "flip")).unwrap_err();
-    assert!(is_no_responders(&err), "{err:#}");
     assert!(
         seen.lock().unwrap().is_empty(),
         "the legacy key was asked: {:?}",

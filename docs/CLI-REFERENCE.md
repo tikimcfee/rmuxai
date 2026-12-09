@@ -232,8 +232,8 @@ which goes by its environment alone:
 In a message from
 another host, the tag's host is verified by the bus (the receiving host
 puts in the host the call came from, whatever the sender wrote), and the
-name is the sender's claim. A message from a host whose `agent` predates
-that is marked `[from name@host] (host not verified) ...`. A slash command
+name is the sender's claim (historical entries from older hosts can still
+carry `(host not verified)`). A slash command
 (`/compact`, `/model claude-fable-5-1`) is left unmarked whoever sends it,
 so the CLI runs it (`agent history` still records who sent it). A message
 starting with a path (`/tmp/out.txt is ready`) isn't a command. Claude's

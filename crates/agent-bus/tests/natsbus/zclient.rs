@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use agent_bus::zconfig::local_locator;
 use agent_bus::{
     AgentRef, Conn, Context, PeerBundle, RpcClient, StatusEvent, connect_local, is_no_bus,
-    is_no_responders, is_timeout, publish_status, serve_rpc, subject_local, subject_rpc,
+    is_no_responders, is_timeout, publish_status, serve_rpc, subject_local, subject_rpc_from,
     subject_status, wait,
 };
 use zenoh::query::Queryable;
@@ -93,8 +93,8 @@ fn test_request_answered_unserved_dropped_and_timed_out() {
     let client = bus.connect();
 
     let _ok = server
-        .serve(&subject_rpc("hub", "*"), |m| {
-            match m.subject.rsplit('/').next().unwrap() {
+        .serve(&subject_rpc_from("hub", "*", "*"), |m| {
+            match m.subject.split('/').nth(3).unwrap_or("") {
                 "status" => {
                     let _ = m.respond(format!(
                         "ran {}: {}",
@@ -115,17 +115,24 @@ fn test_request_answered_unserved_dropped_and_timed_out() {
     server.flush().unwrap();
 
     let got = client
-        .request(&subject_rpc("hub", "status"), "hi", Duration::from_secs(2))
+        .request(
+            &subject_rpc_from("hub", "status", client.caller()),
+            "hi",
+            Duration::from_secs(2),
+        )
         .unwrap();
     assert_eq!(
         String::from_utf8_lossy(&got.data),
-        "ran rmux/hub/rpc/status: hi"
+        "ran rmux/hub/rpc/status/hub: hi"
     );
-    assert_eq!(got.subject, "rmux/hub/rpc/status");
+    assert_eq!(got.subject, "rmux/hub/rpc/status/hub");
 
     for (key, what) in [
-        (subject_rpc("ghost", "list"), "unserved"),
-        (subject_rpc("hub", "keys"), "dropped"),
+        (
+            subject_rpc_from("ghost", "list", client.caller()),
+            "unserved",
+        ),
+        (subject_rpc_from("hub", "keys", client.caller()), "dropped"),
     ] {
         let t = Instant::now();
         let err = client
@@ -139,7 +146,11 @@ fn test_request_answered_unserved_dropped_and_timed_out() {
         );
     }
     let err = client
-        .request(&subject_rpc("ghost", "list"), "", Duration::from_secs(1))
+        .request(
+            &subject_rpc_from("ghost", "list", client.caller()),
+            "",
+            Duration::from_secs(1),
+        )
         .unwrap_err();
     assert_eq!(
         err.to_string(),
@@ -148,7 +159,11 @@ fn test_request_answered_unserved_dropped_and_timed_out() {
 
     let t = Instant::now();
     let err = client
-        .request(&subject_rpc("hub", "slow"), "", Duration::from_millis(200))
+        .request(
+            &subject_rpc_from("hub", "slow", client.caller()),
+            "",
+            Duration::from_millis(200),
+        )
         .unwrap_err();
     assert!(is_timeout(&err), "{err:#}");
     let took = t.elapsed();

@@ -8,13 +8,12 @@
 //! [`Context`]. Callbacks run on threads of our own, never on Zenoh's, which
 //! can stall the session if blocked.
 
-use std::collections::HashSet;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-#[cfg(feature = "test-seams")]
-use std::sync::Condvar;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+#[cfg(feature = "test-seams")]
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use agent_base::gostd::strconv::quote;
@@ -42,7 +41,7 @@ use crate::contract::{
     ScreenAttachment, ScreenFrames, ScreenList, ScreenOpened, ScreenRequest, ScreenView,
     SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageRequest, StageResponse,
     StateRequest, StateResponse, StatusRequest, StatusResponse, TEMPLATE_RESUME, TEMPLATE_START,
-    TemplateRequest, TemplateResponse, subject_local, subject_rpc, subject_rpc_from, subject_view,
+    TemplateRequest, TemplateResponse, subject_local, subject_rpc_from, subject_view,
     validate_host,
 };
 use crate::daemon::BUS_URL_FILE;
@@ -72,25 +71,6 @@ pub const SCREEN_NEXT_TIMEOUT: Duration = SCREEN_POLL.saturating_add(Duration::f
 
 /// Local connect timeout: hooks call `connect_local` on every agent event.
 pub const LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
-
-/// Set once a process has said its own bus answered only on the legacy key.
-static LEGACY_WARNED: AtomicBool = AtomicBool::new(false);
-
-/// The `(bus url, caller, host)` triples whose `host` has answered on its
-/// verified key in this process. [`Conn::call_op`] never falls back to the
-/// legacy key for them. It lives for the process rather than the [`Conn`]: a
-/// local bus reconnect makes a new `Conn`, and the reconnect window is exactly
-/// when a host's verified queryable can be missing for a moment while the link
-/// comes back. Falling back then opened screen streams unverified, and the next
-/// call on the verified key was refused as another caller's. The url and caller
-/// are part of the key so scratch buses in one test process don't share it.
-static VERIFIED_HOSTS: LazyLock<Mutex<HashSet<(String, String, String)>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
-
-/// Bounds [`VERIFIED_HOSTS`]. A host talks to a handful of peers; a test binary
-/// opening many scratch buses could grow it, so it is cleared when full (the
-/// cost is one more legacy fallback for a host until it answers verified again).
-const MAX_VERIFIED_HOSTS: usize = 4096;
 
 /// Bounds [`Conn::flush`].
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -124,16 +104,29 @@ pub struct RemoteError {
 
 /// Returned when no bus answered a request for `host` and `op`: nothing serves
 /// it, or a link's access-control list refused it.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error(
-    "no bus answering for host {} (is its bus running and linked, and does it allow {}?)",
-    quote(.host),
-    quote(.op)
-)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoRespondersError {
     pub host: String,
     pub op: String,
+    pub hint: Option<String>,
 }
+
+impl std::fmt::Display for NoRespondersError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "no bus answering for host {} (is its bus running and linked, and does it allow {}?)",
+            quote(&self.host),
+            quote(&self.op),
+        )?;
+        if let Some(hint) = &self.hint {
+            write!(f, "; {hint}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for NoRespondersError {}
 
 /// Returned when `host` did not reply to `op` before `timeout` elapsed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -575,13 +568,37 @@ enum GetError {
 }
 
 impl GetError {
-    fn into_error(self, host: &str, op: &str, timeout: Duration) -> anyhow::Error {
+    fn into_error(
+        self,
+        host: &str,
+        op: &str,
+        timeout: Duration,
+        own_host: &str,
+        own_caller: &str,
+    ) -> anyhow::Error {
         match self {
-            Self::Unanswered => NoRespondersError {
-                host: host.to_string(),
-                op: op.to_string(),
+            Self::Unanswered => {
+                let target_is_own = !host.is_empty()
+                    && (host.eq_ignore_ascii_case(own_host)
+                        || host.eq_ignore_ascii_case(own_caller));
+                let identity = if !own_caller.is_empty() {
+                    own_caller
+                } else {
+                    own_host
+                };
+                let hint = target_is_own.then(|| {
+                    format!(
+                        "run `agent bus status` to check this host's bus and identity name (calling as {})",
+                        quote(identity)
+                    )
+                });
+                NoRespondersError {
+                    host: host.to_string(),
+                    op: op.to_string(),
+                    hint,
+                }
+                .into()
             }
-            .into(),
             Self::Timeout | Self::Context(ContextError::DeadlineExceeded) => TimeoutError {
                 host: host.to_string(),
                 op: op.to_string(),
@@ -617,7 +634,7 @@ pub struct Conn {
     host: Arc<str>,
     /// The name this host's calls give as their caller: its bus identity's
     /// (the bus dir's `host` file), which the access lists know it by, so a
-    /// config spelling it otherwise can't send every call to the legacy key.
+    /// config spelling it otherwise isn't refused by the local access list.
     caller: Arc<str>,
 }
 
@@ -765,7 +782,7 @@ impl Conn {
         self.get(&Context::background(), subject, payload.into(), timeout)
             .map_err(|e| {
                 let (host, op) = host_op(subject);
-                e.into_error(host, op, timeout)
+                e.into_error(host, op, timeout, &self.host, &self.caller)
             })
     }
 
@@ -821,18 +838,7 @@ impl Conn {
 
     /// One call of `op` on `host`: on the key that names this host as the
     /// caller ([`subject_rpc_from`]), which the serving host takes as its
-    /// verified caller, then, only when nothing answered it (a host, or a hub
-    /// on the way, that predates it), once on the legacy key, which names no
-    /// caller. Both fail at once when unanswered, so falling back costs a
-    /// round trip.
-    ///
-    /// A host that has answered on its verified key in this process (see
-    /// [`VERIFIED_HOSTS`]) never falls back: an unanswered verified call there
-    /// is returned as unanswered, for the caller's own reconnect handling. A
-    /// host downgraded below verified callers then stays unanswered until this
-    /// process restarts.
-    // TODO(verified-caller): drop the fallback one release after branch
-    // verified-caller.
+    /// verified caller.
     fn call_op(
         &self,
         ctx: &Context,
@@ -842,65 +848,7 @@ impl Conn {
         timeout: Duration,
     ) -> Result<Msg, GetError> {
         let key = subject_rpc_from(host, op, &self.caller);
-        let res = self.get(ctx, &key, payload.clone(), timeout);
-        match res {
-            // Any answer on the verified key, an error reply included, came
-            // from a queryable serving it.
-            Ok(_) | Err(GetError::ErrorReply(_)) => {
-                self.mark_verified(host);
-                res
-            }
-            Err(GetError::Unanswered) if self.is_verified(host) => res,
-            Err(GetError::Unanswered) => {
-                let legacy = self.get(ctx, &subject_rpc(host, op), payload, timeout);
-                // This host's own bus is current with this agent, so only the
-                // legacy key answering there means something here is off: a
-                // bus that predates the caller's key, or a caller name its
-                // list doesn't know.
-                if legacy.is_ok()
-                    && (host.eq_ignore_ascii_case(&self.host)
-                        || host.eq_ignore_ascii_case(&self.caller))
-                    && !LEGACY_WARNED.swap(true, Ordering::Relaxed)
-                {
-                    eprintln!(
-                        "bus: this host's own bus answered {op} only on the legacy key, unverified: restart it with this agent (agent bus restart), and check its name ({}) is this host's",
-                        self.caller
-                    );
-                }
-                legacy
-            }
-            r => r,
-        }
-    }
-
-    fn verified_key(&self, host: &str) -> (String, String, String) {
-        (
-            self.url.to_string(),
-            self.caller.to_string(),
-            host.to_ascii_lowercase(),
-        )
-    }
-
-    /// Whether `host` has answered on its verified key in this process.
-    fn is_verified(&self, host: &str) -> bool {
-        let key = self.verified_key(host);
-        VERIFIED_HOSTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&key)
-    }
-
-    /// Remembers that `host` answered on its verified key.
-    fn mark_verified(&self, host: &str) {
-        let key = self.verified_key(host);
-        let mut set = VERIFIED_HOSTS.lock().unwrap_or_else(|e| e.into_inner());
-        if set.contains(&key) {
-            return;
-        }
-        if set.len() >= MAX_VERIFIED_HOSTS {
-            set.clear();
-        }
-        set.insert(key);
+        self.get(ctx, &key, payload, timeout)
     }
 
     /// Subscribes to `subject`, for reading with [`Subscription::next_msg`].
@@ -1726,7 +1674,8 @@ impl RpcClient {
         let (call_ctx, cancel) = Context::with_timeout(ctx, timeout);
         let res = self.nc.call_op(&call_ctx, host, OP_SCREEN, data, timeout);
         cancel.cancel();
-        let msg = res.map_err(|e| e.into_error(host, OP_SCREEN, timeout))?;
+        let msg = res
+            .map_err(|e| e.into_error(host, OP_SCREEN, timeout, &self.nc.host, &self.nc.caller))?;
         let remote_err = |m: &str| -> anyhow::Error {
             RemoteError {
                 host: host.to_string(),
@@ -2375,7 +2324,8 @@ impl RpcClient {
         let (call_ctx, cancel) = Context::with_timeout(ctx, self.timeout);
         let res = self.nc.call_op(&call_ctx, host, op, data, self.timeout);
         cancel.cancel();
-        let msg = res.map_err(|e| e.into_error(host, op, self.timeout))?;
+        let msg =
+            res.map_err(|e| e.into_error(host, op, self.timeout, &self.nc.host, &self.nc.caller))?;
 
         let resp: RPCResponse = serde_json::from_slice(&msg.data)
             .map_err(|e| anyhow::anyhow!("malformed {op} reply from host {}: {e}", quote(host)))?;
@@ -2531,5 +2481,48 @@ mod tests {
         clean_agent_info(&mut dirty);
         assert_eq!(dirty.namespace, "agents[31m");
         assert_eq!(dirty.session, "agent-w");
+    }
+
+    #[test]
+    fn unanswered_for_own_host_adds_bus_status_and_identity_hint() {
+        // Exact match, case mismatch, and config-vs-identity mismatch all hint.
+        for (target, own_host, own_caller) in [
+            ("laptop", "laptop", "laptop"),
+            ("Laptop", "laptop", "laptop"),
+            ("cfg-name", "cfg-name", "id-name"),
+            ("id-name", "cfg-name", "id-name"),
+        ] {
+            let err = GetError::Unanswered.into_error(
+                target,
+                "status",
+                Duration::from_secs(1),
+                own_host,
+                own_caller,
+            );
+            assert!(
+                is_no_responders(&err),
+                "must remain NoRespondersError: {err}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("agent bus status") && msg.contains(&quote(own_caller)),
+                "expected bus status + identity hint for target={target:?}: {msg}"
+            );
+            assert_eq!(format!("{err:#}"), msg);
+        }
+
+        // Remote host gets no own-host hint.
+        let remote = GetError::Unanswered.into_error(
+            "phone",
+            "status",
+            Duration::from_secs(1),
+            "laptop",
+            "laptop",
+        );
+        assert!(is_no_responders(&remote));
+        assert!(
+            !remote.to_string().contains("agent bus status"),
+            "remote host should not get own-host hint: {remote}"
+        );
     }
 }
