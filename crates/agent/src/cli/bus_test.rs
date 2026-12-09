@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use agent_termd::Ops as _;
 use super::*;
 use crate::cli::friction_links::friction_links_test::NoTerm;
 use crate::cli::testenv::{TestBus, TestEnv, busd_binary};
@@ -2501,4 +2502,517 @@ fn serve_bus_cleans_up_unlocked_retired_mux_files_and_respects_held_lock() {
         "unexpected mux notice after cleanup: {err_clean}"
     );
     assert!(!lock_path.exists() && !sock_path.exists());
+}
+
+#[test]
+fn is_busd_command_verifies_exe_and_bus_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus_dir = dir.path().join("bus");
+    std::fs::create_dir_all(&bus_dir).unwrap();
+    let bus_dir_str = bus_dir.to_string_lossy().into_owned();
+    let other_dir = dir.path().join("other-bus");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let other_dir_str = other_dir.to_string_lossy().into_owned();
+
+    let good_args = vec![
+        "/usr/local/bin/agent-busd".to_string(),
+        "--dir".to_string(),
+        bus_dir_str.clone(),
+        "--host".to_string(),
+        "local".to_string(),
+    ];
+    assert!(is_busd_command(
+        Some(Path::new("/usr/local/bin/agent-busd")),
+        &good_args,
+        &bus_dir,
+    ));
+    // Upgraded Linux binary shows " (deleted)" in /proc/<pid>/exe.
+    assert!(is_busd_command(
+        Some(Path::new("/usr/local/bin/agent-busd (deleted)")),
+        &good_args,
+        &bus_dir,
+    ));
+    // `--dir=<path>` form.
+    let eq_args = vec![
+        "agent-busd".to_string(),
+        format!("--dir={bus_dir_str}"),
+        "--host".to_string(),
+        "local".to_string(),
+    ];
+    assert!(is_busd_command(
+        Some(Path::new("/opt/bin/agent-busd")),
+        &eq_args,
+        &bus_dir,
+    ));
+    // Whitespace-split fallback when a directory path contains spaces.
+    let spaced_dir = dir.path().join("my bus dir");
+    std::fs::create_dir_all(&spaced_dir).unwrap();
+    let spaced_parts: Vec<String> = spaced_dir
+        .to_string_lossy()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    let mut split_args = vec!["agent-busd".to_string(), "--dir".to_string()];
+    split_args.extend(spaced_parts);
+    split_args.extend(["--host".to_string(), "local".to_string()]);
+    assert!(is_busd_command(
+        Some(Path::new("/usr/local/bin/agent-busd")),
+        &split_args,
+        &spaced_dir,
+    ));
+
+    // Wrong executable (even with spoofed argv[0]) must be rejected.
+    assert!(!is_busd_command(
+        Some(Path::new("/bin/sh")),
+        &good_args,
+        &bus_dir,
+    ));
+    // Wrong --dir must be rejected.
+    let wrong_dir_args = vec![
+        "/usr/local/bin/agent-busd".to_string(),
+        "--dir".to_string(),
+        other_dir_str,
+        "--host".to_string(),
+        "local".to_string(),
+    ];
+    assert!(!is_busd_command(
+        Some(Path::new("/usr/local/bin/agent-busd")),
+        &wrong_dir_args,
+        &bus_dir,
+    ));
+    // Missing --dir must be rejected.
+    assert!(!is_busd_command(
+        Some(Path::new("/usr/local/bin/agent-busd")),
+        &["agent-busd".to_string(), "--host".to_string(), "local".to_string()],
+        &bus_dir,
+    ));
+}
+
+/// Minimal in-memory `agent_termd::Ops` for deterministic stop-escalation tests:
+/// removing a session never kills external child processes, mirroring macOS
+/// `g3d-termd`'s inability to signal a `setsid()`-detached `agent-busd`.
+struct StopEscalationTermd {
+    session: String,
+    pane_pid: i32,
+    exists: AtomicBool,
+    killed: AtomicBool,
+    recreated: AtomicBool,
+    preserved_spec: Mutex<Option<agent_termd::SessionRespawnSpec>>,
+    recreated_from_spec: Mutex<Option<(agent_termd::SessionRespawnSpec, HashMap<String, String>)>>,
+}
+
+impl StopEscalationTermd {
+    fn new(session: &str, pane_pid: i32) -> Self {
+        let mut req_env = HashMap::new();
+        req_env.insert("PRESERVED_KEY".into(), "preserved_val".into());
+        Self {
+            session: session.to_string(),
+            pane_pid,
+            exists: AtomicBool::new(true),
+            killed: AtomicBool::new(false),
+            recreated: AtomicBool::new(false),
+            preserved_spec: Mutex::new(Some(agent_termd::SessionRespawnSpec {
+                cwd: "/tmp".into(),
+                base_env: BTreeMap::new(),
+                req_env,
+            })),
+            recreated_from_spec: Mutex::new(None),
+        }
+    }
+}
+
+impl agent_termd::Ops for StopEscalationTermd {
+    fn create_session(&self, name: &str, _env: &HashMap<String, String>) -> anyhow::Result<()> {
+        assert_eq!(name, self.session);
+        self.exists.store(true, Ordering::SeqCst);
+        self.recreated.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+    fn create_session_in(
+        &self,
+        name: &str,
+        _dir: &str,
+        env: &HashMap<String, String>,
+    ) -> anyhow::Result<()> {
+        self.create_session(name, env)
+    }
+    fn kill_session(&self, name: &str) -> anyhow::Result<()> {
+        assert_eq!(name, self.session);
+        if !self.exists.swap(false, Ordering::SeqCst) {
+            anyhow::bail!("session {name} not found");
+        }
+        self.killed.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+    fn respawn_pane(&self, name: &str) -> anyhow::Result<()> {
+        assert_eq!(name, self.session);
+        self.exists.store(true, Ordering::SeqCst);
+        self.recreated.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+    fn session_respawn_spec(
+        &self,
+        session: &str,
+    ) -> anyhow::Result<Option<agent_termd::SessionRespawnSpec>> {
+        if session == self.session && self.exists.load(Ordering::SeqCst) {
+            Ok(self.preserved_spec.lock().unwrap().clone())
+        } else {
+            Ok(None)
+        }
+    }
+    fn create_session_from_spec(
+        &self,
+        session: &str,
+        spec: &agent_termd::SessionRespawnSpec,
+        extra_env: &HashMap<String, String>,
+    ) -> anyhow::Result<()> {
+        assert_eq!(session, self.session);
+        *self.recreated_from_spec.lock().unwrap() = Some((spec.clone(), extra_env.clone()));
+        self.exists.store(true, Ordering::SeqCst);
+        self.recreated.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+    fn session_exists(&self, name: &str) -> anyhow::Result<bool> {
+        Ok(name == self.session && self.exists.load(Ordering::SeqCst))
+    }
+    fn list_sessions(&self) -> anyhow::Result<Vec<agent_termd::Session>> {
+        if self.exists.load(Ordering::SeqCst) {
+            Ok(vec![agent_termd::Session {
+                name: self.session.clone(),
+                ..Default::default()
+            }])
+        } else {
+            Ok(Vec::new())
+        }
+    }
+    fn send_keys(&self, _session: &str, _text: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn paste_text(&self, _session: &str, _text: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn send_special_key(&self, _session: &str, _key: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn capture(&self, _session: &str, _lines: i32) -> anyhow::Result<String> {
+        Ok(String::new())
+    }
+    fn capture_styled(&self, _session: &str, _lines: i32) -> anyhow::Result<String> {
+        Ok(String::new())
+    }
+    fn pane_pids(&self) -> anyhow::Result<HashMap<i32, String>> {
+        let mut m = HashMap::new();
+        if self.exists.load(Ordering::SeqCst) {
+            m.insert(self.pane_pid, self.session.clone());
+        }
+        Ok(m)
+    }
+}
+
+#[test]
+fn watch_bus_processes_verifies_ready_pid_and_escalates_sigterm_on_detached_busd() {
+    let Some(bin) = busd_binary() else {
+        eprintln!("skipping: no agent-busd");
+        return;
+    };
+    let _name = SessionName::set("escalate-term-rmux-bus");
+    let env = TestEnv::new();
+    env.no_bus();
+    let bus_dir = PathBuf::from(env.ctx.cfg().bus_dir());
+    let host = env.ctx.cfg().host.clone();
+    std::fs::create_dir_all(&bus_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bus_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    agent_bus::init_identity(&bus_dir, &host).unwrap();
+
+    // 1. An unrelated process whose PID is placed in busd.ready must never be
+    // watched or signalled.
+    let mut unrelated = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let unrelated_pid = unrelated.id() as i32;
+    std::fs::write(
+        bus_dir.join(agent_bus::BUSD_READY_FILE),
+        format!(r#"{{"pid":{unrelated_pid},"client_url":"unixsock-stream/fake"}}"#),
+    )
+    .unwrap();
+    let empty_termd = Arc::new(StopEscalationTermd::new(&bus_session(), 1));
+    empty_termd.exists.store(false, Ordering::SeqCst);
+    let watched = watch_bus_processes_in(&bus_dir, empty_termd.as_ref(), &bus_session()).unwrap();
+    assert!(
+        !watched.watches.iter().any(|w| w.pid() == unrelated_pid),
+        "unrelated PID from stale busd.ready must not be watched"
+    );
+    assert!(watched.busd_owner.is_none());
+    drop(unrelated.stdin.take());
+    let _ = unrelated.wait();
+    let _ = std::fs::remove_file(bus_dir.join(agent_bus::BUSD_READY_FILE));
+
+    // 2. Start a real pipeless (`setsid()`, `busd.ready`) `agent-busd` outside
+    // the mock termd session: `kill_session` cannot reach it, so escalation
+    // must watch it via `busd.ready`, verify `is_our_busd_pid`, stop it via
+    // direct `SIGTERM` on its `ExitWatch`, report the step, and recreate the
+    // session from its snapshotted respawn spec.
+    let daemon = agent_bus::start_daemon_pipeless(agent_bus::DaemonConfig {
+        dir: bus_dir.clone(),
+        host: host.clone(),
+        leaf_listen: String::new(),
+        remote_ops: None,
+        busd_path: Some(bin),
+    })
+    .expect("start pipeless agent-busd");
+    let busd_pid = daemon.pid().expect("running busd pid");
+    assert!(
+        is_our_busd_pid(busd_pid, &bus_dir),
+        "real agent-busd must pass is_our_busd_pid"
+    );
+    let other_dir = tempfile::tempdir().unwrap();
+    assert!(
+        !is_our_busd_pid(busd_pid, other_dir.path()),
+        "real agent-busd must fail is_our_busd_pid for a different bus dir"
+    );
+
+    // Pane PID is an unrelated dummy shell (no child inside the session), while
+    // `busd.ready` names our verified `setsid()` `agent-busd`.
+    let mut dummy_shell = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let termd = Arc::new(StopEscalationTermd::new(
+        &bus_session(),
+        dummy_shell.id() as i32,
+    ));
+    env.ctx.set_termd(termd.clone());
+
+    stop_bus_session_with(
+        &env.ctx,
+        true,
+        BusStopTiming {
+            ctrl_c: Duration::from_millis(20),
+            sigterm: Duration::from_secs(10),
+            sigkill: Duration::from_secs(5),
+        },
+    )
+    .expect("stop_bus_session_with must stop detached busd via SIGTERM");
+
+    assert!(termd.killed.load(Ordering::SeqCst));
+    assert!(termd.recreated.load(Ordering::SeqCst));
+    assert!(termd.session_exists(&bus_session()).unwrap());
+    let (spec, _) = termd
+        .recreated_from_spec
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("recreated session should preserve captured respawn spec");
+    assert_eq!(
+        spec.req_env.get("PRESERVED_KEY").map(String::as_str),
+        Some("preserved_val")
+    );
+    let err = env.take_err();
+    assert!(
+        err.contains("killing its session and sending SIGTERM")
+            && err.contains("the old bus stopped after SIGTERM"),
+        "expected SIGTERM step notices on stderr, got:\n{err}"
+    );
+    assert!(
+        daemon.check_alive().is_err(),
+        "agent-busd should have exited after direct SIGTERM"
+    );
+    for runtime_file in [
+        agent_bus::BUS_SOCKET_FILE,
+        agent_bus::BUS_URL_FILE,
+        agent_bus::BUSD_READY_FILE,
+        agent_bus::BUSD_LINKS_FILE,
+    ] {
+        assert!(
+            !bus_dir.join(runtime_file).exists(),
+            "stale runtime file {runtime_file} remained after stop"
+        );
+    }
+    drop(dummy_shell.stdin.take());
+    let _ = dummy_shell.wait();
+    daemon.shutdown();
+}
+
+#[test]
+fn pause_bus_session_escalates_to_sigkill_and_never_leaves_empty_session_on_failure() {
+    let _name = SessionName::set("escalate-kill-rmux-bus");
+    let scratch = tempfile::tempdir().unwrap();
+    let mkfifo = |name: &str| {
+        let p = scratch.path().join(name);
+        let c = std::ffi::CString::new(p.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        p
+    };
+
+    // Helper: spawns a parent sh (representing the session shell) that spawns
+    // a child ignoring INT and TERM, blocked on a FIFO until killed.
+    let spawn_stubborn = |tag: &str| {
+        let ready = mkfifo(&format!("ready-{tag}"));
+        let hold = mkfifo(&format!("hold-{tag}"));
+        let hold_rw = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&hold)
+            .unwrap();
+        let script = format!(
+            "sh -c 'trap \"\" INT TERM; echo $$ > {r}; cat < {h} > /dev/null' & wait",
+            r = shell_quote(&ready.to_string_lossy()),
+            h = shell_quote(&hold.to_string_lossy()),
+        );
+        let parent = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child_pid: i32 = std::fs::read_to_string(&ready)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        (parent, child_pid, hold_rw)
+    };
+
+    // 1. Child ignores INT and TERM: pause escalates Ctrl-C -> SIGTERM -> SIGKILL,
+    // kills the stubborn child, reports the step, and recreates the session.
+    {
+        let env = TestEnv::new();
+        env.no_bus();
+        let (mut parent, child_pid, _hold_rw) = spawn_stubborn("sigkill");
+        let termd = Arc::new(StopEscalationTermd::new(
+            &bus_session(),
+            parent.id() as i32,
+        ));
+        env.ctx.set_termd(termd.clone());
+
+        stop_bus_session_with(
+            &env.ctx,
+            true,
+            BusStopTiming {
+                ctrl_c: Duration::from_millis(20),
+                sigterm: Duration::from_millis(20),
+                sigkill: Duration::from_secs(5),
+            },
+        )
+        .expect("SIGKILL escalation must stop a process ignoring SIGTERM");
+
+        assert!(termd.killed.load(Ordering::SeqCst));
+        assert!(termd.recreated.load(Ordering::SeqCst));
+        assert!(termd.session_exists(&bus_session()).unwrap());
+        let err = env.take_err();
+        assert!(
+            err.contains("killing its session and sending SIGTERM")
+                && err.contains("sending SIGKILL")
+                && err.contains("the old bus stopped after SIGKILL"),
+            "expected SIGTERM -> SIGKILL step notices, got:\n{err}"
+        );
+        // Stubborn child is dead (cannot open watch or already exited).
+        if let Some(w) = ExitWatch::open(child_pid).unwrap() {
+            assert!(w.wait_until(Instant::now()).unwrap());
+        }
+        let _ = parent.wait();
+    }
+
+    // 2. When a process survives even the SIGKILL step, pause_bus_session must
+    // fail AND must NOT recreate an empty rmux-bus session.
+    {
+        let env = TestEnv::new();
+        env.no_bus();
+        let (mut parent, child_pid, hold_rw) = spawn_stubborn("fail");
+        let termd = Arc::new(StopEscalationTermd::new(
+            &bus_session(),
+            parent.id() as i32,
+        ));
+        env.ctx.set_termd(termd.clone());
+
+        let err = stop_bus_session_with_signaler(
+            &env.ctx,
+            true,
+            BusStopTiming {
+                ctrl_c: Duration::from_millis(20),
+                sigterm: Duration::from_millis(20),
+                sigkill: Duration::from_millis(20),
+            },
+            |_w, sig| {
+                // Deliver SIGTERM normally (ignored by child), withhold SIGKILL
+                // to deterministically simulate an unexitable process.
+                if sig == libc::SIGKILL {
+                    Ok(false)
+                } else {
+                    Ok(true)
+                }
+            },
+        )
+        .expect_err("surviving process after SIGKILL must fail pause_bus_session");
+
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("still runs") && msg.contains("after SIGKILL"),
+            "unexpected failure message: {msg}"
+        );
+        assert!(termd.killed.load(Ordering::SeqCst));
+        assert!(
+            !termd.recreated.load(Ordering::SeqCst)
+                && !termd.session_exists(&bus_session()).unwrap(),
+            "failed pause_bus_session must never leave an empty rmux-bus session behind"
+        );
+
+        // Clean up the test child cleanly by closing its hold FIFO + SIGKILL.
+        drop(hold_rw);
+        // SAFETY: terminating our own test child by exact PID.
+        unsafe {
+            libc::kill(child_pid, libc::SIGKILL);
+        }
+        let _ = parent.kill();
+        let _ = parent.wait();
+    }
+}
+
+#[test]
+fn start_bus_session_removes_empty_session_when_bus_exits_without_coming_up() {
+    crate::require_termd!();
+    let termd_env = TestEnv::with_termd();
+    let _name = SessionName::set("exited-clean-rmux-bus");
+    let termd = termd_env.termd_ops();
+
+    let env = TestEnv::new();
+    env.no_bus();
+    env.ctx.set_termd(Arc::clone(termd));
+    let bus_dir = env.ctx.cfg().bus_dir();
+    let host = env.ctx.cfg().host.clone();
+    std::fs::create_dir_all(&bus_dir).unwrap();
+    agent_bus::init_identity(&bus_dir, &host).unwrap();
+
+    // Point agent_binary at a tiny script that fails immediately so `run_bus_in`
+    // observes `BusWait::Exited`.
+    let scratch = tempfile::tempdir().unwrap();
+    let fake_agent = scratch.path().join("fake-agent");
+    agent_base::util::write_exec_script(&fake_agent, "#!/bin/sh\necho boom >&2\nexit 1\n", 0o755)
+        .unwrap();
+    let mut cfg = env.ctx.cfg().clone();
+    cfg.agent_binary = fake_agent.to_string_lossy().into_owned();
+    let ctx = Ctx::new(Box::new(Vec::new()), Box::new(Vec::new()));
+    ctx.set_cfg(cfg);
+    ctx.set_bus_connect(|| Err(agent_bus::ErrNoBus.into()));
+    ctx.set_termd(Arc::clone(termd));
+
+    let err = start_bus_session(&ctx, &BusSettings::default())
+        .expect_err("immediately-exiting bus must fail start_bus_session");
+    assert!(
+        format!("{err:#}").contains("the bus exited in session"),
+        "unexpected error: {err:#}"
+    );
+    assert!(
+        !termd.session_exists(&bus_session()).unwrap(),
+        "start_bus_session must remove the empty bus session after BusWait::Exited"
+    );
 }

@@ -1,5 +1,5 @@
 use crate::chord::{caller_env, caller_env_os, parse_special_key, sanitize_request_env};
-use crate::ops::{AttachMode, AttachPlan, AttachProbe, Ops, PaneInfo, Session};
+use crate::ops::{AttachMode, AttachPlan, AttachProbe, Ops, PaneInfo, Session, SessionRespawnSpec};
 use crate::paths::{attach_binary, check_test_server, validate_namespace, validate_terminal_id};
 use crate::wire::{
     WireError, dial_namespace_as, ensure_daemon_as, is_not_running, is_wire_code, request,
@@ -1118,6 +1118,42 @@ impl Client {
         self.respawn_pane_with_env(session, &HashMap::new())
     }
 
+    /// Captures `session`'s working directory and starting environment before
+    /// killing it so callers can wait for detached processes to exit and then
+    /// recreate the session via [`Self::create_session_from_spec`].
+    pub fn session_respawn_spec(&self, session: &str) -> Result<Option<SessionRespawnSpec>> {
+        let st = self.status()?;
+        let Some(found) = st.terminals.iter().find(|t| t.id == session) else {
+            return Ok(None);
+        };
+        let (base_env, req_env) = match self.terminal_env_of(session) {
+            Some((b, r)) => (b, r),
+            None => (caller_env_os(), HashMap::new()),
+        };
+        let cwd = resolve_terminal_cwd(&found.pwd, &found.cwd);
+        Ok(Some(SessionRespawnSpec {
+            cwd,
+            base_env,
+            req_env,
+        }))
+    }
+
+    /// Creates a fresh terminal named `session` using a previously captured
+    /// [`SessionRespawnSpec`], overlaying `extra_env` onto its preserved
+    /// request `env`.
+    pub fn create_session_from_spec(
+        &self,
+        session: &str,
+        spec: &SessionRespawnSpec,
+        extra_env: &HashMap<String, String>,
+    ) -> Result<()> {
+        let mut req_env = spec.req_env.clone();
+        for (k, v) in extra_env {
+            req_env.insert(k.clone(), v.clone());
+        }
+        self.create_session_with_env(session, &spec.cwd, spec.base_env.clone(), &req_env)
+    }
+
     /// Like [`Self::respawn_pane`], overlaying `extra_env` onto the session's
     /// preserved request `env`.
     pub fn respawn_pane_with_env(
@@ -1125,26 +1161,15 @@ impl Client {
         session: &str,
         extra_env: &HashMap<String, String>,
     ) -> Result<()> {
-        let st = self.status()?;
-        let found = st
-            .terminals
-            .iter()
-            .find(|t| t.id == session)
+        let spec = self
+            .session_respawn_spec(session)?
             .ok_or_else(|| anyhow::anyhow!("session {} not found", quote(session)))?;
-        let (base_env, mut req_env) = match self.terminal_env_of(session) {
-            Some((b, r)) => (b, r),
-            None => (caller_env_os(), HashMap::new()),
-        };
-        for (k, v) in extra_env {
-            req_env.insert(k.clone(), v.clone());
-        }
         if let Err(err) = self.kill_session(session)
             && !err.to_string().contains("not found")
         {
             return Err(err);
         }
-        let cwd = resolve_terminal_cwd(&found.pwd, &found.cwd);
-        self.create_session_with_env(session, &cwd, base_env, &req_env)
+        self.create_session_from_spec(session, &spec, extra_env)
     }
 
     fn query_terminal_env(&self, session: &str) -> Option<Vec<EnvEntry>> {
@@ -1565,6 +1590,19 @@ impl Ops for Client {
         extra_env: &HashMap<String, String>,
     ) -> Result<()> {
         Client::respawn_pane_with_env(self, session, extra_env)
+    }
+
+    fn session_respawn_spec(&self, session: &str) -> Result<Option<SessionRespawnSpec>> {
+        Client::session_respawn_spec(self, session)
+    }
+
+    fn create_session_from_spec(
+        &self,
+        session: &str,
+        spec: &SessionRespawnSpec,
+        extra_env: &HashMap<String, String>,
+    ) -> Result<()> {
+        Client::create_session_from_spec(self, session, spec, extra_env)
     }
 
     fn session_exists(&self, name: &str) -> Result<bool> {

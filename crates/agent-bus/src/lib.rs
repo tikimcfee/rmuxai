@@ -43,7 +43,8 @@ pub use daemon::{
     BUS_LOG_FILE, BUS_URL_FILE, BUSD_BINARY_NAME, BUSD_ERR_FILE, BUSD_LINKS_FILE, BUSD_READY_FILE,
     BUSD_READY_TIMEOUT, DISCLAIMED_ENV, Daemon, DaemonConfig, FileId, LOCAL_NETWORK_WARNING,
     LaunchOptions, RuntimeOwner, find_busd, find_busd_with, installed_busd, local_network_warning,
-    remove_owned_runtime_files, start_daemon, start_daemon_pipeless, start_daemon_with, stop_pid,
+    ready_pid, remove_owned_runtime_files, start_daemon, start_daemon_pipeless, start_daemon_with,
+    stop_pid,
 };
 pub use events::{
     AllKinds, BusEvent, CONNECTED_DROPPED, CONNECTED_RECONNECTED, CONNECTED_START, CheckFn,
@@ -73,7 +74,7 @@ pub use stream::{
     ServiceResolver, StreamDialError, StreamDialer, StreamErrorCode, StreamFrame, StreamTarget,
     StreamTargetConfig,
 };
-pub use tasks_client::task_store_hosts;
+pub use tasks_client::{task_store_hosts, task_store_hosts_ctx};
 pub use version::{
     BumpHook, FunnelEvent, FunnelFanout, FunnelGuard, FunnelListener, FunnelStatus,
     HostVersionFunnel, HostVersionState, ReadStoreSeq, RetryBarrierHook, StoreBackstop,

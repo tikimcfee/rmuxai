@@ -21,9 +21,15 @@ use crate::runtime::Context;
 /// the get completes as soon as every live route answers, and the deadline
 /// only bounds a half-open link or unresponsive peer.
 pub fn task_store_hosts(nc: &Conn) -> anyhow::Result<Vec<String>> {
+    task_store_hosts_ctx(nc, &Context::background())
+}
+
+/// Like [`task_store_hosts`], cancellable through `ctx` (e.g. `control.sock`
+/// shutdown or client disconnect).
+pub fn task_store_hosts_ctx(nc: &Conn, ctx: &Context) -> anyhow::Result<Vec<String>> {
     // Bounded by FLEET_TIMEOUT (same deadline as index_hosts) so an
     // unresponsive peer or half-open link cannot hang discovery.
-    let keys = nc.alive_now(&subject_serves("*", OP_TASKS), FLEET_TIMEOUT)?;
+    let keys = nc.alive_now_ctx(ctx, &subject_serves("*", OP_TASKS), FLEET_TIMEOUT)?;
     let what = format!("serves/{OP_TASKS}");
     let mut hosts: Vec<String> = keys
         .iter()
@@ -103,7 +109,7 @@ impl RpcClient {
         let target = match store.map(str::trim).filter(|s| !s.is_empty()) {
             Some(host) => host.to_string(),
             None => {
-                let hosts = self.task_store_hosts()?;
+                let hosts = task_store_hosts_ctx(&self.nc, ctx)?;
                 match hosts.as_slice() {
                     [] => anyhow::bail!(
                         "no host currently advertises serves/{OP_TASKS}: start a task store (`agent bus start --task-store on` or `agent bus restart --task-store on`) and ensure its bus/settings.json includes {OP_TASKS}"
@@ -173,7 +179,7 @@ impl RpcClient {
         let hosts: &[String] = match stores {
             Some(list) => list,
             None => {
-                discovered = self.task_store_hosts()?;
+                discovered = task_store_hosts_ctx(&self.nc, ctx)?;
                 &discovered
             }
         };

@@ -18,7 +18,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use super::bus::{
     BusLogMark, BusTrustArgs, bus_run_command, bus_session, bus_set_up, bus_status,
-    check_own_bus_session, pause_bus_session, query_bus, run_bus_in, write_bundle,
+    check_own_bus_session, cleanup_empty_bus_session_if_idle, cleanup_empty_bus_session_on_exit,
+    pause_bus_session, query_bus, run_bus_in, write_bundle,
 };
 use super::command::{ArgRule, Def, Doc};
 use super::output::plural;
@@ -775,15 +776,26 @@ pub fn restart_bus(ctx: &Ctx, s: &BusSettings) -> anyhow::Result<()> {
 /// Starts the bus as host with s in its session, which pause_bus_session
 /// left with a fresh shell; or, with no session and the bus service
 /// installed, under its unit (which stop_running_bus stopped). A failure
-/// shows what bus.log got since log was marked.
+/// shows what bus.log got since log was marked, and removes an empty bus
+/// session if the new bus exited without coming up.
 fn start_bus_with(ctx: &Ctx, host: &str, s: &BusSettings, log: &BusLogMark) -> anyhow::Result<()> {
-    let run = bus_run_command(ctx, host, s)?;
+    let run = match bus_run_command(ctx, host, s) {
+        Ok(run) => run,
+        Err(err) => {
+            cleanup_empty_bus_session_if_idle(ctx);
+            return Err(err);
+        }
+    };
     if let Some(unit) = super::bus_service::own_unit(ctx)
         && !ctx.termd()?.session_exists(&bus_session()).unwrap_or(false)
     {
         return super::bus_service::start(ctx, &unit, host, s);
     }
-    run_bus_in(ctx, host, &run, log)
+    if let Err(err) = run_bus_in(ctx, host, &run, log) {
+        cleanup_empty_bus_session_on_exit(ctx, &err);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Fails unless this data dir's bus runs in its session, where restart can

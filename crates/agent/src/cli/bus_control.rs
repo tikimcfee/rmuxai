@@ -46,7 +46,7 @@ use agent_bus::{
     OP_STREAM, OP_TASKS, RpcClient, RpcServer, SubscribeKey, canonical_host, decode_kinded_event,
     host_of_key, kinded_event_host, load_peers, publish_client_focus, subject_alive,
     subject_all_status, subject_changed, subject_client_focus, subject_focus, subject_lifecycle,
-    subject_message, subject_session, task_store_hosts, validate_bot, validate_client,
+    subject_message, subject_session, task_store_hosts_ctx, validate_bot, validate_client,
     validate_host, validate_terminal,
 };
 use agent_service::AgentService;
@@ -2934,7 +2934,7 @@ fn resolve_tasks_target(
     ctx: &Context,
     payload: Option<&serde_json::Value>,
 ) -> anyhow::Result<String> {
-    let hosts = task_store_hosts(&shared.nc)?;
+    let hosts = task_store_hosts_ctx(&shared.nc, ctx)?;
     match hosts.as_slice() {
         [] => anyhow::bail!(
             "no host currently advertises serves/{OP_TASKS}: start a task store (`agent bus start --task-store on` or `agent bus restart --task-store on`) and ensure its bus/settings.json includes {OP_TASKS}"

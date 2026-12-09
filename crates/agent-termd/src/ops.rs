@@ -1,5 +1,5 @@
 use anyhow::{Result, bail};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 /// Describes one live terminal in a `g3d-termd` namespace.
@@ -17,6 +17,15 @@ pub struct PaneInfo {
     pub id: String,
     pub pid: i32,
     pub cwd: String,
+}
+
+/// Snapshot of a terminal's working directory and starting environment captured
+/// before killing it, so it can be recreated after detached descendants exit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionRespawnSpec {
+    pub cwd: String,
+    pub base_env: BTreeMap<String, String>,
+    pub req_env: HashMap<String, String>,
 }
 
 /// How `agent attach` (or `spawn`/`resume --attach`) opens a local terminal.
@@ -95,6 +104,28 @@ pub trait Ops: Send + Sync {
         _extra_env: &HashMap<String, String>,
     ) -> Result<()> {
         self.respawn_pane(session)
+    }
+
+    /// Captures `session`'s working directory and starting environment before
+    /// killing it so the caller can wait for detached processes to exit and
+    /// recreate the session via [`Self::create_session_from_spec`]. Returns
+    /// `Ok(None)` when `session` is absent or the backend has no respawn spec.
+    fn session_respawn_spec(&self, _session: &str) -> Result<Option<SessionRespawnSpec>> {
+        Ok(None)
+    }
+
+    /// Creates a new terminal named `session` from a captured
+    /// [`SessionRespawnSpec`], overlaying `extra_env` onto its preserved
+    /// request environment.
+    fn create_session_from_spec(
+        &self,
+        session: &str,
+        spec: &SessionRespawnSpec,
+        extra_env: &HashMap<String, String>,
+    ) -> Result<()> {
+        let mut env = spec.req_env.clone();
+        env.extend(extra_env.iter().map(|(k, v)| (k.clone(), v.clone())));
+        self.create_session_in(session, &spec.cwd, &env)
     }
 
     /// Reports whether a live terminal named `name` exists.
@@ -239,6 +270,19 @@ impl<T: Ops + ?Sized> Ops for &T {
         (**self).respawn_pane_with_env(session, extra_env)
     }
 
+    fn session_respawn_spec(&self, session: &str) -> Result<Option<SessionRespawnSpec>> {
+        (**self).session_respawn_spec(session)
+    }
+
+    fn create_session_from_spec(
+        &self,
+        session: &str,
+        spec: &SessionRespawnSpec,
+        extra_env: &HashMap<String, String>,
+    ) -> Result<()> {
+        (**self).create_session_from_spec(session, spec, extra_env)
+    }
+
     fn session_exists(&self, name: &str) -> Result<bool> {
         (**self).session_exists(name)
     }
@@ -342,6 +386,19 @@ impl<T: Ops + ?Sized> Ops for Box<T> {
         (**self).respawn_pane_with_env(session, extra_env)
     }
 
+    fn session_respawn_spec(&self, session: &str) -> Result<Option<SessionRespawnSpec>> {
+        (**self).session_respawn_spec(session)
+    }
+
+    fn create_session_from_spec(
+        &self,
+        session: &str,
+        spec: &SessionRespawnSpec,
+        extra_env: &HashMap<String, String>,
+    ) -> Result<()> {
+        (**self).create_session_from_spec(session, spec, extra_env)
+    }
+
     fn session_exists(&self, name: &str) -> Result<bool> {
         (**self).session_exists(name)
     }
@@ -443,6 +500,19 @@ impl<T: Ops + ?Sized> Ops for Arc<T> {
         extra_env: &HashMap<String, String>,
     ) -> Result<()> {
         (**self).respawn_pane_with_env(session, extra_env)
+    }
+
+    fn session_respawn_spec(&self, session: &str) -> Result<Option<SessionRespawnSpec>> {
+        (**self).session_respawn_spec(session)
+    }
+
+    fn create_session_from_spec(
+        &self,
+        session: &str,
+        spec: &SessionRespawnSpec,
+        extra_env: &HashMap<String, String>,
+    ) -> Result<()> {
+        (**self).create_session_from_spec(session, spec, extra_env)
     }
 
     fn session_exists(&self, name: &str) -> Result<bool> {

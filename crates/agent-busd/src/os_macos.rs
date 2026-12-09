@@ -10,11 +10,16 @@ use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use block2::{Block, RcBlock};
 use tokio::sync::mpsc;
 
 use crate::probe::{ProbeEvent, ProbeReason};
+
+/// Upper bound for stopping macOS OS listeners (`IORegisterForSystemPower` and
+/// `NWPathMonitor`) during `agent-busd` shutdown.
+const OS_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 // --- CoreFoundation & IOKit FFI ---
 
@@ -139,11 +144,12 @@ impl OsListeners {
         let power = self.power.take();
         let path_monitor = self.path_monitor.take();
         let _ = tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + OS_STOP_TIMEOUT;
             if let Some(p) = power {
-                p.stop();
+                p.stop_by(deadline);
             }
             if let Some(m) = path_monitor {
-                m.stop();
+                m.stop_by(deadline);
             }
         })
         .await;
@@ -152,11 +158,12 @@ impl OsListeners {
 
 impl Drop for OsListeners {
     fn drop(&mut self) {
+        let deadline = Instant::now() + OS_STOP_TIMEOUT;
         if let Some(p) = self.power.take() {
-            p.stop();
+            p.stop_by(deadline);
         }
         if let Some(m) = self.path_monitor.take() {
-            m.stop();
+            m.stop_by(deadline);
         }
     }
 }
@@ -199,14 +206,27 @@ impl Drop for RunLoopStopHandle {
 
 struct PowerListener {
     stop_handle: RunLoopStopHandle,
+    done_rx: std_mpsc::Receiver<()>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl PowerListener {
-    fn stop(mut self) {
+    fn stop_by(mut self, deadline: Instant) {
         self.stop_handle.signal_stop();
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+        let wait = deadline.saturating_duration_since(Instant::now());
+        match self.done_rx.recv_timeout(wait) {
+            Ok(()) | Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                if let Some(handle) = self.thread.take() {
+                    let _ = handle.join();
+                }
+            }
+            Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                tracing::warn!(
+                    timeout_ms = OS_STOP_TIMEOUT.as_millis() as u64,
+                    "IOKit power listener stop timed out during shutdown; detaching"
+                );
+                let _ = self.thread.take();
+            }
         }
     }
 }
@@ -249,9 +269,11 @@ unsafe extern "C" fn power_callback(
 
 fn start_power_listener(probe_tx: mpsc::Sender<ProbeEvent>) -> Option<PowerListener> {
     let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Option<RunLoopStopHandle>>(1);
+    let (done_tx, done_rx) = std_mpsc::sync_channel::<()>(1);
     let thread = match std::thread::Builder::new()
         .name("busd-iokit-power".to_string())
         .spawn(move || {
+            let _done_guard = done_tx;
             let ctx = Box::new(PowerContext {
                 root_port: AtomicU32::new(0),
                 probe_tx,
@@ -342,6 +364,7 @@ fn start_power_listener(probe_tx: mpsc::Sender<ProbeEvent>) -> Option<PowerListe
     match ready_rx.recv().ok().flatten() {
         Some(stop_handle) => Some(PowerListener {
             stop_handle,
+            done_rx,
             thread: Some(thread),
         }),
         None => {
@@ -381,15 +404,29 @@ struct PathMonitor {
 unsafe impl Send for PathMonitor {}
 
 impl PathMonitor {
-    fn stop(self) {
+    fn stop_by(self, deadline: Instant) {
         // SAFETY: `monitor` is a valid started `nw_path_monitor_t`.
         unsafe { nw_path_monitor_cancel(self.monitor) };
-        // Wait for `cancel_handler` so no update callback can run after shutdown.
-        let _ = self.cancel_rx.recv();
-        // SAFETY: balances `nw_path_monitor_create` and `dispatch_queue_create`.
-        unsafe {
-            nw_release(self.monitor);
-            dispatch_release(self.queue);
+        let wait = deadline.saturating_duration_since(Instant::now());
+        // Wait for `cancel_handler` so no update callback can run after
+        // release. If libnetwork stalls cancel delivery past the shutdown
+        // budget, leak the monitor/queue/blocks rather than risking UAF or
+        // hanging `agent-busd` exit indefinitely.
+        match self.cancel_rx.recv_timeout(wait) {
+            Ok(()) | Err(std_mpsc::RecvTimeoutError::Disconnected) => {
+                // SAFETY: balances `nw_path_monitor_create` and `dispatch_queue_create`.
+                unsafe {
+                    nw_release(self.monitor);
+                    dispatch_release(self.queue);
+                }
+            }
+            Err(std_mpsc::RecvTimeoutError::Timeout) => {
+                tracing::warn!(
+                    timeout_ms = OS_STOP_TIMEOUT.as_millis() as u64,
+                    "NWPathMonitor cancel timed out during shutdown; detaching"
+                );
+                std::mem::forget(self);
+            }
         }
     }
 }

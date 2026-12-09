@@ -858,12 +858,13 @@ fn file_id(path: &Path) -> Option<FileId> {
     })
 }
 
-/// The pid `busd.ready` in dir names, None if there is none to read.
-fn ready_pid(dir: &Path) -> Option<i32> {
+/// The pid `busd.ready` in dir names, None if there is none to read or pid <= 0.
+pub fn ready_pid(dir: &Path) -> Option<i32> {
     let bytes = std::fs::read(dir.join(BUSD_READY_FILE)).ok()?;
     serde_json::from_slice::<ReadyReply>(&bytes)
         .ok()
         .map(|r| r.pid)
+        .filter(|&p| p > 0)
 }
 
 /// Removes the runtime files in dir that are still owner's: `busd.ready` if

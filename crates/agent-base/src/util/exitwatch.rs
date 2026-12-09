@@ -17,6 +17,10 @@ pub struct ExitWatch {
     /// Set once the exit was seen: macOS delivers the event once
     /// (`EV_ONESHOT`), so a later wait must not wait for it again.
     exited: AtomicBool,
+    /// macOS: kernel process start time captured when the kqueue watch was
+    /// opened, re-checked before `kill(2)` so a recycled PID is never signalled.
+    #[cfg(target_os = "macos")]
+    start_time: Option<u64>,
 }
 
 impl ExitWatch {
@@ -31,11 +35,17 @@ impl ExitWatch {
             ));
         }
         match open_fd(pid) {
-            Ok(fd) => Ok(Some(ExitWatch {
-                pid,
-                fd,
-                exited: AtomicBool::new(false),
-            })),
+            Ok(fd) => {
+                #[cfg(target_os = "macos")]
+                let start_time = crate::util::proc_stat(pid).map(|(_, start)| start);
+                Ok(Some(ExitWatch {
+                    pid,
+                    fd,
+                    exited: AtomicBool::new(false),
+                    #[cfg(target_os = "macos")]
+                    start_time,
+                }))
+            }
             Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(None),
             Err(e) => Err(e),
         }
@@ -63,6 +73,16 @@ impl ExitWatch {
             self.exited.store(true, Ordering::Release);
         }
         Ok(exited)
+    }
+
+    /// Sends `sig` to the exact watched process. Returns `Ok(true)` if the
+    /// signal was delivered, or `Ok(false)` if the process had already exited
+    /// (never signalling a recycled PID).
+    pub fn send_signal(&self, sig: i32) -> io::Result<bool> {
+        if self.exited.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        self.send_signal_fd(sig as libc::c_int)
     }
 }
 
@@ -189,6 +209,76 @@ fn wait_fd(_fd: &OwnedFd, _deadline: Instant) -> io::Result<bool> {
     ))
 }
 
+#[cfg(target_os = "linux")]
+impl ExitWatch {
+    fn send_signal_fd(&self, sig: libc::c_int) -> io::Result<bool> {
+        // SAFETY: pidfd_send_signal(2) signals the exact process referenced by
+        // `self.fd` (never a recycled PID); null siginfo + flags=0 sends `sig`.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.fd.as_raw_fd(),
+                sig,
+                std::ptr::null::<libc::siginfo_t>(),
+                0 as libc::c_uint,
+            )
+        };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                self.exited.store(true, Ordering::Release);
+                return Ok(false);
+            }
+            return Err(err);
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl ExitWatch {
+    fn send_signal_fd(&self, sig: libc::c_int) -> io::Result<bool> {
+        if self.wait_until(Instant::now())? {
+            return Ok(false);
+        }
+        let Some(expected) = self.start_time else {
+            return Err(io::Error::other(format!(
+                "cannot verify start time for pid {} before signalling",
+                self.pid
+            )));
+        };
+        match crate::util::proc_stat(self.pid) {
+            Some((_, start)) if start == expected => {}
+            _ => {
+                self.exited.store(true, Ordering::Release);
+                return Ok(false);
+            }
+        }
+        // SAFETY: `self.pid` is still live with the exact kernel start time
+        // recorded when the kqueue NOTE_EXIT watch was armed.
+        let rc = unsafe { libc::kill(self.pid, sig) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                self.exited.store(true, Ordering::Release);
+                return Ok(false);
+            }
+            return Err(err);
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl ExitWatch {
+    fn send_signal_fd(&self, _sig: libc::c_int) -> io::Result<bool> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "signalling a watched process needs Linux or macOS",
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,5 +335,33 @@ mod tests {
         assert!(left[0].wait_until(Instant::now()).unwrap());
         let left = wait_exits(left, Duration::ZERO).unwrap();
         assert!(left.is_empty(), "still running: {left:?}");
+    }
+
+    #[test]
+    fn send_signal_stops_live_process_and_is_noop_after_exit() {
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let w = ExitWatch::open(child.id() as i32).unwrap().unwrap();
+        assert!(w.send_signal(libc::SIGTERM).unwrap());
+        let left = wait_exits(vec![w], Duration::from_secs(10)).unwrap();
+        assert!(left.is_empty(), "child ignored SIGTERM: {left:?}");
+        child.wait().unwrap();
+
+        // After exit and reap, signalling the watch must return Ok(false).
+        let mut child2 = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let w2 = ExitWatch::open(child2.id() as i32).unwrap().unwrap();
+        drop(child2.stdin.take());
+        child2.wait().unwrap();
+        assert!(
+            !w2.send_signal(libc::SIGTERM).unwrap(),
+            "send_signal on exited/reaped watch must return Ok(false)"
+        );
     }
 }

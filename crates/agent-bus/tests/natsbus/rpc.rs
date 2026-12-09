@@ -1993,3 +1993,129 @@ fn test_rpc_transcript_in_flight_budget_isolated_from_status() {
         assert!(w.join().unwrap().eof);
     }
 }
+
+#[test]
+fn test_rpc_server_stop_cancels_in_flight_handler_promptly() {
+    let Some(bus) = crate::common::TestBus::start() else {
+        return;
+    };
+    struct BlockingHandler {
+        entered: std::sync::mpsc::SyncSender<()>,
+        handler_err: std::sync::Mutex<Option<String>>,
+        handler_canceled: std::sync::atomic::AtomicBool,
+    }
+    impl agent_bus::Handler for BlockingHandler {
+        fn list(
+            &self,
+            _: &Context,
+            _: agent_bus::ListRequest,
+        ) -> anyhow::Result<agent_bus::ListResponse> {
+            unreachable!()
+        }
+        fn status(
+            &self,
+            ctx: &Context,
+            _: StatusRequest,
+        ) -> anyhow::Result<agent_bus::StatusResponse> {
+            let _ = self.entered.send(());
+            let err: anyhow::Error = ctx.wait_done().into();
+            if agent_bus::is_canceled(&err) {
+                self.handler_canceled
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            *self.handler_err.lock().unwrap() = Some(format!("{err:#}"));
+            Err(err)
+        }
+        fn capture(&self, _: &Context, _: CaptureRequest) -> anyhow::Result<CaptureResponse> {
+            unreachable!()
+        }
+        fn send(
+            &self,
+            _: &Context,
+            _: SendRequest,
+        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+            unreachable!()
+        }
+        fn respond(&self, _: &Context, _: RespondRequest) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn deliver(
+            &self,
+            _: &Context,
+            _: RespondRequest,
+        ) -> anyhow::Result<agent_bus::DeliverResponse> {
+            unreachable!()
+        }
+        fn keys(&self, _: &Context, _: KeysRequest) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn spawn(&self, _: &Context, _: SpawnRequest) -> anyhow::Result<SpawnResponse> {
+            unreachable!()
+        }
+        fn friction(
+            &self,
+            _: &Context,
+            _: FrictionRequest,
+        ) -> anyhow::Result<agent_bus::FrictionResponse> {
+            unreachable!()
+        }
+        fn logs(&self, _: &Context, _: LogsRequest) -> anyhow::Result<agent_bus::LogsResponse> {
+            unreachable!()
+        }
+        fn resume(&self, _: &Context, _: ResumeRequest) -> anyhow::Result<ResumeResponse> {
+            unreachable!()
+        }
+    }
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let h = Arc::new(BlockingHandler {
+        entered: entered_tx,
+        handler_err: std::sync::Mutex::new(None),
+        handler_canceled: std::sync::atomic::AtomicBool::new(false),
+    });
+    let srv = serve_rpc(&bus.conn, "h1", h.clone(), &[OP_STATUS]).unwrap();
+
+    let caller = RpcClient::new(bus.connect_another(), Duration::from_secs(10));
+    let call_thread = std::thread::spawn(move || caller.status(&Context::background(), &worker()));
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("handler did not start");
+
+    let stop_started = Instant::now();
+    srv.stop();
+    assert!(
+        stop_started.elapsed() < Duration::from_secs(2),
+        "RpcServer::stop took too long: {:?}",
+        stop_started.elapsed()
+    );
+    let call_err = call_thread
+        .join()
+        .unwrap()
+        .expect_err("in-flight call should fail on server stop");
+    assert!(
+        h.handler_canceled.load(std::sync::atomic::Ordering::SeqCst),
+        "in-flight handler context was not canceled on RpcServer::stop (handler_err={:?}, call_err={call_err:#})",
+        h.handler_err.lock().unwrap()
+    );
+}
+
+#[test]
+fn test_task_store_hosts_ctx_honors_cancellation() {
+    let Some(bus) = crate::common::TestBus::start() else {
+        return;
+    };
+    let (ctx, cancel) = Context::with_cancel(&Context::background());
+    cancel.cancel();
+    let started = Instant::now();
+    let err = agent_bus::task_store_hosts_ctx(&bus.conn, &ctx)
+        .expect_err("canceled context must abort task_store_hosts_ctx");
+    assert!(
+        agent_bus::is_canceled(&err),
+        "expected canceled error, got: {err:#}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "canceled task_store_hosts_ctx should return immediately, took {:?}",
+        started.elapsed()
+    );
+}

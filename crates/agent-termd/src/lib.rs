@@ -38,7 +38,9 @@ pub use g3d::{
     EXIT_RECONNECT_PRE_LIVE,
 };
 pub use grid::{clean_grid, grid_plain, grid_styled};
-pub use ops::{AttachMode, AttachPlan, AttachProbe, Ops, PaneInfo, Session, ops_as};
+pub use ops::{
+    AttachMode, AttachPlan, AttachProbe, Ops, PaneInfo, Session, SessionRespawnSpec, ops_as,
+};
 pub use paths::{
     attach_binary, check_test_server, daemon_binary, is_cargo_test_exe, is_test_binary, log_path,
     socket_dir, socket_path, validate_namespace, validate_terminal_id,

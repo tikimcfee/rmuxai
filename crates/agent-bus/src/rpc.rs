@@ -1231,12 +1231,15 @@ impl RpcServer {
                 let mut st = lock.lock().unwrap();
                 st.stopped = true;
             }
+            // Cancel in-flight RPC workers BEFORE flushing unsubscribes so
+            // active handlers start unwinding immediately instead of waiting
+            // behind a slow router flush.
+            self.cancel.cancel();
             let subs = std::mem::take(&mut *self.subs.lock().unwrap());
             for mut sub in subs {
                 let _ = sub.unsubscribe();
             }
-            let _ = self.conn.flush();
-            self.cancel.cancel();
+            let _ = self.conn.flush_timeout(Duration::from_secs(2));
 
             let (lock, cvar) = &*self.state;
             let mut st = lock.lock().unwrap();

@@ -7,12 +7,15 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsStr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use agent_base::gostd::time::format_duration;
 use agent_base::gostd::{filepath, os};
 use agent_base::util::{ExitWatch, shell_quote, wait_exits};
 use agent_bus::{Conn, DaemonConfig, Identity};
@@ -1539,13 +1542,19 @@ pub(crate) fn bus_session_env(ctx: &Ctx) -> HashMap<String, String> {
 }
 
 /// Starts the bus in a new session with s, and waits for it to answer.
-fn start_bus_session(ctx: &Ctx, s: &BusSettings) -> anyhow::Result<()> {
+/// If the bus exits without coming up (or typing into the new session fails),
+/// removes the empty session so `agent bus start` never leaves a stranded shell.
+pub(super) fn start_bus_session(ctx: &Ctx, s: &BusSettings) -> anyhow::Result<()> {
     let host = ctx.cfg().host.clone();
     let run = bus_run_command(ctx, &host, s)?;
     let log = BusLogMark::now(ctx);
     ctx.termd()?
         .create_session(&bus_session(), &bus_session_env(ctx))?;
-    run_bus_in(ctx, &host, &run, &log)
+    if let Err(err) = run_bus_in(ctx, &host, &run, &log) {
+        cleanup_empty_bus_session_on_exit(ctx, &err);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Checks every Unix socket placed under `bus_dir` (`bus.sock`,
@@ -1953,13 +1962,99 @@ fn bus_processes_in(termd: &dyn agent_termd::Ops, session: &str) -> anyhow::Resu
     Ok(pids)
 }
 
-/// Kernel exit watches on the bus's processes in session (bus_processes_in),
-/// each opened while that pid was still found under the session's shell, so
-/// a pid reused since it was read isn't waited on.
-fn watch_bus_processes(
+/// Watched bus processes and, when `busd.ready` identifies our running
+/// `agent-busd`, its [`agent_bus::RuntimeOwner`] so a forced `SIGKILL` can
+/// still clean up stale runtime files safely.
+pub(super) struct WatchedBusProcesses {
+    pub(super) watches: Vec<ExitWatch>,
+    pub(super) busd_owner: Option<agent_bus::RuntimeOwner>,
+}
+
+/// Checks whether a process executable path and command line belong to our
+/// `agent-busd` for `bus_dir`. Pure helper for [`is_our_busd_pid`].
+pub(super) fn is_busd_command(exe: Option<&Path>, args: &[String], bus_dir: &Path) -> bool {
+    let exe_ok = match exe {
+        Some(p) => {
+            let lossy = p.to_string_lossy();
+            let trimmed = lossy.strip_suffix(" (deleted)").unwrap_or(&lossy);
+            Path::new(trimmed).file_name() == Some(OsStr::new(agent_bus::BUSD_BINARY_NAME))
+        }
+        None => args
+            .first()
+            .and_then(|a| Path::new(a).file_name())
+            .is_some_and(|n| n == OsStr::new(agent_bus::BUSD_BINARY_NAME)),
+    };
+    if !exe_ok {
+        return false;
+    }
+    args_match_bus_dir(args, bus_dir)
+}
+
+fn args_match_bus_dir(args: &[String], bus_dir: &Path) -> bool {
+    for (i, arg) in args.iter().enumerate() {
+        if let Some(val) = arg.strip_prefix("--dir=")
+            && paths_same_dir(val, bus_dir)
+        {
+            return true;
+        }
+        if arg == "--dir"
+            && let Some(next) = args.get(i + 1)
+        {
+            if paths_same_dir(next, bus_dir) {
+                return true;
+            }
+            // Fallback when `proc_args` comes from whitespace-split `ps` on a
+            // path containing spaces: join words up to the next `--flag`.
+            let rest = &args[i + 1..];
+            let end = rest
+                .iter()
+                .position(|w| w.starts_with("--"))
+                .unwrap_or(rest.len());
+            if end > 1 && paths_same_dir(&rest[..end].join(" "), bus_dir) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn paths_same_dir(candidate: &str, bus_dir: &Path) -> bool {
+    let cand = Path::new(candidate);
+    if cand == bus_dir {
+        return true;
+    }
+    match (std::fs::canonicalize(cand), std::fs::canonicalize(bus_dir)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Verifies that `pid` is our `agent-busd` running for `bus_dir` (checking both
+/// executable identity and `--dir <bus_dir>`).
+pub(super) fn is_our_busd_pid(pid: i32, bus_dir: &Path) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    let Some(args) = agent_base::util::proc_args(pid) else {
+        return false;
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let exe = agent_base::util::proc_exe(pid);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let exe: Option<PathBuf> = None;
+    is_busd_command(exe.as_deref(), &args, bus_dir)
+}
+
+/// Kernel exit watches on the bus's processes in `session` (`bus_processes_in`)
+/// plus, if `<bus_dir>/busd.ready` names a verified `agent-busd` for `bus_dir`
+/// not already in the session tree (e.g. a `setsid()` or reparented daemon), a
+/// watch on that daemon too. Each watch is verified again after opening so a
+/// recycled PID is never waited on or signalled.
+pub(super) fn watch_bus_processes_in(
+    bus_dir: &Path,
     termd: &dyn agent_termd::Ops,
     session: &str,
-) -> anyhow::Result<Vec<ExitWatch>> {
+) -> anyhow::Result<WatchedBusProcesses> {
     let pids = bus_processes_in(termd, session)?;
     let mut watches = Vec::new();
     for pid in pids {
@@ -1969,12 +2064,33 @@ fn watch_bus_processes(
             watches.push(w);
         }
     }
-    if watches.is_empty() {
-        return Ok(watches);
+    if !watches.is_empty() {
+        let still = bus_processes_in(termd, session)?;
+        watches.retain(|w| still.contains(&w.pid()));
     }
-    let still = bus_processes_in(termd, session)?;
-    watches.retain(|w| still.contains(&w.pid()));
-    Ok(watches)
+
+    let mut busd_owner = None;
+    if let Some(bpid) = agent_bus::ready_pid(bus_dir)
+        && is_our_busd_pid(bpid, bus_dir)
+    {
+        if watches.iter().any(|w| w.pid() == bpid) {
+            busd_owner = Some(agent_bus::RuntimeOwner::now(bus_dir, bpid));
+        } else if let Some(w) = ExitWatch::open(bpid)
+            .map_err(|e| anyhow::anyhow!("watching agent-busd {bpid} for its exit: {e}"))?
+        {
+            // Re-verify after opening the kernel watch so a PID recycled right
+            // before ExitWatch::open is never kept or signalled.
+            if agent_bus::ready_pid(bus_dir) == Some(bpid) && is_our_busd_pid(bpid, bus_dir) {
+                busd_owner = Some(agent_bus::RuntimeOwner::now(bus_dir, bpid));
+                watches.push(w);
+            }
+        }
+    }
+
+    Ok(WatchedBusProcesses {
+        watches,
+        busd_owner,
+    })
 }
 
 /// Whether a command line (as its words) runs `agent bus run`: the words
@@ -2530,6 +2646,41 @@ impl Drop for BusStartWaiter {
     }
 }
 
+/// Typed error returned by [`run_bus_in_with`] when the bus exited in its
+/// session without coming up (`BusWait::Exited`), allowing higher-level start
+/// and restart flows to remove the stranded empty session while keeping it on
+/// `StillStarting` / `NoAnswer` / `NotSeen`.
+#[derive(Debug)]
+struct BusExitedError(String);
+
+impl std::fmt::Display for BusExitedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BusExitedError {}
+
+/// Removes the bus session when `err` came from `BusWait::Exited`, so a failed
+/// start or restart never leaves an empty `rmux-bus` shell behind.
+pub(super) fn cleanup_empty_bus_session_on_exit(ctx: &Ctx, err: &anyhow::Error) {
+    if err.chain().any(|e| e.is::<BusExitedError>())
+        && let Ok(termd) = ctx.termd()
+    {
+        let _ = termd.kill_session(&bus_session());
+    }
+}
+
+/// Removes the bus session when it exists with no bus process running inside.
+pub(super) fn cleanup_empty_bus_session_if_idle(ctx: &Ctx) {
+    let session = bus_session();
+    if let Ok(termd) = ctx.termd()
+        && bus_runs_in(termd.as_ref(), &session) == Some(false)
+    {
+        let _ = termd.kill_session(&session);
+    }
+}
+
 /// run_bus_in with its timing (tests shorten it).
 pub fn run_bus_in_with(
     ctx: &Ctx,
@@ -2570,10 +2721,10 @@ pub fn run_bus_in_with(
     });
     match wait_res {
         BusWait::Up => Ok(()),
-        BusWait::Exited => anyhow::bail!(
+        BusWait::Exited => Err(anyhow::Error::new(BusExitedError(format!(
             "the bus exited in session {session} without coming up; {}",
             output()
-        ),
+        )))),
         BusWait::StillStarting => anyhow::bail!(
             "the bus hasn't answered within {secs}s, but it is still starting in session {session}: it may yet come up (agent bus status shows whether it has); {}",
             output()
@@ -2660,22 +2811,15 @@ pub fn run_bus_stop(ctx: &Ctx, _args: &BusStopArgs) -> anyhow::Result<()> {
 /// Stops the bus running in its session and kills the session (agent bus
 /// stop).
 fn stop_bus_session(ctx: &Ctx) -> anyhow::Result<()> {
-    let left = interrupt_bus(ctx)?;
-    if let Err(e) = ctx.termd()?.kill_session(&bus_session())
-        && !format!("{e:#}").contains("not found")
-    {
-        return Err(e);
-    }
-    wait_killed(left)
+    stop_bus_session_with(ctx, false, BusStopTiming::default())
 }
 
 /// Stops the bus running in its session and leaves the session with a fresh
 /// shell, preserving its starting environment, for run_bus_in to start it
-/// again (restart, rename).
+/// again (restart, rename). If the old bus cannot be stopped, returns an error
+/// without creating a fresh empty session.
 pub fn pause_bus_session(ctx: &Ctx) -> anyhow::Result<()> {
-    let left = interrupt_bus(ctx)?;
-    respawn_bus_session(ctx)?;
-    wait_killed(left)
+    stop_bus_session_with(ctx, true, BusStopTiming::default())
 }
 
 /// Gives the bus session a fresh shell, or makes it again if it's gone.
@@ -2697,68 +2841,184 @@ fn respawn_bus_session(ctx: &Ctx) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// How long Ctrl-C has to stop the bus before its session is killed anyway.
+/// How long Ctrl-C has to stop the bus before its session is killed and
+/// SIGTERM is sent directly to any surviving watched bus processes.
 /// agent bus run gives agent-busd 5s after SIGTERM, and agent-busd gives
 /// its links 2s to close: this bounds a bus that hangs, and a working one
 /// never reaches it.
 const BUS_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long the bus's processes have once their session is killed (which
-/// sends them SIGHUP, SIGTERM and then SIGKILL).
-const BUS_KILL_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long surviving bus processes have after session kill + direct SIGTERM
+/// before escalating to SIGKILL.
+const BUS_KILL_TERM_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Interrupts the bus in its session (Ctrl-C), so it shuts down cleanly, and
-/// waits on the kernel's exit events for its processes (agent bus run and
-/// the agent-busd under it) to exit, for up to BUS_STOP_TIMEOUT. A new bus
-/// starts only after: an agent-busd still shutting down holds its port and
-/// would remove the files a new one had written. Returns the processes
-/// still running.
-fn interrupt_bus(ctx: &Ctx) -> anyhow::Result<Vec<ExitWatch>> {
+/// How long surviving bus processes have after direct SIGKILL before giving up.
+const BUS_KILL_SIGKILL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Timing budgets for stopping a running bus (tests shorten these).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct BusStopTiming {
+    pub(super) ctrl_c: Duration,
+    pub(super) sigterm: Duration,
+    pub(super) sigkill: Duration,
+}
+
+impl Default for BusStopTiming {
+    fn default() -> Self {
+        Self {
+            ctrl_c: BUS_STOP_TIMEOUT,
+            sigterm: BUS_KILL_TERM_TIMEOUT,
+            sigkill: BUS_KILL_SIGKILL_TIMEOUT,
+        }
+    }
+}
+
+/// Stops the bus in `bus_session()` with event-driven escalation:
+/// 1. Ctrl-C, waiting on kernel exit events up to `timing.ctrl_c`.
+/// 2. If any watched process survives: kill `bus_session()` (without recreating
+///    it yet) and send `SIGTERM` directly via [`ExitWatch::send_signal`] to
+///    each verified surviving watch (reaching `setsid()`-detached `agent-busd`
+///    on macOS where session kill cannot), waiting up to `timing.sigterm`.
+/// 3. If any still survive: send `SIGKILL` via [`ExitWatch::send_signal`] and
+///    wait up to `timing.sigkill`, cleaning up owned runtime files once exited.
+///
+/// Only recreates `bus_session()` (when `recreate_session` is true) once every
+/// watched process has exited, so a failed stop never strands an empty session.
+pub(super) fn stop_bus_session_with(
+    ctx: &Ctx,
+    recreate_session: bool,
+    timing: BusStopTiming,
+) -> anyhow::Result<()> {
+    stop_bus_session_with_signaler(ctx, recreate_session, timing, |w, sig| w.send_signal(sig))
+}
+
+pub(super) fn stop_bus_session_with_signaler(
+    ctx: &Ctx,
+    recreate_session: bool,
+    timing: BusStopTiming,
+    mut signal_one: impl FnMut(&ExitWatch, i32) -> std::io::Result<bool>,
+) -> anyhow::Result<()> {
     use std::io::Write;
     let session = bus_session();
     let termd = ctx.termd()?;
-    let watches = watch_bus_processes(termd.as_ref(), &session).unwrap_or_else(|e| {
+    let bus_dir = PathBuf::from(ctx.cfg().bus_dir());
+    let watched = watch_bus_processes_in(&bus_dir, termd.as_ref(), &session).unwrap_or_else(|e| {
         let _ = writeln!(
             ctx.err(),
             "note: can't watch the bus's processes in session {session} ({e:#}), so this doesn't wait for them to exit"
         );
-        Vec::new()
+        WatchedBusProcesses {
+            watches: Vec::new(),
+            busd_owner: None,
+        }
     });
     let _ = termd.send_special_key(&session, "c-c");
-    let left = wait_exits(watches, BUS_STOP_TIMEOUT).unwrap_or_else(|e| {
+    let left = wait_exits(watched.watches, timing.ctrl_c).unwrap_or_else(|e| {
         let _ = writeln!(
             ctx.err(),
             "note: can't wait for the bus's processes in session {session} to exit ({e}), so this goes on without"
         );
         Vec::new()
     });
-    if !left.is_empty() {
-        let _ = writeln!(
-            ctx.err(),
-            "the bus in session {session} didn't stop within {}s of Ctrl-C (still running: {}): killing its session",
-            BUS_STOP_TIMEOUT.as_secs(),
-            pid_list(&left)
-        );
-    }
-    Ok(left)
-}
-
-/// Waits for the bus processes left running after Ctrl-C to exit now that
-/// their session was killed, failing if they outlive BUS_KILL_TIMEOUT.
-fn wait_killed(left: Vec<ExitWatch>) -> anyhow::Result<()> {
     if left.is_empty() {
+        if recreate_session {
+            return respawn_bus_session(ctx);
+        }
+        if let Err(e) = termd.kill_session(&session)
+            && !format!("{e:#}").contains("not found")
+        {
+            return Err(e);
+        }
         return Ok(());
     }
-    let left = wait_exits(left, BUS_KILL_TIMEOUT)
-        .map_err(|e| anyhow::anyhow!("waiting for the old bus to exit: {e}"))?;
-    if !left.is_empty() {
-        anyhow::bail!(
-            "the old bus still runs {}s after its session was killed (processes {}): stop them before starting the bus again",
-            BUS_KILL_TIMEOUT.as_secs(),
-            pid_list(&left)
+
+    let _ = writeln!(
+        ctx.err(),
+        "the bus in session {session} didn't stop within {} of Ctrl-C (still running: {}): killing its session and sending SIGTERM",
+        format_duration(timing.ctrl_c),
+        pid_list(&left),
+    );
+
+    // Snapshot the session's cwd/env before killing it so we can recreate it
+    // ONLY after every old bus process has actually exited.
+    let respawn_spec = if recreate_session {
+        termd.session_respawn_spec(&session).ok().flatten()
+    } else {
+        None
+    };
+
+    if let Err(e) = termd.kill_session(&session)
+        && !format!("{e:#}").contains("not found")
+    {
+        return Err(e);
+    }
+
+    signal_watched_bus_processes(ctx, &left, libc::SIGTERM, "SIGTERM", &mut signal_one);
+    let left = wait_exits(left, timing.sigterm)
+        .map_err(|e| anyhow::anyhow!("waiting for the old bus to exit after SIGTERM: {e}"))?;
+
+    if left.is_empty() {
+        if let Some(owner) = watched.busd_owner {
+            agent_bus::remove_owned_runtime_files(&bus_dir, &owner);
+        }
+        let _ = writeln!(ctx.err(), "the old bus stopped after SIGTERM");
+    } else {
+        let _ = writeln!(
+            ctx.err(),
+            "the old bus still runs {} after SIGTERM (still running: {}): sending SIGKILL",
+            format_duration(timing.sigterm),
+            pid_list(&left),
         );
+        signal_watched_bus_processes(ctx, &left, libc::SIGKILL, "SIGKILL", &mut signal_one);
+        let left = wait_exits(left, timing.sigkill)
+            .map_err(|e| anyhow::anyhow!("waiting for the old bus to exit after SIGKILL: {e}"))?;
+        if !left.is_empty() {
+            anyhow::bail!(
+                "the old bus still runs {} after SIGKILL (processes {}): stop them before starting the bus again",
+                format_duration(timing.sigkill),
+                pid_list(&left),
+            );
+        }
+        if let Some(owner) = watched.busd_owner {
+            agent_bus::remove_owned_runtime_files(&bus_dir, &owner);
+        }
+        let _ = writeln!(ctx.err(), "the old bus stopped after SIGKILL");
+    }
+
+    if recreate_session {
+        let env = bus_session_env(ctx);
+        let fresh = |e: anyhow::Error| {
+            e.context(format!(
+                "the bus is stopped, but its session {session} couldn't get a fresh shell"
+            ))
+        };
+        match respawn_spec {
+            Some(spec) => termd
+                .create_session_from_spec(&session, &spec, &env)
+                .map_err(fresh)?,
+            None => termd.create_session(&session, &env).map_err(fresh)?,
+        }
     }
     Ok(())
+}
+
+fn signal_watched_bus_processes(
+    ctx: &Ctx,
+    watches: &[ExitWatch],
+    sig: i32,
+    sig_name: &str,
+    signal_one: &mut impl FnMut(&ExitWatch, i32) -> std::io::Result<bool>,
+) {
+    use std::io::Write;
+    for w in watches {
+        if let Err(e) = signal_one(w, sig) {
+            let _ = writeln!(
+                ctx.err(),
+                "note: couldn't send {sig_name} to process {}: {e}",
+                w.pid()
+            );
+        }
+    }
 }
 
 /// The pids of watches, for a message: "12, 34".

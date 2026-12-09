@@ -107,6 +107,33 @@ enum StdinEvent {
     Eof,
 }
 
+/// Shared budget for bounded pre-close shutdown steps (`parent_watch`, OS
+/// listeners, `probe_task`, and Zenoh listener undeclares) so a stalled hook
+/// or framework callback cannot hang `agent-busd` past its stop window.
+const SHUTDOWN_STEP_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Runs one async shutdown step up to `budget`, logging and continuing if it
+/// stalls. Returns `true` if `fut` completed within `budget`.
+async fn run_shutdown_step<F: std::future::IntoFuture>(
+    label: &str,
+    budget: Duration,
+    fut: F,
+) -> bool {
+    if tokio::time::timeout(budget, fut.into_future())
+        .await
+        .is_ok()
+    {
+        true
+    } else {
+        tracing::warn!(
+            step = label,
+            timeout_ms = budget.as_millis() as u64,
+            "shutdown step timed out; continuing exit"
+        );
+        false
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     std::process::exit(run(&args));
@@ -309,13 +336,18 @@ fn run_checked(cli: &CliArgs, parent_pid: i32) -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("starting async runtime: {e}"))?;
 
     let peer_names: Vec<&str> = peers.iter().map(|p| p.host.as_str()).collect();
-    rt.block_on(serve_router(
+    let res = rt.block_on(serve_router(
         cli,
         parent_pid,
         zcfg,
         listen.as_ref(),
         &peer_names,
-    ))
+    ));
+    // Bound Tokio blocking-pool teardown so a stalled OS/IO blocking task
+    // cannot hang `agent-busd` exit after the router has closed and removed
+    // its runtime files.
+    rt.shutdown_timeout(Duration::from_secs(1));
+    res
 }
 
 async fn serve_router(
@@ -454,8 +486,15 @@ async fn serve_router(
         Err(err) => Err(err),
     };
 
-    let _ = transport_listener.undeclare().await;
-    let _ = link_listener.undeclare().await;
+    let undeclare_deadline = tokio::time::Instant::now() + SHUTDOWN_STEP_TIMEOUT;
+    let rem = || undeclare_deadline.saturating_duration_since(tokio::time::Instant::now());
+    run_shutdown_step(
+        "transport_listener.undeclare",
+        rem(),
+        transport_listener.undeclare(),
+    )
+    .await;
+    run_shutdown_step("link_listener.undeclare", rem(), link_listener.undeclare()).await;
     remove_owned_runtime_files(&cli.dir, &owner);
     // Its socket is gone now: any bus.sock found later is another busd's,
     // even one that got the same inode number.
@@ -777,12 +816,17 @@ async fn serve_open_session(
         }
     }
 
+    let stop_deadline = tokio::time::Instant::now() + SHUTDOWN_STEP_TIMEOUT;
+    let rem = || stop_deadline.saturating_duration_since(tokio::time::Instant::now());
     if let Some(pw) = parent_watch.take() {
-        pw.stop().await;
+        run_shutdown_step("parent_watch.stop", rem(), pw.stop()).await;
     }
     probe_shutdown.cancel();
-    os_listeners.stop().await;
-    let _ = probe_task.await;
+    run_shutdown_step("os_listeners.stop", rem(), os_listeners.stop()).await;
+    let mut probe_task = probe_task;
+    if !run_shutdown_step("probe_task", rem(), &mut probe_task).await {
+        probe_task.abort();
+    }
     flush_task.abort();
     Ok(())
 }
@@ -1879,6 +1923,23 @@ mod tests {
         assert!(
             err_file.contains("bus.sock") && err_file.contains("Unix socket limit"),
             "busd.err = {err_file}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_step_completes_fast_and_bounds_stalled_future() {
+        assert!(
+            run_shutdown_step("fast", Duration::from_secs(2), async {}).await,
+            "immediately-ready shutdown step must return true"
+        );
+        assert!(
+            !run_shutdown_step(
+                "stalled",
+                Duration::from_secs(2),
+                std::future::pending::<()>()
+            )
+            .await,
+            "stalled shutdown step must time out and return false"
         );
     }
 }
