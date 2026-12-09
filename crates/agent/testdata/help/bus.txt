@@ -63,6 +63,7 @@ Available Commands:
   service     Run the bus from boot (systemd user units)
   announce    Announce on the bus that this host's usage changed
   probe       Probe peer bus links and wake reconnect retries now
+  ops         List the bus ops this build serves by default and any retired ops
 
 Flags:
   -h, --help   help for bus

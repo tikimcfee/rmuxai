@@ -181,6 +181,7 @@ agent bus trust <other-host>.pub.json           # compare the printed key/pin wi
 agent bus start --listen 0.0.0.0:7422           # hub (Linux: allow 7422/tcp from the LAN)
 agent bus start                                 # every other machine
 agent bus status                                # running? which peers are linked?
+agent bus ops --json                            # ops this build serves by default and retired ops
 ```
 
 The bus runs in `g3d-termd` session `rmux-bus`. `agent bus restart` restarts it

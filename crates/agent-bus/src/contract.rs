@@ -108,6 +108,39 @@ pub const ALL_OPS: &[&str] = &[
 /// `--remote-ops` narrows the list.
 pub const DEFAULT_REMOTE_OPS: &[&str] = ALL_OPS;
 
+/// One bus op that earlier builds served and this build no longer accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct RetiredOp {
+    pub name: &'static str,
+    /// Date the op was retired from the bus contract (ISO-8601 `YYYY-MM-DD`),
+    /// when recorded.
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub retired_at: &'static str,
+    /// Replacement op, when another op took over its role.
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub replaced_by: &'static str,
+}
+
+/// Ops retired from the bus contract (single canonical list used by
+/// `agent bus ops`, settings migration, and `--remote-ops` validation).
+pub const RETIRED_OPS: &[RetiredOp] = &[
+    RetiredOp {
+        name: "screen",
+        retired_at: "2026-12-09",
+        replaced_by: OP_STREAM,
+    },
+    RetiredOp {
+        name: "input",
+        retired_at: "2026-12-09",
+        replaced_by: OP_STREAM,
+    },
+];
+
+/// Reports whether `op` is listed in [`RETIRED_OPS`].
+pub fn is_retired_op(op: &str) -> bool {
+    RETIRED_OPS.iter().any(|r| r.name == op)
+}
+
 static BINARY_PATH_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/[A-Za-z0-9._+,@%=/-]*$").unwrap());
 

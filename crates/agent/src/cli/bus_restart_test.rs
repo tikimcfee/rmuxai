@@ -2656,3 +2656,102 @@ fn restart_m3_sigkilled_job_runner_wakes_via_exitwatch_and_publishes_changed_job
     let _ = changed_sub.unsubscribe();
     host.stop();
 }
+
+#[test]
+fn restart_lows_supersede_notifies_requester_clears_state_and_cancels_before_handoff() {
+    let Some(host) = BusHost::start("hub", "", None) else {
+        eprintln!("skipping: no agent-busd binary");
+        return;
+    };
+
+    let src = host.data.join("store-src");
+    seed_practice_store(&src, "Rule v1.");
+    publish(&src, &host.data, false).unwrap();
+
+    // `lead` (requester) and `worker` (busy target).
+    spawn_agy_with_transcript(&host, "lead", "", false, None);
+    let lead_sess = host.cfg.session_name("lead");
+    let _ = recv_typed_matching(&host.typed_rx, &lead_sess, "launch.sh");
+    set_state(
+        &host.store,
+        "lead",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_IDLE.as_str(),
+    );
+
+    spawn_agy_with_transcript(&host, "worker", "lead@hub", false, None);
+    let worker_sess = host.cfg.session_name("worker");
+    let _ = recv_typed_matching(&host.typed_rx, &worker_sess, "launch.sh");
+    set_state(
+        &host.store,
+        "worker",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_PROCESSING.as_str(),
+    );
+    set_state(&host.store, "worker", STATE_KEY_PRACTICE_VER, "1");
+
+    seed_practice_store(&src, "Rule v2.");
+    publish(&src, &host.data, false).unwrap();
+
+    let mut changed_sub = host.conn.subscribe(&subject_changed("hub")).unwrap();
+    host.conn.flush().unwrap();
+
+    // 1. Low 2: `lead` schedules detached gen 1 (`requested_by = "lead@hub"`),
+    //    then `--now` supersedes gen 1. Gen 1 MUST publish `"cancelled"` before
+    //    releasing the slot (so a failing `--now` cannot leave phantom
+    //    `waiting_turn_end`) AND notify `lead` that gen 1 was superseded.
+    let (res, _, err) = host.run_cli("lead", &["restart", "--detach", "worker"]);
+    assert!(res.is_ok(), "detached restart failed: {res:?}\n{err}");
+    wait_restart_phase(&mut changed_sub, "worker", "waiting_turn_end");
+
+    let (res, now_out, err) = host.run_cli("", &["restart", "--now", "worker"]);
+    assert!(res.is_ok(), "--now supersede failed: {res:?}\n{err}");
+    assert!(
+        now_out.contains("Restarted worker (gen 2, phase restarted"),
+        "expected gen 2 restart: {now_out}"
+    );
+    // Gen 1 marked itself terminal (`cancelled`) before gen 2 took over.
+    wait_restart_phase(&mut changed_sub, "worker", "cancelled");
+    wait_restart_phase(&mut changed_sub, "worker", "restarted");
+    // And `lead` (the original detached requester) was notified of supersede.
+    let notice = recv_typed_matching(&host.typed_rx, &lead_sess, "superseded");
+    assert!(
+        notice.contains("restart worker (gen 1) superseded by a newer --now request"),
+        "expected supersede notification to lead, got: {notice}"
+    );
+
+    // 2. Low 3: synchronous `--with-handoff` invoked with an already-canceled
+    //    `rpc_ctx` MUST abort without typing a handoff prompt into the pane.
+    let typed_before = host.ops.typed_log.lock().unwrap().len();
+    let (canceled_ctx, cancel) = Context::with_cancel(&Context::background());
+    cancel.cancel();
+    let handoff_res = host.restart_ctrl.handle(
+        &canceled_ctx,
+        agent_bus::RestartRequest {
+            agent: "worker".into(),
+            with_handoff: true,
+            detach: false,
+            ..Default::default()
+        },
+    );
+    assert!(
+        handoff_res.as_ref().is_err_and(agent_bus::is_canceled),
+        "canceled --with-handoff must return Canceled error: {handoff_res:?}"
+    );
+    let typed_after: Vec<_> = host
+        .ops
+        .typed_log
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(typed_before)
+        .cloned()
+        .collect();
+    assert!(
+        typed_after.is_empty(),
+        "canceled --with-handoff must not type anything into worker: {typed_after:?}"
+    );
+
+    let _ = changed_sub.unsubscribe();
+    host.stop();
+}

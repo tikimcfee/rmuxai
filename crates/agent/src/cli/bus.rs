@@ -24,10 +24,9 @@ use clap::ArgAction;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::bus_identity::{
-    BusSettings, RETIRED_REMOTE_OPS, check_bus_settings, clean_parsed_remote_ops,
-    cleanup_retired_mux_files, load_bus_settings, parse_non_agent_namespaces_value,
-    parse_task_store_value, save_bus_settings, warn_practice_store_missing_op,
-    warn_task_store_missing_op,
+    BusSettings, check_bus_settings, clean_parsed_remote_ops, cleanup_retired_mux_files,
+    load_bus_settings, parse_non_agent_namespaces_value, parse_task_store_value, save_bus_settings,
+    warn_practice_store_missing_op, warn_task_store_missing_op,
 };
 use super::command::{ArgRule, Def, Doc};
 use super::remote::trusted_hosts;
@@ -129,8 +128,64 @@ pub fn def() -> Def {
             super::bus_service::def(),
             super::bus_announce::bus_announce_def(),
             super::bus_probe::bus_probe_def(),
+            bus_ops_def(),
         ],
     )
+}
+
+// `agent bus ops`
+
+pub const BUS_OPS: Doc = Doc {
+    use_line: "ops",
+    short: "List the bus ops this build serves by default and any retired ops",
+    long: r#"Ops prints the bus RPC/stream operations compiled into this binary,
+without contacting a running bus:
+
+- plain output lists the default served ops, one per line;
+- --json prints {"ops": [...], "default_remote_ops": [...], "retired": [...]}
+  from the bus contract's single list of ops so scripts can check what this
+  build serves and which older ops were retired without parsing help text."#,
+    example: r#"  agent bus ops
+  agent bus ops --json"#,
+    args: ArgRule::None,
+    ..Doc::DEFAULT
+};
+
+/// The flags and arguments of `agent bus ops`.
+#[derive(clap::Args, Debug, Clone)]
+pub struct BusOpsArgs {
+    #[arg(long = "json", help = "Output served and retired bus ops as JSON")]
+    pub json: bool,
+    /// The positional arguments, checked against BUS_OPS.args.
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+pub fn bus_ops_def() -> Def {
+    leaf!(BUS_OPS, BusOpsArgs, run_bus_ops)
+}
+
+#[derive(Serialize)]
+struct BusOpsJson {
+    ops: &'static [&'static str],
+    default_remote_ops: &'static [&'static str],
+    retired: &'static [agent_bus::RetiredOp],
+}
+
+pub fn run_bus_ops(ctx: &Ctx, args: &BusOpsArgs) -> anyhow::Result<()> {
+    if args.json {
+        return ctx.print_json(&BusOpsJson {
+            ops: agent_bus::ALL_OPS,
+            default_remote_ops: agent_bus::DEFAULT_REMOTE_OPS,
+            retired: agent_bus::RETIRED_OPS,
+        });
+    }
+    let mut out = String::new();
+    for op in agent_bus::DEFAULT_REMOTE_OPS {
+        out.push_str(op);
+        out.push('\n');
+    }
+    ctx.write_out(&out)
 }
 
 // `agent bus init`
@@ -3352,7 +3407,7 @@ pub(crate) fn left_out_ops(remote_ops: &[String]) -> Option<String> {
     }
     let mut all: Vec<String> = remote_ops
         .iter()
-        .filter(|o| !RETIRED_REMOTE_OPS.contains(&o.as_str()))
+        .filter(|o| !agent_bus::is_retired_op(o))
         .cloned()
         .collect();
     all.extend(missing.iter().map(|s| s.to_string()));

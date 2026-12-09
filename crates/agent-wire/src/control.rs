@@ -223,3 +223,107 @@ pub struct ControlClosingEvent {
     )]
     pub message: String,
 }
+
+/// Which server-to-client NDJSON line shape a `control.sock` line carries,
+/// determined from its envelope fields (`ev` / `id`) before full decode.
+///
+/// `ev` is checked first and `id` is checked for presence only (never typed as
+/// `u64`): an event's flattened body can carry its own `id` with any JSON type
+/// — for example [`ChangedEvent::id`](crate::ChangedEvent::id) is a `String`
+/// (`"h1-t213"`) and [`MessageLine::id`](crate::MessageLine::id) is an `i64` —
+/// whereas a [`ControlResponse`] reply never carries `ev`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LineKind {
+    /// `{"id": ..., ...}` with no `ev` — a [`ControlResponse`] reply.
+    Reply,
+    /// `{"ev": "bus", ...}` — a pushed [`ControlEvent`].
+    Event,
+    /// `{"ev": "closing", ...}` — a terminal [`ControlClosingEvent`].
+    Closing,
+    /// `{"ev": "<other>", ...}` — an unrecognized event marker (forward compat).
+    UnknownEvent(String),
+    /// Malformed JSON, non-object JSON, non-string `ev`, or neither `ev` nor `id`.
+    Other(String),
+}
+
+/// One classified and decoded server-to-client NDJSON line from `control.sock`.
+#[derive(Debug, Clone)]
+pub enum ControlLine {
+    Reply(ControlResponse),
+    Event(Box<ControlEvent>),
+    Closing(ControlClosingEvent),
+    /// An unrecognized `ev` marker (for forward compatibility with newer buses).
+    UnknownEvent(String),
+    /// Malformed JSON, missing `id`/`ev`, or a body that failed to decode for
+    /// its classified shape.
+    Other(String),
+}
+
+#[derive(Deserialize)]
+struct LineProbe {
+    #[serde(default)]
+    id: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    ev: Option<String>,
+}
+
+fn probe_to_kind(probe: Result<LineProbe, serde_json::Error>) -> LineKind {
+    let probe = match probe {
+        Ok(p) => p,
+        Err(e) => return LineKind::Other(e.to_string()),
+    };
+    // Check `ev` first: an event's flattened body may carry its own `id`
+    // (e.g. `ChangedEvent.id: String` or `MessageLine.id: i64`), while a
+    // reply never carries `ev`.
+    match probe.ev {
+        Some(ev) if ev == CONTROL_EV_BUS => LineKind::Event,
+        Some(ev) if ev == CONTROL_EV_CLOSING => LineKind::Closing,
+        Some(other) => LineKind::UnknownEvent(other),
+        None if probe.id.is_some() => LineKind::Reply,
+        None => LineKind::Other("a line with neither `id` nor `ev`".to_string()),
+    }
+}
+
+/// Classifies one server-to-client NDJSON line from `control.sock` before full
+/// decode.
+pub fn classify_line(line: &str) -> LineKind {
+    probe_to_kind(serde_json::from_str::<LineProbe>(line))
+}
+
+/// Byte-slice variant of [`classify_line`] for readers holding raw NDJSON line
+/// bytes.
+pub fn classify_line_bytes(line: &[u8]) -> LineKind {
+    match std::str::from_utf8(line) {
+        Ok(s) => classify_line(s),
+        Err(e) => LineKind::Other(e.to_string()),
+    }
+}
+
+/// Classifies and decodes one server-to-client NDJSON line from `control.sock`.
+pub fn parse_control_line(line: &str) -> ControlLine {
+    match classify_line(line) {
+        LineKind::Event => match serde_json::from_str::<ControlEvent>(line) {
+            Ok(e) => ControlLine::Event(Box::new(e)),
+            Err(e) => ControlLine::Other(format!("event: {e}")),
+        },
+        LineKind::Closing => match serde_json::from_str::<ControlClosingEvent>(line) {
+            Ok(c) => ControlLine::Closing(c),
+            Err(e) => ControlLine::Other(format!("closing: {e}")),
+        },
+        LineKind::Reply => match serde_json::from_str::<ControlResponse>(line) {
+            Ok(r) => ControlLine::Reply(r),
+            Err(e) => ControlLine::Other(format!("reply: {e}")),
+        },
+        LineKind::UnknownEvent(ev) => ControlLine::UnknownEvent(ev),
+        LineKind::Other(why) => ControlLine::Other(why),
+    }
+}
+
+/// Byte-slice variant of [`parse_control_line`] for readers holding raw NDJSON
+/// line bytes.
+pub fn parse_control_line_bytes(line: &[u8]) -> ControlLine {
+    match std::str::from_utf8(line) {
+        Ok(s) => parse_control_line(s),
+        Err(e) => ControlLine::Other(e.to_string()),
+    }
+}
