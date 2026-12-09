@@ -1607,3 +1607,163 @@ fn bus_stop_cancels_pre_exit_as_interrupted_and_completes_post_exit_relaunch() {
 
     host.stop();
 }
+
+#[test]
+fn restart_skips_missing_cwd_before_exit_without_stranding_agent() {
+    let Some(host) = BusHost::start("hub", "", None) else {
+        eprintln!("skipping: no agent-busd binary");
+        return;
+    };
+    let src = host.data.join("practice-src");
+    seed_practice_store(&src, "Rule v1.");
+    publish(&src, &host.data, false).unwrap();
+
+    spawn_agy_with_transcript(&host, "lead", "", false, None);
+    let lead_sess = host.cfg.session_name("lead");
+    let _ = recv_typed_matching(&host.typed_rx, &lead_sess, "launch.sh");
+    set_state(
+        &host.store,
+        "lead",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_IDLE.as_str(),
+    );
+
+    // `deadcwd`: idle agent whose worktree is deleted BEFORE restart is invoked.
+    spawn_agy_with_transcript(&host, "deadcwd", "lead@hub", false, None);
+    let deadcwd_sess = host.cfg.session_name("deadcwd");
+    let _ = recv_typed_matching(&host.typed_rx, &deadcwd_sess, "launch.sh");
+    set_state(
+        &host.store,
+        "deadcwd",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_IDLE.as_str(),
+    );
+    set_state(&host.store, "deadcwd", STATE_KEY_PRACTICE_VER, "1");
+    let deadcwd_dir = host.data.join("work/deadcwd");
+    fs::remove_dir_all(&deadcwd_dir).unwrap();
+
+    // `midturn`: busy agent whose worktree exists when restart is scheduled,
+    // then is deleted BEFORE its turn finishes.
+    spawn_agy_with_transcript(&host, "midturn", "lead@hub", false, None);
+    let midturn_sess = host.cfg.session_name("midturn");
+    let _ = recv_typed_matching(&host.typed_rx, &midturn_sess, "launch.sh");
+    set_state(
+        &host.store,
+        "midturn",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_PROCESSING.as_str(),
+    );
+    set_state(&host.store, "midturn", STATE_KEY_PRACTICE_VER, "1");
+
+    // Publish v2 so `deadcwd` and `midturn` are stale on practice while `lead` is fresh.
+    seed_practice_store(&src, "Rule v2.");
+    publish(&src, &host.data, false).unwrap();
+    set_state(&host.store, "lead", STATE_KEY_PRACTICE_VER, "2");
+
+    let mut changed_sub = host.conn.subscribe(&subject_changed("hub")).unwrap();
+    host.conn.flush().unwrap();
+
+    // 1. Single-agent dry-run reports `skip` with the missing-cwd reason.
+    let (res, out, err) = host.run_cli("lead", &["restart", "deadcwd", "--dry-run"]);
+    assert!(res.is_ok(), "dry-run failed: {res:?}\n{err}");
+    assert!(
+        out.contains("skip") && out.contains("no longer a directory"),
+        "single dry-run should skip missing cwd: {out}"
+    );
+
+    // 2. Single-agent live restart (including `--now`) skips without sending `/exit`.
+    for extra in [&[][..], &["--now"][..]] {
+        let mut args = vec!["restart", "deadcwd"];
+        args.extend_from_slice(extra);
+        let (res, out, err) = host.run_cli("lead", &args);
+        assert!(
+            res.is_ok(),
+            "restart deadcwd {extra:?} failed: {res:?}\n{err}"
+        );
+        assert!(
+            out.contains("Skipped deadcwd") && out.contains("no longer a directory"),
+            "expected Skipped output for deadcwd ({extra:?}), got: {out}"
+        );
+    }
+
+    // 3. Bulk `--stale-practice --dry-run` skips `deadcwd` while scheduling `midturn`.
+    let (res, out, err) = host.run_cli("lead", &["restart", "--stale-practice", "--dry-run"]);
+    assert!(res.is_ok(), "bulk dry-run failed: {res:?}\n{err}");
+    assert!(
+        out.contains("deadcwd@hub") && out.contains("no longer a directory"),
+        "bulk dry-run should report deadcwd skipped: {out}"
+    );
+    assert!(
+        out.contains("1 skipped"),
+        "bulk dry-run summary should count 1 skipped: {out}"
+    );
+
+    // 4. Bulk live `--stale-practice` skips `deadcwd` and schedules `midturn` detached.
+    let (res, out, err) = host.run_cli("lead", &["restart", "--stale-practice"]);
+    assert!(res.is_ok(), "bulk restart failed: {res:?}\n{err}");
+    assert!(
+        out.contains("deadcwd@hub") && out.contains("1 skipped"),
+        "bulk live should skip deadcwd: {out}"
+    );
+    wait_restart_phase(&mut changed_sub, "midturn", "waiting_turn_end");
+
+    // Now delete `midturn`'s working directory BEFORE its turn ends, then deliver `idle`.
+    let midturn_dir = host.data.join("work/midturn");
+    fs::remove_dir_all(&midturn_dir).unwrap();
+    set_state(
+        &host.store,
+        "midturn",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_IDLE.as_str(),
+    );
+    publish_status(
+        &host.conn,
+        &StatusEvent {
+            host: "hub".into(),
+            agent: "midturn".into(),
+            status: "idle".into(),
+            event: "Stop".into(),
+            at: agent_bus::time_now(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    host.conn.flush().unwrap();
+
+    // Controller must re-check cwd before `/exit`, transition to `skipped`,
+    // notify requester `lead`, and never type `/exit` into either `deadcwd` or `midturn`.
+    wait_restart_phase(&mut changed_sub, "midturn", "skipped");
+    let notice = recv_typed_matching(&host.typed_rx, &lead_sess, "skipped");
+    assert!(
+        notice.contains("restart midturn") && notice.contains("no longer a directory"),
+        "requester lead should be notified with skip reason: {notice:?}"
+    );
+    assert_eq!(
+        get_state(&host.store, "midturn", STATE_KEY_RESTART_STATE),
+        "skipped"
+    );
+
+    let typed = host.ops.typed_log.lock().unwrap().clone();
+    assert!(
+        !typed
+            .iter()
+            .any(|(s, t)| (s == &deadcwd_sess || s == &midturn_sess) && t.contains("/exit")),
+        "restart must never send /exit when target cwd is missing: {typed:?}"
+    );
+    assert!(
+        host.ops
+            .sessions
+            .lock()
+            .unwrap()
+            .contains_key(&deadcwd_sess)
+            && host
+                .ops
+                .sessions
+                .lock()
+                .unwrap()
+                .contains_key(&midturn_sess),
+        "skipped agents' sessions must remain alive"
+    );
+
+    host.stop();
+}

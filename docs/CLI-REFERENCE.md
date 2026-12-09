@@ -64,7 +64,7 @@ Wrong"). Other hosts and the bus are in `docs/HOSTS.md`, tasks and decisions in
 Spawn pre-allows these for the agent's session: `send`, `deliver`, `list`,
 `status`, `statuses`, `wait`, `events`, `capture`, `logs`, `stage`, `sessions`,
 `transcript`, `state get`, `state list`, `history`, `friction add`, `friction
-+1`, `friction list`, `friction show`, `friction link`, `friction links`, `roster list`,
++1`, `friction accept`, `friction list`, `friction show`, `friction link`, `friction links`, `roster list`,
 `roster show`, `roster pick`, `roster picks`, `roster note`, `practice status`, and the index's
 reads: `index search`, `index show`, `index tree`, `index related`, `index
 stale`, `index config`, `index usage`, `index misses` (search, show, tree and
@@ -74,8 +74,8 @@ related read another host's index over the bus too, read-only: `ID@HOST` or
 Everything else prompts the person, on purpose: `spawn`, `resume`, `revive`,
 `template`, and `cleanup` start and stop agents; `run` runs a script; `approve`,
 `deny`, `keys`, and `send --force` would let one agent answer another's
-prompts; `state set` isn't on the list either, nor are `friction accept`,
-`resolve` and `unlink` (which erases a link on both hosts).
+prompts; `state set` isn't on the list either, nor are `friction resolve`
+and `unlink` (which erases a link on both hosts).
 
 Two things allow them. Spawn adds rules for `agent <cmd>` and the
 binary's full path (except `send`, which is judged per call by the hook so

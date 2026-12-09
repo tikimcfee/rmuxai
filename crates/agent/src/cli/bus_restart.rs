@@ -42,7 +42,7 @@ use agent_fleet::handoff;
 use agent_practice::materialize::{ApplyOptions, execute_apply, is_harness_applied_at};
 use agent_practice::snapshot::load_active;
 use agent_service::{AGENT_STATUS_ENDED, AGENT_STATUS_IDLE, AGENT_STATUS_WAITING, SendOptions};
-use agent_store::{StateEntry, Time};
+use agent_store::{Agent, StateEntry, Time};
 use anyhow::Context as _;
 
 use super::bus_gone::Log;
@@ -174,6 +174,34 @@ impl RestartController {
             );
         }
 
+        // Snapshot pre-restart staleness metrics.
+        let is_ended_now = svc
+            .status_info(&name)
+            .is_ok_and(|i| i.status == AGENT_STATUS_ENDED);
+        let before = svc.agent_staleness(&agent, is_ended_now);
+        let old_practice_ver = before.practice_ver;
+        let old_cli_version = before.cli_version.clone();
+
+        // Never stop or schedule a restart for an agent whose resume working
+        // directory no longer exists: `revive`/`resume` would fail and leave
+        // the agent stranded.
+        if let Some(reason) = restart_missing_cwd_reason(&qctx, &agent) {
+            return Ok(RestartResponse {
+                name,
+                generation: 0,
+                phase: "skipped".to_string(),
+                detached: false,
+                skipped: true,
+                skip_reason: reason,
+                handoff_path: String::new(),
+                old_practice_ver,
+                new_practice_ver: old_practice_ver,
+                old_cli_version: old_cli_version.clone(),
+                new_cli_version: old_cli_version,
+                error: String::new(),
+            });
+        }
+
         // Validate explicit --handoff path up front before mutating state or arming watches.
         // With --with-handoff, the file does not need to exist yet (the agent will write it).
         let explicit_handoff = if req.handoff.trim().is_empty() {
@@ -199,14 +227,6 @@ impl RestartController {
                 }
             }
         };
-
-        // Snapshot pre-restart staleness metrics.
-        let is_ended_now = svc
-            .status_info(&name)
-            .is_ok_and(|i| i.status == AGENT_STATUS_ENDED);
-        let before = svc.agent_staleness(&agent, is_ended_now);
-        let old_practice_ver = before.practice_ver;
-        let old_cli_version = before.cli_version.clone();
 
         // Serialize per-agent restarts and allocate a monotonic generation.
         let generation = {
@@ -263,12 +283,24 @@ impl RestartController {
                         timeout,
                     ) {
                         Ok(resp) => {
-                            let summary = format!(
-                                "restart {name_cl} (gen {generation}): {} (practice v{} -> v{})",
-                                resp.phase, resp.old_practice_ver, resp.new_practice_ver
-                            );
+                            let summary = if resp.skipped {
+                                format!(
+                                    "restart {name_cl} (gen {generation}): skipped ({})",
+                                    resp.skip_reason
+                                )
+                            } else {
+                                format!(
+                                    "restart {name_cl} (gen {generation}): {} (practice v{} -> v{})",
+                                    resp.phase, resp.old_practice_ver, resp.new_practice_ver
+                                )
+                            };
                             (ctrl.log)(&summary);
-                            ctrl.notify_requester(&req_cl.requested_by, &name_cl, &summary, false);
+                            ctrl.notify_requester(
+                                &req_cl.requested_by,
+                                &name_cl,
+                                &summary,
+                                resp.skipped,
+                            );
                         }
                         Err(e) => {
                             if is_canceled(&e) {
@@ -489,6 +521,29 @@ impl RestartController {
                 continue;
             }
 
+            // Re-check resume working directory right before triggering a
+            // handoff turn or sending `/exit`: if the agent's worktree was
+            // deleted while we waited for its turn to end, skip cleanly rather
+            // than stopping an agent we cannot bring back.
+            let agent_now = svc.agent(name)?;
+            if let Some(reason) = restart_missing_cwd_reason(qctx, &agent_now) {
+                self.set_phase(svc, name, "skipped");
+                return Ok(RestartResponse {
+                    name: name.to_string(),
+                    generation,
+                    phase: "skipped".to_string(),
+                    detached: false,
+                    skipped: true,
+                    skip_reason: reason,
+                    handoff_path: effective_handoff.unwrap_or_default(),
+                    old_practice_ver,
+                    new_practice_ver: old_practice_ver,
+                    old_cli_version: old_cli_version.clone(),
+                    new_cli_version: old_cli_version,
+                    error: String::new(),
+                });
+            }
+
             // 2b. Optional unattended handoff turn once idle (or `--now`).
             if !handoff_done {
                 self.set_phase(svc, name, "handoff");
@@ -593,6 +648,29 @@ impl RestartController {
             break;
         }
 
+        // If the agent was already ended and its working directory disappeared
+        // before relaunch, skip cleanly rather than failing with a raw resume error.
+        if !stopped_by_controller {
+            let agent_now = svc.agent(name)?;
+            if let Some(reason) = restart_missing_cwd_reason(qctx, &agent_now) {
+                self.set_phase(svc, name, "skipped");
+                return Ok(RestartResponse {
+                    name: name.to_string(),
+                    generation,
+                    phase: "skipped".to_string(),
+                    detached: false,
+                    skipped: true,
+                    skip_reason: reason,
+                    handoff_path: effective_handoff.unwrap_or_default(),
+                    old_practice_ver,
+                    new_practice_ver: old_practice_ver,
+                    old_cli_version: old_cli_version.clone(),
+                    new_cli_version: old_cli_version,
+                    error: String::new(),
+                });
+            }
+        }
+
         // 4. Relaunch unconditionally once stopped (H1): use an independent
         // spawn-bounded context so a turn-wait deadline or concurrent bus stop
         // never strands an agent we just asked to exit.
@@ -641,6 +719,34 @@ impl RestartController {
             error: String::new(),
         })
     }
+}
+
+/// Checks that the working directory `resume_session` will relaunch `agent` in
+/// still exists on disk BEFORE sending `/exit`, so `agent restart` never
+/// strands an agent whose worktree or folder was deleted.
+///
+/// Matches `resume_session` + `check_resumable`: prefers the transcript
+/// session's recorded `cwd` when resolvable and non-empty, falling back to
+/// `agent.cwd`. Returns `Some(reason)` when the directory is missing or not a
+/// directory; `None` when it exists.
+pub(crate) fn restart_missing_cwd_reason(ctx: &Ctx, agent: &Agent) -> Option<String> {
+    let session_cwd = super::transcript::resolve_transcript(ctx, &agent.name)
+        .ok()
+        .map(|t| t.session.cwd)
+        .filter(|s| !s.is_empty());
+    let cwd = session_cwd.as_deref().unwrap_or(agent.cwd.as_str()).trim();
+    if cwd.is_empty() {
+        return Some(format!(
+            "agent {} has no recorded working directory to resume in",
+            agent.name
+        ));
+    }
+    if !std::fs::metadata(cwd).is_ok_and(|m| m.is_dir()) {
+        return Some(format!(
+            "working directory {cwd} is no longer a directory (cannot resume; leaving agent untouched)"
+        ));
+    }
+    None
 }
 
 /// Waits on `sub` until `name` reports `idle` (returns `Ok(false)`) or `ended`
