@@ -42,7 +42,9 @@ What runs is the job's own copy of what was read,
 record is what ran even if the file changes meanwhile. The script sees that
 copy as $0; AGENT_RUN_SCRIPT holds the original's path, and AGENT_JOB_ID
 the job's id. A script with a #! line runs with the interpreter it names,
-an executable binary as itself, anything else with sh.
+an executable binary as itself, anything else with sh. Combined stdout and
+stderr are streamed live and also saved to <data dir>/jobs/<id>/output.log
+(up to 4 MiB verbatim; larger outputs keep the start and tail).
 
 On Linux the job runs in its own systemd user scope
 (agent-job-<store>-<id>.scope, <store> naming this data dir) with
@@ -95,7 +97,8 @@ state unchanged. If the store is unreachable when the job ends, the job row
 stays local and `agent task check <id> --job <n>` records it later.
 
 --list shows the running jobs (--all: finished ones too), and --show <id>
-one job's record, with the script as it ran. A job whose runner was killed
+one job's record, with the script as it ran and the tail of its saved output
+log (<data dir>/jobs/<id>/output.log). A job whose runner was killed
 shows as ended at a time not known, its exit code unknown."#,
     example: r#"  agent run build.sh
   agent run build.sh --release -j 4     # everything after the script is its own
@@ -193,7 +196,7 @@ pub struct Args {
         long = "show",
         value_name = "int",
         value_parser = flags::parse_int,
-        help = "Print one job's record, with the script as it ran"
+        help = "Print one job's record, with the script as it ran and saved output tail"
     )]
     pub show: Option<i64>,
     #[arg(
@@ -726,12 +729,39 @@ fn run_list(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     ctx.write_out(&out)
 }
 
+#[derive(serde::Serialize)]
+struct ShowJobJson {
+    #[serde(flatten)]
+    job: Job,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_log: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_tail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_truncated: Option<bool>,
+}
+
 fn run_show(ctx: &Ctx, args: &Args, id: i64) -> anyhow::Result<()> {
     let Some(j) = job::show(ctx.store()?, id)? else {
         anyhow::bail!("no job {id} (agent run --list --all lists them)");
     };
+    let output = job::read_job_output_tail(
+        &ctx.data_dir(),
+        j.id,
+        job::SHOW_DEFAULT_MAX_LINES,
+        job::SHOW_DEFAULT_MAX_BYTES,
+    )?;
     if args.json {
-        return ctx.print_json(&j);
+        let payload = ShowJobJson {
+            job: j,
+            output_log: output.as_ref().map(|o| o.path.clone()),
+            output_bytes: output.as_ref().map(|o| o.total_bytes),
+            output_tail: output.as_ref().map(|o| o.text.clone()),
+            output_truncated: output.as_ref().map(|o| o.truncated_for_display),
+        };
+        return ctx.print_json(&payload);
     }
     let mut out = format!("Job {}: {}\n", j.id, command_line(&j));
     let status = if j.running() {
@@ -817,10 +847,34 @@ fn run_show(ctx: &Ctx, args: &Args, id: i64) -> anyhow::Result<()> {
     if !j.note.is_empty() {
         let _ = writeln!(out, "Note:     {}", j.note);
     }
+    if let Some(ref o) = output {
+        if o.total_bytes == 0 {
+            let _ = writeln!(out, "Output:   {} (empty)", o.path);
+        } else {
+            let _ = writeln!(out, "Output:   {} ({} bytes)", o.path, o.total_bytes);
+        }
+    }
     out.push_str("Script:\n");
     out.push_str(&j.content);
     if !j.content.is_empty() && !j.content.ends_with('\n') {
         out.push('\n');
+    }
+    if let Some(ref o) = output
+        && !o.text.is_empty()
+    {
+        if o.truncated_for_display {
+            let _ = writeln!(
+                out,
+                "Output (last {} lines of {} bytes; full log: {}):",
+                o.shown_lines, o.total_bytes, o.path
+            );
+        } else {
+            out.push_str("Output:\n");
+        }
+        out.push_str(&o.text);
+        if !o.text.ends_with('\n') {
+            out.push('\n');
+        }
     }
     ctx.write_out(&out)
 }

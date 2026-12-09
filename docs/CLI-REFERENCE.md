@@ -594,7 +594,7 @@ agent run build.sh                        # run in a memory-limited scope, wait,
 agent run build.sh --release -j 4         # everything after the script goes to the script
 agent run --memory-max 24G --memory-high 20G build.sh
 agent run --list --all                    # running jobs (--all: finished ones too)
-agent run --show 17                       # job record, limits, exit code, and the exact script run
+agent run --show 17                       # job record, limits, exit code, script, and saved output tail
 agent run --promote build.sh --as nightly # copy to .rmuxai/scripts/nightly (sha256 checked)
 agent run nightly
 ```

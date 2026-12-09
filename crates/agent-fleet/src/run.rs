@@ -21,6 +21,7 @@
 //! - [`protect_termd`]: also called by start when asked.
 
 mod limits;
+mod output;
 mod process;
 mod script;
 mod systemd;
@@ -36,6 +37,11 @@ use agent_base::gostd::{filepath, os};
 use agent_store::{Job, Store, Time};
 
 pub use limits::{Limits, format_exact, format_size, parse_size, physical_memory, size_matches};
+pub use output::{
+    JobOutput, MAX_OUTPUT_LOG_BYTES, OUTPUT_HEAD_KEEP_BYTES, OUTPUT_LOG_FILE,
+    OUTPUT_TAIL_KEEP_BYTES, SHOW_DEFAULT_MAX_BYTES, SHOW_DEFAULT_MAX_LINES, job_output_log,
+    read_job_output_tail,
+};
 pub use process::{JobSignals, child_signals, exit_code, pid_alive, process_start, signal_name};
 pub use script::{
     PromoteOutcome, Promoted, Resolved, Unpromoted, check_promoted, command_line, job_command_line,
@@ -397,7 +403,15 @@ pub fn start_with_source_sampler(
             if let Some(sig) = signals.caught() {
                 return stopped_before_start(store, job, sig, protect);
             }
-            run_plainly(store, &mut job, &argv, &env, exec_cwd, &signals)?
+            run_plainly(
+                store,
+                &opts.data_dir,
+                &mut job,
+                &argv,
+                &env,
+                exec_cwd,
+                &signals,
+            )?
         }
     };
     if job.not_run {
@@ -579,8 +593,8 @@ fn run_in_scope(
         .current_dir(exec_cwd)
         .envs(env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     // SAFETY: child_signals is async-signal-safe.
     unsafe {
         cmd.pre_exec(|| {
@@ -588,13 +602,18 @@ fn run_in_scope(
             Ok(())
         });
     }
-    let child = match cmd.spawn() {
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             let why = format!("{} can't be run ({})", opts.systemd_run, os::errno_text(&e));
             return Ok(Scoped::NoScope { why, failed: true });
         }
     };
+    let tee = output::OutputTee::spawn(
+        job_output_log(&opts.data_dir, job.id),
+        child.stdout.take(),
+        child.stderr.take(),
+    );
     // Waited for with waitpid (stops too), not through child. Do not record
     // job.pid yet: if systemd-run fails to create the scope and exits, a
     // concurrent reader (agent fleet / run --list) would see the dead
@@ -619,6 +638,7 @@ fn run_in_scope(
                     }
                     kill(pid, libc::SIGKILL);
                     let _ = wait_pid(pid, 0);
+                    tee.discard();
                     let f = stopped_before_start(store, std::mem::take(job), sig, None)?;
                     *job = f.job;
                     return Ok(Scoped::Done {
@@ -663,6 +683,7 @@ fn run_in_scope(
                     signal_name(sig)
                 );
                 eprintln!("agent run: job {}: {note}", job.id);
+                tee.discard();
                 end_not_run(store, job, Some(128 + sig), note)?;
                 return Ok(Scoped::Done {
                     code: 128 + sig,
@@ -672,6 +693,7 @@ fn run_in_scope(
             Some(st) => {
                 // systemd-run said why on stderr (no user manager, a unit by
                 // that name, a property it refused).
+                tee.discard();
                 let why = format!(
                     "systemd-run couldn't start {unit} (it exited {})",
                     status_code(st)
@@ -688,6 +710,7 @@ fn run_in_scope(
     if !refused.is_empty() && !opts.no_limit_ok && !continued_elsewhere {
         kill(pid, libc::SIGKILL);
         let _ = wait_pid(pid, 0);
+        tee.discard();
         let what: Vec<String> = refused
             .iter()
             .map(|p| format!("{} can't be applied: {}", p.flag, p.text))
@@ -711,6 +734,7 @@ fn run_in_scope(
     if !continued_elsewhere && let Some(sig) = signals.caught() {
         kill(pid, libc::SIGKILL);
         let _ = wait_pid(pid, 0);
+        tee.discard();
         let f = stopped_before_start(store, std::mem::take(job), sig, None)?;
         *job = f.job;
         return Ok(Scoped::Done {
@@ -735,7 +759,7 @@ fn run_in_scope(
     kill(pid, libc::SIGCONT);
 
     // The job runs. A SIGTERM or SIGHUP to the runner stops its scope.
-    let (code, stopped_by) = wait_for_job(pid, signals, |sig| {
+    let wait_res = wait_for_job(pid, signals, |sig| {
         eprintln!(
             "agent run: got {}: stopping job {} ({unit})",
             signal_name(sig),
@@ -758,7 +782,9 @@ fn run_in_scope(
             );
             kill(pid, libc::SIGTERM);
         }
-    })?;
+    });
+    tee.finish();
+    let (code, stopped_by) = wait_res?;
     Ok(Scoped::Done { code, stopped_by })
 }
 
@@ -928,6 +954,7 @@ fn check_limits(opts: &StartOptions, unit: &str, pid: libc::pid_t, asked: &[Aske
 /// shares the caller's process group, so the terminal's Ctrl-C reaches it).
 fn run_plainly(
     store: &Store,
+    data_dir: &str,
     job: &mut Job,
     argv: &[String],
     env: &[(String, String)],
@@ -939,8 +966,8 @@ fn run_plainly(
         .current_dir(cwd)
         .envs(env.iter().map(|(k, v)| (k, v)));
     cmd.stdin(Stdio::null())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     // SAFETY: child_signals is async-signal-safe.
     unsafe {
         cmd.pre_exec(|| {
@@ -948,7 +975,7 @@ fn run_plainly(
             Ok(())
         });
     }
-    let child = match cmd.spawn() {
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             // As a shell says it, and with its codes: 126 found but not
@@ -965,6 +992,11 @@ fn run_plainly(
             ));
         }
     };
+    let tee = output::OutputTee::spawn(
+        job_output_log(data_dir, job.id),
+        child.stdout.take(),
+        child.stderr.take(),
+    );
     // Waited for with waitpid, not through child.
     let pid = child.id() as libc::pid_t;
     drop(child);
@@ -972,13 +1004,15 @@ fn run_plainly(
     job.pid_start = process_start(job.pid).unwrap_or_default();
     store.update_job_launch(job)?;
     let id = job.id;
-    wait_for_job(pid, signals, |sig| {
+    let res = wait_for_job(pid, signals, |sig| {
         eprintln!(
             "agent run: got {}: stopping job {id} (pid {pid})",
             signal_name(sig)
         );
         kill(pid, sig);
-    })
+    });
+    tee.finish();
+    res
 }
 
 /// job_env is what start adds to a job's environment: each DEFAULT_ENV
