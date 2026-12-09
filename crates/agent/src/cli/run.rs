@@ -712,11 +712,12 @@ fn run_job(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         None if finished.exit_code == 0 => 1,
         None => finished.exit_code,
     };
-    Err(ExitError::new(
-        code,
-        anyhow::anyhow!("{why} (agent run --show {} has its record)", j.id),
-    )
-    .into())
+    let err = anyhow::anyhow!("{why} (agent run --show {} has its record)", j.id);
+    if finished.stopped_by.is_some() {
+        ctx.write_err_best_effort(&format!("Error: {err:#}\n"));
+        return Err(ExitError::silent(code, err).into());
+    }
+    Err(ExitError::new(code, err).into())
 }
 
 fn report_task_check(ctx: &Ctx, task_id: &str, store_flag: &str, j: &Job) {
@@ -744,29 +745,26 @@ fn report_task_check(ctx: &Ctx, task_id: &str, store_flag: &str, j: &Job) {
         Ok(TaskReply::CheckRecorded(rep)) => {
             if !ctx.quiet() {
                 if rep.moved_to_green {
-                    let _ = writeln!(
-                        ctx.err(),
-                        "agent run: job {} moved task {} review -> green",
+                    ctx.write_err_best_effort(&format!(
+                        "agent run: job {} moved task {} review -> green\n",
                         j.id,
                         clean_line(&rep.item.id),
-                    );
+                    ));
                 } else {
-                    let _ = writeln!(
-                        ctx.err(),
-                        "agent run: job {} recorded check note on task {} ({})",
+                    ctx.write_err_best_effort(&format!(
+                        "agent run: job {} recorded check note on task {} ({})\n",
                         j.id,
                         clean_line(&rep.item.id),
                         clean_line(&rep.reason),
-                    );
+                    ));
                 }
             }
         }
         Ok(other) => {
-            let _ = writeln!(
-                ctx.err(),
-                "agent run: unexpected record_check reply for job {}: {other:?}",
+            ctx.write_err_best_effort(&format!(
+                "agent run: unexpected record_check reply for job {}: {other:?}\n",
                 j.id
-            );
+            ));
         }
         Err(e) => {
             let store_part = if store_flag.trim().is_empty() {
@@ -774,12 +772,11 @@ fn report_task_check(ctx: &Ctx, task_id: &str, store_flag: &str, j: &Job) {
             } else {
                 format!(" --store {}", store_flag.trim())
             };
-            let _ = writeln!(
-                ctx.err(),
-                "agent run: check for job {} was not recorded on task {task_id} ({e:#}); record it later with: agent task check {task_id} --job {}{store_part}",
+            ctx.write_err_best_effort(&format!(
+                "agent run: check for job {} was not recorded on task {task_id} ({e:#}); record it later with: agent task check {task_id} --job {}{store_part}\n",
                 j.id,
                 j.id,
-            );
+            ));
         }
     }
 }

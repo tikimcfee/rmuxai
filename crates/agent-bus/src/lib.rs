@@ -27,10 +27,11 @@ pub mod zconfig;
 #[doc(hidden)]
 pub use client::DroppedSignal;
 pub use client::{
-    AliveToken, CallbackSubscription, Conn, DEFAULT_RPC_TIMEOUT, DELIVER_TIMEOUT, FLEET_TIMEOUT,
-    LOCAL_CONNECT_TIMEOUT, LocalConnector, Msg, NoRespondersError, RPCClient, RemoteError,
-    RpcClient, SPAWN_TIMEOUT, STAGE_TIMEOUT, SubscribeKey, Subscription, TimeoutError,
-    clean_transcript_stream_frame, connect_local, is_no_responders, is_timeout, is_unanswered,
+    AliveToken, AliveWatch, CallbackSubscription, Conn, DEFAULT_RPC_TIMEOUT, DELIVER_TIMEOUT,
+    FLEET_TIMEOUT, LOCAL_CONNECT_TIMEOUT, LocalConnector, Msg, NoRespondersError,
+    QueryableMatchWatch, RPCClient, RemoteError, RpcClient, SPAWN_TIMEOUT, STAGE_TIMEOUT,
+    SubscribeKey, Subscription, TimeoutError, clean_transcript_stream_frame, connect_local,
+    connect_local_timeout, is_no_responders, is_timeout, is_unanswered,
 };
 pub use client_focus::{
     CLIENT_FOCUS_TIMEOUT, ClientFocus, ClientFocusSubscription, decode_client_focus,

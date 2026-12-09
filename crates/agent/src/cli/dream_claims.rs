@@ -1093,10 +1093,10 @@ fn resolve_known_units(
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (cmd_timeout, deadline);
-        return (
+        (
             None,
             vec!["units: systemctl is unavailable on this platform".to_string()],
-        );
+        )
     }
 
     #[cfg(target_os = "linux")]

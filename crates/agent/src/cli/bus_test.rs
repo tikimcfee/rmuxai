@@ -471,7 +471,6 @@ fn quick_timing() -> BusWaitTiming {
     BusWaitTiming {
         timeout: Duration::from_millis(600),
         note_after: Duration::from_millis(200),
-        poll: Duration::from_millis(10),
     }
 }
 
@@ -490,104 +489,648 @@ fn wait_for_bus_outcomes() {
         ..t
     };
 
-    // Up at once: no note.
+    // Up at once: no note, never parks in wait_until.
     let notes = Cell::new(0);
-    let got = wait_for_bus(t, &|| true, &|| BusProc::Running, &mut || {
-        notes.set(notes.get() + 1)
-    });
-    assert_eq!((got, notes.get()), (BusWait::Up, 0));
-
-    // Up after note_after: one note, however many polls pass after it.
-    let start = Instant::now();
-    let got = wait_for_bus(
-        BusWaitTiming {
-            timeout: Duration::from_secs(5),
-            ..t
-        },
-        &|| start.elapsed() > Duration::from_millis(450),
+    let waits = Cell::new(0);
+    let got = wait_for_bus_with_clock(
+        t,
+        &|| true,
         &|| BusProc::Running,
         &mut || notes.set(notes.get() + 1),
+        &|| Duration::ZERO,
+        &mut |_| waits.set(waits.get() + 1),
+    );
+    assert_eq!((got, notes.get(), waits.get()), (BusWait::Up, 0, 0));
+
+    // Up after note_after: one note, however many events arrive after it.
+    let now = Cell::new(Duration::ZERO);
+    let events = Cell::new(0);
+    let got = wait_for_bus_with_clock(
+        long,
+        &|| now.get() > Duration::from_millis(450),
+        &|| BusProc::Running,
+        &mut || notes.set(notes.get() + 1),
+        &|| now.get(),
+        &mut |next| {
+            let n = events.get();
+            events.set(n + 1);
+            // First wait parks until note_after (200ms); subsequent synthetic
+            // events advance by 100ms until answers() flips true past 450ms.
+            if n == 0 {
+                assert_eq!(next, t.note_after);
+                now.set(next);
+            } else {
+                assert_eq!(next, long.timeout);
+                now.set((now.get() + Duration::from_millis(100)).min(next));
+            }
+        },
     );
     assert_eq!((got, notes.get()), (BusWait::Up, 1));
-    assert!(
-        start.elapsed() < Duration::from_secs(1),
-        "{:?}",
-        start.elapsed()
-    );
 
     // Seen running, then not seen (a process list that couldn't be read
     // in time): not exited; it answers after, and that's up.
-    let polls = Cell::new(0);
-    let got = wait_for_bus(
+    let checks = Cell::new(0);
+    let now = Cell::new(Duration::ZERO);
+    let got = wait_for_bus_with_clock(
         long,
-        &|| polls.get() >= 30,
+        &|| checks.get() >= 30,
         &|| {
-            polls.set(polls.get() + 1);
-            if polls.get() < 3 {
+            checks.set(checks.get() + 1);
+            if checks.get() < 3 {
                 BusProc::Running
             } else {
                 BusProc::NotSeen
             }
         },
         &mut || {},
+        &|| now.get(),
+        &mut |next| {
+            now.set((now.get() + Duration::from_millis(10)).min(next));
+        },
     );
     assert_eq!(got, BusWait::Up);
 
     // Never seen running, but done (the shell printed the exit marker):
-    // exited, at once.
-    let polls = Cell::new(0);
-    let start = Instant::now();
-    let got = wait_for_bus(
+    // exited, at once without waiting for the deadline.
+    let checks = Cell::new(0);
+    let now = Cell::new(Duration::ZERO);
+    let got = wait_for_bus_with_clock(
         long,
         &|| false,
         &|| {
-            polls.set(polls.get() + 1);
-            if polls.get() < 3 {
+            checks.set(checks.get() + 1);
+            if checks.get() < 3 {
                 BusProc::NotSeen
             } else {
                 BusProc::Done
             }
         },
         &mut || {},
+        &|| now.get(),
+        &mut |next| {
+            now.set((now.get() + Duration::from_millis(10)).min(next));
+        },
     );
     assert_eq!(got, BusWait::Exited);
-    assert!(
-        start.elapsed() < Duration::from_millis(200),
-        "{:?}",
-        start.elapsed()
-    );
+    assert!(now.get() < Duration::from_millis(200), "{:?}", now.get());
 
-    // Never seen: waits the whole timeout, and says so.
-    let start = Instant::now();
-    let got = wait_for_bus(t, &|| false, &|| BusProc::NotSeen, &mut || {});
-    assert_eq!(got, BusWait::NotSeen);
-    assert!(start.elapsed() >= t.timeout, "{:?}", start.elapsed());
-
-    // Never seen for a while (a shell slow to read the command), then up.
-    let polls = Cell::new(0);
-    let got = wait_for_bus(
+    // Never seen: waits to note_after then timeout, and says so.
+    let now = Cell::new(Duration::ZERO);
+    let got = wait_for_bus_with_clock(
         t,
-        &|| polls.get() >= 30,
+        &|| false,
+        &|| BusProc::NotSeen,
+        &mut || {},
+        &|| now.get(),
+        &mut |next| now.set(next),
+    );
+    assert_eq!(got, BusWait::NotSeen);
+    assert!(now.get() >= t.timeout, "{:?}", now.get());
+
+    // Never seen for a while (a shell slow to read the command), then up
+    // before timeout across many events (must not depend on sleep jitter).
+    let checks = Cell::new(0);
+    let now = Cell::new(Duration::ZERO);
+    let got = wait_for_bus_with_clock(
+        t,
+        &|| checks.get() >= 30,
         &|| {
-            polls.set(polls.get() + 1);
+            checks.set(checks.get() + 1);
             BusProc::NotSeen
         },
         &mut || {},
+        &|| now.get(),
+        &mut |next| {
+            now.set((now.get() + Duration::from_millis(10)).min(next));
+        },
     );
     assert_eq!(got, BusWait::Up);
 
-    // Still running at the timeout: still starting, after one note.
+    // Still running at the timeout: still starting, after one note, parking
+    // only at note_after and timeout (zero polling wakeups).
     notes.set(0);
-    let start = Instant::now();
-    let got = wait_for_bus(t, &|| false, &|| BusProc::Running, &mut || {
-        notes.set(notes.get() + 1)
-    });
+    let now = Cell::new(Duration::ZERO);
+    let mut deadlines = Vec::new();
+    let got = wait_for_bus_with_clock(
+        t,
+        &|| false,
+        &|| BusProc::Running,
+        &mut || notes.set(notes.get() + 1),
+        &|| now.get(),
+        &mut |next| {
+            deadlines.push(next);
+            now.set(next);
+        },
+    );
     assert_eq!((got, notes.get()), (BusWait::StillStarting, 1));
-    assert!(start.elapsed() >= t.timeout);
+    assert_eq!(deadlines, vec![t.note_after, t.timeout]);
 
     // Can't tell: waits the whole timeout, and says it can't tell.
-    let got = wait_for_bus(t, &|| false, &|| BusProc::Unknown, &mut || {});
+    let now = Cell::new(Duration::ZERO);
+    let got = wait_for_bus_with_clock(
+        t,
+        &|| false,
+        &|| BusProc::Unknown,
+        &mut || {},
+        &|| now.get(),
+        &mut |next| now.set(next),
+    );
     assert_eq!(got, BusWait::NoAnswer);
+    assert!(now.get() >= t.timeout, "{:?}", now.get());
+}
+
+#[test]
+fn wait_for_bus_wakes_on_bus_dir_event_without_waiting_for_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus_dir = dir.path().join("bus");
+    std::fs::create_dir_all(&bus_dir).unwrap();
+    let ready_file = bus_dir.join("bus.ready");
+    let mut watcher = crate::cli::bus_dir_watch::BusDirWatcher::open(&bus_dir);
+
+    let (armed_tx, armed_rx) = std::sync::mpsc::channel();
+    let ready_bg = ready_file.clone();
+    let writer = std::thread::spawn(move || {
+        armed_rx.recv().unwrap();
+        std::fs::write(&ready_bg, "ready\n").unwrap();
+    });
+
+    let started = Instant::now();
+    let mut armed = Some(armed_tx);
+    let timing = BusWaitTiming {
+        timeout: Duration::from_secs(10),
+        note_after: Duration::from_secs(5),
+    };
+    let got = wait_for_bus(
+        timing,
+        &|| ready_file.exists(),
+        &|| BusProc::Running,
+        &mut || {},
+        &mut |deadline| {
+            watcher.refresh(&bus_dir);
+            if let Some(tx) = armed.take() {
+                let _ = tx.send(());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            if let Some(fd) = watcher.raw_fd() {
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ms = libc::c_int::try_from(left.as_micros().div_ceil(1000))
+                    .unwrap_or(libc::c_int::MAX);
+                // SAFETY: `pfd` points to watcher's owned open fd.
+                let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+                if rc > 0 && pfd.revents != 0 {
+                    watcher.drain_events(pfd.revents);
+                }
+            }
+        },
+    );
+    writer.join().unwrap();
+    assert_eq!(got, BusWait::Up);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "BusDirWatcher wake took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn bus_start_waiter_reprobes_after_one_shot_failure_when_matching() {
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let Some(b) = TestBus::start() else {
+        eprintln!("skipping: no agent-busd");
+        return;
+    };
+    let env = TestEnv::new();
+    let me = env.ctx.cfg().host.clone();
+    let connects = Arc::new(AtomicUsize::new(0));
+    let connects_cb = Arc::clone(&connects);
+    let (dir, host) = (b.dir.path().to_path_buf(), b.host.clone());
+    env.ctx.set_bus_connect(move || {
+        connects_cb.fetch_add(1, Ordering::SeqCst);
+        agent_bus::connect_local(&dir, &host)
+    });
+
+    let overall_deadline = Instant::now() + Duration::from_secs(10);
+    let waiter = RefCell::new(BusStartWaiter::open(
+        &env.ctx,
+        &me,
+        &NoTerm,
+        "rmux-bus",
+        overall_deadline,
+    ));
+
+    let subject = agent_bus::subject_local(&me, "bus");
+    let (armed_tx, armed_rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let serve_conn = b.conn.clone();
+    let serve_subject = subject.clone();
+    let server = std::thread::spawn(move || {
+        armed_rx.recv().unwrap();
+        let _q = serve_conn
+            .serve(&serve_subject, |m| {
+                let _ = m.respond(b"{}".to_vec());
+            })
+            .unwrap();
+        serve_conn.flush().unwrap();
+        let _ = done_rx.recv();
+    });
+
+    // Inject a one-shot readiness probe failure right after the matching edge
+    // fires: because matching_listener is edge-triggered, no second edge will
+    // arrive, so `BusStartWaiter` must re-probe via level-triggered
+    // `matching_status()` on the same Zenoh session.
+    let failed_once = AtomicBool::new(false);
+    let mut armed = Some(armed_tx);
+    let started = Instant::now();
+    let timing = BusWaitTiming {
+        timeout: Duration::from_secs(10),
+        note_after: Duration::from_secs(5),
+    };
+    let got = wait_for_bus(
+        timing,
+        &|| {
+            waiter
+                .borrow_mut()
+                .probe_bus_with(&env.ctx, overall_deadline, &mut |nc| {
+                    let ok = nc
+                        .request(&subject, Vec::new(), Duration::from_millis(500))
+                        .is_ok();
+                    if ok && !failed_once.swap(true, Ordering::SeqCst) {
+                        return false;
+                    }
+                    ok
+                })
+        },
+        &|| BusProc::Running,
+        &mut || {},
+        &mut |deadline| {
+            if let Some(tx) = armed.take() {
+                let _ = tx.send(());
+            }
+            waiter.borrow_mut().wait_until(&env.ctx, deadline);
+        },
+    );
+    let _ = done_tx.send(());
+    server.join().unwrap();
+
+    assert_eq!(got, BusWait::Up);
+    assert!(
+        failed_once.load(Ordering::SeqCst),
+        "expected one-shot failure to trigger after match fired"
+    );
+    assert_eq!(
+        connects.load(Ordering::SeqCst),
+        1,
+        "readiness probe must reuse the single Zenoh session holding the matching watch"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "level-triggered re-probe stalled for {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn bus_start_waiter_reconnects_when_sock_replaced_with_same_inode() {
+    use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+
+    let Some(b) = TestBus::start() else {
+        eprintln!("skipping: no agent-busd");
+        return;
+    };
+    let env = TestEnv::new();
+    let me = env.ctx.cfg().host.clone();
+    let connects = Arc::new(AtomicUsize::new(0));
+    let connects_cb = Arc::clone(&connects);
+    let (dir, host) = (b.dir.path().to_path_buf(), b.host.clone());
+    env.ctx.set_bus_connect(move || {
+        connects_cb.fetch_add(1, Ordering::SeqCst);
+        agent_bus::connect_local(&dir, &host)
+    });
+
+    let ctime_ns = Arc::new(AtomicI64::new(100));
+    let ctime_reader = Arc::clone(&ctime_ns);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut waiter = BusStartWaiter::open(&env.ctx, &me, &NoTerm, "rmux-bus", deadline)
+        .with_sock_id_reader(move |_| {
+            Some(SockId {
+                dev: 7,
+                ino: 42,
+                ctime_ns: i128::from(ctime_reader.load(Ordering::SeqCst)),
+            })
+        });
+
+    // First probe connects; second probe with the same (dev, ino, ctime) reuses
+    // the existing session.
+    assert!(!waiter.probe_bus_with(&env.ctx, deadline, &mut |_| false));
+    assert_eq!(connects.load(Ordering::SeqCst), 1);
+    assert!(!waiter.probe_bus_with(&env.ctx, deadline, &mut |_| false));
+    assert_eq!(connects.load(Ordering::SeqCst), 1);
+
+    // Replacing bus.sock with the same (dev, ino) and a newer ctime must drop
+    // the stale session and reconnect.
+    ctime_ns.store(200, Ordering::SeqCst);
+    assert!(waiter.probe_bus_with(&env.ctx, deadline, &mut |_| true));
+    assert_eq!(connects.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn bus_start_waiter_parent_dir_upgrade_and_transient_connect_retry() {
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let Some(b) = TestBus::start() else {
+        eprintln!("skipping: no agent-busd");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let nested_data = tmp.path().join("missing-a").join("missing-b");
+    let nested_bus_dir = nested_data.join("bus");
+
+    let env = TestEnv::new();
+    let mut cfg = env.ctx.cfg().clone();
+    cfg.database_path = nested_data.join("rmuxai.db").to_string_lossy().into_owned();
+    let (out, err) = (
+        crate::cli::root::SharedBuf::default(),
+        crate::cli::root::SharedBuf::default(),
+    );
+    let ctx = Ctx::new(out.writer(), err.writer());
+    ctx.set_cfg(cfg);
+    let me = ctx.cfg().host.clone();
+
+    let _status = b
+        .conn
+        .serve(&agent_bus::subject_local(&me, "bus"), |m| {
+            let _ = m.respond(b"{}".to_vec());
+        })
+        .unwrap();
+    b.conn.flush().unwrap();
+
+    // Fail the first connect attempt transiently with the exact local session
+    // timeout error, then connect cleanly on the retry woken by the next bus_dir event.
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_cb = Arc::clone(&attempts);
+    let (dir, host) = (b.dir.path().to_path_buf(), b.host.clone());
+    ctx.set_bus_connect(move || {
+        if attempts_cb.fetch_add(1, Ordering::SeqCst) == 0 {
+            anyhow::bail!(
+                "the bus at unixsock-stream//tmp/bus.sock didn't open a session within 500ms"
+            );
+        }
+        agent_bus::connect_local(&dir, &host)
+    });
+
+    // Open waiter BEFORE `missing-a/missing-b/bus` exists: BusDirWatcher climbs
+    // past `bus_dir.parent()` to `tmp`.
+    let overall_deadline = Instant::now() + Duration::from_secs(10);
+    let waiter = RefCell::new(BusStartWaiter::open(
+        &ctx,
+        &me,
+        &NoTerm,
+        "rmux-bus",
+        overall_deadline,
+    ));
+
+    // Create `bus_dir` synchronously before `wait_until` runs (the parent-dir
+    // upgrade race): `wait_until` must re-arm on `bus_dir` and return right
+    // away rather than parking on an empty new watch queue.
+    std::fs::create_dir_all(&nested_bus_dir).unwrap();
+    let upgrade_start = Instant::now();
+    waiter.borrow_mut().wait_until(&ctx, overall_deadline);
+    assert!(
+        upgrade_start.elapsed() < Duration::from_secs(1),
+        "parent-dir upgrade parked instead of re-checking: {:?}",
+        upgrade_start.elapsed()
+    );
+
+    // Writing a file into `bus_dir` wakes the upgraded dir watcher so the
+    // pending connect (failed transiently on attempt 1) retries immediately
+    // without waiting for `note_after`.
+    let (armed_tx, armed_rx) = std::sync::mpsc::channel::<()>();
+    let marker = nested_bus_dir.join("busd.ready");
+    let writer = std::thread::spawn(move || {
+        if armed_rx.recv().is_ok() {
+            std::fs::write(&marker, "{}\n").unwrap();
+        }
+    });
+
+    let mut armed = Some(armed_tx);
+    let mut saw_pending = false;
+    let started = Instant::now();
+    let timing = BusWaitTiming {
+        timeout: Duration::from_secs(10),
+        note_after: Duration::from_secs(5),
+    };
+    let got = wait_for_bus(
+        timing,
+        &|| waiter.borrow_mut().probe_bus(&ctx, overall_deadline),
+        &|| BusProc::Running,
+        &mut || {},
+        &mut |deadline| {
+            if waiter.borrow().connect_pending() {
+                saw_pending = true;
+            }
+            if let Some(tx) = armed.take() {
+                let _ = tx.send(());
+            }
+            waiter.borrow_mut().wait_until(&ctx, deadline);
+        },
+    );
+    drop(armed);
+    writer.join().unwrap();
+
+    assert_eq!(got, BusWait::Up);
+    assert!(saw_pending, "expected transient connect failure to set connect_pending");
+    assert!(!waiter.borrow().connect_pending());
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "transient connect retry stalled for {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn connect_own_bus_retries_transient_timeout_until_connected() {
+    let Some(b) = TestBus::start() else {
+        eprintln!("skipping: no agent-busd");
+        return;
+    };
+    let stop = BusStop::new().unwrap();
+    let mut attempts = 0usize;
+    let mut seen_timeouts = Vec::new();
+    let nc = connect_own_bus_with(
+        Duration::from_secs(5),
+        Duration::from_secs(2),
+        3,
+        &stop,
+        || Ok(()),
+        |t| {
+            attempts += 1;
+            seen_timeouts.push(t);
+            if attempts == 1 {
+                anyhow::bail!(
+                    "the bus at unixsock-stream//tmp/bus.sock didn't open a session within 500ms"
+                );
+            }
+            agent_bus::connect_local(b.dir.path(), &b.host)
+        },
+    )
+    .expect("transient first-connect timeout must retry and succeed")
+    .expect("stop was not triggered");
+    nc.close();
+    assert_eq!(attempts, 2);
+    assert!(
+        seen_timeouts[0] >= Duration::from_secs(1),
+        "expected generous own-bus attempt timeout, got {:?}",
+        seen_timeouts[0]
+    );
+
+    // Non-timeout errors fail immediately without retrying.
+    let mut non_timeout_attempts = 0usize;
+    let err = connect_own_bus_with(
+        Duration::from_secs(5),
+        Duration::from_secs(2),
+        3,
+        &stop,
+        || Ok(()),
+        |_| {
+            non_timeout_attempts += 1;
+            anyhow::bail!("permission denied")
+        },
+    )
+    .unwrap_err();
+    assert_eq!(non_timeout_attempts, 1);
+    assert!(format!("{err:#}").contains("connecting to own bus"), "{err:#}");
+
+    // If agent-busd died after a timeout, abort immediately instead of retrying.
+    let dead_attempts = std::sync::atomic::AtomicUsize::new(0);
+    let err = connect_own_bus_with(
+        Duration::from_secs(5),
+        Duration::from_secs(2),
+        3,
+        &stop,
+        || {
+            if dead_attempts.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                anyhow::bail!("bus exited with status 1");
+            }
+            Ok(())
+        },
+        |_| {
+            dead_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            anyhow::bail!(
+                "the bus at unixsock-stream//tmp/bus.sock didn't open a session within 500ms"
+            )
+        },
+    )
+    .unwrap_err();
+    assert_eq!(dead_attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(format!("{err:#}").contains("agent-busd stopped"), "{err:#}");
+}
+
+#[test]
+fn bus_start_waiter_wakes_on_alive_token_after_repeated_probe_failures() {
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let Some(b) = TestBus::start() else {
+        eprintln!("skipping: no agent-busd");
+        return;
+    };
+    let env = TestEnv::new();
+    let me = env.ctx.cfg().host.clone();
+    let subject = agent_bus::subject_local(&me, "bus");
+    let _status = b
+        .conn
+        .serve(&subject, |m| {
+            let _ = m.respond(b"{}".to_vec());
+        })
+        .unwrap();
+    b.conn.flush().unwrap();
+
+    let (dir, host) = (b.dir.path().to_path_buf(), b.host.clone());
+    env.ctx
+        .set_bus_connect(move || agent_bus::connect_local(&dir, &host));
+
+    let overall_deadline = Instant::now() + Duration::from_secs(10);
+    let waiter = RefCell::new(BusStartWaiter::open(
+        &env.ctx,
+        &me,
+        &NoTerm,
+        "rmux-bus",
+        overall_deadline,
+    ));
+
+    // Fail the first TWO matched probes (consuming both the initial matched
+    // check and the single immediate retry so `wait_until` must park purely
+    // event-driven with zero timers). Declaring `rmux/<host>/alive` must then
+    // wake `poll()` immediately so attempt 3 succeeds well before `note_after`.
+    let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let alive_conn = b.conn.clone();
+    let alive_key = agent_bus::subject_alive(&me);
+    let announcer = std::thread::spawn(move || {
+        if parked_rx.recv().is_ok() {
+            let _tok = alive_conn.declare_alive(&alive_key).unwrap();
+            alive_conn.flush().unwrap();
+            let _ = done_rx.recv();
+        }
+    });
+
+    let probe_calls = AtomicUsize::new(0);
+    let mut parked = Some(parked_tx);
+    let started = Instant::now();
+    let timing = BusWaitTiming {
+        timeout: Duration::from_secs(10),
+        note_after: Duration::from_secs(5),
+    };
+    let got = wait_for_bus(
+        timing,
+        &|| {
+            waiter
+                .borrow_mut()
+                .probe_bus_with(&env.ctx, overall_deadline, &mut |nc| {
+                    let n = probe_calls.fetch_add(1, Ordering::SeqCst);
+                    if n < 2 {
+                        return false;
+                    }
+                    nc.request(&subject, Vec::new(), Duration::from_millis(500))
+                        .is_ok()
+                })
+        },
+        &|| BusProc::Running,
+        &mut || {},
+        &mut |deadline| {
+            // After both probe 0 and immediate retry probe 1 have failed,
+            // signal the announcer to declare `rmux/<host>/alive` right as
+            // `wait_until` enters blocking `poll(2)`.
+            if probe_calls.load(Ordering::SeqCst) >= 2
+                && let Some(tx) = parked.take()
+            {
+                let _ = tx.send(());
+            }
+            waiter.borrow_mut().wait_until(&env.ctx, deadline);
+        },
+    );
+    drop(parked);
+    let _ = done_tx.send(());
+    announcer.join().unwrap();
+
+    assert_eq!(got, BusWait::Up);
+    assert_eq!(probe_calls.load(Ordering::SeqCst), 3);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "alive-token event wake stalled for {:?}",
+        started.elapsed()
+    );
 }
 
 // The exit marker counts only as a line of its own, as the shell prints it:
@@ -636,6 +1179,48 @@ fn bus_run_args_match() {
     assert!(!is_bus_run_args(&words("/opt/agent bus status")));
     assert!(!is_bus_run_args(&words("-zsh")));
     assert!(!is_bus_run_args(&words("agent-busd --dir /x --host local")));
+}
+
+#[test]
+fn bus_runs_in_tree_ignores_gone_children_but_reports_unreadable() {
+    use agent_base::util::{ProcArgs, ProcTree};
+
+    let mut tree = ProcTree::default();
+    tree.insert(10, 1); // shell
+    tree.insert(20, 10); // short-lived shell startup child that exited
+    tree.insert(30, 10); // another live non-bus child
+
+    // A short-lived child that exited between read_proc_tree() and
+    // proc_args_state() returns Gone and must NOT make bus_runs_in return None.
+    assert_eq!(
+        bus_runs_in_tree(&tree, 10, |pid| match pid {
+            20 => ProcArgs::Gone,
+            30 => ProcArgs::Args(vec!["-zsh".into()]),
+            _ => unreachable!("unexpected pid {pid}"),
+        }),
+        Some(false)
+    );
+
+    // A genuinely unreadable live child still returns None.
+    assert_eq!(
+        bus_runs_in_tree(&tree, 10, |pid| match pid {
+            20 => ProcArgs::Unreadable,
+            30 => ProcArgs::Args(vec!["-zsh".into()]),
+            _ => unreachable!("unexpected pid {pid}"),
+        }),
+        None
+    );
+
+    // Finding a running `bus run` child returns Some(true) even if a sibling
+    // exited or was unreadable.
+    assert_eq!(
+        bus_runs_in_tree(&tree, 10, |pid| match pid {
+            20 => ProcArgs::Unreadable,
+            30 => ProcArgs::Args(vec!["/opt/agent".into(), "bus".into(), "run".into()]),
+            _ => unreachable!("unexpected pid {pid}"),
+        }),
+        Some(true)
+    );
 }
 
 // run_bus_in in a real termd session, with stand-ins for agent bus run (a
@@ -703,7 +1288,6 @@ fn run_bus_in_tells_exited_from_still_starting() {
     let timing = BusWaitTiming {
         timeout: Duration::from_secs(3),
         note_after: Duration::from_secs(1),
-        ..BusWaitTiming::default()
     };
     // (": done" keeps sh from exec'ing sleep, which would drop "bus run".)
     let log = BusLogMark::now(&env.ctx);

@@ -5096,7 +5096,16 @@ mod tests {
 
         // 65th connection receives a clear `too_many_connections` closing notice + EOF.
         let extra = UnixStream::connect(&sock_path).unwrap();
-        extra.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        // On macOS, setsockopt(SO_RCVTIMEO) returns EINVAL if the server
+        // already accepted, wrote the refusal, and closed `extra`; in that
+        // case the refusal + EOF are already buffered and read won't block.
+        if let Err(e) = extra.set_read_timeout(Some(TEST_TIMEOUT)) {
+            assert_eq!(
+                e.kind(),
+                io::ErrorKind::InvalidInput,
+                "unexpected set_read_timeout error on cap-refused conn: {e}"
+            );
+        }
         let mut extra_r = BufReader::new(extra);
         let v = read_json(&mut extra_r, "cap refusal");
         let closing: ControlClosingEvent = serde_json::from_value(v).unwrap();

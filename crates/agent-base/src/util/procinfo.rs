@@ -6,6 +6,9 @@
 
 use std::path::PathBuf;
 
+#[cfg(target_os = "macos")]
+use super::ProcArgs;
+
 /// The file `pid` runs (Linux: `/proc/<pid>/exe`, which ends in " (deleted)" when the file was
 /// replaced since; macOS: `proc_pidpath`).
 #[cfg(target_os = "linux")]
@@ -98,6 +101,50 @@ pub fn proc_env(pid: i32, key: &str) -> Option<String> {
     env_value(env.iter().map(|s| s.as_bytes()), key)
 }
 
+/// macOS: command-line arguments via `sysctl(KERN_PROCARGS2)` (zero `ps`
+/// subprocesses or polling), distinguishing an exited or zombie process
+/// (`Gone`) from a live process whose arguments could not be read
+/// (`Unreadable`).
+#[cfg(target_os = "macos")]
+pub fn proc_args_state(pid: i32) -> ProcArgs {
+    if pid <= 0 {
+        return ProcArgs::Gone;
+    }
+    match procargs(pid) {
+        Some((argv, _)) if !argv.is_empty() => ProcArgs::Args(argv),
+        _ => {
+            // Darwin `SZOMB == 5` (`<sys/proc.h>`): exited and awaiting reap;
+            // `KERN_PROCARGS2` returns EINVAL for zombies.
+            const DARWIN_SZOMB: u32 = 5;
+            if let Some(b) = bsdinfo(pid) {
+                if b.pbi_status == DARWIN_SZOMB {
+                    return ProcArgs::Gone;
+                }
+                return ProcArgs::Unreadable;
+            }
+            // `bsdinfo` failed: check `kill(pid, 0)` after it so a process
+            // that exited just before `bsdinfo` reads as `Gone` (ESRCH)
+            // rather than `Unreadable`.
+            // SAFETY: `kill(pid, 0)` only checks process existence.
+            if unsafe { libc::kill(pid, 0) } != 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+            {
+                return ProcArgs::Gone;
+            }
+            ProcArgs::Unreadable
+        }
+    }
+}
+
+/// A process's command line as its words, or None if it can't be read.
+#[cfg(target_os = "macos")]
+pub fn proc_args(pid: i32) -> Option<Vec<String>> {
+    match proc_args_state(pid) {
+        ProcArgs::Args(args) => Some(args),
+        ProcArgs::Gone | ProcArgs::Unreadable => None,
+    }
+}
+
 /// macOS: the start time in microseconds since the epoch, from `PROC_PIDTBSDINFO`.
 #[cfg(target_os = "macos")]
 pub fn proc_stat(pid: i32) -> Option<(i32, u64)> {
@@ -172,6 +219,9 @@ fn c_path(p: &[libc::c_char]) -> Option<PathBuf> {
 /// processes.
 #[cfg(target_os = "macos")]
 fn procargs(pid: i32) -> Option<(Vec<String>, Vec<String>)> {
+    if pid <= 0 {
+        return None;
+    }
     let mut max: libc::c_int = 0;
     let mut len = std::mem::size_of::<libc::c_int>();
     let mut mib = [libc::CTL_KERN, libc::KERN_ARGMAX];
@@ -207,7 +257,11 @@ fn procargs(pid: i32) -> Option<(Vec<String>, Vec<String>)> {
         return None;
     }
     buf.truncate(len);
-    let argc = i32::from_ne_bytes(buf[..4].try_into().ok()?) as usize;
+    let argc = i32::from_ne_bytes(buf[..4].try_into().ok()?);
+    if argc <= 0 {
+        return None;
+    }
+    let argc = argc as usize;
     let rest = &buf[4..];
     let path_end = rest.iter().position(|&b| b == 0)?;
     let mut at = path_end + rest[path_end..].iter().position(|&b| b != 0)?;
@@ -225,6 +279,9 @@ fn procargs(pid: i32) -> Option<(Vec<String>, Vec<String>)> {
         Some(s)
     };
     let argv: Vec<String> = (0..argc).map_while(|_| next()).collect();
+    if argv.len() < argc {
+        return None;
+    }
     let apple = |s: &str| APPLE_KEYS.iter().any(|k| s.starts_with(k));
     let env: Vec<String> =
         std::iter::from_fn(|| next().filter(|s| !s.is_empty() && !apple(s))).collect();
@@ -294,6 +351,17 @@ mod tests {
         assert!(proc_uids(me).expect("uids").contains(&euid));
         assert_eq!(proc_env(me, "PATH"), std::env::var("PATH").ok());
         assert_eq!(proc_env(me, "NO_SUCH_VARIABLE_HERE"), None);
+        let want_args: Vec<String> = std::env::args().collect();
+        assert_eq!(super::super::proc_args(me), Some(want_args.clone()));
+        assert_eq!(
+            super::super::proc_args_state(me),
+            super::super::ProcArgs::Args(want_args)
+        );
+        assert_eq!(super::super::proc_args(-1), None);
+        assert_eq!(
+            super::super::proc_args_state(-1),
+            super::super::ProcArgs::Gone
+        );
     }
 
     #[test]
@@ -389,5 +457,10 @@ mod tests {
         child.wait().unwrap();
         assert_eq!(proc_stat(pid), None);
         assert_eq!(proc_exe(pid), None);
+        assert_eq!(super::super::proc_args(pid), None);
+        assert_eq!(
+            super::super::proc_args_state(pid),
+            super::super::ProcArgs::Gone
+        );
     }
 }

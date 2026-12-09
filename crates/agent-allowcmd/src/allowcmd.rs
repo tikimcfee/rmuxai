@@ -1420,15 +1420,18 @@ mod tests {
 
         // Refused: credential stores EVEN when located inside cwd or /tmp, or
         // reached through a symlink that lands inside an allowed root.
-        for rel in [
+        for (ri, rel) in [
             ".ssh/id_test",
             ".gnupg/secring.gpg",
             ".config/push-scan/patterns.txt",
             ".config/gh/hosts.yml",
             ".aws/credentials",
-            ".SSH/id_upper",
-            ".config/Push-Scan/patterns.txt",
-        ] {
+            "upper/.SSH/id_upper",
+            "upper/.config/Push-Scan/patterns.txt",
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let secret = cwd_dir.join(rel);
             std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
             std::fs::write(&secret, "secret").unwrap();
@@ -1439,9 +1442,10 @@ mod tests {
                 "credential path {rel} in cwd must be refused"
             );
             // Symlink inside /tmp pointing to the credential file (still under an allowed root).
+            // Index the alias name so case-variant entries never collide on case-insensitive APFS.
             let alias = tmp_dir
                 .path()
-                .join(format!("alias-{}", rel.replace(['/', '.'], "_")));
+                .join(format!("alias-{ri}-{}", rel.replace(['/', '.'], "_")));
             std::os::unix::fs::symlink(&secret, &alias).unwrap();
             assert!(
                 checker

@@ -29,8 +29,9 @@ pub use client::{
     resolve_terminal_cwd, walk_dirs, walk_pane_pids, walk_pane_pids_in,
 };
 pub use follow::{
-    FEATURE_TERMINALS_FOLLOW, FollowStart, FollowStopper, SetChange, TerminalsFollow,
-    follow_terminals, follow_terminals_with, is_follow_restart,
+    FEATURE_TERMINALS_FOLLOW, FollowStart, FollowStopper, SessionActivityWatch, SetChange,
+    TerminalsFollow, follow_terminals, follow_terminals_with, is_follow_restart,
+    watch_session_activity, watch_session_activity_with,
 };
 pub use g3d::{
     CAP_FD, CAP_FD_LIVE_EXIT, CAP_IF_VACANT, CAP_RESTORE, ClientCapabilities, EXIT_RECONNECT,

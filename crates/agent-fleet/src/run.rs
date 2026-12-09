@@ -42,7 +42,7 @@ pub use limits::{Limits, format_exact, format_size, parse_size, physical_memory,
 pub use output::{
     JobOutput, MAX_OUTPUT_LOG_BYTES, OUTPUT_HEAD_KEEP_BYTES, OUTPUT_LOG_FILE,
     OUTPUT_TAIL_KEEP_BYTES, SHOW_DEFAULT_MAX_BYTES, SHOW_DEFAULT_MAX_LINES, job_output_log,
-    read_job_output_tail,
+    read_job_output_tail, write_stderr_best_effort,
 };
 pub use process::{JobSignals, child_signals, exit_code, pid_alive, process_start, signal_name};
 pub use script::{
@@ -899,11 +899,11 @@ fn run_in_scope(
     store.update_job_launch(job)?;
     notify_job_change(opts.on_job_change.as_deref(), job.id);
     if !opts.quiet {
-        eprintln!(
-            "agent run: job {} in {unit} ({})",
+        output::write_stderr_best_effort(&format!(
+            "agent run: job {} in {unit} ({})\n",
             job.id,
             recorded_limits(job)
-        );
+        ));
     }
     kill(pid, libc::SIGCONT);
 
@@ -913,13 +913,9 @@ fn run_in_scope(
         if let Some(ref h) = stop_fwd {
             h.abandon_forwarding();
         }
-        eprintln!(
-            "agent run: got {}: stopping job {} ({unit})",
-            signal_name(sig),
-            job.id
-        );
         let stop = systemd::run_command(&stop_command(&opts.systemctl, &unit));
-        if !stop.as_ref().is_ok_and(|o| o.success) {
+        let fallback_why = if !stop.as_ref().is_ok_and(|o| o.success) {
+            kill(pid, libc::SIGTERM);
             let why = match stop {
                 Ok(o) => o
                     .stderr
@@ -930,10 +926,19 @@ fn run_in_scope(
                     .to_string(),
                 Err(e) => format!("{e:#}"),
             };
-            eprintln!(
-                "agent run: couldn't stop {unit} ({why}); sending SIGTERM to the job's process"
-            );
-            kill(pid, libc::SIGTERM);
+            Some(why)
+        } else {
+            None
+        };
+        output::write_stderr_best_effort(&format!(
+            "agent run: got {}: stopping job {} ({unit})\n",
+            signal_name(sig),
+            job.id
+        ));
+        if let Some(why) = fallback_why {
+            output::write_stderr_best_effort(&format!(
+                "agent run: couldn't stop {unit} ({why}); sending SIGTERM to the job's process\n"
+            ));
         }
     });
     tee.finish();
@@ -1162,11 +1167,11 @@ fn run_plainly(
         if let Some(ref h) = stop_fwd {
             h.abandon_forwarding();
         }
-        eprintln!(
-            "agent run: got {}: stopping job {id} (pid {pid})",
-            signal_name(sig)
-        );
         kill(pid, sig);
+        output::write_stderr_best_effort(&format!(
+            "agent run: got {}: stopping job {id} (pid {pid})\n",
+            signal_name(sig)
+        ));
     });
     tee.finish();
     res

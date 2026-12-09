@@ -2667,11 +2667,23 @@ mod tests {
         allow_reserve.store(false, Ordering::SeqCst);
         emfile_mode.store(2, Ordering::SeqCst);
         let client2 = UnixStream::connect(&sock_path).unwrap();
+        // Set SO_RCVTIMEO immediately after connect (before the server closes
+        // client2 on rejection). On macOS, setsockopt(SO_RCVTIMEO) returns
+        // EINVAL once the peer has closed the Unix socket; if the server
+        // already rejected and closed client2 before this line ran, the
+        // buffered `too_many` reply + EOF are immediately readable without
+        // blocking.
+        if let Err(e) = client2.set_read_timeout(Some(TEST_TIMEOUT)) {
+            assert_eq!(
+                e.kind(),
+                io::ErrorKind::InvalidInput,
+                "unexpected set_read_timeout error on client2: {e}"
+            );
+        }
         let _client3 = UnixStream::connect(&sock_path).unwrap();
         emfile_rx.recv_timeout(TEST_TIMEOUT).unwrap();
         assert!(!reserve_rx.recv_timeout(TEST_TIMEOUT).unwrap());
 
-        client2.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
         let mut r2 = BufReader::new(client2);
         let rej = read_json_line_desc(&mut r2, "EMFILE reserve-fd too_many reply");
         assert_eq!(rej["ok"], false);

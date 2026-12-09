@@ -945,10 +945,10 @@ fn survey_units(cmd_timeout: Duration, deadline: Instant) -> (Units, Vec<String>
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (cmd_timeout, deadline);
-        return (
+        (
             Units::default(),
             vec!["units: systemctl is unavailable on this platform".to_string()],
-        );
+        )
     }
 
     #[cfg(target_os = "linux")]

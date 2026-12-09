@@ -46,6 +46,12 @@ impl ExitWatch {
         self.pid
     }
 
+    /// Underlying pollable descriptor (`pidfd` on Linux, `kqueue` on macOS)
+    /// that becomes readable once the watched process exits.
+    pub fn raw_fd(&self) -> std::os::fd::RawFd {
+        self.fd.as_raw_fd()
+    }
+
     /// Waits until the process exits, at most until deadline: true once it
     /// has exited (at once, for every call after one that saw it).
     pub fn wait_until(&self, deadline: Instant) -> io::Result<bool> {

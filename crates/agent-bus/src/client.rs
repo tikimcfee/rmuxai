@@ -22,9 +22,10 @@ use agent_base::util::sanitize_terminal;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use zenoh::Wait;
+use zenoh::matching::MatchingListener;
 use zenoh::pubsub::Subscriber;
-use zenoh::query::{ConsolidationMode, Query, Queryable};
-use zenoh::sample::Sample;
+use zenoh::query::{ConsolidationMode, Querier, Query, Queryable};
+use zenoh::sample::{Sample, SampleKind};
 
 use crate::contract::{
     AgentInfo, AgentRef, CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse,
@@ -432,6 +433,31 @@ enum Entity {
 enum Delivery {
     Msg(Box<Msg>),
     Stop,
+}
+
+/// Holds a Zenoh querier and matching listener returned by
+/// [`Conn::watch_queryable`]. Dropping it undeclares both cleanly.
+pub struct QueryableMatchWatch {
+    // Drop the listener before the querier it observes.
+    _listener: MatchingListener<()>,
+    querier: Querier<'static>,
+}
+
+/// Holds a Zenoh liveliness subscriber returned by [`Conn::watch_alive_timeout`].
+/// Dropping it undeclares the subscriber cleanly.
+pub struct AliveWatch {
+    _sub: Subscriber<()>,
+}
+
+impl QueryableMatchWatch {
+    /// Returns whether at least one matching queryable is currently known to
+    /// this querier's Zenoh session (level-triggered status read).
+    pub fn is_matching(&self) -> bool {
+        self.querier
+            .matching_status()
+            .wait()
+            .is_ok_and(|s| s.matching())
+    }
 }
 
 /// A subscription or served key whose messages go to a callback, on a thread
@@ -952,6 +978,101 @@ impl Conn {
         })
     }
 
+    /// Declares a Zenoh querier and matching listener on `subject`, invoking
+    /// `on_match` when a matching queryable appears (or immediately if one is
+    /// already matched). Keep the returned [`QueryableMatchWatch`] alive for
+    /// the duration of the wait.
+    pub fn watch_queryable(
+        &self,
+        subject: &str,
+        on_match: impl Fn() + Send + Sync + 'static,
+    ) -> anyhow::Result<QueryableMatchWatch> {
+        self.watch_queryable_timeout(subject, FLUSH_TIMEOUT, on_match)
+    }
+
+    /// Like [`Conn::watch_queryable`], bounding setup (`declare_querier`,
+    /// `matching_listener`, and initial `matching_status`) by `timeout`.
+    pub fn watch_queryable_timeout(
+        &self,
+        subject: &str,
+        timeout: Duration,
+        on_match: impl Fn() + Send + Sync + 'static,
+    ) -> anyhow::Result<QueryableMatchWatch> {
+        let subject_owned = subject.to_string();
+        let on_match = Arc::new(on_match);
+        let cb_match = Arc::clone(&on_match);
+        let session = self.session.clone();
+        block_on(async move {
+            let setup = async {
+                let querier = session
+                    .declare_querier(subject_owned.clone())
+                    .await
+                    .map_err(|e| anyhow::anyhow!("declaring querier on {subject_owned}: {e}"))?;
+                let listener = querier
+                    .matching_listener()
+                    .callback(move |status| {
+                        if status.matching() {
+                            cb_match();
+                        }
+                    })
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!("declaring matching listener on {subject_owned}: {e}")
+                    })?;
+                if querier.matching_status().await.is_ok_and(|s| s.matching()) {
+                    on_match();
+                }
+                Ok::<_, anyhow::Error>(QueryableMatchWatch {
+                    _listener: listener,
+                    querier,
+                })
+            };
+            match tokio::time::timeout(timeout, setup).await {
+                Ok(res) => res,
+                Err(_) => anyhow::bail!(
+                    "watching queryable on {subject} timed out after {}",
+                    format_duration(timeout)
+                ),
+            }
+        })
+    }
+
+    /// Declares a Zenoh liveliness subscriber on `key` (with `history(true)`),
+    /// invoking `on_put` whenever a liveliness token is present or declared on
+    /// `key`, bounded by `timeout`.
+    pub fn watch_alive_timeout(
+        &self,
+        key: &str,
+        timeout: Duration,
+        on_put: impl Fn() + Send + Sync + 'static,
+    ) -> anyhow::Result<AliveWatch> {
+        let key_owned = key.to_string();
+        let session = self.session.clone();
+        block_on(async move {
+            let setup = async {
+                let sub = session
+                    .liveliness()
+                    .declare_subscriber(key_owned.clone())
+                    .history(true)
+                    .callback(move |s: Sample| {
+                        if s.kind() == SampleKind::Put {
+                            on_put();
+                        }
+                    })
+                    .await
+                    .map_err(|e| anyhow::anyhow!("watching liveliness on {key_owned}: {e}"))?;
+                Ok::<_, anyhow::Error>(AliveWatch { _sub: sub })
+            };
+            match tokio::time::timeout(timeout, setup).await {
+                Ok(res) => res,
+                Err(_) => anyhow::bail!(
+                    "watching liveliness on {key} timed out after {}",
+                    format_duration(timeout)
+                ),
+            }
+        })
+    }
+
     /// Serves `subject` (a queryable), handing each query to `cb` on a thread
     /// of its own; [`Msg::respond`] answers it. A query `cb` drops unanswered
     /// ends at once for its caller, with no answer.
@@ -1025,6 +1146,11 @@ impl Conn {
         }
     }
 
+    /// Reports whether the underlying Zenoh session has closed.
+    pub fn is_closed(&self) -> bool {
+        self.session.is_closed()
+    }
+
     /// Closes the session, for every clone.
     pub fn close(&self) {
         let _ = self.session.close().wait();
@@ -1037,6 +1163,15 @@ impl Conn {
 /// this on every agent event. The bus dir (0700) is what keeps other users
 /// out; the host's identity authenticates only links between hosts.
 pub fn connect_local(dir: impl AsRef<Path>, host: &str) -> anyhow::Result<Conn> {
+    connect_local_timeout(dir, host, LOCAL_CONNECT_TIMEOUT)
+}
+
+/// Like [`connect_local`], bounding the Zenoh session open by `timeout`.
+pub fn connect_local_timeout(
+    dir: impl AsRef<Path>,
+    host: &str,
+    timeout: Duration,
+) -> anyhow::Result<Conn> {
     let dir = dir.as_ref();
     let url_path = dir.join(BUS_URL_FILE);
     let url = match std::fs::read_to_string(&url_path) {
@@ -1075,7 +1210,7 @@ pub fn connect_local(dir: impl AsRef<Path>, host: &str) -> anyhow::Result<Conn> 
         })
         .map_err(|e| anyhow::anyhow!("connecting to the bus: {e}"))?;
     let caller = caller_name(dir, host);
-    match rx.recv_timeout(LOCAL_CONNECT_TIMEOUT) {
+    match rx.recv_timeout(timeout) {
         Ok(Ok(session)) => Ok(Conn {
             session,
             url: Arc::from(url),
@@ -1091,7 +1226,7 @@ pub fn connect_local(dir: impl AsRef<Path>, host: &str) -> anyhow::Result<Conn> 
         }
         Err(_) => Err(anyhow::anyhow!(
             "the bus at {url} didn't open a session within {}",
-            format_duration(LOCAL_CONNECT_TIMEOUT)
+            format_duration(timeout)
         )),
     }
 }
