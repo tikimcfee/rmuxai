@@ -715,6 +715,25 @@ impl Ctx {
         Ok(buf)
     }
 
+    /// Like [`Self::read_stdin`], reading at most `max_bytes + 1` bytes so a
+    /// runaway stream (e.g. `/dev/zero`) cannot exhaust memory.
+    pub fn read_stdin_bounded(&self, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+        use std::io::Read as _;
+        let limit = (max_bytes as u64).saturating_add(1);
+        let mut buf = Vec::new();
+        let mut stdin = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
+        match stdin.as_mut() {
+            Some(r) => {
+                r.take(limit).read_to_end(&mut buf)?;
+            }
+            None if cfg!(test) => {}
+            None => {
+                std::io::stdin().take(limit).read_to_end(&mut buf)?;
+            }
+        }
+        Ok(buf)
+    }
+
     /// Puts in what the command reads as its stdin (for tests: a payload).
     pub fn set_stdin(&self, r: impl std::io::Read + Send + 'static) {
         *self.stdin.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(r));
