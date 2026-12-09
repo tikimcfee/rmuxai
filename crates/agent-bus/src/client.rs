@@ -710,6 +710,49 @@ impl Conn {
         })
     }
 
+    /// Waits up to `timeout` until at least one queryable matching `subject` is visible to
+    /// this session, using Zenoh's querier matching status (no retries or sleeps).
+    pub fn wait_queryable(&self, subject: &str, timeout: Duration) -> anyhow::Result<()> {
+        let querier = self
+            .session
+            .declare_querier(subject)
+            .wait()
+            .map_err(|e| anyhow::anyhow!("declaring querier on {subject}: {e}"))?;
+        let listener = querier
+            .matching_listener()
+            .wait()
+            .map_err(|e| anyhow::anyhow!("listening for matching queryables on {subject}: {e}"))?;
+        if querier
+            .matching_status()
+            .wait()
+            .map_err(|e| anyhow::anyhow!("checking queryable matching status on {subject}: {e}"))?
+            .matching()
+        {
+            return Ok(());
+        }
+        let deadline = Instant::now() + timeout;
+        block_on(async {
+            let expired = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+            tokio::pin!(expired);
+            loop {
+                tokio::select! {
+                    biased;
+                    status = listener.recv_async() => match status {
+                        Ok(st) if st.matching() => return Ok(()),
+                        Ok(_) => {}
+                        Err(_) => anyhow::bail!("queryable matching listener closed for {subject}"),
+                    },
+                    () = &mut expired => {
+                        anyhow::bail!(
+                            "no matching queryable for {subject} within {}",
+                            format_duration(timeout)
+                        );
+                    }
+                }
+            }
+        })
+    }
+
     /// Asks whatever serves `subject`, and returns the first answer. Nothing
     /// serving it fails at once with [`NoRespondersError`]; no answer within
     /// `timeout` fails with [`TimeoutError`].

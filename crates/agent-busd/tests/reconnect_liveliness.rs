@@ -592,11 +592,10 @@ fn hub_liveliness_tokens_survive_simultaneous_leaf_reconnect_storm() {
             let serves_now = leaf_conns[i]
                 .alive_now(&subject_serves("*", OP_STREAM), Duration::from_secs(3))
                 .unwrap_or_default();
-            let ping_res = leaf_conns[i].request(
-                &format!("rmux/hub/rpc/status/{lname}"),
-                b"hi",
-                Duration::from_secs(3),
-            );
+            let ping_key = format!("rmux/hub/rpc/status/{lname}");
+            let ping_res = leaf_conns[i]
+                .wait_queryable(&ping_key, Duration::from_secs(3))
+                .and_then(|()| leaf_conns[i].request(&ping_key, b"hi", Duration::from_secs(3)));
             assert!(
                 sub_res.is_ok(),
                 "round {round} {lname} failed to re-learn tokens after simultaneous reconnect:\n  sub_err={}\n  alive_now={alive_now:?}\n  serves_now={serves_now:?}\n  hub_ping_rpc={ping_res:?}",
@@ -724,6 +723,9 @@ fn hub_restart_new_zid_receives_leaf_tokens_and_queryables() {
         TIMEOUT,
     )
     .expect("leaf initial hub1 token");
+    hub1_conn
+        .wait_queryable("rmux/leaf-1/rpc/status/hub", TIMEOUT)
+        .expect("hub1 sees leaf status queryable");
     let r1 = hub1_conn
         .request("rmux/leaf-1/rpc/status/hub", b"hi", TIMEOUT)
         .expect("hub1 -> leaf RPC");
@@ -797,7 +799,11 @@ fn hub_restart_new_zid_receives_leaf_tokens_and_queryables() {
     let serves_now = hub3_conn
         .alive_now(&subject_serves("*", OP_STREAM), Duration::from_secs(3))
         .unwrap_or_default();
-    let rpc_res = hub3_conn.request("rmux/leaf-1/rpc/status/hub", b"hi", Duration::from_secs(3));
+    let rpc_res = hub3_conn
+        .wait_queryable("rmux/leaf-1/rpc/status/hub", Duration::from_secs(3))
+        .and_then(|()| {
+            hub3_conn.request("rmux/leaf-1/rpc/status/hub", b"hi", Duration::from_secs(3))
+        });
 
     assert!(
         sub_res.is_ok(),
