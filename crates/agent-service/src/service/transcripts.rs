@@ -20,19 +20,21 @@ pub struct TranscriptRef {
 }
 
 /// ReadTranscriptRefs reads a transcript list (an agent's .transcripts file,
-/// in any store), dropping malformed lines and repeats (two hooks can record
-/// the same new path at once).
+/// in any store), dropping malformed lines and deduplicating by path while
+/// keeping each path at its latest (most recent) position so `.last()` remains
+/// the active transcript even when historical hooks interleaved paths.
 pub fn read_transcript_refs(list_path: &str) -> Vec<TranscriptRef> {
     let Ok(data) = std::fs::read(list_path) else {
         return Vec::new();
     };
     let data = String::from_utf8_lossy(&data);
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut refs: Vec<TranscriptRef> = Vec::new();
-    for line in data.split('\n') {
+    for line in data.split('\n').rev() {
         let Some((be, path)) = line.split_once('\t') else {
             continue;
         };
-        if path.is_empty() || refs.last().is_some_and(|r| r.path == path) {
+        if path.is_empty() || !seen.insert(path) {
             continue;
         }
         refs.push(TranscriptRef {
@@ -40,6 +42,7 @@ pub fn read_transcript_refs(list_path: &str) -> Vec<TranscriptRef> {
             path: path.to_string(),
         });
     }
+    refs.reverse();
     refs
 }
 
