@@ -135,8 +135,9 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     }
     let svc = ctx.service()?;
     let agent = svc.agent(&r.name)?;
-    if let Ok(false) = ctx.termd()?.session_exists(&agent.session_name) {
-        if let Some(hint) = ctx.termd()?.env_dir_without_daemon() {
+    let ops = svc.ops_for(&agent)?;
+    if let Ok(false) = ops.session_exists(&agent.session_name) {
+        if let Some(hint) = ops.env_dir_without_daemon() {
             anyhow::bail!("{hint}");
         }
         let mut reason = String::new();
@@ -158,7 +159,13 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
             resumable,
         ));
     }
-    attach_session(ctx, &agent.name, &agent.session_name, args.mode())
+    attach_session(
+        ctx,
+        &agent.name,
+        svc.agent_namespace_for(&agent),
+        &agent.session_name,
+        args.mode(),
+    )
 }
 
 /// attach's refusal for an agent whose session is gone (a reboot, a stopped
@@ -196,16 +203,17 @@ pub fn format_owned_error(agent_name: &str, owner: Option<&g3d_wire::OwnerInfo>)
     }
 }
 
-/// Hands this terminal to g3d, showing session in `mode`, until the person
-/// detaches: this process becomes g3d (exec_into) (Go: attachSession).
+/// Hands this terminal to g3d, showing session in `namespace` and `mode`, until
+/// the person detaches: this process becomes g3d (exec_into) (Go: attachSession).
 pub fn attach_session(
     ctx: &Ctx,
     agent_name: &str,
+    namespace: &str,
     session: &str,
     mode: AttachMode,
 ) -> anyhow::Result<()> {
-    let plan = ctx
-        .termd()?
+    let ops = ctx.service()?.ops_for_ns(namespace)?;
+    let plan = ops
         .attach_command(session, mode)
         .with_context(|| format!("attaching to session {session}"))?;
     match plan {

@@ -1164,7 +1164,11 @@ impl Tree {
                 parent: rec.spawned_by.clone(),
                 backend: rec.backend.clone(),
                 session: rec.session_name.clone(),
-                namespace: self.d.namespace.clone(),
+                namespace: if rec.namespace.is_empty() {
+                    self.d.namespace.clone()
+                } else {
+                    rec.namespace.clone()
+                },
                 store: dir.clone(),
                 cwd: rec.cwd.clone(),
                 created_at: rec.created_at.utc(),

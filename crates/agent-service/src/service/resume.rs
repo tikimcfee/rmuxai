@@ -111,13 +111,9 @@ impl AgentService {
         self.resume_refusal(&agent, &info.status, &opts.session_id)?;
 
         // A spawned CLI that quit leaves its terminal behind, running a bare shell.
-        if self
-            .tmux
-            .session_exists(&agent.session_name)
-            .unwrap_or(false)
-        {
-            self.tmux
-                .kill_session(&agent.session_name)
+        let ops = self.ops_for(&agent)?;
+        if ops.session_exists(&agent.session_name).unwrap_or(false) {
+            ops.kill_session(&agent.session_name)
                 .with_context(|| format!("closing its old session {}", agent.session_name))?;
         }
         // Its run closes with the status it ended in, which its last report may
@@ -203,7 +199,10 @@ impl AgentService {
         }
         if *status != AGENT_STATUS_ENDED {
             if *status == AGENT_STATUS_UNKNOWN
-                && let Some(hint) = self.tmux.env_dir_without_daemon()
+                && let Some(hint) = self
+                    .ops_for(agent)
+                    .ok()
+                    .and_then(|ops| ops.env_dir_without_daemon())
             {
                 bail!("{hint}");
             }
@@ -293,8 +292,9 @@ impl AgentService {
             "claude"
         };
         if !self
-            .tmux
-            .session_exists(&agent.session_name)
+            .ops_for(agent)
+            .ok()
+            .and_then(|ops| ops.session_exists(&agent.session_name).ok())
             .unwrap_or(false)
         {
             return anyhow!(

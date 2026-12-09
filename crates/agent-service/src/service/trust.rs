@@ -142,7 +142,11 @@ impl AgentService {
     pub(crate) fn trust_prompt_on_screen(&self, agent: &Agent) -> Option<String> {
         let p = self.trust_prompter(agent)?;
         let tp = p.as_trust_prompter()?;
-        let screen = self.tmux.capture(&agent.session_name, 0).ok()?;
+        let screen = self
+            .ops_for(agent)
+            .ok()?
+            .capture(&agent.session_name, 0)
+            .ok()?;
         Some(shown_folder(agent, tp.trust_prompt(&screen)?))
     }
 
@@ -195,7 +199,7 @@ impl AgentService {
         };
         let tp = p.as_trust_prompter().expect("a TrustPrompter");
         let screen = self
-            .tmux
+            .ops_for(agent)?
             .capture(&agent.session_name, 0)
             .context("capturing screen")?;
         if tp.trust_prompt(&screen).is_none() {
@@ -228,7 +232,7 @@ impl AgentService {
                 agent.session_name
             );
         };
-        let ops = agent_termd::ops_as(&self.tmux, "rmuxai-auto/approve");
+        let ops = self.ops_for_as(agent, "rmuxai-auto/approve")?;
         for key in &keys {
             ops.send_special_key(&agent.session_name, key)?;
         }

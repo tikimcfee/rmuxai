@@ -850,7 +850,8 @@ impl AgentService {
         // now. A reboot or a stopped g3d-termd ends every agent at once and fires
         // no hook, and backends with no native session list (agy) would otherwise
         // keep their last report (idle) forever.
-        if let Ok(false) = self.tmux.session_exists(&agent.session_name) {
+        let ops = self.ops_for(&agent)?;
+        if let Ok(false) = ops.session_exists(&agent.session_name) {
             if let Some(r) = &reported
                 && r.status == AGENT_STATUS_ENDED
             {
@@ -860,7 +861,7 @@ impl AgentService {
             // variable left over from a scratch probe): then nothing here says
             // whether the agent's terminal runs, and calling it gone would have
             // resume --all start a second copy of it.
-            if let Some(hint) = self.tmux.env_dir_without_daemon() {
+            if let Some(hint) = ops.env_dir_without_daemon() {
                 let mut info = StatusInfo {
                     status: AGENT_STATUS_UNKNOWN,
                     source: STATUS_SOURCE_TERMD_DIR.into(),
@@ -1030,7 +1031,11 @@ impl AgentService {
     fn unreported_screen_status(&self, agent: &Agent) -> Option<StatusInfo> {
         let provider = self.provider(agent).ok()?;
         let te = provider.as_turn_end_reader()?;
-        let screen = self.tmux.capture(&agent.session_name, 0).ok()?;
+        let screen = self
+            .ops_for(agent)
+            .ok()?
+            .capture(&agent.session_name, 0)
+            .ok()?;
         if provider
             .as_permission_responder()
             .is_some_and(|pr| pr.permission_prompt_visible(&screen))
@@ -1114,7 +1119,11 @@ impl AgentService {
         if !ends_silently && !asks {
             return None;
         }
-        let screen = self.tmux.capture(&agent.session_name, 0).ok()?;
+        let screen = self
+            .ops_for(agent)
+            .ok()?
+            .capture(&agent.session_name, 0)
+            .ok()?;
         if ends_silently
             && let Some(te) = te
             && let Some(how) = te.at_prompt(&screen)
@@ -1210,7 +1219,7 @@ impl AgentService {
                 None => return Ok(None),
             },
         };
-        let pane_pid = self.pane_pid(&agent.session_name)?;
+        let pane_pid = self.pane_pid(agent)?;
         if pane_pid == 0 {
             return Ok(None); // no pane: the session is gone, which status reports on its own
         }
@@ -1281,7 +1290,7 @@ impl AgentService {
         if next.is_empty() || next == self.state_value(&agent.name, STATE_KEY_SESSION_ID) {
             return false;
         }
-        let pane_pid = match self.pane_pid(&agent.session_name) {
+        let pane_pid = match self.pane_pid(agent) {
             Ok(p) if p != 0 => p,
             _ => return false,
         };
@@ -1315,13 +1324,13 @@ impl AgentService {
         let _ = self.storage.update_agent_backend(&agent.name, backend_name);
     }
 
-    /// panePID returns the pid of the process the tmux session's pane runs, or
+    /// panePID returns the pid of the process the agent's session pane runs, or
     /// 0 if there is no such session.
-    pub(crate) fn pane_pid(&self, session: &str) -> Result<i32> {
-        let panes = self.tmux.pane_pids()?;
+    pub(crate) fn pane_pid(&self, agent: &Agent) -> Result<i32> {
+        let panes = self.ops_for(agent)?.pane_pids()?;
         Ok(panes
             .into_iter()
-            .find_map(|(pid, name)| (name == session).then_some(pid))
+            .find_map(|(pid, name)| (name == agent.session_name).then_some(pid))
             .unwrap_or(0))
     }
 
@@ -1384,7 +1393,10 @@ impl AgentService {
         let Some(pr) = provider.as_permission_responder() else {
             return false;
         };
-        let Ok(screen) = self.tmux.capture(&agent.session_name, 0) else {
+        let Ok(ops) = self.ops_for(agent) else {
+            return false;
+        };
+        let Ok(screen) = ops.capture(&agent.session_name, 0) else {
             return false;
         };
         pr.permission_prompt_visible(&screen)
@@ -1398,7 +1410,7 @@ impl AgentService {
         };
 
         let output = self
-            .tmux
+            .ops_for(agent)?
             .capture(&agent.session_name, 50)
             .context("capturing output")?;
 
@@ -1486,7 +1498,7 @@ impl AgentService {
         // prompt answered inside that gap still gets the key.
         if !opts.force {
             let screen = self
-                .tmux
+                .ops_for(&agent)?
                 .capture(&agent.session_name, 0)
                 .context("capturing screen")?;
             // A trust prompt has an Esc and an Enter of its own: never answer
@@ -1504,7 +1516,7 @@ impl AgentService {
                 );
             }
         }
-        agent_termd::ops_as(&self.tmux, "rmuxai-auto/approve")
+        self.ops_for_as(&agent, "rmuxai-auto/approve")?
             .send_special_key(&agent.session_name, &key)?;
 
         // Record the expected outcome now: a denied prompt fires no hook, and an
@@ -1632,8 +1644,9 @@ impl AgentService {
             return;
         }
         if !self
-            .tmux
-            .session_exists(&agent.session_name)
+            .ops_for(agent)
+            .ok()
+            .and_then(|ops| ops.session_exists(&agent.session_name).ok())
             .unwrap_or(false)
         {
             return;
@@ -1653,7 +1666,10 @@ impl AgentService {
         let Some(ir) = provider.as_input_reader() else {
             return;
         };
-        let Ok(styled) = self.tmux.capture_styled(&agent.session_name, 0) else {
+        let Ok(ops) = self.ops_for(agent) else {
+            return;
+        };
+        let Ok(styled) = ops.capture_styled(&agent.session_name, 0) else {
             return;
         };
         if ir.input_text(&styled).as_deref() != Some("") {

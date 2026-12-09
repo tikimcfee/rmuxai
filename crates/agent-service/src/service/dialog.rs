@@ -178,7 +178,11 @@ impl AgentService {
     pub(crate) fn dialog_on_screen(&self, agent: &Agent) -> Option<Dialog> {
         let provider = self.provider(agent).ok()?;
         let dr = provider.as_dialog_reader()?;
-        let screen = self.tmux.capture(&agent.session_name, 0).ok()?;
+        let screen = self
+            .ops_for(agent)
+            .ok()?
+            .capture(&agent.session_name, 0)
+            .ok()?;
         dialog_in(provider.as_ref(), dr, &screen)
     }
 
@@ -187,7 +191,11 @@ impl AgentService {
     pub(crate) fn sign_in_prompt_on_screen(&self, agent: &Agent) -> Option<String> {
         let provider = self.provider(agent).ok()?;
         let sr = provider.as_sign_in_reader()?;
-        let screen = self.tmux.capture(&agent.session_name, 0).ok()?;
+        let screen = self
+            .ops_for(agent)
+            .ok()?
+            .capture(&agent.session_name, 0)
+            .ok()?;
         sr.sign_in_prompt(&screen)
     }
 
@@ -231,7 +239,11 @@ impl AgentService {
         if tp.is_none() && sr.is_none() && dr.is_none() {
             return None;
         }
-        let screen = self.tmux.capture(&agent.session_name, 0).ok()?;
+        let screen = self
+            .ops_for(agent)
+            .ok()?
+            .capture(&agent.session_name, 0)
+            .ok()?;
         let at = if let Some(folder) = tp.and_then(|tp| tp.trust_prompt(&screen)) {
             trust_status(shown_folder(agent, folder))
         } else if let Some(prompt) = sr.and_then(|sr| sr.sign_in_prompt(&screen)) {
@@ -281,7 +293,7 @@ impl AgentService {
             .dialog_key(resp)
             .map_err(|e| anyhow!("agent {}: {e:#}", agent.name))?;
         let screen = self
-            .tmux
+            .ops_for(agent)?
             .capture(&agent.session_name, 0)
             .context("capturing screen")?;
         let Some(d) = dialog_in(provider.as_ref(), dr, &screen) else {
@@ -301,7 +313,7 @@ impl AgentService {
                 agent.name
             );
         }
-        agent_termd::ops_as(&self.tmux, "rmuxai-auto/approve")
+        self.ops_for_as(agent, "rmuxai-auto/approve")?
             .send_special_key(&agent.session_name, &key)?;
         if self.held_count(&agent.name) > 0 {
             let _ = self.start_deliverer(&agent.name); // one already waiting keeps its lock

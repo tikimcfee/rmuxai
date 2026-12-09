@@ -183,7 +183,13 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     )?;
     print_resumed(ctx, &r.name, &resp)?;
     if args.attach {
-        return attach_session(ctx, &r.name, &resp.session, agent_termd::AttachMode::Durable);
+        return attach_session(
+            ctx,
+            &r.name,
+            &resp.namespace,
+            &resp.session,
+            agent_termd::AttachMode::Durable,
+        );
     }
     Ok(())
 }
@@ -262,8 +268,8 @@ pub fn resume_agent(
         },
     )?;
     let mut resp = ResumeResponse {
-        name: resumed.name,
-        namespace: svc.agent_namespace().to_string(),
+        name: resumed.name.clone(),
+        namespace: svc.agent_namespace_for(&resumed).to_string(),
         session: resumed.session_name,
         backend: resumed.backend,
         session_id: s.session_id,

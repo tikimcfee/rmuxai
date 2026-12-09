@@ -114,7 +114,8 @@ impl Store {
 		created_at TEXT NOT NULL,
 		spawned_by TEXT,
 		cwd TEXT,
-		adopted INTEGER NOT NULL DEFAULT 0
+		adopted INTEGER NOT NULL DEFAULT 0,
+		namespace TEXT NOT NULL DEFAULT ''
 	);
 
 	CREATE TABLE IF NOT EXISTS messages (
@@ -172,6 +173,7 @@ impl Store {
             ("agents", "spawned_by", "TEXT"),
             ("agents", "cwd", "TEXT"),
             ("agents", "adopted", "INTEGER NOT NULL DEFAULT 0"),
+            ("agents", "namespace", "TEXT NOT NULL DEFAULT ''"),
             ("runs", "end_reason", "TEXT NOT NULL DEFAULT ''"),
             ("messages", "urgency", "TEXT NOT NULL DEFAULT 'soon'"),
             ("messages", "topic", "TEXT NOT NULL DEFAULT ''"),
@@ -1199,8 +1201,7 @@ pub(crate) fn parse_time(s: &str) -> Time {
     Time::parse_or_zero(s)
 }
 
-pub(crate) const AGENT_COLUMNS: &str =
-    "name, session_name, backend, task_file, log_file, created_at, spawned_by, cwd, adopted";
+pub(crate) const AGENT_COLUMNS: &str = "name, session_name, backend, task_file, log_file, created_at, spawned_by, cwd, adopted, namespace";
 
 pub(crate) fn scan_agent(row: &Row<'_>) -> rusqlite::Result<Agent> {
     Ok(Agent {
@@ -1213,6 +1214,7 @@ pub(crate) fn scan_agent(row: &Row<'_>) -> rusqlite::Result<Agent> {
         spawned_by: null_text(row, 6)?,
         cwd: null_text(row, 7)?,
         adopted: null_int(row, 8)? != 0,
+        namespace: null_text(row, 9)?,
     })
 }
 

@@ -702,3 +702,71 @@ fn read_ended_runs_skips_command_log_when_runs_exist_and_falls_back_for_legacy_s
     assert_eq!(legacy[0].id, 0);
     assert!(legacy[0].ended_at.is_zero());
 }
+
+#[test]
+fn test_agent_namespace_persists_and_migrates_legacy_rows() {
+    let dir = temp_dir();
+    let path = dir.path().join("ns.db");
+
+    // Pre-namespace legacy database (no `namespace` column on `agents`).
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TABLE agents (name TEXT PRIMARY KEY, session_name TEXT NOT NULL, backend TEXT NOT NULL, task_file TEXT, log_file TEXT, created_at TEXT NOT NULL, spawned_by TEXT, cwd TEXT, adopted INTEGER NOT NULL DEFAULT 0);
+         CREATE TABLE state (agent_name TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (agent_name, key));
+         INSERT INTO agents VALUES ('legacy', 'agent-legacy', 'shell', '', '', '2026-10-24T14:00:00Z', '', '/work', 0);",
+    )
+    .unwrap();
+    drop(db);
+
+    // Read-only open before migration reads `namespace == ""`.
+    let ro = open_read_only(&path).unwrap();
+    let tree = ro.read_tree(false).unwrap();
+    assert_eq!(tree.agents.len(), 1);
+    assert_eq!(tree.agents[0].name, "legacy");
+    assert_eq!(tree.agents[0].namespace, "");
+    drop(ro);
+
+    // Read-write open migrates additively, keeps legacy row empty, and stores
+    // new + replaced namespaces faithfully.
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.get_agent("legacy").unwrap().unwrap().namespace, "");
+
+    let mut a = Agent {
+        name: "custom".into(),
+        session_name: "agent-custom".into(),
+        backend: "shell".into(),
+        namespace: "custom-ns".into(),
+        created_at: Time::now(),
+        ..Default::default()
+    };
+    s.create_agent(&a).unwrap();
+    assert_eq!(
+        s.get_agent("custom").unwrap().unwrap().namespace,
+        "custom-ns"
+    );
+    let listed = s.list_agents().unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .find(|x| x.name == "custom")
+            .unwrap()
+            .namespace,
+        "custom-ns"
+    );
+    let tree = s.read_tree(false).unwrap();
+    assert_eq!(
+        tree.agents
+            .iter()
+            .find(|x| x.name == "custom")
+            .unwrap()
+            .namespace,
+        "custom-ns"
+    );
+
+    a.namespace = "replaced-ns".into();
+    s.replace_agent(&a).unwrap();
+    assert_eq!(
+        s.get_agent("custom").unwrap().unwrap().namespace,
+        "replaced-ns"
+    );
+}

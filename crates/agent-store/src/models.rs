@@ -39,6 +39,9 @@ pub struct Agent {
     /// pre-existing session; cleanup leaves the session running
     #[serde(default, skip_serializing_if = "is_false")]
     pub adopted: bool,
+    /// g3d-termd namespace the agent's session runs in; "" for legacy rows (default "agents")
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub namespace: String,
     pub created_at: Time,
 }
 

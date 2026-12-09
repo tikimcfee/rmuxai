@@ -1490,7 +1490,7 @@ impl AgentService {
         let staleness = self.agent_staleness(a, status == AGENT_STATUS_ENDED);
         let mut info = AgentInfo {
             name: a.name.clone(),
-            namespace: self.agent_namespace().to_string(),
+            namespace: self.agent_namespace_for(a).to_string(),
             session: a.session_name.clone(),
             backend: a.backend.clone(),
             model,
@@ -1508,7 +1508,9 @@ impl AgentService {
             cli_stale: staleness.cli_stale,
             ..Default::default()
         };
-        if let Ok(exists) = self.tmux.session_exists(&a.session_name) {
+        if let Ok(ops) = self.ops_for(a)
+            && let Ok(exists) = ops.session_exists(&a.session_name)
+        {
             info.attached = Some(exists);
         }
         info.resumable = Some(resumable(
@@ -1524,7 +1526,7 @@ impl AgentService {
     /// empty. Unlike `agent keys <session>`, it only reaches managed agents.
     pub fn keys(&self, name: &str, text: &str, key: &str) -> Result<()> {
         let agent = self.get_agent(name)?;
-        let ops = agent_termd::ops_as(&self.tmux, "rmuxai-auto/keys");
+        let ops = self.ops_for_as(&agent, "rmuxai-auto/keys")?;
         if !text.is_empty() {
             ops.send_keys(&agent.session_name, text)?;
         }

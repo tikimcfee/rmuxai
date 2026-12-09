@@ -143,7 +143,11 @@ impl AgentService {
 
     /// readInput reads the agent's input box off its screen.
     fn read_input(&self, agent: &Agent, ir: &dyn InputReader) -> Option<String> {
-        let screen = self.tmux.capture_styled(&agent.session_name, 0).ok()?;
+        let screen = self
+            .ops_for(agent)
+            .ok()?
+            .capture_styled(&agent.session_name, 0)
+            .ok()?;
         ir.input_text(&screen)
     }
 
@@ -195,7 +199,7 @@ impl AgentService {
         client: &str,
     ) -> Result<String> {
         let Some(sc) = self.submit_checker(agent) else {
-            self.paste_line_as(&agent.session_name, text, client)?;
+            self.paste_line_as(agent, text, client)?;
             return Ok(String::new());
         };
         let ir = sc.ir();
@@ -204,11 +208,11 @@ impl AgentService {
             (before, why) = self.await_input_box(ctx, agent, ir, dialogs)?;
         }
         if !why.is_empty() {
-            self.paste_line_as(&agent.session_name, text, client)?;
+            self.paste_line_as(agent, text, client)?;
             let _ = self.set_state(&agent.name, STATE_KEY_UNCHECKED, &why);
             return Ok(why);
         }
-        let ops = agent_termd::ops_as(&self.tmux, client);
+        let ops = self.ops_for_as(agent, client)?;
         ops.paste_text(&agent.session_name, text)?;
         let (mut typed, mut seen) = self.settled_input(ctx, agent, ir, &before)?;
         if !seen {
@@ -259,7 +263,10 @@ impl AgentService {
     /// inputBefore reads the agent's input box before a message is typed. It
     /// returns what the box shows, or why it can't be read.
     pub(crate) fn input_before(&self, agent: &Agent, ir: &dyn InputReader) -> (String, String) {
-        let screen = match self.tmux.capture_styled(&agent.session_name, 0) {
+        let screen = match self
+            .ops_for(agent)
+            .and_then(|ops| ops.capture_styled(&agent.session_name, 0))
+        {
             Ok(s) => s,
             Err(e) => {
                 return (

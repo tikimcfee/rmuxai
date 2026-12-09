@@ -138,7 +138,7 @@ fn target(ctx: &Ctx, args: &Args, this: &str, name: Option<&str>) -> anyhow::Res
                 this
             );
         };
-        rec.ns = ctx.cfg().termd_namespace.clone();
+        rec.ns = ctx.service()?.agent_namespace_for(&a).to_string();
         rec.terminal = a.session_name.clone();
         rec.session = a.session_name;
         return Ok(rec);
@@ -151,6 +151,9 @@ fn target(ctx: &Ctx, args: &Args, this: &str, name: Option<&str>) -> anyhow::Res
     }) {
         Ok(list) => match list.agents.into_iter().find(|a| a.name == r.name) {
             Some(a) => {
+                if !a.namespace.is_empty() {
+                    rec.ns = a.namespace;
+                }
                 rec.terminal = a.session.clone();
                 rec.session = a.session;
             }

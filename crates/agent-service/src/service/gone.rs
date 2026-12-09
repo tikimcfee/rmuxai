@@ -28,15 +28,16 @@ impl AgentService {
     /// recorded. (The report carries the agent's `_spawn_id` when it has one, which only
     /// agy agents do.)
     pub fn terminal_closed(&self, session: &str) -> Result<Option<String>> {
+        let default_ns = self.agent_namespace();
         let Some(agent) = self
             .storage
             .list_agents()?
             .into_iter()
-            .find(|a| a.session_name == session)
+            .find(|a| a.session_name == session && self.agent_namespace_for(a) == default_ns)
         else {
             return Ok(None);
         };
-        if !matches!(self.tmux.session_exists(session), Ok(false)) {
+        if !matches!(self.ops_for(&agent)?.session_exists(session), Ok(false)) {
             return Ok(None);
         }
         let spawn_id = self.state_value(&agent.name, STATE_KEY_SPAWN_ID);
@@ -86,7 +87,11 @@ impl AgentService {
             Ok(a) => a,
             Err(e) => return (gone, vec![e]),
         };
+        let default_ns = self.agent_namespace();
         for a in agents {
+            if self.agent_namespace_for(&a) != default_ns {
+                continue;
+            }
             if terminals.contains(&a.session_name) {
                 continue;
             }
@@ -110,5 +115,117 @@ impl AgentService {
     /// Whether the agent's record is gone (cleanup ran meanwhile).
     fn cleaned_up(&self, name: &str) -> bool {
         matches!(self.storage.get_agent(name), Ok(None))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeSet, HashMap};
+    use std::sync::Arc;
+
+    use anyhow::Result;
+
+    use agent_base::config::Config;
+    use agent_store::{Agent, Store, Time};
+    use agent_termd::{Ops, Session};
+
+    use super::*;
+
+    struct EmptyDefaultTerm;
+
+    impl Ops for EmptyDefaultTerm {
+        fn create_session(&self, _: &str, _: &HashMap<String, String>) -> Result<()> {
+            unreachable!()
+        }
+        fn create_session_in(&self, _: &str, _: &str, _: &HashMap<String, String>) -> Result<()> {
+            unreachable!()
+        }
+        fn kill_session(&self, _: &str) -> Result<()> {
+            unreachable!()
+        }
+        fn respawn_pane(&self, _: &str) -> Result<()> {
+            unreachable!()
+        }
+        fn session_exists(&self, _: &str) -> Result<bool> {
+            Ok(false)
+        }
+        fn list_sessions(&self) -> Result<Vec<Session>> {
+            Ok(Vec::new())
+        }
+        fn send_keys(&self, _: &str, _: &str) -> Result<()> {
+            unreachable!()
+        }
+        fn paste_text(&self, _: &str, _: &str) -> Result<()> {
+            unreachable!()
+        }
+        fn send_special_key(&self, _: &str, _: &str) -> Result<()> {
+            unreachable!()
+        }
+        fn capture(&self, _: &str, _: i32) -> Result<String> {
+            unreachable!()
+        }
+        fn capture_styled(&self, _: &str, _: i32) -> Result<String> {
+            unreachable!()
+        }
+        fn pane_pids(&self) -> Result<HashMap<i32, String>> {
+            Ok(HashMap::new())
+        }
+        fn namespace(&self) -> &str {
+            "agents"
+        }
+    }
+
+    #[test]
+    fn reconcile_and_terminal_closed_skip_non_default_namespace_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join(".rmuxai");
+        let cfg = Config {
+            termd_namespace: "agents".into(),
+            database_path: data.join("rmuxai.db").to_string_lossy().into_owned(),
+            log_dir: data.join("logs").to_string_lossy().into_owned(),
+            state_dir: data.join("state").to_string_lossy().into_owned(),
+            session_prefix: "agent-".into(),
+            host: "h1".into(),
+            ..Default::default()
+        };
+        cfg.ensure_dirs().unwrap();
+        let store = Arc::new(Store::open(&cfg.database_path).unwrap());
+        let svc = AgentService::new(
+            cfg,
+            Arc::clone(&store),
+            Arc::new(EmptyDefaultTerm),
+            Arc::new(agent_backend::new_registry()),
+            "",
+        );
+
+        let now = Time::now();
+        for (name, ns) in [
+            ("default-a", "agents"),
+            ("legacy-a", ""),
+            ("custom-a", "alt-ns"),
+        ] {
+            store
+                .create_agent(&Agent {
+                    name: name.into(),
+                    session_name: format!("agent-{name}"),
+                    backend: "shell".into(),
+                    namespace: ns.into(),
+                    created_at: now,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+
+        // A close notification on the default namespace must ignore custom-a.
+        assert_eq!(svc.terminal_closed("agent-custom-a").unwrap(), None);
+        assert!(svc.reported_status("custom-a").unwrap().is_none());
+
+        // Reconciling an empty default namespace marks default-a and legacy-a
+        // ended (gone), while leaving custom-a untouched.
+        let (mut gone, errs) = svc.reconcile_terminals(&BTreeSet::new());
+        assert!(errs.is_empty(), "unexpected reconcile errors: {errs:?}");
+        gone.sort();
+        assert_eq!(gone, vec!["default-a", "legacy-a"]);
+        assert!(svc.reported_status("custom-a").unwrap().is_none());
     }
 }

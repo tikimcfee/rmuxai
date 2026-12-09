@@ -236,7 +236,14 @@ fn handle_resume(
 
     let info = match service.storage().get_agent(&tmpl.name)? {
         Some(agent) => service.agent_info(&agent),
-        None => agent_info_from_resume(&resumed, &req.from, service.agent_namespace()),
+        None => {
+            let ns = if resumed.namespace.is_empty() {
+                service.agent_namespace()
+            } else {
+                &resumed.namespace
+            };
+            agent_info_from_resume(&resumed, &req.from, ns)
+        }
     };
     Ok(TemplateResponse {
         templates: Vec::new(),

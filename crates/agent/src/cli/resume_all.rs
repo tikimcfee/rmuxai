@@ -80,13 +80,27 @@ pub fn run_resume_all_with(
     trust_workspace: bool,
     opts: &ResumeAllOpts,
 ) -> anyhow::Result<()> {
-    // G3D_TERMD_DIR naming a dir with no daemon hides every terminal: none
-    // says its agent ended, and resuming would start a second copy of each.
-    if let Some(hint) = ctx.termd()?.env_dir_without_daemon() {
-        anyhow::bail!("{hint}");
-    }
     let svc = ctx.service()?;
     let list = svc.list()?;
+    // G3D_TERMD_DIR naming a dir with no daemon hides every terminal in that
+    // namespace: none says its agent ended, and resuming would start a second
+    // copy of each. Check every namespace recorded among listed agents (or the
+    // configured namespace when no agents are stored).
+    if list.is_empty() {
+        if let Some(hint) = ctx.termd()?.env_dir_without_daemon() {
+            anyhow::bail!("{hint}");
+        }
+    } else {
+        let mut checked = std::collections::HashSet::new();
+        for a in &list {
+            let ns = svc.agent_namespace_for(a);
+            if checked.insert(ns)
+                && let Some(hint) = svc.ops_for_ns(ns)?.env_dir_without_daemon()
+            {
+                anyhow::bail!("{hint}");
+            }
+        }
+    }
     let t = Teams::new(list.clone());
 
     // Every status first, so each is judged as things stood before any

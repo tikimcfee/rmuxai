@@ -866,8 +866,8 @@ fn open_pid_watches(pids: &[i32]) -> Vec<ExitWatch> {
 fn mark_session_stopped_if_gone(ctx: &Ctx, nc: &Conn, host: &str, name: &str) {
     let Ok(svc) = ctx.service() else { return };
     let Ok(agent) = svc.agent(name) else { return };
-    if ctx
-        .termd()
+    if svc
+        .ops_for(&agent)
         .ok()
         .and_then(|t| t.session_exists(&agent.session_name).ok())
         .unwrap_or(false)

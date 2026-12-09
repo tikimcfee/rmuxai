@@ -92,11 +92,17 @@ impl AgentService {
         });
     }
 
-    /// Announces that the store recorded `name`'s spawned or removed event
+    /// Announces that the store recorded `agent`'s spawned or removed event
     /// (`change`: agent_bus::AGENT_CHANGE_SPAWNED or AGENT_CHANGE_REMOVED),
     /// once it committed. Best-effort, like publish_status.
-    pub(crate) fn publish_agent_change(&self, name: &str, session: &str, change: &str) {
-        self.publish_agent_change_reason(name, session, change, "");
+    pub(crate) fn publish_agent_change(&self, agent: &agent_store::Agent, change: &str) {
+        self.publish_agent_change_reason(
+            &agent.name,
+            self.agent_namespace_for(agent),
+            &agent.session_name,
+            change,
+            "",
+        );
     }
 
     /// Like [`AgentService::publish_agent_change`], carrying an optional `reason`
@@ -104,6 +110,7 @@ impl AgentService {
     pub(crate) fn publish_agent_change_reason(
         &self,
         name: &str,
+        namespace: &str,
         session: &str,
         change: &str,
         reason: &str,
@@ -116,7 +123,7 @@ impl AgentService {
             agent: name.to_string(),
             change: change.to_string(),
             reason: reason.to_string(),
-            namespace: self.agent_namespace().to_string(),
+            namespace: namespace.to_string(),
             session: session.to_string(),
             at: bus_time(&Time::now()),
         });
@@ -125,14 +132,15 @@ impl AgentService {
     /// Announces a resume or revive: the store closed the agent's run (its
     /// removed event, with reason `replaced`) and opened the next (its spawned
     /// event), in one transaction.
-    pub(crate) fn publish_run_replaced(&self, name: &str, session: &str) {
+    pub(crate) fn publish_run_replaced(&self, agent: &agent_store::Agent) {
         self.publish_agent_change_reason(
-            name,
-            session,
+            &agent.name,
+            self.agent_namespace_for(agent),
+            &agent.session_name,
             agent_bus::AGENT_CHANGE_REMOVED,
             agent_bus::AGENT_CHANGE_REASON_REPLACED,
         );
-        self.publish_agent_change(name, session, agent_bus::AGENT_CHANGE_SPAWNED);
+        self.publish_agent_change(agent, agent_bus::AGENT_CHANGE_SPAWNED);
     }
 
     /// Announces that `what` (agent_bus::CHANGED_FRICTION, ...) changed in
