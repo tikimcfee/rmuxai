@@ -444,52 +444,153 @@ fn redact_sessions(sessions: &mut [LogsSession]) {
 /// instructions. Nothing else is removed.
 pub(crate) fn redact_event(e: &mut Event) {
     use agent_dream::scrub::{label_blocks, redact};
+    let redact_text = |s: &str| redact(&scrub_data_uri_images(s));
     if let Some(p) = &mut e.prompt {
-        p.text = redact(&label_blocks(&p.text));
-        p.command = redact(&p.command);
+        p.text = redact_text(&label_blocks(&p.text));
+        p.command = redact_text(&p.command);
         // A picture can't be redacted: say what it was instead.
         for i in &mut p.images {
             if !i.data.starts_with("[redacted") {
-                i.data = format!("[redacted: image, {}, {} bytes of base64]", i.media_type, i.data.len());
+                i.data = redact_image_marker(&i.media_type, i.data.len());
             }
         }
     }
     if let Some(t) = &mut e.think {
-        t.text = redact(&t.text);
+        t.text = redact_text(&t.text);
     }
     if let Some(s) = &mut e.say {
-        s.text = redact(&s.text);
+        s.text = redact_text(&s.text);
     }
     if let Some(t) = &mut e.tool {
-        t.tool_summary.target = redact(&t.tool_summary.target);
-        t.tool_summary.detail = redact(&t.tool_summary.detail);
+        t.tool_summary.target = redact_text(&t.tool_summary.target);
+        t.tool_summary.detail = redact_text(&t.tool_summary.detail);
         t.input = t.input.take().and_then(redact_json);
         t.meta = t.meta.take().and_then(redact_json);
         if let Some(f) = &mut t.tool_summary.file {
-            f.text = redact(&f.text);
+            f.text = redact_text(&f.text);
         }
         if let Some(r) = &mut t.result {
-            r.output = redact(&r.output);
+            r.output = redact_text(&r.output);
             r.structured = r.structured.take().and_then(redact_json);
         }
     }
     if let Some(s) = &mut e.system {
-        s.text = redact(&s.text);
+        s.text = redact_text(&s.text);
         s.data = s.data.take().and_then(redact_json);
     }
-    if let Some(r) = e.request.take() {
-        // What a model call was sent: its messages, redacted as JSON.
-        e.request = serde_json::to_string(&r)
-            .ok()
-            .and_then(|j| serde_json::from_str(&agent_dream::scrub::redact(&j)).ok());
+    if let Some(r) = &mut e.request {
+        // What a model call was sent: redact secrets and replace every image
+        // payload across params and message blobs.
+        r.model = redact_text(&r.model);
+        r.params = r.params.take().and_then(redact_json);
+        for blob in r.blobs.values_mut() {
+            if let Some(redacted) = redact_json(blob.clone()) {
+                *blob = redacted;
+            }
+        }
     }
 }
 
-/// A JSON value redacted as text: a marker holds no quote or backslash, so
-/// it stays JSON. In the unlikely case it doesn't, the redacted text is kept
-/// as a JSON string, so nothing is lost.
+fn redact_image_marker(media_type: &str, bytes: usize) -> String {
+    let mt = if media_type.is_empty() { "image" } else { media_type };
+    format!("[redacted: image, {mt}, {bytes} bytes of base64]")
+}
+
+static DATA_URI_IMAGE_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)data:(image/[A-Za-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)").unwrap()
+});
+
+/// Replaces inline `data:image/*;base64,...` data URIs in text with the
+/// standard image redaction marker.
+fn scrub_data_uri_images(s: &str) -> String {
+    if !s.contains(";base64,") && !s.contains(";BASE64,") {
+        return s.to_string();
+    }
+    DATA_URI_IMAGE_RE
+        .replace_all(s, |caps: &regex::Captures<'_>| {
+            redact_image_marker(&caps[1], caps[2].len())
+        })
+        .into_owned()
+}
+
+/// Walks a parsed JSON value and replaces every image / base64 media payload
+/// in place with `[redacted: image, <media_type>, <n> bytes of base64]`:
+/// - `"type": "base64"` source objects (`data`),
+/// - Claude `toolUseResult` image objects (`file.base64`),
+/// - any object whose `type` / `media_type` / `mime_type` / `mimeType` is `image/*` or `image` (`data` or `base64`),
+/// - inline `data:image/*;base64,...` strings.
+fn scrub_json_images(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::String(s) => {
+            if s.contains(";base64,") || s.contains(";BASE64,") {
+                *s = scrub_data_uri_images(s);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                scrub_json_images(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let ty = map
+                .get("type")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let media_type = map
+                .get("media_type")
+                .or_else(|| map.get("mime_type"))
+                .or_else(|| map.get("mimeType"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string();
+            let ty_is_image_mime = ty.to_ascii_lowercase().starts_with("image/");
+            let media_is_image = media_type.to_ascii_lowercase().starts_with("image/");
+            let is_base64_source = ty.eq_ignore_ascii_case("base64");
+            let is_image_obj = ty.eq_ignore_ascii_case("image") || ty_is_image_mime || media_is_image;
+            let effective_mt = if !media_type.is_empty() {
+                media_type.as_str()
+            } else if ty_is_image_mime {
+                ty.as_str()
+            } else if is_base64_source {
+                "base64"
+            } else {
+                "image"
+            };
+
+            if (is_base64_source || is_image_obj)
+                && let Some(serde_json::Value::String(d)) = map.get_mut("data")
+                && !d.starts_with("[redacted")
+            {
+                *d = redact_image_marker(effective_mt, d.len());
+            }
+            if let Some(serde_json::Value::String(b)) = map.get_mut("base64")
+                && !b.starts_with("[redacted")
+            {
+                *b = redact_image_marker(effective_mt, b.len());
+            }
+            for val in map.values_mut() {
+                scrub_json_images(val);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A JSON value redacted as text: first replaces every image/base64 media
+/// payload structurally, then redacts secrets in place across the serialized
+/// JSON text (catching JSON key-value secrets like `{"password":"..."}`). A
+/// marker holds no quote or backslash, so it stays JSON; in the unlikely case
+/// it doesn't, the redacted text is kept as a JSON string, so nothing is lost.
 fn redact_json(j: agent_transcript::RawJson) -> Option<agent_transcript::RawJson> {
-    let r = agent_dream::scrub::redact(j.as_str());
+    let scrubbed = match serde_json::from_str::<serde_json::Value>(j.as_str()) {
+        Ok(mut val) => {
+            scrub_json_images(&mut val);
+            serde_json::to_string(&val).unwrap_or_else(|_| scrub_data_uri_images(j.as_str()))
+        }
+        Err(_) => scrub_data_uri_images(j.as_str()),
+    };
+    let r = agent_dream::scrub::redact(&scrubbed);
     if let Ok(v) = agent_transcript::RawJson::from_json_string(r.clone()) {
         return Some(v);
     }

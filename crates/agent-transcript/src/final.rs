@@ -125,6 +125,31 @@ impl Finals {
         })
     }
 
+    /// Seeds a waiting provisional reply that was already sent to a caller on
+    /// an earlier page, so the transcript's own copy lands as an `op: "update"`
+    /// under `id` instead of a duplicate `add`. Skips seeding if the transcript
+    /// already gave that reply for `prompt_id` before the resume point.
+    pub fn seed_waiting(&mut self, prompt_id: &str, id: &str, text: &str) {
+        if prompt_id.is_empty() || id.is_empty() || text.is_empty() {
+            return;
+        }
+        let latest_said = self.said.get(prompt_id).map(String::as_str).unwrap_or("");
+        if same_text(latest_said, text) {
+            return;
+        }
+        let w = self.waiting.entry(prompt_id.to_string()).or_default();
+        if w.iter().any(|r| r.id == id) {
+            return;
+        }
+        w.push(WaitingReply {
+            id: id.to_string(),
+            text: text.to_string(),
+        });
+        let made = self.made.get(prompt_id).copied().unwrap_or(0);
+        let seen = self.seen.get(prompt_id).copied().unwrap_or(0);
+        self.made.insert(prompt_id.to_string(), made.max(seen) + 1);
+    }
+
     /// Passes an event of the transcript's stream through: the copy of a
     /// provisional reply, and every later update of it, comes out as an update
     /// of that reply, under its id.

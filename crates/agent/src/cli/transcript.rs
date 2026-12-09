@@ -2,16 +2,16 @@
 //! transcript_poll.go in transcript_poll.rs).
 use std::collections::{HashMap, HashSet};
 use std::io::{BufWriter, Write};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use agent_base::gostd::os::{PathError, errno_text};
 use agent_base::gostd::{filepath, strconv};
 use agent_bus::{
-    Context, MAX_TRANSCRIPT_REPLY, TRANSCRIPT_OMITTED_REASON, TranscriptParentSession,
-    TranscriptRequest, TranscriptResponse, TranscriptSession,
+    Context, MAX_TRANSCRIPT_REPLY, TRANSCRIPT_OFFSET_NONE, TRANSCRIPT_OMITTED_REASON,
+    TranscriptParentSession, TranscriptRequest, TranscriptResponse, TranscriptSession,
 };
 use agent_discovery::{self as discovery, Agent as DiscoveryAgent, Index, Live, Report, Session};
 use agent_service::{STATE_KEY_EVENT, STATE_KEY_RESULT, STATE_KEY_SESSION_ID, STATE_KEY_STATUS, STATE_KEY_TRANSCRIPT};
@@ -760,6 +760,12 @@ pub(crate) enum Results {
 impl Results {
     /// --results' value; --talk alone means none.
     pub(crate) fn parse(v: &str, talk_default: bool) -> anyhow::Result<Results> {
+        Self::parse_with_label(v, talk_default, "--results")
+    }
+
+    /// Parses a results retention value using `label` in error messages so RPC
+    /// handlers report RPC field names rather than CLI flags.
+    fn parse_with_label(v: &str, talk_default: bool, label: &str) -> anyhow::Result<Results> {
         if talk_default {
             return Ok(Results::None);
         }
@@ -767,7 +773,7 @@ impl Results {
             "whole" => Ok(Results::Whole),
             "once" => Ok(Results::Once),
             "none" => Ok(Results::None),
-            _ => anyhow::bail!("--results {}: give whole, once or none", strconv::quote(v)),
+            _ => anyhow::bail!("{label} {}: give whole, once or none", strconv::quote(v)),
         }
     }
 }
@@ -1411,12 +1417,24 @@ fn check_parseable(f: &std::fs::File, end: i64) -> anyhow::Result<()> {
 /// An error unless from is -1 or the start of a whole line of the
 /// transcript's first end bytes, as --from needs (Go: checkLineStart).
 fn check_line_start(f: &std::fs::File, from: i64, end: i64) -> anyhow::Result<()> {
+    check_line_start_with(f, from, end, "--from", None)
+}
+
+/// Validates `from` as a whole-line start inside `[0, end)`, using `label` in
+/// error messages and checking `cancel` during the newline scan.
+fn check_line_start_with(
+    f: &std::fs::File,
+    from: i64,
+    end: i64,
+    label: &str,
+    cancel: Option<&Context>,
+) -> anyhow::Result<()> {
     if from < 0 {
         return Ok(());
     }
     if from >= end {
         anyhow::bail!(
-            "--from {from} is past the transcript's end ({end} bytes): give the at of an event it sent"
+            "{label} {from} is past the transcript's end ({end} bytes): give the at of an event it sent"
         );
     }
     if from > 0 {
@@ -1431,13 +1449,18 @@ fn check_line_start(f: &std::fs::File, from: i64, end: i64) -> anyhow::Result<()
         }
         if b[0] != b'\n' {
             anyhow::bail!(
-                "--from {from} is not the start of a line of the transcript: give the at of an event it sent"
+                "{label} {from} is not the start of a line of the transcript: give the at of an event it sent"
             );
         }
     }
     let mut buf = vec![0u8; 64 << 10];
     let mut off = from;
     while off < end {
+        if let Some(c) = cancel
+            && let Some(err) = c.err()
+        {
+            return Err(err.into());
+        }
         let want = (buf.len() as i64).min(end - off) as usize;
         let (n, err) = read_at_full(f, &mut buf[..want], off as u64);
         if buf[..n].contains(&b'\n') {
@@ -1451,7 +1474,7 @@ fn check_line_start(f: &std::fs::File, from: i64, end: i64) -> anyhow::Result<()
             break;
         }
     }
-    anyhow::bail!("--from {from}: the line there has no end yet; resume from an earlier event's at")
+    anyhow::bail!("{label} {from}: the line there has no end yet; resume from an earlier event's at")
 }
 
 /// Turns SIGINT and SIGTERM into a cancelled Context while it is held, as
@@ -1521,27 +1544,274 @@ impl Drop for Interrupt {
     }
 }
 
+/// Headroom reserved for the enclosing `RPCResponse` envelope
+/// (`{"ok":true,"data":...}`) so the full bus message stays within
+/// `MAX_TRANSCRIPT_REPLY` (matches `serve_logs`).
+const RPC_WRAPPER_RESERVE: usize = 256;
+
+/// Maximum raw byte length of one JSONL line buffered on the `OP_TRANSCRIPT`
+/// serve path. Longer lines are discarded up to their terminating `\n` without
+/// buffering or parsing and replaced by a byte-count marker at that `at`.
+const MAX_SERVE_LINE_BYTES: usize = 8 << 20;
+
+/// Maximum number of parser checkpoints kept in memory across active
+/// `OP_TRANSCRIPT` readers (LRU eviction; lock never held across I/O).
+const MAX_CHECKPOINTS: usize = 16;
+
+/// Maximum number of distinct transcript files tracked for cross-page
+/// provisional reply seeding on checkpoint cache misses.
+const MAX_SERVED_PROVISIONALS_FILES: usize = 64;
+
+/// Maximum number of provisional replies retained per transcript file.
+const MAX_SERVED_PROVISIONALS_PER_FILE: usize = 16;
+
+/// Maximum number of event IDs listed inline on a line-collapse marker before
+/// switching to `omitted_first_id` / `omitted_last_id`.
+const MAX_OMITTED_LINE_IDS: usize = 32;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CheckpointKey {
+    dev: u64,
+    ino: u64,
+    from: i64,
+    talk: bool,
+    results: Results,
+    max_bytes: usize,
+}
+
+struct TranscriptCheckpoint {
+    key: CheckpointKey,
+    parser: Parser,
+    finals: Finals,
+    turn: Option<TurnRef>,
+    turn_at: Option<DateTime<FixedOffset>>,
+    stop_at: Time,
+    /// Complete source line that triggered page overflow on the previous page,
+    /// already parsed by `parser` and ready to be emitted first on resume.
+    overflow_line: Option<BufferedLine>,
+    /// File offset `parser.pos().at` is positioned at, and the trailing bytes
+    /// immediately preceding it for in-place rewrite detection.
+    after_pos_at: i64,
+    tail: Vec<u8>,
+}
+
+static TRANSCRIPT_CHECKPOINTS: LazyLock<Mutex<Vec<TranscriptCheckpoint>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn take_checkpoint(
+    cache: &Mutex<Vec<TranscriptCheckpoint>>,
+    key: &CheckpointKey,
+    f: &std::fs::File,
+    end: i64,
+) -> Option<TranscriptCheckpoint> {
+    let cp = {
+        let mut guard = cache.lock().ok()?;
+        let pos = guard.iter().position(|c| &c.key == key)?;
+        guard.remove(pos)
+    };
+    if cp.after_pos_at > end || cp.after_pos_at < cp.tail.len() as i64 {
+        return None;
+    }
+    if !cp.tail.is_empty() {
+        let mut got = vec![0u8; cp.tail.len()];
+        let off = (cp.after_pos_at - cp.tail.len() as i64) as u64;
+        let (n, err) = read_at_full(f, &mut got, off);
+        if err.is_some() || n != got.len() || got != cp.tail {
+            return None;
+        }
+    }
+    Some(cp)
+}
+
+fn put_checkpoint(cache: &Mutex<Vec<TranscriptCheckpoint>>, cp: TranscriptCheckpoint) {
+    let Ok(mut guard) = cache.lock() else {
+        return;
+    };
+    if let Some(pos) = guard.iter().position(|c| c.key == cp.key) {
+        guard.remove(pos);
+    }
+    while guard.len() >= MAX_CHECKPOINTS {
+        guard.remove(0);
+    }
+    guard.push(cp);
+}
+
+#[derive(Clone, Debug)]
+struct ServedProvisional {
+    pos_at: i64,
+    prompt_id: String,
+    id: String,
+    text: String,
+    stop_at: Time,
+}
+
+struct FileProvisionals {
+    dev: u64,
+    ino: u64,
+    entries: Vec<ServedProvisional>,
+}
+
+static SERVED_PROVISIONALS: LazyLock<Mutex<Vec<FileProvisionals>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn record_served_provisional(dev: u64, ino: u64, sp: ServedProvisional) {
+    let Ok(mut guard) = SERVED_PROVISIONALS.lock() else {
+        return;
+    };
+    let mut entry = if let Some(pos) = guard.iter().position(|f| f.dev == dev && f.ino == ino) {
+        guard.remove(pos)
+    } else {
+        while guard.len() >= MAX_SERVED_PROVISIONALS_FILES {
+            guard.remove(0);
+        }
+        FileProvisionals {
+            dev,
+            ino,
+            entries: Vec::new(),
+        }
+    };
+    if let Some(existing) = entry
+        .entries
+        .iter_mut()
+        .find(|e| e.pos_at == sp.pos_at && e.id == sp.id)
+    {
+        *existing = sp;
+    } else {
+        entry.entries.push(sp);
+        entry.entries.sort_by_key(|e| e.pos_at);
+        if entry.entries.len() > MAX_SERVED_PROVISIONALS_PER_FILE {
+            let drop_n = entry.entries.len() - MAX_SERVED_PROVISIONALS_PER_FILE;
+            entry.entries.drain(..drop_n);
+        }
+    }
+    guard.push(entry);
+}
+
+fn lookup_served_provisionals(dev: u64, ino: u64) -> Vec<ServedProvisional> {
+    let Ok(guard) = SERVED_PROVISIONALS.lock() else {
+        return Vec::new();
+    };
+    guard
+        .iter()
+        .find(|f| f.dev == dev && f.ino == ino)
+        .map(|f| f.entries.clone())
+        .unwrap_or_default()
+}
+
+fn apply_seeds_up_to(
+    pos_at: i64,
+    seeded: &[ServedProvisional],
+    idx: &mut usize,
+    finals: &mut Finals,
+    stop_at: &mut Time,
+) {
+    while *idx < seeded.len() && seeded[*idx].pos_at <= pos_at {
+        let sp = &seeded[*idx];
+        finals.seed_waiting(&sp.prompt_id, &sp.id, &sp.text);
+        if sp.stop_at.after(stop_at) {
+            *stop_at = sp.stop_at;
+        }
+        *idx += 1;
+    }
+}
+
+/// Builds an opaque, path-free session generation token from `(dev, ino)` and
+/// a non-reversible hash of the transcript path (guarding against inode reuse
+/// when an agent switches files).
+fn make_session_token(dev: u64, ino: u64, path: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in path.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{dev:x}:{ino:x}:{h:016x}")
+}
+
+/// Opens a transcript file without following a trailing symlink or blocking on
+/// a FIFO, and requires it to be a regular file. Errors never include paths.
+fn open_regular_transcript(
+    agent: &str,
+    path: &str,
+) -> anyhow::Result<(std::fs::File, std::fs::Metadata)> {
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => {
+                anyhow::anyhow!("agent {agent}'s transcript file is not available")
+            }
+            _ if e.raw_os_error() == Some(libc::ELOOP) => {
+                anyhow::anyhow!("agent {agent}'s transcript is not a regular file")
+            }
+            _ => anyhow::anyhow!("can't read transcript for agent {agent}: {}", errno_text(&e)),
+        })?;
+    let info = f.metadata().map_err(|e| {
+        anyhow::anyhow!("can't stat transcript for agent {agent}: {}", errno_text(&e))
+    })?;
+    if !info.is_file() {
+        anyhow::bail!("agent {agent}'s transcript is not a regular file");
+    }
+    Ok((f, info))
+}
+
 /// Serves `OP_TRANSCRIPT`: returns one bounded, serving-host-scrubbed page of
 /// a store-registered agent's current transcript.
 ///
-/// Security invariants:
+/// Consistent with `OP_LOGS`, cleaned-up agents whose transcripts remain
+/// registered in the store continue to be served (with `status: "ended"`,
+/// `end_reason: "closed"`).
+///
+/// Security and resource invariants:
 /// - Agent name is validated via `validate_agent_name` and resolved strictly
 ///   through `svc.transcripts(&req.agent)` (never `resolve_transcript`, raw
 ///   paths, or session discovery).
+/// - The transcript is opened with `O_NOFOLLOW | O_NONBLOCK` and checked with
+///   `is_file()`, refusing symlinks, FIFOs, devices, and directories.
 /// - Scrubbing (`Shape { scrub: true }`, `logs::redact_event`, `logs::redact_line`)
-///   runs unconditionally on the serving host before serialization.
+///   runs unconditionally on the serving host before serialization, including
+///   image redaction in prompts, tool results, and request blobs.
 /// - No raw host filesystem path (`path`, `workgroup.store`, `cwd`, `PathError`)
-///   appears in any reply or error.
-/// - Serialized JSON size is strictly `<= max_bytes.min(MAX_TRANSCRIPT_REPLY)`.
-///   Source lines are committed atomically (never split across pages); if a
-///   single event/line alone exceeds one page budget, a small marker record
-///   (`omitted: true`, `omitted_bytes`, `omitted_reason`) is returned in its
-///   place so `next_from` always advances.
+///   appears in session metadata or errors (event content itself can still
+///   contain paths and usernames from tool inputs or prompts).
+/// - Serialized JSON size reserves `RPC_WRAPPER_RESERVE` (256 bytes) below
+///   `MAX_TRANSCRIPT_REPLY` for the enclosing `RPCResponse`, and is strictly
+///   `<= max_bytes`. Raw lines over `MAX_SERVE_LINE_BYTES` (8 MiB) are
+///   discarded without buffering/parsing and replaced by a byte-count marker.
+/// - Source lines are committed atomically; abandon-only rewind updates are
+///   slimmed before budgeting, and oversized single events/lines emit compact
+///   marker records so `next_from` always advances.
+/// - Sequential paging reuses a bounded per-process parser checkpoint cache
+///   (keyed by `(dev, ino, from, talk, results, max_bytes)` and verified
+///   against the last 64 bytes read) for O(N) total scan cost.
 pub fn serve_transcript(
     ctx: &Ctx,
-    _c: &Context,
+    c: &Context,
     req: TranscriptRequest,
 ) -> anyhow::Result<TranscriptResponse> {
+    Ok(serve_transcript_inner(ctx, c, req, MAX_SERVE_LINE_BYTES, &TRANSCRIPT_CHECKPOINTS)?.0)
+}
+
+#[cfg(test)]
+fn serve_transcript_with_line_cap(
+    ctx: &Ctx,
+    c: &Context,
+    req: TranscriptRequest,
+    max_line_bytes: usize,
+) -> anyhow::Result<TranscriptResponse> {
+    Ok(serve_transcript_inner(ctx, c, req, max_line_bytes, &TRANSCRIPT_CHECKPOINTS)?.0)
+}
+
+fn serve_transcript_inner(
+    ctx: &Ctx,
+    c: &Context,
+    req: TranscriptRequest,
+    max_line_bytes: usize,
+    checkpoints: &Mutex<Vec<TranscriptCheckpoint>>,
+) -> anyhow::Result<(TranscriptResponse, bool)> {
+    if let Some(err) = c.err() {
+        return Err(err.into());
+    }
     agent_service::validate_agent_name(&req.agent)?;
     if req.from < -1 {
         anyhow::bail!("transcript request's from ({}) must be -1 or more", req.from);
@@ -1556,19 +1826,21 @@ pub fn serve_transcript(
             req.from
         );
     }
-    let results = Results::parse(
+    let results = Results::parse_with_label(
         if req.results.is_empty() { "whole" } else { &req.results },
         req.talk && req.results.is_empty(),
+        "transcript request's results",
     )?;
     let shape = Shape {
         talk: req.talk,
         results,
         scrub: true,
     };
+    let wire_cap = MAX_TRANSCRIPT_REPLY.saturating_sub(RPC_WRAPPER_RESERVE);
     let max_bytes = if req.max_bytes == 0 {
-        MAX_TRANSCRIPT_REPLY
+        wire_cap
     } else {
-        req.max_bytes.min(MAX_TRANSCRIPT_REPLY)
+        req.max_bytes.min(wire_cap)
     };
 
     let svc = ctx.service()?;
@@ -1586,30 +1858,17 @@ pub fn serve_transcript(
     }
     let tref = refs.last().expect("non-empty refs");
 
-    let f = std::fs::File::open(&tref.path).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => {
-            anyhow::anyhow!("agent {}'s transcript file is not available", req.agent)
-        }
-        _ => anyhow::anyhow!("can't read transcript for agent {}: {}", req.agent, errno_text(&e)),
-    })?;
-    let info = f.metadata().map_err(|e| {
-        anyhow::anyhow!("can't stat transcript for agent {}: {}", req.agent, errno_text(&e))
-    })?;
-    if info.is_dir() {
-        anyhow::bail!("agent {}'s transcript is not a regular file", req.agent);
-    }
+    let (f, info) = open_regular_transcript(&req.agent, &tref.path)?;
     let end = info.len() as i64;
+    let dev = info.dev();
+    let ino = info.ino();
+    let session_token = make_session_token(dev, ino, &tref.path);
     let mtime = info
         .modified()
         .ok()
         .map(DateTime::<Utc>::from)
         .map(|dt| agent_bus::Time(dt.fixed_offset()))
         .unwrap_or_else(agent_bus::Time::zero);
-
-    check_parseable(&f, end).map_err(|e| {
-        anyhow::anyhow!("agent {}'s transcript is not parseable: {e:#}", req.agent)
-    })?;
-    check_line_start(&f, req.from, end)?;
 
     let boxed_reader = svc.transcript_reader(&tref.backend);
     let reader: &dyn Reader = match boxed_reader.as_deref() {
@@ -1646,6 +1905,46 @@ pub fn serve_transcript(
             String::new(),
         ),
     };
+
+    // Detect transcript switch before validating `req.from` against the new file,
+    // so callers get a typed `session_changed: true` signal to restart at -1.
+    if !req.session_token.is_empty() && req.session_token != session_token {
+        let resp = TranscriptResponse {
+            agent: req.agent,
+            session: TranscriptSession {
+                session_id: transcript::session_id_from_path(&tref.path),
+                harness: reader.harness().to_string(),
+                size: end,
+                mtime,
+                model: store_model,
+                status: store_status,
+                end_reason: store_end_reason,
+                status_at: store_status_at,
+                ..TranscriptSession::default()
+            },
+            events: Vec::new(),
+            from: TRANSCRIPT_OFFSET_NONE,
+            next_from: TRANSCRIPT_OFFSET_NONE,
+            size: end,
+            truncated: false,
+            eof: false,
+            scrubbed: true,
+            session_token,
+            session_changed: true,
+        };
+        let actual_len = serde_json::to_vec(&resp)?.len();
+        if actual_len > max_bytes {
+            anyhow::bail!(
+                "transcript request's max_bytes ({max_bytes}) is too small for the response envelope ({actual_len} bytes)"
+            );
+        }
+        return Ok((resp, false));
+    }
+
+    check_parseable(&f, end).map_err(|e| {
+        anyhow::anyhow!("agent {}'s transcript is not parseable: {e:#}", req.agent)
+    })?;
+    check_line_start_with(&f, req.from, end, "from", Some(c))?;
 
     let build_session = |p: &Parser| -> TranscriptSession {
         let m = p.session();
@@ -1698,138 +1997,332 @@ pub fn serve_transcript(
         }
     };
 
-    let mut popts = transcript::file_options(reader.harness(), &tref.path);
-    popts.requests = req.requests;
-    let mut p = reader.new_parser(popts);
-    let mut finals = Finals::new();
-    let mut turn: Option<TurnRef> = None;
-    let mut turn_at: Option<DateTime<FixedOffset>> = None;
+    // Only Claude transcripts support prompt rewinds (`docs/EVENTS.md`); agy and
+    // Kimi `until` windows stop as soon as `p.pos().at >= req.until`.
+    let needs_rewind_scan = req.until >= 0 && reader.harness() == discovery::HARNESS_CLAUDE;
+    let use_checkpoint = !req.requests && req.until < 0 && req.from >= 0;
+    let checkpoint = if use_checkpoint {
+        let key = CheckpointKey {
+            dev,
+            ino,
+            from: req.from,
+            talk: req.talk,
+            results,
+            max_bytes,
+        };
+        take_checkpoint(checkpoints, &key, &f, end)
+    } else {
+        None
+    };
+
+    let used_checkpoint = checkpoint.is_some();
+    let (mut p, mut finals, mut turn, mut turn_at, mut stop_at, mut off, initial_overflow) =
+        match checkpoint {
+            Some(cp) => (
+                cp.parser,
+                cp.finals,
+                cp.turn,
+                cp.turn_at,
+                cp.stop_at,
+                cp.after_pos_at,
+                cp.overflow_line,
+            ),
+            None => {
+                let mut popts = transcript::file_options(reader.harness(), &tref.path);
+                popts.requests = req.requests;
+                (
+                    reader.new_parser(popts),
+                    Finals::new(),
+                    None,
+                    None,
+                    Time::zero(),
+                    0i64,
+                    None,
+                )
+            }
+        };
+
+    // On a checkpoint cache miss with `from >= 0`, seed previously served
+    // provisional replies for this file so the transcript's own copy still lands
+    // as an `op: "update"` under `#final`.
+    let seeded_provisionals = if !used_checkpoint
+        && req.from >= 0
+        && reader.harness() == discovery::HARNESS_CLAUDE
+    {
+        lookup_served_provisionals(dev, ino)
+    } else {
+        Vec::new()
+    };
+    let mut next_seed_idx: usize = 0;
 
     // Measure initial empty response envelope to derive our working event budget.
     // Final exact verification after parsing re-checks against `max_bytes` in
     // case session metadata (title/model/branch) grew while reading.
-    let initial_envelope = empty_transcript_envelope(&req.agent, build_session(&p), req.from, end)?;
+    let initial_envelope =
+        empty_transcript_envelope(&req.agent, build_session(&p), req.from, end, &session_token)?;
     if initial_envelope > max_bytes {
         anyhow::bail!(
             "transcript request's max_bytes ({max_bytes}) is too small for the response envelope ({initial_envelope} bytes)"
         );
     }
-    // Reserve modest headroom for session metadata fields discovered during parse.
     let working_event_budget = max_bytes.saturating_sub(initial_envelope);
 
     let mut committed: Vec<CommittedLine> = Vec::new();
     let mut used_event_bytes: usize = 0;
     let mut committed_event_count: usize = 0;
     let mut truncated = false;
+    let mut stopped_early = false;
+    let mut next_overflow_line: Option<BufferedLine> = None;
 
-    let mut dead: Option<HashSet<String>> = (req.until >= 0).then(HashSet::new);
+    let mut dead: Option<HashSet<String>> = needs_rewind_scan.then(HashSet::new);
     let mut window_lines: Vec<BufferedLine> = Vec::new();
     let mut window_tail_bytes: usize = 0;
     let mut window_has_non_empty = false;
     let mut window_overflowed = false;
 
-    let mut cur_line: Option<BufferedLine> = None;
-
-    let mut buf = vec![0u8; 256 << 10];
-    let mut pending: Vec<u8> = Vec::new();
-    let mut off: i64 = 0;
-    let mut stopped_early = false;
-
-    while off < end && !stopped_early {
-        let want = (buf.len() as i64).min(end - off) as usize;
-        let (n, err) = read_at_full(&f, &mut buf[..want], off as u64);
-        off += n as i64;
-        pending.extend_from_slice(&buf[..n]);
-        let start = p.pos().at;
-        let events = p.feed(&pending);
-        let consumed = (p.pos().at - start) as usize;
-        pending.drain(..consumed);
-
-        for raw in events {
-            let e = finals.merge(raw);
-            if e.kind != transcript::KIND_REQUEST
-                && let Some(t) = &e.turn
-                && turn.as_ref().is_none_or(|prev| prev.id != t.id)
-            {
-                turn = Some(t.clone());
-                turn_at = e.time();
-            }
-            if e.abandoned
-                && let Some(d) = &mut dead
-            {
-                d.insert(e.id.clone());
-            }
-            if (req.from >= 0 && e.at <= req.from) || (req.until >= 0 && e.at >= req.until) {
-                continue;
-            }
-            if cur_line.as_ref().is_some_and(|l| l.at != e.at) {
-                let finished = cur_line.take().unwrap();
-                if req.until >= 0 {
-                    push_window_line(
-                        finished,
-                        max_bytes,
-                        &mut window_lines,
-                        &mut window_tail_bytes,
-                        &mut window_has_non_empty,
-                        &mut window_overflowed,
-                    );
-                } else if commit_buffered_line(
-                    finished,
-                    working_event_budget,
-                    &mut committed,
-                    &mut used_event_bytes,
-                    &mut committed_event_count,
-                )? == LineFit::Overflow
-                {
-                    truncated = true;
-                    stopped_early = true;
-                    break;
-                }
-            }
-            let line_buf = cur_line.get_or_insert_with(|| BufferedLine {
-                at: e.at,
-                events: Vec::new(),
-            });
-            if let Some(shaped) = shape.apply(e) {
-                line_buf.events.push(BufferedEvent::from_event(shaped, max_bytes)?);
+    if let Some(ov) = initial_overflow {
+        match commit_buffered_line(
+            ov,
+            working_event_budget,
+            &mut committed,
+            &mut used_event_bytes,
+            &mut committed_event_count,
+        )? {
+            LineFit::Committed => {}
+            LineFit::Overflow(bline) => {
+                truncated = true;
+                stopped_early = true;
+                next_overflow_line = Some(bline);
             }
         }
+    }
 
+    let mut buf = vec![0u8; 64 << 10];
+    let mut pending: Vec<u8> = Vec::new();
+    let mut discarding: Option<DiscardingLine> = None;
+
+    let mut accept_line = |bline: BufferedLine,
+                           window_overflowed: &mut bool,
+                           stopped_early: &mut bool,
+                           truncated: &mut bool,
+                           next_overflow_line: &mut Option<BufferedLine>|
+     -> anyhow::Result<()> {
+        if needs_rewind_scan {
+            push_window_line(
+                bline,
+                max_bytes,
+                &mut window_lines,
+                &mut window_tail_bytes,
+                &mut window_has_non_empty,
+                window_overflowed,
+            );
+        } else {
+            match commit_buffered_line(
+                bline,
+                working_event_budget,
+                &mut committed,
+                &mut used_event_bytes,
+                &mut committed_event_count,
+            )? {
+                LineFit::Committed => {}
+                LineFit::Overflow(ov) => {
+                    *truncated = true;
+                    *stopped_early = true;
+                    *next_overflow_line = Some(ov);
+                }
+            }
+        }
+        Ok(())
+    };
+
+    while off < end && !stopped_early {
+        if let Some(err) = c.err() {
+            return Err(err.into());
+        }
+        if req.until >= 0 && !needs_rewind_scan && discarding.is_none() && p.pos().at >= req.until {
+            break;
+        }
+        let want = (buf.len() as i64).min(end - off) as usize;
+        let (n, err) = read_at_full(&f, &mut buf[..want], off as u64);
         if let Some(e) = err {
             anyhow::bail!("can't read transcript for agent {}: {}", req.agent, errno_text(&e));
         }
         if n == 0 {
             break;
         }
-    }
+        off += n as i64;
 
-    if !stopped_early
-        && let Some(finished) = cur_line.take()
-    {
-        if req.until >= 0 {
-            push_window_line(
-                finished,
-                max_bytes,
-                &mut window_lines,
-                &mut window_tail_bytes,
-                &mut window_has_non_empty,
-                &mut window_overflowed,
-            );
-        } else if commit_buffered_line(
-            finished,
-            working_event_budget,
-            &mut committed,
-            &mut used_event_bytes,
-            &mut committed_event_count,
-        )? == LineFit::Overflow
-        {
-            truncated = true;
+        let mut slice = &buf[..n];
+        while !slice.is_empty() && !stopped_early {
+            if let Some(err) = c.err() {
+                return Err(err.into());
+            }
+            if req.until >= 0
+                && !needs_rewind_scan
+                && discarding.is_none()
+                && p.pos().at >= req.until
+            {
+                break;
+            }
+            if let Some(d) = &mut discarding {
+                match slice.iter().position(|&b| b == b'\n') {
+                    None => {
+                        d.total_bytes = d.total_bytes.saturating_add(slice.len());
+                        slice = &[];
+                    }
+                    Some(nl) => {
+                        let consume = nl + 1;
+                        d.total_bytes = d.total_bytes.saturating_add(consume);
+                        slice = &slice[consume..];
+                        let finished = discarding.take().unwrap();
+                        let pos = p.skip_raw_line(finished.total_bytes);
+                        let in_window = (req.from < 0 || pos.at > req.from)
+                            && (req.until < 0 || pos.at < req.until);
+                        if in_window && !(needs_rewind_scan && window_overflowed) {
+                            let bline = omitted_raw_line(pos, finished.total_bytes, turn.as_ref());
+                            accept_line(
+                                bline,
+                                &mut window_overflowed,
+                                &mut stopped_early,
+                                &mut truncated,
+                                &mut next_overflow_line,
+                            )?;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            match slice.iter().position(|&b| b == b'\n') {
+                None => {
+                    let next_len = pending.len().saturating_add(slice.len());
+                    if next_len > max_line_bytes {
+                        pending.clear();
+                        pending.shrink_to_fit();
+                        discarding = Some(DiscardingLine {
+                            total_bytes: next_len,
+                        });
+                    } else {
+                        pending.extend_from_slice(slice);
+                    }
+                    slice = &[];
+                }
+                Some(nl) => {
+                    let consume = nl + 1;
+                    let line_len = pending.len().saturating_add(consume);
+                    if line_len > max_line_bytes {
+                        pending.clear();
+                        pending.shrink_to_fit();
+                        slice = &slice[consume..];
+                        let pos = p.skip_raw_line(line_len);
+                        let in_window = (req.from < 0 || pos.at > req.from)
+                            && (req.until < 0 || pos.at < req.until);
+                        if in_window && !(needs_rewind_scan && window_overflowed) {
+                            let bline = omitted_raw_line(pos, line_len, turn.as_ref());
+                            accept_line(
+                                bline,
+                                &mut window_overflowed,
+                                &mut stopped_early,
+                                &mut truncated,
+                                &mut next_overflow_line,
+                            )?;
+                        }
+                        continue;
+                    }
+
+                    let line_start_at = p.pos().at;
+                    apply_seeds_up_to(
+                        line_start_at,
+                        &seeded_provisionals,
+                        &mut next_seed_idx,
+                        &mut finals,
+                        &mut stop_at,
+                    );
+
+                    let events = if pending.is_empty() {
+                        p.feed(&slice[..consume])
+                    } else {
+                        pending.extend_from_slice(&slice[..consume]);
+                        let evs = p.feed(&pending);
+                        pending.clear();
+                        evs
+                    };
+                    slice = &slice[consume..];
+
+                    let has_prompt_add = events
+                        .iter()
+                        .any(|e| e.op == transcript::OP_ADD && e.kind == transcript::KIND_PROMPT);
+                    let abandon_suffix_start = if has_prompt_add {
+                        events.iter().position(|e| {
+                            e.op == transcript::OP_UPDATE
+                                && e.abandoned
+                                && e.kind == transcript::KIND_PROMPT
+                        })
+                    } else {
+                        None
+                    };
+
+                    let mut line_events: Vec<BufferedEvent> = Vec::new();
+                    let mut saw_in_window_event = false;
+                    for (idx, raw) in events.into_iter().enumerate() {
+                        let e = finals.merge(raw);
+                        if e.kind != transcript::KIND_REQUEST
+                            && let Some(t) = &e.turn
+                            && turn.as_ref().is_none_or(|prev| prev.id != t.id)
+                        {
+                            turn = Some(t.clone());
+                            turn_at = e.time();
+                        }
+                        if e.abandoned
+                            && let Some(d) = &mut dead
+                        {
+                            d.insert(e.id.clone());
+                        }
+                        if (req.from >= 0 && e.at <= req.from)
+                            || (req.until >= 0 && e.at >= req.until)
+                        {
+                            continue;
+                        }
+                        saw_in_window_event = true;
+                        // Skip shaping and serializing once the window buffer
+                        // already guarantees truncation; rewind scanning still
+                        // collects `dead` IDs above.
+                        if needs_rewind_scan && window_overflowed {
+                            continue;
+                        }
+                        let is_slim_abandon = abandon_suffix_start.is_some_and(|start| idx >= start)
+                            && e.op == transcript::OP_UPDATE
+                            && e.abandoned;
+                        let shaped = if is_slim_abandon {
+                            slim_abandon_event(e, shape.talk)
+                        } else {
+                            shape.apply(e)
+                        };
+                        if let Some(ev) = shaped {
+                            line_events.push(BufferedEvent::from_event(ev, max_bytes)?);
+                        }
+                    }
+
+                    if saw_in_window_event && !(needs_rewind_scan && window_overflowed) {
+                        accept_line(
+                            BufferedLine {
+                                at: line_start_at,
+                                events: line_events,
+                            },
+                            &mut window_overflowed,
+                            &mut stopped_early,
+                            &mut truncated,
+                            &mut next_overflow_line,
+                        )?;
+                    }
+                }
+            }
         }
     }
 
-    // For `--until` windows, apply `dead` (branches abandoned after `until`)
+    // For Claude `until` windows, apply `dead` (branches abandoned after `until`)
     // now that we've scanned to EOF, then pack lines against the page budget.
-    if req.until >= 0 {
+    if needs_rewind_scan {
         let dead = dead.unwrap_or_default();
         for mut line in window_lines {
             for ev in &mut line.events {
@@ -1837,14 +2330,16 @@ pub fn serve_transcript(
                     ev.mark_abandoned()?;
                 }
             }
-            if commit_buffered_line(
-                line,
-                working_event_budget,
-                &mut committed,
-                &mut used_event_bytes,
-                &mut committed_event_count,
-            )? == LineFit::Overflow
-            {
+            if matches!(
+                commit_buffered_line(
+                    line,
+                    working_event_budget,
+                    &mut committed,
+                    &mut used_event_bytes,
+                    &mut committed_event_count,
+                )?,
+                LineFit::Overflow(_)
+            ) {
                 truncated = true;
                 break;
             }
@@ -1854,39 +2349,83 @@ pub fn serve_transcript(
         }
     }
 
+    // On cache-miss polls that ended at EOF with no new lines after `from`,
+    // apply seeded provisionals at `p.pos().at` so `stop_at` prevents
+    // re-emitting an already-served provisional reply.
+    if !stopped_early && req.until < 0 {
+        apply_seeds_up_to(
+            p.pos().at,
+            &seeded_provisionals,
+            &mut next_seed_idx,
+            &mut finals,
+            &mut stop_at,
+        );
+    }
+
     // Include Claude Stop-hook provisional reply at EOF when reading without `until`.
     let mut provisional_ev: Option<BufferedEvent> = None;
+    let mut pending_provisional: Option<(Finals, Time, ServedProvisional)> = None;
     if req.until < 0
         && !truncated
         && reader.harness() == discovery::HARNESS_CLAUDE
-        && let Some(prov) = provisional_event_for_agent(
+    {
+        let mut trial_finals = finals.clone();
+        let mut trial_stop_at = stop_at;
+        if let Some((prov, raw_text, prompt_id, updated_at)) = provisional_event_for_agent(
             ctx,
             &req.agent,
             &tref.path,
-            &mut finals,
+            &mut trial_finals,
             &p,
             turn.as_ref(),
             turn_at,
-        )
-        && let Some(shaped) = shape.apply(prov)
-    {
-        let be = BufferedEvent::from_event(shaped, max_bytes)?;
-        let need = be.raw_bytes() + usize::from(committed_event_count > 0);
-        if !be.is_oversized() && used_event_bytes + need <= working_event_budget {
-            provisional_ev = Some(be);
-        } else if committed_event_count > 0 {
-            // Defer to a fresh page starting at `next_from` so we don't omit needlessly.
-            truncated = true;
-        } else {
-            // Empty page: emit the provisional event's omitted marker so we never stall.
-            provisional_ev = Some(be);
+            &mut trial_stop_at,
+        ) {
+            let prov_id = prov.id.clone();
+            let prov_pos_at = prov.at;
+            if let Some(shaped) = shape.apply(prov) {
+                let be = BufferedEvent::from_event(shaped, max_bytes)?;
+                let need = be.raw_bytes() + usize::from(committed_event_count > 0);
+                if !be.is_oversized() && used_event_bytes + need <= working_event_budget {
+                    provisional_ev = Some(be);
+                    pending_provisional = Some((
+                        trial_finals,
+                        trial_stop_at,
+                        ServedProvisional {
+                            pos_at: prov_pos_at,
+                            prompt_id,
+                            id: prov_id,
+                            text: raw_text,
+                            stop_at: updated_at,
+                        },
+                    ));
+                } else if committed_event_count > 0 {
+                    // Defer to a fresh page starting at `next_from` so we don't omit needlessly.
+                    truncated = true;
+                } else {
+                    // Empty page: emit the provisional event's omitted marker so we never stall.
+                    provisional_ev = Some(be);
+                    pending_provisional = Some((
+                        trial_finals,
+                        trial_stop_at,
+                        ServedProvisional {
+                            pos_at: prov_pos_at,
+                            prompt_id,
+                            id: prov_id,
+                            text: raw_text,
+                            stop_at: updated_at,
+                        },
+                    ));
+                }
+            }
         }
     }
 
     let session = build_session(&p);
-    finalize_transcript_page(
+    let (resp, emitted_provisional, popped_lines) = finalize_transcript_page(
         &req.agent,
         session,
+        &session_token,
         req.from,
         req.until,
         end,
@@ -1894,13 +2433,148 @@ pub fn serve_transcript(
         committed,
         provisional_ev,
         truncated,
-    )
+    )?;
+
+    if emitted_provisional
+        && let Some((trial_finals, trial_stop_at, sp)) = pending_provisional
+    {
+        finals = trial_finals;
+        stop_at = trial_stop_at;
+        record_served_provisional(dev, ino, sp);
+    }
+
+    if !req.requests && req.until < 0 && !popped_lines && resp.next_from >= 0 {
+        let overflow_bytes_ok = next_overflow_line.as_ref().is_none_or(|l| {
+            l.events
+                .iter()
+                .map(|e| if e.is_oversized() { 0 } else { e.raw_bytes() })
+                .sum::<usize>()
+                <= max_bytes
+        });
+        if overflow_bytes_ok {
+            let after_pos_at = p.pos().at;
+            let tail_len = (after_pos_at.max(0) as usize).min(TRANSCRIPT_TAIL);
+            let mut tail = vec![0u8; tail_len];
+            let tail_ok = if tail_len == 0 {
+                true
+            } else {
+                let (n, err) = read_at_full(&f, &mut tail, (after_pos_at - tail_len as i64) as u64);
+                err.is_none() && n == tail_len
+            };
+            if tail_ok {
+                put_checkpoint(
+                    checkpoints,
+                    TranscriptCheckpoint {
+                    key: CheckpointKey {
+                        dev,
+                        ino,
+                        from: resp.next_from,
+                        talk: req.talk,
+                        results,
+                        max_bytes,
+                    },
+                    parser: p,
+                    finals,
+                    turn,
+                    turn_at,
+                    stop_at,
+                    overflow_line: next_overflow_line,
+                    after_pos_at,
+                    tail,
+                });
+            }
+        }
+    }
+
+    Ok((resp, used_checkpoint))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+struct DiscardingLine {
+    total_bytes: usize,
+}
+
+fn omitted_raw_line(pos: transcript::Pos, raw_bytes: usize, turn: Option<&TurnRef>) -> BufferedLine {
+    let meta = EventMeta {
+        id: format!("line-{}", pos.line),
+        op: transcript::OP_ADD.to_string(),
+        seq: pos.seq,
+        at: pos.at,
+        line: pos.line,
+        ts: String::new(),
+        turn: turn.cloned(),
+        agent: String::new(),
+        abandoned: false,
+        kind: "omitted".to_string(),
+    };
+    BufferedLine {
+        at: pos.at,
+        events: vec![BufferedEvent::Oversized { meta, raw_bytes }],
+    }
+}
+
+/// Strips duplicated payload bodies from a rewind abandon-only update while
+/// preserving its `id`, `op: "update"`, `abandoned: true`, `kind`, and framing
+/// fields, applying the `talk` kind filter before clearing payloads.
+fn slim_abandon_event(mut e: Event, talk: bool) -> Option<Event> {
+    if talk
+        && e.kind != transcript::KIND_PROMPT
+        && e.kind != transcript::KIND_SAY
+        && e.kind != transcript::KIND_TOOL
+    {
+        return None;
+    }
+    e.prompt = None;
+    e.think = None;
+    e.say = None;
+    e.tool = None;
+    e.system = None;
+    e.request = None;
+    Some(e)
+}
+
+/// Writes JSON bytes up to `cap`, then counts remaining bytes without growing
+/// the buffer so oversized events are detected before building a `serde_json::Value`.
+struct BoundedJsonBuf {
+    buf: Vec<u8>,
+    cap: usize,
+    total: usize,
+}
+
+impl BoundedJsonBuf {
+    fn new(cap: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(cap.min(4096)),
+            cap,
+            total: 0,
+        }
+    }
+
+    fn overflowed(&self) -> bool {
+        self.total > self.cap
+    }
+}
+
+impl Write for BoundedJsonBuf {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let next = self.total.saturating_add(data.len());
+        if next <= self.cap {
+            self.buf.extend_from_slice(data);
+        } else if !self.buf.is_empty() {
+            self.buf.clear();
+            self.buf.shrink_to_fit();
+        }
+        self.total = next;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 enum LineFit {
     Committed,
-    Overflow,
+    Overflow(BufferedLine),
 }
 
 struct EventMeta {
@@ -1968,18 +2642,38 @@ impl EventMeta {
         (val, len)
     }
 
-    fn to_omitted_line_marker(&self, event_count: usize, total_bytes: usize) -> (serde_json::Value, usize) {
-        let mut obj = self.base_map();
-        obj.insert("omitted".into(), serde_json::Value::Bool(true));
-        obj.insert("omitted_events".into(), serde_json::json!(event_count));
-        obj.insert("omitted_bytes".into(), serde_json::json!(total_bytes));
-        obj.insert(
-            "omitted_reason".into(),
-            serde_json::Value::String(TRANSCRIPT_OMITTED_REASON.to_string()),
-        );
-        let val = serde_json::Value::Object(obj);
-        let len = serde_json::to_vec(&val).map_or(0, |b| b.len());
-        (val, len)
+    fn to_omitted_line_marker(
+        &self,
+        ids: &[String],
+        total_bytes: usize,
+        event_budget: usize,
+    ) -> (serde_json::Value, usize) {
+        let build = |include_all: bool| -> (serde_json::Value, usize) {
+            let mut obj = self.base_map();
+            obj.insert("omitted".into(), serde_json::Value::Bool(true));
+            obj.insert("omitted_events".into(), serde_json::json!(ids.len()));
+            if include_all {
+                obj.insert("omitted_ids".into(), serde_json::json!(ids));
+            } else if let (Some(first), Some(last)) = (ids.first(), ids.last()) {
+                obj.insert("omitted_first_id".into(), serde_json::Value::String(first.clone()));
+                obj.insert("omitted_last_id".into(), serde_json::Value::String(last.clone()));
+            }
+            obj.insert("omitted_bytes".into(), serde_json::json!(total_bytes));
+            obj.insert(
+                "omitted_reason".into(),
+                serde_json::Value::String(TRANSCRIPT_OMITTED_REASON.to_string()),
+            );
+            let val = serde_json::Value::Object(obj);
+            let len = serde_json::to_vec(&val).map_or(0, |b| b.len());
+            (val, len)
+        };
+        if ids.len() <= MAX_OMITTED_LINE_IDS {
+            let (val, len) = build(true);
+            if len <= event_budget {
+                return (val, len);
+            }
+        }
+        build(false)
     }
 }
 
@@ -1993,34 +2687,50 @@ enum BufferedEvent {
         meta: EventMeta,
         raw_bytes: usize,
     },
+    CollapsedLine {
+        meta: EventMeta,
+        ids: Vec<String>,
+        raw_bytes: usize,
+    },
 }
 
 impl BufferedEvent {
     fn from_event(e: Event, max_bytes: usize) -> anyhow::Result<Self> {
         let meta = EventMeta::from_event(&e);
-        let val = serde_json::to_value(&e)?;
-        let raw_bytes = serde_json::to_vec(&val)?.len();
-        if raw_bytes > max_bytes {
-            Ok(Self::Oversized { meta, raw_bytes })
-        } else {
-            Ok(Self::Full { meta, val, raw_bytes })
+        let mut w = BoundedJsonBuf::new(max_bytes);
+        serde_json::to_writer(&mut w, &e)?;
+        if w.overflowed() {
+            return Ok(Self::Oversized {
+                meta,
+                raw_bytes: w.total,
+            });
         }
+        let val: serde_json::Value = serde_json::from_slice(&w.buf)?;
+        Ok(Self::Full {
+            meta,
+            val,
+            raw_bytes: w.total,
+        })
     }
 
     fn id(&self) -> &str {
         match self {
-            Self::Full { meta, .. } | Self::Oversized { meta, .. } => &meta.id,
+            Self::Full { meta, .. }
+            | Self::Oversized { meta, .. }
+            | Self::CollapsedLine { meta, .. } => &meta.id,
         }
     }
 
     fn raw_bytes(&self) -> usize {
         match self {
-            Self::Full { raw_bytes, .. } | Self::Oversized { raw_bytes, .. } => *raw_bytes,
+            Self::Full { raw_bytes, .. }
+            | Self::Oversized { raw_bytes, .. }
+            | Self::CollapsedLine { raw_bytes, .. } => *raw_bytes,
         }
     }
 
     fn is_oversized(&self) -> bool {
-        matches!(self, Self::Oversized { .. })
+        matches!(self, Self::Oversized { .. } | Self::CollapsedLine { .. })
     }
 
     fn mark_abandoned(&mut self) -> anyhow::Result<()> {
@@ -2034,7 +2744,7 @@ impl BufferedEvent {
                     *raw_bytes = serde_json::to_vec(val)?.len();
                 }
             }
-            Self::Oversized { meta, .. } => {
+            Self::Oversized { meta, .. } | Self::CollapsedLine { meta, .. } => {
                 meta.abandoned = true;
             }
         }
@@ -2053,6 +2763,7 @@ struct FittedEvent {
     len: usize,
     raw_bytes: usize,
     is_marker: bool,
+    collapsed_ids: Vec<String>,
 }
 
 struct CommittedLine {
@@ -2123,8 +2834,11 @@ fn commit_buffered_line(
                     len: raw_bytes,
                     raw_bytes,
                     is_marker: false,
+                    collapsed_ids: Vec::new(),
                 },
-                BufferedEvent::Oversized { .. } => unreachable!(),
+                BufferedEvent::Oversized { .. } | BufferedEvent::CollapsedLine { .. } => {
+                    unreachable!()
+                }
             })
             .collect::<Vec<_>>();
         *used_event_bytes += need;
@@ -2139,7 +2853,7 @@ fn commit_buffered_line(
     // If this page already holds at least one event, stop before this line so
     // it starts cleanly on the next page instead of omitting needlessly.
     if *committed_event_count > 0 {
-        return Ok(LineFit::Overflow);
+        return Ok(LineFit::Overflow(line));
     }
 
     // First non-empty line on an empty page exceeds budget: replace the
@@ -2172,6 +2886,7 @@ fn fit_first_line(
                     len: raw_bytes,
                     raw_bytes,
                     is_marker: false,
+                    collapsed_ids: Vec::new(),
                 });
             }
             BufferedEvent::Oversized { meta, raw_bytes } => {
@@ -2182,6 +2897,18 @@ fn fit_first_line(
                     len: mlen,
                     raw_bytes,
                     is_marker: true,
+                    collapsed_ids: Vec::new(),
+                });
+            }
+            BufferedEvent::CollapsedLine { meta, ids, raw_bytes } => {
+                let (marker, mlen) = meta.to_omitted_line_marker(&ids, raw_bytes, event_budget);
+                items.push(FittedEvent {
+                    meta,
+                    val: marker,
+                    len: mlen,
+                    raw_bytes,
+                    is_marker: true,
+                    collapsed_ids: ids,
                 });
             }
         }
@@ -2213,10 +2940,21 @@ fn fit_first_line(
             }
             None => {
                 // Every event is already a marker and the line still has too
-                // many events to fit: collapse the line to one marker record.
-                let count = items.len();
+                // many events to fit: collapse the line to one marker record
+                // naming its event IDs (or count + first/last ID).
+                let ids: Vec<String> = items
+                    .iter()
+                    .flat_map(|e| {
+                        if e.collapsed_ids.is_empty() {
+                            vec![e.meta.id.clone()]
+                        } else {
+                            e.collapsed_ids.clone()
+                        }
+                    })
+                    .collect();
                 let first_meta = items.remove(0).meta;
-                let (marker, mlen) = first_meta.to_omitted_line_marker(count, raw_total);
+                let (marker, mlen) =
+                    first_meta.to_omitted_line_marker(&ids, raw_total, event_budget);
                 if mlen > event_budget {
                     anyhow::bail!(
                         "transcript request's max_bytes is too small to fit one page record ({mlen} bytes needed)"
@@ -2229,6 +2967,7 @@ fn fit_first_line(
                         len: mlen,
                         raw_bytes: raw_total,
                         is_marker: true,
+                        collapsed_ids: ids,
                     }],
                     mlen,
                 ));
@@ -2242,6 +2981,7 @@ fn empty_transcript_envelope(
     session: TranscriptSession,
     from: i64,
     size: i64,
+    session_token: &str,
 ) -> anyhow::Result<usize> {
     let probe = TranscriptResponse {
         agent: agent.to_string(),
@@ -2253,6 +2993,8 @@ fn empty_transcript_envelope(
         truncated: true,
         eof: true,
         scrubbed: true,
+        session_token: session_token.to_string(),
+        session_changed: false,
     };
     Ok(serde_json::to_vec(&probe)?.len())
 }
@@ -2261,6 +3003,7 @@ fn empty_transcript_envelope(
 fn finalize_transcript_page(
     agent: &str,
     session: TranscriptSession,
+    session_token: &str,
     from: i64,
     until: i64,
     end: i64,
@@ -2268,7 +3011,7 @@ fn finalize_transcript_page(
     mut committed: Vec<CommittedLine>,
     mut provisional_ev: Option<BufferedEvent>,
     mut truncated: bool,
-) -> anyhow::Result<TranscriptResponse> {
+) -> anyhow::Result<(TranscriptResponse, bool, bool)> {
     let build_resp = |committed: &[CommittedLine],
                       prov: Option<&serde_json::Value>,
                       truncated: bool|
@@ -2292,10 +3035,12 @@ fn finalize_transcript_page(
             truncated,
             eof,
             scrubbed: true,
+            session_token: session_token.to_string(),
+            session_changed: false,
         }
     };
 
-    let empty_len = empty_transcript_envelope(agent, session.clone(), from, end)?;
+    let empty_len = empty_transcript_envelope(agent, session.clone(), from, end, session_token)?;
     if empty_len > max_bytes {
         anyhow::bail!(
             "transcript request's max_bytes ({max_bytes}) is too small for the response envelope ({empty_len} bytes)"
@@ -2335,18 +3080,19 @@ fn finalize_transcript_page(
                 Some(marker)
             }
         }
-        None => None,
+        Some(BufferedEvent::CollapsedLine { .. }) | None => None,
     };
 
     // Exact serialized length check: if session metadata grew during parsing,
     // pop trailing whole lines (or re-fit the sole remaining line once) until
     // the encoded reply is strictly `<= max_bytes`.
     let mut refitted_single = false;
+    let mut popped_lines = false;
     loop {
         let resp = build_resp(&committed, prov_val.as_ref(), truncated);
         let actual_len = serde_json::to_vec(&resp)?.len();
         if actual_len <= max_bytes {
-            return Ok(resp);
+            return Ok((resp, prov_val.is_some(), popped_lines));
         }
         let non_empty_count = committed.iter().filter(|l| !l.events.is_empty()).count();
         if prov_val.is_some() && non_empty_count > 0 {
@@ -2355,6 +3101,7 @@ fn finalize_transcript_page(
             continue;
         }
         if non_empty_count > 1 {
+            popped_lines = true;
             while let Some(popped) = committed.pop() {
                 if !popped.events.is_empty() {
                     break;
@@ -2370,7 +3117,13 @@ fn finalize_transcript_page(
             let as_buf: Vec<BufferedEvent> = line
                 .into_iter()
                 .map(|e| {
-                    if e.is_marker {
+                    if !e.collapsed_ids.is_empty() {
+                        BufferedEvent::CollapsedLine {
+                            meta: e.meta,
+                            ids: e.collapsed_ids,
+                            raw_bytes: e.raw_bytes,
+                        }
+                    } else if e.is_marker {
                         BufferedEvent::Oversized {
                             meta: e.meta,
                             raw_bytes: e.raw_bytes,
@@ -2394,6 +3147,7 @@ fn finalize_transcript_page(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn provisional_event_for_agent(
     ctx: &Ctx,
     agent: &str,
@@ -2402,7 +3156,8 @@ fn provisional_event_for_agent(
     p: &Parser,
     turn: Option<&TurnRef>,
     turn_at: Option<DateTime<FixedOffset>>,
-) -> Option<Event> {
+    stop_at: &mut Time,
+) -> Option<(Event, String, String, Time)> {
     let turn = turn?;
     let store = ctx.store().ok()?;
     let entries = store.list_state(agent).ok()?;
@@ -2416,9 +3171,10 @@ fn provisional_event_for_agent(
         }
     }
     let result = result?;
-    if result.value.is_empty() || !current {
+    if result.value.is_empty() || !current || !result.updated_at.after(stop_at) {
         return None;
     }
+    *stop_at = result.updated_at;
     if let Some(turn_at) = turn_at
         && result.updated_at.0 < turn_at
     {
@@ -2428,7 +3184,7 @@ fn provisional_event_for_agent(
     let ts = result.updated_at.utc().format_rfc3339_nano();
     let mut e = finals.provisional(&turn.id, &result.value, &ts, pos)?;
     e.seq = pos.seq;
-    Some(e)
+    Some((e, result.value, turn.id.clone(), result.updated_at))
 }
 
 #[cfg(test)]

@@ -536,6 +536,9 @@ fn run_transcript(
             quote(&req.results)
         );
     }
+    if req.session_token.len() > 128 || !req.session_token.bytes().all(|b| b.is_ascii_graphic()) {
+        anyhow::bail!("transcript request's session_token is invalid");
+    }
     req.max_bytes = if req.max_bytes == 0 {
         MAX_TRANSCRIPT_REPLY
     } else {
@@ -1661,13 +1664,20 @@ mod tests {
             );
         }
 
-        // Invalid offsets and results modes are rejected.
+        // Invalid offsets, results modes, and session tokens are rejected.
+        let long_tok = format!(
+            r#"{{"agent":"worker","session_token":"{}"}}"#,
+            "a".repeat(129)
+        );
         for bad in [
             br#"{"agent":"worker","from":-2}"#.as_slice(),
             br#"{"agent":"worker","until":-2}"#,
             br#"{"agent":"worker","from":100,"until":100}"#,
             br#"{"agent":"worker","from":100,"until":50}"#,
             br#"{"agent":"worker","results":"bogus"}"#,
+            br#"{"agent":"worker","session_token":"has space"}"#,
+            br#"{"agent":"worker","session_token":"bad\ntok"}"#,
+            long_tok.as_bytes(),
         ] {
             assert!(
                 run_transcript(&ctx, &h, bad).is_err(),
@@ -1690,7 +1700,7 @@ mod tests {
         run_transcript(
             &ctx,
             &h,
-            br#"{"agent":"worker","from":0,"until":100,"max_bytes":4096,"talk":true,"results":"none"}"#,
+            br#"{"agent":"worker","from":0,"until":100,"max_bytes":4096,"talk":true,"results":"none","session_token":"dev:ino:0123abcd"}"#,
         )
         .unwrap();
         let got = h.0.lock().unwrap().take().unwrap();
@@ -1699,6 +1709,7 @@ mod tests {
         assert_eq!(got.max_bytes, 4096);
         assert!(got.talk);
         assert_eq!(got.results, "none");
+        assert_eq!(got.session_token, "dev:ino:0123abcd");
     }
 
     #[test]

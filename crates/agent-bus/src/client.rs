@@ -2050,6 +2050,7 @@ fn clean_fleet_agent_tool_input(a: &mut agent_wire::FleetAgent) {
 
 fn clean_transcript_response(resp: &mut TranscriptResponse) {
     resp.agent = clean(&resp.agent);
+    resp.session_token = clean(&resp.session_token);
     let s = &mut resp.session;
     s.session_id = clean(&s.session_id);
     s.harness = clean(&s.harness);

@@ -692,6 +692,7 @@ fn test_remote_transcript_over_bus_scrubbed_paginated_and_narrowed() {
     // into a compact marker and paging completes cleanly to eof=true.
     let mut from = -1i64;
     let mut got_events = Vec::new();
+    let mut session_token = String::new();
     let cap = 1200usize;
     for step in 0..10 {
         let resp = super::remote::call_remote(&env.ctx, "h1", |c| {
@@ -701,12 +702,19 @@ fn test_remote_transcript_over_bus_scrubbed_paginated_and_narrowed() {
                 agent_bus::TranscriptRequest {
                     from,
                     max_bytes: cap,
+                    session_token: session_token.clone(),
                     ..Default::default()
                 },
             )
         })
         .unwrap();
         assert!(resp.scrubbed, "step {step} must be scrubbed");
+        assert!(!resp.session_token.is_empty() && !resp.session_changed);
+        if session_token.is_empty() {
+            session_token = resp.session_token.clone();
+        } else {
+            assert_eq!(resp.session_token, session_token);
+        }
         let wire = serde_json::to_string(&resp).unwrap();
         assert!(
             wire.len() <= cap,
@@ -745,6 +753,109 @@ fn test_remote_transcript_over_bus_scrubbed_paginated_and_narrowed() {
         got_events[2].pointer("/say/text").and_then(|v| v.as_str()),
         Some("done")
     );
+
+    // Switch the agent to a new transcript containing a tool-result image and
+    // request blob image: stale `session_token` returns `session_changed: true`,
+    // and restarting at -1 with `requests: true` scrubs both images over the bus.
+    let path2 = dir
+        .path()
+        .join("remote-sess-2.jsonl")
+        .to_string_lossy()
+        .into_owned();
+    let tr_img = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+    let req_img = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let body2 = [
+        serde_json::json!({
+            "type": "user",
+            "uuid": "n1",
+            "sessionId": "remote-sess-2",
+            "cwd": "/home/user/remote-proj",
+            "timestamp": "2026-08-01T12:10:00Z",
+            "message": {"role": "user", "content": "check img"},
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "uuid": "n2",
+            "parentUuid": "n1",
+            "timestamp": "2026-08-01T12:10:01Z",
+            "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "tr1", "name": "Read", "input": {"file_path": "/home/user/remote-proj/a.gif"}},
+            ]},
+        }),
+        serde_json::json!({
+            "type": "user",
+            "uuid": "n3",
+            "parentUuid": "n2",
+            "timestamp": "2026-08-01T12:10:02Z",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "tr1", "content": "ok"},
+            ]},
+            "toolUseResult": {"type": "image", "file": {"base64": tr_img, "type": "image/gif"}},
+        }),
+        serde_json::json!({
+            "type": "api-request-blob",
+            "hash": "rb1",
+            "message": {"role": "user", "content": [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": req_img}},
+            ]},
+        }),
+        serde_json::json!({
+            "type": "api-request",
+            "id": "rq1",
+            "timestamp": "2026-08-01T12:10:03Z",
+            "params": {"model": "claude-opus-4-6"},
+            "tail": ["rb1"],
+        }),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+    write_test_file(&path2, &body2);
+    hook_transcript(&env, &path2);
+
+    let switched = super::remote::call_remote(&env.ctx, "h1", |c| {
+        c.transcript(
+            &ctx,
+            &target,
+            agent_bus::TranscriptRequest {
+                from,
+                session_token: session_token.clone(),
+                ..Default::default()
+            },
+        )
+    })
+    .unwrap();
+    assert!(switched.session_changed && switched.events.is_empty());
+    assert_eq!((switched.from, switched.next_from), (-1, -1));
+    assert_ne!(switched.session_token, session_token);
+
+    let after_switch = super::remote::call_remote(&env.ctx, "h1", |c| {
+        c.transcript(
+            &ctx,
+            &target,
+            agent_bus::TranscriptRequest {
+                from: switched.next_from,
+                session_token: switched.session_token.clone(),
+                requests: true,
+                ..Default::default()
+            },
+        )
+    })
+    .unwrap();
+    assert!(!after_switch.session_changed && after_switch.eof && after_switch.scrubbed);
+    let wire2 = serde_json::to_string(&after_switch).unwrap();
+    assert!(
+        !wire2.contains(tr_img),
+        "tool-result image leaked over bus: {wire2}"
+    );
+    assert!(
+        !wire2.contains(req_img),
+        "request image leaked over bus: {wire2}"
+    );
+    assert!(wire2.contains("[redacted: image, image/gif,"), "{wire2}");
+    assert!(wire2.contains("[redacted: image, image/png,"), "{wire2}");
 
     // Unknown agent rejected over the bus without leaking paths.
     let err = format!(

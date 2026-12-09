@@ -792,6 +792,8 @@ impl Handler for FakeRpc {
             truncated: false,
             eof: true,
             scrubbed: true,
+            session_token: "tok\x07-1".into(),
+            session_changed: false,
         })
     }
 

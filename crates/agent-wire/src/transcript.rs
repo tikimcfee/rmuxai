@@ -62,6 +62,17 @@ pub struct TranscriptRequest {
     /// Include the model-request channel (`kind: "request"`). Off by default.
     #[serde(default, skip_serializing_if = "is_false")]
     pub requests: bool,
+    /// Opaque token returned in a previous [`TranscriptResponse::session_token`].
+    /// When non-empty and the agent's current transcript no longer matches
+    /// (e.g. `/clear`, respawn, or replaced file), the server returns
+    /// `session_changed: true` with the new `session_token` so the caller
+    /// restarts cleanly from `from = -1`.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub session_token: String,
 }
 
 impl Default for TranscriptRequest {
@@ -74,6 +85,7 @@ impl Default for TranscriptRequest {
             talk: false,
             results: String::new(),
             requests: false,
+            session_token: String::new(),
         }
     }
 }
@@ -208,6 +220,21 @@ pub struct TranscriptResponse {
     /// blocks before serializing the reply.
     #[serde(default, skip_serializing_if = "is_false")]
     pub scrubbed: bool,
+    /// Opaque token identifying the underlying transcript file on the serving
+    /// host (contains no filesystem path). Pass back in
+    /// [`TranscriptRequest::session_token`] on subsequent pages to detect
+    /// transcript switches.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub session_token: String,
+    /// True when the caller supplied a `session_token` that no longer matches
+    /// the agent's current transcript. `events` is empty, `session_token` holds
+    /// the new transcript's token, and the caller should restart from `from = -1`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub session_changed: bool,
 }
 
 impl Default for TranscriptResponse {
@@ -222,6 +249,8 @@ impl Default for TranscriptResponse {
             truncated: false,
             eof: false,
             scrubbed: false,
+            session_token: String::new(),
+            session_changed: false,
         }
     }
 }

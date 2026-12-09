@@ -1712,6 +1712,7 @@ fn test_rpc_transcript_round_trip_sanitization_and_narrowed_ops() {
                 talk: true,
                 results: "none".into(),
                 requests: false,
+                session_token: "tok-1".into(),
             },
         )
         .unwrap();
@@ -1725,9 +1726,12 @@ fn test_rpc_transcript_round_trip_sanitization_and_narrowed_ops() {
             talk: true,
             results: "none".into(),
             requests: false,
+            session_token: "tok-1".into(),
         }))
     );
     assert!(resp.scrubbed && resp.eof && !resp.truncated);
+    assert_eq!(resp.session_token, "tok-1");
+    assert!(!resp.session_changed);
     assert_eq!(resp.agent, "worker[31m");
     assert_eq!(resp.session.session_id, "sess]0;evil-1");
     assert_eq!(resp.session.project, "proj");

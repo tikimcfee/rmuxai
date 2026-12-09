@@ -1095,3 +1095,120 @@ fn test_redact_event_scrubs_tool_file_bodies() {
     assert!(remote_resp.scrubbed);
     check_json_lines("serve_logs --json", &remote_resp.output);
 }
+
+/// `redact_event` replaces base64 image payloads not only in `prompt.images`,
+/// but also in `tool.result.structured` (Claude Read image `file.base64`),
+/// `request.blobs` (`"type":"base64"` sources), `image/*` media objects, and
+/// `data:image/*;base64,...` URIs (both local `--json --scrub` and `serve_logs`).
+#[test]
+fn test_redact_event_scrubs_tool_result_and_request_images() {
+    let tool_b64 = "iVBORw0KGgoAAAANSUhEUgToolImagePayload1234";
+    let req_b64 = "/9j/4AAQSkZJRgABAQAAAQRequestImagePayload5678";
+    let uri_b64 = "R0lGODlhAQABAIAAAAAAAP///yDataUriPayload9012";
+    let req_secret = format!("{}{}", ["gh", "p_"].concat(), "ReqSecret0123456789abcd");
+
+    // Direct redact_event on RequestEvent with image source + data URI + secret.
+    let mut req_ev = Event {
+        kind: agent_transcript::KIND_REQUEST.into(),
+        request: Some(agent_transcript::RequestEvent {
+            model: "claude-opus-4".into(),
+            params: Some(RawJson::from_json_str(r#"{"api_key":"secretvalue123"}"#).unwrap()),
+            blobs: std::collections::BTreeMap::from([(
+                "h1".into(),
+                RawJson::from_json_string(
+                    serde_json::json!({
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": format!("token {req_secret} data:image/gif;base64,{uri_b64}")},
+                            {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": req_b64}},
+                            {"mimeType": "image/webp", "data": "UklGRh4AAABXRUJQMediaPayload"},
+                        ]
+                    })
+                    .to_string(),
+                )
+                .unwrap(),
+            )]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    redact_event(&mut req_ev);
+    let req_wire = serde_json::to_string(&req_ev).unwrap();
+    for forbidden in [req_b64, uri_b64, "UklGRh4AAABXRUJQMediaPayload", req_secret.as_str(), "secretvalue123"] {
+        assert!(!req_wire.contains(forbidden), "request leaked {forbidden:?}: {req_wire}");
+    }
+    assert!(req_wire.contains("[redacted: image, image/jpeg,"), "{req_wire}");
+    assert!(req_wire.contains("[redacted: image, image/gif,"), "{req_wire}");
+    assert!(req_wire.contains("[redacted: image, image/webp,"), "{req_wire}");
+    assert!(req_wire.contains("[redacted: token]"), "{req_wire}");
+    assert!(req_wire.contains("[redacted: secret]"), "{req_wire}");
+
+    // End-to-end Claude Read of a PNG image (`toolUseResult.file.base64`) through
+    // local `logs --json --scrub` and `serve_logs`.
+    let mut env = setup_logs();
+    let dir = temp_dir("agent-logs-img-scrub-");
+    let path = temp_path(&dir, "sess-img-scrub.jsonl");
+    let lines = [
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u1",
+            "sessionId": "sess-img-scrub",
+            "cwd": "/home/user/proj",
+            "timestamp": "2026-08-01T12:00:00Z",
+            "message": {"role": "user", "content": "read screenshot"},
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "uuid": "a1",
+            "timestamp": "2026-08-01T12:00:01Z",
+            "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t_img", "name": "Read", "input": {"file_path": "/home/user/proj/shot.png"}},
+            ]},
+        }),
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u2",
+            "timestamp": "2026-08-01T12:00:02Z",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t_img", "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": tool_b64}}
+                ]},
+            ]},
+            "toolUseResult": {
+                "type": "image",
+                "file": {
+                    "base64": tool_b64,
+                    "type": "image/png",
+                    "originalSize": 1024,
+                },
+            },
+        }),
+    ];
+    let body = lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n";
+    write_test_file(&path, &body);
+    hook_transcript(&env, &path);
+
+    let (res, local_out, _) = run_words(&mut env, &["logs", &path, "--json", "--scrub"]);
+    res.unwrap();
+    assert!(!local_out.contains(tool_b64), "local logs leaked tool image: {local_out}");
+    assert!(local_out.contains("[redacted: image, image/png,"), "{local_out}");
+
+    let remote_resp = serve_logs(
+        &env.ctx,
+        &agent_bus::Context::background(),
+        agent_bus::LogsRequest {
+            agent: "worker".into(),
+            lines: 50,
+            json: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(remote_resp.scrubbed);
+    assert!(
+        !remote_resp.output.contains(tool_b64),
+        "serve_logs leaked tool image: {}",
+        remote_resp.output
+    );
+    assert!(remote_resp.output.contains("[redacted: image, image/png,"), "{}", remote_resp.output);
+}

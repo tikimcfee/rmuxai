@@ -807,6 +807,21 @@ impl Parser {
         let _ = self.feed(data);
     }
 
+    /// Advances `pos` past one complete `\n`-terminated raw line of `raw_bytes`
+    /// that the caller discarded without buffering or parsing (e.g. a line over
+    /// the bounded RPC line-length cap). Returns the `Pos` where that line
+    /// started and reserves one `seq` slot for an omitted marker record.
+    pub fn skip_raw_line(&mut self, raw_bytes: usize) -> Pos {
+        let start = self.pos;
+        self.pos.at += raw_bytes as i64;
+        self.pos.line += 1;
+        self.pos.seq += 1;
+        self.lines += 1;
+        self.skipped += 1;
+        self.scanned = 0;
+        start
+    }
+
     /// Returns where the parse stopped: the start of the first line it hasn't
     /// read.
     pub fn pos(&self) -> Pos {

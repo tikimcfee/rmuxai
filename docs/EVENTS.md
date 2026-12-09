@@ -207,6 +207,43 @@ never abandoned.
   lines hold, so this channel is indexable and searchable, and it is a snapshot of what the
   agent saw before it changed anything.
 
+### Bounded RPC paging (`OP_TRANSCRIPT`)
+
+When events are served page-by-page over the bus (`OP_TRANSCRIPT`, `crates/agent-wire/src/transcript.rs`),
+each reply stays within `max_bytes` (capped below `MAX_TRANSCRIPT_REPLY` with a 256-byte wrapper
+reserve) and commits source lines atomically so `next_from` is always a whole-line start:
+
+- **Omitted markers:** if a single event alone exceeds the page budget, or a raw source line exceeds
+  the 8 MiB serve line cap, the server emits a compact marker record in its place so paging always
+  advances past `at`:
+  ```jsonc
+  { "id": "…", "op": "add|update", "seq": 0, "at": 0, "line": 0, "ts": "…",
+    "turn": { … }, "agent": "…", "abandoned": true,
+    "kind": "prompt|think|say|tool|system|request|omitted",
+    "omitted": true,
+    "omitted_bytes": 1234567,
+    "omitted_reason": "omitted: too large for one page" }
+  ```
+  - An unparsed raw line discarded over the 8 MiB cap uses `"id": "line-<line>"`, `"op": "add"`,
+    and `"kind": "omitted"`.
+  - When one source line emits more events than fit even as per-event markers, the line collapses to
+    one marker carrying `"omitted_events": N` plus either `"omitted_ids": ["…", …]` (up to 32 ids
+    when they fit in the page budget) or `"omitted_first_id"` and `"omitted_last_id"`.
+  - **Reader merge rule:** a marker with `"omitted": true` carries no `<kind>` payload. A marker on
+    an `"op": "update"` **must not** be merged as an empty update overwriting an earlier full event
+    with the same `id` — keep the earlier event's payload (recording that a larger update was
+    omitted) rather than blanking it.
+- **Slim abandon-only updates:** on a Claude rewind line, the trailing abandon-only updates
+  (`"op": "update"`, `"abandoned": true`) omit their unchanged `<kind>` payload fields on bounded
+  RPC pages so a large abandoned branch stays compact. Readers apply `"abandoned": true` to the
+  existing event for `id` without clearing its stored payload.
+- **Session switch & scrubbing:** every reply carries an opaque `session_token`. Passing it back
+  on the next page returns `"session_changed": true` with the new token and empty `events` if the
+  agent switched transcripts, signalling the caller to restart at `from = -1`. Scrubbing is
+  mandatory on the serving host (including images in prompts, tool results, and request blobs);
+  only session metadata and errors are host-path-free, while event content (tool inputs, Bash
+  commands, prompts, file bodies) can still contain absolute paths and usernames.
+
 ## Rules
 
 - Turn ids come from the transcript (Claude's `promptId` and `turnPosition.promptIndex`) where

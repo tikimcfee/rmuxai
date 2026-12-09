@@ -1731,68 +1731,1132 @@ fn test_serve_transcript_until_window_abandoned_and_shapes() {
 }
 
 /// Claude Stop-hook provisional reply (`_result`) is scrubbed on the serving
-/// host, returned at EOF, and never advances `next_from` past the last real line.
+/// host, returned at EOF, never advances `next_from` past the last real line,
+/// does not duplicate on subsequent polls, and lands as an `op: "update"` under
+/// `#final` once the transcript writes its copy (both on checkpoint hit and miss).
 #[test]
 fn test_serve_transcript_provisional_stop_reply_scrubbed_and_cursor_safe() {
+    for evict_cache in [false, true] {
+        let env = plain_env();
+        add_store_agent(&env, "worker", "claude");
+        let dir = temp_dir("agent-rpc-tx-prov-");
+        let path = temp_path(&dir, "prov-sess.jsonl");
+        let line0 = concat!(
+            r#"{"type":"user","uuid":"u1","sessionId":"prov-sess","cwd":"/home/user/proj","promptId":"p1","timestamp":"2026-08-01T12:00:00Z","message":{"role":"user","content":"go"}}"#,
+            "\n"
+        );
+        write_test_file(&path, line0);
+        hook_transcript(&env, &path);
+
+        let secret = fake_tok(&["gh", "p_"], "ProvSecret0123456789abcd");
+        let reply_text = format!("final reply with {secret}");
+        let now = Time::now();
+        env.store()
+            .set_state(&agent_store::StateEntry {
+                agent_name: "worker".into(),
+                key: STATE_KEY_RESULT.into(),
+                value: reply_text.clone(),
+                updated_at: now,
+            })
+            .unwrap();
+
+        let cache = Mutex::new(Vec::new());
+        // Page N: contains prompt + provisional say (`p1#final`, op: add, provisional: true).
+        let (resp, _) = serve_transcript_inner(
+            &env.ctx,
+            &Context::background(),
+            TranscriptRequest {
+                agent: "worker".into(),
+                ..Default::default()
+            },
+            MAX_SERVE_LINE_BYTES,
+            &cache,
+        )
+        .unwrap();
+        assert!(resp.eof && !resp.truncated && resp.scrubbed);
+        assert!(!resp.session_token.is_empty() && !resp.session_changed);
+        assert_eq!(resp.next_from, 0, "next_from must stay on real line 0, not EOF");
+        let prov = resp
+            .events
+            .iter()
+            .find(|e| e.pointer("/say/provisional") == Some(&serde_json::json!(true)))
+            .expect("expected provisional say event");
+        assert_eq!(prov["id"], "p1#final");
+        assert_eq!(prov["op"], "add");
+        let text = prov.pointer("/say/text").and_then(|v| v.as_str()).unwrap();
+        assert!(!text.contains(&secret), "provisional reply leaked secret: {text}");
+        assert!(text.contains("[redacted: token]"), "{text}");
+
+        if evict_cache {
+            cache.lock().unwrap().clear();
+        }
+
+        // Polling from `next_from` before the transcript writes the copy returns
+        // empty `events` rather than duplicating `#final` (or creating `#final2`).
+        let (idle_poll, hit_idle) = serve_transcript_inner(
+            &env.ctx,
+            &Context::background(),
+            TranscriptRequest {
+                agent: "worker".into(),
+                from: resp.next_from,
+                session_token: resp.session_token.clone(),
+                ..Default::default()
+            },
+            MAX_SERVE_LINE_BYTES,
+            &cache,
+        )
+        .unwrap();
+        assert_eq!(hit_idle, !evict_cache);
+        assert!(idle_poll.eof && !idle_poll.truncated);
+        assert_eq!(idle_poll.next_from, 0);
+        assert!(
+            idle_poll.events.is_empty(),
+            "evict_cache={evict_cache}: expected no duplicate provisional before transcript write, got {:?}",
+            idle_poll.events
+        );
+
+        // Now the transcript writes the closing assistant reply.
+        let line1 = serde_json::json!({
+            "type": "assistant",
+            "uuid": "a1",
+            "parentUuid": "u1",
+            "promptId": "p1",
+            "timestamp": "2026-08-01T12:00:02Z",
+            "message": {
+                "role": "assistant",
+                "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": reply_text}],
+            },
+        })
+        .to_string()
+            + "\n";
+        write_test_file(&path, &format!("{line0}{line1}"));
+
+        if evict_cache {
+            cache.lock().unwrap().clear();
+        }
+
+        // Page N+1: the transcript's own copy arrives as an `op: "update"` of
+        // `p1#final` (not a second `add`), scrubbed and non-provisional.
+        let (next, hit_next) = serve_transcript_inner(
+            &env.ctx,
+            &Context::background(),
+            TranscriptRequest {
+                agent: "worker".into(),
+                from: resp.next_from,
+                session_token: resp.session_token.clone(),
+                ..Default::default()
+            },
+            MAX_SERVE_LINE_BYTES,
+            &cache,
+        )
+        .unwrap();
+        assert_eq!(hit_next, !evict_cache);
+        assert!(next.eof && !next.truncated);
+        assert_eq!(next.next_from, line0.len() as i64);
+        assert_eq!(
+            next.events.len(),
+            1,
+            "evict_cache={evict_cache}: expected one update event, got {:?}",
+            next.events
+        );
+        let fin = &next.events[0];
+        assert_eq!(fin["id"], "p1#final", "evict_cache={evict_cache}: {fin}");
+        assert_eq!(fin["op"], "update", "evict_cache={evict_cache}: {fin}");
+        assert!(
+            fin.pointer("/say/provisional").is_none(),
+            "confirmed update must not be provisional: {fin}"
+        );
+        assert_eq!(fin.pointer("/say/final"), Some(&serde_json::json!(true)));
+        let fin_text = fin.pointer("/say/text").and_then(|v| v.as_str()).unwrap();
+        assert!(!fin_text.contains(&secret), "final update leaked secret: {fin_text}");
+        assert!(fin_text.contains("[redacted: token]"), "{fin_text}");
+    }
+}
+
+/// M5 + L7: Tool-result images (`toolUseResult.file.base64`) and request-channel
+/// blobs (`requests: true` carrying base64 images, data URIs, and secrets) are
+/// unconditionally replaced before serialization on `serve_transcript`.
+#[test]
+fn test_serve_transcript_scrubs_tool_result_and_request_images() {
     let env = plain_env();
     add_store_agent(&env, "worker", "claude");
-    let dir = temp_dir("agent-rpc-tx-prov-");
-    let path = temp_path(&dir, "prov-sess.jsonl");
-    let body = concat!(
-        r#"{"type":"user","uuid":"u1","sessionId":"prov-sess","cwd":"/home/user/proj","promptId":"p1","timestamp":"2026-08-01T12:00:00Z","message":{"role":"user","content":"go"}}"#,
-        "\n"
-    );
-    write_test_file(&path, body);
-    hook_transcript(&env, &path);
+    let dir = temp_dir("agent-rpc-tx-m5-");
+    let path = temp_path(&dir, "m5-sess.jsonl");
 
-    let secret = fake_tok(&["gh", "p_"], "ProvSecret0123456789abcd");
-    let now = Time::now();
-    env.store()
-        .set_state(&agent_store::StateEntry {
-            agent_name: "worker".into(),
-            key: STATE_KEY_RESULT.into(),
-            value: format!("final reply with {secret}"),
-            updated_at: now,
-        })
-        .unwrap();
+    let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let jpg_b64 = "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=";
+    let webp_b64 = "UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=";
+    let req_tok = fake_tok(&["gh", "p_"], "ReqSecret0123456789abcde");
+
+    let lines = [
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u1",
+            "sessionId": "m5-sess",
+            "cwd": "/home/user/proj",
+            "timestamp": "2026-08-01T12:00:00Z",
+            "message": {"role": "user", "content": "read diagram"},
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "uuid": "a1",
+            "parentUuid": "u1",
+            "timestamp": "2026-08-01T12:00:01Z",
+            "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t_img", "name": "Read", "input": {"file_path": "/home/user/proj/shot.png"}},
+            ]},
+        }),
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u2",
+            "parentUuid": "a1",
+            "timestamp": "2026-08-01T12:00:02Z",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t_img", "content": "Read image shot.png"},
+            ]},
+            "toolUseResult": {
+                "type": "image",
+                "file": {
+                    "base64": png_b64,
+                    "type": "image/png",
+                    "originalSize": 100,
+                }
+            },
+        }),
+        serde_json::json!({
+            "type": "api-request-blob",
+            "hash": "b1",
+            "message": {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": format!("token {req_tok} and inline data:image/webp;base64,{webp_b64}")},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": jpg_b64}},
+                ],
+            },
+        }),
+        serde_json::json!({
+            "type": "api-request",
+            "id": "req1",
+            "timestamp": "2026-08-01T12:00:03Z",
+            "params": {"model": "claude-opus-4-6", "api_key": req_tok},
+            "tail": ["b1"],
+        }),
+    ];
+    let body = lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n";
+    write_test_file(&path, &body);
+    hook_transcript(&env, &path);
 
     let resp = serve_transcript(
         &env.ctx,
         &Context::background(),
         TranscriptRequest {
             agent: "worker".into(),
+            requests: true,
             ..Default::default()
         },
     )
     .unwrap();
-    assert!(resp.eof && !resp.truncated && resp.scrubbed);
-    assert_eq!(resp.next_from, 0, "next_from must stay on real line 0, not EOF");
-    let prov = resp
-        .events
-        .iter()
-        .find(|e| e.pointer("/say/provisional") == Some(&serde_json::json!(true)))
-        .expect("expected provisional say event");
-    let text = prov.pointer("/say/text").and_then(|v| v.as_str()).unwrap();
-    assert!(!text.contains(&secret), "provisional reply leaked secret: {text}");
-    assert!(text.contains("[redacted: token]"), "{text}");
+    assert!(resp.scrubbed && resp.eof);
+    let wire = serde_json::to_string(&resp).unwrap();
+    for secret in [png_b64, jpg_b64, webp_b64, req_tok.as_str()] {
+        assert!(!wire.contains(secret), "leaked payload {secret:?}: {wire}");
+    }
+    assert!(wire.contains("[redacted: image, image/png,"), "{wire}");
+    assert!(wire.contains("[redacted: image, image/jpeg,"), "{wire}");
+    assert!(wire.contains("[redacted: image, image/webp,"), "{wire}");
+    assert!(wire.contains("[redacted: token]"), "{wire}");
+    assert!(resp.events.iter().any(|e| e["kind"] == "request"), "expected request event");
+}
 
-    // Resuming from `next_from` succeeds (valid real line start) and returns the
-    // provisional reply again while the transcript hasn't written it yet.
-    let again = serve_transcript(
+/// M1: Raw lines exceeding the serve line cap are discarded without buffering
+/// or parsing (including across read-chunk boundaries) and replaced by a compact
+/// byte-count marker; a canceled Context aborts promptly.
+#[test]
+fn test_serve_transcript_raw_line_cap_and_cancel() {
+    let env = plain_env();
+    add_store_agent(&env, "worker", "claude");
+    let dir = temp_dir("agent-rpc-tx-cap-");
+    let path = temp_path(&dir, "cap-sess.jsonl");
+
+    let line0 = serde_json::json!({
+        "type": "user",
+        "uuid": "u1",
+        "sessionId": "cap-sess",
+        "cwd": "/home/user/proj",
+        "timestamp": "2026-08-01T12:00:00Z",
+        "message": {"role": "user", "content": "before huge line"},
+    })
+    .to_string()
+        + "\n";
+    // Over 70 KiB so discarding spans two 64 KiB read chunks!
+    let line1 = serde_json::json!({
+        "type": "assistant",
+        "uuid": "a1",
+        "timestamp": "2026-08-01T12:00:01Z",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": "X".repeat(70 * 1024)}]},
+    })
+    .to_string()
+        + "\n";
+    let line2 = serde_json::json!({
+        "type": "user",
+        "uuid": "u2",
+        "timestamp": "2026-08-01T12:00:02Z",
+        "message": {"role": "user", "content": "after huge line"},
+    })
+    .to_string()
+        + "\n";
+    let body = format!("{line0}{line1}{line2}");
+    let starts = line_starts(body.as_bytes());
+    write_test_file(&path, &body);
+    hook_transcript(&env, &path);
+
+    let mut from = -1i64;
+    let mut events = Vec::new();
+    let mut pages = 0usize;
+    loop {
+        pages += 1;
+        assert!(pages <= 5, "raw-line-cap paging did not terminate");
+        let resp = serve_transcript_with_line_cap(
+            &env.ctx,
+            &Context::background(),
+            TranscriptRequest {
+                agent: "worker".into(),
+                from,
+                ..Default::default()
+            },
+            2048,
+        )
+        .unwrap();
+        events.extend(resp.events);
+        if resp.eof {
+            assert!(!resp.truncated);
+            assert_eq!(resp.next_from, starts[2]);
+            break;
+        }
+        assert!(resp.truncated && resp.next_from > from);
+        from = resp.next_from;
+    }
+    assert_eq!(events.len(), 3, "got {events:?}");
+    assert_eq!(events[0].pointer("/prompt/text").and_then(|v| v.as_str()), Some("before huge line"));
+    assert_eq!(events[1]["kind"], "omitted");
+    assert_eq!(events[1]["omitted"], true);
+    assert_eq!(events[1]["at"], starts[1]);
+    assert_eq!(events[1]["omitted_bytes"], line1.len());
+    assert_eq!(events[1]["omitted_reason"], TRANSCRIPT_OMITTED_REASON);
+    assert_eq!(events[2].pointer("/prompt/text").and_then(|v| v.as_str()), Some("after huge line"));
+
+    // Also verify starting directly before the oversized raw line on a cold
+    // cache miss (no checkpoint) discards cleanly and advances past it.
+    let cold_cache = Mutex::new(Vec::new());
+    let (cold, cold_hit) = serve_transcript_inner(
         &env.ctx,
         &Context::background(),
         TranscriptRequest {
             agent: "worker".into(),
-            from: resp.next_from,
+            from: starts[0],
+            ..Default::default()
+        },
+        2048,
+        &cold_cache,
+    )
+    .unwrap();
+    assert!(!cold_hit);
+    assert!(cold.eof && !cold.truncated);
+    assert_eq!(cold.next_from, starts[2]);
+    assert_eq!(cold.events.len(), 2);
+    assert_eq!(cold.events[0]["kind"], "omitted");
+    assert_eq!(cold.events[0]["omitted_bytes"], line1.len());
+    assert_eq!(cold.events[1].pointer("/prompt/text").and_then(|v| v.as_str()), Some("after huge line"));
+
+    // Pre-canceled Context returns immediately with a cancellation error.
+    let (cctx, cancel) = Context::with_cancel(&Context::background());
+    cancel.cancel();
+    let err = serve_transcript(
+        &env.ctx,
+        &cctx,
+        TranscriptRequest {
+            agent: "worker".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").to_lowercase().contains("cancel"),
+        "expected cancellation error, got {err:#}"
+    );
+}
+
+/// M1 + L7: Parser checkpoint cache hits across growing files and multi-page
+/// pagination, and invalidates cleanly on an in-place rewrite.
+#[test]
+fn test_serve_transcript_checkpoint_cache_growth_and_rewrite() {
+    let env = plain_env();
+    add_store_agent(&env, "worker", "claude");
+    let dir = temp_dir("agent-rpc-tx-cp-");
+    let path = temp_path(&dir, "cp-sess.jsonl");
+
+    let mk_user = |uuid: &str, text: &str| {
+        serde_json::json!({
+            "type": "user",
+            "uuid": uuid,
+            "sessionId": "cp-sess",
+            "cwd": "/home/user/proj",
+            "timestamp": "2026-08-01T12:00:00Z",
+            "message": {"role": "user", "content": text},
+        })
+        .to_string()
+            + "\n"
+    };
+    let l0 = mk_user("u0", "turn zero");
+    let l1 = mk_user("u1", "turn one");
+    let l2 = mk_user("u2", "turn two");
+    let l3 = mk_user("u3", "turn three");
+    write_test_file(&path, &format!("{l0}{l1}"));
+    hook_transcript(&env, &path);
+
+    let cache = Mutex::new(Vec::new());
+    let (p1, hit1) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &cache,
+    )
+    .unwrap();
+    assert!(!hit1);
+    assert!(p1.eof && p1.events.len() == 2);
+    assert_eq!(p1.next_from, l0.len() as i64);
+
+    // File grows between pages: next read hits the checkpoint cache and returns
+    // only the newly appended lines with continuous seq numbers.
+    write_test_file(&path, &format!("{l0}{l1}{l2}{l3}"));
+    let (p2, hit2) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: p1.next_from,
+            session_token: p1.session_token.clone(),
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &cache,
+    )
+    .unwrap();
+    assert!(hit2, "expected checkpoint hit on sequential growth read");
+    assert!(p2.eof && !p2.truncated);
+    assert_eq!(p2.events.len(), 2);
+    assert_eq!(p2.events[0]["id"], "u2#0");
+    assert_eq!(p2.events[0]["seq"], 2);
+    assert_eq!(p2.events[1]["id"], "u3#0");
+    assert_eq!(p2.events[1]["seq"], 3);
+
+    // Rewrite the file in place (same inode via OpenOptions truncate, changing
+    // `uuid` in the trailing 64 bytes while keeping line offsets intact): tail
+    // check fails and falls back to a fresh parse instead of using stale state.
+    let l0_alt = mk_user("x0", "REPLACED0");
+    let l1_alt = mk_user("x1", "REPLACED");
+    let l2_alt = mk_user("x2", "REPLACED");
+    let l3_alt = mk_user("x3", "REPLACED3!");
+    let l4_new = mk_user("u4", "after rewrite");
+    assert_eq!(l0_alt.len(), l0.len());
+    assert_eq!(l1_alt.len(), l1.len());
+    assert_eq!(l2_alt.len(), l2.len());
+    assert_eq!(l3_alt.len(), l3.len());
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(format!("{l0_alt}{l1_alt}{l2_alt}{l3_alt}{l4_new}").as_bytes())
+            .unwrap();
+    }
+    let (p3, hit3) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: p2.next_from,
+            session_token: p2.session_token.clone(),
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &cache,
+    )
+    .unwrap();
+    assert!(!hit3, "in-place rewrite must invalidate checkpoint tail check");
+    assert_eq!(p3.events.len(), 1);
+    assert_eq!(p3.events[0]["id"], "u4#0");
+
+    // Multi-page truncation also hits the checkpoint cache via `overflow_line`.
+    let (mp1, mphit1) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: -1,
+            max_bytes: 950,
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &cache,
+    )
+    .unwrap();
+    assert!(!mphit1 && mp1.truncated && !mp1.eof);
+    let (mp2, mphit2) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: mp1.next_from,
+            max_bytes: 950,
+            session_token: mp1.session_token.clone(),
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &cache,
+    )
+    .unwrap();
+    assert!(mphit2, "expected checkpoint hit on truncated multi-page resume");
+    assert!(!mp2.events.is_empty());
+}
+
+/// L7: A trailing partial line without `\n` is never emitted until its `\n`
+/// lands (for both normal and over-cap lines).
+#[test]
+fn test_serve_transcript_trailing_partial_line() {
+    let env = plain_env();
+    add_store_agent(&env, "worker", "claude");
+    let dir = temp_dir("agent-rpc-tx-partial-");
+    let path = temp_path(&dir, "partial-sess.jsonl");
+
+    let l0 = serde_json::json!({
+        "type": "user",
+        "uuid": "u0",
+        "sessionId": "partial-sess",
+        "cwd": "/home/user/proj",
+        "timestamp": "2026-08-01T12:00:00Z",
+        "message": {"role": "user", "content": "complete"},
+    })
+    .to_string()
+        + "\n";
+    let l1_full = serde_json::json!({
+        "type": "assistant",
+        "uuid": "a0",
+        "timestamp": "2026-08-01T12:00:01Z",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": "arrived"}]},
+    })
+    .to_string();
+    let l1_half = &l1_full[..l1_full.len() / 2];
+
+    write_test_file(&path, &format!("{l0}{l1_half}"));
+    hook_transcript(&env, &path);
+
+    let r1 = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
             ..Default::default()
         },
     )
     .unwrap();
-    assert!(again.eof && !again.truncated);
-    assert_eq!(again.next_from, 0);
-    assert_eq!(again.events.len(), 1);
-    assert_eq!(
-        again.events[0].pointer("/say/provisional"),
-        Some(&serde_json::json!(true))
+    assert!(r1.eof && !r1.truncated);
+    assert_eq!(r1.events.len(), 1);
+    assert_eq!(r1.next_from, 0);
+
+    // Finish writing line 1 with its trailing newline.
+    write_test_file(&path, &format!("{l0}{l1_full}\n"));
+    let r2 = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: r1.next_from,
+            session_token: r1.session_token.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(r2.eof && !r2.truncated);
+    assert_eq!(r2.events.len(), 1);
+    assert_eq!(r2.events[0]["id"], "a0#0");
+    assert_eq!(r2.next_from, l0.len() as i64);
+}
+
+/// M2 + L7: Switching an agent's transcript between pages returns
+/// `session_changed: true` with the new `session_token` even when the caller's
+/// old `from` is past the new file's EOF, so the caller restarts cleanly at -1.
+#[test]
+fn test_serve_transcript_session_token_switch() {
+    let env = plain_env();
+    add_store_agent(&env, "worker", "claude");
+    let dir = temp_dir("agent-rpc-tx-switch-");
+    let path_a = temp_path(&dir, "sess-a.jsonl");
+    let path_b = temp_path(&dir, "sess-b.jsonl");
+
+    let body_a = [
+        serde_json::json!({
+            "type": "user",
+            "uuid": "ua0",
+            "sessionId": "sess-a",
+            "cwd": "/home/user/proj",
+            "timestamp": "2026-08-01T12:00:00Z",
+            "message": {"role": "user", "content": "long first session ".repeat(20)},
+        }),
+        serde_json::json!({
+            "type": "user",
+            "uuid": "ua1",
+            "timestamp": "2026-08-01T12:00:01Z",
+            "message": {"role": "user", "content": "second prompt in session A"},
+        }),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+    let body_b = serde_json::json!({
+        "type": "user",
+        "uuid": "ub0",
+        "sessionId": "sess-b",
+        "cwd": "/home/user/proj",
+        "timestamp": "2026-08-01T12:05:00Z",
+        "message": {"role": "user", "content": "hi"},
+    })
+    .to_string()
+        + "\n";
+    write_test_file(&path_a, &body_a);
+    write_test_file(&path_b, &body_b);
+    hook_transcript(&env, &path_a);
+
+    let p1 = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!p1.session_token.is_empty() && !p1.session_changed);
+    assert!(p1.next_from > body_b.len() as i64, "old cursor must exceed new file size");
+
+    // Agent switches to shorter transcript B (/clear or respawn).
+    hook_transcript(&env, &path_b);
+    let switched = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: p1.next_from,
+            session_token: p1.session_token.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(switched.session_changed, "expected session_changed=true");
+    assert!(switched.events.is_empty());
+    assert_eq!((switched.from, switched.next_from), (-1, -1));
+    assert!(!switched.session_token.is_empty());
+    assert_ne!(switched.session_token, p1.session_token);
+    assert!(switched.scrubbed);
+
+    // Caller restarts at -1 with the new session_token.
+    let fresh = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: switched.next_from,
+            session_token: switched.session_token.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!fresh.session_changed && fresh.eof);
+    assert_eq!(fresh.events.len(), 1);
+    assert_eq!(fresh.events[0]["id"], "ub0#0");
+}
+
+/// M1: Non-Claude (`agy`) `until` windows stop at `until` without scanning past
+/// it to EOF.
+#[test]
+fn test_serve_transcript_agy_until_stops_without_eof_scan() {
+    let env = plain_env();
+    add_store_agent(&env, "worker", "agy");
+    let dir = temp_dir("agent-rpc-tx-agy-");
+    let path = temp_path(&dir, "agy-sess.jsonl");
+
+    let l0 = r#"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"<USER_REQUEST>\nfirst\n</USER_REQUEST>"}"#.to_string() + "\n";
+    let l1 = r#"{"step_index":1,"type":"PLANNER_RESPONSE","content":"done first"}"#.to_string() + "\n";
+    // Line 2 sits at `until`: huge invalid/oversized payload that must never be scanned.
+    let l2 = format!(r#"{{"step_index":2,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"{}"}}"#, "Z".repeat(20_000)) + "\n";
+    let body = format!("{l0}{l1}{l2}");
+    let starts = line_starts(body.as_bytes());
+    write_test_file(&path, &body);
+    write_test_file(&env.cfg.transcripts_path("worker"), &format!("agy\t{path}\n"));
+
+    let win = serve_transcript_with_line_cap(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: -1,
+            until: starts[2],
+            ..Default::default()
+        },
+        1024,
+    )
+    .unwrap();
+    assert!(!win.truncated && !win.eof);
+    assert_eq!(win.next_from, starts[1]);
+    assert!(win.events.iter().all(|e| e["at"].as_i64().unwrap() < starts[2]));
+    assert!(win.events.iter().all(|e| e.get("omitted").is_none()));
+}
+
+/// M4 + L7: Rewind abandon-only updates are slimmed before budgeting so large
+/// branches fit without emitting markers, `talk` filters them by kind, and
+/// line-collapse markers list `omitted_ids` (short) or `omitted_first_id` /
+/// `omitted_last_id` (long).
+#[test]
+fn test_serve_transcript_slim_abandon_and_line_collapse_marker() {
+    let env = plain_env();
+    add_store_agent(&env, "worker", "claude");
+    let dir = temp_dir("agent-rpc-tx-m4-");
+    let path = temp_path(&dir, "slim-sess.jsonl");
+
+    let big_body = "B".repeat(2500);
+    let lines = [
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u0",
+            "sessionId": "slim-sess",
+            "cwd": "/home/user/proj",
+            "promptId": "p0",
+            "timestamp": "2026-08-01T12:00:00Z",
+            "message": {"role": "user", "content": "root"},
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "uuid": "a0",
+            "parentUuid": "u0",
+            "promptId": "p0",
+            "timestamp": "2026-08-01T12:00:01Z",
+            "message": {"role": "assistant", "stop_reason": "end_turn", "content": [
+                {"type": "text", "text": "ok"},
+            ]},
+        }),
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u1",
+            "parentUuid": "a0",
+            "promptId": "p1",
+            "timestamp": "2026-08-01T12:00:02Z",
+            "message": {"role": "user", "content": "wrong branch"},
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "uuid": "a1",
+            "parentUuid": "u1",
+            "promptId": "p1",
+            "timestamp": "2026-08-01T12:00:03Z",
+            "message": {"role": "assistant", "stop_reason": "end_turn", "content": [
+                {"type": "thinking", "thinking": big_body},
+                {"type": "text", "text": big_body},
+            ]},
+        }),
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u2",
+            "parentUuid": "a0",
+            "promptId": "p2",
+            "timestamp": "2026-08-01T12:00:04Z",
+            "message": {"role": "user", "content": "edited branch"},
+        }),
+    ];
+    let body = lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n";
+    let starts = line_starts(body.as_bytes());
+    write_test_file(&path, &body);
+    hook_transcript(&env, &path);
+
+    // Reading only the rewind line (`from = starts[3]`) with `max_bytes = 1800`
+    // would overflow if abandon updates cloned `big_body` (2 x 2500B), but slim
+    // abandon updates fit whole with zero omitted markers!
+    let rewind = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: starts[3],
+            max_bytes: 1800,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rewind.eof && !rewind.truncated);
+    assert_eq!(rewind.events.len(), 4, "u2 add + 3 slim abandon updates: {:?}", rewind.events);
+    assert_eq!(rewind.events[0]["id"], "u2#0");
+    assert_eq!(rewind.events[0]["op"], "add");
+    for upd in &rewind.events[1..] {
+        assert_eq!(upd["op"], "update");
+        assert_eq!(upd["abandoned"], true);
+        assert!(upd.get("omitted").is_none());
+        assert!(upd.get("prompt").is_none() && upd.get("think").is_none() && upd.get("say").is_none());
+    }
+
+    // With `talk: true`, the `think` slim abandon update is dropped while prompt/say stay.
+    let rewind_talk = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: starts[3],
+            talk: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rewind_talk.events.iter().all(|e| e["kind"] != "think"));
+    assert_eq!(rewind_talk.events.len(), 3, "u2 add + u1 prompt + a1 say");
+
+    // Line-collapse marker: short multi-event line (6 events) lists `omitted_ids`;
+    // long multi-event line (40 events > 32) lists `omitted_first_id` + `omitted_last_id`.
+    let collapse_path = temp_path(&dir, "collapse-sess.jsonl");
+    let blocks_6: Vec<serde_json::Value> = (0..6)
+        .map(|i| serde_json::json!({"type": "text", "text": format!("block {i} {}", "A".repeat(400))}))
+        .collect();
+    let blocks_40: Vec<serde_json::Value> = (0..40)
+        .map(|i| serde_json::json!({"type": "text", "text": format!("long {i} {}", "B".repeat(200))}))
+        .collect();
+    let collapse_body = [
+        serde_json::json!({
+            "type": "assistant",
+            "uuid": "c6",
+            "sessionId": "collapse-sess",
+            "cwd": "/home/user/proj",
+            "timestamp": "2026-08-01T12:00:00Z",
+            "message": {"role": "assistant", "content": blocks_6},
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "uuid": "c40",
+            "timestamp": "2026-08-01T12:00:01Z",
+            "message": {"role": "assistant", "content": blocks_40},
+        }),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+    write_test_file(&collapse_path, &collapse_body);
+    hook_transcript(&env, &collapse_path);
+
+    // Budget big enough for 1 collapsed marker with 6 IDs (~450B + envelope ~350B = ~800B),
+    // too small for 6 individual markers (~6 x 220B = 1320B).
+    let p_short = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: -1,
+            max_bytes: 1000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(p_short.truncated && !p_short.eof);
+    assert_eq!(p_short.events.len(), 1);
+    let m6 = &p_short.events[0];
+    assert_eq!(m6["omitted"], true);
+    assert_eq!(m6["omitted_events"], 6);
+    assert_eq!(m6["omitted_reason"], TRANSCRIPT_OMITTED_REASON);
+    let got_ids: Vec<&str> = m6["omitted_ids"]
+        .as_array()
+        .expect("expected omitted_ids array")
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(got_ids, vec!["c6#0", "c6#1", "c6#2", "c6#3", "c6#4", "c6#5"]);
+
+    // Next page hits the 40-event line (> MAX_OMITTED_LINE_IDS = 32): collapses
+    // to `omitted_events: 40`, `omitted_first_id`, `omitted_last_id`.
+    let p_long = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: p_short.next_from,
+            max_bytes: 1000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(p_long.eof && !p_long.truncated);
+    assert_eq!(p_long.events.len(), 1);
+    let m40 = &p_long.events[0];
+    assert_eq!(m40["omitted"], true);
+    assert_eq!(m40["omitted_events"], 40);
+    assert!(m40.get("omitted_ids").is_none());
+    assert_eq!(m40["omitted_first_id"], "c40#0");
+    assert_eq!(m40["omitted_last_id"], "c40#39");
+}
+
+/// L6 + L7: A truncated multi-page Claude `until` window still scans past
+/// `until` to mark abandoned events on EVERY page of the window while skipping
+/// shaping/serializing once `window_overflowed`.
+#[test]
+fn test_serve_transcript_truncated_multipage_until_window() {
+    let env = plain_env();
+    add_store_agent(&env, "worker", "claude");
+    let dir = temp_dir("agent-rpc-tx-until-mp-");
+    let path = temp_path(&dir, "until-mp.jsonl");
+
+    let pad = "M".repeat(350);
+    let lines = [
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u0",
+            "sessionId": "until-mp",
+            "cwd": "/home/user/proj",
+            "promptId": "p0",
+            "timestamp": "2026-08-01T12:00:00Z",
+            "message": {"role": "user", "content": format!("root {pad}")},
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "uuid": "a0",
+            "parentUuid": "u0",
+            "promptId": "p0",
+            "timestamp": "2026-08-01T12:00:01Z",
+            "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": format!("a0 {pad}")}]},
+        }),
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u1",
+            "parentUuid": "a0",
+            "promptId": "p1",
+            "timestamp": "2026-08-01T12:00:02Z",
+            "message": {"role": "user", "content": format!("branch1 {pad}")},
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "uuid": "a1",
+            "parentUuid": "u1",
+            "promptId": "p1",
+            "timestamp": "2026-08-01T12:00:03Z",
+            "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": format!("ans1 {pad}")}]},
+        }),
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u2",
+            "parentUuid": "a1",
+            "promptId": "p2",
+            "timestamp": "2026-08-01T12:00:04Z",
+            "message": {"role": "user", "content": format!("branch2 {pad}")},
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "uuid": "a2",
+            "parentUuid": "u2",
+            "promptId": "p2",
+            "timestamp": "2026-08-01T12:00:05Z",
+            "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": format!("ans2 {pad}")}]},
+        }),
+        // Rewind past `until`: abandons u1, a1, u2, a2!
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u3",
+            "parentUuid": "a0",
+            "promptId": "p3",
+            "timestamp": "2026-08-01T12:00:06Z",
+            "message": {"role": "user", "content": "rewound"},
+        }),
+    ];
+    let body = lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n";
+    let starts = line_starts(body.as_bytes());
+    write_test_file(&path, &body);
+    hook_transcript(&env, &path);
+
+    let until_u3 = starts[6];
+    let cap = 1500usize;
+    let mut from = -1i64;
+    let mut all = Vec::new();
+    let mut pages = 0usize;
+    loop {
+        pages += 1;
+        assert!(pages < 10, "until pagination did not finish");
+        let resp = serve_transcript(
+            &env.ctx,
+            &Context::background(),
+            TranscriptRequest {
+                agent: "worker".into(),
+                from,
+                until: until_u3,
+                max_bytes: cap,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!resp.eof, "lines remain at/after until so eof must be false");
+        let wire_len = serde_json::to_vec(&resp).unwrap().len();
+        assert!(wire_len <= cap, "page {pages} exceeded cap: {wire_len} > {cap}");
+        assert!(resp.events.iter().all(|e| e["at"].as_i64().unwrap() < until_u3));
+        all.extend(resp.events);
+        if !resp.truncated {
+            assert_eq!(resp.next_from, starts[5]);
+            break;
+        }
+        assert!(resp.next_from > from);
+        from = resp.next_from;
+    }
+    assert!(pages >= 2, "expected truncated multi-page until window, got {pages}");
+    assert_eq!(all.len(), 6);
+    for id in ["u0#0", "a0#0"] {
+        let ev = all.iter().find(|e| e["id"] == id).unwrap();
+        assert!(ev.get("abandoned").is_none(), "{id} should not be abandoned");
+    }
+    for id in ["u1#0", "a1#0", "u2#0", "a2#0"] {
+        let ev = all.iter().find(|e| e["id"] == id).unwrap();
+        assert_eq!(ev["abandoned"], true, "{id} must be marked abandoned across window pages");
+    }
+}
+
+/// L1 + L3 + L5: Refuses FIFOs without blocking and refuses symlinks (`O_NOFOLLOW`),
+/// uses RPC wording rather than CLI flags (`--from`, `--results`) in errors, and
+/// reserves 256 bytes below `MAX_TRANSCRIPT_REPLY` for the `RPCResponse` wrapper.
+#[test]
+fn test_serve_transcript_refuses_fifo_symlink_rpc_wording_and_wrapper_reserve() {
+    let env = plain_env();
+    add_store_agent(&env, "worker", "claude");
+    let dir = temp_dir("agent-rpc-tx-l135-");
+
+    // 1. FIFO registered as transcript is refused immediately without blocking.
+    let fifo_path = temp_path(&dir, "evil.fifo");
+    let c_fifo = std::ffi::CString::new(fifo_path.as_str()).unwrap();
+    let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+    assert_eq!(rc, 0, "mkfifo failed");
+    hook_transcript(&env, &fifo_path);
+    let fifo_err = format!(
+        "{:#}",
+        serve_transcript(
+            &env.ctx,
+            &Context::background(),
+            TranscriptRequest {
+                agent: "worker".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+    );
+    assert!(fifo_err.contains("not a regular file"), "{fifo_err}");
+    assert!(!fifo_err.contains(&fifo_path), "FIFO error leaked path: {fifo_err}");
+
+    // 2. Symlink registered as transcript is refused (`O_NOFOLLOW`).
+    let real_path = temp_path(&dir, "real.jsonl");
+    let l0 = serde_json::json!({
+        "type": "user",
+        "uuid": "u0",
+        "sessionId": "real",
+        "cwd": "/home/user/proj",
+        "timestamp": "2026-08-01T12:00:00Z",
+        "message": {"role": "user", "content": "hello"},
+    })
+    .to_string()
+        + "\n";
+    write_test_file(&real_path, &l0);
+    let link_path = temp_path(&dir, "link.jsonl");
+    std::os::unix::fs::symlink(&real_path, &link_path).unwrap();
+    hook_transcript(&env, &link_path);
+    let link_err = format!(
+        "{:#}",
+        serve_transcript(
+            &env.ctx,
+            &Context::background(),
+            TranscriptRequest {
+                agent: "worker".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+    );
+    assert!(link_err.contains("not a regular file"), "{link_err}");
+    assert!(
+        !link_err.contains(&link_path) && !link_err.contains(&real_path),
+        "symlink error leaked path: {link_err}"
+    );
+
+    // 3. RPC errors never mention CLI flags (`--from`, `--results`).
+    hook_transcript(&env, &real_path);
+    for req in [
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: 99999,
+            ..Default::default()
+        },
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: 5,
+            ..Default::default()
+        },
+        TranscriptRequest {
+            agent: "worker".into(),
+            results: "bogus".into(),
+            ..Default::default()
+        },
+    ] {
+        let err = format!(
+            "{:#}",
+            serve_transcript(&env.ctx, &Context::background(), req).unwrap_err()
+        );
+        assert!(
+            !err.contains("--from") && !err.contains("--results"),
+            "RPC error used CLI flag wording: {err}"
+        );
+    }
+
+    // 4. L5: A huge response with `max_bytes: MAX_TRANSCRIPT_REPLY` (or 0) still
+    //    leaves at least 256 bytes for the enclosing `RPCResponse` wrapper.
+    let big_path = temp_path(&dir, "big-cap.jsonl");
+    let mut big_buf = String::new();
+    let chunk = "K".repeat(16 * 1024);
+    for i in 0..40 {
+        big_buf.push_str(
+            &serde_json::json!({
+                "type": "user",
+                "uuid": format!("u{i}"),
+                "sessionId": "big-cap",
+                "cwd": "/home/user/proj",
+                "timestamp": "2026-08-01T12:00:00Z",
+                "message": {"role": "user", "content": chunk},
+            })
+            .to_string(),
+        );
+        big_buf.push('\n');
+    }
+    write_test_file(&big_path, &big_buf);
+    hook_transcript(&env, &big_path);
+    let resp = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            max_bytes: MAX_TRANSCRIPT_REPLY,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(resp.truncated && !resp.eof);
+    let resp_len = serde_json::to_vec(&resp).unwrap().len();
+    assert!(
+        resp_len <= MAX_TRANSCRIPT_REPLY - RPC_WRAPPER_RESERVE,
+        "reply {resp_len} did not leave {RPC_WRAPPER_RESERVE}B wrapper headroom below {MAX_TRANSCRIPT_REPLY}"
     );
 }

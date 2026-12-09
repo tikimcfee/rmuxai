@@ -589,6 +589,7 @@ mod tests {
             talk: true,
             results: "once".into(),
             requests: true,
+            session_token: "fd01:1234abcd".into(),
         };
         let raw_req = serde_json::to_string(&full_req).unwrap();
         let back_req: TranscriptRequest = serde_json::from_str(&raw_req).unwrap();
@@ -624,6 +625,8 @@ mod tests {
             truncated: false,
             eof: true,
             scrubbed: true,
+            session_token: "fd01:1234abcd".into(),
+            session_changed: false,
         };
         let raw_resp = serde_json::to_string(&resp).unwrap();
         // Path-free by construction: no path/store/cwd keys exist on TranscriptSession.
