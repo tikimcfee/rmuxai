@@ -1139,9 +1139,12 @@ struct BridgeState {
     seen_hosts: HashSet<String>,
     /// Active handles grouped by canonical host name.
     by_host: HashMap<String, Vec<Arc<HandleShared>>>,
-    /// When a `probe` with `wake`/`network` is running, `Alive up:false`
-    /// events caused by it use this `reconnecting` reason.
-    active_probe_down_reason: Option<&'static str>,
+    /// Next monotonic probe generation (1-based).
+    next_probe_gen: u64,
+    /// When a `probe` with `wake`/`network` is queued or running, `Alive up:false`
+    /// events caused by it use this `reconnecting` reason. Tagged with its
+    /// monotonic `probe_gen` so a finishing probe never clears a newer probe.
+    active_probe_down_reason: Option<(u64, &'static str)>,
     /// Why each host that is down went down, recorded where the down was
     /// decided (an `Alive` down, or a probe finding it dead) and dropped when
     /// it is seen up again. A handle whose own pull fails because the same
@@ -1153,6 +1156,8 @@ struct BridgeState {
     /// a bump before `ctrl.host_down` / `ctrl.down_reason` is set.
     #[cfg(test)]
     delivered_alive_seq: HashMap<String, u64>,
+    #[cfg(test)]
+    probe_done_gen: u64,
 }
 
 impl BridgeState {
@@ -1186,7 +1191,7 @@ impl BridgeState {
         self.host_down_reasons
             .get(host)
             .copied()
-            .or(self.active_probe_down_reason)
+            .or(self.active_probe_down_reason.map(|(_, r)| r))
             .unwrap_or("host_offline")
     }
 }
@@ -1229,7 +1234,7 @@ impl ProbeKind {
 }
 
 struct ProbeSlot {
-    pending: Option<ProbeKind>,
+    pending: Option<(u64, ProbeKind)>,
     closed: bool,
 }
 
@@ -1857,10 +1862,13 @@ impl MuxBridge {
             next_alive_seq: 0,
             seen_hosts: HashSet::new(),
             by_host: HashMap::new(),
+            next_probe_gen: 0,
             active_probe_down_reason: None,
             host_down_reasons: HashMap::new(),
             #[cfg(test)]
             delivered_alive_seq: HashMap::new(),
+            #[cfg(test)]
+            probe_done_gen: 0,
         };
         let initial_sub = match initial {
             Ok((sess, sub, alive_now)) => {
@@ -2170,11 +2178,25 @@ impl MuxBridge {
         let mut slot = lock.lock().unwrap();
         if !slot.closed {
             // Preserve a specific wake/network reason over a manual one.
-            slot.pending = Some(match (slot.pending, kind) {
+            let effective = match (slot.pending.map(|(_, k)| k), kind) {
                 (Some(ProbeKind::Wake), ProbeKind::Manual) => ProbeKind::Wake,
                 (Some(ProbeKind::Network), ProbeKind::Manual) => ProbeKind::Network,
                 _ => kind,
-            });
+            };
+            // Lock order: `probe_slot` -> `self.state` (never reverse).
+            // Arm wake/network down_reason synchronously before replying `ok`
+            // so any concurrent link drop triggered after `request_probe` sees
+            // the probe reason even before `run_probe_loop` wakes.
+            let probe_gen = {
+                let mut st = self.state.lock().unwrap();
+                st.next_probe_gen += 1;
+                let pgen = st.next_probe_gen;
+                if matches!(effective, ProbeKind::Wake | ProbeKind::Network) {
+                    st.active_probe_down_reason = Some((pgen, effective.down_reason()));
+                }
+                pgen
+            };
+            slot.pending = Some((probe_gen, effective));
             cv.notify_one();
         }
     }
@@ -2204,6 +2226,7 @@ impl MuxBridge {
                 let _ = seq;
             }
             st.alive_hosts.clear();
+            st.host_down_reasons.clear();
             let handles: Vec<Arc<HandleShared>> = st.by_host.values().flatten().cloned().collect();
             (old_bus, handles)
         };
@@ -2356,8 +2379,17 @@ impl MuxBridge {
             if st.bus.as_ref().is_none_or(|b| b.session_id != session_id) {
                 return;
             }
+            let was_alive = st.alive_hosts.contains(host);
             let seq = st.record_alive(host, false);
-            let reason = st.active_probe_down_reason.unwrap_or("host_offline");
+            let reason = st
+                .active_probe_down_reason
+                .map(|(_, r)| r)
+                .or_else(|| {
+                    (!was_alive)
+                        .then(|| st.host_down_reasons.get(host).copied())
+                        .flatten()
+                })
+                .unwrap_or("host_offline");
             st.host_down_reasons.insert(host.to_string(), reason);
             let handles = st.by_host.get(host).cloned().unwrap_or_default();
             (seq, reason, handles)
@@ -2402,7 +2434,7 @@ impl MuxBridge {
     fn run_probe_loop(self: &Arc<Self>) {
         let (lock, cv) = &*self.probe_slot;
         loop {
-            let kind = {
+            let (probe_gen, kind) = {
                 let mut slot = lock.lock().unwrap();
                 while slot.pending.is_none() && !slot.closed {
                     slot = cv.wait(slot).unwrap();
@@ -2412,11 +2444,62 @@ impl MuxBridge {
                 }
                 slot.pending.take().unwrap()
             };
-            self.execute_probe(kind);
+            self.execute_probe(probe_gen, kind);
         }
     }
 
-    fn execute_probe(&self, kind: ProbeKind) {
+    fn clear_active_probe_down_reason(&self, probe_gen: u64) {
+        let mut st = self.state.lock().unwrap();
+        if st
+            .active_probe_down_reason
+            .is_some_and(|(g, _)| g == probe_gen)
+        {
+            st.active_probe_down_reason = None;
+        }
+        #[cfg(test)]
+        {
+            st.probe_done_gen = st.probe_done_gen.max(probe_gen);
+            self.alive_seq_cv.notify_all();
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_probe_done(&self, min_gen: u64, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.state.lock().unwrap();
+        while st.probe_done_gen < min_gen {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                panic!(
+                    "timed out waiting for probe_done_gen >= {min_gen} (cur={})",
+                    st.probe_done_gen
+                );
+            };
+            let (next, res) = self.alive_seq_cv.wait_timeout(st, rem).unwrap();
+            st = next;
+            if res.timed_out() && st.probe_done_gen < min_gen {
+                panic!(
+                    "timed out waiting for probe_done_gen >= {min_gen} (cur={})",
+                    st.probe_done_gen
+                );
+            }
+        }
+    }
+
+    fn execute_probe(&self, probe_gen: u64, kind: ProbeKind) {
+        struct ClearProbeGuard<'a> {
+            bridge: &'a MuxBridge,
+            probe_gen: u64,
+        }
+        impl Drop for ClearProbeGuard<'_> {
+            fn drop(&mut self) {
+                self.bridge.clear_active_probe_down_reason(self.probe_gen);
+            }
+        }
+        let _clear_probe = ClearProbeGuard {
+            bridge: self,
+            probe_gen,
+        };
+
         let Some(bus) = self.bus_handle() else {
             // Try waking the bus reconnect loop; ensure handles reflect bus_down.
             self.wake_bus_watcher();
@@ -2436,10 +2519,6 @@ impl MuxBridge {
         };
 
         let down_reason = kind.down_reason();
-        {
-            let mut st = self.state.lock().unwrap();
-            st.active_probe_down_reason = Some(down_reason);
-        }
 
         // 1. Ask local agent-busd to probe its peer TLS links (t111 Conn::probe),
         //    cancellable immediately through `shutdown_ctx`.
@@ -2449,13 +2528,11 @@ impl MuxBridge {
         };
         if let Err(e) = bus.conn.probe_ctx(&self.shutdown_ctx, &req, LOCAL_OP_BOUND) {
             if self.shutdown_ctx.is_done() || agent_bus::is_canceled(&e) {
-                self.state.lock().unwrap().active_probe_down_reason = None;
                 return;
             }
             let msg = format!("{e:#}");
             if agent_bus::is_no_bus(&e) || msg.contains("closed") || msg.contains("Session closed")
             {
-                self.state.lock().unwrap().active_probe_down_reason = None;
                 self.mark_local_bus_down(bus.session_id);
                 return;
             }
@@ -2480,7 +2557,6 @@ impl MuxBridge {
                 })
                 .collect(),
             Err(e) => {
-                self.state.lock().unwrap().active_probe_down_reason = None;
                 if !self.shutdown_ctx.is_done() && !agent_bus::is_canceled(&e) {
                     self.mark_local_bus_down(bus.session_id);
                 }
@@ -2495,7 +2571,6 @@ impl MuxBridge {
                 .as_ref()
                 .is_none_or(|b| b.session_id != bus.session_id)
             {
-                st.active_probe_down_reason = None;
                 return;
             }
             // Update `alive_hosts` ONLY for hosts that did not receive a newer
@@ -2534,9 +2609,7 @@ impl MuxBridge {
                 }
                 if alive_now.contains(host) {
                     to_up.extend(list.iter().cloned());
-                    if matches!(kind, ProbeKind::Wake | ProbeKind::Network)
-                        && list.iter().any(|h| h.live.lock().unwrap().is_some())
-                    {
+                    if matches!(kind, ProbeKind::Wake | ProbeKind::Network) && !list.is_empty() {
                         live_hosts.push(host.clone());
                     }
                 } else {
@@ -2557,7 +2630,7 @@ impl MuxBridge {
         }
 
         // For wake/network probes on hosts still in the local liveliness cache
-        // with live handles, run one round-trip check in parallel while
+        // with active handles, run one round-trip check in parallel while
         // `active_probe_down_reason` is still armed so a half-open link that
         // RSTs surfaces with `waking`/`network_changed` instead of waiting.
         if !live_hosts_to_check.is_empty() {
@@ -2614,8 +2687,6 @@ impl MuxBridge {
                 }
             }
         }
-
-        self.state.lock().unwrap().active_probe_down_reason = None;
     }
 
     fn begin_shutdown(&self) {
@@ -2648,7 +2719,11 @@ impl MuxBridge {
         self.close_cancel.cancel();
 
         // Drop bus session (closing the local Zenoh connection).
-        let old_bus = self.state.lock().unwrap().bus.take();
+        let old_bus = {
+            let mut st = self.state.lock().unwrap();
+            st.active_probe_down_reason = None;
+            st.bus.take()
+        };
         if let Some(old) = old_bus {
             old.sub_cancel.cancel();
             old.alive_conn.close();
@@ -4165,8 +4240,8 @@ fn handle_request(
                     return w.reply_err(req_id, "bad_request", "probe: reason must be a string");
                 }
             };
-            w.write_json(ty::REPLY, &json!({"req": req_id, "ok": true}))?;
             bridge.request_probe(kind);
+            w.write_json(ty::REPLY, &json!({"req": req_id, "ok": true}))?;
             Ok(())
         }
 
@@ -18188,7 +18263,7 @@ mod tests {
         // is up, so `try_reopen` must run `open_screen` -> `NoResponders` ->
         // `conn.alive_now_ctx` to discover the host is offline.
         let seq_before_down = bridge.alive_seq("host-a");
-        bridge.state.lock().unwrap().active_probe_down_reason = Some("waking");
+        bridge.state.lock().unwrap().active_probe_down_reason = Some((1, "waking"));
         drop(alive1);
         bus.conn.flush().unwrap();
         alive_down_rx
@@ -18641,7 +18716,7 @@ mod tests {
             .expect("subscribe must confirm inline before replying");
 
         // Complete teardown (`alive1` drops) and release inline confirmation.
-        bridge.state.lock().unwrap().active_probe_down_reason = Some("waking");
+        bridge.state.lock().unwrap().active_probe_down_reason = Some((1, "waking"));
         drop(alive1);
         bus.conn.flush().unwrap();
         bridge.wait_alive_seq("host-a", seq_up + 1, Duration::from_secs(5));
@@ -21867,6 +21942,178 @@ mod tests {
         drop(in4);
         drop(rpc4);
         conn4.close();
+        let _ = std::fs::remove_dir_all(&sock_dir);
+    }
+
+    /// #132 regression: a delayed Zenoh `Alive(DELETE)` arriving in
+    /// `run_alive_loop` -> `on_host_down` after a wake probe has already
+    /// discovered the host offline must preserve `"waking"` rather than
+    /// clobbering `host_down_reasons` with `"host_offline"`, and a subsequent
+    /// recovery + non-probe offline drop must still emit `"host_offline"`.
+    #[test]
+    fn wake_probe_delayed_alive_delete_preserves_waking_reason() {
+        let _hook_guard = REOPEN_HOOK_TEST_LOCK
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                *ALIVE_DOWN_HOLD_HOOK.lock().unwrap() = None;
+            }
+        }
+        let _clear = ClearHook;
+
+        let Some(bus) = crate::cli::testenv::TestBus::start_as("host-a") else {
+            eprintln!("skipping: no agent-busd binary");
+            return;
+        };
+        let serve_conn1 = agent_bus::connect_local(bus.dir.path(), &bus.host).unwrap();
+        let handler1 = BusyTestScreenHandler::new();
+        let rpc1 = agent_bus::serve_rpc(
+            &serve_conn1,
+            "host-a",
+            Arc::clone(&handler1) as _,
+            &[agent_bus::OP_SCREEN],
+        )
+        .unwrap();
+        let _close_h1 = CloseBusyHandler(Arc::clone(&handler1));
+        let alive1 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+
+        let sock_dir = tmp_socket_dir("p132-dl");
+        let sock = mux_socket_path(&sock_dir);
+        let bus_dir = bus.dir.path().to_path_buf();
+        let host = bus.host.clone();
+        let mut server = MuxServer::start(
+            &sock,
+            MuxConfig {
+                own_host: host.clone(),
+                bus_dir: bus_dir.clone(),
+                connect: Arc::new(move || agent_bus::connect_local(&bus_dir, &host)),
+                from: "wall@host-a".into(),
+                read_only: false,
+                write_timeout: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        let bridge = Arc::clone(server.bridge.as_ref().expect("test bridge"));
+
+        let mut c = MiniMuxClient::connect(&sock);
+        c.hello();
+        let r1 = c.send_req(json!({
+            "op": "subscribe", "id": "host-a/rs-wall/t1",
+            "mode": "raw", "role": "watch", "flow": "lossy", "history_rows": 0
+        }));
+        let h1 = c.expect_reply(r1)["handle"].as_u64().unwrap() as u32;
+        let _ = c.expect_link(h1, "live");
+        c.expect_repaint(h1);
+        handler1.wait_in_next("s-1", Duration::from_secs(10));
+
+        // Hold `run_alive_loop` right before `on_host_down`, then drop `alive1`
+        // so the router no longer has `host-a` alive while `on_host_down` is
+        // still delayed behind the hook.
+        let (alive_down_tx, alive_down_rx) = std::sync::mpsc::channel::<()>();
+        let (alive_down_release_tx, alive_down_release_rx) = std::sync::mpsc::channel::<()>();
+        *ALIVE_DOWN_HOLD_HOOK.lock().unwrap() = Some(Box::new(move || {
+            let _ = alive_down_tx.send(());
+            let _ = alive_down_release_rx.recv();
+        }));
+        let seq_before_down = bridge.alive_seq("host-a");
+        drop(alive1);
+        bus.conn.flush().unwrap();
+        alive_down_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("run_alive_loop must hold on alive DELETE before on_host_down");
+
+        // Trigger a wake probe while `on_host_down` is held: `execute_probe`
+        // discovers `host-a` is absent via `alive_now`, marks `host_down_reasons`
+        // as `"waking"`, signals `h1`, and finishes without blocking on
+        // `run_alive_loop`.
+        let r_probe = c.send_req(json!({"op": "probe", "reason": "wake"}));
+        assert_eq!(c.expect_reply(r_probe)["ok"], true);
+        let probe_gen = bridge.state.lock().unwrap().next_probe_gen;
+        let re1 = c.expect_link(h1, "reconnecting");
+        assert_eq!(re1["reason"], "waking", "{re1}");
+        bridge.wait_probe_done(probe_gen, Duration::from_secs(5));
+        assert!(
+            bridge
+                .state
+                .lock()
+                .unwrap()
+                .active_probe_down_reason
+                .is_none(),
+            "probe must disarm active_probe_down_reason on completion without waiting"
+        );
+
+        // Release `run_alive_loop` so the delayed `on_host_down` runs AFTER
+        // the probe has already finished: `host_down_reasons` must stay
+        // `"waking"`, not be clobbered to `"host_offline"`.
+        let _ = alive_down_release_tx.send(());
+        bridge.wait_alive_seq("host-a", seq_before_down + 1, Duration::from_secs(5));
+        let got_reason = bridge.state.lock().unwrap().down_reason("host-a");
+        assert_eq!(
+            got_reason, "waking",
+            "delayed on_host_down after wake probe must preserve waking"
+        );
+
+        // Once the host comes back up, `host_down_reasons` is cleared, so a
+        // later non-probe offline drop reports `"host_offline"`.
+        let seq_before_up = bridge.alive_seq("host-a");
+        let alive2 = bus.conn.declare_alive(&subject_alive("host-a")).unwrap();
+        bus.conn.flush().unwrap();
+        bridge.wait_alive_seq("host-a", seq_before_up + 1, Duration::from_secs(5));
+        let _ = c.expect_link(h1, "live");
+        c.expect_repaint(h1);
+
+        drop(alive2);
+        bus.conn.flush().unwrap();
+        let re_off = c.expect_link(h1, "reconnecting");
+        assert_eq!(
+            re_off["reason"], "host_offline",
+            "non-probe drop after recovery must report host_offline: {re_off}"
+        );
+
+        // Local bus drop clears stale `host_down_reasons` from the prior session.
+        let session_id = bridge.bus_handle().expect("active bus session").session_id;
+        bridge
+            .state
+            .lock()
+            .unwrap()
+            .host_down_reasons
+            .insert("host-a".to_string(), "waking");
+        assert!(bridge.mark_local_bus_down(session_id));
+        assert!(
+            bridge.state.lock().unwrap().host_down_reasons.is_empty(),
+            "mark_local_bus_down must clear stale host_down_reasons"
+        );
+
+        // `probe_gen` gating: finishing an older probe must not clear a newer
+        // probe's armed `active_probe_down_reason`.
+        {
+            let mut st = bridge.state.lock().unwrap();
+            st.active_probe_down_reason = Some((probe_gen + 1, "network_changed"));
+        }
+        bridge.clear_active_probe_down_reason(probe_gen);
+        assert_eq!(
+            bridge.state.lock().unwrap().active_probe_down_reason,
+            Some((probe_gen + 1, "network_changed")),
+            "older probe completion must not clear newer probe_gen"
+        );
+        bridge.clear_active_probe_down_reason(probe_gen + 1);
+        assert!(
+            bridge
+                .state
+                .lock()
+                .unwrap()
+                .active_probe_down_reason
+                .is_none()
+        );
+
+        drop(c);
+        handler1.close();
+        server.stop();
+        drop(rpc1);
+        serve_conn1.close();
         let _ = std::fs::remove_dir_all(&sock_dir);
     }
 }
