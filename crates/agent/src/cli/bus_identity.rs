@@ -352,22 +352,18 @@ impl fmt::Display for BusSettings {
     }
 }
 
-/// Retired remote ops stripped automatically when reading saved settings or
-/// querying a pre-migration running bus.
-pub(crate) const RETIRED_REMOTE_OPS: &[&str] = &["screen", "input"];
-
 /// Drops empty strings produced when clap parses `--remote-ops ""`
 /// (`value_delimiter = ','` keeps `[""]` for an empty value).
 pub(crate) fn clean_parsed_remote_ops(ops: &mut Vec<String>) {
     ops.retain(|op| !op.is_empty());
 }
 
-/// Removes any ops in [`RETIRED_REMOTE_OPS`] from `s.remote_ops`, returning
+/// Removes any ops in [`agent_bus::RETIRED_OPS`] from `s.remote_ops`, returning
 /// the deduplicated retired op names removed (in first-seen order).
 fn strip_retired_ops(s: &mut BusSettings) -> Vec<String> {
     let mut removed = Vec::new();
     s.remote_ops.retain(|op| {
-        if RETIRED_REMOTE_OPS.contains(&op.as_str()) {
+        if agent_bus::is_retired_op(op) {
             if !removed.iter().any(|r| r == op) {
                 removed.push(op.clone());
             }
@@ -701,9 +697,17 @@ pub fn save_bus_settings(ctx: &Ctx, s: &BusSettings) -> anyhow::Result<()> {
 pub fn check_bus_settings(s: &BusSettings) -> anyhow::Result<()> {
     for op in &s.remote_ops {
         if !agent_bus::ALL_OPS.contains(&op.as_str()) {
-            if RETIRED_REMOTE_OPS.contains(&op.as_str()) {
+            if let Some(retired) = agent_bus::RETIRED_OPS.iter().find(|r| r.name == op) {
+                if !retired.replaced_by.is_empty() {
+                    anyhow::bail!(
+                        "retired op {} in --remote-ops: terminal views now use {} (remove {} from --remote-ops)",
+                        quote(op),
+                        quote(retired.replaced_by),
+                        quote(op)
+                    );
+                }
                 anyhow::bail!(
-                    "retired op {} in --remote-ops: terminal views now use \"stream\" (remove {} from --remote-ops)",
+                    "retired op {} in --remote-ops (remove {} from --remote-ops)",
                     quote(op),
                     quote(op)
                 );

@@ -84,6 +84,7 @@ bus ssh
 bus service
 bus announce
 bus probe
+bus ops
 friction
 friction add
 friction +1

@@ -2077,7 +2077,7 @@ fn left_out_ops_names_what_a_saved_list_lacks() {
         .collect();
     let mut expected = old.clone();
     expected.push(agent_bus::OP_STREAM.to_string());
-    old.extend(RETIRED_REMOTE_OPS.iter().map(|s| s.to_string()));
+    old.extend(agent_bus::RETIRED_OPS.iter().map(|r| r.name.to_string()));
     let line = left_out_ops(&old).unwrap();
     assert!(
         line.starts_with(&format!(
@@ -3423,4 +3423,50 @@ fn bus_session_create_and_respawn_run_no_rc_shell_with_preserved_env() {
         "agents-custom-norc"
     );
     let _ = termd.kill_session(&session);
+}
+
+#[test]
+fn bus_ops_plain_and_json_match_contract() {
+    let mut env = TestEnv::new();
+
+    // Plain output: one default op per line, no running bus required.
+    let (out, res) = env.run(&["bus", "ops"]);
+    assert!(res.is_ok(), "agent bus ops failed: {res:?}\n{out}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines, agent_bus::DEFAULT_REMOTE_OPS);
+    assert!(
+        out.ends_with('\n'),
+        "plain output should end with a trailing newline"
+    );
+
+    // JSON output: served ops, default_remote_ops, and retired ops with metadata.
+    let (json_out, res) = env.run(&["bus", "ops", "--json"]);
+    assert!(res.is_ok(), "agent bus ops --json failed: {res:?}\n{json_out}");
+    let v: serde_json::Value = serde_json::from_str(&json_out).expect("valid JSON");
+    let got_ops: Vec<&str> = v["ops"]
+        .as_array()
+        .expect("ops array")
+        .iter()
+        .map(|x| x.as_str().expect("op string"))
+        .collect();
+    let got_defaults: Vec<&str> = v["default_remote_ops"]
+        .as_array()
+        .expect("default_remote_ops array")
+        .iter()
+        .map(|x| x.as_str().expect("op string"))
+        .collect();
+    assert_eq!(got_ops, agent_bus::ALL_OPS);
+    assert_eq!(got_defaults, agent_bus::DEFAULT_REMOTE_OPS);
+
+    let retired = v["retired"].as_array().expect("retired array");
+    assert_eq!(retired.len(), agent_bus::RETIRED_OPS.len());
+    for (got, want) in retired.iter().zip(agent_bus::RETIRED_OPS.iter()) {
+        assert_eq!(got["name"].as_str(), Some(want.name));
+        assert_eq!(got["retired_at"].as_str(), Some(want.retired_at));
+        assert_eq!(got["replaced_by"].as_str(), Some(want.replaced_by));
+    }
+
+    // Extra positional args are rejected.
+    let (_, res) = env.run(&["bus", "ops", "extra"]);
+    assert!(res.is_err(), "unexpected positional arg should be refused");
 }

@@ -1625,6 +1625,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_retired_ops_disjoint_from_served_ops() {
+        let mut seen = std::collections::HashSet::new();
+        for r in crate::contract::RETIRED_OPS {
+            assert!(!r.name.is_empty(), "retired op name must be non-empty");
+            assert!(
+                seen.insert(r.name),
+                "duplicate retired op {:?} in RETIRED_OPS",
+                r.name
+            );
+            assert!(
+                !ALL_OPS.contains(&r.name),
+                "retired op {:?} must not appear in ALL_OPS",
+                r.name
+            );
+            assert!(
+                !crate::contract::DEFAULT_REMOTE_OPS.contains(&r.name),
+                "retired op {:?} must not appear in DEFAULT_REMOTE_OPS",
+                r.name
+            );
+            if !r.replaced_by.is_empty() {
+                assert!(
+                    ALL_OPS.contains(&r.replaced_by),
+                    "retired op {:?} names unknown replacement {:?}",
+                    r.name,
+                    r.replaced_by
+                );
+            }
+        }
+    }
+
     fn verified(host: &str) -> Context {
         Context::background().with_caller(Caller::verified(host))
     }
