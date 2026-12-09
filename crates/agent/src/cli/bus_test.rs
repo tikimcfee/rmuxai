@@ -1570,3 +1570,102 @@ fn stop_signal_write_preserves_errno_on_full_pipe() {
         "signal handler self-pipe write must preserve thread errno"
     );
 }
+
+#[test]
+fn bus_session_env_and_respawn_overlay_configured_vars() {
+    let env = TestEnv::new();
+    let mut cfg = env.ctx.cfg().clone();
+    cfg.termd_namespace = "agents-custom".into();
+    cfg.display_namespace = "display-custom".into();
+    cfg.termd_binary = "/opt/bin/g3d-termd".into();
+    cfg.g3d_binary = "/opt/bin/g3d".into();
+
+    let ctx = Ctx::new(Box::new(std::io::sink()), Box::new(std::io::sink()));
+    ctx.set_cfg(cfg);
+
+    let got = bus_session_env(&ctx);
+    assert_eq!(
+        got.get("RMUXAI_TERMD_NS").map(String::as_str),
+        Some("agents-custom")
+    );
+    assert_eq!(
+        got.get("RMUXAI_DISPLAY_NS").map(String::as_str),
+        Some("display-custom")
+    );
+    assert_eq!(
+        got.get("G3D_TERMD_BIN").map(String::as_str),
+        Some("/opt/bin/g3d-termd")
+    );
+    assert_eq!(
+        got.get("G3D_BIN").map(String::as_str),
+        Some("/opt/bin/g3d")
+    );
+
+    // Also verify `respawn_bus_session` forwards `bus_session_env` to
+    // `respawn_pane_with_env` (L1: pre-upgrade bus sessions keep overrides).
+    struct RecordingOps {
+        respawn_env: std::sync::Mutex<Option<HashMap<String, String>>>,
+    }
+    impl agent_termd::Ops for RecordingOps {
+        fn namespace(&self) -> &str {
+            "agents-custom"
+        }
+        fn create_session(&self, _: &str, _: &HashMap<String, String>) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn create_session_in(
+            &self,
+            _: &str,
+            _: &str,
+            _: &HashMap<String, String>,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn kill_session(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn respawn_pane(&self, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn respawn_pane_with_env(
+            &self,
+            _: &str,
+            extra_env: &HashMap<String, String>,
+        ) -> anyhow::Result<()> {
+            *self.respawn_env.lock().unwrap() = Some(extra_env.clone());
+            Ok(())
+        }
+        fn session_exists(&self, _: &str) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+        fn list_sessions(&self) -> anyhow::Result<Vec<agent_termd::Session>> {
+            Ok(Vec::new())
+        }
+        fn send_keys(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn send_special_key(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn paste_text(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn capture(&self, _: &str, _: i32) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+        fn capture_styled(&self, _: &str, _: i32) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+        fn pane_pids(&self) -> anyhow::Result<HashMap<i32, String>> {
+            Ok(HashMap::new())
+        }
+    }
+
+    let ops = Arc::new(RecordingOps {
+        respawn_env: std::sync::Mutex::new(None),
+    });
+    ctx.set_termd(Arc::clone(&ops) as Arc<dyn agent_termd::Ops>);
+    respawn_bus_session(&ctx).unwrap();
+    let passed = ops.respawn_env.lock().unwrap().clone().unwrap();
+    assert_eq!(passed, got);
+}

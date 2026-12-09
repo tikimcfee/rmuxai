@@ -1372,14 +1372,18 @@ pub fn start_settings(
     Ok((s, from))
 }
 
-/// Explicit per-session env passed when creating the `rmux-bus` terminal so
-/// `agent bus run` keeps its configured namespace and termd binaries even
-/// though `caller_env` scrubs `RMUXAI_*` and `G3D_*` prefixes (friction #72).
-fn bus_session_env(ctx: &Ctx) -> HashMap<String, String> {
+/// Explicit per-session env passed when creating or respawning the `rmux-bus`
+/// terminal so `agent bus run` keeps its configured namespaces and termd
+/// binaries even though `caller_env` scrubs `RMUXAI_*` and `G3D_*` prefixes
+/// (friction #72).
+pub(crate) fn bus_session_env(ctx: &Ctx) -> HashMap<String, String> {
     let cfg = ctx.cfg();
     let mut env = HashMap::new();
     if !cfg.termd_namespace.is_empty() {
         env.insert("RMUXAI_TERMD_NS".into(), cfg.termd_namespace.clone());
+    }
+    if !cfg.display_namespace.is_empty() {
+        env.insert("RMUXAI_DISPLAY_NS".into(), cfg.display_namespace.clone());
     }
     if !cfg.termd_binary.is_empty() {
         env.insert("G3D_TERMD_BIN".into(), cfg.termd_binary.clone());
@@ -1921,7 +1925,8 @@ pub fn pause_bus_session(ctx: &Ctx) -> anyhow::Result<()> {
 fn respawn_bus_session(ctx: &Ctx) -> anyhow::Result<()> {
     let session = bus_session();
     let termd = ctx.termd()?;
-    if let Err(e) = termd.respawn_pane(&session) {
+    let env = bus_session_env(ctx);
+    if let Err(e) = termd.respawn_pane_with_env(&session, &env) {
         let fresh = |e: anyhow::Error| {
             e.context(format!(
                 "the bus is stopped, but its session {session} couldn't get a fresh shell"
@@ -1930,9 +1935,7 @@ fn respawn_bus_session(ctx: &Ctx) -> anyhow::Result<()> {
         if !format!("{e:#}").contains("not found") {
             return Err(fresh(e));
         }
-        termd
-            .create_session(&session, &bus_session_env(ctx))
-            .map_err(fresh)?;
+        termd.create_session(&session, &env).map_err(fresh)?;
     }
     Ok(())
 }

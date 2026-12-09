@@ -275,11 +275,17 @@ fn test_spawn_and_resume_scrub_tool_namespace_env_from_caller() {
         p
     };
     let fake_agent_bin = write_exec("agent", "#!/bin/sh\nexit 0\n");
+    let fake_termd_bin = write_exec("fake-termd-marker", "#!/bin/sh\nexit 0\n");
+    let fake_g3d_bin = write_exec("fake-g3d-marker", "#!/bin/sh\nexit 0\n");
     let _fake_agy_bin = write_exec(
         "agy",
-        "#!/bin/sh\nprintf '────────────────────\\n> \\n────────────────────\\n? for shortcuts\\n'\nsleep 300\n",
+        "#!/bin/sh\nprintf '────────────────────\\n> \\n────────────────────\\n? for shortcuts\\n'\nexec cat\n",
     );
 
+    let real_termd_bin = agent_termd::daemon_binary("")
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     let orig_path = std::env::var("PATH").unwrap_or_default();
     srv.env()
         .set("PATH", format!("{}:{orig_path}", bin_dir.display()));
@@ -287,26 +293,40 @@ fn test_spawn_and_resume_scrub_tool_namespace_env_from_caller() {
     srv.env().set("CLAUDE_CONFIG_DIR", "/tmp/user-claude-cfg");
     srv.env()
         .set("ANTIGRAVITY_APP_DATA_DIR", "/tmp/user-agy-data");
+    srv.env().set("RMUXAI_UNIT_PREFIX", "custom-rmux");
     srv.env().set("GOMUXAI_TERMD_NS", "stale-gomuxai-ns");
     srv.env().set("GOMUXAI_DATA_DIR", "/stale/gomuxai");
     srv.env().set("RMUXAI_X", "stale-rmuxai-x");
     srv.env().set("RMUXAI_TERMD_NS", "stale-caller-ns");
+    srv.env().set("RMUXAI_DISPLAY_NS", "stale-display-ns");
     srv.env().set("RMUXAI_PRACTICE_VER", "v999");
     srv.env().set("G3D_SESSION", "stale-g3d-session");
+    srv.env().set("G3D_BIN", "/stale/g3d");
+    srv.env().set("G3D_TERMD_BIN", "/stale/g3d-termd");
     srv.env().set("AGENT_NAME", "stale-parent");
     srv.env().set("AGENT_HOST", "stale-host");
     srv.env().set("AI_AGENT", "claude");
     srv.env().set("CLAUDECODE", "1");
+    srv.env().set("CLAUDE_PID", "99999");
+    srv.env().set("CLAUDE_EFFORT", "high");
     srv.env().set("CLAUDE_CODE_SESSION_ID", "stale-claude-sess");
+    srv.env()
+        .set("CLAUDE_CODE_MESSAGING_TOKEN", "stale-msg-token");
+    srv.env()
+        .set("CLAUDE_CODE_MESSAGING_SOCKET", "/tmp/stale-msg.sock");
+    srv.env().set("CLAUDE_CODE_CHILD_SESSION", "1");
     srv.env().set("ANTIGRAVITY_CSRF_TOKEN", "stale-csrf");
     srv.env().set("ANTIGRAVITY_FUTURE_VAR", "stale-future");
     srv.env().set("AGY_SESSION_ID", "stale-agy-sess");
 
     let data = root.path().join(".rmuxai");
     let p = |s: &str| data.join(s).to_string_lossy().into_owned();
+    let cfg_termd_bin = fake_termd_bin.to_string_lossy().into_owned();
+    let cfg_g3d_bin = fake_g3d_bin.to_string_lossy().into_owned();
     let cfg = Config {
         backend: "agy".into(),
         termd_namespace: ns.into(),
+        display_namespace: "display-live".into(),
         database_path: p("rmuxai.db"),
         log_dir: p("logs"),
         state_dir: p("state"),
@@ -315,6 +335,8 @@ fn test_spawn_and_resume_scrub_tool_namespace_env_from_caller() {
         startup_delay: std::time::Duration::ZERO,
         submit_wait: std::time::Duration::ZERO,
         agent_binary: fake_agent_bin.to_string_lossy().into_owned(),
+        termd_binary: cfg_termd_bin.clone(),
+        g3d_binary: cfg_g3d_bin.clone(),
         host: "live-host".into(),
         ..Default::default()
     };
@@ -322,6 +344,7 @@ fn test_spawn_and_resume_scrub_tool_namespace_env_from_caller() {
     let store = Arc::new(Store::open(&cfg.database_path).unwrap());
     let client = agent_termd::Client::new(agent_termd::Options {
         namespace: ns.into(),
+        daemon_bin: real_termd_bin,
         ..Default::default()
     })
     .unwrap();
@@ -356,7 +379,12 @@ fn test_spawn_and_resume_scrub_tool_namespace_env_from_caller() {
             "G3D_SESSION",
             "AI_AGENT",
             "CLAUDECODE",
+            "CLAUDE_PID",
+            "CLAUDE_EFFORT",
             "CLAUDE_CODE_SESSION_ID",
+            "CLAUDE_CODE_MESSAGING_TOKEN",
+            "CLAUDE_CODE_MESSAGING_SOCKET",
+            "CLAUDE_CODE_CHILD_SESSION",
             "ANTIGRAVITY_CSRF_TOKEN",
             "ANTIGRAVITY_FUTURE_VAR",
             "AGY_SESSION_ID",
@@ -371,6 +399,21 @@ fn test_spawn_and_resume_scrub_tool_namespace_env_from_caller() {
             tc.session_env(session_name, "RMUXAI_TERMD_NS"),
             ns,
             "{phase}: RMUXAI_TERMD_NS should come from service config, not caller"
+        );
+        assert_eq!(
+            tc.session_env(session_name, "RMUXAI_DISPLAY_NS"),
+            "display-live",
+            "{phase}: RMUXAI_DISPLAY_NS should come from service config, not caller"
+        );
+        assert_eq!(
+            tc.session_env(session_name, "G3D_TERMD_BIN"),
+            cfg_termd_bin,
+            "{phase}: G3D_TERMD_BIN should come from service config, not caller"
+        );
+        assert_eq!(
+            tc.session_env(session_name, "G3D_BIN"),
+            cfg_g3d_bin,
+            "{phase}: G3D_BIN should come from service config, not caller"
         );
         assert_eq!(
             tc.session_env(session_name, "AGENT_NAME"),
@@ -396,6 +439,11 @@ fn test_spawn_and_resume_scrub_tool_namespace_env_from_caller() {
             tc.session_env(session_name, "ANTIGRAVITY_APP_DATA_DIR"),
             "/tmp/user-agy-data",
             "{phase}: user ANTIGRAVITY_APP_DATA_DIR must be preserved"
+        );
+        assert_eq!(
+            tc.session_env(session_name, "RMUXAI_UNIT_PREFIX"),
+            "custom-rmux",
+            "{phase}: RMUXAI_UNIT_PREFIX must be preserved"
         );
     };
 

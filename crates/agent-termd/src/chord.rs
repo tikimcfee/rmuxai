@@ -32,9 +32,9 @@ pub const SCRUBBED_CALLER_PREFIXES: &[&str] = &["GOMUXAI_", "RMUXAI_", "G3D_", "
 
 /// Exact caller variables scrubbed from `env_base`: shell-transient state,
 /// parent-agent identity (re-supplied authoritatively via `create.env`), and
-/// selective Claude/Agy runtime session vars (preserving user auth/provider
-/// settings such as `CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_USE_BEDROCK`,
-/// `CLAUDE_CODE_USE_VERTEX`).
+/// selective Claude/Agy runtime session & capability vars (preserving user
+/// auth/provider settings such as `CLAUDE_CONFIG_DIR`,
+/// `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`).
 pub const SCRUBBED_CALLER_VARS: &[&str] = &[
     "SHLVL",
     "OLDPWD",
@@ -44,19 +44,34 @@ pub const SCRUBBED_CALLER_VARS: &[&str] = &[
     "AGENT_HOST",
     "AI_AGENT",
     "CLAUDECODE",
+    "CLAUDE_PID",
+    "CLAUDE_EFFORT",
     "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_EXECPATH",
     "CLAUDE_CODE_SSE_PORT",
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_CODE_PARENT_SESSION_ID",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_CHILD_NOTES_DIR",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
     "AGY_SESSION_ID",
 ];
 
 /// Narrow exceptions under [`SCRUBBED_CALLER_PREFIXES`] preserved in `env_base`:
 /// - `ANTIGRAVITY_APP_DATA_DIR`: user-configured agy data directory.
-/// - `RMUXAI_TEST_TERMD_DIR`: test-only socket-directory safety fence that keeps
-///   subprocesses inside test panes confined to the test's private termd daemon
-///   (never set outside tests; see `crate::TEST_SERVER_ENV`).
-pub const PRESERVED_CALLER_VARS: &[&str] = &["ANTIGRAVITY_APP_DATA_DIR", crate::TEST_SERVER_ENV];
+/// - `RMUXAI_UNIT_PREFIX`: systemd unit prefix for a parallel rmuxai install
+///   (no config field; read directly by `agent bus service`).
+/// - `RMUXAI_TEST_TERMD_DIR` / `RMUXAI_TEST_OWN_TERMD_DIR`: test-only socket
+///   isolation fences keeping subprocesses inside test panes confined to the
+///   test's private termd daemon (never set outside tests).
+pub const PRESERVED_CALLER_VARS: &[&str] = &[
+    "ANTIGRAVITY_APP_DATA_DIR",
+    "RMUXAI_UNIT_PREFIX",
+    crate::TEST_SERVER_ENV,
+    crate::OWN_DIR_TEST_ENV,
+];
 
 /// Returns whether `name` must be scrubbed from `caller_env` (`env_base`).
 pub fn is_scrubbed_caller_var(name: &str) -> bool {

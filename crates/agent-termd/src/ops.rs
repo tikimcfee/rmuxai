@@ -86,6 +86,17 @@ pub trait Ops: Send + Sync {
     /// terminal id, preserving its working directory and environment.
     fn respawn_pane(&self, session: &str) -> Result<()>;
 
+    /// Like [`Self::respawn_pane`], overlaying `extra_env` onto the session's
+    /// preserved request environment (used when restarting a bus session so
+    /// configured namespace/binary overrides survive pre-upgrade sessions).
+    fn respawn_pane_with_env(
+        &self,
+        session: &str,
+        _extra_env: &HashMap<String, String>,
+    ) -> Result<()> {
+        self.respawn_pane(session)
+    }
+
     /// Reports whether a live terminal named `name` exists.
     fn session_exists(&self, name: &str) -> Result<bool>;
 
@@ -220,6 +231,14 @@ impl<T: Ops + ?Sized> Ops for &T {
         (**self).respawn_pane(session)
     }
 
+    fn respawn_pane_with_env(
+        &self,
+        session: &str,
+        extra_env: &HashMap<String, String>,
+    ) -> Result<()> {
+        (**self).respawn_pane_with_env(session, extra_env)
+    }
+
     fn session_exists(&self, name: &str) -> Result<bool> {
         (**self).session_exists(name)
     }
@@ -315,6 +334,14 @@ impl<T: Ops + ?Sized> Ops for Box<T> {
         (**self).respawn_pane(session)
     }
 
+    fn respawn_pane_with_env(
+        &self,
+        session: &str,
+        extra_env: &HashMap<String, String>,
+    ) -> Result<()> {
+        (**self).respawn_pane_with_env(session, extra_env)
+    }
+
     fn session_exists(&self, name: &str) -> Result<bool> {
         (**self).session_exists(name)
     }
@@ -408,6 +435,14 @@ impl<T: Ops + ?Sized> Ops for Arc<T> {
 
     fn respawn_pane(&self, session: &str) -> Result<()> {
         (**self).respawn_pane(session)
+    }
+
+    fn respawn_pane_with_env(
+        &self,
+        session: &str,
+        extra_env: &HashMap<String, String>,
+    ) -> Result<()> {
+        (**self).respawn_pane_with_env(session, extra_env)
     }
 
     fn session_exists(&self, name: &str) -> Result<bool> {

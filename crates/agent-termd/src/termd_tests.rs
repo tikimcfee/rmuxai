@@ -267,20 +267,31 @@ fn test_caller_env() {
         OsStr::new("HTTPS_PROXY=http://127.0.0.1:8080"),
         OsStr::new("CLAUDE_CONFIG_DIR=/tmp/user-claude-cfg"),
         OsStr::new("ANTIGRAVITY_APP_DATA_DIR=/tmp/agy-data"),
+        OsStr::new("RMUXAI_UNIT_PREFIX=custom-rmux"),
         OsStr::new("RMUXAI_TEST_TERMD_DIR=/tmp/test-termd"),
+        OsStr::new("RMUXAI_TEST_OWN_TERMD_DIR=/tmp/test-own-termd"),
         OsStr::new("G3D_BIN=/usr/local/bin/g3d"),
         OsStr::new("G3D_TERMD_BIN=/usr/local/bin/g3d-termd"),
         OsStr::new("G3D_SESSION=old-session"),
         OsStr::new("GOMUXAI_TERMD_NS=stale-ns"),
         OsStr::new("GOMUXAI_DATA_DIR=/tmp/old-gomuxai"),
         OsStr::new("RMUXAI_TERMD_NS=agents"),
+        OsStr::new("RMUXAI_DISPLAY_NS=stale-display"),
         OsStr::new("RMUXAI_X=stale-rmuxai"),
         OsStr::new("RMUXAI_PRACTICE_VER=v99"),
         OsStr::new("AGENT_NAME=parent"),
         OsStr::new("AGENT_HOST=old-host"),
         OsStr::new("AI_AGENT=claude"),
         OsStr::new("CLAUDECODE=1"),
+        OsStr::new("CLAUDE_PID=12345"),
+        OsStr::new("CLAUDE_EFFORT=high"),
         OsStr::new("CLAUDE_CODE_SESSION_ID=sess-1"),
+        OsStr::new("CLAUDE_CODE_EXECPATH=/opt/claude"),
+        OsStr::new("CLAUDE_CODE_CHILD_SESSION=1"),
+        OsStr::new("CLAUDE_CODE_CHILD_NOTES_DIR=/tmp/notes"),
+        OsStr::new("CLAUDE_CODE_SESSION_ATTENDED=1"),
+        OsStr::new("CLAUDE_CODE_MESSAGING_TOKEN=secret-msg-token"),
+        OsStr::new("CLAUDE_CODE_MESSAGING_SOCKET=/tmp/msg.sock"),
         OsStr::new("ANTIGRAVITY_CSRF_TOKEN=tok"),
         OsStr::new("ANTIGRAVITY_FUTURE_SESSION=future"),
         OsStr::new("AGY_SESSION_ID=agy-1"),
@@ -319,8 +330,16 @@ fn test_caller_env() {
         Some("/tmp/agy-data")
     );
     assert_eq!(
+        got.get("RMUXAI_UNIT_PREFIX").map(String::as_str),
+        Some("custom-rmux")
+    );
+    assert_eq!(
         got.get("RMUXAI_TEST_TERMD_DIR").map(String::as_str),
         Some("/tmp/test-termd")
+    );
+    assert_eq!(
+        got.get("RMUXAI_TEST_OWN_TERMD_DIR").map(String::as_str),
+        Some("/tmp/test-own-termd")
     );
 
     for rejected in [
@@ -342,13 +361,22 @@ fn test_caller_env() {
         "GOMUXAI_TERMD_NS",
         "GOMUXAI_DATA_DIR",
         "RMUXAI_TERMD_NS",
+        "RMUXAI_DISPLAY_NS",
         "RMUXAI_X",
         "RMUXAI_PRACTICE_VER",
         "AGENT_NAME",
         "AGENT_HOST",
         "AI_AGENT",
         "CLAUDECODE",
+        "CLAUDE_PID",
+        "CLAUDE_EFFORT",
         "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_CODE_EXECPATH",
+        "CLAUDE_CODE_CHILD_SESSION",
+        "CLAUDE_CODE_CHILD_NOTES_DIR",
+        "CLAUDE_CODE_SESSION_ATTENDED",
+        "CLAUDE_CODE_MESSAGING_TOKEN",
+        "CLAUDE_CODE_MESSAGING_SOCKET",
         "ANTIGRAVITY_CSRF_TOKEN",
         "ANTIGRAVITY_FUTURE_SESSION",
         "AGY_SESSION_ID",

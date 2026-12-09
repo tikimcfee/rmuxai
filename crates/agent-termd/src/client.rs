@@ -661,16 +661,29 @@ impl Client {
     /// terminal id, preserving its directory, original caller `env_base`, and
     /// request `env`.
     pub fn respawn_pane(&self, session: &str) -> Result<()> {
+        self.respawn_pane_with_env(session, &HashMap::new())
+    }
+
+    /// Like [`Self::respawn_pane`], overlaying `extra_env` onto the session's
+    /// preserved request `env`.
+    pub fn respawn_pane_with_env(
+        &self,
+        session: &str,
+        extra_env: &HashMap<String, String>,
+    ) -> Result<()> {
         let st = self.status()?;
         let found = st
             .terminals
             .iter()
             .find(|t| t.id == session)
             .ok_or_else(|| anyhow::anyhow!("session {} not found", quote(session)))?;
-        let (base_env, req_env) = match self.terminal_env_of(session) {
+        let (base_env, mut req_env) = match self.terminal_env_of(session) {
             Some((b, r)) => (b, r),
             None => (caller_env_os(), HashMap::new()),
         };
+        for (k, v) in extra_env {
+            req_env.insert(k.clone(), v.clone());
+        }
         if let Err(err) = self.kill_session(session)
             && !err.to_string().contains("not found")
         {
@@ -1087,6 +1100,14 @@ impl Ops for Client {
 
     fn respawn_pane(&self, session: &str) -> Result<()> {
         Client::respawn_pane(self, session)
+    }
+
+    fn respawn_pane_with_env(
+        &self,
+        session: &str,
+        extra_env: &HashMap<String, String>,
+    ) -> Result<()> {
+        Client::respawn_pane_with_env(self, session, extra_env)
     }
 
     fn session_exists(&self, name: &str) -> Result<bool> {
