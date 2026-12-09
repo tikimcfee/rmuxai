@@ -467,13 +467,13 @@ unsafe fn errno_ptr() -> *mut libc::c_int {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn save_errno() -> libc::c_int {
+pub(super) fn save_errno() -> libc::c_int {
     // SAFETY: reading this thread's errno is async-signal-safe.
     unsafe { *errno_ptr() }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn restore_errno(saved: libc::c_int) {
+pub(super) fn restore_errno(saved: libc::c_int) {
     // SAFETY: restoring this thread's errno is async-signal-safe.
     unsafe {
         *errno_ptr() = saved;
@@ -481,12 +481,12 @@ fn restore_errno(saved: libc::c_int) {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn save_errno() -> libc::c_int {
+pub(super) fn save_errno() -> libc::c_int {
     0
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn restore_errno(_saved: libc::c_int) {}
+pub(super) fn restore_errno(_saved: libc::c_int) {}
 
 fn write_stop_signal_byte(fd: RawFd) {
     let saved = save_errno();

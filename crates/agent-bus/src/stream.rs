@@ -3390,7 +3390,11 @@ impl LinkTracker {
     /// gate still shows `host` alive and serving, link-wait codes (`BusDown`,
     /// `HostOffline`, `NotReady`) map to [`StreamErrorCode::Refused`] so
     /// callers fail loud with `message` rather than parking on a `watch_links`
-    /// transition that will not arrive.
+    /// transition that will not arrive. In the narrow race where `op_conn`
+    /// fails or a stopping remote target replies before `alive_conn` processes
+    /// the corresponding bus-down or liveliness-`DELETE` event, this
+    /// deliberately accepts failing loud with `Refused` over risking an
+    /// unbounded wait.
     fn clamp_error_to_gate(
         &self,
         host: &str,

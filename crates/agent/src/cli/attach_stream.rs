@@ -357,7 +357,13 @@ fn attach_remote_session_inner(
         drop(stream);
 
         let (status, forwarded_stop_sig) =
-            wait_child_and_watch(&mut child, &mut watcher, &signals)?;
+            match wait_child_and_watch(&mut child, &mut watcher, &signals) {
+                Ok(res) => res,
+                Err(err) => {
+                    saved_tty.restore();
+                    return Err(err);
+                }
+            };
 
         // Restore saved terminal state after every non-zero `g3d` exit
         // (including signal death, exit 75 before redial, or exit 1/2/3/4/101).
@@ -990,6 +996,16 @@ impl WatchLinksClient {
         sock_path: &Path,
         signals: &AttachSignals,
     ) -> LinkWaitOutcome {
+        self.wait_for_link_up_with_hook(bus_dir, sock_path, signals, || {})
+    }
+
+    fn wait_for_link_up_with_hook(
+        &mut self,
+        bus_dir: &Path,
+        sock_path: &Path,
+        signals: &AttachSignals,
+        mut on_dir_wait: impl FnMut(),
+    ) -> LinkWaitOutcome {
         let mut dir_watcher: Option<BusDirWatcher> = None;
         let mut wait_dir_before_connect = false;
 
@@ -1003,6 +1019,7 @@ impl WatchLinksClient {
                 dw.refresh(bus_dir);
                 if wait_dir_before_connect {
                     wait_dir_before_connect = false;
+                    on_dir_wait();
                     dw.wait_or_wake_nodrain(signals.wake_fd(), &STOP_FLAG);
                     continue;
                 }
@@ -1025,6 +1042,7 @@ impl WatchLinksClient {
                         return LinkWaitOutcome::Interrupted(sig);
                     }
                     Err(_) => {
+                        on_dir_wait();
                         dw.wait_or_wake_nodrain(signals.wake_fd(), &STOP_FLAG);
                         continue;
                     }
@@ -1139,15 +1157,19 @@ const fn sig_ignore_bit(sig: libc::c_int) -> u8 {
 }
 
 extern "C" fn on_attach_signal(sig: libc::c_int) {
-    if sig != libc::SIGCHLD {
-        STOP_FLAG.store(true, Ordering::SeqCst);
-    }
+    let saved_errno = super::bus::save_errno();
     let fd = SIGNAL_WAKE_WR.load(Ordering::Acquire);
     if fd >= 0 {
         let byte = [sig as u8];
         // SAFETY: 1-byte write to non-blocking pipe fd is async-signal-safe.
         let _ = unsafe { libc::write(fd, byte.as_ptr().cast(), 1) };
     }
+    if sig != libc::SIGCHLD {
+        // Store AFTER writing the pipe byte so any observer seeing
+        // `STOP_FLAG == true` is guaranteed the byte is already in `wake_rd`.
+        STOP_FLAG.store(true, Ordering::SeqCst);
+    }
+    super::bus::restore_errno(saved_errno);
 }
 
 struct AttachSignals {
@@ -1641,9 +1663,12 @@ mod tests {
         let sock_path = stream_socket_path(&bus_dir);
 
         // First listener accepts one watch_links connection and closes
-        // immediately (EOF before any snapshot).
+        // immediately (EOF before any snapshot). It stays bound until the
+        // waiter proves it entered BusDirWatcher (`entered_dir_wait_rx`), so
+        // without the L3 fix the waiter would reconnect to `ln1` instead of
+        // parking and `entered_dir_wait_rx` would never fire.
         let ln1 = UnixListener::bind(&sock_path).unwrap();
-        let (first_eof_tx, first_eof_rx) = std::sync::mpsc::channel::<()>();
+        let (entered_dir_wait_tx, entered_dir_wait_rx) = std::sync::mpsc::channel::<()>();
         let (rebound_tx, rebound_rx) = std::sync::mpsc::channel::<()>();
         let sock_path_srv = sock_path.clone();
         let accepts_on_first = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1653,10 +1678,9 @@ mod tests {
             accepts_cl.fetch_add(1, Ordering::SeqCst);
             let _ = read_reply_line_exact(&mut conn);
             drop(conn);
-            let _ = first_eof_tx.send(());
 
-            // Wait for main thread to confirm no busy-spin reconnect happened,
-            // then swap in a healthy listener that emits bus+link up.
+            // Wait strictly until `wait_for_link_up` has entered BusDirWatcher
+            // (which cannot happen while `ln1` is accepting unless L3 parked).
             rebound_rx.recv().unwrap();
             ln1.set_nonblocking(true).unwrap();
             assert!(
@@ -1698,16 +1722,18 @@ mod tests {
                 transition_seq: 0,
             };
             let up = matches!(
-                w.wait_for_link_up(&bus_dir_w, &sock_path_w, &signals),
+                w.wait_for_link_up_with_hook(&bus_dir_w, &sock_path_w, &signals, || {
+                    let _ = entered_dir_wait_tx.send(());
+                }),
                 LinkWaitOutcome::Up
             );
             let _ = done_tx.send(up);
         });
 
-        first_eof_rx
+        entered_dir_wait_rx
             .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
-        // Trigger swap to healthy listener (which checks ln1 had no 2nd accept).
+            .expect("EOF before any snapshot must park on BusDirWatcher before reconnecting");
+        // Now swap to healthy listener (which also asserts ln1 saw zero 2nd accepts).
         rebound_tx.send(()).unwrap();
         let up = done_rx
             .recv_timeout(std::time::Duration::from_secs(5))
