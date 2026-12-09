@@ -15,8 +15,9 @@ fn set(xs: &[&str]) -> BTreeSet<String> {
     xs.iter().map(|s| s.to_string()).collect()
 }
 
-/// A small invented command tree: `agent send`, `agent wait`, `agent dream
-/// memory check`, `agent dream note`, with a global --json.
+/// A small invented command tree: `agent send`, `agent wait`, `agent status`,
+/// `agent dream memory check`, `agent dream note`, `agent dream run` and
+/// `agent dream gather`, with a global --json.
 fn commands() -> AgentCommands {
     let mut c = AgentCommands::default();
     let mut add = |path: &str, subs: &[&str], needs_sub: bool, flags: &[&str]| {
@@ -32,13 +33,16 @@ fn commands() -> AgentCommands {
             },
         );
     };
-    add("", &["send", "wait", "dream"], true, &["quiet"]);
-    add("send", &[], false, &["now"]);
+    add("", &["send", "wait", "status", "dream"], true, &["quiet"]);
+    add("send", &[], false, &["now", "replace"]);
     add("wait", &[], false, &["for", "next", "timeout"]);
-    add("dream", &["memory", "note"], true, &[]);
+    add("status", &[], false, &["receipt"]);
+    add("dream", &["memory", "note", "run", "gather"], true, &[]);
     add("dream memory", &["check"], true, &["dir"]);
     add("dream memory check", &[], false, &["dir", "repo"]);
     add("dream note", &[], false, &[]);
+    add("dream run", &[], false, &["project", "global"]);
+    add("dream gather", &[], false, &["project"]);
     c
 }
 
@@ -215,6 +219,33 @@ fn agent_subcommands_and_flags() {
             "g.md:3: `agent send x --later`: agent send has no --later flag",
             "g.md:4: `--bogus`: agent dream memory check has no --bogus flag",
             "g.md:6: `bin/agent sned`: agent has no subcommand \"sned\"",
+        ]
+    );
+}
+
+/// Friction #56: `run|gather` stands for both commands, each checked on its
+/// own, and a line that names `send` as a bare word doesn't pin its loose
+/// flags on the one `agent status` command it also shows.
+#[test]
+fn agent_alternatives_and_bare_command_words() {
+    let f = fixture();
+    write(
+        &f.mem,
+        "g.md",
+        "`agent dream run|gather --project DIR`\n\
+         `agent dream run|gather --global`\n\
+         `agent dream run|gahter`\n\
+         `send` takes `--now` and `--replace`; `agent status x --receipt 3` reads it\n\
+         `agent status x` and `--now`\n\
+         `status` and `agent status x` and `--bogus`\n",
+    );
+    assert_eq!(
+        found(&f),
+        vec![
+            "g.md:2: `agent dream run|gather --global`: agent dream gather has no --global flag",
+            "g.md:3: `agent dream run|gahter`: agent dream has no subcommand \"gahter\"",
+            "g.md:5: `--now`: agent status has no --now flag",
+            "g.md:6: `--bogus`: agent status has no --bogus flag",
         ]
     );
 }

@@ -481,41 +481,80 @@ fn long_flags<'a>(words: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
         .collect()
 }
 
+/// The word lists an `agent` token's words stand for: one, or one per
+/// alternative when a word before the first flag is written `a|b` (as in
+/// `agent dream run|gather --project DIR`), each alternative a plain word.
+fn alternatives<'a>(words: &[&'a str]) -> Vec<Vec<&'a str>> {
+    for (i, w) in words.iter().enumerate() {
+        if w.starts_with('-') {
+            break;
+        }
+        if !w.contains('|') {
+            continue;
+        }
+        let alts: Vec<&str> = w.split('|').collect();
+        if !alts.iter().all(|a| is_word(a)) {
+            break;
+        }
+        return alts
+            .into_iter()
+            .map(|a| {
+                let mut v = words.to_vec();
+                v[i] = a;
+                v
+            })
+            .collect();
+    }
+    vec![words.to_vec()]
+}
+
 /// Findings for `agent` tokens on one line: unknown subcommands, and flags the
 /// command doesn't take. A flag in its own backticks on the line counts when the
 /// line names exactly one `agent` command and nothing else that looks like a
-/// command.
+/// command: no other command line, and no bare word naming another top-level
+/// `agent` command (`send` in "send's `--now`").
 fn stale_agent(line_spans: &[&str], cmds: &AgentCommands) -> Vec<(String, String)> {
-    let mut out = Vec::new();
+    let mut out: Vec<(String, String)> = Vec::new();
     let mut resolved: Vec<String> = Vec::new();
     let mut other_commands = 0;
+    let mut bare_commands: Vec<&str> = Vec::new();
+    let top = cmds.commands.get("");
     for s in line_spans {
         let Some(words) = agent_words(s) else {
             if s.contains(' ') && !s.starts_with('-') {
                 other_commands += 1;
+            } else if top.is_some_and(|t| t.subs.contains(*s)) {
+                bare_commands.push(s);
             }
             continue;
         };
         if words.is_empty() {
             continue;
         }
-        match resolve_agent(&words, cmds) {
-            Err(Some(why)) => out.push(((*s).to_string(), why)),
-            Err(None) => {}
-            Ok(path) => {
-                let cmd = &cmds.commands[&path];
-                for f in long_flags(words.iter().copied()) {
-                    if !cmd.flags.contains(f) {
-                        out.push(((*s).to_string(), no_flag(&path, f)));
+        for words in alternatives(&words) {
+            match resolve_agent(&words, cmds) {
+                Err(Some(why)) => out.push(((*s).to_string(), why)),
+                Err(None) => {}
+                Ok(path) => {
+                    let cmd = &cmds.commands[&path];
+                    for f in long_flags(words.iter().copied()) {
+                        if !cmd.flags.contains(f) {
+                            out.push(((*s).to_string(), no_flag(&path, f)));
+                        }
+                    }
+                    if !resolved.contains(&path) {
+                        resolved.push(path);
                     }
                 }
-                resolved.push(path);
             }
         }
     }
     if let [path] = resolved.as_slice()
         && other_commands == 0
         && !path.is_empty()
+        && bare_commands
+            .iter()
+            .all(|b| path.split(' ').next() == Some(*b))
     {
         let cmd = &cmds.commands[path];
         for s in line_spans {
