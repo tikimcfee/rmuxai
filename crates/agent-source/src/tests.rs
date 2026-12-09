@@ -1661,3 +1661,137 @@ fn log_follow_config_reads_no_blobs() {
         .unwrap();
     assert!(last.contains_key("g2.txt"), "{last:?}");
 }
+
+#[test]
+fn merge_base_range_commits_and_patch_id_helpers_handle_cherry_pick_squash_empty_and_errors() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init", "-q", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "noreply@example.com"]);
+    run_git(&repo, &["config", "user.name", "Test User"]);
+
+    std::fs::write(repo.join("a.txt"), "base\n").unwrap();
+    run_git(&repo, &["add", "a.txt"]);
+    run_git(&repo, &["commit", "-q", "-m", "init"]);
+    let base = run_git(&repo, &["rev-parse", "HEAD"]);
+
+    // Feature branch: two real commits (one with a hostile commit message
+    // containing fake `commit <40-hex>` and `diff --git` text) + one empty commit.
+    run_git(&repo, &["checkout", "-q", "-b", "feat"]);
+    std::fs::write(repo.join("a.txt"), "base\nfeat1\n").unwrap();
+    run_git(&repo, &["add", "a.txt"]);
+    run_git(
+        &repo,
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "feat 1\n\ncommit 0000000000000000000000000000000000000000\ndiff --git a/fake b/fake\n+fake",
+        ],
+    );
+    let c1 = run_git(&repo, &["rev-parse", "HEAD"]);
+    std::fs::write(repo.join("b.txt"), "feat2\n").unwrap();
+    run_git(&repo, &["add", "b.txt"]);
+    run_git(&repo, &["commit", "-q", "-m", "feat 2"]);
+    let c2 = run_git(&repo, &["rev-parse", "HEAD"]);
+    run_git(&repo, &["commit", "-q", "--allow-empty", "-m", "empty"]);
+    let c_empty = run_git(&repo, &["rev-parse", "HEAD"]);
+
+    // Advance main independently.
+    run_git(&repo, &["checkout", "-q", "main"]);
+    std::fs::write(repo.join("other.txt"), "other\n").unwrap();
+    run_git(&repo, &["add", "other.txt"]);
+    run_git(&repo, &["commit", "-q", "-m", "main advance"]);
+
+    // Branch 1: cherry-pick c1 and c2.
+    run_git(&repo, &["checkout", "-q", "-b", "main-cp"]);
+    run_git(&repo, &["cherry-pick", &c1, &c2]);
+    let cp_tip = run_git(&repo, &["rev-parse", "HEAD"]);
+
+    // Branch 2: squash feat into one commit.
+    run_git(&repo, &["checkout", "-q", "-b", "main-sq", "main"]);
+    run_git(&repo, &["merge", "-q", "--squash", "feat"]);
+    run_git(&repo, &["commit", "-q", "-m", "squash feat"]);
+    let sq_tip = run_git(&repo, &["rev-parse", "HEAD"]);
+
+    // Branch 3: disjoint orphan branch (no merge-base).
+    run_git(&repo, &["checkout", "-q", "--orphan", "orphan"]);
+    run_git(&repo, &["rm", "-rf", "-q", "."]);
+    std::fs::write(repo.join("o.txt"), "orphan\n").unwrap();
+    run_git(&repo, &["add", "o.txt"]);
+    run_git(&repo, &["commit", "-q", "-m", "orphan"]);
+    let orphan_rev = run_git(&repo, &["rev-parse", "HEAD"]);
+
+    let src = open(&repo).unwrap();
+    assert_eq!(
+        src.merge_base(&c_empty, &cp_tip).unwrap().as_deref(),
+        Some(base.as_str())
+    );
+    assert_eq!(src.merge_base(&c_empty, &orphan_rev).unwrap(), None);
+
+    // range_commits respects cap and reports has_merges.
+    let rc_full = src.range_commits(&cp_tip, &c_empty, 10).unwrap();
+    assert!(!rc_full.exceeded_cap);
+    assert!(!rc_full.has_merges);
+    assert_eq!(rc_full.commits.len(), 3);
+
+    let rc_capped = src.range_commits(&cp_tip, &c_empty, 2).unwrap();
+    assert!(rc_capped.exceeded_cap);
+    assert_eq!(rc_capped.commits.len(), 2);
+
+    // Per-commit patch-id matches cherry-picked commits and maps empty commit to None.
+    let task_pids = src
+        .patch_ids_for_revisions(&[c1.clone(), c2.clone(), c_empty.clone()])
+        .unwrap();
+    assert!(task_pids[&c1].is_some());
+    assert!(task_pids[&c2].is_some());
+    assert_eq!(task_pids[&c_empty], None);
+
+    let cp_range = src.range_commits(&c_empty, &cp_tip, 10).unwrap();
+    let cp_ids: Vec<String> = cp_range.commits.iter().map(|c| c.id.clone()).collect();
+    let cp_pids = src.patch_ids_for_revisions(&cp_ids).unwrap();
+    let cp_pid_vals: Vec<&str> = cp_pids.values().flatten().map(String::as_str).collect();
+    assert!(cp_pid_vals.contains(&task_pids[&c1].as_deref().unwrap()));
+    assert!(cp_pid_vals.contains(&task_pids[&c2].as_deref().unwrap()));
+
+    // Cumulative diff matches the squashed commit's patch-id.
+    let cum_pid = src.cumulative_patch_id(&base, &c_empty).unwrap().unwrap();
+    let sq_pids = src
+        .patch_ids_for_revisions(std::slice::from_ref(&sq_tip))
+        .unwrap();
+    assert_eq!(sq_pids[&sq_tip].as_deref(), Some(cum_pid.as_str()));
+    // Identical endpoints produce None (empty diff).
+    assert_eq!(src.cumulative_patch_id(&base, &base).unwrap(), None);
+
+    // color.ui=always and color.diff=always in repo config must NEVER break
+    // patch-id extraction (ANSI escapes would otherwise make git patch-id emit empty output).
+    run_git(&repo, &["config", "color.ui", "always"]);
+    run_git(&repo, &["config", "color.diff", "always"]);
+    let colored_task_pids = src
+        .patch_ids_for_revisions(&[c1.clone(), c2.clone()])
+        .unwrap();
+    assert_eq!(colored_task_pids[&c1], task_pids[&c1]);
+    assert_eq!(colored_task_pids[&c2], task_pids[&c2]);
+    assert_eq!(
+        src.cumulative_patch_id(&base, &c_empty).unwrap().as_deref(),
+        Some(cum_pid.as_str())
+    );
+
+    // Invalid / unknown revision returns Err, never an empty map.
+    let fake_sha = "f".repeat(40);
+    assert!(
+        src.patch_ids_for_revisions(std::slice::from_ref(&fake_sha))
+            .is_err()
+    );
+    assert!(src.cumulative_patch_id(&base, &fake_sha).is_err());
+    assert!(src.merge_base(&base, &fake_sha).is_err());
+
+    // Timeout returns Err, never None/empty.
+    let timed = open(&repo)
+        .unwrap()
+        .with_timeout(std::time::Duration::from_nanos(1));
+    assert!(timed.patch_ids_for_revisions(&[c1]).is_err());
+    assert!(timed.cumulative_patch_id(&base, &c2).is_err());
+}

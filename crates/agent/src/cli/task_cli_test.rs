@@ -7228,3 +7228,972 @@ fn run_unpromote_refuses_without_the_store_unless_forced() {
     let (res, _) = run_cli_with_cwd(&env, &cwd, &["run", "--force", "check.sh"]);
     assert!(format!("{:#}", res.unwrap_err()).contains("--force goes with"));
 }
+
+/// Helper: create a green task on `rmuxai` targeting `hub` with a verified head
+/// revision from `checkout`.
+fn make_green_rmuxai_task(
+    env: &TestEnv,
+    title: &str,
+    checkout: &Path,
+    rev: &str,
+    targets: &str,
+) -> String {
+    let out = run_cli(
+        env,
+        &[
+            "task",
+            "create",
+            title,
+            "--source",
+            "rmuxai",
+            "--targets",
+            targets,
+            "--json",
+        ],
+        Some(true),
+        None,
+    )
+    .unwrap();
+    let item: TaskItem = serde_json::from_str(&out).unwrap();
+    run_cli(
+        env,
+        &["task", "claim", &item.id, "--as", "lead@hub"],
+        Some(true),
+        None,
+    )
+    .unwrap();
+    run_cli(
+        env,
+        &[
+            "task",
+            "update",
+            &item.id,
+            "--source",
+            "rmuxai",
+            "--revision",
+            rev,
+            "--cwd",
+            checkout.to_str().unwrap(),
+            "--state",
+            "review",
+        ],
+        Some(true),
+        None,
+    )
+    .unwrap();
+    run_cli(
+        env,
+        &[
+            "task",
+            "update",
+            &item.id,
+            "--state",
+            "green",
+            "--no-job",
+            "--note",
+            "verified green",
+        ],
+        Some(true),
+        None,
+    )
+    .unwrap();
+    item.id
+}
+
+#[test]
+fn task_land_check_recognizes_ff_noff_cherry_pick_rebase_and_squash_and_install_check_uses_landed_revision()
+ {
+    let env = store_env("hub");
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.remove("AGENT_NAME");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+
+    let (_tmp, _bare, work) = init_scratch_repo();
+    let work_str = work.to_str().unwrap();
+
+    // Base commit on main.
+    std::fs::write(work.join("base.txt"), "base\n").unwrap();
+    run_git(&work, &["add", "base.txt"]);
+    run_git(&work, &["commit", "-m", "base"]);
+    run_git(&work, &["push", "origin", "main"]);
+    let base_sha = run_git(&work, &["rev-parse", "HEAD"]);
+
+    // 1. Fast-forward branch.
+    run_git(&work, &["checkout", "-b", "feat-ff", &base_sha]);
+    std::fs::write(work.join("ff.txt"), "ff\n").unwrap();
+    run_git(&work, &["add", "ff.txt"]);
+    run_git(&work, &["commit", "-m", "ff commit"]);
+    let rev_ff = run_git(&work, &["rev-parse", "HEAD"]);
+
+    // 2. --no-ff merge branch.
+    run_git(&work, &["checkout", "-b", "feat-noff", &base_sha]);
+    std::fs::write(work.join("noff.txt"), "noff\n").unwrap();
+    run_git(&work, &["add", "noff.txt"]);
+    run_git(&work, &["commit", "-m", "noff commit"]);
+    let rev_noff = run_git(&work, &["rev-parse", "HEAD"]);
+
+    // 3. Cherry-pick branch (2 commits).
+    run_git(&work, &["checkout", "-b", "feat-cp", &base_sha]);
+    std::fs::write(work.join("cp1.txt"), "cp1\n").unwrap();
+    run_git(&work, &["add", "cp1.txt"]);
+    run_git(&work, &["commit", "-m", "cp 1"]);
+    let cp_c1 = run_git(&work, &["rev-parse", "HEAD"]);
+    std::fs::write(work.join("cp2.txt"), "cp2\n").unwrap();
+    run_git(&work, &["add", "cp2.txt"]);
+    run_git(&work, &["commit", "-m", "cp 2"]);
+    let rev_cp = run_git(&work, &["rev-parse", "HEAD"]);
+
+    // 4. Rebase-then-ff branch (2 commits).
+    run_git(&work, &["checkout", "-b", "feat-rebase", &base_sha]);
+    std::fs::write(work.join("rb1.txt"), "rb1\n").unwrap();
+    run_git(&work, &["add", "rb1.txt"]);
+    run_git(&work, &["commit", "-m", "rb 1"]);
+    std::fs::write(work.join("rb2.txt"), "rb2\n").unwrap();
+    run_git(&work, &["add", "rb2.txt"]);
+    run_git(&work, &["commit", "-m", "rb 2"]);
+    let rev_rebase_orig = run_git(&work, &["rev-parse", "HEAD"]);
+
+    // 5. Squash branch (2 commits combined into 1 on main).
+    run_git(&work, &["checkout", "-b", "feat-squash", &base_sha]);
+    std::fs::write(work.join("sq1.txt"), "sq1\n").unwrap();
+    run_git(&work, &["add", "sq1.txt"]);
+    run_git(&work, &["commit", "-m", "sq 1"]);
+    std::fs::write(work.join("sq2.txt"), "sq2\n").unwrap();
+    run_git(&work, &["add", "sq2.txt"]);
+    run_git(&work, &["commit", "-m", "sq 2"]);
+    let rev_squash = run_git(&work, &["rev-parse", "HEAD"]);
+
+    // Create 5 green tasks pointing at the original branch tips.
+    let t_ff = make_green_rmuxai_task(&env, "ff task", &work, &rev_ff, "hub");
+    let t_noff = make_green_rmuxai_task(&env, "noff task", &work, &rev_noff, "hub");
+    let t_cp = make_green_rmuxai_task(&env, "cp task", &work, &rev_cp, "hub");
+    let t_rebase = make_green_rmuxai_task(&env, "rebase task", &work, &rev_rebase_orig, "hub");
+    let t_squash = make_green_rmuxai_task(&env, "squash task", &work, &rev_squash, "hub");
+
+    // Land all 5 onto main using each strategy and push to origin/main.
+    run_git(&work, &["checkout", "main"]);
+    run_git(&work, &["merge", "--ff-only", "feat-ff"]);
+    run_git(
+        &work,
+        &["merge", "--no-ff", "-m", "merge noff", "feat-noff"],
+    );
+
+    run_git(&work, &["cherry-pick", &cp_c1, &rev_cp]);
+    let landed_cp_sha = run_git(&work, &["rev-parse", "HEAD"]);
+
+    // Rebase a copy of feat-rebase onto current main, then fast-forward main.
+    run_git(
+        &work,
+        &["checkout", "-b", "feat-rebase-2", &rev_rebase_orig],
+    );
+    run_git(&work, &["rebase", "main"]);
+    let landed_rebase_sha = run_git(&work, &["rev-parse", "HEAD"]);
+    run_git(&work, &["checkout", "main"]);
+    run_git(&work, &["merge", "--ff-only", "feat-rebase-2"]);
+
+    // Squash feat-squash into one commit on main.
+    run_git(&work, &["merge", "--squash", "feat-squash"]);
+    run_git(&work, &["commit", "-m", "squash feat-squash"]);
+    let landed_squash_sha = run_git(&work, &["rev-parse", "HEAD"]);
+
+    run_git(&work, &["push", "origin", "main"]);
+    let main_tip = run_git(&work, &["rev-parse", "origin/main"]);
+
+    // Run `agent task land-check --source rmuxai --dir <work> --json`.
+    let out = run_cli(
+        &env,
+        &[
+            "task",
+            "land-check",
+            "--source",
+            "rmuxai",
+            "--dir",
+            work_str,
+            "--json",
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    let val: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(val["left"].as_array().unwrap().len(), 0, "left = {out}");
+    let landed = val["landed"].as_array().unwrap();
+    assert_eq!(landed.len(), 5, "landed = {out}");
+
+    let find = |id: &str| -> &serde_json::Value {
+        landed
+            .iter()
+            .find(|e| e["id"].as_str() == Some(id))
+            .unwrap_or_else(|| panic!("missing {id} in {out}"))
+    };
+    assert_eq!(find(&t_ff)["match_kind"], "contained");
+    assert!(find(&t_ff).get("landed_revision").is_none());
+
+    assert_eq!(find(&t_noff)["match_kind"], "contained");
+    assert!(find(&t_noff).get("landed_revision").is_none());
+
+    assert_eq!(find(&t_cp)["match_kind"], "patch_id");
+    assert_eq!(find(&t_cp)["landed_revision"], landed_cp_sha);
+
+    assert_eq!(find(&t_rebase)["match_kind"], "patch_id");
+    assert_eq!(find(&t_rebase)["landed_revision"], landed_rebase_sha);
+
+    assert_eq!(find(&t_squash)["match_kind"], "squash_patch_id");
+    assert_eq!(find(&t_squash)["landed_revision"], landed_squash_sha);
+
+    // `task show` prints `landed_revision` for rewritten landings and omits it on contained.
+    let show_sq = run_cli(&env, &["task", "show", &t_squash], Some(false), None).unwrap();
+    assert!(
+        show_sq.contains(&format!("landed_revision: {landed_squash_sha}")),
+        "show squash:\n{show_sq}"
+    );
+    let show_ff = run_cli(&env, &["task", "show", &t_ff], Some(false), None).unwrap();
+    assert!(
+        !show_ff.contains("landed_revision:"),
+        "contained task should not print landed_revision:\n{show_ff}"
+    );
+
+    // Register checkout on store host and run `install-check` with a build at
+    // `origin/main` tip (which does NOT contain the pre-rewrite `green_revision`
+    // of t_cp, t_rebase, or t_squash, ONLY their `landed_revision`!).
+    run_cli(
+        &env,
+        &["task", "config", "sources", "set", "rmuxai", work_str],
+        Some(true),
+        None,
+    )
+    .unwrap();
+    let svc = env.ctx.service().unwrap();
+    let build_tip = main_tip.clone();
+    let local_build: super::bus_installs::LocalBuildFn =
+        Arc::new(move || super::bus_installs::HostBuild {
+            build: build_tip[..7].to_string(),
+            build_revision: build_tip.clone(),
+            local_changes: false,
+        });
+    let summary = super::bus_installs::run_install_check_once(
+        svc,
+        "hub",
+        "lead",
+        None,
+        None,
+        None,
+        &local_build,
+    )
+    .unwrap();
+    assert_eq!(summary.installed.len(), 5, "summary = {summary:?}");
+    assert!(summary.skipped.is_empty(), "summary = {summary:?}");
+    for id in [&t_ff, &t_noff, &t_cp, &t_rebase, &t_squash] {
+        let det: TaskDetail = serde_json::from_str(
+            &run_cli(&env, &["task", "show", id, "--json"], Some(false), None).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            det.item.state,
+            TaskState::Installed,
+            "task {id} not installed"
+        );
+    }
+}
+
+#[test]
+fn task_land_check_partial_merges_cap_and_missing_local_rev() {
+    let env = store_env("hub");
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.remove("AGENT_NAME");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+
+    let (_tmp, bare, work) = init_scratch_repo();
+    let work_str = work.to_str().unwrap();
+
+    std::fs::write(work.join("base.txt"), "base\n").unwrap();
+    run_git(&work, &["add", "base.txt"]);
+    run_git(&work, &["commit", "-m", "base"]);
+    run_git(&work, &["push", "origin", "main"]);
+    let base_sha = run_git(&work, &["rev-parse", "HEAD"]);
+
+    // 1. Partial landing: 3 commits on branch, only 2 cherry-picked onto main.
+    run_git(&work, &["checkout", "-b", "feat-partial", &base_sha]);
+    std::fs::write(work.join("p1.txt"), "p1\n").unwrap();
+    run_git(&work, &["add", "p1.txt"]);
+    run_git(&work, &["commit", "-m", "partial commit 1"]);
+    let p1 = run_git(&work, &["rev-parse", "HEAD"]);
+    std::fs::write(work.join("p2.txt"), "p2\n").unwrap();
+    run_git(&work, &["add", "p2.txt"]);
+    run_git(&work, &["commit", "-m", "partial commit 2"]);
+    let p2 = run_git(&work, &["rev-parse", "HEAD"]);
+    std::fs::write(work.join("p3.txt"), "p3\n").unwrap();
+    run_git(&work, &["add", "p3.txt"]);
+    run_git(&work, &["commit", "-m", "missing third piece"]);
+    let p3 = run_git(&work, &["rev-parse", "HEAD"]);
+
+    // 2. Merge commit inside T..G: feat-side merged into feat-with-merge.
+    run_git(&work, &["checkout", "-b", "feat-side", &base_sha]);
+    std::fs::write(work.join("side.txt"), "side\n").unwrap();
+    run_git(&work, &["add", "side.txt"]);
+    run_git(&work, &["commit", "-m", "side work"]);
+    let side_rev = run_git(&work, &["rev-parse", "HEAD"]);
+
+    run_git(&work, &["checkout", "-b", "feat-with-merge", &base_sha]);
+    std::fs::write(work.join("wm.txt"), "wm\n").unwrap();
+    run_git(&work, &["add", "wm.txt"]);
+    run_git(&work, &["commit", "-m", "wm work"]);
+    let wm_rev = run_git(&work, &["rev-parse", "HEAD"]);
+    run_git(
+        &work,
+        &["merge", "--no-ff", "-m", "merge side into wm", "feat-side"],
+    );
+    let rev_with_merge = run_git(&work, &["rev-parse", "HEAD"]);
+
+    // 3. Unpushed branch for testing "missing locally" in a separate clean clone.
+    run_git(&work, &["checkout", "-b", "feat-local-only", &base_sha]);
+    std::fs::write(work.join("local.txt"), "local\n").unwrap();
+    run_git(&work, &["add", "local.txt"]);
+    run_git(&work, &["commit", "-m", "local only"]);
+    let rev_local_only = run_git(&work, &["rev-parse", "HEAD"]);
+
+    // 4. Branch forked from base_sha that will fall >500 commits behind main.
+    run_git(&work, &["checkout", "-b", "feat-stale", &base_sha]);
+    std::fs::write(work.join("stale.txt"), "stale\n").unwrap();
+    run_git(&work, &["add", "stale.txt"]);
+    run_git(&work, &["commit", "-m", "stale work"]);
+    let rev_stale = run_git(&work, &["rev-parse", "HEAD"]);
+
+    let t_partial = make_green_rmuxai_task(&env, "partial task", &work, &p3, "hub");
+    let t_merge =
+        make_green_rmuxai_task(&env, "merge-in-branch task", &work, &rev_with_merge, "hub");
+    let t_missing =
+        make_green_rmuxai_task(&env, "missing-local task", &work, &rev_local_only, "hub");
+
+    // Advance main with an unrelated commit first so cherry-picks rewrite SHAs
+    // (instead of fast-forwarding p1/p2 onto main as direct ancestors), then
+    // cherry-pick p1 & p2 (NOT p3) and cherry-pick side_rev & wm_rev (NOT
+    // squashed, so feat-with-merge skips step 2 due to its merge commit and
+    // fails step 3 because cumulative diff doesn't match any single commit).
+    run_git(&work, &["checkout", "main"]);
+    std::fs::write(work.join("main-advance.txt"), "advance\n").unwrap();
+    run_git(&work, &["add", "main-advance.txt"]);
+    run_git(&work, &["commit", "-m", "advance main"]);
+    run_git(&work, &["cherry-pick", &p1, &p2]);
+    run_git(&work, &["cherry-pick", &side_rev, &wm_rev]);
+    run_git(&work, &["push", "origin", "main"]);
+
+    // Check partial + merge-in-branch from `work`.
+    let out = run_cli(
+        &env,
+        &[
+            "task",
+            "land-check",
+            "--source",
+            "rmuxai",
+            "--dir",
+            work_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(out.contains("0 landed, 3 left"), "out:\n{out}");
+    assert!(
+        out.contains(&format!("left   {t_partial}"))
+            && out.contains("partially landed on origin/main (2/3 commits matched by patch-id")
+            && out.contains(&p3[..12])
+            && out.contains("missing third piece"),
+        "expected partial-landing diagnostic:\n{out}"
+    );
+    assert!(
+        out.contains(&format!("left   {t_merge}"))
+            && out.contains("contains merge commit(s) ahead of origin/main"),
+        "expected merge-in-branch diagnostic (step 2 skipped):\n{out}"
+    );
+
+    // Check missing local revision from a fresh clone of `bare` (which only has origin/main).
+    let clone_tmp = temp_dir("clean-clone-");
+    let clean_clone = clone_tmp.path().join("clean");
+    run_git(
+        clone_tmp.path(),
+        &[
+            "clone",
+            bare.to_str().unwrap(),
+            clean_clone.to_str().unwrap(),
+        ],
+    );
+    let clean_out = run_cli(
+        &env,
+        &[
+            "task",
+            "land-check",
+            "--source",
+            "rmuxai",
+            "--dir",
+            clean_clone.to_str().unwrap(),
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(
+        clean_out.contains(&format!("left   {t_missing}"))
+            && clean_out.contains("not found in checkout"),
+        "expected missing-locally diagnostic:\n{clean_out}"
+    );
+
+    // Now test scan cap exceeded (>500 commits on main since base_sha):
+    // generate 505 fast commits on main via `git fast-import` (zero sleeps, ~30ms).
+    let t_stale = make_green_rmuxai_task(&env, "stale task", &work, &rev_stale, "hub");
+    let cur_main = run_git(&work, &["rev-parse", "refs/heads/main"]);
+    let mut stream = String::new();
+    for i in 1..=505usize {
+        let ts = 1_700_000_000 + i;
+        stream.push_str(&format!(
+            "commit refs/heads/main\n\
+             committer Test User <noreply@example.com> {ts} +0000\n\
+             data <<EOF\n\
+             bulk {i}\n\
+             EOF\n"
+        ));
+        if i == 1 {
+            stream.push_str(&format!("from {cur_main}\n"));
+        }
+        stream.push_str(&format!(
+            "M 100644 inline bulk.txt\n\
+             data <<EOF\n\
+             line {i}\n\
+             EOF\n\n"
+        ));
+    }
+    let mut fi = std::process::Command::new("git")
+        .args(["-C", work_str, "fast-import", "--quiet"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        fi.stdin
+            .take()
+            .unwrap()
+            .write_all(stream.as_bytes())
+            .unwrap();
+    }
+    let fi_out = fi.wait_with_output().unwrap();
+    assert!(
+        fi_out.status.success(),
+        "fast-import failed: {}",
+        String::from_utf8_lossy(&fi_out.stderr)
+    );
+    run_git(&work, &["reset", "--hard", "refs/heads/main"]);
+    run_git(&work, &["push", "origin", "main"]);
+
+    let cap_out = run_cli(
+        &env,
+        &[
+            "task",
+            "land-check",
+            "--source",
+            "rmuxai",
+            "--dir",
+            work_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(
+        cap_out.contains(&format!("left   {t_stale}"))
+            && cap_out.contains(">500 commits behind origin/main"),
+        "expected scan-cap diagnostic:\n{cap_out}"
+    );
+}
+
+#[test]
+fn task_update_landed_via_accepted_and_refused() {
+    let env = store_env("hub");
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.remove("AGENT_NAME");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+
+    let (_tmp, _bare, work) = init_scratch_repo();
+    let work_str = work.to_str().unwrap();
+
+    std::fs::write(work.join("shared.txt"), "line1\n").unwrap();
+    run_git(&work, &["add", "shared.txt"]);
+    run_git(&work, &["commit", "-m", "base"]);
+    run_git(&work, &["push", "origin", "main"]);
+    let base_sha = run_git(&work, &["rev-parse", "HEAD"]);
+
+    // Feature branch edits shared.txt.
+    run_git(&work, &["checkout", "-b", "feat-conflict", &base_sha]);
+    std::fs::write(work.join("shared.txt"), "line1\nfrom-feat\n").unwrap();
+    run_git(&work, &["add", "shared.txt"]);
+    run_git(&work, &["commit", "-m", "feat edit"]);
+    let rev_feat = run_git(&work, &["rev-parse", "HEAD"]);
+
+    // Unpublished commit on another branch (not on origin/main).
+    run_git(&work, &["checkout", "-b", "unpub", &base_sha]);
+    std::fs::write(work.join("unpub.txt"), "unpub\n").unwrap();
+    run_git(&work, &["add", "unpub.txt"]);
+    run_git(&work, &["commit", "-m", "unpublished"]);
+    let rev_unpub = run_git(&work, &["rev-parse", "HEAD"]);
+
+    // Main edits shared.txt differently (conflict-resolved landing -> different patch-id).
+    run_git(&work, &["checkout", "main"]);
+    std::fs::write(
+        work.join("shared.txt"),
+        "line1\nfrom-main\nfrom-feat-resolved\n",
+    )
+    .unwrap();
+    run_git(&work, &["add", "shared.txt"]);
+    run_git(&work, &["commit", "-m", "conflict-resolved landing"]);
+    let rev_landed_main = run_git(&work, &["rev-parse", "HEAD"]);
+    run_git(&work, &["push", "origin", "main"]);
+
+    // Create a review task (NOT green) and a green task.
+    let review_out = run_cli(
+        &env,
+        &[
+            "task",
+            "create",
+            "Still in review",
+            "--source",
+            "rmuxai",
+            "--targets",
+            "laptop",
+            "--json",
+        ],
+        Some(true),
+        None,
+    )
+    .unwrap();
+    let review_item: TaskItem = serde_json::from_str(&review_out).unwrap();
+    run_cli(
+        &env,
+        &["task", "claim", &review_item.id, "--as", "lead@hub"],
+        Some(true),
+        None,
+    )
+    .unwrap();
+    run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            &review_item.id,
+            "--source",
+            "rmuxai",
+            "--revision",
+            &rev_feat,
+            "--cwd",
+            work_str,
+            "--state",
+            "review",
+        ],
+        Some(true),
+        None,
+    )
+    .unwrap();
+
+    let t_green =
+        make_green_rmuxai_task(&env, "Conflict-resolved task", &work, &rev_feat, "laptop");
+
+    // Automatic land-check does NOT match because conflict resolution changed the diff.
+    let lc = run_cli(
+        &env,
+        &[
+            "task",
+            "land-check",
+            "--source",
+            "rmuxai",
+            "--dir",
+            work_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(lc.contains("0 landed, 1 left"), "lc:\n{lc}");
+
+    // Refusal 1: --landed-via without --state landed.
+    let err = run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            &t_green,
+            "--landed-via",
+            &rev_landed_main,
+            "--note",
+            "why",
+            "--cwd",
+            work_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("--landed-via requires --state landed"),
+        "{err:#}"
+    );
+
+    // Refusal 2: --landed-via without --note.
+    let err = run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            &t_green,
+            "--state",
+            "landed",
+            "--landed-via",
+            &rev_landed_main,
+            "--cwd",
+            work_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("--landed-via requires a non-empty --note"),
+        "{err:#}"
+    );
+
+    // Refusal 3: --job without --landed-via.
+    let err = run_cli(
+        &env,
+        &["task", "update", &t_green, "--job", "12"],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("no longer supported"),
+        "{err:#}"
+    );
+
+    // Refusal 4: --landed-via with non-positive --job.
+    let err = run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            &t_green,
+            "--state",
+            "landed",
+            "--landed-via",
+            &rev_landed_main,
+            "--note",
+            "why",
+            "--job",
+            "-3",
+            "--cwd",
+            work_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("positive integer"), "{err:#}");
+
+    // Refusal 5: --landed-via on a non-green (review) task.
+    let err = run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            &review_item.id,
+            "--state",
+            "landed",
+            "--landed-via",
+            &rev_landed_main,
+            "--note",
+            "conflict resolved",
+            "--cwd",
+            work_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("requires a green -> landed transition"),
+        "{err:#}"
+    );
+
+    // Refusal 6: --landed-via pointing to an unpublished commit not in origin/main.
+    let err = run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            &t_green,
+            "--state",
+            "landed",
+            "--landed-via",
+            &rev_unpub,
+            "--note",
+            "unpublished attempt",
+            "--cwd",
+            work_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("is not contained in published default line origin/main"),
+        "{err:#}"
+    );
+
+    // Acceptance: green + --state landed + --landed-via <published> + --note + --job 42.
+    let ok_json = run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            &t_green,
+            "--state",
+            "landed",
+            "--landed-via",
+            &rev_landed_main,
+            "--note",
+            "conflict-resolved cherry-pick",
+            "--job",
+            "42",
+            "--cwd",
+            work_str,
+            "--json",
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    let landed_item: TaskItem = serde_json::from_str(&ok_json).unwrap();
+    assert_eq!(landed_item.state, TaskState::Landed);
+    assert_eq!(landed_item.green_revision, rev_feat);
+    assert_eq!(landed_item.landed_revision, rev_landed_main);
+
+    let det: TaskDetail = serde_json::from_str(
+        &run_cli(
+            &env,
+            &["task", "show", &t_green, "--json"],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let trans = det
+        .notes
+        .iter()
+        .rev()
+        .find(|n| n.kind == TaskNoteKind::Transition)
+        .unwrap();
+    assert!(trans.body.contains("check job 42"), "body = {}", trans.body);
+    assert_eq!(trans.meta.get("match_kind").unwrap(), "explicit");
+    assert_eq!(trans.meta.get("landed_revision").unwrap(), &rev_landed_main);
+    assert_eq!(trans.meta.get("check_job_id").unwrap(), 42);
+
+    // `record-install` against a build containing `rev_landed_main` (NOT `rev_feat`)
+    // succeeds via `landed_revision` and moves `landed -> installed`.
+    let rec_out = run_cli(
+        &env,
+        &[
+            "task",
+            "record-install",
+            &t_green,
+            "--host",
+            "laptop",
+            "--revision",
+            &rev_landed_main,
+            "--dir",
+            work_str,
+            "--json",
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    let installed_item: TaskItem = serde_json::from_str(&rec_out).unwrap();
+    assert_eq!(installed_item.state, TaskState::Installed);
+
+    // Refusal 7 (Blocker #1): `--state landed --landed-via` on an already-landed
+    // task is refused loudly (never silently dropped as a no-op).
+    let t_already = make_green_rmuxai_task(&env, "Already landed task", &work, &base_sha, "laptop");
+    run_cli(
+        &env,
+        &[
+            "task", "update", &t_already, "--state", "landed", "--cwd", work_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    let already_err = run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            &t_already,
+            "--state",
+            "landed",
+            "--landed-via",
+            &rev_landed_main,
+            "--note",
+            "correction",
+            "--job",
+            "99",
+            "--cwd",
+            work_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{already_err:#}").contains("requires a green -> landed transition"),
+        "expected already-landed refusal: {already_err:#}"
+    );
+}
+
+#[test]
+fn task_land_check_multiset_multiplicity_duplicate_tasks_and_landed_via_refresh() {
+    let env = store_env("hub");
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.remove("AGENT_NAME");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+
+    let (_tmp, bare, work) = init_scratch_repo();
+    let work_str = work.to_str().unwrap();
+
+    std::fs::write(work.join("ws.txt"), "hello\n").unwrap();
+    run_git(&work, &["add", "ws.txt"]);
+    run_git(&work, &["commit", "-m", "base"]);
+    run_git(&work, &["push", "origin", "main"]);
+    let base_sha = run_git(&work, &["rev-parse", "HEAD"]);
+
+    // 1. Multiset multiplicity: task branch has 2 commits with identical
+    //    `git patch-id --stable` (`ws1` and `ws2`) plus a third commit `ws3` on
+    //    a second file (so cumulative diff differs from any single commit);
+    //    main gets only `ws1` and `ws3` (1 of the 2 `ws` patch-ids) -> must
+    //    stay green as partial (2/3), never falsely landing via set membership.
+    run_git(&work, &["checkout", "-b", "feat-multiset", &base_sha]);
+    std::fs::write(work.join("ws.txt"), "  hello\n").unwrap();
+    run_git(&work, &["add", "ws.txt"]);
+    run_git(&work, &["commit", "-m", "ws edit 1"]);
+    let ws1 = run_git(&work, &["rev-parse", "HEAD"]);
+    std::fs::write(work.join("ws.txt"), "    hello\n").unwrap();
+    run_git(&work, &["add", "ws.txt"]);
+    run_git(&work, &["commit", "-m", "ws edit 2"]);
+    let ws2 = run_git(&work, &["rev-parse", "HEAD"]);
+    std::fs::write(work.join("ws-extra.txt"), "extra\n").unwrap();
+    run_git(&work, &["add", "ws-extra.txt"]);
+    run_git(&work, &["commit", "-m", "ws extra"]);
+    let ws3 = run_git(&work, &["rev-parse", "HEAD"]);
+
+    // 2. Duplicate-patch tasks: two distinct branches with distinct green_revisions
+    //    carrying the exact same patch; only one is cherry-picked onto main.
+    run_git(&work, &["checkout", "-b", "feat-dup-a", &base_sha]);
+    std::fs::write(work.join("dup.txt"), "same patch\n").unwrap();
+    run_git(&work, &["add", "dup.txt"]);
+    run_git(&work, &["commit", "-m", "dup a"]);
+    let dup_a = run_git(&work, &["rev-parse", "HEAD"]);
+
+    run_git(&work, &["checkout", "-b", "feat-dup-b", &base_sha]);
+    std::fs::write(work.join("dup.txt"), "same patch\n").unwrap();
+    run_git(&work, &["add", "dup.txt"]);
+    run_git(&work, &["commit", "-m", "dup b"]);
+    let dup_b = run_git(&work, &["rev-parse", "HEAD"]);
+    assert_ne!(dup_a, dup_b);
+
+    let t_multiset = make_green_rmuxai_task(&env, "Multiset task", &work, &ws3, "hub");
+    let t_dup_a = make_green_rmuxai_task(&env, "Dup task A", &work, &dup_a, "hub");
+    let t_dup_b = make_green_rmuxai_task(&env, "Dup task B", &work, &dup_b, "hub");
+
+    // Advance main first so cherry-picks rewrite SHAs, then cherry-pick ONLY ws1
+    // (1 of 2 identical-patch commits) and ONLY dup_a (1 published commit for 2 tasks).
+    run_git(&work, &["checkout", "main"]);
+    std::fs::write(work.join("other.txt"), "advance\n").unwrap();
+    run_git(&work, &["add", "other.txt"]);
+    run_git(&work, &["commit", "-m", "advance main"]);
+    run_git(&work, &["cherry-pick", &ws1, &ws3]);
+    run_git(&work, &["cherry-pick", &dup_a]);
+    let dup_landed = run_git(&work, &["rev-parse", "HEAD"]);
+    run_git(&work, &["push", "origin", "main"]);
+
+    let lc = run_cli(
+        &env,
+        &[
+            "task",
+            "land-check",
+            "--source",
+            "rmuxai",
+            "--dir",
+            work_str,
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(lc.contains("0 landed, 3 left"), "lc:\n{lc}");
+    assert!(
+        lc.contains(&format!("left   {t_multiset}"))
+            && lc.contains("partially landed on origin/main (2/3 commits matched by patch-id")
+            && (lc.contains(&ws1[..12]) || lc.contains(&ws2[..12])),
+        "expected multiset 2/3 partial diagnostic:\n{lc}"
+    );
+    assert!(
+        lc.contains(&format!("left   {t_dup_a}"))
+            && lc.contains(&format!("left   {t_dup_b}"))
+            && lc.contains("ambiguous patch-id match")
+            && lc.contains(&dup_landed[..12]),
+        "expected ambiguous duplicate-patch diagnostic:\n{lc}"
+    );
+
+    // 3. `--landed-via <newly-pushed-sha> --refresh` (Medium #5): push a new
+    //    commit to `bare` from a second clone so `work` doesn't have it locally
+    //    yet; running `--landed-via <new-sha> --refresh` as a TTY person fetches
+    //    BEFORE resolving `<new-sha>` and lands the task.
+    let clone2_tmp = temp_dir("second-clone-");
+    let clone2 = clone2_tmp.path().join("c2");
+    run_git(
+        clone2_tmp.path(),
+        &["clone", bare.to_str().unwrap(), clone2.to_str().unwrap()],
+    );
+    std::fs::write(clone2.join("remote-new.txt"), "pushed elsewhere\n").unwrap();
+    run_git(&clone2, &["add", "remote-new.txt"]);
+    run_git(&clone2, &["commit", "-m", "remote commit"]);
+    let rev_remote_new = run_git(&clone2, &["rev-parse", "HEAD"]);
+    run_git(&clone2, &["push", "origin", "main"]);
+
+    let ok_json = run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            &t_dup_a,
+            "--state",
+            "landed",
+            "--landed-via",
+            &rev_remote_new,
+            "--note",
+            "fetched via refresh",
+            "--refresh",
+            "--cwd",
+            work_str,
+            "--json",
+        ],
+        Some(true),
+        None,
+    )
+    .unwrap();
+    let landed: TaskItem = serde_json::from_str(&ok_json).unwrap();
+    assert_eq!(landed.state, TaskState::Landed);
+    assert_eq!(landed.landed_revision, rev_remote_new);
+}

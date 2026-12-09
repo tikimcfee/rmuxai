@@ -7,8 +7,12 @@ revision, and `published` is checked against local tracking state with no
 network traffic unless a person at an interactive terminal passes `--refresh`
 (requires a terminal on stdin; refused for agents and non-interactive callers).
 
-Moving to `--state landed` runs the published default-line containment check
-locally against the source's published default line.
+Moving to `--state landed` checks locally whether the task's head revision is
+published on the default line (by ancestry containment, per-commit
+`git patch-id --stable`, or cumulative squash patch-id). When rewritten history
+cannot be matched automatically (for example conflict-resolved cherry-picks or
+batch squashes), pass `--landed-via <rev> --note "..."` (with optional
+`--job <n>` to record a check job ID in the transition note).
 
 The normal way to move `review -> green` is
 `agent run --task <id> [--dir DIR] <check-script>` (or
@@ -23,6 +27,7 @@ Examples:
   agent task update hub-t1 --source glyph3d-rs --line wall-ui --revision 60c8777e --state review --note "ready for review"
   agent task update hub-t1 --state green --no-job --note "checked manually"
   agent task update hub-t1 --state landed --cwd /srv/glyph3d-rs
+  agent task update hub-t1 --state landed --landed-via a1b2c3d4 --note "cherry-picked with conflict resolution"
   agent task update hub-t1 --release --note "handing off"
 
 Flags:
@@ -31,7 +36,9 @@ Flags:
       --body string                New task body
       --cwd string                 Local source checkout directory for --revision or --state landed (default: current directory, else --source's checkout registered on the store host)
   -h, --help                       help for update
+      --job int                    Check job ID to record in the transition note with --landed-via (requires --landed-via)
       --json                       Print the updated task as JSON
+      --landed-via string          Published default-line revision that landed a rewritten task (requires --state landed and --note)
       --line string                Line expected to contain --revision
       --no-job                     Move review -> green without a passing check (person at a terminal only; requires --note)
       --note string                Timeline note to append

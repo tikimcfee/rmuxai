@@ -308,8 +308,12 @@ revision, and `published` is checked against local tracking state with no
 network traffic unless a person at an interactive terminal passes `--refresh`
 (requires a terminal on stdin; refused for agents and non-interactive callers).
 
-Moving to `--state landed` runs the published default-line containment check
-locally against the source's published default line.
+Moving to `--state landed` checks locally whether the task's head revision is
+published on the default line (by ancestry containment, per-commit
+`git patch-id --stable`, or cumulative squash patch-id). When rewritten history
+cannot be matched automatically (for example conflict-resolved cherry-picks or
+batch squashes), pass `--landed-via <rev> --note "..."` (with optional
+`--job <n>` to record a check job ID in the transition note).
 
 The normal way to move `review -> green` is
 `agent run --task <id> [--dir DIR] <check-script>` (or
@@ -319,6 +323,7 @@ the source's registered promoted check with no arguments. `--state green
     example: r#"  agent task update hub-t1 --source glyph3d-rs --line wall-ui --revision 60c8777e --state review --note "ready for review"
   agent task update hub-t1 --state green --no-job --note "checked manually"
   agent task update hub-t1 --state landed --cwd /srv/glyph3d-rs
+  agent task update hub-t1 --state landed --landed-via a1b2c3d4 --note "cherry-picked with conflict resolution"
   agent task update hub-t1 --release --note "handing off""#,
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT
@@ -454,11 +459,18 @@ pub struct UpdateArgs {
     )]
     pub add_artifact: Vec<String>,
     #[arg(
+        long = "landed-via",
+        value_name = "string",
+        default_value = "",
+        help = "Published default-line revision that landed a rewritten task (requires --state landed and --note)"
+    )]
+    pub landed_via: String,
+    #[arg(
         long = "job",
         value_name = "int",
         default_value = "0",
         value_parser = flags::parse_int,
-        hide = true
+        help = "Check job ID to record in the transition note with --landed-via (requires --landed-via)"
     )]
     pub job: i64,
     #[arg(
@@ -506,12 +518,16 @@ fn refresh_capability(ctx: &Ctx, refresh: bool) -> anyhow::Result<Option<PersonO
 }
 
 /// The checkout `task update` verifies `--revision` or `--state landed` in:
-/// `--cwd`, the current directory, or `--source`'s registered checkout.
-fn open_update_source(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<agent_source::LocalSource> {
+/// `--cwd`, the current directory, or `source`'s registered checkout.
+fn open_update_source_for(
+    ctx: &Ctx,
+    args: &UpdateArgs,
+    source_name: &str,
+) -> anyhow::Result<agent_source::LocalSource> {
     task_source::open_task_source(
         ctx,
         &args.store,
-        &args.source,
+        source_name,
         &args.cwd,
         "--cwd",
         &task_source::caller_cwd(ctx)?,
@@ -520,15 +536,38 @@ fn open_update_source(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<agent_sour
 
 pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
     let id = args.args[0].trim();
-    if ctx.changed("job") || args.job > 0 {
+    let landed_via = args.landed_via.trim();
+    let has_landed_via = ctx.changed("landed-via") || !landed_via.is_empty();
+    let has_job = ctx.changed("job") || args.job != 0;
+    if has_job && !has_landed_via {
         anyhow::bail!(
-            "`task update --job` is no longer supported; run `agent run --task {id} [--dir DIR] <check-script>` or `agent task check {id} --job {}` to record check evidence",
+            "`task update --job` is no longer supported for review -> green (use it with --landed-via, or run `agent run --task {id} [--dir DIR] <check-script>` / `agent task check {id} --job {}` to record check evidence)",
             args.job
         );
     }
     let person_refresh = refresh_capability(ctx, args.refresh)?;
     let state = if !args.state.trim().is_empty() {
         Some(TaskState::from_str(args.state.trim())?)
+    } else {
+        None
+    };
+
+    if has_landed_via {
+        if landed_via.is_empty() {
+            anyhow::bail!("--landed-via cannot be empty");
+        }
+        if state != Some(TaskState::Landed) {
+            anyhow::bail!("--landed-via requires --state landed");
+        }
+        if args.note.trim().is_empty() {
+            anyhow::bail!("--landed-via requires a non-empty --note");
+        }
+    }
+    let landed_via_job = if has_job {
+        if args.job <= 0 {
+            anyhow::bail!("--job must be a positive integer, got {}", args.job);
+        }
+        Some(args.job)
     } else {
         None
     };
@@ -540,7 +579,7 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
     let mut opened_source = None;
     let mut refreshed = false;
     let source_ref = if !args.revision.trim().is_empty() {
-        let src = open_update_source(ctx, args)?;
+        let src = open_update_source_for(ctx, args, &args.source)?;
         let verified = task_source::verify_revision_ref(
             &src,
             &args.source,
@@ -559,12 +598,13 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
     };
 
     let land_check = if state == Some(TaskState::Landed) {
-        let src = match opened_source {
-            Some(s) => s,
-            None => open_update_source(ctx, args)?,
-        };
-        let (revision, expected_source_url) = if let Some(ref r) = source_ref {
-            (r.revision.clone(), r.source_url.clone())
+        let (revision, expected_source_url, source_for_checkout) = if let Some(ref r) = source_ref {
+            let src_name = if args.source.trim().is_empty() {
+                r.source.clone()
+            } else {
+                args.source.clone()
+            };
+            (r.revision.clone(), r.source_url.clone(), src_name)
         } else {
             let show_reply = call_task_op(
                 ctx,
@@ -577,7 +617,7 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
                 anyhow::bail!("unexpected task show reply while checking landed: {show_reply:?}");
             };
             let item_source = detail.item.source.trim();
-            detail
+            let (rev, url) = detail
                 .refs
                 .iter()
                 .find(|r| {
@@ -604,19 +644,39 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
                             quote(id)
                         )
                     }
-                })?
+                })?;
+            let src_name = if args.source.trim().is_empty() {
+                item_source.to_string()
+            } else {
+                args.source.clone()
+            };
+            (rev, url, src_name)
+        };
+        let src = match opened_source {
+            Some(s) => s,
+            None => open_update_source_for(ctx, args, &source_for_checkout)?,
         };
         let land_refresh = if refreshed {
             None
         } else {
             person_refresh.as_ref()
         };
-        Some(task_source::verify_landed(
-            &src,
-            &revision,
-            &expected_source_url,
-            land_refresh,
-        )?)
+        if has_landed_via {
+            Some(task_source::verify_landed_via(
+                &src,
+                landed_via,
+                &expected_source_url,
+                land_refresh,
+                landed_via_job,
+            )?)
+        } else {
+            Some(task_source::verify_landed(
+                &src,
+                &revision,
+                &expected_source_url,
+                land_refresh,
+            )?)
+        }
     } else {
         None
     };
@@ -625,6 +685,11 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
     for raw in &args.add_artifact {
         add_artifacts.push(parse_artifact_input(raw, &ctx.cfg().host)?);
     }
+
+    let sent_landed_revision = land_check
+        .as_ref()
+        .map(|lc| lc.landed_revision.clone())
+        .unwrap_or_default();
 
     let req = TaskUpdateRequest {
         id: id.to_string(),
@@ -652,7 +717,7 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
         add_deps: non_empty(&args.add_dep),
         rm_deps: non_empty(&args.rm_dep),
         add_artifacts,
-        job_id: (ctx.changed("job") || args.job > 0).then_some(args.job),
+        job_id: None,
         no_job: args.no_job,
         land_check,
         note: args.note.clone(),
@@ -693,6 +758,16 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
     let TaskReply::Item(item) = reply else {
         anyhow::bail!("unexpected task update reply: {reply:?}");
     };
+    if !sent_landed_revision.is_empty()
+        && !sent_landed_revision.eq_ignore_ascii_case(&item.green_revision)
+        && item.landed_revision.is_empty()
+    {
+        let _ = writeln!(
+            ctx.err(),
+            "warning: store host did not persist landed_revision {} (older store host: upgrade it so install checks track rewritten landings)",
+            short_sha(&sent_landed_revision, 12),
+        );
+    }
     if args.json {
         return ctx.print_json(&item);
     }
@@ -911,11 +986,15 @@ pub const LAND_CHECK: Doc = Doc {
     short: "Move green tasks whose revisions are published on the default line to landed",
     long: r#"Land-check inspects a local checkout of `<source>` (`--dir`, default current
 directory) and finds every `green` task for `<source>` whose `green_revision`
-is already contained in the published default line.
+has landed on the published default line — by direct ancestry containment,
+per-commit `git patch-id --stable` (cherry-pick or rebase), or cumulative
+squash patch-id (`merge-base..green_revision`), bounded by the task's base.
 
-Each contained task is moved `green -> landed` with its land check (one store
-call per task). Tasks not contained in the published default line — or missing a
-`green_revision` — are left in `green` with the reason printed.
+Each matched task is moved `green -> landed` with its land check (one store
+call per task). Partially matched tasks, unmatched tasks, or tasks missing a
+`green_revision` are left in `green` with the reason printed (use
+`agent task update <id> --state landed --landed-via <rev> --note "..."` when
+conflict resolution or a batch squash changed the diff).
 
 Read-only by default (no network traffic); `--refresh` refreshes remote tracking
 state first and requires a person at an interactive terminal."#,
@@ -964,6 +1043,10 @@ pub struct LandCheckArgs {
 struct LandCheckLanded {
     id: String,
     revision: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    match_kind: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    landed_revision: String,
     version: i64,
 }
 
@@ -1017,8 +1100,19 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
         },
     )?;
 
+    struct MatchedCandidate {
+        id: String,
+        version: i64,
+        revision: String,
+        match_kind: &'static str,
+        landed_revision: String,
+    }
+
     let mut landed = Vec::new();
     let mut left = Vec::new();
+    let mut matched_candidates: Vec<MatchedCandidate> = Vec::new();
+    let mut patch_cache = task_source::PatchIdCache::default();
+    let mut warned_older_store = false;
 
     for item in items {
         let rev = item.green_revision.trim().to_string();
@@ -1106,65 +1200,124 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
             });
             continue;
         }
-        match task_source::check_contained(&src, &rev, &published_line.tip) {
-            Ok(true) => {
-                let req = TaskUpdateRequest {
-                    id: item.id.clone(),
-                    state: Some(TaskState::Landed),
-                    land_check: Some(TaskLandCheck {
-                        published_line: published_line.name.clone(),
-                        published_tip: published_line.tip.clone(),
-                        source_url: checkout_url.clone(),
-                    }),
-                    expected_version: Some(item.version),
-                    ..Default::default()
-                };
-                match call_task_op(
-                    ctx,
-                    &args.store,
-                    Some(&item.id),
-                    TaskAction::Update(Box::new(req)),
-                    None,
-                ) {
-                    Ok(TaskReply::Item(updated)) => {
-                        landed.push(LandCheckLanded {
-                            id: updated.id,
-                            revision: rev,
-                            version: updated.version,
-                        });
-                    }
-                    Ok(other) => {
-                        left.push(LandCheckLeft {
-                            id: item.id,
-                            revision: rev,
-                            reason: format!("unexpected task update reply: {other:?}"),
-                        });
-                    }
-                    Err(e) => {
-                        left.push(LandCheckLeft {
-                            id: item.id,
-                            revision: rev,
-                            reason: format!("{e:#}"),
-                        });
-                    }
-                }
+        match task_source::probe_landed_on_line(&src, &rev, &published_line, &mut patch_cache) {
+            Ok(task_source::LandProbeOutcome::Matched {
+                match_kind,
+                landed_revision,
+            }) => {
+                matched_candidates.push(MatchedCandidate {
+                    id: item.id,
+                    version: item.version,
+                    revision: rev,
+                    match_kind,
+                    landed_revision,
+                });
             }
-            Ok(false) => {
+            Ok(task_source::LandProbeOutcome::NotMatched { reason }) => {
                 left.push(LandCheckLeft {
                     id: item.id,
-                    revision: rev.clone(),
-                    reason: format!(
-                        "revision {} is not contained in {} (tip {})",
-                        short_sha(&rev, 12),
-                        published_line.name,
-                        short_sha(&published_line.tip, 12),
-                    ),
+                    revision: rev,
+                    reason,
                 });
             }
             Err(e) => {
                 left.push(LandCheckLeft {
                     id: item.id,
-                    revision: rev.clone(),
+                    revision: rev,
+                    reason: format!("{e:#}"),
+                });
+            }
+        }
+    }
+
+    // If two or more green tasks with distinct `green_revision`s match the
+    // exact same rewritten published revision by patch-id/squash, refuse to guess
+    // which one landed and leave them in `green` with an actionable message.
+    let mut claims_by_landed: std::collections::HashMap<String, Vec<(String, String)>> =
+        std::collections::HashMap::new();
+    for cand in &matched_candidates {
+        if !cand.landed_revision.is_empty() {
+            claims_by_landed
+                .entry(cand.landed_revision.to_ascii_lowercase())
+                .or_default()
+                .push((cand.id.clone(), cand.revision.to_ascii_lowercase()));
+        }
+    }
+
+    for cand in matched_candidates {
+        if !cand.landed_revision.is_empty()
+            && let Some(claimants) = claims_by_landed.get(&cand.landed_revision.to_ascii_lowercase())
+        {
+            let distinct_green_revs: std::collections::BTreeSet<&str> =
+                claimants.iter().map(|(_, r)| r.as_str()).collect();
+            if distinct_green_revs.len() > 1 {
+                let ids: Vec<&str> = claimants.iter().map(|(id, _)| id.as_str()).collect();
+                left.push(LandCheckLeft {
+                    id: cand.id,
+                    revision: cand.revision,
+                    reason: format!(
+                        "ambiguous patch-id match: published revision {} matches multiple green tasks ({}) — verify and land explicitly with --landed-via {} --note \"...\"",
+                        short_sha(&cand.landed_revision, 12),
+                        ids.join(", "),
+                        short_sha(&cand.landed_revision, 12),
+                    ),
+                });
+                continue;
+            }
+        }
+
+        let req = TaskUpdateRequest {
+            id: cand.id.clone(),
+            state: Some(TaskState::Landed),
+            land_check: Some(TaskLandCheck {
+                published_line: published_line.name.clone(),
+                published_tip: published_line.tip.clone(),
+                source_url: checkout_url.clone(),
+                match_kind: cand.match_kind.to_string(),
+                landed_revision: cand.landed_revision.clone(),
+                check_job_id: None,
+            }),
+            expected_version: Some(cand.version),
+            ..Default::default()
+        };
+        match call_task_op(
+            ctx,
+            &args.store,
+            Some(&cand.id),
+            TaskAction::Update(Box::new(req)),
+            None,
+        ) {
+            Ok(TaskReply::Item(updated)) => {
+                if !warned_older_store
+                    && !cand.landed_revision.is_empty()
+                    && !cand.landed_revision.eq_ignore_ascii_case(&cand.revision)
+                    && updated.landed_revision.is_empty()
+                {
+                    warned_older_store = true;
+                    let _ = writeln!(
+                        ctx.err(),
+                        "warning: store host did not persist landed_revision (older store host: upgrade it so install checks track rewritten landings)",
+                    );
+                }
+                landed.push(LandCheckLanded {
+                    id: updated.id,
+                    revision: cand.revision,
+                    match_kind: cand.match_kind.to_string(),
+                    landed_revision: cand.landed_revision,
+                    version: updated.version,
+                });
+            }
+            Ok(other) => {
+                left.push(LandCheckLeft {
+                    id: cand.id,
+                    revision: cand.revision,
+                    reason: format!("unexpected task update reply: {other:?}"),
+                });
+            }
+            Err(e) => {
+                left.push(LandCheckLeft {
+                    id: cand.id,
+                    revision: cand.revision,
                     reason: format!("{e:#}"),
                 });
             }
@@ -1191,13 +1344,25 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
         summary.left.len(),
     );
     for l in &summary.landed {
-        let _ = writeln!(
-            out,
-            "  landed {} ({}, v{})",
-            clean_line(&l.id),
-            short_sha(&l.revision, 12),
-            l.version,
-        );
+        if l.landed_revision.is_empty() {
+            let _ = writeln!(
+                out,
+                "  landed {} ({}, v{})",
+                clean_line(&l.id),
+                short_sha(&l.revision, 12),
+                l.version,
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  landed {} ({} via {} -> {}, v{})",
+                clean_line(&l.id),
+                short_sha(&l.revision, 12),
+                clean_line(&l.match_kind),
+                short_sha(&l.landed_revision, 12),
+                l.version,
+            );
+        }
     }
     for l in &summary.left {
         let rev_label = if l.revision.is_empty() {
@@ -1228,8 +1393,8 @@ one landed task (`<id>`) or every landed `rmuxai` task (optionally narrowed to
 Useful right after updating the store host's registered checkout or after a
 transient peer outage. Reads each waiting target's running build (`OP_FLEET`, or
 local buildinfo for the store host itself), checks containment against the
-task's `green_revision` on the store host's registered checkout, and records
-verified installs (or skip notes)."#,
+task's `landed_revision` (or `green_revision`) on the store host's registered
+checkout, and records verified installs (or skip notes)."#,
     example: r#"  agent task install-check
   agent task install-check hub-t4 --host laptop
   agent task install-check --json"#,
@@ -1326,13 +1491,15 @@ pub const RECORD_INSTALL: Doc = Doc {
     use_line: "record-install <id> --host <host> --revision <rev> [--dir DIR]",
     short: "Record a verified host install for a landed task",
     long: r#"Record-install verifies locally in a checkout of the task's source (`--dir`,
-default current directory) that `--revision` contains the task's head revision,
-then records an install row for `--host` on the task store (recording the
-caller's verified host as `checked_on`).
+default current directory) that `--revision` contains the task's
+`landed_revision` (or `green_revision`), then records an install row for
+`--host` on the task store (recording the caller's verified host as
+`checked_on`).
 
 Refuses if no local checkout is available, if `--revision` has local changes, or
-if `--revision` does not contain the task's head revision. When every host in
-`target_hosts` has an install row, the store moves the task `landed -> installed`."#,
+if `--revision` does not contain the task's `landed_revision` (or
+`green_revision`). When every host in `target_hosts` has an install row, the
+store moves the task `landed -> installed`."#,
     example: r#"  agent task record-install hub-t4 --host laptop --revision 60c8777e --dir /srv/glyph3d-rs
   agent task record-install hub-t4 --host phone --revision 60c8777e --json"#,
     args: ArgRule::Exact(1),
@@ -1404,8 +1571,8 @@ pub fn run_record_install(ctx: &Ctx, args: &RecordInstallArgs) -> anyhow::Result
     let TaskReply::Detail(detail) = show_reply else {
         anyhow::bail!("unexpected task show reply while recording install: {show_reply:?}");
     };
-    let green_rev = detail.item.green_revision.trim();
-    if green_rev.is_empty() {
+    let target_rev = detail.item.effective_landed_revision();
+    if target_rev.is_empty() {
         anyhow::bail!(
             "cannot record install on {}: task has no green_revision (re-land the task with a verified green revision first)",
             quote(id)
@@ -1446,7 +1613,7 @@ pub fn run_record_install(ctx: &Ctx, args: &RecordInstallArgs) -> anyhow::Result
     )?;
     let build_revision = task_source::verify_install_containment(
         &src,
-        green_rev,
+        target_rev,
         &head_ref.source_url,
         rev_input,
     )?;
@@ -2877,6 +3044,13 @@ pub(crate) fn format_task_detail(d: &TaskDetail) -> String {
     }
     if !it.green_revision.is_empty() {
         let _ = writeln!(out, "  green_revision: {}", clean_line(&it.green_revision));
+    }
+    if !it.landed_revision.is_empty() {
+        let _ = writeln!(
+            out,
+            "  landed_revision: {}",
+            clean_line(&it.landed_revision)
+        );
     }
     if it.state == TaskState::Review {
         if it.source.trim().is_empty() {

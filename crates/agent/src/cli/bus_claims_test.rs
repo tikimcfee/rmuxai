@@ -852,6 +852,7 @@ fn review_green_and_landed_never_revert_on_cleanup() {
                     published_line: "refs/remotes/origin/main".into(),
                     published_tip: "0123456789abcdef0123456789abcdef01234567".into(),
                     source_url: "github.com/example/rmuxai".into(),
+                    ..Default::default()
                 }),
                 ..Default::default()
             }))),

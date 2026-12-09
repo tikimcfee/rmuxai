@@ -60,6 +60,7 @@ pub(crate) const TASK_ITEMS_ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("task_items", "self_claimed", "INTEGER NOT NULL DEFAULT 0"),
     ("task_items", "claim_run_id", "INTEGER NOT NULL DEFAULT 0"),
     ("task_items", "green_revision", "TEXT NOT NULL DEFAULT ''"),
+    ("task_items", "landed_revision", "TEXT NOT NULL DEFAULT ''"),
     (
         "decisions",
         "recorded_after_fact",
@@ -99,6 +100,7 @@ pub(crate) const TASK_ITEMS_SCHEMA: &str = r#"
 		self_claimed        INTEGER NOT NULL DEFAULT 0,
 		claim_run_id        INTEGER NOT NULL DEFAULT 0,
 		green_revision      TEXT NOT NULL DEFAULT '',
+		landed_revision     TEXT NOT NULL DEFAULT '',
 		priority            INTEGER NOT NULL DEFAULT 2,
 		created_by          TEXT NOT NULL,
 		created_at          TEXT NOT NULL,
@@ -421,12 +423,26 @@ pub struct TaskItemRow {
     pub self_claimed: bool,
     pub claim_run_id: i64,
     pub green_revision: String,
+    pub landed_revision: String,
     pub priority: i32,
     pub created_by: String,
     pub created_at: Time,
     pub updated_at: Time,
     pub closed_at: Time,
     pub version: i64,
+}
+
+impl TaskItemRow {
+    /// Revision an installed build must contain: `landed_revision` when
+    /// recorded for a rewritten landing, otherwise `green_revision`.
+    pub fn effective_landed_revision(&self) -> &str {
+        let landed = self.landed_revision.trim();
+        if !landed.is_empty() {
+            landed
+        } else {
+            self.green_revision.trim()
+        }
+    }
 }
 
 /// Stored row in `task_deps`.
@@ -785,7 +801,7 @@ impl TaskMutateContext<'_> {
     }
 }
 
-const TASK_ITEM_COLUMNS: &str = "id, title, body, state, prev_state, blocked_reason, blocked_by_decision, parent_id, source, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version, self_claimed, claim_run_id, green_revision";
+const TASK_ITEM_COLUMNS: &str = "id, title, body, state, prev_state, blocked_reason, blocked_by_decision, parent_id, source, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version, self_claimed, claim_run_id, green_revision, landed_revision";
 
 fn task_item_source_col(s: &Store, conn: &Connection) -> Result<&'static str> {
     if s.schema.is_none() {
@@ -829,8 +845,13 @@ fn task_item_columns(s: &Store, conn: &Connection) -> Result<String> {
     } else {
         "'' AS green_revision"
     };
+    let landed_revision = if cols.contains("landed_revision") {
+        "landed_revision"
+    } else {
+        "'' AS landed_revision"
+    };
     Ok(format!(
-        "id, title, body, state, prev_state, blocked_reason, {blocked_by_decision}, parent_id, {source}, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version, {self_claimed}, {claim_run_id}, {green_revision}"
+        "id, title, body, state, prev_state, blocked_reason, {blocked_by_decision}, parent_id, {source}, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version, {self_claimed}, {claim_run_id}, {green_revision}, {landed_revision}"
     ))
 }
 
@@ -960,6 +981,7 @@ fn scan_task_item(row: &Row<'_>) -> rusqlite::Result<TaskItemRow> {
         self_claimed: int(row, 21)? != 0,
         claim_run_id: int(row, 22)?,
         green_revision: text(row, 23)?,
+        landed_revision: text(row, 24)?,
     })
 }
 
@@ -2189,7 +2211,7 @@ impl Store {
                          blocked_by_decision = ?, parent_id = ?, source = ?, target_hosts = ?,
                          owner = ?, claim_host = ?, claim_agent = ?, assigned_by = ?,
                          claimed_at = ?, self_claimed = ?, claim_run_id = ?, green_revision = ?,
-                         priority = ?, updated_at = ?, closed_at = ?, version = version + 1
+                         landed_revision = ?, priority = ?, updated_at = ?, closed_at = ?, version = version + 1
                      WHERE id = ? AND version = ?",
                     params![
                         item.title,
@@ -2209,6 +2231,7 @@ impl Store {
                         i64::from(item.self_claimed),
                         item.claim_run_id,
                         item.green_revision,
+                        item.landed_revision,
                         item.priority,
                         now_str,
                         time_or_empty(&item.closed_at),
@@ -2378,8 +2401,8 @@ impl Store {
     }
 
     /// Like [`Self::record_task_install`], but atomically verifies inside the
-    /// write transaction that `item.green_revision` still equals
-    /// `expected_green_revision` (closing any TOCTOU window after checkout
+    /// write transaction that `item.effective_landed_revision()` still equals
+    /// `expected_landed_revision` (closing any TOCTOU window after checkout
     /// containment verification).
     #[allow(clippy::too_many_arguments)]
     pub fn record_task_install_checked(
@@ -2390,7 +2413,7 @@ impl Store {
         source: &str,
         author: &str,
         checked_on: &str,
-        expected_green_revision: &str,
+        expected_landed_revision: &str,
     ) -> Result<TaskItemRow> {
         self.record_task_install_inner(
             item_id,
@@ -2399,7 +2422,7 @@ impl Store {
             source,
             author,
             checked_on,
-            Some(expected_green_revision),
+            Some(expected_landed_revision),
         )
     }
 
@@ -2412,7 +2435,7 @@ impl Store {
         source: &str,
         author: &str,
         checked_on: &str,
-        expected_green_revision: Option<&str>,
+        expected_landed_revision: Option<&str>,
     ) -> Result<TaskItemRow> {
         if checked_on.trim().is_empty() {
             bail!("recording an install requires a non-empty checked_on host");
@@ -2426,13 +2449,15 @@ impl Store {
                     item.state
                 );
             }
-            if let Some(expected_green) = expected_green_revision
-                && !item.green_revision.eq_ignore_ascii_case(expected_green)
+            if let Some(expected_rev) = expected_landed_revision
+                && !item
+                    .effective_landed_revision()
+                    .eq_ignore_ascii_case(expected_rev)
             {
                 bail!(
-                    "cannot record install on {item_id}: green_revision changed concurrently (expected {:?}, store has {:?})",
-                    expected_green,
-                    item.green_revision,
+                    "cannot record install on {item_id}: landed revision changed concurrently (expected {:?}, store has {:?})",
+                    expected_rev,
+                    item.effective_landed_revision(),
                 );
             }
             let Some(canonical_target) = item
@@ -3767,9 +3792,9 @@ impl Store {
                     "INSERT INTO task_items (
                         id, title, body, state, prev_state, blocked_reason, blocked_by_decision,
                         parent_id, source, target_hosts, owner, claim_host, claim_agent, assigned_by,
-                        claimed_at, self_claimed, claim_run_id, green_revision, priority, created_by,
+                        claimed_at, self_claimed, claim_run_id, green_revision, landed_revision, priority, created_by,
                         created_at, updated_at, closed_at, version
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     params![
                         item.id,
                         item.title,
@@ -3788,6 +3813,7 @@ impl Store {
                         i64::from(item.self_claimed),
                         imported_run_id,
                         item.green_revision,
+                        item.landed_revision,
                         item.priority,
                         item.created_by,
                         time_nanos(&item.created_at),

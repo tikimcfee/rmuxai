@@ -939,6 +939,7 @@ fn test_task_and_decision_wire_parity() {
         self_claimed: false,
         claim_run_id: 7,
         green_revision: "abcdef1234567890".into(),
+        landed_revision: String::new(),
         priority: 1,
         created_by: "lead@hub".into(),
         created_at: now,

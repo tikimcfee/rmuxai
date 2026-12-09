@@ -133,6 +133,7 @@ struct TaskCheckSignature {
     state: TaskState,
     target_hosts: Vec<String>,
     green_revision: String,
+    landed_revision: String,
 }
 
 #[derive(Default)]
@@ -844,9 +845,10 @@ impl Inner {
             if ctx.is_done() {
                 return false;
             }
-            // Install checks always use `item.green_revision`, never the head ref.
-            let green_rev_raw = detail.item.green_revision.trim();
-            if green_rev_raw.is_empty() {
+            // Install checks use `landed_revision` when recorded for a rewritten
+            // landing (cherry-pick/rebase/squash/--landed-via), otherwise `green_revision`.
+            let target_rev_raw = detail.item.effective_landed_revision();
+            if target_rev_raw.is_empty() {
                 self.record_skip(
                     &detail.item.id,
                     &target_host,
@@ -854,7 +856,12 @@ impl Inner {
                 );
                 continue;
             }
-            let green_rev = match check_revision_id(green_rev_raw, "green_revision") {
+            let target_label = if !detail.item.landed_revision.trim().is_empty() {
+                "landed_revision"
+            } else {
+                "green_revision"
+            };
+            let target_rev = match check_revision_id(target_rev_raw, target_label) {
                 Ok(r) => r,
                 Err(e) => {
                     self.record_skip(
@@ -865,7 +872,7 @@ impl Inner {
                     continue;
                 }
             };
-            match src.contains(&green_rev, &build_rev) {
+            match src.contains(&target_rev, &build_rev) {
                 Ok(true) => {
                     if ctx.is_done() {
                         return false;
@@ -890,7 +897,7 @@ impl Inner {
                     let reason = format!(
                         "running build {} on {canon_host} does not contain revision {}",
                         short_hex(&build_rev),
-                        short_hex(&green_rev),
+                        short_hex(&target_rev),
                     );
                     self.record_skip(&detail.item.id, &target_host, &reason);
                 }
@@ -898,7 +905,7 @@ impl Inner {
                     let reason = single_line(&format!(
                         "could not verify whether running build {} on {canon_host} contains revision {}: {e:#}",
                         short_hex(&build_rev),
-                        short_hex(&green_rev),
+                        short_hex(&target_rev),
                     ));
                     self.record_skip(&detail.item.id, &target_host, &reason);
                 }
@@ -1076,8 +1083,8 @@ pub(crate) fn run_install_check_once(
             continue;
         };
 
-        let green_raw = detail.item.green_revision.trim();
-        if green_raw.is_empty() {
+        let target_raw = detail.item.effective_landed_revision();
+        if target_raw.is_empty() {
             summary.skipped.push(InstallCheckSkipped {
                 item_id: detail.item.id,
                 host: String::new(),
@@ -1085,7 +1092,12 @@ pub(crate) fn run_install_check_once(
             });
             continue;
         }
-        let green_rev = match check_revision_id(green_raw, "green_revision") {
+        let target_label = if !detail.item.landed_revision.trim().is_empty() {
+            "landed_revision"
+        } else {
+            "green_revision"
+        };
+        let target_rev = match check_revision_id(target_raw, target_label) {
             Ok(r) => r,
             Err(e) => {
                 summary.skipped.push(InstallCheckSkipped {
@@ -1187,7 +1199,7 @@ pub(crate) fn run_install_check_once(
                 }
             };
 
-            match src.contains(&green_rev, &build_rev) {
+            match src.contains(&target_rev, &build_rev) {
                 Ok(true) => match svc.tasks(
                     &caller,
                     TaskRequest::new(TaskAction::RecordInstall(TaskRecordInstallRequest {
@@ -1226,7 +1238,7 @@ pub(crate) fn run_install_check_once(
                     let reason = format!(
                         "running build {} on {canon_target} does not contain revision {}",
                         short_hex(&build_rev),
-                        short_hex(&green_rev),
+                        short_hex(&target_rev),
                     );
                     let _ = svc.record_task_install_skip(
                         &caller,
@@ -1244,7 +1256,7 @@ pub(crate) fn run_install_check_once(
                     let reason = single_line(&format!(
                         "could not verify whether running build {} on {canon_target} contains revision {}: {e:#}",
                         short_hex(&build_rev),
-                        short_hex(&green_rev),
+                        short_hex(&target_rev),
                     ));
                     let _ = svc.record_task_install_skip(
                         &caller,
@@ -1270,6 +1282,7 @@ fn task_sig(item: &TaskItem) -> TaskCheckSignature {
         state: item.state,
         target_hosts: item.target_hosts.clone(),
         green_revision: item.green_revision.clone(),
+        landed_revision: item.landed_revision.clone(),
     }
 }
 

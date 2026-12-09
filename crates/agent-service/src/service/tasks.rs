@@ -18,7 +18,8 @@ use agent_bus::{
     DecisionAnswerReply, DecisionAnswerRequest, DecisionAskRequest, DecisionDetail, DecisionKind,
     DecisionListRequest, DecisionNeeds, DecisionNote, DecisionNoteRequest, DecisionOption,
     DecisionRecordReply, DecisionRecordRequest, DecisionSetNeedsRequest, DecisionStatus,
-    HOST_NOT_VERIFIED, MAX_CHECK_SCRIPT_BYTES, ProofKind, TASK_DEFAULT_PRIORITY,
+    HOST_NOT_VERIFIED, LAND_MATCH_CONTAINED, LAND_MATCH_EXPLICIT, LAND_MATCH_PATCH_ID,
+    LAND_MATCH_SQUASH_PATCH_ID, MAX_CHECK_SCRIPT_BYTES, ProofKind, TASK_DEFAULT_PRIORITY,
     TASK_SCHEMA_VERSION, TaskAction, TaskArtifact, TaskArtifactKind, TaskArtifactsRequest,
     TaskBlockReply, TaskBlockRequest, TaskCheckReply, TaskCheckScriptReply, TaskClaimRequest,
     TaskConfigReply, TaskConfigSetCheckRequest, TaskConfigSetFloorRequest,
@@ -432,6 +433,7 @@ fn to_wire_item(r: TaskItemRow) -> Result<TaskItem> {
         self_claimed: r.self_claimed,
         claim_run_id: r.claim_run_id,
         green_revision: r.green_revision,
+        landed_revision: r.landed_revision,
         priority: r.priority,
         created_by: r.created_by,
         created_at: bus_time(&r.created_at),
@@ -465,6 +467,7 @@ fn from_wire_item(w: TaskItem) -> TaskItemRow {
         self_claimed: w.self_claimed,
         claim_run_id: w.claim_run_id,
         green_revision: w.green_revision,
+        landed_revision: w.landed_revision,
         priority: w.priority,
         created_by: w.created_by,
         created_at: store_time(&w.created_at),
@@ -1402,6 +1405,7 @@ impl AgentService {
                 };
                 let old_source = ctx.item.source.clone();
                 let old_green_revision = ctx.item.green_revision.clone();
+                let old_landed_revision = ctx.item.landed_revision.clone();
                 // Set when a note below takes `req.note` as its body, so the
                 // note isn't also recorded on its own at the end.
                 let mut note_consumed = false;
@@ -1608,6 +1612,7 @@ impl AgentService {
                     prev_state = Some(TaskState::Review);
                     ctx.item.prev_state = TaskState::Review.as_str().to_string();
                     ctx.item.green_revision.clear();
+                    ctx.item.landed_revision.clear();
                     let mut inv_meta = BTreeMap::new();
                     inv_meta.insert("old_prev_state".into(), serde_json::json!("green"));
                     inv_meta.insert("new_prev_state".into(), serde_json::json!("review"));
@@ -1679,6 +1684,16 @@ impl AgentService {
                     bail!(
                         "cannot clear owner on {} while remaining in_progress; release or transition to open",
                         ctx.item.id
+                    );
+                }
+
+                if req.land_check.is_some()
+                    && (old_state != TaskState::Green || target_state != TaskState::Landed)
+                {
+                    bail!(
+                        "land_check / --landed-via requires a green -> landed transition on {} (current state is {:?})",
+                        ctx.item.id,
+                        old_state.as_str(),
                     );
                 }
 
@@ -1934,6 +1949,67 @@ impl AgentService {
                                     head_source_url,
                                 );
                             }
+                            let match_kind = match lc.match_kind.trim() {
+                                "" | LAND_MATCH_CONTAINED => LAND_MATCH_CONTAINED,
+                                LAND_MATCH_PATCH_ID => LAND_MATCH_PATCH_ID,
+                                LAND_MATCH_SQUASH_PATCH_ID => LAND_MATCH_SQUASH_PATCH_ID,
+                                LAND_MATCH_EXPLICIT => LAND_MATCH_EXPLICIT,
+                                other => bail!(
+                                    "green -> landed refused on {}: invalid land_check.match_kind {:?} (expected contained, patch_id, squash_patch_id, or explicit)",
+                                    ctx.item.id,
+                                    other,
+                                ),
+                            };
+                            if match_kind == LAND_MATCH_EXPLICIT && req.note.trim().is_empty() {
+                                bail!(
+                                    "green -> landed with --landed-via requires a non-empty --note on {}",
+                                    ctx.item.id,
+                                );
+                            }
+                            let landed_rev = if match_kind == LAND_MATCH_CONTAINED {
+                                let raw = lc.landed_revision.trim();
+                                if !raw.is_empty() {
+                                    let validated = validate_revision(raw)?;
+                                    if !validated.eq_ignore_ascii_case(&ctx.item.green_revision) {
+                                        bail!(
+                                            "green -> landed refused on {}: match_kind \"contained\" cannot carry a different landed_revision",
+                                            ctx.item.id,
+                                        );
+                                    }
+                                }
+                                ctx.item.landed_revision.clear();
+                                None
+                            } else {
+                                let raw = lc.landed_revision.trim();
+                                if raw.is_empty() {
+                                    bail!(
+                                        "green -> landed refused on {}: match_kind {match_kind:?} requires a non-empty land_check.landed_revision",
+                                        ctx.item.id,
+                                    );
+                                }
+                                let validated = validate_revision(raw)?;
+                                if validated.eq_ignore_ascii_case(&ctx.item.green_revision) {
+                                    ctx.item.landed_revision.clear();
+                                } else {
+                                    ctx.item.landed_revision = validated.clone();
+                                }
+                                Some(validated)
+                            };
+                            if let Some(jid) = lc.check_job_id {
+                                if jid <= 0 {
+                                    bail!(
+                                        "green -> landed refused on {}: check_job_id must be positive, got {jid}",
+                                        ctx.item.id,
+                                    );
+                                }
+                                if match_kind != LAND_MATCH_EXPLICIT {
+                                    bail!(
+                                        "green -> landed refused on {}: check_job_id is only allowed with --landed-via (explicit match)",
+                                        ctx.item.id,
+                                    );
+                                }
+                                transition_meta.insert("check_job_id".into(), serde_json::json!(jid));
+                            }
                             ctx.mark_head_refs_published()?;
                             transition_meta.insert("checked_on".into(), serde_json::json!(vh));
                             transition_meta.insert(
@@ -1948,6 +2024,24 @@ impl AgentService {
                                 "green_revision".into(),
                                 serde_json::json!(ctx.item.green_revision),
                             );
+                            transition_meta
+                                .insert("match_kind".into(), serde_json::json!(match_kind));
+                            if let Some(ref lrev) = landed_rev {
+                                transition_meta
+                                    .insert("landed_revision".into(), serde_json::json!(lrev));
+                                let short: String = lrev.chars().take(12).collect();
+                                transition_default_body = Some(match (match_kind, lc.check_job_id) {
+                                    (LAND_MATCH_EXPLICIT, Some(jid)) => {
+                                        format!("green -> landed via {short} (check job {jid})")
+                                    }
+                                    (LAND_MATCH_EXPLICIT, None) => {
+                                        format!("green -> landed via {short}")
+                                    }
+                                    (kind, _) => {
+                                        format!("green -> landed via {kind} ({short})")
+                                    }
+                                });
+                            }
                             if !lc.published_tip.trim().is_empty() {
                                 let tip = validate_revision(&lc.published_tip)?;
                                 transition_meta
@@ -1962,6 +2056,12 @@ impl AgentService {
                                     serde_json::json!(&old_green_revision),
                                 );
                             }
+                            if !old_landed_revision.is_empty() {
+                                transition_meta.insert(
+                                    "cleared_landed_revision".into(),
+                                    serde_json::json!(&old_landed_revision),
+                                );
+                            }
                             if cleared_installs > 0 {
                                 transition_meta.insert(
                                     "cleared_installs".into(),
@@ -1969,8 +2069,14 @@ impl AgentService {
                                 );
                             }
                             ctx.item.green_revision.clear();
+                            ctx.item.landed_revision.clear();
+                            let cleared_fields = if !old_landed_revision.is_empty() {
+                                "green_revision, landed_revision, and"
+                            } else {
+                                "green_revision and"
+                            };
                             transition_default_body = Some(format!(
-                                "reopened {} -> in_progress (cleared green_revision and {cleared_installs} recorded install(s))",
+                                "reopened {} -> in_progress (cleared {cleared_fields} {cleared_installs} recorded install(s))",
                                 old_state.as_str(),
                             ));
                         }
@@ -2057,6 +2163,7 @@ impl AgentService {
                         }
                         if green_invalidated_reason.is_some() {
                             ctx.item.green_revision.clear();
+                            ctx.item.landed_revision.clear();
                         }
                     } else if old_state == TaskState::Blocked {
                         ctx.item.prev_state.clear();
@@ -2072,6 +2179,10 @@ impl AgentService {
                             | TaskState::Done
                     ) {
                         ctx.item.green_revision.clear();
+                        ctx.item.landed_revision.clear();
+                    }
+                    if target_state == TaskState::Green {
+                        ctx.item.landed_revision.clear();
                     }
 
                     if old_state == TaskState::InProgress && target_state == TaskState::Open {
@@ -2610,14 +2721,20 @@ impl AgentService {
                 current.target_hosts
             );
         }
-        let green_rev = current.green_revision.trim();
-        if green_rev.is_empty() {
+        let has_rewritten_landed = !current.landed_revision.trim().is_empty();
+        let target_rev_raw = current.effective_landed_revision();
+        if target_rev_raw.is_empty() {
             bail!(
                 "cannot record install on {}: task has no green_revision (re-land the task with a verified green revision first)",
                 req.item_id,
             );
         }
-        let green_rev = validate_revision(green_rev)?;
+        let target_rev = validate_revision(target_rev_raw)?;
+        let rev_label = if has_rewritten_landed {
+            "landed_revision"
+        } else {
+            "green_revision"
+        };
         if let Some(checkout_dir) = self.effective_source_dir(&current.source)? {
             let src =
                 agent_source::open(std::path::Path::new(&checkout_dir)).with_context(|| {
@@ -2626,20 +2743,20 @@ impl AgentService {
                         checkout_dir, current.source
                     )
                 })?;
-            let contained = src.contains(&green_rev, &rev).with_context(|| {
+            let contained = src.contains(&target_rev, &rev).with_context(|| {
                 format!(
-                    "checking whether build revision {} contains green_revision {} in store checkout {:?}",
+                    "checking whether build revision {} contains {rev_label} {} in store checkout {:?}",
                     &rev[..12],
-                    &green_rev[..12],
+                    &target_rev[..12],
                     checkout_dir,
                 )
             })?;
             if !contained {
                 bail!(
-                    "build revision {} does not contain task {}'s green_revision {} (verified on store checkout {:?})",
+                    "build revision {} does not contain task {}'s {rev_label} {} (verified on store checkout {:?})",
                     &rev[..12],
                     req.item_id,
-                    &green_rev[..12],
+                    &target_rev[..12],
                     checkout_dir,
                 );
             }
@@ -2652,7 +2769,7 @@ impl AgentService {
             install_source.as_str(),
             &author,
             checked_on,
-            &green_rev,
+            &target_rev,
         )?;
         self.publish_changed_id(CHANGED_TASKS, &item.id);
         Ok(TaskReply::Item(to_wire_item(item)?))
@@ -3183,6 +3300,9 @@ fn validate_import_item(it: &TaskItem) -> Result<()> {
     }
     if !it.green_revision.is_empty() {
         validate_revision(&it.green_revision)?;
+    }
+    if !it.landed_revision.is_empty() {
+        validate_revision(&it.landed_revision)?;
     }
     if it.blocked_by_decision && it.state != TaskState::Blocked {
         bail!(
