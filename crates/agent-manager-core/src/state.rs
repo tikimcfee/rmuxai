@@ -6667,7 +6667,10 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert_eq!(m.host_read_done(&read1, Ok(prac_view_v3), now()), Effect::None);
+        assert_eq!(
+            m.host_read_done(&read1, Ok(prac_view_v3), now()),
+            Effect::None
+        );
         assert_eq!(
             m.view.hosts[0].practice.as_ref().map(|p| p.head.as_str()),
             Some("bbbb")
