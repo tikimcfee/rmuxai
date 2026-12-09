@@ -19,13 +19,17 @@ pub struct PaneInfo {
     pub cwd: String,
 }
 
-/// Snapshot of a terminal's working directory and starting environment captured
-/// before killing it, so it can be recreated after detached descendants exit.
+/// Snapshot of a terminal's working directory, starting environment, and
+/// optional explicit program argv captured before killing it, so it can be
+/// recreated after detached descendants exit.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SessionRespawnSpec {
     pub cwd: String,
     pub base_env: BTreeMap<String, String>,
     pub req_env: HashMap<String, String>,
+    /// Optional explicit argv for `g3d_wire::Create.argv` (`None` runs the
+    /// account's default login shell).
+    pub argv: Option<Vec<String>>,
 }
 
 /// How `agent attach` (or `spawn`/`resume --attach`) opens a local terminal.
@@ -88,6 +92,19 @@ pub trait Ops: Send + Sync {
     fn create_session_in(&self, name: &str, dir: &str, env: &HashMap<String, String>)
     -> Result<()>;
 
+    /// Creates a new terminal running an explicit `argv` (instead of a login
+    /// shell) in the caller's working directory with the given request
+    /// environment. Used by the bus session to avoid user shell rc/history
+    /// startup stalls (e.g. zsh `sharehistory` lock waits on macOS).
+    fn create_session_with_argv(
+        &self,
+        name: &str,
+        _argv: &[String],
+        env: &HashMap<String, String>,
+    ) -> Result<()> {
+        self.create_session(name, env)
+    }
+
     /// Terminates a terminal and its process tree.
     fn kill_session(&self, name: &str) -> Result<()>;
 
@@ -104,6 +121,18 @@ pub trait Ops: Send + Sync {
         _extra_env: &HashMap<String, String>,
     ) -> Result<()> {
         self.respawn_pane(session)
+    }
+
+    /// Like [`Self::respawn_pane_with_env`], starting the respawned terminal
+    /// with an explicit `argv` (preserving the previous session's cwd and
+    /// starting environment).
+    fn respawn_pane_with_argv_and_env(
+        &self,
+        session: &str,
+        _argv: &[String],
+        extra_env: &HashMap<String, String>,
+    ) -> Result<()> {
+        self.respawn_pane_with_env(session, extra_env)
     }
 
     /// Captures `session`'s working directory and starting environment before
@@ -254,6 +283,15 @@ impl<T: Ops + ?Sized> Ops for &T {
         (**self).create_session_in(name, dir, env)
     }
 
+    fn create_session_with_argv(
+        &self,
+        name: &str,
+        argv: &[String],
+        env: &HashMap<String, String>,
+    ) -> Result<()> {
+        (**self).create_session_with_argv(name, argv, env)
+    }
+
     fn kill_session(&self, name: &str) -> Result<()> {
         (**self).kill_session(name)
     }
@@ -268,6 +306,15 @@ impl<T: Ops + ?Sized> Ops for &T {
         extra_env: &HashMap<String, String>,
     ) -> Result<()> {
         (**self).respawn_pane_with_env(session, extra_env)
+    }
+
+    fn respawn_pane_with_argv_and_env(
+        &self,
+        session: &str,
+        argv: &[String],
+        extra_env: &HashMap<String, String>,
+    ) -> Result<()> {
+        (**self).respawn_pane_with_argv_and_env(session, argv, extra_env)
     }
 
     fn session_respawn_spec(&self, session: &str) -> Result<Option<SessionRespawnSpec>> {
@@ -370,6 +417,15 @@ impl<T: Ops + ?Sized> Ops for Box<T> {
         (**self).create_session_in(name, dir, env)
     }
 
+    fn create_session_with_argv(
+        &self,
+        name: &str,
+        argv: &[String],
+        env: &HashMap<String, String>,
+    ) -> Result<()> {
+        (**self).create_session_with_argv(name, argv, env)
+    }
+
     fn kill_session(&self, name: &str) -> Result<()> {
         (**self).kill_session(name)
     }
@@ -384,6 +440,15 @@ impl<T: Ops + ?Sized> Ops for Box<T> {
         extra_env: &HashMap<String, String>,
     ) -> Result<()> {
         (**self).respawn_pane_with_env(session, extra_env)
+    }
+
+    fn respawn_pane_with_argv_and_env(
+        &self,
+        session: &str,
+        argv: &[String],
+        extra_env: &HashMap<String, String>,
+    ) -> Result<()> {
+        (**self).respawn_pane_with_argv_and_env(session, argv, extra_env)
     }
 
     fn session_respawn_spec(&self, session: &str) -> Result<Option<SessionRespawnSpec>> {
@@ -486,6 +551,15 @@ impl<T: Ops + ?Sized> Ops for Arc<T> {
         (**self).create_session_in(name, dir, env)
     }
 
+    fn create_session_with_argv(
+        &self,
+        name: &str,
+        argv: &[String],
+        env: &HashMap<String, String>,
+    ) -> Result<()> {
+        (**self).create_session_with_argv(name, argv, env)
+    }
+
     fn kill_session(&self, name: &str) -> Result<()> {
         (**self).kill_session(name)
     }
@@ -500,6 +574,15 @@ impl<T: Ops + ?Sized> Ops for Arc<T> {
         extra_env: &HashMap<String, String>,
     ) -> Result<()> {
         (**self).respawn_pane_with_env(session, extra_env)
+    }
+
+    fn respawn_pane_with_argv_and_env(
+        &self,
+        session: &str,
+        argv: &[String],
+        extra_env: &HashMap<String, String>,
+    ) -> Result<()> {
+        (**self).respawn_pane_with_argv_and_env(session, argv, extra_env)
     }
 
     fn session_respawn_spec(&self, session: &str) -> Result<Option<SessionRespawnSpec>> {

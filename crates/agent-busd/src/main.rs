@@ -822,7 +822,12 @@ async fn serve_open_session(
         run_shutdown_step("parent_watch.stop", rem(), pw.stop()).await;
     }
     probe_shutdown.cancel();
-    run_shutdown_step("os_listeners.stop", rem(), os_listeners.stop()).await;
+    run_shutdown_step(
+        "os_listeners.stop",
+        rem().max(SHUTDOWN_STEP_TIMEOUT),
+        os_listeners.stop(),
+    )
+    .await;
     let mut probe_task = probe_task;
     if !run_shutdown_step("probe_task", rem(), &mut probe_task).await {
         probe_task.abort();

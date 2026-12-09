@@ -945,9 +945,6 @@ pub fn serve_bus(
     let peers = agent_bus::load_peers(cfg.bus_dir()).unwrap_or_default();
     let trusted: Vec<String> = peers.iter().map(|p| p.host.clone()).collect();
     let mut client_focus_sub = serve_client_focus(ctx, &nc, &host)?;
-    // Held for as long as this runs: readers following rmux/*/alive see this
-    // host up, and down when it stops (or its link goes).
-    let mut alive = nc.declare_alive(&agent_bus::subject_alive(&host))?;
     // Serve the generic credit-windowed bus byte stream on `<data dir>/bus/stream.sock`
     // alongside the bus, stopping cleanly when `serve_bus` stops.
     let stream_lock = super::bus_stream::stream_lock_path(std::path::Path::new(&cfg.bus_dir()));
@@ -1186,18 +1183,34 @@ pub fn serve_bus(
             }
         }
     };
-    let mut status_sub = match nc.serve(&agent_bus::subject_local(&host, "bus"), move |m| {
-        if let Ok(data) = serde_json::to_vec(&info()) {
-            let _ = m.respond(data);
+    let (mut status_sub, mut alive) = match (|| -> anyhow::Result<_> {
+        let mut status_sub = nc.serve(&agent_bus::subject_local(&host, "bus"), move |m| {
+            if let Ok(data) = serde_json::to_vec(&info()) {
+                let _ = m.respond(data);
+            }
+        })?;
+        // Declared strictly after `local/bus` is served so `BusStartWaiter`'s
+        // `alive_watch` wakes only once readiness probes can succeed, and
+        // readers following `rmux/*/alive` see this host up only once every
+        // local server and RPC op is serving.
+        match nc.declare_alive(&agent_bus::subject_alive(&host)) {
+            Ok(alive) => Ok((status_sub, alive)),
+            Err(e) => {
+                let _ = status_sub.unsubscribe();
+                Err(e)
+            }
         }
-    }) {
-        Ok(sub) => sub,
+    })() {
+        Ok(pair) => pair,
         Err(e) => {
             if let Some(mut control) = control_server.take() {
                 control.stop();
             }
             if let Some(mut stream) = stream_server.take() {
                 stream.stop();
+            }
+            for mut t in gone_triggers {
+                let _ = t.unsubscribe();
             }
             if let Some(pw) = practice_watcher {
                 pw.stop();
@@ -1210,6 +1223,16 @@ pub fn serve_bus(
                 claims.stop();
             }
             gone.stop();
+            if let Some(t) = serves_index.as_mut() {
+                let _ = t.undeclare();
+            }
+            if let Some(t) = serves_tasks.as_mut() {
+                let _ = t.undeclare();
+            }
+            if let Some(t) = serves_practice.as_mut() {
+                let _ = t.undeclare();
+            }
+            let _ = client_focus_sub.unsubscribe();
             rpc.stop();
             if let Some(watcher) = store_watcher {
                 watcher.stop();
@@ -1541,6 +1564,72 @@ pub(crate) fn bus_session_env(ctx: &Ctx) -> HashMap<String, String> {
     env
 }
 
+/// Non-rc, non-history interactive shell argv for `rmux-bus` so starting or
+/// restarting the bus never stalls on user shell rc files or `~/.zsh_history`
+/// lock contention (e.g. zsh `sharehistory` 10 s lock waits on macOS), while
+/// keeping `rmux-bus` attachable with its preserved environment/cwd and
+/// retaining screen output if the bus exits immediately on startup.
+pub(crate) fn bus_shell_argv() -> Vec<String> {
+    let prefix = std::env::var("PREFIX").ok();
+    bus_shell_argv_for(cfg!(target_os = "macos"), prefix.as_deref(), |p| {
+        is_executable_file(Path::new(p))
+    })
+}
+
+pub(super) fn bus_shell_argv_for(
+    prefer_zsh: bool,
+    prefix: Option<&str>,
+    mut is_exec: impl FnMut(&str) -> bool,
+) -> Vec<String> {
+    if prefer_zsh {
+        for zsh in ["/bin/zsh", "/usr/bin/zsh"] {
+            if is_exec(zsh) {
+                return vec![zsh.to_string(), "-f".to_string(), "-d".to_string()];
+            }
+        }
+    }
+    if let Some(pfx) = prefix.filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(pfx).join("bin/bash");
+        let s = p.to_string_lossy().into_owned();
+        if is_exec(&s) {
+            return vec![
+                s,
+                "--noprofile".to_string(),
+                "--norc".to_string(),
+                "+o".to_string(),
+                "history".to_string(),
+            ];
+        }
+    }
+    for bash in ["/bin/bash", "/usr/bin/bash"] {
+        if is_exec(bash) {
+            return vec![
+                bash.to_string(),
+                "--noprofile".to_string(),
+                "--norc".to_string(),
+                "+o".to_string(),
+                "history".to_string(),
+            ];
+        }
+    }
+    if !prefer_zsh {
+        for zsh in ["/bin/zsh", "/usr/bin/zsh"] {
+            if is_exec(zsh) {
+                return vec![zsh.to_string(), "-f".to_string(), "-d".to_string()];
+            }
+        }
+    }
+    if is_exec("/bin/sh") {
+        return vec!["/bin/sh".to_string()];
+    }
+    vec!["sh".to_string()]
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+}
+
 /// Starts the bus in a new session with s, and waits for it to answer.
 /// If the bus exits without coming up (or typing into the new session fails),
 /// removes the empty session so `agent bus start` never leaves a stranded shell.
@@ -1548,8 +1637,11 @@ pub(super) fn start_bus_session(ctx: &Ctx, s: &BusSettings) -> anyhow::Result<()
     let host = ctx.cfg().host.clone();
     let run = bus_run_command(ctx, &host, s)?;
     let log = BusLogMark::now(ctx);
-    ctx.termd()?
-        .create_session(&bus_session(), &bus_session_env(ctx))?;
+    ctx.termd()?.create_session_with_argv(
+        &bus_session(),
+        &bus_shell_argv(),
+        &bus_session_env(ctx),
+    )?;
     if let Err(err) = run_bus_in(ctx, &host, &run, &log) {
         cleanup_empty_bus_session_on_exit(ctx, &err);
         return Err(err);
@@ -1968,6 +2060,10 @@ fn bus_processes_in(termd: &dyn agent_termd::Ops, session: &str) -> anyhow::Resu
 pub(super) struct WatchedBusProcesses {
     pub(super) watches: Vec<ExitWatch>,
     pub(super) busd_owner: Option<agent_bus::RuntimeOwner>,
+    /// Non-fatal error while inspecting the `rmux-bus` session process tree.
+    /// Recorded here rather than short-circuiting so `busd.ready` is still
+    /// verified and watched independently.
+    pub(super) session_err: Option<anyhow::Error>,
 }
 
 /// Checks whether a process executable path and command line belong to our
@@ -2055,18 +2151,44 @@ pub(super) fn watch_bus_processes_in(
     termd: &dyn agent_termd::Ops,
     session: &str,
 ) -> anyhow::Result<WatchedBusProcesses> {
-    let pids = bus_processes_in(termd, session)?;
     let mut watches = Vec::new();
-    for pid in pids {
-        if let Some(w) = ExitWatch::open(pid)
-            .map_err(|e| anyhow::anyhow!("watching process {pid} for its exit: {e}"))?
-        {
-            watches.push(w);
+    let mut session_err = None;
+    match bus_processes_in(termd, session) {
+        Ok(pids) => {
+            let mut session_watches = Vec::new();
+            let mut open_err = None;
+            for pid in pids {
+                match ExitWatch::open(pid) {
+                    Ok(Some(w)) => session_watches.push(w),
+                    Ok(None) => {}
+                    Err(e) => {
+                        open_err = Some(anyhow::anyhow!(
+                            "watching process {pid} for its exit: {e}"
+                        ));
+                        break;
+                    }
+                }
+            }
+            if let Some(e) = open_err {
+                session_err = Some(e);
+            } else if !session_watches.is_empty() {
+                match bus_processes_in(termd, session) {
+                    Ok(still) => {
+                        session_watches.retain(|w| still.contains(&w.pid()));
+                        watches = session_watches;
+                    }
+                    Err(e) => {
+                        // Drop unverified session watches rather than keeping
+                        // potentially recycled PIDs, while still proceeding to
+                        // check `busd.ready`.
+                        session_err = Some(e);
+                    }
+                }
+            }
         }
-    }
-    if !watches.is_empty() {
-        let still = bus_processes_in(termd, session)?;
-        watches.retain(|w| still.contains(&w.pid()));
+        Err(e) => {
+            session_err = Some(e);
+        }
     }
 
     let mut busd_owner = None;
@@ -2090,6 +2212,7 @@ pub(super) fn watch_bus_processes_in(
     Ok(WatchedBusProcesses {
         watches,
         busd_owner,
+        session_err,
     })
 }
 
@@ -2700,8 +2823,13 @@ pub fn run_bus_in_with(
         &session,
         overall_deadline,
     ));
-    termd.send_keys(&session, &format!("{run}{BUS_EXITED_ECHO}"))?;
-    termd.send_special_key(&session, "Enter")?;
+    if let Err(err) = termd
+        .send_keys(&session, &format!("{run}{BUS_EXITED_ECHO}"))
+        .and_then(|()| termd.send_special_key(&session, "Enter"))
+    {
+        cleanup_empty_bus_session_if_idle(ctx);
+        return Err(err);
+    }
     let answers = || waiter.borrow_mut().probe_bus(ctx, overall_deadline);
     let look = || look_for_bus(termd.as_ref(), &session, before);
     let mut note = || {
@@ -2822,12 +2950,13 @@ pub fn pause_bus_session(ctx: &Ctx) -> anyhow::Result<()> {
     stop_bus_session_with(ctx, true, BusStopTiming::default())
 }
 
-/// Gives the bus session a fresh shell, or makes it again if it's gone.
+/// Gives the bus session a fresh no-rc shell, or makes it again if it's gone.
 fn respawn_bus_session(ctx: &Ctx) -> anyhow::Result<()> {
     let session = bus_session();
     let termd = ctx.termd()?;
     let env = bus_session_env(ctx);
-    if let Err(e) = termd.respawn_pane_with_env(&session, &env) {
+    let argv = bus_shell_argv();
+    if let Err(e) = termd.respawn_pane_with_argv_and_env(&session, &argv, &env) {
         let fresh = |e: anyhow::Error| {
             e.context(format!(
                 "the bus is stopped, but its session {session} couldn't get a fresh shell"
@@ -2836,7 +2965,9 @@ fn respawn_bus_session(ctx: &Ctx) -> anyhow::Result<()> {
         if !format!("{e:#}").contains("not found") {
             return Err(fresh(e));
         }
-        termd.create_session(&session, &env).map_err(fresh)?;
+        termd
+            .create_session_with_argv(&session, &argv, &env)
+            .map_err(fresh)?;
     }
     Ok(())
 }
@@ -2910,8 +3041,23 @@ pub(super) fn stop_bus_session_with_signaler(
         WatchedBusProcesses {
             watches: Vec::new(),
             busd_owner: None,
+            session_err: None,
         }
     });
+    if let Some(e) = &watched.session_err {
+        if watched.watches.is_empty() {
+            let _ = writeln!(
+                ctx.err(),
+                "note: can't watch the bus's processes in session {session} ({e:#}), so this doesn't wait for them to exit"
+            );
+        } else {
+            let _ = writeln!(
+                ctx.err(),
+                "note: can't watch the bus's processes in session {session} ({e:#}); still watching bus process {}",
+                pid_list(&watched.watches),
+            );
+        }
+    }
     let _ = termd.send_special_key(&session, "c-c");
     let left = wait_exits(watched.watches, timing.ctrl_c).unwrap_or_else(|e| {
         let _ = writeln!(
@@ -2987,16 +3133,22 @@ pub(super) fn stop_bus_session_with_signaler(
 
     if recreate_session {
         let env = bus_session_env(ctx);
+        let argv = bus_shell_argv();
         let fresh = |e: anyhow::Error| {
             e.context(format!(
                 "the bus is stopped, but its session {session} couldn't get a fresh shell"
             ))
         };
         match respawn_spec {
-            Some(spec) => termd
-                .create_session_from_spec(&session, &spec, &env)
+            Some(mut spec) => {
+                spec.argv = Some(argv);
+                termd
+                    .create_session_from_spec(&session, &spec, &env)
+                    .map_err(fresh)?;
+            }
+            None => termd
+                .create_session_with_argv(&session, &argv, &env)
                 .map_err(fresh)?,
-            None => termd.create_session(&session, &env).map_err(fresh)?,
         }
     }
     Ok(())

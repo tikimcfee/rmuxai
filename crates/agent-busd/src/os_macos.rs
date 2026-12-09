@@ -10,16 +10,19 @@ use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use block2::{Block, RcBlock};
 use tokio::sync::mpsc;
 
 use crate::probe::{ProbeEvent, ProbeReason};
 
-/// Upper bound for stopping macOS OS listeners (`IORegisterForSystemPower` and
-/// `NWPathMonitor`) during `agent-busd` shutdown.
-const OS_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+/// Per-listener upper bound for stopping each macOS OS listener
+/// (`IORegisterForSystemPower` and `NWPathMonitor`) during `agent-busd`
+/// shutdown. Both cancellations are initiated concurrently before waiting so
+/// a stalled listener cannot starve the other, and each receives its own
+/// independent deadline.
+const OS_STOP_TIMEOUT: Duration = Duration::from_secs(1);
 
 // --- CoreFoundation & IOKit FFI ---
 
@@ -143,28 +146,30 @@ impl OsListeners {
     pub async fn stop(mut self) {
         let power = self.power.take();
         let path_monitor = self.path_monitor.take();
-        let _ = tokio::task::spawn_blocking(move || {
-            let deadline = Instant::now() + OS_STOP_TIMEOUT;
-            if let Some(p) = power {
-                p.stop_by(deadline);
-            }
-            if let Some(m) = path_monitor {
-                m.stop_by(deadline);
-            }
-        })
-        .await;
+        let _ = tokio::task::spawn_blocking(move || stop_listeners(power, path_monitor)).await;
     }
 }
 
 impl Drop for OsListeners {
     fn drop(&mut self) {
-        let deadline = Instant::now() + OS_STOP_TIMEOUT;
-        if let Some(p) = self.power.take() {
-            p.stop_by(deadline);
-        }
-        if let Some(m) = self.path_monitor.take() {
-            m.stop_by(deadline);
-        }
+        stop_listeners(self.power.take(), self.path_monitor.take());
+    }
+}
+
+fn stop_listeners(power: Option<PowerListener>, path_monitor: Option<PathMonitor>) {
+    // Initiate both teardowns concurrently before waiting so each framework
+    // can finish while the other is stopping, then give each its own deadline.
+    if let Some(p) = &power {
+        p.begin_stop();
+    }
+    if let Some(m) = &path_monitor {
+        m.begin_stop();
+    }
+    if let Some(p) = power {
+        p.finish_stop(OS_STOP_TIMEOUT);
+    }
+    if let Some(m) = path_monitor {
+        m.finish_stop(OS_STOP_TIMEOUT);
     }
 }
 
@@ -211,10 +216,12 @@ struct PowerListener {
 }
 
 impl PowerListener {
-    fn stop_by(mut self, deadline: Instant) {
+    fn begin_stop(&self) {
         self.stop_handle.signal_stop();
-        let wait = deadline.saturating_duration_since(Instant::now());
-        match self.done_rx.recv_timeout(wait) {
+    }
+
+    fn finish_stop(mut self, timeout: Duration) {
+        match self.done_rx.recv_timeout(timeout) {
             Ok(()) | Err(std_mpsc::RecvTimeoutError::Disconnected) => {
                 if let Some(handle) = self.thread.take() {
                     let _ = handle.join();
@@ -222,7 +229,7 @@ impl PowerListener {
             }
             Err(std_mpsc::RecvTimeoutError::Timeout) => {
                 tracing::warn!(
-                    timeout_ms = OS_STOP_TIMEOUT.as_millis() as u64,
+                    timeout_ms = timeout.as_millis() as u64,
                     "IOKit power listener stop timed out during shutdown; detaching"
                 );
                 let _ = self.thread.take();
@@ -404,15 +411,17 @@ struct PathMonitor {
 unsafe impl Send for PathMonitor {}
 
 impl PathMonitor {
-    fn stop_by(self, deadline: Instant) {
+    fn begin_stop(&self) {
         // SAFETY: `monitor` is a valid started `nw_path_monitor_t`.
         unsafe { nw_path_monitor_cancel(self.monitor) };
-        let wait = deadline.saturating_duration_since(Instant::now());
+    }
+
+    fn finish_stop(self, timeout: Duration) {
         // Wait for `cancel_handler` so no update callback can run after
         // release. If libnetwork stalls cancel delivery past the shutdown
         // budget, leak the monitor/queue/blocks rather than risking UAF or
         // hanging `agent-busd` exit indefinitely.
-        match self.cancel_rx.recv_timeout(wait) {
+        match self.cancel_rx.recv_timeout(timeout) {
             Ok(()) | Err(std_mpsc::RecvTimeoutError::Disconnected) => {
                 // SAFETY: balances `nw_path_monitor_create` and `dispatch_queue_create`.
                 unsafe {
@@ -422,7 +431,7 @@ impl PathMonitor {
             }
             Err(std_mpsc::RecvTimeoutError::Timeout) => {
                 tracing::warn!(
-                    timeout_ms = OS_STOP_TIMEOUT.as_millis() as u64,
+                    timeout_ms = timeout.as_millis() as u64,
                     "NWPathMonitor cancel timed out during shutdown; detaching"
                 );
                 std::mem::forget(self);
