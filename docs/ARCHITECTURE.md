@@ -2209,35 +2209,75 @@ stderr and surfaces `stopped: <reason>` in `BusInfo::version_funnel_status`
 publishing is best-effort (lazy connect, flushed at exit), a CLI killed between
 its SQLite commit and exit flush — or whose local bus connect fails — can fail
 to deliver its Zenoh event. SQLite maintains a single-row monotonic counter
-`store_meta.seq` (`crates/agent-store/src/store_seq.rs`, excluded from
-`table_counts()`) via `AFTER INSERT`/`UPDATE`/`DELETE` triggers installed by
-`Store::migrate()` on every user table except `store_meta`, `session_usage`,
-and `session_reports` inserts/updates outside `PUBLISHED_SESSION_EVENTS`
-(shared canonically with `agent-service/src/service/hook.rs`).
-`StoreFileWatcher` blocks with zero timers on kernel file events (`inotify`
-`IN_MODIFY`/`IN_CREATE`/`IN_MOVED_TO` on `<db_dir>` on Linux, explicitly
-omitting `IN_CLOSE_WRITE`; `kqueue` `EVFILT_VNODE` on `O_EVTONLY` fds for
-`<db_dir>`, `<db>`, and `<db>-wal` with `NOTE_WRITE`/`NOTE_EXTEND`/`NOTE_ATTRIB`
-and automatic re-arm on `NOTE_DELETE`/`NOTE_RENAME`/`NOTE_REVOKE` or directory
-writes on macOS) and signals `HostVersionFunnel` over a bounded 1-slot
-`StoreWake` handle. `HostVersionFunnel` remains the **single controller** for
-all `host_ver` bumps:
+`store_meta.seq` and upgrade-only trigger version `store_meta.trigger_ver`
+(`crates/agent-store/src/store_seq.rs`, excluded from `table_counts()`) via
+`AFTER INSERT`/`UPDATE`/`DELETE` triggers installed by `Store::migrate()` on an
+**explicit allowlist** (`TRACKED_SEQ_TABLES`) of the tables surfaced by
+`OP_FLEET` or `OP_MANAGE` (new tables are untracked until intentionally added;
+`command_log`, `session_usage`, and `store_meta` are excluded, and
+`session_reports` inserts/updates are filtered by `PUBLISHED_SESSION_EVENTS`,
+shared canonically with `agent-service/src/service/hook.rs`). Because
+`trigger_ver` only upgrades and never downgrades, mixed old/new binaries do not
+rewrite triggers on open, and reopening a migrated store performs zero writes
+(`PRAGMA schema_version` and `PRAGMA data_version` stay unchanged).
 
-- On SQLite-backed own-host Zenoh events (`sub.recv()`, biased ahead of
-  `store_wake`), it snapshots `pre_seq` via a dedicated read-only
-  `StoreSeqReader` **before** running `on_bump` and `bump_inner()`, then
-  advances `seen_store_seq = max(seen_store_seq, pre_seq)` (non-SQLite events
-  `changed(restart)`, `changed(usage)`, and `changed(practice)` never advance
-  `seen_store_seq`). When Zenoh arrives first, the subsequent OS wake sees
-  `cur_seq == seen_store_seq` and is a no-op.
-- On `store_wake`, if `cur_seq != seen_store_seq` (or on a transient read
-  error, fail-safe), the funnel invalidates `OP_MANAGE`'s reply cache,
-  increments `host_ver`, and emits a local `ChangedEvent` with
-  `what = "store"` (`CHANGED_STORE`) on `FunnelFanout` (`control.sock`
-  subscribers; never broadcast over Zenoh so normal lazy-connect CLI writes
-  never amplify WAN/LAN traffic). Watcher health is surfaced in
-  `BusInfo::store_backstop_status` (`agent bus status`, text `store backstop:`
-  and `--json` `store_backstop`).
+`StoreFileWatcher` (`crates/agent/src/cli/store_watch.rs`) canonicalizes
+`db_path` (supporting symlinked databases) and blocks with zero timers on kernel
+file events:
+- **Linux:** `inotify` on `<db_dir>` watching `IN_MODIFY | IN_CLOSE_WRITE |
+  IN_CREATE | IN_MOVED_TO | IN_DELETE_SELF | IN_MOVE_SELF` (filtered to
+  `<db_name>` and `<db_name>-wal`).
+- **macOS:** `kqueue` `EVFILT_VNODE` on `O_EVTONLY` fds for `<db_dir>`, `<db>`,
+  and `<db>-wal` watching `NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_DELETE
+  | NOTE_RENAME | NOTE_REVOKE`, re-opening and re-registering on directory
+  writes or vnode invalidation.
+
+Because SQLite WAL writers write `-wal` frames (firing `IN_MODIFY` /
+`NOTE_WRITE`) **before** publishing the `-shm` wal-index header, a naive wake
+can read the pre-commit `seq`. On write notifications (`IN_MODIFY` /
+`NOTE_WRITE`), the watcher runs a dedicated `StoreWriteBarrier` (`BEGIN
+IMMEDIATE; ROLLBACK;`, 200 ms busy timeout, zero WAL writes) **on the watcher
+thread** before calling `StoreWake::notify()`, waiting out any in-flight commit
+without blocking `HostVersionFunnel`'s Zenoh loop. On Linux, `IN_CLOSE_WRITE`
+provides a second wake after a short-lived CLI exits or is killed (waking
+without running the write barrier, costing one no-op `read_seq` on read-only
+closes). On macOS (and for long-lived Linux writers that keep the DB open),
+commits whose final `-wal` `pwrite` to `-shm` header release stays within the
+200 ms barrier are guaranteed visible; a writer stalled past 200 ms after its
+final `-wal` `pwrite` without closing is the remaining residual.
+
+`HostVersionFunnel` remains the **single controller** for all `host_ver` bumps:
+
+- On tracked-table Zenoh events (`sub.recv()`, biased ahead of `store_wake`),
+  it snapshots `pre_seq` via a dedicated read-only `StoreSeqReader` (200 ms
+  busy timeout, reopening on `(dev, ino)` replacement) **before** running
+  `on_bump` and `bump_inner()`, then advances
+  `seen_store_seq = max(seen_store_seq, pre_seq)`. Events that do not write a
+  tracked table (`changed(restart)`, `changed(usage)`, `changed(practice)`,
+  `changed(history)`, `changed(roster)`) and malformed `changed` payloads never
+  advance `seen_store_seq`.
+- On `store_wake`, if `cur_seq != seen_store_seq`, the funnel invalidates
+  `OP_MANAGE`'s reply cache, increments `host_ver`, and emits a local
+  `ChangedEvent` with `what = "store"` (`CHANGED_STORE`) on `FunnelFanout`.
+  **`changed(store)` reaches only local `control.sock` consumers** — it is
+  never published to Zenoh and never printed by `agent events`. Persistent
+  `read_seq` errors emit at most one fail-safe bump per consecutive error
+  streak while recording the latest error in `StoreBackstopStatus` (`agent bus
+  status` text `store backstop:` and `--json` `store_backstop`, reporting
+  `running`, `inert: store_meta missing`, `error: <reason>`, or
+  `stopped: <reason>`).
+- **Known limits:** (1) If a killed writer commits to one tracked table and a
+  separate healthy writer's tracked-table Zenoh event arrives within the ~20 µs
+  window before `store_wake` runs, that healthy event absorbs `pre_seq` into
+  `seen_store_seq`; `host_ver` and `OP_MANAGE`'s reply cache still advance
+  strictly after both commits, though a slice-specific viewer reading only the
+  healthy event's slice will not immediately re-read the killed writer's slice.
+  (2) SQLite triggers fire `FOR EACH ROW` on tracked tables (updating the single
+  hot `store_meta` row in the same WAL commit), and short-lived CLIs whose lazy
+  local bus connect trails `IN_MODIFY` / `NOTE_WRITE` emit an extra local
+  `changed(store)` bump before their semantic Zenoh event (`agent-manager-core`
+  treats `changed(store)` as a cheap `host_ver`-gated `Slice::Agents` refresh
+  with `fresh = false` rather than an unconditional full-slice read).
 
 Only snapshot replies (`OP_FLEET` `FleetHost`, `OP_MANAGE` `HostView`),
 `BusInfo` (`rmux/<host>/local/bus`, printed by `agent bus status --json`), and
@@ -2251,10 +2291,11 @@ event reached the funnel, until the next bump arrives. `control.sock` emits
 own-host events exclusively from `HostVersionFunnel::fanout()` **after** the
 bump and cache invalidation as the sole refetch trigger.
 
-Pure read-only queries, read-path usage cache fills (`set_session_usage`), WAL
-checkpoints, and non-published tool-call `session_reports` hooks publish no bus
-event, leave `store_meta.seq` unchanged, and never bump `host_ver`. Read
-commands that lazily settle state in SQLite — marking a dead job `gone`
+Pure read-only CLI commands (including their `command_log` audit rows),
+read-path usage cache fills (`set_session_usage`), WAL checkpoints, and
+non-published tool-call `session_reports` hooks publish no bus event, leave
+`store_meta.seq` unchanged, and never bump `host_ver`. Read commands that
+lazily settle state in SQLite — marking a dead job `gone`
 (`agent run --list`/`--show`, `agent task check --job`, `OP_FLEET`) or updating
 stale remote friction-link metadata (`agent friction list`/`links`) — do
 publish their write-site `changed` event (`jobs` / `friction`) and bump

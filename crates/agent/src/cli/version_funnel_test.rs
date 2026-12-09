@@ -1506,3 +1506,102 @@ fn test_store_backstop_zero_bump_on_session_usage_checkpoint_and_pretooluse() {
     watcher.stop();
     funnel.stop();
 }
+
+#[test]
+fn test_store_backstop_zero_bump_on_execute_ctx_read_command() {
+    use std::sync::{Condvar, Mutex};
+    use std::time::Instant;
+
+    crate::require_termd!();
+    let bus = crate::require_bus!(TestBus::start_as("local"));
+    let env = TestEnv::with_termd_private();
+    let db_path = std::path::PathBuf::from(&env.ctx.cfg().database_path);
+    let _ = env.ctx.store().unwrap();
+
+    let seq_reader = Arc::new(StoreSeqReader::open(&db_path).unwrap());
+    let reads = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let reads_cb = Arc::clone(&reads);
+    let (backstop, wake) = StoreBackstop::new(Arc::new(move || {
+        let res = seq_reader.read_seq();
+        let (lock, cvar) = &*reads_cb;
+        let mut g = lock.lock().unwrap();
+        *g += 1;
+        cvar.notify_all();
+        res
+    }));
+    let watcher = StoreFileWatcher::start(&db_path, wake).unwrap();
+
+    let host_ver = Arc::new(HostVersionState::new());
+    let funnel = HostVersionFunnel::start_with_backstop(
+        &bus.conn,
+        "local",
+        Arc::clone(&host_ver),
+        None,
+        Some(backstop),
+    )
+    .unwrap();
+
+    let count_before = env
+        .ctx
+        .store()
+        .unwrap()
+        .table_counts()
+        .unwrap()
+        .get("command_log")
+        .copied()
+        .unwrap_or(0);
+    let reads_before = *reads.0.lock().unwrap();
+
+    // Run a real read-only CLI invocation through `execute_ctx` (including
+    // `history::record_command` writing to `command_log` and `close_bus_publisher`).
+    let mut cli_ctx = super::root::Ctx::new(Box::new(Vec::<u8>::new()), Box::new(Vec::<u8>::new()));
+    let cli_cfg = super::testenv::test_config(env.dir.path());
+    cli_ctx.base_cfg = Some(cli_cfg.clone());
+    cli_ctx.set_cfg(cli_cfg);
+    cli_ctx.set_termd(Arc::clone(env.ctx.termd().unwrap()));
+    let (bus_dir, bus_host) = (bus.dir.path().to_path_buf(), bus.host.clone());
+    cli_ctx.set_bus_connect(move || agent_bus::connect_local(&bus_dir, &bus_host));
+    super::root::execute_ctx(&mut cli_ctx, &["list".to_string()]).unwrap();
+
+    // Confirm `command_log` actually wrote a row AND woke the OS watcher.
+    let count_after = env
+        .ctx
+        .store()
+        .unwrap()
+        .table_counts()
+        .unwrap()
+        .get("command_log")
+        .copied()
+        .unwrap_or(0);
+    assert_eq!(
+        count_after,
+        count_before + 1,
+        "execute_ctx(`list`) must record a command_log row"
+    );
+    let deadline = Instant::now() + WAIT;
+    {
+        let (lock, cvar) = &*reads;
+        let mut g = lock.lock().unwrap();
+        while *g <= reads_before {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next, res) = cvar.wait_timeout(g, rem).unwrap();
+            g = next;
+            if res.timed_out() {
+                break;
+            }
+        }
+        assert!(
+            *g > reads_before,
+            "OS watcher must observe the command_log WAL write"
+        );
+    }
+
+    // Zero-sleep sentinel proof: `execute_ctx("list")` caused ZERO host_ver bumps!
+    let mut expected = 1u64;
+    assert_no_prior_bump(&bus.conn, &host_ver, &mut expected, "execute_ctx list");
+
+    watcher.stop();
+    funnel.stop();
+}

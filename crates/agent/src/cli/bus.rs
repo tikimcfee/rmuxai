@@ -844,7 +844,7 @@ pub fn serve_bus(
     // `store_meta` + write-sequence triggers and WAL/SHM sidecars) BEFORE
     // arming the OS store file watcher and snapshotting initial `seen_store_seq`.
     let _ = ctx.store()?;
-    let db_path = std::path::PathBuf::from(&cfg.database_path);
+    let db_path = agent_store::canonicalize_db_path(&cfg.database_path);
     let (store_backstop, store_watcher, store_backstop_status) =
         match agent_store::StoreSeqReader::open(&db_path) {
             Ok(seq_reader) => {
@@ -854,6 +854,10 @@ pub fn serve_bus(
                 match super::store_watch::StoreFileWatcher::start(&db_path, store_wake) {
                     Ok(watcher) => {
                         let status = watcher.status_handle();
+                        let status_hook = status.clone();
+                        let backstop = backstop.with_state_hook(Arc::new(move |st| {
+                            status_hook.set_reader_state(st);
+                        }));
                         (Some(backstop), Some(watcher), status)
                     }
                     Err(e) => {

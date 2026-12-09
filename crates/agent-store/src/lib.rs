@@ -79,7 +79,10 @@ pub use roster::{RosterEntry, RosterNote, RosterPick};
 pub use session_reports::{PUBLISHED_SESSION_EVENTS, SessionReport};
 pub use sqlite::{ClaimUpdate, MessageEvents, Store, new_sqlite_storage};
 pub use storage::SQLiteStorage;
-pub use store_seq::{STORE_META_TABLE, StoreSeqReader};
+pub use store_seq::{
+    SEQ_READER_BUSY_TIMEOUT, STORE_META_TABLE, StoreSeqReader, StoreWriteBarrier,
+    TRACKED_SEQ_TABLES, TRIGGER_SCHEMA_VERSION, canonicalize_db_path,
+};
 pub use task_items::{
     MAX_TASK_SEQ, TASK_STORE_SCHEMA_VERSION, TaskUpdateConflictError, is_valid_host_prefix,
     parse_decision_id, parse_task_id,

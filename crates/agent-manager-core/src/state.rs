@@ -326,6 +326,13 @@ fn merge_host_slices(
     if !hv.build.is_empty() {
         slot.build = hv.build;
     }
+    if !hv.bus_instance.is_empty()
+        && hv.host_ver > 0
+        && (slot.bus_instance != hv.bus_instance || hv.host_ver > slot.host_ver)
+    {
+        slot.bus_instance = hv.bus_instance;
+        slot.host_ver = hv.host_ver;
+    }
     slot.slices = if merged.len() == Slice::HOST_ALL.len() {
         Vec::new()
     } else {
@@ -772,6 +779,11 @@ impl Model {
                             .mark_slices_shown(&slot.host, &fresh_slices, read.seq);
                         if slot.reachable {
                             self.reads.failed.remove(&slot.host);
+                            self.record_shown_host_ver(
+                                &slot.host,
+                                &slot.bus_instance,
+                                slot.host_ver,
+                            );
                         }
                         if fresh_slices.contains(&Slice::Agents) {
                             self.messages.ingest_backlog(&slot.host, &slot.messages);
@@ -788,6 +800,7 @@ impl Model {
                         .mark_slices_shown(&hv.host, &fresh_slices, read.seq);
                     if hv.reachable {
                         self.reads.failed.remove(&hv.host);
+                        self.record_shown_host_ver(&hv.host, &hv.bus_instance, hv.host_ver);
                     }
                     if fresh_slices.contains(&Slice::Agents) {
                         self.messages.ingest_backlog(&hv.host, &hv.messages);
@@ -1055,6 +1068,23 @@ impl Model {
                 start.push(self.start_host_read(&h, &ss, dep));
             }
         }
+        for (h, (inst, ver)) in std::mem::take(&mut self.reads.store_pending_ver) {
+            if self.host_ver_already_shown(&h, &inst, ver) {
+                continue;
+            }
+            if self.reads.hosts.contains_key(&h) || start.iter().any(|r| r.host == h) {
+                self.reads.store_pending_ver.insert(h, (inst, ver));
+                continue;
+            }
+            if self.allows_host(&h)
+                && !self.reads.failed.contains(&h)
+                && let Some(slice) = self.cheap_store_slice()
+            {
+                let mut r = self.start_host_read(&h, &[slice], false);
+                r.fresh = false;
+                start.push(r);
+            }
+        }
         let host_eff = if start.is_empty() {
             Effect::None
         } else {
@@ -1179,6 +1209,7 @@ impl Model {
                     }
                     self.reads.mark_slices_shown(host, &fresh_slices, read.seq);
                     self.reads.failed.remove(host);
+                    self.record_shown_host_ver(host, &hv.bus_instance, hv.host_ver);
                     if self.follow
                         && self.wanted_slices.contains(&Slice::Sessions)
                         && fresh_slices.contains(&Slice::Sessions)
@@ -1258,14 +1289,83 @@ impl Model {
         }
     }
 
+    fn record_shown_host_ver(&mut self, host: &str, bus_instance: &str, host_ver: u64) {
+        if bus_instance.is_empty() || host_ver == 0 {
+            return;
+        }
+        let updated = match self.reads.host_vers.get_mut(host) {
+            Some((inst, ver)) if inst == bus_instance => {
+                if host_ver > *ver {
+                    *ver = host_ver;
+                }
+                true
+            }
+            _ => {
+                self.reads
+                    .host_vers
+                    .insert(host.to_string(), (bus_instance.to_string(), host_ver));
+                true
+            }
+        };
+        if updated
+            && let Some((p_inst, p_ver)) = self.reads.store_pending_ver.get(host)
+            && p_inst == bus_instance
+            && *p_ver > 0
+            && host_ver >= *p_ver
+        {
+            self.reads.store_pending_ver.remove(host);
+        }
+    }
+
+    fn host_ver_already_shown(&self, host: &str, bus_instance: &str, host_ver: u64) -> bool {
+        if bus_instance.is_empty() || host_ver == 0 {
+            return false;
+        }
+        self.reads
+            .host_vers
+            .get(host)
+            .is_some_and(|(inst, shown)| inst == bus_instance && *shown >= host_ver)
+    }
+
+    fn cheap_store_slice(&self) -> Option<Slice> {
+        if self.wanted_slices.contains(&Slice::Agents) {
+            Some(Slice::Agents)
+        } else if self.wanted_slices.contains(&Slice::Friction) {
+            Some(Slice::Friction)
+        } else {
+            None
+        }
+    }
+
+    fn read_host_cheap(&mut self, host: &str) -> Effect {
+        if !self.has_view || !self.allows_host(host) || self.reads.failed.contains(host) {
+            return Effect::None;
+        }
+        let Some(slice) = self.cheap_store_slice() else {
+            return Effect::None;
+        };
+        let mut read = self.start_host_read(host, &[slice], false);
+        // Backstop bumps already invalidated OP_MANAGE's reply cache on the
+        // serving host; keep `fresh = false` so coalesced or unchanged reads
+        // can reuse cached replies instead of forcing full rebuilds.
+        read.fresh = false;
+        Effect::ReadHosts(vec![read])
+    }
+
     fn read_again(&mut self, host: &str) -> Effect {
+        let pending_store = self.reads.store_pending_ver.remove(host);
         let host_eff = if let Some(ss) = self.reads.stale.remove(host) {
             let dep = self.reads.stale_departed.remove(host);
             let slices: Vec<Slice> = ss.into_iter().collect();
             self.read_host_opts(host, &slices, dep)
         } else {
             self.reads.stale_departed.remove(host);
-            Effect::None
+            match pending_store {
+                Some((inst, ver)) if !self.host_ver_already_shown(host, &inst, ver) => {
+                    self.read_host_cheap(host)
+                }
+                _ => Effect::None,
+            }
         };
         Effect::combine(host_eff, self.drain_stale_items())
     }
@@ -1525,6 +1625,14 @@ impl Model {
     /// `message` lines merge into [`Self::messages`]; lines saying a slice changed read only
     /// that slice of that host (if wanted); a new connection reads all wanted slices.
     pub fn on_bus(&mut self, line: &BusLine) -> Effect {
+        self.on_bus_at(line, "", 0)
+    }
+
+    /// Like [`Self::on_bus`], carrying the serving host's `(bus_instance, host_ver)`
+    /// stamp when delivered over `control.sock`. Used to gate store-backstop
+    /// (`changed(store)`) refreshes so snapshots already at or past `host_ver`
+    /// skip redundant reads.
+    pub fn on_bus_at(&mut self, line: &BusLine, bus_instance: &str, host_ver: u64) -> Effect {
         if !self.follow {
             return Effect::None;
         }
@@ -1744,6 +1852,8 @@ impl Model {
                 self.reads.stale.remove(host);
                 self.reads.stale_departed.remove(host);
                 self.reads.came_up.remove(host);
+                self.reads.host_vers.remove(host);
+                self.reads.store_pending_ver.remove(host);
                 if let Some(h) = self.view.hosts.iter_mut().find(|h| &h.host == host) {
                     h.reachable = false;
                     h.error = "its link dropped".to_string();
@@ -1851,20 +1961,30 @@ impl Model {
                     self.read_host(host, &wanted)
                 }
                 "store" => {
-                    let wanted = host_slices(&self.wanted_slices_vec());
-                    let host_eff = self.read_host(host, &wanted);
-                    let fleet_eff = if self.has_view && self.is_tasks_host(host) {
-                        let eff = self.refresh_slices_wanted(&Slice::FLEET_ALL, true);
-                        if let Effect::Refresh { slices, .. } = &eff {
-                            self.reads
-                                .items_stale
-                                .retain(|(kind, _)| !slices.contains(&kind.slice()));
-                        }
-                        eff
-                    } else {
+                    // `changed(store)` originates solely from the local store-level
+                    // version backstop over `control.sock`. Gate on `(bus_instance,
+                    // host_ver)` and read only a cheap slice (`Slice::Agents` when
+                    // wanted, `fresh: false`) rather than unconditionally rebuilding
+                    // every wanted slice (`Sessions`, `Data`, `Tasks`, `Decisions`).
+                    if !self.has_view
+                        || !self.allows_host(host)
+                        || self.reads.failed.contains(host)
+                        || self.host_ver_already_shown(host, bus_instance, host_ver)
+                    {
                         Effect::None
-                    };
-                    Effect::combine(host_eff, fleet_eff)
+                    } else if self.reads.full.is_some() || self.reads.hosts.contains_key(host) {
+                        let entry = self
+                            .reads
+                            .store_pending_ver
+                            .entry(host.clone())
+                            .or_insert_with(|| (bus_instance.to_string(), host_ver));
+                        if entry.0 != bus_instance || host_ver > entry.1 {
+                            *entry = (bus_instance.to_string(), host_ver);
+                        }
+                        Effect::None
+                    } else {
+                        self.read_host_cheap(host)
+                    }
                 }
                 // Roster and unknown future kinds have no slice here yet.
                 _ => Effect::None,
@@ -5744,55 +5864,73 @@ mod tests {
     }
 
     #[test]
-    fn changed_store_refreshes_wanted_host_slices_and_fleet_on_tasks_host() {
+    fn changed_store_is_cheap_and_host_ver_gated() {
         let mut m = following();
         m.set_wanted_slices([
             Slice::Agents,
+            Slice::Sessions,
             Slice::Friction,
+            Slice::Data,
             Slice::Tasks,
             Slice::Decisions,
         ]);
         m.view.tasks_host = "hub".into();
 
-        // Non-tasks host: refreshes only wanted host slices.
-        let eff_leaf = m.on_bus(&BusLine::Changed {
-            host: "laptop".into(),
-            what: "store".into(),
-            id: String::new(),
-        });
-        assert!(
-            matches!(
-                &eff_leaf,
-                Effect::ReadHosts(hs)
-                    if hs.len() == 1
-                        && hs[0].host == "laptop"
-                        && hs[0].slices == vec![Slice::Agents, Slice::Friction]
-            ),
-            "changed store on non-tasks host must read wanted host slices: {eff_leaf:?}"
-        );
+        // Seed hub's shown `(bus_instance, host_ver)` via a completed host read.
+        let r0 = one_read(m.on_bus(&changed("hub", "friction")));
+        let mut hv0 = host_view("hub");
+        hv0.hosts[0].bus_instance = "inst-1".into();
+        hv0.hosts[0].host_ver = 10;
+        assert_eq!(m.host_read_done(&r0, Ok(hv0), now()), Effect::None);
 
-        // Tasks host: refreshes wanted host slices AND wanted fleet slices.
-        let eff_hub = m.on_bus(&BusLine::Changed {
+        let store_ev = BusLine::Changed {
             host: "hub".into(),
             what: "store".into(),
             id: String::new(),
-        });
-        assert!(
-            matches!(
-                &eff_hub,
-                Effect::Batch(es)
-                    if es.iter().any(|e| matches!(
-                        e,
-                        Effect::ReadHosts(hs)
-                            if hs.len() == 1
-                                && hs[0].host == "hub"
-                                && hs[0].slices == vec![Slice::Agents, Slice::Friction]
-                    )) && es.contains(&Effect::Refresh {
-                        slices: vec![Slice::Tasks, Slice::Decisions],
-                        fresh: true,
-                    })
-            ),
-            "changed store on tasks_host must refresh host and fleet slices: {eff_hub:?}"
+        };
+
+        // 1. Stale or equal host_ver on same bus_instance -> skipped (Effect::None).
+        assert_eq!(m.on_bus_at(&store_ev, "inst-1", 9), Effect::None);
+        assert_eq!(m.on_bus_at(&store_ev, "inst-1", 10), Effect::None);
+
+        // 2. Newer host_ver -> cheap single-slice [Slice::Agents] read with fresh = false
+        //    (never an unconditional full read of Sessions/Data/Tasks/Decisions).
+        let eff = m.on_bus_at(&store_ev, "inst-1", 11);
+        let r1 = one_read(eff);
+        assert_eq!(r1.host, "hub");
+        assert_eq!(r1.slices, vec![Slice::Agents]);
+        assert!(!r1.fresh, "store backstop refresh must keep fresh=false");
+        assert!(!r1.departed);
+
+        // 3. Another store event at host_ver 12 arriving WHILE r1 is in flight coalesces:
+        //    when r1 lands with host_ver 12, ZERO follow-up read is emitted!
+        assert_eq!(m.on_bus_at(&store_ev, "inst-1", 12), Effect::None);
+        let mut hv1 = host_view("hub");
+        hv1.hosts[0].bus_instance = "inst-1".into();
+        hv1.hosts[0].host_ver = 12;
+        assert_eq!(
+            m.host_read_done(&r1, Ok(hv1), now()),
+            Effect::None,
+            "in-flight read landing at host_ver >= pending must coalesce"
         );
+
+        // 4. If an in-flight read lands OLDER than pending store ver, emit one cheap read.
+        let r2 = one_read(m.on_bus_at(&store_ev, "inst-1", 13));
+        assert_eq!(m.on_bus_at(&store_ev, "inst-1", 14), Effect::None);
+        let mut hv2 = host_view("hub");
+        hv2.hosts[0].bus_instance = "inst-1".into();
+        hv2.hosts[0].host_ver = 13;
+        let follow = one_read(m.host_read_done(&r2, Ok(hv2), now()));
+        assert_eq!(follow.slices, vec![Slice::Agents]);
+        assert!(!follow.fresh);
+        let mut hv3 = host_view("hub");
+        hv3.hosts[0].bus_instance = "inst-1".into();
+        hv3.hosts[0].host_ver = 14;
+        assert_eq!(m.host_read_done(&follow, Ok(hv3), now()), Effect::None);
+
+        // 5. Fresh bus_instance (after bus restart) with lower host_ver is NOT skipped.
+        let r_restart = one_read(m.on_bus_at(&store_ev, "inst-2", 2));
+        assert_eq!(r_restart.slices, vec![Slice::Agents]);
+        assert!(!r_restart.fresh);
     }
 }

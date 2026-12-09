@@ -2,8 +2,16 @@
 //! `kqueue` on macOS).
 //!
 //! Feeds [`agent_bus::StoreWake`] whenever `<db_name>` or `<db_name>-wal` is
-//! modified, created, or replaced so [`agent_bus::HostVersionFunnel`] re-reads
-//! `store_meta.seq` without timers or polling.
+//! modified, created, replaced, or (on Linux) closed after write so
+//! [`agent_bus::HostVersionFunnel`] re-reads `store_meta.seq` without timers
+//! or polling.
+//!
+//! On write notifications (`IN_MODIFY` / `NOTE_WRITE`), the watcher runs a
+//! dedicated [`agent_store::StoreWriteBarrier`] (`BEGIN IMMEDIATE; ROLLBACK;`,
+//! bounded by 200 ms) **on this watcher thread** before waking the funnel.
+//! That waits out SQLite's window between writing `-wal` frames and publishing
+//! the `-shm` wal-index header on both Linux and macOS without ever stalling
+//! `HostVersionFunnel`'s Zenoh loop.
 
 use std::ffi::OsString;
 use std::io;
@@ -19,16 +27,25 @@ use anyhow::Context as _;
 use super::bus_sock::drain_fd;
 use super::watch::nonblocking_pipe;
 
-/// Live health of a [`StoreFileWatcher`], surfaced in `agent bus status`.
+struct StatusState {
+    watcher_stopped: Option<String>,
+    reader_state: agent_bus::StoreReaderState,
+}
+
+/// Live health of the store-level version backstop (both the OS file watcher
+/// and the `store_meta.seq` reader), surfaced in `agent bus status`.
 #[derive(Clone)]
 pub struct StoreBackstopStatus {
-    reason: Arc<Mutex<Option<String>>>,
+    inner: Arc<Mutex<StatusState>>,
 }
 
 impl StoreBackstopStatus {
     fn new_running() -> Self {
         Self {
-            reason: Arc::new(Mutex::new(None)),
+            inner: Arc::new(Mutex::new(StatusState {
+                watcher_stopped: None,
+                reader_state: agent_bus::StoreReaderState::Running,
+            })),
         }
     }
 
@@ -36,45 +53,66 @@ impl StoreBackstopStatus {
     /// backstop initialization itself fails during `serve_bus`).
     pub fn stopped(reason: impl Into<String>) -> Self {
         Self {
-            reason: Arc::new(Mutex::new(Some(reason.into()))),
+            inner: Arc::new(Mutex::new(StatusState {
+                watcher_stopped: Some(reason.into()),
+                reader_state: agent_bus::StoreReaderState::Running,
+            })),
         }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn set_stopped(&self, reason: String) {
-        *self.reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
-    }
-
-    /// `"running"` while healthy, or `"stopped: <reason>"` if the OS watcher
-    /// failed to initialize or re-arm.
-    pub fn label(&self) -> String {
-        match self
-            .reason
+    fn set_watcher_stopped(&self, reason: String) {
+        self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .as_deref()
-        {
-            None => "running".to_string(),
-            Some(reason) => format!("stopped: {reason}"),
+            .watcher_stopped = Some(reason);
+    }
+
+    /// Records the latest `store_meta.seq` reader health reported by
+    /// [`agent_bus::HostVersionFunnel`].
+    pub fn set_reader_state(&self, state: agent_bus::StoreReaderState) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reader_state = state;
+    }
+
+    /// `"running"` while both watcher and reader are healthy, `"inert: store_meta missing"`
+    /// when reading a pre-migration store lacking `store_meta`, `"error: <reason>"`
+    /// while `read_seq` is failing, or `"stopped: <reason>"` if the OS watcher
+    /// failed to initialize or re-arm.
+    pub fn label(&self) -> String {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(reason) = g.watcher_stopped.as_deref() {
+            return format!("stopped: {reason}");
+        }
+        match &g.reader_state {
+            agent_bus::StoreReaderState::Running => "running".to_string(),
+            agent_bus::StoreReaderState::Inert => "inert: store_meta missing".to_string(),
+            agent_bus::StoreReaderState::Error(reason) => format!("error: {reason}"),
         }
     }
 
-    /// True while no watcher failure has been recorded.
+    /// True while both watcher and reader are healthy.
     #[allow(dead_code)]
     pub fn is_running(&self) -> bool {
-        self.reason
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_none()
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.watcher_stopped.is_none()
+            && matches!(g.reader_state, agent_bus::StoreReaderState::Running)
     }
 }
+
+/// Optional write-visibility barrier callback executed on the watcher thread
+/// before notifying the funnel on write events.
+pub type WriteBarrierHook = Arc<dyn Fn() + Send + Sync>;
 
 /// Background OS watcher thread that wakes [`agent_bus::HostVersionFunnel`] on
 /// writes to a SQLite database or its `-wal` sidecar.
 ///
-/// The OS watch is armed synchronously inside [`StoreFileWatcher::start`]
-/// before returning, so callers can snapshot `store_meta.seq` immediately
-/// afterwards without missing a commit in the startup window.
+/// `db_path` is canonicalized (resolving symlinked DBs) and the OS watch is
+/// armed synchronously inside [`StoreFileWatcher::start`] before returning, so
+/// callers can snapshot `store_meta.seq` immediately afterwards without missing
+/// a commit in the startup window.
 pub struct StoreFileWatcher {
     stop_flag: Arc<AtomicBool>,
     stop_wr: OwnedFd,
@@ -84,22 +122,53 @@ pub struct StoreFileWatcher {
 }
 
 impl StoreFileWatcher {
-    /// Arms an OS watch for `db_path` (and `<db_path>-wal`) synchronously and
-    /// spawns the blocking watcher thread. Zero timers, zero polling.
+    /// Canonicalizes `db_path`, opens a dedicated [`agent_store::StoreWriteBarrier`]
+    /// (best-effort if the store is read-only), arms the OS watch synchronously,
+    /// and spawns the blocking watcher thread. Zero timers, zero polling.
     pub fn start(db_path: impl AsRef<Path>, wake: agent_bus::StoreWake) -> anyhow::Result<Self> {
-        let db_path = db_path.as_ref().to_path_buf();
+        let canon = agent_store::canonicalize_db_path(db_path);
+        let barrier: Option<WriteBarrierHook> = match agent_store::StoreWriteBarrier::open(&canon) {
+            Ok(b) => {
+                let b = Arc::new(b);
+                Some(Arc::new(move || {
+                    // Best-effort bounded (200 ms) commit-visibility barrier:
+                    // if a writer stalls beyond the timeout, we still wake the
+                    // funnel (and on Linux IN_CLOSE_WRITE gives a second wake).
+                    let _ = b.wait();
+                }))
+            }
+            Err(e) => {
+                eprintln!(
+                    "agent bus: store write barrier unavailable for {} (continuing without barrier): {e:#}",
+                    canon.display()
+                );
+                None
+            }
+        };
+        Self::start_with_barrier(&canon, wake, barrier)
+    }
+
+    /// Like [`Self::start`], allowing callers/tests to supply an explicit
+    /// write-barrier hook (or `None` when testing `-wal` unlink/recreate with
+    /// zero open read-write handles).
+    pub fn start_with_barrier(
+        db_path: impl AsRef<Path>,
+        wake: agent_bus::StoreWake,
+        barrier: Option<WriteBarrierHook>,
+    ) -> anyhow::Result<Self> {
+        let canon = agent_store::canonicalize_db_path(db_path);
         let (stop_rd, stop_wr) = nonblocking_pipe().context("creating store watcher stop pipe")?;
         let stop_flag = Arc::new(AtomicBool::new(false));
         let status = StoreBackstopStatus::new_running();
 
-        let state = platform::WatchState::arm(&db_path, stop_rd.as_raw_fd())?;
+        let state = platform::WatchState::arm(&canon, stop_rd.as_raw_fd())?;
 
         let stop_bg = Arc::clone(&stop_flag);
         let status_bg = status.clone();
         let thread = std::thread::Builder::new()
             .name("agent-bus-store-watch".to_string())
             .spawn(move || {
-                platform::run_loop(state, stop_rd, stop_bg, wake, status_bg);
+                platform::run_loop(state, stop_rd, stop_bg, wake, barrier, status_bg);
             })
             .context("spawning store watcher thread")?;
 
@@ -112,7 +181,7 @@ impl StoreFileWatcher {
         })
     }
 
-    /// Cloneable handle reporting `"running"` or `"stopped: <reason>"`.
+    /// Cloneable handle reporting watcher and seq-reader health.
     pub fn status_handle(&self) -> StoreBackstopStatus {
         self.status.clone()
     }
@@ -174,26 +243,34 @@ mod platform {
 
     use super::*;
 
-    /// Watch only write/create/rename/self-invalidation events.
-    /// `IN_CLOSE_WRITE` is intentionally excluded because SQLite opens files
-    /// `O_RDWR` even for read-only `SELECT`s, which would wake on every read.
+    /// Watch write/create/rename, close-after-write, and directory invalidation.
+    ///
+    /// - `IN_MODIFY | IN_CREATE | IN_MOVED_TO` catch active WAL/DB writes and
+    ///   atomic DB renames, triggering the bounded write barrier before waking
+    ///   the funnel.
+    /// - `IN_CLOSE_WRITE` catches a short-lived CLI closing or dying after its
+    ///   `-shm` wal-index header write, giving a second guaranteed wake if an
+    ///   earlier `IN_MODIFY` raced a stalled commit. A read-only close wakes
+    ///   without running the write barrier and costs one no-op `read_seq`.
     const WATCH_MASK: u32 = libc::IN_MODIFY
+        | libc::IN_CLOSE_WRITE
         | libc::IN_CREATE
         | libc::IN_MOVED_TO
         | libc::IN_DELETE_SELF
         | libc::IN_MOVE_SELF;
 
+    const WRITE_MASK: u32 = libc::IN_MODIFY | libc::IN_CREATE | libc::IN_MOVED_TO;
     const REARM_MASK: u32 =
         libc::IN_Q_OVERFLOW | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_IGNORED;
 
     pub(super) struct WatchState {
-        dir: PathBuf,
-        db_name: Vec<u8>,
-        wal_name: Vec<u8>,
-        inotify_fd: OwnedFd,
+        pub(super) dir: PathBuf,
+        pub(super) db_name: Vec<u8>,
+        pub(super) wal_name: Vec<u8>,
+        pub(super) inotify_fd: OwnedFd,
     }
 
-    fn open_inotify_dir(dir: &Path) -> anyhow::Result<OwnedFd> {
+    pub(super) fn open_inotify_dir(dir: &Path) -> anyhow::Result<OwnedFd> {
         // SAFETY: `inotify_init1` with valid flags returns a new owned fd.
         let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
         if fd < 0 {
@@ -240,7 +317,8 @@ mod platform {
     }
 
     struct DrainResult {
-        matched: bool,
+        saw_write: bool,
+        saw_close_write: bool,
         needs_rearm: bool,
     }
 
@@ -248,7 +326,8 @@ mod platform {
         let mut buf = [0u8; 4096];
         let hdr_size = std::mem::size_of::<libc::inotify_event>();
         let mut out = DrainResult {
-            matched: false,
+            saw_write: false,
+            saw_close_write: false,
             needs_rearm: false,
         };
         loop {
@@ -286,13 +365,16 @@ mod platform {
                 if step == 0 || off + step > n {
                     break;
                 }
-                if name_len > 0
-                    && (ev.mask & (libc::IN_MODIFY | libc::IN_CREATE | libc::IN_MOVED_TO)) != 0
-                {
+                if name_len > 0 {
                     let raw_name = &buf[off + hdr_size..off + step];
                     let name = raw_name.split(|&b| b == 0).next().unwrap_or(&[]);
                     if name == db_name || name == wal_name {
-                        out.matched = true;
+                        if (ev.mask & WRITE_MASK) != 0 {
+                            out.saw_write = true;
+                        }
+                        if (ev.mask & libc::IN_CLOSE_WRITE) != 0 {
+                            out.saw_close_write = true;
+                        }
                     }
                 }
                 off += step;
@@ -306,6 +388,7 @@ mod platform {
         stop_rd: OwnedFd,
         stop_flag: Arc<AtomicBool>,
         wake: agent_bus::StoreWake,
+        barrier: Option<WriteBarrierHook>,
         status: StoreBackstopStatus,
     ) {
         while !stop_flag.load(Ordering::Acquire) {
@@ -330,7 +413,7 @@ mod platform {
                 }
                 let reason = format!("poll failed: {err}");
                 eprintln!("agent bus: store backstop watcher stopped: {reason}");
-                status.set_stopped(reason);
+                status.set_watcher_stopped(reason);
                 break;
             }
             if fds[1].revents != 0 {
@@ -349,17 +432,30 @@ mod platform {
                     match open_inotify_dir(&state.dir) {
                         Ok(new_fd) => {
                             state.inotify_fd = new_fd;
+                            if let Some(b) = barrier.as_ref() {
+                                b();
+                            }
                             // Notify once after re-arming to close any overflow/re-arm gap.
                             wake.notify();
                         }
                         Err(e) => {
                             let reason = format!("{e:#}");
                             eprintln!("agent bus: store backstop watcher stopped: {reason}");
-                            status.set_stopped(reason);
+                            status.set_watcher_stopped(reason);
                             break;
                         }
                     }
-                } else if drained.matched {
+                } else if drained.saw_write {
+                    // Run the bounded WAL commit barrier on the watcher thread so
+                    // an in-flight `-wal` -> `-shm` header commit finishes before
+                    // HostVersionFunnel reads `store_meta.seq`.
+                    if let Some(b) = barrier.as_ref() {
+                        b();
+                    }
+                    wake.notify();
+                } else if drained.saw_close_write {
+                    // Writer already closed its fd and released SQLite locks; wake
+                    // directly without touching the write lock.
                     wake.notify();
                 }
             }
@@ -561,6 +657,7 @@ mod platform {
         stop_rd: OwnedFd,
         stop_flag: Arc<AtomicBool>,
         wake: agent_bus::StoreWake,
+        barrier: Option<WriteBarrierHook>,
         status: StoreBackstopStatus,
     ) {
         let mut events = [libc::kevent {
@@ -591,7 +688,7 @@ mod platform {
                 }
                 let reason = format!("kevent failed: {err}");
                 eprintln!("agent bus: store backstop watcher stopped: {reason}");
-                status.set_stopped(reason);
+                status.set_watcher_stopped(reason);
                 break;
             }
 
@@ -652,7 +749,7 @@ mod platform {
                     Err(e) => {
                         let reason = format!("re-arming store directory kqueue watch: {e}");
                         eprintln!("agent bus: store backstop watcher stopped: {reason}");
-                        status.set_stopped(reason);
+                        status.set_watcher_stopped(reason);
                         break;
                     }
                 }
@@ -682,6 +779,13 @@ mod platform {
             }
 
             if should_wake {
+                // Run the bounded WAL commit barrier on the watcher thread so
+                // `-wal` pwrite -> `-shm` header publication completes before
+                // HostVersionFunnel reads `store_meta.seq` (covers macOS where
+                // there is no IN_CLOSE_WRITE).
+                if let Some(b) = barrier.as_ref() {
+                    b();
+                }
                 wake.notify();
             }
         }
@@ -705,6 +809,7 @@ mod platform {
         _stop_rd: OwnedFd,
         _stop_flag: Arc<AtomicBool>,
         _wake: agent_bus::StoreWake,
+        _barrier: Option<WriteBarrierHook>,
         _status: StoreBackstopStatus,
     ) {
     }
@@ -718,7 +823,7 @@ mod tests {
 
     use agent_store::{Friction, Store, StoreSeqReader, Time};
 
-    use super::{StoreFileWatcher, wal_path_for};
+    use super::{StoreBackstopStatus, StoreFileWatcher, wal_path_for};
 
     const WAIT: Duration = Duration::from_secs(5);
 
@@ -754,6 +859,29 @@ mod tests {
     }
 
     #[test]
+    fn status_reports_running_inert_error_and_stopped() {
+        let st = StoreBackstopStatus::new_running();
+        assert_eq!(st.label(), "running");
+        assert!(st.is_running());
+
+        st.set_reader_state(agent_bus::StoreReaderState::Inert);
+        assert_eq!(st.label(), "inert: store_meta missing");
+        assert!(!st.is_running());
+
+        st.set_reader_state(agent_bus::StoreReaderState::Error("busy".into()));
+        assert_eq!(st.label(), "error: busy");
+        assert!(!st.is_running());
+
+        st.set_reader_state(agent_bus::StoreReaderState::Running);
+        assert_eq!(st.label(), "running");
+        assert!(st.is_running());
+
+        let stopped = StoreBackstopStatus::stopped("emfile");
+        assert_eq!(stopped.label(), "stopped: emfile");
+        assert!(!stopped.is_running());
+    }
+
+    #[test]
     fn watcher_handles_passive_checkpoint_wal_unlink_recreate_and_stop() {
         let bus = crate::require_bus!(super::super::testenv::TestBus::start_as("local"));
         let dir = tempfile::tempdir().unwrap();
@@ -761,7 +889,6 @@ mod tests {
         let wal_path = wal_path_for(&db_path);
 
         let store = Store::open(&db_path).unwrap();
-        // Seed enough rows so -wal is non-empty before PASSIVE checkpoint.
         for i in 0..8 {
             add_friction(&store, &format!("seed-{i}"));
         }
@@ -791,7 +918,9 @@ mod tests {
             Ok(seq)
         }));
 
-        let watcher = StoreFileWatcher::start(&db_path, wake).unwrap();
+        // Use `start_with_barrier(..., None)` here specifically so no persistent
+        // barrier handle keeps `-wal` pinned open when step 2 unlinks `-wal`.
+        let watcher = StoreFileWatcher::start_with_barrier(&db_path, wake, None).unwrap();
         assert_eq!(watcher.status_handle().label(), "running");
 
         let host_ver = Arc::new(agent_bus::HostVersionState::new());
@@ -805,10 +934,8 @@ mod tests {
         .unwrap();
         assert_eq!(host_ver.host_ver(), 1);
 
-        // 1. PASSIVE checkpoint (under `reader_gate` so no concurrent read mark
-        //    blocks full checkpointing) resets the WAL frame counter without
-        //    shrinking `-wal`; the next commit overwrites frame 1 in-place
-        //    (same file size on APFS/ext4).
+        // 1. PASSIVE checkpoint resets WAL frame counter without shrinking -wal;
+        //    the next commit overwrites frame 1 in-place (same file size on APFS/ext4).
         let wal_size_before = {
             let _g = reader_gate.lock().unwrap();
             store.wal_checkpoint("PASSIVE").unwrap();
@@ -861,6 +988,148 @@ mod tests {
         // 4. Clean stop joins watcher thread promptly and is idempotent.
         watcher.stop();
         watcher.stop();
+        funnel.stop();
+    }
+
+    #[test]
+    fn watcher_handles_symlinked_db_and_atomic_db_rename() {
+        let bus = crate::require_bus!(super::super::testenv::TestBus::start_as("local"));
+        let real_dir = tempfile::tempdir().unwrap();
+        let link_dir = tempfile::tempdir().unwrap();
+        let real_db = real_dir.path().join("rmuxai.db");
+        let link_db = link_dir.path().join("linked.db");
+
+        let store = Store::open(&real_db).unwrap();
+        std::os::unix::fs::symlink(&real_db, &link_db).unwrap();
+
+        // Arm via the symlink path: watcher + reader must canonicalize to real_dir/rmuxai.db.
+        let seq_reader = Arc::new(StoreSeqReader::open(&link_db).unwrap());
+        let (backstop, wake) =
+            agent_bus::StoreBackstop::new(Arc::new(move || seq_reader.read_seq()));
+        let watcher = StoreFileWatcher::start(&link_db, wake).unwrap();
+
+        let host_ver = Arc::new(agent_bus::HostVersionState::new());
+        let funnel = agent_bus::HostVersionFunnel::start_with_backstop(
+            &bus.conn,
+            "local",
+            Arc::clone(&host_ver),
+            None,
+            Some(backstop),
+        )
+        .unwrap();
+
+        // 1. Write via the real target file -> watcher watching canonical target wakes!
+        add_friction(&store, "via-symlink");
+        assert_eq!(
+            host_ver.wait_ver(2, WAIT),
+            2,
+            "watcher armed on symlinked db_path must catch writes to canonical target"
+        );
+
+        // 2. Atomic DB rename replacing real_db with a new DB containing higher seq.
+        let alt_db = real_dir.path().join("restored.db");
+        {
+            let alt = Store::open(&alt_db).unwrap();
+            for i in 0..5 {
+                add_friction(&alt, &format!("restored-{i}"));
+            }
+        }
+        drop(store);
+        let _ = std::fs::remove_file(wal_path_for(&real_db));
+        let _ = std::fs::remove_file(format!("{}-shm", real_db.display()));
+        std::fs::rename(&alt_db, &real_db).unwrap();
+
+        assert_eq!(
+            host_ver.wait_ver(3, WAIT),
+            3,
+            "watcher + StoreSeqReader must catch atomic DB rename replacement"
+        );
+
+        watcher.stop();
+        funnel.stop();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn watcher_rearms_and_wakes_on_in_q_overflow() {
+        use std::os::fd::AsRawFd;
+        use std::sync::atomic::AtomicBool;
+
+        let bus = crate::require_bus!(super::super::testenv::TestBus::start_as("local"));
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("rmuxai.db");
+        let store = Store::open(&db_path).unwrap();
+
+        let seq_reader = Arc::new(StoreSeqReader::open(&db_path).unwrap());
+        let (backstop, wake) =
+            agent_bus::StoreBackstop::new(Arc::new(move || seq_reader.read_seq()));
+
+        let host_ver = Arc::new(agent_bus::HostVersionState::new());
+        let funnel = agent_bus::HostVersionFunnel::start_with_backstop(
+            &bus.conn,
+            "local",
+            Arc::clone(&host_ver),
+            None,
+            Some(backstop),
+        )
+        .unwrap();
+
+        // Inject a synthetic inotify fd (pipe) into the real `platform::run_loop`
+        // so we can deliver an exact `IN_Q_OVERFLOW` event with zero kernel flooding.
+        let (fake_rd, fake_wr) = super::super::watch::nonblocking_pipe().unwrap();
+        let (stop_rd, stop_wr) = super::super::watch::nonblocking_pipe().unwrap();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let status = StoreBackstopStatus::new_running();
+        let state = super::platform::WatchState {
+            dir: dir.path().to_path_buf(),
+            db_name: b"rmuxai.db".to_vec(),
+            wal_name: b"rmuxai.db-wal".to_vec(),
+            inotify_fd: fake_rd,
+        };
+        let stop_bg = Arc::clone(&stop_flag);
+        let status_bg = status.clone();
+        let handle = std::thread::spawn(move || {
+            super::platform::run_loop(state, stop_rd, stop_bg, wake, None, status_bg);
+        });
+
+        // Commit a row while the fake pipe (not watching the dir) is active, then
+        // inject `IN_Q_OVERFLOW`. The loop MUST re-arm a real inotify watch on
+        // `dir` and wake the funnel to catch the commit!
+        add_friction(&store, "during-overflow");
+        let ev = libc::inotify_event {
+            wd: -1,
+            mask: libc::IN_Q_OVERFLOW,
+            cookie: 0,
+            len: 0,
+        };
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&ev as *const libc::inotify_event).cast::<u8>(),
+                std::mem::size_of::<libc::inotify_event>(),
+            )
+        };
+        let n = unsafe { libc::write(fake_wr.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
+        assert_eq!(n as usize, bytes.len());
+        drop(fake_wr);
+
+        assert_eq!(
+            host_ver.wait_ver(2, WAIT),
+            2,
+            "IN_Q_OVERFLOW must trigger re-arm + post-rearm wake catching missed commit"
+        );
+
+        // Now verify the freshly re-armed REAL inotify watch catches a new commit!
+        add_friction(&store, "after-overflow-rearm");
+        assert_eq!(
+            host_ver.wait_ver(3, WAIT),
+            3,
+            "re-armed real inotify watch after IN_Q_OVERFLOW must catch subsequent commits"
+        );
+        assert_eq!(status.label(), "running");
+
+        stop_flag.store(true, Ordering::Release);
+        super::write_stop_byte(stop_wr.as_raw_fd());
+        handle.join().unwrap();
         funnel.stop();
     }
 }

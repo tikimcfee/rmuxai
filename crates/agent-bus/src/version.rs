@@ -34,9 +34,9 @@ use uuid::Uuid;
 
 use crate::client::{Conn, Msg, SubscribeKey, Subscription};
 use crate::contract::{
-    CHANGED_PRACTICE, CHANGED_RESTART, CHANGED_STORE, CHANGED_USAGE, ChangedEvent,
-    subject_all_status, subject_changed, subject_client_focus, subject_focus, subject_lifecycle,
-    subject_message, subject_session, validate_host,
+    CHANGED_HISTORY, CHANGED_PRACTICE, CHANGED_RESTART, CHANGED_ROSTER, CHANGED_STORE,
+    CHANGED_USAGE, ChangedEvent, subject_all_status, subject_changed, subject_client_focus,
+    subject_focus, subject_lifecycle, subject_message, subject_session, validate_host,
 };
 use crate::events::decode_changed_event;
 use crate::runtime::{CancelFn, Context, block_on};
@@ -346,6 +346,22 @@ pub fn own_host_version_keys(host: &str) -> Vec<SubscribeKey> {
 /// `store_meta`.
 pub type ReadStoreSeq = Arc<dyn Fn() -> anyhow::Result<Option<i64>> + Send + Sync>;
 
+/// Live health state of the store backstop's `store_meta.seq` reader,
+/// surfaced alongside watcher health in `agent bus status`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreReaderState {
+    /// Reading `store_meta.seq` cleanly.
+    Running,
+    /// Store lacks `store_meta` (pre-migration store); backstop is inert.
+    Inert,
+    /// `read_seq` returned an error.
+    Error(String),
+}
+
+/// Callback invoked whenever the store backstop reader's [`StoreReaderState`]
+/// changes.
+pub type StoreReaderStateHook = Arc<dyn Fn(StoreReaderState) + Send + Sync>;
+
 /// Synchronous, cloneable wake handle handed to an OS store-file watcher.
 ///
 /// Calling [`StoreWake::notify`] is wait-free, naturally coalesces bursts into
@@ -370,13 +386,29 @@ impl StoreWake {
 pub struct StoreBackstop {
     read_seq: ReadStoreSeq,
     wake_rx: tokio::sync::mpsc::Receiver<()>,
+    on_state: Option<StoreReaderStateHook>,
 }
 
 impl StoreBackstop {
     /// Creates a `(StoreBackstop, StoreWake)` pair backed by `read_seq`.
     pub fn new(read_seq: ReadStoreSeq) -> (Self, StoreWake) {
         let (tx, wake_rx) = tokio::sync::mpsc::channel(1);
-        (Self { read_seq, wake_rx }, StoreWake { tx })
+        (
+            Self {
+                read_seq,
+                wake_rx,
+                on_state: None,
+            },
+            StoreWake { tx },
+        )
+    }
+
+    /// Attaches a status hook notified whenever the seq reader transitions
+    /// between [`StoreReaderState::Running`], [`StoreReaderState::Inert`], and
+    /// [`StoreReaderState::Error`].
+    pub fn with_state_hook(mut self, hook: StoreReaderStateHook) -> Self {
+        self.on_state = Some(hook);
+        self
     }
 }
 
@@ -492,14 +524,21 @@ impl HostVersionFunnel {
         // Snapshot the store's initial write sequence synchronously BEFORE
         // returning so any commit made immediately after `start_with_backstop`
         // returns is strictly newer than `seen_store_seq`.
-        let initial_seq = match backstop.as_ref().map(|b| (b.read_seq)()) {
-            Some(Ok(seq)) => seq,
+        let (initial_seq, initial_reader_state) = match backstop.as_ref().map(|b| (b.read_seq)()) {
+            Some(Ok(Some(seq))) => (Some(seq), Some(StoreReaderState::Running)),
+            Some(Ok(None)) => (None, Some(StoreReaderState::Inert)),
             Some(Err(e)) => {
-                eprintln!("agent bus: initial store backstop seq read failed: {e:#}");
-                None
+                let reason = format!("{e:#}");
+                eprintln!("agent bus: initial store backstop seq read failed: {reason}");
+                (None, Some(StoreReaderState::Error(reason)))
             }
-            None => None,
+            None => (None, None),
         };
+        if let (Some(b), Some(st)) = (backstop.as_ref(), initial_reader_state.as_ref())
+            && let Some(hook) = b.on_state.as_ref()
+        {
+            hook(st.clone());
+        }
         let status = FunnelStatus::new();
         let status_bg = status.clone();
         let fanout_bg = fanout.clone();
@@ -519,6 +558,7 @@ impl HostVersionFunnel {
                     &status_bg,
                     backstop,
                     initial_seq,
+                    initial_reader_state,
                 );
                 let _ = sub.unsubscribe();
                 let _ = done_tx.send(());
@@ -599,12 +639,13 @@ pub(crate) fn event_invalidates_manage(prefix: &str, msg: &Msg) -> bool {
 }
 
 /// Returns whether a delivered own-host Zenoh event corresponds to a
-/// SQLite-backed mutation whose preceding `store_meta.seq` advance may be
-/// absorbed into `seen_store_seq`.
+/// tracked-table SQLite mutation whose preceding `store_meta.seq` advance may
+/// be absorbed into `seen_store_seq`.
 ///
-/// Pure non-SQLite events (`changed(restart)`, `changed(usage)`,
-/// `changed(practice)`) and malformed `changed` payloads return `false` so
-/// they can never swallow a concurrent killed SQLite writer.
+/// Events that do not write a tracked table (`changed(restart)`,
+/// `changed(usage)`, `changed(practice)`, `changed(history)`,
+/// `changed(roster)`) and malformed `changed` payloads return `false` so they
+/// can never swallow a concurrent killed SQLite writer on a tracked table.
 pub(crate) fn event_absorbs_store_seq(prefix: &str, msg: &Msg) -> bool {
     let Some(rest) = msg.subject.strip_prefix(prefix) else {
         return false;
@@ -615,7 +656,7 @@ pub(crate) fn event_absorbs_store_seq(prefix: &str, msg: &Msg) -> bool {
         };
         return !matches!(
             ev.what.as_str(),
-            CHANGED_RESTART | CHANGED_USAGE | CHANGED_PRACTICE
+            CHANGED_RESTART | CHANGED_USAGE | CHANGED_PRACTICE | CHANGED_HISTORY | CHANGED_ROSTER
         );
     }
     true
@@ -659,6 +700,19 @@ async fn next_store_wake(rx: &mut Option<tokio::sync::mpsc::Receiver<()>>) -> Op
     }
 }
 
+fn update_reader_state(
+    last: &mut Option<StoreReaderState>,
+    hook: Option<&StoreReaderStateHook>,
+    next: StoreReaderState,
+) {
+    if last.as_ref() != Some(&next) {
+        if let Some(cb) = hook {
+            cb(next.clone());
+        }
+        *last = Some(next);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_funnel(
     ctx: &Context,
@@ -671,12 +725,17 @@ fn run_funnel(
     status: &FunnelStatus,
     backstop: Option<StoreBackstop>,
     initial_seq: Option<i64>,
+    initial_reader_state: Option<StoreReaderState>,
 ) {
-    let (read_seq, mut wake_rx) = match backstop {
-        Some(b) => (Some(b.read_seq), Some(b.wake_rx)),
-        None => (None, None),
+    let (read_seq, mut wake_rx, on_state) = match backstop {
+        Some(b) => (Some(b.read_seq), Some(b.wake_rx), b.on_state),
+        None => (None, None, None),
     };
     let mut seen_store_seq = initial_seq;
+    let mut last_reader_state = initial_reader_state;
+    // Tracks whether we already emitted a fail-safe bump for the current
+    // consecutive `read_seq` error streak (L2): one fail-safe bump per streak.
+    let mut in_read_error = false;
 
     block_on(async {
         loop {
@@ -696,9 +755,36 @@ fn run_funnel(
                     // concurrent killed writer committing mid-callback cannot be
                     // swallowed into `seen_store_seq`.
                     let pre_seq = read_seq.as_ref().and_then(|f| match f() {
-                        Ok(s) => s,
+                        Ok(Some(s)) => {
+                            in_read_error = false;
+                            update_reader_state(
+                                &mut last_reader_state,
+                                on_state.as_ref(),
+                                StoreReaderState::Running,
+                            );
+                            Some(s)
+                        }
+                        Ok(None) => {
+                            in_read_error = false;
+                            update_reader_state(
+                                &mut last_reader_state,
+                                on_state.as_ref(),
+                                StoreReaderState::Inert,
+                            );
+                            None
+                        }
                         Err(e) => {
-                            eprintln!("agent bus: store backstop pre_seq read failed: {e:#}");
+                            let reason = format!("{e:#}");
+                            if last_reader_state != Some(StoreReaderState::Error(reason.clone())) {
+                                eprintln!(
+                                    "agent bus: store backstop pre_seq read failed: {reason}"
+                                );
+                            }
+                            update_reader_state(
+                                &mut last_reader_state,
+                                on_state.as_ref(),
+                                StoreReaderState::Error(reason),
+                            );
                             None
                         }
                     });
@@ -755,16 +841,52 @@ fn run_funnel(
                         continue;
                     };
                     match read_fn() {
-                        Ok(Some(cur_seq)) if seen_store_seq != Some(cur_seq) => {
-                            seen_store_seq = Some(cur_seq);
-                            bump_and_emit(state, on_bump, fanout, true, store_backstop_event(host));
+                        Ok(Some(cur_seq)) => {
+                            in_read_error = false;
+                            update_reader_state(
+                                &mut last_reader_state,
+                                on_state.as_ref(),
+                                StoreReaderState::Running,
+                            );
+                            if seen_store_seq != Some(cur_seq) {
+                                seen_store_seq = Some(cur_seq);
+                                bump_and_emit(
+                                    state,
+                                    on_bump,
+                                    fanout,
+                                    true,
+                                    store_backstop_event(host),
+                                );
+                            }
                         }
-                        Ok(_) => {}
+                        Ok(None) => {
+                            in_read_error = false;
+                            update_reader_state(
+                                &mut last_reader_state,
+                                on_state.as_ref(),
+                                StoreReaderState::Inert,
+                            );
+                        }
                         Err(e) => {
-                            eprintln!("agent bus: store backstop seq read failed: {e:#}");
-                            // Fail safe: invalidate and bump without advancing
-                            // `seen_store_seq` so the next healthy wake catches up.
-                            bump_and_emit(state, on_bump, fanout, true, store_backstop_event(host));
+                            let reason = format!("{e:#}");
+                            update_reader_state(
+                                &mut last_reader_state,
+                                on_state.as_ref(),
+                                StoreReaderState::Error(reason.clone()),
+                            );
+                            // L2: emit at most ONE fail-safe bump per consecutive
+                            // read_seq error streak without advancing seen_store_seq.
+                            if !in_read_error {
+                                in_read_error = true;
+                                eprintln!("agent bus: store backstop seq read failed: {reason}");
+                                bump_and_emit(
+                                    state,
+                                    on_bump,
+                                    fanout,
+                                    true,
+                                    store_backstop_event(host),
+                                );
+                            }
                         }
                     }
                 }
@@ -780,13 +902,13 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        FunnelEvent, FunnelFanout, HostVersionFunnel, HostVersionState, StoreBackstop, VersionBump,
-        own_host_version_keys,
+        FunnelEvent, FunnelFanout, HostVersionFunnel, HostVersionState, StoreBackstop,
+        StoreReaderState, VersionBump, own_host_version_keys,
     };
     use crate::client::{Msg, SubscribeKey, Subscription};
     use crate::contract::{
-        CHANGED_FRICTION, CHANGED_PRACTICE, CHANGED_RESTART, CHANGED_STORE, CHANGED_USAGE,
-        ChangedEvent, subject_changed,
+        CHANGED_FRICTION, CHANGED_HISTORY, CHANGED_PRACTICE, CHANGED_RESTART, CHANGED_ROSTER,
+        CHANGED_STORE, CHANGED_USAGE, ChangedEvent, subject_changed,
     };
 
     const TIMEOUT: Duration = Duration::from_secs(5);
@@ -1116,25 +1238,31 @@ mod tests {
         )
         .unwrap();
 
-        // Killed writer commits (seq: 0 -> 1), then 3 non-DB events + 1 malformed
+        // Killed writer commits (seq: 0 -> 1), then non-tracked events + 1 malformed
         // changed payload arrive BEFORE the store wake. None may absorb seq=1.
         seq.store(1, Ordering::SeqCst);
-        for what in [CHANGED_RESTART, CHANGED_USAGE, CHANGED_PRACTICE] {
+        for what in [
+            CHANGED_RESTART,
+            CHANGED_USAGE,
+            CHANGED_PRACTICE,
+            CHANGED_HISTORY,
+            CHANGED_ROSTER,
+        ] {
             msg_tx.try_send(changed_msg("workstation", what)).unwrap();
         }
         msg_tx
             .try_send(Msg::new(subject_changed("workstation"), b"{bad".to_vec()))
             .unwrap();
-        assert_eq!(state.wait_ver(5, TIMEOUT), 5);
-        for _ in 0..4 {
+        assert_eq!(state.wait_ver(7, TIMEOUT), 7);
+        for _ in 0..6 {
             let _ = ev_rx.recv_timeout(TIMEOUT).unwrap();
         }
 
-        // Now wake fires: seq=1 was NOT absorbed, so backstop MUST bump to 6!
+        // Now wake fires: seq=1 was NOT absorbed, so backstop MUST bump to 8!
         wake.notify();
-        assert_eq!(state.wait_ver(6, TIMEOUT), 6);
+        assert_eq!(state.wait_ver(8, TIMEOUT), 8);
         let ev = ev_rx.recv_timeout(TIMEOUT).unwrap();
-        assert_eq!(ev.host_ver, 6);
+        assert_eq!(ev.host_ver, 8);
         assert!(matches!(
             ev.event,
             agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_STORE
@@ -1204,6 +1332,151 @@ mod tests {
             e3.event,
             agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_FRICTION
         ));
+        funnel.stop();
+    }
+
+    #[test]
+    fn persistent_read_seq_error_streak_emits_one_bump_and_tracks_reader_state() {
+        use std::sync::Condvar;
+
+        let (msg_tx, sub) = Subscription::from_test_channel(8);
+        let state = Arc::new(HostVersionState::new());
+        let seq = Arc::new(AtomicI64::new(0));
+        let err_msg: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let read_calls = Arc::new((Mutex::new(0usize), Condvar::new()));
+
+        let seq_r = Arc::clone(&seq);
+        let err_r = Arc::clone(&err_msg);
+        let calls_r = Arc::clone(&read_calls);
+        let (backstop, wake) = StoreBackstop::new(Arc::new(move || {
+            let res = if let Some(msg) = err_r.lock().unwrap().clone() {
+                Err(anyhow::anyhow!("{msg}"))
+            } else {
+                Ok(Some(seq_r.load(Ordering::SeqCst)))
+            };
+            let (lock, cvar) = &*calls_r;
+            *lock.lock().unwrap() += 1;
+            cvar.notify_all();
+            res
+        }));
+
+        let states: Arc<Mutex<Vec<StoreReaderState>>> = Arc::new(Mutex::new(Vec::new()));
+        let states_cb = Arc::clone(&states);
+        let backstop = backstop.with_state_hook(Arc::new(move |st| {
+            states_cb.lock().unwrap().push(st);
+        }));
+
+        let fanout = FunnelFanout::new_inner();
+        let (ev_tx, ev_rx) = mpsc::channel::<FunnelEvent>();
+        let _guard = fanout.register(Arc::new(move |ev| {
+            let _ = ev_tx.send(ev.clone());
+        }));
+
+        let funnel = HostVersionFunnel::start_with_sub_fanout_and_backstop(
+            "workstation",
+            sub,
+            Arc::clone(&state),
+            None,
+            fanout,
+            Some(backstop),
+        )
+        .unwrap();
+
+        let wait_calls = |min: usize| {
+            let (lock, cvar) = &*read_calls;
+            let mut g = lock.lock().unwrap();
+            let deadline = std::time::Instant::now() + TIMEOUT;
+            while *g < min {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for read_calls >= {min}");
+                g = cvar.wait_timeout(g, rem).unwrap().0;
+            }
+        };
+
+        assert_eq!(
+            states.lock().unwrap().last(),
+            Some(&StoreReaderState::Running)
+        );
+
+        // 3 consecutive read errors in one streak -> EXACTLY 1 fail-safe bump (1 -> 2),
+        // while updating the latest recorded error message.
+        let base_calls = *read_calls.0.lock().unwrap();
+        *err_msg.lock().unwrap() = Some("err-1".into());
+        wake.notify();
+        wait_calls(base_calls + 1);
+        assert_eq!(state.wait_ver(2, TIMEOUT), 2);
+        let _ = ev_rx.recv_timeout(TIMEOUT).unwrap();
+
+        *err_msg.lock().unwrap() = Some("err-2".into());
+        wake.notify();
+        wait_calls(base_calls + 2);
+
+        *err_msg.lock().unwrap() = Some("err-3".into());
+        wake.notify();
+        wait_calls(base_calls + 3);
+
+        // Sentinel Zenoh event lands at host_ver == 3 (proving err-2 and err-3 did NOT bump!).
+        msg_tx
+            .try_send(changed_msg("workstation", CHANGED_FRICTION))
+            .unwrap();
+        let sentinel = ev_rx.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(
+            sentinel.host_ver, 3,
+            "persistent error streak must produce only 1 fail-safe bump"
+        );
+        assert_eq!(
+            states.lock().unwrap().last(),
+            Some(&StoreReaderState::Error("err-3".into()))
+        );
+
+        // Recover reader: state returns to Running and a new seq advances host_ver.
+        *err_msg.lock().unwrap() = None;
+        seq.store(5, Ordering::SeqCst);
+        wake.notify();
+        assert_eq!(state.wait_ver(4, TIMEOUT), 4);
+        assert_eq!(
+            states.lock().unwrap().last(),
+            Some(&StoreReaderState::Running)
+        );
+
+        // A second distinct error streak triggers a fresh fail-safe bump (4 -> 5).
+        *err_msg.lock().unwrap() = Some("err-next-streak".into());
+        wake.notify();
+        assert_eq!(state.wait_ver(5, TIMEOUT), 5);
+        assert_eq!(
+            states.lock().unwrap().last(),
+            Some(&StoreReaderState::Error("err-next-streak".into()))
+        );
+        funnel.stop();
+    }
+
+    #[test]
+    fn missing_store_meta_reports_inert_reader_state() {
+        let (_msg_tx, sub) = Subscription::from_test_channel(4);
+        let state = Arc::new(HostVersionState::new());
+        let (backstop, wake) = StoreBackstop::new(Arc::new(|| Ok(None)));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec_cb = Arc::clone(&recorded);
+        let backstop = backstop.with_state_hook(Arc::new(move |st| {
+            rec_cb.lock().unwrap().push(st);
+        }));
+
+        let funnel = HostVersionFunnel::start_with_sub_fanout_and_backstop(
+            "workstation",
+            sub,
+            Arc::clone(&state),
+            None,
+            FunnelFanout::new_inner(),
+            Some(backstop),
+        )
+        .unwrap();
+
+        assert_eq!(
+            recorded.lock().unwrap().as_slice(),
+            &[StoreReaderState::Inert]
+        );
+        wake.notify();
+        assert_eq!(state.host_ver(), 1);
         funnel.stop();
     }
 }
