@@ -1928,3 +1928,114 @@ fn list_decisions_filters_asked_by_and_answered_after() {
     assert_eq!(rows.len(), 1, "want only d2: {rows:?}");
     assert_eq!(rows[0].id, d2.id);
 }
+
+#[test]
+fn landed_revision_column_migrates_additively_and_record_install_uses_effective_landed_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("rmuxai.db");
+    let green_sha = "1".repeat(40);
+    let landed_sha = "2".repeat(40);
+    let build_sha = "3".repeat(40);
+
+    // Simulate a pre-landed_revision v2 database (schema_version = 2, no landed_revision column).
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE agents (name TEXT PRIMARY KEY);
+            CREATE TABLE task_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO task_meta (key, value) VALUES ('schema_version', '2');
+            INSERT INTO task_meta (key, value) VALUES ('store_host', 'hub');
+            INSERT INTO task_meta (key, value) VALUES ('prefixes', '["hub"]');
+            INSERT INTO task_meta (key, value) VALUES ('next_task_seq', '2');
+            INSERT INTO task_meta (key, value) VALUES ('next_decision_seq', '1');
+            CREATE TABLE task_items (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL DEFAULT '',
+                state TEXT NOT NULL,
+                prev_state TEXT NOT NULL DEFAULT '',
+                blocked_reason TEXT NOT NULL DEFAULT '',
+                blocked_by_decision INTEGER NOT NULL DEFAULT 0,
+                parent_id TEXT,
+                source TEXT NOT NULL DEFAULT '',
+                target_hosts TEXT NOT NULL DEFAULT '[]',
+                owner TEXT NOT NULL DEFAULT '',
+                claim_host TEXT NOT NULL DEFAULT '',
+                claim_agent TEXT NOT NULL DEFAULT '',
+                assigned_by TEXT NOT NULL DEFAULT '',
+                claimed_at TEXT NOT NULL DEFAULT '',
+                self_claimed INTEGER NOT NULL DEFAULT 0,
+                claim_run_id INTEGER NOT NULL DEFAULT 0,
+                green_revision TEXT NOT NULL DEFAULT '',
+                priority INTEGER NOT NULL DEFAULT 2,
+                created_by TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                closed_at TEXT NOT NULL DEFAULT '',
+                version INTEGER NOT NULL DEFAULT 1
+            );
+            INSERT INTO task_items (
+                id, title, state, source, target_hosts, green_revision,
+                created_by, created_at, updated_at, version
+            ) VALUES (
+                'hub-t1', 'Pre-column task', 'landed', 'rmuxai', '["hub"]',
+                '1111111111111111111111111111111111111111',
+                'lead@hub', '2026-12-08T00:00:00Z', '2026-12-08T00:00:00Z', 1
+            );
+            "#,
+        )
+        .unwrap();
+    }
+
+    // Read-only open before migration defaults landed_revision to empty.
+    let ro = Store::open_read_only(&db_path).unwrap();
+    let pre = ro.get_task_item("hub-t1").unwrap().unwrap();
+    assert_eq!(pre.green_revision, green_sha);
+    assert_eq!(pre.landed_revision, "");
+    assert_eq!(pre.effective_landed_revision(), green_sha);
+    drop(ro);
+
+    // Read-write open adds landed_revision additively while keeping schema_version = 2.
+    let rw = Store::open(&db_path).unwrap();
+    assert_eq!(rw.task_meta("hub").unwrap().schema_version, 2);
+    rw.mutate_task_item("hub-t1", None, |ctx| {
+        ctx.item.landed_revision = landed_sha.clone();
+        Ok(())
+    })
+    .unwrap();
+    let updated = rw.get_task_item("hub-t1").unwrap().unwrap();
+    assert_eq!(updated.landed_revision, landed_sha);
+    assert_eq!(updated.effective_landed_revision(), landed_sha);
+
+    // record_task_install_checked checks effective_landed_revision() (`landed_revision`),
+    // rejecting stale `green_revision` and accepting `landed_revision`.
+    let err = rw
+        .record_task_install_checked(
+            "hub-t1",
+            "hub",
+            &build_sha,
+            "fleet_build",
+            "install-watcher@hub",
+            "hub",
+            &green_sha,
+        )
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("changed concurrently"),
+        "{err:#}"
+    );
+
+    let installed = rw
+        .record_task_install_checked(
+            "hub-t1",
+            "hub",
+            &build_sha,
+            "fleet_build",
+            "install-watcher@hub",
+            "hub",
+            &landed_sha,
+        )
+        .unwrap();
+    assert_eq!(installed.state, "installed");
+}

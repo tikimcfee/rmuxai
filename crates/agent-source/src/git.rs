@@ -59,8 +59,8 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 
 use crate::{
-    BackendKind, PersonOnly, PublishedLine, ResolvedRevision, RevisionSummary, Source, SourceFile,
-    WorktreeState,
+    BackendKind, PersonOnly, PublishedLine, RangeCommits, ResolvedRevision, RevisionSummary,
+    Source, SourceFile, WorktreeState,
 };
 
 mod linked;
@@ -333,6 +333,238 @@ fn run_output_capped(
 
 fn run_output(cmd: Command, timeout: Duration, label: &str) -> Result<Output> {
     run_output_with_stdin(cmd, None, timeout, label)
+}
+
+/// Runs two read-only git commands piped directly (`producer | consumer`)
+/// under one shared wall-clock `timeout` with zero RAM buffering of the
+/// intermediate stream. Both processes run in their own process groups and are
+/// killed with `SIGKILL` on timeout or after normal exit. A non-zero exit from
+/// either process, a timeout, or output exceeding `stdout_cap` is always `Err`.
+#[allow(clippy::too_many_arguments)]
+fn run_piped_git(
+    dir: &Path,
+    mut producer_cmd: Command,
+    producer_stdin: Option<Vec<u8>>,
+    producer_label: &str,
+    mut consumer_cmd: Command,
+    consumer_label: &str,
+    timeout: Duration,
+    stdout_cap: usize,
+) -> Result<Vec<u8>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        producer_cmd.process_group(0);
+        consumer_cmd.process_group(0);
+    }
+    if producer_stdin.is_some() {
+        producer_cmd.stdin(Stdio::piped());
+    } else {
+        producer_cmd.stdin(Stdio::null());
+    }
+    producer_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut producer = producer_cmd
+        .spawn()
+        .with_context(|| format!("spawning {producer_label}"))?;
+    let producer_pid = producer.id();
+    let p_stdin = producer.stdin.take();
+    let p_stdout = producer
+        .stdout
+        .take()
+        .with_context(|| format!("capturing stdout for {producer_label}"))?;
+    let p_stderr = producer
+        .stderr
+        .take()
+        .with_context(|| format!("capturing stderr for {producer_label}"))?;
+
+    consumer_cmd
+        .stdin(Stdio::from(p_stdout))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut consumer = match consumer_cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            kill_process_group(producer_pid);
+            let _ = producer.wait();
+            return Err(e).with_context(|| format!("spawning {consumer_label}"));
+        }
+    };
+    let consumer_pid = consumer.id();
+    let c_stdout = consumer
+        .stdout
+        .take()
+        .with_context(|| format!("capturing stdout for {consumer_label}"))?;
+    let c_stderr = consumer
+        .stderr
+        .take()
+        .with_context(|| format!("capturing stderr for {consumer_label}"))?;
+
+    let deadline = std::time::Instant::now() + timeout;
+    let kill_both = || {
+        kill_process_group(producer_pid);
+        kill_process_group(consumer_pid);
+    };
+    let timed_out = || {
+        kill_both();
+        anyhow::Error::new(GitTimeoutError(format!(
+            "{producer_label} | {consumer_label} timed out after {timeout:?}"
+        )))
+    };
+
+    if let (Some(mut s), Some(bytes)) = (p_stdin, producer_stdin) {
+        std::thread::spawn(move || {
+            let _ = s.write_all(&bytes);
+        });
+    }
+
+    #[derive(Clone, Copy)]
+    enum StreamKind {
+        ConsumerStdout,
+        ProducerStderr,
+        ConsumerStderr,
+    }
+    const STDERR_CAP: usize = 64 * 1024;
+    let (stream_tx, stream_rx) = std::sync::mpsc::channel::<(StreamKind, Vec<u8>, bool)>();
+    let drain_with_flag = |mut r: Box<dyn Read + Send>, cap: usize| -> (Vec<u8>, bool) {
+        let mut out = Vec::new();
+        let mut dropped = false;
+        let mut buf = [0u8; 8192];
+        loop {
+            match r.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let take = n.min(cap.saturating_sub(out.len()));
+                    dropped |= take < n;
+                    out.extend_from_slice(&buf[..take]);
+                }
+            }
+        }
+        (out, dropped)
+    };
+    {
+        let tx = stream_tx.clone();
+        std::thread::spawn(move || {
+            let (b, dropped) = drain_with_flag(Box::new(c_stdout), stdout_cap);
+            let _ = tx.send((StreamKind::ConsumerStdout, b, dropped));
+        });
+    }
+    {
+        let tx = stream_tx.clone();
+        std::thread::spawn(move || {
+            let (b, dropped) = drain_with_flag(Box::new(p_stderr), STDERR_CAP);
+            let _ = tx.send((StreamKind::ProducerStderr, b, dropped));
+        });
+    }
+    {
+        let tx = stream_tx;
+        std::thread::spawn(move || {
+            let (b, dropped) = drain_with_flag(Box::new(c_stderr), STDERR_CAP);
+            let _ = tx.send((StreamKind::ConsumerStderr, b, dropped));
+        });
+    }
+
+    #[derive(Clone, Copy)]
+    enum ProcKind {
+        Producer,
+        Consumer,
+    }
+    let (wait_tx, wait_rx) =
+        std::sync::mpsc::channel::<(ProcKind, std::io::Result<std::process::ExitStatus>)>();
+    {
+        let tx = wait_tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send((ProcKind::Producer, producer.wait()));
+        });
+    }
+    {
+        let tx = wait_tx;
+        std::thread::spawn(move || {
+            let _ = tx.send((ProcKind::Consumer, consumer.wait()));
+        });
+    }
+
+    let (mut p_status, mut c_status) = (None, None);
+    while p_status.is_none() || c_status.is_none() {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match wait_rx.recv_timeout(left) {
+            Ok((ProcKind::Producer, Ok(st))) => p_status = Some(st),
+            Ok((ProcKind::Consumer, Ok(st))) => c_status = Some(st),
+            Ok((kind, Err(e))) => {
+                kill_both();
+                let lbl = match kind {
+                    ProcKind::Producer => producer_label,
+                    ProcKind::Consumer => consumer_label,
+                };
+                return Err(e).with_context(|| format!("waiting for {lbl}"));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Err(timed_out()),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                kill_both();
+                bail!(
+                    "waiter thread exited unexpectedly while running {producer_label} | {consumer_label}"
+                );
+            }
+        }
+    }
+
+    let (mut c_out, mut c_out_truncated) = (None, false);
+    let mut p_err = None;
+    let mut c_err = None;
+    while c_out.is_none() || p_err.is_none() || c_err.is_none() {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match stream_rx.recv_timeout(left) {
+            Ok((StreamKind::ConsumerStdout, b, dropped)) => {
+                c_out = Some(b);
+                c_out_truncated = dropped;
+            }
+            Ok((StreamKind::ProducerStderr, b, _)) => p_err = Some(b),
+            Ok((StreamKind::ConsumerStderr, b, _)) => c_err = Some(b),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Err(timed_out()),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                kill_both();
+                bail!(
+                    "reader thread exited unexpectedly while running {producer_label} | {consumer_label}"
+                );
+            }
+        }
+    }
+
+    kill_both();
+    let p_status = p_status.expect("producer status collected");
+    let c_status = c_status.expect("consumer status collected");
+    let p_err = p_err.unwrap_or_default();
+    let c_err = c_err.unwrap_or_default();
+    let c_out = c_out.unwrap_or_default();
+
+    if !p_status.success() {
+        return Err(read_failed(
+            producer_label,
+            dir,
+            &Output {
+                status: p_status,
+                stdout: Vec::new(),
+                stderr: p_err,
+            },
+        ));
+    }
+    if !c_status.success() {
+        return Err(read_failed(
+            consumer_label,
+            dir,
+            &Output {
+                status: c_status,
+                stdout: Vec::new(),
+                stderr: c_err,
+            },
+        ));
+    }
+    if c_out_truncated {
+        bail!(
+            "{producer_label} | {consumer_label} output exceeded {stdout_cap} bytes in {}",
+            dir.display()
+        );
+    }
+    Ok(c_out)
 }
 
 /// The oldest git that honours `GIT_NO_LAZY_FETCH`: git's 2.45.0 release
@@ -1730,6 +1962,229 @@ impl Source for GitSource {
                 String::from_utf8_lossy(&out.stderr).trim()
             ),
         }
+    }
+
+    fn merge_base(&self, a: &str, b: &str) -> Result<Option<String>> {
+        let a = a.trim();
+        let b = b.trim();
+        if a.is_empty() || a.starts_with('-') {
+            bail!("invalid revision {a:?} for merge-base");
+        }
+        if b.is_empty() || b.starts_with('-') {
+            bail!("invalid revision {b:?} for merge-base");
+        }
+        let out = run_output(
+            readonly_cmd(&self.root, &["merge-base", "--end-of-options", a, b]),
+            self.timeout,
+            "git merge-base",
+        )?;
+        match out.status.code() {
+            Some(0) => {
+                let raw = String::from_utf8_lossy(&out.stdout);
+                let id = check_revision_id(raw.trim(), "merge-base revision")?;
+                Ok(Some(id))
+            }
+            Some(1) => Ok(None),
+            _ => Err(read_failed("git merge-base", &self.root, &out)),
+        }
+    }
+
+    fn range_commits(&self, exclude: &str, include: &str, limit: usize) -> Result<RangeCommits> {
+        let exc = check_revision_id(exclude, "exclude revision")?;
+        let inc = check_revision_id(include, "include revision")?;
+        let range = format!("{exc}..{inc}");
+
+        let merges_out = self.readonly(&[
+            "rev-list",
+            "--merges",
+            "--max-count=1",
+            "--end-of-options",
+            &range,
+        ])?;
+        let has_merges = !merges_out.trim().is_empty();
+
+        let fetch_cap = limit.saturating_add(1);
+        let max_count_arg = format!("--max-count={fetch_cap}");
+        let log_out = self.readonly(&[
+            "log",
+            "--no-merges",
+            &max_count_arg,
+            "--format=%H\t%s",
+            "--end-of-options",
+            &range,
+            "--",
+        ])?;
+        let mut commits = Vec::new();
+        for line in log_out.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let (raw_id, subject) = match line.split_once('\t') {
+                Some((id, subj)) => (id, subj),
+                None => (line, ""),
+            };
+            let id = check_revision_id(raw_id, "range revision")?;
+            commits.push(RevisionSummary {
+                id,
+                subject: subject.to_string(),
+            });
+        }
+        let exceeded_cap = commits.len() > limit;
+        if exceeded_cap {
+            commits.truncate(limit);
+        }
+        Ok(RangeCommits {
+            commits,
+            exceeded_cap,
+            has_merges,
+        })
+    }
+
+    fn first_parent_range(
+        &self,
+        exclude: &str,
+        include: &str,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        let exc = check_revision_id(exclude, "exclude revision")?;
+        let inc = check_revision_id(include, "include revision")?;
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let range = format!("{exc}..{inc}");
+        let max_count_arg = format!("--max-count={limit}");
+        let out = self.readonly(&[
+            "rev-list",
+            "--first-parent",
+            "--reverse",
+            &max_count_arg,
+            "--end-of-options",
+            &range,
+        ])?;
+        let mut ids = Vec::new();
+        for line in out.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            ids.push(check_revision_id(trimmed, "first-parent revision")?);
+        }
+        Ok(ids)
+    }
+
+    fn patch_ids_for_revisions(
+        &self,
+        revisions: &[String],
+    ) -> Result<HashMap<String, Option<String>>> {
+        if revisions.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut unique = Vec::with_capacity(revisions.len());
+        let mut result: HashMap<String, Option<String>> = HashMap::with_capacity(revisions.len());
+        for raw in revisions {
+            let rev = check_revision_id(raw, "patch-id revision")?;
+            if result.insert(rev.clone(), None).is_none() {
+                unique.push(rev);
+            }
+        }
+        let mut stdin_bytes = Vec::with_capacity(unique.len() * 41);
+        for rev in &unique {
+            stdin_bytes.extend_from_slice(rev.as_bytes());
+            stdin_bytes.push(b'\n');
+        }
+        let producer = readonly_cmd(
+            &self.root,
+            &[
+                "log",
+                "--stdin",
+                "--no-walk=unsorted",
+                "-p",
+                "--format=commit %H",
+                "--no-merges",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--binary",
+            ],
+        );
+        let consumer = readonly_cmd(&self.root, &["patch-id", "--stable"]);
+        let raw_out = run_piped_git(
+            &self.root,
+            producer,
+            Some(stdin_bytes),
+            "git log --stdin --no-walk=unsorted -p",
+            consumer,
+            "git patch-id --stable",
+            self.timeout,
+            LISTING_CAP,
+        )?;
+        let text = String::from_utf8_lossy(&raw_out);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut parts = trimmed.split_whitespace();
+            let (Some(raw_pid), Some(raw_sha), None) = (parts.next(), parts.next(), parts.next())
+            else {
+                bail!("malformed git patch-id output line: {trimmed:?}");
+            };
+            let patch_id = check_revision_id(raw_pid, "patch-id")?;
+            let commit_sha = check_revision_id(raw_sha, "patch-id commit")?;
+            if let Some(slot) = result.get_mut(&commit_sha) {
+                *slot = Some(patch_id);
+            }
+        }
+        Ok(result)
+    }
+
+    fn cumulative_patch_id(&self, base: &str, tip: &str) -> Result<Option<String>> {
+        let base_id = check_revision_id(base, "base revision")?;
+        let tip_id = check_revision_id(tip, "tip revision")?;
+        let producer = readonly_cmd(
+            &self.root,
+            &[
+                "diff",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--binary",
+                "--end-of-options",
+                &base_id,
+                &tip_id,
+            ],
+        );
+        let consumer = readonly_cmd(&self.root, &["patch-id", "--stable"]);
+        let raw_out = run_piped_git(
+            &self.root,
+            producer,
+            None,
+            "git diff",
+            consumer,
+            "git patch-id --stable",
+            self.timeout,
+            LISTING_CAP,
+        )?;
+        let text = String::from_utf8_lossy(&raw_out);
+        let lines: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.is_empty() {
+            return Ok(None);
+        }
+        if lines.len() != 1 {
+            bail!(
+                "expected at most 1 line from git diff | git patch-id --stable, got {}",
+                lines.len()
+            );
+        }
+        let raw_pid = lines[0]
+            .split_whitespace()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("malformed git patch-id line: {:?}", lines[0]))?;
+        Ok(Some(check_revision_id(raw_pid, "cumulative patch-id")?))
     }
 
     /// Samples `HEAD` revision, `git status --porcelain --untracked-files=normal`,

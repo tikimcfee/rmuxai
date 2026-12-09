@@ -465,6 +465,7 @@ fn state_transition_matrix_and_events() {
                     published_line: "refs/remotes/origin/main".into(),
                     published_tip: sha('b'),
                     source_url: "github.com/example/rmuxai".into(),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })),
@@ -2430,6 +2431,7 @@ fn green_to_landed_requires_verified_host_land_check_and_head_ref() {
                     published_line: "refs/remotes/origin/main".into(),
                     published_tip: sha('b'),
                     source_url: "github.com/example/rmuxai".into(),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })),
@@ -2495,6 +2497,7 @@ fn green_to_landed_requires_verified_host_land_check_and_head_ref() {
                     published_line: "   ".into(),
                     published_tip: String::new(),
                     source_url: "github.com/example/rmuxai".into(),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })),
@@ -2511,6 +2514,7 @@ fn green_to_landed_requires_verified_host_land_check_and_head_ref() {
                     published_line: "refs/remotes/origin/main".into(),
                     published_tip: sha('b'),
                     source_url: "github.com/example/rmuxai".into(),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })),
@@ -2530,6 +2534,7 @@ fn green_to_landed_requires_verified_host_land_check_and_head_ref() {
                     published_line: "refs/remotes/origin/main".into(),
                     published_tip: sha('b'),
                     source_url: "github.com/example/rmuxai".into(),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })),
@@ -3164,6 +3169,7 @@ fn relay_timestamp_single_line_fields_and_install_40_hex_validation() {
                 published_line: "origin/main".into(),
                 published_tip: sha('a'),
                 source_url: "github.com/example/rmuxai".into(),
+                ..Default::default()
             }),
             ..Default::default()
         })),
@@ -3780,6 +3786,7 @@ fn green_revision_invalidated_on_new_head_ref_and_enforced_at_landed() {
                     published_line: "origin/main".into(),
                     published_tip: commit_y.clone(),
                     source_url: "github.com/example/rmuxai".into(),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })),
@@ -3953,6 +3960,7 @@ fn green_revision_invalidated_on_new_head_ref_and_enforced_at_landed() {
                     published_line: "origin/main".into(),
                     published_tip: commit_z.clone(),
                     source_url: "github.com/example/rmuxai".into(),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })),
@@ -3981,6 +3989,7 @@ fn green_revision_invalidated_on_new_head_ref_and_enforced_at_landed() {
                     published_line: "origin/main".into(),
                     published_tip: commit_z.clone(),
                     source_url: "github.com/example/rmuxai".into(),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })),
@@ -4994,6 +5003,7 @@ fn no_ref_task_moves_through_all_non_evidence_states() {
                     published_line: "origin/main".into(),
                     published_tip: sha('a'),
                     source_url: "github.com/example/rmuxai".into(),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })),
@@ -5512,6 +5522,7 @@ fn config_sources_install_skips_and_installed_hosts_on_list() {
                     published_line: "origin/main".into(),
                     published_tip: rev.clone(),
                     source_url: "github.com/example/rmuxai".into(),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })),
@@ -5709,6 +5720,7 @@ fn landed_and_installed_refuse_ref_attach_reopen_clears_green_and_installs() {
                 published_line: "origin/main".into(),
                 published_tip: rev_green.clone(),
                 source_url: "github.com/example/rmuxai".into(),
+                ..Default::default()
             }),
             ..Default::default()
         })),
@@ -5885,6 +5897,7 @@ fn land_check_requires_matching_non_empty_source_url() {
                     published_line: "origin/main".into(),
                     published_tip: sha('a'),
                     source_url: "github.com/example/rmuxai".into(),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })),
@@ -5904,6 +5917,7 @@ fn land_check_requires_matching_non_empty_source_url() {
                     published_line: "origin/main".into(),
                     published_tip: sha('a'),
                     source_url: String::new(),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })),
@@ -5925,6 +5939,7 @@ fn land_check_requires_matching_non_empty_source_url() {
                     published_line: "origin/main".into(),
                     published_tip: sha('a'),
                     source_url: "github.com/attacker/fork".into(),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })),
@@ -5943,6 +5958,7 @@ fn land_check_requires_matching_non_empty_source_url() {
                     published_line: "origin/main".into(),
                     published_tip: sha('a'),
                     source_url: "github.com/example/rmuxai".into(),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })),
@@ -6042,6 +6058,7 @@ fn record_install_enforces_source_caller_host_and_store_checkout_containment() {
                 published_line: "origin/main".into(),
                 published_tip: rev_task.clone(),
                 source_url: "github.com/example/rmuxai".into(),
+                ..Default::default()
             }),
             ..Default::default()
         })),
@@ -6204,6 +6221,7 @@ fn landed_target_hosts_edit_agent_removes_with_note_person_without_and_notes_bot
                 published_line: "origin/main".into(),
                 published_tip: sha('a'),
                 source_url: "github.com/example/rmuxai".into(),
+                ..Default::default()
             }),
             ..Default::default()
         })),
@@ -6891,4 +6909,251 @@ fn config_check_script_fetches_pinned_and_refuses_unpinned_or_tampered() {
         disk_msg.contains("changed on disk") && disk_msg.contains("pinned"),
         "disk tamper err = {disk_msg}"
     );
+}
+
+#[test]
+fn landed_revision_validation_reopen_clear_and_export_import_roundtrip() {
+    let env = TaskTestEnv::new("hub");
+    let c = TaskCaller::local("hub", "lead", None);
+    let p = person("hub", Some(AnswerProof::Person));
+
+    let TaskReply::Item(created) = env
+        .run(
+            &c,
+            TaskAction::Create(TaskCreateRequest {
+                title: "Rewritten landing".into(),
+                source: "rmuxai".into(),
+                target_hosts: vec!["hub".into()],
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    env.run(
+        &c,
+        TaskAction::Claim(TaskClaimRequest {
+            id: created.id.clone(),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: created.id.clone(),
+            state: Some(TaskState::Review),
+            source_ref: Some(TaskRefInput {
+                source: "rmuxai".into(),
+                line: "feat".into(),
+                revision: sha('a'),
+                subject: "feat".into(),
+                published: false,
+                source_url: "github.com/example/rmuxai".into(),
+            }),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+    env.run(
+        &p,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            id: created.id.clone(),
+            state: Some(TaskState::Green),
+            no_job: true,
+            note: "verified".into(),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+
+    // 1. Invalid match_kind refused.
+    let err = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: created.id.clone(),
+                state: Some(TaskState::Landed),
+                land_check: Some(TaskLandCheck {
+                    published_line: "origin/main".into(),
+                    published_tip: sha('b'),
+                    source_url: "github.com/example/rmuxai".into(),
+                    match_kind: "bogus".into(),
+                    landed_revision: sha('b'),
+                    check_job_id: None,
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("invalid land_check.match_kind"),
+        "{err:#}"
+    );
+
+    // 2. Non-contained match_kind without landed_revision refused.
+    let err = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: created.id.clone(),
+                state: Some(TaskState::Landed),
+                land_check: Some(TaskLandCheck {
+                    published_line: "origin/main".into(),
+                    published_tip: sha('b'),
+                    source_url: "github.com/example/rmuxai".into(),
+                    match_kind: agent_bus::LAND_MATCH_PATCH_ID.into(),
+                    landed_revision: String::new(),
+                    check_job_id: None,
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("land_check.landed_revision"),
+        "{err:#}"
+    );
+
+    // 3. Explicit match_kind without note refused.
+    let err = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: created.id.clone(),
+                state: Some(TaskState::Landed),
+                land_check: Some(TaskLandCheck {
+                    published_line: "origin/main".into(),
+                    published_tip: sha('b'),
+                    source_url: "github.com/example/rmuxai".into(),
+                    match_kind: agent_bus::LAND_MATCH_EXPLICIT.into(),
+                    landed_revision: sha('b'),
+                    check_job_id: Some(7),
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("non-empty --note"), "{err:#}");
+
+    // 4. check_job_id on non-explicit refused, and <=0 refused.
+    let err = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: created.id.clone(),
+                state: Some(TaskState::Landed),
+                land_check: Some(TaskLandCheck {
+                    published_line: "origin/main".into(),
+                    published_tip: sha('b'),
+                    source_url: "github.com/example/rmuxai".into(),
+                    match_kind: agent_bus::LAND_MATCH_PATCH_ID.into(),
+                    landed_revision: sha('b'),
+                    check_job_id: Some(7),
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("only allowed with --landed-via"),
+        "{err:#}"
+    );
+
+    // 5. Explicit --landed-via with note and check_job_id succeeds, sets landed_revision,
+    //    and records metadata in the transition note.
+    let TaskReply::Item(landed) = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: created.id.clone(),
+                state: Some(TaskState::Landed),
+                land_check: Some(TaskLandCheck {
+                    published_line: "origin/main".into(),
+                    published_tip: sha('c'),
+                    source_url: "github.com/example/rmuxai".into(),
+                    match_kind: agent_bus::LAND_MATCH_EXPLICIT.into(),
+                    landed_revision: sha('b'),
+                    check_job_id: Some(99),
+                }),
+                note: "conflict-resolved cherry-pick".into(),
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(landed.state, TaskState::Landed);
+    assert_eq!(landed.green_revision, sha('a'));
+    assert_eq!(landed.landed_revision, sha('b'));
+
+    let TaskReply::Detail(det) = env
+        .run(
+            &c,
+            TaskAction::Show {
+                id: created.id.clone(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    let trans = det
+        .notes
+        .iter()
+        .rev()
+        .find(|n| n.kind == TaskNoteKind::Transition)
+        .unwrap();
+    assert!(trans.body.contains("check job 99"), "body = {}", trans.body);
+    assert!(
+        trans.body.contains("conflict-resolved cherry-pick"),
+        "body = {}",
+        trans.body
+    );
+    assert_eq!(trans.meta.get("match_kind").unwrap(), "explicit");
+    assert_eq!(trans.meta.get("landed_revision").unwrap(), &sha('b'));
+    assert_eq!(trans.meta.get("check_job_id").unwrap(), 99);
+
+    // 6. Export/import round-trip preserves landed_revision.
+    let TaskReply::Export(exp) = env.run(&c, TaskAction::Export).unwrap() else {
+        panic!()
+    };
+    let env2 = TaskTestEnv::new("hub");
+    env2.run(
+        &c,
+        TaskAction::Import(agent_bus::TaskImportRequest { jsonl: exp.jsonl }),
+    )
+    .unwrap();
+    let TaskReply::Detail(det2) = env2
+        .run(
+            &c,
+            TaskAction::Show {
+                id: created.id.clone(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(det2.item.landed_revision, sha('b'));
+
+    // 7. Reopening landed -> in_progress clears both green_revision and landed_revision.
+    let TaskReply::Item(reopened) = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: created.id.clone(),
+                state: Some(TaskState::InProgress),
+                ..Default::default()
+            })),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(reopened.state, TaskState::InProgress);
+    assert!(reopened.green_revision.is_empty());
+    assert!(reopened.landed_revision.is_empty());
 }

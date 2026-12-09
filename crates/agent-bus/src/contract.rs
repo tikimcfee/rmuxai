@@ -3178,6 +3178,15 @@ pub struct TaskItem {
         skip_serializing_if = "String::is_empty"
     )]
     pub green_revision: String,
+    /// Canonical revision ID on the published default line that landed this
+    /// task when rewritten (cherry-pick, rebase, squash, or `--landed-via`).
+    /// Empty for direct containment of `green_revision` (or before landing).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub landed_revision: String,
     #[serde(default = "default_task_priority")]
     pub priority: i32,
     #[serde(default, deserialize_with = "null_default")]
@@ -3214,12 +3223,26 @@ impl Default for TaskItem {
             self_claimed: false,
             claim_run_id: 0,
             green_revision: String::new(),
+            landed_revision: String::new(),
             priority: TASK_DEFAULT_PRIORITY,
             created_by: String::new(),
             created_at: Time::zero(),
             updated_at: Time::zero(),
             closed_at: Time::zero(),
             version: 1,
+        }
+    }
+}
+
+impl TaskItem {
+    /// Revision an installed build must contain: `landed_revision` when
+    /// recorded for a rewritten landing, otherwise `green_revision`.
+    pub fn effective_landed_revision(&self) -> &str {
+        let landed = self.landed_revision.trim();
+        if !landed.is_empty() {
+            landed
+        } else {
+            self.green_revision.trim()
         }
     }
 }
@@ -3539,6 +3562,15 @@ pub struct TaskArtifactInput {
     pub created_by: String,
 }
 
+/// Direct ancestry containment (`green_revision` is an ancestor of the published tip).
+pub const LAND_MATCH_CONTAINED: &str = "contained";
+/// Every non-empty task commit matched a commit on the published line by `git patch-id --stable`.
+pub const LAND_MATCH_PATCH_ID: &str = "patch_id";
+/// Cumulative diff `merge-base..green_revision` matched a squash commit on the published line by `git patch-id --stable`.
+pub const LAND_MATCH_SQUASH_PATCH_ID: &str = "squash_patch_id";
+/// Explicit operator/lead record via `agent task update --state landed --landed-via <rev> --note ...`.
+pub const LAND_MATCH_EXPLICIT: &str = "explicit";
+
 /// Published-line containment metadata attached on `green -> landed`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskLandCheck {
@@ -3565,6 +3597,27 @@ pub struct TaskLandCheck {
         skip_serializing_if = "String::is_empty"
     )]
     pub source_url: String,
+    /// How the landing was proved: `"contained"` (default when omitted),
+    /// `"patch_id"`, `"squash_patch_id"`, or `"explicit"`.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub match_kind: String,
+    /// Canonical revision on the published default line that proved the
+    /// landing when rewritten (`patch_id`, `squash_patch_id`, `explicit`).
+    /// Empty for direct containment of `green_revision`.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub landed_revision: String,
+    /// Optional `agent run` check job ID recorded in the transition note for
+    /// `--landed-via <rev> --job <id>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_job_id: Option<i64>,
 }
 
 /// Request payload for `task create`.

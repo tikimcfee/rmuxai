@@ -77,6 +77,7 @@ pub mod policy;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -175,6 +176,17 @@ pub struct RevisionSummary {
     pub subject: String,
 }
 
+/// Non-merge revisions in a range (`exclude..include`), bounded by a caller-supplied cap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeCommits {
+    /// Non-merge revisions in `exclude..include` (newest first, up to `limit`).
+    pub commits: Vec<RevisionSummary>,
+    /// `true` when `exclude..include` had more than `limit` non-merge revisions.
+    pub exceeded_cap: bool,
+    /// `true` when `exclude..include` contains at least one merge commit.
+    pub has_merges: bool,
+}
+
 /// Backend-agnostic source interface for the task layer, index, and dreamers.
 pub trait Source {
     /// Backend kind implementing this source.
@@ -227,6 +239,34 @@ pub trait Source {
 
     /// Whether `ancestor` is an ancestor of (contained in) `descendant`.
     fn contains(&self, ancestor: &str, descendant: &str) -> Result<bool>;
+
+    /// Common ancestor (merge-base) of `a` and `b`: `Ok(Some(id))` when one
+    /// exists, `Ok(None)` when histories are disjoint, `Err` on failure or
+    /// timeout.
+    fn merge_base(&self, a: &str, b: &str) -> Result<Option<String>>;
+
+    /// Non-merge revisions in `exclude..include` (up to `limit`, newest first)
+    /// along with whether the range exceeded `limit` or contains any merge
+    /// commits. Any backend failure or timeout is `Err`, never empty.
+    fn range_commits(&self, exclude: &str, include: &str, limit: usize) -> Result<RangeCommits>;
+
+    /// First-parent revisions in `exclude..include` (oldest first, up to
+    /// `limit`). Any backend failure or timeout is `Err`, never empty.
+    fn first_parent_range(&self, exclude: &str, include: &str, limit: usize)
+    -> Result<Vec<String>>;
+
+    /// Stable patch-ids (`git patch-id --stable`) for each canonical revision
+    /// in `revisions` (`Some(patch_id)` for non-empty patches, `None` for
+    /// empty commits). Any backend failure or timeout is `Err`, never empty.
+    fn patch_ids_for_revisions(
+        &self,
+        revisions: &[String],
+    ) -> Result<HashMap<String, Option<String>>>;
+
+    /// Stable patch-id (`git patch-id --stable`) for the cumulative net diff
+    /// `base..tip`: `Ok(Some(patch_id))` when non-empty, `Ok(None)` when the
+    /// diff is empty, `Err` on failure or timeout.
+    fn cumulative_patch_id(&self, base: &str, tip: &str) -> Result<Option<String>>;
 
     /// Samples the work tree's current revision and whether any local changes
     /// exist (including `skip-worktree` and `assume-unchanged` index entries).
@@ -368,6 +408,44 @@ impl Source for LocalSource {
     fn contains(&self, ancestor: &str, descendant: &str) -> Result<bool> {
         match self {
             Self::Git(g) => g.contains(ancestor, descendant),
+        }
+    }
+
+    fn merge_base(&self, a: &str, b: &str) -> Result<Option<String>> {
+        match self {
+            Self::Git(g) => g.merge_base(a, b),
+        }
+    }
+
+    fn range_commits(&self, exclude: &str, include: &str, limit: usize) -> Result<RangeCommits> {
+        match self {
+            Self::Git(g) => g.range_commits(exclude, include, limit),
+        }
+    }
+
+    fn first_parent_range(
+        &self,
+        exclude: &str,
+        include: &str,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        match self {
+            Self::Git(g) => g.first_parent_range(exclude, include, limit),
+        }
+    }
+
+    fn patch_ids_for_revisions(
+        &self,
+        revisions: &[String],
+    ) -> Result<HashMap<String, Option<String>>> {
+        match self {
+            Self::Git(g) => g.patch_ids_for_revisions(revisions),
+        }
+    }
+
+    fn cumulative_patch_id(&self, base: &str, tip: &str) -> Result<Option<String>> {
+        match self {
+            Self::Git(g) => g.cumulative_patch_id(base, tip),
         }
     }
 

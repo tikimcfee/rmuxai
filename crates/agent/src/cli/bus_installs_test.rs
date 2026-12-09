@@ -267,6 +267,7 @@ impl StoreHost {
                         published_line: "origin/main".to_string(),
                         published_tip: rev.to_string(),
                         source_url: "github.com/example/rmuxai".to_string(),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 }))),

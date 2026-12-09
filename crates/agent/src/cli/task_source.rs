@@ -5,13 +5,18 @@
 //! All version-control operations go through the backend-neutral
 //! [`agent_source`] crate — never invoking `git` directly here.
 
+use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use agent_base::gostd::strconv::quote;
-use agent_bus::{TaskAction, TaskLandCheck, TaskRefInput, TaskReply};
+use agent_bus::{
+    LAND_MATCH_CONTAINED, LAND_MATCH_EXPLICIT, LAND_MATCH_PATCH_ID, LAND_MATCH_SQUASH_PATCH_ID,
+    TaskAction, TaskLandCheck, TaskRefInput, TaskReply,
+};
 use agent_source::{
-    LocalSource, PersonOnly, PublishedLine, Source as _, WorktreeState, check_revision_id,
+    LocalSource, PersonOnly, PublishedLine, RevisionSummary, Source as _, WorktreeState,
+    check_revision_id,
 };
 use anyhow::{Context as _, Result, bail};
 
@@ -437,25 +442,6 @@ pub(crate) fn published_default_line(
     })
 }
 
-/// Checks whether `ancestor_rev` is contained in `descendant_rev` inside `src`,
-/// validating both canonical revision IDs first.
-pub(crate) fn check_contained(
-    src: &LocalSource,
-    ancestor_rev: &str,
-    descendant_rev: &str,
-) -> Result<bool> {
-    let anc = check_revision_id(ancestor_rev, "revision")?;
-    let desc = check_revision_id(descendant_rev, "target revision")?;
-    src.contains(&anc, &desc).with_context(|| {
-        format!(
-            "checking whether revision {} is contained in {} in source checkout {}",
-            &anc[..anc.len().min(12)],
-            &desc[..desc.len().min(12)],
-            quote(&src.root().display().to_string())
-        )
-    })
-}
-
 /// Returns the normalized remote source URL for `src`, refusing when no remote
 /// URL is configured or when reading the remote fails.
 pub(crate) fn required_remote_url(src: &LocalSource) -> Result<String> {
@@ -542,16 +528,392 @@ pub(crate) fn verify_install_containment(
     Ok(resolved.id)
 }
 
-/// Verifies `green -> landed` containment locally against the published default
-/// line (`docs/TASKS.md` section 7.2):
-/// - verifies `src`'s normalized remote URL is present and matches
-///   `expected_source_url` (refusing when either is empty or mismatched);
-/// - re-validates that `revision` (even when read from the store) is a
-///   canonical revision ID;
-/// - optionally refreshes remote-tracking state when `refresh` carries a
-///   [`PersonOnly`] capability;
-/// - resolves the published default line and verifies `revision` is contained
-///   in its tip, failing loudly with the line name and tip revision otherwise.
+/// Maximum non-merge commits scanned on `green_revision..published_tip` when
+/// matching cherry-picked/rebased/squashed landings by `git patch-id --stable`.
+pub(crate) const MAX_LAND_SCAN_COMMITS: usize = 500;
+
+/// Maximum non-merge commits scanned on `published_tip..green_revision` (the
+/// task's own branch commits).
+pub(crate) const MAX_LAND_TASK_COMMITS: usize = 200;
+
+/// Maximum unmatched task commits listed verbatim in a partial-landing reason.
+const MAX_PARTIAL_UNMATCHED_SHOWN: usize = 3;
+
+/// Per-run cache of `commit -> Option<patch_id>` so a multi-task `land-check`
+/// hashes each commit on the published default line at most once.
+#[derive(Default)]
+pub(crate) struct PatchIdCache {
+    by_commit: HashMap<String, Option<String>>,
+}
+
+impl PatchIdCache {
+    /// Fetches `git patch-id --stable` for any commits in `commits` not yet
+    /// present in the cache. Any backend failure or deadline is `Err`.
+    pub(crate) fn ensure(&mut self, src: &LocalSource, commits: &[String]) -> Result<()> {
+        let missing: Vec<String> = commits
+            .iter()
+            .filter(|c| !self.by_commit.contains_key(c.as_str()))
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let fetched = src.patch_ids_for_revisions(&missing)?;
+        for (rev, pid) in fetched {
+            self.by_commit.insert(rev, pid);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn get(&self, commit: &str) -> Option<&str> {
+        self.by_commit.get(commit).and_then(|o| o.as_deref())
+    }
+}
+
+/// Outcome of probing whether a task's `green_revision` has landed on a
+/// published default line (direct containment, per-commit patch-id, or
+/// cumulative squash patch-id).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LandProbeOutcome {
+    Matched {
+        match_kind: &'static str,
+        /// Canonical revision on the published default line that proved the
+        /// landing (empty when `match_kind == LAND_MATCH_CONTAINED`).
+        landed_revision: String,
+    },
+    NotMatched {
+        reason: String,
+    },
+}
+
+fn short_rev(rev: &str) -> &str {
+    &rev[..rev.len().min(12)]
+}
+
+fn sanitize_subject(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    const MAX_CHARS: usize = 72;
+    let mut out: String = trimmed.chars().take(MAX_CHARS).collect();
+    if trimmed.chars().count() > MAX_CHARS {
+        out.push_str("...");
+    }
+    out
+}
+
+/// Picks the single revision on `published_line` that contains every matched
+/// published commit: the newest matched commit when linearly ordered, else the
+/// earliest first-parent commit in `task_rev..published_tip` that contains all
+/// matched commits (falling back to `published_tip`).
+fn resolve_landed_anchor(
+    src: &LocalSource,
+    task_rev: &str,
+    published_tip: &str,
+    matched_pub_commits: &[String],
+) -> Result<String> {
+    let mut unique: Vec<&str> = Vec::with_capacity(matched_pub_commits.len());
+    for sha in matched_pub_commits {
+        if !unique.iter().any(|u| u.eq_ignore_ascii_case(sha)) {
+            unique.push(sha.as_str());
+        }
+    }
+    if unique.is_empty() {
+        return Ok(published_tip.to_string());
+    }
+    if unique.len() == 1 {
+        return Ok(unique[0].to_string());
+    }
+    // `matched_pub_commits` comes from `pub_range.commits` (newest first), so
+    // `unique[0]` is the descendant-most candidate on linear history.
+    let newest = unique[0];
+    let mut newest_contains_all = true;
+    for &other in &unique[1..] {
+        if !src.contains(other, newest)? {
+            newest_contains_all = false;
+            break;
+        }
+    }
+    if newest_contains_all {
+        return Ok(newest.to_string());
+    }
+    // Matched commits sit on parallel branches merged into `published_tip`:
+    // pick the earliest first-parent commit containing every matched commit.
+    let fp = src.first_parent_range(task_rev, published_tip, MAX_LAND_SCAN_COMMITS + 1)?;
+    for candidate in fp {
+        let mut all_in = true;
+        for &m in &unique {
+            if !src.contains(m, &candidate)? {
+                all_in = false;
+                break;
+            }
+        }
+        if all_in {
+            return Ok(candidate);
+        }
+    }
+    Ok(published_tip.to_string())
+}
+
+/// Probes whether `revision` (the task's `green_revision`) has landed on
+/// `published_line` in order:
+/// 1. direct ancestry containment (`Source::contains`),
+/// 2. per-commit `git patch-id --stable` (`tip..rev` vs `rev..tip`, skipped
+///    when `tip..rev` contains merge commits),
+/// 3. cumulative squash `git patch-id --stable` (`diff(base, rev)` vs
+///    `rev..tip`).
+///
+/// Any backend failure or timeout returns `Err` (never treated as non-match or
+/// match).
+pub(crate) fn probe_landed_on_line(
+    src: &LocalSource,
+    revision: &str,
+    published_line: &PublishedLine,
+    cache: &mut PatchIdCache,
+) -> Result<LandProbeOutcome> {
+    let rev = check_revision_id(revision, "green_revision")?;
+    let tip = check_revision_id(&published_line.tip, "published default tip")?;
+
+    if !src.has_revision(&rev).with_context(|| {
+        format!(
+            "checking whether revision {} exists in checkout {}",
+            short_rev(&rev),
+            quote(&src.root().display().to_string())
+        )
+    })? {
+        return Ok(LandProbeOutcome::NotMatched {
+            reason: format!(
+                "revision {} not found in checkout (run from a checkout that has it, or use --landed-via <rev>)",
+                short_rev(&rev),
+            ),
+        });
+    }
+
+    // Step 1: direct containment (fast-forward or true `--no-ff` merge).
+    if src.contains(&rev, &tip).with_context(|| {
+        format!(
+            "checking whether revision {} is contained in {} in checkout {}",
+            short_rev(&rev),
+            published_line.name,
+            quote(&src.root().display().to_string())
+        )
+    })? {
+        return Ok(LandProbeOutcome::Matched {
+            match_kind: LAND_MATCH_CONTAINED,
+            landed_revision: String::new(),
+        });
+    }
+
+    // Step 2 & 3: bounded by the task's merge-base with the published tip.
+    let Some(base) = src.merge_base(&rev, &tip).with_context(|| {
+        format!(
+            "finding merge-base of {} and {} in checkout {}",
+            short_rev(&rev),
+            published_line.name,
+            quote(&src.root().display().to_string())
+        )
+    })?
+    else {
+        return Ok(LandProbeOutcome::NotMatched {
+            reason: format!(
+                "revision {} has no common ancestor with {} (tip {}); use --landed-via <rev> if landed via rewritten history",
+                short_rev(&rev),
+                published_line.name,
+                short_rev(&tip),
+            ),
+        });
+    };
+
+    let pub_range = src
+        .range_commits(&rev, &tip, MAX_LAND_SCAN_COMMITS)
+        .with_context(|| {
+            format!(
+                "listing commits on {} since base {} in checkout {}",
+                published_line.name,
+                short_rev(&base),
+                quote(&src.root().display().to_string())
+            )
+        })?;
+    if pub_range.exceeded_cap {
+        return Ok(LandProbeOutcome::NotMatched {
+            reason: format!(
+                "base {} is >{} commits behind {} tip {} (skipped patch-id scan; use --landed-via <rev>)",
+                short_rev(&base),
+                MAX_LAND_SCAN_COMMITS,
+                published_line.name,
+                short_rev(&tip),
+            ),
+        });
+    }
+
+    let task_range = src
+        .range_commits(&tip, &rev, MAX_LAND_TASK_COMMITS)
+        .with_context(|| {
+            format!(
+                "listing task commits for {} ahead of {} in checkout {}",
+                short_rev(&rev),
+                published_line.name,
+                quote(&src.root().display().to_string())
+            )
+        })?;
+    if task_range.exceeded_cap {
+        return Ok(LandProbeOutcome::NotMatched {
+            reason: format!(
+                "task revision {} has >{} commits ahead of {} (skipped patch-id scan; use --landed-via <rev>)",
+                short_rev(&rev),
+                MAX_LAND_TASK_COMMITS,
+                published_line.name,
+            ),
+        });
+    }
+
+    let pub_ids: Vec<String> = pub_range.commits.iter().map(|c| c.id.clone()).collect();
+    cache.ensure(src, &pub_ids).with_context(|| {
+        format!(
+            "computing patch-ids for {} in checkout {}",
+            published_line.name,
+            quote(&src.root().display().to_string())
+        )
+    })?;
+
+    // Map patch-id -> matching published commit SHAs (newest first, preserving
+    // `pub_range.commits` order).
+    let mut pub_by_pid: HashMap<String, Vec<String>> = HashMap::new();
+    for id in &pub_ids {
+        if let Some(pid) = cache.get(id) {
+            pub_by_pid
+                .entry(pid.to_string())
+                .or_default()
+                .push(id.clone());
+        }
+    }
+
+    if pub_by_pid.is_empty() {
+        return Ok(LandProbeOutcome::NotMatched {
+            reason: format!(
+                "revision {} is not contained in {} (tip {}) and no patch-id match across {} commit(s) since base {}",
+                short_rev(&rev),
+                published_line.name,
+                short_rev(&tip),
+                pub_range.commits.len(),
+                short_rev(&base),
+            ),
+        });
+    }
+
+    // Step 2: per-commit patch-id match (skipped when `T..G` has merge commits).
+    let mut matched_count = 0usize;
+    let mut total_non_empty = 0usize;
+    let mut unmatched: Vec<&RevisionSummary> = Vec::new();
+
+    if !task_range.has_merges && !task_range.commits.is_empty() {
+        let task_ids: Vec<String> = task_range.commits.iter().map(|c| c.id.clone()).collect();
+        cache.ensure(src, &task_ids).with_context(|| {
+            format!(
+                "computing patch-ids for task revision {} in checkout {}",
+                short_rev(&rev),
+                quote(&src.root().display().to_string())
+            )
+        })?;
+
+        let mut matched_pub_set: Vec<String> = Vec::new();
+        for commit in &task_range.commits {
+            let Some(pid) = cache.get(&commit.id) else {
+                continue;
+            };
+            total_non_empty += 1;
+            if let Some(matches) = pub_by_pid.get(pid) {
+                matched_count += 1;
+                matched_pub_set.push(matches[0].to_string());
+            } else {
+                unmatched.push(commit);
+            }
+        }
+        if total_non_empty > 0 && unmatched.is_empty() {
+            // Order matched published commits in `pub_range` (newest-first) order
+            // before picking the anchor commit.
+            let ordered_matches: Vec<String> = pub_ids
+                .iter()
+                .filter(|id| matched_pub_set.iter().any(|m| m.eq_ignore_ascii_case(id)))
+                .cloned()
+                .collect();
+            let landed_revision = resolve_landed_anchor(src, &rev, &tip, &ordered_matches)?;
+            return Ok(LandProbeOutcome::Matched {
+                match_kind: LAND_MATCH_PATCH_ID,
+                landed_revision,
+            });
+        }
+    }
+
+    // Step 3: cumulative squash patch-id (`diff(base, rev)` vs `G..T`).
+    if let Some(cum_pid) = src.cumulative_patch_id(&base, &rev).with_context(|| {
+        format!(
+            "computing cumulative patch-id {}..{} in checkout {}",
+            short_rev(&base),
+            short_rev(&rev),
+            quote(&src.root().display().to_string())
+        )
+    })? && let Some(matches) = pub_by_pid.get(cum_pid.as_str())
+    {
+        return Ok(LandProbeOutcome::Matched {
+            match_kind: LAND_MATCH_SQUASH_PATCH_ID,
+            landed_revision: matches[0].to_string(),
+        });
+    }
+
+    // Never auto-land partial matches; surface actionable diagnostics.
+    if !task_range.has_merges && matched_count > 0 && !unmatched.is_empty() {
+        let shown: Vec<String> = unmatched
+            .iter()
+            .rev()
+            .take(MAX_PARTIAL_UNMATCHED_SHOWN)
+            .map(|c| format!("{} \"{}\"", short_rev(&c.id), sanitize_subject(&c.subject)))
+            .collect();
+        let extra = if unmatched.len() > MAX_PARTIAL_UNMATCHED_SHOWN {
+            format!(" (+{} more)", unmatched.len() - MAX_PARTIAL_UNMATCHED_SHOWN)
+        } else {
+            String::new()
+        };
+        return Ok(LandProbeOutcome::NotMatched {
+            reason: format!(
+                "partially landed on {} ({matched_count}/{total_non_empty} commits matched by patch-id; unmatched: {}{extra}) — verify and use --landed-via <rev> if resolved by conflict",
+                published_line.name,
+                shown.join(", "),
+            ),
+        });
+    }
+
+    if task_range.has_merges {
+        return Ok(LandProbeOutcome::NotMatched {
+            reason: format!(
+                "revision {} is not contained in {} (tip {}), contains merge commit(s) ahead of {}, and cumulative patch-id did not match across {} commit(s) since base {} (use --landed-via <rev>)",
+                short_rev(&rev),
+                published_line.name,
+                short_rev(&tip),
+                published_line.name,
+                pub_range.commits.len(),
+                short_rev(&base),
+            ),
+        });
+    }
+
+    Ok(LandProbeOutcome::NotMatched {
+        reason: format!(
+            "revision {} is not contained in {} (tip {}) and no patch-id match across {} commit(s) since base {}",
+            short_rev(&rev),
+            published_line.name,
+            short_rev(&tip),
+            pub_range.commits.len(),
+            short_rev(&base),
+        ),
+    })
+}
+
+/// Verifies `green -> landed` locally against the published default line
+/// (`docs/TASKS.md` section 7.2) via direct containment, per-commit patch-id,
+/// or cumulative squash patch-id.
 pub(crate) fn verify_landed(
     src: &LocalSource,
     revision: &str,
@@ -575,27 +937,98 @@ pub(crate) fn verify_landed(
         );
     }
     let published_line = published_default_line(src, refresh)?;
+    let mut cache = PatchIdCache::default();
+    match probe_landed_on_line(src, &revision, &published_line, &mut cache)? {
+        LandProbeOutcome::Matched {
+            match_kind,
+            landed_revision,
+        } => Ok(TaskLandCheck {
+            published_line: published_line.name,
+            published_tip: published_line.tip,
+            source_url: checkout_url,
+            match_kind: match_kind.to_string(),
+            landed_revision,
+            check_job_id: None,
+        }),
+        LandProbeOutcome::NotMatched { reason } => {
+            bail!(
+                "{reason}; revision {} is not contained in published default line {} (publish or merge to {}, or pass --landed-via <rev> --note \"...\", before marking landed)",
+                short_rev(&revision),
+                published_line.name,
+                published_line.name
+            );
+        }
+    }
+}
+
+/// Verifies `green -> landed --landed-via <rev>` locally:
+/// - verifies `src`'s remote URL matches `expected_source_url`,
+/// - resolves `landed_via_input` to canonical revision `L`,
+/// - resolves the published default line and verifies `L` is contained in its tip.
+pub(crate) fn verify_landed_via(
+    src: &LocalSource,
+    landed_via_input: &str,
+    expected_source_url: &str,
+    refresh: Option<&PersonOnly>,
+    check_job_id: Option<i64>,
+) -> Result<TaskLandCheck> {
+    let raw = landed_via_input.trim();
+    if raw.is_empty() {
+        bail!("--landed-via cannot be empty");
+    }
+    if raw.starts_with('-') {
+        bail!(
+            "invalid --landed-via {}: revision cannot start with '-'",
+            quote(raw)
+        );
+    }
+    let expected_url = expected_source_url.trim();
+    if expected_url.is_empty() {
+        bail!(
+            "task head revision ref has no source_url (re-attach the revision from a checkout with a configured remote before landing)"
+        );
+    }
+    let checkout_url = required_remote_url(src)?;
+    if !checkout_url.eq_ignore_ascii_case(expected_url) {
+        bail!(
+            "checkout {} has source URL {} which does not match task head ref source URL {} (pass --cwd DIR for a checkout of the task's source)",
+            quote(&src.root().display().to_string()),
+            quote(&checkout_url),
+            quote(expected_url),
+        );
+    }
+    let resolved = src.resolve_revision(raw).with_context(|| {
+        format!(
+            "resolving --landed-via revision {} in source checkout {}",
+            quote(raw),
+            quote(&src.root().display().to_string())
+        )
+    })?;
+    let published_line = published_default_line(src, refresh)?;
     if !src
-        .contains(&revision, &published_line.tip)
+        .contains(&resolved.id, &published_line.tip)
         .with_context(|| {
             format!(
-                "checking whether revision {} is contained in published default line {}",
-                revision, published_line.name
+                "checking whether --landed-via revision {} is contained in published default line {}",
+                short_rev(&resolved.id),
+                published_line.name
             )
         })?
     {
         bail!(
-            "revision {} is not contained in published default line {} (tip {}); publish or merge to {} before marking landed",
-            revision,
+            "--landed-via revision {} is not contained in published default line {} (tip {}); publish to {} before marking landed",
+            short_rev(&resolved.id),
             published_line.name,
-            published_line.tip,
+            short_rev(&published_line.tip),
             published_line.name
         );
     }
-
     Ok(TaskLandCheck {
         published_line: published_line.name,
         published_tip: published_line.tip,
         source_url: checkout_url,
+        match_kind: LAND_MATCH_EXPLICIT.to_string(),
+        landed_revision: resolved.id,
+        check_job_id,
     })
 }

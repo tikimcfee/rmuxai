@@ -1,10 +1,14 @@
 Land-check inspects a local checkout of `<source>` (`--dir`, default current
 directory) and finds every `green` task for `<source>` whose `green_revision`
-is already contained in the published default line.
+has landed on the published default line — by direct ancestry containment,
+per-commit `git patch-id --stable` (cherry-pick or rebase), or cumulative
+squash patch-id (`merge-base..green_revision`), bounded by the task's base.
 
-Each contained task is moved `green -> landed` with its land check (one store
-call per task). Tasks not contained in the published default line — or missing a
-`green_revision` — are left in `green` with the reason printed.
+Each matched task is moved `green -> landed` with its land check (one store
+call per task). Partially matched tasks, unmatched tasks, or tasks missing a
+`green_revision` are left in `green` with the reason printed (use
+`agent task update <id> --state landed --landed-via <rev> --note "..."` when
+conflict resolution or a batch squash changed the diff).
 
 Read-only by default (no network traffic); `--refresh` refreshes remote tracking
 state first and requires a person at an interactive terminal.
