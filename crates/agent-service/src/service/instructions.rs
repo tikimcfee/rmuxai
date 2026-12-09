@@ -1729,16 +1729,24 @@ impl AgentService {
         None
     }
 
-    /// allowedCommandPrefixes are AGENT_SAFE_COMMANDS as the agent may type them:
-    /// bare (on PATH) or by the full path the briefing gives.
+    /// allowedCommandPrefixes are the launch-time `--allowedTools` Bash
+    /// prefixes for AGENT_SAFE_COMMANDS. `"send"` is omitted here so Claude's
+    /// wildcard prefix cannot bypass `allowcmd`'s per-call `-f`/`--file` path
+    /// checks; plain `send` and safe `send -f` are approved through the
+    /// PreToolUse hook (`hook_approval`).
     pub(crate) fn allowed_command_prefixes(&self) -> Vec<String> {
         self.command_prefixes(AGENT_SAFE_COMMANDS)
     }
 
     /// The launch rules for subcommands `subs`, as the agent may type them.
+    /// `"send"` is never emitted as a launch-time wildcard prefix (see
+    /// [`Self::allowed_command_prefixes`]).
     pub(crate) fn command_prefixes(&self, subs: &[&str]) -> Vec<String> {
         let mut prefixes = Vec::new();
         for sub in subs {
+            if *sub == "send" {
+                continue;
+            }
             prefixes.push(format!("agent {sub}"));
             if !self.cfg.agent_binary.is_empty() {
                 prefixes.push(format!("{} {sub}", self.cfg.agent_binary));
@@ -2062,6 +2070,10 @@ mod tests {
             assert!(
                 !p.contains("unlink"),
                 "pre-allowed {p:?}: unlink erases a link on both hosts"
+            );
+            assert!(
+                p != "agent send" && p != "/opt/x/agent send",
+                "pre-allowed {p:?}: send must be checked per call by hook_approval for -f path scoping"
             );
         }
     }
