@@ -557,7 +557,9 @@ impl Checker {
 
     fn check_send_file_guard_depth(&self, command: &str, cwd: &str, depth: usize) -> SendFileGuard {
         if depth > 4 {
-            return SendFileGuard::Allow;
+            return SendFileGuard::Ask(
+                "nested shell invocation exceeded send-file guard depth".to_string(),
+            );
         }
         let mut verdict = SendFileGuard::Allow;
         let prog_name = Path::new(&self.program).file_name();
@@ -1564,6 +1566,8 @@ mod tests {
             // r16 L3: /dev/stdin and /proc/self/* must never auto-allow
             format!("{bin_s} send helper -f /dev/stdin"),
             format!("{bin_s} send helper -f /proc/self/cmdline"),
+            // Excessive sh -c nesting fails closed to Ask
+            format!("sh -c \"sh -c 'sh -c \\\"sh -c \\\\\\\"sh -c echo\\\\\\\"\\\"'\""),
         ] {
             assert!(
                 matches!(
