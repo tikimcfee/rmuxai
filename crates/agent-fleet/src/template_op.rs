@@ -238,7 +238,7 @@ fn handle_resume(
         Some(agent) => service.agent_info(&agent),
         None => {
             let ns = if resumed.namespace.is_empty() {
-                service.agent_namespace()
+                agent_base::config::DEFAULT_TERMD_NAMESPACE
             } else {
                 &resumed.namespace
             };

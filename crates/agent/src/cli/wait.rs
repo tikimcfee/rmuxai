@@ -731,6 +731,7 @@ mod wait_test {
                 name: name.to_string(),
                 session_name: session,
                 backend: "claude".to_string(),
+                namespace: ctx.cfg().termd_namespace.clone(),
                 created_at: Time::now(),
                 ..Default::default()
             })

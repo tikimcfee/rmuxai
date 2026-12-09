@@ -378,22 +378,27 @@ impl AgentService {
     }
 
     /// Effective termd namespace for `agent`: its recorded `agent.namespace`
-    /// when non-empty, else this service's default [`Self::agent_namespace`].
-    pub fn agent_namespace_for<'a>(&'a self, agent: &'a Agent) -> &'a str {
+    /// when non-empty, else [`agent_base::config::DEFAULT_TERMD_NAMESPACE`]
+    /// (`"agents"`) so legacy rows with an empty column never resolve to a
+    /// caller's `--termd-ns` / `RMUXAI_TERMD_NS` override.
+    pub fn agent_namespace_for<'a>(&self, agent: &'a Agent) -> &'a str {
         if !agent.namespace.is_empty() {
             &agent.namespace
         } else {
-            self.agent_namespace()
+            agent_base::config::DEFAULT_TERMD_NAMESPACE
         }
     }
 
-    /// Single resolver returning the `Ops` client for `ns`. Empty `ns` or `ns`
-    /// matching [`Self::agent_namespace`] returns the service's primary client
-    /// (preserving mock `Ops` in unit tests); any other non-default namespace
-    /// lazily builds and caches a `g3d-termd` client for `ns`.
+    /// Single resolver returning the `Ops` client for `ns`. Empty `ns` means
+    /// [`agent_base::config::DEFAULT_TERMD_NAMESPACE`] (`"agents"`). When the
+    /// resolved namespace matches [`Self::agent_namespace`] it returns the
+    /// service's primary client (preserving mock `Ops` in unit tests); any
+    /// other namespace lazily builds and caches a `g3d-termd` client for `ns`
+    /// (validating via `agent_termd::Client::new`, which refuses `"default"`
+    /// and `"wall"`).
     pub fn ops_for_ns(&self, ns: &str) -> Result<Arc<dyn Ops>> {
         let eff = if ns.is_empty() {
-            self.agent_namespace()
+            agent_base::config::DEFAULT_TERMD_NAMESPACE
         } else {
             ns
         };
@@ -416,7 +421,7 @@ impl AgentService {
     }
 
     /// Single resolver returning the `Ops` client for `agent`'s recorded termd
-    /// namespace (defaulting to [`Self::agent_namespace`] for legacy records).
+    /// namespace (defaulting to `"agents"` for legacy records).
     pub fn ops_for(&self, agent: &Agent) -> Result<Arc<dyn Ops>> {
         self.ops_for_ns(self.agent_namespace_for(agent))
     }
@@ -427,17 +432,53 @@ impl AgentService {
         Ok(agent_termd::ops_as(&ops, client))
     }
 
-    /// Collects `pane_pid -> session_name` across the service's default
-    /// namespace plus every distinct recorded namespace among managed agents.
+    /// Reports whether `ns` is an allowed agent namespace: either this
+    /// service's configured [`Self::agent_namespace`] or a non-reserved
+    /// namespace (`validate_termd_namespace`) that currently holds at least
+    /// one stored agent in this store.
+    pub fn is_stored_agent_namespace(&self, ns: &str) -> bool {
+        if ns == self.agent_namespace() {
+            return true;
+        }
+        if agent_base::config::validate_termd_namespace(ns).is_err() {
+            return false;
+        }
+        self.storage
+            .list_agents()
+            .ok()
+            .is_some_and(|agents| agents.iter().any(|a| self.agent_namespace_for(a) == ns))
+    }
+
+    /// Distinct validated agent namespaces currently in use:
+    /// [`Self::agent_namespace`] plus every validated namespace of a stored
+    /// agent (including `"agents"` when any legacy row has an empty namespace).
+    pub fn active_agent_namespaces(&self) -> Vec<String> {
+        let mut out = vec![self.agent_namespace().to_string()];
+        if let Ok(agents) = self.storage.list_agents() {
+            for a in &agents {
+                let ns = self.agent_namespace_for(a);
+                if agent_base::config::validate_termd_namespace(ns).is_ok()
+                    && !out.iter().any(|n| n == ns)
+                {
+                    out.push(ns.to_string());
+                }
+            }
+        }
+        out
+    }
+
+    /// Collects `pane_pid -> session_name` across the service's configured
+    /// namespace plus every distinct resolved namespace among managed agents
+    /// (including `"agents"` for legacy rows with an empty namespace).
     pub(crate) fn pane_pids_for_agents(&self) -> Result<HashMap<i32, String>> {
         let mut panes = self.tmux.pane_pids()?;
         if let Ok(agents) = self.storage.list_agents() {
             let mut seen = std::collections::HashSet::new();
             seen.insert(self.agent_namespace().to_string());
-            for a in agents {
-                if !a.namespace.is_empty()
-                    && seen.insert(a.namespace.clone())
-                    && let Ok(ops) = self.ops_for_ns(&a.namespace)
+            for a in &agents {
+                let ns = self.agent_namespace_for(a);
+                if seen.insert(ns.to_string())
+                    && let Ok(ops) = self.ops_for_ns(ns)
                     && let Ok(extra) = ops.pane_pids()
                 {
                     panes.extend(extra);
@@ -1614,15 +1655,13 @@ impl AgentService {
         if let Ok(false) = ops.session_exists(&agent.session_name) {
             return Err(self.session_gone_err(&agent));
         }
-        let ns = if !agent.namespace.is_empty() {
-            agent.namespace.as_str()
-        } else {
-            ops.namespace()
-        };
-        if ns.is_empty() {
+        if ops.namespace().is_empty() && agent.namespace.is_empty() {
             bail!("this host's terminals have no termd namespace to watch them in");
         }
-        Ok((ns.to_owned(), agent.session_name))
+        Ok((
+            self.agent_namespace_for(&agent).to_owned(),
+            agent.session_name,
+        ))
     }
 
     /// List returns all managed agents.

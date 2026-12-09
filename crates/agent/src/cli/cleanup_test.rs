@@ -20,6 +20,7 @@ fn add_team(env: &TestEnv, parents: &[(&str, &str)]) {
                 session_name: format!("rpc-cli-{name}"),
                 backend: "claude".into(),
                 spawned_by: parent.to_string(),
+                namespace: env.cfg.termd_namespace.clone(),
                 created_at: Time::now(),
                 ..Default::default()
             })
@@ -193,6 +194,9 @@ pub fn add_record(env: &TestEnv, mut a: Agent, live: bool) {
     }
     if a.backend.is_empty() {
         a.backend = "claude".into();
+    }
+    if a.namespace.is_empty() {
+        a.namespace = env.cfg.termd_namespace.clone();
     }
     a.created_at = Time::now();
     if live {

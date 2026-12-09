@@ -57,6 +57,7 @@ impl Fixture {
             namespace: String::new(),
             session_prefix: "agent-".to_string(),
             sessions: Some(Box::new(move || Ok(sessions.borrow().clone()))),
+            sessions_in: None,
             session_store: Some(Box::new(move |s| {
                 path_of.borrow().get(s).cloned().unwrap_or_default()
             })),
@@ -1280,4 +1281,104 @@ fn test_departed_agents_matches_snapshot_all() {
     assert_eq!(capped.agents.len(), 1);
     assert_eq!(capped.agents[0].name, "gone-3", "newest by ended_at kept");
     assert!(!capped.agents[0].live && capped.agents[0].resumable == Some(false));
+}
+
+#[test]
+fn test_export_non_default_namespace_attached_and_follow_spawn() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let f = Fixture::new();
+    // Spawn a pre-existing agent recorded in a non-default namespace, plus a
+    // legacy empty-namespace row that must resolve to "agents" even when the
+    // caller runs export with a custom default namespace.
+    f.w.create_agent(&agent_store::Agent {
+        name: "legacy".into(),
+        session_name: "agent-legacy".into(),
+        backend: "shell".into(),
+        namespace: String::new(),
+        created_at: Time::now(),
+        ..Default::default()
+    })
+    .unwrap();
+    f.w.create_agent(&agent_store::Agent {
+        name: "alt-1".into(),
+        session_name: "agent-alt-1".into(),
+        backend: "shell".into(),
+        namespace: "team-a".into(),
+        created_at: Time::now(),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let sessions_map: Rc<RefCell<HashMap<String, Vec<String>>>> =
+        Rc::new(RefCell::new(HashMap::from([
+            ("agents".into(), vec!["agent-legacy".into()]),
+            ("team-a".into(), vec!["agent-alt-1".into()]),
+            ("team-b".into(), vec!["agent-alt-2".into()]),
+        ])));
+    let sm_default = Rc::clone(&sessions_map);
+    let sm_in = Rc::clone(&sessions_map);
+
+    let deps = Deps {
+        host: "box".into(),
+        // Simulate caller running `agent --termd-ns caller-ns export`.
+        namespace: "caller-ns".into(),
+        session_prefix: "agent-".into(),
+        sessions: Some(Box::new(move || {
+            Ok(sm_default
+                .borrow()
+                .get("caller-ns")
+                .cloned()
+                .unwrap_or_default())
+        })),
+        sessions_in: Some(Box::new(move |ns: &str| {
+            Ok(sm_in.borrow().get(ns).cloned().unwrap_or_default())
+        })),
+        ..Deps::default()
+    };
+
+    let mut tree = Tree::new(deps, std::slice::from_ref(&f.dir), &[], false);
+    let snap = tree.snapshot(&Context::background()).unwrap();
+    let legacy = snap.agents.iter().find(|a| a.name == "legacy").unwrap();
+    assert_eq!(legacy.namespace, "agents");
+    assert_eq!(legacy.attached, Some(true));
+    let alt1 = snap.agents.iter().find(|a| a.name == "alt-1").unwrap();
+    assert_eq!(alt1.namespace, "team-a");
+    assert_eq!(alt1.attached, Some(true));
+
+    // Follow path: spawning alt-2 in team-b must emit namespace="team-b" and
+    // attached=Some(true).
+    f.w.create_agent(&agent_store::Agent {
+        name: "alt-2".into(),
+        session_name: "agent-alt-2".into(),
+        backend: "shell".into(),
+        namespace: "team-b".into(),
+        created_at: Time::now(),
+        ..Default::default()
+    })
+    .unwrap();
+    let lines = tree.poll(&Context::background()).unwrap();
+    let spawned = lines
+        .iter()
+        .find_map(|l| match l {
+            Line::Agent(a) if a.r#type == LINE_SPAWNED && a.agent.name == "alt-2" => Some(a),
+            _ => None,
+        })
+        .expect("expected spawned line for alt-2");
+    assert_eq!(spawned.agent.namespace, "team-b");
+    assert_eq!(spawned.agent.attached, Some(true));
+
+    // Session death in team-b must transition attached -> Some(false).
+    sessions_map.borrow_mut().remove("team-b");
+    let changed_lines = tree.poll_sessions(&Context::background());
+    let detached = changed_lines
+        .iter()
+        .find_map(|l| match l {
+            Line::Agent(a) if a.r#type == LINE_CHANGED && a.agent.name == "alt-2" => Some(a),
+            _ => None,
+        })
+        .expect("expected changed line when team-b session goes away");
+    assert_eq!(detached.agent.namespace, "team-b");
+    assert_eq!(detached.agent.attached, Some(false));
 }

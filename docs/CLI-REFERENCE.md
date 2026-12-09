@@ -149,6 +149,14 @@ directory, or `--cwd`'s; agy: the same, falling back to a parent or child
 directory), says which (id, title, when last active), and goes on as
 `--resume` with it. Either refuses a session still running.
 
+`--termd-ns <ns>` (or `RMUXAI_TERMD_NS`) places the spawned or adopted agent
+in that `g3d-termd` namespace (default `agents`; `default` and `wall` are
+reserved) and records it on the agent row, so follow-up per-agent commands
+(`status`, `list`, `send`, `capture`, `attach`, `resume`, `cleanup`, `fleet`,
+`export`) resolve the agent's recorded namespace automatically. `cleanup`
+kills only the session in that namespace and leaves the namespace daemon
+running.
+
 ### 2. Send
 
 A held message never goes near a dialog, and arrives whole however long it

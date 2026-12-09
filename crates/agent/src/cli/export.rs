@@ -360,6 +360,10 @@ pub(crate) fn export_deps(ctx: &Ctx) -> Deps {
             super::remote::call_remote(&ctx, host, |c| c.list_with_messages(bctx, host))
         }));
     }
+    if let Ok(svc) = ctx.service() {
+        let svc = Arc::clone(svc);
+        d.sessions_in = Some(Box::new(move |ns: &str| svc.ops_for_ns(ns)?.session_names()));
+    }
     if let Ok(termd) = ctx.termd() {
         let cns = termd.namespace();
         if !cns.is_empty() {

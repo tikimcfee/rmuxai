@@ -350,6 +350,7 @@ fn generic_term_ops_reaping_isolation_policy_and_caps() {
             session_name: "agent-worker".into(),
             backend: "shell".into(),
             cwd: "/tmp".into(),
+            namespace: agents_ns.into(),
             ..Default::default()
         })
         .unwrap();

@@ -28,12 +28,22 @@ impl AgentService {
     /// recorded. (The report carries the agent's `_spawn_id` when it has one, which only
     /// agy agents do.)
     pub fn terminal_closed(&self, session: &str) -> Result<Option<String>> {
-        let default_ns = self.agent_namespace();
+        self.terminal_closed_in(self.agent_namespace(), session)
+    }
+
+    /// Like [`Self::terminal_closed`], scoped to agents whose resolved
+    /// namespace is `ns` (empty defaults to [`Self::agent_namespace`]).
+    pub fn terminal_closed_in(&self, ns: &str, session: &str) -> Result<Option<String>> {
+        let target_ns = if ns.is_empty() {
+            self.agent_namespace()
+        } else {
+            ns
+        };
         let Some(agent) = self
             .storage
             .list_agents()?
             .into_iter()
-            .find(|a| a.session_name == session && self.agent_namespace_for(a) == default_ns)
+            .find(|a| a.session_name == session && self.agent_namespace_for(a) == target_ns)
         else {
             return Ok(None);
         };
@@ -82,14 +92,28 @@ impl AgentService {
         &self,
         terminals: &BTreeSet<String>,
     ) -> (Vec<String>, Vec<anyhow::Error>) {
+        self.reconcile_terminals_in(self.agent_namespace(), terminals)
+    }
+
+    /// Like [`Self::reconcile_terminals`], scoped to agents whose resolved
+    /// namespace is `ns` (empty defaults to [`Self::agent_namespace`]).
+    pub fn reconcile_terminals_in(
+        &self,
+        ns: &str,
+        terminals: &BTreeSet<String>,
+    ) -> (Vec<String>, Vec<anyhow::Error>) {
         let (mut gone, mut errs) = (Vec::new(), Vec::new());
         let agents = match self.storage.list_agents() {
             Ok(a) => a,
             Err(e) => return (gone, vec![e]),
         };
-        let default_ns = self.agent_namespace();
+        let target_ns = if ns.is_empty() {
+            self.agent_namespace()
+        } else {
+            ns
+        };
         for a in agents {
-            if self.agent_namespace_for(&a) != default_ns {
+            if self.agent_namespace_for(&a) != target_ns {
                 continue;
             }
             if terminals.contains(&a.session_name) {
@@ -103,7 +127,7 @@ impl AgentService {
             {
                 continue;
             }
-            match self.terminal_closed(&a.session_name) {
+            match self.terminal_closed_in(target_ns, &a.session_name) {
                 Ok(Some(name)) => gone.push(name),
                 Ok(None) => {}
                 Err(e) => errs.push(e),
@@ -227,5 +251,107 @@ mod tests {
         gone.sort();
         assert_eq!(gone, vec!["default-a", "legacy-a"]);
         assert!(svc.reported_status("custom-a").unwrap().is_none());
+
+        // Reserved namespaces are unconditionally refused by ops_for_ns.
+        assert!(svc.ops_for_ns("default").is_err());
+        assert!(svc.ops_for_ns("wall").is_err());
+    }
+
+    #[test]
+    fn empty_stored_namespace_resolves_to_agents_even_under_caller_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join(".rmuxai");
+        let cfg = Config {
+            termd_namespace: "alt".into(),
+            database_path: data.join("rmuxai.db").to_string_lossy().into_owned(),
+            log_dir: data.join("logs").to_string_lossy().into_owned(),
+            state_dir: data.join("state").to_string_lossy().into_owned(),
+            session_prefix: "agent-".into(),
+            host: "h1".into(),
+            ..Default::default()
+        };
+        cfg.ensure_dirs().unwrap();
+        let store = Arc::new(Store::open(&cfg.database_path).unwrap());
+
+        struct AltTerm;
+        impl Ops for AltTerm {
+            fn create_session(&self, _: &str, _: &HashMap<String, String>) -> Result<()> {
+                unreachable!()
+            }
+            fn create_session_in(
+                &self,
+                _: &str,
+                _: &str,
+                _: &HashMap<String, String>,
+            ) -> Result<()> {
+                unreachable!()
+            }
+            fn kill_session(&self, _: &str) -> Result<()> {
+                unreachable!()
+            }
+            fn respawn_pane(&self, _: &str) -> Result<()> {
+                unreachable!()
+            }
+            fn session_exists(&self, _: &str) -> Result<bool> {
+                Ok(false)
+            }
+            fn list_sessions(&self) -> Result<Vec<Session>> {
+                Ok(Vec::new())
+            }
+            fn send_keys(&self, _: &str, _: &str) -> Result<()> {
+                unreachable!()
+            }
+            fn paste_text(&self, _: &str, _: &str) -> Result<()> {
+                unreachable!()
+            }
+            fn send_special_key(&self, _: &str, _: &str) -> Result<()> {
+                unreachable!()
+            }
+            fn capture(&self, _: &str, _: i32) -> Result<String> {
+                unreachable!()
+            }
+            fn capture_styled(&self, _: &str, _: i32) -> Result<String> {
+                unreachable!()
+            }
+            fn pane_pids(&self) -> Result<HashMap<i32, String>> {
+                Ok(HashMap::new())
+            }
+            fn namespace(&self) -> &str {
+                "alt"
+            }
+        }
+
+        let svc = AgentService::new(
+            cfg,
+            Arc::clone(&store),
+            Arc::new(AltTerm),
+            Arc::new(agent_backend::new_registry()),
+            "",
+        );
+
+        let legacy = Agent {
+            name: "legacy".into(),
+            session_name: "agent-legacy".into(),
+            backend: "shell".into(),
+            namespace: String::new(),
+            created_at: Time::now(),
+            ..Default::default()
+        };
+        store.create_agent(&legacy).unwrap();
+
+        // Empty stored namespace ALWAYS resolves to "agents", never caller's "alt".
+        assert_eq!(svc.agent_namespace(), "alt");
+        assert_eq!(svc.agent_namespace_for(&legacy), "agents");
+        assert!(svc.is_stored_agent_namespace("agents"));
+        assert!(!svc.is_stored_agent_namespace("default"));
+        assert!(!svc.is_stored_agent_namespace("wall"));
+        assert_eq!(
+            svc.active_agent_namespaces(),
+            vec!["alt".to_string(), "agents".to_string()]
+        );
+        // Reconciling "alt" must NOT mark the legacy "agents" row as gone.
+        let (gone, errs) = svc.reconcile_terminals_in("alt", &BTreeSet::new());
+        assert!(errs.is_empty());
+        assert!(gone.is_empty());
     }
 }

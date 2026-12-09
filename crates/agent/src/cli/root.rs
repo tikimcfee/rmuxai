@@ -1204,16 +1204,34 @@ impl Ctx {
         }
     }
 
-    /// The terminals the walk looks in: the default agents namespace and the
-    /// configured one, in the user's own termd socket directory and the one
-    /// the environment names (agent_termd::walk_pane_pids), read once each,
-    /// never retried. Tests replace it (set_walk_panes; set_termd in unit
-    /// tests, which then reads that termd).
+    /// The terminals the walk looks in: the default agents namespace, the
+    /// configured one, and every validated non-default namespace recorded on a
+    /// stored agent, in the user's own termd socket directory and the one the
+    /// environment names (agent_termd::walk_pane_pids), read once each, never
+    /// retried. Tests replace it (set_walk_panes; set_termd in unit tests,
+    /// which then reads that termd).
     fn walk_panes(&self) -> anyhow::Result<HashMap<i32, String>> {
         if let Some(f) = &*self.walk_panes.lock().unwrap_or_else(|e| e.into_inner()) {
             return f();
         }
-        agent_termd::walk_pane_pids(&walk_namespaces(&self.cfg().termd_namespace))
+        let mut owned: Vec<String> = walk_namespaces(&self.cfg().termd_namespace)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        if let Ok(store) = self.store()
+            && let Ok(agents) = store.list_agents()
+        {
+            for a in agents {
+                if !a.namespace.is_empty()
+                    && config::validate_termd_namespace(&a.namespace).is_ok()
+                    && !owned.iter().any(|n| n == &a.namespace)
+                {
+                    owned.push(a.namespace);
+                }
+            }
+        }
+        let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+        agent_termd::walk_pane_pids(&refs)
     }
 
     /// Replaces walk_panes (for tests), and forgets the cached caller.

@@ -1377,13 +1377,26 @@ impl ServiceResolver for TermdServiceResolver {
             ));
         }
         if !self.serve_non_agent_namespaces && ns != self.agents_namespace {
-            return Err(StreamDialError::new(
-                StreamErrorCode::Refused,
-                format!(
-                    "termd namespace {ns:?} is not served on {} (--non-agent-namespaces is off; run `agent bus restart --non-agent-namespaces on`)",
-                    self.own_host
-                ),
-            ));
+            let allowed_agent_ns = agent_base::config::validate_termd_namespace(ns).is_ok()
+                && self.store.list_agents().ok().is_some_and(|agents| {
+                    agents.iter().any(|a| {
+                        let ans = if a.namespace.is_empty() {
+                            agent_base::config::DEFAULT_TERMD_NAMESPACE
+                        } else {
+                            a.namespace.as_str()
+                        };
+                        ans == ns
+                    })
+                });
+            if !allowed_agent_ns {
+                return Err(StreamDialError::new(
+                    StreamErrorCode::Refused,
+                    format!(
+                        "termd namespace {ns:?} is not served on {} (--non-agent-namespaces is off; run `agent bus restart --non-agent-namespaces on`)",
+                        self.own_host
+                    ),
+                ));
+            }
         }
 
         let sock_path = agent_termd::socket_path(ns);

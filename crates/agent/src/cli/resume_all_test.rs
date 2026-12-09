@@ -36,6 +36,7 @@ pub fn gone_agent(
             session_name: format!("rpc-cli-{name}"),
             backend: backend.into(),
             spawned_by: parent.into(),
+            namespace: env.cfg.termd_namespace.clone(),
             created_at: Time::now(),
             ..Default::default()
         })

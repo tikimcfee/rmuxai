@@ -827,7 +827,7 @@ fn e2e_non_default_termd_ns_remote_attach_resume_and_cleanup_over_bus() {
     assert_eq!(mw["namespace"].as_str(), Some(alt_ns.as_str()));
     assert_eq!(mw["attached"].as_bool(), Some(true));
 
-    // Remote send from laptop: synchronize strictly on raw OUTPUT frame.
+    // Remote send + capture from laptop: synchronize strictly on raw OUTPUT frame.
     let mut raw_obs = connect_termd(&alt_sock, "remote-raw-obs");
     subscribe(&mut raw_obs, "agent-w", Mode::Raw, Role::Watch);
     let _: g3d_wire::Empty = raw_obs.request(Op::Ping).expect("ping raw-obs");
@@ -840,6 +840,13 @@ fn e2e_non_default_termd_ns_remote_attach_resume_and_cleanup_over_bus() {
         .ok("remote send w@hub");
     wait_raw_output(&mut raw_obs, "REMOTE_NS_SEND_136");
     drop(raw_obs);
+
+    let remote_cap = laptop.run(&["capture", "w@hub"]).ok("remote capture w@hub");
+    assert!(
+        remote_cap.stdout.contains("REMOTE_NS_SEND_136"),
+        "remote capture w@hub missed sent output:\n{}",
+        remote_cap.stdout
+    );
 
     // Remote attach w@hub over stream.sock: must dial termd/<alt_ns>.
     let mut watcher = connect_termd(&alt_sock, "remote-attach-watcher");
@@ -917,4 +924,352 @@ fn e2e_non_default_termd_ns_remote_attach_resume_and_cleanup_over_bus() {
         "clean detach from remote resume --attach must exit 0; pty:\n{}",
         exit.output
     );
+}
+
+fn dial_stream_sock_expect_refused(laptop: &Host, target_host: &str, service: &str) {
+    let sock = UnixStream::connect(stream_sock_path(laptop)).expect("connect laptop stream.sock");
+    sock.set_read_timeout(Some(EVENT_TIMEOUT)).unwrap();
+    sock.set_write_timeout(Some(EVENT_TIMEOUT)).unwrap();
+    let mut writer = sock.try_clone().unwrap();
+    let req = format!("{{\"op\":\"dial\",\"host\":\"{target_host}\",\"service\":\"{service}\"}}\n");
+    writer.write_all(req.as_bytes()).expect("write stream open");
+    let mut reader = BufReader::new(sock);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).expect("read stream reply");
+    assert!(n > 0, "stream.sock closed without reply for {service}");
+    let v: serde_json::Value = serde_json::from_str(line.trim()).expect("valid stream reply json");
+    assert_eq!(
+        v["ok"].as_bool(),
+        Some(false),
+        "expected {service} refused, got {v}"
+    );
+    assert_eq!(
+        v["code"].as_str(),
+        Some("refused"),
+        "expected code=refused for {service}, got {v}"
+    );
+}
+
+// 4. B1 + M1 regression: legacy pre-migration rows (`agents.namespace == ""`)
+//    running in `"agents"` MUST still resolve to `"agents"` — NEVER to a
+//    caller's `--termd-ns alt` / `RMUXAI_TERMD_NS=alt` override — across
+//    status, send, cleanup --ended --dry-run, resume, and export.
+#[test]
+fn e2e_legacy_empty_namespace_row_resolves_to_agents_under_caller_override() {
+    require_termd!();
+    let host = Host::new_isolated_termd("legacy-host");
+    let agents_sock = ns_socket_path(&host, "agents");
+    let alt_sock = ns_socket_path(&host, "alt");
+
+    // Spawn two agents in the real default `"agents"` namespace and one in `"alt"`.
+    host.run(&["hooks", "install"]).ok("hooks install");
+    host.run(&[
+        "--termd-ns",
+        "agents",
+        "spawn",
+        "legacy",
+        "--backend",
+        "shell",
+    ])
+    .ok("spawn legacy in agents");
+    host.run(&[
+        "--termd-ns",
+        "agents",
+        "spawn",
+        "legc",
+        "--backend",
+        "claude",
+    ])
+    .ok("spawn legc in agents");
+    host.run(&["--termd-ns", "alt", "spawn", "helper", "--backend", "shell"])
+        .ok("spawn helper in alt");
+
+    // Set up transcript for `legc`.
+    let sid = host.state("legc", "_session_id");
+    assert!(!sid.is_empty(), "missing _session_id for legc");
+    let cwd = host.work().to_string_lossy().into_owned();
+    let project = cwd.replace(['/', '.', '_'], "-");
+    let proj_dir = host.claude_dir().join("projects").join(project);
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let transcript = proj_dir.join(format!("{sid}.jsonl"));
+    std::fs::write(&transcript, claude_transcript(&sid, &cwd, "hello", "Done.")).unwrap();
+    host.run(&[
+        "state",
+        "set",
+        "legc",
+        "_transcript",
+        &transcript.to_string_lossy(),
+    ])
+    .ok("state set legc _transcript");
+
+    // Simulate pre-migration rows by clearing `agents.namespace` to `""`.
+    {
+        let db = host.data_dir().join("rmuxai.db");
+        let store = agent_store::Store::open(db.to_string_lossy().as_ref()).unwrap();
+        for name in ["legacy", "legc"] {
+            let mut rec = store.get_agent(name).unwrap().unwrap();
+            rec.namespace.clear();
+            store.replace_agent(&rec).unwrap();
+            assert_eq!(store.get_agent(name).unwrap().unwrap().namespace, "");
+        }
+    }
+
+    // Query as a caller running with `--termd-ns alt` (as inside `helper`).
+    // 1. status: `legacy` is alive in `"agents"`, NOT ended (gone).
+    let st = host
+        .run(&["--termd-ns", "alt", "status", "legacy", "-v"])
+        .ok("status legacy under --termd-ns alt");
+    assert!(
+        !st.stdout.contains("ended") && !st.stdout.contains("gone"),
+        "legacy row resolved to caller override alt instead of agents:\n{}",
+        st.stdout
+    );
+
+    // 2. send: types into `agent-legacy` in `"agents"`, NOT `"alt"`.
+    let mut raw_obs = connect_termd(&agents_sock, "legacy-raw-obs");
+    subscribe(&mut raw_obs, "agent-legacy", Mode::Raw, Role::Watch);
+    let _: g3d_wire::Empty = raw_obs.request(Op::Ping).expect("ping raw-obs");
+    let _ = raw_obs.take_backlog();
+    host.run(&[
+        "--termd-ns",
+        "alt",
+        "send",
+        "legacy",
+        "; echo LEGACY_SEND_$((100+36))",
+    ])
+    .ok("send legacy under --termd-ns alt");
+    wait_raw_output(&mut raw_obs, "LEGACY_SEND_136");
+    drop(raw_obs);
+
+    // 3. cleanup --ended --dry-run under `--termd-ns alt`: MUST NOT mark live
+    //    `legacy` as ended!
+    let dry = host
+        .run(&["--termd-ns", "alt", "cleanup", "--ended", "--dry-run"])
+        .ok("cleanup --ended --dry-run under --termd-ns alt");
+    assert!(
+        !dry.stdout.contains("legacy"),
+        "cleanup --ended under --termd-ns alt tried to delete live legacy agent:\n{}",
+        dry.stdout
+    );
+
+    // 4. export under `--termd-ns alt` (B1 + M1): reports both `legacy`
+    //    (namespace="agents", attached=true) and `helper` (namespace="alt",
+    //    attached=true).
+    let exp = host
+        .run(&["--termd-ns", "alt", "export", "--json"])
+        .ok("export --json under --termd-ns alt");
+    let snap: serde_json::Value = serde_json::from_str(&exp.stdout).expect("export json");
+    let exp_agents = snap["agents"].as_array().expect("export agents array");
+    let exp_legacy = exp_agents
+        .iter()
+        .find(|a| a["name"].as_str() == Some("legacy"))
+        .unwrap_or_else(|| panic!("legacy missing from export: {snap}"));
+    assert_eq!(exp_legacy["namespace"].as_str(), Some("agents"));
+    assert_eq!(exp_legacy["attached"].as_bool(), Some(true));
+    let exp_helper = exp_agents
+        .iter()
+        .find(|a| a["name"].as_str() == Some("helper"))
+        .unwrap_or_else(|| panic!("helper missing from export: {snap}"));
+    assert_eq!(exp_helper["namespace"].as_str(), Some("alt"));
+    assert_eq!(exp_helper["attached"].as_bool(), Some(true));
+
+    // 5. resume `legc` under `--termd-ns alt`: relaunches in `"agents"` (NEVER
+    //    duplicating into `"alt"`) and persists `namespace = "agents"`.
+    host.run(&["report", "ended", "--as", "legc", "--end-reason", "quit"])
+        .ok("report ended legc");
+    kill_terminal_and_wait_closed(&agents_sock, "agent-legc");
+    host.run(&["--termd-ns", "alt", "resume", "legc"])
+        .ok("resume legc under --termd-ns alt");
+
+    let mut ag_c = connect_termd(&agents_sock, "check-agents-after-resume");
+    let mut alt_c = connect_termd(&alt_sock, "check-alt-after-resume");
+    assert!(
+        list_terminals(&mut ag_c)
+            .iter()
+            .any(|t| t.id == "agent-legc"),
+        "resumed legacy agent-legc missing from agents ns"
+    );
+    assert!(
+        !list_terminals(&mut alt_c)
+            .iter()
+            .any(|t| t.id == "agent-legc"),
+        "resumed legacy agent-legc leaked into caller override alt ns"
+    );
+    let db = host.data_dir().join("rmuxai.db");
+    let store = agent_store::Store::open(db.to_string_lossy().as_ref()).unwrap();
+    assert_eq!(
+        store.get_agent("legc").unwrap().unwrap().namespace,
+        "agents"
+    );
+}
+
+// 5. B2 regression: when a host runs `--non-agent-namespaces off`, remote
+//    `attach` to a stored non-default `--termd-ns` agent still succeeds, while
+//    `default`, `wall`, and unrecorded non-agent namespaces remain refused.
+#[test]
+fn e2e_non_agent_namespaces_off_allows_stored_agent_ns_and_refuses_default_wall() {
+    require_termd!();
+    require_busd!();
+    let hub = Host::new_isolated_termd("hub");
+    let laptop = Host::new_isolated_termd("laptop");
+
+    bus_init(&hub);
+    let lap_bundle = bus_init(&laptop);
+    hub.run(&["bus", "trust", &lap_bundle]).ok("hub bus trust");
+    bus_start(
+        &hub,
+        &["--listen", "127.0.0.1:0", "--non-agent-namespaces", "off"],
+    );
+    let leaf_addr = hub_bound_addr(&hub);
+    let hub_bundle = hub
+        .run(&["bus", "export", "--url", &format!("tls://{leaf_addr}")])
+        .ok("hub bus export")
+        .stdout;
+    laptop
+        .run_with(&["bus", "trust", "-"], &[], hub_bundle.as_bytes())
+        .ok("laptop bus trust");
+    bus_start(&laptop, &[]);
+    wait_watch_links(&laptop, |v| {
+        v["ev"] == "link" && v["host"] == hub.name && v["up"] == true
+    });
+
+    let alt_ns = format!("{}-team", hub.ns);
+    hub.run(&["--termd-ns", &alt_ns, "spawn", "w", "--backend", "shell"])
+        .ok("spawn w in team ns on hub");
+    let alt_sock = ns_socket_path(&hub, &alt_ns);
+    let feature_check = connect_termd(&alt_sock, "b2-feature-check");
+    if !daemon_has_1_10(&feature_check) {
+        eprintln!("skipping: scratch g3d-termd predates protocol 1.10");
+        return;
+    }
+    drop(feature_check);
+
+    // Remote attach w@hub MUST succeed even with `--non-agent-namespaces off`.
+    let mut watcher = connect_termd(&alt_sock, "b2-attach-watcher");
+    subscribe(&mut watcher, "agent-w", Mode::None, Role::Watch);
+    let mut pty = PtyChild::spawn(laptop.command(&["attach", "w@hub"]), 70, 22);
+    wait_event(
+        &mut watcher,
+        |ev| matches!(ev, Event::Owner { owner: Some(o), .. } if o.transient),
+    );
+    pty.wait_ready();
+    let mark = pty.output_len();
+    pty.write_all(b"echo B2_RESTRICTED_$((100+36))\r");
+    pty.wait_output_since(mark, |s| s.contains("B2_RESTRICTED_136"));
+    pty.write_all(b"\x1c\x1c");
+    let exit = pty.wait_exit();
+    assert_eq!(
+        exit.status.code(),
+        Some(0),
+        "attach w@hub with --non-agent-namespaces off must exit 0; pty:\n{}",
+        exit.output
+    );
+
+    // Reserved namespaces (`default`, `wall`) and unrecorded non-agent
+    // namespaces remain unconditionally refused over stream.sock.
+    dial_stream_sock_expect_refused(&laptop, "hub", "termd/default");
+    dial_stream_sock_expect_refused(&laptop, "hub", "termd/wall");
+    dial_stream_sock_expect_refused(&laptop, "hub", "termd/unrecorded-ns");
+}
+
+// 6. M2 regression: `GoneWatchers` dynamically follows a non-default
+//    `--termd-ns` when an agent spawns there after `bus start`, recording and
+//    broadcasting `ended (gone)` (`TerminalClosed`) immediately on terminal
+//    death without any status/list poll.
+#[test]
+fn e2e_gone_watcher_tracks_non_default_ns_events() {
+    require_termd!();
+    require_busd!();
+    let host = Host::new_isolated_termd("gone-host");
+    bus_init(&host);
+    bus_start(&host, &[]);
+
+    let alt_ns = format!("{}-dyn", host.ns);
+    host.run(&["--termd-ns", &alt_ns, "spawn", "w", "--backend", "shell"])
+        .ok("spawn w in dynamic non-default ns");
+    let alt_sock = ns_socket_path(&host, &alt_ns);
+    let check = connect_termd(&alt_sock, "gone-feature-check");
+    if !check
+        .welcome
+        .features
+        .iter()
+        .any(|f| f == "terminals_follow")
+    {
+        eprintln!("skipping: scratch g3d-termd predates terminals_follow (1.8)");
+        return;
+    }
+    drop(check);
+
+    // Subscribe to status events for `w` via `agent events w --json`; wait on
+    // its stderr "Watching" banner before killing the terminal (zero sleeps).
+    let mut ev_child = host
+        .command(&["events", "w", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn agent events");
+    let stderr = ev_child.stderr.take().unwrap();
+    let stdout = ev_child.stdout.take().unwrap();
+
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let err_thread = std::thread::spawn(move || {
+        let mut r = BufReader::new(stderr);
+        let mut line = String::new();
+        while r.read_line(&mut line).unwrap_or(0) > 0 {
+            if line.contains("Watching") {
+                let _ = ready_tx.send(());
+                break;
+            }
+            line.clear();
+        }
+    });
+    ready_rx
+        .recv_timeout(EVENT_TIMEOUT)
+        .expect("agent events did not print Watching banner");
+
+    let (ev_tx, ev_rx) = mpsc::channel();
+    let out_thread = std::thread::spawn(move || {
+        let mut r = BufReader::new(stdout);
+        let mut line = String::new();
+        while r.read_line(&mut line).unwrap_or(0) > 0 {
+            let trimmed = line.trim().to_string();
+            if !trimmed.is_empty() && ev_tx.send(trimmed).is_err() {
+                break;
+            }
+            line.clear();
+        }
+    });
+
+    // Kill `agent-w` in `alt_ns` directly (no status/list poll!).
+    kill_terminal_and_wait_closed(&alt_sock, "agent-w");
+
+    let mut saw_terminal_closed = false;
+    let deadline = std::time::Instant::now() + EVENT_TIMEOUT;
+    while let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) {
+        let line = ev_rx
+            .recv_timeout(rem)
+            .expect("timed out waiting for GoneWatchers ended (gone) event on non-default ns");
+        let v: serde_json::Value = serde_json::from_str(&line).expect("valid event json");
+        if v["agent"].as_str() == Some("w")
+            && v["status"].as_str() == Some("ended")
+            && v["end_reason"].as_str() == Some("gone")
+            && v["event"].as_str() == Some("TerminalClosed")
+        {
+            saw_terminal_closed = true;
+            break;
+        }
+    }
+    let _ = ev_child.kill();
+    let _ = ev_child.wait();
+    let _ = err_thread.join();
+    let _ = out_thread.join();
+
+    assert!(
+        saw_terminal_closed,
+        "did not observe TerminalClosed ended (gone) event for non-default ns agent"
+    );
+    assert_eq!(host.state("w", "_status"), "ended");
+    assert_eq!(host.state("w", "_end_reason"), "gone");
+    assert_eq!(host.state("w", "_event"), "TerminalClosed");
 }

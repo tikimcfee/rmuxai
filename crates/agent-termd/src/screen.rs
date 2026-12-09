@@ -1532,15 +1532,44 @@ pub fn list_terminals(
     allow_non_agent: bool,
     agents_ns: &str,
 ) -> Result<Vec<TerminalInfo>> {
-    check_test_server()?;
     let agents_ns = if agents_ns.is_empty() {
         crate::client::DEFAULT_NAMESPACE
     } else {
         agents_ns
     };
+    list_terminals_with_allowed(ns, allow_non_agent, &[agents_ns.to_string()])
+}
+
+/// Lists terminals in `ns` (or all running namespaces when `ns == "*"`). When
+/// `allow_non_agent` is false, only namespaces listed in
+/// `allowed_agent_namespaces` are permitted (and each must pass
+/// [`agent_base::config::validate_termd_namespace`] unless it is the host's
+/// configured primary agents namespace).
+pub fn list_terminals_with_allowed(
+    ns: &str,
+    allow_non_agent: bool,
+    allowed_agent_namespaces: &[String],
+) -> Result<Vec<TerminalInfo>> {
+    check_test_server()?;
+    let is_allowed = |cand: &str| -> bool {
+        if allow_non_agent {
+            return true;
+        }
+        if allowed_agent_namespaces.is_empty() {
+            return cand == crate::client::DEFAULT_NAMESPACE;
+        }
+        allowed_agent_namespaces.iter().enumerate().any(|(i, a)| {
+            let eff = if a.is_empty() {
+                crate::client::DEFAULT_NAMESPACE
+            } else {
+                a.as_str()
+            };
+            eff == cand && (i == 0 || agent_base::config::validate_termd_namespace(cand).is_ok())
+        })
+    };
     if ns != "*" {
         validate_termd_name("termd namespace", ns)?;
-        if !allow_non_agent && ns != agents_ns {
+        if !is_allowed(ns) {
             bail!(
                 "refused: this host doesn't serve non-agent namespace {} over the bus (enable with: agent bus restart --non-agent-namespaces on)",
                 quote(ns)
@@ -1578,7 +1607,7 @@ pub fn list_terminals(
         if validate_termd_name("termd namespace", ns_name).is_err() {
             continue;
         }
-        if !allow_non_agent && ns_name != agents_ns {
+        if !is_allowed(ns_name) {
             continue;
         }
         namespaces.push(ns_name.to_owned());

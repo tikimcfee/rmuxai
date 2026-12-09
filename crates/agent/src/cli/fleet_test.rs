@@ -83,7 +83,11 @@ impl Leaf {
             .unwrap()
             .create_session(&agent.session_name, &Default::default())
             .unwrap();
-        self.ctx.store().unwrap().create_agent(agent).unwrap();
+        let mut agent = agent.clone();
+        if agent.namespace.is_empty() {
+            agent.namespace = self.ctx.cfg().termd_namespace.clone();
+        }
+        self.ctx.store().unwrap().create_agent(&agent).unwrap();
     }
 }
 
