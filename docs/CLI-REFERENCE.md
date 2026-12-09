@@ -1022,7 +1022,9 @@ agent friction add "<summary>" --practice <file>     # cite a practice file for 
   (computed fresh per request from `HEAD`, serving every editable `.md`/`.toml`
   store file as an item; scrubbed with `editable: false` for remote peers,
   `editable: false` for non-person `control.sock` callers, and only sent to
-  peers advertising `serves/practice-view`) and mutate via local `control.sock`
+  peers advertising `serves/practice-view`; direct CLI reads such as
+  `agent manage view --only practice` bypass `control.sock` and are not
+  caller-gated on `editable`) and mutate via local `control.sock`
   ops `practice_edit`, `practice_propose`, and `practice_proposal_answer`
   (capability `"practice"`). The daemon resolves the `control.sock` peer caller
   lazily on the first practice read (`Slice::Practice`) or write op

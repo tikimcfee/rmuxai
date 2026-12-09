@@ -1337,18 +1337,25 @@ mod tests {
 
     #[test]
     fn changelog_parse_flags_open_measure_and_stub_appends_under_unreleased() {
-        let md = "# Changelog\n\n## v7 (2026-12-09)\n- **What:** a\n- **Measure:** m1\n- **Early result (2026-12-09):** good\n\n## v8 (2026-12-09)\n- **What:**\n  - item 1\n  - item 2\n- **Hypothesis:** h2\n- **Measure:** m2\n\n## v9 (2026-12-09)\n- **What:** live smoke\n- **Measure:** post-landing bugs\n- **First result (2026-12-09, practice-view batch):** caught t230 before wall landed.\n";
+        let md = "# Changelog\n\n## v7 (2026-12-09)\n- **What:** a\n- **Measure:** m1\n- **Early result (2026-12-09):** good\n\n## v8 (2026-12-09)\n- **What:**\n  - item 1\n  - item 2\n- **Hypothesis:** h2\n- **Measure:** m2\n- **Resulting:** incidental detail that is not a result\n- **Note (see result):** parenthetical mention is not a result\n\n## v9 (2026-12-09)\n- **What:** live smoke\n- **Measure:** post-landing bugs\n- **First result (2026-12-09, practice-view batch):** caught t230 before wall landed.\n\n## v10 (2026-12-09)\n- **What:** plain result test\n- **Measure:** latency\n- **Result:** 12ms p95.\n";
         let entries = parse_changelog(md);
-        assert_eq!(entries.len(), 3);
+        assert_eq!(entries.len(), 4);
         assert_eq!(entries[0].version, "v7");
         assert!(!entries[0].measure_open);
         assert_eq!(entries[0].result, "good");
         assert_eq!(entries[1].version, "v8");
         assert_eq!(entries[1].what, "item 1\nitem 2");
-        assert!(entries[1].measure_open);
+        assert!(
+            entries[1].measure_open,
+            "Resulting: and Note (see result): must not close measure_open"
+        );
+        assert!(entries[1].result.is_empty());
         assert_eq!(entries[2].version, "v9");
         assert!(!entries[2].measure_open);
         assert_eq!(entries[2].result, "caught t230 before wall landed.");
+        assert_eq!(entries[3].version, "v10");
+        assert!(!entries[3].measure_open);
+        assert_eq!(entries[3].result, "12ms p95.");
 
         let with_stub =
             append_changelog_stub(md, "person", "2026-12-09", "rules/10-work.md", "clarify");

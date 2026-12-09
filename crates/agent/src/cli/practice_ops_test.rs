@@ -865,9 +865,16 @@ fn control_sock_peer_caller_enforces_agent_ancestor_refusal_and_person_allow() {
     //    fail with `agent-caller:`.
     vars.set("CLAUDECODE", "1");
     let mut claude_client = SockClient::connect(&sock_path);
-    let claude_pv = view_practice(&mut claude_client);
-    assert!(!claude_pv.editable, "AI session caller must see editable:false");
-    assert!(claude_pv.items.iter().all(|i| !i.editable));
+    for claude_pv in [
+        view_practice(&mut claude_client),
+        manage_practice(&mut claude_client),
+    ] {
+        assert!(
+            !claude_pv.editable,
+            "AI session caller must see editable:false"
+        );
+        assert!(claude_pv.items.iter().all(|i| !i.editable));
+    }
     let claude_prop = claude_client.call(ControlOp::Rpc {
         target: "hub".into(),
         rpc: OP_PRACTICE_PROPOSE.into(),
