@@ -1144,11 +1144,16 @@ fn run_show_displays_saved_output_log_and_json_fields() {
         serde_json::from_str(&b.run(&["run", "--show", "1", "--json"]).stdout).unwrap();
     assert!(degraded_json["output_error"].is_string(), "{degraded_json}");
 
-    // 5. F1 regression: stalled caller reading stdout slowly (~115 KB job with
-    //    a 1.5s paused reader) still receives 100% of bytes AND output.log keeps LAST LINE.
+    // 5. F1 regression (event-driven FIFO barrier, zero wall-clock sleeps):
+    //    stalled caller holds stdout unread until the ~75 KB job finishes and
+    //    signals a FIFO; caller still receives 100% of bytes AND output.log keeps LAST LINE.
+    let done_fifo = b.work().join("done.fifo");
+    let fifo_c = std::ffi::CString::new(done_fifo.to_string_lossy().as_bytes()).unwrap();
+    // SAFETY: valid NUL-terminated path for mkfifo(3).
+    assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
     b.script(
         "big_tail.sh",
-        "#!/bin/sh\ni=0\nwhile [ $i -lt 1500 ]; do\n  printf 'payload line %04d 0123456789abcdef0123456789abcdef0123456789abcdef\\n' \"$i\"\n  i=$((i+1))\ndone\necho 'LAST LINE'\n",
+        "#!/bin/sh\ni=0\nwhile [ $i -lt 1000 ]; do\n  printf 'payload line %04d 0123456789abcdef0123456789abcdef0123456789abcdef\\n' \"$i\"\n  i=$((i+1))\ndone\necho 'LAST LINE'\necho done > \"$DONE_FIFO\"\n",
         true,
     );
     let mut cmd = std::process::Command::new(&b.bin);
@@ -1156,12 +1161,15 @@ fn run_show_displays_saved_output_log_and_json_fields() {
         .current_dir(b.work())
         .env("AGENT_HOST", "hub")
         .env("PATH", "/usr/bin:/bin")
+        .env("DONE_FIFO", &done_fifo)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let child = cmd.spawn().expect("spawn stalled-reader probe");
-    // Hold stdout unread while the job runs and writes past the 64 KiB pipe buffer.
-    std::thread::sleep(std::time::Duration::from_millis(1200));
+    // Block on the FIFO until the job has written all ~75 KB + LAST LINE while
+    // we have not read a single byte of stdout yet (fills the 64 KiB pipe).
+    let marker = std::fs::read_to_string(&done_fifo).expect("read FIFO barrier");
+    assert_eq!(marker.trim(), "done");
     let out = child.wait_with_output().expect("drain stalled child");
     assert_eq!(
         out.status.code(),
@@ -1182,4 +1190,54 @@ fn run_show_displays_saved_output_log_and_json_fields() {
         saved_log.len()
     );
     assert_eq!(saved_log.len(), caller_stdout.len());
+
+    // 6. R1 regression: SIGTERM to runner while caller's stdout pipe is full
+    //    and completely unread exits promptly without blocking on the caller.
+    let stop_fifo = b.work().join("stop.fifo");
+    let stop_fifo_c = std::ffi::CString::new(stop_fifo.to_string_lossy().as_bytes()).unwrap();
+    // SAFETY: valid NUL-terminated path for mkfifo(3).
+    assert_eq!(unsafe { libc::mkfifo(stop_fifo_c.as_ptr(), 0o600) }, 0);
+    b.script(
+        "stall_stop.sh",
+        "#!/bin/sh\ni=0\nwhile [ $i -lt 1100 ]; do\n  printf 'stall line %04d 0123456789abcdef0123456789abcdef0123456789abcdef\\n' \"$i\"\n  i=$((i+1))\ndone\necho ready > \"$STOP_FIFO\"\nexec sleep 30\n",
+        true,
+    );
+    let mut cmd = std::process::Command::new(&b.bin);
+    cmd.args(["run", "-q", "--no-protect", "stall_stop.sh"])
+        .current_dir(b.work())
+        .env("AGENT_HOST", "hub")
+        .env("PATH", "/usr/bin:/bin")
+        .env("STOP_FIFO", &stop_fifo)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut stalled = cmd.spawn().expect("spawn R1 stop probe");
+    // Keep stdout completely unread (held open by `stalled.stdout`), wait for
+    // the job to saturate the caller pipe, then SIGTERM the runner.
+    let ready = std::fs::read_to_string(&stop_fifo).expect("read stop FIFO");
+    assert_eq!(ready.trim(), "ready");
+    let runner_pid = stalled.id() as libc::pid_t;
+    let started = std::time::Instant::now();
+    // SAFETY: sends SIGTERM to our own child runner by exact PID.
+    unsafe { libc::kill(runner_pid, libc::SIGTERM) };
+    let st = stalled.wait().expect("runner exits promptly on SIGTERM");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "runner hung on stalled caller after SIGTERM: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        st.code(),
+        Some(143),
+        "expected SIGTERM exit 143, got {st:?}"
+    );
+
+    // 7. R2 regression: a not-run job (explicit --memory-max with no systemd)
+    //    leaves no output.log on disk.
+    let not_run = b.run(&["run", "--no-protect", "--memory-max", "1G", "fail_noisy.sh"]);
+    assert_ne!(not_run.code, 0);
+    assert!(
+        !b.data_dir().join("jobs/5/output.log").exists(),
+        "not-run job must not leave output.log behind"
+    );
 }

@@ -204,9 +204,8 @@ impl LogSink {
             .truncate(true)
             .mode(0o600)
             .open(&path)
-            .and_then(|f| {
+            .inspect(|_| {
                 let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-                Ok(f)
             });
         let (file, warned) = match file {
             Ok(f) => (Some(f), false),
@@ -236,13 +235,12 @@ impl LogSink {
         self.total_bytes = self.total_bytes.saturating_add(chunk.len() as u64);
         if !self.truncated {
             if self.written.saturating_add(chunk.len()) <= self.max_bytes {
-                if let Some(ref mut f) = self.file {
-                    if let Err(e) = f.write_all(chunk).and_then(|_| f.flush())
-                        && !self.warned
-                    {
-                        self.warned = true;
-                        eprintln!("agent run: warning: writing output log {}: {e}", self.path);
-                    }
+                if let Some(ref mut f) = self.file
+                    && let Err(e) = f.write_all(chunk).and_then(|_| f.flush())
+                    && !self.warned
+                {
+                    self.warned = true;
+                    eprintln!("agent run: warning: writing output log {}: {e}", self.path);
                 }
                 self.written += chunk.len();
                 return;
@@ -435,10 +433,32 @@ fn make_wake_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     Ok((rx, tx))
 }
 
+const WRITE_CHUNK_MAX: usize = 4096; // <= POSIX PIPE_BUF so POLLOUT writes don't block
+
+/// Cloneable handle that lets `wait_for_job`'s signal handler abandon caller
+/// forwarding on SIGTERM/SIGHUP so a stalled caller cannot keep a stopped
+/// runner from exiting (r15 R1).
+#[derive(Clone)]
+pub(crate) struct StopForwardHandle {
+    stop_tx: Arc<OwnedFd>,
+}
+
+impl StopForwardHandle {
+    pub(crate) fn abandon_forwarding(&self) {
+        let b = [1u8];
+        // SAFETY: non-blocking 1-byte write to owned wake pipe.
+        unsafe {
+            let _ = libc::write(self.stop_tx.as_raw_fd(), b.as_ptr().cast(), b.len());
+        }
+    }
+}
+
 /// Tees a spawned child's stdout and stderr live to the caller's stdout/stderr
 /// while recording combined output into `<data dir>/jobs/<id>/output.log`.
 pub(crate) struct OutputTee {
+    log_path: String,
     wake_tx: Option<OwnedFd>,
+    stop_tx: Option<Arc<OwnedFd>>,
     discard: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -450,12 +470,31 @@ impl OutputTee {
         stderr: Option<ChildStderr>,
     ) -> Self {
         let discard = Arc::new(AtomicBool::new(false));
-        let Ok((wake_rx, wake_tx)) = make_wake_pipe() else {
-            return Self {
-                wake_tx: None,
-                discard,
-                thread: None,
-            };
+        let (wake_rx, wake_tx) = match make_wake_pipe() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("agent run: warning: could not create output tee wake pipe: {e}");
+                return Self {
+                    log_path,
+                    wake_tx: None,
+                    stop_tx: None,
+                    discard,
+                    thread: None,
+                };
+            }
+        };
+        let (stop_rx, stop_tx) = match make_wake_pipe() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("agent run: warning: could not create output tee stop pipe: {e}");
+                return Self {
+                    log_path,
+                    wake_tx: None,
+                    stop_tx: None,
+                    discard,
+                    thread: None,
+                };
+            }
         };
         if let Some(ref out) = stdout {
             set_nonblocking(out.as_raw_fd());
@@ -464,15 +503,30 @@ impl OutputTee {
             set_nonblocking(err.as_raw_fd());
         }
         let discard_bg = Arc::clone(&discard);
-        let thread = thread::Builder::new()
+        let path_bg = log_path.clone();
+        let thread = match thread::Builder::new()
             .name("job-output-tee".into())
-            .spawn(move || run_tee_loop(log_path, stdout, stderr, wake_rx, discard_bg))
-            .ok();
+            .spawn(move || run_tee_loop(path_bg, stdout, stderr, wake_rx, stop_rx, discard_bg))
+        {
+            Ok(h) => Some(h),
+            Err(e) => {
+                eprintln!("agent run: warning: could not spawn output tee thread: {e}");
+                None
+            }
+        };
         Self {
+            log_path,
             wake_tx: Some(wake_tx),
+            stop_tx: Some(Arc::new(stop_tx)),
             discard,
             thread,
         }
+    }
+
+    pub(crate) fn stop_handle(&self) -> Option<StopForwardHandle> {
+        self.stop_tx.as_ref().map(|tx| StopForwardHandle {
+            stop_tx: Arc::clone(tx),
+        })
     }
 
     /// Signals that the main job process has exited and waits for the tee
@@ -482,11 +536,16 @@ impl OutputTee {
     }
 
     /// Used when an attempted run never started the script (e.g. systemd-run
-    /// `NoScope` fallback): drains any buffered error output and removes the
-    /// temporary `output.log`.
+    /// `NoScope` fallback): drains any buffered error output and removes
+    /// `output.log` on the calling thread after the tee thread exits (so a
+    /// fast-exiting child cannot race ahead and leave the file behind).
     pub(crate) fn discard(mut self) {
+        if let Some(h) = self.stop_handle() {
+            h.abandon_forwarding();
+        }
         self.discard.store(true, Ordering::Release);
         self.signal_and_join();
+        let _ = std::fs::remove_file(&self.log_path);
     }
 
     fn signal_and_join(&mut self) {
@@ -516,24 +575,72 @@ enum StreamDest {
     Stderr,
 }
 
-fn forward_chunk(dest: StreamDest, chunk: &[u8], forward_open: &mut bool) {
-    if !*forward_open {
+fn forward_chunk(dest: StreamDest, chunk: &[u8], forward_open: &mut bool, stop_rx: RawFd) {
+    if !*forward_open || chunk.is_empty() {
         return;
     }
-    let res = match dest {
-        StreamDest::Stdout => {
-            let mut out = std::io::stdout().lock();
-            out.write_all(chunk).and_then(|_| out.flush())
-        }
-        StreamDest::Stderr => {
-            let mut err = std::io::stderr().lock();
-            err.write_all(chunk).and_then(|_| err.flush())
-        }
+    let dest_fd = match dest {
+        StreamDest::Stdout => libc::STDOUT_FILENO,
+        StreamDest::Stderr => libc::STDERR_FILENO,
     };
-    if res.is_err() {
-        // Caller closed its pipe (e.g. `| head`); keep draining child output
-        // into output.log without failing the job.
-        *forward_open = false;
+    let mut off = 0usize;
+    while off < chunk.len() {
+        let mut fds = [
+            libc::pollfd {
+                fd: dest_fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stop_rx,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: both fds are open (standard fd + owned stop pipe).
+        let r = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        if r < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            *forward_open = false;
+            return;
+        }
+        if (fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            // Stop requested (SIGTERM/SIGHUP): abandon forwarding immediately
+            // so a stalled caller cannot keep the runner alive.
+            *forward_open = false;
+            return;
+        }
+        if (fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            *forward_open = false;
+            return;
+        }
+        if (fds[0].revents & libc::POLLOUT) == 0 {
+            continue;
+        }
+        let end = (off + WRITE_CHUNK_MAX).min(chunk.len());
+        let slice = &chunk[off..end];
+        // SAFETY: writing <= PIPE_BUF bytes to a POLLOUT-ready standard fd.
+        let n = unsafe { libc::write(dest_fd, slice.as_ptr().cast(), slice.len()) };
+        if n > 0 {
+            off += n as usize;
+        } else if n < 0 {
+            let e = std::io::Error::last_os_error();
+            match e.kind() {
+                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock => continue,
+                _ => {
+                    // Caller closed its pipe (BrokenPipe) or fd error; keep
+                    // draining child output into output.log without failing the job.
+                    *forward_open = false;
+                    return;
+                }
+            }
+        } else {
+            *forward_open = false;
+            return;
+        }
     }
 }
 
@@ -543,6 +650,7 @@ fn drain_stream<R: Read>(
     sink: &mut LogSink,
     forward_open: &mut bool,
     child_exited: bool,
+    stop_rx: RawFd,
 ) {
     let mut buf = [0u8; 8192];
     loop {
@@ -559,7 +667,7 @@ fn drain_stream<R: Read>(
                 // Log BEFORE forwarding so a slow/stalled caller never causes
                 // output.log to drop the job's tail.
                 sink.append(chunk);
-                forward_chunk(dest, chunk, forward_open);
+                forward_chunk(dest, chunk, forward_open, stop_rx);
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -584,12 +692,14 @@ fn run_tee_loop(
     mut stdout: Option<ChildStdout>,
     mut stderr: Option<ChildStderr>,
     wake_rx: OwnedFd,
+    stop_rx: OwnedFd,
     discard: Arc<AtomicBool>,
 ) {
     let mut sink = LogSink::open(log_path);
     let mut stdout_open = true;
     let mut stderr_open = true;
     let mut child_exited = false;
+    let stop_fd = stop_rx.as_raw_fd();
 
     while stdout.is_some() || stderr.is_some() {
         let mut fds = [libc::pollfd {
@@ -664,6 +774,7 @@ fn run_tee_loop(
                 &mut sink,
                 &mut stdout_open,
                 child_exited,
+                stop_fd,
             );
         }
         if let Some(idx) = err_idx
@@ -675,6 +786,7 @@ fn run_tee_loop(
                 &mut sink,
                 &mut stderr_open,
                 child_exited,
+                stop_fd,
             );
         }
     }
