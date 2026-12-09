@@ -124,7 +124,7 @@ const SUBSCRIBE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 const FOCUS_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Capabilities advertised in `Hello` replies.
-const CONTROL_CAPABILITIES: &[&str] = &["rpc", "events", "focus"];
+const CONTROL_CAPABILITIES: &[&str] = &["rpc", "events", "focus", "transcript"];
 
 /// Terminal frame written via the `/dev/null` reserve FD under `EMFILE`.
 const CONTROL_EMFILE_REPLY: &[u8] =
@@ -3114,7 +3114,10 @@ mod tests {
             hello.stream_socket,
             node.bus_dir.join("stream.sock").to_string_lossy()
         );
-        assert_eq!(hello.capabilities, vec!["rpc", "events", "focus"]);
+        assert_eq!(
+            hello.capabilities,
+            vec!["rpc", "events", "focus", "transcript"]
+        );
         drop(w);
         drop(r);
 

@@ -1572,6 +1572,13 @@ const TRANSCRIPT_HEAD_SAMPLE: usize = 64;
 /// switching to `omitted_first_id` / `omitted_last_id`.
 const MAX_OMITTED_LINE_IDS: usize = 32;
 
+struct PendingProvisionalCommit {
+    finals: Finals,
+    stop_at: Time,
+    active_pending: (String, String, PendingProvisional),
+    cursor: ProvisionalCursor,
+}
+
 /// Per-reader unconfirmed Claude Stop-hook provisional state carried inside the
 /// reader's opaque `session_token` so two concurrent readers never affect each
 /// other and nothing global grows.
@@ -2548,12 +2555,7 @@ fn serve_transcript_inner(
 
     // Include Claude Stop-hook provisional reply at EOF when reading without `until`.
     let mut provisional_ev: Option<BufferedEvent> = None;
-    let mut pending_provisional: Option<(
-        Finals,
-        Time,
-        (String, String, PendingProvisional),
-        ProvisionalCursor,
-    )> = None;
+    let mut pending_provisional: Option<PendingProvisionalCommit> = None;
     let mut prov_token: Option<String> = None;
     if req.until < 0
         && !truncated
@@ -2592,12 +2594,12 @@ fn serve_transcript_inner(
                 {
                     prov_token = Some(format_session_token(&session_gen, Some(&cursor)));
                     provisional_ev = Some(be);
-                    pending_provisional = Some((
-                        trial_finals,
-                        trial_stop_at,
-                        (prompt_id, prov_id, pend),
+                    pending_provisional = Some(PendingProvisionalCommit {
+                        finals: trial_finals,
+                        stop_at: trial_stop_at,
+                        active_pending: (prompt_id, prov_id, pend),
                         cursor,
-                    ));
+                    });
                 } else {
                     // Defer to a fresh page starting at `next_from` so we don't omit needlessly.
                     truncated = true;
@@ -2623,12 +2625,12 @@ fn serve_transcript_inner(
     )?;
 
     let out_prov = if emitted_provisional
-        && let Some((trial_finals, trial_stop_at, new_pending, new_cursor)) = pending_provisional
+        && let Some(commit) = pending_provisional
     {
-        finals = trial_finals;
-        stop_at = trial_stop_at;
-        active_pending = Some(new_pending);
-        Some(new_cursor)
+        finals = commit.finals;
+        stop_at = commit.stop_at;
+        active_pending = Some(commit.active_pending);
+        Some(commit.cursor)
     } else {
         base_prov
     };

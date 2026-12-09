@@ -890,7 +890,8 @@ struct ServerState {
     /// `index` searches in flight, which `in_flight` and `local_in_flight`
     /// don't count.
     index_in_flight: usize,
-    /// `transcript` reads in flight, which `in_flight` doesn't count.
+    /// `transcript` reads in flight, which `in_flight` and `local_in_flight`
+    /// don't count.
     transcript_in_flight: usize,
     active_workers: usize,
 }
@@ -910,6 +911,7 @@ impl ServerState {
     fn local_budget(&mut self, op: &str) -> (&mut usize, usize) {
         match op {
             OP_INDEX => (&mut self.index_in_flight, MAX_INDEX_IN_FLIGHT),
+            OP_TRANSCRIPT => (&mut self.transcript_in_flight, MAX_TRANSCRIPT_IN_FLIGHT),
             _ => (&mut self.local_in_flight, MAX_LOCAL_IN_FLIGHT),
         }
     }
@@ -1062,6 +1064,7 @@ impl RpcServer {
             if *count >= max {
                 let what = match static_op {
                     OP_INDEX => "index ",
+                    OP_TRANSCRIPT => "transcript ",
                     _ => "local ",
                 };
                 return Err(format!("busy: {max} {what}requests already in flight"));
