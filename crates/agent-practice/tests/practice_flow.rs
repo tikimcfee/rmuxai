@@ -3,7 +3,8 @@ use std::path::Path;
 use std::process::Command;
 
 use agent_practice::materialize::{
-    ApplyOptions, PlanAction, execute_apply, is_harness_applied_at, plan_apply,
+    ApplyOptions, PlanAction, execute_apply, git_exclude_for_target, is_harness_applied_at,
+    plan_apply,
 };
 use agent_practice::render::{RenderOptions, render_always_on, render_bundle};
 use agent_practice::snapshot::{export_active_bundle, install_bundle, load_active, publish};
@@ -1155,4 +1156,220 @@ repos = ["widget-app"]
         "repo-only apply must not bump applied manifest's global practice_ver"
     );
     assert_eq!(manifest_after.harnesses, manifest_v1.harnesses);
+}
+
+#[test]
+fn publish_routes_git_through_agent_source_and_surfaces_git_errors() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Plain non-git store publishes with empty git_rev.
+    let plain_src = tmp.path().join("plain-store");
+    let plain_data = tmp.path().join("plain-data");
+    seed_store(&plain_src);
+    let out = publish(&plain_src, &plain_data, false).unwrap();
+    assert_eq!(out.meta.git_rev, "");
+
+    // 2. Git store with unborn HEAD publishes with empty git_rev.
+    let git_src = tmp.path().join("git-store");
+    let git_data = tmp.path().join("git-data");
+    seed_store(&git_src);
+    for args in [
+        vec!["init", "-q"],
+        vec!["config", "user.email", "test"],
+        vec!["config", "user.name", "Test"],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(&args)
+                .current_dir(&git_src)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let out_unborn = publish(&git_src, &git_data, true).unwrap();
+    assert_eq!(out_unborn.meta.git_rev, "");
+
+    // 3. Clean committed git store records short SHA without -dirty.
+    assert!(
+        Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(&git_src)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-q", "-m", "seed"])
+            .current_dir(&git_src)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out_clean = publish(&git_src, &git_data, true).unwrap();
+    assert!(
+        !out_clean.meta.git_rev.is_empty() && !out_clean.meta.git_rev.ends_with("-dirty"),
+        "expected clean short sha, got {:?}",
+        out_clean.meta.git_rev
+    );
+
+    // 4. Dirty working tree appends -dirty.
+    write(&git_src, "untracked.txt", "dirty\n");
+    let out_dirty = publish(&git_src, &git_data, true).unwrap();
+    assert_eq!(
+        out_dirty.meta.git_rev,
+        format!("{}-dirty", out_clean.meta.git_rev)
+    );
+    fs::remove_file(git_src.join("untracked.txt")).unwrap();
+
+    // 5. Corrupt .git/HEAD must fail loudly (never silently publish git_rev = "").
+    let saved_head = fs::read(git_src.join(".git/HEAD")).unwrap();
+    fs::write(
+        git_src.join(".git/HEAD"),
+        "0000000000000000000000000000000000000001\n",
+    )
+    .unwrap();
+    assert!(
+        publish(&git_src, &git_data, true).is_err(),
+        "corrupt HEAD must error instead of publishing empty git_rev"
+    );
+    fs::write(git_src.join(".git/HEAD"), &saved_head).unwrap();
+
+    // 6. Corrupt .git/index must fail loudly (status error never reads as clean).
+    let saved_index = fs::read(git_src.join(".git/index")).unwrap();
+    fs::write(git_src.join(".git/index"), b"not-a-git-index").unwrap();
+    assert!(
+        publish(&git_src, &git_data, true).is_err(),
+        "corrupt index must error instead of treating worktree as clean"
+    );
+    fs::write(git_src.join(".git/index"), &saved_index).unwrap();
+
+    // 7. Corrupt .git/config must fail loudly.
+    fs::write(git_src.join(".git/config"), "[core\n\tbroken =\n").unwrap();
+    assert!(
+        publish(&git_src, &git_data, true).is_err(),
+        "corrupt .git/config must error instead of publishing empty git_rev"
+    );
+}
+
+#[test]
+fn git_exclude_for_target_routes_through_agent_source_and_surfaces_git_errors() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Plain non-git dir (and plain dir under a stray empty `.git/` ancestor) -> Ok(None).
+    let plain = tmp.path().join("plain-repo");
+    fs::create_dir_all(&plain).unwrap();
+    assert_eq!(
+        git_exclude_for_target(&plain, &plain.join(".claude/skills/foo")).unwrap(),
+        None
+    );
+    let stray_parent = tmp.path().join("stray-parent");
+    let stray_child = stray_parent.join("plain-child");
+    fs::create_dir_all(stray_parent.join(".git")).unwrap();
+    fs::create_dir_all(&stray_child).unwrap();
+    assert_eq!(
+        git_exclude_for_target(&stray_child, &stray_child.join(".claude/skills/foo")).unwrap(),
+        None
+    );
+    let stray_store = stray_parent.join("plain-store");
+    let stray_data = tmp.path().join("stray-data");
+    seed_store(&stray_store);
+    assert_eq!(
+        publish(&stray_store, &stray_data, false)
+            .unwrap()
+            .meta
+            .git_rev,
+        ""
+    );
+
+    // 2. Real repo + linked worktree resolve to the shared <common-git-dir>/info/exclude.
+    let main_repo = tmp.path().join("main-repo");
+    fs::create_dir_all(&main_repo).unwrap();
+    for args in [
+        vec!["init", "-q"],
+        vec!["config", "user.email", "test"],
+        vec!["config", "user.name", "Test"],
+    ] {
+        assert!(
+            Command::new("git")
+                .args(&args)
+                .current_dir(&main_repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    write(&main_repo, "README.md", "hi\n");
+    assert!(
+        Command::new("git")
+            .args(["add", "README.md"])
+            .current_dir(&main_repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&main_repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let wt = tmp.path().join("linked-wt");
+    assert!(
+        Command::new("git")
+            .args(["worktree", "add", "-q", "-b", "wt", &wt.to_string_lossy()])
+            .current_dir(&main_repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (excl_file, pattern) = git_exclude_for_target(&wt, &wt.join(".claude/skills/my-skill"))
+        .unwrap()
+        .expect("linked worktree should resolve info/exclude");
+    assert_eq!(pattern, "/.claude/skills/my-skill");
+    assert_eq!(
+        excl_file,
+        fs::canonicalize(main_repo.join(".git"))
+            .unwrap()
+            .join("info/exclude")
+    );
+
+    // 3. Broken .git file surfaces an error from both git_exclude_for_target and plan_apply.
+    let broken = tmp.path().join("broken-repo");
+    write(
+        &broken,
+        ".agents/skills/local-skill/SKILL.md",
+        "---\nname: local-skill\ndescription: Local skill\n---\n",
+    );
+    fs::write(broken.join(".git"), "gitdir: /nonexistent/gitdir\n").unwrap();
+    assert!(
+        git_exclude_for_target(&broken, &broken.join(".claude/skills/local-skill")).is_err(),
+        "broken .git pointer must error rather than return None"
+    );
+
+    let src = tmp.path().join("store");
+    let data = tmp.path().join("data");
+    let home = tmp.path().join("home");
+    seed_store(&src);
+    publish(&src, &data, false).unwrap();
+    let active = load_active(&data).unwrap().unwrap();
+    let opts = ApplyOptions {
+        host: "hub".into(),
+        home,
+        claude_config_dir: None,
+        agent_binary: "/usr/local/bin/agent".into(),
+        agent_skill_markdown: None,
+        harnesses: vec!["claude".into(), "agy".into()],
+        repo_dir: Some(broken),
+        include_global: false,
+        adopt_existing: false,
+        force: false,
+    };
+    assert!(
+        plan_apply(&active, &data, &opts).is_err(),
+        "plan_apply bridging skills inside a broken git repo must surface git error"
+    );
 }

@@ -306,6 +306,13 @@ impl LocalSource {
         Ok(Self::Git(GitSource::open(dir)?))
     }
 
+    /// Opens the source containing `dir` when one is present, returning
+    /// `Ok(None)` when `dir` is not inside a repository and `Err` on any
+    /// repository or backend failure.
+    pub fn open_if_present(dir: &Path) -> Result<Option<Self>> {
+        Ok(GitSource::open_if_present(dir)?.map(Self::Git))
+    }
+
     /// Configures a per-command wall-clock timeout on subsequent calls.
     pub fn with_timeout(self, timeout: Duration) -> Self {
         match self {
@@ -324,6 +331,13 @@ impl LocalSource {
 /// Opens the source containing `dir` (convenience wrapper for [`LocalSource::open`]).
 pub fn open(dir: &Path) -> Result<LocalSource> {
     LocalSource::open(dir)
+}
+
+/// Opens the source containing `dir` when inside a repository, or returns
+/// `Ok(None)` for a plain non-repository directory (convenience wrapper for
+/// [`LocalSource::open_if_present`]).
+pub fn open_if_present(dir: &Path) -> Result<Option<LocalSource>> {
+    LocalSource::open_if_present(dir)
 }
 
 /// Whether `dir` is itself the top-level directory of a source work tree (not a

@@ -824,6 +824,55 @@ fn parse_renames(s: &str) -> Vec<(String, String)> {
     out
 }
 
+/// Walks `canon`'s ancestors (stopping at filesystem boundaries, matching git's
+/// default discovery) to detect an enclosing `.git` repository marker without
+/// spawning git. A stray non-repository `.git/` directory lacking `HEAD` is
+/// skipped (matching git's own discovery, which continues walking upward),
+/// whereas a `.git` file/symlink, a `.git/` directory with `HEAD`, or any
+/// non-`NotFound` I/O error (such as an unreadable `.git/` directory) triggers
+/// `Ok(true)` / `Err` so broken repositories are never mistaken for plain
+/// directories.
+fn has_enclosing_git_marker(canon: &Path) -> Result<bool> {
+    #[cfg(unix)]
+    let start_dev = {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(canon)
+            .with_context(|| format!("stat {:?}", canon.display().to_string()))?
+            .dev()
+    };
+    for anc in canon.ancestors() {
+        #[cfg(unix)]
+        if anc != canon {
+            use std::os::unix::fs::MetadataExt as _;
+            let dev = std::fs::metadata(anc)
+                .with_context(|| format!("stat {:?}", anc.display().to_string()))?
+                .dev();
+            if dev != start_dev {
+                break;
+            }
+        }
+        let dot_git = anc.join(".git");
+        match std::fs::symlink_metadata(&dot_git) {
+            Ok(meta) if meta.is_dir() => match std::fs::symlink_metadata(dot_git.join("HEAD")) {
+                Ok(_) => return Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(anyhow::Error::new(e)).with_context(|| {
+                        format!("checking {:?} for HEAD", dot_git.display().to_string())
+                    });
+                }
+            },
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(anyhow::Error::new(e))
+                    .with_context(|| format!("checking {:?} for .git", anc.display().to_string()));
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Git-backed implementation of [`Source`].
 #[derive(Debug, Clone)]
 pub struct GitSource {
@@ -839,6 +888,43 @@ impl GitSource {
     /// resolving its top-level work-tree root (bounded by [`LOCAL_OP_TIMEOUT`]).
     pub fn open(dir: &Path) -> Result<Self> {
         Self::open_with_timeout(dir, LOCAL_OP_TIMEOUT)
+    }
+
+    /// Opens the git work tree containing `dir` when one is present, or returns
+    /// `Ok(None)` when `dir` is not inside any git work tree (including bare
+    /// repositories, which have no work tree, or plain directories below a
+    /// stray empty `.git/` directory lacking `HEAD`).
+    ///
+    /// "Not inside a repository" is decided without spawning git by walking
+    /// `dir`'s canonical ancestors (stopping at filesystem boundaries, as git
+    /// does) for a `.git` work-tree marker. When a marker exists — or checking
+    /// for one fails — git is opened and any failure (corrupt config, broken
+    /// `gitdir:` pointer, unreadable metadata, path inside `.git/`, timeout) is
+    /// surfaced as `Err`, never mistaken for "not a repository".
+    pub fn open_if_present(dir: &Path) -> Result<Option<Self>> {
+        Self::open_if_present_with_timeout(dir, LOCAL_OP_TIMEOUT)
+    }
+
+    /// [`GitSource::open_if_present`], with an explicit per-command timeout.
+    pub fn open_if_present_with_timeout(dir: &Path, timeout: Duration) -> Result<Option<Self>> {
+        if !dir.exists() {
+            bail!(
+                "source directory {:?} does not exist (pass a valid local source directory)",
+                dir.display().to_string()
+            );
+        }
+        let canon = std::fs::canonicalize(dir)
+            .with_context(|| format!("resolving {:?}", dir.display().to_string()))?;
+        if !canon.is_dir() {
+            bail!(
+                "source path {:?} is not a directory",
+                dir.display().to_string()
+            );
+        }
+        if !has_enclosing_git_marker(&canon)? {
+            return Ok(None);
+        }
+        Self::open_with_timeout(&canon, timeout).map(Some)
     }
 
     /// [`GitSource::open`], with `timeout` for the open itself and every
