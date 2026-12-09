@@ -65,7 +65,7 @@ Spawn pre-allows these for the agent's session: `send`, `deliver`, `list`,
 `status`, `statuses`, `wait`, `events`, `capture`, `logs`, `stage`, `sessions`,
 `transcript`, `state get`, `state list`, `history`, `friction add`, `friction
 +1`, `friction accept`, `friction list`, `friction show`, `friction link`, `friction links`, `roster list`,
-`roster show`, `roster pick`, `roster picks`, `roster note`, `practice status`, and the index's
+`roster show`, `roster pick`, `roster picks`, `roster note`, `practice status`, `practice proposals`, and the index's
 reads: `index search`, `index show`, `index tree`, `index related`, `index
 stale`, `index config`, `index usage`, `index misses` (search, show, tree and
 related read another host's index over the bus too, read-only: `ID@HOST` or
@@ -986,6 +986,10 @@ agent practice sync [--from HOST]                    # pull the latest verified 
 agent practice apply [--harness claude|agy|aider] [--repo DIR] [--global] [--latest] [--adopt-existing] [--apply]
 agent practice status [--json]                       # active revision, applied harnesses, drift, stale agents
 agent practice render --harness claude [--role NAME] # deterministic rendered prompt bundle
+agent practice propose <file> --why "..." [--what "..."] [--patch FILE] [--json]
+agent practice proposals [--all] [--show ID] [--json]
+agent practice answer <id> accept|decline|comment|withdraw [--note "..."] [--json]
+agent friction add "<summary>" --practice <file>     # cite a practice file for rubbing counts
 ```
 
 - Hosts configured with `agent practice set-source <dir>` advertise
@@ -1013,6 +1017,22 @@ agent practice render --harness claude [--role NAME] # deterministic rendered pr
   `PreToolUse` for interactive and spawned Claude (`agent hook`), spawned
   `agy` (`agent report --hook`), and interactive `agy` via the materialized
   plugin (`agent practice hook`).
+- **Practice View & Proposals:** displays read the store via opt-in
+  `Slice::Practice` (`HostView.practice`) on the existing `view`/`manage` op
+  (computed fresh per request; scrubbed with `editable: false` for remote
+  peers) and mutate via local `control.sock` ops `practice_edit`,
+  `practice_propose`, and `practice_proposal_answer` (capability `"practice"`).
+  Proposals live in the hub task DB (`practice_proposals` /
+  `practice_proposal_notes`), attributed to the verified caller (`agent@host` or
+  person). `practice_edit` and `accept` are person-only on the practice store
+  host: they require `HEAD` on `main`, clean working/index state on the touched
+  file and `CHANGELOG.md`, a matching `base_blob`, and a passing
+  `agent practice check` before committing via `agent-source` (appending a
+  `CHANGELOG.md` stub under `## Unreleased` and publishing
+  `changed:practice`, never running `publish`). Any edit or proposal touching
+  `rules/30*` or `hooks/` carries `loosens_boundary_candidate: true` relative
+  to `boundary-baseline-2026-12-09`. Friction entries filed with
+  `--practice <path>` feed `PracticeView.rubbing` counts per file.
 
 ## Data
 

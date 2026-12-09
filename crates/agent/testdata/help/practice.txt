@@ -9,6 +9,9 @@ every harness (claude, agy, aider, shell).
   apply       plan (default) or materialize (--apply) harness rules, skills, roles, and hooks
   render      print the deterministic rendered prompt bundle for a host, harness, role, and repo
   set-source  configure this host's authoritative practice store directory
+  propose     propose a change to a practice store file (stored in the hub task DB)
+  proposals   list or inspect practice change proposals
+  answer      accept (with patch, person-only), decline, comment on, or withdraw a proposal
   hook        evaluate PreToolUse guardrails from stdin (for interactive agy plugin hooks)
 
 Usage:
@@ -23,6 +26,8 @@ Examples:
   agent practice sync
   agent practice apply --apply
   agent practice render --harness claude --role reviewer
+  agent practice propose rules/10-how-to-work.md --why "clarify batch rule"
+  agent practice proposals
 
 Available Commands:
   status      Show active practice revision, applied harness state, and stale agents
@@ -32,6 +37,9 @@ Available Commands:
   apply       Plan (default) or materialize harness rules, skills, roles, and hooks
   render      Render a deterministic prompt bundle for a host, harness, role, and repo
   set-source  Configure this host's authoritative practice store directory
+  propose     Propose a change to a practice store file
+  proposals   List or show practice change proposals
+  answer      Answer a practice change proposal (accept, decline, comment, or withdraw)
   hook        Evaluate practice PreToolUse guardrails from stdin
 
 Flags:

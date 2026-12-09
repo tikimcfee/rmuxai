@@ -2,10 +2,14 @@
 //! monotonic snapshot publishing, git-safe harness materialization, prompt
 //! rendering, and standalone `PreToolUse` hook evaluation.
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::PathBuf;
 
 use agent_base::gostd::filepath;
+use agent_bus::{
+    CHANGED_PRACTICE, DEFAULT_RPC_TIMEOUT, RpcClient, TaskAction, TaskReply, TaskRequest,
+};
 use agent_practice::materialize::{
     ApplyOptions, PlanAction, execute_apply, load_applied_manifest, load_applied_manifest_checked,
     plan_apply,
@@ -16,11 +20,26 @@ use agent_practice::snapshot::{
     save_host_config,
 };
 use agent_practice::store::{CheckIssue, IssueSeverity, PracticeStore, check_repo};
+use agent_practice::view::{
+    EditCommitInput, apply_unified_diff, build_store_view, current_blob_at_head, edit_and_commit,
+};
+use agent_service::{TaskCaller, friction_is_open, practice_proposal_to_wire};
+use agent_store::{FRICTION_ACCEPTED, FRICTION_OPEN, FrictionFilter, Store};
+use agent_wire::{
+    FrictionCite, PROPOSAL_ACTION_ACCEPT, PROPOSAL_ACTION_COMMENT, PROPOSAL_ACTION_DECLINE,
+    PROPOSAL_ACTION_WITHDRAW, PROPOSAL_STATUS_OPEN, PracticeEditRequest, PracticeEditResponse,
+    PracticeProposal, PracticeProposalAnswerRequest, PracticeProposalAnswerResponse,
+    PracticeProposeRequest, PracticeProposeResponse, PracticeRubbing, PracticeView,
+};
 use anyhow::{Context, bail};
 use serde::Serialize;
 
+use super::bus_practice::publish_practice_changed_id;
 use super::command::{ArgRule, Def, Doc};
 use super::root::Ctx;
+use super::task_route::{
+    TaskBusContext, call_task_op, is_agent_or_ai_caller, local_verified_host,
+};
 
 // `agent practice`
 
@@ -38,6 +57,9 @@ every harness (claude, agy, aider, shell).
   apply       plan (default) or materialize (--apply) harness rules, skills, roles, and hooks
   render      print the deterministic rendered prompt bundle for a host, harness, role, and repo
   set-source  configure this host's authoritative practice store directory
+  propose     propose a change to a practice store file (stored in the hub task DB)
+  proposals   list or inspect practice change proposals
+  answer      accept (with patch, person-only), decline, comment on, or withdraw a proposal
   hook        evaluate PreToolUse guardrails from stdin (for interactive agy plugin hooks)"#,
     example: r#"  agent practice status
   agent practice set-source ~/practice-store
@@ -45,7 +67,9 @@ every harness (claude, agy, aider, shell).
   agent practice publish
   agent practice sync
   agent practice apply --apply
-  agent practice render --harness claude --role reviewer"#,
+  agent practice render --harness claude --role reviewer
+  agent practice propose rules/10-how-to-work.md --why "clarify batch rule"
+  agent practice proposals"#,
     args: ArgRule::Any,
     ..Doc::DEFAULT
 };
@@ -61,6 +85,9 @@ pub fn def() -> Def {
             apply_def(),
             render_def(),
             set_source_def(),
+            propose_def(),
+            proposals_def(),
+            answer_def(),
             hook_def(),
         ],
     )
@@ -977,3 +1004,748 @@ fn run_hook(ctx: &Ctx, args: &PracticeHookArgs) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Practice View builder + local control.sock write ops (`practice_edit`,
+// `practice_propose`, `practice_proposal_answer`)
+// ---------------------------------------------------------------------------
+
+/// Configured local practice store root on this host, or `None` on leaf hosts.
+pub(crate) fn configured_store_root(ctx: &Ctx) -> anyhow::Result<Option<PathBuf>> {
+    let ddir = data_dir_of(ctx);
+    let cfg = load_host_config(&ddir)?;
+    if cfg.source.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(expand_tilde(&cfg.source)))
+}
+
+/// Builds `HostView.practice` for this host (`Slice::Practice`).
+/// Returns `Ok(None)` when this host does not own a configured practice store.
+/// Scrubs free-text fields via `agent_dream::scrub::redact` when serving a
+/// remote peer (`!is_local_caller`) and sets `editable = is_local_caller`.
+pub(crate) fn build_local_practice_view(
+    ctx: &Ctx,
+    store: &Store,
+    is_local_caller: bool,
+) -> anyhow::Result<Option<PracticeView>> {
+    let Some(store_root) = configured_store_root(ctx)? else {
+        return Ok(None);
+    };
+    let ddir = data_dir_of(ctx);
+    let mut view = build_store_view(&store_root, &ddir, is_local_caller)?;
+
+    let proposals = store.list_practice_proposals(true, 50)?;
+    view.proposals_seq = store.practice_proposals_seq()?;
+    view.proposals = proposals.into_iter().map(practice_proposal_to_wire).collect();
+
+    let open_friction = store.list_friction(&FrictionFilter {
+        statuses: vec![FRICTION_OPEN.to_string(), FRICTION_ACCEPTED.to_string()],
+        ..Default::default()
+    })?;
+    let host = ctx.cfg().host.clone();
+    let mut by_path: BTreeMap<String, Vec<FrictionCite>> = BTreeMap::new();
+    for f in open_friction {
+        let p = f.practice_path.trim();
+        if p.is_empty() {
+            continue;
+        }
+        by_path.entry(p.to_string()).or_default().push(FrictionCite {
+            id: f.id,
+            host: host.clone(),
+            summary: f.summary,
+            status: f.status,
+            votes: f.votes,
+        });
+    }
+    view.rubbing = by_path
+        .into_iter()
+        .map(|(path, items)| PracticeRubbing {
+            path,
+            open: items.len() as u64,
+            items,
+        })
+        .collect();
+
+    if !is_local_caller {
+        scrub_practice_view(&mut view);
+    }
+    Ok(Some(view))
+}
+
+/// Scrubs all free-text fields in `PracticeView` before crossing the bus to a
+/// remote fleet peer.
+fn scrub_practice_view(view: &mut PracticeView) {
+    let scrub = |s: &mut String| {
+        if !s.is_empty() {
+            *s = agent_dream::scrub::redact(s);
+        }
+    };
+    for c in &mut view.unpublished {
+        scrub(&mut c.subject);
+    }
+    for item in &mut view.items {
+        scrub(&mut item.summary);
+        scrub(&mut item.content);
+    }
+    for cl in &mut view.changelog {
+        scrub(&mut cl.what);
+        scrub(&mut cl.why);
+        scrub(&mut cl.hypothesis);
+        scrub(&mut cl.measure);
+        scrub(&mut cl.result);
+        scrub(&mut cl.body);
+    }
+    for prop in &mut view.proposals {
+        scrub(&mut prop.what);
+        scrub(&mut prop.why);
+        scrub(&mut prop.patch);
+        for note in &mut prop.notes {
+            scrub(&mut note.text);
+        }
+    }
+    for r in &mut view.rubbing {
+        for item in &mut r.items {
+            scrub(&mut item.summary);
+        }
+    }
+}
+
+/// Folds open peer `FrictionRow`s with a non-empty `practice_path` into the
+/// store host's `PracticeView.rubbing` so counts are fleet-wide.
+pub(crate) fn fold_peer_rubbing(hosts: &mut [agent_manage::HostView]) {
+    let Some(store_idx) = hosts.iter().position(|h| h.practice.is_some()) else {
+        return;
+    };
+    let store_host = hosts[store_idx].host.clone();
+    let mut extras: Vec<(String, FrictionCite)> = Vec::new();
+    for h in hosts.iter() {
+        if h.host.eq_ignore_ascii_case(&store_host) || !h.reachable {
+            continue;
+        }
+        for f in &h.friction {
+            let p = f.practice_path.trim();
+            if p.is_empty() || !friction_is_open(&f.status) {
+                continue;
+            }
+            extras.push((
+                p.to_string(),
+                FrictionCite {
+                    id: f.id,
+                    host: h.host.clone(),
+                    summary: f.summary.clone(),
+                    status: f.status.clone(),
+                    votes: f.votes,
+                },
+            ));
+        }
+    }
+    if extras.is_empty() {
+        return;
+    }
+    let Some(practice) = hosts[store_idx].practice.as_mut() else {
+        return;
+    };
+    let mut by_path: BTreeMap<String, Vec<FrictionCite>> = BTreeMap::new();
+    for r in std::mem::take(&mut practice.rubbing) {
+        by_path.insert(r.path, r.items);
+    }
+    for (path, cite) in extras {
+        let list = by_path.entry(path).or_default();
+        if !list
+            .iter()
+            .any(|c| c.id == cite.id && c.host.eq_ignore_ascii_case(&cite.host))
+        {
+            list.push(cite);
+        }
+    }
+    practice.rubbing = by_path
+        .into_iter()
+        .map(|(path, mut items)| {
+            items.sort_by(|a, b| b.votes.cmp(&a.votes).then_with(|| b.id.cmp(&a.id)));
+            PracticeRubbing {
+                path,
+                open: items.len() as u64,
+                items,
+            }
+        })
+        .collect();
+}
+
+/// Dispatches one proposal [`TaskAction`] either directly on a local task store
+/// or via `OP_TASKS` over a live bus connection (zero `bus.sock` reconnects).
+fn dispatch_proposal_action(
+    ctx: &Ctx,
+    store_flag: &str,
+    action: TaskAction,
+    caller_agent: &str,
+    live_bus: Option<TaskBusContext<'_>>,
+) -> anyhow::Result<TaskReply> {
+    if let Some(bus) = live_bus {
+        if bus.serves_tasks && store_flag.trim().is_empty() {
+            let caller = TaskCaller::local(bus.own_host, caller_agent, None);
+            let req = TaskRequest::new(action).with_from(caller_agent);
+            return ctx.service()?.tasks(&caller, req);
+        }
+        let client = RpcClient::new(bus.nc.clone(), DEFAULT_RPC_TIMEOUT);
+        let stores = agent_bus::task_store_hosts(bus.nc)?;
+        let target = if !store_flag.trim().is_empty() {
+            store_flag.trim().to_string()
+        } else {
+            match stores.as_slice() {
+                [only] => only.clone(),
+                [] => bail!("no host currently advertises serves/tasks"),
+                many => bail!(
+                    "more than one host advertises serves/tasks ({}): pass --store <host>",
+                    many.join(", ")
+                ),
+            }
+        };
+        let req = TaskRequest::new(action).with_from(caller_agent);
+        return client.call_tasks(bus.bus_ctx, Some(&target), &req);
+    }
+    call_task_op(ctx, store_flag, None, action, None)
+}
+
+fn emit_practice_changed(ctx: &Ctx, live_bus: Option<TaskBusContext<'_>>, id: &str) {
+    if let Some(bus) = live_bus {
+        publish_practice_changed_id(bus.nc, bus.own_host, id);
+    } else {
+        ctx.publish_changed(CHANGED_PRACTICE, id);
+    }
+}
+
+/// Executes `OP_PRACTICE_EDIT`: validates person-only caller, store-host
+/// ownership, branch/cleanliness/CAS/check, commits via `GitSource::writer`,
+/// links an optional proposal as accepted, and pushes `changed(practice)`.
+pub(crate) fn exec_practice_edit(
+    ctx: &Ctx,
+    req: &PracticeEditRequest,
+    live_bus: Option<TaskBusContext<'_>>,
+    caller_agent: &str,
+) -> anyhow::Result<PracticeEditResponse> {
+    if !caller_agent.trim().is_empty() {
+        bail!("agent-caller: practice_edit is person-only; use `agent practice propose` instead");
+    }
+    let Some(store_root) = configured_store_root(ctx)? else {
+        bail!(
+            "not-store-host: this host does not own the practice store; run on the store host or use practice_propose"
+        );
+    };
+    if req.proposal < 0 {
+        bail!("invalid proposal id {}: expected >= 0", req.proposal);
+    }
+    if req.proposal > 0 {
+        // Pre-verify proposal exists, is open, and matches path BEFORE committing.
+        let reply = dispatch_proposal_action(
+            ctx,
+            "",
+            TaskAction::PracticeProposalShow { id: req.proposal },
+            "",
+            live_bus,
+        )?;
+        let TaskReply::PracticeProposal(prop) = reply else {
+            bail!("unexpected proposal show reply");
+        };
+        if prop.status != PROPOSAL_STATUS_OPEN {
+            bail!(
+                "practice proposal #{} is already {:?}, cannot accept",
+                prop.id,
+                prop.status
+            );
+        }
+        if prop.path.trim() != req.path.trim() {
+            bail!(
+                "path: proposal #{} targets {:?}, not {:?}",
+                prop.id,
+                prop.path,
+                req.path
+            );
+        }
+    }
+
+    let ddir = data_dir_of(ctx);
+    let resp = edit_and_commit(
+        &store_root,
+        &ddir,
+        &EditCommitInput {
+            path: req.path.clone(),
+            content: req.content.clone(),
+            why: req.why.clone(),
+            base_blob: req.base_blob.clone(),
+            author_name: String::new(),
+            author_email: String::new(),
+        },
+    )?;
+
+    if req.proposal > 0 {
+        let _ = dispatch_proposal_action(
+            ctx,
+            "",
+            TaskAction::PracticeProposalAnswer {
+                id: req.proposal,
+                answer_action: PROPOSAL_ACTION_ACCEPT.to_string(),
+                note: req.why.trim().to_string(),
+                commit: resp.commit.clone(),
+            },
+            "",
+            live_bus,
+        )?;
+    }
+
+    emit_practice_changed(ctx, live_bus, "");
+    Ok(resp)
+}
+
+/// Executes `OP_PRACTICE_PROPOSE`: stores a proposal in the hub task DB.
+pub(crate) fn exec_practice_propose(
+    ctx: &Ctx,
+    store_flag: &str,
+    req: PracticeProposeRequest,
+    live_bus: Option<TaskBusContext<'_>>,
+    caller_agent: &str,
+) -> anyhow::Result<PracticeProposeResponse> {
+    let reply = dispatch_proposal_action(
+        ctx,
+        store_flag,
+        TaskAction::PracticeProposalCreate(req),
+        caller_agent,
+        live_bus,
+    )?;
+    let TaskReply::PracticeProposal(prop) = reply else {
+        bail!("unexpected practice proposal create reply: {reply:?}");
+    };
+    Ok(PracticeProposeResponse { id: prop.id })
+}
+
+/// Executes `OP_PRACTICE_PROPOSAL_ANSWER`: accept (with patch, local store host
+/// person-only), decline, comment, or withdraw.
+pub(crate) fn exec_practice_proposal_answer(
+    ctx: &Ctx,
+    store_flag: &str,
+    req: &PracticeProposalAnswerRequest,
+    live_bus: Option<TaskBusContext<'_>>,
+    caller_agent: &str,
+) -> anyhow::Result<PracticeProposalAnswerResponse> {
+    if req.id < 1 {
+        bail!("invalid practice proposal id {}: expected >= 1", req.id);
+    }
+    let action = req.action.trim();
+    match action {
+        PROPOSAL_ACTION_ACCEPT => {
+            if !caller_agent.trim().is_empty() {
+                bail!("agent-caller: only a person may accept practice proposals");
+            }
+            let Some(store_root) = configured_store_root(ctx)? else {
+                bail!(
+                    "not-store-host: accepting practice proposals is local-only on the practice store host"
+                );
+            };
+            let show_reply = dispatch_proposal_action(
+                ctx,
+                store_flag,
+                TaskAction::PracticeProposalShow { id: req.id },
+                "",
+                live_bus,
+            )?;
+            let TaskReply::PracticeProposal(prop) = show_reply else {
+                bail!("unexpected proposal show reply");
+            };
+            if prop.status != PROPOSAL_STATUS_OPEN {
+                bail!(
+                    "practice proposal #{} is already {:?}, cannot accept",
+                    prop.id,
+                    prop.status
+                );
+            }
+            if prop.patch.trim().is_empty() {
+                bail!(
+                    "patch: proposal #{} has no patch; edit {} with proposal={} to accept",
+                    prop.id,
+                    prop.path,
+                    prop.id
+                );
+            }
+            let target_abs = store_root.join(&prop.path);
+            let orig = std::fs::read_to_string(&target_abs)
+                .with_context(|| format!("path: reading {}", target_abs.display()))?;
+            let current_blob = current_blob_at_head(&store_root, &prop.path)?;
+            if current_blob.is_empty() {
+                bail!("path: {:?} is not tracked at HEAD", prop.path);
+            }
+            if !prop.base_blob.is_empty() && !prop.base_blob.eq_ignore_ascii_case(&current_blob) {
+                // Still try to apply the unified diff against HEAD cleanly;
+                // if hunks fail to match, `apply_unified_diff` returns `patch:`.
+            }
+            let patched = apply_unified_diff(&orig, &prop.patch)?;
+            let ddir = data_dir_of(ctx);
+            let edit_resp = edit_and_commit(
+                &store_root,
+                &ddir,
+                &EditCommitInput {
+                    path: prop.path.clone(),
+                    content: patched,
+                    why: prop.what.clone(),
+                    base_blob: current_blob,
+                    author_name: String::new(),
+                    author_email: String::new(),
+                },
+            )?;
+            let note = if req.note.trim().is_empty() {
+                prop.what.clone()
+            } else {
+                req.note.trim().to_string()
+            };
+            let _ = dispatch_proposal_action(
+                ctx,
+                store_flag,
+                TaskAction::PracticeProposalAnswer {
+                    id: req.id,
+                    answer_action: PROPOSAL_ACTION_ACCEPT.to_string(),
+                    note,
+                    commit: edit_resp.commit.clone(),
+                },
+                "",
+                live_bus,
+            )?;
+            emit_practice_changed(ctx, live_bus, "");
+            Ok(PracticeProposalAnswerResponse {
+                commit: edit_resp.commit,
+            })
+        }
+        PROPOSAL_ACTION_DECLINE | PROPOSAL_ACTION_COMMENT | PROPOSAL_ACTION_WITHDRAW => {
+            let _ = dispatch_proposal_action(
+                ctx,
+                store_flag,
+                TaskAction::PracticeProposalAnswer {
+                    id: req.id,
+                    answer_action: action.to_string(),
+                    note: req.note.trim().to_string(),
+                    commit: String::new(),
+                },
+                caller_agent,
+                live_bus,
+            )?;
+            Ok(PracticeProposalAnswerResponse {
+                commit: String::new(),
+            })
+        }
+        other => bail!(
+            "invalid practice proposal action {other:?}: expected accept, decline, comment, or withdraw"
+        ),
+    }
+}
+
+// `agent practice propose`
+
+pub const PROPOSE_DOC: Doc = Doc {
+    use_line: "propose <file> --why <text> [--what <summary>] [--patch <FILE>]",
+    short: "Propose a change to a practice store file",
+    long: r#"Propose files a change proposal for a practice store file (stored in the
+hub task database beside friction and surfaced in the wall's Practice tab).
+
+Both agents and people may propose changes. Proposer attribution always
+comes from the verified caller (agent@host, or person). Optional --patch
+attaches a unified diff that a person can accept in one step."#,
+    example: r#"  agent practice propose rules/10-how-to-work.md --why "clarify batch rule"
+  agent practice propose rules/10-how-to-work.md --what "Clarify batch gate" --why "avoids double runs" --patch fix.diff"#,
+    args: ArgRule::Exact(1),
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct ProposeArgs {
+    #[arg(
+        long = "why",
+        value_name = "string",
+        default_value = "",
+        help = "Why this change is proposed (required)"
+    )]
+    pub why: String,
+    #[arg(
+        long = "what",
+        value_name = "string",
+        default_value = "",
+        help = "One-line summary of the change (defaults to the first line of --why)"
+    )]
+    pub what: String,
+    #[arg(
+        long = "patch",
+        value_name = "string",
+        default_value = "",
+        help = "Optional unified diff file to attach to the proposal"
+    )]
+    pub patch: String,
+    #[arg(
+        long = "store",
+        value_name = "string",
+        default_value = "",
+        help = "Target task store host (default: auto-resolved)"
+    )]
+    pub store: String,
+    #[arg(long = "json", help = "Print the created proposal response as JSON")]
+    pub json: bool,
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+pub fn propose_def() -> Def {
+    leaf!(PROPOSE_DOC, ProposeArgs, run_propose)
+}
+
+fn run_propose(ctx: &Ctx, args: &ProposeArgs) -> anyhow::Result<()> {
+    let path = args.args[0].trim().to_string();
+    let why = args.why.trim().to_string();
+    if why.is_empty() {
+        bail!("--why is required: agent practice propose <file> --why \"...\"");
+    }
+    let what = if args.what.trim().is_empty() {
+        let first = why.lines().next().unwrap_or("").trim();
+        first.chars().take(120).collect()
+    } else {
+        args.what.trim().to_string()
+    };
+    let patch = if args.patch.trim().is_empty() {
+        String::new()
+    } else {
+        std::fs::read_to_string(args.patch.trim())
+            .with_context(|| format!("reading --patch {}", args.patch))?
+    };
+
+    let req = PracticeProposeRequest {
+        path: path.clone(),
+        what,
+        why,
+        patch,
+        base_blob: String::new(),
+    };
+    let caller_agent = ctx.caller_agent();
+    let resp = exec_practice_propose(ctx, &args.store, req, None, &caller_agent)?;
+    if args.json {
+        return ctx.print_json(&resp);
+    }
+    let boundary_note = if agent_practice::view::is_boundary_path(&path) {
+        " [boundary candidate]"
+    } else {
+        ""
+    };
+    ctx.write_out(&format!(
+        "Filed practice proposal #{} on {}{boundary_note}.\n",
+        resp.id, path
+    ))
+}
+
+// `agent practice proposals`
+
+pub const PROPOSALS_DOC: Doc = Doc {
+    use_line: "proposals [--all] [--show <id>]",
+    short: "List or show practice change proposals",
+    long: r#"Proposals lists open practice change proposals stored in the hub task DB
+(or open plus recent closed proposals with --all), or prints one proposal
+in full with --show <id>."#,
+    example: r#"  agent practice proposals
+  agent practice proposals --all --json
+  agent practice proposals --show 3"#,
+    args: ArgRule::None,
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct ProposalsArgs {
+    #[arg(long = "all", help = "Include recent closed proposals (up to 50)")]
+    pub all: bool,
+    #[arg(
+        long = "show",
+        value_name = "int",
+        default_value_t = 0,
+        help = "Show one proposal by ID in full"
+    )]
+    pub show: i64,
+    #[arg(
+        long = "store",
+        value_name = "string",
+        default_value = "",
+        help = "Target task store host (default: auto-resolved)"
+    )]
+    pub store: String,
+    #[arg(long = "json", help = "Print proposals as JSON")]
+    pub json: bool,
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+pub fn proposals_def() -> Def {
+    leaf!(PROPOSALS_DOC, ProposalsArgs, run_proposals)
+}
+
+fn run_proposals(ctx: &Ctx, args: &ProposalsArgs) -> anyhow::Result<()> {
+    if args.show > 0 {
+        let reply = call_task_op(
+            ctx,
+            &args.store,
+            None,
+            TaskAction::PracticeProposalShow { id: args.show },
+            None,
+        )?;
+        let TaskReply::PracticeProposal(prop) = reply else {
+            bail!("unexpected proposal show reply: {reply:?}");
+        };
+        if args.json {
+            return ctx.print_json(&prop);
+        }
+        return ctx.write_out(&format_proposal_detail(&prop));
+    }
+
+    let reply = call_task_op(
+        ctx,
+        &args.store,
+        None,
+        TaskAction::PracticeProposalList {
+            include_closed: args.all,
+            limit_closed: 50,
+        },
+        None,
+    )?;
+    let TaskReply::PracticeProposals(rep) = reply else {
+        bail!("unexpected proposals list reply: {reply:?}");
+    };
+    if args.json {
+        return ctx.print_json(&rep.proposals);
+    }
+    if rep.proposals.is_empty() {
+        return ctx.write_out("No practice proposals.\n");
+    }
+    let mut out = String::new();
+    for p in &rep.proposals {
+        let boundary = if p.loosens_boundary_candidate {
+            " [boundary]"
+        } else {
+            ""
+        };
+        let patch_tag = if p.patch.is_empty() { "" } else { " [patch]" };
+        let commit_tag = if p.commit.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", &p.commit[..p.commit.len().min(12)])
+        };
+        out.push_str(&format!(
+            "#{} [{}] {} — {} (by {}){boundary}{patch_tag}{commit_tag}\n",
+            p.id, p.status, p.path, p.what, p.proposed_by
+        ));
+    }
+    ctx.write_out(&out)
+}
+
+fn format_proposal_detail(p: &PracticeProposal) -> String {
+    let mut out = format!("#{} [{}] {}\n", p.id, p.status, p.path);
+    out.push_str(&format!("  what: {}\n", p.what));
+    out.push_str(&format!("  why:  {}\n", p.why));
+    out.push_str(&format!("  by:   {} at {}\n", p.proposed_by, p.created_at));
+    if p.loosens_boundary_candidate {
+        out.push_str("  flag: loosens_boundary_candidate\n");
+    }
+    if !p.base_blob.is_empty() {
+        out.push_str(&format!("  base: {}\n", p.base_blob));
+    }
+    if !p.commit.is_empty() {
+        out.push_str(&format!("  commit: {}\n", p.commit));
+    }
+    if !p.patch.is_empty() {
+        out.push_str("\nPatch:\n");
+        out.push_str(&p.patch);
+        if !p.patch.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    if !p.notes.is_empty() {
+        out.push_str("\nNotes:\n");
+        for n in &p.notes {
+            out.push_str(&format!("  - [{}] {} ({}): {}\n", n.kind, n.by, n.at, n.text));
+        }
+    }
+    out
+}
+
+// `agent practice answer`
+
+pub const ANSWER_DOC: Doc = Doc {
+    use_line: "answer <id> <accept|decline|comment|withdraw> [--note <text>]",
+    short: "Answer a practice change proposal (accept, decline, comment, or withdraw)",
+    long: r#"Answer records a decision or comment on a practice proposal:
+  accept    apply the proposal's patch and commit on the practice store host (person-only)
+  decline   mark the proposal declined with an optional --note (person-only)
+  comment   add a note to the proposal (requires --note)
+  withdraw  withdraw an open proposal (proposer or person)"#,
+    example: r#"  agent practice answer 3 accept --note "looks good"
+  agent practice answer 3 decline --note "too broad"
+  agent practice answer 3 comment --note "what about laptop?"
+  agent practice answer 3 withdraw --note "superseded""#,
+    args: ArgRule::Exact(2),
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct AnswerArgs {
+    #[arg(
+        long = "note",
+        value_name = "string",
+        default_value = "",
+        help = "Optional note for accept/decline/withdraw; required for comment"
+    )]
+    pub note: String,
+    #[arg(
+        long = "store",
+        value_name = "string",
+        default_value = "",
+        help = "Target task store host (default: auto-resolved)"
+    )]
+    pub store: String,
+    #[arg(long = "json", help = "Print the answer response as JSON")]
+    pub json: bool,
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+pub fn answer_def() -> Def {
+    leaf!(ANSWER_DOC, AnswerArgs, run_answer)
+}
+
+fn run_answer(ctx: &Ctx, args: &AnswerArgs) -> anyhow::Result<()> {
+    let id: i64 = args.args[0]
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid proposal id {:?}", args.args[0]))?;
+    let action = args.args[1].trim().to_string();
+    let caller_agent = if is_agent_or_ai_caller(ctx) {
+        let name = ctx.caller_agent();
+        if name.is_empty() {
+            "ai-session".to_string()
+        } else {
+            name
+        }
+    } else {
+        String::new()
+    };
+    let req = PracticeProposalAnswerRequest {
+        id,
+        action: action.clone(),
+        note: args.note.clone(),
+    };
+    let resp = exec_practice_proposal_answer(ctx, &args.store, &req, None, &caller_agent)?;
+    if args.json {
+        return ctx.print_json(&resp);
+    }
+    let _ = local_verified_host(ctx);
+    if !resp.commit.is_empty() {
+        ctx.write_out(&format!(
+            "Accepted practice proposal #{id} (committed {}).\n",
+            &resp.commit[..resp.commit.len().min(12)]
+        ))
+    } else {
+        ctx.write_out(&format!("Recorded {action} on practice proposal #{id}.\n"))
+    }
+}
+
+#[cfg(test)]
+#[path = "practice_ops_test.rs"]
+mod practice_ops_test;

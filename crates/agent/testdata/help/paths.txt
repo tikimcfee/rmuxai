@@ -243,6 +243,9 @@ practice sync
 practice apply
 practice render
 practice set-source
+practice propose
+practice proposals
+practice answer
 practice hook
 restart
 handoff

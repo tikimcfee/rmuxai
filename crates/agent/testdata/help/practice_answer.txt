@@ -1,0 +1,26 @@
+Answer records a decision or comment on a practice proposal:
+  accept    apply the proposal's patch and commit on the practice store host (person-only)
+  decline   mark the proposal declined with an optional --note (person-only)
+  comment   add a note to the proposal (requires --note)
+  withdraw  withdraw an open proposal (proposer or person)
+
+Usage:
+  agent practice answer <id> <accept|decline|comment|withdraw> [--note <text>] [flags]
+
+Examples:
+  agent practice answer 3 accept --note "looks good"
+  agent practice answer 3 decline --note "too broad"
+  agent practice answer 3 comment --note "what about laptop?"
+  agent practice answer 3 withdraw --note "superseded"
+
+Flags:
+  -h, --help           help for answer
+      --json           Print the answer response as JSON
+      --note string    Optional note for accept/decline/withdraw; required for comment
+      --store string   Target task store host (default: auto-resolved)
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

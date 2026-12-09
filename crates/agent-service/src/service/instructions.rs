@@ -226,9 +226,10 @@ pub const AGENT_SAFE_COMMANDS: &[&str] = &[
     "decide note",
     "decide answer",
     "decide record",
-    // Practice status read only: check/render can read arbitrary --source/--repo
-    // directories, and publish/apply/set-source mutate host state.
+    // Practice read-only views: status and proposals list (no arbitrary path reads
+    // or host mutations).
     "practice status",
+    "practice proposals",
 ];
 
 /// DREAM_READ_COMMANDS are what a dream's agent may run of the general

@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 agent-base.workspace = true
 agent-source.workspace = true
+agent-wire.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 libc.workspace = true

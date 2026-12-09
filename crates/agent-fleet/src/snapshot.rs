@@ -746,7 +746,7 @@ fn collect_friction_rows(store: &Store) -> Result<Vec<FrictionRow>> {
             votes: f.votes,
             links: links.remove(&f.id).unwrap_or_default(),
             resolution: f.resolution,
-            practice_path: String::new(),
+            practice_path: f.practice_path,
         })
         .collect())
 }

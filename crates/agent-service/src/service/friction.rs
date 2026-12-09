@@ -76,6 +76,7 @@ pub fn friction_entry_of(store: &Store, host: &str, f: &Friction) -> Result<Fric
         resolution: f.resolution.clone(),
         filed_by: f.filed_by.clone(),
         created_at: bus_time(&f.created_at),
+        practice_path: f.practice_path.clone(),
         ..Default::default()
     };
     for l in store.list_friction_links(f.id)? {

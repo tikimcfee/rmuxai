@@ -1,0 +1,27 @@
+Propose files a change proposal for a practice store file (stored in the
+hub task database beside friction and surfaced in the wall's Practice tab).
+
+Both agents and people may propose changes. Proposer attribution always
+comes from the verified caller (agent@host, or person). Optional --patch
+attaches a unified diff that a person can accept in one step.
+
+Usage:
+  agent practice propose <file> --why <text> [--what <summary>] [--patch <FILE>] [flags]
+
+Examples:
+  agent practice propose rules/10-how-to-work.md --why "clarify batch rule"
+  agent practice propose rules/10-how-to-work.md --what "Clarify batch gate" --why "avoids double runs" --patch fix.diff
+
+Flags:
+  -h, --help           help for propose
+      --json           Print the created proposal response as JSON
+      --patch string   Optional unified diff file to attach to the proposal
+      --store string   Target task store host (default: auto-resolved)
+      --what string    One-line summary of the change (defaults to the first line of --why)
+      --why string     Why this change is proposed (required)
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

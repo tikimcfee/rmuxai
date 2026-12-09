@@ -24,6 +24,7 @@ Flags:
       --kind string          Kind: other, help, error, missing, bug, docs, brief, handover, skill (default "other")
       --new                  File even if it looks like an open entry
       --no-command           Don't attach your last failed command
+      --practice string      Optional practice store file path cited by this entry (e.g. rules/10-how-to-work.md)
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)

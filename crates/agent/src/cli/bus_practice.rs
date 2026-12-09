@@ -57,10 +57,16 @@ pub struct PracticeSyncOutcome {
 /// Publishes a best-effort `CHANGED_PRACTICE` bus event for `host` (`ver` is
 /// recorded in `id` as `"v<N>"`).
 pub fn publish_practice_changed(nc: &Conn, host: &str, practice_ver: u64) {
+    publish_practice_changed_id(nc, host, &format!("v{practice_ver}"));
+}
+
+/// Publishes a best-effort `CHANGED_PRACTICE` bus event for `host` with an
+/// explicit `id` (`""` for store edits/commits, proposal id string for proposals).
+pub fn publish_practice_changed_id(nc: &Conn, host: &str, id: &str) {
     let ev = ChangedEvent {
         host: host.to_string(),
         what: CHANGED_PRACTICE.to_string(),
-        id: format!("v{practice_ver}"),
+        id: id.to_string(),
         at: agent_bus::time_now(),
     };
     if publish_changed(nc, &ev).is_ok() {

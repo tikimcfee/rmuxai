@@ -162,6 +162,13 @@ pub struct FrictionAddArgs {
     pub new: bool,
     #[arg(long = "no-command", help = "Don't attach your last failed command")]
     pub no_command: bool,
+    #[arg(
+        long = "practice",
+        value_name = "string",
+        default_value = "",
+        help = "Optional practice store file path cited by this entry (e.g. rules/10-how-to-work.md)"
+    )]
+    pub practice: String,
     /// The positional arguments, checked against FRICTION_ADD.args.
     #[arg(hide = true)]
     pub args: Vec<String>,
@@ -265,6 +272,18 @@ pub fn run_friction_add(ctx: &Ctx, args: &FrictionAddArgs) -> anyhow::Result<()>
     if !FRICTION_KINDS.contains(&args.kind.as_str()) {
         return Err(unknown_choice("kind", &args.kind, FRICTION_KINDS));
     }
+    let practice_path = args.practice.trim().to_string();
+    if !practice_path.is_empty() {
+        let store_root = super::practice::configured_store_root(ctx).ok().flatten();
+        let ddir = std::path::PathBuf::from(agent_base::gostd::filepath::dir(
+            &ctx.cfg().database_path,
+        ));
+        agent_practice::view::validate_existing_store_path(
+            store_root.as_deref(),
+            &ddir,
+            &practice_path,
+        )?;
+    }
     let mut detail = args.detail.clone();
     if !args.detail_file.is_empty() {
         let data = if args.detail_file == "-" {
@@ -327,6 +346,7 @@ pub fn run_friction_add(ctx: &Ctx, args: &FrictionAddArgs) -> anyhow::Result<()>
         detail,
         command: last_failed_command(ctx, args.no_command),
         status: FRICTION_OPEN.to_string(),
+        practice_path,
         ..Default::default()
     };
     store.add_friction(&mut f)?;
@@ -819,6 +839,9 @@ fn format_friction_show(d: &FrictionDetails) -> String {
         f.build,
         f.cwd
     );
+    if !f.practice_path.is_empty() {
+        let _ = writeln!(b, "Practice: {}", f.practice_path);
+    }
     if let Some(c) = &f.command {
         let _ = writeln!(b, "Command: {}", format_attached(c, None));
     }
@@ -1565,7 +1588,10 @@ pub fn format_friction_export(
                 _ => {}
             }
             b.push_str(&format_export_links(links.get(&f.id)));
-            if let Some(c) = &f.command {
+            if !f.practice_path.is_empty() {
+        let _ = writeln!(b, "Practice: {}", f.practice_path);
+    }
+    if let Some(c) = &f.command {
                 let _ = writeln!(b, "\nCommand: {}", format_attached(c, Some(markdown_code)));
             }
             if !f.detail.is_empty() {

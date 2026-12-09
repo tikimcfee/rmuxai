@@ -183,7 +183,7 @@ pub fn parse_slices(s: &str) -> Result<Vec<Slice>, String> {
         }
         let Some(slice) = Slice::parse(p) else {
             return Err(format!(
-                "unknown slice {p:?} (want agents, sessions, friction, history, data, usage, tasks, decisions)"
+                "unknown slice {p:?} (want agents, sessions, friction, history, data, usage, practice, tasks, decisions)"
             ));
         };
         out.push(slice);

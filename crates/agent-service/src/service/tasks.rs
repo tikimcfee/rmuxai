@@ -15,21 +15,22 @@ use agent_base::config::{TaskCheckConfig, scripts_dir, validate_task_check_entry
 use agent_base::gostd::filepath;
 use agent_bus::{
     AnswerKind, AnswerProof, BatchChildProof, BatchGreenedChild, BatchSkippedChild,
-    CHANGED_DECISIONS, CHANGED_TASKS, Caller, Decision, DecisionAnswerReply, DecisionAnswerRequest,
-    DecisionAskRequest, DecisionDetail, DecisionKind, DecisionListRequest, DecisionNeeds,
-    DecisionNote, DecisionNoteRequest, DecisionOption, DecisionRecordReply, DecisionRecordRequest,
-    DecisionSetNeedsRequest, DecisionStatus, HOST_NOT_VERIFIED, LAND_MATCH_BATCH,
-    LAND_MATCH_CONTAINED, LAND_MATCH_EXPLICIT, LAND_MATCH_PATCH_ID, LAND_MATCH_SQUASH_PATCH_ID,
-    MAX_CHECK_SCRIPT_BYTES, ProofKind, TASK_DEFAULT_PRIORITY, TASK_SCHEMA_VERSION, TaskAction,
-    TaskArtifact, TaskArtifactKind, TaskArtifactsRequest, TaskBlockReply, TaskBlockRequest,
-    TaskCheckReply, TaskCheckScriptReply, TaskClaimRequest, TaskConfigReply,
-    TaskConfigSetCheckRequest, TaskConfigSetFloorRequest, TaskConfigSetSourceRequest,
-    TaskCreateRequest, TaskDecisionFloors, TaskDep, TaskDetail, TaskDoneRequest, TaskExportMeta,
-    TaskExportRecord, TaskExportReply, TaskImportReply, TaskImportRequest, TaskInstall,
-    TaskInstallSource, TaskItem, TaskListRequest, TaskMarkArtifactsCleanedRequest, TaskNote,
-    TaskNoteKind, TaskReadyRequest, TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRef,
-    TaskRegisteredCheck, TaskReply, TaskRequest, TaskState, TaskStoreInfo, TaskUpdateRequest,
-    TaskWhereReply, Time as BusTime, validate_agent, validate_host,
+    CHANGED_DECISIONS, CHANGED_PRACTICE, CHANGED_TASKS, Caller, Decision, DecisionAnswerReply,
+    DecisionAnswerRequest, DecisionAskRequest, DecisionDetail, DecisionKind, DecisionListRequest,
+    DecisionNeeds, DecisionNote, DecisionNoteRequest, DecisionOption, DecisionRecordReply,
+    DecisionRecordRequest, DecisionSetNeedsRequest, DecisionStatus, HOST_NOT_VERIFIED,
+    LAND_MATCH_BATCH, LAND_MATCH_CONTAINED, LAND_MATCH_EXPLICIT, LAND_MATCH_PATCH_ID,
+    LAND_MATCH_SQUASH_PATCH_ID, MAX_CHECK_SCRIPT_BYTES, ProofKind, TASK_DEFAULT_PRIORITY,
+    TASK_SCHEMA_VERSION, TaskAction, TaskArtifact, TaskArtifactKind, TaskArtifactsRequest,
+    TaskBlockReply, TaskBlockRequest, TaskCheckReply, TaskCheckScriptReply, TaskClaimRequest,
+    TaskConfigReply, TaskConfigSetCheckRequest, TaskConfigSetFloorRequest,
+    TaskConfigSetSourceRequest, TaskCreateRequest, TaskDecisionFloors, TaskDep, TaskDetail,
+    TaskDoneRequest, TaskExportMeta, TaskExportRecord, TaskExportReply, TaskImportReply,
+    TaskImportRequest, TaskInstall, TaskInstallSource, TaskItem, TaskListRequest,
+    TaskMarkArtifactsCleanedRequest, TaskNote, TaskNoteKind, TaskReadyRequest,
+    TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRef, TaskRegisteredCheck, TaskReply,
+    TaskRequest, TaskState, TaskStoreInfo, TaskUpdateRequest, TaskWhereReply, Time as BusTime,
+    validate_agent, validate_host,
 };
 use agent_source::Source as _;
 use agent_store::Time as StoreTime;
@@ -40,6 +41,11 @@ use agent_store::task_items::{
     TaskDetailRow, TaskInstallRow, TaskItemFilter, TaskItemRow, TaskMeta, TaskNoteRow, TaskRefRow,
     TaskSnapshot, parse_decision_id, parse_task_id,
 };
+use agent_store::{
+    NewPracticeProposal, PRACTICE_PROPOSAL_ACTION_ACCEPT, PRACTICE_PROPOSAL_ACTION_COMMENT,
+    PRACTICE_PROPOSAL_ACTION_DECLINE, PRACTICE_PROPOSAL_ACTION_WITHDRAW, PracticeProposalRecord,
+};
+use agent_wire::{PracticeProposal, PracticeProposalsReply, PracticeProposeRequest, ProposalNote};
 
 use super::agent_service::AgentService;
 use super::events::bus_time;
@@ -791,12 +797,18 @@ impl AgentService {
             TaskAction::DecideNote(dn) => self.decide_note(caller, dn),
             TaskAction::DecideList(dl) => self.decide_list(dl),
             TaskAction::DecideShow { id } => self.decide_show(&id),
-            TaskAction::PracticeProposalCreate(_)
-            | TaskAction::PracticeProposalList { .. }
-            | TaskAction::PracticeProposalShow { .. }
-            | TaskAction::PracticeProposalAnswer { .. } => {
-                bail!("practice proposals store handler not yet implemented")
-            }
+            TaskAction::PracticeProposalCreate(req) => self.practice_proposal_create(caller, req),
+            TaskAction::PracticeProposalList {
+                include_closed,
+                limit_closed,
+            } => self.practice_proposal_list(include_closed, limit_closed),
+            TaskAction::PracticeProposalShow { id } => self.practice_proposal_show(id),
+            TaskAction::PracticeProposalAnswer {
+                id,
+                answer_action,
+                note,
+                commit,
+            } => self.practice_proposal_answer(caller, id, &answer_action, &note, &commit),
         }
     }
 
@@ -4321,4 +4333,203 @@ fn find_passing_parent_check(
         });
     }
     None
+}
+
+/// Converts a stored [`PracticeProposalRecord`] to its [`PracticeProposal`] wire form.
+pub fn practice_proposal_to_wire(rec: PracticeProposalRecord) -> PracticeProposal {
+    PracticeProposal {
+        id: rec.id,
+        status: rec.status,
+        path: rec.path,
+        what: rec.what,
+        why: rec.why,
+        patch: rec.patch,
+        base_blob: rec.base_blob,
+        proposed_by: rec.proposed_by,
+        created_at: rec.created_at.format_rfc3339(),
+        loosens_boundary_candidate: rec.loosens_boundary_candidate,
+        notes: rec
+            .notes
+            .into_iter()
+            .map(|n| ProposalNote {
+                by: n.by,
+                at: n.created_at.format_rfc3339(),
+                kind: n.kind,
+                text: n.text,
+            })
+            .collect(),
+        commit: rec.commit_rev,
+    }
+}
+
+impl AgentService {
+    fn configured_practice_store_root(&self) -> Option<std::path::PathBuf> {
+        let ddir = self.data_dir();
+        if ddir.is_empty() {
+            return None;
+        }
+        let hcfg = agent_practice::snapshot::load_host_config(&ddir).ok()?;
+        if hcfg.source.trim().is_empty() {
+            return None;
+        }
+        let home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default();
+        Some(agent_practice::expand_home(&hcfg.source, &home))
+    }
+
+    fn practice_proposal_create(
+        &self,
+        caller: &TaskCaller,
+        req: PracticeProposeRequest,
+    ) -> Result<TaskReply> {
+        let path = req.path.trim();
+        let ddir = std::path::PathBuf::from(self.data_dir());
+        let store_root = self.configured_practice_store_root();
+        agent_practice::view::validate_existing_store_path(store_root.as_deref(), &ddir, path)?;
+
+        let what = req.what.trim();
+        if what.is_empty() || what.contains('\n') || what.contains('\r') {
+            bail!("practice proposal requires a non-empty single-line summary (what)");
+        }
+        let why = req.why.trim();
+        if why.is_empty() {
+            bail!("practice proposal requires a non-empty why");
+        }
+        if req.patch.len() > 512 * 1024 {
+            bail!("patch: proposal patch exceeds 512 KiB limit");
+        }
+
+        let proposed_by = vouch_actor(caller)?;
+        let proposed_host = caller.verified_host.clone().unwrap_or_default();
+        let base_blob = if !req.base_blob.trim().is_empty() {
+            req.base_blob.trim().to_string()
+        } else if let Some(ref root) = store_root {
+            agent_practice::view::current_blob_at_head(root, path).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let loosens_boundary_candidate = agent_practice::view::is_boundary_path(path);
+
+        let rec = self.storage.add_practice_proposal(&NewPracticeProposal {
+            path: path.to_string(),
+            what: what.to_string(),
+            why: why.to_string(),
+            patch: req.patch,
+            base_blob,
+            proposed_by,
+            proposed_host,
+            loosens_boundary_candidate,
+            now: StoreTime::now(),
+        })?;
+        self.publish_changed_id(CHANGED_PRACTICE, &rec.id.to_string());
+        Ok(TaskReply::PracticeProposal(Box::new(
+            practice_proposal_to_wire(rec),
+        )))
+    }
+
+    fn practice_proposal_list(
+        &self,
+        include_closed: bool,
+        limit_closed: usize,
+    ) -> Result<TaskReply> {
+        let cap = if limit_closed == 0 {
+            50
+        } else {
+            limit_closed.min(200)
+        };
+        let rows = self.storage.list_practice_proposals(include_closed, cap)?;
+        let proposals_seq = self.storage.practice_proposals_seq()?;
+        let proposals = rows.into_iter().map(practice_proposal_to_wire).collect();
+        Ok(TaskReply::PracticeProposals(PracticeProposalsReply {
+            proposals,
+            proposals_seq,
+        }))
+    }
+
+    fn practice_proposal_show(&self, id: i64) -> Result<TaskReply> {
+        if id < 1 {
+            bail!("invalid practice proposal id {id}: expected >= 1");
+        }
+        let Some(rec) = self.storage.get_practice_proposal(id)? else {
+            bail!("practice proposal #{id} not found");
+        };
+        Ok(TaskReply::PracticeProposal(Box::new(
+            practice_proposal_to_wire(rec),
+        )))
+    }
+
+    fn practice_proposal_answer(
+        &self,
+        caller: &TaskCaller,
+        id: i64,
+        action: &str,
+        note: &str,
+        commit: &str,
+    ) -> Result<TaskReply> {
+        if id < 1 {
+            bail!("invalid practice proposal id {id}: expected >= 1");
+        }
+        let action = action.trim();
+        let by = vouch_actor(caller)?;
+        let is_agent = !caller.agent.trim().is_empty();
+        let local_host = self.store_host()?;
+        let is_local_host = caller
+            .verified_host
+            .as_deref()
+            .is_some_and(|h| h.eq_ignore_ascii_case(&local_host));
+
+        match action {
+            PRACTICE_PROPOSAL_ACTION_ACCEPT => {
+                if is_agent {
+                    bail!("agent-caller: only a person may accept practice proposals");
+                }
+                if !is_local_host {
+                    bail!(
+                        "not-store-host: accepting practice proposals is local-only on {local_host}"
+                    );
+                }
+                if commit.trim().is_empty() {
+                    bail!("patch: accepting a practice proposal requires a committed edit SHA");
+                }
+            }
+            PRACTICE_PROPOSAL_ACTION_DECLINE => {
+                if is_agent {
+                    bail!("agent-caller: only a person may decline practice proposals");
+                }
+            }
+            PRACTICE_PROPOSAL_ACTION_WITHDRAW => {
+                let Some(existing) = self.storage.get_practice_proposal(id)? else {
+                    bail!("practice proposal #{id} not found");
+                };
+                if is_agent && !existing.proposed_by.eq_ignore_ascii_case(&by) {
+                    bail!(
+                        "agent-caller: only the proposer ({}) or a person may withdraw proposal #{id}",
+                        existing.proposed_by
+                    );
+                }
+            }
+            PRACTICE_PROPOSAL_ACTION_COMMENT => {
+                if note.trim().is_empty() {
+                    bail!("comment on practice proposal #{id} requires a non-empty note");
+                }
+            }
+            other => bail!(
+                "invalid practice proposal action {other:?}: expected accept, decline, comment, or withdraw"
+            ),
+        }
+
+        let rec = self.storage.answer_practice_proposal(
+            id,
+            action,
+            &by,
+            note.trim(),
+            commit.trim(),
+            StoreTime::now(),
+        )?;
+        self.publish_changed_id(CHANGED_PRACTICE, &rec.id.to_string());
+        Ok(TaskReply::PracticeProposal(Box::new(
+            practice_proposal_to_wire(rec),
+        )))
+    }
 }

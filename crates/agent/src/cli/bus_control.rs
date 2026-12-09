@@ -52,13 +52,14 @@ use agent_bus::{
 use agent_service::AgentService;
 use agent_store::Store;
 use agent_wire::{
-    CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_CLOSE_TOO_MANY_CONNECTIONS, CONTROL_EV_BUS,
-    CONTROL_EV_CLOSING, ControlClosingEvent, ControlEvent, ControlHelloData, ControlHostResult,
-    ControlOp, ControlRequest, ControlResponse, DEFAULT_VIEW_SESSIONS,
+    CAP_PRACTICE, CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_CLOSE_TOO_MANY_CONNECTIONS,
+    CONTROL_EV_BUS, CONTROL_EV_CLOSING, ControlClosingEvent, ControlEvent, ControlHelloData,
+    ControlHostResult, ControlOp, ControlRequest, ControlResponse, DEFAULT_VIEW_SESSIONS,
     DEFAULT_VIEW_USAGE_BUDGET_MS, FrictionResolveRequest, KindedEvent, ManageBackupRequest,
     ManagePruneRequest, ManageTrackRequest, ManageUntrackRequest, ManageViewRequest,
     OP_FRICTION_RESOLVE, OP_MANAGE_BACKUP, OP_MANAGE_PRUNE, OP_MANAGE_TRACK, OP_MANAGE_UNTRACK,
-    OP_VIEW,
+    OP_PRACTICE_EDIT, OP_PRACTICE_PROPOSAL_ANSWER, OP_PRACTICE_PROPOSE, OP_VIEW,
+    PracticeEditRequest, PracticeProposalAnswerRequest, PracticeProposeRequest,
 };
 
 #[cfg(target_os = "macos")]
@@ -132,6 +133,9 @@ pub(crate) const LOCAL_ONLY_OPS: &[&str] = &[
     OP_MANAGE_TRACK,
     OP_MANAGE_UNTRACK,
     OP_FRICTION_RESOLVE,
+    OP_PRACTICE_EDIT,
+    OP_PRACTICE_PROPOSE,
+    OP_PRACTICE_PROPOSAL_ANSWER,
 ];
 
 /// Bounds initial remote-event subscription flush.
@@ -151,6 +155,7 @@ const CONTROL_CAPABILITIES: &[&str] = &[
     "events_unsubscribe",
     "transcript_tail",
     "transcript_session",
+    CAP_PRACTICE,
 ];
 
 /// Terminal frame written via the `/dev/null` reserve FD under `EMFILE`.
@@ -2880,6 +2885,67 @@ fn run_local_only_op(
                 }
             }
         }
+        OP_PRACTICE_EDIT => {
+            let slice = if payload_bytes.is_empty() {
+                b"{}".as_slice()
+            } else {
+                payload_bytes
+            };
+            let req: PracticeEditRequest = serde_json::from_slice(slice)
+                .map_err(|e| format!("malformed {OP_PRACTICE_EDIT} request: {e}"))?;
+            let task_bus = super::task_route::TaskBusContext {
+                nc: &shared.nc,
+                bus_ctx: ctx,
+                own_host: &shared.own_host,
+                serves_tasks: shared.serves_tasks,
+            };
+            let resp = super::practice::exec_practice_edit(&qctx, &req, Some(task_bus), "")
+                .map_err(|e| format!("{e:#}"))?;
+            let raw = serde_json::value::to_raw_value(&resp)
+                .map_err(|e| format!("encoding {OP_PRACTICE_EDIT} reply: {e}"))?;
+            Ok(Some(raw))
+        }
+        OP_PRACTICE_PROPOSE => {
+            let slice = if payload_bytes.is_empty() {
+                b"{}".as_slice()
+            } else {
+                payload_bytes
+            };
+            let req: PracticeProposeRequest = serde_json::from_slice(slice)
+                .map_err(|e| format!("malformed {OP_PRACTICE_PROPOSE} request: {e}"))?;
+            let task_bus = super::task_route::TaskBusContext {
+                nc: &shared.nc,
+                bus_ctx: ctx,
+                own_host: &shared.own_host,
+                serves_tasks: shared.serves_tasks,
+            };
+            let resp = super::practice::exec_practice_propose(&qctx, "", req, Some(task_bus), "")
+                .map_err(|e| format!("{e:#}"))?;
+            let raw = serde_json::value::to_raw_value(&resp)
+                .map_err(|e| format!("encoding {OP_PRACTICE_PROPOSE} reply: {e}"))?;
+            Ok(Some(raw))
+        }
+        OP_PRACTICE_PROPOSAL_ANSWER => {
+            let slice = if payload_bytes.is_empty() {
+                b"{}".as_slice()
+            } else {
+                payload_bytes
+            };
+            let req: PracticeProposalAnswerRequest = serde_json::from_slice(slice)
+                .map_err(|e| format!("malformed {OP_PRACTICE_PROPOSAL_ANSWER} request: {e}"))?;
+            let task_bus = super::task_route::TaskBusContext {
+                nc: &shared.nc,
+                bus_ctx: ctx,
+                own_host: &shared.own_host,
+                serves_tasks: shared.serves_tasks,
+            };
+            let resp =
+                super::practice::exec_practice_proposal_answer(&qctx, "", &req, Some(task_bus), "")
+                    .map_err(|e| format!("{e:#}"))?;
+            let raw = serde_json::value::to_raw_value(&resp)
+                .map_err(|e| format!("encoding {OP_PRACTICE_PROPOSAL_ANSWER} reply: {e}"))?;
+            Ok(Some(raw))
+        }
         other => Err(format!("unknown local-only RPC op {}", quote(other)).into()),
     }
 }
@@ -3650,6 +3716,7 @@ mod tests {
                 "events_unsubscribe",
                 "transcript_tail",
                 "transcript_session",
+                "practice",
             ]
         );
         drop(w);

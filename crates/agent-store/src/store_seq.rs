@@ -38,7 +38,7 @@ pub const STORE_SLICE_SEQ_TABLE: &str = "store_slice_seq";
 ///
 /// Bump this whenever [`TRACKED_TABLE_SLICES`] or [`PUBLISHED_SESSION_EVENTS`]
 /// changes.
-pub const TRIGGER_SCHEMA_VERSION: i64 = 3;
+pub const TRIGGER_SCHEMA_VERSION: i64 = 4;
 
 /// Busy timeout used by [`StoreSeqReader`] and [`StoreWriteBarrier`] so a slow
 /// writer or checkpoint cannot stall the version funnel or watcher thread for
@@ -56,6 +56,7 @@ pub const SEQ_SLICE_DECISIONS: &str = "decisions";
 pub const SEQ_SLICE_JOBS: &str = "jobs";
 pub const SEQ_SLICE_FINDINGS: &str = "findings";
 pub const SEQ_SLICE_FLEET: &str = "fleet";
+pub const SEQ_SLICE_PRACTICE: &str = "practice";
 
 /// All slice counters seeded in [`STORE_SLICE_SEQ_TABLE`].
 pub const TRACKED_SEQ_SLICES: &[&str] = &[
@@ -67,6 +68,7 @@ pub const TRACKED_SEQ_SLICES: &[&str] = &[
     SEQ_SLICE_JOBS,
     SEQ_SLICE_FINDINGS,
     SEQ_SLICE_FLEET,
+    SEQ_SLICE_PRACTICE,
 ];
 
 /// Explicit allowlist mapping each tracked table to its `OP_MANAGE` /
@@ -112,6 +114,9 @@ pub const TRACKED_TABLE_SLICES: &[(&str, &str)] = &[
     // Fleet decisions.
     ("decisions", SEQ_SLICE_DECISIONS),
     ("decision_notes", SEQ_SLICE_DECISIONS),
+    // Practice proposals.
+    ("practice_proposals", SEQ_SLICE_PRACTICE),
+    ("practice_proposal_notes", SEQ_SLICE_PRACTICE),
 ];
 
 /// Flat list of all tracked table names, matching [`TRACKED_TABLE_SLICES`].
@@ -138,6 +143,8 @@ pub const TRACKED_SEQ_TABLES: &[&str] = &[
     "task_artifacts",
     "decisions",
     "decision_notes",
+    "practice_proposals",
+    "practice_proposal_notes",
 ];
 
 /// Atomic snapshot of the monotonic total write sequence (`store_meta.seq`)

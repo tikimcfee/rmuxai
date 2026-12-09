@@ -35,9 +35,10 @@ use uuid::Uuid;
 use crate::client::{Conn, Msg, SubscribeKey, Subscription};
 use crate::contract::{
     CHANGED_AGENTS, CHANGED_DECISIONS, CHANGED_FINDINGS, CHANGED_FLEET, CHANGED_FRICTION,
-    CHANGED_JOBS, CHANGED_RESTART, CHANGED_SESSIONS, CHANGED_STATE, CHANGED_STORE, CHANGED_TASKS,
-    ChangedEvent, subject_all_status, subject_changed, subject_client_focus, subject_focus,
-    subject_lifecycle, subject_message, subject_session, validate_host,
+    CHANGED_JOBS, CHANGED_PRACTICE, CHANGED_RESTART, CHANGED_SESSIONS, CHANGED_STATE,
+    CHANGED_STORE, CHANGED_TASKS, ChangedEvent, subject_all_status, subject_changed,
+    subject_client_focus, subject_focus, subject_lifecycle, subject_message, subject_session,
+    validate_host,
 };
 use crate::events::decode_changed_event;
 use crate::runtime::{CancelFn, Context, block_on};
@@ -693,7 +694,7 @@ pub(crate) enum AbsorbedSlices {
 /// writers in other slices are never shadowed.
 ///
 /// Events that do not write a tracked table (`changed(restart)`,
-/// `changed(usage)`, `changed(practice)`, `changed(history)`,
+/// `changed(usage)`, `changed(history)`,
 /// `changed(roster)`, `changed(data)`) and malformed `changed` payloads return
 /// [`AbsorbedSlices::None`].
 pub(crate) fn event_absorbed_slices(prefix: &str, msg: &Msg) -> AbsorbedSlices {
@@ -713,6 +714,7 @@ pub(crate) fn event_absorbed_slices(prefix: &str, msg: &Msg) -> AbsorbedSlices {
             CHANGED_JOBS => AbsorbedSlices::One(CHANGED_JOBS),
             CHANGED_FINDINGS => AbsorbedSlices::One(CHANGED_FINDINGS),
             CHANGED_FLEET => AbsorbedSlices::One(CHANGED_FLEET),
+            CHANGED_PRACTICE => AbsorbedSlices::One(CHANGED_PRACTICE),
             CHANGED_STORE => AbsorbedSlices::All,
             _ => AbsorbedSlices::None,
         };
@@ -1062,10 +1064,9 @@ mod tests {
     use crate::client_focus::ClientFocus;
     use crate::contract::{
         CHANGED_AGENTS, CHANGED_DATA, CHANGED_DECISIONS, CHANGED_FINDINGS, CHANGED_FLEET,
-        CHANGED_FRICTION, CHANGED_HISTORY, CHANGED_JOBS, CHANGED_PRACTICE, CHANGED_RESTART,
-        CHANGED_ROSTER, CHANGED_SESSIONS, CHANGED_STORE, CHANGED_TASKS, CHANGED_USAGE,
-        ChangedEvent, FocusEvent, StatusEvent, subject_changed, subject_client_focus,
-        subject_focus, subject_status,
+        CHANGED_FRICTION, CHANGED_HISTORY, CHANGED_JOBS, CHANGED_RESTART, CHANGED_ROSTER,
+        CHANGED_SESSIONS, CHANGED_STORE, CHANGED_TASKS, CHANGED_USAGE, ChangedEvent, FocusEvent,
+        StatusEvent, subject_changed, subject_client_focus, subject_focus, subject_status,
     };
 
     const TIMEOUT: Duration = Duration::from_secs(5);
@@ -1445,7 +1446,6 @@ mod tests {
         for what in [
             CHANGED_RESTART,
             CHANGED_USAGE,
-            CHANGED_PRACTICE,
             CHANGED_HISTORY,
             CHANGED_ROSTER,
             CHANGED_DATA,
@@ -1455,16 +1455,16 @@ mod tests {
         msg_tx
             .try_send(Msg::new(subject_changed("workstation"), b"{bad".to_vec()))
             .unwrap();
-        assert_eq!(state.wait_ver(8, TIMEOUT), 8);
-        for _ in 0..7 {
+        assert_eq!(state.wait_ver(7, TIMEOUT), 7);
+        for _ in 0..6 {
             let _ = ev_rx.recv_timeout(TIMEOUT).unwrap();
         }
 
-        // Now wake fires: seq=1 was NOT absorbed, so backstop MUST bump to 9!
+        // Now wake fires: seq=1 was NOT absorbed, so backstop MUST bump to 8!
         wake.notify();
-        assert_eq!(state.wait_ver(9, TIMEOUT), 9);
+        assert_eq!(state.wait_ver(8, TIMEOUT), 8);
         let ev = ev_rx.recv_timeout(TIMEOUT).unwrap();
-        assert_eq!(ev.host_ver, 9);
+        assert_eq!(ev.host_ver, 8);
         assert!(matches!(
             ev.event,
             agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_STORE

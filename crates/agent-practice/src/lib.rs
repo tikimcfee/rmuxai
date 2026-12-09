@@ -18,6 +18,7 @@ pub mod render;
 pub mod repo_id;
 pub mod snapshot;
 pub mod store;
+pub mod view;
 
 use std::path::{Path, PathBuf};
 

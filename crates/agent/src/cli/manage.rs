@@ -455,17 +455,32 @@ pub(crate) fn assemble_view(
                 hosts.push(fetch_local_host(ctx, &req, live_bus)?);
             }
         } else {
+            let wants_practice = req.wants(Slice::Practice);
+            let mut peer_fetch_req = peer_req.clone();
+            if wants_practice
+                && !view_req.local
+                && !peer_fetch_req.only.is_empty()
+                && !peer_fetch_req.only.contains(&Slice::Friction)
+            {
+                // Fetch peer friction alongside `practice` so `PracticeView.rubbing`
+                // includes open friction citing practice files on leaf hosts too
+                // (`retain_slices(&manage_only)` strips `friction` back out below).
+                peer_fetch_req.only.push(Slice::Friction);
+            }
             hosts.push(fetch_local_host(ctx, &req, live_bus)?);
             if !view_req.local {
-                let mut peers = peer_hosts(ctx, &peer_req, live_bus);
+                let peers = peer_hosts(ctx, &peer_fetch_req, live_bus);
+                hosts.extend(peers);
+                if wants_practice {
+                    super::practice::fold_peer_rubbing(&mut hosts);
+                }
                 if !manage_only.is_empty() {
-                    for hv in &mut peers {
+                    for hv in hosts.iter_mut().skip(1) {
                         if hv.reachable {
                             hv.retain_slices(&manage_only);
                         }
                     }
                 }
-                hosts.extend(peers);
             }
         }
     }
@@ -837,6 +852,18 @@ pub(crate) fn local_host_with_version(
     req: &Request,
     version_stamp: Option<(String, u64)>,
 ) -> anyhow::Result<HostView> {
+    local_host_with_version_and_caller(ctx, req, version_stamp, true)
+}
+
+/// Same as [`local_host_with_version`], distinguishing local vs remote callers
+/// so `Slice::Practice` sets `editable = is_local_caller` and scrubs content on
+/// remote bus reads.
+pub(crate) fn local_host_with_version_and_caller(
+    ctx: &Ctx,
+    req: &Request,
+    version_stamp: Option<(String, u64)>,
+    is_local_caller: bool,
+) -> anyhow::Result<HostView> {
     let svc = ctx.service()?;
     let store = ctx.store()?;
     let now = Utc::now();
@@ -847,6 +874,7 @@ pub(crate) fn local_host_with_version(
     let wants_history = req.wants(Slice::History);
     let wants_data = req.wants(Slice::Data);
     let wants_usage = req.wants(Slice::Usage);
+    let wants_practice = req.wants(Slice::Practice);
 
     let cap = if req.departed_limit > 0 {
         (req.departed_limit as usize).min(DEPARTED_LIMIT)
@@ -920,7 +948,11 @@ pub(crate) fn local_host_with_version(
     };
 
     let llm = if wants_usage { llm_usage::read_snapshot() } else { None };
-    Ok(snap.into_host_view(slices, sessions, omitted, usage_pending, data, llm))
+    let mut hv = snap.into_host_view(slices, sessions, omitted, usage_pending, data, llm);
+    if wants_practice {
+        hv.practice = super::practice::build_local_practice_view(ctx, store, is_local_caller)?;
+    }
+    Ok(hv)
 }
 
 /// Pre-call cacheability & file-watch probe for `OP_MANAGE`'s event-invalidated
@@ -935,6 +967,8 @@ pub(crate) fn local_host_with_version(
 /// - `Data`: `backups/`/`logs/`/`briefs/`, transcript footprints, and
 ///   untriggered `table_counts()` (`command_log`, `roster_*`, `scripts`).
 /// - `History`: untriggered `command_log`.
+/// - `Practice`: live git checkout (`HEAD`, blobs, `CHANGELOG.md`) and
+///   caller-dependent `editable`/scrubbing state.
 ///
 /// Only subsets of `{Friction, Usage}` are cached: `Friction` is fully covered
 /// by `store_slice_seq` + `changed(friction)` events, `Usage` attaches a
@@ -947,6 +981,7 @@ pub(crate) fn manage_cache_pre(data_dir: &str, req: &Request) -> Option<Vec<agen
         || req.wants(Slice::Sessions)
         || req.wants(Slice::Data)
         || req.wants(Slice::History)
+        || req.wants(Slice::Practice)
     {
         return None;
     }

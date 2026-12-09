@@ -13,9 +13,9 @@ use crate::session_reports::{PUBLISHED_SESSION_EVENTS, SessionReport};
 use crate::sqlite::Store;
 use crate::store_seq::{
     SEQ_SLICE_AGENTS, SEQ_SLICE_DECISIONS, SEQ_SLICE_FINDINGS, SEQ_SLICE_FLEET, SEQ_SLICE_FRICTION,
-    SEQ_SLICE_JOBS, SEQ_SLICE_SESSIONS, SEQ_SLICE_TASKS, STORE_META_TABLE, STORE_SLICE_SEQ_TABLE,
-    StoreSeqReader, StoreWriteBarrier, TRACKED_SEQ_SLICES, TRACKED_SEQ_TABLES,
-    TRACKED_TABLE_SLICES, TRIGGER_SCHEMA_VERSION, canonicalize_db_path,
+    SEQ_SLICE_JOBS, SEQ_SLICE_PRACTICE, SEQ_SLICE_SESSIONS, SEQ_SLICE_TASKS, STORE_META_TABLE,
+    STORE_SLICE_SEQ_TABLE, StoreSeqReader, StoreWriteBarrier, TRACKED_SEQ_SLICES,
+    TRACKED_SEQ_TABLES, TRACKED_TABLE_SLICES, TRIGGER_SCHEMA_VERSION, canonicalize_db_path,
 };
 use crate::tree::open_read_only;
 
@@ -576,6 +576,7 @@ fn per_slice_counters_track_all_five_slices_independently() {
             (SEQ_SLICE_FLEET.to_string(), 0),
             (SEQ_SLICE_FRICTION.to_string(), 0),
             (SEQ_SLICE_JOBS.to_string(), 0),
+            (SEQ_SLICE_PRACTICE.to_string(), 0),
             (SEQ_SLICE_SESSIONS.to_string(), 0),
             (SEQ_SLICE_TASKS.to_string(), 0),
         ])

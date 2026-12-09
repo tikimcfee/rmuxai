@@ -239,6 +239,9 @@ pub struct Friction {
     /// the note: how it was fixed, or why not
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub resolution: String,
+    /// Optional store-relative practice file cited by this friction entry.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub practice_path: String,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub duplicate_of: i64,
 

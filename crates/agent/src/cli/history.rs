@@ -238,6 +238,8 @@ pub const READS: &[&str] = &[
     "task export",
     "task config show",
     "task config sources show",
+    "practice status",
+    "practice proposals",
     "decide list",
     "decide show",
     "bus status",

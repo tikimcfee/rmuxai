@@ -19,6 +19,7 @@ pub mod host_state;
 pub mod jobs;
 pub mod manage;
 pub mod models;
+pub mod practice_proposals;
 pub mod roster;
 pub mod session_reports;
 pub mod sqlite;
@@ -75,16 +76,22 @@ pub use host_rename::HostRenamed;
 pub use jobs::{Job, PromotedScript};
 pub use manage::{Pruned, Untracked, UsageRow};
 pub use models::*;
+pub use practice_proposals::{
+    NewPracticeProposal, PRACTICE_PROPOSAL_ACCEPTED, PRACTICE_PROPOSAL_ACTION_ACCEPT,
+    PRACTICE_PROPOSAL_ACTION_COMMENT, PRACTICE_PROPOSAL_ACTION_DECLINE,
+    PRACTICE_PROPOSAL_ACTION_WITHDRAW, PRACTICE_PROPOSAL_DECLINED, PRACTICE_PROPOSAL_OPEN,
+    PRACTICE_PROPOSAL_WITHDRAWN, PracticeProposalNote, PracticeProposalRecord,
+};
 pub use roster::{RosterEntry, RosterNote, RosterPick};
 pub use session_reports::{PUBLISHED_SESSION_EVENTS, SessionReport};
 pub use sqlite::{ClaimUpdate, InterruptHandle, MessageEvents, Store, new_sqlite_storage};
 pub use storage::SQLiteStorage;
 pub use store_seq::{
     SEQ_READER_BUSY_TIMEOUT, SEQ_SLICE_AGENTS, SEQ_SLICE_DECISIONS, SEQ_SLICE_FINDINGS,
-    SEQ_SLICE_FLEET, SEQ_SLICE_FRICTION, SEQ_SLICE_JOBS, SEQ_SLICE_SESSIONS, SEQ_SLICE_TASKS,
-    STORE_META_TABLE, STORE_SLICE_SEQ_TABLE, StoreSeqReader, StoreSeqSnapshot, StoreWriteBarrier,
-    TRACKED_SEQ_SLICES, TRACKED_SEQ_TABLES, TRACKED_TABLE_SLICES, TRIGGER_SCHEMA_VERSION,
-    canonicalize_db_path,
+    SEQ_SLICE_FLEET, SEQ_SLICE_FRICTION, SEQ_SLICE_JOBS, SEQ_SLICE_PRACTICE, SEQ_SLICE_SESSIONS,
+    SEQ_SLICE_TASKS, STORE_META_TABLE, STORE_SLICE_SEQ_TABLE, StoreSeqReader, StoreSeqSnapshot,
+    StoreWriteBarrier, TRACKED_SEQ_SLICES, TRACKED_SEQ_TABLES, TRACKED_TABLE_SLICES,
+    TRIGGER_SCHEMA_VERSION, canonicalize_db_path,
 };
 pub use task_items::{
     MAX_TASK_SEQ, TASK_STORE_SCHEMA_VERSION, TaskUpdateConflictError, is_valid_host_prefix,

@@ -21,6 +21,7 @@ use crate::host_state::HOST_STATE_SCHEMA;
 use crate::jobs::{JOBS_ADDED_COLUMNS, JOBS_SCHEMA, SCRIPTS_SCHEMA};
 use crate::manage::MANAGE_SCHEMA;
 use crate::models::*;
+use crate::practice_proposals::PRACTICE_PROPOSALS_SCHEMA;
 use crate::roster::ROSTER_SCHEMA;
 use crate::session_reports::SESSION_REPORTS_SCHEMA;
 use crate::store_seq::install_write_seq;
@@ -185,7 +186,8 @@ impl Store {
             + ACT_SCHEMA
             + ROSTER_SCHEMA
             + FINDINGS_SCHEMA
-            + TASK_ITEMS_SCHEMA;
+            + TASK_ITEMS_SCHEMA
+            + PRACTICE_PROPOSALS_SCHEMA;
 
         let conn = self.conn();
         conn.execute_batch(&schema)?;
@@ -203,6 +205,7 @@ impl Store {
             ("messages", "delivery_batch", "INTEGER NOT NULL DEFAULT 0"),
             ("messages", "origin", "TEXT NOT NULL DEFAULT ''"),
             ("messages", "handover_of", "INTEGER NOT NULL DEFAULT 0"),
+            ("friction", "practice_path", "TEXT NOT NULL DEFAULT ''"),
         ]
         .iter()
         .chain(MESSAGE_EVENT_COLUMNS)

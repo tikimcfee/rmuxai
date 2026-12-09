@@ -448,9 +448,7 @@ impl Model {
                         .any(|th| !th.is_empty() && th == h)
             });
         }
-        for s in Slice::HOST_ALL {
-            self.loaded_slices.remove(&s);
-        }
+        self.loaded_slices.retain(|s| !s.is_host());
         self.reads.failed.clear();
         self.reindex();
         let restart_eff = if self.follow {
@@ -2073,6 +2071,7 @@ impl Model {
                 // Outranks any read already running: its answer predates the drop.
                 let seq = self.reads.next();
                 self.reads.mark_slices_shown(host, &Slice::HOST_ALL, seq);
+                self.reads.mark_slices_shown(host, &[Slice::Practice], seq);
                 self.reads.stale.remove(host);
                 self.reads.stale_departed.remove(host);
                 self.reads.came_up.remove(host);
@@ -6554,5 +6553,184 @@ mod tests {
                 .map(|d| d.decision.question.as_str()),
             Some("Push branch?")
         );
+    }
+
+    #[test]
+    fn practice_slice_refreshes_on_changed_practice_and_friction_only_while_wanted() {
+        use agent_wire::events::{ChangedEvent, KindedEvent};
+
+        let mut m = Model::new();
+        let _ = m.start_follow();
+        let at = agent_wire::Time::parse_rfc3339("2026-12-09T10:00:00Z").unwrap();
+        let initial = View {
+            at: "2026-12-09T10:00:00Z".into(),
+            host: "hub".into(),
+            hosts: vec![HostView {
+                host: "hub".into(),
+                bus_instance: "inst-1".into(),
+                host_ver: 1,
+                reachable: true,
+                slices: vec![Slice::Agents],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        m.set_view(initial, now());
+
+        // Not wanted yet -> changed(practice) is a no-op.
+        assert_eq!(
+            m.on_event_at(
+                &KindedEvent::Changed(ChangedEvent {
+                    host: "hub".into(),
+                    what: "practice".into(),
+                    id: String::new(),
+                    at,
+                }),
+                "inst-1",
+                2,
+            ),
+            Effect::None
+        );
+
+        // Want Slice::Practice -> triggers immediate Refresh for Practice only.
+        assert_eq!(
+            m.want_slice(Slice::Practice),
+            Effect::Refresh {
+                slices: vec![Slice::Practice],
+                fresh: false,
+            }
+        );
+        let prac_read = m.start_host_read("hub", &[Slice::Practice], false);
+        let prac_view = View {
+            at: "2026-12-09T10:00:01Z".into(),
+            host: "hub".into(),
+            hosts: vec![HostView {
+                host: "hub".into(),
+                bus_instance: "inst-1".into(),
+                host_ver: 2,
+                reachable: true,
+                slices: vec![Slice::Practice],
+                practice: Some(agent_manage::PracticeView {
+                    store_id: "test-practice".into(),
+                    head: "aaaa".into(),
+                    proposals_seq: 1,
+                    editable: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        m.host_read_done(&prac_read, Ok(prac_view), now());
+        assert_eq!(
+            m.view.hosts[0].practice.as_ref().map(|p| p.head.as_str()),
+            Some("aaaa")
+        );
+
+        // changed(practice) at newer host_ver -> reads Slice::Practice.
+        let eff = m.on_event_at(
+            &KindedEvent::Changed(ChangedEvent {
+                host: "hub".into(),
+                what: "practice".into(),
+                id: "1".into(),
+                at,
+            }),
+            "inst-1",
+            3,
+        );
+        let read1 = match eff {
+            Effect::ReadHosts(mut reads) => {
+                assert_eq!(reads.len(), 1);
+                assert_eq!(reads[0].host, "hub");
+                assert_eq!(reads[0].slices, vec![Slice::Practice]);
+                reads.pop().unwrap()
+            }
+            other => panic!("expected ReadHosts for practice, got {other:?}"),
+        };
+        let prac_view_v3 = View {
+            at: "2026-12-09T10:00:02Z".into(),
+            host: "hub".into(),
+            hosts: vec![HostView {
+                host: "hub".into(),
+                bus_instance: "inst-1".into(),
+                host_ver: 3,
+                reachable: true,
+                slices: vec![Slice::Practice],
+                practice: Some(agent_manage::PracticeView {
+                    store_id: "test-practice".into(),
+                    head: "bbbb".into(),
+                    proposals_seq: 2,
+                    editable: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(m.host_read_done(&read1, Ok(prac_view_v3), now()), Effect::None);
+        assert_eq!(
+            m.view.hosts[0].practice.as_ref().map(|p| p.head.as_str()),
+            Some("bbbb")
+        );
+
+        // Duplicate changed(practice) at already-shown host_ver 3 -> no-op.
+        assert_eq!(
+            m.on_event_at(
+                &KindedEvent::Changed(ChangedEvent {
+                    host: "hub".into(),
+                    what: "practice".into(),
+                    id: "1".into(),
+                    at,
+                }),
+                "inst-1",
+                3,
+            ),
+            Effect::None
+        );
+
+        // changed(friction) while Slice::Practice is wanted -> refreshes Practice for rubbing.
+        let eff_f = m.on_event_at(
+            &KindedEvent::Changed(ChangedEvent {
+                host: "hub".into(),
+                what: "friction".into(),
+                id: "9".into(),
+                at,
+            }),
+            "inst-1",
+            4,
+        );
+        match eff_f {
+            Effect::ReadHosts(reads) => {
+                assert_eq!(reads.len(), 1);
+                assert!(reads[0].slices.contains(&Slice::Practice));
+            }
+            other => panic!("expected ReadHosts including practice, got {other:?}"),
+        }
+
+        // Practice command builders validate inputs and encode RPCs cleanly.
+        assert!(matches!(
+            commands::practice_edit("../escape.md", "x", "why", "blob", 0),
+            Offer::Off(_)
+        ));
+        assert!(matches!(
+            commands::practice_edit("rules/10.md", "x", "one\ntwo", "blob", 0),
+            Offer::Off(_)
+        ));
+        assert!(matches!(
+            commands::practice_edit("rules/10.md", "x", "clarify", "blob", 0),
+            Offer::Ready(_)
+        ));
+        assert!(matches!(
+            commands::practice_propose("rules/10.md", "summary", "why", "", "blob"),
+            Offer::Ready(_)
+        ));
+        assert!(matches!(
+            commands::practice_proposal_answer(1, "comment", ""),
+            Offer::Off(_)
+        ));
+        assert!(matches!(
+            commands::practice_proposal_answer(1, "decline", "too broad"),
+            Offer::Ready(_)
+        ));
     }
 }

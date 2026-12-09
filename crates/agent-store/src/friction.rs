@@ -32,6 +32,7 @@ pub(crate) const FRICTION_SCHEMA: &str = r#"
 		resolved_by TEXT NOT NULL DEFAULT '',
 		resolved_at TEXT NOT NULL DEFAULT '',
 		resolution TEXT NOT NULL DEFAULT '',
+		practice_path TEXT NOT NULL DEFAULT '',
 		duplicate_of INTEGER
 	);
 
@@ -57,7 +58,7 @@ pub(crate) const FRICTION_SCHEMA: &str = r#"
 const FRICTION_COLUMNS: &str =
     "id, uid, host, filed_by, parent, cwd, build, created_at, updated_at, kind,
 	summary, detail, command, status, accepted_by, accepted_at, accept_note,
-	resolved_by, resolved_at, resolution, COALESCE(duplicate_of, 0),
+	resolved_by, resolved_at, resolution, COALESCE(duplicate_of, 0), practice_path,
 	(SELECT COUNT(*) FROM friction_votes v WHERE v.friction_id = friction.id
 		OR v.friction_id IN (SELECT d.id FROM friction d WHERE d.duplicate_of = friction.id))
 	+ (SELECT COUNT(*) FROM friction d WHERE d.duplicate_of = friction.id)";
@@ -85,7 +86,8 @@ fn scan_friction(row: &Row<'_>) -> rusqlite::Result<Friction> {
         resolved_at: parse_time(&text(row, 18)?),
         resolution: text(row, 19)?,
         duplicate_of: int(row, 20)?,
-        votes: int(row, 21)?,
+        practice_path: text(row, 21)?,
+        votes: int(row, 22)?,
     })
 }
 
@@ -122,8 +124,8 @@ impl Store {
             "filing friction",
             "
 		INSERT INTO friction (uid, host, filed_by, parent, cwd, build, created_at, updated_at,
-			kind, summary, detail, command, status)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			kind, summary, detail, command, status, practice_path)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	",
             params![
                 f.uid,
@@ -138,7 +140,8 @@ impl Store {
                 f.summary,
                 f.detail,
                 encode_command(&f.command),
-                f.status
+                f.status,
+                f.practice_path
             ],
         )?;
         f.id = id;

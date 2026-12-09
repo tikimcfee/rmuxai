@@ -3018,6 +3018,7 @@ pub fn run_limitation(ctx: &Ctx, args: &LimitationArgs) -> anyhow::Result<()> {
             kind: "other".to_string(),
             new: true,
             no_command: true,
+            practice: String::new(),
             args: vec![summary],
         },
     )?;

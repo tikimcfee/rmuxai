@@ -1,0 +1,24 @@
+Proposals lists open practice change proposals stored in the hub task DB
+(or open plus recent closed proposals with --all), or prints one proposal
+in full with --show <id>.
+
+Usage:
+  agent practice proposals [--all] [--show <id>] [flags]
+
+Examples:
+  agent practice proposals
+  agent practice proposals --all --json
+  agent practice proposals --show 3
+
+Flags:
+      --all            Include recent closed proposals (up to 50)
+  -h, --help           help for proposals
+      --json           Print proposals as JSON
+      --show int       Show one proposal by ID in full
+      --store string   Target task store host (default: auto-resolved)
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

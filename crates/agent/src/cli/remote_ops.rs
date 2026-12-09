@@ -98,11 +98,20 @@ fn bus_handler_with_opts(
             template: Some(Box::new(move |c, req| {
                 super::template::serve_template(&template_share, &template_svc, c, req)
             })),
-            manage: Some(Box::new(move |_c, req| {
+            manage: Some(Box::new(move |c, req| {
                 // Capture `(bus_instance, host_ver)` BEFORE reading SQLite so the
                 // stamped version is never newer than the snapshot contents.
                 let stamp = manage_ver.as_ref().map(|v| v.snapshot());
-                super::manage::local_host_with_version(&manage_share.quiet_ctx(), &req, stamp)
+                let qctx = manage_share.quiet_ctx();
+                let is_local_caller = c
+                    .caller()
+                    .is_none_or(|caller| caller.host.eq_ignore_ascii_case(&qctx.cfg().host));
+                super::manage::local_host_with_version_and_caller(
+                    &qctx,
+                    &req,
+                    stamp,
+                    is_local_caller,
+                )
             })),
             manage_cache_pre: Some(Box::new(move |req| {
                 super::manage::manage_cache_pre(&manage_data_dir, req)

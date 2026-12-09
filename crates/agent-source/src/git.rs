@@ -1697,6 +1697,29 @@ impl GitSource {
         Ok(out)
     }
 
+    /// `HEAD`'s blob object IDs by repository-relative file path. Empty without
+    /// a `HEAD`.
+    pub fn blob_ids(&self) -> Result<HashMap<String, String>> {
+        let mut out = HashMap::new();
+        if self.head()?.is_none() {
+            return Ok(out);
+        }
+        let s = self.readonly(&["ls-tree", "-r", "-z", "HEAD", "--"])?;
+        for rec in z_split(&s) {
+            let Some((meta, rel)) = rec.split_once('\t') else {
+                continue;
+            };
+            let mut parts = meta.split(' ');
+            let _mode = parts.next();
+            if parts.next() == Some("blob")
+                && let Some(id) = parts.next()
+            {
+                out.insert(rel.to_string(), id.to_string());
+            }
+        }
+        Ok(out)
+    }
+
     /// How many revisions `to` is ahead of `from`: `0` when unknown (a bad
     /// name, or either not in this source, checked on its own); `Err` when
     /// git timed out or failed otherwise, or gave no count.

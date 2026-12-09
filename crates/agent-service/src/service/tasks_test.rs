@@ -7752,3 +7752,194 @@ fn batch_land_match_verifies_child_ancestry_and_record_check_rejects_unknown_sha
         "expected store-side ancestry refusal on LAND_MATCH_BATCH, got: {err:#}"
     );
 }
+
+#[test]
+fn practice_proposals_create_list_show_answer_and_caller_enforcement() {
+    let env = TaskTestEnv::new("hub");
+    let worker = TaskCaller::local("hub", "worker", None);
+    let other_agent = TaskCaller::local("hub", "other", None);
+    let person = TaskCaller::local("hub", "", None);
+    let remote_person = TaskCaller::local("laptop", "", None);
+
+    // 1. Agent files proposal on boundary file -> attributed to verified caller
+    //    `worker@hub`, flagged loosens_boundary_candidate = true, emits CHANGED_PRACTICE.
+    env.events.take();
+    let TaskReply::PracticeProposal(prop) = env
+        .run(
+            &worker,
+            TaskAction::PracticeProposalCreate(agent_wire::PracticeProposeRequest {
+                path: "rules/30-security.md".into(),
+                what: "Clarify remote approval rule".into(),
+                why: "Avoids confusion on leaf hosts".into(),
+                patch: String::new(),
+                base_blob: "abc123".into(),
+            }),
+        )
+        .unwrap()
+    else {
+        panic!("expected PracticeProposal");
+    };
+    assert_eq!(prop.id, 1);
+    assert_eq!(prop.status, "open");
+    assert_eq!(prop.proposed_by, "worker@hub");
+    assert!(prop.loosens_boundary_candidate);
+    let evs = env.events.take();
+    assert!(
+        evs.iter()
+            .any(|e| e.what == agent_bus::CHANGED_PRACTICE && e.id == "1"),
+        "expected CHANGED_PRACTICE event: {evs:?}"
+    );
+
+    // 2. Agent cannot decline or accept; non-proposer agent cannot withdraw.
+    let err = env
+        .run(
+            &worker,
+            TaskAction::PracticeProposalAnswer {
+                id: prop.id,
+                answer_action: "decline".into(),
+                note: "nope".into(),
+                commit: String::new(),
+            },
+        )
+        .unwrap_err();
+    assert!(format!("{err:#}").starts_with("agent-caller:"), "{err:#}");
+
+    let err = env
+        .run(
+            &worker,
+            TaskAction::PracticeProposalAnswer {
+                id: prop.id,
+                answer_action: "accept".into(),
+                note: String::new(),
+                commit: "deadbeef".into(),
+            },
+        )
+        .unwrap_err();
+    assert!(format!("{err:#}").starts_with("agent-caller:"), "{err:#}");
+
+    let err = env
+        .run(
+            &other_agent,
+            TaskAction::PracticeProposalAnswer {
+                id: prop.id,
+                answer_action: "withdraw".into(),
+                note: String::new(),
+                commit: String::new(),
+            },
+        )
+        .unwrap_err();
+    assert!(format!("{err:#}").starts_with("agent-caller:"), "{err:#}");
+
+    // Remote person cannot accept (accept is local-only on the store host).
+    let err = env
+        .run(
+            &remote_person,
+            TaskAction::PracticeProposalAnswer {
+                id: prop.id,
+                answer_action: "accept".into(),
+                note: String::new(),
+                commit: "deadbeef".into(),
+            },
+        )
+        .unwrap_err();
+    assert!(format!("{err:#}").starts_with("not-store-host:"), "{err:#}");
+
+    // 3. Any verified caller can comment; local person can accept with commit SHA.
+    let TaskReply::PracticeProposal(commented) = env
+        .run(
+            &other_agent,
+            TaskAction::PracticeProposalAnswer {
+                id: prop.id,
+                answer_action: "comment".into(),
+                note: "good catch".into(),
+                commit: String::new(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    assert_eq!(commented.notes.len(), 1);
+    assert_eq!(commented.notes[0].by, "other@hub");
+    assert_eq!(commented.notes[0].kind, "comment");
+
+    let TaskReply::PracticeProposal(accepted) = env
+        .run(
+            &person,
+            TaskAction::PracticeProposalAnswer {
+                id: prop.id,
+                answer_action: "accept".into(),
+                note: "committed".into(),
+                commit: "0123456789abcdef0123456789abcdef01234567".into(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    assert_eq!(accepted.status, "accepted");
+    assert_eq!(accepted.commit, "0123456789abcdef0123456789abcdef01234567");
+
+    // 4. Proposer agent CAN withdraw their own open proposal.
+    let TaskReply::PracticeProposal(prop2) = env
+        .run(
+            &worker,
+            TaskAction::PracticeProposalCreate(agent_wire::PracticeProposeRequest {
+                path: "rules/10-how-to-work.md".into(),
+                what: "Second idea".into(),
+                why: "Testing withdraw".into(),
+                patch: String::new(),
+                base_blob: String::new(),
+            }),
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    assert!(!prop2.loosens_boundary_candidate);
+    let TaskReply::PracticeProposal(withdrawn) = env
+        .run(
+            &worker,
+            TaskAction::PracticeProposalAnswer {
+                id: prop2.id,
+                answer_action: "withdraw".into(),
+                note: "superseded".into(),
+                commit: String::new(),
+            },
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    assert_eq!(withdrawn.status, "withdrawn");
+
+    // List open vs all + proposals_seq > 0.
+    let TaskReply::PracticeProposals(open_list) = env
+        .run(
+            &person,
+            TaskAction::PracticeProposalList {
+                include_closed: false,
+                limit_closed: 50,
+            },
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    assert!(open_list.proposals.is_empty());
+    assert!(open_list.proposals_seq > 0);
+
+    let TaskReply::PracticeProposals(all_list) = env
+        .run(
+            &person,
+            TaskAction::PracticeProposalList {
+                include_closed: true,
+                limit_closed: 50,
+            },
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    assert_eq!(all_list.proposals.len(), 2);
+}
