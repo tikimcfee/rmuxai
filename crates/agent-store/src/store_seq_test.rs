@@ -12,9 +12,10 @@ use crate::models::{Agent, CommandRecord, Friction, StateEntry};
 use crate::session_reports::{PUBLISHED_SESSION_EVENTS, SessionReport};
 use crate::sqlite::Store;
 use crate::store_seq::{
-    SEQ_SLICE_AGENTS, SEQ_SLICE_DECISIONS, SEQ_SLICE_FRICTION, SEQ_SLICE_SESSIONS, SEQ_SLICE_TASKS,
-    STORE_META_TABLE, STORE_SLICE_SEQ_TABLE, StoreSeqReader, StoreWriteBarrier, TRACKED_SEQ_SLICES,
-    TRACKED_SEQ_TABLES, TRACKED_TABLE_SLICES, TRIGGER_SCHEMA_VERSION, canonicalize_db_path,
+    SEQ_SLICE_AGENTS, SEQ_SLICE_DECISIONS, SEQ_SLICE_FINDINGS, SEQ_SLICE_FLEET, SEQ_SLICE_FRICTION,
+    SEQ_SLICE_JOBS, SEQ_SLICE_SESSIONS, SEQ_SLICE_TASKS, STORE_META_TABLE, STORE_SLICE_SEQ_TABLE,
+    StoreSeqReader, StoreWriteBarrier, TRACKED_SEQ_SLICES, TRACKED_SEQ_TABLES,
+    TRACKED_TABLE_SLICES, TRIGGER_SCHEMA_VERSION, canonicalize_db_path,
 };
 use crate::tree::open_read_only;
 
@@ -571,7 +572,10 @@ fn per_slice_counters_track_all_five_slices_independently() {
         BTreeMap::from([
             (SEQ_SLICE_AGENTS.to_string(), 0),
             (SEQ_SLICE_DECISIONS.to_string(), 0),
+            (SEQ_SLICE_FINDINGS.to_string(), 0),
+            (SEQ_SLICE_FLEET.to_string(), 0),
             (SEQ_SLICE_FRICTION.to_string(), 0),
+            (SEQ_SLICE_JOBS.to_string(), 0),
             (SEQ_SLICE_SESSIONS.to_string(), 0),
             (SEQ_SLICE_TASKS.to_string(), 0),
         ])
@@ -657,10 +661,53 @@ fn per_slice_counters_track_all_five_slices_independently() {
     let s5 = reader.read_snapshot().unwrap().unwrap();
     assert_eq!(s5.slices[SEQ_SLICE_TASKS], s4.slices[SEQ_SLICE_TASKS]);
     assert!(s5.slices[SEQ_SLICE_DECISIONS] > 0);
+    assert_eq!(s5.slices[SEQ_SLICE_JOBS], 0);
+    assert_eq!(s5.slices[SEQ_SLICE_FINDINGS], 0);
+    assert_eq!(s5.slices[SEQ_SLICE_FLEET], 0);
+
+    // 6. Jobs slice (`jobs`) moves independently of `agents`.
+    let mut job = crate::jobs::Job {
+        script: "/tmp/check.sh".into(),
+        by: "alpha".into(),
+        started_at: Time::now(),
+        unit: "job-1.scope".into(),
+        ..Default::default()
+    };
+    store.create_job(&mut job).unwrap();
+    let s6 = reader.read_snapshot().unwrap().unwrap();
+    assert_eq!(s6.slices[SEQ_SLICE_AGENTS], s5.slices[SEQ_SLICE_AGENTS]);
+    assert!(s6.slices[SEQ_SLICE_JOBS] > 0);
+    assert_eq!(s6.slices[SEQ_SLICE_FINDINGS], 0);
+    assert_eq!(s6.slices[SEQ_SLICE_FLEET], 0);
+
+    // 7. Findings slice (`findings`) moves independently of `agents` and `jobs`.
+    store
+        .add_finding(&Finding {
+            uid: "f-slice".into(),
+            host: "workstation".into(),
+            filed_by: "alpha".into(),
+            project: "proj".into(),
+            kind: "bug".into(),
+            summary: "slice finding".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let s7 = reader.read_snapshot().unwrap().unwrap();
+    assert_eq!(s7.slices[SEQ_SLICE_AGENTS], s6.slices[SEQ_SLICE_AGENTS]);
+    assert_eq!(s7.slices[SEQ_SLICE_JOBS], s6.slices[SEQ_SLICE_JOBS]);
+    assert!(s7.slices[SEQ_SLICE_FINDINGS] > 0);
+    assert_eq!(s7.slices[SEQ_SLICE_FLEET], 0);
+
+    // 8. Fleet slice (`host_state`) moves independently of `agents`/`jobs`/`findings`.
+    store.set_host_state("focus", "alpha").unwrap();
+    let s8 = reader.read_snapshot().unwrap().unwrap();
+    assert_eq!(s8.slices[SEQ_SLICE_AGENTS], s7.slices[SEQ_SLICE_AGENTS]);
+    assert_eq!(s8.slices[SEQ_SLICE_FINDINGS], s7.slices[SEQ_SLICE_FINDINGS]);
+    assert!(s8.slices[SEQ_SLICE_FLEET] > 0);
     assert_eq!(
-        s5.total,
-        s5.slices.values().sum::<i64>(),
-        "total seq must equal sum of all per-slice counters on a fresh v2 store"
+        s8.total,
+        s8.slices.values().sum::<i64>(),
+        "total seq must equal sum of all per-slice counters on a fresh v3 store"
     );
 }
 

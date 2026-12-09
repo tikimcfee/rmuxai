@@ -80,10 +80,11 @@ pub use session_reports::{PUBLISHED_SESSION_EVENTS, SessionReport};
 pub use sqlite::{ClaimUpdate, MessageEvents, Store, new_sqlite_storage};
 pub use storage::SQLiteStorage;
 pub use store_seq::{
-    SEQ_READER_BUSY_TIMEOUT, SEQ_SLICE_AGENTS, SEQ_SLICE_DECISIONS, SEQ_SLICE_FRICTION,
-    SEQ_SLICE_SESSIONS, SEQ_SLICE_TASKS, STORE_META_TABLE, STORE_SLICE_SEQ_TABLE, StoreSeqProbe,
-    StoreSeqReader, StoreSeqSnapshot, StoreWriteBarrier, TRACKED_SEQ_SLICES, TRACKED_SEQ_TABLES,
-    TRACKED_TABLE_SLICES, TRIGGER_SCHEMA_VERSION, canonicalize_db_path,
+    SEQ_READER_BUSY_TIMEOUT, SEQ_SLICE_AGENTS, SEQ_SLICE_DECISIONS, SEQ_SLICE_FINDINGS,
+    SEQ_SLICE_FLEET, SEQ_SLICE_FRICTION, SEQ_SLICE_JOBS, SEQ_SLICE_SESSIONS, SEQ_SLICE_TASKS,
+    STORE_META_TABLE, STORE_SLICE_SEQ_TABLE, StoreSeqReader, StoreSeqSnapshot, StoreWriteBarrier,
+    TRACKED_SEQ_SLICES, TRACKED_SEQ_TABLES, TRACKED_TABLE_SLICES, TRIGGER_SCHEMA_VERSION,
+    canonicalize_db_path,
 };
 pub use task_items::{
     MAX_TASK_SEQ, TASK_STORE_SCHEMA_VERSION, TaskUpdateConflictError, is_valid_host_prefix,

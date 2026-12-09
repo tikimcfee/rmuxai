@@ -183,11 +183,15 @@ pub const CHANGED_FINDINGS: &str = "findings";
 /// A [`ChangedEvent`]'s `what`: agent state or host-level agent metadata changed.
 pub const CHANGED_STATE: &str = "state";
 /// A [`ChangedEvent`]'s `what`: agents slice tables (`agents`, `runs`,
-/// `agent_events`, `state`, `messages`, `host_state`, `jobs`, `findings`)
-/// changed — emitted locally on the version-funnel fan-out by the store-level
-/// backstop when the `"agents"` per-slice write counter moves without a
-/// preceding bus event.
+/// `agent_events`, `state`, `messages`) changed — emitted locally on the
+/// version-funnel fan-out by the store-level backstop when the `"agents"`
+/// per-slice write counter moves without a preceding bus event.
 pub const CHANGED_AGENTS: &str = "agents";
+/// A [`ChangedEvent`]'s `what`: host-level fleet metadata (`host_state`: focus
+/// and client focus) changed — emitted locally on the version-funnel fan-out
+/// by the store-level backstop when the `"fleet"` per-slice write counter
+/// moves without a preceding bus event.
+pub const CHANGED_FLEET: &str = "fleet";
 /// A [`ChangedEvent`]'s `what`: fallback emitted locally on the version-funnel
 /// fan-out when the store-level backstop observes a store change without
 /// per-slice attribution (a pre-v2 store lacking `store_slice_seq`, an atomic

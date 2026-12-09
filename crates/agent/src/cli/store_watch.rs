@@ -6,17 +6,17 @@
 //! [`agent_bus::HostVersionFunnel`] re-reads `store_meta.seq` /
 //! `store_slice_seq` without timers or polling.
 //!
-//! On write notifications (`IN_MODIFY` / `NOTE_WRITE`), the watcher first runs
-//! a cheap read-only probe (`PRAGMA data_version` + `store_meta.seq`) on this
-//! watcher thread. Whenever a commit is already visible in `-shm`, the watcher
-//! skips [`agent_store::StoreWriteBarrier`] completely (never taking
-//! `WAL_WRITE_LOCK` on visible writes). Only when a write wake observes an
-//! unchanged `(seq, data_version)` — indicating an in-flight WAL write that
-//! has not yet published its `-shm` header — does the watcher run the bounded
-//! (200 ms) barrier. If that barrier times out with `seq` still unchanged, the
-//! watcher marks a fail-safe `barrier_pending` flag, surfaces
-//! `"degraded: barrier timeout: ..."` in [`StoreBackstopStatus`], and retries
-//! on the next OS or Zenoh event (zero timers).
+//! On every write notification (`IN_MODIFY` / `IN_CREATE` / `IN_MOVED_TO` on
+//! Linux; `NOTE_WRITE` / `NOTE_EXTEND` / `NOTE_ATTRIB` on macOS), the watcher
+//! runs a dedicated [`agent_store::StoreWriteBarrier`] (`BEGIN IMMEDIATE;
+//! ROLLBACK;`, bounded by 200 ms, zero WAL writes) **on this watcher thread**
+//! before waking the funnel. Because all write transactions in `agent-store`
+//! use `BEGIN IMMEDIATE`, writers honor `busy_timeout` cleanly under WAL
+//! contention and never hit immediate deferred-upgrade `SQLITE_BUSY`. If the
+//! barrier times out with `store_meta.seq` still unchanged, the watcher sets a
+//! fail-safe `barrier_pending` flag, surfaces `"degraded: barrier timeout: ..."`
+//! in [`StoreBackstopStatus`], and retries on the next OS or Zenoh event (zero
+//! timers).
 
 use std::ffi::OsString;
 use std::io;
@@ -190,18 +190,16 @@ impl StoreBackstopStatus {
 }
 
 /// Optional write-visibility barrier callback executed on the watcher thread
-/// only when a write wake observes an unchanged `(seq, data_version)` or when
-/// retrying a previously timed-out barrier.
+/// on write wakes (and when retrying a previously timed-out barrier).
 pub type WriteBarrierHook = Arc<dyn Fn() -> anyhow::Result<()> + Send + Sync>;
 
-type SeqProbeHook = Arc<dyn Fn() -> anyhow::Result<agent_store::StoreSeqProbe> + Send + Sync>;
+type SeqTotalHook = Arc<dyn Fn() -> anyhow::Result<Option<i64>> + Send + Sync>;
 
 #[allow(dead_code)]
 pub(super) struct WatcherDriver {
     wake: agent_bus::StoreWake,
     barrier: Option<WriteBarrierHook>,
-    probe: Option<SeqProbeHook>,
-    last_probe: Option<agent_store::StoreSeqProbe>,
+    read_seq: Option<SeqTotalHook>,
     barrier_pending: Arc<AtomicBool>,
     status: StoreBackstopStatus,
 }
@@ -211,16 +209,14 @@ impl WatcherDriver {
     fn new(
         wake: agent_bus::StoreWake,
         barrier: Option<WriteBarrierHook>,
-        probe: Option<SeqProbeHook>,
+        read_seq: Option<SeqTotalHook>,
         barrier_pending: Arc<AtomicBool>,
         status: StoreBackstopStatus,
     ) -> Self {
-        let last_probe = probe.as_ref().and_then(|p| p().ok());
         Self {
             wake,
             barrier,
-            probe,
-            last_probe,
+            read_seq,
             barrier_pending,
             status,
         }
@@ -232,96 +228,50 @@ impl WatcherDriver {
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn on_retry(&mut self) {
+    fn on_retry(&self) {
         if self.barrier_pending.load(Ordering::Acquire) {
-            self.on_event(false, false);
+            self.run_barrier_and_wake();
         }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn on_event(&mut self, run_conditional_barrier: bool, force_wake: bool) {
-        let pending = self.barrier_pending.load(Ordering::Acquire);
-        let Some(barrier) = self.barrier.as_ref() else {
-            if force_wake {
-                self.wake.notify();
-            }
-            return;
-        };
-
-        let before = self.probe.as_ref().and_then(|p| p().ok());
-        let seq_changed = match (&self.last_probe, &before) {
-            (Some(prev), Some(cur)) => prev.seq != cur.seq,
-            (None, Some(cur)) => cur.seq.is_some(),
-            _ => false,
-        };
-        let commit_visible = match (&self.last_probe, &before) {
-            (Some(prev), Some(cur)) => {
-                prev.seq != cur.seq || prev.ino != cur.ino || prev.data_version != cur.data_version
-            }
-            (None, Some(_)) => true,
-            _ => false,
-        };
-
-        let need_barrier = if pending {
-            // A prior barrier timed out with unchanged seq. If seq already
-            // advanced on its own, the stalled commit is visible and we clear
-            // pending without touching WAL_WRITE_LOCK; otherwise retry the
-            // barrier to confirm or wait out the stalled writer.
-            !seq_changed
-        } else if run_conditional_barrier {
-            // Only take WAL_WRITE_LOCK when a write wake observes no visible
-            // commit in `-shm` (both `seq` and `(ino, data_version)` unchanged).
-            self.probe.is_none() || !commit_visible
+    fn on_event(&self, is_write_wake: bool) {
+        if is_write_wake || self.barrier_pending.load(Ordering::Acquire) {
+            self.run_barrier_and_wake();
         } else {
-            false
-        };
-
-        if !need_barrier {
-            if let Some(cur) = before {
-                self.last_probe = Some(cur);
-            }
-            if pending && seq_changed {
-                self.barrier_pending.store(false, Ordering::Release);
-                self.status.clear_barrier_degraded();
-            }
-            if force_wake || seq_changed {
-                self.wake.notify();
-            }
-            return;
+            self.wake.notify();
         }
+    }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn run_barrier_and_wake(&self) {
+        let Some(barrier) = self.barrier.as_ref() else {
+            self.wake.notify();
+            return;
+        };
+        let before_seq = self.read_seq.as_ref().and_then(|r| r().ok().flatten());
         match barrier() {
             Ok(()) => {
                 self.barrier_pending.store(false, Ordering::Release);
                 self.status.clear_barrier_degraded();
-                if let Some(after) = self.probe.as_ref().and_then(|p| p().ok()) {
-                    self.last_probe = Some(after);
-                } else if let Some(cur) = before {
-                    self.last_probe = Some(cur);
-                }
-                self.wake.notify();
             }
             Err(e) => {
-                let after = self.probe.as_ref().and_then(|p| p().ok());
-                let seq_moved = match (&self.last_probe, &after) {
-                    (Some(prev), Some(cur)) => prev.seq != cur.seq,
-                    (None, Some(cur)) => cur.seq.is_some(),
+                let after_seq = self.read_seq.as_ref().and_then(|r| r().ok().flatten());
+                let seq_moved = match (before_seq, after_seq) {
+                    (Some(b), Some(a)) => a != b,
+                    (None, Some(_)) => true,
                     _ => false,
                 };
                 if seq_moved {
-                    self.last_probe = after;
                     self.barrier_pending.store(false, Ordering::Release);
                     self.status.clear_barrier_degraded();
                 } else {
-                    if let Some(cur) = after.or(before) {
-                        self.last_probe = Some(cur);
-                    }
                     self.barrier_pending.store(true, Ordering::Release);
                     self.status.set_barrier_degraded(format!("{e:#}"));
                 }
-                self.wake.notify();
             }
         }
+        self.wake.notify();
     }
 }
 
@@ -380,21 +330,20 @@ impl StoreFileWatcher {
         let barrier_pending = Arc::new(AtomicBool::new(false));
         let status = StoreBackstopStatus::new_running();
 
-        // Arm the OS watch BEFORE taking the initial probe snapshot so any
-        // commit landing after arming has a strictly newer `(seq, data_version)`.
         let state = platform::WatchState::arm(&canon, ctrl_rd.as_raw_fd())?;
 
-        // Open a dedicated read-only probe handle ONLY when a barrier is
-        // present (so `barrier = None` keeps zero SQLite handles open).
-        let probe: Option<SeqProbeHook> = if barrier.is_some() {
+        // Open a dedicated read-only seq handle ONLY when a barrier is present
+        // (used to tell whether `seq` moved across a barrier timeout, while
+        // `barrier = None` keeps zero SQLite handles open).
+        let read_seq: Option<SeqTotalHook> = if barrier.is_some() {
             match agent_store::StoreSeqReader::open(&canon) {
                 Ok(reader) => {
                     let reader = Arc::new(reader);
-                    Some(Arc::new(move || reader.read_probe()))
+                    Some(Arc::new(move || reader.read_seq()))
                 }
                 Err(e) => {
                     eprintln!(
-                        "agent bus: store watcher probe reader unavailable for {}: {e:#}",
+                        "agent bus: store watcher seq reader unavailable for {}: {e:#}",
                         canon.display()
                     );
                     None
@@ -407,7 +356,7 @@ impl StoreFileWatcher {
         let driver = WatcherDriver::new(
             wake,
             barrier,
-            probe,
+            read_seq,
             Arc::clone(&barrier_pending),
             status.clone(),
         );
@@ -523,8 +472,8 @@ mod platform {
     /// Watch write/create/rename, close-after-write, and directory invalidation.
     ///
     /// - `IN_MODIFY | IN_CREATE | IN_MOVED_TO` catch active WAL/DB writes and
-    ///   atomic DB renames, running the bounded write barrier only when a
-    ///   read-only probe sees an unchanged `(seq, data_version)`.
+    ///   atomic DB renames, running the bounded write barrier before waking
+    ///   the funnel.
     /// - `IN_CLOSE_WRITE` catches a short-lived CLI closing or dying after its
     ///   `-shm` wal-index header write, waking directly when healthy and
     ///   retrying any pending timed-out barrier when degraded.
@@ -664,7 +613,7 @@ mod platform {
         ctrl_rd: OwnedFd,
         stop_flag: Arc<AtomicBool>,
         retry_flag: Arc<AtomicBool>,
-        mut driver: WatcherDriver,
+        driver: WatcherDriver,
     ) {
         while !stop_flag.load(Ordering::Acquire) {
             let mut fds = [
@@ -712,7 +661,7 @@ mod platform {
                     match open_inotify_dir(&state.dir) {
                         Ok(new_fd) => {
                             state.inotify_fd = new_fd;
-                            driver.on_event(true, true);
+                            driver.on_event(true);
                             handled_os_event = true;
                         }
                         Err(e) => {
@@ -723,12 +672,12 @@ mod platform {
                         }
                     }
                 } else if drained.saw_write {
-                    driver.on_event(true, true);
+                    driver.on_event(true);
                     handled_os_event = true;
                 } else if drained.saw_close_write {
                     // Writer closed its fd: wake directly when healthy, or
                     // retry a previously timed-out barrier when degraded.
-                    driver.on_event(false, true);
+                    driver.on_event(false);
                     handled_os_event = true;
                 }
             }
@@ -933,7 +882,7 @@ mod platform {
         ctrl_rd: OwnedFd,
         stop_flag: Arc<AtomicBool>,
         retry_flag: Arc<AtomicBool>,
-        mut driver: WatcherDriver,
+        driver: WatcherDriver,
     ) {
         let mut events = [libc::kevent {
             ident: 0,
@@ -1058,7 +1007,7 @@ mod platform {
             }
 
             if should_wake {
-                driver.on_event(true, true);
+                driver.on_event(true);
             } else if should_retry {
                 driver.on_retry();
             }
@@ -1342,85 +1291,82 @@ mod tests {
     }
 
     #[test]
-    fn watcher_driver_skips_barrier_when_commit_visible_and_retries_only_when_pending() {
-        let probe_state = Arc::new(Mutex::new(agent_store::StoreSeqProbe {
-            seq: Some(0),
-            ino: Some((1, 100)),
-            data_version: 2,
-        }));
-        let probe_r = Arc::clone(&probe_state);
+    fn watcher_driver_runs_barrier_on_every_write_wake_and_retries_when_pending() {
+        let seq_state = Arc::new(AtomicI64::new(0));
+        let seq_r = Arc::clone(&seq_state);
         let barrier_calls = Arc::new(AtomicUsize::new(0));
         let barrier_calls_cb = Arc::clone(&barrier_calls);
         let fail_barrier = Arc::new(AtomicBool::new(false));
         let fail_cb = Arc::clone(&fail_barrier);
+        let bump_during_fail = Arc::new(AtomicBool::new(false));
+        let bump_cb = Arc::clone(&bump_during_fail);
+        let seq_in_barrier = Arc::clone(&seq_state);
 
         let (_backstop, wake) = agent_bus::StoreBackstop::new(Arc::new(|| Ok(None)));
         let pending = Arc::new(AtomicBool::new(false));
         let status = StoreBackstopStatus::new_running();
-        let mut driver = super::WatcherDriver::new(
+        let driver = super::WatcherDriver::new(
             wake,
             Some(Arc::new(move || {
                 barrier_calls_cb.fetch_add(1, Ordering::SeqCst);
                 if fail_cb.load(Ordering::SeqCst) {
+                    if bump_cb.swap(false, Ordering::SeqCst) {
+                        seq_in_barrier.fetch_add(1, Ordering::SeqCst);
+                    }
                     anyhow::bail!("database is locked");
                 }
                 Ok(())
             })),
-            Some(Arc::new(move || Ok(probe_r.lock().unwrap().clone()))),
+            Some(Arc::new(move || Ok(Some(seq_r.load(Ordering::SeqCst))))),
             Arc::clone(&pending),
             status.clone(),
         );
 
-        // 1. Visible tracked commit (`seq` advanced) -> skips barrier!
-        {
-            let mut g = probe_state.lock().unwrap();
-            g.seq = Some(1);
-            g.data_version = 3;
-        }
-        driver.on_event(true, true);
-        assert_eq!(barrier_calls.load(Ordering::SeqCst), 0);
-        assert!(!pending.load(Ordering::SeqCst));
-        assert_eq!(status.label(), "running");
-
-        // 2. Visible untracked commit (`data_version` advanced, `seq` same) -> skips barrier!
-        probe_state.lock().unwrap().data_version = 4;
-        driver.on_event(true, true);
-        assert_eq!(barrier_calls.load(Ordering::SeqCst), 0);
-
-        // 3. Inode replacement (DB rename, same `seq`) -> skips barrier!
-        probe_state.lock().unwrap().ino = Some((1, 200));
-        driver.on_event(true, true);
-        assert_eq!(barrier_calls.load(Ordering::SeqCst), 0);
-
-        // 4. Unchanged `(seq, ino, data_version)` on a write wake -> runs barrier once!
-        driver.on_event(true, true);
+        // 1. Write wake ALWAYS runs barrier (never skips on seq/data_version change).
+        seq_state.store(1, Ordering::SeqCst);
+        driver.on_event(true);
         assert_eq!(barrier_calls.load(Ordering::SeqCst), 1);
         assert!(!pending.load(Ordering::SeqCst));
         assert_eq!(status.label(), "running");
 
-        // 5. Unchanged `(seq, ino, data_version)` + barrier timeout -> sets pending & degraded!
+        // 2. Non-write wake (`IN_CLOSE_WRITE`) when healthy skips barrier.
+        driver.on_event(false);
+        assert_eq!(barrier_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Barrier timeout with unchanged `seq` sets `barrier_pending` + degraded status.
         fail_barrier.store(true, Ordering::SeqCst);
-        driver.on_event(true, true);
+        driver.on_event(true);
         assert_eq!(barrier_calls.load(Ordering::SeqCst), 2);
         assert!(pending.load(Ordering::SeqCst));
         assert!(status.label().starts_with("degraded: barrier timeout:"));
         assert!(!status.is_running());
 
-        // 6. Retry while still healthy (`on_retry` or `IN_CLOSE_WRITE`) -> runs barrier, clears pending!
+        // 4. Zenoh retry (`on_retry`) re-runs barrier and clears pending + degraded on Ok.
         fail_barrier.store(false, Ordering::SeqCst);
         driver.on_retry();
         assert_eq!(barrier_calls.load(Ordering::SeqCst), 3);
         assert!(!pending.load(Ordering::SeqCst));
         assert_eq!(status.label(), "running");
 
-        // 7. Timeout followed by seq advancing before retry -> clears pending WITHOUT running barrier!
+        // 5. `on_retry` is a no-op when not pending.
+        driver.on_retry();
+        assert_eq!(barrier_calls.load(Ordering::SeqCst), 3);
+
+        // 6. Timeout again, then `IN_CLOSE_WRITE` (`on_event(false)`) retries while pending.
         fail_barrier.store(true, Ordering::SeqCst);
-        driver.on_event(true, true);
-        assert_eq!(barrier_calls.load(Ordering::SeqCst), 4);
+        driver.on_event(true);
         assert!(pending.load(Ordering::SeqCst));
-        probe_state.lock().unwrap().seq = Some(2);
-        driver.on_event(false, true);
-        assert_eq!(barrier_calls.load(Ordering::SeqCst), 4);
+        fail_barrier.store(false, Ordering::SeqCst);
+        driver.on_event(false);
+        assert_eq!(barrier_calls.load(Ordering::SeqCst), 5);
+        assert!(!pending.load(Ordering::SeqCst));
+        assert_eq!(status.label(), "running");
+
+        // 7. Timeout where `seq` actually advanced during the barrier wait does not stay degraded.
+        fail_barrier.store(true, Ordering::SeqCst);
+        bump_during_fail.store(true, Ordering::SeqCst);
+        driver.on_event(true);
+        assert_eq!(barrier_calls.load(Ordering::SeqCst), 6);
         assert!(!pending.load(Ordering::SeqCst));
         assert_eq!(status.label(), "running");
     }

@@ -34,10 +34,10 @@ use uuid::Uuid;
 
 use crate::client::{Conn, Msg, SubscribeKey, Subscription};
 use crate::contract::{
-    CHANGED_AGENTS, CHANGED_DECISIONS, CHANGED_FINDINGS, CHANGED_FRICTION, CHANGED_JOBS,
-    CHANGED_RESTART, CHANGED_SESSIONS, CHANGED_STATE, CHANGED_STORE, CHANGED_TASKS, ChangedEvent,
-    subject_all_status, subject_changed, subject_client_focus, subject_focus, subject_lifecycle,
-    subject_message, subject_session, validate_host,
+    CHANGED_AGENTS, CHANGED_DECISIONS, CHANGED_FINDINGS, CHANGED_FLEET, CHANGED_FRICTION,
+    CHANGED_JOBS, CHANGED_RESTART, CHANGED_SESSIONS, CHANGED_STATE, CHANGED_STORE, CHANGED_TASKS,
+    ChangedEvent, subject_all_status, subject_changed, subject_client_focus, subject_focus,
+    subject_lifecycle, subject_message, subject_session, validate_host,
 };
 use crate::events::decode_changed_event;
 use crate::runtime::{CancelFn, Context, block_on};
@@ -705,19 +705,23 @@ pub(crate) fn event_absorbed_slices(prefix: &str, msg: &Msg) -> AbsorbedSlices {
             return AbsorbedSlices::None;
         };
         return match ev.what.as_str() {
-            CHANGED_AGENTS | CHANGED_STATE | CHANGED_JOBS | CHANGED_FINDINGS => {
-                AbsorbedSlices::One(CHANGED_AGENTS)
-            }
+            CHANGED_AGENTS | CHANGED_STATE => AbsorbedSlices::One(CHANGED_AGENTS),
             CHANGED_SESSIONS => AbsorbedSlices::One(CHANGED_SESSIONS),
             CHANGED_FRICTION => AbsorbedSlices::One(CHANGED_FRICTION),
             CHANGED_TASKS => AbsorbedSlices::One(CHANGED_TASKS),
             CHANGED_DECISIONS => AbsorbedSlices::One(CHANGED_DECISIONS),
+            CHANGED_JOBS => AbsorbedSlices::One(CHANGED_JOBS),
+            CHANGED_FINDINGS => AbsorbedSlices::One(CHANGED_FINDINGS),
+            CHANGED_FLEET => AbsorbedSlices::One(CHANGED_FLEET),
             CHANGED_STORE => AbsorbedSlices::All,
             _ => AbsorbedSlices::None,
         };
     }
     if rest == "session" {
         return AbsorbedSlices::One(CHANGED_SESSIONS);
+    }
+    if rest == "focus" || rest.starts_with("focus/") {
+        return AbsorbedSlices::One(CHANGED_FLEET);
     }
     AbsorbedSlices::One(CHANGED_AGENTS)
 }
@@ -1055,10 +1059,13 @@ mod tests {
         StoreReaderState, StoreSeqSnapshot, VersionBump, own_host_version_keys,
     };
     use crate::client::{Msg, SubscribeKey, Subscription};
+    use crate::client_focus::ClientFocus;
     use crate::contract::{
-        CHANGED_AGENTS, CHANGED_DATA, CHANGED_DECISIONS, CHANGED_FRICTION, CHANGED_HISTORY,
-        CHANGED_PRACTICE, CHANGED_RESTART, CHANGED_ROSTER, CHANGED_SESSIONS, CHANGED_STORE,
-        CHANGED_TASKS, CHANGED_USAGE, ChangedEvent, StatusEvent, subject_changed, subject_status,
+        CHANGED_AGENTS, CHANGED_DATA, CHANGED_DECISIONS, CHANGED_FINDINGS, CHANGED_FLEET,
+        CHANGED_FRICTION, CHANGED_HISTORY, CHANGED_JOBS, CHANGED_PRACTICE, CHANGED_RESTART,
+        CHANGED_ROSTER, CHANGED_SESSIONS, CHANGED_STORE, CHANGED_TASKS, CHANGED_USAGE,
+        ChangedEvent, FocusEvent, StatusEvent, subject_changed, subject_client_focus,
+        subject_focus, subject_status,
     };
 
     const TIMEOUT: Duration = Duration::from_secs(5);
@@ -1095,6 +1102,9 @@ mod tests {
             (CHANGED_FRICTION.to_string(), 0),
             (CHANGED_TASKS.to_string(), 0),
             (CHANGED_DECISIONS.to_string(), 0),
+            (CHANGED_JOBS.to_string(), 0),
+            (CHANGED_FINDINGS.to_string(), 0),
+            (CHANGED_FLEET.to_string(), 0),
         ]);
         for &(k, v) in entries {
             slices.insert(k.to_string(), v);
@@ -1783,6 +1793,90 @@ mod tests {
         assert!(matches!(
             e7.event,
             agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_STORE
+        ));
+        funnel.stop();
+    }
+
+    #[test]
+    fn healthy_jobs_findings_and_focus_events_do_not_hide_killed_agents_write() {
+        let (msg_tx, sub) = Subscription::from_test_channel(16);
+        let state = Arc::new(HostVersionState::new());
+        let snap = Arc::new(Mutex::new(slice_snap(&[])));
+        let snap_r = Arc::clone(&snap);
+        let (backstop, wake) =
+            StoreBackstop::new(Arc::new(move || Ok(Some(snap_r.lock().unwrap().clone()))));
+
+        let fanout = FunnelFanout::new_inner();
+        let (ev_tx, ev_rx) = mpsc::channel::<FunnelEvent>();
+        let _guard = fanout.register(Arc::new(move |ev| {
+            let _ = ev_tx.send(ev.clone());
+        }));
+
+        let funnel = HostVersionFunnel::start_with_sub_fanout_and_backstop(
+            "workstation",
+            sub,
+            Arc::clone(&state),
+            None,
+            fanout,
+            Some(backstop),
+        )
+        .unwrap();
+
+        // Killed writer commits to `agents` (0 -> 1); concurrently healthy jobs,
+        // findings, focus, and client_focus writers commit and deliver their
+        // Zenoh events BEFORE the store wake. None of them may absorb `agents`!
+        *snap.lock().unwrap() = slice_snap(&[
+            (CHANGED_AGENTS, 1),
+            (CHANGED_JOBS, 1),
+            (CHANGED_FINDINGS, 1),
+            (CHANGED_FLEET, 2),
+        ]);
+        msg_tx
+            .try_send(changed_msg("workstation", CHANGED_JOBS))
+            .unwrap();
+        msg_tx
+            .try_send(changed_msg("workstation", CHANGED_FINDINGS))
+            .unwrap();
+        msg_tx
+            .try_send(Msg::new(
+                subject_focus("workstation"),
+                serde_json::to_vec(&FocusEvent {
+                    host: "workstation".into(),
+                    agent: "alpha".into(),
+                    at: crate::gotime::now(),
+                    ..Default::default()
+                })
+                .unwrap(),
+            ))
+            .unwrap();
+        msg_tx
+            .try_send(Msg::new(
+                subject_client_focus("workstation", "wall"),
+                serde_json::to_vec(&ClientFocus {
+                    host: "workstation".into(),
+                    target_host: "workstation".into(),
+                    client: "wall".into(),
+                    agent: Some("alpha".into()),
+                    at: crate::gotime::now(),
+                    ..Default::default()
+                })
+                .unwrap(),
+            ))
+            .unwrap();
+        for _ in 0..4 {
+            let _ = ev_rx.recv_timeout(TIMEOUT).unwrap();
+        }
+        assert_eq!(state.host_ver(), 5);
+
+        // Now the store wake arrives: `jobs`, `findings`, and `fleet` were
+        // absorbed by their own healthy events, while `agents` was NOT absorbed
+        // and MUST emit exact `Changed("agents")`!
+        wake.notify();
+        let ev = ev_rx.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(ev.host_ver, 6);
+        assert!(matches!(
+            ev.event,
+            agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_AGENTS && c.id.is_empty()
         ));
         funnel.stop();
     }

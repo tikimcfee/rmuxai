@@ -2124,7 +2124,7 @@ impl Model {
                 self.read_host_opts(host, &[Slice::Agents, Slice::Sessions], change == "removed")
             }
             BusLine::Changed { host, what, id } => match what.as_str() {
-                "agents" => {
+                "agents" | "state" => {
                     self.read_host_versioned(host, &[Slice::Agents], bus_instance, host_ver)
                 }
                 "sessions" => {
@@ -6136,7 +6136,33 @@ mod tests {
             assert_eq!(m.host_read_done(&follow, Ok(hv3), now()), Effect::None);
         }
 
-        // 2. Fleet slices (`tasks`, `decisions`) gate per slice on `host_ver` and
+        // 2. `changed(state)` refreshes `Slice::Agents` (per-slice `host_ver`-gated),
+        //    while OP_FLEET-only backstop slices (`jobs`, `findings`, `fleet`) emit
+        //    no unnecessary `Slice::Agents` reads.
+        assert_eq!(
+            m.on_bus_at(&changed("hub", "state"), "inst-1", 14),
+            Effect::None
+        );
+        let r_state = one_read(m.on_bus_at(&changed("hub", "state"), "inst-1", 15));
+        assert_eq!(r_state.slices, vec![Slice::Agents]);
+        assert!(!r_state.fresh);
+        let mut hv_state = host_view("hub");
+        hv_state.hosts[0].slices = vec![Slice::Agents];
+        hv_state.hosts[0].bus_instance = "inst-1".into();
+        hv_state.hosts[0].host_ver = 15;
+        assert_eq!(
+            m.host_read_done(&r_state, Ok(hv_state), now()),
+            Effect::None
+        );
+        for fleet_only in ["jobs", "findings", "fleet"] {
+            assert_eq!(
+                m.on_bus_at(&changed("hub", fleet_only), "inst-1", 16),
+                Effect::None,
+                "OP_FLEET-only changed({fleet_only}) must not trigger Slice::Agents read"
+            );
+        }
+
+        // 3. Fleet slices (`tasks`, `decisions`) gate per slice on `host_ver` and
         //    refresh ONLY their exact fleet slice (`fresh = false`).
         for (what, slice) in [("tasks", Slice::Tasks), ("decisions", Slice::Decisions)] {
             let ev = changed("hub", what);

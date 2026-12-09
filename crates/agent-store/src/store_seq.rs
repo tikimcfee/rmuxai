@@ -38,7 +38,7 @@ pub const STORE_SLICE_SEQ_TABLE: &str = "store_slice_seq";
 ///
 /// Bump this whenever [`TRACKED_TABLE_SLICES`] or [`PUBLISHED_SESSION_EVENTS`]
 /// changes.
-pub const TRIGGER_SCHEMA_VERSION: i64 = 2;
+pub const TRIGGER_SCHEMA_VERSION: i64 = 3;
 
 /// Busy timeout used by [`StoreSeqReader`] and [`StoreWriteBarrier`] so a slow
 /// writer or checkpoint cannot stall the version funnel or watcher thread for
@@ -53,6 +53,9 @@ pub const SEQ_SLICE_SESSIONS: &str = "sessions";
 pub const SEQ_SLICE_FRICTION: &str = "friction";
 pub const SEQ_SLICE_TASKS: &str = "tasks";
 pub const SEQ_SLICE_DECISIONS: &str = "decisions";
+pub const SEQ_SLICE_JOBS: &str = "jobs";
+pub const SEQ_SLICE_FINDINGS: &str = "findings";
+pub const SEQ_SLICE_FLEET: &str = "fleet";
 
 /// All slice counters seeded in [`STORE_SLICE_SEQ_TABLE`].
 pub const TRACKED_SEQ_SLICES: &[&str] = &[
@@ -61,6 +64,9 @@ pub const TRACKED_SEQ_SLICES: &[&str] = &[
     SEQ_SLICE_FRICTION,
     SEQ_SLICE_TASKS,
     SEQ_SLICE_DECISIONS,
+    SEQ_SLICE_JOBS,
+    SEQ_SLICE_FINDINGS,
+    SEQ_SLICE_FLEET,
 ];
 
 /// Explicit allowlist mapping each tracked table to its `OP_MANAGE` /
@@ -72,16 +78,22 @@ pub const TRACKED_SEQ_SLICES: &[&str] = &[
 /// audit rows (`command_log`, written on read-only commands like `list` and
 /// `manage view`), and internal bookkeeping (`store_meta`, `store_slice_seq`)
 /// are deliberately excluded so read commands never bump `host_ver`.
+///
+/// `OP_FLEET`-only tables (`host_state`, `jobs`, `findings`) live in dedicated
+/// slices separate from `agents` so healthy `focus` / `jobs` / `findings`
+/// events can never absorb the `agents` slice counter.
 pub const TRACKED_TABLE_SLICES: &[(&str, &str)] = &[
-    // Agents, runs, events, state, messages, host focus/metadata, jobs, findings.
+    // Agents, runs, events, state, messages (`OP_MANAGE` `Slice::Agents`).
     ("agents", SEQ_SLICE_AGENTS),
     ("runs", SEQ_SLICE_AGENTS),
     ("agent_events", SEQ_SLICE_AGENTS),
     ("state", SEQ_SLICE_AGENTS),
     ("messages", SEQ_SLICE_AGENTS),
-    ("host_state", SEQ_SLICE_AGENTS),
-    ("jobs", SEQ_SLICE_AGENTS),
-    ("findings", SEQ_SLICE_AGENTS),
+    // Host-level fleet metadata (`focus`, `client_focus`, `OP_FLEET`).
+    ("host_state", SEQ_SLICE_FLEET),
+    // Fleet jobs and findings (`OP_FLEET`).
+    ("jobs", SEQ_SLICE_JOBS),
+    ("findings", SEQ_SLICE_FINDINGS),
     // Sessions (session_reports INSERT/UPDATE filtered to PUBLISHED_SESSION_EVENTS).
     ("session_reports", SEQ_SLICE_SESSIONS),
     ("untracked_sessions", SEQ_SLICE_SESSIONS),
@@ -139,21 +151,6 @@ pub struct StoreSeqSnapshot {
     pub slices: BTreeMap<String, i64>,
 }
 
-/// Lightweight read-only probe used by the OS file watcher to decide whether a
-/// write event already observes a committed WAL transaction in `-shm` without
-/// touching `WAL_WRITE_LOCK`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoreSeqProbe {
-    /// Current `store_meta.seq`, or `None` on a pre-migration store.
-    pub seq: Option<i64>,
-    /// Current `(dev, ino)` of the canonical database file, if known.
-    pub ino: Option<(u64, u64)>,
-    /// SQLite `PRAGMA data_version` read BEFORE `seq`, so any visible external
-    /// commit (tracked or untracked) advances `data_version` and `seq` reads a
-    /// WAL snapshot at least as new.
-    pub data_version: i64,
-}
-
 fn quote_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
@@ -192,6 +189,10 @@ fn desired_triggers(conn: &Connection) -> Result<BTreeMap<String, String>> {
             let qtrig = quote_ident(&trig_name);
             let when_clause = if table == "session_reports" && op != "DELETE" {
                 format!(" WHEN NEW.event IN ({published_list})")
+            } else if table == "task_meta" && op != "DELETE" {
+                // `create_decision` advances `task_meta.next_decision_seq` alongside
+                // inserting into `decisions`; keep it from spuriously bumping `tasks`.
+                " WHEN NEW.key != 'next_decision_seq'".to_string()
             } else {
                 String::new()
             };
@@ -583,26 +584,6 @@ impl StoreSeqReader {
         let conn = self.ensure_conn(&mut guard)?;
         query_seq_snapshot_on_conn(conn)
     }
-
-    /// Reads `(PRAGMA data_version, store_meta.seq, ino)` in that exact order
-    /// so `seq` is guaranteed to observe a WAL snapshot at least as new as
-    /// `data_version`. Used on the OS file-watcher thread to skip
-    /// [`StoreWriteBarrier::wait`] whenever a commit is already visible in
-    /// `-shm`.
-    pub fn read_probe(&self) -> Result<StoreSeqProbe> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let conn = self.ensure_conn(&mut guard)?;
-        let data_version: i64 = conn
-            .query_row("PRAGMA data_version", [], |r| int(r, 0))
-            .context("reading PRAGMA data_version on store seq probe")?;
-        let seq = query_seq_on_conn(conn)?;
-        let ino = guard.ino;
-        Ok(StoreSeqProbe {
-            seq,
-            ino,
-            data_version,
-        })
-    }
 }
 
 /// Dedicated lightweight read-write SQLite connection used strictly as a
@@ -611,11 +592,11 @@ impl StoreSeqReader {
 /// In SQLite WAL mode, a committing writer writes frames to `-wal` (firing
 /// `IN_MODIFY` / `NOTE_WRITE`) **before** updating the wal-index header in
 /// `-shm` and releasing the WAL write lock. Running [`Self::wait`] on the OS
-/// watcher thread **only when a read-only probe observes an unchanged
-/// `(seq, data_version)`** waits out an in-flight commit (bounded by
-/// [`SEQ_READER_BUSY_TIMEOUT`], 200 ms) without blocking `HostVersionFunnel`'s
-/// Zenoh loop, without writing WAL frames, and without taking `WAL_WRITE_LOCK`
-/// on already-visible commits.
+/// watcher thread on every write wake waits out any in-flight commit (bounded
+/// by [`SEQ_READER_BUSY_TIMEOUT`], 200 ms) without blocking
+/// `HostVersionFunnel`'s Zenoh loop and without writing WAL frames. Because
+/// all write transactions in `agent-store` use `BEGIN IMMEDIATE`, writers
+/// honor `busy_timeout` cleanly under contention.
 pub struct StoreWriteBarrier {
     db_path: PathBuf,
     inner: Mutex<SeqReaderState>,

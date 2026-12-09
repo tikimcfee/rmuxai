@@ -9,13 +9,14 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use agent_bus::{
-    AGENT_CHANGE_SPAWNED, CHANGED_AGENTS, CHANGED_DECISIONS, CHANGED_FINDINGS, CHANGED_FRICTION,
-    CHANGED_HISTORY, CHANGED_SESSIONS, CHANGED_STATE, CHANGED_TASKS, ChangedEvent, Context,
-    DEFAULT_RPC_TIMEOUT, DecisionKind, DecisionNeeds, FleetHost, FleetRequest, HostVersionFunnel,
-    HostVersionState, OP_FLEET, OP_MANAGE, RPCResponse, RpcClient, StoreBackstop, TEMPLATE_START,
-    TaskAction, TaskConfigSetCheckRequest, TaskConfigSetFloorRequest, TaskRequest, TemplateRequest,
-    decode_agent_change, decode_changed_event, publish_changed, serve_rpc, subject_changed,
-    subject_lifecycle, subject_local, subject_rpc_from,
+    AGENT_CHANGE_SPAWNED, CHANGED_AGENTS, CHANGED_DECISIONS, CHANGED_FINDINGS, CHANGED_FLEET,
+    CHANGED_FRICTION, CHANGED_HISTORY, CHANGED_JOBS, CHANGED_SESSIONS, CHANGED_STATE,
+    CHANGED_TASKS, ChangedEvent, Context, DEFAULT_RPC_TIMEOUT, DecisionKind, DecisionNeeds,
+    FleetHost, FleetRequest, HostVersionFunnel, HostVersionState, OP_FLEET, OP_MANAGE, RPCResponse,
+    RpcClient, StoreBackstop, TEMPLATE_START, TaskAction, TaskConfigSetCheckRequest,
+    TaskConfigSetFloorRequest, TaskRequest, TemplateRequest, decode_agent_change,
+    decode_changed_event, publish_changed, serve_rpc, subject_changed, subject_lifecycle,
+    subject_local, subject_rpc_from,
 };
 use agent_manage::{HostView, Request as ManageRequest, Slice};
 use agent_service::{AGENT_STATUS_ENDED, SendOptions, StatusReport, TaskCaller, watcher};
@@ -1609,7 +1610,7 @@ fn test_store_backstop_zero_bump_on_execute_ctx_read_command() {
 }
 
 #[test]
-fn test_store_backstop_emits_exact_slice_names_across_all_five_slices() {
+fn test_store_backstop_emits_exact_slice_names_across_all_eight_slices() {
     let bus = crate::require_bus!(TestBus::start_as("local"));
     let env = TestEnv::new();
     let db_path = std::path::PathBuf::from(&env.ctx.cfg().database_path);
@@ -1729,6 +1730,50 @@ fn test_store_backstop_emits_exact_slice_names_across_all_five_slices() {
     assert!(matches!(
         e5.event,
         agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_DECISIONS && c.id.is_empty()
+    ));
+
+    // 6. Jobs slice (`jobs`), separate from `agents`.
+    let mut job = Job {
+        script: "/tmp/check.sh".into(),
+        by: "silent-agent".into(),
+        started_at: StoreTime::now(),
+        unit: "job-silent.scope".into(),
+        ..Default::default()
+    };
+    external.create_job(&mut job).unwrap();
+    let e6 = ev_rx.recv_timeout(WAIT).unwrap();
+    assert_eq!(e6.host_ver, 7);
+    assert!(matches!(
+        e6.event,
+        agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_JOBS && c.id.is_empty()
+    ));
+
+    // 7. Findings slice (`findings`), separate from `agents` and `jobs`.
+    external
+        .add_finding(&agent_store::Finding {
+            uid: "silent-finding".into(),
+            host: "local".into(),
+            filed_by: "silent-agent".into(),
+            project: "proj".into(),
+            kind: "bug".into(),
+            summary: "silent finding".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let e7 = ev_rx.recv_timeout(WAIT).unwrap();
+    assert_eq!(e7.host_ver, 8);
+    assert!(matches!(
+        e7.event,
+        agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_FINDINGS && c.id.is_empty()
+    ));
+
+    // 8. Fleet metadata slice (`host_state`), separate from `agents`.
+    external.set_host_state("focus", "silent-agent").unwrap();
+    let e8 = ev_rx.recv_timeout(WAIT).unwrap();
+    assert_eq!(e8.host_ver, 9);
+    assert!(matches!(
+        e8.event,
+        agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_FLEET && c.id.is_empty()
     ));
 
     watcher.stop();
