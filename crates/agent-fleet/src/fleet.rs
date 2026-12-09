@@ -93,8 +93,23 @@ pub fn rpc_handler(
     cfg: Config,
     build: HostBuild,
 ) -> FleetFn {
+    rpc_handler_with_version(service, store, cfg, build, None)
+}
+
+/// Builds a [`FleetFn`] closure wired to this bus's monotonic
+/// [`agent_bus::HostVersionState`]. Captures `(bus_instance, host_ver)`
+/// **before** reading SQLite so the stamped version is never newer than the
+/// snapshot contents.
+pub fn rpc_handler_with_version(
+    service: Arc<AgentService>,
+    store: Arc<Store>,
+    cfg: Config,
+    build: HostBuild,
+    host_ver: Option<Arc<agent_bus::HostVersionState>>,
+) -> FleetFn {
     Box::new(move |_ctx, req| {
-        local(
+        let version_stamp = host_ver.as_ref().map(|v| v.snapshot());
+        local_with_version(
             &service,
             &store,
             &cfg,
@@ -103,6 +118,7 @@ pub fn rpc_handler(
                 report: req.report,
                 ..Default::default()
             },
+            version_stamp,
         )
     })
 }
@@ -129,6 +145,19 @@ pub fn local(
     build: &HostBuild,
     opts: &Options,
 ) -> Result<FleetHost> {
+    local_with_version(service, store, cfg, build, opts, None)
+}
+
+/// Same as [`local`], stamping an optional `(bus_instance, host_ver)` captured
+/// before reading SQLite.
+pub fn local_with_version(
+    service: &AgentService,
+    store: &Store,
+    cfg: &Config,
+    build: &HostBuild,
+    opts: &Options,
+    version_stamp: Option<(String, u64)>,
+) -> Result<FleetHost> {
     let snap = build_host_snapshot(
         service,
         store,
@@ -141,6 +170,7 @@ pub fn local(
             include_fleet_meta: true,
             include_report: opts.report,
             include_practice: true,
+            version_stamp,
             ..Default::default()
         },
     )?;

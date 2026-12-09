@@ -141,6 +141,8 @@ mod task_cli_test;
 mod termd_dir_test;
 #[cfg(test)]
 mod testenv;
+#[cfg(test)]
+mod version_funnel_test;
 
 pub use root::{execute, execute_with};
 

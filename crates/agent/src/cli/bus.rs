@@ -343,11 +343,21 @@ fn default_true() -> bool {
     true
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// The bus's answer on its local-only status subject (Go: busInfo).
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct BusInfo {
     #[serde(default)]
     pub host: String,
+    /// Random UUID v4 identifying this `agent bus run` process lifetime.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bus_instance: String,
+    /// Monotonic per-host state version (`>= 1` while served).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub host_ver: u64,
     #[serde(default)]
     pub client_url: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -399,6 +409,8 @@ impl Default for BusInfo {
     fn default() -> Self {
         Self {
             host: String::new(),
+            bus_instance: String::new(),
+            host_ver: 0,
             client_url: String::new(),
             leaf_addr: String::new(),
             linked_peers: 0,
@@ -815,16 +827,18 @@ pub fn serve_bus(
     // Local callers may use every op except `tasks` when this host does not
     // hold the task store role; peers are limited to --remote-ops by the link
     // permissions agent-busd sets.
+    let host_ver = Arc::new(agent_bus::HostVersionState::new());
     let restart_ctrl = super::bus_restart::RestartController::new(
         host.clone(),
         nc.clone(),
         ctx.share()?,
         super::bus_gone::stderr_log(),
     );
-    let handler = Arc::new(super::remote_ops::bus_handler_with_restart(
+    let handler = Arc::new(super::remote_ops::bus_handler_with_restart_and_version(
         ctx,
         serve_non_agent_namespaces,
         Some(Arc::clone(&restart_ctrl)),
+        Some(Arc::clone(&host_ver)),
     )?);
     if let Err(e) = handler.watch_bus(nc.clone()) {
         eprintln!(
@@ -841,6 +855,16 @@ pub fn serve_bus(
         .collect();
     let rpc_handler: Arc<dyn agent_bus::Handler> = Arc::clone(&handler) as _;
     let rpc = agent_bus::serve_rpc(&nc, &host, rpc_handler, &served_ops)?;
+    // Subscribe to all seven own-host event keys and flush before declaring
+    // `alive` so every subsequent state change bumps `host_ver` and invalidates
+    // `OP_MANAGE`'s reply cache in FIFO order.
+    let invalidate_manage = rpc.manage_cache_invalidator();
+    let version_funnel = agent_bus::HostVersionFunnel::start(
+        &nc,
+        &host,
+        Arc::clone(&host_ver),
+        Some(Arc::new(move |_| invalidate_manage())),
+    )?;
 
     let peers = agent_bus::load_peers(cfg.bus_dir()).unwrap_or_default();
     let trusted: Vec<String> = peers.iter().map(|p| p.host.clone()).collect();
@@ -1016,6 +1040,7 @@ pub fn serve_bus(
         let d = Arc::clone(&d);
         let (host, trusted) = (host.clone(), trusted.clone());
         let (remote_ops, listen) = (args.remote_ops.clone(), args.listen.clone());
+        let host_ver_info = Arc::clone(&host_ver);
         let installs_ref = installs.as_ref().map(Arc::clone);
         let install_err = install_watcher_err.clone();
         let mux_flag = mux_serving_flag.clone();
@@ -1023,6 +1048,7 @@ pub fn serve_bus(
         let stream_handle = stream_status.clone();
         let stream_sock = stream_socket_str.clone();
         move || {
+            let (bus_instance, current_host_ver) = host_ver_info.snapshot();
             let install_watcher_status = match (&installs_ref, &install_err) {
                 (Some(w), _) => w.status_label(),
                 (None, Some(err)) => format!("stopped: {err}"),
@@ -1037,6 +1063,8 @@ pub fn serve_bus(
             };
             BusInfo {
                 host: host.clone(),
+                bus_instance,
+                host_ver: current_host_ver,
                 client_url: d.client_url().to_string(),
                 leaf_addr: d.leaf_addr().to_string(),
                 linked_peers: d.linked_peers() as i64,
@@ -1080,6 +1108,7 @@ pub fn serve_bus(
                 claims.stop();
             }
             gone.stop();
+            version_funnel.stop();
             return Err(e);
         }
     };
@@ -1164,6 +1193,7 @@ pub fn serve_bus(
     }
     let _ = status_sub.unsubscribe();
     let _ = client_focus_sub.unsubscribe();
+    version_funnel.stop();
     rpc.stop();
     handler.stop();
     nc.close();
@@ -2065,6 +2095,12 @@ pub fn run_bus_status(ctx: &Ctx, args: &BusStatusArgs) -> anyhow::Result<()> {
 #[derive(Serialize, Debug, Default)]
 struct BusStatusOut {
     host: String,
+    /// Random UUID v4 identifying the running `agent bus run` process lifetime.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    bus_instance: String,
+    /// Monotonic per-host state version (`>= 1` while running).
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    host_ver: u64,
     /// Has an identity ("agent bus init").
     set_up: bool,
     running: bool,
@@ -2238,6 +2274,8 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         .to_string();
         out.stream_counts = Some(info.stream_counts);
         out.running = true;
+        out.bus_instance = info.bus_instance;
+        out.host_ver = info.host_ver;
         out.client_url = info.client_url;
         out.hub_addr = info.leaf_addr;
         out.linked_peers = info.linked_peers;

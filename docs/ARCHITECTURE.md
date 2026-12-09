@@ -65,11 +65,12 @@ below them in this list:
 |---|---|
 | `crates/agent` | `main.rs` (`cli::execute`, `cli::exit::exit_code`) and `cli/`: one module per command (or group), cobra-compatible command lookup and pflag-compatible flag parsing (`command.rs`, `flags.rs`, `help.rs`, `root.rs`), `Ctx`, remote routing (`remote.rs`, `remote_ops.rs`), output and exit codes (`output.rs`, `exit.rs`), and the command log (`history.rs`). |
 | `crates/agent-manager-core` | The UI-free shared fleet model (`Model`, `Effect`, `AgentCli`, `Follower`, `MessageLog`, sorting/filtering, task/decision pages and offers, text sanitization, and `follow.rs` bus-stream bookkeeping), consumed by the wall (`glyph3d-rs`). Tracks which slices visible UI wants (`agents` default), updates tool-level, `UserPromptSubmit`, and `held`-count events in place (refreshing wanted host slices with `fresh: true` on `Stop`/`SessionStart`, `usage` included as the fallback for hosts that don't announce, `agents` on `waiting`, and one host's `usage` alone on `Changed{usage}`; a failed read without `agents` leaves that host as shown rather than unreachable; `tasks`, `decisions` and `usage` wanted again read `fresh: true`, again after a covering whole read that may have answered from peers' cache), selectively re-reads validated single tasks or decisions on `Changed{tasks|decisions, id}` via `agent task/decide show --json -- <id>` (bounded concurrency, not held by a whole-view read running meanwhile, falling back to fleet slice refresh when `id` is empty or above cap, and refreshing fleet slices when the store host comes back up), stages UI decision answers in a clean display terminal via `agent stage` (without pressing Enter, so the person confirms on the CLI's person path, never `ui_direct`), and deduplicates per-host message backlogs with bounded first-sight emission. |
-| `crates/agent-fleet` | Fleet features ([`docs/FLEET.md`](FLEET.md)): cross-host `fleet` view and baseline `--report` (`fleet.rs`), host `focus` and `--follow` (`focus.rs`), `templates.json` management (`templates.rs`) and `template` RPC handler (`template_op.rs`), handoff lookup, staleness, and re-brief (`handoff.rs`), heavy-job runner `run` with Linux systemd scopes (`run.rs`, `run/`), and `skill` installer/viewer (`skill.rs`). |
-| `crates/agent-service` | `AgentService` (`service/`): spawn, adopt, resume, revive, send, handover, submit checks, held-message delivery, capture, cleanup, status resolution, reports, hooks, permission/trust/dialog answers, shared `skill_text` and agent briefing (`instructions.rs`), friction link helpers, and `RpcHandler` (`rpc.rs`); plus `watcher` (`watcher.rs`, the `agent watch` loop). |
+| `crates/agent-fleet` | Fleet features ([`docs/FLEET.md`](FLEET.md)): canonical host-read builder (`snapshot.rs`: `build_host_snapshot`, `CanonicalHost::into_fleet_host`, `CanonicalHost::into_host_view`) shared by `OP_FLEET` and `OP_MANAGE`, cross-host `fleet` view and baseline `--report` (`fleet.rs`), host `focus` and `--follow` (`focus.rs`), `templates.json` management (`templates.rs`) and `template` RPC handler (`template_op.rs`), handoff lookup, staleness, and re-brief (`handoff.rs`), heavy-job runner `run` with Linux systemd scopes (`run.rs`, `run/`), and `skill` installer/viewer (`skill.rs`). |
+| `crates/agent-service` | `AgentService` (`service/`): spawn, adopt, resume, revive, send, handover, submit checks, held-message delivery, capture, cleanup, status resolution (`status_info`), canonical departed-agent resolution (`departed.rs`), message-line formatting (`message_lines.rs`), reports, hooks, permission/trust/dialog answers, shared `skill_text` and agent briefing (`instructions.rs`), friction link helpers, and `RpcHandler` (`rpc.rs`); plus `watcher` (`watcher.rs`, the `agent watch` loop). |
 | `crates/agent-export` | The tree `agent export` prints (`export.rs`): a snapshot across stores and hosts, kept current from agent events, sessions, and transcripts, opening stores read-only. |
-| `crates/agent-manage` | The manager's view as types and rules, with no store, bus or service code (`lib.rs`): `View` (including fleet-level `tasks_host`, `tasks_error`, `decisions_error`, `stage_display`, `tasks`, `decisions`), `HostView`, `Slice` (`HOST_ALL` vs fleet `tasks`/`decisions`), `AgentRow`, `MessageLine`, `SessionRow`, `SessionState` and `classify`, `is_stale`, `FrictionRow`, `HistoryRow`, `DataReport`, `LlmUsage` (llm-exp's cached plan limits, `llm_usage.rs`), `TaskRow`/`TaskDetail`, `DecisionRow`/`DecisionDetail`, and the `human_*` formatters. What `agent manage view --json` prints, what op `manage` answers with, and what UIs deserialize. |
-| `crates/agent-bus` | Bus client and RPC server behind plain blocking functions (`zenoh`, `tokio` and `rustls` stay internal): contract (`contract.rs`: key expressions, ops, wire types), identity and trust bundles (`identity.rs`), the router and client configuration with all of the bus's security policy (`zconfig.rs`), local client and `RpcClient` (`client.rs`), `RpcServer` (`rpc.rs`), status and focus events and `wait` (`events.rs`), and `agent-busd` child management (`daemon.rs`). |
+| `crates/agent-manage` | Manager view rules, session classification (`SessionState`, `classify`, `is_stale`), `llm-exp` cached plan-limit reading (`llm_usage.rs`), and `human_*` formatters, re-exporting the wire types (`View`, `HostView`, `Slice`, `AgentRow`, `MessageLine`, `SessionRow`, `FrictionRow`, `HistoryRow`, `DataReport`, `LlmUsage`, `TaskRow`/`TaskDetail`, `DecisionRow`/`DecisionDetail`) from `agent-wire`. |
+| `crates/agent-bus` | Bus client and RPC server behind plain blocking functions (`zenoh`, `tokio` and `rustls` stay internal; depends on `agent-wire`, not `agent-manage`): contract (`contract.rs`: key expressions, ops, wire types), identity and trust bundles (`identity.rs`), the router and client configuration with all of the bus's security policy (`zconfig.rs`), local client and `RpcClient` (`client.rs`), `RpcServer` (`rpc.rs`), monotonic host version state and FIFO self-host event funnel (`version.rs`: `HostVersionState`, `HostVersionFunnel`), status and focus events and `wait` (`events.rs`), and `agent-busd` child management (`daemon.rs`). |
+| `crates/agent-wire` | Zero-I/O wire contract crate (`chrono`, `serde`, `serde_json` only): shared `Time`, name validation, RPC envelope/request/response types, bus event structs (`MessageLine`, `FocusEvent`, `ClientFocus`, `StatusEvent`, `ChangedEvent`, etc.), fleet/manage view projections (`FleetHost`, `FleetAgent`, `HostView`, `AgentRow`, `SessionRow`, `FrictionRow`, `HistoryRow`, `Slice`), and local control-plane types. |
 | `crates/agent-busd` | The bus server: an embedded Zenoh router built from `agent_bus::zconfig`, with the files and stdin protocol `agent bus run` expects (`busd.ready`, `busd.links`, `bus.url`), started as a child by `agent bus run`. |
 | `crates/agent-backend` | Backend traits (`Backend`, `Provider`, and optional capability traits in `provider.rs`), `Registry` (`registry.rs`), custom JSON backends (`generic.rs`), recorded session-name lookup (`session_name.rs`), and `namedagents/` (`claude.rs`, `claude_hooks.rs`, `claude_settings.rs`, `claude_dialog.rs`, `agy.rs`, `aider.rs`, `shell.rs`, `trust.rs`, `hooks.rs`). |
 | `crates/agent-discovery` | `agent sessions` (`dirs.rs`, `index.rs`, `sessions.rs`, `resolve.rs`, `continue.rs`, `claude.rs`, `agy.rs`, `kimi.rs`, `lock_*.rs`): harness transcript directories, head/tail metadata scan, workgroup join, `continue` session picker, and `reconcile_native` / `resolve`. |
@@ -1827,36 +1828,49 @@ messages or oldest held > 10m, `ended` still recorded, CLI session-name
 mismatch), host focus, running `agent run` jobs, handoff docs older than their
 repo's latest git commit, open friction counts, and 7-day / long-session
 (`> 3d` with compaction counts) `--report` baselines (design:
-[`docs/FLEET.md`](FLEET.md) "`agent fleet`"). `agent_fleet::fleet`
-(`crates/agent-fleet/src/fleet.rs`: `local`, `query_host`, `gather`,
-`render`, `render_report`, `rpc_handler`) builds each host's `FleetHost` and
-queries peers in parallel (`FLEET_TIMEOUT` = 3s, `RpcClient::fleet` in
+[`docs/FLEET.md`](FLEET.md) "`agent fleet`"). `agent_fleet::snapshot`
+(`crates/agent-fleet/src/snapshot.rs`: `build_host_snapshot`, `CanonicalHost`)
+is the single canonical host-read builder shared by `OP_FLEET` and `OP_MANAGE`:
+it resolves each agent's status once via `AgentService::status_info`, checks
+terminal attachment once via `list_sessions()`, redacts and caps `tool_input`
+(≤4 KiB), resolves departed runs via `agent_service::departed_agents`, and
+stamps `(bus_instance, host_ver)` captured before reading SQLite.
+`CanonicalHost::into_fleet_host` projects the `OP_FLEET` tree shape (`FleetHost`)
+and `CanonicalHost::into_host_view` projects the `OP_MANAGE` flat shape
+(`HostView`). `agent_fleet::fleet`
+(`crates/agent-fleet/src/fleet.rs`: `local`, `local_with_version`, `query_host`,
+`gather`, `render`, `render_report`, `rpc_handler_with_version`) queries peers
+in parallel (`FLEET_TIMEOUT` = 3s, `RpcClient::fleet` in
 `crates/agent-bus/src/client.rs`); a peer that doesn't answer `fleet` (down,
 not linked, or `fleet` left out of its `--remote-ops`) is `reachable: false`
 with the error. `cli::fleet`
 (`crates/agent/src/cli/fleet.rs`: `run`, `local_host`) implements `agent
 fleet` (`--host`, `--report`, `--json`), populates `Options::session_name` via
 `AgentService::cli_session_name`, and backs `RpcExtras::fleet` in
-`cli::remote_ops::bus_handler` (`crates/agent/src/cli/remote_ops.rs`).
+`cli::remote_ops::bus_handler_with_restart_and_version`
+(`crates/agent/src/cli/remote_ops.rs`).
 
 ### `agent manage`
 
-One document per host for a manager to draw (`agent_manage::HostView`), and the
-data management behind it. `cli::manage` (`crates/agent/src/cli/manage.rs`)
-builds it in `local_host`, computing only the slices requested via `--only` /
-`Request::only` (`agents`, `sessions`, `friction`, `history`, `data`, `usage`;
-empty means all slices, and `run_view` trims replies from older peers that
-ignore `only`), from what other commands already compute:
+One document per host for a manager to draw (`agent_wire::HostView`, re-exported
+by `agent_manage`), and the data management behind it. `cli::manage`
+(`crates/agent/src/cli/manage.rs`) builds it in `local_host_with_version` via
+`agent_fleet::snapshot::build_host_snapshot`, computing only the slices
+requested via `--only` / `Request::only` (`agents`, `sessions`, `friction`,
+`history`, `data`, `usage`; empty means all slices, and `run_view` trims replies
+from older peers that ignore `only`):
 
-- **agents**: `agent_fleet::fleet::local_agents`, flattened (`parent` keeps the
-  tree), with `resumable`, `adopted`, terminal attachability (`session`,
-  `namespace`, `live`, `attached`), transcript metadata (`transcript`, `harness`,
-  `transcript_size`, `transcript_mtime`), and status details (`event`, `tool`,
-  `tool_input` when waiting — redacted via `agent_dream::scrub::redact` and
-  capped at 4 KiB, `status_at`, `created_at`), plus the host's newest 50
-  `messages` (`MessageLine`, matching `agent export`). With `--departed`
-  (`Request::departed`), `local_host` also appends departed (cleaned up) agents
-  via `agent_export::departed_agents` (`live: false`, `resumable: false`,
+- **agents**: built by `agent_fleet::snapshot::build_host_snapshot` and
+  projected via `CanonicalHost::into_host_view` (flat `agents` with `parent`
+  keeping the tree), with `resumable`, `adopted`, terminal attachability
+  (`session`, `namespace`, `live`, `attached`), transcript metadata
+  (`transcript`, `harness`, `transcript_size`, `transcript_mtime`), and status
+  details (`event`, `tool`, `tool_input` when waiting — redacted via
+  `agent_dream::scrub::redact` and capped at 4 KiB, `status_at`, `created_at`),
+  plus the host's newest 50 `messages` (`MessageLine`, via
+  `agent_service::message_line`). With `--departed` (`Request::departed`),
+  `build_host_snapshot` appends departed (cleaned up) agents via
+  `agent_service::departed_agents` (`live: false`, `resumable: false`,
   `ended_at` set): one row per departed name (its newest ended run, skipping
   names that are live again, skipping the `command_log` scan when `runs`
   exists), capped at `DEPARTED_LIMIT` (200) newest by `ended_at` before
@@ -2152,6 +2166,26 @@ over `agent_service::new_rpc_handler_with`, plus the `rmux/<host>/local/bus` sta
 responder. Every other `agent` command is only ever a client. `agent-bus` hides Zenoh and
 its runtime behind synchronous blocking calls, and runs every callback (RPC handlers, event
 callbacks) on threads of its own, never Zenoh's.
+
+### Host version funnel (`(bus_instance, host_ver)`)
+
+Each `agent bus run` process owns one `agent_bus::HostVersionState`
+(`crates/agent-bus/src/version.rs`): a random UUID v4 `bus_instance` chosen at
+startup and a monotonic `host_ver` starting at `1`. Before declaring
+`rmux/<host>/alive`, `serve_bus` starts one `HostVersionFunnel` subscribing on
+a single FIFO Zenoh subscription to all seven own-host event keys
+(`rmux/<host>/{agent/*/status, agent/*/lifecycle, focus, focus/*, message,
+session, changed}`), flushing the subscription registration before accepting
+traffic. Every host-state mutation publishes its matching event directly at the
+write site; each delivered own-host event increments `host_ver` by 1 and invokes
+`RpcServer::invalidate_manage_cache` so cached `OP_MANAGE` replies (otherwise
+bounded by `MANAGE_REPLY_TTL` = 30s) invalidate immediately without coupling
+`HostVersionState` to `ReplyCache.generation`. `OP_FLEET`, `OP_MANAGE`, and
+`BusInfo` (`rmux/<host>/local/bus`, printed by `agent bus status --json`) all
+stamp `(bus_instance, host_ver)` captured **before** reading SQLite so a
+snapshot's version is never newer than its contents. Read-only queries and
+read-path usage cache updates (`set_session_usage`) publish no bus event and
+never bump `host_ver`.
 
 ### Key expressions
 

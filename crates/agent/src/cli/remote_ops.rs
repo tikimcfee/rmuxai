@@ -18,7 +18,7 @@ use super::root::{Ctx, CtxShare, SharedBuf};
 /// and resume, whose logic lives here in the CLI (Go: busHandler). Each
 /// request gets a Ctx of its own over ctx's store, termd and service.
 pub fn bus_handler(ctx: &Ctx) -> anyhow::Result<RpcHandler> {
-    bus_handler_with_opts(ctx, Arc::clone(ctx.service()?), None, None)
+    bus_handler_with_opts(ctx, Arc::clone(ctx.service()?), None, None, None)
 }
 
 /// [`bus_handler`] with an explicit `--non-agent-namespaces` setting (`true`:
@@ -33,6 +33,7 @@ pub fn bus_handler_with_non_agent_ns(
         Arc::clone(ctx.service()?),
         Some(non_agent_namespaces),
         None,
+        None,
     )
 }
 
@@ -42,18 +43,31 @@ pub fn bus_handler_with_restart(
     non_agent_namespaces: bool,
     restart: Option<Arc<RestartController>>,
 ) -> anyhow::Result<RpcHandler> {
+    bus_handler_with_restart_and_version(ctx, non_agent_namespaces, restart, None)
+}
+
+/// [`bus_handler_with_restart`] wired with this bus's monotonic
+/// [`agent_bus::HostVersionState`] so `OP_FLEET` and `OP_MANAGE` stamp
+/// `(bus_instance, host_ver)` captured before reading SQLite.
+pub fn bus_handler_with_restart_and_version(
+    ctx: &Ctx,
+    non_agent_namespaces: bool,
+    restart: Option<Arc<RestartController>>,
+    host_ver: Option<Arc<agent_bus::HostVersionState>>,
+) -> anyhow::Result<RpcHandler> {
     bus_handler_with_opts(
         ctx,
         Arc::clone(ctx.service()?),
         Some(non_agent_namespaces),
         restart,
+        host_ver,
     )
 }
 
 /// bus_handler serving svc's ops (tests: a service with a config of its
 /// own); logs and resume still run on ctx's.
 pub fn bus_handler_with(ctx: &Ctx, svc: Arc<AgentService>) -> anyhow::Result<RpcHandler> {
-    bus_handler_with_opts(ctx, svc, None, None)
+    bus_handler_with_opts(ctx, svc, None, None, None)
 }
 
 fn bus_handler_with_opts(
@@ -61,6 +75,7 @@ fn bus_handler_with_opts(
     svc: Arc<AgentService>,
     non_agent_namespaces: Option<bool>,
     restart_ctrl: Option<Arc<RestartController>>,
+    host_ver: Option<Arc<agent_bus::HostVersionState>>,
 ) -> anyhow::Result<RpcHandler> {
     let share = ctx.share()?;
     let logs_share = share.clone();
@@ -68,17 +83,19 @@ fn bus_handler_with_opts(
     let revive_share = share.clone();
     let template_share = share.clone();
     let manage_share = share.clone();
+    let manage_ver = host_ver.clone();
     let roster_share = share.clone();
     let index_share = share.clone();
     let spawn_brief_share = share.clone();
     let spawn_brief_svc = Arc::clone(&svc);
     let spawn_reg_share = share.clone();
     let spawn_reg_svc = Arc::clone(&svc);
-    let fleet = agent_fleet::fleet::rpc_handler(
+    let fleet = agent_fleet::fleet::rpc_handler_with_version(
         Arc::clone(&svc),
         Arc::clone(svc.storage()),
         svc.config().clone(),
         super::fleet::host_build(),
+        host_ver,
     );
     let template_svc = Arc::clone(&svc);
     let restart_fn: Option<agent_service::RestartFn> = restart_ctrl.map(|ctrl| {
@@ -100,7 +117,10 @@ fn bus_handler_with_opts(
                 super::template::serve_template(&template_share, &template_svc, c, req)
             })),
             manage: Some(Box::new(move |_c, req| {
-                super::manage::local_host(&manage_share.quiet_ctx(), &req)
+                // Capture `(bus_instance, host_ver)` BEFORE reading SQLite so the
+                // stamped version is never newer than the snapshot contents.
+                let stamp = manage_ver.as_ref().map(|v| v.snapshot());
+                super::manage::local_host_with_version(&manage_share.quiet_ctx(), &req, stamp)
             })),
             roster: Some(Box::new(move |_c, _req| {
                 super::roster::local_roster(&roster_share.quiet_ctx())

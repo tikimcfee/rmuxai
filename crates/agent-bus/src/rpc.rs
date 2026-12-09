@@ -1382,11 +1382,32 @@ pub struct RpcServer {
     conn: Conn,
     subs: Mutex<Vec<CallbackSubscription>>,
     state: Arc<(Mutex<ServerState>, Condvar)>,
+    cache: Arc<Mutex<ReplyCache>>,
     cancel: CancelFn,
     once: Once,
 }
 
 impl RpcServer {
+    /// Invalidates all cached `OP_MANAGE` replies immediately.
+    ///
+    /// Note: `ReplyCache.generation` is strictly internal to the reply cache
+    /// and independent from [`crate::HostVersionState`].
+    pub fn invalidate_manage_cache(&self) {
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .invalidate();
+    }
+
+    /// Returns a cloneable handle that invalidates this server's `OP_MANAGE`
+    /// reply cache when called (e.g., from [`crate::HostVersionFunnel`]'s
+    /// `on_bump` hook).
+    pub fn manage_cache_invalidator(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let cache = Arc::clone(&self.cache);
+        Arc::new(move || {
+            cache.lock().unwrap_or_else(|e| e.into_inner()).invalidate();
+        })
+    }
     /// Overrides the `OP_SCREEN` in-flight cap (test seam for saturating a
     /// serving host without spawning 64 streams).
     #[cfg(feature = "test-seams")]
@@ -1643,6 +1664,7 @@ pub fn serve_rpc<S: AsRef<str>>(
         conn: nc.clone(),
         subs: Mutex::new(subs),
         state,
+        cache,
         cancel,
         once: Once::new(),
     })

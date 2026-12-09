@@ -22,6 +22,8 @@ mod rpc;
 mod stream;
 #[path = "natsbus/tasks.rs"]
 mod tasks;
+#[path = "natsbus/version.rs"]
+mod version;
 #[path = "natsbus/zclient.rs"]
 mod zclient;
 #[path = "natsbus/zpolicy.rs"]

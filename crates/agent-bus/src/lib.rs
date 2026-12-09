@@ -20,6 +20,7 @@ pub mod rpc;
 mod runtime;
 pub mod stream;
 pub mod tasks_client;
+pub mod version;
 pub mod zconfig;
 
 #[cfg(feature = "test-seams")]
@@ -70,3 +71,4 @@ pub use stream::{
     StreamTargetConfig,
 };
 pub use tasks_client::task_store_hosts;
+pub use version::{BumpHook, HostVersionFunnel, HostVersionState, own_host_version_keys};

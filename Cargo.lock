@@ -131,6 +131,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "webpki-roots",
  "x509-parser",
  "zenoh",
