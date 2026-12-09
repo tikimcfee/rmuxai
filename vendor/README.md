@@ -190,6 +190,13 @@ The patch:
   with `id == TokenId::default()`) whose `liveliness_queries` entry is gone returns immediately
   instead of registering under token id `0`.
 
+Upstream: the ordering bug is
+[eclipse-zenoh/zenoh#2958](https://github.com/eclipse-zenoh/zenoh/issues/2958) (our write-up and
+this patch: [comment](https://github.com/eclipse-zenoh/zenoh/issues/2958#issuecomment-7558202302));
+the `local_tokens` dedup drop is
+[#2969](https://github.com/eclipse-zenoh/zenoh/issues/2969), addressed by PR
+[#2970](https://github.com/eclipse-zenoh/zenoh/pull/2970), which does not change the ordering.
+
 Drop this patch once an upstream `zenoh` release delivers local current-token declares before
 dispatching the north-bound `Interest(Current)` (and deduplicates `Current` replies without
 dropping concurrently arriving `Future` tokens or registering late `id == 0` replies in
