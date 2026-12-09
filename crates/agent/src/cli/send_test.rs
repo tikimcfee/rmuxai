@@ -4,8 +4,9 @@
 
 use agent_store::{Agent, Time};
 
-use super::{from_agent, sender_id};
+use super::{Args, MAX_SEND_FILE_BYTES, from_agent, read_message, sender_id};
 use crate::cli::adopt_test::stand_under;
+use crate::cli::root::{Ctx, run_words};
 use crate::cli::testenv::TestEnv;
 
 #[test]
@@ -309,48 +310,228 @@ fn test_cli_send_from_file_and_stdin() {
         pending[2].content
     );
 
-    // 4. Error cases: combining flags / positional, empty file, missing file, NUL, non-UTF-8.
-    let (_, res) = env.run(&["send", "file-worker", "-f", &msg_path_str, "extra"]);
-    assert!(format!("{:#}", res.unwrap_err()).contains("both a positional message and --file"));
-    let (_, res) = env.run(&["send", "file-worker", "--stdin", "extra"]);
-    assert!(format!("{:#}", res.unwrap_err()).contains("both a positional message and --stdin"));
-    let (_, res) = env.run(&["send", "file-worker", "-f", &msg_path_str, "--stdin"]);
-    assert!(format!("{:#}", res.unwrap_err()).contains("cannot combine --file and --stdin"));
-    let (_, res) = env.run(&["send", "file-worker", "-f", ""]);
-    assert!(format!("{:#}", res.unwrap_err()).contains("--file requires a non-empty path"));
-
-    let empty = dir.path().join("empty.txt");
-    std::fs::write(&empty, "  \n\t\n").unwrap();
-    let (_, res) = env.run(&["send", "file-worker", "-f", &empty.to_string_lossy()]);
-    assert!(format!("{:#}", res.unwrap_err()).contains("is empty"));
-
-    let nul = dir.path().join("nul.bin");
-    std::fs::write(&nul, b"abc\0def").unwrap();
-    let (_, res) = env.run(&["send", "file-worker", "-f", &nul.to_string_lossy()]);
-    assert!(format!("{:#}", res.unwrap_err()).contains("NUL byte"));
-
-    let bad_utf8 = dir.path().join("bad.bin");
-    std::fs::write(&bad_utf8, b"\xff\xfe").unwrap();
-    let (_, res) = env.run(&["send", "file-worker", "-f", &bad_utf8.to_string_lossy()]);
-    assert!(format!("{:#}", res.unwrap_err()).contains("not valid UTF-8"));
-
-    let missing = dir.path().join("nope.txt");
-    let (_, res) = env.run(&["send", "file-worker", "-f", &missing.to_string_lossy()]);
-    assert!(res.is_err());
-
-    // 5. Pre-allow hook (agent-allowcmd) allows `agent send worker -f <path>` without prompting.
+    // 4. Pre-allow hook (agent-allowcmd) with AGENT_SAFE_COMMANDS allows safe
+    //    `send -f` inside /tmp and refuses paths under credential stores.
     let fake_bin = dir.path().join("agent");
     std::fs::write(&fake_bin, "#!/bin/sh\n").unwrap();
     let fake_bin_s = fake_bin.to_string_lossy().into_owned();
     let checker = agent_allowcmd::Checker::new(&fake_bin_s, agent_service::AGENT_SAFE_COMMANDS);
     checker
-        .check(&format!("{fake_bin_s} send file-worker -f /tmp/note.md"), "/tmp")
-        .expect("send -f should be pre-allowed");
+        .check(
+            &format!("{fake_bin_s} send file-worker -f {msg_path_str}"),
+            &dir.path().to_string_lossy(),
+        )
+        .expect("send -f inside cwd/tmp should be pre-allowed");
     checker
         .check(
-            &format!("{fake_bin_s} send file-worker --file /tmp/note.md"),
-            "/tmp",
+            &format!("{fake_bin_s} send file-worker --file {msg_path_str}"),
+            &dir.path().to_string_lossy(),
         )
-        .expect("send --file should be pre-allowed");
-    env.set_env("AGENT_NAME", "");
+        .expect("send --file inside cwd/tmp should be pre-allowed");
+    let fake_ssh = dir.path().join(".ssh/id_test");
+    std::fs::create_dir_all(fake_ssh.parent().unwrap()).unwrap();
+    std::fs::write(&fake_ssh, "secret").unwrap();
+    assert!(
+        checker
+            .check(
+                &format!("{fake_bin_s} send file-worker -f {}", fake_ssh.display()),
+                &dir.path().to_string_lossy(),
+            )
+            .is_err(),
+        "send -f into .ssh must not be pre-allowed"
+    );
+}
+
+#[test]
+fn test_send_file_and_stdin_validation_unit() {
+    let dir = crate::cli::testenv::temp_dir("send-file-unit-");
+    let mut ctx = Ctx::new(Box::new(Vec::new()), Box::new(Vec::new()));
+
+    // Flag and positional validation (runs without termd).
+    let msg_path = dir.path().join("ok.md");
+    std::fs::write(&msg_path, "hello\n").unwrap();
+    let msg_path_str = msg_path.to_string_lossy().into_owned();
+
+    assert!(
+        format!(
+            "{:#}",
+            run_words(&mut ctx, &["send", "w", "-f", &msg_path_str, "extra"]).unwrap_err()
+        )
+        .contains("both a positional message and --file")
+    );
+    assert!(
+        format!(
+            "{:#}",
+            run_words(&mut ctx, &["send", "w", "--stdin", "extra"]).unwrap_err()
+        )
+        .contains("both a positional message and --stdin")
+    );
+    assert!(
+        format!(
+            "{:#}",
+            run_words(&mut ctx, &["send", "w", "-f", &msg_path_str, "--stdin"]).unwrap_err()
+        )
+        .contains("cannot combine --file and --stdin")
+    );
+    assert!(
+        format!(
+            "{:#}",
+            run_words(&mut ctx, &["send", "w", "-f", ""]).unwrap_err()
+        )
+        .contains("--file requires a non-empty path")
+    );
+    assert!(
+        format!(
+            "{:#}",
+            run_words(&mut ctx, &["send", "-f", &msg_path_str]).unwrap_err()
+        )
+        .contains("requires a recipient: agent send <name>[@host] -f <path>")
+    );
+    assert!(
+        format!(
+            "{:#}",
+            run_words(&mut ctx, &["send", "--stdin"]).unwrap_err()
+        )
+        .contains("requires a recipient: agent send <name>[@host] --stdin")
+    );
+
+    // Flag validation runs before reading the file/stdin.
+    let missing = dir.path().join("nope.txt");
+    let missing_s = missing.to_string_lossy().into_owned();
+    let err = super::run(
+        &ctx,
+        &Args {
+            urgency: "bogus".into(),
+            file: missing_s.clone(),
+            args: vec!["w".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("invalid --urgency"), "{err:#}");
+
+    // read_message: BOM strip, CRLF normalization, single trailing newline strip.
+    let bom_crlf = dir.path().join("bom.txt");
+    std::fs::write(&bom_crlf, "\u{FEFF}line one\r\nline two\r\n\r\n").unwrap();
+    let args = Args {
+        file: bom_crlf.to_string_lossy().into_owned(),
+        args: vec!["w".into()],
+        ..Default::default()
+    };
+    assert_eq!(read_message(&ctx, &args).unwrap(), "line one\nline two\n");
+
+    // Empty / whitespace-only file.
+    let empty = dir.path().join("empty.txt");
+    std::fs::write(&empty, "  \n\t\n").unwrap();
+    let err = read_message(
+        &ctx,
+        &Args {
+            file: empty.to_string_lossy().into_owned(),
+            args: vec!["w".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("is empty"), "{err:#}");
+
+    // NUL byte.
+    let nul = dir.path().join("nul.bin");
+    std::fs::write(&nul, b"abc\0def").unwrap();
+    let err = read_message(
+        &ctx,
+        &Args {
+            file: nul.to_string_lossy().into_owned(),
+            args: vec!["w".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("NUL byte"), "{err:#}");
+
+    // ANSI ESC / C0 control byte.
+    let esc = dir.path().join("esc.log");
+    std::fs::write(&esc, b"\x1b[31mred\x1b[0m\n").unwrap();
+    let err = read_message(
+        &ctx,
+        &Args {
+            file: esc.to_string_lossy().into_owned(),
+            args: vec!["w".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("control byte 0x1b"), "{err:#}");
+
+    // Bare CR.
+    let cr = dir.path().join("cr.txt");
+    std::fs::write(&cr, b"a\rb\n").unwrap();
+    let err = read_message(
+        &ctx,
+        &Args {
+            file: cr.to_string_lossy().into_owned(),
+            args: vec!["w".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("carriage return"), "{err:#}");
+
+    // Non-UTF-8.
+    let bad_utf8 = dir.path().join("bad.bin");
+    std::fs::write(&bad_utf8, b"\xff\xfe").unwrap();
+    let err = read_message(
+        &ctx,
+        &Args {
+            file: bad_utf8.to_string_lossy().into_owned(),
+            args: vec!["w".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("not valid UTF-8"), "{err:#}");
+
+    // Missing file names the path and failure context.
+    let err = read_message(
+        &ctx,
+        &Args {
+            file: missing_s.clone(),
+            args: vec!["w".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("opening message file") && format!("{err:#}").contains("nope.txt"),
+        "{err:#}"
+    );
+
+    // Oversize file (> MAX_SEND_FILE_BYTES).
+    let big = dir.path().join("big.txt");
+    std::fs::write(&big, vec![b'a'; MAX_SEND_FILE_BYTES + 1]).unwrap();
+    let err = read_message(
+        &ctx,
+        &Args {
+            file: big.to_string_lossy().into_owned(),
+            args: vec!["w".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("exceeds the"), "{err:#}");
+
+    // Oversize stdin (> MAX_SEND_FILE_BYTES).
+    ctx.set_stdin(std::io::Cursor::new(vec![b'b'; MAX_SEND_FILE_BYTES + 1]));
+    let err = read_message(
+        &ctx,
+        &Args {
+            stdin: true,
+            args: vec!["w".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("stdin exceeds the"),
+        "{err:#}"
+    );
 }
