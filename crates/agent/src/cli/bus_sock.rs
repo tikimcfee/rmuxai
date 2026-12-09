@@ -695,7 +695,7 @@ pub(crate) fn is_peer_write_closed(sock: &UnixStream) -> bool {
         };
         // SAFETY: valid kevent structs on owned probe kqueue fd.
         let rc = unsafe { libc::kevent(probe_kq.as_raw_fd(), &add, 1, &mut out, 1, &zero) };
-        return rc > 0 && (out.flags & libc::EV_EOF) != 0;
+        rc > 0 && (out.flags & libc::EV_EOF) != 0
     }
     #[cfg(not(target_os = "macos"))]
     {

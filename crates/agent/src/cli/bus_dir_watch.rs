@@ -1,6 +1,7 @@
 //! Bus-directory watcher (`inotify` on Linux, `kqueue` on macOS) used by
 //! `bus_stream.rs` and `attach_stream.rs` for zero-timer reconnect detection.
 
+#[cfg(target_os = "linux")]
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
