@@ -350,6 +350,49 @@ impl TrustPrompter for AgyBackend {
     }
 }
 
+/// Bounds where agy's sign-in menu may appear: among the last non-blank lines
+/// of the screen, so text quoting it above the input box does not match.
+const AGY_SIGN_IN_TAIL_LINES: usize = 8;
+
+/// Matches a numbered option in agy's login menu (`> 1. Google OAuth`, `2. Use ...`).
+static AGY_SIGN_IN_OPTION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[>❯\s]*[0-9]+\.\s+\S").expect("regex"));
+
+impl SignInReader for AgyBackend {
+    /// Detects agy's interactive sign-in screen ("Select login method:" with
+    /// numbered login options and/or its navigation footer at the bottom of the
+    /// screen). Does not match the transient startup splash ("You are currently
+    /// not signed in. / Signing in...") or quoted text above an active prompt.
+    fn sign_in_prompt(&self, screen: &str) -> Option<String> {
+        let stripped = strip_ansi(screen);
+        let tail: Vec<&str> = stripped
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .rev()
+            .take(AGY_SIGN_IN_TAIL_LINES)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let header_idx = tail
+            .iter()
+            .position(|l| l.starts_with("Select login method:"))?;
+        let after = &tail[header_idx + 1..];
+        if after.is_empty() {
+            return None;
+        }
+        let has_option = after.iter().any(|l| AGY_SIGN_IN_OPTION.is_match(l));
+        let last = after[after.len() - 1];
+        let is_footer = last.contains("Navigate") && last.contains("Select");
+        let last_is_menu = is_footer || AGY_SIGN_IN_OPTION.is_match(last);
+        if !has_option || !last_is_menu {
+            return None;
+        }
+        Some("Select login method".to_string())
+    }
+}
+
 impl InstructionsProvider for AgyBackend {
     /// Delivers the briefing as AGENTS.md in a directory passed with
     /// --add-dir: agy loads AGENTS.md (and GEMINI.md) from the root of added
@@ -987,6 +1030,9 @@ impl Provider for AgyBackend {
         Some(self)
     }
     fn as_trust_prompter(&self) -> Option<&dyn TrustPrompter> {
+        Some(self)
+    }
+    fn as_sign_in_reader(&self) -> Option<&dyn SignInReader> {
         Some(self)
     }
     fn as_model_chooser(&self) -> Option<&dyn ModelChooser> {

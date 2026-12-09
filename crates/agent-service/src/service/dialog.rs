@@ -21,7 +21,39 @@ use super::agent_service::{
     AgentService, AgentStatus, one_line,
 };
 use super::status::{STATUS_SOURCE_SCRAPE, StatusInfo, unloaded_backend};
-use super::trust::{shown_folder, trust_status};
+use super::trust::{shown_folder, trust_backend_name, trust_status};
+
+/// SignInTool is the tool status names for a CLI sign-in screen (e.g. agy's
+/// "Select login method:" after a reboot when the keyring is locked).
+pub const SIGN_IN_TOOL: &str = "sign-in";
+
+/// signInDetailPrefix starts the detail of a sign-in screen.
+const SIGN_IN_DETAIL_PREFIX: &str = "sign-in: ";
+
+/// Reports whether a status (and its detail, as status and the bus carry
+/// them) is a CLI sign-in screen, returning the human detail after the prefix.
+pub fn sign_in_prompt_detail(status: &AgentStatus, detail: &str) -> Option<String> {
+    if *status != AGENT_STATUS_WAITING {
+        return None;
+    }
+    detail
+        .strip_prefix(SIGN_IN_DETAIL_PREFIX)
+        .map(str::to_string)
+}
+
+/// The status of an agent sitting at its CLI's sign-in screen.
+pub(crate) fn sign_in_status(backend_name: &str, prompt: &str) -> StatusInfo {
+    let cli = trust_backend_name(backend_name);
+    StatusInfo {
+        status: AGENT_STATUS_WAITING,
+        source: STATUS_SOURCE_SCRAPE.into(),
+        tool: SIGN_IN_TOOL.into(),
+        detail: format!(
+            "{SIGN_IN_DETAIL_PREFIX}{cli} is not signed in ({prompt}); a person must sign it in"
+        ),
+        ..Default::default()
+    }
+}
 
 /// DialogTool is the tool status names for such a dialog, and what approve
 /// and deny's --expect take to name it.
@@ -53,6 +85,12 @@ impl StatusInfo {
     /// (not a permission, question or trust prompt).
     pub fn is_dialog(&self) -> bool {
         dialog_title(&self.status, &self.detail).is_some() && self.tool == DIALOG_TOOL
+    }
+
+    /// Reports whether info is an agent waiting at its CLI's sign-in screen
+    /// (e.g. agy "Select login method:").
+    pub fn is_sign_in_prompt(&self) -> bool {
+        sign_in_prompt_detail(&self.status, &self.detail).is_some() && self.tool == SIGN_IN_TOOL
     }
 }
 
@@ -98,6 +136,11 @@ fn dialog_in(provider: &dyn Provider, dr: &dyn DialogReader, screen: &str) -> Op
     {
         return None;
     }
+    if let Some(sr) = provider.as_sign_in_reader()
+        && sr.sign_in_prompt(screen).is_some()
+    {
+        return None;
+    }
     dr.dialog(screen)
 }
 
@@ -139,6 +182,15 @@ impl AgentService {
         dialog_in(provider.as_ref(), dr, &screen)
     }
 
+    /// signInPromptOnScreen reads the agent's screen for its CLI's sign-in
+    /// prompt (e.g. agy's "Select login method:").
+    pub(crate) fn sign_in_prompt_on_screen(&self, agent: &Agent) -> Option<String> {
+        let provider = self.provider(agent).ok()?;
+        let sr = provider.as_sign_in_reader()?;
+        let screen = self.tmux.capture(&agent.session_name, 0).ok()?;
+        sr.sign_in_prompt(&screen)
+    }
+
     /// screenPromptStatus is the status of an agent whose resolved status,
     /// info, says it takes input (idle, error, unknown) or waits with nothing
     /// to say on what, while its screen shows a prompt no hook reports: its
@@ -164,13 +216,16 @@ impl AgentService {
         }
         let provider = self.provider(agent).ok()?;
         let tp = provider.as_trust_prompter();
+        let sr = provider.as_sign_in_reader();
         let dr = provider.as_dialog_reader();
-        if tp.is_none() && dr.is_none() {
+        if tp.is_none() && sr.is_none() && dr.is_none() {
             return None;
         }
         let screen = self.tmux.capture(&agent.session_name, 0).ok()?;
         let at = if let Some(folder) = tp.and_then(|tp| tp.trust_prompt(&screen)) {
             trust_status(shown_folder(agent, folder))
+        } else if let Some(prompt) = sr.and_then(|sr| sr.sign_in_prompt(&screen)) {
+            sign_in_status(&agent.backend, &prompt)
         } else {
             let d = dialog_in(provider.as_ref(), dr?, &screen)?;
             StatusInfo {

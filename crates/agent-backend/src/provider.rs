@@ -255,6 +255,18 @@ pub trait DialogReader {
     fn dialog_key(&self, resp: PermissionResponse) -> anyhow::Result<String>;
 }
 
+/// Implemented by backends whose CLI can show an interactive sign-in screen
+/// (e.g. agy after a reboot when the OS keyring is locked: "Select login
+/// method:"). A person must complete sign-in; agents and `approve` cannot
+/// answer it automatically.
+pub trait SignInReader {
+    /// Reports whether the CLI's sign-in screen is visible on `screen` (the
+    /// visible pane, ANSI-stripped), returning a short description of the
+    /// prompt (e.g. `"Select login method"`). Must not match transient startup
+    /// frames such as `"Signing in..."`.
+    fn sign_in_prompt(&self, screen: &str) -> Option<String>;
+}
+
 /// Implemented by backends whose CLI can accept the initial task prompt via
 /// a launch flag (e.g. agy -i <prompt>).
 pub trait PromptFlagProvider {
@@ -369,6 +381,9 @@ pub trait Provider: Send + Sync {
         None
     }
     fn as_dialog_reader(&self) -> Option<&dyn DialogReader> {
+        None
+    }
+    fn as_sign_in_reader(&self) -> Option<&dyn SignInReader> {
         None
     }
     fn as_prompt_flag_provider(&self) -> Option<&dyn PromptFlagProvider> {

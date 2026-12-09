@@ -1287,6 +1287,9 @@ impl AgentService {
                 if info.is_trust_prompt() {
                     return Err(trust_prompt_send_err(agent));
                 }
+                if info.is_sign_in_prompt() {
+                    return Err(sign_in_send_err(agent));
+                }
                 if info.is_dialog() {
                     return Err(dialog_send_err(agent, &dialog_from_detail(&info.detail)));
                 }
@@ -1348,6 +1351,11 @@ impl AgentService {
             && tp.trust_prompt(&screen).is_some()
         {
             return Err(trust_prompt_send_err(agent));
+        }
+        if let Some(sr) = provider.as_sign_in_reader()
+            && sr.sign_in_prompt(&screen).is_some()
+        {
+            return Err(sign_in_send_err(agent));
         }
         if let Some(dr) = provider.as_dialog_reader()
             && let Some(d) = dr.dialog(&screen)
@@ -1715,6 +1723,18 @@ pub(crate) fn trust_prompt_send_err(agent: &Agent) -> anyhow::Error {
         trust_backend_name(&agent.backend),
         agent.name,
         agent.name
+    )
+}
+
+/// signInSendErr is the error for typing into an agent at its CLI's sign-in
+/// screen.
+pub(crate) fn sign_in_send_err(agent: &Agent) -> anyhow::Error {
+    let cli = trust_backend_name(&agent.backend);
+    anyhow!(
+        "agent {} is at {cli}'s sign-in screen, where a message cannot run: a person must sign {cli} in interactively (agent attach {}, or run `{}` on this host)",
+        agent.name,
+        agent.name,
+        agent.backend
     )
 }
 
