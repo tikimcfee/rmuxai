@@ -102,12 +102,7 @@ pub fn parse_changelog(markdown: &str) -> Vec<ChangelogEntry> {
                         push_field(&mut measure, val);
                         Some("measure")
                     }
-                    k if k == "result"
-                        || k.starts_with("result ")
-                        || k.starts_with("result(")
-                        || k == "early result"
-                        || k.starts_with("early result") =>
-                    {
+                    k if is_changelog_result_key(k) => {
                         if !val.is_empty() {
                             results.push(val.to_string());
                         }
@@ -172,6 +167,12 @@ pub fn parse_changelog(markdown: &str) -> Vec<ChangelogEntry> {
         flush(prev, &current_lines, &mut entries);
     }
     entries
+}
+
+fn is_changelog_result_key(key: &str) -> bool {
+    let base = key.split('(').next().unwrap_or(key).trim();
+    base.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| w == "result" || w == "results")
 }
 
 fn push_field(dst: &mut String, piece: &str) {
@@ -722,6 +723,53 @@ pub fn build_store_view(
         }
     }
 
+    // Include every remaining editable/proposable store file (e.g. `places/README.md`
+    // or other `.md`/`.toml` docs not covered by the structured loaders above) so
+    // any file a proposal can target is also served as an item in the Practice view.
+    let mut seen_paths: BTreeSet<String> = items.iter().map(|i| i.path.clone()).collect();
+    let extra_paths: Vec<String> = if git.is_some() {
+        head_entries
+            .iter()
+            .filter(|(rel, entry)| {
+                entry.mode == "100644"
+                    && is_editable_store_path(rel)
+                    && !seen_paths.contains(rel.as_str())
+            })
+            .map(|(rel, _)| rel.clone())
+            .collect()
+    } else {
+        let mut disk_paths = BTreeSet::new();
+        collect_disk_editable_paths(store_root, store_root, &mut disk_paths);
+        disk_paths
+            .into_iter()
+            .filter(|rel| !seen_paths.contains(rel.as_str()))
+            .collect()
+    };
+    for rel in extra_paths {
+        if !seen_paths.insert(rel.clone()) {
+            continue;
+        }
+        let content = read_file_content(&rel);
+        let bytes = content.len() as u64;
+        let (title, summary) = extract_doc_title_and_summary(&rel, &content);
+        items.push(PracticeItem {
+            path: rel.clone(),
+            kind: "doc".to_string(),
+            title,
+            scopes: vec!["global".to_string()],
+            harnesses: Vec::new(),
+            priority: 0,
+            summary,
+            bytes,
+            rendered_bytes: 0,
+            content,
+            blob: blob_of(&rel),
+            boundary: is_boundary_path(&rel),
+            changed_since_baseline: changed_since_baseline_set.contains(&rel),
+            editable: item_editable(&rel),
+        });
+    }
+
     // Order items by appearance in INDEX.md where present, then by kind & path.
     let index_text = store.index_markdown.as_deref().unwrap_or("");
     items.sort_by(|a, b| {
@@ -765,6 +813,79 @@ pub fn build_store_view(
         proposals: Vec::new(),
         rubbing: Vec::new(),
     })
+}
+
+fn collect_disk_editable_paths(root: &Path, dir: &Path, out: &mut BTreeSet<String>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_disk_editable_paths(root, &path, out);
+        } else if meta.is_file()
+            && let Ok(rel) = path.strip_prefix(root)
+            && let Some(rel_str) = rel.to_str()
+        {
+            let norm = rel_str.replace('\\', "/");
+            if is_editable_store_path(&norm) {
+                out.insert(norm);
+            }
+        }
+    }
+}
+
+fn extract_doc_title_and_summary(rel: &str, content: &str) -> (String, String) {
+    let mut title = String::new();
+    let mut summary = String::new();
+    let mut lines = content.lines().peekable();
+    // Skip optional YAML frontmatter (`---` ... `---`).
+    if lines.peek().is_some_and(|l| l.trim() == "---") {
+        let _ = lines.next();
+        for l in lines.by_ref() {
+            if l.trim() == "---" {
+                break;
+            }
+        }
+    }
+    for raw in lines {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if title.is_empty()
+            && let Some(h) = line.strip_prefix("# ")
+        {
+            let h = h.trim();
+            if !h.is_empty() {
+                title = h.to_string();
+                continue;
+            }
+        }
+        if summary.is_empty() && !line.starts_with('#') && !line.starts_with("```") {
+            summary = line.to_string();
+            if !title.is_empty() {
+                break;
+            }
+        }
+    }
+    if title.is_empty() {
+        title = rel.to_string();
+    }
+    (title, summary)
 }
 
 fn compute_rendered_sets(
@@ -1216,15 +1337,18 @@ mod tests {
 
     #[test]
     fn changelog_parse_flags_open_measure_and_stub_appends_under_unreleased() {
-        let md = "# Changelog\n\n## v7 (2026-12-09)\n- **What:** a\n- **Measure:** m1\n- **Early result (2026-12-09):** good\n\n## v8 (2026-12-09)\n- **What:**\n  - item 1\n  - item 2\n- **Hypothesis:** h2\n- **Measure:** m2\n";
+        let md = "# Changelog\n\n## v7 (2026-12-09)\n- **What:** a\n- **Measure:** m1\n- **Early result (2026-12-09):** good\n\n## v8 (2026-12-09)\n- **What:**\n  - item 1\n  - item 2\n- **Hypothesis:** h2\n- **Measure:** m2\n\n## v9 (2026-12-09)\n- **What:** live smoke\n- **Measure:** post-landing bugs\n- **First result (2026-12-09, practice-view batch):** caught t230 before wall landed.\n";
         let entries = parse_changelog(md);
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].version, "v7");
         assert!(!entries[0].measure_open);
         assert_eq!(entries[0].result, "good");
         assert_eq!(entries[1].version, "v8");
         assert_eq!(entries[1].what, "item 1\nitem 2");
         assert!(entries[1].measure_open);
+        assert_eq!(entries[2].version, "v9");
+        assert!(!entries[2].measure_open);
+        assert_eq!(entries[2].result, "caught t230 before wall landed.");
 
         let with_stub =
             append_changelog_stub(md, "person", "2026-12-09", "rules/10-work.md", "clarify");
@@ -1240,6 +1364,37 @@ mod tests {
         );
         assert_eq!(with_two.matches("## Unreleased").count(), 1);
         assert!(with_two.contains("- person, 2026-12-09: rules/30-sec.md: tighten\n"));
+    }
+
+    #[test]
+    fn build_store_view_serves_every_proposable_file_including_places_readme() {
+        let (_tmp, store_dir, data_dir) = init_sample_store();
+        fs::create_dir_all(store_dir.join("places")).unwrap();
+        fs::write(
+            store_dir.join("places/README.md"),
+            "# Place Overlays\n\nRepo-scoped rules live here.\n",
+        )
+        .unwrap();
+        fs::write(store_dir.join(".hidden.md"), "# Ignored dotfile\n").unwrap();
+        git(&store_dir, &["add", "places/README.md", ".hidden.md"]);
+        git(&store_dir, &["commit", "-m", "add places README"]);
+
+        let view = build_store_view(&store_dir, &data_dir, true).unwrap();
+        let readme = view
+            .items
+            .iter()
+            .find(|i| i.path == "places/README.md")
+            .expect("places/README.md must be served as a PracticeItem");
+        assert_eq!(readme.kind, "doc");
+        assert_eq!(readme.title, "Place Overlays");
+        assert_eq!(readme.summary, "Repo-scoped rules live here.");
+        assert!(readme.editable);
+        assert!(!readme.blob.is_empty());
+        assert!(readme.content.contains("Repo-scoped rules live here."));
+        assert!(
+            !view.items.iter().any(|i| i.path == ".hidden.md"),
+            "dotfiles are not editable/proposable and must not be served"
+        );
     }
 
     #[test]
