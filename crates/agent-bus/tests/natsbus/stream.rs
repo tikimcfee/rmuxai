@@ -1984,3 +1984,61 @@ fn test_probe_wake_and_network_down_reasons() {
     target.stop();
     hub_conn.close();
 }
+
+/// M1 (full live-bus E2E): `StreamDialer::stop()` / `LinkTracker::stop()`
+/// notifies `state_cv` so a `probe("wake")` parked in its barrier wait exits
+/// promptly with `BusDown` instead of stalling up to `open_timeout` (60 s).
+#[cfg(feature = "test-seams")]
+#[test]
+fn test_stop_wakes_parked_probe_promptly() {
+    let Some(busd) = require_busd() else {
+        return;
+    };
+    let leaf = BusHost::new("leaf");
+    let _leaf_d = agent_bus::start_daemon(agent_bus::DaemonConfig {
+        dir: leaf.dir().to_path_buf(),
+        host: "leaf".to_string(),
+        leaf_listen: String::new(),
+        remote_ops: None,
+        busd_path: Some(busd),
+    })
+    .unwrap();
+
+    let dialer = StreamDialer::start_with_options(
+        "leaf",
+        Some(leaf.dir().to_path_buf()),
+        STREAM_WINDOW,
+        Duration::from_secs(60),
+        leaf.connect(),
+        leaf.connect(),
+    )
+    .unwrap();
+    let tracker = Arc::clone(dialer.tracker());
+    tracker.set_drop_probe_barrier(true);
+
+    let (parked_tx, parked_rx) = mpsc::channel::<()>();
+    let fired = Arc::new(AtomicBool::new(false));
+    let fired_cl = Arc::clone(&fired);
+    tracker.set_on_barrier_wait(Some(Arc::new(move || {
+        if !fired_cl.swap(true, Ordering::SeqCst) {
+            let _ = parked_tx.send(());
+        }
+    })));
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let t_bg = Arc::clone(&tracker);
+    let handle = thread::spawn(move || {
+        let res = t_bg.probe("wake");
+        let _ = done_tx.send(res);
+    });
+
+    parked_rx.recv_timeout(TIMEOUT).unwrap();
+    dialer.stop();
+
+    let res = done_rx
+        .recv_timeout(TIMEOUT)
+        .expect("probe parked in barrier must wake promptly on stop");
+    handle.join().unwrap();
+    let err = res.expect_err("probe interrupted by stop must return BusDown");
+    assert_eq!(err.code, StreamErrorCode::BusDown);
+}

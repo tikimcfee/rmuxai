@@ -1070,6 +1070,61 @@ fn handle_stream_conn(
     }
 }
 
+/// Portable write-side-closed check distinguishing a client's write half-close
+/// (`shutdown(SHUT_WR)`) from a full peer `close()` (which closes the peer's
+/// read side too). Mirrors `agent-bus`'s stream pump probe:
+/// - Non-blocking 0-byte `send()` returns `EPIPE` / `ECONNRESET` on Linux when
+///   the peer closed its read side.
+/// - On macOS/BSD, XNU `send(0)` can return `Ok(0)` even on a closed Unix peer
+///   socket, so we fall back to a 0-timeout `kqueue` `EVFILT_WRITE` `EV_EOF`
+///   probe (`SBS_CANTSENDMORE`, set strictly on full close and never `SHUT_WR`).
+fn is_peer_write_closed(sock: &UnixStream) -> bool {
+    if let Err(e) = send_nosigpipe(sock, &[])
+        && matches!(e.raw_os_error(), Some(libc::EPIPE | libc::ECONNRESET))
+    {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: scratch kqueue fd for a 0-timeout EVFILT_WRITE EV_EOF probe.
+        let kq_raw = unsafe { libc::kqueue() };
+        if kq_raw < 0 {
+            return false;
+        }
+        // SAFETY: freshly created owned kqueue fd.
+        let probe_kq = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(kq_raw) };
+        let add = libc::kevent {
+            ident: sock.as_raw_fd() as usize,
+            filter: libc::EVFILT_WRITE,
+            flags: libc::EV_ADD | libc::EV_ONESHOT,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let mut out = libc::kevent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let zero = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: valid kevent structs on owned probe kqueue fd.
+        let rc = unsafe { libc::kevent(probe_kq.as_raw_fd(), &add, 1, &mut out, 1, &zero) };
+        return rc > 0 && (out.flags & libc::EV_EOF) != 0;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+/// Streams NDJSON `watch_links` events over `sock`, waking event-driven on the
+/// subscription wake pipe, socket readability/writability, or `stop_rd`.
 fn serve_watch_links(
     sock: UnixStream,
     tracker: &Arc<LinkTracker>,
@@ -1083,6 +1138,7 @@ fn serve_watch_links(
     let mut out_buf: std::collections::VecDeque<(Vec<u8>, usize)> =
         std::collections::VecDeque::new();
     let mut out_bytes: usize = 0;
+    let mut read_eof = false;
 
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -1135,13 +1191,30 @@ fn serve_watch_links(
             continue;
         }
 
-        let mut sock_events = libc::POLLIN;
+        let mut sock_events: libc::c_short = 0;
+        if !read_eof {
+            sock_events |= libc::POLLIN;
+        }
         if !out_buf.is_empty() {
             sock_events |= libc::POLLOUT;
         }
+        // On macOS, XNU keeps POLLHUP asserted after peer `shutdown(SHUT_WR)`
+        // even when `events == 0`, so disable `fds[0]` while idle after
+        // `read_eof` (the next write catches full close via EPIPE). On Linux,
+        // POLLHUP fires only on full close, so keeping `fds[0]` with `events == 0`
+        // detects idle full close immediately without spinning.
+        #[cfg(target_os = "macos")]
+        let sock_fd = if read_eof && out_buf.is_empty() {
+            -1
+        } else {
+            sock.as_raw_fd()
+        };
+        #[cfg(not(target_os = "macos"))]
+        let sock_fd = sock.as_raw_fd();
+
         let mut fds = [
             libc::pollfd {
-                fd: sock.as_raw_fd(),
+                fd: sock_fd,
                 events: sock_events,
                 revents: 0,
             },
@@ -1156,7 +1229,7 @@ fn serve_watch_links(
                 revents: 0,
             },
         ];
-        // SAFETY: valid 3-element pollfd array on owned open fds.
+        // SAFETY: valid 3-element pollfd array on owned open fds (or -1 on macOS idle read_eof).
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
         if rc < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
@@ -1167,10 +1240,18 @@ fn serve_watch_links(
         if fds[2].revents != 0 {
             return;
         }
-        if (fds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+        if (fds[0].revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
             return;
         }
-        if (fds[0].revents & libc::POLLIN) != 0 {
+        if (fds[0].revents & libc::POLLHUP) != 0 {
+            if is_peer_write_closed(&sock) {
+                return;
+            }
+            // Peer only half-closed its write side (`shutdown(SHUT_WR)`): stop
+            // polling `POLLIN` and keep streaming until a write error or full close.
+            read_eof = true;
+        }
+        if !read_eof && (fds[0].revents & libc::POLLIN) != 0 {
             // Drain any client bytes or detect client EOF.
             let mut scratch = [0u8; 64];
             // SAFETY: non-blocking recv on owned socket fd.
@@ -1183,9 +1264,11 @@ fn serve_watch_links(
                 )
             };
             if n == 0 {
-                return;
-            }
-            if n < 0 {
+                if is_peer_write_closed(&sock) {
+                    return;
+                }
+                read_eof = true;
+            } else if n < 0 {
                 let e = io::Error::last_os_error();
                 if e.kind() != io::ErrorKind::WouldBlock && e.kind() != io::ErrorKind::Interrupted {
                     return;
@@ -2467,5 +2550,114 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         poke(&wake_wr);
         handle.join().unwrap();
+    }
+
+    /// L1: a `watch_links` client that sends its JSON header and half-closes its
+    /// write side (`shutdown(SHUT_WR)`) must continue receiving live link events
+    /// rather than being disconnected as EOF/POLLHUP.
+    #[test]
+    fn watch_links_keeps_streaming_after_client_shut_wr() {
+        let Some(busd) = installed_busd() else {
+            return;
+        };
+        let hub_dir = short_tempdir();
+        let leaf_dir = short_tempdir();
+        let hub_id = init_identity(hub_dir.path(), "hub").unwrap();
+        let leaf_id = init_identity(leaf_dir.path(), "leaf").unwrap();
+        trust_peer(hub_dir.path(), leaf_id.public_bundle("")).unwrap();
+        let hub_d = start_daemon(DaemonConfig {
+            dir: hub_dir.path().to_path_buf(),
+            host: "hub".into(),
+            leaf_listen: "127.0.0.1:0".into(),
+            remote_ops: None,
+            busd_path: Some(busd.clone()),
+        })
+        .unwrap();
+        trust_peer(
+            leaf_dir.path(),
+            hub_id.public_bundle(&format!("tls://{}", hub_d.leaf_addr())),
+        )
+        .unwrap();
+        let leaf_d = start_daemon(DaemonConfig {
+            dir: leaf_dir.path().to_path_buf(),
+            host: "leaf".into(),
+            leaf_listen: String::new(),
+            remote_ops: None,
+            busd_path: Some(busd),
+        })
+        .unwrap();
+
+        let leaf_sock = stream_socket_path(leaf_dir.path());
+        let mut leaf_srv = StreamServer::start_with_lock(
+            &leaf_sock,
+            None,
+            StreamServerConfig {
+                own_host: "leaf".into(),
+                bus_dir: leaf_dir.path().to_path_buf(),
+                connect: make_connector(leaf_dir.path().to_path_buf(), "leaf".into()),
+                serve_target: false,
+                resolver: None,
+                open_timeout: DEFAULT_STREAM_OPEN_TIMEOUT,
+            },
+        )
+        .unwrap();
+
+        // Client sends `watch_links` and immediately half-closes its write side.
+        let mut watch_sock = UnixStream::connect(&leaf_sock).unwrap();
+        watch_sock.write_all(b"{\"op\":\"watch_links\"}\n").unwrap();
+        watch_sock.shutdown(Shutdown::Write).unwrap();
+        let mut watch_r = BufReader::new(watch_sock);
+        wait_watch_event(
+            &mut watch_r,
+            |v| v["ev"] == "bus" && v["up"] == true,
+            "initial bus up after client SHUT_WR",
+        );
+
+        // Bring `hub` alive + serving stream AFTER client's SHUT_WR; the half-closed
+        // watcher must still receive both the `up: true` and `up: false` transitions.
+        let hub_conn = connect_local(hub_dir.path(), "hub").unwrap();
+        let mut hub_alive = hub_conn.declare_alive(&subject_alive("hub")).unwrap();
+        hub_conn.flush().unwrap();
+        let hub_sock = stream_socket_path(hub_dir.path());
+        let mut hub_srv = StreamServer::start_with_lock(
+            &hub_sock,
+            None,
+            StreamServerConfig {
+                own_host: "hub".into(),
+                bus_dir: hub_dir.path().to_path_buf(),
+                connect: make_connector(hub_dir.path().to_path_buf(), "hub".into()),
+                serve_target: true,
+                resolver: Some(Arc::new(FnResolver(Box::new(|_, _| {
+                    let (a, _b) = UnixStream::pair().unwrap();
+                    Ok(ResolvedService {
+                        stream: a,
+                        on_close: None,
+                    })
+                })))),
+                open_timeout: DEFAULT_STREAM_OPEN_TIMEOUT,
+            },
+        )
+        .unwrap();
+        wait_watch_event(
+            &mut watch_r,
+            |v| v["ev"] == "link" && v["host"] == "hub" && v["up"] == true,
+            "live hub up event after client SHUT_WR",
+        );
+
+        hub_alive.undeclare().unwrap();
+        hub_conn.flush().unwrap();
+        wait_watch_event(
+            &mut watch_r,
+            |v| v["ev"] == "link" && v["host"] == "hub" && v["up"] == false,
+            "live hub down event after client SHUT_WR",
+        );
+
+        // Full close on client side lets the watcher handler exit cleanly.
+        drop(watch_r);
+        hub_srv.stop();
+        leaf_srv.stop();
+        hub_conn.close();
+        leaf_d.shutdown();
+        hub_d.shutdown();
     }
 }

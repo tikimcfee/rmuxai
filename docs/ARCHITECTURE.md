@@ -2462,7 +2462,7 @@ forgeries crossing when the hub's list is off too.
 
 The bus serves local clients every op (`ALL_OPS`). Peers get `--remote-ops`, default
 `DEFAULT_REMOTE_OPS`, which is `ALL_OPS` too:
-`list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state,screen,input,index,tasks,cleanup,stream`.
+`list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state,screen,input,index,tasks,practice,cleanup,revive,restart,stream`.
 A shorter `--remote-ops` narrows what peers may call, and the access list enforces it.
 A list saved in `bus/settings.json` by an earlier `agent` stays as saved: `agent bus start`
 saves the whole list it ran with, so a new op (`state`, say) reaches peers only once that

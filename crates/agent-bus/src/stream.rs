@@ -1939,25 +1939,44 @@ impl StreamTarget {
 
     /// Declares `rmux/<host>/serves/stream` if not already held (used by tests
     /// verifying B1 readiness gating).
+    #[doc(hidden)]
     pub fn declare_serves_stream(&self) -> anyhow::Result<()> {
-        let mut guard = self.serves_token.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_none() {
-            let tok = self
-                .shared
-                .conn
-                .declare_alive(&subject_serves(&self.shared.cfg.host, OP_STREAM))?;
+        {
+            let guard = self.serves_token.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_some() {
+                return Ok(());
+            }
+        }
+        let mut tok = Some(
             self.shared
                 .conn
-                .flush_timeout(self.shared.cfg.open_timeout)?;
-            *guard = Some(tok);
+                .declare_alive(&subject_serves(&self.shared.cfg.host, OP_STREAM))?,
+        );
+        {
+            let mut guard = self.serves_token.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.shared.stop_ctx.is_done() && guard.is_none() {
+                *guard = tok.take();
+            }
         }
+        if let Some(mut extra) = tok {
+            let _ = extra.undeclare();
+            return Ok(());
+        }
+        self.shared
+            .conn
+            .flush_timeout(self.shared.cfg.open_timeout)?;
         Ok(())
     }
 
     /// Undeclares `rmux/<host>/serves/stream` immediately.
+    #[doc(hidden)]
     pub fn undeclare_serves_stream(&self) -> anyhow::Result<()> {
-        let mut guard = self.serves_token.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(mut tok) = guard.take() {
+        let tok = self
+            .serves_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(mut tok) = tok {
             tok.undeclare()?;
             let _ = self.shared.conn.flush_timeout(self.shared.cfg.open_timeout);
         }
@@ -1995,21 +2014,21 @@ impl StreamTarget {
     /// then stops the queryable, aborts active streams, and joins all threads.
     pub fn stop(&self) {
         // 1. Undeclare `serves/stream` FIRST so peers stop dialing right away.
-        if let Some(mut tok) = self
+        let tok = self
             .serves_token
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+            .take();
+        if let Some(mut tok) = tok {
             let _ = tok.undeclare();
         }
         // 2. Undeclare `stream/open/*` queryable.
-        if let Some(mut sub) = self
+        let sub = self
             .open_sub
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+            .take();
+        if let Some(mut sub) = sub {
             let _ = sub.unsubscribe();
         }
         // 3. Mark stopped and abort every active stream.
@@ -2651,6 +2670,9 @@ impl OpenedStream {
 
 /// Tracks remote host readiness (`alive` AND `serves/stream`), drives
 /// `watch_links` and `probe`, and opens outgoing streams with B1/B2/B3 guarantees.
+#[cfg(feature = "test-seams")]
+type BarrierWaitHook = Arc<dyn Fn() + Send + Sync>;
+
 pub struct LinkTracker {
     own_host: String,
     bus_dir: Option<PathBuf>,
@@ -2664,6 +2686,10 @@ pub struct LinkTracker {
     state: Mutex<LinkState>,
     state_cv: Condvar,
     pumps_cv: Condvar,
+    #[cfg(feature = "test-seams")]
+    drop_probe_barrier: AtomicBool,
+    #[cfg(feature = "test-seams")]
+    on_barrier_wait: Mutex<Option<BarrierWaitHook>>,
 }
 
 fn random_tracker_nonce() -> [u8; 16] {
@@ -2731,7 +2757,30 @@ impl LinkTracker {
             state: Mutex::new(LinkState::new()),
             state_cv: Condvar::new(),
             pumps_cv: Condvar::new(),
+            #[cfg(feature = "test-seams")]
+            drop_probe_barrier: AtomicBool::new(false),
+            #[cfg(feature = "test-seams")]
+            on_barrier_wait: Mutex::new(None),
         })
+    }
+
+    /// Drops incoming `probe_barrier` messages on the session thread so tests
+    /// can deterministically park `probe()` in its barrier wait (`test-seams`).
+    #[cfg(feature = "test-seams")]
+    #[doc(hidden)]
+    pub fn set_drop_probe_barrier(&self, drop: bool) {
+        self.drop_probe_barrier.store(drop, Ordering::SeqCst);
+    }
+
+    /// Registers a callback invoked while holding `self.state` right before
+    /// `probe()` parks in `state_cv.wait_timeout` (`test-seams`).
+    #[cfg(feature = "test-seams")]
+    #[doc(hidden)]
+    pub fn set_on_barrier_wait(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .on_barrier_wait
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
     }
 
     /// Waits event-driven until `host` is (or is not) tracked as `alive`.
@@ -2901,6 +2950,10 @@ impl LinkTracker {
             // per-tracker random nonce and session_id so two LinkTrackers on
             // the same host never clear each other's armed probe reasons.
             if msg.subject == probe_barrier_key {
+                #[cfg(feature = "test-seams")]
+                if self.drop_probe_barrier.load(Ordering::SeqCst) {
+                    continue;
+                }
                 if let Some(pgen) = parse_probe_barrier(&msg.data, &self.tracker_nonce, session_id)
                 {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3128,6 +3181,20 @@ impl LinkTracker {
         };
         let probe_res = conn.probe_ctx(&self.stop_ctx, &req, self.open_timeout);
 
+        // M1: if shutdown already cancelled `stop_ctx`, skip the local router
+        // flush and barrier wait, clear this probe's armed reasons, and return
+        // `BusDown` immediately so `StreamServer::stop()` never stalls.
+        if self.stop_ctx.is_done() {
+            if let Some(pgen) = probe_gen {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.pending_probe_down_reason.retain(|_, (g, _)| *g != pgen);
+            }
+            return Err(StreamDialError::new(
+                StreamErrorCode::BusDown,
+                "bus stream server stopping",
+            ));
+        }
+
         if let Some(ac) = &alive_conn {
             let _ = ac.flush_timeout(self.open_timeout);
         }
@@ -3141,45 +3208,65 @@ impl LinkTracker {
                 false
             };
 
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if barrier_sent {
-                let deadline = Instant::now() + self.open_timeout;
-                while !st.cleared_probe_gens.remove(&pgen)
-                    && st.bus_up
-                    && st.session_id == session_id
-                    && !self.stop_ctx.is_done()
-                {
-                    let rem = deadline.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        break;
+                #[cfg(feature = "test-seams")]
+                let hook = self
+                    .on_barrier_wait
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                self.wait_probe_barrier(session_id, pgen, || {
+                    #[cfg(feature = "test-seams")]
+                    if let Some(cb) = &hook {
+                        cb();
                     }
-                    let (guard, res) = self
-                        .state_cv
-                        .wait_timeout(st, rem)
-                        .unwrap_or_else(|e| e.into_inner());
-                    st = guard;
-                    if res.timed_out() {
-                        break;
-                    }
-                }
+                });
+            } else {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.pending_probe_down_reason.retain(|_, (g, _)| *g != pgen);
             }
-            // Defensive cleanup in case the session disconnected or barrier timed out.
-            st.pending_probe_down_reason.retain(|_, (g, _)| *g != pgen);
+        }
+
+        if self.stop_ctx.is_done() {
+            return Err(StreamDialError::new(
+                StreamErrorCode::BusDown,
+                "bus stream server stopping",
+            ));
         }
 
         if let Err(e) = probe_res {
-            if self.stop_ctx.is_done() {
-                return Err(StreamDialError::new(
-                    StreamErrorCode::BusDown,
-                    "bus stream server stopping",
-                ));
-            }
             return Err(StreamDialError::new(
                 StreamErrorCode::BusDown,
                 format!("bus probe failed: {e:#}"),
             ));
         }
         Ok(())
+    }
+
+    fn wait_probe_barrier(&self, session_id: u64, pgen: u64, mut on_wait: impl FnMut()) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Instant::now() + self.open_timeout;
+        while !st.cleared_probe_gens.remove(&pgen)
+            && st.bus_up
+            && st.session_id == session_id
+            && !self.stop_ctx.is_done()
+        {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            on_wait();
+            let (guard, res) = self
+                .state_cv
+                .wait_timeout(st, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+            if res.timed_out() {
+                break;
+            }
+        }
+        // Defensive cleanup in case the session disconnected or barrier timed out.
+        st.pending_probe_down_reason.retain(|_, (g, _)| *g != pgen);
     }
 
     fn is_known_host_in_memory(st: &LinkState, host: &str) -> bool {
@@ -3566,6 +3653,7 @@ impl LinkTracker {
     /// Aborts all active streams, closes all `watch_links` subscribers, and
     /// waits until every outgoing pump has exited.
     pub fn stop(&self) {
+        self.stop_cancel.cancel();
         let aborts: Vec<StreamAbort> = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.bus_up = false;
@@ -3576,12 +3664,14 @@ impl LinkTracker {
                     w.wake();
                 }
             }
+            // M1: wake any `probe()` parked in `wait_probe_barrier` (and any
+            // `wait_host_alive` waiter) immediately instead of waiting for `open_timeout`.
+            self.state_cv.notify_all();
             st.outgoing
                 .values()
                 .flat_map(|m| m.values().cloned())
                 .collect()
         };
-        self.stop_cancel.cancel();
         for a in aborts {
             a.trigger("shutdown");
         }
@@ -4620,5 +4710,55 @@ mod wire_tests {
         assert_eq!(parse_probe_barrier(&b2, &t1.tracker_nonce, 1), None);
         assert_eq!(parse_probe_barrier(&b1, &t1.tracker_nonce, 2), None);
         assert_eq!(parse_probe_barrier(&b1[..16], &t1.tracker_nonce, 1), None);
+    }
+
+    /// M1: `LinkTracker::stop()` notifies `state_cv` so a `probe()` parked in
+    /// `wait_probe_barrier` wakes promptly instead of stalling for `open_timeout`
+    /// (60 s here, strictly above `UNIT_TIMEOUT`).
+    #[test]
+    fn stop_wakes_parked_probe_barrier_promptly() {
+        let tracker =
+            LinkTracker::with_options("host-a", None, STREAM_WINDOW, Duration::from_secs(60));
+        {
+            let mut st = tracker.state.lock().unwrap();
+            st.bus_up = true;
+            st.session_id = 1;
+            st.pending_probe_down_reason
+                .insert("host-b".to_string(), (42, "waking"));
+        }
+
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let t_bg = Arc::clone(&tracker);
+        let waiter = std::thread::spawn(move || {
+            let mut signaled = false;
+            t_bg.wait_probe_barrier(1, 42, || {
+                if !signaled {
+                    signaled = true;
+                    let _ = parked_tx.send(());
+                }
+            });
+            let _ = done_tx.send(());
+        });
+
+        // `on_wait` runs while holding `tracker.state` right before
+        // `state_cv.wait_timeout` atomically unlocks it, so `tracker.stop()`
+        // acquires `tracker.state` strictly after the waiter is parked.
+        parked_rx.recv_timeout(UNIT_TIMEOUT).unwrap();
+        tracker.stop();
+
+        done_rx
+            .recv_timeout(UNIT_TIMEOUT)
+            .expect("LinkTracker::stop() must wake parked probe barrier promptly");
+        waiter.join().unwrap();
+        assert!(
+            !tracker
+                .state
+                .lock()
+                .unwrap()
+                .pending_probe_down_reason
+                .contains_key("host-b"),
+            "probe barrier cleanup must remove pgen entries on stop"
+        );
     }
 }

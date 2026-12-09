@@ -1058,6 +1058,12 @@ pub fn serve_bus(
     }) {
         Ok(sub) => sub,
         Err(e) => {
+            if let Some(mut stream) = stream_server.take() {
+                stream.stop();
+            }
+            if let Some(mut mux) = mux_server.take() {
+                mux.stop();
+            }
             if let Some(pw) = practice_watcher {
                 pw.stop();
             }
