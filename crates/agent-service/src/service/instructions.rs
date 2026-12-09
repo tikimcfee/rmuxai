@@ -2081,6 +2081,8 @@ mod tests {
         for want in [
             "agent friction add",
             "/opt/x/agent friction +1",
+            "agent friction accept",
+            "/opt/x/agent friction accept",
             "agent friction list",
             "agent friction show",
             "agent friction link",
@@ -2099,15 +2101,15 @@ mod tests {
             );
         }
         for p in &prefixes {
-            // A finding is closed by the agent it was routed to; friction
-            // is a person's to accept and resolve.
+            // A finding is closed by the agent it was routed to, and agents may
+            // claim friction with `friction accept`, while closing friction
+            // (`friction resolve`) and naming owners stay prompted.
             assert!(
-                !((p.contains("accept") || p.contains("resolve"))
-                    && !p.contains("findings resolve")
+                !((p.contains("resolve") && !p.contains("findings resolve"))
                     || p == "agent friction"
                     || p == "agent findings"
                     || p.contains("findings owner")),
-                "pre-allowed {p:?}: accepting and resolving friction, and naming owners, is for people"
+                "pre-allowed {p:?}: resolving friction and naming owners is for people"
             );
             assert!(
                 !p.contains("unlink"),

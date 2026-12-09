@@ -216,7 +216,6 @@ struct Candidate {
     practice_stale: bool,
     cli_version: String,
     cli_stale: bool,
-    skip_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -501,7 +500,13 @@ fn run_bulk(
             });
             continue;
         }
-        if let Some(reason) = c.skip_reason {
+        if c.host == own_host
+            && let Some(reason) = ctx
+                .service()
+                .ok()
+                .and_then(|svc| svc.agent(&c.name).ok())
+                .and_then(|agent| restart_missing_cwd_reason(ctx, &agent))
+        {
             report.skipped += 1;
             report.entries.push(RestartReportEntry {
                 host: c.host,
@@ -735,7 +740,6 @@ fn flatten_fleet_agents(
             practice_stale: a.practice_stale,
             cli_version: a.cli_version,
             cli_stale: a.cli_stale,
-            skip_reason: None,
         });
         flatten_fleet_agents(host, host_ver, children, out);
     }
@@ -757,9 +761,6 @@ fn local_candidates(ctx: &Ctx, own_host: &str) -> anyhow::Result<Vec<Candidate>>
             .map(|i| i.status.to_string())
             .unwrap_or_default();
         let st = svc.agent_staleness(a, status == AGENT_STATUS_ENDED.as_str());
-        let skip_reason = (!a.adopted && resumable_backend(&a.backend))
-            .then(|| restart_missing_cwd_reason(ctx, a))
-            .flatten();
         out.push(Candidate {
             host: own_host.to_string(),
             name: a.name.clone(),
@@ -772,7 +773,6 @@ fn local_candidates(ctx: &Ctx, own_host: &str) -> anyhow::Result<Vec<Candidate>>
             practice_stale: st.practice_stale,
             cli_version: st.cli_version,
             cli_stale: st.cli_stale,
-            skip_reason,
         });
     }
     Ok(out)

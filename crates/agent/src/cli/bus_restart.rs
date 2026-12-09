@@ -186,20 +186,14 @@ impl RestartController {
         // directory no longer exists: `revive`/`resume` would fail and leave
         // the agent stranded.
         if let Some(reason) = restart_missing_cwd_reason(&qctx, &agent) {
-            return Ok(RestartResponse {
+            return Ok(skipped_response(
                 name,
-                generation: 0,
-                phase: "skipped".to_string(),
-                detached: false,
-                skipped: true,
-                skip_reason: reason,
-                handoff_path: String::new(),
+                0,
+                reason,
+                String::new(),
                 old_practice_ver,
-                new_practice_ver: old_practice_ver,
-                old_cli_version: old_cli_version.clone(),
-                new_cli_version: old_cli_version,
-                error: String::new(),
-            });
+                old_cli_version,
+            ));
         }
 
         // Validate explicit --handoff path up front before mutating state or arming watches.
@@ -528,20 +522,14 @@ impl RestartController {
             let agent_now = svc.agent(name)?;
             if let Some(reason) = restart_missing_cwd_reason(qctx, &agent_now) {
                 self.set_phase(svc, name, "skipped");
-                return Ok(RestartResponse {
-                    name: name.to_string(),
+                return Ok(skipped_response(
+                    name.to_string(),
                     generation,
-                    phase: "skipped".to_string(),
-                    detached: false,
-                    skipped: true,
-                    skip_reason: reason,
-                    handoff_path: effective_handoff.unwrap_or_default(),
+                    reason,
+                    effective_handoff.unwrap_or_default(),
                     old_practice_ver,
-                    new_practice_ver: old_practice_ver,
-                    old_cli_version: old_cli_version.clone(),
-                    new_cli_version: old_cli_version,
-                    error: String::new(),
-                });
+                    old_cli_version,
+                ));
             }
 
             // 2b. Optional unattended handoff turn once idle (or `--now`).
@@ -654,20 +642,14 @@ impl RestartController {
             let agent_now = svc.agent(name)?;
             if let Some(reason) = restart_missing_cwd_reason(qctx, &agent_now) {
                 self.set_phase(svc, name, "skipped");
-                return Ok(RestartResponse {
-                    name: name.to_string(),
+                return Ok(skipped_response(
+                    name.to_string(),
                     generation,
-                    phase: "skipped".to_string(),
-                    detached: false,
-                    skipped: true,
-                    skip_reason: reason,
-                    handoff_path: effective_handoff.unwrap_or_default(),
+                    reason,
+                    effective_handoff.unwrap_or_default(),
                     old_practice_ver,
-                    new_practice_ver: old_practice_ver,
-                    old_cli_version: old_cli_version.clone(),
-                    new_cli_version: old_cli_version,
-                    error: String::new(),
-                });
+                    old_cli_version,
+                ));
             }
         }
 
@@ -718,6 +700,30 @@ impl RestartController {
             new_cli_version: after.cli_version,
             error: String::new(),
         })
+    }
+}
+
+fn skipped_response(
+    name: String,
+    generation: u64,
+    skip_reason: String,
+    handoff_path: String,
+    old_practice_ver: u64,
+    old_cli_version: String,
+) -> RestartResponse {
+    RestartResponse {
+        name,
+        generation,
+        phase: "skipped".to_string(),
+        detached: false,
+        skipped: true,
+        skip_reason,
+        handoff_path,
+        old_practice_ver,
+        new_practice_ver: old_practice_ver,
+        old_cli_version: old_cli_version.clone(),
+        new_cli_version: old_cli_version,
+        error: String::new(),
     }
 }
 
