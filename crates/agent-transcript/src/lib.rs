@@ -36,7 +36,7 @@ mod transcript_test;
 pub use agy::{Agy, agy_conversation_dir};
 pub use claude::{Claude, TaskNotification, claude_subagent_turns, task_notifications};
 pub use events::*;
-pub use r#final::{Finals, new_finals};
+pub use r#final::{Finals, final_id_index, new_finals, provisional_text_hash};
 pub use kimi::Kimi;
 pub use meta::{
     AgyFiles, AgySubagent, ClaudeSubagentMeta, claude_meta_record, claude_subagent_session,

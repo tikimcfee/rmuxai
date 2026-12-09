@@ -115,6 +115,23 @@ impl LineReader for AgyLines {
         self.sess.clone()
     }
 
+    fn approx_bytes(&self) -> usize {
+        use crate::events::{approx_event_bytes, approx_session_bytes};
+        let mut n = approx_session_bytes(&self.sess)
+            + self.agent.len()
+            + self.turn.as_ref().map_or(0, |t| t.id.len() + 32);
+        for (k, e) in &self.tools {
+            n += k.len() + 48 + approx_event_bytes(e);
+        }
+        for c in &self.calls {
+            n += c.len() + 24;
+        }
+        for r in &self.running {
+            n += r.task.len() + r.call.len() + 48;
+        }
+        n
+    }
+
     fn read(&mut self, line: &[u8], at: i64, n: usize) -> (Vec<Event>, bool) {
         let Ok(st) = json::from_slice::<AgyStep>(line) else {
             return (Vec::new(), false);
@@ -486,6 +503,7 @@ impl AgyLine<'_> {
         response: Option<&[u8]>,
         subs: Vec<String>,
     ) {
+        let keep = res.status == STATUS_PENDING || res.status == STATUS_BACKGROUND;
         let mut t = call.tool.clone().unwrap_or_default();
         let input_bytes = t.input.as_ref().map_or(&[][..], RawJson::as_bytes);
         t.tool_summary = summarize_tool(&t.name, input_bytes, response, &self.a.sess.cwd);
@@ -500,7 +518,11 @@ impl AgyLine<'_> {
         e.ts = self.st.created_at.clone();
         e.tool = Some(t);
         self.updates.push(e.clone());
-        self.a.tools.insert(call.id.clone(), e);
+        if keep {
+            self.a.tools.insert(call.id.clone(), e);
+        } else {
+            self.a.tools.remove(&call.id);
+        }
     }
 
     fn end(&mut self, task: &str, res: ToolResult, response: Option<&[u8]>) {

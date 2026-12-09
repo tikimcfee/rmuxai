@@ -36,9 +36,53 @@ pub struct Finals {
 }
 
 #[derive(Debug, Clone)]
+enum WaitingText {
+    Exact(String),
+    Hash(u64),
+}
+
+impl WaitingText {
+    fn matches(&self, text: &str) -> bool {
+        match self {
+            Self::Exact(s) => same_text(s, text),
+            Self::Hash(h) => provisional_text_hash(text) == *h,
+        }
+    }
+
+    fn approx_bytes(&self) -> usize {
+        match self {
+            Self::Exact(s) => 24 + s.len(),
+            Self::Hash(_) => 16,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct WaitingReply {
     id: String,
-    text: String,
+    text: WaitingText,
+}
+
+/// Stable 64-bit FNV-1a hash of trimmed provisional reply text, used in opaque
+/// pagination cursors so serving hosts match non-final copies without carrying
+/// reply text on the wire.
+pub fn provisional_text_hash(text: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in text.trim().as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Returns the 0-based Stop index encoded in a provisional event id
+/// (`"<prompt>#final"` -> `0`, `"<prompt>#final2"` -> `1`, ...).
+pub fn final_id_index(id: &str) -> Option<usize> {
+    let suffix = id.rsplit_once("#final")?.1;
+    if suffix.is_empty() {
+        return Some(0);
+    }
+    suffix.parse::<usize>().ok().and_then(|k| k.checked_sub(1))
 }
 
 /// Returns a [`Finals`] with no replies waiting.
@@ -97,7 +141,7 @@ impl Finals {
             .or_default()
             .push(WaitingReply {
                 id: id.clone(),
-                text: text.to_string(),
+                text: WaitingText::Exact(text.to_string()),
             });
         let turn = self
             .turns
@@ -125,16 +169,12 @@ impl Finals {
         })
     }
 
-    /// Seeds a waiting provisional reply that was already sent to a caller on
+    /// Seeds a waiting provisional reply that was already sent to a reader on
     /// an earlier page, so the transcript's own copy lands as an `op: "update"`
-    /// under `id` instead of a duplicate `add`. Skips seeding if the transcript
-    /// already gave that reply for `prompt_id` before the resume point.
+    /// under `id` instead of a duplicate `add`. Does not skip when an earlier
+    /// reply in the same turn happened to have identical text.
     pub fn seed_waiting(&mut self, prompt_id: &str, id: &str, text: &str) {
         if prompt_id.is_empty() || id.is_empty() || text.is_empty() {
-            return;
-        }
-        let latest_said = self.said.get(prompt_id).map(String::as_str).unwrap_or("");
-        if same_text(latest_said, text) {
             return;
         }
         let w = self.waiting.entry(prompt_id.to_string()).or_default();
@@ -143,11 +183,70 @@ impl Finals {
         }
         w.push(WaitingReply {
             id: id.to_string(),
-            text: text.to_string(),
+            text: WaitingText::Exact(text.to_string()),
         });
         let made = self.made.get(prompt_id).copied().unwrap_or(0);
         let seen = self.seen.get(prompt_id).copied().unwrap_or(0);
-        self.made.insert(prompt_id.to_string(), made.max(seen) + 1);
+        let min_made = final_id_index(id).map_or(made.max(seen) + 1, |n| n + 1);
+        self.made
+            .insert(prompt_id.to_string(), made.max(seen).max(min_made));
+    }
+
+    /// Seeds a waiting provisional reply by its 0-based Stop index `n` and
+    /// [`provisional_text_hash`] (carried in a reader's opaque cursor token),
+    /// returning the seeded id (`<prompt_id>#final[n+1]`).
+    pub fn seed_waiting_hash(
+        &mut self,
+        prompt_id: &str,
+        n: usize,
+        text_hash: u64,
+    ) -> Option<String> {
+        if prompt_id.is_empty() {
+            return None;
+        }
+        let id = final_id(prompt_id, n);
+        let w = self.waiting.entry(prompt_id.to_string()).or_default();
+        if !w.iter().any(|r| r.id == id) {
+            w.push(WaitingReply {
+                id: id.clone(),
+                text: WaitingText::Hash(text_hash),
+            });
+        }
+        let made = self.made.get(prompt_id).copied().unwrap_or(0);
+        let seen = self.seen.get(prompt_id).copied().unwrap_or(0);
+        self.made
+            .insert(prompt_id.to_string(), made.max(seen).max(n + 1));
+        Some(id)
+    }
+
+    /// Reports whether `id` is still waiting for its transcript copy under `prompt_id`.
+    pub fn has_waiting(&self, prompt_id: &str, id: &str) -> bool {
+        self.waiting
+            .get(prompt_id)
+            .is_some_and(|w| w.iter().any(|r| r.id == id))
+    }
+
+    /// Estimated heap bytes held by this `Finals` tracker.
+    pub fn approx_bytes(&self) -> usize {
+        let mut n = 128;
+        for (k, t) in &self.turns {
+            n += k.len() + t.id.len() + 64;
+        }
+        n += (self.made.len() + self.seen.len()) * 48;
+        for (k, w) in &self.waiting {
+            n += k.len()
+                + 48
+                + w.iter()
+                    .map(|r| r.id.len() + r.text.approx_bytes() + 32)
+                    .sum::<usize>();
+        }
+        for (k, v) in &self.said {
+            n += k.len() + v.len() + 48;
+        }
+        for (k, v) in &self.sent_as {
+            n += k.len() + v.len() + 48;
+        }
+        n
     }
 
     /// Passes an event of the transcript's stream through: the copy of a
@@ -177,7 +276,7 @@ impl Finals {
         let Some(w) = self.waiting.get_mut(&turn) else {
             return e;
         };
-        if w.is_empty() || (!say.r#final && !same_text(&say.text, &w[0].text)) {
+        if w.is_empty() || (!say.r#final && !w[0].text.matches(&say.text)) {
             return e;
         }
         let matched = w.remove(0);

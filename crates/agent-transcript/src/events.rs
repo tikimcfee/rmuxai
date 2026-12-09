@@ -642,6 +642,10 @@ pub struct Options {
     /// records name no turn at all: an agy subagent's carry the parent's turn
     /// whose call started it.
     pub turn: Option<TurnRef>,
+    /// Store payload-free framing events in Claude's rewind tree (`latest`),
+    /// bounding per-request and cached parser memory for callers (such as
+    /// `OP_TRANSCRIPT`) that emit slim abandon-only updates.
+    pub slim_rewind: bool,
 }
 
 impl fmt::Debug for Options {
@@ -651,6 +655,7 @@ impl fmt::Debug for Options {
             .field("turns", &self.turns.as_ref().map(|_| "<fn>"))
             .field("session", &self.session)
             .field("turn", &self.turn)
+            .field("slim_rewind", &self.slim_rewind)
             .finish()
     }
 }
@@ -673,6 +678,83 @@ pub(crate) trait LineReader: Send {
     fn read(&mut self, line: &[u8], at: i64, n: usize) -> (Vec<Event>, bool);
     /// Returns what the lines so far say about the session.
     fn session(&self) -> Session;
+    /// Estimated heap memory held by this reader's retained state, used to
+    /// enforce byte caps on parser checkpoint caches.
+    fn approx_bytes(&self) -> usize;
+}
+
+pub(crate) fn approx_session_bytes(s: &Session) -> usize {
+    256 + s.session_id.len()
+        + s.harness.len()
+        + s.path.len()
+        + s.cwd.len()
+        + s.project.len()
+        + s.title.len()
+        + s.agent_name.len()
+        + s.model.len()
+        + s.version.len()
+        + s.git_branch.len()
+        + s.continued_in.len()
+        + s.parent_session
+            .as_ref()
+            .map_or(0, |p| p.session_id.len() + p.tool_id.len() + 32)
+}
+
+pub(crate) fn approx_event_bytes(e: &Event) -> usize {
+    let mut n = 192
+        + e.id.len()
+        + e.op.len()
+        + e.ts.len()
+        + e.agent.len()
+        + e.kind.len()
+        + e.turn.as_ref().map_or(0, |t| t.id.len() + 32);
+    if let Some(p) = &e.prompt {
+        n += 64 + p.text.len() + p.origin.len() + p.command.len();
+        for img in &p.images {
+            n += 48 + img.media_type.len() + img.data.len();
+        }
+    }
+    if let Some(t) = &e.think {
+        n += 32 + t.text.len();
+    }
+    if let Some(s) = &e.say {
+        n += 32 + s.text.len();
+    }
+    if let Some(t) = &e.tool {
+        n += 128
+            + t.name.len()
+            + t.input.as_ref().map_or(0, |r| r.len())
+            + t.tool_summary.action.len()
+            + t.tool_summary.target.len()
+            + t.tool_summary.detail.len()
+            + t.tool_summary.meta.as_ref().map_or(0, |r| r.len())
+            + t.tool_summary
+                .file
+                .as_ref()
+                .map_or(0, |f| f.text.len() + 32);
+        if let Some(r) = &t.result {
+            n +=
+                64 + r.status.len() + r.output.len() + r.structured.as_ref().map_or(0, |s| s.len());
+        }
+        for sub in &t.sub_sessions {
+            n += 24 + sub.len();
+        }
+    }
+    if let Some(s) = &e.system {
+        n += 64 + s.subtype.len() + s.text.len() + s.data.as_ref().map_or(0, |d| d.len());
+    }
+    if let Some(r) = &e.request {
+        n += 128
+            + r.model.len()
+            + r.params.as_ref().map_or(0, |p| p.len())
+            + r.base.len()
+            + r.tail.iter().map(|h| h.len() + 24).sum::<usize>()
+            + r.blobs
+                .iter()
+                .map(|(k, v)| k.len() + v.len() + 48)
+                .sum::<usize>();
+    }
+    n
 }
 
 /// Parser turns a transcript's lines into events. Feed it the transcript's
@@ -833,6 +915,11 @@ impl Parser {
         let mut s = self.lines_reader.session();
         s.harness = self.harness.to_string();
         s
+    }
+
+    /// Estimated heap bytes pinned by this parser's internal state.
+    pub fn approx_bytes(&self) -> usize {
+        128 + self.lines_reader.approx_bytes()
     }
 }
 

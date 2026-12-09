@@ -1555,19 +1555,38 @@ const RPC_WRAPPER_RESERVE: usize = 256;
 const MAX_SERVE_LINE_BYTES: usize = 8 << 20;
 
 /// Maximum number of parser checkpoints kept in memory across active
-/// `OP_TRANSCRIPT` readers (LRU eviction; lock never held across I/O).
+/// `OP_TRANSCRIPT` readers (LRU eviction; lock never held across I/O; no idle
+/// TTL / no timers).
 const MAX_CHECKPOINTS: usize = 16;
 
-/// Maximum number of distinct transcript files tracked for cross-page
-/// provisional reply seeding on checkpoint cache misses.
-const MAX_SERVED_PROVISIONALS_FILES: usize = 64;
+/// Maximum total estimated heap bytes pinned across `TRANSCRIPT_CHECKPOINTS`
+/// (LRU eviction by byte budget as well as slot count).
+const MAX_CHECKPOINT_CACHE_BYTES: usize = 16 << 20;
 
-/// Maximum number of provisional replies retained per transcript file.
-const MAX_SERVED_PROVISIONALS_PER_FILE: usize = 16;
+/// How many leading bytes of a transcript each checkpoint samples alongside
+/// `TRANSCRIPT_TAIL` (64 bytes). Checkpoints assume append-only harness logs
+/// and detect mutations by `(dev, ino)`, size, head, and tail only.
+const TRANSCRIPT_HEAD_SAMPLE: usize = 64;
 
 /// Maximum number of event IDs listed inline on a line-collapse marker before
 /// switching to `omitted_first_id` / `omitted_last_id`.
 const MAX_OMITTED_LINE_IDS: usize = 32;
+
+/// Per-reader unconfirmed Claude Stop-hook provisional state carried inside the
+/// reader's opaque `session_token` so two concurrent readers never affect each
+/// other and nothing global grows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingProvisional {
+    pos_at: i64,
+    n: usize,
+    text_hash: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProvisionalCursor {
+    pending: Option<PendingProvisional>,
+    stop_ns: i64,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CheckpointKey {
@@ -1577,8 +1596,16 @@ struct CheckpointKey {
     talk: bool,
     results: Results,
     max_bytes: usize,
+    prov: Option<ProvisionalCursor>,
 }
 
+/// Cached parser state for sequential paging of an append-only transcript.
+///
+/// Assumes append-only harness logs: validity on resume is verified via
+/// `(dev, ino)`, file size (`end >= after_pos_at`), a 64-byte `head` sample,
+/// and a 64-byte `tail` sample ending at `after_pos_at`. An in-place rewrite
+/// that preserves file identity, size, head, and tail can serve stale cached
+/// state; that trade-off is acceptable for append-only harness transcripts.
 struct TranscriptCheckpoint {
     key: CheckpointKey,
     parser: Parser,
@@ -1586,13 +1613,33 @@ struct TranscriptCheckpoint {
     turn: Option<TurnRef>,
     turn_at: Option<DateTime<FixedOffset>>,
     stop_at: Time,
+    active_pending: Option<(String, String, PendingProvisional)>,
     /// Complete source line that triggered page overflow on the previous page,
     /// already parsed by `parser` and ready to be emitted first on resume.
     overflow_line: Option<BufferedLine>,
-    /// File offset `parser.pos().at` is positioned at, and the trailing bytes
-    /// immediately preceding it for in-place rewrite detection.
+    /// File offset `parser.pos().at` is positioned at, plus head and tail byte
+    /// samples for append-only integrity checks.
     after_pos_at: i64,
+    head: Vec<u8>,
     tail: Vec<u8>,
+    approx_bytes: usize,
+}
+
+impl TranscriptCheckpoint {
+    fn compute_approx_bytes(&self) -> usize {
+        let overflow = self.overflow_line.as_ref().map_or(0, |l| {
+            l.events.iter().map(BufferedEvent::approx_bytes).sum::<usize>()
+        });
+        let pending = self.active_pending.as_ref().map_or(0, |(p, id, _)| p.len() + id.len() + 64);
+        self.parser
+            .approx_bytes()
+            .saturating_add(self.finals.approx_bytes())
+            .saturating_add(overflow)
+            .saturating_add(pending)
+            .saturating_add(self.head.len())
+            .saturating_add(self.tail.len())
+            .saturating_add(512)
+    }
 }
 
 static TRANSCRIPT_CHECKPOINTS: LazyLock<Mutex<Vec<TranscriptCheckpoint>>> =
@@ -1609,122 +1656,164 @@ fn take_checkpoint(
         let pos = guard.iter().position(|c| &c.key == key)?;
         guard.remove(pos)
     };
-    if cp.after_pos_at > end || cp.after_pos_at < cp.tail.len() as i64 {
+    if cp.after_pos_at > end
+        || cp.after_pos_at < cp.tail.len() as i64
+        || (cp.head.len() as i64) > end
+    {
         return None;
     }
+    if !cp.head.is_empty() {
+        let mut got_head = vec![0u8; cp.head.len()];
+        let (n, err) = read_at_full(f, &mut got_head, 0);
+        if err.is_some() || n != got_head.len() || got_head != cp.head {
+            return None;
+        }
+    }
     if !cp.tail.is_empty() {
-        let mut got = vec![0u8; cp.tail.len()];
+        let mut got_tail = vec![0u8; cp.tail.len()];
         let off = (cp.after_pos_at - cp.tail.len() as i64) as u64;
-        let (n, err) = read_at_full(f, &mut got, off);
-        if err.is_some() || n != got.len() || got != cp.tail {
+        let (n, err) = read_at_full(f, &mut got_tail, off);
+        if err.is_some() || n != got_tail.len() || got_tail != cp.tail {
             return None;
         }
     }
     Some(cp)
 }
 
-fn put_checkpoint(cache: &Mutex<Vec<TranscriptCheckpoint>>, cp: TranscriptCheckpoint) {
+fn put_checkpoint(
+    cache: &Mutex<Vec<TranscriptCheckpoint>>,
+    mut cp: TranscriptCheckpoint,
+    max_cache_bytes: usize,
+) {
+    let entry_bytes = cp.compute_approx_bytes();
+    if entry_bytes > max_cache_bytes {
+        return;
+    }
+    cp.approx_bytes = entry_bytes;
     let Ok(mut guard) = cache.lock() else {
         return;
     };
     if let Some(pos) = guard.iter().position(|c| c.key == cp.key) {
         guard.remove(pos);
     }
-    while guard.len() >= MAX_CHECKPOINTS {
-        guard.remove(0);
-    }
-    guard.push(cp);
-}
-
-#[derive(Clone, Debug)]
-struct ServedProvisional {
-    pos_at: i64,
-    prompt_id: String,
-    id: String,
-    text: String,
-    stop_at: Time,
-}
-
-struct FileProvisionals {
-    dev: u64,
-    ino: u64,
-    entries: Vec<ServedProvisional>,
-}
-
-static SERVED_PROVISIONALS: LazyLock<Mutex<Vec<FileProvisionals>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
-
-fn record_served_provisional(dev: u64, ino: u64, sp: ServedProvisional) {
-    let Ok(mut guard) = SERVED_PROVISIONALS.lock() else {
-        return;
-    };
-    let mut entry = if let Some(pos) = guard.iter().position(|f| f.dev == dev && f.ino == ino) {
-        guard.remove(pos)
-    } else {
-        while guard.len() >= MAX_SERVED_PROVISIONALS_FILES {
-            guard.remove(0);
-        }
-        FileProvisionals {
-            dev,
-            ino,
-            entries: Vec::new(),
-        }
-    };
-    if let Some(existing) = entry
-        .entries
-        .iter_mut()
-        .find(|e| e.pos_at == sp.pos_at && e.id == sp.id)
+    let mut total_bytes: usize = guard.iter().map(|c| c.approx_bytes).sum();
+    while !guard.is_empty()
+        && (guard.len() >= MAX_CHECKPOINTS
+            || total_bytes.saturating_add(entry_bytes) > max_cache_bytes)
     {
-        *existing = sp;
+        let evicted = guard.remove(0);
+        total_bytes = total_bytes.saturating_sub(evicted.approx_bytes);
+    }
+    if total_bytes.saturating_add(entry_bytes) <= max_cache_bytes {
+        guard.push(cp);
+    }
+}
+
+fn time_to_unix_nanos(t: Time) -> i64 {
+    if t.is_zero() {
+        0
     } else {
-        entry.entries.push(sp);
-        entry.entries.sort_by_key(|e| e.pos_at);
-        if entry.entries.len() > MAX_SERVED_PROVISIONALS_PER_FILE {
-            let drop_n = entry.entries.len() - MAX_SERVED_PROVISIONALS_PER_FILE;
-            entry.entries.drain(..drop_n);
-        }
-    }
-    guard.push(entry);
-}
-
-fn lookup_served_provisionals(dev: u64, ino: u64) -> Vec<ServedProvisional> {
-    let Ok(guard) = SERVED_PROVISIONALS.lock() else {
-        return Vec::new();
-    };
-    guard
-        .iter()
-        .find(|f| f.dev == dev && f.ino == ino)
-        .map(|f| f.entries.clone())
-        .unwrap_or_default()
-}
-
-fn apply_seeds_up_to(
-    pos_at: i64,
-    seeded: &[ServedProvisional],
-    idx: &mut usize,
-    finals: &mut Finals,
-    stop_at: &mut Time,
-) {
-    while *idx < seeded.len() && seeded[*idx].pos_at <= pos_at {
-        let sp = &seeded[*idx];
-        finals.seed_waiting(&sp.prompt_id, &sp.id, &sp.text);
-        if sp.stop_at.after(stop_at) {
-            *stop_at = sp.stop_at;
-        }
-        *idx += 1;
+        t.0.timestamp_nanos_opt().unwrap_or(0)
     }
 }
 
-/// Builds an opaque, path-free session generation token from `(dev, ino)` and
-/// a non-reversible hash of the transcript path (guarding against inode reuse
-/// when an agent switches files).
-fn make_session_token(dev: u64, ino: u64, path: &str) -> String {
+fn time_from_unix_nanos(ns: i64) -> Time {
+    if ns == 0 {
+        Time::zero()
+    } else {
+        Time(DateTime::<Utc>::from_timestamp_nanos(ns).fixed_offset())
+    }
+}
+
+/// Builds the opaque, path-free file-generation prefix of `session_token` from
+/// `(dev, ino)` and a non-reversible hash of the transcript path (guarding
+/// against inode reuse when an agent switches files).
+fn make_session_gen(dev: u64, ino: u64, path: &str) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in path.as_bytes() {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x100000001b3);
     }
     format!("{dev:x}:{ino:x}:{h:016x}")
+}
+
+/// Encodes `file_gen` plus optional per-reader provisional cursor state into
+/// an ASCII-graphic token (`<= 108` bytes, within the 128-byte bus wire cap).
+fn format_session_token(file_gen: &str, prov: Option<&ProvisionalCursor>) -> String {
+    match prov {
+        None => file_gen.to_string(),
+        Some(ProvisionalCursor {
+            pending: Some(p),
+            stop_ns,
+        }) => format!(
+            "{file_gen};p={:x}:{:x}:{:x}:{:x}",
+            p.pos_at as u64, *stop_ns as u64, p.n, p.text_hash
+        ),
+        Some(ProvisionalCursor {
+            pending: None,
+            stop_ns,
+        }) => format!("{file_gen};s={:x}", *stop_ns as u64),
+    }
+}
+
+/// Parses an incoming `session_token` into `(generation_prefix, provisional_cursor)`.
+fn parse_session_token(tok: &str) -> anyhow::Result<(&str, Option<ProvisionalCursor>)> {
+    if tok.is_empty() {
+        return Ok(("", None));
+    }
+    let Some((file_gen, rest)) = tok.split_once(';') else {
+        return Ok((tok, None));
+    };
+    if let Some(hex) = rest.strip_prefix("s=") {
+        let stop_ns = u64::from_str_radix(hex, 16)
+            .map_err(|_| anyhow::anyhow!("transcript request's session_token is invalid"))?
+            as i64;
+        return Ok((
+            file_gen,
+            Some(ProvisionalCursor {
+                pending: None,
+                stop_ns,
+            }),
+        ));
+    }
+    if let Some(parts) = rest.strip_prefix("p=") {
+        let mut it = parts.split(':');
+        let (Some(a), Some(b), Some(c), Some(d), None) =
+            (it.next(), it.next(), it.next(), it.next(), it.next())
+        else {
+            anyhow::bail!("transcript request's session_token is invalid");
+        };
+        let pos_at = u64::from_str_radix(a, 16)
+            .map_err(|_| anyhow::anyhow!("transcript request's session_token is invalid"))?
+            as i64;
+        let stop_ns = u64::from_str_radix(b, 16)
+            .map_err(|_| anyhow::anyhow!("transcript request's session_token is invalid"))?
+            as i64;
+        let n = usize::from_str_radix(c, 16)
+            .map_err(|_| anyhow::anyhow!("transcript request's session_token is invalid"))?;
+        let text_hash = u64::from_str_radix(d, 16)
+            .map_err(|_| anyhow::anyhow!("transcript request's session_token is invalid"))?;
+        return Ok((
+            file_gen,
+            Some(ProvisionalCursor {
+                pending: Some(PendingProvisional {
+                    pos_at,
+                    n,
+                    text_hash,
+                }),
+                stop_ns,
+            }),
+        ));
+    }
+    anyhow::bail!("transcript request's session_token is invalid")
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ServeMetrics {
+    #[cfg_attr(not(test), allow(dead_code))]
+    used_checkpoint: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
+    bytes_read: u64,
 }
 
 /// Opens a transcript file without following a trailing symlink or blocking on
@@ -1782,14 +1871,27 @@ fn open_regular_transcript(
 ///   slimmed before budgeting, and oversized single events/lines emit compact
 ///   marker records so `next_from` always advances.
 /// - Sequential paging reuses a bounded per-process parser checkpoint cache
-///   (keyed by `(dev, ino, from, talk, results, max_bytes)` and verified
-///   against the last 64 bytes read) for O(N) total scan cost.
+///   (up to 16 entries and 16 MiB total, LRU eviction, no idle TTL) keyed by
+///   `(dev, ino, from, talk, results, max_bytes, prov)`. Checkpoints assume
+///   append-only harness transcripts and detect mutations by file identity,
+///   size, 64-byte head sample, and 64-byte tail sample only.
+/// - Per-reader Claude provisional reply state is carried inside each reader's
+///   opaque `session_token` so concurrent readers never interfere with each
+///   other and no global per-file provisional table grows.
 pub fn serve_transcript(
     ctx: &Ctx,
     c: &Context,
     req: TranscriptRequest,
 ) -> anyhow::Result<TranscriptResponse> {
-    Ok(serve_transcript_inner(ctx, c, req, MAX_SERVE_LINE_BYTES, &TRANSCRIPT_CHECKPOINTS)?.0)
+    Ok(serve_transcript_inner(
+        ctx,
+        c,
+        req,
+        MAX_SERVE_LINE_BYTES,
+        &TRANSCRIPT_CHECKPOINTS,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )?
+    .0)
 }
 
 #[cfg(test)]
@@ -1799,7 +1901,15 @@ fn serve_transcript_with_line_cap(
     req: TranscriptRequest,
     max_line_bytes: usize,
 ) -> anyhow::Result<TranscriptResponse> {
-    Ok(serve_transcript_inner(ctx, c, req, max_line_bytes, &TRANSCRIPT_CHECKPOINTS)?.0)
+    Ok(serve_transcript_inner(
+        ctx,
+        c,
+        req,
+        max_line_bytes,
+        &TRANSCRIPT_CHECKPOINTS,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )?
+    .0)
 }
 
 fn serve_transcript_inner(
@@ -1808,7 +1918,8 @@ fn serve_transcript_inner(
     req: TranscriptRequest,
     max_line_bytes: usize,
     checkpoints: &Mutex<Vec<TranscriptCheckpoint>>,
-) -> anyhow::Result<(TranscriptResponse, bool)> {
+    max_cache_bytes: usize,
+) -> anyhow::Result<(TranscriptResponse, ServeMetrics)> {
     if let Some(err) = c.err() {
         return Err(err.into());
     }
@@ -1862,7 +1973,8 @@ fn serve_transcript_inner(
     let end = info.len() as i64;
     let dev = info.dev();
     let ino = info.ino();
-    let session_token = make_session_token(dev, ino, &tref.path);
+    let session_gen = make_session_gen(dev, ino, &tref.path);
+    let (req_gen, req_prov) = parse_session_token(&req.session_token)?;
     let mtime = info
         .modified()
         .ok()
@@ -1908,7 +2020,7 @@ fn serve_transcript_inner(
 
     // Detect transcript switch before validating `req.from` against the new file,
     // so callers get a typed `session_changed: true` signal to restart at -1.
-    if !req.session_token.is_empty() && req.session_token != session_token {
+    if !req_gen.is_empty() && req_gen != session_gen {
         let resp = TranscriptResponse {
             agent: req.agent,
             session: TranscriptSession {
@@ -1929,7 +2041,7 @@ fn serve_transcript_inner(
             truncated: false,
             eof: false,
             scrubbed: true,
-            session_token,
+            session_token: session_gen,
             session_changed: true,
         };
         let actual_len = serde_json::to_vec(&resp)?.len();
@@ -1938,7 +2050,7 @@ fn serve_transcript_inner(
                 "transcript request's max_bytes ({max_bytes}) is too small for the response envelope ({actual_len} bytes)"
             );
         }
-        return Ok((resp, false));
+        return Ok((resp, ServeMetrics::default()));
     }
 
     check_parseable(&f, end).map_err(|e| {
@@ -2000,6 +2112,12 @@ fn serve_transcript_inner(
     // Only Claude transcripts support prompt rewinds (`docs/EVENTS.md`); agy and
     // Kimi `until` windows stop as soon as `p.pos().at >= req.until`.
     let needs_rewind_scan = req.until >= 0 && reader.harness() == discovery::HARNESS_CLAUDE;
+    // A reader restarting from `-1` drops its old provisional state.
+    let reader_prov = if req.from >= 0 && reader.harness() == discovery::HARNESS_CLAUDE {
+        req_prov
+    } else {
+        None
+    };
     let use_checkpoint = !req.requests && req.until < 0 && req.from >= 0;
     let checkpoint = if use_checkpoint {
         let key = CheckpointKey {
@@ -2009,6 +2127,7 @@ fn serve_transcript_inner(
             talk: req.talk,
             results,
             max_bytes,
+            prov: reader_prov.clone(),
         };
         take_checkpoint(checkpoints, &key, &f, end)
     } else {
@@ -2016,50 +2135,88 @@ fn serve_transcript_inner(
     };
 
     let used_checkpoint = checkpoint.is_some();
-    let (mut p, mut finals, mut turn, mut turn_at, mut stop_at, mut off, initial_overflow) =
-        match checkpoint {
-            Some(cp) => (
-                cp.parser,
-                cp.finals,
-                cp.turn,
-                cp.turn_at,
-                cp.stop_at,
-                cp.after_pos_at,
-                cp.overflow_line,
-            ),
-            None => {
-                let mut popts = transcript::file_options(reader.harness(), &tref.path);
-                popts.requests = req.requests;
-                (
-                    reader.new_parser(popts),
-                    Finals::new(),
-                    None,
-                    None,
-                    Time::zero(),
-                    0i64,
-                    None,
-                )
-            }
-        };
-
-    // On a checkpoint cache miss with `from >= 0`, seed previously served
-    // provisional replies for this file so the transcript's own copy still lands
-    // as an `op: "update"` under `#final`.
-    let seeded_provisionals = if !used_checkpoint
-        && req.from >= 0
-        && reader.harness() == discovery::HARNESS_CLAUDE
-    {
-        lookup_served_provisionals(dev, ino)
-    } else {
-        Vec::new()
+    let (
+        mut p,
+        mut finals,
+        mut turn,
+        mut turn_at,
+        mut stop_at,
+        mut active_pending,
+        mut off,
+        initial_overflow,
+    ) = match checkpoint {
+        Some(cp) => (
+            cp.parser,
+            cp.finals,
+            cp.turn,
+            cp.turn_at,
+            cp.stop_at,
+            cp.active_pending,
+            cp.after_pos_at,
+            cp.overflow_line,
+        ),
+        None => {
+            let mut popts = transcript::file_options(reader.harness(), &tref.path);
+            popts.requests = req.requests;
+            popts.slim_rewind = true;
+            (
+                reader.new_parser(popts),
+                Finals::new(),
+                None,
+                None,
+                Time::zero(),
+                None,
+                0i64,
+                None,
+            )
+        }
     };
-    let mut next_seed_idx: usize = 0;
+
+    let mut seeded_cursor = used_checkpoint;
+    let mut seed_cursor_at = |pos_at: i64,
+                              turn: Option<&TurnRef>,
+                              finals: &mut Finals,
+                              stop_at: &mut Time,
+                              active_pending: &mut Option<(String, String, PendingProvisional)>| {
+        if seeded_cursor {
+            return;
+        }
+        let Some(ref rp) = reader_prov else {
+            seeded_cursor = true;
+            return;
+        };
+        match &rp.pending {
+            Some(pend) => {
+                if pos_at < pend.pos_at {
+                    return;
+                }
+                seeded_cursor = true;
+                if let Some(t) = turn
+                    && let Some(id) = finals.seed_waiting_hash(&t.id, pend.n, pend.text_hash)
+                {
+                    *active_pending = Some((t.id.clone(), id, pend.clone()));
+                }
+                let t_stop = time_from_unix_nanos(rp.stop_ns);
+                if t_stop.after(stop_at) {
+                    *stop_at = t_stop;
+                }
+            }
+            None => {
+                seeded_cursor = true;
+                let t_stop = time_from_unix_nanos(rp.stop_ns);
+                if t_stop.after(stop_at) {
+                    *stop_at = t_stop;
+                }
+            }
+        }
+    };
 
     // Measure initial empty response envelope to derive our working event budget.
-    // Final exact verification after parsing re-checks against `max_bytes` in
-    // case session metadata (title/model/branch) grew while reading.
+    // Final exact verification after parsing re-checks against `max_bytes` with
+    // the exact outgoing session_token and session metadata.
+    let probe_token = format_session_token(&session_gen, reader_prov.as_ref());
     let initial_envelope =
-        empty_transcript_envelope(&req.agent, build_session(&p), req.from, end, &session_token)?;
+        empty_transcript_envelope(&req.agent, build_session(&p), req.from, end, &probe_token)?;
     if initial_envelope > max_bytes {
         anyhow::bail!(
             "transcript request's max_bytes ({max_bytes}) is too small for the response envelope ({initial_envelope} bytes)"
@@ -2073,6 +2230,7 @@ fn serve_transcript_inner(
     let mut truncated = false;
     let mut stopped_early = false;
     let mut next_overflow_line: Option<BufferedLine> = None;
+    let mut bytes_read: u64 = 0;
 
     let mut dead: Option<HashSet<String>> = needs_rewind_scan.then(HashSet::new);
     let mut window_lines: Vec<BufferedLine> = Vec::new();
@@ -2084,6 +2242,7 @@ fn serve_transcript_inner(
         match commit_buffered_line(
             ov,
             working_event_budget,
+            c,
             &mut committed,
             &mut used_event_bytes,
             &mut committed_event_count,
@@ -2120,6 +2279,7 @@ fn serve_transcript_inner(
             match commit_buffered_line(
                 bline,
                 working_event_budget,
+                c,
                 &mut committed,
                 &mut used_event_bytes,
                 &mut committed_event_count,
@@ -2151,6 +2311,7 @@ fn serve_transcript_inner(
             break;
         }
         off += n as i64;
+        bytes_read += n as u64;
 
         let mut slice = &buf[..n];
         while !slice.is_empty() && !stopped_early {
@@ -2231,12 +2392,12 @@ fn serve_transcript_inner(
                     }
 
                     let line_start_at = p.pos().at;
-                    apply_seeds_up_to(
+                    seed_cursor_at(
                         line_start_at,
-                        &seeded_provisionals,
-                        &mut next_seed_idx,
+                        turn.as_ref(),
                         &mut finals,
                         &mut stop_at,
+                        &mut active_pending,
                     );
 
                     let events = if pending.is_empty() {
@@ -2334,6 +2495,7 @@ fn serve_transcript_inner(
                 commit_buffered_line(
                     line,
                     working_event_budget,
+                    c,
                     &mut committed,
                     &mut used_event_bytes,
                     &mut committed_event_count,
@@ -2350,21 +2512,49 @@ fn serve_transcript_inner(
     }
 
     // On cache-miss polls that ended at EOF with no new lines after `from`,
-    // apply seeded provisionals at `p.pos().at` so `stop_at` prevents
-    // re-emitting an already-served provisional reply.
+    // apply this reader's provisional cursor at `p.pos().at` so `stop_at`
+    // prevents re-emitting an already-served provisional reply.
     if !stopped_early && req.until < 0 {
-        apply_seeds_up_to(
+        seed_cursor_at(
             p.pos().at,
-            &seeded_provisionals,
-            &mut next_seed_idx,
+            turn.as_ref(),
             &mut finals,
             &mut stop_at,
+            &mut active_pending,
         );
     }
 
+    // Clear `active_pending` once `finals.merge` confirmed its copy on this page.
+    if let Some((ref pid, ref id, _)) = active_pending
+        && !finals.has_waiting(pid, id)
+    {
+        active_pending = None;
+    }
+
+    let base_prov = if let Some((_, _, ref pend)) = active_pending {
+        Some(ProvisionalCursor {
+            pending: Some(pend.clone()),
+            stop_ns: time_to_unix_nanos(stop_at),
+        })
+    } else if !stop_at.is_zero() {
+        Some(ProvisionalCursor {
+            pending: None,
+            stop_ns: time_to_unix_nanos(stop_at),
+        })
+    } else {
+        None
+    };
+    let base_token = format_session_token(&session_gen, base_prov.as_ref());
+
     // Include Claude Stop-hook provisional reply at EOF when reading without `until`.
     let mut provisional_ev: Option<BufferedEvent> = None;
-    let mut pending_provisional: Option<(Finals, Time, ServedProvisional)> = None;
+    let mut pending_provisional: Option<(
+        Finals,
+        Time,
+        (String, String, PendingProvisional),
+        ProvisionalCursor,
+    )> = None;
+    let mut prov_token: Option<String> = None;
     if req.until < 0
         && !truncated
         && reader.harness() == discovery::HARNESS_CLAUDE
@@ -2383,39 +2573,34 @@ fn serve_transcript_inner(
         ) {
             let prov_id = prov.id.clone();
             let prov_pos_at = prov.at;
+            let n = transcript::final_id_index(&prov_id).unwrap_or(0);
+            let text_hash = transcript::provisional_text_hash(&raw_text);
+            let pend = PendingProvisional {
+                pos_at: prov_pos_at,
+                n,
+                text_hash,
+            };
+            let cursor = ProvisionalCursor {
+                pending: Some(pend.clone()),
+                stop_ns: time_to_unix_nanos(updated_at),
+            };
             if let Some(shaped) = shape.apply(prov) {
                 let be = BufferedEvent::from_event(shaped, max_bytes)?;
                 let need = be.raw_bytes() + usize::from(committed_event_count > 0);
-                if !be.is_oversized() && used_event_bytes + need <= working_event_budget {
+                if (!be.is_oversized() && used_event_bytes + need <= working_event_budget)
+                    || committed_event_count == 0
+                {
+                    prov_token = Some(format_session_token(&session_gen, Some(&cursor)));
                     provisional_ev = Some(be);
                     pending_provisional = Some((
                         trial_finals,
                         trial_stop_at,
-                        ServedProvisional {
-                            pos_at: prov_pos_at,
-                            prompt_id,
-                            id: prov_id,
-                            text: raw_text,
-                            stop_at: updated_at,
-                        },
+                        (prompt_id, prov_id, pend),
+                        cursor,
                     ));
-                } else if committed_event_count > 0 {
+                } else {
                     // Defer to a fresh page starting at `next_from` so we don't omit needlessly.
                     truncated = true;
-                } else {
-                    // Empty page: emit the provisional event's omitted marker so we never stall.
-                    provisional_ev = Some(be);
-                    pending_provisional = Some((
-                        trial_finals,
-                        trial_stop_at,
-                        ServedProvisional {
-                            pos_at: prov_pos_at,
-                            prompt_id,
-                            id: prov_id,
-                            text: raw_text,
-                            stop_at: updated_at,
-                        },
-                    ));
                 }
             }
         }
@@ -2425,23 +2610,28 @@ fn serve_transcript_inner(
     let (resp, emitted_provisional, popped_lines) = finalize_transcript_page(
         &req.agent,
         session,
-        &session_token,
+        &base_token,
+        prov_token.as_deref(),
         req.from,
         req.until,
         end,
         max_bytes,
+        c,
         committed,
         provisional_ev,
         truncated,
     )?;
 
-    if emitted_provisional
-        && let Some((trial_finals, trial_stop_at, sp)) = pending_provisional
+    let out_prov = if emitted_provisional
+        && let Some((trial_finals, trial_stop_at, new_pending, new_cursor)) = pending_provisional
     {
         finals = trial_finals;
         stop_at = trial_stop_at;
-        record_served_provisional(dev, ino, sp);
-    }
+        active_pending = Some(new_pending);
+        Some(new_cursor)
+    } else {
+        base_prov
+    };
 
     if !req.requests && req.until < 0 && !popped_lines && resp.next_from >= 0 {
         let overflow_bytes_ok = next_overflow_line.as_ref().is_none_or(|l| {
@@ -2453,6 +2643,14 @@ fn serve_transcript_inner(
         });
         if overflow_bytes_ok {
             let after_pos_at = p.pos().at;
+            let head_len = (after_pos_at.max(0) as usize).min(TRANSCRIPT_HEAD_SAMPLE);
+            let mut head = vec![0u8; head_len];
+            let head_ok = if head_len == 0 {
+                true
+            } else {
+                let (n, err) = read_at_full(&f, &mut head, 0);
+                err.is_none() && n == head_len
+            };
             let tail_len = (after_pos_at.max(0) as usize).min(TRANSCRIPT_TAIL);
             let mut tail = vec![0u8; tail_len];
             let tail_ok = if tail_len == 0 {
@@ -2461,32 +2659,44 @@ fn serve_transcript_inner(
                 let (n, err) = read_at_full(&f, &mut tail, (after_pos_at - tail_len as i64) as u64);
                 err.is_none() && n == tail_len
             };
-            if tail_ok {
+            if head_ok && tail_ok {
                 put_checkpoint(
                     checkpoints,
                     TranscriptCheckpoint {
-                    key: CheckpointKey {
-                        dev,
-                        ino,
-                        from: resp.next_from,
-                        talk: req.talk,
-                        results,
-                        max_bytes,
+                        key: CheckpointKey {
+                            dev,
+                            ino,
+                            from: resp.next_from,
+                            talk: req.talk,
+                            results,
+                            max_bytes,
+                            prov: out_prov,
+                        },
+                        parser: p,
+                        finals,
+                        turn,
+                        turn_at,
+                        stop_at,
+                        active_pending,
+                        overflow_line: next_overflow_line,
+                        after_pos_at,
+                        head,
+                        tail,
+                        approx_bytes: 0,
                     },
-                    parser: p,
-                    finals,
-                    turn,
-                    turn_at,
-                    stop_at,
-                    overflow_line: next_overflow_line,
-                    after_pos_at,
-                    tail,
-                });
+                    max_cache_bytes,
+                );
             }
         }
     }
 
-    Ok((resp, used_checkpoint))
+    Ok((
+        resp,
+        ServeMetrics {
+            used_checkpoint,
+            bytes_read,
+        },
+    ))
 }
 
 struct DiscardingLine {
@@ -2705,12 +2915,25 @@ impl BufferedEvent {
                 raw_bytes: w.total,
             });
         }
-        let val: serde_json::Value = serde_json::from_slice(&w.buf)?;
+        let mut val: serde_json::Value = serde_json::from_slice(&w.buf)?;
+        // Post-shaping blunt backstop: ensure no serialized string value
+        // carries a >= 32 KiB base64 payload regardless of shape.
+        super::logs::scrub_value_base64_backstop(&mut val);
         Ok(Self::Full {
             meta,
             val,
             raw_bytes: w.total,
         })
+    }
+
+    fn approx_bytes(&self) -> usize {
+        match self {
+            Self::Full { raw_bytes, .. } => raw_bytes.saturating_add(256),
+            Self::Oversized { .. } => 256,
+            Self::CollapsedLine { ids, .. } => {
+                256 + ids.iter().map(|s| s.len() + 24).sum::<usize>()
+            }
+        }
     }
 
     fn id(&self) -> &str {
@@ -2806,6 +3029,7 @@ fn push_window_line(
 fn commit_buffered_line(
     line: BufferedLine,
     event_budget: usize,
+    cancel: &Context,
     committed: &mut Vec<CommittedLine>,
     used_event_bytes: &mut usize,
     committed_event_count: &mut usize,
@@ -2858,7 +3082,7 @@ fn commit_buffered_line(
 
     // First non-empty line on an empty page exceeds budget: replace the
     // oversized event(s) with compact omitted markers so paging always progresses.
-    let (fitted, bytes) = fit_first_line(line.events, event_budget)?;
+    let (fitted, bytes) = fit_first_line(line.events, event_budget, cancel)?;
     *used_event_bytes += bytes;
     *committed_event_count += fitted.len();
     committed.push(CommittedLine {
@@ -2869,111 +3093,113 @@ fn commit_buffered_line(
 }
 
 /// Fits a single source line onto an otherwise empty page within `event_budget`,
-/// replacing oversized events (largest first) with compact marker records so
-/// paging always progresses past large events.
+/// replacing oversized events (largest first, in O(K log K) time with cancel
+/// checks) with compact marker records so paging always progresses past large
+/// events.
 fn fit_first_line(
     events: Vec<BufferedEvent>,
     event_budget: usize,
+    cancel: &Context,
 ) -> anyhow::Result<(Vec<FittedEvent>, usize)> {
     let raw_total: usize = events.iter().map(BufferedEvent::raw_bytes).sum();
     let mut items: Vec<FittedEvent> = Vec::with_capacity(events.len());
-    for be in events {
-        match be {
+    let mut total: usize = 0;
+    let mut convertible: Vec<usize> = Vec::new();
+    for (idx, be) in events.into_iter().enumerate() {
+        if let Some(err) = cancel.err() {
+            return Err(err.into());
+        }
+        let fe = match be {
             BufferedEvent::Full { meta, val, raw_bytes } => {
-                items.push(FittedEvent {
+                convertible.push(idx);
+                FittedEvent {
                     meta,
                     val,
                     len: raw_bytes,
                     raw_bytes,
                     is_marker: false,
                     collapsed_ids: Vec::new(),
-                });
+                }
             }
             BufferedEvent::Oversized { meta, raw_bytes } => {
                 let (marker, mlen) = meta.to_omitted_marker(raw_bytes);
-                items.push(FittedEvent {
+                FittedEvent {
                     meta,
                     val: marker,
                     len: mlen,
                     raw_bytes,
                     is_marker: true,
                     collapsed_ids: Vec::new(),
-                });
+                }
             }
             BufferedEvent::CollapsedLine { meta, ids, raw_bytes } => {
                 let (marker, mlen) = meta.to_omitted_line_marker(&ids, raw_bytes, event_budget);
-                items.push(FittedEvent {
+                FittedEvent {
                     meta,
                     val: marker,
                     len: mlen,
                     raw_bytes,
                     is_marker: true,
                     collapsed_ids: ids,
-                });
+                }
             }
-        }
+        };
+        total = total.saturating_add(fe.len);
+        items.push(fe);
     }
-    let array_bytes = |list: &[FittedEvent]| -> usize {
-        let sum: usize = list.iter().map(|e| e.len).sum();
-        sum.saturating_add(list.len().saturating_sub(1))
-    };
+    total = total.saturating_add(items.len().saturating_sub(1));
+    if total <= event_budget {
+        return Ok((items, total));
+    }
 
-    loop {
-        let total = array_bytes(&items);
+    convertible.sort_by(|&a, &b| items[b].len.cmp(&items[a].len));
+    for idx in convertible {
+        if let Some(err) = cancel.err() {
+            return Err(err.into());
+        }
+        let old_len = items[idx].len;
+        let raw_bytes = items[idx].raw_bytes;
+        let (marker, mlen) = items[idx].meta.to_omitted_marker(raw_bytes);
+        items[idx].val = marker;
+        items[idx].len = mlen;
+        items[idx].is_marker = true;
+        total = total.saturating_sub(old_len).saturating_add(mlen);
         if total <= event_budget {
             return Ok((items, total));
         }
-        // Replace the largest non-marker event with its omitted marker.
-        let largest = items
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| !e.is_marker)
-            .max_by_key(|(_, e)| e.len)
-            .map(|(i, _)| i);
-        match largest {
-            Some(idx) => {
-                let raw_bytes = items[idx].raw_bytes;
-                let (marker, mlen) = items[idx].meta.to_omitted_marker(raw_bytes);
-                items[idx].val = marker;
-                items[idx].len = mlen;
-                items[idx].is_marker = true;
-            }
-            None => {
-                // Every event is already a marker and the line still has too
-                // many events to fit: collapse the line to one marker record
-                // naming its event IDs (or count + first/last ID).
-                let ids: Vec<String> = items
-                    .iter()
-                    .flat_map(|e| {
-                        if e.collapsed_ids.is_empty() {
-                            vec![e.meta.id.clone()]
-                        } else {
-                            e.collapsed_ids.clone()
-                        }
-                    })
-                    .collect();
-                let first_meta = items.remove(0).meta;
-                let (marker, mlen) =
-                    first_meta.to_omitted_line_marker(&ids, raw_total, event_budget);
-                if mlen > event_budget {
-                    anyhow::bail!(
-                        "transcript request's max_bytes is too small to fit one page record ({mlen} bytes needed)"
-                    );
-                }
-                return Ok((
-                    vec![FittedEvent {
-                        meta: first_meta,
-                        val: marker,
-                        len: mlen,
-                        raw_bytes: raw_total,
-                        is_marker: true,
-                        collapsed_ids: ids,
-                    }],
-                    mlen,
-                ));
-            }
-        }
     }
+
+    // Every event is already a marker and the line still has too many events to
+    // fit: collapse the line to one marker record naming its event IDs (or
+    // count + first/last ID).
+    let ids: Vec<String> = items
+        .iter()
+        .flat_map(|e| {
+            if e.collapsed_ids.is_empty() {
+                vec![e.meta.id.clone()]
+            } else {
+                e.collapsed_ids.clone()
+            }
+        })
+        .collect();
+    let first_meta = items.remove(0).meta;
+    let (marker, mlen) = first_meta.to_omitted_line_marker(&ids, raw_total, event_budget);
+    if mlen > event_budget {
+        anyhow::bail!(
+            "transcript request's max_bytes is too small to fit one page record ({mlen} bytes needed)"
+        );
+    }
+    Ok((
+        vec![FittedEvent {
+            meta: first_meta,
+            val: marker,
+            len: mlen,
+            raw_bytes: raw_total,
+            is_marker: true,
+            collapsed_ids: ids,
+        }],
+        mlen,
+    ))
 }
 
 fn empty_transcript_envelope(
@@ -3003,11 +3229,13 @@ fn empty_transcript_envelope(
 fn finalize_transcript_page(
     agent: &str,
     session: TranscriptSession,
-    session_token: &str,
+    base_token: &str,
+    prov_token: Option<&str>,
     from: i64,
     until: i64,
     end: i64,
     max_bytes: usize,
+    cancel: &Context,
     mut committed: Vec<CommittedLine>,
     mut provisional_ev: Option<BufferedEvent>,
     mut truncated: bool,
@@ -3025,6 +3253,11 @@ fn finalize_transcript_page(
         }
         let next_from = committed.last().map(|l| l.at).unwrap_or(from);
         let eof = !truncated && (until < 0 || until >= end);
+        let tok = if prov.is_some() {
+            prov_token.unwrap_or(base_token)
+        } else {
+            base_token
+        };
         TranscriptResponse {
             agent: agent.to_string(),
             session: session.clone(),
@@ -3035,12 +3268,17 @@ fn finalize_transcript_page(
             truncated,
             eof,
             scrubbed: true,
-            session_token: session_token.to_string(),
+            session_token: tok.to_string(),
             session_changed: false,
         }
     };
 
-    let empty_len = empty_transcript_envelope(agent, session.clone(), from, end, session_token)?;
+    let envelope_token = if provisional_ev.is_some() {
+        prov_token.unwrap_or(base_token)
+    } else {
+        base_token
+    };
+    let empty_len = empty_transcript_envelope(agent, session.clone(), from, end, envelope_token)?;
     if empty_len > max_bytes {
         anyhow::bail!(
             "transcript request's max_bytes ({max_bytes}) is too small for the response envelope ({empty_len} bytes)"
@@ -3137,7 +3375,7 @@ fn finalize_transcript_page(
                     }
                 })
                 .collect();
-            let (refitted, _) = fit_first_line(as_buf, exact_event_budget)?;
+            let (refitted, _) = fit_first_line(as_buf, exact_event_budget, cancel)?;
             committed[idx].events = refitted;
             continue;
         }

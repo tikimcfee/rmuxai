@@ -1498,3 +1498,126 @@ fn test_real_transcripts_if_present() {
         assert_eq!(f.skipped, 0, "{p}: {} lines skipped", f.skipped);
     }
 }
+
+/// M-new-1: `slim_rewind` keeps Claude's rewind tree payload-free, and Agy /
+/// Kimi prune settled tool payloads so `Parser::approx_bytes` stays small even
+/// after large tool outputs.
+#[test]
+fn test_parser_memory_bounded_slim_rewind_and_settled_tools() {
+    let huge = "X".repeat(128 * 1024);
+
+    // 1. Claude: `slim_rewind: true` strips payloads stored in `latest`, cutting
+    //    retained parser memory dramatically while still emitting abandon updates.
+    let claude_data = [
+        serde_json::json!({
+            "type": "user", "uuid": "u0", "promptId": "p0",
+            "timestamp": "2026-08-01T12:00:00Z",
+            "message": {"role": "user", "content": huge},
+        }),
+        serde_json::json!({
+            "type": "assistant", "uuid": "a0", "parentUuid": "u0", "promptId": "p0",
+            "timestamp": "2026-08-01T12:00:01Z",
+            "message": {"role": "assistant", "stop_reason": "end_turn", "content": [
+                {"type": "text", "text": huge},
+            ]},
+        }),
+        serde_json::json!({
+            "type": "user", "uuid": "u1", "parentUuid": "a0", "promptId": "p1",
+            "timestamp": "2026-08-01T12:00:02Z",
+            "message": {"role": "user", "content": huge},
+        }),
+        serde_json::json!({
+            "type": "user", "uuid": "u2", "parentUuid": "a0", "promptId": "p2",
+            "timestamp": "2026-08-01T12:00:03Z",
+            "message": {"role": "user", "content": "edited"},
+        }),
+    ]
+    .iter()
+    .map(|v| v.to_string())
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+
+    let mut p_full = Claude.new_parser(Options::default());
+    let _ = p_full.feed(claude_data.as_bytes());
+    let mut p_slim = Claude.new_parser(Options {
+        slim_rewind: true,
+        ..Options::default()
+    });
+    let slim_events = p_slim.feed(claude_data.as_bytes());
+    assert!(
+        p_full.approx_bytes() > 300 * 1024,
+        "expected full parser to retain payloads: {}",
+        p_full.approx_bytes()
+    );
+    assert!(
+        p_slim.approx_bytes() < 16 * 1024,
+        "slim_rewind parser retained payloads: {}",
+        p_slim.approx_bytes()
+    );
+    let aband = slim_events
+        .iter()
+        .find(|e| e.id == "u1#0" && e.op == OP_UPDATE && e.abandoned)
+        .expect("expected abandon update for u1#0");
+    assert!(
+        aband.prompt.is_none(),
+        "slim_rewind abandon should have no payload"
+    );
+
+    // 2. Agy: settled tool call is pruned from `tools` after GENERIC DONE.
+    let agy_data = [
+        r#"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"<USER_REQUEST>\ngo\n</USER_REQUEST>"}"#.to_string(),
+        serde_json::json!({
+            "step_index": 1, "type": "PLANNER_RESPONSE",
+            "tool_calls": [{"name": "run_command", "args": {"CommandLine": huge}}],
+        })
+        .to_string(),
+        serde_json::json!({
+            "step_index": 2, "type": "GENERIC", "status": "DONE", "content": huge,
+        })
+        .to_string(),
+    ]
+    .join("\n")
+        + "\n";
+    let mut p_agy = Agy.new_parser(Options::default());
+    let _ = p_agy.feed(agy_data.as_bytes());
+    assert!(
+        p_agy.approx_bytes() < 16 * 1024,
+        "agy parser retained settled tool payload: {}",
+        p_agy.approx_bytes()
+    );
+
+    // 3. Kimi: settled tool call is pruned from `tools` while duplicate `call_id`
+    //    disambiguation still works via `seen_tool_ids`.
+    let kimi_data = [
+        serde_json::json!({
+            "type": "context.append_loop_event", "time": 1700000000000.0,
+            "event": {"type": "tool.call", "toolCallId": "c1", "name": "Shell", "args": {"command": huge}},
+        })
+        .to_string(),
+        serde_json::json!({
+            "type": "context.append_loop_event", "time": 1700000001000.0,
+            "event": {"type": "tool.result", "toolCallId": "c1", "result": {"output": huge, "isError": false}},
+        })
+        .to_string(),
+        serde_json::json!({
+            "type": "context.append_loop_event", "time": 1700000002000.0,
+            "event": {"type": "tool.call", "toolCallId": "c1", "name": "Shell", "args": {"command": "echo hi"}},
+        })
+        .to_string(),
+    ]
+    .join("\n")
+        + "\n";
+    let mut p_kimi = Kimi.new_parser(Options::default());
+    let kimi_events = p_kimi.feed(kimi_data.as_bytes());
+    assert!(
+        p_kimi.approx_bytes() < 16 * 1024,
+        "kimi parser retained settled tool payload: {}",
+        p_kimi.approx_bytes()
+    );
+    assert!(
+        kimi_events.iter().any(|e| e.id == "c1@L2"),
+        "duplicate kimi call_id must still disambiguate after pruning: {:?}",
+        kimi_events.iter().map(|e| &e.id).collect::<Vec<_>>()
+    );
+}

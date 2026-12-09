@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use agent_base::gostd::{filepath, json};
@@ -39,6 +39,7 @@ impl Reader for Kimi {
             turn: opts.turn,
             turns: 0,
             tools: HashMap::new(),
+            seen_tool_ids: HashSet::new(),
             calls: HashMap::new(),
             early: HashMap::new(),
         };
@@ -114,6 +115,9 @@ struct KimiLines {
     turn: Option<TurnRef>,
     turns: usize,
     tools: HashMap<String, Event>,
+    /// Tool event IDs emitted so far, kept without payloads so duplicate
+    /// `call_id`s still disambiguate after settled calls are pruned from `tools`.
+    seen_tool_ids: HashSet<String>,
     calls: HashMap<String, String>,
     early: HashMap<String, KimiEvent>,
 }
@@ -121,6 +125,29 @@ struct KimiLines {
 impl LineReader for KimiLines {
     fn session(&self) -> Session {
         self.sess.clone()
+    }
+
+    fn approx_bytes(&self) -> usize {
+        use crate::events::{approx_event_bytes, approx_session_bytes};
+        let mut n = approx_session_bytes(&self.sess)
+            + self.agent.len()
+            + self.turn.as_ref().map_or(0, |t| t.id.len() + 32);
+        for (k, e) in &self.tools {
+            n += k.len() + 48 + approx_event_bytes(e);
+        }
+        for id in &self.seen_tool_ids {
+            n += id.len() + 24;
+        }
+        for (k, v) in &self.calls {
+            n += k.len() + v.len() + 48;
+        }
+        for (k, ev) in &self.early {
+            n += k.len()
+                + 128
+                + ev.args.as_ref().map_or(0, |r| r.len())
+                + ev.result.as_ref().map_or(0, |r| r.len());
+        }
+        n
     }
 
     fn read(&mut self, line: &[u8], at: i64, n: usize) -> (Vec<Event>, bool) {
@@ -227,7 +254,7 @@ impl KimiLines {
             "tool.call" => {
                 self.sess.set_cwd(&ev.cwd, at);
                 let mut id = ev.call_id.clone();
-                if !id.is_empty() && self.tools.contains_key(&id) {
+                if !id.is_empty() && self.seen_tool_ids.contains(&id) {
                     id = format!("{id}@L{n}");
                 }
                 let mut e = self.make_event(&id, KIND_TOOL, at, n, ts);
@@ -244,10 +271,11 @@ impl KimiLines {
                     tool_summary: summary,
                     sub_sessions: Vec::new(),
                 });
-                self.tools.insert(e.id.clone(), e.clone());
+                self.seen_tool_ids.insert(e.id.clone());
                 if ev.call_id.is_empty() {
                     return vec![e];
                 }
+                self.tools.insert(e.id.clone(), e.clone());
                 self.calls.insert(ev.call_id.clone(), e.id.clone());
                 let mut events = vec![e.clone()];
                 if let Some(res) = self.early.remove(&ev.call_id) {
@@ -308,7 +336,11 @@ impl KimiLines {
         e.line = n;
         e.ts = ts.to_string();
         e.tool = Some(t);
-        self.tools.insert(call.id.clone(), e.clone());
+        // Settled Kimi tool calls never receive further updates: prune payload.
+        self.tools.remove(&call.id);
+        if !ev.call_id.is_empty() {
+            self.calls.remove(&ev.call_id);
+        }
         e
     }
 }

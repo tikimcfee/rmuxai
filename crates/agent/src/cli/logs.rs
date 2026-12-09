@@ -444,7 +444,7 @@ fn redact_sessions(sessions: &mut [LogsSession]) {
 /// instructions. Nothing else is removed.
 pub(crate) fn redact_event(e: &mut Event) {
     use agent_dream::scrub::{label_blocks, redact};
-    let redact_text = |s: &str| redact(&scrub_data_uri_images(s));
+    let redact_text = |s: &str| redact(&scrub_text_images(s));
     if let Some(p) = &mut e.prompt {
         p.text = redact_text(&label_blocks(&p.text));
         p.command = redact_text(&p.command);
@@ -480,30 +480,56 @@ pub(crate) fn redact_event(e: &mut Event) {
     }
     if let Some(r) = &mut e.request {
         // What a model call was sent: redact secrets and replace every image
-        // payload across params and message blobs.
+        // payload across params and message blobs (fail-closed if a blob
+        // cannot be re-encoded as JSON).
         r.model = redact_text(&r.model);
         r.params = r.params.take().and_then(redact_json);
         for blob in r.blobs.values_mut() {
-            if let Some(redacted) = redact_json(blob.clone()) {
-                *blob = redacted;
-            }
+            *blob = redact_json(blob.clone()).unwrap_or_else(|| {
+                agent_transcript::RawJson::from_json_str(r#""[redacted: blob]""#)
+                    .expect("valid json literal")
+            });
         }
     }
 }
 
-fn redact_image_marker(media_type: &str, bytes: usize) -> String {
+/// Maximum recursion depth when parsing JSON-encoded strings inside JSON values
+/// or text fields to scrub nested image payloads.
+const MAX_NESTED_JSON_DEPTH: usize = 4;
+
+/// Minimum length for the blunt base64-blob backstop. 32 KiB of base64 (~24 KiB
+/// decoded) catches even small screenshots/thumbnails from any unrecognized
+/// shape while staying well above normal identifiers, hashes, and code lines.
+pub(crate) const BASE64_BACKSTOP_MIN_BYTES: usize = 32 << 10;
+
+pub(crate) fn redact_image_marker(media_type: &str, bytes: usize) -> String {
     let mt = if media_type.is_empty() { "image" } else { media_type };
     format!("[redacted: image, {mt}, {bytes} bytes of base64]")
 }
 
+/// ASCII case-insensitive substring check without allocating.
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
 static DATA_URI_IMAGE_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-    regex::Regex::new(r"(?i)data:(image/[A-Za-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)").unwrap()
+    regex::Regex::new(
+        r"(?i)data:(image/[A-Za-z0-9.+-]+)(?:;[ \t]*[^;,\s<>()]+)*;[ \t]*base64,((?:[A-Za-z0-9+/=_\-\r\n]|%[0-9a-fA-F]{2})+)",
+    )
+    .unwrap()
 });
 
-/// Replaces inline `data:image/*;base64,...` data URIs in text with the
-/// standard image redaction marker.
+/// Replaces inline `data:image/*[;params];base64,...` data URIs in text
+/// (matching `;base64,` in any case, RFC 2397 parameters, URL-safe base64,
+/// percent-encoded padding, and embedded line breaks) with the standard image
+/// redaction marker.
 fn scrub_data_uri_images(s: &str) -> String {
-    if !s.contains(";base64,") && !s.contains(";BASE64,") {
+    if !contains_ascii_ci(s, "data:image/") {
         return s.to_string();
     }
     DATA_URI_IMAGE_RE
@@ -513,25 +539,186 @@ fn scrub_data_uri_images(s: &str) -> String {
         .into_owned()
 }
 
+fn is_base64_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' | b'=' | b'-' | b'_'
+    )
+}
+
+/// Reports whether `s` is at least `BASE64_BACKSTOP_MIN_BYTES` long and at
+/// least 98% of its non-CR/LF bytes belong to the standard or URL-safe base64
+/// alphabet.
+pub(crate) fn is_mostly_base64(s: &str) -> bool {
+    if s.len() < BASE64_BACKSTOP_MIN_BYTES || s.starts_with("[redacted") {
+        return false;
+    }
+    let mut b64: usize = 0;
+    let mut denom: usize = 0;
+    for &b in s.as_bytes() {
+        if is_base64_byte(b) {
+            b64 += 1;
+            denom += 1;
+        } else if b != b'\r' && b != b'\n' {
+            denom += 1;
+        }
+    }
+    denom >= BASE64_BACKSTOP_MIN_BYTES && b64.saturating_mul(100) >= denom.saturating_mul(98)
+}
+
+/// Blunt backstop: replaces a string that is mostly base64 (`>= 32 KiB`), or
+/// any embedded contiguous base64 run of `>= 32 KiB` non-CR/LF bytes inside a
+/// larger string, with `[redacted: image, base64, <n> bytes of base64]`.
+pub(crate) fn scrub_long_base64(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.len() < BASE64_BACKSTOP_MIN_BYTES || s.starts_with("[redacted") {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    if is_mostly_base64(s) {
+        return std::borrow::Cow::Owned(redact_image_marker("base64", s.len()));
+    }
+    let bytes = s.as_bytes();
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_base64_byte(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut last_b64 = i;
+        let mut b64_count = 0usize;
+        while i < bytes.len() && (is_base64_byte(bytes[i]) || bytes[i] == b'\r' || bytes[i] == b'\n')
+        {
+            if is_base64_byte(bytes[i]) {
+                b64_count += 1;
+                last_b64 = i;
+            }
+            i += 1;
+        }
+        if b64_count >= BASE64_BACKSTOP_MIN_BYTES {
+            let end = last_b64 + 1;
+            let buf = out.get_or_insert_with(|| String::with_capacity(s.len().min(4096)));
+            buf.push_str(&s[copied..start]);
+            buf.push_str(&redact_image_marker("base64", end - start));
+            copied = end;
+        }
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&s[copied..]);
+            std::borrow::Cow::Owned(buf)
+        }
+        None => std::borrow::Cow::Borrowed(s),
+    }
+}
+
+/// Scrubs image payloads in a plain-text field (including serialized JSON
+/// strings, JSON lines embedded in tool output, `data:image/*` URIs, and the
+/// blunt `>= 32 KiB` base64 backstop).
+fn scrub_text_images(s: &str) -> String {
+    let trimmed = s.trim();
+    if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+        && let Ok(mut val) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && scrub_json_images(&mut val, None, 0)
+        && let Ok(out) = serde_json::to_string(&val)
+    {
+        return scrub_long_base64(&scrub_data_uri_images(&out)).into_owned();
+    }
+    if s.contains('\n')
+        && (contains_ascii_ci(s, "base64")
+            || contains_ascii_ci(s, "image")
+            || contains_ascii_ci(s, "mediatype")
+            || contains_ascii_ci(s, "contenttype")
+            || contains_ascii_ci(s, "content_type"))
+    {
+        let mut any_changed = false;
+        let mut rebuilt = String::with_capacity(s.len().min(4096));
+        for segment in s.split_inclusive('\n') {
+            let (body, nl) = match segment.strip_suffix('\n') {
+                Some(b) => (b, "\n"),
+                None => (segment, ""),
+            };
+            let t = body.trim();
+            if ((t.starts_with('{') && t.ends_with('}'))
+                || (t.starts_with('[') && t.ends_with(']')))
+                && let Ok(mut val) = serde_json::from_str::<serde_json::Value>(t)
+                && scrub_json_images(&mut val, None, 0)
+                && let Ok(out) = serde_json::to_string(&val)
+            {
+                rebuilt.push_str(&out);
+                rebuilt.push_str(nl);
+                any_changed = true;
+                continue;
+            }
+            rebuilt.push_str(segment);
+        }
+        if any_changed {
+            return scrub_long_base64(&scrub_data_uri_images(&rebuilt)).into_owned();
+        }
+    }
+    let after_uri = scrub_data_uri_images(s);
+    scrub_long_base64(&after_uri).into_owned()
+}
+
 /// Walks a parsed JSON value and replaces every image / base64 media payload
 /// in place with `[redacted: image, <media_type>, <n> bytes of base64]`:
 /// - `"type": "base64"` source objects (`data`),
 /// - Claude `toolUseResult` image objects (`file.base64`),
-/// - any object whose `type` / `media_type` / `mime_type` / `mimeType` is `image/*` or `image` (`data` or `base64`),
-/// - inline `data:image/*;base64,...` strings.
-fn scrub_json_images(v: &mut serde_json::Value) {
+/// - any object whose `type` / `media_type` / `mediaType` / `mime_type` /
+///   `mimeType` / `content_type` / `contentType` is `image/*` or `image`
+///   (`data` or `base64`), propagating image-ness into child `source`, `image`,
+///   and `file` objects,
+/// - nested JSON strings (up to `MAX_NESTED_JSON_DEPTH` levels deep),
+/// - inline `data:image/*[;params];base64,...` URIs,
+/// - blunt `>= 32 KiB` base64-blob backstop.
+///
+/// Returns `true` if any string inside `v` was modified.
+fn scrub_json_images(
+    v: &mut serde_json::Value,
+    inherited_media_type: Option<&str>,
+    depth: usize,
+) -> bool {
     match v {
         serde_json::Value::String(s) => {
-            if s.contains(";base64,") || s.contains(";BASE64,") {
-                *s = scrub_data_uri_images(s);
+            let mut changed = false;
+            if depth < MAX_NESTED_JSON_DEPTH {
+                let trimmed = s.trim();
+                if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+                    || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+                    && let Ok(mut inner) = serde_json::from_str::<serde_json::Value>(trimmed)
+                    && scrub_json_images(&mut inner, None, depth + 1)
+                    && let Ok(reserialized) = serde_json::to_string(&inner)
+                {
+                    *s = reserialized;
+                    changed = true;
+                }
             }
+            if contains_ascii_ci(s, "data:image/") {
+                let next = scrub_data_uri_images(s);
+                if next != *s {
+                    *s = next;
+                    changed = true;
+                }
+            }
+            if let std::borrow::Cow::Owned(next) = scrub_long_base64(s) {
+                *s = next;
+                changed = true;
+            }
+            changed
         }
         serde_json::Value::Array(arr) => {
+            let mut changed = false;
             for item in arr {
-                scrub_json_images(item);
+                if scrub_json_images(item, inherited_media_type, depth) {
+                    changed = true;
+                }
             }
+            changed
         }
         serde_json::Value::Object(map) => {
+            let mut changed = false;
             let ty = map
                 .get("type")
                 .and_then(|x| x.as_str())
@@ -539,19 +726,27 @@ fn scrub_json_images(v: &mut serde_json::Value) {
                 .to_string();
             let media_type = map
                 .get("media_type")
+                .or_else(|| map.get("mediaType"))
                 .or_else(|| map.get("mime_type"))
                 .or_else(|| map.get("mimeType"))
+                .or_else(|| map.get("content_type"))
+                .or_else(|| map.get("contentType"))
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string();
             let ty_is_image_mime = ty.to_ascii_lowercase().starts_with("image/");
             let media_is_image = media_type.to_ascii_lowercase().starts_with("image/");
             let is_base64_source = ty.eq_ignore_ascii_case("base64");
-            let is_image_obj = ty.eq_ignore_ascii_case("image") || ty_is_image_mime || media_is_image;
+            let is_image_obj = inherited_media_type.is_some()
+                || ty.eq_ignore_ascii_case("image")
+                || ty_is_image_mime
+                || media_is_image;
             let effective_mt = if !media_type.is_empty() {
                 media_type.as_str()
             } else if ty_is_image_mime {
                 ty.as_str()
+            } else if let Some(inh) = inherited_media_type {
+                inh
             } else if is_base64_source {
                 "base64"
             } else {
@@ -563,14 +758,51 @@ fn scrub_json_images(v: &mut serde_json::Value) {
                 && !d.starts_with("[redacted")
             {
                 *d = redact_image_marker(effective_mt, d.len());
+                changed = true;
             }
             if let Some(serde_json::Value::String(b)) = map.get_mut("base64")
                 && !b.starts_with("[redacted")
             {
                 *b = redact_image_marker(effective_mt, b.len());
+                changed = true;
             }
+            for (key, val) in map.iter_mut() {
+                let child_inherited = if (is_image_obj
+                    && matches!(key.as_str(), "source" | "image" | "file"))
+                    || key == "image"
+                {
+                    Some(if is_image_obj { effective_mt } else { "image" })
+                } else {
+                    None
+                };
+                if scrub_json_images(val, child_inherited, depth) {
+                    changed = true;
+                }
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+/// Post-shaping backstop over an already-serialized `serde_json::Value`:
+/// ensures no string value anywhere in an outgoing event carries an
+/// unrecognized `>= 32 KiB` base64 payload.
+pub(crate) fn scrub_value_base64_backstop(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::String(s) => {
+            if let std::borrow::Cow::Owned(next) = scrub_long_base64(s) {
+                *s = next;
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                scrub_value_base64_backstop(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
             for val in map.values_mut() {
-                scrub_json_images(val);
+                scrub_value_base64_backstop(val);
             }
         }
         _ => {}
@@ -578,17 +810,18 @@ fn scrub_json_images(v: &mut serde_json::Value) {
 }
 
 /// A JSON value redacted as text: first replaces every image/base64 media
-/// payload structurally, then redacts secrets in place across the serialized
-/// JSON text (catching JSON key-value secrets like `{"password":"..."}`). A
-/// marker holds no quote or backslash, so it stays JSON; in the unlikely case
-/// it doesn't, the redacted text is kept as a JSON string, so nothing is lost.
+/// payload structurally (including nested JSON strings and the long-base64
+/// backstop), then redacts secrets in place across the serialized JSON text
+/// (catching JSON key-value secrets like `{"password":"..."}`). A marker holds
+/// no quote or backslash, so it stays JSON; in the unlikely case it doesn't,
+/// the redacted text is kept as a JSON string, so nothing is lost.
 fn redact_json(j: agent_transcript::RawJson) -> Option<agent_transcript::RawJson> {
     let scrubbed = match serde_json::from_str::<serde_json::Value>(j.as_str()) {
         Ok(mut val) => {
-            scrub_json_images(&mut val);
-            serde_json::to_string(&val).unwrap_or_else(|_| scrub_data_uri_images(j.as_str()))
+            scrub_json_images(&mut val, None, 0);
+            serde_json::to_string(&val).unwrap_or_else(|_| scrub_text_images(j.as_str()))
         }
-        Err(_) => scrub_data_uri_images(j.as_str()),
+        Err(_) => scrub_text_images(j.as_str()),
     };
     let r = agent_dream::scrub::redact(&scrubbed);
     if let Ok(v) = agent_transcript::RawJson::from_json_string(r.clone()) {
@@ -597,10 +830,11 @@ fn redact_json(j: agent_transcript::RawJson) -> Option<agent_transcript::RawJson
     agent_transcript::RawJson::from_json_string(serde_json::to_string(&r).ok()?).ok()
 }
 
-/// One line's text redacted (a session's title, a recorded command's
-/// words): agent_dream::scrub::redact, nothing cut.
+/// One line's text redacted (a session's title, a recorded command's words):
+/// strips inline `data:image/*` URIs / nested images / long base64 blobs, then
+/// redacts secrets via `agent_dream::scrub::redact`, cutting nothing else.
 pub(crate) fn redact_line(s: &str) -> String {
-    agent_dream::scrub::redact(s)
+    agent_dream::scrub::redact(&scrub_text_images(s))
 }
 
 /// How many characters of one piece of an event (a prompt, a reply, a

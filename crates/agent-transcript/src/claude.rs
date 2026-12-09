@@ -285,6 +285,40 @@ impl LineReader for ClaudeLines {
         self.sess.clone()
     }
 
+    fn approx_bytes(&self) -> usize {
+        use crate::events::{approx_event_bytes, approx_session_bytes};
+        let mut n = approx_session_bytes(&self.sess)
+            + self.turn.as_ref().map_or(0, |t| t.id.len() + 32)
+            + self.closing.as_ref().map_or(0, approx_event_bytes);
+        for (k, e) in &self.tools {
+            n += k.len() + 48 + approx_event_bytes(e);
+        }
+        for id in &self.pending {
+            n += id.len() + 24;
+        }
+        if let Some(blobs) = &self.blobs {
+            for (k, v) in blobs {
+                n += k.len() + v.len() + 48;
+            }
+        }
+        for (k, node) in &self.nodes {
+            n += k.len()
+                + 64
+                + node.kids.iter().map(|s| s.len() + 24).sum::<usize>()
+                + node.events.iter().map(|s| s.len() + 24).sum::<usize>();
+        }
+        for (k, v) in &self.asked {
+            n += k.len() + v.len() + 48;
+        }
+        for (k, e) in &self.latest {
+            n += k.len() + 48 + approx_event_bytes(e);
+        }
+        for k in self.abandoned.keys() {
+            n += k.len() + 32;
+        }
+        n
+    }
+
     fn read(&mut self, line: &[u8], at: i64, n: usize) -> (Vec<Event>, bool) {
         let Some(r) = ClaudeRecord::decode(line) else {
             return (Vec::new(), false);

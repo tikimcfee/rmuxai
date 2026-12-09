@@ -2539,13 +2539,18 @@ host's bus restarts with it (`agent bus restart --remote-ops <its list>,state`),
   metadata (`TranscriptSession`) and RPC errors are host-path-free; event content itself (tool
   inputs, Bash commands, prompts, file bodies) can still contain absolute paths and usernames.
   Scrubbing runs unconditionally on the serving host before serialization, redacting secrets and
-  replacing base64/data-URI images in prompts, tool results, and request blobs. Replies reserve
-  256 bytes below `MAX_TRANSCRIPT_REPLY` = 512 KB for the enclosing `RPCResponse`, cap raw input
-  lines at 8 MiB, use line-atomic paging with slim abandon-only rewind updates and compact omitted
-  markers (`docs/EVENTS.md`), carry an opaque `session_token` (`session_changed: true` on a
-  transcript switch so callers restart at `-1`), seed cross-page Claude provisional replies, and
-  keep a bounded per-process parser checkpoint cache (up to 16 readers, 64-byte tail-verified) for
-  O(N) sequential paging.
+  replacing base64/data-URI images across prompts, tool results, request blobs, nested JSON
+  strings, session titles/names, and any unrecognized `>= 32 KiB` base64 blob backstop. Replies
+  reserve 256 bytes below `MAX_TRANSCRIPT_REPLY` = 512 KB for the enclosing `RPCResponse`, cap raw
+  input lines at 8 MiB, use line-atomic paging with slim abandon-only rewind updates (retaining
+  payload-free framing in Claude's rewind tree and pruning settled tools in agy/Kimi) and compact
+  omitted markers (`docs/EVENTS.md`), carry an opaque `session_token` (`session_changed: true` on
+  a transcript switch so callers restart at `-1`; per-reader Claude provisional reply state is
+  carried inside the reader's own token rather than shared globally), and keep a bounded
+  per-process parser checkpoint cache (up to 16 entries and 16 MiB total, LRU eviction, no idle
+  TTL). Checkpoints assume append-only harness logs and detect mutations by `(dev, ino)`, size, a
+  64-byte head sample, and a 64-byte tail sample only (an in-place rewrite preserving all four can
+  serve stale cached state, which is acceptable for append-only harness transcripts).
 - `index` only reads: a search of the host's index (docs/INDEX-V2.md, "Across hosts"),
   or a show, tree or related of one of its ids (by id or old id, never a path), answered
   by its warm search process or cold in the bus's own, from at most

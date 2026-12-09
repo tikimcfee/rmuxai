@@ -237,12 +237,20 @@ reserve) and commits source lines atomically so `next_from` is always a whole-li
   (`"op": "update"`, `"abandoned": true`) omit their unchanged `<kind>` payload fields on bounded
   RPC pages so a large abandoned branch stays compact. Readers apply `"abandoned": true` to the
   existing event for `id` without clearing its stored payload.
-- **Session switch & scrubbing:** every reply carries an opaque `session_token`. Passing it back
-  on the next page returns `"session_changed": true` with the new token and empty `events` if the
-  agent switched transcripts, signalling the caller to restart at `from = -1`. Scrubbing is
-  mandatory on the serving host (including images in prompts, tool results, and request blobs);
-  only session metadata and errors are host-path-free, while event content (tool inputs, Bash
-  commands, prompts, file bodies) can still contain absolute paths and usernames.
+- **Session switch, per-reader provisional cursor, checkpoints & scrubbing:** every reply carries an
+  opaque `session_token`. Passing it back on the next page returns `"session_changed": true` with
+  the new token and empty `events` if the agent switched transcripts, signalling the caller to
+  restart at `from = -1`. For Claude sessions, the token also carries that reader's unconfirmed
+  Stop-hook provisional reply state so concurrent readers never interfere with each other and the
+  transcript's own copy still arrives as `"op": "update"` under `#final`. The serving host's
+  bounded parser checkpoint cache (16 entries / 16 MiB LRU, no idle TTL) assumes append-only
+  harness logs and verifies cached entries by `(dev, ino)`, size, a 64-byte head sample, and a
+  64-byte tail sample only (a rewrite preserving all four can serve stale state, acceptable for
+  append-only harness logs). Scrubbing is mandatory on the serving host (including base64/data-URI
+  images in prompts, tool results, request blobs, nested JSON strings, session titles, and a
+  `>= 32 KiB` base64 backstop); only session metadata and errors are host-path-free, while event
+  content (tool inputs, Bash commands, prompts, file bodies) can still contain absolute paths and
+  usernames.
 
 ## Rules
 

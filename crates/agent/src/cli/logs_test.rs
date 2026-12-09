@@ -1212,3 +1212,157 @@ fn test_redact_event_scrubs_tool_result_and_request_images() {
     );
     assert!(remote_resp.output.contains("[redacted: image, image/png,"), "{}", remote_resp.output);
 }
+
+/// B1 + L-new-4: Every image-redaction bypass shape is closed:
+/// - nested JSON strings in `tool.result.structured`, `request.blobs`, `tool.input`, `tool.result.output`;
+/// - mixed-case `;Base64,`, RFC 2397 parameters (`;charset=utf-8;base64,`), URL-safe base64 (`-`/`_`), and embedded `\r\n` line breaks;
+/// - `mediaType`, `contentType`, `content_type` keys;
+/// - image-ness propagating into child `source`, `image`, and `file` objects;
+/// - `redact_line` stripping `data:image/*` URIs;
+/// - blunt `>= 32 KiB` base64-blob backstop for unrecognized shapes (without false-positiving on normal prose/code).
+#[test]
+fn test_redact_event_closes_b1_bypasses_and_base64_backstop() {
+    let nested_struct_b64 = "iVBORw0KGgoNestedStructuredImg1111";
+    let nested_blob_b64 = "iVBORw0KGgoNestedRequestBlobImg2222";
+    let nested_input_b64 = "iVBORw0KGgoNestedToolInputImg3333";
+    let nested_out_b64 = "iVBORw0KGgoNestedToolOutputImg4444";
+    let mixed_case_b64 = "iVBORw0KGgoMixedCaseBase64Img5555";
+    let rfc_param_b64 = "PHN2ZyBSRkMyMzk3UGFyYW1JbWc2NjY2";
+    let urlsafe_wrap_p1 = "YWJj-ZGVm_1234";
+    let urlsafe_wrap_p2 = "NTY3OA==";
+    let media_type_b64 = "iVBORw0KGgoMediaTypeKeyImg7777";
+    let content_type_camel_b64 = "iVBORw0KGgoContentTypeCamel8888";
+    let content_type_snake_b64 = "iVBORw0KGgoContentTypeSnake9999";
+    let child_source_b64 = "iVBORw0KGgoChildSourcePropAAAA";
+    let child_image_b64 = "iVBORw0KGgoChildImagePropBBBB";
+    let child_file_b64 = "iVBORw0KGgoChildFilePropCCCC";
+    let title_uri_b64 = "iVBORw0KGgoTitleDataUriDDDD";
+    let backstop_blob = "AbCdEf0123456789+/".repeat(2000); // 36,000 bytes >= 32 KiB
+    let normal_code = "fn hello_world(arg: &str) { println!(\"{arg}\"); }\n".repeat(800); // ~39 KiB normal code
+
+    let nested_struct_str = serde_json::json!({
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": nested_struct_b64}
+    })
+    .to_string();
+    let nested_blob_str = serde_json::json!({
+        "file": {"base64": nested_blob_b64, "type": "image/png"}
+    })
+    .to_string();
+    let nested_input_str = serde_json::json!({
+        "type": "image",
+        "source": {"data": nested_input_b64}
+    })
+    .to_string();
+    let nested_out_str = serde_json::json!({
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/jpeg", "data": nested_out_b64}
+    })
+    .to_string();
+
+    let mut tool_ev = Event {
+        kind: agent_transcript::KIND_TOOL.into(),
+        tool: Some(agent_transcript::ToolEvent {
+            name: "Custom".into(),
+            input: Some(
+                RawJson::from_json_string(
+                    serde_json::json!({
+                        "serialized": nested_input_str,
+                        "mediaType": "image/png",
+                        "data": media_type_b64,
+                        "mystery_picture": backstop_blob,
+                        "normal_source": normal_code,
+                    })
+                    .to_string(),
+                )
+                .unwrap(),
+            ),
+            result: Some(agent_transcript::ToolResult {
+                status: agent_transcript::STATUS_OK.into(),
+                output: nested_out_str,
+                structured: Some(
+                    RawJson::from_json_string(
+                        serde_json::json!({
+                            "nested": nested_struct_str,
+                            "camel": {"contentType": "image/gif", "data": content_type_camel_b64},
+                            "snake": {"content_type": "image/webp", "data": content_type_snake_b64},
+                            "prop_source": {"type": "image", "source": {"data": child_source_b64}},
+                            "prop_image": {"type": "image/png", "image": {"data": child_image_b64}},
+                            "prop_file": {"type": "image/jpeg", "file": {"data": child_file_b64}},
+                        })
+                        .to_string(),
+                    )
+                    .unwrap(),
+                ),
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    redact_event(&mut tool_ev);
+    let tool_wire = serde_json::to_string(&tool_ev).unwrap();
+    for forbidden in [
+        nested_struct_b64,
+        nested_input_b64,
+        nested_out_b64,
+        media_type_b64,
+        content_type_camel_b64,
+        content_type_snake_b64,
+        child_source_b64,
+        child_image_b64,
+        child_file_b64,
+        backstop_blob.as_str(),
+    ] {
+        assert!(!tool_wire.contains(forbidden), "tool leaked {forbidden:?}");
+    }
+    assert!(
+        tool_wire.contains("fn hello_world(arg: &str)"),
+        "blunt base64 backstop must not redact normal source code"
+    );
+    assert!(tool_wire.contains("[redacted: image, base64, 36000 bytes of base64]"));
+
+    // Request blob with nested JSON string + data-URI variants (mixed-case,
+    // RFC 2397 params, URL-safe base64 + CRLF line breaks).
+    let mut req_ev = Event {
+        kind: agent_transcript::KIND_REQUEST.into(),
+        request: Some(agent_transcript::RequestEvent {
+            model: "claude-opus-4".into(),
+            blobs: std::collections::BTreeMap::from([(
+                "b1".into(),
+                RawJson::from_json_string(
+                    serde_json::json!({
+                        "content": nested_blob_str,
+                        "mixed": format!("see data:image/png;Base64,{mixed_case_b64} end"),
+                        "svg": format!("see data:image/svg+xml;charset=utf-8;base64,{rfc_param_b64} end"),
+                        "wrapped": format!("see data:image/webp;base64,{urlsafe_wrap_p1}\r\n{urlsafe_wrap_p2} end"),
+                    })
+                    .to_string(),
+                )
+                .unwrap(),
+            )]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    redact_event(&mut req_ev);
+    let req_wire = serde_json::to_string(&req_ev).unwrap();
+    for forbidden in [
+        nested_blob_b64,
+        mixed_case_b64,
+        rfc_param_b64,
+        urlsafe_wrap_p1,
+        urlsafe_wrap_p2,
+    ] {
+        assert!(!req_wire.contains(forbidden), "request leaked {forbidden:?}: {req_wire}");
+    }
+    assert!(req_wire.contains("[redacted: image, image/svg+xml,"), "{req_wire}");
+    assert!(req_wire.contains("[redacted: image, image/webp,"), "{req_wire}");
+    assert!(req_wire.contains("[redacted: image, image/png,"), "{req_wire}");
+
+    // L-new-4: redact_line also strips data:image/* URIs (and variants).
+    let line_redacted = redact_line(&format!(
+        "title data:image/png;Base64,{title_uri_b64} ok"
+    ));
+    assert!(!line_redacted.contains(title_uri_b64), "{line_redacted}");
+    assert!(line_redacted.contains("[redacted: image, image/png,"), "{line_redacted}");
+}

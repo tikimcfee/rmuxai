@@ -228,3 +228,43 @@ fn test_finals_late_stop() {
     ];
     assert_eq!(got, want);
 }
+
+#[test]
+fn test_finals_seed_waiting_identical_second_stop_same_turn() {
+    let lines = [
+        r#"{"type":"user","uuid":"u1","promptId":"p1","timestamp":"2026-10-20T11:00:00Z","message":{"role":"user","content":"go"}}"#,
+        r#"{"type":"assistant","uuid":"a1","parentUuid":"u1","promptId":"p1","timestamp":"2026-10-20T11:00:01Z","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Done."}]}}"#,
+        r#"{"type":"assistant","uuid":"a2","parentUuid":"a1","promptId":"p1","timestamp":"2026-10-20T11:00:02Z","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Done."}]}}"#,
+    ];
+    let first_two = format!("{}\n{}\n", lines[0], lines[1]);
+    let third = format!("{}\n", lines[2]);
+
+    // Both `seed_waiting` and `seed_waiting_hash` must seed a second Stop reply
+    // (`p1#final2`) even when `latest_said` for `p1` already holds identical text.
+    for use_hash in [false, true] {
+        let mut p = Claude.new_parser(Options::default());
+        let mut f = new_finals();
+        for e in p.feed(first_two.as_bytes()) {
+            let _ = f.merge(e);
+        }
+        if use_hash {
+            let id = f
+                .seed_waiting_hash("p1", 1, crate::provisional_text_hash("Done."))
+                .unwrap();
+            assert_eq!(id, "p1#final2");
+            assert!(f.has_waiting("p1", "p1#final2"));
+        } else {
+            f.seed_waiting("p1", "p1#final2", "Done.");
+            assert!(f.has_waiting("p1", "p1#final2"));
+        }
+        let merged: Vec<Event> = p
+            .feed(third.as_bytes())
+            .into_iter()
+            .map(|e| f.merge(e))
+            .collect();
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].id, "p1#final2");
+        assert_eq!(merged[0].op, OP_UPDATE);
+        assert!(!f.has_waiting("p1", "p1#final2"));
+    }
+}

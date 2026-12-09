@@ -22,6 +22,29 @@ impl ClaudeRecord {
     }
 }
 
+/// Strips content payloads from `e`, keeping only framing metadata needed by
+/// `renumber` and slim abandon-only rewind updates.
+fn slim_framing_event(e: &Event) -> Event {
+    Event {
+        id: e.id.clone(),
+        op: e.op.clone(),
+        seq: e.seq,
+        at: e.at,
+        line: e.line,
+        ts: e.ts.clone(),
+        turn: e.turn.clone(),
+        agent: e.agent.clone(),
+        abandoned: e.abandoned,
+        kind: e.kind.clone(),
+        prompt: None,
+        think: None,
+        say: None,
+        tool: None,
+        system: None,
+        request: None,
+    }
+}
+
 /// One record of the tree: its line, the records that name it as their parent,
 /// and the ids of the events it added.
 #[derive(Debug, Clone, Default)]
@@ -56,10 +79,16 @@ impl ClaudeLine<'_> {
             self.c.latest.clear();
         }
         // What a rewind may later send again: the events of records in the
-        // tree, as they last were.
+        // tree, as they last were (payload-free framing only when `slim_rewind`
+        // is set, bounding memory on bounded RPC reads).
         for e in &out {
             if self.c.latest.contains_key(&e.id) || (e.op == OP_ADD && !self.r.uuid.is_empty()) {
-                self.c.latest.insert(e.id.clone(), e.clone());
+                let stored = if self.c.opts.slim_rewind {
+                    slim_framing_event(e)
+                } else {
+                    e.clone()
+                };
+                self.c.latest.insert(e.id.clone(), stored);
             }
         }
         if self.r.uuid.is_empty() {
@@ -135,7 +164,12 @@ impl ClaudeLine<'_> {
         for e in out.iter_mut() {
             if e.turn.as_ref() == Some(&cur_turn) {
                 e.turn = updated_turn.clone();
-                self.c.latest.insert(e.id.clone(), e.clone());
+                let stored = if self.c.opts.slim_rewind {
+                    slim_framing_event(e)
+                } else {
+                    e.clone()
+                };
+                self.c.latest.insert(e.id.clone(), stored);
             }
         }
     }
@@ -175,7 +209,7 @@ impl ClaudeLine<'_> {
                 e.abandoned = true;
                 self.c.latest.insert(id.clone(), e.clone());
                 out.push(e.clone());
-                if let Some(call) = self.c.tools.get(&id).cloned() {
+                if let Some(mut call) = self.c.tools.get(&id).cloned() {
                     let is_pending = call
                         .tool
                         .as_ref()
@@ -184,7 +218,10 @@ impl ClaudeLine<'_> {
                     if is_pending {
                         self.c.settled(&id, STATUS_INTERRUPTED);
                     } else {
-                        self.c.tools.insert(id.clone(), e);
+                        // Preserve `call.tool` for any later background
+                        // `task-notification` update even under `slim_rewind`.
+                        call.abandoned = true;
+                        self.c.tools.insert(id.clone(), call);
                     }
                 }
                 if self.c.closing.as_ref().is_some_and(|c| c.id == id) {

@@ -1771,6 +1771,7 @@ fn test_serve_transcript_provisional_stop_reply_scrubbed_and_cursor_safe() {
             },
             MAX_SERVE_LINE_BYTES,
             &cache,
+            MAX_CHECKPOINT_CACHE_BYTES,
         )
         .unwrap();
         assert!(resp.eof && !resp.truncated && resp.scrubbed);
@@ -1793,7 +1794,7 @@ fn test_serve_transcript_provisional_stop_reply_scrubbed_and_cursor_safe() {
 
         // Polling from `next_from` before the transcript writes the copy returns
         // empty `events` rather than duplicating `#final` (or creating `#final2`).
-        let (idle_poll, hit_idle) = serve_transcript_inner(
+        let (idle_poll, m_idle) = serve_transcript_inner(
             &env.ctx,
             &Context::background(),
             TranscriptRequest {
@@ -1804,9 +1805,10 @@ fn test_serve_transcript_provisional_stop_reply_scrubbed_and_cursor_safe() {
             },
             MAX_SERVE_LINE_BYTES,
             &cache,
+            MAX_CHECKPOINT_CACHE_BYTES,
         )
         .unwrap();
-        assert_eq!(hit_idle, !evict_cache);
+        assert_eq!(m_idle.used_checkpoint, !evict_cache);
         assert!(idle_poll.eof && !idle_poll.truncated);
         assert_eq!(idle_poll.next_from, 0);
         assert!(
@@ -1838,20 +1840,21 @@ fn test_serve_transcript_provisional_stop_reply_scrubbed_and_cursor_safe() {
 
         // Page N+1: the transcript's own copy arrives as an `op: "update"` of
         // `p1#final` (not a second `add`), scrubbed and non-provisional.
-        let (next, hit_next) = serve_transcript_inner(
+        let (next, m_next) = serve_transcript_inner(
             &env.ctx,
             &Context::background(),
             TranscriptRequest {
                 agent: "worker".into(),
                 from: resp.next_from,
-                session_token: resp.session_token.clone(),
+                session_token: idle_poll.session_token.clone(),
                 ..Default::default()
             },
             MAX_SERVE_LINE_BYTES,
             &cache,
+            MAX_CHECKPOINT_CACHE_BYTES,
         )
         .unwrap();
-        assert_eq!(hit_next, !evict_cache);
+        assert_eq!(m_next.used_checkpoint, !evict_cache);
         assert!(next.eof && !next.truncated);
         assert_eq!(next.next_from, line0.len() as i64);
         assert_eq!(
@@ -2049,7 +2052,7 @@ fn test_serve_transcript_raw_line_cap_and_cancel() {
     // Also verify starting directly before the oversized raw line on a cold
     // cache miss (no checkpoint) discards cleanly and advances past it.
     let cold_cache = Mutex::new(Vec::new());
-    let (cold, cold_hit) = serve_transcript_inner(
+    let (cold, cold_m) = serve_transcript_inner(
         &env.ctx,
         &Context::background(),
         TranscriptRequest {
@@ -2059,9 +2062,10 @@ fn test_serve_transcript_raw_line_cap_and_cancel() {
         },
         2048,
         &cold_cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
     )
     .unwrap();
-    assert!(!cold_hit);
+    assert!(!cold_m.used_checkpoint);
     assert!(cold.eof && !cold.truncated);
     assert_eq!(cold.next_from, starts[2]);
     assert_eq!(cold.events.len(), 2);
@@ -2097,16 +2101,9 @@ fn test_serve_transcript_checkpoint_cache_growth_and_rewrite() {
     let path = temp_path(&dir, "cp-sess.jsonl");
 
     let mk_user = |uuid: &str, text: &str| {
-        serde_json::json!({
-            "type": "user",
-            "uuid": uuid,
-            "sessionId": "cp-sess",
-            "cwd": "/home/user/proj",
-            "timestamp": "2026-08-01T12:00:00Z",
-            "message": {"role": "user", "content": text},
-        })
-        .to_string()
-            + "\n"
+        format!(
+            r#"{{"cwd":"/home/user/proj","type":"user","uuid":"{uuid}","sessionId":"cp-sess","timestamp":"2026-08-01T12:00:00Z","message":{{"role":"user","content":"{text}"}}}}"#
+        ) + "\n"
     };
     let l0 = mk_user("u0", "turn zero");
     let l1 = mk_user("u1", "turn one");
@@ -2116,7 +2113,7 @@ fn test_serve_transcript_checkpoint_cache_growth_and_rewrite() {
     hook_transcript(&env, &path);
 
     let cache = Mutex::new(Vec::new());
-    let (p1, hit1) = serve_transcript_inner(
+    let (p1, m1) = serve_transcript_inner(
         &env.ctx,
         &Context::background(),
         TranscriptRequest {
@@ -2125,16 +2122,17 @@ fn test_serve_transcript_checkpoint_cache_growth_and_rewrite() {
         },
         MAX_SERVE_LINE_BYTES,
         &cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
     )
     .unwrap();
-    assert!(!hit1);
+    assert!(!m1.used_checkpoint);
     assert!(p1.eof && p1.events.len() == 2);
     assert_eq!(p1.next_from, l0.len() as i64);
 
     // File grows between pages: next read hits the checkpoint cache and returns
     // only the newly appended lines with continuous seq numbers.
     write_test_file(&path, &format!("{l0}{l1}{l2}{l3}"));
-    let (p2, hit2) = serve_transcript_inner(
+    let (p2, m2) = serve_transcript_inner(
         &env.ctx,
         &Context::background(),
         TranscriptRequest {
@@ -2145,9 +2143,10 @@ fn test_serve_transcript_checkpoint_cache_growth_and_rewrite() {
         },
         MAX_SERVE_LINE_BYTES,
         &cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
     )
     .unwrap();
-    assert!(hit2, "expected checkpoint hit on sequential growth read");
+    assert!(m2.used_checkpoint, "expected checkpoint hit on sequential growth read");
     assert!(p2.eof && !p2.truncated);
     assert_eq!(p2.events.len(), 2);
     assert_eq!(p2.events[0]["id"], "u2#0");
@@ -2155,18 +2154,12 @@ fn test_serve_transcript_checkpoint_cache_growth_and_rewrite() {
     assert_eq!(p2.events[1]["id"], "u3#0");
     assert_eq!(p2.events[1]["seq"], 3);
 
-    // Rewrite the file in place (same inode via OpenOptions truncate, changing
-    // `uuid` in the trailing 64 bytes while keeping line offsets intact): tail
-    // check fails and falls back to a fresh parse instead of using stale state.
-    let l0_alt = mk_user("x0", "REPLACED0");
-    let l1_alt = mk_user("x1", "REPLACED");
-    let l2_alt = mk_user("x2", "REPLACED");
-    let l3_alt = mk_user("x3", "REPLACED3!");
-    let l4_new = mk_user("u4", "after rewrite");
-    assert_eq!(l0_alt.len(), l0.len());
-    assert_eq!(l1_alt.len(), l1.len());
-    assert_eq!(l2_alt.len(), l2.len());
-    assert_eq!(l3_alt.len(), l3.len());
+    // Rewrite ONLY the head (first 64 bytes: `cwd` in l0) in place while
+    // keeping the trailing 64 bytes before `after_pos_at` byte-for-byte
+    // identical: head sample verification must invalidate the checkpoint (M-new-2).
+    let l0_head_edit = l0.replace("/home/user/proj", "/home/user/edit");
+    assert_eq!(l0_head_edit.len(), l0.len());
+    assert_ne!(&l0_head_edit.as_bytes()[..64], &l0.as_bytes()[..64]);
     {
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new()
@@ -2174,10 +2167,10 @@ fn test_serve_transcript_checkpoint_cache_growth_and_rewrite() {
             .truncate(true)
             .open(&path)
             .unwrap();
-        f.write_all(format!("{l0_alt}{l1_alt}{l2_alt}{l3_alt}{l4_new}").as_bytes())
+        f.write_all(format!("{l0_head_edit}{l1}{l2}{l3}").as_bytes())
             .unwrap();
     }
-    let (p3, hit3) = serve_transcript_inner(
+    let (p_head, m_head) = serve_transcript_inner(
         &env.ctx,
         &Context::background(),
         TranscriptRequest {
@@ -2188,14 +2181,55 @@ fn test_serve_transcript_checkpoint_cache_growth_and_rewrite() {
         },
         MAX_SERVE_LINE_BYTES,
         &cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
     )
     .unwrap();
-    assert!(!hit3, "in-place rewrite must invalidate checkpoint tail check");
+    assert!(
+        !m_head.used_checkpoint,
+        "head-sample rewrite must invalidate checkpoint even when tail bytes match"
+    );
+    assert_eq!(p_head.session.project, "edit");
+
+    // Rewrite the tail in place (same inode via OpenOptions truncate, changing
+    // `uuid` in the trailing 64 bytes while keeping head + line offsets intact):
+    // tail check fails and falls back to a fresh parse.
+    let l1_alt = mk_user("x1", "REPLACED");
+    let l2_alt = mk_user("x2", "REPLACED");
+    let l3_alt = mk_user("x3", "REPLACED3!");
+    let l4_new = mk_user("u4", "after rewrite");
+    assert_eq!(l1_alt.len(), l1.len());
+    assert_eq!(l2_alt.len(), l2.len());
+    assert_eq!(l3_alt.len(), l3.len());
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(format!("{l0_head_edit}{l1_alt}{l2_alt}{l3_alt}{l4_new}").as_bytes())
+            .unwrap();
+    }
+    let (p3, m3) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: p2.next_from,
+            session_token: p2.session_token.clone(),
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )
+    .unwrap();
+    assert!(!m3.used_checkpoint, "in-place tail rewrite must invalidate checkpoint");
     assert_eq!(p3.events.len(), 1);
     assert_eq!(p3.events[0]["id"], "u4#0");
 
     // Multi-page truncation also hits the checkpoint cache via `overflow_line`.
-    let (mp1, mphit1) = serve_transcript_inner(
+    let (mp1, m_mp1) = serve_transcript_inner(
         &env.ctx,
         &Context::background(),
         TranscriptRequest {
@@ -2206,10 +2240,11 @@ fn test_serve_transcript_checkpoint_cache_growth_and_rewrite() {
         },
         MAX_SERVE_LINE_BYTES,
         &cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
     )
     .unwrap();
-    assert!(!mphit1 && mp1.truncated && !mp1.eof);
-    let (mp2, mphit2) = serve_transcript_inner(
+    assert!(!m_mp1.used_checkpoint && mp1.truncated && !mp1.eof);
+    let (mp2, m_mp2) = serve_transcript_inner(
         &env.ctx,
         &Context::background(),
         TranscriptRequest {
@@ -2221,10 +2256,89 @@ fn test_serve_transcript_checkpoint_cache_growth_and_rewrite() {
         },
         MAX_SERVE_LINE_BYTES,
         &cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
     )
     .unwrap();
-    assert!(mphit2, "expected checkpoint hit on truncated multi-page resume");
+    assert!(m_mp2.used_checkpoint, "expected checkpoint hit on truncated multi-page resume");
     assert!(!mp2.events.is_empty());
+
+    // M-new-1: Byte-capped LRU eviction evicts the oldest entry when adding a
+    // second entry exceeds `max_cache_bytes` even with << MAX_CHECKPOINTS slots.
+    let small_cache = Mutex::new(Vec::new());
+    let (c1, _) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: -1,
+            max_bytes: 950,
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &small_cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )
+    .unwrap();
+    let one_entry_bytes = small_cache.lock().unwrap()[0].approx_bytes;
+    let tight_cap = one_entry_bytes + one_entry_bytes / 2;
+    small_cache.lock().unwrap().clear();
+
+    // Populate slot 1 (shape: talk=false) then slot 2 (shape: talk=true) under `tight_cap`.
+    let (s1, _) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: -1,
+            max_bytes: 950,
+            talk: false,
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &small_cache,
+        tight_cap,
+    )
+    .unwrap();
+    assert_eq!(small_cache.lock().unwrap().len(), 1);
+    let _ = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: -1,
+            max_bytes: 950,
+            talk: true,
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &small_cache,
+        tight_cap,
+    )
+    .unwrap();
+    {
+        let guard = small_cache.lock().unwrap();
+        assert_eq!(guard.len(), 1, "byte cap must evict LRU slot");
+        let total: usize = guard.iter().map(|c| c.approx_bytes).sum();
+        assert!(total <= tight_cap, "cached bytes {total} exceeded cap {tight_cap}");
+    }
+    // Resuming slot 1 now misses because slot 2 evicted it under the byte cap.
+    let (_, m_evicted) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: s1.next_from,
+            max_bytes: 950,
+            talk: false,
+            session_token: c1.session_token,
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &small_cache,
+        tight_cap,
+    )
+    .unwrap();
+    assert!(!m_evicted.used_checkpoint, "LRU entry should have been evicted by byte cap");
 }
 
 /// L7: A trailing partial line without `\n` is never emitted until its `\n`
@@ -2288,6 +2402,51 @@ fn test_serve_transcript_trailing_partial_line() {
     assert_eq!(r2.events.len(), 1);
     assert_eq!(r2.events[0]["id"], "a0#0");
     assert_eq!(r2.next_from, l0.len() as i64);
+
+    // L-new-2: Over-cap trailing partial line without `\n` is also held back
+    // until its `\n` lands, then emitted as a byte-count omitted marker.
+    let l2_huge_partial = serde_json::json!({
+        "type": "assistant",
+        "uuid": "a1",
+        "timestamp": "2026-08-01T12:00:02Z",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": "P".repeat(2000)}]},
+    })
+    .to_string();
+    write_test_file(&path, &format!("{l0}{l1_full}\n{l2_huge_partial}"));
+    let r3 = serve_transcript_with_line_cap(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: r2.next_from,
+            session_token: r2.session_token.clone(),
+            ..Default::default()
+        },
+        512,
+    )
+    .unwrap();
+    assert!(r3.eof && !r3.truncated);
+    assert!(r3.events.is_empty(), "partial over-cap line must not be emitted yet");
+    assert_eq!(r3.next_from, r2.next_from);
+
+    write_test_file(&path, &format!("{l0}{l1_full}\n{l2_huge_partial}\n"));
+    let r4 = serve_transcript_with_line_cap(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: r3.next_from,
+            session_token: r3.session_token.clone(),
+            ..Default::default()
+        },
+        512,
+    )
+    .unwrap();
+    assert!(r4.eof && !r4.truncated);
+    assert_eq!(r4.events.len(), 1);
+    assert_eq!(r4.events[0]["kind"], "omitted");
+    assert_eq!(r4.events[0]["omitted"], true);
+    assert_eq!(r4.events[0]["omitted_bytes"], l2_huge_partial.len() + 1);
 }
 
 /// M2 + L7: Switching an agent's transcript between pages returns
@@ -2385,8 +2544,9 @@ fn test_serve_transcript_session_token_switch() {
     assert_eq!(fresh.events[0]["id"], "ub0#0");
 }
 
-/// M1: Non-Claude (`agy`) `until` windows stop at `until` without scanning past
-/// it to EOF.
+/// M1 + L-new-1: Non-Claude (`agy`) `until` windows stop at `until` without
+/// reading or parsing the remainder of the file to EOF (fails without the early
+/// break on `p.pos().at >= req.until`).
 #[test]
 fn test_serve_transcript_agy_until_stops_without_eof_scan() {
     let env = plain_env();
@@ -2396,14 +2556,21 @@ fn test_serve_transcript_agy_until_stops_without_eof_scan() {
 
     let l0 = r#"{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"<USER_REQUEST>\nfirst\n</USER_REQUEST>"}"#.to_string() + "\n";
     let l1 = r#"{"step_index":1,"type":"PLANNER_RESPONSE","content":"done first"}"#.to_string() + "\n";
-    // Line 2 sits at `until`: huge invalid/oversized payload that must never be scanned.
-    let l2 = format!(r#"{{"step_index":2,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"{}"}}"#, "Z".repeat(20_000)) + "\n";
-    let body = format!("{l0}{l1}{l2}");
+    // Line 2 at `until` is >150 KiB (multiple 64 KiB read chunks), followed by
+    // a model-bearing line at EOF: stopping at `until` reads at most one 64 KiB
+    // chunk and never observes the post-`until` model.
+    let l2 = format!(
+        r#"{{"step_index":2,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"{}"}}"#,
+        "Z".repeat(160 * 1024)
+    ) + "\n";
+    let l3 = r#"{"step_index":3,"type":"USER_INPUT","source":"USER_EXPLICIT","model":"post-until-model","content":"<USER_REQUEST>\nafter\n</USER_REQUEST>"}"#.to_string() + "\n";
+    let body = format!("{l0}{l1}{l2}{l3}");
     let starts = line_starts(body.as_bytes());
     write_test_file(&path, &body);
     write_test_file(&env.cfg.transcripts_path("worker"), &format!("agy\t{path}\n"));
 
-    let win = serve_transcript_with_line_cap(
+    let cache = Mutex::new(Vec::new());
+    let (win, metrics) = serve_transcript_inner(
         &env.ctx,
         &Context::background(),
         TranscriptRequest {
@@ -2413,12 +2580,24 @@ fn test_serve_transcript_agy_until_stops_without_eof_scan() {
             ..Default::default()
         },
         1024,
+        &cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
     )
     .unwrap();
     assert!(!win.truncated && !win.eof);
     assert_eq!(win.next_from, starts[1]);
     assert!(win.events.iter().all(|e| e["at"].as_i64().unwrap() < starts[2]));
     assert!(win.events.iter().all(|e| e.get("omitted").is_none()));
+    assert!(
+        metrics.bytes_read <= 64 * 1024,
+        "agy until window read {} bytes instead of stopping at until ({})",
+        metrics.bytes_read,
+        starts[2]
+    );
+    assert_ne!(
+        win.session.model, "post-until-model",
+        "agy until window must not parse lines after until"
+    );
 }
 
 /// M4 + L7: Rewind abandon-only updates are slimmed before budgeting so large
@@ -2858,5 +3037,301 @@ fn test_serve_transcript_refuses_fifo_symlink_rpc_wording_and_wrapper_reserve() 
     assert!(
         resp_len <= MAX_TRANSCRIPT_REPLY - RPC_WRAPPER_RESERVE,
         "reply {resp_len} did not leave {RPC_WRAPPER_RESERVE}B wrapper headroom below {MAX_TRANSCRIPT_REPLY}"
+    );
+}
+
+/// M-new-3: Provisional reply state is carried per-reader inside `session_token`
+/// (no global per-file table), so interleaved concurrent readers never suppress
+/// or orphan each other's provisional replies.
+#[test]
+fn test_serve_transcript_interleaved_readers_provisional_isolation() {
+    let env = plain_env();
+    add_store_agent(&env, "worker", "claude");
+    let dir = temp_dir("agent-rpc-tx-interleave-");
+    let path = temp_path(&dir, "interleave-sess.jsonl");
+
+    let l0 = serde_json::json!({
+        "type": "user",
+        "uuid": "u0",
+        "sessionId": "interleave-sess",
+        "cwd": "/home/user/proj",
+        "promptId": "p0",
+        "timestamp": "2026-08-01T12:00:00Z",
+        "message": {"role": "user", "content": "first ".repeat(40)},
+    })
+    .to_string()
+        + "\n";
+    let l1 = serde_json::json!({
+        "type": "user",
+        "uuid": "u1",
+        "parentUuid": "u0",
+        "promptId": "p1",
+        "timestamp": "2026-08-01T12:00:01Z",
+        "message": {"role": "user", "content": "second prompt"},
+    })
+    .to_string()
+        + "\n";
+    write_test_file(&path, &format!("{l0}{l1}"));
+    hook_transcript(&env, &path);
+
+    let reply_text = "provisional closing reply";
+    env.store()
+        .set_state(&agent_store::StateEntry {
+            agent_name: "worker".into(),
+            key: STATE_KEY_RESULT.into(),
+            value: reply_text.into(),
+            updated_at: Time::now(),
+        })
+        .unwrap();
+
+    let cache = Mutex::new(Vec::new());
+
+    // Reader A reads to EOF and receives `p1#final` (`op: "add", provisional: true`).
+    let (a1, _) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )
+    .unwrap();
+    assert!(a1.eof && !a1.truncated);
+    assert!(
+        a1.events
+            .iter()
+            .any(|e| e["id"] == "p1#final" && e["op"] == "add"),
+        "Reader A must receive provisional p1#final"
+    );
+
+    // Reader B reads only page 1 (`u0`, truncated before EOF), so B has NOT
+    // seen `p1#final` yet.
+    let (b1, _) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: -1,
+            max_bytes: 900,
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )
+    .unwrap();
+    assert!(b1.truncated && !b1.eof);
+    assert_eq!(b1.next_from, 0);
+
+    // Reader C also stops after page 1 (`u0`) and won't advance until AFTER
+    // the transcript writes the real assistant reply.
+    let c_token = b1.session_token.clone();
+
+    // Evict cache so Reader B's page 2 takes the cold path: Reader B MUST still
+    // receive `p1#final` (`op: "add", provisional: true`) — Reader A must NOT
+    // have suppressed it!
+    cache.lock().unwrap().clear();
+    let (b2, _) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: b1.next_from,
+            session_token: b1.session_token.clone(),
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )
+    .unwrap();
+    assert!(b2.eof && !b2.truncated);
+    assert!(
+        b2.events.iter().any(|e| {
+            e["id"] == "p1#final"
+                && e["op"] == "add"
+                && e.pointer("/say/provisional") == Some(&serde_json::json!(true))
+        }),
+        "Reader B must receive provisional p1#final independently of Reader A: {:?}",
+        b2.events
+    );
+
+    // Reader A idle-polling before transcript write receives no duplicate.
+    cache.lock().unwrap().clear();
+    let (a_idle, _) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: a1.next_from,
+            session_token: a1.session_token.clone(),
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )
+    .unwrap();
+    assert!(a_idle.events.is_empty(), "Reader A idle poll must not duplicate");
+
+    // Now the transcript writes the closing assistant reply `a_msg`.
+    let l2 = serde_json::json!({
+        "type": "assistant",
+        "uuid": "a_msg",
+        "parentUuid": "u1",
+        "promptId": "p1",
+        "timestamp": "2026-08-01T12:00:05Z",
+        "message": {
+            "role": "assistant",
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": reply_text}],
+        },
+    })
+    .to_string()
+        + "\n";
+    write_test_file(&path, &format!("{l0}{l1}{l2}"));
+
+    // Both Reader A and Reader B confirm `p1#final` as `op: "update"` (on cache miss).
+    for (label, from, tok) in [
+        ("A", a_idle.next_from, a_idle.session_token.clone()),
+        ("B", b2.next_from, b2.session_token.clone()),
+    ] {
+        cache.lock().unwrap().clear();
+        let (fin, _) = serve_transcript_inner(
+            &env.ctx,
+            &Context::background(),
+            TranscriptRequest {
+                agent: "worker".into(),
+                from,
+                session_token: tok,
+                ..Default::default()
+            },
+            MAX_SERVE_LINE_BYTES,
+            &cache,
+            MAX_CHECKPOINT_CACHE_BYTES,
+        )
+        .unwrap();
+        assert_eq!(fin.events.len(), 1, "Reader {label}: {:?}", fin.events);
+        assert_eq!(fin.events[0]["id"], "p1#final", "Reader {label}");
+        assert_eq!(fin.events[0]["op"], "update", "Reader {label}");
+        assert!(fin.events[0].pointer("/say/provisional").is_none());
+    }
+
+    // Reader C (which never received `p1#final`) advances after `a_msg` landed
+    // and gets a normal `op: "add"` for `a_msg#0` (never an orphaned update!).
+    cache.lock().unwrap().clear();
+    let (c2, _) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: 0,
+            session_token: c_token,
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )
+    .unwrap();
+    let c_say = c2
+        .events
+        .iter()
+        .find(|e| e["kind"] == "say")
+        .expect("Reader C must see say event");
+    assert_eq!(c_say["id"], "a_msg#0");
+    assert_eq!(c_say["op"], "add");
+}
+
+/// B1 + L-new-3 + L-new-4: `serve_transcript` closes nested JSON strings,
+/// data-URI variants (including in `session.title`), key variants, and the
+/// `>= 32 KiB` base64 backstop end-to-end, and `fit_first_line` checks cancel.
+#[test]
+fn test_serve_transcript_b1_end_to_end_and_fit_first_line_cancel() {
+    let env = plain_env();
+    add_store_agent(&env, "worker", "claude");
+    let dir = temp_dir("agent-rpc-tx-b1-");
+    let path = temp_path(&dir, "b1-sess.jsonl");
+
+    let nested_b64 = "iVBORw0KGgoEndToEndNestedImg1234";
+    let title_b64 = "iVBORw0KGgoEndToEndTitleUri5678";
+    let svg_b64 = "PHN2ZyBFbmRUb0VuZFN2Z1BhcmFtOTAxMg==";
+    let backstop_b64 = "AbCdEf0123456789+/".repeat(2000); // 36,000 bytes >= 32 KiB
+    let nested_json = serde_json::json!({
+        "type": "image",
+        "source": {"data": nested_b64}
+    })
+    .to_string();
+
+    let lines = [
+        serde_json::json!({
+            "type": "custom-title",
+            "customTitle": format!("shot data:image/png;Base64,{title_b64} done"),
+        }),
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u0",
+            "sessionId": "b1-sess",
+            "cwd": "/home/user/proj",
+            "timestamp": "2026-08-01T12:00:00Z",
+            "message": {"role": "user", "content": format!("svg data:image/svg+xml;charset=utf-8;base64,{svg_b64}")},
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "uuid": "a0",
+            "parentUuid": "u0",
+            "timestamp": "2026-08-01T12:00:01Z",
+            "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "Custom", "input": {"payload": nested_json, "raw_blob": backstop_b64}},
+            ]},
+        }),
+    ];
+    let body = lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n";
+    write_test_file(&path, &body);
+    hook_transcript(&env, &path);
+
+    let resp = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let wire = serde_json::to_string(&resp).unwrap();
+    for forbidden in [nested_b64, title_b64, svg_b64, backstop_b64.as_str()] {
+        assert!(!wire.contains(forbidden), "serve_transcript leaked {forbidden:?}");
+    }
+    assert!(resp.session.title.contains("[redacted: image, image/png,"), "{}", resp.session.title);
+    assert!(wire.contains("[redacted: image, image/svg+xml,"));
+    assert!(wire.contains("[redacted: image, base64, 36000 bytes of base64]"));
+
+    // L-new-3: `fit_first_line` aborts promptly on a canceled Context.
+    let (cctx, cancel) = Context::with_cancel(&Context::background());
+    cancel.cancel();
+    let ev = BufferedEvent::from_event(
+        Event {
+            id: "e1".into(),
+            op: transcript::OP_ADD.into(),
+            kind: transcript::KIND_SAY.into(),
+            say: Some(transcript::SayEvent {
+                text: "x".repeat(500),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        1024,
+    )
+    .unwrap();
+    let Err(err) = fit_first_line(vec![ev], 100, &cctx) else {
+        panic!("expected cancellation error from fit_first_line");
+    };
+    assert!(
+        format!("{err:#}").to_lowercase().contains("cancel"),
+        "expected cancellation error from fit_first_line, got {err:#}"
     );
 }
