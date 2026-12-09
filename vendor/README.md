@@ -18,9 +18,11 @@ would be accepted. The patch makes the dialing side use only the configured root
 dialing with none configured an error. The listening side already verified client certificates
 against the configured roots alone; it is unchanged.
 
-Upstream tracking: issues eclipse-zenoh/zenoh#2711 and #2764, and PR #2766, which adds a
-`use_public_pki` option (default on). When a release carries that option, set it to false,
-drop this patch, and keep the tests below.
+Upstream tracking: issues eclipse-zenoh/zenoh#2711 and #2764, and PR #2766 (`feat: make loading
+the WebPKI root trust store optional.`, merged on upstream `main` at commit
+`c244dd2ced40d7d9db41180783ea0ab9605e9097`, unreleased after 1.10.2), which adds `use_public_pki`
+(default on). When a release carries `c244dd2ced`, set `use_public_pki: false`, drop this patch,
+and keep the tests below.
 
 **What guards it.** `crates/agent-bus/tests/natsbus/public_ca.rs`, run by `make test`:
 - A real publicly signed chain (example.com, captured 2026-11-28 into
@@ -40,9 +42,11 @@ mutexes, so the link's read task and write task run inside the same rustls conne
 together. rustls doesn't support that (rustls/rustls#288). Under traffic both ways, the link
 fails ("TX task failed: handshake not complete") and is opened again, losing what was in
 flight. Elsewhere upstream saw the same race crash outright (#2557). Upstream fixed it in
-PR #2910 (merged, not yet in a release): it splits the stream with `tokio::io::split`. The
-patch is that PR's change to `src/unicast.rs`, plus its test file `src/concurrent_io_tests.rs`
-(compiled only for this crate's own tests). Drop this patch when a release carries #2910.
+PR #2910 (`fix(tls): stop a read and a write from entering the same rustls connection`, merged on
+upstream `main` at commit `169d9182cb4d2b947741226370ab9b9ac5cc60d9`, unreleased after 1.10.2):
+it splits the stream with `tokio::io::split`. The patch is that PR's change to `src/unicast.rs`,
+plus its test file `src/concurrent_io_tests.rs` (compiled only for this crate's own tests). Drop
+this patch when a release carries `169d9182cb` (#2910).
 
 **What guards it.** `zpolicy.rs`'s `test_events_cross_a_busy_link_without_loss`: without the
 patch it fails nearly every run (an event lost, or interest never crossing); with it, it passes.
@@ -70,11 +74,14 @@ serially behind the backoff.
 `crates/agent-busd/tests/probe.rs` (`peer_closed_while_asleep_wake_probe_relinks`,
 `address_gone_network_probe_closes_and_redials`, `mid_backoff_probe_wakes_redial`).
 
-**Upgrading Zenoh.** Re-apply `zenoh-link-tls-probe-redial.patch` after updating `zenoh-link-tls/`
-(the edits to `src/lib.rs` and `src/unicast.rs` are small; the logic lives in `src/probe.rs`).
-Once an upstream Zenoh release adds APIs to close a transport/link and trigger an immediate
-peer redial, switch `agent-busd` to those APIs and drop this patch (and the `connect/retry`
-1 ms override in `crates/agent-busd/src/main.rs`).
+**Upgrading Zenoh.** No upstream API to close an individual transport/link or wake
+`Runtime::peers_connector_retry` is merged on `eclipse-zenoh/zenoh` `main` (checked
+`io/zenoh-links/zenoh-link-tls` and `zenoh/src/net/runtime/mod.rs` as of 2026-12-08). Re-apply
+`zenoh-link-tls-probe-redial.patch` after updating `zenoh-link-tls/` (the edits to `src/lib.rs`
+and `src/unicast.rs` are small; the logic lives in `src/probe.rs`). Once an upstream Zenoh release
+adds APIs to close a transport/link and trigger an immediate peer redial, switch `agent-busd` to
+those APIs and drop this patch (and the `connect/retry` 1 ms override in
+`crates/agent-busd/src/main.rs`).
 
 ### To update (`zenoh-link-tls`)
 
