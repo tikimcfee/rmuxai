@@ -275,14 +275,23 @@ reserve) and commits source lines atomically so `next_from` is always a whole-li
     mid-line resume (`e.at < from || (e.at == from && e.seq <= from_seq)`).
   - For mid-file tail reads (`origin_at > 0`), `session_token` encodes
     `<file_gen>@<origin_hex>[;<prov>:<hmac64>]` and line-based fallback IDs switch to byte-offset
-    IDs (`B<at>#<i>` for UUID-less Claude records, `B<at>#0` and `{call_id}@B<at>` for Kimi, and
-    `line-at-<at>` for oversized raw lines) so backward pages never collide across windows. **Follow
-    with the tail page's token:** when scrolling backward with `until >= 0`, the server echoes the
-    caller's tail `@<origin_hex>` in the backward page's `session_token` so any returned page's
-    token stays safe to hand directly to a live follow or forward poll. Forward follow-up requests
-    carrying `@<origin_hex>` validate `origin_at` as a line start and restart parsing at `origin_at`
-    (or hit the warm tail checkpoint keyed by `origin_at`) without reading byte 0 — even after a bus
-    restart invalidates the HMAC key on the provisional suffix.
+    IDs (`B<at>#<i>` for UUID-less Claude records, `B<at>#0` and duplicate `{call_id}@B<at>` for
+    Kimi, and `line-at-<at>` for oversized raw lines) so backward pages never collide across
+    windows. **Follow with the tail page's token:** when scrolling backward with `until >= 0`, the
+    server echoes the caller's tail `@<origin_hex>` in the backward page's `session_token` so any
+    returned page's token stays safe to hand directly to a live follow or forward poll. Forward
+    follow-up requests carrying `@<origin_hex>` validate `origin_at` as a line start and restart
+    parsing at `origin_at` (or hit the warm tail checkpoint keyed by `origin_at`) without reading
+    byte 0 — even after a bus restart invalidates the HMAC key on the provisional suffix.
+  - **Orphan tool results at page seams & client merge rule:** when a mid-file tail or backward
+    page begins after a tool call (`tool_use` / `tool.call`) and includes its settling result
+    (`tool_result` / `tool.result` or background task notification), the server emits the orphan
+    result as `"op": "update"`, `"kind": "tool"` under the call's stable tool `id` (with empty
+    `name` / omitted `input` and the settled `tool.result`). When a client prepends an older
+    backward page into already-held newer events, an older page's `"op": "add"` for a tool `id`
+    **must not** overwrite a tool `result` (or `sub_sessions`) already held from a newer page's
+    `"op": "update"` — merge the older `add`'s call fields (`name`, `input`, call-side summary)
+    while keeping the held newer result.
   - `control.sock` `Hello` advertises `"transcript_tail"` and `"transcript_session"` in
     `capabilities`.
 
@@ -396,7 +405,8 @@ serving-host-scrubbed shape, path-free `TranscriptSession`, and authenticated `s
   state built from caller-supplied seeded provisional cursors. Scrubbing is mandatory on the serving
   host (including base64 and literal/percent-encoded data-URI images across prompts, tool calls,
   nested JSON strings, session titles, and a `>= 32 KiB` base64 backstop); only session metadata and
-  errors are host-path-free, while event content (tool inputs, Bash commands, prompts, file bodies)
+  errors are host-path-free (`session.project` is the last component of `cwd` and is omitted when
+  `cwd` is `$HOME`), while event content (tool inputs, Bash commands, prompts, file bodies)
   can still contain absolute paths and usernames.
 
 ## Rules

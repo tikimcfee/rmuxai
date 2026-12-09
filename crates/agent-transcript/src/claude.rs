@@ -677,8 +677,18 @@ impl ClaudeLine<'_> {
     }
 
     fn result(&mut self, b: &ClaudeBlock, own: bool) {
-        let Some(call) = self.c.tools.get(&b.tool_use_id).cloned() else {
-            return;
+        let call = match self.c.tools.get(&b.tool_use_id).cloned() {
+            Some(c) => c,
+            None if self.c.opts.start_at > 0 && !b.tool_use_id.is_empty() => {
+                // M2: at a mid-file page seam where `tool_use` fell before
+                // `start_at`, emit the orphan result as `op: "update"` under
+                // the stable `tool_use_id` so the call doesn't stay pending
+                // when older pages load.
+                let mut e = self.event(b.tool_use_id.clone(), KIND_TOOL);
+                e.tool = Some(ToolEvent::default());
+                e
+            }
+            None => return,
         };
         let mut res = ToolResult {
             status: STATUS_OK.to_string(),
@@ -777,17 +787,25 @@ impl ClaudeLine<'_> {
 
     fn notification(&mut self, text: &str) {
         for n in task_notifications(text) {
-            let Some(call) = self.c.tools.get(&n.tool_use_id).cloned() else {
-                continue;
+            let call = match self.c.tools.get(&n.tool_use_id).cloned() {
+                Some(c) => {
+                    let is_bg = c
+                        .tool
+                        .as_ref()
+                        .and_then(|t| t.result.as_ref())
+                        .is_some_and(|r| r.status == STATUS_BACKGROUND);
+                    if !is_bg {
+                        continue;
+                    }
+                    c
+                }
+                None if self.c.opts.start_at > 0 && !n.tool_use_id.is_empty() => {
+                    let mut e = self.event(n.tool_use_id.clone(), KIND_TOOL);
+                    e.tool = Some(ToolEvent::default());
+                    e
+                }
+                None => continue,
             };
-            let is_bg = call
-                .tool
-                .as_ref()
-                .and_then(|t| t.result.as_ref())
-                .is_some_and(|r| r.status == STATUS_BACKGROUND);
-            if !is_bg {
-                continue;
-            }
             let Some(status) = claude_task_status(&n.status) else {
                 continue;
             };

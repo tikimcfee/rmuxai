@@ -385,3 +385,26 @@ pub(crate) fn from_meta(
         ..Session::default()
     }
 }
+
+/// Opens `path` read-only for metadata/model probing without following a leaf
+/// symlink (`O_NOFOLLOW`) or blocking on a FIFO/device (`O_NONBLOCK`), and
+/// verifies via `fstat` that the opened descriptor is a regular file.
+pub(crate) fn open_regular_nonblocking(path: &str) -> Option<(std::fs::File, Metadata)> {
+    let os = os_path(path);
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(&os)
+            .ok()?
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::File::open(&os).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    Some((file, meta))
+}

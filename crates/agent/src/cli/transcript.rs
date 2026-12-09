@@ -1916,6 +1916,11 @@ struct TranscriptCheckpoint {
     /// Complete source line that triggered page overflow on the previous page,
     /// already parsed by `parser` and ready to be emitted first on resume.
     overflow_line: Option<BufferedLine>,
+    /// Highest emitted event `seq` on the line at `key.from` when this
+    /// checkpoint was stored: `Some(seq)` if that line was visited (with
+    /// `Some(-1)` when all its events were filtered out under `(talk, results)`),
+    /// or `None` when the line at `key.from` was skipped wholesale (`from_seq < 0`).
+    last_line_seq: Option<i64>,
     /// File offset `parser.pos().at` is positioned at, plus origin and tail
     /// byte samples for append-only integrity checks.
     after_pos_at: i64,
@@ -1984,15 +1989,26 @@ fn verify_checkpoint_samples(cp: &TranscriptCheckpoint, f: &std::fs::File, end: 
     true
 }
 
+fn checkpoint_matches_from_seq(cp_last_line_seq: Option<i64>, from_seq: i64) -> bool {
+    if from_seq < 0 {
+        true
+    } else {
+        cp_last_line_seq.is_some_and(|max_seq| from_seq >= max_seq)
+    }
+}
+
 fn take_checkpoint(
     cache: &Mutex<Vec<TranscriptCheckpoint>>,
     key: &CheckpointKey,
+    from_seq: i64,
     f: &std::fs::File,
     end: i64,
 ) -> Option<TranscriptCheckpoint> {
     let cp = {
         let mut guard = cache.lock().ok()?;
-        let pos = guard.iter().position(|c| &c.key == key)?;
+        let pos = guard
+            .iter()
+            .position(|c| &c.key == key && checkpoint_matches_from_seq(c.last_line_seq, from_seq))?;
         guard.remove(pos)
     };
     verify_checkpoint_samples(&cp, f, end).then_some(cp)
@@ -2000,13 +2016,14 @@ fn take_checkpoint(
 
 /// Takes a warm EOF (`overflow_line.is_none()`) parser checkpoint from the
 /// shared `OP_TRANSCRIPT` cache when a live follower transitions directly from
-/// `OP_TRANSCRIPT` paging to `stream.sock` at `(origin_at, from)`.
+/// `OP_TRANSCRIPT` paging to `stream.sock` at `(origin_at, from, from_seq)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn take_checkpoint_for_follow(
     dev: u64,
     ino: u64,
     origin_at: i64,
     from: i64,
+    from_seq: i64,
     talk: bool,
     results: Results,
     prov: &Option<ProvisionalCursor>,
@@ -2024,6 +2041,7 @@ pub(crate) fn take_checkpoint_for_follow(
                 && c.key.talk == talk
                 && c.key.results == results
                 && &c.key.prov == prov
+                && checkpoint_matches_from_seq(c.last_line_seq, from_seq)
         })?;
         guard.remove(pos)
     };
@@ -2090,15 +2108,9 @@ pub(crate) fn time_from_unix_nanos(ns: i64) -> Time {
 }
 
 /// Builds the opaque, path-free file-generation prefix of `session_token` from
-/// `(dev, ino)` and a non-reversible hash of the transcript path (guarding
-/// against inode reuse when an agent switches files).
-pub(crate) fn make_session_gen(dev: u64, ino: u64, path: &str) -> String {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in path.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    format!("{dev:x}:{ino:x}:{h:016x}")
+/// `(dev, ino)` (never embedding or hashing host filesystem paths).
+pub(crate) fn make_session_gen(dev: u64, ino: u64) -> String {
+    format!("{dev:x}:{ino:x}")
 }
 
 /// Parsed components of an incoming `session_token`:
@@ -2332,7 +2344,32 @@ pub(crate) fn store_agent_status(
     }
 }
 
+fn is_home_dir(cwd: &str) -> bool {
+    let clean_cwd = filepath::clean(cwd);
+    let Ok(home) = std::env::var("HOME") else {
+        return false;
+    };
+    if home.is_empty() {
+        return false;
+    }
+    let clean_home = filepath::clean(&home);
+    if clean_cwd == clean_home {
+        return true;
+    }
+    if let (Ok(c1), Ok(c2)) = (
+        std::fs::canonicalize(&clean_cwd),
+        std::fs::canonicalize(&clean_home),
+    ) && c1 == c2
+    {
+        return true;
+    }
+    false
+}
+
 fn safe_project_name(project: &str, cwd: &str) -> String {
+    if !cwd.is_empty() && is_home_dir(cwd) {
+        return String::new();
+    }
     if !project.is_empty() && !project.contains('/') {
         return project.to_string();
     }
@@ -2393,6 +2430,7 @@ pub(crate) fn build_transcript_session_with_indexed(
     };
     let mut project = safe_project_name(&m.project, &m.cwd);
     if project.is_empty()
+        && m.cwd.is_empty()
         && let Some(s) = indexed
     {
         project = safe_project_name(&s.project, &s.cwd);
@@ -2458,6 +2496,24 @@ struct ServeMetrics {
     bytes_read: u64,
 }
 
+/// Typed failure from [`open_regular_transcript_checked`] so callers can
+/// classify missing files, containment/type/race refusals, and OS I/O errors
+/// directly from the first open without re-statting or message matching.
+#[derive(Debug)]
+pub(crate) enum OpenTranscriptError {
+    NotFound(String),
+    Refused(String),
+    Io(String),
+}
+
+impl std::fmt::Display for OpenTranscriptError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(m) | Self::Refused(m) | Self::Io(m) => f.write_str(m),
+        }
+    }
+}
+
 /// Opens a transcript file without following a trailing symlink or blocking on
 /// a FIFO, requiring a regular file and verifying `(dev, ino)` on the opened fd
 /// against the checked path (and canonical containment under `containment_roots`
@@ -2466,34 +2522,48 @@ pub(crate) fn open_regular_transcript_checked(
     label: &str,
     path: &str,
     containment_roots: Option<&[PathBuf]>,
-) -> anyhow::Result<(std::fs::File, std::fs::Metadata)> {
+) -> Result<(std::fs::File, std::fs::Metadata), OpenTranscriptError> {
     let lstat = std::fs::symlink_metadata(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => {
-            anyhow::anyhow!("{label}'s transcript file is not available")
+            OpenTranscriptError::NotFound(format!("{label}'s transcript file is not available"))
         }
-        _ => anyhow::anyhow!("can't stat transcript for {label}: {}", errno_text(&e)),
+        _ => OpenTranscriptError::Io(format!(
+            "can't stat transcript for {label}: {}",
+            errno_text(&e)
+        )),
     })?;
     if !lstat.file_type().is_file() {
-        anyhow::bail!("{label}'s transcript is not a regular file");
+        return Err(OpenTranscriptError::Refused(format!(
+            "{label}'s transcript is not a regular file"
+        )));
     }
     let (expected_dev, expected_ino) = if let Some(roots) = containment_roots {
         let canon = std::fs::canonicalize(path).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => {
-                anyhow::anyhow!("{label}'s transcript file is not available")
+                OpenTranscriptError::NotFound(format!("{label}'s transcript file is not available"))
             }
-            _ => anyhow::anyhow!("{label}'s transcript is not a regular file"),
+            _ => OpenTranscriptError::Refused(format!(
+                "{label}'s transcript is not a regular file"
+            )),
         })?;
         if !roots.iter().any(|r| canon.starts_with(r)) {
-            anyhow::bail!("{label}'s transcript is outside configured session directories");
+            return Err(OpenTranscriptError::Refused(format!(
+                "{label}'s transcript is outside configured session directories"
+            )));
         }
         let canon_md = std::fs::metadata(&canon).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => {
-                anyhow::anyhow!("{label}'s transcript file is not available")
+                OpenTranscriptError::NotFound(format!("{label}'s transcript file is not available"))
             }
-            _ => anyhow::anyhow!("can't stat transcript for {label}: {}", errno_text(&e)),
+            _ => OpenTranscriptError::Io(format!(
+                "can't stat transcript for {label}: {}",
+                errno_text(&e)
+            )),
         })?;
         if !canon_md.is_file() {
-            anyhow::bail!("{label}'s transcript is not a regular file");
+            return Err(OpenTranscriptError::Refused(format!(
+                "{label}'s transcript is not a regular file"
+            )));
         }
         (canon_md.dev(), canon_md.ino())
     } else {
@@ -2505,21 +2575,31 @@ pub(crate) fn open_regular_transcript_checked(
         .open(path)
         .map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => {
-                anyhow::anyhow!("{label}'s transcript file is not available")
+                OpenTranscriptError::NotFound(format!("{label}'s transcript file is not available"))
             }
-            _ if e.raw_os_error() == Some(libc::ELOOP) => {
-                anyhow::anyhow!("{label}'s transcript is not a regular file")
-            }
-            _ => anyhow::anyhow!("can't read transcript for {label}: {}", errno_text(&e)),
+            _ if e.raw_os_error() == Some(libc::ELOOP) => OpenTranscriptError::Refused(format!(
+                "{label}'s transcript is not a regular file"
+            )),
+            _ => OpenTranscriptError::Io(format!(
+                "can't read transcript for {label}: {}",
+                errno_text(&e)
+            )),
         })?;
     let info = f.metadata().map_err(|e| {
-        anyhow::anyhow!("can't stat transcript for {label}: {}", errno_text(&e))
+        OpenTranscriptError::Io(format!(
+            "can't stat transcript for {label}: {}",
+            errno_text(&e)
+        ))
     })?;
     if !info.is_file() {
-        anyhow::bail!("{label}'s transcript is not a regular file");
+        return Err(OpenTranscriptError::Refused(format!(
+            "{label}'s transcript is not a regular file"
+        )));
     }
     if info.dev() != expected_dev || info.ino() != expected_ino {
-        anyhow::bail!("{label}'s transcript changed during open");
+        return Err(OpenTranscriptError::Refused(format!(
+            "{label}'s transcript changed during open"
+        )));
     }
     Ok((f, info))
 }
@@ -2636,14 +2716,110 @@ fn split_harness_session_id(raw: &str) -> (Option<&str>, &str) {
     }
 }
 
-/// Only paths registered by agents in THIS host's own store (`a.store == own_dir`)
-/// may skip `session_dirs` containment (M2); other binaries' stores never skip it.
-fn is_path_in_own_store(path: &str, own_dir: &str, agents: &[DiscoveryAgent]) -> bool {
-    agents.iter().any(|a| {
-        same_path(&a.store, own_dir)
-            && ((!a.transcript.is_empty() && same_path(&a.transcript, path))
-                || a.history.iter().any(|h| !h.is_empty() && same_path(h, path)))
-    })
+/// Canonical path key matching `agent-discovery`'s `canonical(path)` so paths
+/// can be indexed in O(1) hash maps instead of repeated `same_path` `stat` pairs.
+fn canonical_path_key(path: &str) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
+    filepath::eval_symlinks(path).unwrap_or_else(|_| filepath::clean(path))
+}
+
+fn session_canon_key(s: &Session) -> String {
+    if !s.key.is_empty() {
+        return s.key.clone();
+    }
+    canonical_path_key(&s.path)
+}
+
+/// Precomputed O(1) lookup map from canonical transcript/history paths to their
+/// owning agent in THIS host's own store (`own_dir`), built once per request (M1).
+struct OwnStoreIndex {
+    clean_own_dir: String,
+    canon_own_dir: String,
+    /// Canonical transcript/history path -> owning agent name in THIS host's store.
+    owner_by_path: HashMap<String, String>,
+    /// Canonical transcript/history paths grouped per own-store agent (for targeted
+    /// single-agent `continued_in` lookups when `agent` is explicitly supplied).
+    paths_by_agent: HashMap<String, Vec<String>>,
+}
+
+impl OwnStoreIndex {
+    fn build(own_dir: &str, agents: &[DiscoveryAgent]) -> Self {
+        let clean_own_dir = filepath::clean(own_dir);
+        let canon_own_dir = canonical_path_key(own_dir);
+        let mut owner_by_path: HashMap<String, String> = HashMap::new();
+        let mut paths_by_agent: HashMap<String, Vec<String>> = HashMap::new();
+        let mut canon_cache: HashMap<String, String> = HashMap::new();
+        let mut store_match_cache: HashMap<String, bool> = HashMap::new();
+
+        for a in agents {
+            let store_clean = filepath::clean(&a.store);
+            let is_own = *store_match_cache.entry(store_clean.clone()).or_insert_with(|| {
+                store_clean == clean_own_dir || canonical_path_key(&a.store) == canon_own_dir
+            });
+            if !is_own {
+                continue;
+            }
+            let mut resolve_key = |raw: &str| -> Option<String> {
+                if raw.is_empty() {
+                    return None;
+                }
+                let cleaned = filepath::clean(raw);
+                if let Some(k) = canon_cache.get(&cleaned) {
+                    return Some(k.clone());
+                }
+                let k = canonical_path_key(&cleaned);
+                canon_cache.insert(cleaned, k.clone());
+                Some(k)
+            };
+            let agent_paths = paths_by_agent.entry(a.name.to_ascii_lowercase()).or_default();
+            for h in &a.history {
+                if let Some(k) = resolve_key(h) {
+                    owner_by_path.entry(k.clone()).or_insert_with(|| a.name.clone());
+                    agent_paths.push(k);
+                }
+            }
+            if let Some(k) = resolve_key(&a.transcript) {
+                // Current transcript takes precedence over older history entries.
+                owner_by_path.insert(k.clone(), a.name.clone());
+                agent_paths.push(k);
+            }
+        }
+        Self {
+            clean_own_dir,
+            canon_own_dir,
+            owner_by_path,
+            paths_by_agent,
+        }
+    }
+
+    fn is_own_store(&self, store: &str) -> bool {
+        if store.is_empty() {
+            return false;
+        }
+        let cleaned = filepath::clean(store);
+        cleaned == self.clean_own_dir || canonical_path_key(&cleaned) == self.canon_own_dir
+    }
+
+    fn contains_path(&self, path: &str) -> bool {
+        !path.is_empty() && self.owner_by_path.contains_key(&canonical_path_key(path))
+    }
+
+    fn owner_for_session(&self, s: &Session) -> Option<String> {
+        if let Some(w) = &s.workgroup
+            && self.is_own_store(&w.store)
+        {
+            return Some(w.name.clone());
+        }
+        if !s.path.is_empty() {
+            let key = session_canon_key(s);
+            if let Some(owner) = self.owner_by_path.get(&key) {
+                return Some(owner.clone());
+            }
+        }
+        None
+    }
 }
 
 fn canonical_session_roots(dirs: &[discovery::Dir]) -> Vec<PathBuf> {
@@ -2700,15 +2876,14 @@ pub(crate) fn verify_missing_parent_containment(
 
 /// Verifies transcript file type and canonical `session_dirs` containment (M1/M2).
 /// Returns `(is_missing, containment_roots_to_enforce_on_open)`.
-fn verify_session_path_containment(
+fn verify_session_path_containment_with_index(
     path: &str,
     dirs: &[discovery::Dir],
-    own_dir: &str,
-    agents: &[DiscoveryAgent],
+    own_index: &OwnStoreIndex,
     label: &str,
 ) -> Result<(bool, Option<Vec<PathBuf>>), SessionResolveError> {
     let roots = canonical_session_roots(dirs);
-    let in_own_store = is_path_in_own_store(path, own_dir, agents);
+    let in_own_store = own_index.contains_path(path);
     let enforce_roots = !in_own_store || path_under_session_dirs(path, dirs, &roots);
 
     let meta = match std::fs::symlink_metadata(path) {
@@ -2747,37 +2922,36 @@ fn verify_session_path_containment(
     Ok((false, Some(roots)))
 }
 
+#[cfg(test)]
+fn verify_session_path_containment(
+    path: &str,
+    dirs: &[discovery::Dir],
+    own_dir: &str,
+    agents: &[DiscoveryAgent],
+    label: &str,
+) -> Result<(bool, Option<Vec<PathBuf>>), SessionResolveError> {
+    let own_index = OwnStoreIndex::build(own_dir, agents);
+    verify_session_path_containment_with_index(path, dirs, &own_index, label)
+}
+
 /// Finds the owning agent name in THIS host's own store (`own_dir`) for `session`
 /// or any ancestor/continuation (`parent_session`, `continued_in`, or own-store
 /// agent transcript history). Returns `None` for unregistered terminal sessions
 /// and for sessions belonging only to another binary's store (used to gate
 /// `store_owner`, `allow_provisional`, store-owner-only unwritten waits, and
 /// `agent` + `session_id` ownership verification).
+///
+/// Uses the precomputed O(1) `OwnStoreIndex` map and indexed stub lookups;
+/// skips walking stubs entirely when `session` has no `continued_in` or
+/// `parent_session` links (and no explicit `hint_agent`) (M1).
 fn find_own_store_owner(
     ctx: &Ctx,
-    own_dir: &str,
-    own_agents: &[DiscoveryAgent],
+    own_index: &OwnStoreIndex,
     index: &mut Index,
     session: &Session,
+    hint_agent: Option<&str>,
 ) -> Option<String> {
-    let direct_owner = |s: &Session| -> Option<String> {
-        if let Some(w) = &s.workgroup
-            && same_path(&w.store, own_dir)
-        {
-            return Some(w.name.clone());
-        }
-        if !s.path.is_empty() {
-            for a in own_agents {
-                if (!a.transcript.is_empty() && same_path(&a.transcript, &s.path))
-                    || a.history.iter().any(|h| !h.is_empty() && same_path(h, &s.path))
-                {
-                    return Some(a.name.clone());
-                }
-            }
-        }
-        None
-    };
-    if let Some(owner) = direct_owner(session) {
+    if let Some(owner) = own_index.owner_for_session(session) {
         return Some(owner);
     }
 
@@ -2796,24 +2970,44 @@ fn find_own_store_owner(
     {
         queue.push_back(ps.session_id.clone());
     }
+
+    // Fast path (M1): no outgoing links and no explicit agent hint -> personal
+    // unowned session; skip scanning stubs or running any forward walk.
+    let hint_paths = hint_agent
+        .filter(|a| !a.is_empty())
+        .and_then(|a| own_index.paths_by_agent.get(&a.to_ascii_lowercase()));
+    if queue.is_empty() && hint_paths.is_none() {
+        return None;
+    }
+
     let live = live_for(ctx, &session.harness);
     let all_stubs = index.sessions();
+    let mut stubs_by_id: HashMap<&str, Vec<&Session>> = HashMap::new();
+    let mut stubs_by_key: HashMap<String, &Session> = HashMap::new();
+    for s in &all_stubs {
+        if s.harness != session.harness {
+            continue;
+        }
+        stubs_by_id.entry(s.session_id.as_str()).or_default().push(s);
+        if hint_paths.is_some() && !s.path.is_empty() {
+            stubs_by_key.insert(session_canon_key(s), s);
+        }
+    }
+
     let mut steps = 0usize;
     while let Some(cur_id) = queue.pop_front() {
         if steps >= 24 {
             break;
         }
         steps += 1;
-        let matching_stubs: Vec<Session> = all_stubs
-            .iter()
-            .filter(|s| s.harness == session.harness && s.session_id == cur_id)
-            .cloned()
-            .collect();
-        for stub in matching_stubs {
-            if let Some(owner) = direct_owner(&stub) {
+        let Some(matching) = stubs_by_id.get(cur_id.as_str()) else {
+            continue;
+        };
+        for stub in matching {
+            if let Some(owner) = own_index.owner_for_session(stub) {
                 return Some(owner);
             }
-            let resolved = index.resolve(std::slice::from_ref(&stub), &live);
+            let resolved = index.resolve(std::slice::from_ref(*stub), &live);
             let next = if !stub.path.is_empty()
                 && let Some(i) = session_at(&resolved, &stub.path)
             {
@@ -2822,9 +3016,9 @@ fn find_own_store_owner(
                 resolved
                     .into_iter()
                     .find(|s| s.harness == stub.harness && s.session_id == cur_id)
-                    .unwrap_or(stub)
+                    .unwrap_or_else(|| (*stub).clone())
             };
-            if let Some(owner) = direct_owner(&next) {
+            if let Some(owner) = own_index.owner_for_session(&next) {
                 return Some(owner);
             }
             if !next.continued_in.is_empty() && seen.insert(next.continued_in.clone()) {
@@ -2839,31 +3033,23 @@ fn find_own_store_owner(
         }
     }
 
-    // Also check forward `continued_in` descendants starting from this host's own
-    // store agents (e.g. an owned session `S1` whose `continued_in == S2` where
-    // `S2` — or a subagent of `S2` — has not yet been recorded in `S1`'s agent
-    // transcript list). Only resolves stubs already owned by `own_agents`.
-    for a in own_agents {
-        let mut owned_stubs: Vec<Session> = all_stubs
-            .iter()
-            .filter(|s| {
-                s.harness == session.harness
-                    && !s.path.is_empty()
-                    && ((!a.transcript.is_empty() && same_path(&a.transcript, &s.path))
-                        || a.history.iter().any(|h| !h.is_empty() && same_path(h, &s.path)))
-            })
-            .cloned()
-            .collect();
+    // Only when the caller explicitly named an owning `agent`, check forward
+    // `continued_in` chains from THAT agent's own stubs (keyed O(1) lookup, never
+    // scanning unrelated agents or personal sessions).
+    if let (Some(want_agent), Some(agent_keys)) = (hint_agent, hint_paths) {
         let mut fwd_seen: HashSet<String> = HashSet::new();
         let mut fwd_queue: VecDeque<String> = VecDeque::new();
-        for stub in owned_stubs.drain(..) {
-            let resolved = index.resolve(std::slice::from_ref(&stub), &live);
+        for key in agent_keys {
+            let Some(&stub) = stubs_by_key.get(key) else {
+                continue;
+            };
+            let resolved = index.resolve(std::slice::from_ref(stub), &live);
             let cur = session_at(&resolved, &stub.path)
                 .map(|i| resolved[i].clone())
-                .unwrap_or(stub);
+                .unwrap_or_else(|| stub.clone());
             if !cur.continued_in.is_empty() && fwd_seen.insert(cur.continued_in.clone()) {
                 if seen.contains(&cur.continued_in) {
-                    return Some(a.name.clone());
+                    return Some(want_agent.to_string());
                 }
                 fwd_queue.push_back(cur.continued_in);
             }
@@ -2874,13 +3060,11 @@ fn find_own_store_owner(
                 break;
             }
             fwd_steps += 1;
-            for stub in all_stubs
-                .iter()
-                .filter(|s| s.harness == session.harness && s.session_id == cur_id)
-                .cloned()
-                .collect::<Vec<_>>()
-            {
-                let resolved = index.resolve(std::slice::from_ref(&stub), &live);
+            let Some(matching) = stubs_by_id.get(cur_id.as_str()) else {
+                continue;
+            };
+            for stub in matching {
+                let resolved = index.resolve(std::slice::from_ref(*stub), &live);
                 let cur = if !stub.path.is_empty()
                     && let Some(i) = session_at(&resolved, &stub.path)
                 {
@@ -2889,11 +3073,11 @@ fn find_own_store_owner(
                     resolved
                         .into_iter()
                         .find(|s| s.harness == stub.harness && s.session_id == cur_id)
-                        .unwrap_or(stub)
+                        .unwrap_or_else(|| (*stub).clone())
                 };
                 if !cur.continued_in.is_empty() && fwd_seen.insert(cur.continued_in.clone()) {
                     if seen.contains(&cur.continued_in) {
-                        return Some(a.name.clone());
+                        return Some(want_agent.to_string());
                     }
                     fwd_queue.push_back(cur.continued_in);
                 }
@@ -2998,28 +3182,24 @@ pub(crate) fn resolve_rpc_target(
         .collect();
     let agents = workgroup_agents(ctx).map_err(SessionResolveError::Internal)?;
     let own_dir = ctx.data_dir();
-    let own_agents: Vec<DiscoveryAgent> = agents
-        .iter()
-        .filter(|a| same_path(&a.store, &own_dir))
-        .cloned()
-        .collect();
+    let own_index = OwnStoreIndex::build(&own_dir, &agents);
     let mut index = discovery::new_index(&dirs, &agents);
 
     // Exact match only (never prefix matching, never raw path lookup).
-    // Deduplicate only identical file paths; keep distinct files within the same
-    // harness so within-harness collisions are refused rather than silently
-    // picking the newest (L6).
+    // Deduplicate only identical canonical file paths; keep distinct files within
+    // the same harness so within-harness collisions are refused rather than
+    // silently picking the newest (L6).
     let mut matched: Vec<Session> = Vec::new();
+    let mut matched_keys: HashSet<String> = HashSet::new();
     for s in index.sessions() {
         if want_harness.is_some_and(|h| s.harness != h) || s.session_id != inner_id {
             continue;
         }
-        if !s.path.is_empty()
-            && matched
-                .iter()
-                .any(|m| !m.path.is_empty() && same_path(&m.path, &s.path))
-        {
-            continue;
+        if !s.path.is_empty() {
+            let key = session_canon_key(&s);
+            if !matched_keys.insert(key) {
+                continue;
+            }
         }
         matched.push(s);
     }
@@ -3044,6 +3224,26 @@ pub(crate) fn resolve_rpc_target(
     }
     let found = matched.remove(0);
 
+    // Normalize owning agent upfront when caller supplied `agent` too so owner
+    // resolution can target only that agent's stubs if needed.
+    let norm_agent = if !agent.is_empty() {
+        Some(match svc.agent(agent) {
+            Ok(a) => a.name,
+            Err(_) => svc
+                .storage()
+                .list_agents()
+                .ok()
+                .and_then(|all| {
+                    all.into_iter()
+                        .find(|a| a.name.eq_ignore_ascii_case(agent))
+                        .map(|a| a.name)
+                })
+                .unwrap_or_else(|| agent.to_string()),
+        })
+    } else {
+        None
+    };
+
     // Resolve the matched stub and determine its owner in THIS host's store (used
     // for `store_owner`, `allow_provisional`, store-owner-only unwritten waits,
     // and `agent` + `session_id` ownership verification; linked peers may read
@@ -3060,33 +3260,21 @@ pub(crate) fn resolve_rpc_target(
             .find(|s| s.harness == found.harness && s.session_id == found.session_id)
             .unwrap_or(found)
     };
-    let own_store_owner = find_own_store_owner(ctx, &own_dir, &own_agents, &mut index, &session);
+    let own_store_owner =
+        find_own_store_owner(ctx, &own_index, &mut index, &session, norm_agent.as_deref());
 
-    // Normalize owning agent if caller supplied `agent` too, and verify ownership.
-    if !agent.is_empty() {
-        let norm_agent = match svc.agent(agent) {
-            Ok(a) => a.name,
-            Err(_) => svc
-                .storage()
-                .list_agents()
-                .ok()
-                .and_then(|all| {
-                    all.into_iter()
-                        .find(|a| a.name.eq_ignore_ascii_case(agent))
-                        .map(|a| a.name)
-                })
-                .unwrap_or_else(|| agent.to_string()),
-        };
-        if !session_belongs_to_agent(svc, &session, own_store_owner.as_deref(), &norm_agent) {
-            if is_remote {
-                return Err(remote_nf());
-            }
-            return Err(SessionResolveError::NotFound(format!(
-                "session {} does not belong to agent {} on host {host}",
-                strconv::quote(session_id),
-                strconv::quote(agent),
-            )));
+    // Verify ownership if caller supplied `agent` too.
+    if let Some(ref want_agent) = norm_agent
+        && !session_belongs_to_agent(svc, &session, own_store_owner.as_deref(), want_agent)
+    {
+        if is_remote {
+            return Err(remote_nf());
         }
+        return Err(SessionResolveError::NotFound(format!(
+            "session {} does not belong to agent {} on host {host}",
+            strconv::quote(session_id),
+            strconv::quote(agent),
+        )));
     }
 
     let (store_owner, response_agent) = match own_store_owner {
@@ -3124,7 +3312,7 @@ pub(crate) fn resolve_rpc_target(
     }
 
     let (missing, containment_roots) =
-        verify_session_path_containment(&session.path, &dirs, &own_dir, &agents, &label)?;
+        verify_session_path_containment_with_index(&session.path, &dirs, &own_index, &label)?;
     if missing {
         // M1: allow waiting for an unwritten transcript only when a store owner exists.
         let can_wait =
@@ -3316,18 +3504,16 @@ fn serve_transcript_inner(
         &target.path,
         target.containment_roots.as_deref(),
     )
-    .map_err(|e| {
-        let msg = format!("{e:#}");
-        if msg.starts_with("can't ") {
-            anyhow::anyhow!("{}", sanitize_remote_internal(is_remote, &target.label, msg))
-        } else {
-            e
+    .map_err(|e| match e {
+        OpenTranscriptError::NotFound(m) | OpenTranscriptError::Refused(m) => anyhow::anyhow!("{m}"),
+        OpenTranscriptError::Io(m) => {
+            anyhow::anyhow!("{}", sanitize_remote_internal(is_remote, &target.label, m))
         }
     })?;
     let end = info.len() as i64;
     let dev = info.dev();
     let ino = info.ino();
-    let session_gen = make_session_gen(dev, ino, &target.path);
+    let session_gen = make_session_gen(dev, ino);
     let parsed_tok = parse_session_token_full(&req.session_token)?;
     let req_gen = parsed_tok.file_gen;
     let req_origin = parsed_tok.origin_at;
@@ -3375,9 +3561,7 @@ fn serve_transcript_inner(
             (st, er, st_at, model)
         };
 
-    // Detect transcript switch (or file shrink past `until` on backward paging)
-    // before validating cursors so callers get a typed `session_changed: true`.
-    if !req_gen.is_empty() && (req_gen != session_gen || (req.tail && req.until > end)) {
+    let build_session_changed = || -> anyhow::Result<(TranscriptResponse, ServeMetrics)> {
         let switched_sess = if let Some(ref s) = target.indexed_session {
             TranscriptSession {
                 session_id: if !s.session_id.is_empty() {
@@ -3391,11 +3575,11 @@ fn serve_transcript_inner(
                 project: safe_project_name(&s.project, &s.cwd),
                 title: super::logs::redact_line(&s.title),
                 agent_name: super::logs::redact_line(&s.agent_name),
-                model: store_model,
+                model: store_model.clone(),
                 version: s.version.clone(),
                 git_branch: s.git_branch.clone(),
-                status: store_status,
-                end_reason: store_end_reason,
+                status: store_status.clone(),
+                end_reason: store_end_reason.clone(),
                 status_at: store_status_at,
                 parent_session: s.parent_session.clone().map(|ps| TranscriptParentSession {
                     session_id: ps.session_id,
@@ -3409,15 +3593,15 @@ fn serve_transcript_inner(
                 harness: reader.harness().to_string(),
                 size: end,
                 mtime,
-                model: store_model,
-                status: store_status,
-                end_reason: store_end_reason,
+                model: store_model.clone(),
+                status: store_status.clone(),
+                end_reason: store_end_reason.clone(),
                 status_at: store_status_at,
                 ..TranscriptSession::default()
             }
         };
         let resp = TranscriptResponse {
-            agent: target.response_agent,
+            agent: target.response_agent.clone(),
             session: switched_sess,
             events: Vec::new(),
             from: TRANSCRIPT_OFFSET_NONE,
@@ -3429,7 +3613,7 @@ fn serve_transcript_inner(
             truncated: false,
             eof: false,
             scrubbed: true,
-            session_token: session_gen,
+            session_token: session_gen.clone(),
             session_changed: true,
         };
         let actual_len = serde_json::to_vec(&resp)?.len();
@@ -3438,7 +3622,13 @@ fn serve_transcript_inner(
                 "transcript request's max_bytes ({max_bytes}) is too small for the response envelope ({actual_len} bytes)"
             );
         }
-        return Ok((resp, ServeMetrics::default()));
+        Ok((resp, ServeMetrics::default()))
+    };
+
+    // Detect transcript switch (or file shrink past `until` on backward paging)
+    // before validating cursors so callers get a typed `session_changed: true`.
+    if !req_gen.is_empty() && (req_gen != session_gen || (req.tail && req.until > end)) {
+        return build_session_changed();
     }
 
     let build_session = |p: &Parser| -> TranscriptSession {
@@ -3645,6 +3835,11 @@ fn serve_transcript_inner(
                         stop_at,
                         active_pending,
                         overflow_line: None,
+                        last_line_seq: Some(if resp.next_seq >= 0 {
+                            resp.next_seq
+                        } else {
+                            TRANSCRIPT_OFFSET_NONE
+                        }),
                         after_pos_at,
                         head,
                         tail,
@@ -3666,22 +3861,42 @@ fn serve_transcript_inner(
 
     // Forward paging path: validate optional `@<origin_hex>` from a prior tail
     // token so forward polls after a tail open never re-read before `origin_at`.
+    // When the caller holds a valid `session_token`, an invalidated offset
+    // (in-place truncation, rewrite, or mid-line oversized-tail resume) returns
+    // typed `session_changed: true` so the caller restarts cleanly.
     let effective_origin = if req.from >= 0 && req_origin > 0 {
         if req_origin > req.from {
             anyhow::bail!("transcript request's session_token origin is past from");
         }
-        check_line_start_with(&f, req_origin, end, "session_token origin", Some(c))?;
+        if let Err(e) = check_line_start_with(&f, req_origin, end, "session_token origin", Some(c))
+        {
+            if c.err().is_none()
+                && !req_gen.is_empty()
+                && e.downcast_ref::<std::io::Error>().is_none()
+            {
+                return build_session_changed();
+            }
+            return Err(e);
+        }
         req_origin
     } else {
         0
     };
 
+    if let Err(e) = check_line_start_with(&f, req.from, end, "from", Some(c)) {
+        if c.err().is_none()
+            && !req_gen.is_empty()
+            && e.downcast_ref::<std::io::Error>().is_none()
+        {
+            return build_session_changed();
+        }
+        return Err(e);
+    }
     if effective_origin == 0 {
         check_parseable(&f, end).map_err(|e| {
             anyhow::anyhow!("{}'s transcript is not parseable: {e:#}", target.label)
         })?;
     }
-    check_line_start_with(&f, req.from, end, "from", Some(c))?;
 
     // Only Claude transcripts support prompt rewinds (`docs/EVENTS.md`); agy and
     // Kimi `until` windows stop as soon as `p.pos().at >= req.until`.
@@ -3695,7 +3910,7 @@ fn serve_transcript_inner(
     } else {
         None
     };
-    let use_checkpoint = !req.requests && req.until < 0 && req.from >= 0 && req.from_seq < 0;
+    let use_checkpoint = !req.requests && req.until < 0 && req.from >= 0;
     let checkpoint = if use_checkpoint {
         let key = CheckpointKey {
             dev,
@@ -3707,12 +3922,13 @@ fn serve_transcript_inner(
             max_bytes,
             prov: reader_prov.clone(),
         };
-        take_checkpoint(checkpoints, &key, &f, end)
+        take_checkpoint(checkpoints, &key, req.from_seq, &f, end)
     } else {
         None
     };
 
     let used_checkpoint = checkpoint.is_some();
+    let prev_cp_last_line_seq = checkpoint.as_ref().and_then(|cp| cp.last_line_seq);
     let (
         mut p,
         mut finals,
@@ -4110,6 +4326,7 @@ fn serve_transcript_inner(
         req.from >= 0 && end > 0
     };
 
+    let committed_was_empty = committed.is_empty();
     let session = build_session(&p);
     let (resp, emitted_provisional, popped_lines) = finalize_transcript_page(
         &target.response_agent,
@@ -4189,6 +4406,16 @@ fn serve_transcript_inner(
                         stop_at,
                         active_pending,
                         overflow_line: next_overflow_line,
+                        last_line_seq: if !committed_was_empty {
+                            Some(if resp.next_seq >= 0 {
+                                resp.next_seq
+                            } else {
+                                TRANSCRIPT_OFFSET_NONE
+                            })
+                        } else {
+                            prev_cp_last_line_seq
+                                .or_else(|| (req.from_seq >= 0).then_some(req.from_seq))
+                        },
                         after_pos_at,
                         head,
                         tail,
@@ -4663,6 +4890,7 @@ pub(crate) fn read_tail_window(
         let mut non_blank_lines: usize = 0;
         let mut saw_json_object = false;
         let mut leading_capped_fragment = hit_nl_cap;
+        let mut first_real_line_at: Option<i64> = None;
 
         let mut off = win_start;
         while off < scan_end {
@@ -4697,6 +4925,9 @@ pub(crate) fn read_tail_window(
                         eff_cancel,
                     )?;
                     continue;
+                }
+                if hit_nl_cap && first_real_line_at.is_none() {
+                    first_real_line_at = Some(p.pos().at);
                 }
                 match step {
                     ScannedLine::Oversized {
@@ -4767,8 +4998,15 @@ pub(crate) fn read_tail_window(
                 win_start
             };
             let has_earlier = first_at > 0;
-            // Only advertise `@origin_at` when `win_start` is a true line boundary.
-            let origin_at = if hit_nl_cap { 0 } else { win_start };
+            // Only advertise `@origin_at` when we have a true line boundary: if
+            // `hit_nl_cap` landed mid-line, advance origin to the first real line
+            // after the leading fragment (when present) so forward polls stay
+            // bounded without re-reading byte 0.
+            let origin_at = if hit_nl_cap {
+                first_real_line_at.unwrap_or(0)
+            } else {
+                win_start
+            };
             return Ok(TailWindowResult {
                 parser: p,
                 finals,
@@ -5518,8 +5756,10 @@ fn fit_first_line(
             }
         })
         .collect();
-    let first_meta = items.remove(0).meta;
-    let (marker, mlen) = first_meta.to_omitted_line_marker(&ids, raw_total, event_budget);
+    let last_seq = items.last().map(|e| e.meta.seq).unwrap_or(0);
+    let mut marker_meta = items.remove(0).meta;
+    marker_meta.seq = last_seq;
+    let (marker, mlen) = marker_meta.to_omitted_line_marker(&ids, raw_total, event_budget);
     if mlen > event_budget {
         anyhow::bail!(
             "transcript request's max_bytes is too small to fit one page record ({mlen} bytes needed)"
@@ -5527,7 +5767,7 @@ fn fit_first_line(
     }
     Ok((
         vec![FittedEvent {
-            meta: first_meta,
+            meta: marker_meta,
             val: marker,
             len: mlen,
             raw_bytes: raw_total,

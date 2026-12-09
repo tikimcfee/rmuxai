@@ -7,9 +7,9 @@ use agent_transcript::{
     read_claude_subagent_meta, trim_space,
 };
 
-use crate::dirs::{HARNESS_CLAUDE, entry_name, os_path, read_dir_sorted};
+use crate::dirs::{HARNESS_CLAUDE, entry_name, read_dir_sorted};
 use crate::resolve::canonical;
-use crate::sessions::{FileStat, Session, SubState, from_meta, stub};
+use crate::sessions::{FileStat, Session, SubState, from_meta, open_regular_nonblocking, stub};
 
 /// Lists the sessions under a projects dir, unread (stubs): `<dir>/*.jsonl`,
 /// `<dir>/<project>/*.jsonl`, and their subagents.
@@ -157,7 +157,7 @@ pub(crate) fn probe_claude(path: &str, stat: FileStat) -> Session {
 }
 
 fn read_claude_file(path: &str, size: i64, subagent: bool) -> agent_transcript::Session {
-    let Ok(f) = std::fs::File::open(os_path(path)) else {
+    let Some((f, _)) = open_regular_nonblocking(path) else {
         return agent_transcript::Session::default();
     };
     read_claude(&f, size, subagent)

@@ -5,10 +5,10 @@ use agent_base::gostd::{filepath, strconv};
 
 use crate::agy::{agy_args, agy_response, agy_spawn_calls};
 use crate::{
-    Agy, Claude, ErrUnparseable, Event, Kimi, OP_UPDATE, ORIGIN_PEER, Options, ParentSession,
-    Parser, Reader, STATUS_PENDING, Session, TurnRef, claude_subagent_session,
-    claude_subagent_turns, detect, file_options, harvest_claude, latest, read_file, resume_after,
-    session_id_from_path, summarize_tool, task_notifications,
+    Agy, Claude, ErrUnparseable, Event, KIND_TOOL, Kimi, OP_UPDATE, ORIGIN_PEER, Options,
+    ParentSession, Parser, Reader, STATUS_BACKGROUND, STATUS_OK, STATUS_PENDING, Session, TurnRef,
+    claude_subagent_session, claude_subagent_turns, detect, file_options, harvest_claude, latest,
+    read_file, resume_after, session_id_from_path, summarize_tool, task_notifications,
 };
 
 fn temp_dir() -> tempfile::TempDir {
@@ -1680,9 +1680,8 @@ fn test_parser_start_at_mid_file_offsets_and_ids() {
     let l2_at = kimi_start + (kimi_l1.len() + 1) as i64;
     let l3_at = l2_at + (kimi_l2.len() + 1) as i64;
     assert!(
-        ke.iter().any(|e| e.id == format!("c1@B{l2_at}"))
-            && ke.iter().any(|e| e.id == format!("c1@B{l3_at}")),
-        "mid-file kimi call_ids must always include @B{{at}} for cross-page stability (want c1@B{l2_at} and c1@B{l3_at}), got: {:?}",
+        ke.iter().any(|e| e.id == "c1") && ke.iter().any(|e| e.id == format!("c1@B{l3_at}")),
+        "mid-file kimi call_ids must keep first occurrence stable (`c1`) for seam matching and suffix duplicates with @B{{at}} (want `c1` and `c1@B{l3_at}`), got: {:?}",
         ke.iter().map(|e| &e.id).collect::<Vec<_>>()
     );
 
@@ -1700,4 +1699,171 @@ fn test_parser_start_at_mid_file_offsets_and_ids() {
     assert_eq!(ae.len(), 1);
     assert_eq!(ae[0].at, 2048);
     assert_eq!(pa.pos().at, 2048 + agy_line.len() as i64);
+}
+
+#[test]
+fn test_mid_file_seam_orphan_tool_results_claude_and_kimi() {
+    // 1. Claude: a tool_result (and a background task notification) whose
+    //    originating tool_use fell before `start_at` emits `op: "update"` under
+    //    the stable `tool_use_id` in mid-file mode, while byte-0 mode drops it.
+    let claude_res = r#"{"type":"user","uuid":"u-res","timestamp":"2026-08-01T10:00:05Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_seam_1","content":"done ok"}]}}"#;
+    let claude_bg = r#"{"type":"user","uuid":"u-bg","timestamp":"2026-08-01T10:00:06Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_seam_bg","content":"started"}]},"toolUseResult":{"status":"async_launched","backgroundTaskId":"bg-1"}}"#;
+    let claude_notif = r#"{"type":"user","uuid":"u-notif","origin":{"kind":"task-notification"},"timestamp":"2026-08-01T10:00:07Z","message":{"role":"user","content":"<task-notification><tool-use-id>toolu_seam_bg</tool-use-id><status>completed</status><result>bg finished</result></task-notification>"}}"#;
+    let claude_orphan_notif = r#"{"type":"user","uuid":"u-notif2","origin":{"kind":"task-notification"},"timestamp":"2026-08-01T10:00:08Z","message":{"role":"user","content":"<task-notification><tool-use-id>toolu_seam_bg2</tool-use-id><status>completed</status><result>bg2 finished</result></task-notification>"}}"#;
+    let claude_chunk =
+        format!("{claude_res}\n{claude_bg}\n{claude_notif}\n{claude_orphan_notif}\n");
+
+    let mut p_mid = Claude.new_parser(Options {
+        start_at: 4096,
+        ..Options::default()
+    });
+    let mid_events = p_mid.feed(claude_chunk.as_bytes());
+    let updates: Vec<&Event> = mid_events
+        .iter()
+        .filter(|e| e.op == OP_UPDATE && e.kind == KIND_TOOL)
+        .collect();
+    assert_eq!(
+        updates.len(),
+        4,
+        "expected 4 seam tool updates (normal, bg launch, bg completion, orphan notif), got: {:?}",
+        updates
+            .iter()
+            .map(|e| (
+                &e.id,
+                e.tool
+                    .as_ref()
+                    .and_then(|t| t.result.as_ref())
+                    .map(|r| (&r.status, &r.output))
+            ))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(updates[0].id, "toolu_seam_1");
+    assert_eq!(
+        updates[0]
+            .tool
+            .as_ref()
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap()
+            .status,
+        STATUS_OK
+    );
+    assert_eq!(
+        updates[0]
+            .tool
+            .as_ref()
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap()
+            .output,
+        "done ok"
+    );
+    assert_eq!(updates[1].id, "toolu_seam_bg");
+    assert_eq!(
+        updates[1]
+            .tool
+            .as_ref()
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap()
+            .status,
+        STATUS_BACKGROUND
+    );
+    assert_eq!(updates[2].id, "toolu_seam_bg");
+    assert_eq!(
+        updates[2]
+            .tool
+            .as_ref()
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap()
+            .status,
+        STATUS_OK
+    );
+    assert_eq!(
+        updates[2]
+            .tool
+            .as_ref()
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap()
+            .output,
+        "bg finished"
+    );
+    assert_eq!(updates[3].id, "toolu_seam_bg2");
+    assert_eq!(
+        updates[3]
+            .tool
+            .as_ref()
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap()
+            .status,
+        STATUS_OK
+    );
+    assert_eq!(
+        updates[3]
+            .tool
+            .as_ref()
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap()
+            .output,
+        "bg2 finished"
+    );
+    assert!(
+        p_mid.approx_bytes() < 8192,
+        "settled orphan results must not linger in parser state: {}",
+        p_mid.approx_bytes()
+    );
+
+    // Byte-0 mode must remain unchanged (no orphan updates emitted).
+    let mut p_zero = Claude.new_parser(Options::default());
+    let zero_events = p_zero.feed(claude_chunk.as_bytes());
+    assert!(
+        zero_events.iter().all(|e| e.kind != KIND_TOOL),
+        "byte-0 mode must not fabricate orphan tool updates"
+    );
+
+    // 2. Kimi: a tool.result whose tool.call fell before `start_at` emits
+    //    `op: "update"` under the stable `call_id` matching the earlier page's `add`.
+    let kimi_res = serde_json::json!({
+        "type": "context.append_loop_event",
+        "time": 1700000005000.0,
+        "event": {
+            "type": "tool.result",
+            "toolCallId": "kimi_seam_1",
+            "result": {"output": "seam output", "isError": false},
+        },
+    })
+    .to_string()
+        + "\n";
+    let mut pk_mid = Kimi.new_parser(Options {
+        start_at: 8192,
+        ..Options::default()
+    });
+    let km = pk_mid.feed(kimi_res.as_bytes());
+    assert_eq!(km.len(), 1);
+    assert_eq!(km[0].op, OP_UPDATE);
+    assert_eq!(km[0].kind, KIND_TOOL);
+    assert_eq!(km[0].id, "kimi_seam_1");
+    assert_eq!(
+        km[0].tool.as_ref().unwrap().result.as_ref().unwrap().status,
+        STATUS_OK
+    );
+    assert_eq!(
+        km[0].tool.as_ref().unwrap().result.as_ref().unwrap().output,
+        "seam output"
+    );
+
+    // Byte-0 Kimi mode still drops orphan tool.result.
+    let mut pk_zero = Kimi.new_parser(Options::default());
+    assert!(pk_zero.feed(kimi_res.as_bytes()).is_empty());
 }

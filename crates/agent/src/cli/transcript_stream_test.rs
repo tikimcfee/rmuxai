@@ -9,7 +9,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::symlink;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -5221,6 +5221,287 @@ fn phase1_wait_directory_swapped_for_symlink_refuses_immediately() {
                     if e.code == "refused" && e.message.contains("outside configured session directories")
             ),
             "{case_name}: expected immediate refused frame on directory symlink swap, got: {frames:?}"
+        );
+    }
+}
+
+/// Stage 5 fix round Lows 2, 4, 5, 11 on `stream.sock`:
+/// - Low 5: `stream.sock` with `from_seq >= 0` hits a warm `OP_TRANSCRIPT`
+///   checkpoint when `from_seq == next_seq`, and safely misses when resuming
+///   mid-line (`from_seq < next_seq`).
+/// - Low 2: nested missing `log_dir` where multiple levels appear together
+///   immediately upgrades without parking (`still_needs_upgrade -> more_disk_work`).
+/// - Low 11: re-arm rechecks path identity `(dev, ino)` so an atomic file
+///   replacement across re-arm emits `SessionChanged` instead of reading the
+///   old unlinked fd.
+/// - Low 4 / Low 3: resuming with a valid `session_token` after an in-place
+///   rewrite/truncation or mid-line offset returns `SessionChanged`.
+#[test]
+fn s5fix_lows_2_4_5_11_stream_checkpoint_upgrade_rearm_and_session_changed() {
+    // --- Part A: Low 5 (`from_seq >= 0` warm checkpoint hit & mid-line miss) ---
+    {
+        let dir = short_tempdir();
+        let (cfg, store, termd, svc) = make_svc(dir.path(), "hub");
+        create_live_agent(&store, &termd, "worker", "claude");
+        let tx = dir.path().join("low5-stream.jsonl");
+        let l1 = claude_user_line("u1", "start", "2026-08-01T12:00:00Z");
+        let l1_len = serde_json::to_string(&l1).unwrap().len();
+        let l2 = serde_json::json!({
+            "type": "assistant",
+            "uuid": "a-multi",
+            "timestamp": "2026-08-01T12:00:01Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "piece 0"},
+                    {"type": "text", "text": "piece 1"},
+                    {"type": "text", "text": "piece 2"}
+                ]
+            }
+        });
+        append_lines(&tx, &[l1, l2]);
+        register_transcript(&svc, "worker", "claude", &tx);
+
+        // Warm the shared `OP_TRANSCRIPT` checkpoint cache via `serve_transcript`.
+        let (ctx, _) = make_ctx(cfg, Some(Arc::clone(&store)));
+        let page = serve_transcript(
+            &ctx,
+            &Context::background(),
+            TranscriptRequest {
+                agent: "worker".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(page.next_from, (l1_len + 1) as i64);
+        // Line 1 is seq 0; line 2 emits 3 events with seq 1, 2, 3.
+        assert_eq!(page.next_seq, 3);
+
+        // 1. Transition to `stream.sock` with `from = page.next_from, from_seq = page.next_seq`
+        //    MUST hit the warm checkpoint!
+        let hit = Arc::new(AtomicBool::new(false));
+        let resolver = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc))
+            .with_serve_remote_transcript(true)
+            .with_tailer_hooks(TailerTestHooks {
+                used_checkpoint: Some(Arc::clone(&hit)),
+                ..Default::default()
+            });
+        let res = resolver.connect("leaf", "transcript/worker").unwrap();
+        let mut s = res.stream;
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(&start_line_bytes(&TranscriptStreamStart {
+            from: page.next_from,
+            from_seq: page.next_seq,
+            session_token: page.session_token.clone(),
+            ..Default::default()
+        }))
+        .unwrap();
+        let mut r = BufReader::new(s);
+        assert!(matches!(
+            read_frame(&mut r),
+            Some(TranscriptStreamFrame::Session(_))
+        ));
+        assert!(
+            hit.load(Ordering::SeqCst),
+            "stream.sock must hit warm OP_TRANSCRIPT checkpoint when from_seq == next_seq"
+        );
+        append_lines(
+            &tx,
+            &[claude_user_line(
+                "u2",
+                "after warm hit",
+                "2026-08-01T12:00:02Z",
+            )],
+        );
+        let ev = loop {
+            match read_frame(&mut r).expect("expected live event after warm checkpoint hit") {
+                TranscriptStreamFrame::Event(m) => break m,
+                TranscriptStreamFrame::Session(_) => continue,
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        };
+        assert_eq!(ev["prompt"]["text"], "after warm hit");
+        drop(r);
+        res.on_close.unwrap()("peer_closed", Duration::from_millis(1));
+
+        // 2. Re-warm checkpoint, then dial mid-line `from_seq = 1` -> MUST miss
+        //    the checkpoint and emit `seq = 2, 3` + `u2`.
+        let page2 = serve_transcript(
+            &ctx,
+            &Context::background(),
+            TranscriptRequest {
+                agent: "worker".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let hit2 = Arc::new(AtomicBool::new(false));
+        let resolver2 = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc))
+            .with_serve_remote_transcript(true)
+            .with_tailer_hooks(TailerTestHooks {
+                used_checkpoint: Some(Arc::clone(&hit2)),
+                ..Default::default()
+            });
+        let res2 = resolver2.connect("leaf", "transcript/worker").unwrap();
+        let mut s2 = res2.stream;
+        s2.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s2.write_all(&start_line_bytes(&TranscriptStreamStart {
+            from: page.next_from,
+            from_seq: 1,
+            session_token: page2.session_token.clone(),
+            ..Default::default()
+        }))
+        .unwrap();
+        let mut r2 = BufReader::new(s2);
+        assert!(matches!(
+            read_frame(&mut r2),
+            Some(TranscriptStreamFrame::Session(_))
+        ));
+        let mut got_seqs = Vec::new();
+        for _ in 0..3 {
+            let ev = loop {
+                match read_frame(&mut r2).expect("expected mid-line resumed event") {
+                    TranscriptStreamFrame::Event(m) => break m,
+                    TranscriptStreamFrame::Session(_) => continue,
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            };
+            got_seqs.push((ev["at"].as_i64().unwrap(), ev["seq"].as_i64().unwrap()));
+        }
+        assert!(
+            !hit2.load(Ordering::SeqCst),
+            "mid-line from_seq < last_line_seq must not reuse checkpoint"
+        );
+        assert_eq!(got_seqs[0], (page.next_from, 2));
+        assert_eq!(got_seqs[1], (page.next_from, 3));
+        assert!(got_seqs[2].0 > page.next_from);
+        drop(r2);
+        res2.on_close.unwrap()("peer_closed", Duration::from_millis(1));
+
+        // 3. Low 3 / Low 4 on stream.sock: mid-line `from` with matching
+        //    `session_token` emits `SessionChanged` (not `bad_request`).
+        let res3 = resolver2.connect("leaf", "transcript/worker").unwrap();
+        let mut s3 = res3.stream;
+        s3.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s3.write_all(&start_line_bytes(&TranscriptStreamStart {
+            from: 1, // mid-line inside line 1
+            session_token: page2.session_token,
+            ..Default::default()
+        }))
+        .unwrap();
+        let mut r3 = BufReader::new(s3);
+        let frames3 = read_all_frames(&mut r3);
+        res3.on_close.unwrap()("eof", Duration::from_millis(1));
+        assert!(
+            matches!(
+                frames3.as_slice(),
+                [TranscriptStreamFrame::SessionChanged(_)]
+            ),
+            "expected SessionChanged for invalidated cursor with valid token, got: {frames3:?}"
+        );
+    }
+
+    // --- Part B: Low 2 + Low 11 (multi-level re-arm upgrade + atomic replace identity check) ---
+    {
+        let dir = short_tempdir();
+        let deep_log_dir = dir.path().join("deep").join("nested").join("logs");
+        let cfg = agent_base::config::Config {
+            termd_namespace: "agents".into(),
+            database_path: dir.path().join("rmuxai.db").to_string_lossy().into_owned(),
+            log_dir: deep_log_dir.to_string_lossy().into_owned(),
+            state_dir: dir.path().join("state").to_string_lossy().into_owned(),
+            session_prefix: "agent-".into(),
+            host: "hub".into(),
+            ..Default::default()
+        };
+        fs::create_dir_all(&cfg.state_dir).unwrap();
+        let store = Arc::new(Store::open(&cfg.database_path).unwrap());
+        let termd = Arc::new(
+            agent_termd::Client::new(agent_termd::Options {
+                namespace: "agents".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let svc = Arc::new(AgentService::new(
+            cfg.clone(),
+            Arc::clone(&store),
+            Arc::clone(&termd) as Arc<dyn agent_termd::Ops>,
+            Arc::new(agent_backend::new_registry()),
+            "test-build",
+        ));
+        create_live_agent(&store, &termd, "worker3", "claude");
+        let tx = dir.path().join("sess-rearm.jsonl");
+        append_lines(
+            &tx,
+            &[claude_user_line(
+                "u1",
+                "before nested mkdir",
+                "2026-08-01T12:00:00Z",
+            )],
+        );
+        set_state(
+            &store,
+            "worker3",
+            STATE_KEY_TRANSCRIPT,
+            &tx.to_string_lossy(),
+        );
+
+        let (rearm_tx, rearm_rx) = mpsc::channel::<()>();
+        let resolver = BusServiceResolver::new("hub".into(), false, Arc::clone(&svc))
+            .with_serve_remote_transcript(true)
+            .with_tailer_hooks(TailerTestHooks {
+                on_rearm: Some(Arc::new(move || {
+                    let _ = rearm_tx.send(());
+                })),
+                ..Default::default()
+            });
+
+        let res = resolver.connect("leaf", "transcript/worker3").unwrap();
+        let mut s = res.stream;
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(&start_line_bytes(&TranscriptStreamStart::default()))
+            .unwrap();
+        let mut r = BufReader::new(s);
+        assert!(matches!(
+            read_frame(&mut r),
+            Some(TranscriptStreamFrame::Session(_))
+        ));
+        assert!(matches!(
+            read_frame(&mut r),
+            Some(TranscriptStreamFrame::Event(_))
+        ));
+
+        // Create ALL nested directories at once: first re-arm watches `deep`,
+        // sees `still_needs_upgrade == true`, and MUST set `more_disk_work = true`
+        // to immediately upgrade through `deep/nested` onto `deep/nested/logs`
+        // without parking!
+        fs::create_dir_all(&deep_log_dir).unwrap();
+        // Wait for the final re-arm onto `deep/nested/logs` (at least one re-arm
+        // fires, and once `deep/nested/logs` is watched, atomic replace of `tx`
+        // or writing `<deep_log_dir>/worker3.transcripts` wakes immediately).
+        rearm_rx
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("Phase 2 did not re-arm when nested log_dir appeared");
+
+        // Now atomically replace `tx` with a new inode via rename (Low 11) and
+        // verify `SessionChanged` is emitted immediately.
+        let tx_new = dir.path().join("sess-rearm-replacement.jsonl");
+        append_lines(
+            &tx_new,
+            &[claude_user_line(
+                "u-rep",
+                "replaced inode",
+                "2026-08-01T12:00:05Z",
+            )],
+        );
+        fs::rename(&tx_new, &tx).unwrap();
+        let rest = read_all_frames(&mut r);
+        res.on_close.unwrap()("eof", Duration::from_millis(1));
+        assert!(
+            rest.iter()
+                .any(|f| matches!(f, TranscriptStreamFrame::SessionChanged(_))),
+            "expected SessionChanged after nested re-arm upgrade and atomic replace, got: {rest:?}"
         );
     }
 }

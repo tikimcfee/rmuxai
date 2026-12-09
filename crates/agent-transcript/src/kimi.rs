@@ -261,12 +261,12 @@ impl KimiLines {
             "tool.call" => {
                 self.sess.set_cwd(&ev.cwd, at);
                 let mut id = ev.call_id.clone();
-                if !id.is_empty() {
-                    if self.mid_file {
-                        id = format!("{id}@B{at}");
-                    } else if self.seen_tool_ids.contains(&id) {
-                        id = format!("{id}@L{n}");
-                    }
+                if !id.is_empty() && self.seen_tool_ids.contains(&id) {
+                    id = if self.mid_file {
+                        format!("{id}@B{at}")
+                    } else {
+                        format!("{id}@L{n}")
+                    };
                 }
                 let mut e = self.make_event(&id, KIND_TOOL, at, n, ts);
                 let input_bytes = ev.args.as_ref().map_or(&[][..], RawJson::as_bytes);
@@ -306,6 +306,14 @@ impl KimiLines {
                     .and_then(|t| t.result.as_ref())
                     .is_some_and(|r| r.status == STATUS_PENDING);
                 if !is_pending {
+                    if self.mid_file && !ev.call_id.is_empty() {
+                        // M2: at a mid-file page seam where `tool.call` fell
+                        // before `start_at`, emit the orphan result as
+                        // `op: "update"` under the stable `call_id`.
+                        let mut orphan = self.make_event(&ev.call_id, KIND_TOOL, at, n, ts);
+                        orphan.tool = Some(ToolEvent::default());
+                        return vec![self.result(&orphan, ev, at, n, ts)];
+                    }
                     if !ev.call_id.is_empty() {
                         self.early.insert(ev.call_id.clone(), ev);
                     }

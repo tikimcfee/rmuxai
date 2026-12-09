@@ -6,7 +6,7 @@ use serde::Deserialize;
 
 use crate::dirs::{HARNESS_KIMI, entry_name, os_path, read_dir_sorted};
 use crate::model::read_transcript_model;
-use crate::sessions::{FileStat, Session, from_meta, stub};
+use crate::sessions::{FileStat, Session, from_meta, open_regular_nonblocking, stub};
 
 pub(crate) fn list_kimi(dir: &str) -> Vec<Session> {
     let Ok(workspaces) = read_dir_sorted(dir) else {
@@ -65,7 +65,7 @@ pub(crate) fn list_kimi(dir: &str) -> Vec<Session> {
 
 pub(crate) fn probe_kimi(wire: &str, stat: FileStat) -> Session {
     let mut m = file_options(HARNESS_KIMI, wire).session;
-    if let Ok(f) = std::fs::File::open(os_path(wire)) {
+    if let Some((f, _)) = open_regular_nonblocking(wire) {
         m.model = read_transcript_model(HARNESS_KIMI, &f, stat.size);
     }
     from_meta(HARNESS_KIMI, wire, stat, m)

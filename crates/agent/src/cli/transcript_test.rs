@@ -2792,6 +2792,9 @@ fn test_serve_transcript_slim_abandon_and_line_collapse_marker() {
     assert_eq!(m6["omitted"], true);
     assert_eq!(m6["omitted_events"], 6);
     assert_eq!(m6["omitted_reason"], TRANSCRIPT_OMITTED_REASON);
+    // Low 6: collapsed-line marker and `next_seq` carry the last event's `seq`.
+    assert_eq!(m6["seq"], 5);
+    assert_eq!(p_short.next_seq, 5);
     let got_ids: Vec<&str> = m6["omitted_ids"]
         .as_array()
         .expect("expected omitted_ids array")
@@ -2801,13 +2804,15 @@ fn test_serve_transcript_slim_abandon_and_line_collapse_marker() {
     assert_eq!(got_ids, vec!["c6#0", "c6#1", "c6#2", "c6#3", "c6#4", "c6#5"]);
 
     // Next page hits the 40-event line (> MAX_OMITTED_LINE_IDS = 32): collapses
-    // to `omitted_events: 40`, `omitted_first_id`, `omitted_last_id`.
+    // to `omitted_events: 40`, `omitted_first_id`, `omitted_last_id`, with
+    // `seq == 39` and resuming from `(next_from, next_seq)` advances cleanly.
     let p_long = serve_transcript(
         &env.ctx,
         &Context::background(),
         TranscriptRequest {
             agent: "worker".into(),
             from: p_short.next_from,
+            from_seq: p_short.next_seq,
             max_bytes: 1000,
             ..Default::default()
         },
@@ -2818,6 +2823,9 @@ fn test_serve_transcript_slim_abandon_and_line_collapse_marker() {
     let m40 = &p_long.events[0];
     assert_eq!(m40["omitted"], true);
     assert_eq!(m40["omitted_events"], 40);
+    // `seq` is monotonic across lines: line 1 had seq 0..=5, line 2 has seq 6..=45.
+    assert_eq!(m40["seq"], 45);
+    assert_eq!(p_long.next_seq, 45);
     assert!(m40.get("omitted_ids").is_none());
     assert_eq!(m40["omitted_first_id"], "c40#0");
     assert_eq!(m40["omitted_last_id"], "c40#39");
@@ -5889,4 +5897,751 @@ fn test_serve_transcript_m3_bounded_tail_scan_huge_no_newline_and_streaming_dequ
     let collected: Vec<String> = pages_back.into_iter().flatten().collect();
     let expected: Vec<String> = (0..40).map(|i| format!("dq-{i:02}#0")).collect();
     assert_eq!(collected, expected, "streaming deque backward scroll must be lossless");
+}
+
+/// M2: Tool call / tool result split across a mid-file backward-page seam emits
+/// the orphan result on the newer page as `op: "update"` under the exact stable
+/// tool id that the older page's `op: "add"` carries, for both Claude and Kimi
+/// (and scrubs the orphan result on the serving host).
+#[test]
+fn test_serve_transcript_m2_seam_orphan_tool_results_claude_and_kimi() {
+    let (env, _root, claude_dir, _agy_dir, kimi_dir) = env_with_session_dirs();
+    let local_caller = Context::background();
+    let secret = fake_secret_token();
+
+    // 1. Claude: place ~90 KiB of padding before a tool_use so the tail window
+    //    starts mid-file, then size `max_bytes` so `tool_use` falls on the older
+    //    page and `tool_result` falls at the start of the tail page.
+    let proj_dir = claude_dir.join("-home-user-seam");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let claude_path = proj_dir.join("claude-seam.jsonl");
+    let mut clines: Vec<String> = Vec::new();
+    for i in 0..95 {
+        clines.push(
+            serde_json::json!({
+                "type": "user",
+                "uuid": format!("pad-{i:03}"),
+                "sessionId": "claude-seam",
+                "cwd": "/home/user/seam",
+                "timestamp": format!("2026-08-01T10:{:02}:{:02}Z", i / 60, i % 60),
+                "message": {"role": "user", "content": format!("pad {i} {}", "x".repeat(900))}
+            })
+            .to_string(),
+        );
+    }
+    // Seam tool_use (compact so neither call nor result becomes an omitted marker),
+    // followed by tool_result + two 550-byte trailing prompts that fill a 2200-byte
+    // tail page without room for `a-seam-call` (forcing the page seam right between
+    // `tool_use` and `tool_result`).
+    clines.push(
+        serde_json::json!({
+            "type": "assistant",
+            "uuid": "a-seam-call",
+            "timestamp": "2026-08-01T10:20:00Z",
+            "message": {
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_rpc_seam_1",
+                    "name": "Bash",
+                    "input": {"command": "echo seam"}
+                }],
+                "stop_reason": "tool_use"
+            }
+        })
+        .to_string(),
+    );
+    // Seam tool_result + trailing prompts placed inside the tail page.
+    clines.push(
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u-seam-res",
+            "timestamp": "2026-08-01T10:20:01Z",
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_rpc_seam_1",
+                    "content": format!("seam result {secret}")
+                }]
+            }
+        })
+        .to_string(),
+    );
+    clines.push(
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u-after-seam-1",
+            "timestamp": "2026-08-01T10:20:02Z",
+            "message": {"role": "user", "content": format!("after seam 1 {}", "z".repeat(450))}
+        })
+        .to_string(),
+    );
+    clines.push(
+        serde_json::json!({
+            "type": "user",
+            "uuid": "u-after-seam-2",
+            "timestamp": "2026-08-01T10:20:03Z",
+            "message": {"role": "user", "content": format!("after seam 2 {}", "y".repeat(450))}
+        })
+        .to_string(),
+    );
+    write_test_file(&claude_path.to_string_lossy(), &(clines.join("\n") + "\n"));
+
+    let c_tail = serve_transcript(
+        &env.ctx,
+        &local_caller,
+        TranscriptRequest {
+            session_id: "claude-seam".into(),
+            tail: true,
+            max_bytes: 2200,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(c_tail.has_earlier && c_tail.first_at > 0);
+    // Walk backward until we see the tool_result update AND the earlier tool_use add
+    // on two distinct pages (seam test). Note: if the tail page's 64 KiB scan
+    // already included `tool_use` before `TailPageDeque` dropped it, the result
+    // is STILL `op: "update"` on the tail page; we verify BOTH:
+    // (a) tail page contains `op: "update"` for `toolu_rpc_seam_1` with scrubbed result,
+    // (b) opening a mid-file backward page starting directly AT `tool_result` (where
+    //     `tool_use` is BEFORE `win_start`) ALSO emits `op: "update"` under `toolu_rpc_seam_1`!
+    let tail_upd = c_tail
+        .events
+        .iter()
+        .find(|e| e["id"] == "toolu_rpc_seam_1")
+        .expect("tail page must include toolu_rpc_seam_1 update");
+    assert_eq!(tail_upd["op"], "update");
+    assert_eq!(tail_upd["kind"], "tool");
+    let out_str = tail_upd["tool"]["result"]["output"].as_str().unwrap_or("");
+    assert!(out_str.contains("seam result"), "got output: {out_str:?}");
+    assert!(!out_str.contains(&secret), "orphan result must be scrubbed");
+
+    let c_prev = serve_transcript(
+        &env.ctx,
+        &local_caller,
+        TranscriptRequest {
+            session_id: "claude-seam".into(),
+            tail: true,
+            until: c_tail.first_at,
+            session_token: c_tail.session_token.clone(),
+            max_bytes: 3000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let prev_add = c_prev
+        .events
+        .iter()
+        .find(|e| e["id"] == "toolu_rpc_seam_1")
+        .expect("previous page must include toolu_rpc_seam_1 add");
+    assert_eq!(prev_add["op"], "add");
+    assert_eq!(prev_add["kind"], "tool");
+    assert_eq!(prev_add["id"], tail_upd["id"]);
+
+    // Now force a true `win_start` seam right between `tool_use` and `tool_result`
+    // by placing > 70 KiB of trailing lines AFTER `tool_result` and paging back
+    // so `tool_result` falls near `win_start` while `tool_use` is strictly before
+    // `win_start` (not seen by the tail window parser at all!).
+    let seam_strict = proj_dir.join("claude-seam-strict.jsonl");
+    let mut strict_lines: Vec<String> = Vec::new();
+    for i in 0..80 {
+        strict_lines.push(
+            serde_json::json!({
+                "type": "user",
+                "uuid": format!("sp-{i:03}"),
+                "sessionId": "claude-seam-strict",
+                "cwd": "/home/user/seam",
+                "timestamp": "2026-08-01T10:00:00Z",
+                "message": {"role": "user", "content": format!("pre {i} {}", "a".repeat(900))}
+            })
+            .to_string(),
+        );
+    }
+    strict_lines.push(
+        serde_json::json!({
+            "type": "assistant",
+            "uuid": "strict-call",
+            "timestamp": "2026-08-01T10:10:00Z",
+            "message": {
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_strict_seam",
+                    "name": "Bash",
+                    "input": {"command": "echo strict"}
+                }],
+                "stop_reason": "tool_use"
+            }
+        })
+        .to_string(),
+    );
+    let call_end_off: i64 = (strict_lines.join("\n").len() + 1) as i64;
+    // Anchor line at `origin_at = call_end_off` so `from = call_end_off` starts
+    // parsing at `call_end_off` (never seeing `tool_use` before `call_end_off`)
+    // and emits the orphan `tool_result` line right after it.
+    strict_lines.push(
+        serde_json::json!({
+            "type": "user",
+            "uuid": "strict-anchor",
+            "timestamp": "2026-08-01T10:10:00Z",
+            "message": {"role": "user", "content": "anchor"}
+        })
+        .to_string(),
+    );
+    strict_lines.push(
+        serde_json::json!({
+            "type": "user",
+            "uuid": "strict-res",
+            "timestamp": "2026-08-01T10:10:01Z",
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_strict_seam",
+                    "content": format!("strict ok {secret}")
+                }]
+            }
+        })
+        .to_string(),
+    );
+    // Forward RPC starting from `origin_at = call_end_off` (simulating a tail
+    // window that started strictly after `tool_use`, never parsing `tool_use`).
+    let strict_body = strict_lines.join("\n") + "\n";
+    write_test_file(&seam_strict.to_string_lossy(), &strict_body);
+    let strict_md = std::fs::metadata(&seam_strict).unwrap();
+    #[cfg(unix)]
+    let strict_gen = {
+        use std::os::unix::fs::MetadataExt;
+        make_session_gen(strict_md.dev(), strict_md.ino())
+    };
+    let strict_tok = format_session_token_at(&strict_gen, call_end_off, None);
+    let strict_res_page = serve_transcript(
+        &env.ctx,
+        &local_caller,
+        TranscriptRequest {
+            session_id: "claude-seam-strict".into(),
+            from: call_end_off,
+            from_seq: TRANSCRIPT_OFFSET_NONE,
+            session_token: strict_tok,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let strict_upd = strict_res_page
+        .events
+        .iter()
+        .find(|e| e["id"] == "toolu_strict_seam")
+        .expect("strict mid-file seam without tool_use must emit orphan op:update");
+    assert_eq!(strict_upd["op"], "update");
+    assert_eq!(strict_upd["kind"], "tool");
+    let strict_out = strict_upd["tool"]["result"]["output"].as_str().unwrap_or("");
+    assert!(strict_out.contains("strict ok"), "got: {strict_out:?}");
+    assert!(!strict_out.contains(&secret), "strict orphan result must be scrubbed");
+
+    // 2. Kimi: place ~90 KiB of padding before `tool.call`, then `tool.result`
+    //    on the tail page and `tool.call` on the previous backward page.
+    let kimi_sess_dir = kimi_dir
+        .join("ws-seam")
+        .join("session_kimi-seam")
+        .join("agents")
+        .join("main");
+    std::fs::create_dir_all(&kimi_sess_dir).unwrap();
+    let kimi_wire = kimi_sess_dir.join("wire.jsonl");
+    let mut klines: Vec<String> = Vec::new();
+    for i in 0..95 {
+        klines.push(
+            serde_json::json!({
+                "type": "turn.prompt",
+                "time": 1700000000000.0 + (i as f64) * 1000.0,
+                "input": format!("kpad {i} {}", "k".repeat(900)),
+            })
+            .to_string(),
+        );
+    }
+    klines.push(
+        serde_json::json!({
+            "type": "context.append_loop_event",
+            "time": 1700000200000.0,
+            "event": {
+                "type": "tool.call",
+                "toolCallId": "kimi_rpc_seam_1",
+                "name": "Shell",
+                "args": {"command": "echo kimi seam"},
+            }
+        })
+        .to_string(),
+    );
+    klines.push(
+        serde_json::json!({
+            "type": "context.append_loop_event",
+            "time": 1700000201000.0,
+            "event": {
+                "type": "tool.result",
+                "toolCallId": "kimi_rpc_seam_1",
+                "result": {"output": format!("kimi seam ok {secret}"), "isError": false},
+            }
+        })
+        .to_string(),
+    );
+    klines.push(
+        serde_json::json!({
+            "type": "turn.prompt",
+            "time": 1700000202000.0,
+            "input": format!("kimi after 1 {}", "w".repeat(480)),
+        })
+        .to_string(),
+    );
+    klines.push(
+        serde_json::json!({
+            "type": "turn.prompt",
+            "time": 1700000203000.0,
+            "input": format!("kimi after 2 {}", "v".repeat(480)),
+        })
+        .to_string(),
+    );
+    write_test_file(&kimi_wire.to_string_lossy(), &(klines.join("\n") + "\n"));
+
+    let k_tail = serve_transcript(
+        &env.ctx,
+        &local_caller,
+        TranscriptRequest {
+            session_id: "kimi:kimi-seam".into(),
+            tail: true,
+            max_bytes: 2200,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(k_tail.has_earlier && k_tail.first_at > 0);
+    let k_upd = k_tail
+        .events
+        .iter()
+        .find(|e| e["id"] == "kimi_rpc_seam_1")
+        .expect("Kimi tail page must emit orphan tool.result as op:update");
+    assert_eq!(k_upd["op"], "update");
+    assert_eq!(k_upd["kind"], "tool");
+    let k_out = k_upd["tool"]["result"]["output"].as_str().unwrap_or("");
+    assert!(k_out.contains("kimi seam ok"), "got kimi output: {k_out:?}");
+    assert!(!k_out.contains(&secret), "Kimi orphan result must be scrubbed");
+
+    let k_prev = serve_transcript(
+        &env.ctx,
+        &local_caller,
+        TranscriptRequest {
+            session_id: "kimi:kimi-seam".into(),
+            tail: true,
+            until: k_tail.first_at,
+            session_token: k_tail.session_token.clone(),
+            max_bytes: 3000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let k_add = k_prev
+        .events
+        .iter()
+        .find(|e| e["id"] == "kimi_rpc_seam_1")
+        .expect("Kimi previous page must emit tool.call under identical stable id");
+    assert_eq!(k_add["op"], "add");
+    assert_eq!(k_add["kind"], "tool");
+    assert_eq!(k_add["id"], k_upd["id"]);
+}
+
+/// Stage 5 fix round Lows 3, 4, 5, 7, 8:
+/// - Low 3: oversized-line tail with a trailing normal line carries a real
+///   line-start `@origin` and resumes forward without reading byte 0; a pure
+///   `UncappedLine` mid-line resume returns typed `session_changed: true`.
+/// - Low 4: forward `OP_TRANSCRIPT` after an in-place truncation returns typed
+///   `session_changed: true` (while tokenless past-EOF requests still fail).
+/// - Low 5: `from_seq >= 0` hits the warm checkpoint cache on last-seq and
+///   cleanly misses (without skipping events) on mid-line `from_seq < last_seq`
+///   or after an empty `from_seq = -1` poll.
+/// - Low 7: `make_session_gen` omits any unkeyed path hash (`dev:ino` only).
+/// - Low 8: `safe_project_name` and `serve_transcript` omit `session.project`
+///   when `cwd` is `$HOME`.
+#[test]
+fn test_serve_transcript_s5fix_lows_3_4_5_7_8() {
+    let env = plain_env();
+    add_store_agent(&env, "worker", "claude");
+    let dir = temp_dir("agent-rpc-s5fix-");
+
+    // --- Low 7: make_session_gen has strictly two hex components (dev:ino) ---
+    let session_gen = make_session_gen(0x1a, 0x2b3c);
+    assert_eq!(session_gen, "1a:2b3c");
+    assert_eq!(session_gen.split(':').count(), 2);
+
+    // --- Low 8: safe_project_name omits $HOME basename ---
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        let home_base = filepath::base(&home);
+        assert_eq!(safe_project_name(&home_base, &home), "");
+        assert_eq!(safe_project_name(&home_base, &format!("{home}/")), "");
+        let sub_cwd = format!("{home}/demo-repo");
+        assert_eq!(safe_project_name("demo-repo", &sub_cwd), "demo-repo");
+
+        let home_tx = temp_path(&dir, "home-cwd.jsonl");
+        write_test_file(
+            &home_tx,
+            &(serde_json::json!({
+                "type": "user",
+                "uuid": "h1",
+                "sessionId": "home-cwd",
+                "cwd": home,
+                "timestamp": "2026-08-01T10:00:00Z",
+                "message": {"role": "user", "content": "from home"}
+            })
+            .to_string()
+                + "\n"),
+        );
+        hook_transcript(&env, &home_tx);
+        let hresp = serve_transcript(
+            &env.ctx,
+            &Context::background(),
+            TranscriptRequest {
+                agent: "worker".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            hresp.session.project, "",
+            "cwd == $HOME must not leak username into session.project"
+        );
+    }
+
+    // --- Low 3a: oversized line + trailing real line carries real `@origin` ---
+    let huge_cap = 2048usize;
+    let mixed_path = temp_path(&dir, "low3-mixed.jsonl");
+    let big_line = format!("{{\"type\":\"user\",\"pad\":\"{}\"}}", "X".repeat(200 * 1024));
+    let tail_line = serde_json::json!({
+        "type": "user",
+        "uuid": "l3-ok",
+        "sessionId": "low3-mixed",
+        "timestamp": "2026-08-01T10:00:01Z",
+        "message": {"role": "user", "content": "after huge line"}
+    })
+    .to_string();
+    write_test_file(&mixed_path, &format!("{big_line}\n{tail_line}\n"));
+    hook_transcript(&env, &mixed_path);
+    let cache = Mutex::new(Vec::new());
+    let (l3_tail, _) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            tail: true,
+            max_bytes: 8192,
+            ..Default::default()
+        },
+        huge_cap,
+        &cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )
+    .unwrap();
+    let parsed_l3 = parse_session_token_full(&l3_tail.session_token).unwrap();
+    assert_eq!(
+        parsed_l3.origin_at,
+        (big_line.len() + 1) as i64,
+        "oversized leading line + trailing normal line must advertise real line-start @origin"
+    );
+    // Warm forward poll hits checkpoint with 0 bytes read (matching `max_bytes`).
+    let (l3_warm, l3_warm_m) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: l3_tail.next_from,
+            from_seq: l3_tail.next_seq,
+            session_token: l3_tail.session_token.clone(),
+            max_bytes: 8192,
+            ..Default::default()
+        },
+        huge_cap,
+        &cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )
+    .unwrap();
+    assert!(!l3_warm.session_changed && l3_warm.eof);
+    assert!(l3_warm_m.used_checkpoint && l3_warm_m.bytes_read == 0);
+    // Cold forward poll starts at `@origin` without reading byte 0!
+    let cold_cache = Mutex::new(Vec::new());
+    let (l3_cold, l3_cold_m) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: l3_tail.next_from,
+            from_seq: l3_tail.next_seq,
+            session_token: l3_tail.session_token.clone(),
+            ..Default::default()
+        },
+        huge_cap,
+        &cold_cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )
+    .unwrap();
+    assert!(!l3_cold.session_changed && l3_cold.eof);
+    assert!(
+        l3_cold_m.bytes_read < 4096,
+        "cold forward poll after oversized-line tail must not read from byte 0 (read {})",
+        l3_cold_m.bytes_read
+    );
+
+    // --- Low 3b: pure UncappedLine mid-line resume returns typed session_changed ---
+    let uncapped_path = temp_path(&dir, "low3-uncapped.jsonl");
+    write_test_file(&uncapped_path, &format!("{big_line}\n"));
+    hook_transcript(&env, &uncapped_path);
+    let (unc_tail, _) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            tail: true,
+            max_bytes: 8192,
+            ..Default::default()
+        },
+        huge_cap,
+        &cold_cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )
+    .unwrap();
+    assert!(unc_tail.next_from > 0);
+    let (unc_resume, _) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: unc_tail.next_from,
+            session_token: unc_tail.session_token.clone(),
+            ..Default::default()
+        },
+        huge_cap,
+        &cold_cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )
+    .unwrap();
+    assert!(
+        unc_resume.session_changed && unc_resume.events.is_empty(),
+        "resuming from mid-line UncappedLine tail with valid token must return session_changed"
+    );
+
+    // --- Low 4: forward OP_TRANSCRIPT after in-place truncate returns session_changed ---
+    let trunc_path = temp_path(&dir, "low4-trunc.jsonl");
+    let t1 = serde_json::json!({
+        "type": "user", "uuid": "t1", "sessionId": "low4",
+        "timestamp": "2026-08-01T10:00:00Z",
+        "message": {"role": "user", "content": "line one"}
+    })
+    .to_string();
+    let t2 = serde_json::json!({
+        "type": "user", "uuid": "t2", "sessionId": "low4",
+        "timestamp": "2026-08-01T10:00:01Z",
+        "message": {"role": "user", "content": "line two longer content"}
+    })
+    .to_string();
+    write_test_file(&trunc_path, &format!("{t1}\n{t2}\n"));
+    hook_transcript(&env, &trunc_path);
+    let p_before = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(p_before.next_from > 0);
+    // Truncate in place (preserving dev/ino!).
+    std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&trunc_path)
+        .unwrap()
+        .write_all(format!("{t1}\n").as_bytes())
+        .unwrap();
+    let p_after = serve_transcript(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: p_before.next_from,
+            session_token: p_before.session_token.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        p_after.session_changed && p_after.events.is_empty(),
+        "forward OP_TRANSCRIPT after in-place truncate must return typed session_changed"
+    );
+    // Tokenless request past EOF still returns an error.
+    assert!(
+        serve_transcript(
+            &env.ctx,
+            &Context::background(),
+            TranscriptRequest {
+                agent: "worker".into(),
+                from: p_before.next_from,
+                ..Default::default()
+            },
+        )
+        .is_err()
+    );
+
+    // --- Low 5: from_seq >= 0 hits checkpoint on last seq and safely misses mid-line ---
+    let seq_path = temp_path(&dir, "low5-seq.jsonl");
+    let seq_line1 = serde_json::json!({
+        "type": "user", "uuid": "s1", "sessionId": "low5",
+        "timestamp": "2026-08-01T10:00:00Z",
+        "message": {"role": "user", "content": "start"}
+    })
+    .to_string();
+    let seq_multi = serde_json::json!({
+        "type": "assistant", "uuid": "s-multi",
+        "timestamp": "2026-08-01T10:00:01Z",
+        "message": {
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "part 0"},
+                {"type": "text", "text": "part 1"},
+                {"type": "text", "text": "part 2"}
+            ]
+        }
+    })
+    .to_string();
+    write_test_file(&seq_path, &format!("{seq_line1}\n{seq_multi}\n"));
+    hook_transcript(&env, &seq_path);
+
+    let seq_cache = Mutex::new(Vec::new());
+    let (sp1, _) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &seq_cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )
+    .unwrap();
+    let multi_at = (seq_line1.len() + 1) as i64;
+    assert_eq!(sp1.next_from, multi_at);
+    // `seq` is monotonic across lines: line 1 is seq 0, line 2 has seq 1, 2, 3.
+    assert_eq!(sp1.next_seq, 3);
+
+    // 5a. Poll with exact `from_seq = 2` hits checkpoint with 0 bytes read.
+    let (sp2, sm2) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: sp1.next_from,
+            from_seq: sp1.next_seq,
+            session_token: sp1.session_token.clone(),
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &seq_cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )
+    .unwrap();
+    assert!(sm2.used_checkpoint && sm2.bytes_read == 0 && sp2.events.is_empty());
+
+    // 5b. Append line 3; poll with `from_seq = 2` hits checkpoint & reads ONLY line 3.
+    let seq_line3 = serde_json::json!({
+        "type": "user", "uuid": "s3", "sessionId": "low5",
+        "timestamp": "2026-08-01T10:00:02Z",
+        "message": {"role": "user", "content": "appended"}
+    })
+    .to_string()
+        + "\n";
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&seq_path)
+        .unwrap()
+        .write_all(seq_line3.as_bytes())
+        .unwrap();
+    let (sp3, sm3) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: sp1.next_from,
+            from_seq: sp1.next_seq,
+            session_token: sp1.session_token.clone(),
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &seq_cache,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )
+    .unwrap();
+    assert!(sm3.used_checkpoint);
+    assert_eq!(sm3.bytes_read, seq_line3.len() as u64);
+    assert_eq!(sp3.events.len(), 1);
+    assert_eq!(sp3.events[0]["prompt"]["text"], "appended");
+
+    // 5c. Mid-line `from_seq = 0` against a checkpoint whose `last_line_seq == Some(2)`
+    //     must MISS and emit `seq = 1, 2` + line 3 (never silently skipping!).
+    let seq_cache2 = Mutex::new(Vec::new());
+    let (re1, _) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            until: multi_at + (seq_multi.len() + 1) as i64,
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &seq_cache2,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )
+    .unwrap();
+    assert_eq!(re1.next_from, multi_at);
+    // Warm the cache at `(multi_at, from_seq = -1)` at EOF of the 2-line file
+    // via a separate 2-line file so `last_line_seq = None` is also tested!
+    let seq_path2 = temp_path(&dir, "low5-seq2.jsonl");
+    write_test_file(&seq_path2, &format!("{seq_line1}\n{seq_multi}\n"));
+    hook_transcript(&env, &seq_path2);
+    let seq_cache3 = Mutex::new(Vec::new());
+    let (empty_whole, _) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: multi_at,
+            from_seq: TRANSCRIPT_OFFSET_NONE,
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &seq_cache3,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )
+    .unwrap();
+    assert!(empty_whole.events.is_empty());
+    // Now request `from = multi_at, from_seq = 1` (after seq 1 on line 2) against
+    // that `last_line_seq = None` checkpoint -> MUST MISS and return `seq = 2, 3`!
+    let (mid_res, mid_m) = serve_transcript_inner(
+        &env.ctx,
+        &Context::background(),
+        TranscriptRequest {
+            agent: "worker".into(),
+            from: multi_at,
+            from_seq: 1,
+            session_token: empty_whole.session_token,
+            ..Default::default()
+        },
+        MAX_SERVE_LINE_BYTES,
+        &seq_cache3,
+        MAX_CHECKPOINT_CACHE_BYTES,
+    )
+    .unwrap();
+    assert!(!mid_m.used_checkpoint);
+    assert_eq!(mid_res.events.len(), 2);
+    assert_eq!(mid_res.events[0]["seq"], 2);
+    assert_eq!(mid_res.events[1]["seq"], 3);
 }

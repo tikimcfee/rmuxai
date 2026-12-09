@@ -1643,3 +1643,61 @@ fn test_agent_model_precedence_and_lookup() {
         "gemini-4-carbon-high"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn test_probe_and_model_refuse_fifo_and_leaf_symlink_without_blocking() {
+    let tmp = temp_dir();
+    let root = tmp.path().to_str().unwrap();
+
+    // Plant a FIFO with no writer (a plain File::open would block forever)
+    // and a leaf symlink pointing outside the session dir.
+    let fifo_path = filepath::join(&[root, "projects", "-proj", "fifo-sess.jsonl"]);
+    std::fs::create_dir_all(filepath::dir(&fifo_path)).unwrap();
+    let c_fifo = CString::new(fifo_path.as_str()).unwrap();
+    // SAFETY: `c_fifo` is a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+
+    let outside_secret = filepath::join(&[root, "outside.jsonl"]);
+    write(
+        &outside_secret,
+        r#"{"type":"user","cwd":"/tmp/outside","message":{"role":"user","content":"secret"}}
+{"type":"assistant","message":{"role":"assistant","model":"claude-secret-model","content":[{"type":"text","text":"hi"}]}}
+"#,
+    );
+    let sym_to_fifo = filepath::join(&[root, "projects", "-proj", "sym-fifo.jsonl"]);
+    std::os::unix::fs::symlink(&fifo_path, &sym_to_fifo).unwrap();
+    let sym_to_outside = filepath::join(&[root, "projects", "-proj", "sym-outside.jsonl"]);
+    std::os::unix::fs::symlink(&outside_secret, &sym_to_outside).unwrap();
+
+    // Direct `probe` and `transcript_model` must return immediately without
+    // blocking on the FIFO or reading through a leaf symlink.
+    if let Some(s) = probe(&fifo_path) {
+        assert!(s.cwd.is_empty() && s.model.is_empty());
+    }
+    assert_eq!(transcript_model(HARNESS_CLAUDE, &fifo_path), "");
+    assert_eq!(transcript_model(HARNESS_CLAUDE, &sym_to_fifo), "");
+    assert_eq!(transcript_model(HARNESS_CLAUDE, &sym_to_outside), "");
+    if let Some(s) = probe(&sym_to_outside) {
+        assert!(
+            s.cwd.is_empty() && s.model.is_empty(),
+            "probe must not follow leaf symlink outside dir: {s:?}"
+        );
+    }
+
+    // Scanning + resolving a projects dir containing a symlink-to-FIFO and a
+    // symlink-to-outside must complete immediately and never read the target.
+    let dirs = vec![Dir {
+        harness: HARNESS_CLAUDE.to_string(),
+        path: filepath::join(&[root, "projects"]),
+        origin: ORIGIN_DEFAULT.to_string(),
+    }];
+    let resolved = resolve(scan(&dirs), Vec::new(), Live::default());
+    for s in &resolved {
+        assert!(
+            s.cwd.is_empty() && s.model.is_empty(),
+            "resolve must not follow leaf symlink or block on FIFO ({}): {s:?}",
+            s.session_id
+        );
+    }
+}

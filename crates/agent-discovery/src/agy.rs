@@ -162,7 +162,7 @@ pub(crate) fn new_agy_index(home: &str) -> AgyIndex {
 /// Reports whether a process holds an exclusive flock on `path`. Asks for a
 /// shared lock without waiting, and gives it back at once.
 pub(crate) fn flock_held(path: &str) -> bool {
-    let Ok(f) = std::fs::File::open(os_path(path)) else {
+    let Some((f, _)) = crate::sessions::open_regular_nonblocking(path) else {
         return false;
     };
     let fd = f.as_raw_fd();

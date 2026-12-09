@@ -70,15 +70,9 @@ pub fn transcript_model(harness: &str, path: &str) -> String {
     if h.is_empty() {
         return String::new();
     }
-    let Ok(f) = std::fs::File::open(os_path(path)) else {
+    let Some((f, info)) = crate::sessions::open_regular_nonblocking(path) else {
         return String::new();
     };
-    let Ok(info) = f.metadata() else {
-        return String::new();
-    };
-    if info.is_dir() {
-        return String::new();
-    }
     let size = info.len() as i64;
     let model = read_transcript_model(h, &f, size);
     if !model.is_empty() {
@@ -89,10 +83,7 @@ pub fn transcript_model(harness: &str, path: &str) -> String {
     // every `PLANNER_RESPONSE` `"model"` field.
     if h == HARNESS_AGY && size > CLAUDE_TAIL && filepath::base(path) == "transcript_full.jsonl" {
         let compact = filepath::join(&[&filepath::dir(path), "transcript.jsonl"]);
-        if let Ok(cf) = std::fs::File::open(os_path(&compact))
-            && let Ok(cinfo) = cf.metadata()
-            && !cinfo.is_dir()
-        {
+        if let Some((cf, cinfo)) = crate::sessions::open_regular_nonblocking(&compact) {
             return read_transcript_model(HARNESS_AGY, &cf, cinfo.len() as i64);
         }
     }
