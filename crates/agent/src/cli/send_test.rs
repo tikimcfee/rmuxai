@@ -534,4 +534,28 @@ fn test_send_file_and_stdin_validation_unit() {
         format!("{err:#}").contains("stdin exceeds the"),
         "{err:#}"
     );
+
+    // Drift guard (r16 H1): every value-taking flag clap accepts on `send`
+    // (other than `--file`) must be listed in `SEND_VALUE_FLAGS` or
+    // `ROOT_FLAGS`, so `--flag -- -f ...` can never hide `-f` behind `--`.
+    let cmd = crate::cli::root::command("send").def().clap_command();
+    for arg in cmd.get_arguments() {
+        // Bool flags under `go_syntax` use `require_equals(true)` (`--flag=bool`),
+        // so only flags without `require_equals` consume the next token as a value.
+        if !arg.get_action().takes_values() || arg.is_require_equals_set() {
+            continue;
+        }
+        let Some(long) = arg.get_long() else {
+            continue;
+        };
+        if long == "file" {
+            continue;
+        }
+        let flag = format!("--{long}");
+        assert!(
+            agent_allowcmd::SEND_VALUE_FLAGS.contains(&flag.as_str())
+                || agent_allowcmd::ROOT_FLAGS.contains(&flag.as_str()),
+            "value-taking send flag {flag} missing from agent_allowcmd::SEND_VALUE_FLAGS / ROOT_FLAGS"
+        );
+    }
 }
