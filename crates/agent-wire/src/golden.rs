@@ -214,12 +214,13 @@ mod tests {
     use std::path::Path;
 
     use crate::{
-        AGENT_CHANGE_REASON_CLEANUP, AGENT_CHANGE_REMOVED, AgentChangeEvent, CHANGED_TASKS,
-        CONNECTED_START, CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_CLOSE_TOO_MANY_CONNECTIONS,
-        CONTROL_EV_BUS, CONTROL_EV_CLOSING, ChangedEvent, ClientFocus, ControlClosingEvent,
-        ControlEvent, ControlHelloData, ControlLine, ControlResponse, FocusEvent, KindedEvent,
-        LINE_MESSAGE, LineKind, MESSAGE_DELIVERED, MessageLine, SessionEvent, StatusEvent, Time,
-        VIA_BUS, classify_line, classify_line_bytes, parse_control_line, parse_control_line_bytes,
+        AGENT_CHANGE_REASON_CLEANUP, AGENT_CHANGE_REMOVED, AgentChangeEvent, CAP_PRACTICE,
+        CHANGED_TASKS, CONNECTED_START, CONTROL_CLOSE_SLOW_SUBSCRIBER,
+        CONTROL_CLOSE_TOO_MANY_CONNECTIONS, CONTROL_EV_BUS, CONTROL_EV_CLOSING, ChangedEvent,
+        ClientFocus, ControlClosingEvent, ControlEvent, ControlHelloData, ControlLine,
+        ControlResponse, FocusEvent, KindedEvent, LINE_MESSAGE, LineKind, MESSAGE_DELIVERED,
+        MessageLine, SessionEvent, StatusEvent, Time, VIA_BUS, classify_line, classify_line_bytes,
+        parse_control_line, parse_control_line_bytes,
     };
 
     use super::*;
@@ -424,6 +425,7 @@ mod tests {
                 "events_unsubscribe".to_string(),
                 "transcript_tail".to_string(),
                 "transcript_session".to_string(),
+                CAP_PRACTICE.to_string(),
             ],
         };
         let hello_raw = serde_json::value::to_raw_value(&hello).unwrap();

@@ -1762,7 +1762,7 @@ fn explicit_retired_remote_ops_refused_by_name_after_leaving_all_ops() {
         let err = err_text(check_bus_settings(&s));
         assert!(
             err.contains(&format!("retired op \"{retired}\" in --remote-ops"))
-                && err.contains("\"stream\""),
+                && err.contains("replaced by \"stream\""),
             "check_bus_settings for {retired}: {err}"
         );
 

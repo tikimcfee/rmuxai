@@ -109,7 +109,8 @@ pub struct DoneGuard {
 
 impl Drop for DoneGuard {
     fn drop(&mut self) {
-        self.inner.state.lock().unwrap().callbacks.remove(&self.id);
+        let cb = self.inner.state.lock().unwrap().callbacks.remove(&self.id);
+        drop(cb);
     }
 }
 
@@ -540,5 +541,35 @@ mod tests {
         for (child, _) in &live_children {
             assert_eq!(child.err(), Some(ContextError::Canceled));
         }
+    }
+
+    #[test]
+    fn done_guard_drop_releases_lock_before_dropping_closure() {
+        struct CheckOnDrop {
+            ctx: Context,
+            dropped: Arc<AtomicUsize>,
+        }
+        impl Drop for CheckOnDrop {
+            fn drop(&mut self) {
+                // Re-enters `ctx.inner.state`: would deadlock if `DoneGuard::drop`
+                // dropped the removed closure while holding `inner.state`.
+                assert!(!self.ctx.is_done());
+                self.dropped.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let (ctx, _cancel) = Context::with_cancel(&Context::background());
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let token = CheckOnDrop {
+            ctx: ctx.clone(),
+            dropped: Arc::clone(&dropped),
+        };
+        let guard = ctx
+            .on_done(move || {
+                let _keep = token;
+            })
+            .expect("live context returns DoneGuard");
+        drop(guard);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
     }
 }

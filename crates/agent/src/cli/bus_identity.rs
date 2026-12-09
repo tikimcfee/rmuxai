@@ -700,7 +700,7 @@ pub fn check_bus_settings(s: &BusSettings) -> anyhow::Result<()> {
             if let Some(retired) = agent_bus::RETIRED_OPS.iter().find(|r| r.name == op) {
                 if !retired.replaced_by.is_empty() {
                     anyhow::bail!(
-                        "retired op {} in --remote-ops: terminal views now use {} (remove {} from --remote-ops)",
+                        "retired op {} in --remote-ops: replaced by {} (remove {} from --remote-ops)",
                         quote(op),
                         quote(retired.replaced_by),
                         quote(op)

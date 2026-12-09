@@ -1195,8 +1195,7 @@ fn spawn_control_conn(
                     "bus control server at connection limit ({MAX_CONTROL_CONNS}); closing connection"
                 ),
             };
-            if let Ok(mut line) = serde_json::to_vec(&closing) {
-                line.push(b'\n');
+            if let Some(line) = encode_closing_line(&closing) {
                 let _ = send_nosigpipe(&sock, &line);
             }
             drain_unread_nonblocking(&sock);
@@ -1347,8 +1346,7 @@ fn prepare_slow_closing(
         limit_bytes: limit_bytes as u64,
         message: format!("{what} exceeded {limit_bytes} bytes; closing connection"),
     };
-    if let Ok(mut bytes) = serde_json::to_vec(&closing) {
-        bytes.push(b'\n');
+    if let Some(bytes) = encode_closing_line(&closing) {
         total += bytes.len();
         kept.push_back(OutFrame {
             bytes: Arc::from(bytes),
@@ -1359,6 +1357,13 @@ fn prepare_slow_closing(
     *out_buf = kept;
     *out_bytes = total;
     *out_event_bytes = 0;
+}
+
+/// Encodes one [`ControlClosingEvent`] as a single NDJSON wire line.
+fn encode_closing_line(closing: &ControlClosingEvent) -> Option<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(closing).ok()?;
+    bytes.push(b'\n');
+    Some(bytes)
 }
 
 /// Drops unsent queued event frames from `out_buf` on `events_unsubscribe`
@@ -7864,11 +7869,50 @@ mod tests {
                 g.name
             );
         }
+        for g in agent_wire::golden::control_closings() {
+            let closing = match agent_wire::parse_control_line(g.json) {
+                agent_wire::ControlLine::Closing(c) => c,
+                other => panic!("{}: expected Closing, got {other:?}", g.name),
+            };
+            let encoded = encode_closing_line(&closing).expect("encode_closing_line");
+            let mut want = g.json.as_bytes().to_vec();
+            want.push(b'\n');
+            assert_eq!(
+                encoded, want,
+                "encode_closing_line diverged from agent_wire::golden {}",
+                g.name
+            );
+        }
+        // Raw EMFILE reserve-FD reply must parse as a valid Closing frame and
+        // match `encode_closing_line` byte for byte.
+        match agent_wire::parse_control_line_bytes(CONTROL_EMFILE_REPLY) {
+            agent_wire::ControlLine::Closing(c) => {
+                assert_eq!(c.ev, CONTROL_EV_CLOSING);
+                assert_eq!(c.reason, "too_many_open_files");
+                let encoded = encode_closing_line(&c).expect("encode CONTROL_EMFILE_REPLY");
+                let mut want = CONTROL_EMFILE_REPLY.to_vec();
+                want.push(b'\n');
+                assert_eq!(
+                    encoded, want,
+                    "CONTROL_EMFILE_REPLY drifted from serializer"
+                );
+            }
+            other => panic!("CONTROL_EMFILE_REPLY: expected Closing, got {other:?}"),
+        }
         for g in agent_wire::golden::control_replies() {
             let resp = match agent_wire::parse_control_line(g.json) {
                 agent_wire::ControlLine::Reply(r) => r,
                 other => panic!("{}: expected Reply, got {other:?}", g.name),
             };
+            if g.name == "reply_hello" {
+                let raw = resp.data.as_ref().expect("reply_hello data");
+                let hello: ControlHelloData = serde_json::from_str(raw.get()).unwrap();
+                let caps: Vec<&str> = hello.capabilities.iter().map(String::as_str).collect();
+                assert_eq!(
+                    caps, CONTROL_CAPABILITIES,
+                    "reply_hello golden capabilities must stay in step with CONTROL_CAPABILITIES"
+                );
+            }
             let encoded = encode_response_line(&resp);
             let mut want = g.json.as_bytes().to_vec();
             want.push(b'\n');
