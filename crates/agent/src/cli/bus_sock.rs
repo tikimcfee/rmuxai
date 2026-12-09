@@ -466,6 +466,43 @@ pub(crate) fn configure_nosigpipe(sock: &UnixStream) -> io::Result<()> {
     Ok(())
 }
 
+/// Configures a `control.sock` peer socket non-blocking and SIGPIPE-safe.
+///
+/// Returns `Ok(true)` when writes are SIGPIPE-safe, or `Ok(false)` on macOS
+/// when `setsockopt(SO_NOSIGPIPE)` fails with `EINVAL`/`ENOTCONN`/
+/// `ECONNRESET`/`EPIPE` because the peer already closed before setup. In the
+/// `Ok(false)` case the socket is still non-blocking and readable so all
+/// buffered unread request lines can still be drained and executed for their
+/// side effects while the caller treats writes as closed (never calling `send`).
+pub(crate) fn configure_control_sock(sock: &UnixStream) -> io::Result<bool> {
+    sock.set_nonblocking(true)?;
+    #[cfg(target_os = "macos")]
+    {
+        let on: libc::c_int = 1;
+        // SAFETY: valid sockopt on owned UnixStream fd.
+        let rc = unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                (&raw const on).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOTCONN | libc::ECONNRESET | libc::EPIPE)
+            ) {
+                return Ok(false);
+            }
+            return Err(err);
+        }
+    }
+    Ok(true)
+}
+
 pub(crate) fn send_nosigpipe(sock: &UnixStream, buf: &[u8]) -> io::Result<usize> {
     #[cfg(target_os = "linux")]
     let flags = libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT;

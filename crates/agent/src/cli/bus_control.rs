@@ -61,9 +61,9 @@ use agent_wire::{
 use super::bus_sock::wait_write_or_wake_macos;
 use super::bus_sock::{
     AcceptLoopConfig, AcceptLoopHooks, ActiveConns, LockAttempt, bind_socket_labeled,
-    bus_dir_file_path, check_socket_dir_labeled, configure_nosigpipe, drain_fd,
-    is_peer_write_closed, open_lock_file, run_accept_loop, send_nosigpipe, try_flock_nonblocking,
-    wait_for_contended_lock, wake_fd,
+    bus_dir_file_path, check_socket_dir_labeled, configure_control_sock, configure_nosigpipe,
+    drain_fd, is_peer_write_closed, open_lock_file, run_accept_loop, send_nosigpipe,
+    try_flock_nonblocking, wait_for_contended_lock, wake_fd,
 };
 use super::watch::nonblocking_pipe;
 
@@ -1349,9 +1349,10 @@ fn handle_control_conn_with_hook<F: FnMut()>(
     stop_ctx: Context,
     mut before_drain: F,
 ) {
-    if configure_nosigpipe(&sock).is_err() {
-        return;
-    }
+    let mut write_closed = match configure_control_sock(&sock) {
+        Ok(writable) => !writable,
+        Err(_) => return,
+    };
     #[cfg(test)]
     if let Some(bytes) = shared.sock_sndbuf {
         // SAFETY: valid setsockopt on owned UnixStream fd for tests mimicking
@@ -1398,7 +1399,6 @@ fn handle_control_conn_with_hook<F: FnMut()>(
     let mut out_bytes: usize = 0;
     let mut out_event_bytes: usize = 0;
     let mut read_eof = false;
-    let mut write_closed = false;
     let mut close_after_flush = false;
 
     let push_out = |out_buf: &mut VecDeque<OutFrame>,
@@ -1677,6 +1677,12 @@ fn handle_control_conn_with_hook<F: FnMut()>(
                     out_buf.clear();
                     out_bytes = 0;
                     out_event_bytes = 0;
+                    local_guard = None;
+                    remote_guard = None;
+                    let mut st = inbox.mu.lock().unwrap_or_else(|e| e.into_inner());
+                    st.subscribed = false;
+                    st.events.clear();
+                    st.event_bytes = 0;
                     continue 'conn;
                 }
                 Ok(false) => continue 'conn,
@@ -1748,6 +1754,12 @@ fn handle_control_conn_with_hook<F: FnMut()>(
             out_buf.clear();
             out_bytes = 0;
             out_event_bytes = 0;
+            local_guard = None;
+            remote_guard = None;
+            let mut st = inbox.mu.lock().unwrap_or_else(|e| e.into_inner());
+            st.subscribed = false;
+            st.events.clear();
+            st.event_bytes = 0;
             continue 'conn;
         }
 
@@ -3793,6 +3805,40 @@ mod tests {
 
         let at = time_now();
         let mut ver = node.host_ver.host_ver();
+        // Publish a first small batch (4 events, ~800 B << 4096) and wait via
+        // poll(POLLIN) without reading so real event lines sit in the kernel
+        // socket buffer ahead of overflow on both Linux and macOS.
+        for i in 0..4u64 {
+            publish_status(
+                &node.nc,
+                &StatusEvent {
+                    host: "hub".into(),
+                    agent: format!("w-init-{i}"),
+                    status: "processing".into(),
+                    detail: "small-payload-for-m1-overflow-test".into(),
+                    at,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        node.nc.flush().unwrap();
+        ver += 4;
+        assert_eq!(node.host_ver.wait_ver(ver, TEST_TIMEOUT), ver);
+        if r.buffer().is_empty() {
+            let mut pfd = libc::pollfd {
+                fd: r.get_ref().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: valid 1-element pollfd on owned open socket fd.
+            let rc = unsafe { libc::poll(&mut pfd, 1, TEST_TIMEOUT.as_millis() as libc::c_int) };
+            assert!(
+                rc > 0,
+                "expected initial small events to reach client socket"
+            );
+        }
+
         let mut batch_idx = 0usize;
         while status.slow_closing_count() < 1 {
             assert!(
@@ -3819,15 +3865,17 @@ mod tests {
             assert_eq!(node.host_ver.wait_ver(ver, TEST_TIMEOUT), ver);
             batch_idx += 1;
         }
-        // L2: send a re-subscribe while overflowed; it must NOT clear slow_overflow
-        // or produce a fresh subscribe OK reply.
-        send_req(
-            &mut w,
-            &ControlRequest {
-                id: 99,
-                op: ControlOp::EventsSubscribe { hosts: Vec::new() },
-            },
-        );
+        // L2: best-effort re-subscribe while overflowed (the server may already
+        // have finished flushing ControlClosingEvent into the kernel buffer and
+        // closed the socket, returning BrokenPipe here); in either case it must
+        // NOT clear slow_overflow or produce a fresh subscribe OK reply.
+        let mut resub = serde_json::to_vec(&ControlRequest {
+            id: 99,
+            op: ControlOp::EventsSubscribe { hosts: Vec::new() },
+        })
+        .unwrap();
+        resub.push(b'\n');
+        let _ = w.write_all(&resub);
 
         let mut bus_events = 0usize;
         let mut closing_ev: Option<ControlClosingEvent> = None;
@@ -4980,32 +5028,31 @@ mod tests {
 
     #[test]
     fn control_sock_close_with_unread_requests_survives_epipe_across_chunks() {
-        // Deterministically forces the exact close-with-unread-data race on
-        // every OS: client writes two requests (`hello` + `focus_clear`) and
-        // closes its socket BEFORE `handle_control_conn_with_hook` starts. With
-        // `max_recv_bytes_per_iter = 64`, Iteration 1 reads `hello` + part of
-        // `focus_clear`, Iteration 2's reply flush hits EPIPE/ECONNRESET on
-        // `hello`'s reply, and the loop must still drain chunk 2 and execute
-        // `focus_clear` for its side effect before closing.
+        // Deterministically tests both close-with-unread-data states on Linux
+        // and macOS with `max_recv_bytes_per_iter = 64`:
+        // - Case A: peer closes BEFORE `handle_control_conn_with_hook` starts
+        //   (exercises `configure_control_sock` returning `Ok(false)` on macOS
+        //   `SO_NOSIGPIPE` `EINVAL`, and `EPIPE` on Linux, draining chunk 1 +
+        //   chunk 2 cleanly).
+        // - Case B: peer stays OPEN through setup and chunk 1 partial read,
+        //   then closes right before Iteration 2 flushes `req1`'s reply
+        //   (deterministically forcing a real mid-loop `EPIPE` between chunk 1
+        //   and chunk 2 on both Linux and macOS).
+        struct StopHubOnDrop {
+            cancel: Option<CancelFn>,
+            hub: Arc<RemoteEventsHub>,
+        }
+        impl Drop for StopHubOnDrop {
+            fn drop(&mut self) {
+                if let Some(c) = self.cancel.take() {
+                    c.cancel();
+                }
+                self.hub.join();
+            }
+        }
+
         let busd = require_busd();
         let node = ControlTestNode::start_single("hub", busd);
-        agent_fleet::client_focus::set(
-            &node.store,
-            &ClientFocus {
-                host: "hub".into(),
-                target_host: "hub".into(),
-                client: "wall-epipe".into(),
-                ns: "agents".into(),
-                terminal: "term-epipe".into(),
-                session: "term-epipe".into(),
-                agent: None,
-                for_bot: None,
-                at: time_now(),
-                cleared: false,
-            },
-        )
-        .unwrap();
-
         let stop = Arc::new(AtomicBool::new(false));
         let (stop_ctx, stop_cancel) = Context::with_cancel(&Context::background());
         let status = ControlStatusHandle::new(
@@ -5015,6 +5062,10 @@ mod tests {
         let remote_hub = Arc::new(
             RemoteEventsHub::start(&node.nc, "hub", stop_ctx.clone(), status.clone()).unwrap(),
         );
+        let _hub_guard = StopHubOnDrop {
+            cancel: Some(stop_cancel),
+            hub: Arc::clone(&remote_hub),
+        };
         let shared = Arc::new(ControlShared {
             own_host: "hub".into(),
             bus_dir: node.bus_dir.clone(),
@@ -5045,54 +5096,133 @@ mod tests {
             max_recv_bytes_per_iter: 64,
         });
 
-        let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
-        let mut req1 = serde_json::to_vec(&ControlRequest {
-            id: 1,
-            op: ControlOp::Hello {
-                client: "epipe-test".into(),
-            },
-        })
-        .unwrap();
-        req1.push(b'\n');
-        assert!(req1.len() < 64, "req1 must fit in first 64-byte chunk");
-        let mut req2 = serde_json::to_vec(&ControlRequest {
-            id: 2,
-            op: ControlOp::FocusClear {
-                client: "wall-epipe".into(),
-            },
-        })
-        .unwrap();
-        req2.push(b'\n');
-        assert!(
-            req1.len() + req2.len() > 64,
-            "req2 must spill into second recv chunk after EPIPE on req1 reply"
-        );
-        client_sock.write_all(&req1).unwrap();
-        client_sock.write_all(&req2).unwrap();
-        drop(client_sock);
+        let seed_focus = |client: &str| {
+            agent_fleet::client_focus::set(
+                &node.store,
+                &ClientFocus {
+                    host: "hub".into(),
+                    target_host: "hub".into(),
+                    client: client.into(),
+                    ns: "agents".into(),
+                    terminal: "term-epipe".into(),
+                    session: "term-epipe".into(),
+                    agent: None,
+                    for_bot: None,
+                    at: time_now(),
+                    cleared: false,
+                },
+            )
+            .unwrap();
+        };
+        let build_two_chunks = |client: &str| -> (Vec<u8>, Vec<u8>) {
+            let mut req1 = serde_json::to_vec(&ControlRequest {
+                id: 1,
+                op: ControlOp::Hello {
+                    client: "epipe-test".into(),
+                },
+            })
+            .unwrap();
+            req1.push(b'\n');
+            assert!(req1.len() < 64, "req1 must fit in first 64-byte chunk");
+            let mut req2 = serde_json::to_vec(&ControlRequest {
+                id: 2,
+                op: ControlOp::FocusClear {
+                    client: client.into(),
+                },
+            })
+            .unwrap();
+            req2.push(b'\n');
+            assert!(
+                req1.len() + req2.len() > 64,
+                "req2 must spill into second recv chunk after EPIPE on req1 reply"
+            );
+            (req1, req2)
+        };
 
-        let mut focus_sub =
-            agent_bus::subscribe_client_focus(&node.nc, "hub", "wall-epipe").unwrap();
-        node.nc.flush().unwrap();
+        // Case A: peer closes before `handle_control_conn_with_hook` starts.
+        {
+            seed_focus("wall-epipe-pre");
+            let (req1, req2) = build_two_chunks("wall-epipe-pre");
+            let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
+            client_sock.write_all(&req1).unwrap();
+            client_sock.write_all(&req2).unwrap();
+            drop(client_sock);
 
-        handle_control_conn_with_hook(1, server_sock, shared, stop, stop_ctx, || {});
+            let mut focus_sub =
+                agent_bus::subscribe_client_focus(&node.nc, "hub", "wall-epipe-pre").unwrap();
+            node.nc.flush().unwrap();
 
-        let (wait_ctx, _c) = Context::with_timeout(&Context::background(), TEST_TIMEOUT);
-        let cleared = focus_sub
-            .next(&wait_ctx)
-            .expect("focus_clear in second chunk after EPIPE must still execute");
-        assert!(
-            cleared.client == "wall-epipe" && cleared.cleared,
-            "{cleared:?}"
-        );
-        drop(focus_sub);
-        assert!(
-            agent_fleet::client_focus::get(&node.store, "hub", "wall-epipe")
-                .unwrap()
-                .cleared
-        );
+            handle_control_conn_with_hook(
+                1,
+                server_sock,
+                Arc::clone(&shared),
+                Arc::clone(&stop),
+                stop_ctx.clone(),
+                || {},
+            );
 
-        stop_cancel.cancel();
-        remote_hub.join();
+            let (wait_ctx, _c) = Context::with_timeout(&Context::background(), TEST_TIMEOUT);
+            let cleared = focus_sub
+                .next(&wait_ctx)
+                .expect("Case A: focus_clear after pre-start peer close must execute");
+            assert!(
+                cleared.client == "wall-epipe-pre" && cleared.cleared,
+                "{cleared:?}"
+            );
+            drop(focus_sub);
+            assert!(
+                agent_fleet::client_focus::get(&node.store, "hub", "wall-epipe-pre")
+                    .unwrap()
+                    .cleared
+            );
+        }
+
+        // Case B: peer stays open through setup + chunk 1 partial read, then
+        // closes right before Iteration 2 flushes `req1`'s reply -> real EPIPE
+        // between chunk 1 and chunk 2 on both Linux and macOS.
+        {
+            seed_focus("wall-epipe-mid");
+            let (req1, req2) = build_two_chunks("wall-epipe-mid");
+            let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
+            client_sock.write_all(&req1).unwrap();
+            client_sock.write_all(&req2).unwrap();
+
+            let mut focus_sub =
+                agent_bus::subscribe_client_focus(&node.nc, "hub", "wall-epipe-mid").unwrap();
+            node.nc.flush().unwrap();
+
+            let mut held_client = Some(client_sock);
+            let mut iter = 0usize;
+            handle_control_conn_with_hook(
+                2,
+                server_sock,
+                Arc::clone(&shared),
+                Arc::clone(&stop),
+                stop_ctx.clone(),
+                move || {
+                    iter += 1;
+                    // Iter 1: client stays open while setup + poll + 64-byte chunk 1 run.
+                    // Iter 2: drop client right before pre-flush tries to send req1's reply.
+                    if iter == 2 {
+                        held_client.take();
+                    }
+                },
+            );
+
+            let (wait_ctx, _c) = Context::with_timeout(&Context::background(), TEST_TIMEOUT);
+            let cleared = focus_sub
+                .next(&wait_ctx)
+                .expect("Case B: focus_clear in second chunk after mid-loop EPIPE must execute");
+            assert!(
+                cleared.client == "wall-epipe-mid" && cleared.cleared,
+                "{cleared:?}"
+            );
+            drop(focus_sub);
+            assert!(
+                agent_fleet::client_focus::get(&node.store, "hub", "wall-epipe-mid")
+                    .unwrap()
+                    .cleared
+            );
+        }
     }
 }
