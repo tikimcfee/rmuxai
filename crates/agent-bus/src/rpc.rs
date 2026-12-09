@@ -25,15 +25,16 @@ use crate::contract::{
     MAX_INPUT_BATCH, MAX_INPUT_DIM, MAX_INPUT_ITEMS, MAX_INPUT_LEASE_BYTES, OP_CAPTURE, OP_CLEANUP,
     OP_FLEET, OP_FRICTION, OP_INDEX, OP_INPUT, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE, OP_PRACTICE,
     OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE, OP_ROSTER, OP_SCREEN, OP_SEND, OP_SPAWN,
-    OP_STAGE, OP_STATE, OP_STATUS, OP_TASKS, OP_TEMPLATE, PracticeReply, PracticeRequest,
-    RESPONSE_DELIVER, RPCResponse, RespondRequest, RestartRequest, RestartResponse, ResumeRequest,
-    ResumeResponse, ReviveRequest, ReviveResponse, SCREEN_ACTIONS, SCREEN_CLOSE, SCREEN_LIST,
-    SCREEN_NEXT, SCREEN_OPEN, SCREEN_REPAINT, SCREEN_VIEW, STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST,
-    STAGE_STAGE, ScreenAttachment, ScreenFrames, ScreenList, ScreenOpened, ScreenRequest,
-    ScreenView, SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageRequest,
-    StageResponse, StateRequest, StateResponse, StatusRequest, StatusResponse, TEMPLATE_ACTIONS,
-    TEMPLATE_LIST, TaskReply, TaskRequest, TemplateRequest, TemplateResponse, parse_agent_ref,
-    subject_rpc, validate_agent, validate_host, validate_viewer_id,
+    OP_STAGE, OP_STATE, OP_STATUS, OP_STREAM, OP_TASKS, OP_TEMPLATE, PracticeReply,
+    PracticeRequest, RESPONSE_DELIVER, RPCResponse, RespondRequest, RestartRequest,
+    RestartResponse, ResumeRequest, ResumeResponse, ReviveRequest, ReviveResponse, SCREEN_ACTIONS,
+    SCREEN_CLOSE, SCREEN_LIST, SCREEN_NEXT, SCREEN_OPEN, SCREEN_REPAINT, SCREEN_VIEW,
+    STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, ScreenAttachment, ScreenFrames,
+    ScreenList, ScreenOpened, ScreenRequest, ScreenView, SendRequest, SendResponse, SpawnRequest,
+    SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest,
+    StatusResponse, TEMPLATE_ACTIONS, TEMPLATE_LIST, TaskReply, TaskRequest, TemplateRequest,
+    TemplateResponse, parse_agent_ref, subject_rpc, validate_agent, validate_host,
+    validate_viewer_id,
 };
 use crate::runtime::{CancelFn, Context};
 
@@ -1447,6 +1448,11 @@ pub fn serve_rpc<S: AsRef<str>>(
     let mut ops = Vec::with_capacity(allowed_ops.len());
     for op in allowed_ops {
         let op_str = op.as_ref();
+        // `OP_STREAM` is served by `stream::StreamTarget` on
+        // `rmux/<host>/stream/open/*`, not on `rmux/<host>/rpc/*`.
+        if op_str == OP_STREAM {
+            continue;
+        }
         let Some((static_op, runner)) = find_op(op_str) else {
             anyhow::bail!("unknown RPC op {}", quote(op_str));
         };
@@ -1702,10 +1708,12 @@ mod tests {
         let mut all: Vec<&str> = ALL_OPS.to_vec();
         all.sort_unstable();
         let mut served: Vec<&str> = RPC_OPS.iter().map(|&(name, _)| name).collect();
+        // `OP_STREAM` is served on `rmux/<host>/stream/open/*` instead of `rpc/`.
+        served.push(OP_STREAM);
         served.sort_unstable();
         assert_eq!(
             all, served,
-            "ALL_OPS = {all:?}, RPC_OPS has {served:?}: list each op in both"
+            "ALL_OPS = {all:?}, RPC_OPS (+ stream) has {served:?}: list each op in both"
         );
     }
 

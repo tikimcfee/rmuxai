@@ -99,6 +99,8 @@ fn test_each_kind_is_published_and_read_back() {
         agent: "worker".into(),
         change: AGENT_CHANGE_SPAWNED.into(),
         reason: String::new(),
+        namespace: String::new(),
+        session: String::new(),
         at,
     };
     publish_agent_change(&holder, &change).unwrap();
@@ -106,7 +108,8 @@ fn test_each_kind_is_published_and_read_back() {
         *ev == BusEvent::Agent(change.clone())
     });
 
-    // Reason is carried when non-empty, sanitized on decode, and omitted on wire when empty.
+    // Reason, namespace, and session are carried when non-empty, sanitized on decode,
+    // and omitted on wire when empty.
     let mut raw_life = bus
         .conn
         .subscribe(&subject_lifecycle(TEST_HOST, "worker"))
@@ -119,16 +122,48 @@ fn test_each_kind_is_published_and_read_back() {
         v_spawned.get("reason").is_none(),
         "empty reason must be omitted on wire: {v_spawned}"
     );
+    assert!(
+        v_spawned.get("namespace").is_none(),
+        "empty namespace must be omitted on wire: {v_spawned}"
+    );
+    assert!(
+        v_spawned.get("session").is_none(),
+        "empty session must be omitted on wire: {v_spawned}"
+    );
     let removed = AgentChangeEvent {
         host: TEST_HOST.into(),
         agent: "worker".into(),
         change: agent_bus::AGENT_CHANGE_REMOVED.into(),
         reason: agent_bus::AGENT_CHANGE_REASON_CLEANUP.into(),
+        namespace: "agents".into(),
+        session: "agent-worker".into(),
         at,
     };
     publish_agent_change(&holder, &removed).unwrap();
-    until(&mut sub, "the removed agent change with reason", |ev| {
-        *ev == BusEvent::Agent(removed.clone())
+    until(
+        &mut sub,
+        "the removed agent change with reason/namespace/session",
+        |ev| *ev == BusEvent::Agent(removed.clone()),
+    );
+    // Terminal control escapes in namespace/session are stripped on decode.
+    let dirty = AgentChangeEvent {
+        host: TEST_HOST.into(),
+        agent: "worker".into(),
+        change: AGENT_CHANGE_SPAWNED.into(),
+        reason: String::new(),
+        namespace: "agents\x1b[31m\x07".into(),
+        session: "agent-worker\r\x07".into(),
+        at,
+    };
+    publish_agent_change(&holder, &dirty).unwrap();
+    until(&mut sub, "sanitized agent change namespace/session", |ev| {
+        matches!(
+            ev,
+            BusEvent::Agent(a)
+                if a.agent == "worker"
+                    && a.namespace == "agents[31m"
+                    && a.session == "agent-worker"
+        )
     });
     let _ = raw_life.unsubscribe();
 
@@ -526,6 +561,7 @@ fn test_subscribe_all_kinds_hosts_receives_only_named_hosts() {
                 change: AGENT_CHANGE_SPAWNED.into(),
                 reason: String::new(),
                 at,
+                ..Default::default()
             },
         )
         .unwrap();

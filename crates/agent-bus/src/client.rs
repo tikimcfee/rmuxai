@@ -653,6 +653,11 @@ impl Conn {
         self.session.zid().to_string()
     }
 
+    /// The underlying Zenoh session, for crate-internal transport modules (`stream`).
+    pub(crate) fn session(&self) -> &zenoh::Session {
+        &self.session
+    }
+
     /// Puts `payload` on `subject`. It returns once the session has queued it;
     /// [`Conn::flush`] waits until the bus has it.
     pub fn publish(&self, subject: &str, payload: impl Into<Vec<u8>>) -> anyhow::Result<()> {
@@ -2423,6 +2428,7 @@ fn clean_json_value(v: &mut serde_json::Value) {
 
 fn clean_agent_info(a: &mut AgentInfo) {
     a.name = clean(&a.name);
+    a.namespace = clean(&a.namespace);
     a.session = clean(&a.session);
     a.backend = clean(&a.backend);
     a.model = clean(&a.model);
@@ -2519,5 +2525,37 @@ fn clean_fleet_host(h: &mut FleetHost) {
         f.kind = clean(&f.kind);
         f.summary = clean(&f.summary);
         f.owner = clean(&f.owner);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_info_namespace_serde_and_sanitization() {
+        let empty = AgentInfo {
+            name: "w".into(),
+            ..Default::default()
+        };
+        let j: serde_json::Value = serde_json::to_value(&empty).unwrap();
+        assert!(
+            j.get("namespace").is_none(),
+            "empty namespace must be omitted: {j}"
+        );
+
+        let from_old: AgentInfo =
+            serde_json::from_str(r#"{"name":"w","namespace":null,"session":"s"}"#).unwrap();
+        assert_eq!(from_old.namespace, "");
+
+        let mut dirty = AgentInfo {
+            name: "w".into(),
+            namespace: "agents\x1b[31m\x07".into(),
+            session: "agent-w\r\x07".into(),
+            ..Default::default()
+        };
+        clean_agent_info(&mut dirty);
+        assert_eq!(dirty.namespace, "agents[31m");
+        assert_eq!(dirty.session, "agent-w");
     }
 }

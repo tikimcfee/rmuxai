@@ -309,8 +309,14 @@ fn agent_change_reasons_from_service_operations() {
         .expect("subscribe lifecycle");
     bus.conn.flush().unwrap();
 
-    // 1. Real cleanup emits `removed` with `reason = "cleanup"`.
+    // 1. Real cleanup emits `removed` with `reason = "cleanup"`, `namespace`, and `session`.
     host.add_agent("clean-me");
+    let expected_ns = host.svc().agent_namespace().to_string();
+    assert!(!expected_ns.is_empty());
+    let stored = host.env.store().get_agent("clean-me").unwrap().unwrap();
+    let info = host.svc().agent_info(&stored);
+    assert_eq!(info.namespace, expected_ns);
+    assert_eq!(info.session, stored.session_name);
     host.svc().cleanup("clean-me").expect("cleanup");
     host.env
         .ctx
@@ -322,6 +328,8 @@ fn agent_change_reasons_from_service_operations() {
     assert_eq!(ev.agent, "clean-me");
     assert_eq!(ev.change, AGENT_CHANGE_REMOVED);
     assert_eq!(ev.reason, AGENT_CHANGE_REASON_CLEANUP);
+    assert_eq!(ev.namespace, expected_ns);
+    assert_eq!(ev.session, stored.session_name);
 
     // 2. Real failed-spawn rollback emits `spawned` (no reason on wire) then
     //    `removed` with `reason = "failed_spawn"`.
@@ -368,13 +376,23 @@ fn agent_change_reasons_from_service_operations() {
         "empty reason must be omitted on wire: {raw_first}"
     );
     let ev_first = decode_agent_change(&first).unwrap();
+    let fail_ns = fail_env.service().agent_namespace().to_string();
+    let fail_sess = fail_env.ctx.cfg().session_name("boom");
     assert_eq!(
         (
             ev_first.agent.as_str(),
             ev_first.change.as_str(),
-            ev_first.reason.as_str()
+            ev_first.reason.as_str(),
+            ev_first.namespace.as_str(),
+            ev_first.session.as_str(),
         ),
-        ("boom", AGENT_CHANGE_SPAWNED, "")
+        (
+            "boom",
+            AGENT_CHANGE_SPAWNED,
+            "",
+            fail_ns.as_str(),
+            fail_sess.as_str()
+        )
     );
     let second = sub
         .next_msg(Duration::from_secs(5))
@@ -384,12 +402,16 @@ fn agent_change_reasons_from_service_operations() {
         (
             ev_second.agent.as_str(),
             ev_second.change.as_str(),
-            ev_second.reason.as_str()
+            ev_second.reason.as_str(),
+            ev_second.namespace.as_str(),
+            ev_second.session.as_str(),
         ),
         (
             "boom",
             AGENT_CHANGE_REMOVED,
-            AGENT_CHANGE_REASON_FAILED_SPAWN
+            AGENT_CHANGE_REASON_FAILED_SPAWN,
+            fail_ns.as_str(),
+            fail_sess.as_str(),
         )
     );
 
@@ -441,12 +463,16 @@ fn agent_change_reasons_from_service_operations() {
         (
             ev_r1.agent.as_str(),
             ev_r1.change.as_str(),
-            ev_r1.reason.as_str()
+            ev_r1.reason.as_str(),
+            ev_r1.namespace.as_str(),
+            ev_r1.session.as_str(),
         ),
         (
             "resumable",
             AGENT_CHANGE_REMOVED,
-            AGENT_CHANGE_REASON_REPLACED
+            AGENT_CHANGE_REASON_REPLACED,
+            expected_ns.as_str(),
+            "rpc-cli-resumable",
         )
     );
     let r2 = sub
@@ -462,9 +488,17 @@ fn agent_change_reasons_from_service_operations() {
         (
             ev_r2.agent.as_str(),
             ev_r2.change.as_str(),
-            ev_r2.reason.as_str()
+            ev_r2.reason.as_str(),
+            ev_r2.namespace.as_str(),
+            ev_r2.session.as_str(),
         ),
-        ("resumable", AGENT_CHANGE_SPAWNED, "")
+        (
+            "resumable",
+            AGENT_CHANGE_SPAWNED,
+            "",
+            expected_ns.as_str(),
+            "rpc-cli-resumable",
+        )
     );
 }
 
@@ -540,6 +574,7 @@ fn cleanup_failed_spawn_and_parent_confirm_and_release_with_note() {
             change: AGENT_CHANGE_REMOVED.into(),
             reason: AGENT_CHANGE_REASON_FAILED_SPAWN.into(),
             at: BusTime::now(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -702,6 +737,7 @@ fn hold_events_and_unresolvable_owners_never_release() {
             change: AGENT_CHANGE_REMOVED.into(),
             reason: AGENT_CHANGE_REASON_REPLACED.into(),
             at: BusTime::now(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -713,6 +749,7 @@ fn hold_events_and_unresolvable_owners_never_release() {
             change: AGENT_CHANGE_SPAWNED.into(),
             reason: String::new(),
             at: BusTime::now(),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1254,6 +1291,7 @@ fn reconcile_on_start_alive_up_reconnected_and_dropped() {
                 change: AGENT_CHANGE_REMOVED.into(),
                 reason: AGENT_CHANGE_REASON_CLEANUP.into(),
                 at: BusTime::now(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1915,6 +1953,7 @@ fn failed_reconcile_list_retries_on_next_event_and_dropped_clears_host_up() {
                 change: AGENT_CHANGE_REMOVED.into(),
                 reason: AGENT_CHANGE_REASON_CLEANUP.into(),
                 at: BusTime::now(),
+                ..Default::default()
             },
         )
         .unwrap();

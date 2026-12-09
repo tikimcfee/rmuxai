@@ -780,7 +780,7 @@ mod tests {
         let status = std::process::Command::new("/bin/sh")
             .args([
                 "-c",
-                "printf '%s' \"$1\" > \"$2\" && chmod 755 -- \"$2\"",
+                "printf '%s' \"$1\" > \"$2\" && chmod -- 755 \"$2\"",
                 "--",
             ])
             .arg(body)

@@ -799,24 +799,31 @@ mod events_test {
             agent: "worker".into(),
             change: agent_bus::AGENT_CHANGE_REMOVED.into(),
             reason: agent_bus::AGENT_CHANGE_REASON_CLEANUP.into(),
+            namespace: "agents".into(),
+            session: "agent-worker".into(),
             at,
         });
         let j: serde_json::Value = serde_json::from_str(&kind_json(&cleanup).unwrap()).unwrap();
         assert_eq!(j["kind"], "agent");
         assert_eq!(j["change"], "removed");
         assert_eq!(j["reason"], "cleanup");
+        assert_eq!(j["namespace"], "agents");
+        assert_eq!(j["session"], "agent-worker");
         assert!(format_bus_event(&cleanup).ends_with(" agent worker@hub removed reason=cleanup"));
 
-        // Empty reason is omitted from JSON and plain text.
+        // Empty reason, namespace, and session are omitted from JSON and plain text.
         let spawned = BusEvent::Agent(agent_bus::AgentChangeEvent {
             host: "hub".into(),
             agent: "worker".into(),
             change: agent_bus::AGENT_CHANGE_SPAWNED.into(),
             reason: String::new(),
             at,
+            ..Default::default()
         });
         let j2: serde_json::Value = serde_json::from_str(&kind_json(&spawned).unwrap()).unwrap();
         assert!(j2.get("reason").is_none(), "{j2}");
+        assert!(j2.get("namespace").is_none(), "{j2}");
+        assert!(j2.get("session").is_none(), "{j2}");
         assert!(format_bus_event(&spawned).ends_with(" agent worker@hub spawned"));
     }
 

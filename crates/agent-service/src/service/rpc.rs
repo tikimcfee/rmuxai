@@ -460,14 +460,7 @@ impl RpcHandler {
     }
 
     fn agents_namespace(&self) -> &str {
-        let ns = self.s.tmux.namespace();
-        if !ns.is_empty() {
-            return ns;
-        }
-        if !self.s.cfg.termd_namespace.is_empty() {
-            return &self.s.cfg.termd_namespace;
-        }
-        agent_base::config::DEFAULT_TERMD_NAMESPACE
+        self.s.agent_namespace()
     }
 
     fn check_namespace_allowed(&self, ns: &str) -> Result<()> {
@@ -1456,6 +1449,19 @@ fn check_task_file(agent: &str, given: &str, path: &str) -> Result<()> {
 }
 
 impl AgentService {
+    /// Termd namespace this service runs its agents in (preferring the live
+    /// termd client's namespace, then `cfg.termd_namespace`, then `"agents"`).
+    pub fn agent_namespace(&self) -> &str {
+        let ns = self.tmux.namespace();
+        if !ns.is_empty() {
+            return ns;
+        }
+        if !self.cfg.termd_namespace.is_empty() {
+            return &self.cfg.termd_namespace;
+        }
+        agent_base::config::DEFAULT_TERMD_NAMESPACE
+    }
+
     /// agentInfo describes an agent as the bus's list serves it: its resolved
     /// status, and what export shows for a local agent.
     pub fn agent_info(&self, a: &Agent) -> AgentInfo {
@@ -1474,6 +1480,7 @@ impl AgentService {
         let staleness = self.agent_staleness(a, status == AGENT_STATUS_ENDED);
         let mut info = AgentInfo {
             name: a.name.clone(),
+            namespace: self.agent_namespace().to_string(),
             session: a.session_name.clone(),
             backend: a.backend.clone(),
             model,

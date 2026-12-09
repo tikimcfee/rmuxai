@@ -69,6 +69,10 @@ pub const OP_REVIVE: &str = "revive";
 /// (`agent restart`): waits for turn end, optional handoff, graceful exit,
 /// optional practice apply, and revive with preserved launch spec.
 pub const OP_RESTART: &str = "restart";
+/// Generic bidirectional byte streams over the bus (`<bus_dir>/stream.sock`,
+/// `rmux/<target>/stream/open/<caller>`). Terminal-agnostic transport gated on
+/// `rmux/<host>/serves/stream` and `--remote-ops`.
+pub const OP_STREAM: &str = "stream";
 
 /// Bounds an `index` answer: hits are cut to fit, the provenance kept.
 pub const MAX_INDEX_REPLY: usize = 512 << 10;
@@ -103,6 +107,7 @@ pub const ALL_OPS: &[&str] = &[
     OP_CLEANUP,
     OP_REVIVE,
     OP_RESTART,
+    OP_STREAM,
 ];
 
 /// Ops a bus serves to other hosts unless configured otherwise: every op.
@@ -337,6 +342,130 @@ pub fn view_key_parts(key: &str) -> Option<(&str, &str)> {
     (is_valid_name(host) && validate_viewer_id(id).is_ok()).then_some((host, id))
 }
 
+/// Direction chunk for caller-to-target stream frames (`rmux/<target>/s/<caller>/<id>/c2s`).
+pub const STREAM_DIR_C2S: &str = "c2s";
+/// Direction chunk for target-to-caller stream frames (`rmux/<target>/s/<caller>/<id>/s2c`).
+pub const STREAM_DIR_S2C: &str = "s2c";
+
+/// Largest payload bytes carried in one stream `DATA` frame (32 KiB, so a single
+/// frame fits inside a Zenoh 64 KiB transport batch).
+pub const STREAM_CHUNK_MAX: usize = 32 * 1024;
+/// Credit window per direction (256 KiB, 8 max-size chunks in flight).
+pub const STREAM_WINDOW: u32 = 256 * 1024;
+/// Bytes written locally before replenishing credit with a cumulative `WIN`
+/// frame (quarter window = 64 KiB). `WIN` is cumulative: duplicates and stale
+/// values are harmless, and a lost `WIN` is recovered by any later `WIN`. At
+/// the default window, one or two consecutive losses always recover. Delivery
+/// relies on Zenoh reliable/Block, where a loss implies transport teardown,
+/// which closes the stream.
+pub const STREAM_WIN_THRESHOLD: u32 = STREAM_WINDOW / 4;
+/// Maximum simultaneous incoming streams served by one host.
+pub const MAX_STREAMS_PER_HOST: usize = 64;
+/// Maximum simultaneous incoming streams a single peer caller may hold on one target host.
+pub const MAX_STREAMS_PER_CALLER: usize = 16;
+
+/// Error codes returned on `stream.sock` dial replies and remote `stream/open` replies.
+pub const STREAM_ERR_NO_HOST: &str = "no_host";
+pub const STREAM_ERR_HOST_OFFLINE: &str = "host_offline";
+pub const STREAM_ERR_NOT_READY: &str = "not_ready";
+pub const STREAM_ERR_LOCAL: &str = "local";
+pub const STREAM_ERR_REFUSED: &str = "refused";
+pub const STREAM_ERR_NOT_FOUND: &str = "not_found";
+pub const STREAM_ERR_TOO_MANY: &str = "too_many";
+pub const STREAM_ERR_BUS_DOWN: &str = "bus_down";
+pub const STREAM_ERR_TIMEOUT: &str = "timeout";
+pub const STREAM_ERR_BAD_REQUEST: &str = "bad_request";
+
+/// The query key `caller` uses to open a generic byte stream on `target`:
+/// `rmux/<target>/stream/open/<caller>`. The ACL binds `<caller>` to the link's
+/// verified peer identity.
+pub fn subject_stream_open(target: &str, caller: &str) -> String {
+    format!("{SUBJECT_ROOT}/{target}/stream/open/{caller}")
+}
+
+/// What `target` declares its stream-open queryable on: `rmux/<target>/stream/open/*`.
+pub fn subject_stream_open_any_caller(target: &str) -> String {
+    subject_stream_open(target, "*")
+}
+
+/// Extracts and validates the verified caller host from a stream-open query key
+/// `rmux/<target>/stream/open/<caller>`. Never accepts a keyless/unverified form.
+pub fn stream_open_caller_of(key: &str) -> anyhow::Result<&str> {
+    let mut parts = key.split('/');
+    let (Some(SUBJECT_ROOT), Some(target), Some("stream"), Some("open"), Some(caller), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        anyhow::bail!("{} is not a stream open key", quote(key));
+    };
+    validate_host(target).map_err(|e| anyhow::anyhow!("the target in {}: {e}", quote(key)))?;
+    validate_host(caller).map_err(|e| anyhow::anyhow!("the caller in {}: {e}", quote(key)))?;
+    Ok(caller)
+}
+
+/// Per-stream liveliness token held by `caller` for stream `id`:
+/// `rmux/<caller>/stream/<id>` (`"*"` for wildcard subscriptions).
+pub fn subject_stream_token(caller: &str, id: &str) -> String {
+    format!("{SUBJECT_ROOT}/{caller}/stream/{id}")
+}
+
+/// Validates a stream `<id>` chunk (`1..=64` ASCII letters, digits, `-`, `_`).
+pub fn validate_stream_id(id: &str) -> anyhow::Result<()> {
+    let ok = !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if !ok {
+        anyhow::bail!(
+            "invalid stream id {}: must be 1 to 64 bytes of [A-Za-z0-9_-]",
+            quote(id)
+        );
+    }
+    Ok(())
+}
+
+/// Splits a stream liveliness key `rmux/<caller>/stream/<id>` into `(caller, id)`,
+/// or `None` if `key` doesn't match that shape with a valid host and stream id.
+pub fn stream_token_parts(key: &str) -> Option<(&str, &str)> {
+    let mut parts = key.split('/');
+    let (Some(SUBJECT_ROOT), Some(caller), Some("stream"), Some(id), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return None;
+    };
+    (is_valid_name(caller) && validate_stream_id(id).is_ok()).then_some((caller, id))
+}
+
+/// Data/control pub-sub key for one direction (`c2s` or `s2c`) of a stream:
+/// `rmux/<target>/s/<caller>/<id>/<dir>`.
+pub fn subject_stream_data(target: &str, caller: &str, id: &str, dir: &str) -> String {
+    format!("{SUBJECT_ROOT}/{target}/s/{caller}/{id}/{dir}")
+}
+
+/// Validates a generic stream service name (`1..=128` printable non-whitespace ASCII bytes).
+/// Specific service allowlists (such as `"termd/<ns>"`) apply stricter rules on top.
+pub fn validate_stream_service(service: &str) -> anyhow::Result<()> {
+    let ok = !service.is_empty()
+        && service.len() <= 128
+        && service.bytes().all(|b| b.is_ascii_graphic());
+    if !ok {
+        anyhow::bail!(
+            "invalid stream service {}: must be 1 to 128 printable non-whitespace ASCII bytes",
+            quote(service)
+        );
+    }
+    Ok(())
+}
+
 /// The host a host-level key names (`rmux/<host>/<what>`: session, changed, alive), or
 /// `""` when `key` isn't one of `what`.
 pub fn host_of_key<'a>(key: &'a str, what: &str) -> &'a str {
@@ -509,6 +638,12 @@ pub struct ListResponse {
 pub struct AgentInfo {
     #[serde(default, deserialize_with = "null_default")]
     pub name: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub namespace: String,
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -2166,6 +2301,20 @@ pub struct AgentChangeEvent {
         skip_serializing_if = "String::is_empty"
     )]
     pub reason: String,
+    /// Termd namespace running this agent's terminal (omitted when empty or by older hosts).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub namespace: String,
+    /// Termd terminal / session name for this agent (omitted when empty or by older hosts).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub session: String,
     #[serde(default)]
     pub at: Time,
 }
@@ -5368,6 +5517,75 @@ pub struct ProbeResponse {
     /// Number of currently linked peer routers at the time of reply.
     #[serde(default)]
     pub linked: usize,
+}
+
+/// Query payload for `rmux/<target>/stream/open/<caller>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamOpenRequest {
+    #[serde(default, deserialize_with = "null_default")]
+    pub service: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub stream_id: String,
+    #[serde(default)]
+    pub init_window: u32,
+}
+
+/// Reply payload for `rmux/<target>/stream/open/<caller>`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamOpenReply {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub init_window: u32,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub code: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub message: String,
+}
+
+impl StreamOpenReply {
+    pub fn ok(init_window: u32) -> Self {
+        Self {
+            ok: true,
+            init_window,
+            code: String::new(),
+            message: String::new(),
+        }
+    }
+
+    pub fn err(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            init_window: 0,
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
+/// Active byte-stream counts reported by `agent bus status`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamCounts {
+    /// Active incoming streams served by this host.
+    #[serde(default)]
+    pub incoming: usize,
+    /// Active outgoing streams dialed through this host's `stream.sock`.
+    #[serde(default)]
+    pub outgoing: usize,
+    /// Active outgoing streams grouped by target host.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_host: BTreeMap<String, usize>,
+    /// Active incoming streams grouped by verified caller host.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_caller: BTreeMap<String, usize>,
 }
 
 #[cfg(test)]

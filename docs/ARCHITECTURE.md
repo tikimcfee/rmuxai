@@ -2462,7 +2462,7 @@ forgeries crossing when the hub's list is off too.
 
 The bus serves local clients every op (`ALL_OPS`). Peers get `--remote-ops`, default
 `DEFAULT_REMOTE_OPS`, which is `ALL_OPS` too:
-`list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state,screen,input`.
+`list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state,screen,input,index,tasks,practice,cleanup,revive,restart,stream`.
 A shorter `--remote-ops` narrows what peers may call, and the access list enforces it.
 A list saved in `bus/settings.json` by an earlier `agent` stays as saved: `agent bus start`
 saves the whole list it ran with, so a new op (`state`, say) reaches peers only once that
@@ -2516,6 +2516,12 @@ host's bus restarts with it (`agent bus restart --remote-ops <its list>,state`),
   asker says it, the host the verified caller's); what was typed never does.
 - `template` is safe to serve by default: a host with no `templates.json` starts nothing,
   and any start uses only the receiving host's own template parameters.
+- `stream` opens generic, credit-windowed bidirectional byte streams across the bus
+  (`rmux/<target>/stream/open/<caller>` and `rmux/<target>/s/<caller>/<id>/{c2s,s2c}`),
+  leaving protocol parsing to the endpoints ([Generic bus byte stream](#generic-bus-byte-stream-streamsock)).
+  On the target side, `agent bus run` exposes only the static `termd/<ns>` allowlist
+  (subject to `--non-agent-namespaces on|off`) and logs every stream open and close to
+  `command_log`.
 - `friction` is on by default: what it lets a peer do (read entries, link them, resolve a
   linked one) is far less than `send` already does.
 
@@ -2559,7 +2565,7 @@ read the input line's dim text (`capture_styled`).
 
 | Op | Request → reply | CLI | Remote by default |
 |---|---|---|---|
-| `list` | `ListRequest` → `ListResponse` (`agent_binary`: the serving host's agent binary, absolute; agents: `name`, `session`, `backend`, `model`, `spawned_by`, `adopted`, `created_at`, resolved `status`, `end_reason`, `detail`, `session_id`, `cwd`, `attached`, `resumable`; older hosts send no `detail` onward or `model`) | `list --host H`, `export --hosts` | yes |
+| `list` | `ListRequest` → `ListResponse` (`agent_binary`: the serving host's agent binary, absolute; agents: `name`, `namespace`, `session`, `backend`, `model`, `spawned_by`, `adopted`, `created_at`, resolved `status`, `end_reason`, `detail`, `session_id`, `cwd`, `attached`, `resumable`; older hosts omit `namespace`, `detail` onward, or `model`) | `list --host H`, `export --hosts` | yes |
 | `status` | `StatusRequest` → `StatusResponse` (mirrors `StatusInfo`) | `status`, `wait` | yes |
 | `capture` | `CaptureRequest` → `CaptureResponse` | `capture` | yes |
 | `send` | `SendRequest` (`now`) → `SendResponse` (status, held, typed); none from older hosts | `send` | yes |
@@ -3287,6 +3293,190 @@ resolution, immediate reopen + second-failure `lost failed` on stream-local
 errors while the host stays up, viewer-token rotation + exact 2-open cap on
 `"viewer token ... is no longer live"`, and explicit `input_close` +
 `screen_close` on bridge shutdown for `watched: false` hosts).
+
+### Generic bus byte stream (`stream.sock`)
+
+`crates/agent-bus/src/stream.rs` and `crates/agent/src/cli/bus_stream.rs` provide a
+terminal-agnostic, credit-windowed bidirectional byte stream over the Zenoh bus,
+exposed locally on `<data dir>/bus/stream.sock` inside `agent bus run` (alongside
+`bus.sock` and `mux.sock`). The bus carries raw bytes without parsing `g3d-wire` or
+any other application protocol; viewers speak `g3d-termd`'s native protocol end-to-end
+over the dialed Unix socket.
+
+- **Local socket (`<bus_dir>/stream.sock`) and lifecycle:**
+  - `serve_bus` validates `stream.sock`'s path length against the OS `sun_path` limit
+    (107 bytes Linux, 103 bytes macOS) up front.
+  - `StreamServer::start_with_lock` guards `stream.sock` with an advisory flock on
+    `<bus_dir>/stream.lock`, binds mode `0600` inside the user-owned `0700` bus
+    directory, checks peer UID on every accepted connection (`SO_PEERCRED` /
+    `getpeereid`), and unlinks `stream.sock` before releasing `stream.lock` on stop.
+  - Local `agent-busd` disconnects are detected immediately (zero timers) via a Zenoh
+    querier `matching_listener` on `rmux/<own_host>/local/flush`; reconnection reuses
+    the shared `cli/bus_dir_watch.rs` (`BusDirWatcher`: Linux inotify / macOS kqueue,
+    extracted from `screen_mux.rs`).
+  - `agent bus status` reports `stream: serving (<path>; active: N in, M out; ...)`
+    (with per-caller and per-host counts when non-zero) or `stream: stopped (<path>)`,
+    and `--json` includes `stream_socket`, `stream`, and (while running) `stream_counts`.
+- **1-line JSON selection header (bounded at 4 KiB, preserving pipelined bytes):**
+  - `{"op":"dial","host":"<H>","service":"<S>"}\n` → `{"ok":true}\n` followed immediately
+    by raw bidirectional stream bytes (any bytes pipelined by the client after `\n` are
+    forwarded as the start of the stream), or `{"ok":false,"code":"<C>","message":"<M>"}\n`
+    followed by socket close.
+    - Error codes: `local` (refusing to dial this bus's own host: local viewers dial
+      `g3d-termd` directly, and ACLs deny self-streams), `bus_down`, `no_host`,
+      `host_offline`, `not_ready` (`alive` seen without `serves/stream`), `not_found`,
+      `refused`, `too_many`, `timeout`, `bad_request`.
+    - **Timeout semantics:** `dial` is one-shot and bounded (including internal
+      matching waits) by `DEFAULT_RPC_TIMEOUT` (10 s); it does not retry internally.
+      Because a `dial` that times out while the link stays up has no subsequent link-up
+      event, `stream.sock` returns the distinct code `timeout`. Viewers MUST display
+      `timeout` as an error with manual retry and MUST NOT auto-redial on `timeout`;
+      only `watch_links` `link` `up: true` events trigger automatic redials.
+  - `{"op":"watch_links"}\n` → NDJSON stream of `{"ev":"bus","up":bool}` and
+    `{"ev":"link","host":"<H>","up":bool,"reason"?:...,"ver":u64}` events driven strictly
+    by liveliness subscriptions (`rmux/*/alive` and `rmux/*/serves/stream`, zero
+    `alive_now` queries), with monotonic per-host `ver`. The bus's own host is never
+    reported in `watch_links`; a remote host reports `up: true` only when both `alive`
+    and `serves/stream` are live. Dropping `serves/stream` while `alive` is still held
+    reports `reason: "not_ready"`, and when `alive` subsequently drops it emits an
+    updated `up: false` event (`reason: "host_offline"` or the active probe reason)
+    with a bumped `ver`. `probe("wake" | "network")` tags per-host armed down reasons
+    (`"waking"` / `"network_changed"`) with a probe generation and clears that
+    generation's unconsumed reasons through a FIFO barrier on the session thread once
+    `probe` + `alive` flush complete, so a probe reason never outlives its probe and
+    concurrent probes never clear each other's reasons. A probe-caused `DELETE` that
+    arrives asynchronously after the local barrier (for example, a delayed TCP RST on
+    a half-open link) is reported as `"host_offline"` rather than `"waking"` /
+    `"network_changed"`, and viewers reconnect identically on the next `up` event. If
+    a liveliness subscription drops events, active streams abort fail-closed and
+    `watch_links` re-subscribes to resnapshot.
+  - `{"op":"probe","reason":"wake|network|manual"}\n` → forwards to local
+    `rmux/<own_host>/local/probe` (`LOCAL_PROBE`) and answers `{"ok":true}\n`.
+- **Subjects, verified caller ACLs, and readiness (B1 / B5 / B6):**
+  - Open query: `rmux/<target>/stream/open/<caller>` (Zenoh ACLs verify `<caller>` at
+    the link boundary, allow it only when `stream` is in the target's `--remote-ops`,
+    and deny self-streams).
+  - Liveliness readiness token: `rmux/<target>/serves/stream`, declared by `StreamTarget`
+    strictly *after* `stream/open/*` is declared and flushed (B1).
+  - Per-stream liveliness token: `rmux/<caller>/stream/<id>` (undeclared on caller
+    close, crash, or disconnect).
+  - Data subjects: `rmux/<target>/s/<caller>/<id>/c2s` (caller writes, target reads)
+    and `rmux/<target>/s/<caller>/<id>/s2c` (target writes, caller reads), enforced
+    directionally by hub and leaf Zenoh ACLs.
+  - Resource caps (B6): at most `MAX_STREAMS_PER_HOST` (64) concurrent incoming
+    streams per target host and `MAX_STREAMS_PER_CALLER` (16) per verified caller host.
+    Slots are reserved atomically *before* connecting to the local service socket and
+    released on connect failure or stream teardown.
+- **Strict open ordering (B2):**
+  1. Caller reserves a unique stream ID, declares `rmux/<caller>/stream/<id>`,
+     subscribes to `s2c`, declares its `c2s` publisher, and sends the open query.
+  2. Target verifies the slot cap, checks per-caller recently-deleted token rings
+     (bounded per verified caller so unrelated mesh churn cannot evict an early
+     `DELETE` that raced the open query), resolves and connects the local service
+     socket, subscribes to `c2s`, declares its `s2c` publisher, waits for `s2c`
+     publisher matching status (bounded by the open timeout) so the caller's `s2c`
+     subscriber is live across multi-hop hubs, and only then replies `{"ok":true}`
+     and spawns its pump.
+  3. Caller waits for its `c2s` publisher matching status (bounded by the open timeout),
+     writes `{"ok":true}\n` on `stream.sock`, and spawns its pump.
+  Neither side can publish before the peer's subscriber is matched across direct or
+  two-hop (`leaf -> hub -> leaf`) links, eliminating lost first frames (`HELLO`).
+- **Framing, flow control, priority, and backpressure:**
+  - Binary frames on `c2s` / `s2c`:
+    - `0x01 DATA`: `[tag:1][seq:8 BE][payload:1..=32768]` (`STREAM_CHUNK_MAX` = 32 KiB,
+      so each frame fits inside a single 64 KiB Zenoh transport batch)
+    - `0x02 WIN`: `[tag:1][acked_total:8 BE]` (cumulative bytes drained to the local
+      socket, `acked_total >= 1`; credit is `acked_total + window - sent_total`)
+    - `0x03 FIN`: `[tag:1]` (clean directional EOF)
+    - `0x04 RST`: `[tag:1]` (abortive fail-closed teardown, best-effort; peer exits
+      immediately with local EOF without promising drain)
+  - Per-stream initial credit window is `STREAM_WINDOW` (256 KiB); a receiver sends
+    cumulative `WIN` whenever at least `STREAM_WIN_THRESHOLD` (`STREAM_WINDOW / 4`,
+    64 KiB) additional bytes have been drained to its local Unix socket, and also when
+    its local write buffer drains to empty with unacked bytes remaining. `WIN` is
+    cumulative: duplicates and stale values are harmless, and a lost `WIN` is recovered
+    by any later `WIN`. At the default window, one or two consecutive losses always
+    recover. Delivery relies on Zenoh reliable/`Block`, where a loss implies transport
+    teardown, which closes the stream. `seq` starts at 1 and increments by 1 per `DATA`
+    frame; any `seq` gap, duplicate, malformed frame, `DATA` after `FIN`, or
+    window/credit overflow fails closed immediately and sends best-effort `RST` so the
+    far end sees immediate local EOF rather than hanging (covering in-flight mid-stream
+    Zenoh reroutes, B4). `DATA`, `WIN`, `FIN`, and `RST` all share one `Priority::DataLow`
+    / `CongestionControl::Block` publisher per direction so `FIN` and `RST` arrive in
+    order behind `DATA`; `StreamTarget::stop()` sends `RST` before undeclaring, and
+    `PubMatch::is_peer_gone()` never closes the caller by itself without `FIN`. A lost
+    `RST` can only come from Zenoh tearing down the transport, which fires the `alive`
+    (or per-stream token) `DELETE` that closes the caller immediately.
+  - All stream frames (`DATA`, `WIN`, `FIN`, `RST`) are published at Zenoh
+    `Priority::DataLow` (`STREAM_PRIORITY`), strictly below the default `Priority::Data`
+    used by `alive`, RPCs, and pub/sub events. `DataLow` orders egress queues behind
+    control traffic; however, a router blocked forwarding to a congested link can still
+    delay that link's other traffic up to Zenoh's `wait_before_close` (5 s default).
+  - Publications use `CongestionControl::Block` so frames are never silently dropped on
+    transient congestion. Zenoh's `put()` executes synchronously and cannot be aborted
+    mid-call; on a congested or very slow link (where a 32 KiB batch cannot drain within
+    `wait_before_close`, 5 s default), a blocked `put()` is bounded by `wait_before_close`.
+    Shutdown aborts all active pumps concurrently; epilogue `RST` is skipped when the
+    previous `put()` failed, and if an in-flight `put()` drains just before an epilogue
+    `RST` hits congestion, total stop wait is bounded at worst by 2× `wait_before_close`.
+    In Zenoh 1.10.2, a `CongestionControl::Block` `put()` that times out closes the
+    entire transport to that peer, dropping every stream, RPC, and liveliness token on
+    that link.
+- **Exact EOF semantics and portable close inference (B3):**
+  - Clean directional half-close (`shutdown(SHUT_WR)`) drains all queued bytes, sends
+    `FIN`, and keeps the reverse direction open so the remote reply still arrives.
+  - **Portable close inference (Linux + macOS):** full peer close is never inferred from
+    `POLLHUP` / `EV_EOF` alone (which XNU also raises on `shutdown(SHUT_WR)`). Instead,
+    full close is inferred from a write-side-closed check (`EPIPE` / `ECONNRESET` on a
+    non-blocking 0-byte `send()` or regular write, plus a 0-timeout `EVFILT_WRITE`
+    `EV_EOF` kqueue fallback probe on macOS, guarded by `!local_wr_shutdown`). On macOS,
+    `LocalWaiter` uses `kqueue` with `EVFILT_READ | EV_CLEAR` and `EVFILT_WRITE | EV_CLEAR`
+    so full peer close is detected immediately at zero credit without spinning (disabling
+    `EVFILT_WRITE` once we call `shutdown(SHUT_WR)`, and disabling both filters once full
+    close is latched); if `setsockopt(SO_NOSIGPIPE)` returns `EINVAL` / `ENOTCONN` /
+    `EPIPE` because the local peer already closed before the pump started, the pump
+    latches `local_wr_shutdown` and `local_peer_closed` immediately and drains any unread
+    final bytes to EOF + `FIN`.
+  - **Abortive viewer full close:** a caller/viewer closing `stream.sock` completely
+    (or dying via `SIGKILL`) is abortive — the pump exits immediately (even at zero
+    credit), sends best-effort `RST` if `FIN` was not already sent, and undeclares
+    `rmux/<caller>/stream/<id>` so the remote side closes its service socket at once.
+    A viewer's final bytes before full `close()` are NOT guaranteed to be delivered;
+    any client needing guaranteed delivery of its last bytes before exit MUST half-close
+    with `shutdown(SHUT_WR)` first and read until EOF.
+  - *Known limit:* once the pump has shut the local viewer's write side
+    (`shutdown(SHUT_WR)` after receiving remote `FIN`), a subsequent full close by the
+    viewer while backpressured at zero credit is not detected until a `WIN` arrives (only
+    hangs if the remote service has also stopped reading).
+  - On the target side, when the local service closes (`EPIPE`/`ECONNRESET` on write or
+    peer-close probe), the pump drops any unsendable inbound bytes (preserving
+    `note_written` accounting), latches `local_wr_shutdown` and `local_peer_closed`,
+    continues draining all unread service bytes (such as `ERROR restart`) to EOF + `FIN`
+    without sending `RST`, and stops polling the local socket while backpressured at zero
+    credit (`fd: -1` on Linux `poll`, `EV_DISABLE` on macOS `kqueue`) until `WIN` arrives
+    or the caller aborts.
+  - *Known limit (Linux):* if a local service calls `shutdown(SHUT_RD)` (closing only its
+    read side) and keeps writing later bytes, the write-side-closed probe latches
+    `local_peer_closed` so Linux `poll` disables `local_sock` (`fd: -1`) and that later
+    output waits for the next `WIN` or wake event. `g3d-termd` never does this.
+  - Peer crash or clean bus exit fires `rmux/<host>/alive` `DELETE` and aborts every
+    stream for that host immediately.
+  - Silent network drop (blackholed link with no TCP FIN/RST) is bounded by the Zenoh
+    transport lease (~8–10 s in default router config), or detected immediately when the
+    OS or viewer triggers `LOCAL_PROBE` on wake/network change.
+- **Target service allowlist (`termd/<ns>`) and known limit (B7):**
+  - `TermdServiceResolver` (`cli/bus_stream.rs`) allows only `termd/<ns>`, validates
+    `<ns>` with `validate_termd_name` plus explicit rejection of `.` and `..`, enforces
+    `--non-agent-namespaces on|off` (`agents` always allowed), dials the local socket
+    via `agent_termd::dial_raw_socket` (`0700` owner-checked directory + `O_NOFOLLOW` +
+    kernel peer UID check, never performing a `g3d` handshake), and logs every open and
+    close (`stream open|close termd/<ns> --from <caller>`) to `command_log` without
+    logging stream bytes.
+  - *Known limit (B7):* `g3d-termd` authenticates connections by local Unix UID, so a
+    proxied remote viewer appears to `g3d-termd` under the target bus's UID rather than
+    a per-caller OS credential. Authorization of remote peers happens at the bus link
+    (pinned mTLS + `stream` in `--remote-ops` + `--non-agent-namespaces`), and the
+    verified caller host is recorded in `command_log`.
 
 ### Typing (`input`)
 

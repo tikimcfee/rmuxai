@@ -351,6 +351,7 @@ fn test_events_all_kinds_prints_each_kind() {
                 change: "spawned".into(),
                 reason: String::new(),
                 at,
+                ..Default::default()
             },
         )
         .unwrap();

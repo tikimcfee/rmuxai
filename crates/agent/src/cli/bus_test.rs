@@ -153,10 +153,17 @@ fn bus_status_without_a_bus() {
     ))
     .to_string_lossy()
     .into_owned();
+    let expected_stream = super::super::bus_stream::stream_socket_path(std::path::Path::new(
+        &env.ctx.cfg().bus_dir(),
+    ))
+    .to_string_lossy()
+    .into_owned();
     bus_status(&env.ctx, false).unwrap();
     assert_eq!(
         env.take_out(),
-        format!("local: bus not running\n  mux: stopped ({expected_mux})\n")
+        format!(
+            "local: bus not running\n  mux: stopped ({expected_mux})\n  stream: stopped ({expected_stream})\n"
+        )
     );
     assert_eq!(
         env.take_err(),
@@ -167,7 +174,8 @@ fn bus_status_without_a_bus() {
     assert_eq!(
         v,
         serde_json::json!({"host": "local", "set_up": true, "running": false, "linked_peers": 0,
-            "trusted": [], "remote_ops": [], "mux_socket": expected_mux, "mux": "stopped", "ssh": {}})
+            "trusted": [], "remote_ops": [], "mux_socket": expected_mux, "mux": "stopped",
+            "stream_socket": expected_stream, "stream": "stopped", "ssh": {}})
     );
 }
 
@@ -217,6 +225,19 @@ fn bus_run_serves_until_stopped() {
             super::super::screen_mux::mux_socket_path(std::path::Path::new(&cfg.bus_dir()));
         assert_eq!(info.mux_socket, expected_mux.to_string_lossy());
         assert!(expected_mux.exists(), "mux.sock should exist while bus runs");
+        assert!(
+            info.stream_serving,
+            "serve_bus should serve stream.sock: {info:?}"
+        );
+        let expected_stream =
+            super::super::bus_stream::stream_socket_path(std::path::Path::new(&cfg.bus_dir()));
+        assert_eq!(info.stream_socket, expected_stream.to_string_lossy());
+        assert!(
+            expected_stream.exists(),
+            "stream.sock should exist while bus runs"
+        );
+        assert_eq!(info.stream_counts.incoming, 0);
+        assert_eq!(info.stream_counts.outgoing, 0);
 
         // Its RPC ops answer for this host.
         let nc = ctx.bus_connect().unwrap();
@@ -231,12 +252,39 @@ fn bus_run_serves_until_stopped() {
             text_before_json.contains(&format!("  mux: serving ({})\n", expected_mux.display())),
             "{text_before_json}"
         );
+        assert!(
+            text_before_json.contains(&format!(
+                "  stream: serving ({}; active: 0 in, 0 out)\n",
+                expected_stream.display()
+            )),
+            "{text_before_json}"
+        );
         bus_status(ctx, true).unwrap();
         let json_out: serde_json::Value = serde_json::from_str(&env.take_out()).unwrap();
         assert_eq!(json_out["mux"], serde_json::json!("serving"), "{json_out}");
         assert_eq!(
             json_out["mux_socket"],
             serde_json::json!(expected_mux.to_string_lossy()),
+            "{json_out}"
+        );
+        assert_eq!(
+            json_out["stream"],
+            serde_json::json!("serving"),
+            "{json_out}"
+        );
+        assert_eq!(
+            json_out["stream_socket"],
+            serde_json::json!(expected_stream.to_string_lossy()),
+            "{json_out}"
+        );
+        assert_eq!(
+            json_out["stream_counts"]["incoming"],
+            serde_json::json!(0),
+            "{json_out}"
+        );
+        assert_eq!(
+            json_out["stream_counts"]["outgoing"],
+            serde_json::json!(0),
             "{json_out}"
         );
         // Re-emit text status so the assertions below keep checking the original lines too.
@@ -246,6 +294,10 @@ fn bus_run_serves_until_stopped() {
         assert!(
             !expected_mux.exists(),
             "mux.sock should be removed after bus stops"
+        );
+        assert!(
+            !expected_stream.exists(),
+            "stream.sock should be removed after bus stops"
         );
     });
     let out = env.take_out();
@@ -265,7 +317,9 @@ fn bus_run_serves_until_stopped() {
     // The ops the default serves that the list leaves out, and how to add them.
     assert!(
         out.contains("  not served to peers (the default serves them): capture, send, ")
-            && out.contains(", cleanup, revive, restart; to serve every op: agent bus restart --remote-ops list,status,capture,"),
+            && out.contains(
+                ", cleanup, revive, restart, stream; to serve every op: agent bus restart --remote-ops list,status,capture,"
+            ),
         "{out}"
     );
     assert!(out.ends_with("agent bus stopping\n"), "{out}");
@@ -1316,11 +1370,17 @@ fn left_out_ops_names_what_a_saved_list_lacks() {
         .map(|s| s.to_string())
         .collect();
     assert_eq!(left_out_ops(&all), None);
-    let old: Vec<String> = all.iter().filter(|o| *o != "restart").cloned().collect();
+    let old: Vec<String> = all
+        .iter()
+        .filter(|o| *o != agent_bus::OP_STREAM)
+        .cloned()
+        .collect();
     let line = left_out_ops(&old).unwrap();
     assert!(
-        line.starts_with("  not served to peers (the default serves them): restart; ")
-            && line.ends_with(&format!("--remote-ops {}\n", all.join(","))),
+        line.starts_with(&format!(
+            "  not served to peers (the default serves them): {}; ",
+            agent_bus::OP_STREAM
+        )) && line.ends_with(&format!("--remote-ops {}\n", all.join(","))),
         "{line}"
     );
 }

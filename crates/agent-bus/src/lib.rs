@@ -18,6 +18,7 @@ pub mod identity;
 pub mod practice_client;
 pub mod rpc;
 mod runtime;
+pub mod stream;
 pub mod tasks_client;
 pub mod zconfig;
 
@@ -62,4 +63,10 @@ pub use rpc::{
     Handler, MAX_IN_FLIGHT, MAX_INPUT_IN_FLIGHT, MAX_SCREEN_IN_FLIGHT, RpcServer, serve_rpc,
 };
 pub use runtime::{CancelFn, Context, ContextError, DoneGuard, is_canceled, is_deadline_exceeded};
+pub use stream::{
+    FRAME_TAG_DATA, FRAME_TAG_FIN, FRAME_TAG_RST, FRAME_TAG_WIN, FrameError, LinkFeedEvent,
+    LinkSubscription, LinkTracker, LinkTryRecv, OpenedStream, ResolvedService, STREAM_PRIORITY,
+    ServiceResolver, StreamDialError, StreamDialer, StreamErrorCode, StreamFrame, StreamTarget,
+    StreamTargetConfig,
+};
 pub use tasks_client::task_store_hosts;
