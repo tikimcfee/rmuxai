@@ -240,6 +240,7 @@ pub const READS: &[&str] = &[
     "task config sources show",
     "practice status",
     "practice proposals",
+    "bus ops",
     "decide list",
     "decide show",
     "bus status",
@@ -427,6 +428,8 @@ pub const WRITES: &[&str] = &[
     "dream act cleanup-agent",
     "dream act crawl",
     "practice publish",
+    "practice propose",
+    "practice answer",
     "practice sync",
     "practice set-source",
 ];

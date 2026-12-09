@@ -277,6 +277,7 @@ fn bus_run_serves_until_stopped() {
                     "events_unsubscribe",
                     "transcript_tail",
                     "transcript_session",
+                    "practice",
                 ]
             );
         }
