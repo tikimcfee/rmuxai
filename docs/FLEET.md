@@ -183,6 +183,7 @@ client records on its host that point at it.
 
 ```
 agent run build.sh [args...]          # run it in its own memory-limited scope, wait, exit with its code
+agent run --slot heavy build.sh       # wait for one of config run.slots.heavy (flock, no polling)
 agent run --memory-max 24G --memory-high 20G build.sh
 agent run --memory-max 24G --no-limit-ok build.sh   # run even where 24G can't be applied
 agent run --list [--all]              # running jobs (all: finished too)
@@ -197,14 +198,15 @@ who started it (agent or person), host, cwd and start time; then the copy it run
 the unit and the limits systemd applied; then the end time and exit code (or that it
 never started, and why: `not_run`).
 
-What runs is the job's own copy of the content read, `<data dir>/jobs/<id>/script`
-(mode 0700, in directories of mode 0700), in the directory `run` was started in, so the
-record is what ran whatever happens to the file meanwhile. A script with a `#!` line
-runs with the interpreter it names (as the kernel would), an executable binary as
-itself, anything else with `sh`. The difference from running the file itself: the
-script's `$0` is the copy's path, so a script that finds its siblings by `$0` should
-use `$AGENT_RUN_SCRIPT` (the original's absolute path); `$AGENT_JOB_ID` is the job's
-id.
+A local file script runs in place in the directory `run` was started in, so `$0` and
+`dirname "$0"` resolve sibling files inside its checkout; `<data dir>/jobs/<id>/script`
+(mode 0700, in directories of mode 0700) is still saved as the pre-run snapshot with its
+`sha256`, and editing a local script while it runs can misbehave. A promoted script
+(including `--task` checks) runs its immutable `<data dir>/jobs/<id>/script` copy so the
+verified `sha256` cannot change between read and exec. A script with a `#!` line runs
+with the interpreter it names (as the kernel would), an executable binary as itself,
+anything else with `sh`. `$AGENT_RUN_SCRIPT` holds the original's absolute path and
+`$AGENT_JOB_ID` is the job's id.
 
 On Linux the script runs as `systemd-run --user --scope --unit
 agent-job-<store>-<id>.scope -p MemoryHigh=... -p MemoryMax=... -p MemorySwapMax=...`,
@@ -243,7 +245,16 @@ The environment gets `CARGO_BUILD_JOBS=12` unless the caller set it (even to emp
 and inherits `TMPDIR` as set (or leaves it unset for the OS default). Scratch written
 to a `tmpfs` `/tmp` counts against the job's memory limits (`MemorySwapMax=0`), so a
 job that writes gigabytes of scratch should point `TMPDIR` at disk (for example
-`/var/tmp`). Jobs run in parallel; there is no lock. On macOS the script runs
+`/var/tmp`). Jobs run in parallel unless `--slot NAME` is given. `--slot NAME` acquires one of `N`
+host-wide `O_CLOEXEC` `flock(2)` locks configured under `run.slots.<name>` in
+`<data dir>/config.json` (`<data dir>/run-slots/<name>-1.lock` .. `<name>-<N>.lock`,
+mode 0600, needing no cleanup beyond the lock files). When all `N` slots are busy, `run`
+prints who holds the chosen slot (pid, caller, job id, script) and blocks on one slot
+(the oldest holder, breaking ties by `pid % N`) with no polling; it may wait while
+another slot frees, which is acceptable for small `N`. The slot is acquired after fast
+validation and before `--task` source sampling and job-row creation, and is released
+automatically by the kernel when `agent run` exits (detached children do not inherit
+the `O_CLOEXEC` fd). On macOS the script runs
 plainly and only the record is kept (an explicit limit is refused there too). Before
 each run it also asks systemd to treat g3d-termd's user units as the last to kill
 (`ManagedOOMPreference=avoid`), where systemd honours that; it says once if it can't.

@@ -223,7 +223,8 @@ fn provenance_is_recorded() {
         let j: Job = e.store.get_job(f.job.id).unwrap().unwrap();
         assert_eq!(j.script, "build.sh");
         assert_eq!(j.path, path.to_string_lossy());
-        assert_eq!(j.ran, e.copy_of(j.id).to_string_lossy());
+        assert_eq!(j.ran, path.to_string_lossy());
+        assert_eq!(std::fs::read_to_string(e.copy_of(j.id)).unwrap(), body);
         assert_eq!(j.sha256, run::sha256_hex(body.as_bytes()));
         let sha = Command::new("sha256sum").arg(&path).output();
         if let Ok(out) = sha {
@@ -604,21 +605,28 @@ fn promotion_is_checked_against_the_record_not_the_file() {
     assert_eq!(hand("hand.sh", false).unwrap().outcome, PromoteOutcome::New);
 }
 
-/// review-3 1.4: what runs is the job's own copy of what was read, so a
-/// script changed between the read and the exec (here by a systemd-run that
-/// edits it first) still runs as recorded. Both ways: the scope (a wrapper
-/// around the real systemd-run) and the plain run after a failed one.
+/// Promoted scripts (including `--task` checks) run from their immutable
+/// `jobs/<id>/script` copy, so mutating `<data dir>/scripts/<name>` between
+/// the read and the exec still runs the verified bytes as recorded.
 #[test]
-fn what_runs_is_the_recorded_copy() {
+fn promoted_script_runs_recorded_copy() {
     let e = Env::new();
-    let orig = e.script(
-        "mutable.sh",
-        "echo ORIGINAL > out.txt; echo \"$0\" > zero.txt; exit 0\n",
-        true,
-    );
+    let orig_body = "echo ORIGINAL > out.txt; echo \"$0\" > zero.txt; exit 0\n";
+    let src = e.script("mutable.sh", orig_body, true);
+    let promoted = run::promote(
+        &e.store,
+        &e.data_dir(),
+        &e.cwd(),
+        src.to_str().unwrap(),
+        Some("mutable-check"),
+        "tester",
+        false,
+    )
+    .unwrap();
+    let promoted_path = PathBuf::from(&promoted.path);
     let mutate = format!(
         "printf 'echo MUTATED > out.txt; exit 42\\n' > '{}'\n",
-        orig.display()
+        promoted_path.display()
     );
     let failing = e.tool(
         "mutating-failing-systemd-run",
@@ -633,29 +641,22 @@ fn what_runs_is_the_recorded_copy() {
         cases.push((real, true));
     }
     for (systemd_run, scoped) in cases {
-        std::fs::write(
-            &orig,
-            "echo ORIGINAL > out.txt; echo \"$0\" > zero.txt; exit 0\n",
-        )
-        .unwrap();
-        let mut o = e.opts("mutable.sh", &[], true);
+        std::fs::write(&promoted_path, orig_body).unwrap();
+        let mut o = e.opts("mutable-check", &[], true);
         o.systemd_run = systemd_run;
         let f = run::start(&e.store, &o).unwrap();
         assert_eq!(f.exit_code, 0, "scoped {scoped}");
         assert_eq!(e.read("out.txt"), "ORIGINAL\n");
-        // The stand-in systemd-run rewrote the original between the copy and the run; macOS runs
-        // no systemd-run, so there the original stays as written (and the copy still runs).
+        // The stand-in systemd-run rewrote the promoted file between the copy and the run;
+        // macOS runs no systemd-run, so there the file stays as written (and the copy still runs).
         if cfg!(target_os = "linux") {
             assert_eq!(
-                std::fs::read_to_string(&orig).unwrap(),
+                std::fs::read_to_string(&promoted_path).unwrap(),
                 "echo MUTATED > out.txt; exit 42\n"
             );
         }
         let j = e.store.get_job(f.job.id).unwrap().unwrap();
-        assert_eq!(
-            j.content,
-            "echo ORIGINAL > out.txt; echo \"$0\" > zero.txt; exit 0\n"
-        );
+        assert_eq!(j.content, orig_body);
         assert_eq!(j.sha256, run::sha256_hex(j.content.as_bytes()));
         assert_eq!(!j.unit.is_empty(), scoped);
         // The copy: what was recorded, private, and $0 is its path.
@@ -666,6 +667,35 @@ fn what_runs_is_the_recorded_copy() {
         assert_eq!(mode(copy.parent().unwrap()), 0o700);
         assert_eq!(mode(copy.parent().unwrap().parent().unwrap()), 0o700);
         assert_eq!(e.read("zero.txt").trim(), copy.to_string_lossy());
+    }
+}
+
+/// Friction #130: local file scripts execute in place so `$0` / `dirname "$0"`
+/// finds sibling files inside their repo checkout, while `jobs/<id>/script`
+/// still records the pre-run snapshot and `sha256`.
+#[test]
+fn local_script_runs_in_place_and_finds_siblings() {
+    let e = Env::new();
+    let tools = e.work().join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    std::fs::write(tools.join("lib.txt"), "from-sibling\n").unwrap();
+    let body = "#!/bin/sh\ndir=$(dirname \"$0\")\ncat \"$dir/lib.txt\" > sibling.out\nprintf '%s\\n' \"$0\" > zero.out\n";
+    let script_path = tools.join("smoke.sh");
+    agent_base::util::write_exec_script(&script_path, body, 0o755).unwrap();
+
+    for systemd in modes() {
+        let f = run::start(&e.store, &e.opts("tools/smoke.sh", &[], systemd)).unwrap();
+        assert_eq!(f.exit_code, 0, "systemd {systemd}");
+        assert_eq!(e.read("sibling.out"), "from-sibling\n");
+        assert_eq!(e.read("zero.out").trim(), script_path.to_string_lossy());
+        let j = e.store.get_job(f.job.id).unwrap().unwrap();
+        assert_eq!(j.path, script_path.to_string_lossy());
+        assert_eq!(j.ran, script_path.to_string_lossy());
+        assert_eq!(j.sha256, run::sha256_hex(body.as_bytes()));
+        assert_eq!(j.content, body);
+        let snap = e.copy_of(j.id);
+        assert_eq!(std::fs::read_to_string(&snap).unwrap(), body);
+        assert_eq!(mode(&snap), 0o700);
     }
 }
 
@@ -1422,6 +1452,217 @@ fn job_captures_stdout_and_stderr_to_output_log_in_both_modes() {
         assert!(tail.text.contains("stderr failure detail"));
         assert!(!tail.truncated_for_display);
     }
+}
+
+fn make_fifo(path: &Path) {
+    let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    // SAFETY: valid NUL-terminated path.
+    let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
+    assert_eq!(
+        rc,
+        0,
+        "mkfifo({}): {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+}
+
+struct LineChannelWriter {
+    tx: std::sync::mpsc::Sender<String>,
+    buf: Vec<u8>,
+}
+
+impl std::io::Write for LineChannelWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=pos).collect();
+            let _ = self
+                .tx
+                .send(String::from_utf8_lossy(&line).trim_end().to_string());
+        }
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Two runs contending on a 1-slot pool serialize cleanly (zero sleeps,
+/// FIFO barriers), waiter prints holder info, and a detached background child
+/// spawned by run 1 cannot keep the O_CLOEXEC lock fd held after run 1 exits.
+#[test]
+fn slot_serializes_contending_runs_and_detached_child_cannot_hold_slot() {
+    let e = Env::new();
+    let ready_fifo = e.work().join("ready.fifo");
+    let release_fifo = e.work().join("release.fifo");
+    make_fifo(&ready_fifo);
+    make_fifo(&release_fifo);
+
+    e.script(
+        "hold.sh",
+        "#!/bin/sh\necho 1-start >> order.log\nprintf 'ready\\n' > ready.fifo\nread _ < release.fifo\nsleep 300 >/dev/null 2>&1 </dev/null &\necho $! > detached.pid\necho 1-end >> order.log\n",
+        true,
+    );
+    e.script(
+        "after.sh",
+        "#!/bin/sh\necho 2-start >> order.log\necho 2-end >> order.log\n",
+        true,
+    );
+
+    let db = e.dir.path().join(".rmuxai/rmuxai.db");
+    let data_dir = e.data_dir();
+    let req = run::SlotRequest {
+        name: "heavy".into(),
+        count: 1,
+    };
+
+    let mut o1 = e.opts("hold.sh", &[], false);
+    o1.slot = Some(req.clone());
+    let db1 = db.clone();
+    let t1 = std::thread::spawn(move || {
+        let s = Store::open(&db1).unwrap();
+        run::start(&s, &o1).unwrap()
+    });
+
+    // Event barrier: wait until run 1 is inside `hold.sh` (holding slot 1/1
+    // with its job ID already written to the lock file).
+    let ready = std::fs::read_to_string(&ready_fifo).unwrap();
+    assert_eq!(ready.trim(), "ready");
+
+    // Start contender 2: it must print who holds slot 1/1 and block in flock.
+    let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
+    let data2 = data_dir.clone();
+    let req2 = req.clone();
+    let db2 = db.clone();
+    let o2 = e.opts("after.sh", &[], false);
+    let t2 = std::thread::spawn(move || {
+        let mut w = LineChannelWriter {
+            tx: line_tx,
+            buf: Vec::new(),
+        };
+        let guard =
+            run::SlotGuard::acquire_with_writer(&data2, &req2, "waiter", "after.sh", false, &mut w)
+                .unwrap();
+        assert!(guard.waited());
+        let s = Store::open(&db2).unwrap();
+        let finished = run::start(&s, &o2).unwrap();
+        drop(guard);
+        finished
+    });
+
+    let waiting_line = line_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("contender must print waiting line before blocking on flock");
+    assert!(
+        waiting_line
+            .contains("agent run: slot heavy (1/1 busy); waiting on slot 1/1 held by tester")
+            && waiting_line.contains("job 1")
+            && waiting_line.contains("hold.sh"),
+        "unexpected waiting line: {waiting_line:?}"
+    );
+
+    // Release run 1: it spawns a detached `sleep 300` and exits.
+    std::fs::write(&release_fifo, "go\n").unwrap();
+    let f1 = t1.join().unwrap();
+    assert_eq!(f1.exit_code, 0);
+
+    // Contender 2 must acquire immediately even while the detached child lives.
+    let acquired_line = line_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("contender must acquire slot after holder exits");
+    assert_eq!(acquired_line, "agent run: slot heavy acquired (slot 1/1)");
+    let f2 = t2.join().unwrap();
+    assert_eq!(f2.exit_code, 0);
+
+    // Clean up the detached background child by its recorded PID.
+    if let Ok(pid_str) = std::fs::read_to_string(e.work().join("detached.pid"))
+        && let Ok(pid) = pid_str.trim().parse::<libc::pid_t>()
+        && pid > 0
+    {
+        // SAFETY: sending SIGTERM to the child PID this test spawned.
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+    }
+
+    assert_eq!(e.read("order.log"), "1-start\n1-end\n2-start\n2-end\n");
+}
+
+/// With `count = 2`, two runs hold slots concurrently while a 3rd blocks
+/// until one exits (zero sleeps, FIFO barriers).
+#[test]
+fn slot_allows_n_concurrent_runs_and_blocks_third() {
+    let e = Env::new();
+    let ready1 = e.work().join("ready1.fifo");
+    let release1 = e.work().join("release1.fifo");
+    let ready2 = e.work().join("ready2.fifo");
+    let release2 = e.work().join("release2.fifo");
+    for f in [&ready1, &release1, &ready2, &release2] {
+        make_fifo(f);
+    }
+
+    e.script(
+        "hold-n.sh",
+        "#!/bin/sh\nprintf 'ready\\n' > \"$1\"\nread _ < \"$2\"\n",
+        true,
+    );
+
+    let db = e.dir.path().join(".rmuxai/rmuxai.db");
+    let data_dir = e.data_dir();
+    let req = run::SlotRequest {
+        name: "pair".into(),
+        count: 2,
+    };
+
+    let mut o1 = e.opts("hold-n.sh", &["ready1.fifo", "release1.fifo"], false);
+    o1.slot = Some(req.clone());
+    let db1 = db.clone();
+    let t1 = std::thread::spawn(move || {
+        let s = Store::open(&db1).unwrap();
+        run::start(&s, &o1).unwrap()
+    });
+
+    let mut o2 = e.opts("hold-n.sh", &["ready2.fifo", "release2.fifo"], false);
+    o2.slot = Some(req.clone());
+    let db2 = db.clone();
+    let t2 = std::thread::spawn(move || {
+        let s = Store::open(&db2).unwrap();
+        run::start(&s, &o2).unwrap()
+    });
+
+    // Both runs reach their ready FIFOs concurrently, proving both slots work.
+    assert_eq!(std::fs::read_to_string(&ready1).unwrap().trim(), "ready");
+    assert_eq!(std::fs::read_to_string(&ready2).unwrap().trim(), "ready");
+
+    // 3rd contender sees 2/2 busy and blocks until released.
+    let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
+    let data3 = data_dir.clone();
+    let req3 = req.clone();
+    let t3 = std::thread::spawn(move || {
+        let mut w = LineChannelWriter {
+            tx: line_tx,
+            buf: Vec::new(),
+        };
+        let g =
+            run::SlotGuard::acquire_with_writer(&data3, &req3, "third", "third.sh", false, &mut w)
+                .unwrap();
+        assert!(g.waited());
+    });
+
+    let waiting = line_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("3rd contender must report waiting");
+    assert!(
+        waiting.contains("agent run: slot pair (2/2 busy); waiting on slot "),
+        "unexpected waiting line: {waiting:?}"
+    );
+
+    std::fs::write(&release1, "go\n").unwrap();
+    std::fs::write(&release2, "go\n").unwrap();
+    assert_eq!(t1.join().unwrap().exit_code, 0);
+    assert_eq!(t2.join().unwrap().exit_code, 0);
+    t3.join().unwrap();
 }
 
 #[test]

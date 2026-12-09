@@ -76,6 +76,63 @@ pub struct Config {
 
     /// Fleet task & decision store settings (`"tasks": { "floors": { ... }, "checks": { ... } }`).
     pub tasks: TasksConfig,
+
+    /// `agent run` settings (`"run": { "slots": { "<name>": <count> } }`).
+    pub run: RunConfig,
+}
+
+/// Maximum concurrency count allowed for one configured `run.slots` entry.
+pub const MAX_RUN_SLOT_COUNT: usize = 64;
+
+/// `agent run` configuration (`Config.run`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunConfig {
+    /// Host-wide shared run slots (`name -> max concurrent runs`, each in `1..=64`).
+    pub slots: std::collections::BTreeMap<String, usize>,
+}
+
+impl RunConfig {
+    /// Validates every configured run slot entry.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        for (name, &count) in &self.slots {
+            validate_run_slot_entry(name, count)?;
+        }
+        Ok(())
+    }
+
+    /// Returns the configured slot count for `name`, if defined.
+    pub fn slot_count(&self, name: &str) -> Option<usize> {
+        self.slots.get(name).copied()
+    }
+}
+
+/// Validates a `run.slots` slot name: 1..=64 ASCII bytes of `[A-Za-z0-9._-]`,
+/// not starting with `.` (safe path component for `<data dir>/run-slots/<name>-<i>.lock`).
+pub fn validate_run_slot_name(name: &str) -> anyhow::Result<()> {
+    let ok = !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if !ok {
+        anyhow::bail!(
+            "invalid run slot name {}: use 1 to 64 bytes of [A-Za-z0-9._-], not starting with '.'",
+            crate::gostd::strconv::quote(name)
+        );
+    }
+    Ok(())
+}
+
+/// Validates one `run.slots` entry (`name -> count`).
+pub fn validate_run_slot_entry(name: &str, count: usize) -> anyhow::Result<()> {
+    validate_run_slot_name(name)?;
+    if count == 0 || count > MAX_RUN_SLOT_COUNT {
+        anyhow::bail!(
+            "run.slots.{name}: slot count must be between 1 and {MAX_RUN_SLOT_COUNT} (got {count})"
+        );
+    }
+    Ok(())
 }
 
 /// One registered promoted check entry in `Config.tasks.checks` (`source -> check`).
@@ -453,6 +510,27 @@ pub fn default_config() -> Config {
     cfg
 }
 
+/// Name of the optional host config file inside `<data dir>`.
+pub const CONFIG_FILE: &str = "config.json";
+
+/// Path to `<data dir>/config.json`.
+pub fn data_dir_config_path(data_dir: &str) -> String {
+    filepath::join(&[data_dir, CONFIG_FILE])
+}
+
+/// Loads default configuration, overlaying `<data dir>/config.json` if present.
+/// Missing `config.json` returns [`default_config`]; an unreadable or invalid
+/// `config.json` returns an error.
+pub fn load_default_config() -> anyhow::Result<Config> {
+    let base_dir = get_storage_dir();
+    let path = data_dir_config_path(&base_dir);
+    match std::fs::metadata(&path) {
+        Ok(_) => load_from_file(&path).with_context(|| format!("loading {path}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(default_config()),
+        Err(e) => Err(e).with_context(|| format!("stating {path}")),
+    }
+}
+
 /// Loads configuration from a JSON file, over the defaults.
 pub fn load_from_file(path: &str) -> anyhow::Result<Config> {
     let data = os::read_file(path).context("reading config file")?;
@@ -496,6 +574,7 @@ const FIELDS: &[&str] = &[
     "termd_binary",
     "g3d_binary",
     "tasks",
+    "run",
 ];
 
 impl Config {
@@ -611,6 +690,7 @@ impl Config {
             "termd_binary" => string(&mut self.termd_binary),
             "g3d_binary" => string(&mut self.g3d_binary),
             "tasks" => self.set_tasks_field(value),
+            "run" => self.set_run_field(value),
             _ => Ok(()),
         }
     }
@@ -725,6 +805,57 @@ impl Config {
         Ok(())
     }
 
+    fn set_run_field(&mut self, value: &Value) -> anyhow::Result<()> {
+        let obj = match value {
+            Value::Null => return Ok(()),
+            Value::Object(o) => o,
+            _ => anyhow::bail!(
+                "json: cannot unmarshal {} into Go struct field Config.run of type config.RunConfig",
+                json_kind(value)
+            ),
+        };
+        for (k, v) in obj {
+            if !equal_fold(k, "slots") {
+                continue;
+            }
+            let slots = match v {
+                Value::Null => continue,
+                Value::Object(m) => m,
+                _ => anyhow::bail!(
+                    "json: cannot unmarshal {} into Go struct field RunConfig.slots of type map[string]int",
+                    json_kind(v)
+                ),
+            };
+            for (name, count_val) in slots {
+                match count_val {
+                    Value::Null => {
+                        self.run.slots.remove(name);
+                    }
+                    Value::Number(n) => {
+                        let Some(raw) = n.as_i64() else {
+                            anyhow::bail!(
+                                "run.slots.{name}: slot count must be an integer between 1 and {MAX_RUN_SLOT_COUNT}"
+                            );
+                        };
+                        if raw <= 0 || raw > MAX_RUN_SLOT_COUNT as i64 {
+                            anyhow::bail!(
+                                "run.slots.{name}: slot count must be between 1 and {MAX_RUN_SLOT_COUNT} (got {raw})"
+                            );
+                        }
+                        let count = raw as usize;
+                        validate_run_slot_entry(name, count)?;
+                        self.run.slots.insert(name.clone(), count);
+                    }
+                    _ => anyhow::bail!(
+                        "json: cannot unmarshal {} into Go struct field RunConfig.slots.{name} of type int",
+                        json_kind(count_val)
+                    ),
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn apply_termd_env(&mut self) {
         let v = getenv("RMUXAI_TERMD_NS");
         if !v.is_empty() {
@@ -808,6 +939,11 @@ impl Config {
 /// The shared promoted scripts directory under `data_dir` (`<data dir>/scripts`).
 pub fn scripts_dir(data_dir: &str) -> String {
     filepath::join(&[data_dir, "scripts"])
+}
+
+/// The host-wide `agent run --slot` lock directory under `data_dir` (`<data dir>/run-slots`).
+pub fn run_slots_dir(data_dir: &str) -> String {
+    filepath::join(&[data_dir, "run-slots"])
 }
 
 impl Config {
@@ -972,5 +1108,38 @@ mod stage_text_tests {
                 )
                 .is_err()
         );
+
+        // `run.slots`: defaults to empty, parses `name -> count` (1..=64),
+        // allows null removal, rejects 0 / negative / >64 / non-int / bad names.
+        assert!(cfg.run.slots.is_empty());
+        cfg.unmarshal_json(br#"{"run":{"slots":{"heavy":2,"gpu":1}}}"#)
+            .unwrap();
+        assert_eq!(cfg.run.slot_count("heavy"), Some(2));
+        assert_eq!(cfg.run.slot_count("gpu"), Some(1));
+        assert_eq!(cfg.run.slot_count("missing"), None);
+        cfg.run.validate().unwrap();
+        cfg.unmarshal_json(br#"{"run":{"slots":{"gpu":null}}}"#)
+            .unwrap();
+        assert_eq!(cfg.run.slot_count("gpu"), None);
+        assert_eq!(cfg.run.slot_count("heavy"), Some(2));
+
+        for bad_json in [
+            r#"{"run":{"slots":{"heavy":0}}}"#,
+            r#"{"run":{"slots":{"heavy":-1}}}"#,
+            r#"{"run":{"slots":{"heavy":65}}}"#,
+            r#"{"run":{"slots":{"heavy":1.5}}}"#,
+            r#"{"run":{"slots":{"heavy":"2"}}}"#,
+            r#"{"run":{"slots":{"../escape":1}}}"#,
+            r#"{"run":{"slots":{".hidden":1}}}"#,
+            r#"{"run":{"slots":{"":1}}}"#,
+            r#"{"run":"bad"}"#,
+            r#"{"run":{"slots":[]}}"#,
+        ] {
+            let mut c = super::Config::default();
+            assert!(
+                c.unmarshal_json(bad_json.as_bytes()).is_err(),
+                "expected error for {bad_json}"
+            );
+        }
     }
 }

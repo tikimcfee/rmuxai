@@ -814,13 +814,13 @@ impl Ctx {
     /// that asks (termd(), service()): making them connects to nothing and can't
     /// fail once the namespace is valid.
     pub fn setup(&mut self, cmd: &Cmd) -> anyhow::Result<()> {
-        let mut cfg = match &self.base_cfg {
-            Some(c) => c.clone(),
-            None => config::default_config(),
+        let mut cfg = if !self.globals.backend_config.is_empty() {
+            config::load_from_file(&self.globals.backend_config).context("loading config")?
+        } else if let Some(c) = &self.base_cfg {
+            c.clone()
+        } else {
+            config::load_default_config()?
         };
-        if !self.globals.backend_config.is_empty() {
-            cfg = config::load_from_file(&self.globals.backend_config).context("loading config")?;
-        }
         if !self.globals.backend.is_empty() {
             cfg.backend = self.globals.backend.clone();
         }

@@ -260,12 +260,11 @@ fn run_records_jobs_and_exits_with_their_code() {
     let o = b.run(&["run", "--show", "2"]);
     assert_eq!(o.code, 0, "{}", o.stderr);
     let work = b.work().to_string_lossy().into_owned();
-    let data = b.data_dir().to_string_lossy().into_owned();
     for want in [
         "Job 2: fail.sh\n".to_string(),
         "Status:   exited 3 after 0s\n".to_string(),
         format!(" by user on hub, in {work}\n"),
-        format!("Ran:      {data}/jobs/2/script (a copy of {work}/fail.sh)\n"),
+        format!("Ran:      {work}/fail.sh\n"),
         "Scope:    none (no memory limits)\n".to_string(),
         format!("Note:     {}: ran plainly, no memory limits\n", no_scope()),
         "Script:\n#!/bin/sh\nexit 3\n".to_string(),
@@ -282,7 +281,7 @@ fn run_records_jobs_and_exits_with_their_code() {
     assert_eq!(job["by"], "user");
     assert_eq!(job["host"], "hub");
     assert_eq!(job["unit"], "");
-    assert_eq!(job["ran"], format!("{data}/jobs/2/script"));
+    assert_eq!(job["ran"], format!("{work}/fail.sh"));
     assert_eq!(job["not_run"], false);
     assert!(
         job["ended_at"].is_string() && job["found_gone_at"].is_null(),
@@ -318,6 +317,153 @@ fn run_records_jobs_and_exits_with_their_code() {
             .contains("  3 run --no-protect fail.sh  # job 2 (fail.sh) exited 3"),
         "{}",
         o.stdout
+    );
+}
+
+#[test]
+fn run_slot_cli_waits_for_holder_and_rejects_unknown() {
+    use std::io::BufRead as _;
+
+    let b = Bin::new();
+    std::fs::create_dir_all(b.data_dir()).unwrap();
+    std::fs::write(
+        b.data_dir().join("config.json"),
+        r#"{"run":{"slots":{"heavy":1}}}"#,
+    )
+    .unwrap();
+
+    b.script("first.sh", "echo 1-start >> order.log\nprintf 'ready\\n' > ready.fifo\nread _ < release.fifo\necho 1-end >> order.log\n", true);
+    b.script(
+        "second.sh",
+        "echo 2-start >> order.log\necho 2-end >> order.log\n",
+        true,
+    );
+
+    // Unknown slot fails fast naming configured slots and config key.
+    let bad = b.run(&["run", "--no-protect", "--slot", "nope", "second.sh"]);
+    assert_eq!(bad.code, 1);
+    assert!(
+        bad.stderr.contains("unknown run slot \"nope\"")
+            && bad.stderr.contains("heavy=1")
+            && bad.stderr.contains("run.slots.nope"),
+        "unexpected unknown-slot stderr: {}",
+        bad.stderr
+    );
+
+    // Unknown slot with --task also fails fast before touching the task store.
+    let bad_task = b.run(&[
+        "run",
+        "--no-protect",
+        "--slot",
+        "nope",
+        "--task",
+        "hub-t1",
+        "second.sh",
+    ]);
+    assert_eq!(bad_task.code, 1);
+    assert!(
+        bad_task.stderr.contains("unknown run slot \"nope\""),
+        "unexpected --task unknown-slot stderr: {}",
+        bad_task.stderr
+    );
+
+    // --slot is rejected with --list.
+    let bad_list = b.run(&["run", "--slot", "heavy", "--list"]);
+    assert_eq!(bad_list.code, 1);
+    assert!(
+        bad_list
+            .stderr
+            .contains("--slot goes with running a script"),
+        "unexpected --slot --list stderr: {}",
+        bad_list.stderr
+    );
+
+    // Two real `agent run --slot heavy` subprocesses contend on slot 1/1.
+    let ready_fifo = b.work().join("ready.fifo");
+    let release_fifo = b.work().join("release.fifo");
+    for f in [&ready_fifo, &release_fifo] {
+        let c = std::ffi::CString::new(f.to_str().unwrap()).unwrap();
+        // SAFETY: valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    }
+
+    let c1 = b
+        .command(
+            &b.work(),
+            &[],
+            &["run", "--no-protect", "--slot", "heavy", "first.sh"],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid1 = c1.id();
+
+    // Wait until child 1 is inside `first.sh` (holding slot 1/1 with job 1).
+    assert_eq!(
+        std::fs::read_to_string(&ready_fifo).unwrap().trim(),
+        "ready"
+    );
+
+    // Start child 2 and wait on its stderr waiting notice (zero sleeps).
+    let mut c2 = b
+        .command(
+            &b.work(),
+            &[],
+            &["run", "--no-protect", "--slot", "heavy", "second.sh"],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let c2_stderr = c2.stderr.take().unwrap();
+    let mut reader = std::io::BufReader::new(c2_stderr);
+    let mut saw_waiting = false;
+    let mut c2_lines = Vec::new();
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap() > 0 {
+        let trimmed = line.trim_end().to_string();
+        c2_lines.push(trimmed.clone());
+        line.clear();
+        if trimmed.contains("waiting on slot 1/1") {
+            assert!(
+                trimmed.contains(&format!("pid {pid1}"))
+                    && trimmed.contains("job 1")
+                    && trimmed.contains("first.sh"),
+                "waiting line missing holder details: {trimmed:?}"
+            );
+            saw_waiting = true;
+            break;
+        }
+    }
+    assert!(
+        saw_waiting,
+        "child 2 never printed waiting line: {c2_lines:?}"
+    );
+
+    // Release child 1 so child 2 acquires the slot and completes.
+    std::fs::write(&release_fifo, "go\n").unwrap();
+    let o1 = c1.wait_with_output().unwrap();
+    assert!(
+        o1.status.success(),
+        "child 1 failed: {}",
+        String::from_utf8_lossy(&o1.stderr)
+    );
+    while reader.read_line(&mut line).unwrap() > 0 {
+        c2_lines.push(line.trim_end().to_string());
+        line.clear();
+    }
+    let st2 = c2.wait().unwrap();
+    assert!(st2.success(), "child 2 failed: {c2_lines:?}");
+    assert!(
+        c2_lines
+            .iter()
+            .any(|l| l == "agent run: slot heavy acquired (slot 1/1)"),
+        "child 2 missing acquired line: {c2_lines:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(b.work().join("order.log")).unwrap(),
+        "1-start\n1-end\n2-start\n2-end\n"
     );
 }
 

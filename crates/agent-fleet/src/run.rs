@@ -24,6 +24,7 @@ mod limits;
 mod output;
 mod process;
 mod script;
+mod slot;
 mod systemd;
 
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
@@ -48,6 +49,7 @@ pub use script::{
     job_dir, promote, promote_bytes, resolve, scripts_dir, sha256_hex, unpromote, validate_name,
     write_job_copy,
 };
+pub use slot::{SlotGuard, SlotHolder, SlotRequest, format_waiting_line, slot_lock_path};
 pub use systemd::{
     CmdOutput, ProtectReport, SCOPE_WRAPPER, ShownLimits, is_termd_unit, parse_shown_limits,
     protect_termd, protect_termd_with, scope_command, show_limits_command, stop_command,
@@ -130,6 +132,8 @@ pub struct StartOptions {
     pub cgroup_root: String,
     /// Ask systemd to spare g3d-termd's units first (protect_termd).
     pub protect_termd: bool,
+    /// Optional host-wide `flock` run slot (`--slot NAME`, count from `config.run.slots`).
+    pub slot: Option<SlotRequest>,
     /// Leave out the line start prints when the job starts. Problems are
     /// printed regardless.
     pub quiet: bool,
@@ -181,6 +185,7 @@ impl StartOptions {
             systemctl: "systemctl".to_string(),
             cgroup_root: "/sys/fs/cgroup".to_string(),
             protect_termd: true,
+            slot: None,
             quiet: false,
             on_job_change: None,
         }
@@ -324,6 +329,21 @@ pub fn start_with_source_sampler(
     let asked = asked(opts, &limits, ram)?;
     let executable = script::is_executable(&resolved.path);
 
+    // Acquire any requested host-wide run slot after fast upfront validation
+    // and BEFORE sampling the source checkout or recording the job row, so
+    // bad invocations fail immediately, `--task` samples when the check
+    // actually begins, and Ctrl-C while waiting leaves no `not_run` row.
+    let mut slot_guard = match &opts.slot {
+        Some(req) => Some(SlotGuard::acquire(
+            &opts.data_dir,
+            req,
+            &opts.by,
+            &resolved.given,
+            opts.quiet,
+        )?),
+        None => None,
+    };
+
     let pre_sample = match (sample_source, opts.source_dir.is_empty()) {
         (Some(sampler), false) => Some(sampler(Path::new(&opts.source_dir))?),
         _ => None,
@@ -358,6 +378,9 @@ pub fn start_with_source_sampler(
         ..Default::default()
     };
     store.create_job(&mut job)?;
+    if let Some(ref mut g) = slot_guard {
+        g.set_job_id(job.id);
+    }
     notify_job_change(opts.on_job_change.as_deref(), job.id);
     // From here a SIGTERM or SIGHUP is noted, not fatal: the job is stopped
     // (or never started) and its end recorded.
@@ -375,8 +398,23 @@ pub fn start_with_source_sampler(
             return Err(e);
         }
     };
-    job.ran = copy.clone();
-    let argv = job_command_line(&copy, &content, executable, &opts.args);
+    // Promoted scripts (including `--task` checks) run from their immutable
+    // `jobs/<id>/script` copy so pinned `sha256` verification stays TOCTOU-free.
+    // Local file scripts run in place so `$0` / `dirname "$0"` resolves sibling
+    // files inside their checkout (friction #130), while `jobs/<id>/script`
+    // remains the recorded snapshot of what was read before start.
+    let (ran_path, argv) = if resolved.promoted.is_some() {
+        (
+            copy.clone(),
+            job_command_line(&copy, &content, executable, &opts.args),
+        )
+    } else {
+        (
+            resolved.path.clone(),
+            command_line(&resolved.path, &content, executable, &opts.args),
+        )
+    };
+    job.ran = ran_path;
     let mut env = job_env(|k| std::env::var_os(k).is_some());
     env.push(("AGENT_JOB_ID".into(), job.id.to_string()));
     env.push(("AGENT_RUN_SCRIPT".into(), resolved.path.clone()));

@@ -2044,9 +2044,10 @@ never trusts a caller-supplied attribution.
 `crates/agent-fleet/src/run.rs` and `src/run/`, tables `jobs` and `scripts`
 in `crates/agent-store/src/jobs.rs`; design: [`docs/FLEET.md`](FLEET.md)
 "`agent run`: heavy jobs") runs a script file on disk with null stdin,
-inherited stdout/stderr, and no concurrency lock. It reads the script once and records its path, SHA-256,
-full content, caller, host, `cwd`, arguments and start time in `jobs`, writes
-that content to `<data dir>/jobs/<id>/script` (0700) and runs that copy (`ran`),
+captured/forwarded stdout+stderr (`jobs/<id>/output.log`), and optional host-wide `flock`
+slots (`--slot NAME`, `run.slots.<name>` in `config.json`, `<data dir>/run-slots/`). It reads the script once and records its path, SHA-256,
+full content, caller, host, `cwd`, arguments and start time in `jobs`, saves
+a pre-run snapshot at `<data dir>/jobs/<id>/script` (0700), and runs local file scripts in place (`ran = path`) or promoted/`--task` scripts from that immutable copy (`ran = copy`),
 then records the limits systemd applied, `ended_at` and `exit_code`, or
 `not_run` for a job whose script never started. Orphaned rows are settled
 against systemd unit or PID start-time liveness on `--list` / `--show`, with
