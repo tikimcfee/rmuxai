@@ -1820,3 +1820,82 @@ fn explicit_retired_remote_ops_refused_by_name_after_leaving_all_ops() {
     );
     assert!(b.restarts().is_empty(), "refused restart must not restart");
 }
+
+#[test]
+fn bus_rename_and_reissue_clean_empty_session_when_write_bundle_fails() {
+    crate::require_termd!();
+
+    // 1. `run_bus_rename`: create a non-empty directory at `<new_name>.pub.json`
+    // so `write_bundle` fails after `stop_running_bus` (`pause_bus_session`),
+    // and assert the freshly recreated empty `rmux-bus` session is removed.
+    {
+        let mut b = BusEnv::new(TestEnv::with_termd());
+        let _name = SessionName::set("rename-bundle-fail-rmux-bus");
+        let Some(()) = b.running_bus(BusInfo {
+            host: "local".into(),
+            client_url: "unixsock-stream/bus.sock".into(),
+            remote_ops: vec!["list".into()],
+            ..Default::default()
+        }) else {
+            return;
+        };
+        let termd = Arc::clone(b.env.termd_ops());
+        let session = bus_session();
+        termd.create_session(&session, &Default::default()).unwrap();
+
+        let dir = b.ctx().cfg().bus_dir();
+        let blocker = std::path::PathBuf::from(&dir).join("renamed.pub.json");
+        std::fs::create_dir_all(blocker.join("keep")).unwrap();
+
+        let args = rename_args("renamed");
+        let err = run_bus_rename(b.ctx(), &args)
+            .expect_err("write_bundle collision with directory must fail run_bus_rename");
+        assert!(
+            format!("{err:#}").contains("renamed.pub.json"),
+            "unexpected rename error: {err:#}"
+        );
+        assert!(
+            !termd.session_exists(&session).unwrap(),
+            "run_bus_rename must remove empty bus session when write_bundle fails"
+        );
+    }
+
+    // 2. `run_bus_reissue`: create a non-empty directory at `<host>.pub.json`
+    // so `write_bundle` fails after `stop_running_bus` (`pause_bus_session`),
+    // and assert the freshly recreated empty `rmux-bus` session is removed.
+    {
+        let mut b = BusEnv::new(TestEnv::with_termd());
+        let _name = SessionName::set("reissue-bundle-fail-rmux-bus");
+        let Some(()) = b.running_bus(BusInfo {
+            host: "local".into(),
+            client_url: "unixsock-stream/bus.sock".into(),
+            remote_ops: vec!["list".into()],
+            ..Default::default()
+        }) else {
+            return;
+        };
+        let termd = Arc::clone(b.env.termd_ops());
+        let session = bus_session();
+        termd.create_session(&session, &Default::default()).unwrap();
+
+        let dir = b.ctx().cfg().bus_dir();
+        let blocker = std::path::PathBuf::from(&dir).join("local.pub.json");
+        let _ = std::fs::remove_file(&blocker);
+        std::fs::create_dir_all(blocker.join("keep")).unwrap();
+
+        let args = BusReissueArgs {
+            url: String::new(),
+            args: Vec::new(),
+        };
+        let err = run_bus_reissue(b.ctx(), &args)
+            .expect_err("write_bundle collision with directory must fail run_bus_reissue");
+        assert!(
+            format!("{err:#}").contains("local.pub.json"),
+            "unexpected reissue error: {err:#}"
+        );
+        assert!(
+            !termd.session_exists(&session).unwrap(),
+            "run_bus_reissue must remove empty bus session when write_bundle fails"
+        );
+    }
+}

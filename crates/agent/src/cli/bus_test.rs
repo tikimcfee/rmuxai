@@ -2615,6 +2615,7 @@ impl StopEscalationTermd {
                 cwd: "/tmp".into(),
                 base_env: BTreeMap::new(),
                 req_env,
+                argv: None,
             })),
             recreated_from_spec: Mutex::new(None),
         }
@@ -3015,4 +3016,411 @@ fn start_bus_session_removes_empty_session_when_bus_exits_without_coming_up() {
         !termd.session_exists(&bus_session()).unwrap(),
         "start_bus_session must remove the empty bus session after BusWait::Exited"
     );
+}
+
+#[test]
+fn serve_bus_declares_alive_only_after_local_bus_answers() {
+    let Some(busd_bin) = busd_binary() else {
+        eprintln!("skipping: no agent-busd");
+        return;
+    };
+    let env = TestEnv::new();
+    let host = env.ctx.cfg().host.clone();
+    let bus_dir = PathBuf::from(env.ctx.cfg().bus_dir());
+    std::fs::create_dir_all(&bus_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bus_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    agent_bus::init_identity(&bus_dir, &host).unwrap();
+
+    let stop = BusStop::new().unwrap();
+    let cfg = env.ctx.cfg().clone();
+    let ctx = Ctx::new(Box::new(std::io::sink()), Box::new(std::io::sink()));
+    ctx.set_cfg(cfg);
+    ctx.set_termd(Arc::new(NoTerm));
+    let args = BusRunArgs {
+        listen: String::new(),
+        remote_ops: vec!["list".into()],
+        saved: false,
+        task_store: String::new(),
+        non_agent_namespaces: String::new(),
+        args: Vec::new(),
+    };
+
+    let mut watcher = crate::cli::bus_dir_watch::BusDirWatcher::open(&bus_dir);
+    let watch_fd = watcher.raw_fd().expect("BusDirWatcher fd");
+    let bus_dir_watch = bus_dir.clone();
+    let host_watch = host.clone();
+
+    std::thread::scope(|s| {
+        let run = s.spawn(|| serve_bus(&ctx, &args, Some(busd_bin.clone()), &stop));
+        let _stop_on_panic = StopOnDrop(&stop);
+
+        // Connect as soon as `bus.sock` appears, watch `rmux/<host>/alive`, and
+        // assert that the very instant `alive` fires, `local/bus` already answers.
+        let deadline = Instant::now() + BUS_START_TIMEOUT;
+        let nc = loop {
+            if let Ok(nc) = agent_bus::connect_local_timeout(
+                &bus_dir_watch,
+                &host_watch,
+                Duration::from_secs(2),
+            ) {
+                break nc;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "timed out connecting to bus.sock");
+            let ms =
+                libc::c_int::try_from(left.as_micros().div_ceil(1000)).unwrap_or(libc::c_int::MAX);
+            let mut pfd = libc::pollfd {
+                fd: watch_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: valid pollfd for watcher fd.
+            let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+            if rc > 0 {
+                watcher.drain_events(pfd.revents);
+            }
+        };
+
+        let (alive_tx, alive_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let alive_watch = nc
+            .watch_alive_timeout(
+                &agent_bus::subject_alive(&host_watch),
+                Duration::from_secs(5),
+                move || {
+                    let _ = alive_tx.try_send(());
+                },
+            )
+            .expect("watch own alive token");
+
+        alive_rx
+            .recv_timeout(BUS_START_TIMEOUT)
+            .expect("rmux/<host>/alive never fired");
+        let reply = nc
+            .request(
+                &agent_bus::subject_local(&host_watch, "bus"),
+                Vec::new(),
+                Duration::from_secs(2),
+            )
+            .expect("rmux/<host>/local/bus must already answer once alive is declared");
+        let info: BusInfo = serde_json::from_slice(&reply.data).expect("valid BusInfo JSON");
+        assert_eq!(info.host, host_watch);
+
+        drop(alive_watch);
+        nc.close();
+        stop.stop();
+        run.join().unwrap().expect("serve_bus exited cleanly");
+    });
+}
+
+#[test]
+fn start_bus_session_removes_empty_session_on_typing_failure() {
+    struct FailTypingTermd {
+        inner: StopEscalationTermd,
+        fail_send_keys: bool,
+        fail_enter: bool,
+    }
+    impl agent_termd::Ops for FailTypingTermd {
+        fn create_session(&self, name: &str, env: &HashMap<String, String>) -> anyhow::Result<()> {
+            self.inner.create_session(name, env)
+        }
+        fn create_session_in(
+            &self,
+            name: &str,
+            dir: &str,
+            env: &HashMap<String, String>,
+        ) -> anyhow::Result<()> {
+            self.inner.create_session_in(name, dir, env)
+        }
+        fn create_session_with_argv(
+            &self,
+            name: &str,
+            _argv: &[String],
+            env: &HashMap<String, String>,
+        ) -> anyhow::Result<()> {
+            self.inner.create_session(name, env)
+        }
+        fn kill_session(&self, name: &str) -> anyhow::Result<()> {
+            self.inner.kill_session(name)
+        }
+        fn respawn_pane(&self, name: &str) -> anyhow::Result<()> {
+            self.inner.respawn_pane(name)
+        }
+        fn session_exists(&self, name: &str) -> anyhow::Result<bool> {
+            self.inner.session_exists(name)
+        }
+        fn list_sessions(&self) -> anyhow::Result<Vec<agent_termd::Session>> {
+            self.inner.list_sessions()
+        }
+        fn send_keys(&self, _session: &str, _text: &str) -> anyhow::Result<()> {
+            if self.fail_send_keys {
+                anyhow::bail!("simulated send_keys failure");
+            }
+            Ok(())
+        }
+        fn paste_text(&self, _session: &str, _text: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn send_special_key(&self, _session: &str, key: &str) -> anyhow::Result<()> {
+            if self.fail_enter && key == "Enter" {
+                anyhow::bail!("simulated Enter key failure");
+            }
+            Ok(())
+        }
+        fn capture(&self, _session: &str, _lines: i32) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+        fn capture_styled(&self, _session: &str, _lines: i32) -> anyhow::Result<String> {
+            Ok(String::new())
+        }
+        fn pane_pids(&self) -> anyhow::Result<HashMap<i32, String>> {
+            self.inner.pane_pids()
+        }
+    }
+
+    let _name = SessionName::set("typing-fail-rmux-bus");
+    let mut dummy_shell = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let pane_pid = dummy_shell.id() as i32;
+
+    for (fail_send_keys, fail_enter, expect_msg) in [
+        (true, false, "simulated send_keys failure"),
+        (false, true, "simulated Enter key failure"),
+    ] {
+        let env = TestEnv::new();
+        env.no_bus();
+        let bus_dir = env.ctx.cfg().bus_dir();
+        let host = env.ctx.cfg().host.clone();
+        std::fs::create_dir_all(&bus_dir).unwrap();
+        agent_bus::init_identity(&bus_dir, &host).unwrap();
+
+        let inner = StopEscalationTermd::new(&bus_session(), pane_pid);
+        inner.exists.store(false, Ordering::SeqCst);
+        let termd = Arc::new(FailTypingTermd {
+            inner,
+            fail_send_keys,
+            fail_enter,
+        });
+        let mut cfg = env.ctx.cfg().clone();
+        cfg.agent_binary = "/bin/echo".into();
+        let ctx = Ctx::new(Box::new(Vec::new()), Box::new(Vec::new()));
+        ctx.set_cfg(cfg);
+        ctx.set_bus_connect(|| Err(agent_bus::ErrNoBus.into()));
+        ctx.set_termd(termd.clone());
+
+        let err = start_bus_session(&ctx, &BusSettings::default())
+            .expect_err("typing failure must fail start_bus_session");
+        assert!(
+            format!("{err:#}").contains(expect_msg),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            !termd.session_exists(&bus_session()).unwrap(),
+            "empty bus session must be cleaned up on {expect_msg}"
+        );
+    }
+
+    drop(dummy_shell.stdin.take());
+    let _ = dummy_shell.wait();
+}
+
+#[test]
+fn watch_bus_processes_and_escalation_survive_bus_processes_in_error() {
+    let Some(bin) = busd_binary() else {
+        eprintln!("skipping: no agent-busd");
+        return;
+    };
+    struct FailingPaneTermd {
+        inner: StopEscalationTermd,
+    }
+    impl agent_termd::Ops for FailingPaneTermd {
+        fn create_session(&self, name: &str, env: &HashMap<String, String>) -> anyhow::Result<()> {
+            self.inner.create_session(name, env)
+        }
+        fn create_session_in(
+            &self,
+            name: &str,
+            dir: &str,
+            env: &HashMap<String, String>,
+        ) -> anyhow::Result<()> {
+            self.inner.create_session_in(name, dir, env)
+        }
+        fn create_session_with_argv(
+            &self,
+            name: &str,
+            _argv: &[String],
+            env: &HashMap<String, String>,
+        ) -> anyhow::Result<()> {
+            self.inner.create_session(name, env)
+        }
+        fn kill_session(&self, name: &str) -> anyhow::Result<()> {
+            self.inner.kill_session(name)
+        }
+        fn respawn_pane(&self, name: &str) -> anyhow::Result<()> {
+            self.inner.respawn_pane(name)
+        }
+        fn session_exists(&self, name: &str) -> anyhow::Result<bool> {
+            self.inner.session_exists(name)
+        }
+        fn list_sessions(&self) -> anyhow::Result<Vec<agent_termd::Session>> {
+            self.inner.list_sessions()
+        }
+        fn send_keys(&self, session: &str, text: &str) -> anyhow::Result<()> {
+            self.inner.send_keys(session, text)
+        }
+        fn paste_text(&self, session: &str, text: &str) -> anyhow::Result<()> {
+            self.inner.paste_text(session, text)
+        }
+        fn send_special_key(&self, session: &str, key: &str) -> anyhow::Result<()> {
+            self.inner.send_special_key(session, key)
+        }
+        fn capture(&self, session: &str, lines: i32) -> anyhow::Result<String> {
+            self.inner.capture(session, lines)
+        }
+        fn capture_styled(&self, session: &str, lines: i32) -> anyhow::Result<String> {
+            self.inner.capture_styled(session, lines)
+        }
+        fn pane_pids(&self) -> anyhow::Result<HashMap<i32, String>> {
+            anyhow::bail!("simulated transient first_pane failure")
+        }
+    }
+
+    let _name = SessionName::set("m3-pane-err-rmux-bus");
+    let env = TestEnv::new();
+    env.no_bus();
+    let bus_dir = PathBuf::from(env.ctx.cfg().bus_dir());
+    let host = env.ctx.cfg().host.clone();
+    std::fs::create_dir_all(&bus_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bus_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    agent_bus::init_identity(&bus_dir, &host).unwrap();
+
+    let daemon = agent_bus::start_daemon_pipeless(agent_bus::DaemonConfig {
+        dir: bus_dir.clone(),
+        host,
+        leaf_listen: String::new(),
+        remote_ops: None,
+        busd_path: Some(bin),
+    })
+    .expect("start pipeless agent-busd");
+    let busd_pid = daemon.pid().expect("running busd pid");
+
+    let termd = Arc::new(FailingPaneTermd {
+        inner: StopEscalationTermd::new(&bus_session(), 0),
+    });
+    let watched = watch_bus_processes_in(&bus_dir, termd.as_ref(), &bus_session())
+        .expect("bus_processes_in error must not fail watch_bus_processes_in");
+    assert!(
+        watched.session_err.is_some(),
+        "expected session_err to record first_pane failure"
+    );
+    assert!(
+        watched.watches.iter().any(|w| w.pid() == busd_pid),
+        "verified busd.ready PID must still be watched when bus_processes_in fails"
+    );
+    assert_eq!(watched.busd_owner.map(|o| o.pid), Some(busd_pid));
+
+    env.ctx.set_termd(termd.clone());
+    stop_bus_session_with(
+        &env.ctx,
+        true,
+        BusStopTiming {
+            ctrl_c: Duration::from_millis(20),
+            sigterm: Duration::from_secs(10),
+            sigkill: Duration::from_secs(5),
+        },
+    )
+    .expect("stop_bus_session_with must still escalate and stop busd despite first_pane error");
+    assert!(
+        daemon.check_alive().is_err(),
+        "agent-busd must be stopped by escalation even when bus_processes_in errored"
+    );
+    let err = env.take_err();
+    assert!(
+        err.contains("still watching bus process")
+            && err.contains("the old bus stopped after SIGTERM"),
+        "expected session_err note and SIGTERM stop notice, got:\n{err}"
+    );
+    daemon.shutdown();
+}
+
+#[test]
+fn bus_shell_argv_selects_no_rc_no_history_shell() {
+    assert_eq!(
+        bus_shell_argv_for(true, None, |p| p == "/bin/zsh" || p == "/bin/bash"),
+        vec!["/bin/zsh", "-f", "-d"]
+    );
+    assert_eq!(
+        bus_shell_argv_for(false, None, |p| p == "/bin/zsh" || p == "/bin/bash"),
+        vec!["/bin/bash", "--noprofile", "--norc", "+o", "history"]
+    );
+    assert_eq!(
+        bus_shell_argv_for(false, Some("/opt/termux"), |p| p == "/opt/termux/bin/bash"),
+        vec!["/opt/termux/bin/bash", "--noprofile", "--norc", "+o", "history"]
+    );
+    assert_eq!(
+        bus_shell_argv_for(false, None, |p| p == "/usr/bin/zsh"),
+        vec!["/usr/bin/zsh", "-f", "-d"]
+    );
+    assert_eq!(
+        bus_shell_argv_for(false, None, |p| p == "/bin/sh"),
+        vec!["/bin/sh"]
+    );
+    assert_eq!(bus_shell_argv_for(false, None, |_| false), vec!["sh"]);
+}
+
+#[test]
+fn bus_session_create_and_respawn_run_no_rc_shell_with_preserved_env() {
+    crate::require_termd!();
+    let termd_env = TestEnv::with_termd();
+    let _name = SessionName::set("no-rc-shell-rmux-bus");
+    let termd = termd_env.termd_ops();
+
+    let env = TestEnv::new();
+    let mut cfg = env.ctx.cfg().clone();
+    cfg.termd_namespace = "agents-custom-norc".into();
+    let ctx = Ctx::new(Box::new(Vec::new()), Box::new(Vec::new()));
+    ctx.set_cfg(cfg);
+    ctx.set_termd(Arc::clone(termd));
+
+    let want_argv = bus_shell_argv();
+    let session = bus_session();
+    termd
+        .create_session_with_argv(&session, &want_argv, &bus_session_env(&ctx))
+        .unwrap();
+    let before = termd.first_pane(&session).unwrap();
+    let args = agent_base::util::proc_args(before.pid).expect("read rmux-bus root argv");
+    assert_eq!(
+        args.get(1..),
+        want_argv.get(1..),
+        "rmux-bus root shell must run with no-rc flags {want_argv:?}, got {args:?}"
+    );
+    assert_eq!(
+        termd.session_env(&session, "RMUXAI_TERMD_NS"),
+        "agents-custom-norc"
+    );
+
+    respawn_bus_session(&ctx).unwrap();
+    let after = termd.first_pane(&session).unwrap();
+    assert_ne!(after.pid, before.pid, "respawn should start a fresh shell");
+    let after_args = agent_base::util::proc_args(after.pid).expect("read respawned argv");
+    assert_eq!(
+        after_args.get(1..),
+        want_argv.get(1..),
+        "respawned rmux-bus must run with no-rc flags {want_argv:?}, got {after_args:?}"
+    );
+    assert_eq!(
+        termd.session_env(&session, "RMUXAI_TERMD_NS"),
+        "agents-custom-norc"
+    );
+    let _ = termd.kill_session(&session);
 }

@@ -1140,7 +1140,15 @@ pub fn run_bus_rename(ctx: &Ctx, args: &BusRenameArgs) -> anyhow::Result<()> {
             return Err(e);
         }
     };
-    let path = write_bundle(ctx, &id, &peer_url)?;
+    let path = match write_bundle(ctx, &id, &peer_url) {
+        Ok(p) => p,
+        Err(e) => {
+            if running.is_some() {
+                cleanup_empty_bus_session_if_idle(ctx);
+            }
+            return Err(e);
+        }
+    };
     if old_bundle != path {
         let _ = std::fs::remove_file(&old_bundle);
     }
@@ -1151,7 +1159,12 @@ pub fn run_bus_rename(ctx: &Ctx, args: &BusRenameArgs) -> anyhow::Result<()> {
     );
     out += &format!("  same certificate pin {}\n", id.cert_sha);
     out += &format!("Public bundle: {path}\n");
-    ctx.write_out(&out)?;
+    if let Err(e) = ctx.write_out(&out) {
+        if running.is_some() {
+            cleanup_empty_bus_session_if_idle(ctx);
+        }
+        return Err(e);
+    }
     if let Some(s) = &running {
         if let Err(e) = start_bus_with(ctx, &id.host, s, &log) {
             return Err(e.context(format!(
@@ -1216,14 +1229,27 @@ pub fn run_bus_reissue(ctx: &Ctx, args: &BusReissueArgs) -> anyhow::Result<()> {
             return Err(e);
         }
     };
-    let path = write_bundle(ctx, &id, &peer_url)?;
+    let path = match write_bundle(ctx, &id, &peer_url) {
+        Ok(p) => p,
+        Err(e) => {
+            if running.is_some() {
+                cleanup_empty_bus_session_if_idle(ctx);
+            }
+            return Err(e);
+        }
+    };
     let mut out = format!(
         "Signed {} a new bus certificate in {dir}\n",
         quote(&id.host)
     );
     out += &format!("  same certificate pin {}\n", id.cert_sha);
     out += &format!("Public bundle: {path}\n");
-    ctx.write_out(&out)?;
+    if let Err(e) = ctx.write_out(&out) {
+        if running.is_some() {
+            cleanup_empty_bus_session_if_idle(ctx);
+        }
+        return Err(e);
+    }
     if let Some(s) = &running {
         start_bus_with(ctx, &id.host, s, &log)
             .map_err(|e| e.context("reissued, but starting the bus again failed"))?;

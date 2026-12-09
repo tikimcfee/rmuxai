@@ -65,18 +65,77 @@ impl Drop for SocketFile {
     }
 }
 
+static TMP_SOCK_SEQ: AtomicU64 = AtomicU64::new(0);
+const COMPACT_TMP_PREFIX: &str = ".bs.";
+
+fn cleanup_stale_temp_sockets(dir: &Path, file_name: &str) {
+    let named_prefix = format!(".{file_name}.");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(&named_prefix) && !name.starts_with(COMPACT_TMP_PREFIX) {
+            continue;
+        }
+        let p = entry.path();
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_socket())
+            && matches!(
+                UnixStream::connect(&p),
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused
+            )
+        {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+fn temp_socket_path(dir: &Path, file_name: &str) -> anyhow::Result<PathBuf> {
+    let pid = std::process::id();
+    let seq = TMP_SOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let named = if seq == 0 {
+        dir.join(format!(".{file_name}.{pid}"))
+    } else {
+        dir.join(format!(".{file_name}.{pid}.{seq}"))
+    };
+    if check_socket_path_len(&named).is_ok() {
+        return Ok(named);
+    }
+    // When `dir` sits close to the OS `sun_path` limit (e.g. 103 usable bytes
+    // on macOS), fall back to a compact temp name shorter than `file_name` so
+    // atomic bind+rename never fails for a path that passed the limit check.
+    let compact = dir.join(format!("{COMPACT_TMP_PREFIX}{seq}"));
+    check_socket_path_len(&compact)?;
+    Ok(compact)
+}
+
 /// Binds `path` for serving: in a directory of ours that group and others
 /// cannot reach (0700 + owner UID), in place of a stale socket nothing listens
-/// on, mode 0600. The file is removed when the returned [`SocketFile`] drops.
+/// on, mode 0600. Binds, listens, and sets mode 0600 on a temp name in the same
+/// directory before `rename(2)`ing it into `path` so directory watchers
+/// (inotify `IN_MOVED_TO` / kqueue `NOTE_WRITE`) observe `path` already
+/// listening with no bind-to-listen `ECONNREFUSED` window. The file is removed
+/// when the returned [`SocketFile`] drops (only if its `(dev, ino)` still
+/// matches).
 pub(crate) fn bind_socket_labeled(
     path: &Path,
     what: &str,
 ) -> anyhow::Result<(UnixListener, SocketFile)> {
     check_socket_dir_labeled(path, what)?;
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| anyhow::anyhow!("socket path {} has no file name", path.display()))?;
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_socket() => match UnixStream::connect(path) {
             Ok(_) => anyhow::bail!("something already serves on {}", path.display()),
-            // Nothing listens: a socket left behind.
+            // Nothing listens: a socket left behind. Remove before binding the
+            // temp socket so watchers never see ECONNREFUSED on the old inode.
             Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
                 std::fs::remove_file(path).map_err(|e| {
                     anyhow::anyhow!("removing stale socket {}: {e}", path.display())
@@ -92,17 +151,33 @@ pub(crate) fn bind_socket_labeled(
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => anyhow::bail!("{}: {e}", path.display()),
     }
-    let listener = UnixListener::bind(path)
+
+    cleanup_stale_temp_sockets(dir, &file_name);
+    let tmp_path = temp_socket_path(dir, &file_name)?;
+    // `UnixListener::bind` both binds and calls `listen(2)`, so the socket is
+    // already accepting connections before we `rename(2)` it into place.
+    let listener = UnixListener::bind(&tmp_path)
         .map_err(|e| anyhow::anyhow!("listening on {}: {e}", path.display()))?;
-    let m =
-        std::fs::symlink_metadata(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-    let file = SocketFile {
-        path: path.to_path_buf(),
+    let m = std::fs::symlink_metadata(&tmp_path)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", tmp_path.display()))?;
+    // Hold `SocketFile` on `tmp_path` until rename succeeds so any error cleans
+    // up the temp socket automatically.
+    let mut file = SocketFile {
+        path: tmp_path.clone(),
         dev: m.dev(),
         ino: m.ino(),
     };
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| anyhow::anyhow!("{}: {e}", tmp_path.display()))?;
+    std::fs::rename(&tmp_path, path).map_err(|e| {
+        anyhow::anyhow!(
+            "publishing socket {} from {}: {e}",
+            path.display(),
+            tmp_path.display()
+        )
+    })?;
+    // `rename(2)` within the same directory preserves `(dev, ino)`.
+    file.path = path.to_path_buf();
     Ok((listener, file))
 }
 
@@ -773,4 +848,86 @@ pub(crate) fn wait_write_or_wake_macos(sock: &UnixStream, wake_rd: RawFd) -> io:
         }
     }
     Ok(peer_closed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn bind_socket_atomic_rename_connects_on_first_dir_event_without_econnrefused() {
+        let dir = crate::cli::testenv::socket_temp_dir("bsock-", "control.sock");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock_path = dir.path().join("control.sock");
+
+        // Plant a stale temp socket from an earlier crashed bind to prove start
+        // cleans it up automatically.
+        let stale_tmp = dir.path().join(".control.sock.999999");
+        {
+            let _l = UnixListener::bind(&stale_tmp).unwrap();
+        }
+        assert!(stale_tmp.exists());
+
+        // Watch `dir` from a client thread BEFORE `bind_socket_labeled` runs,
+        // trying `UnixStream::connect(&sock_path)` on every directory wake and
+        // asserting we NEVER observe `ConnectionRefused`.
+        let mut watcher = super::super::bus_dir_watch::BusDirWatcher::open(dir.path());
+        let watch_fd = watcher.raw_fd().expect("BusDirWatcher fd");
+        let (armed_tx, armed_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let sock_for_client = sock_path.clone();
+
+        let client = std::thread::spawn(move || {
+            armed_tx.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match UnixStream::connect(&sock_for_client) {
+                    Ok(stream) => {
+                        let _ = done_tx.send(());
+                        return stream;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => panic!(
+                        "client observed unexpected error while waiting for renamed socket (expected NotFound or Ok, never ECONNREFUSED): {e}"
+                    ),
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero(), "timed out waiting for control.sock event");
+                let ms = libc::c_int::try_from(left.as_micros().div_ceil(1000))
+                    .unwrap_or(libc::c_int::MAX);
+                let mut pfd = libc::pollfd {
+                    fd: watch_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: valid pollfd on watcher fd.
+                let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+                assert!(rc > 0, "dir watcher poll did not wake on rename");
+                watcher.drain_events(pfd.revents);
+            }
+        });
+
+        armed_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("client watcher armed");
+
+        let (listener, sock_file) = bind_socket_labeled(&sock_path, "bus control").unwrap();
+        assert!(!stale_tmp.exists(), "stale temp socket must be cleaned up");
+        let meta = std::fs::symlink_metadata(&sock_path).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!((meta.dev(), meta.ino()), (sock_file.dev, sock_file.ino));
+
+        // Client connects on the directory rename event and server accepts it.
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("client should connect immediately on rename event");
+        let (_accepted, _) = listener.accept().expect("accept client connection");
+        let _client_stream = client.join().unwrap();
+
+        // Dropping `sock_file` removes `control.sock` because `(dev, ino)` matches.
+        drop(listener);
+        drop(sock_file);
+        assert!(!sock_path.exists());
+    }
 }

@@ -1053,15 +1053,28 @@ impl Client {
         dir: &str,
         env: &HashMap<String, String>,
     ) -> Result<()> {
-        self.create_session_with_env(name, dir, caller_env_os(), env)
+        self.create_session_with_env_and_argv(name, dir, caller_env_os(), env, None)
     }
 
-    fn create_session_with_env(
+    /// Creates a new terminal running an explicit `argv` (instead of a login
+    /// shell) in the caller's working directory with the given request
+    /// environment.
+    pub fn create_session_with_argv(
+        &self,
+        name: &str,
+        argv: &[String],
+        env: &HashMap<String, String>,
+    ) -> Result<()> {
+        self.create_session_with_env_and_argv(name, "", caller_env_os(), env, Some(argv))
+    }
+
+    fn create_session_with_env_and_argv(
         &self,
         name: &str,
         dir: &str,
         env_base: BTreeMap<String, String>,
         env: &HashMap<String, String>,
+        argv: Option<&[String]>,
     ) -> Result<()> {
         validate_terminal_id(name)?;
         let cwd = if !dir.is_empty() {
@@ -1074,6 +1087,7 @@ impl Client {
         let mut c = ensure_daemon_as(&self.ns, &self.daemon_bin, false, &self.client)?;
         let create = g3d_wire::Create {
             id: name.to_owned(),
+            argv: argv.map(|a| a.to_vec()),
             cols: self.cols,
             rows: self.rows,
             cwd: cwd.filter(|s| !s.is_empty()),
@@ -1135,6 +1149,7 @@ impl Client {
             cwd,
             base_env,
             req_env,
+            argv: None,
         }))
     }
 
@@ -1151,7 +1166,13 @@ impl Client {
         for (k, v) in extra_env {
             req_env.insert(k.clone(), v.clone());
         }
-        self.create_session_with_env(session, &spec.cwd, spec.base_env.clone(), &req_env)
+        self.create_session_with_env_and_argv(
+            session,
+            &spec.cwd,
+            spec.base_env.clone(),
+            &req_env,
+            spec.argv.as_deref(),
+        )
     }
 
     /// Like [`Self::respawn_pane`], overlaying `extra_env` onto the session's
@@ -1164,6 +1185,27 @@ impl Client {
         let spec = self
             .session_respawn_spec(session)?
             .ok_or_else(|| anyhow::anyhow!("session {} not found", quote(session)))?;
+        if let Err(err) = self.kill_session(session)
+            && !err.to_string().contains("not found")
+        {
+            return Err(err);
+        }
+        self.create_session_from_spec(session, &spec, extra_env)
+    }
+
+    /// Like [`Self::respawn_pane_with_env`], launching the recreated terminal
+    /// with an explicit `argv` while preserving the previous session's cwd and
+    /// starting environment.
+    pub fn respawn_pane_with_argv_and_env(
+        &self,
+        session: &str,
+        argv: &[String],
+        extra_env: &HashMap<String, String>,
+    ) -> Result<()> {
+        let mut spec = self
+            .session_respawn_spec(session)?
+            .ok_or_else(|| anyhow::anyhow!("session {} not found", quote(session)))?;
+        spec.argv = Some(argv.to_vec());
         if let Err(err) = self.kill_session(session)
             && !err.to_string().contains("not found")
         {
@@ -1576,6 +1618,15 @@ impl Ops for Client {
         Client::create_session_in(self, name, dir, env)
     }
 
+    fn create_session_with_argv(
+        &self,
+        name: &str,
+        argv: &[String],
+        env: &HashMap<String, String>,
+    ) -> Result<()> {
+        Client::create_session_with_argv(self, name, argv, env)
+    }
+
     fn kill_session(&self, name: &str) -> Result<()> {
         Client::kill_session(self, name)
     }
@@ -1590,6 +1641,15 @@ impl Ops for Client {
         extra_env: &HashMap<String, String>,
     ) -> Result<()> {
         Client::respawn_pane_with_env(self, session, extra_env)
+    }
+
+    fn respawn_pane_with_argv_and_env(
+        &self,
+        session: &str,
+        argv: &[String],
+        extra_env: &HashMap<String, String>,
+    ) -> Result<()> {
+        Client::respawn_pane_with_argv_and_env(self, session, argv, extra_env)
     }
 
     fn session_respawn_spec(&self, session: &str) -> Result<Option<SessionRespawnSpec>> {
