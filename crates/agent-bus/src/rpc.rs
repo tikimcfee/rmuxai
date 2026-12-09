@@ -988,7 +988,7 @@ struct ServerState {
     /// don't count.
     transcript_in_flight: usize,
     active_workers: usize,
-    /// Ensures a counter-underflow clamp is logged at most once per server.
+    /// Ensures a counter-underflow clamp is logged at most once per [`RpcServer`].
     clamp_warned: bool,
 }
 
@@ -1015,7 +1015,7 @@ impl ServerState {
     /// Decrements the slot counter named by `kind` and `active_workers` with
     /// saturation so release builds can never wrap to `usize::MAX`. Returns
     /// `Some((debug_msg, first_warning))` when a counter was already `0`, with
-    /// `first_warning` populated only on the first clamp for this server.
+    /// `first_warning` populated only on the first clamp for this [`RpcServer`].
     fn release_slot_locked(&mut self, kind: SlotKind) -> Option<(String, Option<String>)> {
         let (slot_name, op, slot_clamped) = match kind {
             SlotKind::LocalSlot => {
@@ -1073,8 +1073,9 @@ impl ServerState {
 }
 
 /// Releases one slot from `state`, waking `RpcServer::stop()` when
-/// `active_workers` hits `0`. Logs once per server (outside the lock) if a
-/// counter clamp fires, and asserts in debug builds.
+/// `active_workers` hits `0`. Logs once per [`RpcServer`] (outside the lock)
+/// if a counter clamp fires, and asserts in debug builds when not already
+/// unwinding.
 fn release_slot(state: &(Mutex<ServerState>, Condvar), kind: SlotKind) {
     let (lock, cvar) = state;
     let clamped = {
@@ -1088,14 +1089,16 @@ fn release_slot(state: &(Mutex<ServerState>, Condvar), kind: SlotKind) {
     if let Some((_, Some(msg))) = &clamped {
         eprintln!("{msg}");
     }
-    debug_assert!(
-        clamped.is_none(),
-        "{}",
-        clamped
-            .as_ref()
-            .map(|(d, _)| d.as_str())
-            .unwrap_or_default()
-    );
+    if !std::thread::panicking() {
+        debug_assert!(
+            clamped.is_none(),
+            "{}",
+            clamped
+                .as_ref()
+                .map(|(d, _)| d.as_str())
+                .unwrap_or_default()
+        );
+    }
 }
 
 /// RAII guard for a remote `serve_rpc` worker thread; releasing on drop keeps
@@ -1446,23 +1449,23 @@ impl RpcServer {
         self.once.call_once(|| {
             {
                 let (lock, _) = &*self.state;
-                let mut st = lock.lock().unwrap();
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                 st.stopped = true;
             }
             // Cancel in-flight RPC workers BEFORE flushing unsubscribes so
             // active handlers start unwinding immediately instead of waiting
             // behind a slow router flush.
             self.cancel.cancel();
-            let subs = std::mem::take(&mut *self.subs.lock().unwrap());
+            let subs = std::mem::take(&mut *self.subs.lock().unwrap_or_else(|e| e.into_inner()));
             for mut sub in subs {
                 let _ = sub.unsubscribe();
             }
             let _ = self.conn.flush_timeout(Duration::from_secs(2));
 
             let (lock, cvar) = &*self.state;
-            let mut st = lock.lock().unwrap();
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             while st.active_workers > 0 {
-                st = cvar.wait(st).unwrap();
+                st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
             }
         });
     }
@@ -1559,7 +1562,10 @@ pub fn serve_rpc<S: AsRef<str>>(
             if cached
                 && !bypass_cache
                 && pre_watches.is_some()
-                && let Some(data) = cache_cl.lock().unwrap().get(&cache_key)
+                && let Some(data) = cache_cl
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&cache_key)
             {
                 reply(
                     &msg,
@@ -2277,5 +2283,39 @@ mod tests {
         drop(st);
 
         assert!(panicked.join().is_err());
+    }
+
+    #[test]
+    fn test_release_slot_does_not_double_panic_while_unwinding() {
+        let state = Arc::new((
+            Mutex::new(ServerState {
+                stopped: false,
+                in_flight: 0,
+                local_in_flight: 0,
+                index_in_flight: 0,
+                transcript_in_flight: 0,
+                active_workers: 0,
+                clamp_warned: false,
+            }),
+            Condvar::new(),
+        ));
+        let guard = RemoteWorkerGuard {
+            state: Arc::clone(&state),
+            op: OP_LIST,
+        };
+        let handle = std::thread::spawn(move || {
+            let _guard = guard;
+            panic!("original panic");
+        });
+        // Without `!std::thread::panicking()` around `debug_assert!`, dropping
+        // `_guard` while unwinding aborts the process on a double panic.
+        let payload = handle
+            .join()
+            .expect_err("thread must unwind with original panic");
+        assert_eq!(panic_message(&*payload), "original panic");
+        let st = state.0.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(st.in_flight, 0);
+        assert_eq!(st.active_workers, 0);
+        assert!(st.clamp_warned);
     }
 }
