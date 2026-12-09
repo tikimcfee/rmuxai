@@ -13,9 +13,10 @@ pub use agent_base::util::{
     is_disallowed_identity_char, sanitize_terminal, strip_terminal_escapes,
 };
 pub use agent_wire::{
-    AgentRow, Backup, DEFAULT_STALE_DAYS, DEPARTED_LIMIT, DataReport, DecisionDetail,
-    DecisionNoteRow, DecisionOptionRow, DecisionRow, Footprint, FrictionRow, HistoryRow, HostView,
-    LlmUsage, MESSAGE_LINES_KEPT, ManageRequest as Request, ManageView as View, ManageViewRequest,
+    AgentRow, Backup, DEFAULT_HISTORY, DEFAULT_STALE_DAYS, DEFAULT_VIEW_SESSIONS,
+    DEFAULT_VIEW_USAGE_BUDGET_MS, DEPARTED_LIMIT, DataReport, DecisionDetail, DecisionNoteRow,
+    DecisionOptionRow, DecisionRow, Footprint, FrictionRow, HistoryRow, HostView, LlmUsage,
+    MESSAGE_LINES_KEPT, ManageRequest as Request, ManageView as View, ManageViewRequest,
     MessageLine, OP_VIEW, SessionRow, SessionState, Slice, TaskArtifactRow, TaskDepRow, TaskDetail,
     TaskInstallRow, TaskNoteRow, TaskRefRow, TaskRegisteredCheckRow, TaskRow, Time, Tokens, Usage,
     canonical_slices, host_slices, is_all_host_slices, is_all_slices, parse_slices,
@@ -188,8 +189,13 @@ mod tests {
         assert!(h.sessions.is_empty() && h.data.tables.is_empty() && h.slices.is_empty());
         assert!(h.messages.is_empty());
         let r: Request = serde_json::from_str("{}").unwrap();
-        assert_eq!(r.history, 0);
+        assert_eq!(r, Request::default());
+        assert_eq!(r.history, DEFAULT_HISTORY);
+        assert_eq!(r.stale_days, DEFAULT_STALE_DAYS);
         assert!(r.only.is_empty() && r.wants(Slice::Agents) && r.wants(Slice::Usage));
+        let zero_r: Request = serde_json::from_str(r#"{"history":0,"stale_days":0}"#).unwrap();
+        assert_eq!(zero_r.history, 0);
+        assert_eq!(zero_r.stale_days, 0);
 
         // Older host AgentRow omits the wall fields: defaults keep it live and attachable-unknown.
         let old_agent: AgentRow =

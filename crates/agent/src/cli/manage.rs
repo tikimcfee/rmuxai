@@ -6,10 +6,15 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use agent_base::gostd::filepath;
-use agent_bus::{Conn, Context, Decision, DecisionListRequest, RpcClient, TaskItem, TaskListRequest};
+use agent_bus::{
+    Conn, Context, Decision, DecisionListRequest, LocalSlotGuard, OP_MANAGE, RpcClient, RpcServer,
+    TaskItem, TaskListRequest,
+};
 use agent_discovery::{self as discovery, Query, Session, sessions::Liveness};
 use agent_fleet::snapshot::{HostReadOptions, build_host_snapshot};
 use agent_manage::{
@@ -213,6 +218,13 @@ const PEER_HISTORY: i64 = 100;
 /// How long `manage view` waits when asking the task store for fleet tasks/decisions.
 const MANAGE_TASKS_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Maximum number of hosts a caller may name in `ManageViewRequest::hosts`.
+pub(crate) const MAX_VIEW_HOSTS: usize = 64;
+
+/// Maximum concurrent peer `OP_MANAGE` worker threads per `assemble_view` call
+/// (matches `bus_control::MAX_ALL_FANOUT_PARALLELISM`).
+const MAX_VIEW_PEER_WORKERS: usize = 8;
+
 /// Live in-process bus handles supplied when [`assemble_view`] runs inside
 /// `agent bus run`'s `control.sock` server. Borrowed `nc` is NEVER closed.
 #[derive(Clone, Copy)]
@@ -221,9 +233,14 @@ pub(crate) struct LiveViewBus<'a> {
     pub bus_ctx: &'a Context,
     pub own_host: &'a str,
     pub serves_tasks: bool,
-    /// Pre-read `(bus_instance, host_ver)` captured before reading SQLite so the
-    /// local `HostView` stamp is never newer than its snapshot contents.
+    /// Pre-read `(bus_instance, host_ver)` captured before reading SQLite when
+    /// building the local `HostView` directly (fallback when `rpc` is `None`).
     pub version_stamp: Option<(&'a str, u64)>,
+    /// Running `RpcServer` + already-acquired [`LocalSlotGuard`]: when present,
+    /// the local `HostView` is fetched through `rpc.dispatch_local_with_slot`
+    /// (`OP_MANAGE`) so it reuses the event-invalidated reply cache without
+    /// consuming a second local budget slot.
+    pub rpc: Option<(&'a RpcServer, &'a LocalSlotGuard<'a>)>,
 }
 
 pub fn run_view(ctx: &Ctx, args: &ViewArgs) -> anyhow::Result<()> {
@@ -296,7 +313,9 @@ pub(crate) fn assemble_view(
     single_host: Option<&str>,
     live_bus: Option<LiveViewBus<'_>>,
 ) -> anyhow::Result<View> {
-    let single = single_host.map(str::trim).filter(|s| !s.is_empty());
+    // Keep CLI `--host` raw (do not trim) so whitespace-only values still fail
+    // `validate_host` identically to pre-refactor `run_view`.
+    let single = single_host.filter(|s| !s.is_empty());
     if view_req.local && single.is_some() {
         anyhow::bail!("--local and --host don't go together: --local is this host, --host names one");
     }
@@ -307,6 +326,12 @@ pub(crate) fn assemble_view(
     }
     if single.is_some() && !view_req.hosts.is_empty() {
         anyhow::bail!("use --host or --hosts, not both");
+    }
+    if view_req.hosts.len() > MAX_VIEW_HOSTS {
+        anyhow::bail!(
+            "hosts: too many hosts ({}, max {MAX_VIEW_HOSTS})",
+            view_req.hosts.len()
+        );
     }
 
     let own_host = live_bus.map(|lb| lb.own_host).unwrap_or(&ctx.cfg().host);
@@ -369,7 +394,6 @@ pub(crate) fn assemble_view(
         },
     };
     let peer_req = peer_request(&req);
-    let local_stamp = live_bus.and_then(|lb| lb.version_stamp.map(|(i, v)| (i.to_string(), v)));
 
     let mut hosts = Vec::new();
     if wants_hosts {
@@ -384,7 +408,7 @@ pub(crate) fn assemble_view(
                 }
             }
             let local_hv = if wants_local {
-                Some(local_host_with_version(ctx, &req, local_stamp.clone())?)
+                Some(fetch_local_host(ctx, &req, live_bus)?)
             } else {
                 None
             };
@@ -424,10 +448,10 @@ pub(crate) fn assemble_view(
                 }
                 hosts.push(hv);
             } else {
-                hosts.push(local_host_with_version(ctx, &req, local_stamp.clone())?);
+                hosts.push(fetch_local_host(ctx, &req, live_bus)?);
             }
         } else {
-            hosts.push(local_host_with_version(ctx, &req, local_stamp)?);
+            hosts.push(fetch_local_host(ctx, &req, live_bus)?);
             if !view_req.local {
                 let mut peers = peer_hosts(ctx, &peer_req, live_bus);
                 if !manage_only.is_empty() {
@@ -762,8 +786,35 @@ fn peer_hosts(ctx: &Ctx, req: &Request, live_bus: Option<LiveViewBus<'_>>) -> Ve
     query_peers(ctx, &peers, req, live_bus)
 }
 
-/// Queries each named remote host concurrently via `OP_MANAGE`. Unanswered
-/// hosts (or every host when no bus runs here) become unreachable rows.
+/// Builds this host's [`HostView`], routing through `RpcServer`'s
+/// event-invalidated `OP_MANAGE` reply cache when invoked from `control.sock`
+/// (reusing the already-acquired [`LocalSlotGuard`] so no second local budget
+/// slot is taken).
+fn fetch_local_host(
+    ctx: &Ctx,
+    req: &Request,
+    live_bus: Option<LiveViewBus<'_>>,
+) -> anyhow::Result<HostView> {
+    if let Some(lb) = live_bus
+        && let Some((rpc, slot)) = lb.rpc
+    {
+        let payload = serde_json::to_vec(req)?;
+        let raw = rpc
+            .dispatch_local_with_slot(slot, lb.bus_ctx, OP_MANAGE, &payload)
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .ok_or_else(|| anyhow::anyhow!("local {OP_MANAGE} returned empty payload"))?;
+        let hv: HostView = serde_json::from_str(raw.get())
+            .with_context(|| format!("decoding local {OP_MANAGE} reply"))?;
+        return Ok(hv);
+    }
+    let stamp = live_bus.and_then(|lb| lb.version_stamp.map(|(i, v)| (i.to_string(), v)));
+    local_host_with_version(ctx, req, stamp)
+}
+
+/// Queries each named remote host via `OP_MANAGE` using a bounded worker pool
+/// (at most [`MAX_VIEW_PEER_WORKERS`] concurrent threads), preserving `peers`
+/// order. Unanswered hosts (or every host when no bus runs here) become
+/// unreachable rows.
 ///
 /// When `live_bus` is `Some`, borrows its live [`Conn`] (never closing it) and
 /// honors its cancellation [`Context`].
@@ -810,28 +861,44 @@ fn query_peers(
         .map(|lb| lb.bus_ctx)
         .unwrap_or_else(|| bg_ctx.as_ref().unwrap());
     let rpc = RpcClient::new(nc_ref.clone(), Duration::ZERO);
-    let out = std::thread::scope(|s| {
-        let handles: Vec<_> = peers
-            .iter()
-            .map(|p| {
-                let rpc = &rpc;
-                s.spawn(move || rpc.manage(bctx, p, req))
-            })
-            .collect();
-        handles
-            .into_iter()
-            .zip(peers)
-            .map(|(h, p)| match h.join() {
-                Ok(Ok(v)) => v,
-                Ok(Err(e)) => unreachable(p, format!("{e:#}")),
-                Err(_) => unreachable(p, "asking it failed".to_string()),
-            })
-            .collect()
+    let next_idx = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<HostView>>> = (0..peers.len()).map(|_| Mutex::new(None)).collect();
+    let worker_count = peers.len().min(MAX_VIEW_PEER_WORKERS);
+    std::thread::scope(|s| {
+        for _ in 0..worker_count {
+            let rpc = &rpc;
+            let next_idx = &next_idx;
+            let slots = &slots;
+            s.spawn(move || {
+                loop {
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some(p) = peers.get(i) else {
+                        break;
+                    };
+                    let hv = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        rpc.manage(bctx, p, req)
+                    })) {
+                        Ok(Ok(v)) => v,
+                        Ok(Err(e)) => unreachable(p, format!("{e:#}")),
+                        Err(_) => unreachable(p, "asking it failed".to_string()),
+                    };
+                    *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(hv);
+                }
+            });
+        }
     });
     if let Some(nc) = owned_nc {
         nc.close();
     }
-    out
+    slots
+        .into_iter()
+        .zip(peers)
+        .map(|(slot, p)| {
+            slot.into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(|| unreachable(p, "asking it failed".to_string()))
+        })
+        .collect()
 }
 
 /// This host's part of the view. The bus's manage op answers with the same.

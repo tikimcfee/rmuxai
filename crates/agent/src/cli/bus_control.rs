@@ -41,7 +41,7 @@ use agent_base::gostd::strconv::quote;
 use agent_base::util::sanitize_terminal;
 use agent_bus::{
     CONNECTED_DROPPED, CONNECTED_START, CancelFn, ClientFocus, Conn, Context, DEFAULT_RPC_TIMEOUT,
-    FLEET_TIMEOUT, FunnelEvent, FunnelFanout, FunnelGuard, HostVersionState, MAX_LOCAL_IN_FLIGHT,
+    FLEET_TIMEOUT, FunnelEvent, FunnelFanout, FunnelGuard, HostVersionState, LocalSlotGuard,
     OP_CAPTURE, OP_FLEET, OP_INDEX, OP_LIST, OP_LOGS, OP_MANAGE, OP_ROSTER, OP_STATE, OP_STATUS,
     OP_STREAM, OP_TASKS, RpcClient, RpcServer, SubscribeKey, canonical_host, decode_kinded_event,
     host_of_key, kinded_event_host, load_peers, publish_client_focus, subject_alive,
@@ -54,7 +54,8 @@ use agent_store::Store;
 use agent_wire::{
     CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_CLOSE_TOO_MANY_CONNECTIONS, CONTROL_EV_BUS,
     CONTROL_EV_CLOSING, ControlClosingEvent, ControlEvent, ControlHelloData, ControlHostResult,
-    ControlOp, ControlRequest, ControlResponse, KindedEvent, ManageViewRequest, OP_VIEW,
+    ControlOp, ControlRequest, ControlResponse, DEFAULT_VIEW_SESSIONS,
+    DEFAULT_VIEW_USAGE_BUDGET_MS, KindedEvent, ManageViewRequest, OP_VIEW,
 };
 
 #[cfg(target_os = "macos")]
@@ -1007,7 +1008,6 @@ struct ControlShared {
     focus: FocusRegistry,
     ctx_share: Option<CtxShare>,
     serves_tasks: bool,
-    local_only_in_flight: Mutex<usize>,
     max_event_out_bytes: usize,
     next_conn_id: AtomicU64,
     #[cfg(test)]
@@ -1067,7 +1067,6 @@ fn run_control_server(
         },
         ctx_share: cfg.ctx_share,
         serves_tasks: cfg.serves_tasks,
-        local_only_in_flight: Mutex::new(0),
         max_event_out_bytes: cfg.max_event_out_bytes.max(1),
         next_conn_id: AtomicU64::new(1),
         #[cfg(test)]
@@ -1259,7 +1258,10 @@ fn encode_response_line(resp: &ControlResponse) -> Vec<u8> {
         let too_big = ControlResponse {
             id: resp.id,
             ok: false,
-            error: format!("RPC response exceeds {} byte limit", MAX_CONTROL_RESP_LINE),
+            error: format!(
+                "RPC response exceeds {} byte limit (narrow `only`, `sessions`, or `history`)",
+                MAX_CONTROL_RESP_LINE
+            ),
             ..Default::default()
         };
         let mut v = serde_json::to_vec(&too_big)
@@ -2469,6 +2471,19 @@ fn execute_control_rpc(
     }
 }
 
+/// Bytes reserved for the `ControlResponse` JSON envelope + trailing newline
+/// when checking a `view` payload against [`MAX_CONTROL_RESP_LINE`].
+const VIEW_ENVELOPE_RESERVE: usize = 512;
+
+fn check_view_reply_limit(raw_len: usize, limit: usize) -> Result<(), String> {
+    if raw_len.saturating_add(VIEW_ENVELOPE_RESERVE) > limit {
+        return Err(format!(
+            "view reply ({raw_len} bytes) exceeds control.sock {limit} byte limit; narrow `only`, `sessions`, or `history`"
+        ));
+    }
+    Ok(())
+}
+
 fn dispatch_local_only_response(
     id: u64,
     shared: &ControlShared,
@@ -2501,37 +2516,27 @@ fn dispatch_local_only_response(
         };
     };
 
-    {
-        let mut in_flight = shared
-            .local_only_in_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if *in_flight >= MAX_LOCAL_IN_FLIGHT {
+    // Share the single local concurrency budget (MAX_LOCAL_IN_FLIGHT) and
+    // shutdown drain owned by `RpcServer`.
+    let slot = match shared.rpc.acquire_local_slot() {
+        Ok(s) => s,
+        Err(err) => {
             return ControlResponse {
                 id,
                 ok: false,
                 bus_instance,
                 host_ver,
-                error: format!("busy: {MAX_LOCAL_IN_FLIGHT} local requests already in flight"),
+                error: sanitize_terminal(&err),
                 data: None,
             };
         }
-        *in_flight += 1;
-    }
-
-    struct LocalOnlyGuard<'a>(&'a Mutex<usize>);
-    impl Drop for LocalOnlyGuard<'_> {
-        fn drop(&mut self) {
-            let mut n = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            *n = n.saturating_sub(1);
-        }
-    }
-    let _guard = LocalOnlyGuard(&shared.local_only_in_flight);
+    };
 
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_local_only_op(
             shared,
             share,
+            &slot,
             ctx,
             rpc,
             payload_bytes,
@@ -2578,6 +2583,7 @@ fn dispatch_local_only_response(
 fn run_local_only_op(
     shared: &ControlShared,
     share: &CtxShare,
+    slot: &LocalSlotGuard<'_>,
     ctx: &Context,
     rpc: &str,
     payload_bytes: &[u8],
@@ -2585,12 +2591,22 @@ fn run_local_only_op(
 ) -> Result<Option<Box<serde_json::value::RawValue>>, String> {
     match rpc {
         OP_VIEW => {
-            let req: ManageViewRequest = if payload_bytes.is_empty() {
+            let mut req: ManageViewRequest = if payload_bytes.is_empty() {
                 ManageViewRequest::default()
             } else {
                 serde_json::from_slice(payload_bytes)
                     .map_err(|e| format!("malformed {OP_VIEW} request: {e}"))?
             };
+            // Bound omitted `sessions` and `usage_budget_ms` on the control.sock
+            // `view` op so replies stay well under `MAX_CONTROL_RESP_LINE` and
+            // cannot stall bus shutdown (CLI `agent manage view` keeps its own
+            // unbounded local defaults).
+            if req.manage.sessions <= 0 {
+                req.manage.sessions = DEFAULT_VIEW_SESSIONS;
+            }
+            if req.manage.usage_budget_ms <= 0 {
+                req.manage.usage_budget_ms = DEFAULT_VIEW_USAGE_BUDGET_MS;
+            }
             let qctx = share.quiet_ctx();
             let live_bus = super::manage::LiveViewBus {
                 nc: &shared.nc,
@@ -2598,11 +2614,13 @@ fn run_local_only_op(
                 own_host: &shared.own_host,
                 serves_tasks: shared.serves_tasks,
                 version_stamp: Some(version_stamp),
+                rpc: Some((shared.rpc.as_ref(), slot)),
             };
             let view = super::manage::assemble_view(&qctx, &req, None, Some(live_bus))
                 .map_err(|e| format!("{e:#}"))?;
             let raw = serde_json::value::to_raw_value(&view)
                 .map_err(|e| format!("encoding {OP_VIEW} reply: {e}"))?;
+            check_view_reply_limit(raw.get().len(), MAX_CONTROL_RESP_LINE)?;
             Ok(Some(raw))
         }
         other => Err(format!("unknown local-only RPC op {}", quote(other))),
@@ -2888,6 +2906,7 @@ mod tests {
         task_prefix: String,
         held_task_id: String,
         manage_calls: AtomicUsize,
+        last_manage_req: Mutex<Option<agent_wire::ManageRequest>>,
         last_caller: Mutex<Option<Caller>>,
         last_deadline: Mutex<Option<std::time::Instant>>,
     }
@@ -2987,9 +3006,10 @@ mod tests {
         fn manage(
             &self,
             ctx: &Context,
-            _: agent_wire::ManageRequest,
+            req: agent_wire::ManageRequest,
         ) -> anyhow::Result<agent_wire::HostView> {
             *self.last_caller.lock().unwrap() = ctx.caller().cloned();
+            *self.last_manage_req.lock().unwrap() = Some(req);
             self.manage_calls.fetch_add(1, Ordering::SeqCst);
             let (bus_instance, host_ver) = self.host_ver.snapshot();
             Ok(agent_wire::HostView {
@@ -3106,6 +3126,7 @@ mod tests {
                 task_prefix: host.to_string(),
                 held_task_id: format!("{host}-t1"),
                 manage_calls: AtomicUsize::new(0),
+                last_manage_req: Mutex::new(None),
                 last_caller: Mutex::new(None),
                 last_deadline: Mutex::new(None),
             };
@@ -4953,7 +4974,6 @@ mod tests {
             },
             ctx_share: None,
             serves_tasks: false,
-            local_only_in_flight: Mutex::new(0),
             max_event_out_bytes: 512,
             next_conn_id: AtomicU64::new(1),
             status,
@@ -5160,7 +5180,6 @@ mod tests {
             },
             ctx_share: None,
             serves_tasks: false,
-            local_only_in_flight: Mutex::new(0),
             max_event_out_bytes: DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES,
             next_conn_id: AtomicU64::new(1),
             status,
@@ -5317,7 +5336,6 @@ mod tests {
             },
             ctx_share: None,
             serves_tasks: false,
-            local_only_in_flight: Mutex::new(0),
             max_event_out_bytes: DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES,
             next_conn_id: AtomicU64::new(1),
             status,
@@ -5528,9 +5546,24 @@ mod tests {
         let expected_inst = hub.host_ver.bus_instance().to_string();
         let expected_ver = hub.host_ver.host_ver();
 
+        // Replace hub's stub RpcServer with the real bus_handler so local
+        // HostView runs through RpcServer::dispatch_local_with_slot(OP_MANAGE)
+        // + ReplyCache + local_host_with_version, matching production serve_bus.
+        hub.rpc.stop();
+        let real_handler = Arc::new(
+            super::super::remote_ops::bus_handler_with_restart_and_version(
+                &qctx,
+                None,
+                Some(Arc::clone(&hub.host_ver)),
+            )
+            .unwrap(),
+        );
+        let real_rpc = Arc::new(serve_rpc(&hub.nc, "hub", real_handler, ALL_OPS).unwrap());
+
         let sock_path = control_socket_path(&hub.bus_dir);
         let lock_path = control_lock_path(&hub.bus_dir);
         let mut cfg = hub.control_cfg(DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES);
+        cfg.rpc = Arc::clone(&real_rpc);
         cfg.ctx_share = Some(share);
         cfg.serves_tasks = true;
         let mut srv = ControlServer::start_with_lock(&sock_path, Some(&lock_path), cfg).unwrap();
@@ -5688,9 +5721,92 @@ mod tests {
             );
         }
 
+        // 6. L4 equivalence: CLI `assemble_view(..., live_bus: None)` on the
+        //    same fixture produces an identical ManageView (ignoring `at` and
+        //    the control.sock-only local version stamp).
+        let eq_req = ManageViewRequest {
+            manage: agent_wire::ManageRequest {
+                sessions: DEFAULT_VIEW_SESSIONS,
+                usage_budget_ms: DEFAULT_VIEW_USAGE_BUDGET_MS,
+                only: vec![
+                    agent_wire::Slice::Agents,
+                    agent_wire::Slice::Tasks,
+                    agent_wire::Slice::Decisions,
+                ],
+                ..Default::default()
+            },
+            hosts: Vec::new(),
+            local: false,
+        };
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 8,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: OP_VIEW.into(),
+                    payload: Some(serde_json::to_value(&eq_req).unwrap()),
+                },
+            },
+        );
+        let op_resp = read_response(&mut r, "equivalence op view");
+        assert!(op_resp.ok, "{op_resp:?}");
+        let mut op_view: agent_wire::ManageView =
+            serde_json::from_str(op_resp.data.unwrap().get()).unwrap();
+
+        let mut cli_cfg = super::super::testenv::test_config(hub._dir.path());
+        cli_cfg.host = "hub".into();
+        let mut cli_ctx =
+            super::super::root::Ctx::new(Box::new(std::io::sink()), Box::new(std::io::sink()));
+        cli_ctx.base_cfg = Some(cli_cfg.clone());
+        cli_ctx.set_cfg(cli_cfg);
+        cli_ctx.set_store(Arc::clone(&hub.store));
+        cli_ctx.set_termd(Arc::new(
+            crate::cli::friction_links::friction_links_test::NoTerm,
+        ));
+        let hub_bus_dir = hub.bus_dir.clone();
+        cli_ctx.set_bus_connect(move || connect_local(&hub_bus_dir, "hub"));
+        // Seed bus settings so CLI `local_holds_task_store` sees hub as task store.
+        std::fs::write(
+            hub.bus_dir.join("settings.json"),
+            serde_json::json!({
+                "task_store": true,
+                "remote_ops": ALL_OPS,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut cli_view = super::super::manage::assemble_view(&cli_ctx, &eq_req, None, None)
+            .expect("CLI assemble_view");
+        assert_eq!(op_view.hosts[0].bus_instance, expected_inst);
+        assert_eq!(op_view.hosts[0].host_ver, expected_ver);
+        op_view.at.clear();
+        cli_view.at.clear();
+        op_view.hosts[0].bus_instance.clear();
+        op_view.hosts[0].host_ver = 0;
+        assert_eq!(
+            cli_view, op_view,
+            "CLI assemble_view and control.sock view must match structurally"
+        );
+
+        // 7. L1: whitespace-only `--host` is NOT trimmed and still fails validate_host.
+        let ws_err = super::super::manage::assemble_view(
+            &cli_ctx,
+            &ManageViewRequest::default(),
+            Some("   "),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{ws_err:#}").contains("invalid host")
+                || format!("{ws_err:#}").contains("host"),
+            "unexpected whitespace --host error: {ws_err:#}"
+        );
+
         drop(w);
         drop(r);
         srv.stop();
+        real_rpc.stop();
     }
 
     #[test]
@@ -5795,11 +5911,7 @@ mod tests {
 
     #[test]
     fn control_sock_view_is_strictly_local_not_in_all_ops_acls_or_remote_rpc() {
-        assert!(!ALL_OPS.contains(&OP_VIEW));
-        assert!(!agent_bus::DEFAULT_REMOTE_OPS.contains(&OP_VIEW));
-        assert!(!CONTROL_ALL_TARGET_OPS.contains(&OP_VIEW));
-
-        // Zenoh hub & leaf ACLs never allow `/rpc/view/`.
+        // Zenoh hub & leaf ACLs never allow any local-only op.
         let peer = agent_bus::zconfig::LinkPeer {
             host: "laptop-2".into(),
             cn: "laptop-2".into(),
@@ -5818,17 +5930,34 @@ mod tests {
             &all_ops_vec,
         ))
         .unwrap();
-        assert!(
-            !hub_acl_json.contains("/rpc/view"),
-            "hub_acl must not contain /rpc/view: {hub_acl_json}"
-        );
-        assert!(
-            !leaf_acl_json.contains("/rpc/view"),
-            "leaf_acl must not contain /rpc/view: {leaf_acl_json}"
-        );
+        for &op in LOCAL_ONLY_OPS {
+            assert!(!ALL_OPS.contains(&op), "{op} must not be in ALL_OPS");
+            assert!(
+                !agent_bus::DEFAULT_REMOTE_OPS.contains(&op),
+                "{op} must not be in DEFAULT_REMOTE_OPS"
+            );
+            assert!(
+                !CONTROL_ALL_TARGET_OPS.contains(&op),
+                "{op} must not be in CONTROL_ALL_TARGET_OPS"
+            );
+            assert!(
+                !agent_bus::is_registered_rpc_op(op),
+                "{op} must not be in RPC_OPS"
+            );
+            let needle = format!("/rpc/{op}");
+            assert!(
+                !hub_acl_json.contains(&needle),
+                "hub_acl must not contain {needle}: {hub_acl_json}"
+            );
+            assert!(
+                !leaf_acl_json.contains(&needle),
+                "leaf_acl must not contain {needle}: {leaf_acl_json}"
+            );
+        }
 
-        // Live two-node proof: a remote peer sending a Zenoh RPC query for
-        // `view` receives an error (unanswered / ACL-denied).
+        // Live two-node proof (L3): a remote peer sending a Zenoh RPC query for
+        // every local-only op fails IMMEDIATELY (unanswered / ACL-denied, NOT a
+        // 10s deadline timeout).
         let busd = require_busd();
         let (hub, leaf) = start_two_node_pair(busd);
         let sock_path = control_socket_path(&hub.bus_dir);
@@ -5838,14 +5967,192 @@ mod tests {
         cfg.serves_tasks = true;
         let mut srv = ControlServer::start_with_lock(&sock_path, Some(&lock_path), cfg).unwrap();
 
-        let client = RpcClient::new(leaf.nc.clone(), Duration::from_secs(2));
-        let (bctx, _cancel) = Context::with_timeout(&Context::background(), Duration::from_secs(2));
-        let remote_res = client.call_raw(&bctx, "hub", OP_VIEW, b"{}");
+        let client = RpcClient::new(leaf.nc.clone(), Duration::from_secs(10));
+        for &op in LOCAL_ONLY_OPS {
+            let (bctx, _cancel) =
+                Context::with_timeout(&Context::background(), Duration::from_secs(10));
+            let t0 = std::time::Instant::now();
+            let remote_res = client.call_raw(&bctx, "hub", op, b"{}");
+            let elapsed = t0.elapsed();
+            let err = remote_res.expect_err(&format!(
+                "remote peer Zenoh query for local-only op {op} must fail"
+            ));
+            assert!(
+                agent_bus::is_unanswered(&err),
+                "expected immediate unanswered refusal for {op}, got: {err:#}"
+            );
+            assert!(
+                !agent_bus::is_deadline_exceeded(&err) && elapsed < Duration::from_secs(5),
+                "local-only op {op} timed out ({elapsed:?}) instead of immediate refusal: {err:#}"
+            );
+        }
+
+        srv.stop();
+    }
+
+    #[test]
+    fn control_sock_view_bounds_hosts_pool_shared_local_budget_defaults_and_reply_cap() {
+        let busd = require_busd();
+        let node = ControlTestNode::start_single("hub", busd);
+
+        // M3: `RpcServer::acquire_local_slot()` and `dispatch_local` share the
+        // exact same `MAX_LOCAL_IN_FLIGHT` (32) budget.
+        {
+            let mut guards = Vec::with_capacity(agent_bus::MAX_LOCAL_IN_FLIGHT);
+            for _ in 0..agent_bus::MAX_LOCAL_IN_FLIGHT {
+                guards.push(node.rpc.acquire_local_slot().unwrap());
+            }
+            let slot_err = node
+                .rpc
+                .acquire_local_slot()
+                .err()
+                .expect("33rd slot must fail");
+            assert!(slot_err.contains("busy"), "{slot_err}");
+            let dispatch_err = node
+                .rpc
+                .dispatch_local(&Context::background(), OP_LIST, b"{}")
+                .unwrap_err();
+            assert!(dispatch_err.contains("busy"), "{dispatch_err}");
+            drop(guards);
+            // After releasing guards, local dispatch succeeds again.
+            assert!(
+                node.rpc
+                    .dispatch_local(&Context::background(), OP_LIST, b"{}")
+                    .is_ok()
+            );
+        }
+
+        // M4 reply cap helper advises narrowing `only`, `sessions`, or `history`.
+        assert!(check_view_reply_limit(1024, MAX_CONTROL_RESP_LINE).is_ok());
+        let cap_err =
+            check_view_reply_limit(MAX_CONTROL_RESP_LINE, MAX_CONTROL_RESP_LINE).unwrap_err();
         assert!(
-            remote_res.is_err(),
-            "remote peer Zenoh query for local-only op view must fail: {remote_res:?}"
+            cap_err.contains("only") && cap_err.contains("sessions") && cap_err.contains("history"),
+            "{cap_err}"
         );
 
+        let sock_path = control_socket_path(&node.bus_dir);
+        let lock_path = control_lock_path(&node.bus_dir);
+        let mut cfg = node.control_cfg(DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES);
+        cfg.ctx_share = Some(node_ctx_share(&node));
+        let mut srv = ControlServer::start_with_lock(&sock_path, Some(&lock_path), cfg).unwrap();
+
+        let (mut w, mut r) = connect_client(&sock_path);
+
+        // M4 + L5 + M3 cache: calling `view` with `{}` defaults `sessions` to 200
+        // and `usage_budget_ms` to 2000, routes local HostView through
+        // `RpcServer::dispatch_local_with_slot(OP_MANAGE)`, and hits the cache
+        // on the second identical call.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 1,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: OP_VIEW.into(),
+                    payload: Some(serde_json::json!({"local": true})),
+                },
+            },
+        );
+        let r1 = read_response(&mut r, "view defaults + cache miss");
+        assert!(r1.ok, "{r1:?}");
+        assert_eq!(node.handler.manage_calls.load(Ordering::SeqCst), 1);
+        let seen_req = node
+            .handler
+            .last_manage_req
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        assert_eq!(seen_req.sessions, DEFAULT_VIEW_SESSIONS);
+        assert_eq!(seen_req.usage_budget_ms, DEFAULT_VIEW_USAGE_BUDGET_MS);
+        assert_eq!(seen_req.history, agent_wire::DEFAULT_HISTORY);
+        assert_eq!(seen_req.stale_days, agent_wire::DEFAULT_STALE_DAYS);
+
+        // Repeat identical call -> served from OP_MANAGE ReplyCache (no 2nd call).
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 2,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: OP_VIEW.into(),
+                    payload: Some(serde_json::json!({"local": true})),
+                },
+            },
+        );
+        let r2 = read_response(&mut r, "view cache hit");
+        assert!(r2.ok, "{r2:?}");
+        assert_eq!(
+            node.handler.manage_calls.load(Ordering::SeqCst),
+            1,
+            "second identical view must hit OP_MANAGE ReplyCache"
+        );
+
+        // `fresh: true` bypasses cache.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 3,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: OP_VIEW.into(),
+                    payload: Some(serde_json::json!({"local": true, "fresh": true})),
+                },
+            },
+        );
+        let r3 = read_response(&mut r, "view fresh bypass");
+        assert!(r3.ok, "{r3:?}");
+        assert_eq!(node.handler.manage_calls.load(Ordering::SeqCst), 2);
+
+        // M2: `hosts.len() > MAX_VIEW_HOSTS` (65) is refused clearly.
+        let too_many: Vec<String> = (1..=super::super::manage::MAX_VIEW_HOSTS + 1)
+            .map(|i| format!("peer-{i:02}"))
+            .collect();
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 4,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: OP_VIEW.into(),
+                    payload: Some(serde_json::json!({"hosts": too_many, "only": ["agents"]})),
+                },
+            },
+        );
+        let r4 = read_response(&mut r, "view too many hosts");
+        assert!(!r4.ok);
+        assert!(
+            r4.error.contains("too many hosts") && r4.error.contains("64"),
+            "{}",
+            r4.error
+        );
+
+        // M2: `hosts` with >8 peers runs through the bounded worker pool and
+        // preserves exact requested order.
+        let twelve: Vec<String> = (1..=12).map(|i| format!("peer-{i:02}")).collect();
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 5,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: OP_VIEW.into(),
+                    payload: Some(serde_json::json!({"hosts": twelve, "only": ["agents"]})),
+                },
+            },
+        );
+        let r5 = read_response(&mut r, "view 12 peers pooled");
+        assert!(r5.ok, "{r5:?}");
+        let view: agent_wire::ManageView = serde_json::from_str(r5.data.unwrap().get()).unwrap();
+        let got_hosts: Vec<String> = view.hosts.into_iter().map(|h| h.host).collect();
+        assert_eq!(
+            got_hosts, twelve,
+            "bounded worker pool must preserve host order"
+        );
+
+        drop(w);
+        drop(r);
         srv.stop();
     }
 }

@@ -573,6 +573,47 @@ pub(crate) fn call_task_list_with_stores_timeout(
     call_task_list_with_stores_live(ctx, store_flag, req, timeout, None)
 }
 
+/// Shared live-bus task-store fan-out used by both
+/// [`call_task_list_with_stores_live`] and [`call_decide_list_with_stores_live`]
+/// (zero `bus.sock` reconnects; borrowed `nc` is never closed; respects
+/// `bus.bus_ctx` cancellation).
+fn call_live_task_stores<T, F>(
+    ctx: &Ctx,
+    bus: TaskBusContext<'_>,
+    action: TaskAction,
+    timeout: Duration,
+    what: &str,
+    extract: F,
+) -> anyhow::Result<(Vec<String>, Vec<T>)>
+where
+    F: Fn(TaskReply) -> Result<Vec<T>, String>,
+{
+    if bus.serves_tasks {
+        let host = bus.own_host.to_string();
+        let reply = call_local_with_host(ctx, host.clone(), "", None, action)?;
+        let items =
+            extract(reply).map_err(|other| anyhow::anyhow!("unexpected {what} reply: {other}"))?;
+        return Ok((vec![host], items));
+    }
+    if timeout.is_zero() {
+        return Err(anyhow::Error::new(StoreUnreachableError(
+            "task store request timed out (budget exhausted)".to_string(),
+        )));
+    }
+    let client = RpcClient::new(bus.nc.clone(), timeout);
+    let stores = discovered_stores_or_err(&client)?;
+    let wire = TaskRequest::new(action).with_from("");
+    let mut all = Vec::new();
+    for host in &stores {
+        ensure_v2_store_for_action(ctx, &client, bus.bus_ctx, Some(host), "", &wire.action)?;
+        let reply = client.call_tasks(bus.bus_ctx, Some(host), &wire)?;
+        let items = extract(reply)
+            .map_err(|other| anyhow::anyhow!("unexpected {what} reply from {host}: {other}"))?;
+        all.extend(items);
+    }
+    Ok((stores, all))
+}
+
 /// Like [`call_task_list_with_stores_timeout`], borrowing a running bus's
 /// [`TaskBusContext`] when `live_bus` is `Some` (zero `bus.sock` reconnects,
 /// respects caller cancellation).
@@ -586,31 +627,17 @@ pub(crate) fn call_task_list_with_stores_live(
     if let Some(bus) = live_bus
         && store_flag.trim().is_empty()
     {
-        if bus.serves_tasks {
-            let host = bus.own_host.to_string();
-            let items =
-                match call_local_with_host(ctx, host.clone(), "", None, TaskAction::List(req))? {
-                    TaskReply::Items(items) => items,
-                    other => anyhow::bail!("unexpected task list reply: {other:?}"),
-                };
-            return Ok((vec![host], items));
-        }
-        if timeout.is_zero() {
-            return Err(anyhow::Error::new(StoreUnreachableError(
-                "task store request timed out (budget exhausted)".to_string(),
-            )));
-        }
-        let client = RpcClient::new(bus.nc.clone(), timeout);
-        let stores = discovered_stores_or_err(&client)?;
-        let wire = TaskRequest::new(TaskAction::List(req)).with_from("");
-        let mut all = Vec::new();
-        for host in &stores {
-            ensure_v2_store_for_action(ctx, &client, bus.bus_ctx, Some(host), "", &wire.action)?;
-            match client.call_tasks(bus.bus_ctx, Some(host), &wire)? {
-                TaskReply::Items(items) => all.extend(items),
-                other => anyhow::bail!("unexpected task list reply from {host}: {other:?}"),
-            }
-        }
+        let (stores, mut all) = call_live_task_stores(
+            ctx,
+            bus,
+            TaskAction::List(req),
+            timeout,
+            "task list",
+            |reply| match reply {
+                TaskReply::Items(items) => Ok(items),
+                other => Err(format!("{other:?}")),
+            },
+        )?;
         if stores.len() > 1 {
             all.sort_by(|a, b| {
                 a.priority
@@ -783,35 +810,17 @@ pub(crate) fn call_decide_list_with_stores_live(
         && store_flag.trim().is_empty()
         && target_id.is_none()
     {
-        if bus.serves_tasks {
-            let host = bus.own_host.to_string();
-            let ds = match call_local_with_host(
-                ctx,
-                host.clone(),
-                "",
-                None,
-                TaskAction::DecideList(req),
-            )? {
-                TaskReply::Decisions(ds) => ds,
-                other => anyhow::bail!("unexpected decide list reply: {other:?}"),
-            };
-            return Ok((vec![host], ds));
-        }
-        if timeout.is_zero() {
-            return Err(anyhow::Error::new(StoreUnreachableError(
-                "task store request timed out (budget exhausted)".to_string(),
-            )));
-        }
-        let client = RpcClient::new(bus.nc.clone(), timeout);
-        let stores = discovered_stores_or_err(&client)?;
-        let wire = TaskRequest::new(TaskAction::DecideList(req)).with_from("");
-        let mut all = Vec::new();
-        for host in &stores {
-            match client.call_tasks(bus.bus_ctx, Some(host), &wire)? {
-                TaskReply::Decisions(ds) => all.extend(ds),
-                other => anyhow::bail!("unexpected decide list reply from {host}: {other:?}"),
-            }
-        }
+        let (stores, mut all) = call_live_task_stores(
+            ctx,
+            bus,
+            TaskAction::DecideList(req),
+            timeout,
+            "decide list",
+            |reply| match reply {
+                TaskReply::Decisions(ds) => Ok(ds),
+                other => Err(format!("{other:?}")),
+            },
+        )?;
         if stores.len() > 1 {
             all.sort_by(|a, b| a.asked_at.cmp(&b.asked_at).then_with(|| a.id.cmp(&b.id)));
         }

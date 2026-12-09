@@ -170,6 +170,12 @@ fn find_op(op: &str) -> Option<(&'static str, OpRunner)> {
     RPC_OPS.iter().copied().find(|&(name, _)| name == op)
 }
 
+/// Reports whether `op` is registered in the bus peer RPC table (`RPC_OPS`).
+/// Local-only `control.sock` ops must never be registered here.
+pub fn is_registered_rpc_op(op: &str) -> bool {
+    find_op(op).is_some()
+}
+
 fn encode_opt<T: Serialize>(op: &str, v: T) -> anyhow::Result<Option<Box<RawValue>>> {
     let raw = serde_json::value::to_raw_value(&v)
         .map_err(|e| anyhow::anyhow!("encoding {op} response: {e}"))?;
@@ -991,7 +997,45 @@ pub struct RpcServer {
     once: Once,
 }
 
+/// RAII guard holding one slot of [`RpcServer`]'s [`MAX_LOCAL_IN_FLIGHT`]
+/// local `control.sock` concurrency budget and keeping `RpcServer::stop()`
+/// waiting until the in-flight local-only op finishes.
+pub struct LocalSlotGuard<'a> {
+    state: &'a (Mutex<ServerState>, Condvar),
+}
+
+impl Drop for LocalSlotGuard<'_> {
+    fn drop(&mut self) {
+        let (lock, cvar) = self.state;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.local_in_flight = st.local_in_flight.saturating_sub(1);
+        st.active_workers = st.active_workers.saturating_sub(1);
+        if st.active_workers == 0 {
+            cvar.notify_all();
+        }
+    }
+}
+
 impl RpcServer {
+    /// Reserves one slot in this server's [`MAX_LOCAL_IN_FLIGHT`] local budget
+    /// for a strictly local `control.sock` op so local-only ops and
+    /// [`Self::dispatch_local`] share one single budget and shutdown drain.
+    pub fn acquire_local_slot(&self) -> Result<LocalSlotGuard<'_>, String> {
+        let (lock, _) = &*self.state;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if st.stopped {
+            return Err("bus RPC server is stopping".to_string());
+        }
+        if st.local_in_flight >= MAX_LOCAL_IN_FLIGHT {
+            return Err(format!(
+                "busy: {MAX_LOCAL_IN_FLIGHT} local requests already in flight"
+            ));
+        }
+        st.local_in_flight += 1;
+        st.active_workers += 1;
+        Ok(LocalSlotGuard { state: &self.state })
+    }
+
     /// Dispatches an RPC request directly in-process against this server's
     /// [`Handler`] with zero `bus.sock` reconnects, reusing the `OP_MANAGE`
     /// reply cache, panic guard, and `vouch` rules as
@@ -1003,6 +1047,30 @@ impl RpcServer {
         ctx: &Context,
         op: &str,
         data: &[u8],
+    ) -> Result<Option<Box<RawValue>>, String> {
+        self.dispatch_local_inner(ctx, op, data, false)
+    }
+
+    /// Like [`Self::dispatch_local`], reusing an already-held
+    /// [`LocalSlotGuard`] so a local-only op (such as `view` building the local
+    /// `HostView` via `OP_MANAGE`) does not consume a second slot of the same
+    /// [`MAX_LOCAL_IN_FLIGHT`] budget.
+    pub fn dispatch_local_with_slot(
+        &self,
+        _slot: &LocalSlotGuard<'_>,
+        ctx: &Context,
+        op: &str,
+        data: &[u8],
+    ) -> Result<Option<Box<RawValue>>, String> {
+        self.dispatch_local_inner(ctx, op, data, true)
+    }
+
+    fn dispatch_local_inner(
+        &self,
+        ctx: &Context,
+        op: &str,
+        data: &[u8],
+        has_local_slot: bool,
     ) -> Result<Option<Box<RawValue>>, String> {
         if op == OP_STREAM {
             return Err("op \"stream\" uses stream.sock, not control.sock RPC".to_string());
@@ -1036,7 +1104,10 @@ impl RpcServer {
             return Ok(hit);
         }
 
-        {
+        // Ops sharing `local_in_flight` skip taking a second slot when the
+        // caller already holds a `LocalSlotGuard` for this request.
+        let need_slot = !has_local_slot || matches!(static_op, OP_INDEX | OP_TRANSCRIPT);
+        if need_slot {
             let (lock, _) = &*self.state;
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             if st.stopped {
@@ -1070,10 +1141,10 @@ impl RpcServer {
                 }
             }
         }
-        let _guard = WorkerGuard {
+        let _guard = need_slot.then_some(WorkerGuard {
             state: &self.state,
             op: static_op,
-        };
+        });
 
         let (call_ctx, call_cancel) = Context::with_cancel(ctx);
         let cancel_on_stop = call_cancel.clone();

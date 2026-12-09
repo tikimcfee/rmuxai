@@ -28,6 +28,28 @@ pub const DEPARTED_LIMIT: usize = 200;
 /// Default staleness threshold (in days) for unmanaged/dormant sessions.
 pub const DEFAULT_STALE_DAYS: i64 = 14;
 
+/// Default history entry count returned per host when omitted on [`ManageRequest`].
+pub const DEFAULT_HISTORY: i64 = 200;
+
+/// Default cap on sessions per host applied by the local-only `control.sock`
+/// [`OP_VIEW`] op when `sessions == 0` (omitted), keeping replies safely under
+/// `control.sock`'s 16 MiB frame ceiling. Callers may pass a positive `sessions`
+/// value to override; CLI `agent manage view` keeps its own unbounded local default.
+pub const DEFAULT_VIEW_SESSIONS: i64 = 200;
+
+/// Default transcript token-counting budget (in milliseconds) applied by the
+/// local-only `control.sock` [`OP_VIEW`] op when `usage_budget_ms == 0`
+/// (omitted), so a single view cannot stall bus shutdown.
+pub const DEFAULT_VIEW_USAGE_BUDGET_MS: i64 = 2000;
+
+fn default_history() -> i64 {
+    DEFAULT_HISTORY
+}
+
+fn default_stale_days() -> i64 {
+    DEFAULT_STALE_DAYS
+}
+
 /// Where llm-exp caches its usage snapshot, under the home directory.
 pub const SNAPSHOT_PATH: &str = ".cache/llm-exp/usage-snapshot.json";
 
@@ -976,21 +998,27 @@ pub struct FleetLongSession {
 /// Request payload for `OP_MANAGE` (`rmux/<host>/rpc/manage/<caller>`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManageRequest {
-    /// Only the newest N sessions (each with its subagents); 0 means all.
+    /// Only the newest N sessions (each with its subagents); 0 means all
+    /// (on the local-only `control.sock` `view` op, 0 defaults to
+    /// [`DEFAULT_VIEW_SESSIONS`]).
     #[serde(default)]
     pub sessions: i64,
-    /// Only the newest N commands of the history; 0 means none.
-    #[serde(default)]
+    /// Only the newest N commands of the history; 0 means none (defaults to
+    /// [`DEFAULT_HISTORY`] when omitted in JSON).
+    #[serde(default = "default_history")]
     pub history: i64,
     /// Include the sessions a person stopped tracking.
     #[serde(default)]
     pub untracked: bool,
-    /// A session untouched for this many days is flagged stale.
-    #[serde(default)]
+    /// A session untouched for this many days is flagged stale; 0 means never
+    /// (defaults to [`DEFAULT_STALE_DAYS`] when omitted in JSON).
+    #[serde(default = "default_stale_days")]
     pub stale_days: i64,
     /// How long the host may spend counting tokens in transcripts it hasn't
-    /// counted yet, in milliseconds; 0 means as long as it takes. Sessions it
-    /// didn't get to have no usage, and `HostView::usage_pending` counts them.
+    /// counted yet, in milliseconds; 0 means as long as it takes (on the
+    /// local-only `control.sock` `view` op, 0 defaults to
+    /// [`DEFAULT_VIEW_USAGE_BUDGET_MS`]). Sessions it didn't get to have no
+    /// usage, and `HostView::usage_pending` counts them.
     #[serde(default)]
     pub usage_budget_ms: i64,
     /// Which slices to populate (`agents`, `sessions`, `friction`, `history`,
@@ -1025,7 +1053,7 @@ impl Default for ManageRequest {
     fn default() -> Self {
         ManageRequest {
             sessions: 0,
-            history: 200,
+            history: DEFAULT_HISTORY,
             untracked: false,
             stale_days: DEFAULT_STALE_DAYS,
             usage_budget_ms: 0,

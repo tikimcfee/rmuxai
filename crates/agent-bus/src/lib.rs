@@ -62,7 +62,8 @@ pub use identity::{
 };
 pub use practice_client::practice_store_hosts;
 pub use rpc::{
-    Handler, MAX_IN_FLIGHT, MAX_LOCAL_IN_FLIGHT, MAX_TRANSCRIPT_IN_FLIGHT, RpcServer, serve_rpc,
+    Handler, LocalSlotGuard, MAX_IN_FLIGHT, MAX_LOCAL_IN_FLIGHT, MAX_TRANSCRIPT_IN_FLIGHT,
+    RpcServer, is_registered_rpc_op, serve_rpc,
 };
 pub use runtime::{CancelFn, Context, ContextError, DoneGuard, is_canceled, is_deadline_exceeded};
 pub use stream::{

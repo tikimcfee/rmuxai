@@ -45,14 +45,15 @@ pub use events::{
     VIA_BUS, VIA_LOCAL,
 };
 pub use fleet::{
-    AgentRow, Backup, ClaudeLimits, DEFAULT_STALE_DAYS, DEPARTED_LIMIT, DataReport, DecisionDetail,
-    DecisionNoteRow, DecisionOptionRow, DecisionRow, ExtraUsage, FleetAgent, FleetFinding,
-    FleetFriction, FleetHandoff, FleetHost, FleetJob, FleetLongSession, FleetReport, FleetRequest,
-    FleetView, Footprint, FrictionRow, HistoryRow, HostView, Limit, LlmUsage, ManageRequest,
-    ManageView, ManageViewRequest, MoneyUsage, OP_VIEW, QuotaBar, QuotaBars, SNAPSHOT_PATH,
-    SessionRow, SessionState, Slice, TaskArtifactRow, TaskDepRow, TaskDetail, TaskInstallRow,
-    TaskNoteRow, TaskRefRow, TaskRegisteredCheckRow, TaskRow, Tokens, Usage, canonical_slices,
-    host_slices, is_all_host_slices, is_all_slices, parse_slices,
+    AgentRow, Backup, ClaudeLimits, DEFAULT_HISTORY, DEFAULT_STALE_DAYS, DEFAULT_VIEW_SESSIONS,
+    DEFAULT_VIEW_USAGE_BUDGET_MS, DEPARTED_LIMIT, DataReport, DecisionDetail, DecisionNoteRow,
+    DecisionOptionRow, DecisionRow, ExtraUsage, FleetAgent, FleetFinding, FleetFriction,
+    FleetHandoff, FleetHost, FleetJob, FleetLongSession, FleetReport, FleetRequest, FleetView,
+    Footprint, FrictionRow, HistoryRow, HostView, Limit, LlmUsage, ManageRequest, ManageView,
+    ManageViewRequest, MoneyUsage, OP_VIEW, QuotaBar, QuotaBars, SNAPSHOT_PATH, SessionRow,
+    SessionState, Slice, TaskArtifactRow, TaskDepRow, TaskDetail, TaskInstallRow, TaskNoteRow,
+    TaskRefRow, TaskRegisteredCheckRow, TaskRow, Tokens, Usage, canonical_slices, host_slices,
+    is_all_host_slices, is_all_slices, parse_slices,
 };
 pub use rpc::RPCResponse;
 pub use tasks::{
@@ -1016,11 +1017,28 @@ mod tests {
     #[test]
     fn manage_view_request_defaults_flat_json_and_null_tolerance() {
         assert_eq!(OP_VIEW, "view");
+        assert_eq!(DEFAULT_HISTORY, 200);
+        assert_eq!(DEFAULT_VIEW_SESSIONS, 200);
+        assert_eq!(DEFAULT_VIEW_USAGE_BUDGET_MS, 2000);
         let def = ManageViewRequest::default();
-        assert_eq!(def.manage.history, 200);
+        assert_eq!(def.manage.history, DEFAULT_HISTORY);
         assert_eq!(def.manage.stale_days, DEFAULT_STALE_DAYS);
         assert!(def.hosts.is_empty());
         assert!(!def.local);
+        // Empty JSON `{}` decodes identically to `Default` (M1).
+        assert_eq!(
+            serde_json::from_str::<ManageRequest>("{}").unwrap(),
+            ManageRequest::default()
+        );
+        assert_eq!(
+            serde_json::from_str::<ManageViewRequest>("{}").unwrap(),
+            ManageViewRequest::default()
+        );
+        // Explicit zeros still override defaults.
+        let explicit_zero: ManageViewRequest =
+            serde_json::from_str(r#"{"history":0,"stale_days":0}"#).unwrap();
+        assert_eq!(explicit_zero.manage.history, 0);
+        assert_eq!(explicit_zero.manage.stale_days, 0);
 
         let req = ManageViewRequest {
             manage: ManageRequest {
