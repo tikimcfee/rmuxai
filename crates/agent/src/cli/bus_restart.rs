@@ -43,6 +43,7 @@ use agent_practice::materialize::{ApplyOptions, execute_apply, is_harness_applie
 use agent_practice::snapshot::load_active;
 use agent_service::{AGENT_STATUS_ENDED, AGENT_STATUS_IDLE, AGENT_STATUS_WAITING, SendOptions};
 use agent_store::{StateEntry, Time};
+use anyhow::Context as _;
 
 use super::bus_gone::Log;
 use super::handoff::{handoff_prompt, resolve_handoff_target};
@@ -270,9 +271,13 @@ impl RestartController {
                             ctrl.notify_requester(&req_cl.requested_by, &name_cl, &summary, false);
                         }
                         Err(e) => {
-                            let summary =
-                                format!("restart {name_cl} (gen {generation}) failed: {e:#}");
-                            if !is_canceled(&e) {
+                            if is_canceled(&e) {
+                                (ctrl.log)(&format!(
+                                    "restart {name_cl} (gen {generation}) interrupted by bus shutdown"
+                                ));
+                            } else {
+                                let summary =
+                                    format!("restart {name_cl} (gen {generation}) failed: {e:#}");
                                 (ctrl.log)(&summary);
                                 ctrl.notify_requester(
                                     &req_cl.requested_by,
@@ -280,14 +285,6 @@ impl RestartController {
                                     &summary,
                                     true,
                                 );
-                            } else {
-                                let qctx = ctrl.share.quiet_ctx();
-                                if let Ok(svc) = qctx.service() {
-                                    ctrl.set_phase(svc, &name_cl, "interrupted");
-                                }
-                                (ctrl.log)(&format!(
-                                    "restart {name_cl} (gen {generation}) interrupted by bus shutdown"
-                                ));
                             }
                         }
                     }
@@ -420,10 +417,12 @@ impl RestartController {
             timeout,
         );
         let _ = sub.unsubscribe();
-        if let Err(ref e) = res
-            && !is_canceled(e)
-        {
-            self.set_phase(svc, name, "failed");
+        if let Err(ref e) = res {
+            if is_canceled(e) {
+                self.set_phase(svc, name, "interrupted");
+            } else {
+                self.set_phase(svc, name, "failed");
+            }
         }
         res
     }
@@ -556,6 +555,9 @@ impl RestartController {
                             .status_info(name)
                             .is_ok_and(|i| i.status == AGENT_STATUS_ENDED);
                         if !ended_now {
+                            if is_canceled(&e) {
+                                return Err(e);
+                            }
                             if req.now {
                                 (self.log)(&format!(
                                     "restart {name} (gen {generation}): graceful exit timed out ({e:#}); stopping session (--now)"
@@ -563,10 +565,10 @@ impl RestartController {
                                 svc.stop_session(name)?;
                                 mark_session_stopped_if_gone(qctx, &self.nc, &self.host, name);
                             } else {
-                                anyhow::bail!(
-                                    "agent {name} did not exit cleanly after /exit within {}s ({e:#}; pass --now to force stop)",
+                                return Err(e.context(format!(
+                                    "agent {name} did not exit cleanly after /exit within {}s (pass --now to force stop)",
                                     exit_bound.as_secs()
-                                );
+                                )));
                             }
                         }
                     }
@@ -651,7 +653,7 @@ fn wait_for_turn_end(
     loop {
         let msg = sub
             .next_msg_ctx(ctx)
-            .map_err(|e| anyhow::anyhow!("waiting for {name}'s turn to end: {e:#}"))?;
+            .with_context(|| format!("waiting for {name}'s turn to end"))?;
         if let Ok(ev) = decode_status_event(&msg) {
             match ev.status.as_str() {
                 "processing" => seen_processing = true,
@@ -692,9 +694,9 @@ pub(crate) fn wait_for_sent_turn_end(
 ) -> anyhow::Result<bool> {
     let mut seen_processing = false;
     loop {
-        let msg = sub.next_msg_ctx(ctx).map_err(|e| {
-            anyhow::anyhow!("waiting for {name}'s {action_label} turn to end: {e:#}")
-        })?;
+        let msg = sub
+            .next_msg_ctx(ctx)
+            .with_context(|| format!("waiting for {name}'s {action_label} turn to end"))?;
         if let Ok(ev) = decode_status_event(&msg) {
             match ev.status.as_str() {
                 "processing" => seen_processing = true,
@@ -725,7 +727,7 @@ fn wait_for_ended(sub: &mut Subscription, ctx: &Context, name: &str) -> anyhow::
     loop {
         let msg = sub
             .next_msg_ctx(ctx)
-            .map_err(|e| anyhow::anyhow!("waiting for {name} to exit: {e:#}"))?;
+            .with_context(|| format!("waiting for {name} to exit"))?;
         if let Ok(ev) = decode_status_event(&msg) {
             if ev.status == "ended" {
                 return Ok(());

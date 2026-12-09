@@ -366,8 +366,17 @@ fn run_single(
         return ctx.print_json(&resp);
     }
     if resp.detached {
+        let is_self = args.self_agent
+            || (!ctx.caller_agent().is_empty()
+                && name == ctx.caller_agent()
+                && host == own_host);
+        let hint = if is_self {
+            "Finish your turn to trigger it."
+        } else {
+            "It will restart when its current turn ends."
+        };
         ctx.write_out(&format!(
-            "Scheduled turn-boundary restart for {label} (gen {}, phase {}). Finish your turn to trigger it.\n",
+            "Scheduled turn-boundary restart for {label} (gen {}, phase {}). {hint}\n",
             resp.generation, resp.phase
         ))
     } else {

@@ -41,11 +41,13 @@ pub enum ContextError {
 }
 
 pub fn is_deadline_exceeded(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<ContextError>() == Some(&ContextError::DeadlineExceeded)
+    err.chain()
+        .any(|c| c.downcast_ref::<ContextError>() == Some(&ContextError::DeadlineExceeded))
 }
 
 pub fn is_canceled(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<ContextError>() == Some(&ContextError::Canceled)
+    err.chain()
+        .any(|c| c.downcast_ref::<ContextError>() == Some(&ContextError::Canceled))
 }
 
 type DoneCallback = Box<dyn FnOnce() + Send + 'static>;
@@ -456,5 +458,23 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(5))
             .expect("on_done did not fire when timeout context expired");
         assert_eq!(ctx.err(), Some(ContextError::DeadlineExceeded));
+    }
+
+    #[test]
+    fn context_error_helpers_match_through_anyhow_context_chains() {
+        let canceled = anyhow::Error::new(ContextError::Canceled)
+            .context("waiting for worker's turn to end")
+            .context("restart failed");
+        assert!(is_canceled(&canceled));
+        assert!(!is_deadline_exceeded(&canceled));
+
+        let deadline = anyhow::Error::new(ContextError::DeadlineExceeded)
+            .context("waiting for worker to exit");
+        assert!(is_deadline_exceeded(&deadline));
+        assert!(!is_canceled(&deadline));
+
+        let other = anyhow::anyhow!("unrelated failure");
+        assert!(!is_canceled(&other));
+        assert!(!is_deadline_exceeded(&other));
     }
 }
