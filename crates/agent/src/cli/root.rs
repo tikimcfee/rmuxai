@@ -733,6 +733,14 @@ impl Ctx {
         Ok(buf)
     }
 
+    /// True when a test has installed a synthetic stdin reader via [`Self::set_stdin`].
+    pub fn has_stdin_override(&self) -> bool {
+        self.stdin
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
     /// Puts in what the command reads as its stdin (for tests: a payload).
     pub fn set_stdin(&self, r: impl std::io::Read + Send + 'static) {
         *self.stdin.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(r));

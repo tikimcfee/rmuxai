@@ -14,9 +14,10 @@ use super::output::plural;
 use super::remote::{call_remote, parse_target};
 use super::root::Ctx;
 
-/// Cap on `-f`/`--file` and `--stdin` message payloads (4 MiB) so an
-/// accidental binary or infinite stream never OOMs `agent send`.
-const MAX_SEND_FILE_BYTES: usize = 4 << 20;
+/// Cap on `-f`/`--file` and `--stdin` message payloads (512 KiB) so an
+/// accidental binary or infinite stream never OOMs `agent send` or floods an
+/// idle terminal.
+const MAX_SEND_FILE_BYTES: usize = 512 * 1024;
 
 // `agent send`
 
@@ -109,8 +110,12 @@ labeled parts, since it cuts longer ones; Claude, one over 10,000 characters
 as a file, as above).
 
 Use -f/--file <path> to read the message body from a file (or -f - / --stdin
-to read from stdin) instead of passing it on the command line: this avoids
-shell quoting and "$(cat file)" command substitutions."#,
+to read piped stdin) instead of passing it on the command line: this avoids
+shell quoting and "$(cat file)" command substitutions (512 KiB limit). For a
+spawned agent, -f/--file is pre-allowed only when the resolved real path is a
+regular file under its working directory, /tmp, or /var/tmp and not inside a
+credential store; other paths and piped --stdin prompt the person. Agents
+running on a terminal stdin should use -f <path> rather than --stdin."#,
     example: r#"  agent send researcher "analyze the codebase structure"
   agent send researcher -f /tmp/review-notes.md
   agent send builder "run the tests" && agent wait builder --for idle,waiting --next
@@ -207,7 +212,10 @@ fn send_args(_cmd: &Cmd, m: &ArgMatches, args: &[String]) -> anyhow::Result<()> 
     }
     if has_file || flags.stdin {
         if args.is_empty() {
-            anyhow::bail!("requires a recipient: agent send <name>[@host] -f <path>");
+            if has_file {
+                anyhow::bail!("requires a recipient: agent send <name>[@host] -f <path>");
+            }
+            anyhow::bail!("requires a recipient: agent send <name>[@host] --stdin");
         }
         if args.len() > 1 {
             anyhow::bail!(
@@ -236,6 +244,17 @@ fn read_message(ctx: &Ctx, args: &Args) -> anyhow::Result<String> {
         return Ok(args.args[1..].join(" "));
     }
     let (label, bytes) = if args.stdin || args.file == "-" {
+        if !ctx.has_stdin_override() && ctx.stdin_is_terminal() {
+            if !ctx.is_person() {
+                anyhow::bail!(
+                    "stdin is a terminal: pass a file with -f <path> or pipe input into --stdin"
+                );
+            }
+            let _ = std::io::Write::write_all(
+                &mut *ctx.err(),
+                b"Reading message from stdin (end with Ctrl-D)...\n",
+            );
+        }
         let bytes = ctx
             .read_stdin_bounded(MAX_SEND_FILE_BYTES)
             .context("reading message from stdin")?;
@@ -255,18 +274,30 @@ fn read_message(ctx: &Ctx, args: &Args) -> anyhow::Result<String> {
             MAX_SEND_FILE_BYTES
         );
     }
-    let mut text = String::from_utf8(bytes)
+    let raw = String::from_utf8(bytes)
         .with_context(|| format!("{label} is not valid UTF-8"))?;
-    if text.contains('\0') {
+    let body = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+    if body.contains('\0') {
         anyhow::bail!("{label} contains a NUL byte");
+    }
+    if let Some(ctrl) = body
+        .bytes()
+        .find(|&b| (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')) || b == 0x7f)
+    {
+        anyhow::bail!(
+            "{label} contains control byte 0x{ctrl:02x} (strip terminal escape codes or binary bytes before sending)"
+        );
+    }
+    let mut text = body.replace("\r\n", "\n");
+    if text.contains('\r') {
+        anyhow::bail!(
+            "{label} contains a bare carriage return (0x0d); convert line endings to LF before sending"
+        );
     }
     // Trim a single trailing line ending added by editors / `echo` without
     // disturbing intentional multi-line formatting inside the body.
     if text.ends_with('\n') {
         text.pop();
-        if text.ends_with('\r') {
-            text.pop();
-        }
     }
     if text.trim().is_empty() {
         anyhow::bail!("{label} is empty");
@@ -276,22 +307,10 @@ fn read_message(ctx: &Ctx, args: &Args) -> anyhow::Result<String> {
 
 pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let name = &args.args[0];
-    let message = read_message(ctx, args)?;
     let urgency = resolve_urgency(args)?;
     let now = args.now || urgency == "now";
 
     let (r, remote) = parse_target(ctx, name)?;
-    let message = from_agent(ctx, &message);
-    if let Some(why) = ctx.caller_unverified()
-        && !is_slash_command(&message)
-    {
-        // Said now, so a person isn't refused later without knowing why.
-        let line = format!(
-            "agent: sent as from an unverified caller, which no relay takes as a person's words: couldn't tell who runs this ({})\n",
-            super::task_route::clean_line(&why)
-        );
-        let _ = std::io::Write::write_all(&mut *ctx.err(), line.as_bytes());
-    }
     if args.force && !ctx.is_person() {
         // Agents may send without a prompt; --force would let one press Enter
         // on another agent's permission dialog, which is a person's call. A
@@ -312,6 +331,18 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     }
     if remote && args.force {
         anyhow::bail!("--force only applies to local agents");
+    }
+    let message = read_message(ctx, args)?;
+    let message = from_agent(ctx, &message);
+    if let Some(why) = ctx.caller_unverified()
+        && !is_slash_command(&message)
+    {
+        // Said now, so a person isn't refused later without knowing why.
+        let line = format!(
+            "agent: sent as from an unverified caller, which no relay takes as a person's words: couldn't tell who runs this ({})\n",
+            super::task_route::clean_line(&why)
+        );
+        let _ = std::io::Write::write_all(&mut *ctx.err(), line.as_bytes());
     }
     if remote {
         let local_sender = sender_id(ctx);

@@ -53,6 +53,168 @@ fn root_flag(word: &str) -> bool {
     ROOT_FLAGS.contains(&name)
 }
 
+// Value-taking long flags on `agent send` other than `--file`, so a value like
+// `--key -f` is not mistaken for `-f`.
+const SEND_VALUE_FLAGS: &[&str] = &["--key", "--supersede", "--urgency"];
+
+// Checks `-f`/`--file` and `--stdin` arguments on `agent send`.
+// Pre-allows `-f`/`--file` only when the resolved real path (following
+// symlinks) is a regular file under the canonical `cwd`, `/tmp`, or `/var/tmp`,
+// and never under credential stores even if a symlink or cwd lands there.
+fn check_send_file_args(args: &[String], cwd: &str) -> Result<()> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if SEND_VALUE_FLAGS.contains(&arg) {
+            i += 2;
+            continue;
+        }
+        if arg == "-f" || arg == "--file" {
+            let Some(val) = args.get(i + 1) else {
+                bail!("send {arg} missing file path");
+            };
+            check_send_file_path(val, cwd)?;
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--file=") {
+            check_send_file_path(val, cwd)?;
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-f") {
+            check_send_file_path(val, cwd)?;
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 2 && arg[1..].contains('f')
+        {
+            bail!("combined short flag {arg:?} with -f is not pre-allowed");
+        }
+        if arg == "--stdin" {
+            bail!("send --stdin is not pre-allowed");
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn check_send_file_path(raw: &str, cwd: &str) -> Result<()> {
+    if raw.is_empty() || raw == "-" {
+        bail!("send --file {raw:?} is not a pre-allowed file path");
+    }
+    let full = if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        if cwd.is_empty() || !Path::new(cwd).is_absolute() {
+            bail!("relative send --file path {raw:?} with no absolute working directory");
+        }
+        Path::new(cwd).join(raw)
+    };
+    let lexical = clean(&full);
+    if is_sensitive_path(&lexical) {
+        bail!("send --file {raw:?} targets a protected credential path");
+    }
+    let real = std::fs::canonicalize(&full)
+        .with_context(|| format!("resolving send --file {}", full.display()))?;
+    if is_sensitive_path(&real) {
+        bail!(
+            "send --file {raw:?} resolves to protected credential path {}",
+            real.display()
+        );
+    }
+    let meta = std::fs::metadata(&real)
+        .with_context(|| format!("stating send --file {}", real.display()))?;
+    if !meta.is_file() {
+        bail!("send --file {raw:?} is not a regular file");
+    }
+
+    let mut allowed_roots = Vec::new();
+    if !cwd.is_empty()
+        && Path::new(cwd).is_absolute()
+        && let Ok(c) = std::fs::canonicalize(cwd)
+    {
+        allowed_roots.push(c);
+    }
+    for root in ["/tmp", "/var/tmp"] {
+        if let Ok(c) = std::fs::canonicalize(root) {
+            allowed_roots.push(c);
+        }
+    }
+    if !allowed_roots.iter().any(|root| real.starts_with(root)) {
+        bail!(
+            "send --file {raw:?} resolves to {}, outside allowed roots (cwd, /tmp, /var/tmp)",
+            real.display()
+        );
+    }
+    Ok(())
+}
+
+// Single path components that name credential stores or secret files. Matched
+// ASCII case-insensitively so macOS APFS case-folding cannot bypass them.
+const SENSITIVE_COMPONENTS: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".netrc",
+    ".git-credentials",
+    ".npmrc",
+    ".pypirc",
+    ".password-store",
+    ".claude.json",
+];
+
+// Adjacent `(parent, child)` path components naming credential stores/files.
+const SENSITIVE_PAIRS: &[(&str, &str)] = &[
+    (".config", "push-scan"),
+    (".config", "gh"),
+    (".config", "gcloud"),
+    (".config", "sops"),
+    (".config", "op"),
+    (".config", "1Password"),
+    (".docker", "config.json"),
+    (".gemini", "oauth_creds.json"),
+    (".claude", ".credentials.json"),
+];
+
+fn is_sensitive_path(path: &Path) -> bool {
+    let names: Vec<String> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if names.iter().any(|n| {
+        SENSITIVE_COMPONENTS
+            .iter()
+            .any(|s| n.eq_ignore_ascii_case(s))
+    }) {
+        return true;
+    }
+    for w in names.windows(2) {
+        if SENSITIVE_PAIRS
+            .iter()
+            .any(|(a, b)| w[0].eq_ignore_ascii_case(a) && w[1].eq_ignore_ascii_case(b))
+        {
+            return true;
+        }
+    }
+    for w in names.windows(3) {
+        if w[0].eq_ignore_ascii_case(".local")
+            && w[1].eq_ignore_ascii_case("share")
+            && w[2].eq_ignore_ascii_case("keyrings")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl Checker {
     /// A checker for program and subcommands that looks bare names up on PATH.
     pub fn new<S: AsRef<str>>(program: impl Into<String>, subcommands: &[S]) -> Self {
@@ -89,6 +251,9 @@ impl Checker {
                 // subcommand: a root flag after it still takes effect.
                 if let Some(flag) = args.iter().find(|a| root_flag(a)) {
                     bail!("root flag {flag:?} after the subcommand");
+                }
+                if parts == ["send"] {
+                    check_send_file_args(&args[1..], cwd)?;
                 }
                 return Ok(());
             }
@@ -820,5 +985,162 @@ mod tests {
         assert_eq!(clean(Path::new("/a/b/../c/./d/")), PathBuf::from("/a/c/d"));
         assert_eq!(clean(Path::new("/../a")), PathBuf::from("/a"));
         assert_eq!(clean(Path::new("//a//b")), PathBuf::from("/a/b"));
+    }
+
+    #[test]
+    fn send_file_flag_preallow_scoping_and_credential_denylist() {
+        let dir = tempdir();
+        let bin = dir.path().join("agent");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        let bin_s = bin.to_string_lossy().into_owned();
+
+        let cwd_dir = dir.path().join("work");
+        std::fs::create_dir_all(&cwd_dir).unwrap();
+        let cwd_s = cwd_dir.to_string_lossy().into_owned();
+
+        // Regular files inside cwd, /tmp, and /var/tmp.
+        let in_cwd = cwd_dir.join("report.md");
+        std::fs::write(&in_cwd, "hello").unwrap();
+
+        let tmp_dir = tempfile::Builder::new()
+            .prefix("allowcmd-send-tmp-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let in_tmp = tmp_dir.path().join("note.md");
+        std::fs::write(&in_tmp, "from tmp").unwrap();
+
+        let var_tmp_dir = tempfile::Builder::new()
+            .prefix("allowcmd-send-vartmp-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let in_var_tmp = var_tmp_dir.path().join("note.md");
+        std::fs::write(&in_var_tmp, "from var tmp").unwrap();
+
+        // File outside cwd, /tmp, /var/tmp (placed in an unrelated parent dir,
+        // or if tempdir() is in /tmp we test a file outside cwd using a real
+        // system file like /etc/hosts).
+        let checker = Checker::new(&bin_s, &["send"]);
+
+        // Allowed: plain send, relative file in cwd, files in /tmp and /var/tmp,
+        // flag before recipient, --file=, -f<path>, --key -f, and -- separator.
+        for ok_cmd in [
+            format!("{bin_s} send helper 'plain message'"),
+            format!("{bin_s} send helper -f report.md"),
+            format!("{bin_s} send -f report.md helper"),
+            format!("{bin_s} send helper --file {}", in_tmp.display()),
+            format!("{bin_s} send helper --file={}", in_var_tmp.display()),
+            format!("{bin_s} send helper -f{}", in_tmp.display()),
+            format!("{bin_s} send helper --key -f 'not a file flag'"),
+            format!("{bin_s} send helper -- -f /etc/hosts"),
+        ] {
+            checker
+                .check(&ok_cmd, &cwd_s)
+                .unwrap_or_else(|e| panic!("expected allow for {ok_cmd:?}: {e:#}"));
+        }
+
+        // Symlink inside cwd pointing to another safe file inside cwd is allowed.
+        let safe_link = cwd_dir.join("safe-link.md");
+        std::os::unix::fs::symlink(&in_cwd, &safe_link).unwrap();
+        checker
+            .check(&format!("{bin_s} send helper -f safe-link.md"), &cwd_s)
+            .expect("safe internal symlink should be allowed");
+
+        // Refused: outside allowed roots (both direct and via symlink inside cwd/tmp).
+        if Path::new("/etc/hosts").is_file() {
+            assert!(
+                checker
+                    .check(&format!("{bin_s} send helper -f /etc/hosts"), &cwd_s)
+                    .is_err(),
+                "/etc/hosts must be refused"
+            );
+            let escape_link = cwd_dir.join("escape.md");
+            std::os::unix::fs::symlink("/etc/hosts", &escape_link).unwrap();
+            assert!(
+                checker
+                    .check(&format!("{bin_s} send helper -f escape.md"), &cwd_s)
+                    .is_err(),
+                "symlink escaping allowed roots must be refused"
+            );
+            let tmp_escape = tmp_dir.path().join("escape-tmp.md");
+            std::os::unix::fs::symlink("/etc/hosts", &tmp_escape).unwrap();
+            assert!(
+                checker
+                    .check(
+                        &format!("{bin_s} send helper -f {}", tmp_escape.display()),
+                        &cwd_s
+                    )
+                    .is_err(),
+                "symlink in /tmp escaping allowed roots must be refused"
+            );
+        }
+
+        // Refused: credential stores EVEN when located inside cwd or /tmp, or
+        // reached through a symlink that lands inside an allowed root.
+        for rel in [
+            ".ssh/id_test",
+            ".gnupg/secring.gpg",
+            ".config/push-scan/patterns.txt",
+            ".config/gh/hosts.yml",
+            ".aws/credentials",
+            ".SSH/id_upper",
+            ".config/Push-Scan/patterns.txt",
+        ] {
+            let secret = cwd_dir.join(rel);
+            std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
+            std::fs::write(&secret, "secret").unwrap();
+            assert!(
+                checker
+                    .check(&format!("{bin_s} send helper -f {rel}"), &cwd_s)
+                    .is_err(),
+                "credential path {rel} in cwd must be refused"
+            );
+            // Symlink inside /tmp pointing to the credential file (still under an allowed root).
+            let alias = tmp_dir
+                .path()
+                .join(format!("alias-{}", rel.replace(['/', '.'], "_")));
+            std::os::unix::fs::symlink(&secret, &alias).unwrap();
+            assert!(
+                checker
+                    .check(
+                        &format!("{bin_s} send helper -f {}", alias.display()),
+                        &cwd_s
+                    )
+                    .is_err(),
+                "symlink in /tmp to credential path {rel} must be refused"
+            );
+        }
+
+        // Refused: symlink INSIDE .ssh pointing to a safe file in /tmp (lexical path is .ssh).
+        let ssh_to_safe = cwd_dir.join(".ssh/safe-link");
+        std::os::unix::fs::symlink(&in_tmp, &ssh_to_safe).unwrap();
+        assert!(
+            checker
+                .check(
+                    &format!("{bin_s} send helper -f {}", ssh_to_safe.display()),
+                    &cwd_s
+                )
+                .is_err(),
+            "symlink located inside .ssh must be refused"
+        );
+
+        // Refused: missing file, directory, stdin flags, repeated -f with a bad path, combined -qf.
+        for bad_cmd in [
+            format!("{bin_s} send helper -f does-not-exist.md"),
+            format!("{bin_s} send helper -f {}", cwd_dir.display()),
+            format!("{bin_s} send helper -f -"),
+            format!("{bin_s} send helper --file=-"),
+            format!("{bin_s} send helper --stdin"),
+            format!("{bin_s} send helper -f"),
+            format!("{bin_s} send helper -qf report.md"),
+            format!(
+                "{bin_s} send helper -f report.md -f {}",
+                cwd_dir.join(".ssh/id_test").display()
+            ),
+        ] {
+            assert!(
+                checker.check(&bad_cmd, &cwd_s).is_err(),
+                "expected refusal for {bad_cmd:?}"
+            );
+        }
     }
 }

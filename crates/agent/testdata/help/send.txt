@@ -84,8 +84,12 @@ labeled parts, since it cuts longer ones; Claude, one over 10,000 characters
 as a file, as above).
 
 Use -f/--file <path> to read the message body from a file (or -f - / --stdin
-to read from stdin) instead of passing it on the command line: this avoids
-shell quoting and "$(cat file)" command substitutions.
+to read piped stdin) instead of passing it on the command line: this avoids
+shell quoting and "$(cat file)" command substitutions (512 KiB limit). For a
+spawned agent, -f/--file is pre-allowed only when the resolved real path is a
+regular file under its working directory, /tmp, or /var/tmp and not inside a
+credential store; other paths and piped --stdin prompt the person. Agents
+running on a terminal stdin should use -f <path> rather than --stdin.
 
 Usage:
   agent send <name>[@host] <message> | -f <path> | --stdin [flags]

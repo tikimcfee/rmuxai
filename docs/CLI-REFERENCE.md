@@ -78,14 +78,21 @@ prompts; `state set` isn't on the list either, nor are `friction accept`,
 `resolve` and `unlink` (which erases a link on both hosts).
 
 Two things allow them. Spawn adds rules for `agent <cmd>` and the
-binary's full path, and rmuxai's own PreToolUse hook approves the same
-commands however the binary is reached: `./bin/agent status`, another
-relative path, a symlink, or `agent -q list`. The hook approves only one
-plain run of this binary with a safe subcommand (one trailing `;` and a
-`\` + newline line continuation between words, after a space or tab, are
-accepted). Only `-q`/`--quiet` may come before the subcommand, and root flags
-(`--backend`, `--backend-config`, `--termd-ns`) are refused after the
-subcommand too. A chain (`;`, `&&`, `||`, `&`, a pipe), a variable or
+binary's full path (except `send`, which is judged per call by the hook so
+`-f`/`--file` paths are checked), and rmuxai's own PreToolUse hook approves
+the same commands however the binary is reached: `./bin/agent status`,
+another relative path, a symlink, or `agent -q list`. For `agent send
+-f`/`--file`, the hook pre-allows only regular files whose resolved real
+path (following symlinks) lies under the agent's working directory, `/tmp`,
+or `/var/tmp`, and never under credential stores (`~/.ssh`, `~/.gnupg`,
+`~/.config/push-scan`, `~/.config/gh`, `~/.aws`, `~/.kube`, etc., even if a
+symlink or `cwd` lands there); any other path, `--stdin`, or `-f -` prompts
+the person. The hook approves only one plain run of this binary with a safe
+subcommand (one trailing `;` and a `\` + newline line continuation between
+words, after a space or tab, are accepted). Only `-q`/`--quiet` may come
+before the subcommand, and root flags (`--backend`, `--backend-config`,
+`--termd-ns`) are refused after the subcommand too. A chain (`;`, `&&`, `||`,
+`&`, a pipe), a variable or
 `$(...)`, an `env` or `A=1` prefix, a glob or brace, an unquoted `~` or `#`
 comment, a bare name resolved through a relative or `~` `PATH` entry, control
 characters other than newline and tab inside quotes, or any redirection other
@@ -156,6 +163,15 @@ dialog or notice; `agent capture` shows it), and messages wait for it to
 go. `agent status helper -v` shows `held: N messages` and what they wait
 for, and `agent deliver helper` types them now if the agent is at its
 prompt (`agent deliver helper@hub` asks that host over the bus).
+
+`send -f/--file <path>` reads the message body from a UTF-8 file (up to 512
+KiB, stripping a leading UTF-8 BOM and one trailing newline and rejecting NUL
+or control bytes) instead of passing it on the command line — avoiding shell
+quoting and `"$(cat file)"` command substitutions. `-f -` and `--stdin` read
+piped stdin (agents running on a terminal stdin get an error instead of
+hanging, and should pass `-f <path>`). For spawned agents, `send -f` is
+pre-allowed only when the resolved real path is a regular file under `cwd`,
+`/tmp`, or `/var/tmp` and outside credential stores; other paths prompt.
 
 `send --now` types the message in at once even mid-turn (Claude takes it at
 its next tool boundary, agy queues it for its turn's end), to interrupt;
