@@ -190,7 +190,33 @@ fn test_pre_tool_use_allows_dream_verbs_for_the_open_dream_only() {
     );
     assert!(
         !allowed("dream-1", &dreamer, &format!("{bin} friction accept 3")),
-        "plain friction accept stays a person's"
+        "plain friction accept is not on a dream's read-only list"
+    );
+    // Regular agents can claim and upvote friction entries unprompted, while
+    // closing them (`friction resolve`) stays prompted.
+    assert!(
+        allowed("worker", &other, &format!("{bin} friction accept 3")),
+        "regular agent may claim friction with friction accept"
+    );
+    assert!(
+        allowed(
+            "worker",
+            &other,
+            &format!("{bin} friction accept 3 --note claiming")
+        ),
+        "regular agent may claim friction with --note"
+    );
+    assert!(
+        allowed("worker", &other, &format!("{bin} friction +1 3")),
+        "regular agent may vote with friction +1"
+    );
+    assert!(
+        !allowed(
+            "worker",
+            &other,
+            &format!("{bin} friction resolve 3 --note done")
+        ),
+        "friction resolve stays prompted"
     );
     // A dream's agent reads, but sends and files nothing through the general
     // commands, which every other agent keeps.

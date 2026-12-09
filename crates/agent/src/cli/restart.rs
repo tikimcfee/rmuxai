@@ -14,6 +14,7 @@ use agent_service::AGENT_STATUS_ENDED;
 use clap::{ArgMatches, FromArgMatches as _};
 use serde::Serialize;
 
+use super::bus_restart::restart_missing_cwd_reason;
 use super::command::{ArgRule, Cmd, Def, Doc};
 use super::flags;
 use super::remote::{call_remote, canonical_host, parse_target, trusted_hosts};
@@ -215,6 +216,7 @@ struct Candidate {
     practice_stale: bool,
     cli_version: String,
     cli_stale: bool,
+    skip_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -316,26 +318,55 @@ fn run_single(
     };
 
     if args.dry_run {
-        let entry = RestartReportEntry {
-            host: host.to_string(),
-            name: name.to_string(),
-            action: if detach {
-                "would-schedule-detached".to_string()
-            } else if args.now {
-                "would-restart-now".to_string()
-            } else {
-                "would-restart-at-turn-end".to_string()
-            },
-            generation: 0,
-            detached: detach,
-            detail: String::new(),
+        let skip_reason = if host == own_host {
+            ctx.service()
+                .ok()
+                .and_then(|svc| svc.agent(name).ok())
+                .and_then(|agent| restart_missing_cwd_reason(ctx, &agent))
+        } else {
+            None
+        };
+        let (entry, restarted, scheduled, skipped) = if let Some(reason) = skip_reason {
+            (
+                RestartReportEntry {
+                    host: host.to_string(),
+                    name: name.to_string(),
+                    action: "skip".to_string(),
+                    generation: 0,
+                    detached: false,
+                    detail: reason,
+                },
+                0,
+                0,
+                1,
+            )
+        } else {
+            (
+                RestartReportEntry {
+                    host: host.to_string(),
+                    name: name.to_string(),
+                    action: if detach {
+                        "would-schedule-detached".to_string()
+                    } else if args.now {
+                        "would-restart-now".to_string()
+                    } else {
+                        "would-restart-at-turn-end".to_string()
+                    },
+                    generation: 0,
+                    detached: detach,
+                    detail: String::new(),
+                },
+                usize::from(!detach),
+                usize::from(detach),
+                0,
+            )
         };
         let report = RestartReport {
             dry_run: true,
             entries: vec![entry],
-            restarted: usize::from(!detach),
-            scheduled: usize::from(detach),
-            skipped: 0,
+            restarted,
+            scheduled,
+            skipped,
             failed: 0,
         };
         return emit_report(ctx, args.json, &report);
@@ -377,7 +408,14 @@ fn run_single(
     if args.json {
         return ctx.print_json(&resp);
     }
-    if resp.detached {
+    if resp.skipped {
+        let reason = if resp.skip_reason.is_empty() {
+            "skipped".to_string()
+        } else {
+            resp.skip_reason
+        };
+        ctx.write_out(&format!("Skipped {label}: {reason}.\n"))
+    } else if resp.detached {
         let hint = if is_self {
             "Finish your turn to trigger it."
         } else {
@@ -463,6 +501,18 @@ fn run_bulk(
             });
             continue;
         }
+        if let Some(reason) = c.skip_reason {
+            report.skipped += 1;
+            report.entries.push(RestartReportEntry {
+                host: c.host,
+                name: c.name,
+                action: "skip".into(),
+                generation: 0,
+                detached: false,
+                detail: reason,
+            });
+            continue;
+        }
         selected.push(c);
     }
 
@@ -523,6 +573,22 @@ fn run_bulk(
         };
         match send_restart_rpc(ctx, own_host, &c.host, req) {
             Ok(resp) => {
+                if resp.skipped {
+                    report.skipped += 1;
+                    report.entries.push(RestartReportEntry {
+                        host: c.host,
+                        name: c.name,
+                        action: "skip".to_string(),
+                        generation: resp.generation,
+                        detached: false,
+                        detail: if resp.skip_reason.is_empty() {
+                            "skipped".to_string()
+                        } else {
+                            resp.skip_reason
+                        },
+                    });
+                    continue;
+                }
                 if resp.detached {
                     report.scheduled += 1;
                 } else {
@@ -669,6 +735,7 @@ fn flatten_fleet_agents(
             practice_stale: a.practice_stale,
             cli_version: a.cli_version,
             cli_stale: a.cli_stale,
+            skip_reason: None,
         });
         flatten_fleet_agents(host, host_ver, children, out);
     }
@@ -690,6 +757,9 @@ fn local_candidates(ctx: &Ctx, own_host: &str) -> anyhow::Result<Vec<Candidate>>
             .map(|i| i.status.to_string())
             .unwrap_or_default();
         let st = svc.agent_staleness(a, status == AGENT_STATUS_ENDED.as_str());
+        let skip_reason = (!a.adopted && resumable_backend(&a.backend))
+            .then(|| restart_missing_cwd_reason(ctx, a))
+            .flatten();
         out.push(Candidate {
             host: own_host.to_string(),
             name: a.name.clone(),
@@ -702,6 +772,7 @@ fn local_candidates(ctx: &Ctx, own_host: &str) -> anyhow::Result<Vec<Candidate>>
             practice_stale: st.practice_stale,
             cli_version: st.cli_version,
             cli_stale: st.cli_stale,
+            skip_reason,
         });
     }
     Ok(out)

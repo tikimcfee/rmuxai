@@ -318,13 +318,13 @@ Notes on each:
 - **Pre-allowed commands** (`AGENT_SAFE_COMMANDS`): `send`, `deliver`, `list`,
   `status`, `statuses`, `wait`, `events`, `capture`, `logs`, `stage`, `sessions`,
   `transcript`, `state get`, `state list`, `history`, `friction add`,
-  `friction +1`, `friction list`, `friction show`, `friction link`, `friction links`, the
+  `friction +1`, `friction accept`, `friction list`, `friction show`, `friction link`, `friction links`, the
   roster's reads and `roster note`, and the index's reads (`index search`,
   `show`, `tree`, `related`, `stale`, `config`, `usage`). Each becomes two rules, `agent <cmd>` and
   `<full binary path> <cmd>`, for that Claude session only. Left out on
   purpose: `approve`, `deny`, `keys`, and `send --force` (one agent answering
   another's prompts), `spawn` and `cleanup` (a person approves each), and
-  `friction accept`/`resolve` (for the people working on the tool) and
+  `friction resolve` (for the people working on the tool) and
   `friction unlink` (it erases a link on both hosts). Rules
   match the literal command text, so `./bin/agent send` or `agent -q send`
   would still prompt; the PreToolUse hook covers those (next item).

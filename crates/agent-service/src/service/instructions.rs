@@ -152,8 +152,8 @@ You are agent {qname} on host {qhost}, started by {by} through rmuxai. Run `agen
 /// approve/deny, keys, and send --force
 /// are left out: they would let one agent answer another agent's prompts,
 /// which is the user's call. So are spawn and cleanup, which start and stop
-/// agents: the user approves each one. So are friction accept and resolve,
-/// which are for the people working on the tool.
+/// agents: the user approves each one. So is friction resolve,
+/// which is for the people working on the tool.
 pub const AGENT_SAFE_COMMANDS: &[&str] = &[
     "send",
     "deliver",
@@ -175,6 +175,7 @@ pub const AGENT_SAFE_COMMANDS: &[&str] = &[
     "history",
     "friction add",
     "friction +1",
+    "friction accept",
     "friction list",
     "friction show",
     "friction link",
