@@ -17,8 +17,8 @@ use agent_base::gostd::strconv;
 use agent_store::Agent;
 
 use super::agent_service::{
-    AGENT_STATUS_ERROR, AGENT_STATUS_IDLE, AGENT_STATUS_UNKNOWN, AGENT_STATUS_WAITING,
-    AgentService, AgentStatus, one_line,
+    AGENT_STATUS_ERROR, AGENT_STATUS_IDLE, AGENT_STATUS_PROCESSING, AGENT_STATUS_UNKNOWN,
+    AGENT_STATUS_WAITING, AgentService, AgentStatus, one_line,
 };
 use super::status::{STATUS_SOURCE_SCRAPE, StatusInfo, unloaded_backend};
 use super::trust::{shown_folder, trust_status};
@@ -139,32 +139,42 @@ impl AgentService {
         dialog_in(provider.as_ref(), dr, &screen)
     }
 
-    /// screenPromptStatus is the status of an agent whose resolved status,
-    /// info, says it takes input (idle, error, unknown) or waits with nothing
-    /// to say on what, while its screen shows a prompt no hook reports: its
-    /// CLI's workspace trust prompt (agy shows it again after a turn has
-    /// ended, when its hooks said idle) or another dialog. Waiting, at that
-    /// prompt; None if the screen shows neither. Status, send and approve
-    /// and deny all resolve through status_info, so they agree on it.
+    /// screenPromptStatus is the status of an agent whose screen shows a prompt
+    /// no hook reports: its CLI's workspace trust prompt (checked even when
+    /// reported status is processing, because `agy -i` runs its initial turn
+    /// behind an unanswered trust modal and `Stop` with background tasks
+    /// reports processing while the modal blocks the TUI) or another dialog
+    /// (checked when the resolved status takes input: idle, error, unknown, or
+    /// bare waiting). Waiting, at that prompt; None if the screen shows
+    /// neither. Status, send, and approve/deny all resolve through
+    /// `status_info`, so they agree on it.
     pub(crate) fn screen_prompt_status(
         &self,
         agent: &Agent,
         info: &StatusInfo,
     ) -> Option<StatusInfo> {
-        if info.status == AGENT_STATUS_IDLE
+        let trust_only = if info.status == AGENT_STATUS_IDLE
             || info.status == AGENT_STATUS_ERROR
             || info.status == AGENT_STATUS_UNKNOWN
         {
+            false
         } else if info.status == AGENT_STATUS_WAITING {
             if !info.tool.is_empty() || !info.pending.is_empty() {
                 return None; // a prompt it already knows
             }
+            false
+        } else if info.status == AGENT_STATUS_PROCESSING {
+            true
         } else {
             return None;
-        }
+        };
         let provider = self.provider(agent).ok()?;
         let tp = provider.as_trust_prompter();
-        let dr = provider.as_dialog_reader();
+        let dr = if trust_only {
+            None
+        } else {
+            provider.as_dialog_reader()
+        };
         if tp.is_none() && dr.is_none() {
             return None;
         }

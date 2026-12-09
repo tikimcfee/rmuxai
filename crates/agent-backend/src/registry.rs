@@ -30,6 +30,10 @@ pub struct ProviderConfig {
     /// The absolute directory the agent runs in.
     pub cwd: String,
 
+    /// Pass workspace trust to backends that accept session-scoped trust
+    /// (agy's `--settings trustedWorkspaces`), avoiding settings.json edits.
+    pub trust_workspace: bool,
+
     /// The session Claude or Agy continues instead of starting a new one:
     /// Claude's session id, agy's conversation id.
     pub resume: String,
@@ -90,6 +94,7 @@ pub fn new_registry() -> Registry {
         Box::new(namedagents::new_agy_backend_with_config(
             namedagents::AgyConfig {
                 skip_permissions: cfg.skip_permissions,
+                trust_workspace: cfg.trust_workspace,
                 agent_dir: cfg.agent_dir,
                 cwd: cfg.cwd,
                 resume: cfg.resume,

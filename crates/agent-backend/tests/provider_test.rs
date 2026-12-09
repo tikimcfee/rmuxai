@@ -355,3 +355,83 @@ fn test_claude_prompt_handover() {
         b"{\"hookSpecificOutput\":{\"additionalContext\":\"\\u003cthe whole text\\u003e\",\"hookEventName\":\"UserPromptSubmit\"}}"
     );
 }
+
+#[test]
+fn test_agy_launch_command_trust_workspace_settings() {
+    let dir = common::temp_dir();
+    let real = dir.path().join("work dir's \"repo\"");
+    std::fs::create_dir_all(&real).unwrap();
+    let link = dir.path().join("wt-link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    // Without trust_workspace, --settings omits trustedWorkspaces.
+    let no_trust = namedagents::new_agy_backend_with_config(AgyConfig {
+        cwd: real.to_string_lossy().into_owned(),
+        trust_workspace: false,
+        ..Default::default()
+    });
+    let cmd = no_trust.launch_command();
+    assert!(
+        !cmd.contains("trustedWorkspaces"),
+        "trust_workspace=false must omit trustedWorkspaces: {cmd}"
+    );
+    assert!(
+        cmd.contains(r#"{"queuedMessages":"send-immediately","showFeedbackSurvey":false}"#),
+        "default settings must stay exact: {cmd}"
+    );
+
+    // With trust_workspace=true and empty cwd, omit trustedWorkspaces rather than sending [].
+    let empty_cwd = namedagents::new_agy_backend_with_config(AgyConfig {
+        trust_workspace: true,
+        ..Default::default()
+    });
+    assert!(
+        !empty_cwd.launch_command().contains("trustedWorkspaces"),
+        "empty cwd must not emit trustedWorkspaces"
+    );
+
+    // With trust_workspace=true and a symlink cwd, include both the symlink path and its
+    // canonicalized target (preserving JSON and shell escaping).
+    let trusted = namedagents::new_agy_backend_with_config(AgyConfig {
+        cwd: link.to_string_lossy().into_owned(),
+        trust_workspace: true,
+        ..Default::default()
+    });
+    let cmd = trusted.launch_command();
+    let (_, after) = cmd.split_once("--settings ").expect("--settings flag");
+    // Unquote the single-quoted shell argument produced by shell_quote.
+    let quoted = after
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .expect("single-quoted --settings JSON")
+        .replace("'\\''", "'");
+    let v: serde_json::Value =
+        serde_json::from_str(&quoted).unwrap_or_else(|e| panic!("invalid JSON {quoted}: {e}"));
+    assert_eq!(v["queuedMessages"], "send-immediately");
+    assert_eq!(v["showFeedbackSurvey"], false);
+    let list: Vec<&str> = v["trustedWorkspaces"]
+        .as_array()
+        .expect("trustedWorkspaces array")
+        .iter()
+        .map(|s| s.as_str().unwrap())
+        .collect();
+    let clean_link = agent_base::gostd::filepath::clean(&link.to_string_lossy());
+    let canon_real = agent_base::gostd::filepath::eval_symlinks(&clean_link).unwrap();
+    assert_eq!(list, vec![clean_link.as_str(), canon_real.as_str()]);
+
+    // When cwd is already canonical, list has one deduplicated entry.
+    let canonical = namedagents::new_agy_backend_with_config(AgyConfig {
+        cwd: canon_real.clone(),
+        trust_workspace: true,
+        ..Default::default()
+    });
+    let cmd2 = canonical.launch_command();
+    let (_, after2) = cmd2.split_once("--settings ").expect("--settings flag");
+    let quoted2 = after2
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .unwrap()
+        .replace("'\\''", "'");
+    let v2: serde_json::Value = serde_json::from_str(&quoted2).unwrap();
+    assert_eq!(v2["trustedWorkspaces"], serde_json::json!([canon_real]));
+}

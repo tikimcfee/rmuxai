@@ -900,8 +900,8 @@ fn test_agy_trust_prompt_after_a_turn_approved_twice_stays_idle() {
 }
 
 // What the screen check leaves alone: a prompt with neither option
-// highlighted (approve refuses rather than guess keys), the prompt's text
-// quoted above agy's input box (idle), and an agent mid-turn (processing).
+// highlighted (approve refuses rather than guess keys) and the prompt's text
+// quoted above agy's input box (both when idle and when processing).
 #[test]
 fn test_agy_trust_prompt_negatives() {
     let unmarked = AGY_TRUST_AFTER_TURN.replace("> Yes, I trust", "  Yes, I trust");
@@ -924,12 +924,13 @@ fn test_agy_trust_prompt_negatives() {
         info.detail, info.source, info.tool
     );
 
-    let (svc, _term, _dir) = agy_after_turn(AGY_TRUST_AFTER_TURN);
+    // Same quoted prompt above the input box while processing must stay processing.
     svc.report(
         "worker",
         StatusReport {
             status: AGENT_STATUS_PROCESSING,
             event: "PreInvocation".into(),
+            detail: "prompt received".into(),
             ..Default::default()
         },
     )
@@ -937,7 +938,108 @@ fn test_agy_trust_prompt_negatives() {
     let info = svc.status_info("worker").unwrap();
     assert_eq!(
         info.status, AGENT_STATUS_PROCESSING,
-        "mid-turn agent: {} ({}, tool {:?})",
+        "quoted prompt while processing: {} ({}, tool {:?})",
         info.detail, info.source, info.tool
     );
+}
+
+// Friction #98: agy can show its workspace trust modal while its last hook
+// report is processing — both during a `-i` turn started behind an unanswered
+// modal, and after a `Stop` with `fullyIdle: false` ("background tasks
+// running"). Status must surface the modal as waiting on "trust" so approve
+// works, send refuses, and approving preserves processing (and `Stop` for
+// background tasks) once the modal clears.
+#[test]
+fn test_agy_trust_prompt_while_processing_and_background_tasks_running() {
+    // 1. Stop with background tasks running (`processing`, event `Stop`).
+    let (svc, term, _dir) = agy_after_turn(AGY_TRUST_AFTER_TURN);
+    svc.report(
+        "worker",
+        StatusReport {
+            status: AGENT_STATUS_PROCESSING,
+            event: "Stop".into(),
+            detail: "background tasks running".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let info = svc.status_info("worker").unwrap();
+    assert!(
+        info.status == AGENT_STATUS_WAITING
+            && info.tool == TRUST_TOOL
+            && info.detail == "trust: /tmp/agy-trust-probe"
+            && info.source == STATUS_SOURCE_SCRAPE
+            && info.is_trust_prompt(),
+        "bg-tasks with trust modal: {} ({}, tool {:?}, source {})",
+        info.status,
+        info.detail,
+        info.tool,
+        info.source
+    );
+    assert_eq!(info.reported_status, AGENT_STATUS_PROCESSING);
+
+    // send --now must refuse rather than press Enter on the trust modal.
+    let err = svc
+        .send(
+            &bg(),
+            "worker",
+            "hello",
+            SendOptions {
+                now: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("agent approve worker"),
+        "send --now at processing+trust modal: {err:#}"
+    );
+    assert!(term.keys.lock().unwrap().is_empty());
+
+    // approve --expect trust answers it and preserves processing + Stop event.
+    approve_trust(&svc).unwrap_or_else(|e| panic!("approve bg-tasks trust: {e:#}"));
+    assert_eq!(*term.keys.lock().unwrap(), vec!["Enter"]);
+
+    // Approving a second time while still on screen keeps Stop and does not duplicate detail.
+    approve_trust(&svc).unwrap_or_else(|e| panic!("second approve bg-tasks trust: {e:#}"));
+    assert_eq!(*term.keys.lock().unwrap(), vec!["Enter", "Enter"]);
+
+    // Once the modal clears, status returns to processing (Stop), NOT idle.
+    *term.screen.lock().unwrap() = String::new();
+    let info = svc.status_info("worker").unwrap();
+    assert_eq!(info.status, AGENT_STATUS_PROCESSING);
+    assert_eq!(info.event, "Stop");
+    assert_eq!(
+        info.detail,
+        "trusted /tmp/agy-trust-probe; background tasks running"
+    );
+
+    // 2. Mid-turn `agy -i` (`processing`, event `PreInvocation`).
+    let (svc, term, _dir) = agy_after_turn(AGY_TRUST_AFTER_TURN);
+    svc.report(
+        "worker",
+        StatusReport {
+            status: AGENT_STATUS_PROCESSING,
+            event: "PreInvocation".into(),
+            detail: "prompt received".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let info = svc.status_info("worker").unwrap();
+    assert!(
+        info.is_trust_prompt() && info.reported_status == AGENT_STATUS_PROCESSING,
+        "mid-turn with trust modal: {} ({}, tool {:?})",
+        info.status,
+        info.detail,
+        info.tool
+    );
+    approve_trust(&svc).unwrap_or_else(|e| panic!("approve mid-turn trust: {e:#}"));
+    assert_eq!(*term.keys.lock().unwrap(), vec!["Enter"]);
+    *term.screen.lock().unwrap() = String::new();
+    let info = svc.status_info("worker").unwrap();
+    assert_eq!(info.status, AGENT_STATUS_PROCESSING);
+    assert_eq!(info.event, EVENT_TRUSTED);
+    assert_eq!(info.detail, "trusted /tmp/agy-trust-probe; prompt received");
 }

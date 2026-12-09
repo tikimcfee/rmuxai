@@ -25,6 +25,11 @@ pub struct AgyConfig {
     /// Passes --dangerously-skip-permissions to agy CLI.
     pub skip_permissions: bool,
 
+    /// Includes `cwd` (and its canonicalized target, if different) in agy's
+    /// session-only `--settings` `trustedWorkspaces` list so agy skips its
+    /// workspace trust modal without modifying the user's `settings.json`.
+    pub trust_workspace: bool,
+
     /// The per-agent directory (e.g. .rmuxai/agents/<name>) where the
     /// generated .agents/hooks.json bundle is written for --add-dir.
     pub agent_dir: String,
@@ -73,10 +78,21 @@ pub fn new_agy_backend_with_config(cfg: AgyConfig) -> AgyBackend {
 /// from an SSH connection inherits them, so spawned agents would too.
 const AGY_ENV: &str = "env -u SSH_CONNECTION -u SSH_CLIENT -u SSH_TTY ";
 
-/// Session-only settings (--settings, never saved): no feedback survey, and
-/// mid-turn typed messages (`send --now`, or a person typing) deliver at the
-/// next step boundary instead of agy's turn-end `"queue"` default.
-const AGY_SETTINGS: &str = r#"{"queuedMessages":"send-immediately","showFeedbackSurvey":false}"#;
+/// Session-only settings passed via `--settings` (never written to
+/// `settings.json`): disables the feedback survey, delivers mid-turn typed
+/// messages (`send --now` or a person typing) at the next step boundary
+/// instead of agy's turn-end `"queue"` default, and — when opted in via
+/// `--trust-workspace` — trusts the spawn's workspace directory for this
+/// session only.
+#[derive(Serialize)]
+struct AgySessionSettings {
+    #[serde(rename = "queuedMessages")]
+    queued_messages: &'static str,
+    #[serde(rename = "showFeedbackSurvey")]
+    show_feedback_survey: bool,
+    #[serde(rename = "trustedWorkspaces", skip_serializing_if = "Vec::is_empty")]
+    trusted_workspaces: Vec<String>,
+}
 
 fn lock(m: &Mutex<String>) -> String {
     m.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -87,8 +103,31 @@ impl AgyBackend {
         "agy"
     }
 
+    fn session_settings_json(&self) -> String {
+        let mut trusted_workspaces = Vec::new();
+        if self.config.trust_workspace && !self.config.cwd.is_empty() {
+            let clean = filepath::clean(&self.config.cwd);
+            if !clean.is_empty() {
+                trusted_workspaces.push(clean.clone());
+                if let Ok(real) = filepath::eval_symlinks(&clean)
+                    && !real.is_empty()
+                    && real != clean
+                {
+                    trusted_workspaces.push(real);
+                }
+            }
+        }
+        serde_json::to_string(&AgySessionSettings {
+            queued_messages: "send-immediately",
+            show_feedback_survey: false,
+            trusted_workspaces,
+        })
+        .expect("AgySessionSettings serializes")
+    }
+
     pub fn launch_command(&self) -> String {
-        let mut cmd = format!("{AGY_ENV}agy --settings {}", shell_quote(AGY_SETTINGS));
+        let settings = self.session_settings_json();
+        let mut cmd = format!("{AGY_ENV}agy --settings {}", shell_quote(&settings));
         if self.config.skip_permissions {
             cmd.push_str(" --dangerously-skip-permissions");
         }

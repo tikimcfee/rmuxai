@@ -448,6 +448,7 @@ impl AgentService {
             &opts.backend,
             ProviderConfig {
                 skip_permissions: opts.skip_permissions,
+                trust_workspace: opts.trust_workspace,
                 permission_mode: opts.permission_mode.clone(),
                 confined: opts.confined,
                 agent_dir: self.cfg.agent_dir(&opts.name),

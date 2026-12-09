@@ -210,28 +210,9 @@ impl AgentService {
                     ..Default::default()
                 },
             )
-        } else if self.cli_running(agent) {
-            // A prompt shown after the CLI's hooks reported (agy asks again
-            // once its first turn has ended): the CLI runs, at its prompt.
-            (
-                tp.trust_keys(&screen),
-                StatusReport {
-                    status: AGENT_STATUS_IDLE,
-                    event: EVENT_TRUSTED.into(),
-                    detail: format!("trusted {folder}; at its prompt"),
-                    ..Default::default()
-                },
-            )
         } else {
-            (
-                tp.trust_keys(&screen),
-                StatusReport {
-                    status: AGENT_STATUS_PROCESSING,
-                    event: EVENT_TRUSTED.into(),
-                    detail: format!("trusted {folder}; its CLI is starting"),
-                    ..Default::default()
-                },
-            )
+            let report = self.post_trust_report(agent, &folder);
+            (tp.trust_keys(&screen), report)
         };
         let Some(keys) = keys else {
             bail!(
@@ -256,17 +237,57 @@ impl AgentService {
         Ok(info)
     }
 
-    /// Whether the agent's CLI was already running when its trust prompt
-    /// came up: its last report is a hook's, or an earlier approve's that
-    /// found it running (it recorded idle). Nothing reported, a deny's
-    /// report, or an approve's of a CLI that was starting: no. So a second
-    /// approve (the first's keys didn't take, or the CLI asked again) keeps
-    /// what the first recorded.
-    fn cli_running(&self, agent: &Agent) -> bool {
-        match self.reported_status(&agent.name) {
-            Ok(Some(r)) if r.event == EVENT_TRUSTED => r.status == AGENT_STATUS_IDLE,
-            Ok(Some(r)) => r.event != EVENT_TRUST_DECLINED,
-            _ => false,
+    /// Builds the status report recorded right after approving a workspace
+    /// trust prompt, preserving whether the CLI was already running:
+    /// - No prior report (or a decline / earlier startup approval): CLI is
+    ///   starting (`processing`, `event = trusted`).
+    /// - Prior report was `processing` (e.g. `agy -i` running turn 1 behind
+    ///   its trust modal, or `Stop` with `background tasks running`): keeps
+    ///   `processing`, and preserves `event = "Stop"` so `screen_status` does
+    ///   not misread a background-tasks prompt as idle.
+    /// - Prior report was `idle` (or another settled running state): records
+    ///   `idle` (`event = trusted`).
+    fn post_trust_report(&self, agent: &Agent, folder: &str) -> StatusReport {
+        let starting = StatusReport {
+            status: AGENT_STATUS_PROCESSING,
+            event: EVENT_TRUSTED.into(),
+            detail: format!("trusted {folder}; its CLI is starting"),
+            ..Default::default()
+        };
+        let Ok(Some(r)) = self.reported_status(&agent.name) else {
+            return starting;
+        };
+        if r.event == EVENT_TRUST_DECLINED
+            || (r.event == EVENT_TRUSTED && r.detail.ends_with("; its CLI is starting"))
+        {
+            return starting;
+        }
+        if r.status == AGENT_STATUS_PROCESSING {
+            let prefix = format!("trusted {folder}; ");
+            let detail = if r.detail.starts_with(&prefix) {
+                r.detail.clone()
+            } else if r.detail.is_empty() {
+                format!("trusted {folder}; running")
+            } else {
+                format!("{prefix}{}", r.detail)
+            };
+            let event = if r.event == "Stop" {
+                "Stop".to_string()
+            } else {
+                EVENT_TRUSTED.to_string()
+            };
+            return StatusReport {
+                status: AGENT_STATUS_PROCESSING,
+                event,
+                detail,
+                ..Default::default()
+            };
+        }
+        StatusReport {
+            status: AGENT_STATUS_IDLE,
+            event: EVENT_TRUSTED.into(),
+            detail: format!("trusted {folder}; at its prompt"),
+            ..Default::default()
         }
     }
 

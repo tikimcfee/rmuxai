@@ -1035,6 +1035,10 @@ fn launch_spec_persists_across_resume() {
         launch1.contains("--dangerously-skip-permissions"),
         "launch1: {launch1}"
     );
+    assert!(
+        launch1.contains("\"trustedWorkspaces\""),
+        "launch1 must pass trustedWorkspaces via --settings when trust_workspace is set: {launch1}"
+    );
 
     // Mark agent ended so resume accepts it, and resume WITHOUT passing
     // skip_permissions/trust_workspace again -> saved LaunchSpec must restore them!
@@ -1066,8 +1070,31 @@ fn launch_spec_persists_across_resume() {
         "resume lost persisted skip_permissions: {launch2}"
     );
     assert!(
+        launch2.contains("\"trustedWorkspaces\"")
+            && launch2.contains(&tmp.path().to_string_lossy().into_owned()),
+        "resume lost persisted trust_workspace in --settings: {launch2}"
+    );
+    assert!(
         launch2.contains("conv-123"),
         "resume did not pass session id: {launch2}"
     );
     assert_eq!(svc.launch_spec("spec-agent"), saved);
+
+    // An agy agent spawned WITHOUT trust_workspace must NOT get trustedWorkspaces in --settings.
+    svc.spawn(
+        &Context::background(),
+        SpawnOptions {
+            name: "untrusted-agy".into(),
+            backend: "agy".into(),
+            cwd: tmp.path().to_string_lossy().into_owned(),
+            trust_workspace: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let launch_untrusted = fs::read_to_string(data.join("agents/untrusted-agy/launch.sh")).unwrap();
+    assert!(
+        !launch_untrusted.contains("trustedWorkspaces"),
+        "untrusted agy spawn must omit trustedWorkspaces: {launch_untrusted}"
+    );
 }
