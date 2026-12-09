@@ -62,8 +62,9 @@ the next revive uses it too), the state key handoff (set by agent spawn
 taken from the agent's directory), or docs/lanes/<name>.md in the agent's
 directory when that file exists. It must be a regular file; a state key
 naming one that isn't there is an error, checked before anything happens.
-With none, the re-brief says only that it was revived. The re-brief names
-the doc's path, never its content, and appends an "Assigned work" block
+With none, the re-brief notes the revive and tells it not to announce itself
+unless mid-task or reporting. The re-brief names the doc's path, never its
+content, and appends an "Assigned work" block
 for the agent's non-terminal tasks (including in_progress items held across
 ended (gone)) and any decisions answered while it was stopped. It waits up to 15s for the agent to be
 at its prompt with an empty input line, then goes in as agent send sends
@@ -567,7 +568,7 @@ fn send_rebrief(
     let line = match doc {
         Some((path, from)) => format!("Re-brief: handoff doc {} (from {from}).\n", path.display()),
         None => format!(
-            "Re-brief: no handoff doc (no state key {}, no docs/lanes/{name}.md in {}), so it says only that it was revived.\n",
+            "Re-brief: no handoff doc (no state key {}, no docs/lanes/{name}.md in {}), so it notes only the revive (no reply requested).\n",
             handoff::STATE_KEY_HANDOFF,
             agent.cwd
         ),

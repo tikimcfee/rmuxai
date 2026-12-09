@@ -553,7 +553,7 @@ fn handoff_rebrief_messages() {
     );
     assert!(with_doc.contains("read it"), "{with_doc}");
     assert!(
-        with_doc.contains("Do not message or announce yourself unless you were mid-task or have something to report."),
+        with_doc.contains("No reply needed — do not message or announce yourself unless you were mid-task or have something to report."),
         "with_doc should suppress noisy ready pings: {with_doc}"
     );
     assert!(
@@ -565,7 +565,7 @@ fn handoff_rebrief_messages() {
     assert!(without_doc.contains("helper"), "{without_doc}");
     assert!(without_doc.contains("revived"), "{without_doc}");
     assert!(
-        without_doc.contains("Do not message or announce yourself unless you were mid-task or have something to report."),
+        without_doc.contains("No reply needed — do not message or announce yourself unless you were mid-task or have something to report."),
         "without_doc should suppress noisy ready pings: {without_doc}"
     );
     assert!(

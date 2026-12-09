@@ -156,7 +156,7 @@ fn test_revive_resumes_and_rebriefs() {
     );
     assert_eq!(launched_resume(env, "lead"), ids[0]);
     let want = format!(
-        "You (lead) were revived on your own conversation. Your handoff doc is {lane}: read it and carry on. Do not message or announce yourself unless you were mid-task or have something to report."
+        "You (lead) were revived on your own conversation. Your handoff doc is {lane}: read it and carry on. No reply needed — do not message or announce yourself unless you were mid-task or have something to report."
     );
     let held = env.store().get_pending_messages("lead", 10).unwrap();
     assert!(
@@ -463,7 +463,7 @@ fn test_revive_takes_over_a_claude_started_by_hand() {
             "Revived agent cl (session rpc-cli-cl, backend claude): took over the claude already running in its session (pid {pid}), launching nothing.\nIt runs session {new}.\nIt is idle: ready for a message.\n"
         ),
         format!(
-            "Re-brief: no handoff doc (no state key handoff, no docs/lanes/cl.md in {}), so it says only that it was revived.\n",
+            "Re-brief: no handoff doc (no state key handoff, no docs/lanes/cl.md in {}), so it notes only the revive (no reply requested).\n",
             cwd.display()
         ),
         "Sent to cl (it was idle).\n".to_string(),
