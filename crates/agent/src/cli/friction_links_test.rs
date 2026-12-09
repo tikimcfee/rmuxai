@@ -817,3 +817,92 @@ fn friction_link_state_isnt_a_kind() {
         "links --dangling --json = {dangling}"
     );
 }
+
+/// Friction #93: list --host and show N@HOST read another host's entries
+/// over the bus, so a dream on one host can compare them with its own.
+#[test]
+fn friction_list_and_show_another_host() {
+    let Some(net) = net() else { return };
+    let _env = agent_name("");
+    let (mut local, mut h1) = (net.host("local"), net.host("h1"));
+    h1.must(&[
+        "friction",
+        "add",
+        "spawn hangs on a slow disk",
+        "--kind",
+        "bug",
+    ]);
+    h1.must(&[
+        "friction",
+        "add",
+        "wait --next misses a fast turn",
+        "--kind",
+        "help",
+    ]);
+    h1.must(&["friction", "add", "send --now times out on a busy leaf"]);
+    h1.must(&["friction", "resolve", "3", "--note", "fixed in abc1234"]);
+    local.must(&["friction", "add", "a local one"]);
+    local.must(&["friction", "link", "1", "1@h1"]);
+
+    let out = local.must(&["friction", "list", "--host", "h1"]);
+    want_in(
+        "list --host",
+        &out,
+        &[
+            "Friction on host h1 (agent friction show N@h1 shows one):",
+            "spawn hangs on a slow disk [= #1@local]",
+            "wait --next misses a fast turn",
+        ],
+    );
+    want_not_in(
+        "list --host",
+        &out,
+        &["a local one", "send --now times out"],
+    );
+
+    let out = local.must(&["friction", "list", "--host", "h1", "--status", "resolved"]);
+    want_in(
+        "list --host --status resolved",
+        &out,
+        &["send --now times out"],
+    );
+    want_not_in("list --host --status resolved", &out, &["spawn hangs"]);
+
+    let out = local.must(&[
+        "friction", "list", "--host", "h1", "--kind", "help", "--json",
+    ]);
+    let listed: Vec<FrictionEntry> = serde_json::from_str(&out).unwrap();
+    assert!(
+        listed.len() == 1 && listed[0].id == 2 && listed[0].host == "h1",
+        "list --host --kind help --json = {out}"
+    );
+
+    let e = local.err(&["friction", "list", "--host", "h1", "--status", "opne"]);
+    assert!(e.contains("unknown status \"opne\""), "a status typo: {e}");
+
+    // --host naming this host lists this host's own entries.
+    let out = local.must(&["friction", "list", "--host", "local"]);
+    want_in("list --host local", &out, &["a local one"]);
+    want_not_in(
+        "list --host local",
+        &out,
+        &["spawn hangs", "Friction on host"],
+    );
+
+    let out = local.must(&["friction", "show", "3@h1"]);
+    want_in(
+        "show 3@h1",
+        &out,
+        &[
+            "#3@h1 other, resolved, +0: send --now times out on a busy leaf",
+            "Resolved by ",
+            "fixed in abc1234",
+        ],
+    );
+    let out = local.must(&["friction", "show", "1@h1"]);
+    want_in("show 1@h1", &out, &["Linked there to: #1@local"]);
+    let e = local.err(&["friction", "show", "9@h1"]);
+    assert!(e.contains("no friction #9 on h1"), "a missing entry: {e}");
+    let out = local.must(&["friction", "show", "1@local"]);
+    want_in("show 1@local", &out, &["#1 other, open, +0: a local one"]);
+}

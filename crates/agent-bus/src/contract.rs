@@ -2081,9 +2081,18 @@ pub const FRICTION_GET: &str = "get";
 pub const FRICTION_LINK: &str = "link";
 pub const FRICTION_UNLINK: &str = "unlink";
 pub const FRICTION_RESOLVE: &str = "resolve";
+/// Lists the serving host's entries (`agent friction list --host`): `status`
+/// is a comma-separated filter (empty: open and accepted; "all": every
+/// status), with `kind` and `filed_by`. Hosts older than this action answer
+/// "unknown friction action".
+pub const FRICTION_LIST: &str = "list";
+
+/// The most entries one friction list answer carries; `more` counts the rest.
+pub const MAX_FRICTION_LIST: usize = 500;
 
 pub const FRICTION_ACTIONS: &[&str] = &[
     FRICTION_GET,
+    FRICTION_LIST,
     FRICTION_LINK,
     FRICTION_UNLINK,
     FRICTION_RESOLVE,
@@ -2127,6 +2136,20 @@ pub struct FrictionRequest {
         skip_serializing_if = "String::is_empty"
     )]
     pub status: String,
+    /// A list's kind filter.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub kind: String,
+    /// A list's filer filter (an agent name, or "user").
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub filed_by: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2189,6 +2212,16 @@ pub struct FrictionEntry {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub links: Vec<FrictionRef>,
+    /// Who filed it (an agent name, or "user"); empty from older hosts.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub filed_by: String,
+    /// When it was filed; zero from older hosts.
+    #[serde(default, skip_serializing_if = "Time::is_zero")]
+    pub created_at: Time,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2203,6 +2236,9 @@ pub struct FrictionResponse {
     pub missing: Vec<i64>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub resolved: bool,
+    /// A list's entries past MAX_FRICTION_LIST, left out.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub more: i64,
 }
 
 /// Published on `subject_status` whenever an agent's reported status is recorded.

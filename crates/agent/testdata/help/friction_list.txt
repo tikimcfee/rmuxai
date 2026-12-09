@@ -9,6 +9,10 @@ checked over the bus: [= #34@workstation], and a stale one is flagged, e.g.
 --status takes open, accepted, resolved, wontfix, duplicate, or all, or
 several separated by commas.
 
+--host lists another host's entries, read over the bus, with the same
+filters; their links are what that host records, not checked from here.
+A host whose agent predates it says so.
+
 Usage:
   agent friction list [flags]
 
@@ -16,10 +20,12 @@ Examples:
   agent friction list
   agent friction list --status all --kind help
   agent friction list --by lead --json
+  agent friction list --host laptop-2
 
 Flags:
       --by string       Only entries filed by this agent ("user" for people)
   -h, --help            help for list
+      --host string     List another host's entries, over the bus
       --json            Print as JSON
       --kind string     Only this kind
       --status string   open, accepted, resolved, wontfix, duplicate, all; comma-separated (default: list open,accepted; export all)

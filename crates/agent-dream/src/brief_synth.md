@@ -241,7 +241,9 @@ lives in one place.
 The friction box is the global dream's alone: project dreams leave it to
 you. Propose a duplicate only when it is the same problem, not just the
 same area. Propose a link across hosts when the same problem was filed on
-both. Propose accepting an entry when the sessions show it is real and
+both: `agent friction list --host <host>` lists another host's open
+entries and `agent friction show N@<host>` reads one (a host on an older
+agent says so; leave its entries for a later dream). Propose accepting an entry when the sessions show it is real and
 still happening, citing them.
 
 ## The diary

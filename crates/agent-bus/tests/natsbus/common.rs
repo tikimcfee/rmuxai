@@ -737,10 +737,12 @@ impl Handler for FakeRpc {
                     id: 4,
                     uid: "laptop-4".to_string(),
                 }],
+                filed_by: "le\x1b]0;evil\x07ad".to_string(),
                 ..Default::default()
             }],
             missing: vec![35],
             resolved: req.action == FRICTION_RESOLVE,
+            more: 0,
         })
     }
 
