@@ -626,6 +626,8 @@ agent spawn reviewer --backend claude --brief review
 ```bash
 agent run build.sh                        # run in a memory-limited scope, wait, exit with its code
 agent run build.sh --release -j 4         # everything after the script goes to the script
+agent run --slot heavy build.sh           # wait for one of config run.slots.heavy (flock, no polling)
+agent run --slot heavy --task hub-t1 --dir /srv/repo repo-check
 agent run --memory-max 24G --memory-high 20G build.sh
 agent run --list --all                    # running jobs (--all: finished ones too)
 agent run --show 17                       # job record, limits, exit code, script, and saved output tail
@@ -638,7 +640,11 @@ memory-hungry so an OOM kills the job instead of the `g3d-termd` terminal
 hosting your agent. Write a script file on disk (not `/tmp`) and pass it to
 `agent run`: before starting, it records the script's content, sha256, who
 started it, cwd, limits, and start time in `jobs`, then waits and exits with
-the script's exit code.
+the script's exit code. Local file scripts run in place so `$0` / `dirname "$0"`
+resolves siblings inside their checkout (the pre-run snapshot saved at
+`<data dir>/jobs/<id>/script` is the record, so editing a local script while
+it runs can misbehave); promoted scripts and `--task` runs execute their
+immutable `<data dir>/jobs/<id>/script` copy.
 
 On Linux it runs in `agent-job-<id>.scope` (`MemoryHigh` 75% and `MemoryMax`
 85% of RAM by default, `MemorySwapMax=0` so swap or zram doesn't keep a
@@ -646,9 +652,17 @@ runaway build alive) and asks systemd to spare `g3d-termd` units first. Jobs
 are non-interactive (null stdin) and get `CARGO_BUILD_JOBS=12` unless already
 set; `TMPDIR` is inherited as set (or left at the OS default, e.g. `/tmp` on
 Linux), while big or reused build directories (`CARGO_TARGET_DIR`) stay on disk
-(`/var/tmp`). Jobs run in
-parallel with no lock. On macOS (or if `systemd-run` can't start a user scope)
-the script runs without memory limits, and its record says so.
+(`/var/tmp`). Jobs run in parallel unless `--slot NAME` is given: `--slot NAME`
+acquires one of `N` host-wide `O_CLOEXEC` `flock` slots configured under
+`run.slots.<name>` in `<data dir>/config.json` (lock files live in
+`<data dir>/run-slots/` and need no cleanup beyond the lock files). When all
+`N` slots are busy, `agent run` prints who holds the slot and blocks on one
+slot (the oldest holder) with no polling (it may wait while another slot frees,
+acceptable for small `N`). Held slot names are exported in `AGENT_RUN_SLOTS`,
+and nested re-acquisition of an already-held slot is refused immediately to
+prevent self-deadlock. Works with `--task` checks too. On macOS (or if
+`systemd-run` can't start a user scope) the script runs without memory limits,
+and its record says so.
 
 ### Fleet view and focus
 
@@ -1086,8 +1100,11 @@ Everything lives in `.rmuxai/` next to the binary (`agent-busd` sits next to
 ```
 .rmuxai/
 ├── rmuxai.db        # agents, runs, agent events, messages, tasks, state, command log, friction, jobs, scripts, host_state
+├── config.json      # optional: host settings (including run.slots.<name> for agent run --slot)
 ├── templates.json    # optional: agent templates peers may start or resume on this host
 ├── scripts/          # scripts saved by agent run --promote
+├── jobs/             # <id>/script (pre-run snapshot / immutable copy) and <id>/output.log
+├── run-slots/        # <name>-<i>.lock flock files for agent run --slot
 ├── practice/         # config.json, current -> snapshots/vN-<sha>/, applied.json, rendered/, backups/, cli-versions.json
 ├── snapshots/        # <id>.json roster snapshots saved by agent snapshot save
 ├── handoffs/         # default auto-handoff briefs written by agent handoff / restart --with-handoff

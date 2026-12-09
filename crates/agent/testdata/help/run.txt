@@ -6,12 +6,15 @@ host, the directory, its arguments, when it started and ended, and its exit
 code. Everything after the script goes to it as its arguments, flags
 included.
 
-What runs is the job's own copy of what was read,
-<data dir>/jobs/<id>/script, in the directory run was started in, so the
-record is what ran even if the file changes meanwhile. The script sees that
-copy as $0; AGENT_RUN_SCRIPT holds the original's path, and AGENT_JOB_ID
-the job's id. A script with a #! line runs with the interpreter it names,
-an executable binary as itself, anything else with sh. Combined stdout and stderr are captured via pipes (so isatty is false,
+A local file script runs in place in the directory run was started in, so $0
+and dirname "$0" resolve siblings inside its checkout; the pre-run snapshot
+saved at <data dir>/jobs/<id>/script (with its sha256) is the record, so a
+local script edited while it runs can misbehave. A promoted script or --task
+run executes its immutable <data dir>/jobs/<id>/script copy so the verified
+sha256 cannot change before exec. AGENT_RUN_SCRIPT holds the original's path,
+AGENT_JOB_ID the job's id, and AGENT_RUN_SLOTS any held --slot name(s). A script with a #! line runs
+with the interpreter it names, an executable binary as itself, anything else
+with sh. Combined stdout and stderr are captured via pipes (so isatty is false,
 block-buffered runtimes like C/Python flush in chunks, stdout/stderr are
 interleaved in arrival order, and closing a downstream pipe like `| head`
 does not stop the job), streamed live, and saved to
@@ -34,7 +37,16 @@ where no scope can be created the job runs without limits, its record
 saying so. On macOS it always runs that way: only the record is kept. A
 job runs once, non-interactively (null stdin). It gets CARGO_BUILD_JOBS=12
 unless set (even to empty), and inherits TMPDIR as set by the caller (or the
-OS default). Jobs run in parallel: there is no lock.
+OS default). Jobs run in parallel unless --slot NAME is given.
+
+--slot NAME acquires one of N host-wide flock slots configured under
+run.slots.<name> in <data dir>/config.json (lock files live in
+<data dir>/run-slots/ and need no cleanup beyond the lock files; the fd is
+O_CLOEXEC so detached children cannot hold the slot). When all N slots are busy,
+run prints who it waits behind and blocks on one slot (the oldest holder) with
+no polling; it may wait while another slot frees, which is acceptable for small
+N. Nested re-acquisition of an already-held slot (tracked via AGENT_RUN_SLOTS)
+is refused immediately to avoid self-deadlock. Works with --task checks too.
 
 Ctrl-C reaches the job, which decides what to do with it. SIGTERM or SIGHUP
 to run stops the job (its scope, or its process) and records the end.
@@ -80,6 +92,8 @@ Usage:
 Examples:
   agent run build.sh
   agent run build.sh --release -j 4     # everything after the script is its own
+  agent run --slot heavy build.sh       # wait for one of config run.slots.heavy
+  agent run --slot heavy --task hub-t1 --dir /srv/repo repo-check
   agent run --task hub-t1 --dir /srv/repo repo-check
   agent run --memory-max 24G --memory-high 20G build.sh
   agent run --memory-max 24G --no-limit-ok build.sh   # run even where 24G can't be applied
@@ -106,6 +120,7 @@ Flags:
       --no-protect               Don't ask systemd to kill g3d-termd's units last
       --promote                  Copy the script to the shared scripts dir, to run by name
       --show int                 Print one job's record, with the script as it ran and saved output tail
+      --slot string              Acquire one of the host-wide flock slots configured under run.slots.<name> before running
       --store string             With --task or --promote --from-store: target task store host (default: local store or discovered hub)
       --task string              Fleet task ID to record this check against (moves review -> green on exit 0 with no local changes)
       --unpromote string         Remove the script promoted under this name (its file and record; past jobs keep theirs)

@@ -37,12 +37,15 @@ host, the directory, its arguments, when it started and ended, and its exit
 code. Everything after the script goes to it as its arguments, flags
 included.
 
-What runs is the job's own copy of what was read,
-<data dir>/jobs/<id>/script, in the directory run was started in, so the
-record is what ran even if the file changes meanwhile. The script sees that
-copy as $0; AGENT_RUN_SCRIPT holds the original's path, and AGENT_JOB_ID
-the job's id. A script with a #! line runs with the interpreter it names,
-an executable binary as itself, anything else with sh. Combined stdout and stderr are captured via pipes (so isatty is false,
+A local file script runs in place in the directory run was started in, so $0
+and dirname "$0" resolve siblings inside its checkout; the pre-run snapshot
+saved at <data dir>/jobs/<id>/script (with its sha256) is the record, so a
+local script edited while it runs can misbehave. A promoted script or --task
+run executes its immutable <data dir>/jobs/<id>/script copy so the verified
+sha256 cannot change before exec. AGENT_RUN_SCRIPT holds the original's path,
+AGENT_JOB_ID the job's id, and AGENT_RUN_SLOTS any held --slot name(s). A script with a #! line runs
+with the interpreter it names, an executable binary as itself, anything else
+with sh. Combined stdout and stderr are captured via pipes (so isatty is false,
 block-buffered runtimes like C/Python flush in chunks, stdout/stderr are
 interleaved in arrival order, and closing a downstream pipe like `| head`
 does not stop the job), streamed live, and saved to
@@ -65,7 +68,16 @@ where no scope can be created the job runs without limits, its record
 saying so. On macOS it always runs that way: only the record is kept. A
 job runs once, non-interactively (null stdin). It gets CARGO_BUILD_JOBS=12
 unless set (even to empty), and inherits TMPDIR as set by the caller (or the
-OS default). Jobs run in parallel: there is no lock.
+OS default). Jobs run in parallel unless --slot NAME is given.
+
+--slot NAME acquires one of N host-wide flock slots configured under
+run.slots.<name> in <data dir>/config.json (lock files live in
+<data dir>/run-slots/ and need no cleanup beyond the lock files; the fd is
+O_CLOEXEC so detached children cannot hold the slot). When all N slots are busy,
+run prints who it waits behind and blocks on one slot (the oldest holder) with
+no polling; it may wait while another slot frees, which is acceptable for small
+N. Nested re-acquisition of an already-held slot (tracked via AGENT_RUN_SLOTS)
+is refused immediately to avoid self-deadlock. Works with --task checks too.
 
 Ctrl-C reaches the job, which decides what to do with it. SIGTERM or SIGHUP
 to run stops the job (its scope, or its process) and records the end.
@@ -106,6 +118,8 @@ log (<data dir>/jobs/<id>/output.log). A job whose runner was killed
 shows as ended at a time not known, its exit code unknown."#,
     example: r#"  agent run build.sh
   agent run build.sh --release -j 4     # everything after the script is its own
+  agent run --slot heavy build.sh       # wait for one of config run.slots.heavy
+  agent run --slot heavy --task hub-t1 --dir /srv/repo repo-check
   agent run --task hub-t1 --dir /srv/repo repo-check
   agent run --memory-max 24G --memory-high 20G build.sh
   agent run --memory-max 24G --no-limit-ok build.sh   # run even where 24G can't be applied
@@ -204,6 +218,13 @@ pub struct Args {
     )]
     pub show: Option<i64>,
     #[arg(
+        long = "slot",
+        value_name = "string",
+        default_value = "",
+        help = "Acquire one of the host-wide flock slots configured under run.slots.<name> before running"
+    )]
+    pub slot: String,
+    #[arg(
         long = "store",
         value_name = "string",
         default_value = "",
@@ -275,6 +296,9 @@ fn run_args(_cmd: &Cmd, m: &ArgMatches, args: &[String]) -> anyhow::Result<()> {
             "--store goes with --task or --promote --from-store: agent run --task <id> --store HOST <script>"
         );
     }
+    if given("slot") && f.slot.trim().is_empty() {
+        anyhow::bail!("--slot requires a slot name: agent run --slot <name> <file>");
+    }
     // (id, flag): the flags that go with running a script.
     let run_flags = [
         ("dir", "dir"),
@@ -283,6 +307,7 @@ fn run_args(_cmd: &Cmd, m: &ArgMatches, args: &[String]) -> anyhow::Result<()> {
         ("memory_swap_max", "memory-swap-max"),
         ("no_limit_ok", "no-limit-ok"),
         ("no_protect", "no-protect"),
+        ("slot", "slot"),
         ("store", "store"),
         ("task", "task"),
     ];
@@ -586,6 +611,45 @@ fn run_job(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     opts.no_limit_ok = args.no_limit_ok;
     opts.protect_termd = !args.no_protect;
     opts.quiet = ctx.quiet();
+    let slot_name = args.slot.trim();
+    if !slot_name.is_empty() {
+        agent_base::config::validate_run_slot_name(slot_name)?;
+        let inherited_slots = std::env::var(job::RUN_SLOTS_ENV).ok();
+        job::check_reentrant_slot(slot_name, inherited_slots.as_deref())?;
+        let count = match ctx.cfg().run.slot_count(slot_name) {
+            Some(n) => n,
+            None => {
+                let cfg_path = agent_base::config::data_dir_config_path(&ctx.data_dir());
+                if ctx.cfg().run.slots.is_empty() {
+                    anyhow::bail!(
+                        "unknown run slot {:?}: no slots are configured (set `run.slots.{}` in {}, e.g. `\"run\": {{\"slots\": {{\"{}\": 2}}}}`)",
+                        slot_name,
+                        slot_name,
+                        cfg_path,
+                        slot_name
+                    );
+                }
+                let configured: Vec<String> = ctx
+                    .cfg()
+                    .run
+                    .slots
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
+                anyhow::bail!(
+                    "unknown run slot {:?}: configured slots are {} (set `run.slots.{}` in {})",
+                    slot_name,
+                    configured.join(", "),
+                    slot_name,
+                    cfg_path
+                );
+            }
+        };
+        opts.slot = Some(job::SlotRequest {
+            name: slot_name.to_string(),
+            count,
+        });
+    }
     let job_pub = std::sync::Arc::clone(ctx.bus_publisher());
     let job_host = ctx.cfg().host.clone();
     opts.on_job_change = Some(std::sync::Arc::new(move |id| {
@@ -831,7 +895,7 @@ fn run_show(ctx: &Ctx, args: &Args, id: i64) -> anyhow::Result<()> {
         j.host,
         j.cwd
     );
-    if j.ran.is_empty() {
+    if j.ran.is_empty() || j.ran == j.path {
         let _ = writeln!(out, "Ran:      {}", j.path);
     } else {
         let _ = writeln!(out, "Ran:      {} (a copy of {})", j.ran, j.path);
