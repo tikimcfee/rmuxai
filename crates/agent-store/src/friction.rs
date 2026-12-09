@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use rusqlite::types::Value;
-use rusqlite::{Row, params};
+use rusqlite::{Row, TransactionBehavior, params};
 
 use crate::commands::time_key;
 use crate::gojson;
@@ -213,7 +213,9 @@ impl Store {
     /// other hosts' entries.
     pub fn update_friction(&self, f: &Friction) -> Result<()> {
         let mut conn = self.conn();
-        let tx = conn.transaction().context("beginning transaction")?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("beginning transaction")?;
 
         let dup = if f.duplicate_of != 0 {
             Some(f.duplicate_of)

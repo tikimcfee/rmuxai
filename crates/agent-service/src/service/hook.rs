@@ -35,13 +35,9 @@ pub struct HookSession {
 /// The hook events whose session reports are published on the bus
 /// (`rmux/<host>/session`). Not Pre/PostToolUse and the like: the hook runs on
 /// every tool call of every Claude session, and those must not dial the bus.
-pub const SESSION_EVENTS_PUBLISHED: &[&str] = &[
-    "SessionStart",
-    "UserPromptSubmit",
-    "Stop",
-    "SessionEnd",
-    "Notification",
-];
+/// Shares the canonical list with `agent-store`'s `session_reports` write-seq
+/// triggers.
+pub const SESSION_EVENTS_PUBLISHED: &[&str] = agent_store::PUBLISHED_SESSION_EVENTS;
 
 /// The panes (pane pid -> tmux session) and agents (tmux session -> agent)
 /// place_hook reads.

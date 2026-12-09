@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use rusqlite::params;
+use rusqlite::{TransactionBehavior, params};
 
 use crate::gotime::Time;
 use crate::sqlite::{Store, int, parse_time, query_all, text};
@@ -199,7 +199,7 @@ impl Store {
         let conn = self.conn();
         let tables = query_all(
             &conn,
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT IN ('store_meta', 'store_slice_seq') ORDER BY name",
             [],
             |row| text(row, 0),
         )?;
@@ -239,17 +239,28 @@ impl Store {
     pub fn prune(&self, before: &Time, dry_run: bool) -> Result<Pruned> {
         let cutoff = time_nanos(before);
         let mut out = Pruned::default();
-        self.in_tx(|tx| {
+        if dry_run {
+            let mut conn = self.conn();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Deferred)
+                .context("beginning dry-run prune transaction")?;
             for (table, cond) in PRUNE {
-                let n = if dry_run {
-                    tx.query_row(
+                let n = tx
+                    .query_row(
                         &format!("SELECT COUNT(*) FROM {table} WHERE {cond}"),
                         [&cutoff],
                         |r| int(r, 0),
-                    )?
-                } else {
-                    tx.execute(&format!("DELETE FROM {table} WHERE {cond}"), [&cutoff])? as i64
-                };
+                    )
+                    .context("pruning old records")?;
+                if n > 0 {
+                    out.rows.insert(table.to_string(), n);
+                }
+            }
+            return Ok(out);
+        }
+        self.in_tx(|tx| {
+            for (table, cond) in PRUNE {
+                let n = tx.execute(&format!("DELETE FROM {table} WHERE {cond}"), [&cutoff])? as i64;
                 if n > 0 {
                     out.rows.insert(table.to_string(), n);
                 }

@@ -385,6 +385,16 @@ pub struct Reads {
     pub(crate) failed: BTreeSet<String>,
     /// Each host's uncounted tokens at its last read: while a read counts more, read again.
     pub(crate) pending: BTreeMap<String, i64>,
+    /// Highest `(bus_instance, host_ver)` already reflected in `view` per
+    /// `(host, slice)` (host slices and fleet slices on `tasks_host`).
+    /// Tracking per slice ensures a read of one slice never suppresses a
+    /// pending or incoming backstop refresh for another slice.
+    pub(crate) slice_vers: BTreeMap<(String, Slice), (String, u64)>,
+    /// Coalesced `(bus_instance, host_ver)` per `(host, slice)` from a
+    /// `host_ver`-stamped `Changed` event received while a read covering that
+    /// host or fleet was already in flight; dropped with zero follow-up read
+    /// when the in-flight answer lands at `>= host_ver` for that slice.
+    pub(crate) pending_slice_vers: BTreeMap<(String, Slice), (String, u64)>,
 }
 
 impl Reads {

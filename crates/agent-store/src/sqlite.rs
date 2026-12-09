@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use rusqlite::types::{Type, ValueRef};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Params, Row, Transaction, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Params, Row, Transaction, TransactionBehavior, params,
+};
 
 use crate::act::ACT_SCHEMA;
 use crate::commands::COMMAND_LOG_SCHEMA;
@@ -21,6 +23,7 @@ use crate::manage::MANAGE_SCHEMA;
 use crate::models::*;
 use crate::roster::ROSTER_SCHEMA;
 use crate::session_reports::SESSION_REPORTS_SCHEMA;
+use crate::store_seq::install_write_seq;
 use crate::task_items::{TASK_ITEMS_ADDED_COLUMNS, TASK_ITEMS_SCHEMA, migrate_task_items_v1_to_v2};
 use crate::tree::{
     AgentEvent, MESSAGE_EVENT_COLUMNS, Schema, TREE_SCHEMA, create_agent_tx, delete_agent_tx,
@@ -202,20 +205,20 @@ impl Store {
             "end_reason",
             "TEXT NOT NULL DEFAULT ''",
         )?;
-        if !added {
-            return Ok(());
-        }
-        // The status for a session no CLI runs any more is "ended" (beside an
-        // end reason); stores written before end reasons called it "exited".
-        // Nothing recorded how those ended, which is what "gone" means.
-        conn.execute_batch(
-            r#"
+        if added {
+            // The status for a session no CLI runs any more is "ended" (beside an
+            // end reason); stores written before end reasons called it "exited".
+            // Nothing recorded how those ended, which is what "gone" means.
+            conn.execute_batch(
+                r#"
 		INSERT OR REPLACE INTO state (agent_name, key, value, updated_at)
 			SELECT agent_name, '_end_reason', 'gone', updated_at FROM state WHERE key = '_status' AND value = 'exited';
 		UPDATE state SET value = 'ended' WHERE key = '_status' AND value = 'exited';
 		UPDATE runs SET status = 'ended', end_reason = 'gone' WHERE status = 'exited';
 		UPDATE agent_events SET status = 'ended', end_reason = 'gone' WHERE status = 'exited';"#,
-        )?;
+            )?;
+        }
+        install_write_seq(&conn)?;
         Ok(())
     }
 
@@ -234,10 +237,15 @@ impl Store {
         Ok(conn.last_insert_rowid())
     }
 
-    /// in_tx runs f in a transaction, committing if it succeeds.
+    /// in_tx runs f in an IMMEDIATE write transaction, committing if it
+    /// succeeds. Taking the write lock up front lets SQLite honor
+    /// `busy_timeout` instead of failing immediately with `SQLITE_BUSY` when a
+    /// deferred read transaction upgrades to a write under WAL contention.
     pub(crate) fn in_tx<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         let mut conn = self.conn();
-        let tx = conn.transaction().context("beginning transaction")?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("beginning transaction")?;
         let v = f(&tx)?;
         tx.commit().context("committing")?;
         Ok(v)
@@ -753,7 +761,9 @@ impl Store {
         events: Option<MessageEvents<'_>>,
     ) -> Result<(Vec<Message>, Vec<AgentEvent>)> {
         let mut conn = self.conn();
-        let tx = conn.transaction().context("beginning transaction")?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .context("beginning transaction")?;
         let now_str = Time::now().format_rfc3339_nano();
         let filter_clause = match filter {
             ClaimFilter::All => "",
