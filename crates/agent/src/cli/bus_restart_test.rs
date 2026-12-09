@@ -419,7 +419,10 @@ fn spawn_agy_with_transcript(
             },
         )
         .unwrap();
-    let conv_id = format!("11111111-2222-4333-8444-{:012x}", name.len() * 7919 + 42);
+    let hash = name.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+        h.wrapping_mul(0x100000001b3) ^ u64::from(b)
+    }) & 0xffff_ffff_ffff;
+    let conv_id = format!("11111111-2222-4333-8444-{hash:012x}");
     let transcript = write_agy_transcript(&host.data, &conv_id);
     set_state(&host.store, name, STATE_KEY_SESSION_ID, &conv_id);
     set_state(&host.store, name, STATE_KEY_TRANSCRIPT, &transcript);
@@ -1405,15 +1408,16 @@ fn restart_with_handoff_allows_new_path_and_writes_before_exit() {
 }
 
 #[test]
-fn bus_stop_cancels_detached_restarts_as_interrupted_not_failed() {
+fn bus_stop_cancels_pre_exit_as_interrupted_and_completes_post_exit_relaunch() {
     let Some(host) = BusHost::start("hub", "", None) else {
         eprintln!("skipping: no agent-busd binary");
         return;
     };
 
-    // Spawn requester `lead` plus two targets:
-    // - `worker`: busy (`processing`) -> cancelled while in `wait_for_turn_end`
-    // - `worker2`: idle -> receives `/exit`, then cancelled while in `wait_for_ended`
+    // Spawn requester `lead` plus three targets covering every cancellation path:
+    // - `worker`: busy (`processing`), detached -> bus stop cancels pre-`/exit` -> `interrupted`
+    // - `worker2`: idle, detached -> `/exit` already sent when bus stop begins -> finishes exit & relaunches (`restarted`, H1)
+    // - `worker3`: busy (`processing`), synchronous RPC -> `rpc_ctx` canceled pre-`/exit` -> `interrupted`
     spawn_agy_with_transcript(&host, "lead", "", false, None);
     let lead_sess = host.cfg.session_name("lead");
     let _ = recv_typed_matching(&host.typed_rx, &lead_sess, "launch.sh");
@@ -1444,18 +1448,56 @@ fn bus_stop_cancels_detached_restarts_as_interrupted_not_failed() {
         AGENT_STATUS_IDLE.as_str(),
     );
 
+    spawn_agy_with_transcript(&host, "worker3", "lead@hub", false, None);
+    let worker3_sess = host.cfg.session_name("worker3");
+    let _ = recv_typed_matching(&host.typed_rx, &worker3_sess, "launch.sh");
+    set_state(
+        &host.store,
+        "worker3",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_PROCESSING.as_str(),
+    );
+
     let mut changed_sub = host.conn.subscribe(&subject_changed("hub")).unwrap();
     host.conn.flush().unwrap();
 
-    // Schedule both detached restarts as `lead`.
+    // 1. Synchronous cancel path (J1): cancel `rpc_ctx` while `worker3` waits for turn end.
+    let (sync_ctx, sync_cancel) = Context::with_cancel(&Context::background());
+    let ctrl_sync = Arc::clone(&host.restart_ctrl);
+    let sync_handle = std::thread::spawn(move || {
+        ctrl_sync.handle(
+            &sync_ctx,
+            agent_bus::RestartRequest {
+                agent: "worker3".into(),
+                detach: false,
+                requested_by: "lead@hub".into(),
+                ..Default::default()
+            },
+        )
+    });
+    wait_restart_phase(&mut changed_sub, "worker3", "waiting_turn_end");
+    sync_cancel.cancel();
+    let sync_res = sync_handle.join().unwrap();
+    assert!(
+        sync_res.as_ref().is_err_and(agent_bus::is_canceled),
+        "sync restart cancel should return Canceled error chain: {sync_res:?}"
+    );
+    assert_eq!(
+        get_state(&host.store, "worker3", STATE_KEY_RESTART_STATE),
+        "interrupted",
+        "sync cancel must record interrupted, not failed or stale waiting_turn_end"
+    );
+    wait_restart_phase(&mut changed_sub, "worker3", "interrupted");
+
+    // 2. Schedule both detached restarts as `lead`.
     let (res1, out1, err1) = host.run_cli("lead", &["restart", "worker", "--detach"]);
     assert!(
         res1.is_ok(),
         "restart worker --detach failed: {res1:?}\n{err1}"
     );
     assert!(
-        out1.contains("It will restart when its current turn ends."),
-        "non-self detached restart should not say 'Finish your turn': {out1}"
+        out1.contains("It will restart at its next turn boundary (now, if idle)."),
+        "non-self detached restart should use accurate hint: {out1}"
     );
 
     let (res2, out2, err2) = host.run_cli("lead", &["restart", "worker2", "--detach"]);
@@ -1468,11 +1510,45 @@ fn bus_stop_cancels_detached_restarts_as_interrupted_not_failed() {
         "{out2}"
     );
 
-    // Wait deterministically until `worker2` has entered `wait_for_ended` after `/exit`.
+    // Wait deterministically until `worker2` has crossed the `/exit` commit point.
     recv_typed_matching(&host.typed_rx, &worker2_sess, "/exit");
 
-    // Simulate bus shutdown: cancels `stop_ctx` and joins both detached worker threads.
-    host.restart_ctrl.stop();
+    // Trigger bus shutdown on a helper thread: `stop()` cancels `stop_ctx` immediately
+    // (canceling `worker` in `waiting_turn_end`) and joins workers while `worker2`
+    // completes its exit and H1 relaunch on an independent context.
+    let ctrl_stop = Arc::clone(&host.restart_ctrl);
+    let stop_thread = std::thread::spawn(move || ctrl_stop.stop());
+
+    // Wait for `worker` to record `interrupted` first — proving `stop_ctx` is canceled
+    // BEFORE `worker2` reports `ended`!
+    wait_restart_phase(&mut changed_sub, "worker", "interrupted");
+
+    // Now deliver `worker2`'s `ended` event after bus stop has already canceled `stop_ctx`.
+    set_state(
+        &host.store,
+        "worker2",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_ENDED.as_str(),
+    );
+    host.ops.remove_session(&worker2_sess);
+    publish_status(
+        &host.conn,
+        &StatusEvent {
+            host: "hub".into(),
+            agent: "worker2".into(),
+            status: "ended".into(),
+            end_reason: "quit".into(),
+            event: "SessionEnd".into(),
+            at: BusTime::now(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    host.conn.flush().unwrap();
+
+    // `worker2` must relaunch cleanly (H1: never stranded after `/exit`), allowing `stop()` to finish.
+    let _ = recv_typed_matching(&host.typed_rx, &worker2_sess, "launch.sh");
+    stop_thread.join().unwrap();
 
     assert_eq!(
         get_state(&host.store, "worker", STATE_KEY_RESTART_STATE),
@@ -1481,37 +1557,28 @@ fn bus_stop_cancels_detached_restarts_as_interrupted_not_failed() {
     );
     assert_eq!(
         get_state(&host.store, "worker2", STATE_KEY_RESTART_STATE),
-        "interrupted",
-        "bus stop during wait_for_ended (/exit) must record interrupted, not failed"
+        "restarted",
+        "bus stop after /exit must still complete H1 relaunch, never strand worker2"
     );
 
-    // Drain CHANGED_RESTART events until both `interrupted` phases are seen,
-    // asserting neither worker ever emitted `failed`.
-    let mut seen_worker = false;
-    let mut seen_worker2 = false;
-    let (ctx, _cancel) = Context::with_timeout(&Context::background(), WAIT_TIMEOUT);
-    while !(seen_worker && seen_worker2) {
-        let msg = changed_sub
-            .next_msg_ctx(&ctx)
-            .expect("timed out waiting for interrupted CHANGED_RESTART events");
+    // Confirm `worker2:restarted` arrived and NO `:failed` phase was ever emitted (J3).
+    wait_restart_phase(&mut changed_sub, "worker2", "restarted");
+    while let Some(msg) = changed_sub.try_next() {
         if let Ok(ev) = decode_changed_event(&msg)
             && ev.what == CHANGED_RESTART
         {
             assert!(
                 !ev.id.ends_with(":failed"),
-                "bus-stop cancel emitted failed event: {}",
+                "unexpected failed CHANGED_RESTART event: {}",
                 ev.id
             );
-            if ev.id == "worker:interrupted" {
-                seen_worker = true;
-            } else if ev.id == "worker2:interrupted" {
-                seen_worker2 = true;
-            }
         }
     }
 
-    // Requester `lead` must NOT receive a spurious failure message on bus shutdown.
-    let lead_msgs: Vec<String> = host
+    // Check BOTH typed output and stored message table for `lead` (J2):
+    // - positive control: `worker2`'s completed relaunch notified `lead`
+    // - negative check: `worker`'s bus-stop cancel produced ZERO failure messages
+    let lead_typed: Vec<String> = host
         .ops
         .typed_log
         .lock()
@@ -1521,8 +1588,21 @@ fn bus_stop_cancels_detached_restarts_as_interrupted_not_failed() {
         .map(|(_, t)| t.clone())
         .collect();
     assert!(
-        lead_msgs.iter().all(|m| !m.contains("failed")),
-        "bus-stop cancel must not message requester with a failure: {lead_msgs:?}"
+        lead_typed
+            .iter()
+            .any(|m| m.contains("restart worker2 (gen 1): restarted")),
+        "expected completion notice for worker2 on lead: {lead_typed:?}"
+    );
+    assert!(
+        lead_typed.iter().all(|m| !m.contains("failed")),
+        "bus-stop cancel must not type a failure notice to requester: {lead_typed:?}"
+    );
+    let stored_lead_msgs = host.store.list_messages("lead", 50).unwrap();
+    assert!(
+        stored_lead_msgs
+            .iter()
+            .all(|m| !m.content.contains("failed")),
+        "bus-stop cancel must not record/hold a failure message for requester: {stored_lead_msgs:?}"
     );
 
     host.stop();

@@ -27,7 +27,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use agent_base::types::resumable_backend;
 use agent_base::util::{ExitWatch, wait_exits};
@@ -401,7 +401,6 @@ impl RestartController {
         let qctx = self.share.quiet_ctx();
         let svc = qctx.service()?;
         let name = req.agent.trim();
-        let started = Instant::now();
         let (wait_ctx, _cancel) = Context::with_timeout(parent_ctx, timeout);
 
         let res = self.drive_restart_inner(
@@ -413,7 +412,6 @@ impl RestartController {
             explicit_handoff,
             old_practice_ver,
             old_cli_version,
-            started,
             timeout,
         );
         let _ = sub.unsubscribe();
@@ -438,7 +436,6 @@ impl RestartController {
         explicit_handoff: Option<String>,
         old_practice_ver: u64,
         old_cli_version: String,
-        started: Instant,
         timeout: Duration,
     ) -> anyhow::Result<RestartResponse> {
         let svc = qctx.service()?;
@@ -544,9 +541,14 @@ impl RestartController {
                 mark_session_stopped_if_gone(qctx, &self.nc, &self.host, name);
             } else {
                 svc.send_exit_command(name)?;
-                let remaining = timeout.saturating_sub(started.elapsed());
-                let exit_bound = EXIT_WAIT_TIMEOUT.min(remaining.max(Duration::from_secs(1)));
-                let (exit_ctx, _exit_cancel) = Context::with_timeout(wait_ctx, exit_bound);
+                // Once `/exit` has been sent, wait on an independent context
+                // off `Context::background()` (bounded by `EXIT_WAIT_TIMEOUT`,
+                // matching step 4's H1 never-strand contract) so a concurrent
+                // bus stop or turn-wait deadline never strands an agent we
+                // already asked to exit.
+                let exit_bound = EXIT_WAIT_TIMEOUT.min(timeout.max(Duration::from_secs(1)));
+                let (exit_ctx, _exit_cancel) =
+                    Context::with_timeout(&Context::background(), exit_bound);
                 match wait_for_ended(sub, &exit_ctx, name) {
                     Ok(()) => {}
                     Err(e) => {
@@ -555,9 +557,6 @@ impl RestartController {
                             .status_info(name)
                             .is_ok_and(|i| i.status == AGENT_STATUS_ENDED);
                         if !ended_now {
-                            if is_canceled(&e) {
-                                return Err(e);
-                            }
                             if req.now {
                                 (self.log)(&format!(
                                     "restart {name} (gen {generation}): graceful exit timed out ({e:#}); stopping session (--now)"

@@ -260,7 +260,16 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
                 "--self can only be used from inside a spawned agent (AGENT_NAME is not set); name an agent explicitly instead"
             );
         }
-        return run_single(ctx, args, &own_host, &caller, true, &requested_by, timeout_ms);
+        return run_single(
+            ctx,
+            args,
+            &own_host,
+            &caller,
+            true,
+            true,
+            &requested_by,
+            timeout_ms,
+        );
     }
 
     let has_bulk = args.stale_practice
@@ -278,6 +287,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
             args,
             &target_host,
             &r.name,
+            is_self,
             args.detach || is_self,
             &requested_by,
             timeout_ms,
@@ -287,11 +297,13 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     run_bulk(ctx, args, &own_host, &caller, &requested_by, timeout_ms)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_single(
     ctx: &Ctx,
     args: &Args,
     host: &str,
     name: &str,
+    is_self: bool,
     detach: bool,
     requested_by: &str,
     timeout_ms: u64,
@@ -366,14 +378,10 @@ fn run_single(
         return ctx.print_json(&resp);
     }
     if resp.detached {
-        let is_self = args.self_agent
-            || (!ctx.caller_agent().is_empty()
-                && name == ctx.caller_agent()
-                && host == own_host);
         let hint = if is_self {
             "Finish your turn to trigger it."
         } else {
-            "It will restart when its current turn ends."
+            "It will restart at its next turn boundary (now, if idle)."
         };
         ctx.write_out(&format!(
             "Scheduled turn-boundary restart for {label} (gen {}, phase {}). {hint}\n",
