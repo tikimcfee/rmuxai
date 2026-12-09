@@ -1872,15 +1872,9 @@ mod tests {
         assert!(!long_dir.join(BUS_LOG_FILE).exists());
         assert!(!long_dir.join(BUSD_LOCK_FILE).exists());
 
-        // Through `run` with `--no-stdio`, busd.err records the clear message and exits 1.
-        let code = run(&[
-            "--dir".into(),
-            long_dir.to_string_lossy().into_owned(),
-            "--host".into(),
-            "test-host".into(),
-            "--no-stdio".into(),
-        ]);
-        assert_eq!(code, 1);
+        // `report_err` with `--no-stdio` writes the clear error to busd.err
+        // without calling `run()` in-process (which calls `setsid()`).
+        report_err(Some(&long_dir), true, &err);
         let err_file = std::fs::read_to_string(long_dir.join(BUSD_ERR_FILE)).unwrap();
         assert!(
             err_file.contains("bus.sock") && err_file.contains("Unix socket limit"),
