@@ -1,4 +1,4 @@
-.PHONY: all build test install macos arm64 clean lint fmt lint-embed test-embed wt-start wt-clean push-scan test-scripts
+.PHONY: all build test test-vendor install macos arm64 clean lint fmt lint-embed test-embed wt-start wt-clean push-scan test-scripts
 
 # `agent` (the CLI) and `agent-busd` (the Zenoh bus server it starts) live in one Cargo
 # workspace at the repository root (`crates/`).
@@ -7,6 +7,7 @@ BUILD_DIR = bin
 # Build output goes on disk, never in /tmp (RAM on some hosts), and each checkout has its own:
 # two checkouts building into one target directory give each other false compile errors.
 export CARGO_TARGET_DIR ?= $(if $(wildcard /var/tmp),/var/tmp/$(notdir $(CURDIR))-target,$(CURDIR)/target)
+VENDOR_TARGET_DIR ?= $(CARGO_TARGET_DIR)-vendor
 export CARGO_BUILD_JOBS ?= 12
 CARGO = cargo
 # Cargo features of the installed agent. embed is the index's embedder (candle, pure Rust, and
@@ -30,7 +31,8 @@ build:
 # Build agent-busd first so the tests that need a real bus (`agent_bus::installed_busd()`)
 # find the workspace build in `$(CARGO_TARGET_DIR)/debug/agent-busd` (`AGENT_BUSD` overrides).
 # Uses cargo-nextest (honoring `.config/nextest.toml`'s slow-timeout) plus doctests when
-# installed, falling back to plain `cargo test --workspace` otherwise.
+# installed, falling back to plain `cargo test --workspace` otherwise, then runs the
+# deterministic unit tests inside excluded vendored crates (`test-vendor`).
 test:
 	$(CARGO) build -p agent-busd
 	@if command -v cargo-nextest >/dev/null 2>&1; then \
@@ -38,6 +40,11 @@ test:
 	else \
 	  $(CARGO) test --workspace; \
 	fi
+	$(MAKE) --no-print-directory test-vendor
+
+# Deterministic unit tests inside excluded vendored crates (own Cargo.lock and target dir).
+test-vendor:
+	CARGO_TARGET_DIR=$(VENDOR_TARGET_DIR) $(CARGO) test --manifest-path vendor/zenoh/Cargo.toml --locked --features test --lib network::tests
 
 # Formatting first: it takes a second and needs no build (make fmt fixes it).
 lint:

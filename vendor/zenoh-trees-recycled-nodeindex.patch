@@ -1,0 +1,241 @@
+--- a/src/net/protocol/network.rs
++++ b/src/net/protocol/network.rs
+@@ -1004,6 +1004,7 @@
+         } else {
+             if let Some(idx) = self.get_idx(zid) {
+                 self.graph.remove_node(idx);
++                self.remove_node_from_trees(idx);
+             }
+ 
+             vec![]
+@@ -1043,11 +1044,25 @@
+             .collect()
+     }
+ 
++    // rmuxai patch (eclipse-zenoh/zenoh#2874 + same-ZID fast reconnect):
++    // clear `idx` from cached routing trees whenever a node leaves `self.graph`,
++    // before `StableGraph` can recycle the slot for a fast rejoining peer (same or
++    // new ZID) inside `TREES_COMPUTATION_DELAY_MS`.
++    fn remove_node_from_trees(&mut self, idx: NodeIndex) {
++        for tree in &mut self.trees {
++            tree.children.retain(|child| *child != idx);
++        }
++        if let Some(tree) = self.trees.get_mut(idx.index()) {
++            tree.children.clear();
++        }
++    }
++
+     fn remove_detached_nodes(&mut self) -> Vec<(NodeIndex, ZenohIdProto)> {
+         let disconnected = self.disconnected_nodes_when_removing(None);
+         for (idx, _) in &disconnected {
+             tracing::debug!("Remove node {}", &self.graph[*idx].zid);
+             self.graph.remove_node(*idx).unwrap();
++            self.remove_node_from_trees(*idx);
+         }
+         disconnected
+     }
+@@ -1492,4 +1507,204 @@
+             "node a2 in a0's graph should have `whatami.is_router()`"
+         );
+     }
++
++    fn new_router_network(hub_zid: ZenohIdProto) -> Network {
++        Network::new(
++            "[Test]".to_string(),
++            hub_zid,
++            minimal_runtime(WhatAmI::Router),
++            /* full_linkstate */ true,
++            /* gossip */ false,
++            /* gossip_multihop */ false,
++            WhatAmIMatcher::empty(),
++            AutoConnect::disabled(),
++            HashMap::new(),
++            Bound::default(),
++        )
++    }
++
++    fn connect_leaf(net: &mut Network, hub_zid: ZenohIdProto, leaf_zid: ZenohIdProto, sn: u64) {
++        use zenoh_transport::unicast::test_helpers::mock_transport_unicast;
++
++        let (transport, guard) =
++            mock_transport_unicast(leaf_zid, WhatAmI::Router, Arc::new(|_| {}));
++        mem::forget(guard);
++        net.add_link(transport);
++        net.link_states(
++            vec![
++                LinkState {
++                    psid: 0,
++                    sn,
++                    zid: Some(leaf_zid),
++                    whatami: Some(WhatAmI::Router),
++                    locators: None,
++                    links: vec![1],
++                    link_weights: None,
++                    is_gateway: false,
++                },
++                LinkState {
++                    psid: 1,
++                    sn,
++                    zid: Some(hub_zid),
++                    whatami: Some(WhatAmI::Router),
++                    locators: None,
++                    links: vec![0],
++                    link_weights: None,
++                    is_gateway: false,
++                },
++            ],
++            leaf_zid,
++        );
++    }
++
++    fn run_fast_rejoin_before_compute_trees(rejoin_same_zid: bool) {
++        let hub_zid = "a0".parse::<ZenohIdProto>().unwrap();
++        let leaf1_zid = "a1".parse::<ZenohIdProto>().unwrap();
++        let leaf2_zid = if rejoin_same_zid {
++            leaf1_zid
++        } else {
++            "a2".parse::<ZenohIdProto>().unwrap()
++        };
++
++        let mut net = new_router_network(hub_zid);
++        connect_leaf(&mut net, hub_zid, leaf1_zid, 1);
++        let idx1 = net.get_idx(&leaf1_zid).unwrap();
++        let first_children = net.compute_trees();
++        assert!(
++            first_children[net.idx.index()].contains(&idx1),
++            "initial compute_trees must include leaf1 as a new child of hub"
++        );
++
++        // Coalesced disconnect + reconnect BEFORE `compute_trees()` runs (as happens
++        // within `TREES_COMPUTATION_DELAY_MS`): StableGraph recycles `idx1`.
++        net.remove_link(&leaf1_zid);
++        connect_leaf(&mut net, hub_zid, leaf2_zid, 2);
++        let idx2 = net.get_idx(&leaf2_zid).unwrap();
++        assert_eq!(idx1, idx2, "StableGraph should recycle the removed NodeIndex");
++
++        let next_children = net.compute_trees();
++        assert!(
++            next_children[net.idx.index()].contains(&idx2),
++            "compute_trees must report recycled NodeIndex {idx2:?} as a new child of hub (rejoin_same_zid={rejoin_same_zid})"
++        );
++    }
++
++    #[test]
++    fn test_fast_reconnect_same_zid_before_compute_trees_reports_new_child() {
++        run_fast_rejoin_before_compute_trees(true);
++    }
++
++    #[test]
++    fn test_fast_rejoin_new_zid_before_compute_trees_reports_new_child() {
++        run_fast_rejoin_before_compute_trees(false);
++    }
++
++    #[test]
++    fn test_single_leaf_bounce_reports_recycled_child_in_stable_leaf_tree() {
++        let hub_zid = "a0".parse::<ZenohIdProto>().unwrap();
++        let stable_zid = "a1".parse::<ZenohIdProto>().unwrap();
++        let bounced_zid = "a2".parse::<ZenohIdProto>().unwrap();
++
++        let mut net = new_router_network(hub_zid);
++        connect_leaf(&mut net, hub_zid, stable_zid, 1);
++        connect_leaf(&mut net, hub_zid, bounced_zid, 1);
++        let stable_idx = net.get_idx(&stable_zid).unwrap();
++        let bounced_idx = net.get_idx(&bounced_zid).unwrap();
++        let initial = net.compute_trees();
++        assert!(initial[stable_idx.index()].contains(&bounced_idx));
++
++        net.remove_link(&bounced_zid);
++        connect_leaf(&mut net, hub_zid, bounced_zid, 2);
++        let recycled_idx = net.get_idx(&bounced_zid).unwrap();
++        assert_eq!(
++            bounced_idx, recycled_idx,
++            "StableGraph should recycle the removed NodeIndex"
++        );
++
++        let next_children = net.compute_trees();
++        assert!(
++            next_children[stable_idx.index()].contains(&recycled_idx),
++            "recycled leaf {recycled_idx:?} must appear in stable leaf's new_children"
++        );
++        assert!(
++            next_children[net.idx.index()].contains(&recycled_idx),
++            "recycled leaf {recycled_idx:?} must appear in hub's new_children"
++        );
++    }
++
++    #[test]
++    fn test_new_zid_rejoin_reports_stable_leaf_in_own_tree() {
++        let hub_zid = "a0".parse::<ZenohIdProto>().unwrap();
++        let stable_zid = "a1".parse::<ZenohIdProto>().unwrap();
++        let old_zid = "a2".parse::<ZenohIdProto>().unwrap();
++        let new_zid = "a3".parse::<ZenohIdProto>().unwrap();
++
++        let mut net = new_router_network(hub_zid);
++        connect_leaf(&mut net, hub_zid, stable_zid, 1);
++        connect_leaf(&mut net, hub_zid, old_zid, 1);
++        let stable_idx = net.get_idx(&stable_zid).unwrap();
++        let old_idx = net.get_idx(&old_zid).unwrap();
++        let initial = net.compute_trees();
++        assert!(initial[old_idx.index()].contains(&stable_idx));
++
++        net.remove_link(&old_zid);
++        connect_leaf(&mut net, hub_zid, new_zid, 2);
++        let recycled_idx = net.get_idx(&new_zid).unwrap();
++        assert_eq!(
++            old_idx, recycled_idx,
++            "StableGraph should recycle the removed NodeIndex"
++        );
++
++        let next_children = net.compute_trees();
++        assert!(
++            next_children[recycled_idx.index()].contains(&stable_idx),
++            "stable leaf {stable_idx:?} must appear in new-ZID node's own new_children[{recycled_idx:?}]"
++        );
++        assert!(
++            next_children[stable_idx.index()].contains(&recycled_idx),
++            "new-ZID node {recycled_idx:?} must appear in stable leaf's new_children"
++        );
++    }
++
++    #[test]
++    fn test_two_leaves_cross_recycle_node_indices_before_compute_trees() {
++        let hub_zid = "a0".parse::<ZenohIdProto>().unwrap();
++        let leaf_a_zid = "a1".parse::<ZenohIdProto>().unwrap();
++        let leaf_b_zid = "a2".parse::<ZenohIdProto>().unwrap();
++
++        let mut net = new_router_network(hub_zid);
++        connect_leaf(&mut net, hub_zid, leaf_a_zid, 1);
++        connect_leaf(&mut net, hub_zid, leaf_b_zid, 1);
++        let old_a_idx = net.get_idx(&leaf_a_zid).unwrap();
++        let old_b_idx = net.get_idx(&leaf_b_zid).unwrap();
++        let initial = net.compute_trees();
++        assert!(initial[old_a_idx.index()].contains(&old_b_idx));
++        assert!(initial[old_b_idx.index()].contains(&old_a_idx));
++
++        // Remove A then B; StableGraph's free list is LIFO so re-adding A then B
++        // assigns A -> old_b_idx and B -> old_a_idx (cross-recycling both indices).
++        net.remove_link(&leaf_a_zid);
++        net.remove_link(&leaf_b_zid);
++        connect_leaf(&mut net, hub_zid, leaf_a_zid, 2);
++        connect_leaf(&mut net, hub_zid, leaf_b_zid, 2);
++        let new_a_idx = net.get_idx(&leaf_a_zid).unwrap();
++        let new_b_idx = net.get_idx(&leaf_b_zid).unwrap();
++        assert_eq!(new_a_idx, old_b_idx, "leaf A should recycle leaf B's old NodeIndex");
++        assert_eq!(new_b_idx, old_a_idx, "leaf B should recycle leaf A's old NodeIndex");
++
++        let next_children = net.compute_trees();
++        assert!(
++            next_children[net.idx.index()].contains(&new_a_idx)
++                && next_children[net.idx.index()].contains(&new_b_idx),
++            "hub must see both cross-recycled leaves as new children"
++        );
++        assert!(
++            next_children[new_a_idx.index()].contains(&new_b_idx),
++            "cross-recycled leaf A's tree must report leaf B as a new child"
++        );
++        assert!(
++            next_children[new_b_idx.index()].contains(&new_a_idx),
++            "cross-recycled leaf B's tree must report leaf A as a new child"
++        );
++    }
+ }

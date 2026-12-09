@@ -4843,8 +4843,6 @@ dependencies = [
 [[package]]
 name = "zenoh"
 version = "1.10.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "946b0c49f30d9d5a29c13d9fe258ca2f14e9457018d145b9392df3bc49f84baa"
 dependencies = [
  "ahash",
  "arc-swap",

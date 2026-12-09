@@ -76,7 +76,7 @@ Once an upstream Zenoh release adds APIs to close a transport/link and trigger a
 peer redial, switch `agent-busd` to those APIs and drop this patch (and the `connect/retry`
 1 ms override in `crates/agent-busd/src/main.rs`).
 
-### To update
+### To update (`zenoh-link-tls`)
 
 1. Copy the new crates.io source over `zenoh-link-tls/`.
 2. Apply the patches still needed:
@@ -85,3 +85,73 @@ peer redial, switch `agent-busd` to those APIs and drop this patch (and the `con
      so paths start `io/zenoh-links/zenoh-link-tls/`)
    - `patch -p1 -d zenoh-link-tls < zenoh-link-tls-probe-redial.patch`
 3. Update the version pins, and run `make test`.
+
+## zenoh 1.10.2, patched
+
+`zenoh/` is `zenoh` 1.10.2 exactly as published on crates.io (upstream
+`eclipse-zenoh/zenoh`, tag `1.10.2`, commit `cc839802639e3b7ebea50990f7a819fe8990b0fe`,
+`zenoh/`), with one patch on top. The root `Cargo.toml` puts it in place with
+`[patch.crates-io]`, alongside `zenoh-link-tls`, and pins `zenoh` with `=1.10.2`.
+
+### 1. Clear removed `NodeIndex`es from cached routing trees (`zenoh-trees-recycled-nodeindex.patch`, ours)
+
+**Why.** In Zenoh 1.10.2 router link-state mode, existing declarations (liveliness tokens,
+queryables, and subscribers) are pushed to a newly connected router face solely via
+`Hat::do_compute_trees` -> `{pubsub,queries,token}_tree_change(tables, &new_children)`
+(`src/net/routing/hat/router/mod.rs:201-209`). `TreesComputationWorker` sleeps
+`TREES_COMPUTATION_DELAY_MS` (100 ms) between runs (`hat/router/mod.rs:81-84`). When a
+leaf disconnects and reconnects before the next `compute_trees()` runs — for instance
+during a simultaneous leaf reconnect storm with `probe("wake")` — `remove_link()` removes
+the node from `petgraph::stable_graph::StableGraph` without clearing its `NodeIndex` from
+`self.trees[*].children`, and `add_link()` immediately recycles that same `NodeIndex`.
+`Network::compute_trees()` (`src/net/protocol/network.rs:1142-1153`) diffs
+`!old_children[i].contains(idx)` by raw `NodeIndex`, so the reconnected leaf is omitted
+from `new_children` and permanently loses the hub's liveliness tokens (`rmux/hub/alive`,
+`rmux/hub/serves/stream`), queryables (`rmux/hub/rpc/**`, `rmux/hub/stream/open/*`), and
+subscribers.
+
+Upstream tracking: `eclipse-zenoh/zenoh#2874` (*"Linkstate routers do not send existing
+declarations to a router that re-joins quickly under a new ZID (new children are told
+apart by `NodeIndex`)"*). Note that although `#2874` was filed for a *new ZID* fast
+restart, the exact same `NodeIndex` recycling bug also hits **same-ZID fast reconnects**
+(where a leaf's router keeps its ZID and bounces its TLS link within 100 ms).
+
+The patch adds one helper on `Network`, `remove_node_from_trees(idx)` (removes `idx` from
+every `tree.children` in `self.trees` and clears `self.trees[idx].children`), called only
+at the two sites where a node leaves `self.graph` (`remove_detached_nodes()` and the
+non-linkstate `remove_link()` branch). Nodes that remain reachable via another path in a
+multi-path mesh stay untouched in `self.trees` during the 100 ms window so in-flight
+undeclare forwarding is preserved, while every freed `NodeIndex` is cleared before
+`StableGraph` can recycle it. Neither `add_link()` nor the full-linkstate `remove_link()`
+branch is modified, and no auxiliary `new_links` set is needed.
+
+Drop this vendored crate and patch once a released `zenoh` version fixes `#2874` for
+**both** new-ZID and same-ZID fast reconnects (keep the `agent-busd` guard test below to
+verify the upgrade).
+
+**What guards it.**
+- Deterministic unit tests in `vendor/zenoh/src/net/protocol/network.rs` (run by
+  `make test-vendor` and `make test`):
+  - `test_fast_reconnect_same_zid_before_compute_trees_reports_new_child`
+  - `test_fast_rejoin_new_zid_before_compute_trees_reports_new_child`
+  - `test_single_leaf_bounce_reports_recycled_child_in_stable_leaf_tree`
+  - `test_new_zid_rejoin_reports_stable_leaf_in_own_tree`
+  - `test_two_leaves_cross_recycle_node_indices_before_compute_trees`
+- Best-effort end-to-end guard tests in `crates/agent-busd/tests/reconnect_liveliness.rs`
+  (reproduce the bug when the reconnect lands inside Zenoh's 100 ms recompute delay):
+  - `hub_liveliness_tokens_survive_simultaneous_leaf_reconnect_storm` (same-ZID fast
+    reconnect): 1 hub + 3 leaves with TCP RST proxies and `probe("wake")`, asserting every
+    leaf's live liveliness subscription, fresh `alive_now`, and hub RPC queryable recover
+    across simultaneous storms.
+  - `hub_restart_new_zid_receives_leaf_tokens_and_queryables` (new-ZID hub restart, `#2874`
+    original case): redirects a leaf from an old hub ZID to a new hub ZID, asserting the
+    new hub receives the leaf's tokens (live sub + fresh `alive_now`) and can invoke a
+    hub-to-leaf RPC.
+
+### To update (`zenoh`)
+
+1. Copy the new crates.io source over `zenoh/` (omit `.cargo-ok`).
+2. Apply the patch if still needed:
+   - `patch -p1 -d zenoh < zenoh-trees-recycled-nodeindex.patch`
+3. Update the `zenoh` version pin in `Cargo.toml`, and run `make test` (which runs
+   `make test-vendor`).
