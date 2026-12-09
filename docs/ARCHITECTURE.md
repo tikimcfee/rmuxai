@@ -2045,7 +2045,9 @@ never trusts a caller-supplied attribution.
 in `crates/agent-store/src/jobs.rs`; design: [`docs/FLEET.md`](FLEET.md)
 "`agent run`: heavy jobs") runs a script file on disk with null stdin,
 captured/forwarded stdout+stderr (`jobs/<id>/output.log`), and optional host-wide `flock`
-slots (`--slot NAME`, `run.slots.<name>` in `config.json`, `<data dir>/run-slots/`). It reads the script once and records its path, SHA-256,
+slots (`--slot NAME`, `run.slots.<name>` in `<data dir>/config.json`, `<data dir>/run-slots/`,
+with `AGENT_RUN_SLOTS` re-entrancy guard). It validates the script up front (re-reading
+and re-hashing after any slot wait) and records its path, SHA-256,
 full content, caller, host, `cwd`, arguments and start time in `jobs`, saves
 a pre-run snapshot at `<data dir>/jobs/<id>/script` (0700), and runs local file scripts in place (`ran = path`) or promoted/`--task` scripts from that immutable copy (`ran = copy`),
 then records the limits systemd applied, `ended_at` and `exit_code`, or

@@ -1692,3 +1692,92 @@ fn job_with_background_grandchild_inheriting_pipes_does_not_hang() {
         .expect("output log written");
     assert!(tail.text.contains("before bg"), "tail = {:?}", tail.text);
 }
+
+/// M2 regression: a `--task` run always executes its immutable
+/// `jobs/<id>/script` copy, even when the script is a local file rather than
+/// a promoted script.
+#[test]
+fn task_run_of_local_script_uses_immutable_copy() {
+    let e = Env::new();
+    let orig = e.script(
+        "local-check.sh",
+        "#!/bin/sh\nprintf 'argv0=%s\\norig=%s\\n' \"$0\" \"$AGENT_RUN_SCRIPT\" > out.txt\n",
+        true,
+    );
+    let mut o = e.opts("local-check.sh", &[], false);
+    o.task_item_id = "hub-t1".into();
+    let f = run::start(&e.store, &o).unwrap();
+    assert_eq!(f.exit_code, 0);
+
+    let copy = e.copy_of(f.job.id);
+    assert_eq!(
+        f.job.ran,
+        copy.to_string_lossy(),
+        "local --task run must execute immutable job copy"
+    );
+    assert_eq!(
+        e.read("out.txt"),
+        format!("argv0={}\norig={}\n", copy.display(), orig.display())
+    );
+}
+
+/// M4 (#130 edge cases): non-executable local scripts (with and without `#!`)
+/// and symlinked local scripts all run in place so `$0` / `dirname "$0"`
+/// resolves sibling files.
+#[test]
+fn local_non_executable_and_symlinked_scripts_run_in_place() {
+    let e = Env::new();
+    std::fs::write(e.work().join("sibling.txt"), "from-work").unwrap();
+
+    // 1. Non-executable (0644) local script WITH `#!/bin/sh`.
+    let noexec_shebang = e.script(
+        "noexec-shebang.sh",
+        "#!/bin/sh\ndir=$(dirname \"$0\")\nprintf 'argv0=%s;sib=%s\\n' \"$0\" \"$(cat \"$dir/sibling.txt\")\" > out1.txt\n",
+        false,
+    );
+    let f1 = run::start(&e.store, &e.opts("noexec-shebang.sh", &[], false)).unwrap();
+    assert_eq!(f1.exit_code, 0);
+    assert_eq!(f1.job.ran, noexec_shebang.to_string_lossy());
+    assert_eq!(
+        e.read("out1.txt"),
+        format!("argv0={};sib=from-work\n", noexec_shebang.display())
+    );
+
+    // 2. Non-executable (0644) local script WITHOUT `#!`.
+    let noexec_plain = e.script(
+        "noexec-plain.sh",
+        "dir=$(dirname \"$0\")\nprintf 'argv0=%s;sib=%s\\n' \"$0\" \"$(cat \"$dir/sibling.txt\")\" > out2.txt\n",
+        false,
+    );
+    let f2 = run::start(&e.store, &e.opts("noexec-plain.sh", &[], false)).unwrap();
+    assert_eq!(f2.exit_code, 0);
+    assert_eq!(f2.job.ran, noexec_plain.to_string_lossy());
+    assert_eq!(
+        e.read("out2.txt"),
+        format!("argv0={};sib=from-work\n", noexec_plain.display())
+    );
+
+    // 3. Symlinked local script (`links/entry.sh -> ../real/target.sh`).
+    let real_dir = e.work().join("real");
+    let link_dir = e.work().join("links");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    std::fs::create_dir_all(&link_dir).unwrap();
+    std::fs::write(link_dir.join("link-sib.txt"), "from-link-dir").unwrap();
+    let target = real_dir.join("target.sh");
+    agent_base::util::write_exec_script(
+        &target,
+        "#!/bin/sh\ndir=$(dirname \"$0\")\nprintf 'argv0=%s;sib=%s\\n' \"$0\" \"$(cat \"$dir/link-sib.txt\")\" > out3.txt\n",
+        0o755,
+    )
+    .unwrap();
+    let link = link_dir.join("entry.sh");
+    std::os::unix::fs::symlink("../real/target.sh", &link).unwrap();
+
+    let f3 = run::start(&e.store, &e.opts("links/entry.sh", &[], false)).unwrap();
+    assert_eq!(f3.exit_code, 0);
+    assert_eq!(f3.job.ran, link.to_string_lossy());
+    assert_eq!(
+        e.read("out3.txt"),
+        format!("argv0={};sib=from-link-dir\n", link.display())
+    );
+}

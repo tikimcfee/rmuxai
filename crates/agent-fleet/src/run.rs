@@ -1,16 +1,17 @@
 //! `agent run`: heavy jobs (docs/FLEET.md, "`agent run`: heavy jobs").
 //!
-//! A job is a script on disk, run to its end with its stdio inherited. It is
-//! recorded in the store (`jobs`) before it starts: the script as read (path,
-//! sha256, content), who started it where, then the scope and the limits
-//! systemd applied, then its end and exit code. What runs is the job's own
-//! copy of what was read (`<data dir>/jobs/<id>/script`), so the record is
-//! what ran. On Linux it runs in its own transient systemd scope with
-//! MemoryHigh and MemoryMax, so when memory runs out the job is what gets
-//! killed, not the terminal that started it. A job runs once: in its scope,
-//! or (when the scope can't be created, and only the default limits were
-//! asked for) plainly, said before it starts. Jobs run in parallel; there is
-//! no lock.
+//! A job is a script on disk, run to its end with its stdio captured and
+//! forwarded. It is recorded in the store (`jobs`) before it starts: the script
+//! as read (path, sha256, content), who started it where, then the scope and
+//! the limits systemd applied, then its end and exit code. Promoted scripts and
+//! `--task` runs execute their immutable `<data dir>/jobs/<id>/script` copy;
+//! local non-task scripts run in place so `$0` resolves checkout siblings while
+//! `<data dir>/jobs/<id>/script` preserves the pre-run snapshot. On Linux it
+//! runs in its own transient systemd scope with MemoryHigh and MemoryMax, so
+//! when memory runs out the job is what gets killed, not the terminal that
+//! started it. A job runs once: in its scope, or (when the scope can't be
+//! created, and only the default limits were asked for) plainly, said before it
+//! starts. Jobs run in parallel unless `--slot NAME` is given.
 //!
 //! The CLI calls:
 //!
@@ -49,7 +50,10 @@ pub use script::{
     job_dir, promote, promote_bytes, resolve, scripts_dir, sha256_hex, unpromote, validate_name,
     write_job_copy,
 };
-pub use slot::{SlotGuard, SlotHolder, SlotRequest, format_waiting_line, slot_lock_path};
+pub use slot::{
+    RUN_SLOTS_ENV, SlotGuard, SlotHolder, SlotRequest, append_slot_env, check_reentrant_slot,
+    format_waiting_line, slot_lock_path,
+};
 pub use systemd::{
     CmdOutput, ProtectReport, SCOPE_WRAPPER, ShownLimits, is_termd_unit, parse_shown_limits,
     protect_termd, protect_termd_with, scope_command, show_limits_command, stop_command,
@@ -313,9 +317,10 @@ pub fn start_with_source_sampler(
             }
         }
     };
-    // Read once: what is checked, recorded, copied and run.
-    let content = os::read_file(&resolved.path)?;
-    let sha = sha256_hex(&content);
+    // Fast upfront read and validation before waiting on any slot, so missing,
+    // unreadable, or tampered scripts fail immediately.
+    let mut content = os::read_file(&resolved.path)?;
+    let mut sha = sha256_hex(&content);
     if let Some(name) = &resolved.promoted {
         check_promoted(store, name, &sha)?;
     }
@@ -327,7 +332,7 @@ pub fn start_with_source_sampler(
         ram,
     )?;
     let asked = asked(opts, &limits, ram)?;
-    let executable = script::is_executable(&resolved.path);
+    let mut executable = script::is_executable(&resolved.path);
 
     // Acquire any requested host-wide run slot after fast upfront validation
     // and BEFORE sampling the source checkout or recording the job row, so
@@ -343,6 +348,18 @@ pub fn start_with_source_sampler(
         )?),
         None => None,
     };
+
+    // Re-read after acquiring the slot so any edit while waiting is reflected
+    // in the recorded content/sha256, job snapshot copy, executable bit, and
+    // promoted-script verification.
+    if slot_guard.is_some() {
+        content = os::read_file(&resolved.path)?;
+        sha = sha256_hex(&content);
+        if let Some(name) = &resolved.promoted {
+            check_promoted(store, name, &sha)?;
+        }
+        executable = script::is_executable(&resolved.path);
+    }
 
     let pre_sample = match (sample_source, opts.source_dir.is_empty()) {
         (Some(sampler), false) => Some(sampler(Path::new(&opts.source_dir))?),
@@ -398,12 +415,13 @@ pub fn start_with_source_sampler(
             return Err(e);
         }
     };
-    // Promoted scripts (including `--task` checks) run from their immutable
+    // Promoted scripts and `--task` runs execute their immutable
     // `jobs/<id>/script` copy so pinned `sha256` verification stays TOCTOU-free.
-    // Local file scripts run in place so `$0` / `dirname "$0"` resolves sibling
-    // files inside their checkout (friction #130), while `jobs/<id>/script`
-    // remains the recorded snapshot of what was read before start.
-    let (ran_path, argv) = if resolved.promoted.is_some() {
+    // Local non-task file scripts run in place so `$0` / `dirname "$0"` resolves
+    // sibling files inside their checkout (friction #130), while
+    // `jobs/<id>/script` remains the recorded snapshot of what was read before
+    // start.
+    let (ran_path, argv) = if resolved.promoted.is_some() || !opts.task_item_id.is_empty() {
         (
             copy.clone(),
             job_command_line(&copy, &content, executable, &opts.args),
@@ -418,6 +436,13 @@ pub fn start_with_source_sampler(
     let mut env = job_env(|k| std::env::var_os(k).is_some());
     env.push(("AGENT_JOB_ID".into(), job.id.to_string()));
     env.push(("AGENT_RUN_SCRIPT".into(), resolved.path.clone()));
+    if let Some(req) = &opts.slot {
+        let inherited = std::env::var(RUN_SLOTS_ENV).ok();
+        env.push((
+            RUN_SLOTS_ENV.into(),
+            append_slot_env(inherited.as_deref(), &req.name),
+        ));
+    }
     let exec_cwd = opts.exec_cwd.as_deref().unwrap_or(&opts.cwd);
 
     let use_systemd = cfg!(target_os = "linux") && !opts.systemd_run.is_empty();

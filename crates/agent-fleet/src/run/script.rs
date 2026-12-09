@@ -344,10 +344,10 @@ pub fn job_dir(data_dir: &str, id: i64) -> String {
 }
 
 /// write_job_copy writes content, the script as read for job id, to
-/// `<data dir>/jobs/<id>/script` (mode 0700, in dirs of mode 0700), the
-/// file the job runs, so what runs is what was recorded whatever happens to
-/// the original meanwhile. A copy left there by an earlier store (ids start
-/// again at 1) is replaced.
+/// `<data dir>/jobs/<id>/script` (mode 0700, in dirs of mode 0700). Promoted
+/// scripts and `--task` runs execute this immutable copy; local non-task
+/// scripts run in place and keep this copy as the pre-run snapshot. A copy left
+/// there by an earlier store (ids start again at 1) is replaced.
 pub fn write_job_copy(data_dir: &str, id: i64, content: &[u8]) -> Result<String> {
     use std::io::Write as _;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};

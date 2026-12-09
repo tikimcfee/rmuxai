@@ -40,10 +40,10 @@ included.
 A local file script runs in place in the directory run was started in, so $0
 and dirname "$0" resolve siblings inside its checkout; the pre-run snapshot
 saved at <data dir>/jobs/<id>/script (with its sha256) is the record, so a
-local script edited while it runs can misbehave. A promoted script (including
---task checks) runs its immutable <data dir>/jobs/<id>/script copy so the
-verified sha256 cannot change before exec. AGENT_RUN_SCRIPT holds the
-original's path, and AGENT_JOB_ID the job's id. A script with a #! line runs
+local script edited while it runs can misbehave. A promoted script or --task
+run executes its immutable <data dir>/jobs/<id>/script copy so the verified
+sha256 cannot change before exec. AGENT_RUN_SCRIPT holds the original's path,
+AGENT_JOB_ID the job's id, and AGENT_RUN_SLOTS any held --slot name(s). A script with a #! line runs
 with the interpreter it names, an executable binary as itself, anything else
 with sh. Combined stdout and stderr are captured via pipes (so isatty is false,
 block-buffered runtimes like C/Python flush in chunks, stdout/stderr are
@@ -71,12 +71,13 @@ unless set (even to empty), and inherits TMPDIR as set by the caller (or the
 OS default). Jobs run in parallel unless --slot NAME is given.
 
 --slot NAME acquires one of N host-wide flock slots configured under
-run.slots.<name> in config.json (lock files live in <data dir>/run-slots/
-and need no cleanup beyond the lock files; the fd is O_CLOEXEC so detached
-children cannot hold the slot). When all N slots are busy, run prints who it
-waits behind and blocks on one slot (the oldest holder) with no polling; it
-may wait while another slot frees, which is acceptable for small N. Works
-with --task checks too.
+run.slots.<name> in <data dir>/config.json (lock files live in
+<data dir>/run-slots/ and need no cleanup beyond the lock files; the fd is
+O_CLOEXEC so detached children cannot hold the slot). When all N slots are busy,
+run prints who it waits behind and blocks on one slot (the oldest holder) with
+no polling; it may wait while another slot frees, which is acceptable for small
+N. Nested re-acquisition of an already-held slot (tracked via AGENT_RUN_SLOTS)
+is refused immediately to avoid self-deadlock. Works with --task checks too.
 
 Ctrl-C reaches the job, which decides what to do with it. SIGTERM or SIGHUP
 to run stops the job (its scope, or its process) and records the end.
@@ -613,14 +614,18 @@ fn run_job(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let slot_name = args.slot.trim();
     if !slot_name.is_empty() {
         agent_base::config::validate_run_slot_name(slot_name)?;
+        let inherited_slots = std::env::var(job::RUN_SLOTS_ENV).ok();
+        job::check_reentrant_slot(slot_name, inherited_slots.as_deref())?;
         let count = match ctx.cfg().run.slot_count(slot_name) {
             Some(n) => n,
             None => {
+                let cfg_path = agent_base::config::data_dir_config_path(&ctx.data_dir());
                 if ctx.cfg().run.slots.is_empty() {
                     anyhow::bail!(
-                        "unknown run slot {:?}: no slots are configured (set `run.slots.{}` in config.json, e.g. `\"run\": {{\"slots\": {{\"{}\": 2}}}}`)",
+                        "unknown run slot {:?}: no slots are configured (set `run.slots.{}` in {}, e.g. `\"run\": {{\"slots\": {{\"{}\": 2}}}}`)",
                         slot_name,
                         slot_name,
+                        cfg_path,
                         slot_name
                     );
                 }
@@ -632,10 +637,11 @@ fn run_job(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
                     .map(|(k, v)| format!("{k}={v}"))
                     .collect();
                 anyhow::bail!(
-                    "unknown run slot {:?}: configured slots are {} (set `run.slots.{}` in config.json)",
+                    "unknown run slot {:?}: configured slots are {} (set `run.slots.{}` in {})",
                     slot_name,
                     configured.join(", "),
-                    slot_name
+                    slot_name,
+                    cfg_path
                 );
             }
         };

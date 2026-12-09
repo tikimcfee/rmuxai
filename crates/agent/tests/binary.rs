@@ -339,13 +339,15 @@ fn run_slot_cli_waits_for_holder_and_rejects_unknown() {
         true,
     );
 
-    // Unknown slot fails fast naming configured slots and config key.
+    // Unknown slot fails fast naming configured slots, config key, and resolved config path.
+    let cfg_path = b.data_dir().join("config.json");
     let bad = b.run(&["run", "--no-protect", "--slot", "nope", "second.sh"]);
     assert_eq!(bad.code, 1);
     assert!(
         bad.stderr.contains("unknown run slot \"nope\"")
             && bad.stderr.contains("heavy=1")
-            && bad.stderr.contains("run.slots.nope"),
+            && bad.stderr.contains("run.slots.nope")
+            && bad.stderr.contains(&cfg_path.display().to_string()),
         "unexpected unknown-slot stderr: {}",
         bad.stderr
     );
@@ -465,6 +467,543 @@ fn run_slot_cli_waits_for_holder_and_rejects_unknown() {
         std::fs::read_to_string(b.work().join("order.log")).unwrap(),
         "1-start\n1-end\n2-start\n2-end\n"
     );
+}
+
+fn mkfifo_at(path: &Path) {
+    let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    // SAFETY: valid NUL-terminated path.
+    assert_eq!(
+        unsafe { libc::mkfifo(c.as_ptr(), 0o600) },
+        0,
+        "mkfifo({}) failed: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+}
+
+fn wait_for_stderr_substr(
+    reader: &mut std::io::BufReader<std::process::ChildStderr>,
+    needle: &str,
+) -> Vec<String> {
+    use std::io::BufRead as _;
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap() > 0 {
+        let trimmed = line.trim_end().to_string();
+        lines.push(trimmed.clone());
+        line.clear();
+        if trimmed.contains(needle) {
+            return lines;
+        }
+    }
+    panic!("stderr ended before seeing {needle:?}; lines={lines:?}");
+}
+
+/// B1 + M4 regression: a local script edited while waiting on `--slot` is
+/// re-read and re-hashed after the slot is acquired, so the executed bytes,
+/// recorded `content`, `sha256`, and `jobs/<id>/script` snapshot all match the
+/// post-wait file (zero sleeps).
+#[test]
+fn run_slot_cli_rereads_edited_script_after_wait() {
+    let b = Bin::new();
+    std::fs::create_dir_all(b.data_dir()).unwrap();
+    std::fs::write(
+        b.data_dir().join("config.json"),
+        r#"{"run":{"slots":{"heavy":1}}}"#,
+    )
+    .unwrap();
+
+    b.script(
+        "hold.sh",
+        "printf 'ready\\n' > ready.fifo\nread _ < release.fifo\n",
+        true,
+    );
+    let editable_v1 = "#!/bin/sh\necho version-1\n";
+    let editable_v2 = "#!/bin/sh\necho version-2\n";
+    let editable_path = b.work().join("editable.sh");
+    std::fs::write(&editable_path, editable_v1).unwrap();
+    std::fs::set_permissions(&editable_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let ready_fifo = b.work().join("ready.fifo");
+    let release_fifo = b.work().join("release.fifo");
+    mkfifo_at(&ready_fifo);
+    mkfifo_at(&release_fifo);
+
+    let c1 = b
+        .command(
+            &b.work(),
+            &[],
+            &["run", "--no-protect", "--slot", "heavy", "hold.sh"],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&ready_fifo).unwrap().trim(),
+        "ready"
+    );
+
+    let mut c2 = b
+        .command(
+            &b.work(),
+            &[],
+            &["run", "--no-protect", "--slot", "heavy", "editable.sh"],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = std::io::BufReader::new(c2.stderr.take().unwrap());
+    let _ = wait_for_stderr_substr(&mut reader, "waiting on slot 1/1");
+
+    // Edit `editable.sh` WHILE `c2` is blocked on the slot, then release `c1`.
+    std::fs::write(&editable_path, editable_v2).unwrap();
+    std::fs::write(&release_fifo, "go\n").unwrap();
+
+    let o1 = c1.wait_with_output().unwrap();
+    assert!(
+        o1.status.success(),
+        "c1 failed: {}",
+        String::from_utf8_lossy(&o1.stderr)
+    );
+    let mut c2_stdout = String::new();
+    std::io::Read::read_to_string(&mut c2.stdout.take().unwrap(), &mut c2_stdout).unwrap();
+    let st2 = c2.wait().unwrap();
+    assert!(st2.success(), "c2 failed: {st2:?}");
+    assert_eq!(c2_stdout, "version-2\n");
+
+    let show = b.run(&["run", "--show", "2", "--json"]);
+    assert_eq!(show.code, 0, "{}", show.stderr);
+    let job: serde_json::Value = serde_json::from_str(&show.stdout).unwrap();
+    assert_eq!(job["content"], editable_v2);
+    assert_eq!(
+        job["sha256"],
+        agent_fleet::run::sha256_hex(editable_v2.as_bytes())
+    );
+    assert_eq!(
+        std::fs::read_to_string(b.data_dir().join("jobs/2/script")).unwrap(),
+        editable_v2
+    );
+}
+
+/// M4: `SIGKILL` of a slot-holding `agent run` immediately releases its kernel
+/// `flock` so a blocked waiter runs cleanly despite stale holder JSON; and
+/// `SIGINT` to a waiter blocked on `--slot` exits cleanly without creating a
+/// SQLite job row (zero sleeps).
+#[test]
+fn run_slot_cli_sigkill_releases_slot_and_sigint_while_waiting_records_no_job() {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let b = Bin::new();
+    std::fs::create_dir_all(b.data_dir()).unwrap();
+    std::fs::write(
+        b.data_dir().join("config.json"),
+        r#"{"run":{"slots":{"heavy":1}}}"#,
+    )
+    .unwrap();
+
+    b.script(
+        "hold.sh",
+        "printf 'ready\\n' > \"$1\"\nread _ < \"$2\"\n",
+        true,
+    );
+    b.script("ok.sh", "echo after-ok\n", true);
+
+    // Part 1: SIGKILL holder -> blocked waiter acquires slot despite stale JSON
+    // and while the orphaned `hold.sh` child is still alive (O_CLOEXEC).
+    let ready1 = b.work().join("ready1.fifo");
+    let release1 = b.work().join("release1.fifo");
+    mkfifo_at(&ready1);
+    mkfifo_at(&release1);
+
+    let mut c1 = b
+        .command(
+            &b.work(),
+            &[],
+            &[
+                "run",
+                "--no-protect",
+                "--slot",
+                "heavy",
+                "hold.sh",
+                "ready1.fifo",
+                "release1.fifo",
+            ],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&ready1).unwrap().trim(), "ready");
+
+    let mut c2 = b
+        .command(
+            &b.work(),
+            &[],
+            &["run", "--no-protect", "--slot", "heavy", "ok.sh"],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut r2 = std::io::BufReader::new(c2.stderr.take().unwrap());
+    let _ = wait_for_stderr_substr(&mut r2, "waiting on slot 1/1");
+
+    // SIGKILL holder `c1` by exact PID and reap it.
+    let c1_pid = c1.id() as libc::pid_t;
+    // SAFETY: terminating our own spawned test child by PID.
+    unsafe { libc::kill(c1_pid, libc::SIGKILL) };
+    let st1 = c1.wait().unwrap();
+    assert_eq!(st1.signal(), Some(libc::SIGKILL));
+
+    // Waiter `c2` must immediately acquire the slot and succeed.
+    let mut c2_stdout = String::new();
+    std::io::Read::read_to_string(&mut c2.stdout.take().unwrap(), &mut c2_stdout).unwrap();
+    let st2 = c2.wait().unwrap();
+    assert!(st2.success(), "c2 failed after SIGKILL: {st2:?}");
+    assert_eq!(c2_stdout, "after-ok\n");
+
+    // Let orphaned `hold.sh` from `c1` exit cleanly.
+    std::fs::write(&release1, "go\n").unwrap();
+
+    // Part 2: SIGINT to a blocked waiter leaves zero job row in SQLite.
+    let ready2 = b.work().join("ready2.fifo");
+    let release2 = b.work().join("release2.fifo");
+    mkfifo_at(&ready2);
+    mkfifo_at(&release2);
+
+    let c3 = b
+        .command(
+            &b.work(),
+            &[],
+            &[
+                "run",
+                "--no-protect",
+                "--slot",
+                "heavy",
+                "hold.sh",
+                "ready2.fifo",
+                "release2.fifo",
+            ],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&ready2).unwrap().trim(), "ready");
+
+    let mut c4 = b
+        .command(
+            &b.work(),
+            &[],
+            &["run", "--no-protect", "--slot", "heavy", "ok.sh"],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut r4 = std::io::BufReader::new(c4.stderr.take().unwrap());
+    let _ = wait_for_stderr_substr(&mut r4, "waiting on slot 1/1");
+
+    let c4_pid = c4.id() as libc::pid_t;
+    // SAFETY: sending SIGINT to our own spawned test waiter by PID.
+    unsafe { libc::kill(c4_pid, libc::SIGINT) };
+    let st4 = c4.wait().unwrap();
+    assert_eq!(
+        st4.signal(),
+        Some(libc::SIGINT),
+        "expected SIGINT exit, got {st4:?}"
+    );
+
+    std::fs::write(&release2, "go\n").unwrap();
+    let o3 = c3.wait_with_output().unwrap();
+    assert!(
+        o3.status.success(),
+        "c3 failed: {}",
+        String::from_utf8_lossy(&o3.stderr)
+    );
+
+    let listed = b.run(&["run", "--list", "--all", "--json"]);
+    assert_eq!(listed.code, 0, "{}", listed.stderr);
+    let jobs: Vec<serde_json::Value> = serde_json::from_str(&listed.stdout).unwrap();
+    // Only c1 (job 1), c2 (job 2), and c3 (job 3) exist — c4 created no row.
+    assert_eq!(jobs.len(), 3, "unexpected job list: {jobs:?}");
+    assert!(
+        jobs.iter().all(|j| j["not_run"] == false),
+        "SIGINT waiter must not record a not_run row: {jobs:?}"
+    );
+}
+
+/// M3 + M4: `AGENT_RUN_SLOTS` is exported into child jobs, nested re-acquisition
+/// of an already-held slot fails fast instead of self-deadlocking, and nested
+/// acquisition of a *different* slot succeeds with both names exported.
+#[test]
+fn run_slot_cli_rejects_reentrant_nested_slot() {
+    let b = Bin::new();
+    std::fs::create_dir_all(b.data_dir()).unwrap();
+    std::fs::write(
+        b.data_dir().join("config.json"),
+        r#"{"run":{"slots":{"heavy":1,"other":1}}}"#,
+    )
+    .unwrap();
+
+    b.script(
+        "inner.sh",
+        "printf 'inner-slots=%s\\n' \"$AGENT_RUN_SLOTS\"\n",
+        true,
+    );
+    b.script(
+        "nested-same.sh",
+        "printf 'outer-slots=%s\\n' \"$AGENT_RUN_SLOTS\"\n\"$1\" run --no-protect --slot heavy inner.sh\n",
+        true,
+    );
+    b.script(
+        "nested-other.sh",
+        "printf 'outer-slots=%s\\n' \"$AGENT_RUN_SLOTS\"\n\"$1\" run --no-protect --slot other inner.sh\n",
+        true,
+    );
+
+    let bin_str = b.bin.to_str().unwrap();
+    let same = b.run(&[
+        "run",
+        "--no-protect",
+        "--slot",
+        "heavy",
+        "nested-same.sh",
+        bin_str,
+    ]);
+    assert_eq!(same.code, 1, "expected re-entrant refusal: {}", same.stderr);
+    assert!(
+        same.stdout.contains("outer-slots=heavy\n") && !same.stdout.contains("inner-slots="),
+        "stdout = {:?}",
+        same.stdout
+    );
+    assert!(
+        same.stderr
+            .contains("refusing re-entrant run slot \"heavy\"")
+            && same.stderr.contains("AGENT_RUN_SLOTS=heavy"),
+        "stderr = {:?}",
+        same.stderr
+    );
+
+    let other = b.run(&[
+        "run",
+        "--no-protect",
+        "--slot",
+        "heavy",
+        "nested-other.sh",
+        bin_str,
+    ]);
+    assert_eq!(other.code, 0, "stderr = {}", other.stderr);
+    assert!(
+        other.stdout.contains("outer-slots=heavy\n")
+            && other.stdout.contains("inner-slots=heavy,other\n"),
+        "stdout = {:?}",
+        other.stdout
+    );
+}
+
+/// M4: `--slot` combined with `--task` runs `pre_sample` *after* acquiring the
+/// slot (not before waiting) and completes the `review -> green` transition
+/// (zero sleeps, FIFO + stderr line barriers).
+#[test]
+fn run_slot_cli_with_task_samples_after_slot_acquire() {
+    let b = Bin::new();
+    b.link("git");
+
+    let run_git = |dir: &Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "test")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "test")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let bus_dir = b.data_dir().join("bus");
+    std::fs::create_dir_all(&bus_dir).unwrap();
+    std::fs::write(
+        bus_dir.join("settings.json"),
+        r#"{"task_store":true,"remote_ops":["tasks"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        b.data_dir().join("config.json"),
+        r#"{"host":"hub","run":{"slots":{"heavy":1}},"tasks":{"checks":{"demo-repo":"demo-check"}}}"#,
+    )
+    .unwrap();
+
+    let bare = b.dir.path().join("demo-repo.git");
+    run_git(b.dir.path(), &["init", "--bare", bare.to_str().unwrap()]);
+    let repo = b.dir.path().join("repo");
+    run_git(
+        b.dir.path(),
+        &["clone", bare.to_str().unwrap(), repo.to_str().unwrap()],
+    );
+    std::fs::write(repo.join("README.md"), "clean\n").unwrap();
+    run_git(&repo, &["add", "README.md"]);
+    run_git(&repo, &["commit", "-m", "init"]);
+    let sha = run_git(&repo, &["rev-parse", "HEAD"]);
+
+    b.script("ok.sh", "#!/bin/sh\nexit 0\n", true);
+    let o = b.run(&["run", "--promote", "ok.sh", "--as", "demo-check"]);
+    assert_eq!(o.code, 0, "promote failed: {}", o.stderr);
+
+    let o = b.run_as(
+        &b.work(),
+        &[("AGENT_NAME", "worker")],
+        &[
+            "task",
+            "create",
+            "Slot + task timing",
+            "--source",
+            "demo-repo",
+            "--json",
+        ],
+    );
+    assert_eq!(o.code, 0, "create failed: {}", o.stderr);
+    let id = serde_json::from_str::<serde_json::Value>(&o.stdout).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        b.run_as(
+            &b.work(),
+            &[("AGENT_NAME", "worker")],
+            &["task", "claim", &id]
+        )
+        .code,
+        0
+    );
+    let o = b.run_as(
+        &b.work(),
+        &[("AGENT_NAME", "worker")],
+        &[
+            "task",
+            "update",
+            &id,
+            "--source",
+            "demo-repo",
+            "--revision",
+            &sha,
+            "--cwd",
+            repo.to_str().unwrap(),
+            "--state",
+            "review",
+        ],
+    );
+    assert_eq!(o.code, 0, "update failed: {}", o.stderr);
+
+    // Dirty the repo BEFORE the slotted `--task` check begins waiting.
+    let dirty_marker = repo.join("pending.tmp");
+    std::fs::write(&dirty_marker, "dirty-while-waiting\n").unwrap();
+
+    b.script(
+        "hold.sh",
+        "printf 'ready\\n' > ready.fifo\nread _ < release.fifo\n",
+        true,
+    );
+    let ready_fifo = b.work().join("ready.fifo");
+    let release_fifo = b.work().join("release.fifo");
+    mkfifo_at(&ready_fifo);
+    mkfifo_at(&release_fifo);
+
+    let c1 = b
+        .command(
+            &b.work(),
+            &[],
+            &["run", "--no-protect", "--slot", "heavy", "hold.sh"],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&ready_fifo).unwrap().trim(),
+        "ready"
+    );
+
+    let mut c2 = b
+        .command(
+            &b.work(),
+            &[("AGENT_NAME", "worker")],
+            &[
+                "run",
+                "--no-protect",
+                "--slot",
+                "heavy",
+                "--task",
+                &id,
+                "--dir",
+                repo.to_str().unwrap(),
+                "demo-check",
+            ],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut r2 = std::io::BufReader::new(c2.stderr.take().unwrap());
+    let _ = wait_for_stderr_substr(&mut r2, "waiting on slot 1/1");
+
+    // Clean up the dirty file WHILE `c2` is waiting on the slot. If `pre_sample`
+    // ran before slot acquisition, it would have captured `local_changes = 1`
+    // and prevented `review -> green`.
+    std::fs::remove_file(&dirty_marker).unwrap();
+    std::fs::write(&release_fifo, "go\n").unwrap();
+
+    let o1 = c1.wait_with_output().unwrap();
+    assert!(
+        o1.status.success(),
+        "c1 failed: {}",
+        String::from_utf8_lossy(&o1.stderr)
+    );
+    let st2 = c2.wait().unwrap();
+    assert!(st2.success(), "c2 --slot --task failed: {st2:?}");
+
+    let show = b.run(&["task", "show", &id, "--json"]);
+    assert_eq!(show.code, 0, "{}", show.stderr);
+    let detail: serde_json::Value = serde_json::from_str(&show.stdout).unwrap();
+    assert_eq!(detail["state"], "green", "task detail = {detail}");
+    assert_eq!(detail["green_revision"], sha);
+}
+
+/// M4: invalid `run.slots` values in `<data dir>/config.json` (`0`, `65`, `"2"`)
+/// fail clearly at CLI startup.
+#[test]
+fn run_slot_cli_rejects_invalid_config_slots() {
+    let b = Bin::new();
+    std::fs::create_dir_all(b.data_dir()).unwrap();
+    b.script("ok.sh", "echo ok\n", true);
+
+    for (raw, needle) in [
+        (r#"{"run":{"slots":{"heavy":0}}}"#, "run.slots.heavy"),
+        (r#"{"run":{"slots":{"heavy":65}}}"#, "run.slots.heavy"),
+        (
+            r#"{"run":{"slots":{"heavy":"2"}}}"#,
+            "RunConfig.slots.heavy",
+        ),
+    ] {
+        std::fs::write(b.data_dir().join("config.json"), raw).unwrap();
+        let o = b.run(&["run", "--no-protect", "ok.sh"]);
+        assert_eq!(o.code, 1, "expected failure for {raw}, got: {}", o.stderr);
+        assert!(
+            o.stderr.contains("config.json") && o.stderr.contains(needle),
+            "unexpected stderr for {raw}: {}",
+            o.stderr
+        );
+    }
 }
 
 #[test]

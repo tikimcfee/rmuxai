@@ -13,6 +13,13 @@
 //!   truncates the file in place (never unlinking it, which would break `flock`
 //!   inode identity); the kernel releases `flock` automatically on exit or
 //!   `SIGKILL`.
+//! - Lowering `run.slots.<name>` in `<data dir>/config.json` while higher-index
+//!   lock files are held lets active holders drain harmlessly; new acquisitions
+//!   only probe `1..=N` for the new `N`, and unused higher lock files remain
+//!   harmlessly on disk.
+//! - Held slot names are exported in `AGENT_RUN_SLOTS` (comma-separated); a
+//!   nested invocation requesting a slot already in `AGENT_RUN_SLOTS` fails
+//!   fast instead of self-deadlocking.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -20,12 +27,46 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::SecondsFormat;
 use serde::{Deserialize, Serialize};
 
 use agent_base::config::{run_slots_dir, validate_run_slot_entry};
 use agent_base::gostd::filepath;
+
+/// Environment variable carrying comma-separated slot names held by ancestor
+/// `agent run --slot` invocations, used to fail fast on re-entrant acquisition.
+pub const RUN_SLOTS_ENV: &str = "AGENT_RUN_SLOTS";
+
+/// Fails fast if `name` is already listed in an inherited `AGENT_RUN_SLOTS`
+/// value, preventing a slotted job from deadlocking on its own slot.
+pub fn check_reentrant_slot(name: &str, env_val: Option<&str>) -> Result<()> {
+    let Some(raw) = env_val else {
+        return Ok(());
+    };
+    if raw.split(',').map(str::trim).any(|held| held == name) {
+        bail!(
+            "refusing re-entrant run slot {:?}: already held in this process tree ({RUN_SLOTS_ENV}={raw}) — acquiring it again would deadlock",
+            name
+        );
+    }
+    Ok(())
+}
+
+/// Appends `name` to an inherited `AGENT_RUN_SLOTS` value (preserving any outer
+/// slots, omitting empty entries and duplicates).
+pub fn append_slot_env(env_val: Option<&str>, name: &str) -> String {
+    let mut slots: Vec<&str> = env_val
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !slots.contains(&name) {
+        slots.push(name);
+    }
+    slots.join(",")
+}
 
 /// Slot selection passed into [`super::StartOptions`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,6 +133,8 @@ impl SlotGuard {
         out: &mut dyn Write,
     ) -> Result<Self> {
         validate_run_slot_entry(&req.name, req.count)?;
+        let inherited = std::env::var(RUN_SLOTS_ENV).ok();
+        check_reentrant_slot(&req.name, inherited.as_deref())?;
         ensure_slots_dir(data_dir)?;
 
         let mut holder = SlotHolder {
@@ -126,8 +169,9 @@ impl SlotGuard {
         }
 
         // All N slots are busy: pick the slot with the earliest recorded
-        // `started_at` (breaking ties / missing metadata with `pid % N` so
-        // concurrent waiters spread across slots).
+        // `started_at` (queuing on the oldest holder, acceptable for small N);
+        // equal timestamps or missing metadata break ties with `pid % N` so
+        // tied waiters spread across slots.
         let pick_pos = pick_wait_slot(&busy, std::process::id() as usize);
         let (idx, mut file, waiting_on) = busy.swap_remove(pick_pos);
         drop(busy);
@@ -380,6 +424,35 @@ mod tests {
         let unknown = vec![mk(1, None), mk(2, None)];
         assert_eq!(pick_wait_slot(&unknown, 10), 0);
         assert_eq!(pick_wait_slot(&unknown, 11), 1);
+
+        // Equal earliest timestamps spread across slots by `pid % N`.
+        let tied = vec![
+            mk(1, Some("2026-12-08T22:50:05.000000000Z")),
+            mk(2, Some("2026-12-08T22:50:05.000000000Z")),
+            mk(3, Some("2026-12-08T22:50:20.000000000Z")),
+        ];
+        assert_eq!(pick_wait_slot(&tied, 9), 0); // fallback 0 -> pos 0 wins tie
+        assert_eq!(pick_wait_slot(&tied, 10), 1); // fallback 1 -> pos 1 wins tie
+        assert_eq!(pick_wait_slot(&tied, 11), 0); // fallback 2 (later) -> wraps to pos 0
+    }
+
+    #[test]
+    fn reentrant_slot_env_detects_nested_slot_and_appends_cleanly() {
+        assert!(check_reentrant_slot("heavy", None).is_ok());
+        assert!(check_reentrant_slot("heavy", Some("")).is_ok());
+        assert!(check_reentrant_slot("heavy", Some("gpu,io")).is_ok());
+        let err = check_reentrant_slot("heavy", Some("gpu, heavy ,io"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("re-entrant run slot \"heavy\"") && err.contains("AGENT_RUN_SLOTS"),
+            "unexpected err: {err}"
+        );
+
+        assert_eq!(append_slot_env(None, "heavy"), "heavy");
+        assert_eq!(append_slot_env(Some(""), "heavy"), "heavy");
+        assert_eq!(append_slot_env(Some("gpu"), "heavy"), "gpu,heavy");
+        assert_eq!(append_slot_env(Some("gpu, heavy "), "heavy"), "gpu,heavy");
     }
 
     #[test]
