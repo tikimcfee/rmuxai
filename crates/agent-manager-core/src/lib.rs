@@ -37,6 +37,7 @@ pub use agent_manage::{
     human_tokens,
 };
 pub use agent_wire::{KindedEvent, SpawnRequest, SpawnResponse, TaskReply};
+pub use commands::manager_spawn;
 pub use messages::MessageLog;
 pub use spawn::{SpawnRequestDraft, build_spawn_request, suggest_agent_name, validate_spawn};
 pub use state::Model;

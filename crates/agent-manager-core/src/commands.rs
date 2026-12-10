@@ -9,12 +9,12 @@ use agent_wire::{
     ManagePruneRequest, ManageTrackRequest, ManageUntrackRequest, OP_CLEANUP, OP_FRICTION_RESOLVE,
     OP_LOGS, OP_MANAGE_BACKUP, OP_MANAGE_PRUNE, OP_MANAGE_TRACK, OP_MANAGE_UNTRACK,
     OP_PRACTICE_EDIT, OP_PRACTICE_PROPOSAL_ANSWER, OP_PRACTICE_PROPOSE, OP_RESPOND, OP_RESUME,
-    OP_REVIVE, OP_STAGE, OP_TASKS, PROPOSAL_ACTION_ACCEPT, PROPOSAL_ACTION_COMMENT,
+    OP_REVIVE, OP_SPAWN, OP_STAGE, OP_TASKS, PROPOSAL_ACTION_ACCEPT, PROPOSAL_ACTION_COMMENT,
     PROPOSAL_ACTION_DECLINE, PROPOSAL_ACTION_WITHDRAW, PracticeEditRequest,
     PracticeProposalAnswerRequest, PracticeProposeRequest, RESPONSE_APPROVE,
     RESPONSE_APPROVE_ALWAYS, RESPONSE_DELIVER, RESPONSE_DENY, RespondRequest, ResumeRequest,
-    ReviveRequest, STAGE_STAGE, StageRequest, TaskAction, TaskBlockRequest, TaskClaimRequest,
-    TaskDoneRequest, TaskRequest, TaskState, TaskUpdateRequest, validate_host,
+    ReviveRequest, STAGE_STAGE, SpawnRequest, StageRequest, TaskAction, TaskBlockRequest,
+    TaskClaimRequest, TaskDoneRequest, TaskRequest, TaskState, TaskUpdateRequest, validate_host,
 };
 
 use crate::decisions;
@@ -208,6 +208,9 @@ pub enum Action {
         action: String,
         note: String,
     },
+    /// Local `control.sock` `spawn` op (`OP_SPAWN`, person-only; targets this
+    /// host when `request.host` is `None`, or forwards to `request.host`).
+    Spawn { request: SpawnRequest },
 }
 
 impl Action {
@@ -428,6 +431,35 @@ impl Action {
                 if !note.trim().is_empty() {
                     args.push("--note".to_string());
                     args.push(note.clone());
+                }
+                args
+            }
+            Action::Spawn { request } => {
+                let mut args = vec![
+                    "spawn".to_string(),
+                    target_addr(&request.host, &request.name),
+                    "--backend".to_string(),
+                    request.backend.clone(),
+                ];
+                if let Some(m) = request.model.as_deref().filter(|s| !s.is_empty()) {
+                    args.push("--model".to_string());
+                    args.push(m.to_string());
+                }
+                if let Some(e) = request.effort.as_deref().filter(|s| !s.is_empty()) {
+                    args.push("--effort".to_string());
+                    args.push(e.to_string());
+                }
+                if let Some(c) = request.cwd.as_deref().filter(|s| !s.is_empty()) {
+                    args.push("--cwd".to_string());
+                    args.push(c.to_string());
+                }
+                if let Some(t) = request.task_id.as_deref().filter(|s| !s.is_empty()) {
+                    args.push("--task-id".to_string());
+                    args.push(t.to_string());
+                }
+                if let Some(msg) = request.message.as_deref().filter(|s| !s.is_empty()) {
+                    args.push("--brief".to_string());
+                    args.push(msg.to_string());
                 }
                 args
             }
@@ -883,6 +915,14 @@ impl Action {
                             note: note.to_string(),
                         },
                     )?,
+                })
+            }
+            Action::Spawn { request } => {
+                crate::spawn::validate_spawn(request).map_err(ActionRpcError::InvalidField)?;
+                Ok(ActionRpc {
+                    op: OP_SPAWN,
+                    target: host_target(&request.host)?,
+                    payload: encode_payload(OP_SPAWN, request)?,
                 })
             }
         }
@@ -1543,6 +1583,17 @@ pub fn practice_proposal_answer(id: i64, action: &str, note: &str) -> Offer {
         id,
         action: action.to_string(),
         note: note.to_string(),
+    }))
+}
+
+/// Builds a typed `spawn` action (`OP_SPAWN`), validating `request` through
+/// [`crate::spawn::validate_spawn`].
+pub fn manager_spawn(request: &SpawnRequest) -> Offer {
+    if let Err(err) = crate::spawn::validate_spawn(request) {
+        return Offer::Off(err);
+    }
+    Offer::Ready(Command::from_action(Action::Spawn {
+        request: request.clone(),
     }))
 }
 
@@ -2886,6 +2937,18 @@ mod tests {
                 option: Some("A".into()),
                 text: "Ship it".into(),
             },
+            Action::Spawn {
+                request: SpawnRequest {
+                    name: "claude-1".into(),
+                    host: Some("h2".into()),
+                    backend: "claude".into(),
+                    model: Some("opus".into()),
+                    effort: Some("high".into()),
+                    cwd: Some("~/dev".into()),
+                    task_id: Some("h1-t42".into()),
+                    message: Some("please review".into()),
+                },
+            },
         ];
 
         for (i, action) in samples.iter().enumerate() {
@@ -3281,8 +3344,69 @@ mod tests {
                         ]
                     );
                 }
+                Action::Spawn { request } => {
+                    let rpc = action.to_rpc().unwrap();
+                    assert_eq!(rpc.op, OP_SPAWN);
+                    assert_eq!(
+                        rpc.target,
+                        request
+                            .host
+                            .as_ref()
+                            .map_or(RpcTarget::Local, |h| RpcTarget::Host(h.clone()))
+                    );
+                    let decoded: SpawnRequest = serde_json::from_value(rpc.payload).unwrap();
+                    assert_eq!(decoded, *request);
+                    assert_eq!(
+                        action.to_args(),
+                        vec![
+                            "spawn".to_string(),
+                            "claude-1@h2".to_string(),
+                            "--backend".to_string(),
+                            "claude".to_string(),
+                            "--model".to_string(),
+                            "opus".to_string(),
+                            "--effort".to_string(),
+                            "high".to_string(),
+                            "--cwd".to_string(),
+                            "~/dev".to_string(),
+                            "--task-id".to_string(),
+                            "h1-t42".to_string(),
+                            "--brief".to_string(),
+                            "please review".to_string(),
+                        ]
+                    );
+                }
             }
         }
+
+        // manager_spawn validates via validate_spawn and produces Ready / Off offers.
+        let valid = SpawnRequest {
+            name: "agy-1".into(),
+            host: None,
+            backend: "agy".into(),
+            model: None,
+            effort: None,
+            cwd: None,
+            task_id: None,
+            message: None,
+        };
+        let offer = manager_spawn(&valid);
+        let cmd = offer.command().expect("valid spawn should be Ready");
+        let rpc = cmd.action().unwrap().to_rpc().unwrap();
+        assert_eq!(rpc.op, OP_SPAWN);
+        assert_eq!(rpc.target, RpcTarget::Local);
+        assert_eq!(
+            serde_json::from_value::<SpawnRequest>(rpc.payload).unwrap(),
+            valid
+        );
+
+        let mut invalid = valid.clone();
+        invalid.name = "send".into();
+        assert!(manager_spawn(&invalid).why_off().is_some());
+        assert!(matches!(
+            Action::Spawn { request: invalid }.to_rpc(),
+            Err(ActionRpcError::InvalidField(_))
+        ));
 
         // Validation errors and CLI arg parity for Action::Respond.
         assert!(matches!(
