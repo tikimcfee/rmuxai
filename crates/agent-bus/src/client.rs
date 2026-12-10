@@ -2206,12 +2206,13 @@ fn clean_json_map(o: &mut serde_json::Map<String, serde_json::Value>, clean_tool
     }
 }
 
-/// Sanitizes `tool_input` in place by stripping raw terminal controls, parsing
-/// strictly as JSON, cleaning every decoded string/key, and re-encoding. Fails
-/// closed (clears `s`) whenever strict JSON parsing or re-encoding fails (e.g.
-/// lone surrogates, out-of-range numbers, >128 nesting depth, or non-JSON) so a
-/// more permissive downstream decoder (`gojson`) cannot accept escaped control
-/// sequences (`\u001b]52;...`) that `serde_json` rejected.
+/// Sanitizes `tool_input` in place as raw text and — when it is JSON — inside
+/// every decoded string value/key, so JSON-escaped control sequences
+/// (`\u001b]52;...`) cannot survive into `format_tool_input` when the CLI
+/// decodes `tool_input`. Fails closed (clears `s`) whenever strict `serde_json`
+/// parsing fails on input that the more permissive `gojson` parser accepts (e.g.
+/// lone surrogates, out-of-range numbers, or >128 nesting depth), while keeping
+/// non-JSON / `… [truncated]` previews intact after raw control stripping.
 fn clean_tool_input_in_place(s: &mut String) {
     sanitize_terminal_in_place(s);
     if s.is_empty() {
@@ -2225,7 +2226,8 @@ fn clean_tool_input_in_place(s: &mut String) {
                 Err(_) => s.clear(),
             }
         }
-        Err(_) => s.clear(),
+        Err(_) if agent_base::gostd::json::valid(s.as_bytes()) => s.clear(),
+        Err(_) => {}
     }
 }
 
@@ -2553,6 +2555,9 @@ mod tests {
             "plain": {
                 "tool_input": "raw\x07text\n\tok"
             },
+            "truncated": {
+                "tool_input": "{\"command\":\"echo hi\x1b[31m… [truncated]"
+            },
             "empty": {
                 "tool_input": ""
             },
@@ -2582,8 +2587,12 @@ mod tests {
         assert_eq!(smuggled_ti["command"], "run ]52;c;evil");
 
         assert_eq!(doc["structured"]["tool_input"]["cmd"], "ls[2J");
-        // Non-JSON plain text in `tool_input` fails closed to "".
-        assert_eq!(doc["plain"]["tool_input"], "");
+        // Non-JSON plain text and `… [truncated]` >4 KiB previews stay intact after control stripping.
+        assert_eq!(doc["plain"]["tool_input"], "rawtext\n\tok");
+        assert_eq!(
+            doc["truncated"]["tool_input"],
+            "{\"command\":\"echo hi[31m… [truncated]"
+        );
         assert_eq!(doc["empty"]["tool_input"], "");
         assert!(doc["null_case"]["tool_input"].is_null());
 
