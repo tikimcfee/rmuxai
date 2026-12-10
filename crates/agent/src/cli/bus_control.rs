@@ -179,9 +179,18 @@ pub(crate) struct ControlTestHooks {
     pub spawn_hook: Option<ControlSpawnHook>,
 }
 
+/// Maximum total `bus-control-spawn` worker threads (including short workers
+/// running off-thread auth/validation before slot reservation).
+const MAX_SPAWN_WORKERS: usize = MAX_IN_FLIGHT_SPAWNS * 4;
+
 struct SpawnTrackerState {
-    in_flight: HashSet<(String, String)>,
+    /// `(host_lower, name_lower) -> original_name` currently holding a spawn slot.
+    in_flight: HashMap<(String, String), String>,
+    /// Number of reserved spawn slots (capped at [`MAX_IN_FLIGHT_SPAWNS`]).
     active: usize,
+    /// Number of live `bus-control-spawn` worker threads (drops strictly last,
+    /// after `Arc<ControlShared>` is released).
+    workers: usize,
     stopping: bool,
 }
 
@@ -193,7 +202,26 @@ struct SpawnTracker {
 enum SpawnReserveError {
     Stopping,
     Busy,
-    Duplicate,
+    Duplicate(String),
+}
+
+enum SpawnWorkerEnterError {
+    Stopping,
+    Busy,
+}
+
+struct SpawnWorkerTrackerGuard {
+    tracker: Arc<SpawnTracker>,
+}
+
+impl Drop for SpawnWorkerTrackerGuard {
+    fn drop(&mut self) {
+        let mut st = self.tracker.mu.lock().unwrap_or_else(|e| e.into_inner());
+        st.workers = st.workers.saturating_sub(1);
+        if st.workers == 0 && st.active == 0 {
+            self.tracker.cv.notify_all();
+        }
+    }
 }
 
 struct SpawnSlotGuard {
@@ -206,7 +234,7 @@ impl Drop for SpawnSlotGuard {
         let mut st = self.tracker.mu.lock().unwrap_or_else(|e| e.into_inner());
         st.in_flight.remove(&self.key);
         st.active = st.active.saturating_sub(1);
-        if st.active == 0 {
+        if st.workers == 0 && st.active == 0 {
             self.tracker.cv.notify_all();
         }
     }
@@ -216,12 +244,29 @@ impl SpawnTracker {
     fn new() -> Self {
         Self {
             mu: Mutex::new(SpawnTrackerState {
-                in_flight: HashSet::new(),
+                in_flight: HashMap::new(),
                 active: 0,
+                workers: 0,
                 stopping: false,
             }),
             cv: Condvar::new(),
         }
+    }
+
+    fn try_enter_worker(
+        self: &Arc<Self>,
+    ) -> Result<SpawnWorkerTrackerGuard, SpawnWorkerEnterError> {
+        let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        if st.stopping {
+            return Err(SpawnWorkerEnterError::Stopping);
+        }
+        if st.workers >= MAX_SPAWN_WORKERS {
+            return Err(SpawnWorkerEnterError::Busy);
+        }
+        st.workers += 1;
+        Ok(SpawnWorkerTrackerGuard {
+            tracker: Arc::clone(self),
+        })
     }
 
     fn try_reserve(
@@ -234,13 +279,13 @@ impl SpawnTracker {
         if st.stopping {
             return Err(SpawnReserveError::Stopping);
         }
-        if st.in_flight.contains(&key) {
-            return Err(SpawnReserveError::Duplicate);
+        if let Some(existing) = st.in_flight.get(&key) {
+            return Err(SpawnReserveError::Duplicate(existing.clone()));
         }
         if st.active >= MAX_IN_FLIGHT_SPAWNS {
             return Err(SpawnReserveError::Busy);
         }
-        st.in_flight.insert(key.clone());
+        st.in_flight.insert(key.clone(), name.to_string());
         st.active += 1;
         Ok(SpawnSlotGuard {
             tracker: Arc::clone(self),
@@ -251,7 +296,7 @@ impl SpawnTracker {
     fn begin_stop_and_wait(&self) {
         let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
         st.stopping = true;
-        while st.active > 0 {
+        while st.workers > 0 || st.active > 0 {
             st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -302,6 +347,8 @@ pub(crate) struct ControlStatusHandle {
     conn_state: Arc<(Mutex<usize>, Condvar)>,
     #[cfg(test)]
     slow_closing: Arc<(Mutex<usize>, Condvar)>,
+    #[cfg(test)]
+    rpc_workers_active: Arc<AtomicUsize>,
 }
 
 impl ControlStatusHandle {
@@ -320,6 +367,8 @@ impl ControlStatusHandle {
             conn_state,
             #[cfg(test)]
             slow_closing: Arc::new((Mutex::new(0usize), Condvar::new())),
+            #[cfg(test)]
+            rpc_workers_active: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -418,7 +467,7 @@ impl ControlStatusHandle {
     }
 
     #[cfg(test)]
-    fn wait_active_conns(&self, want: usize, timeout: Duration) -> usize {
+    pub(crate) fn wait_active_conns(&self, want: usize, timeout: Duration) -> usize {
         let (lock, cv) = &*self.conn_state;
         let deadline = std::time::Instant::now() + timeout;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -433,6 +482,11 @@ impl ControlStatusHandle {
             }
         }
         *g
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_rpc_workers(&self) -> usize {
+        self.rpc_workers_active.load(Ordering::Acquire)
     }
 }
 
@@ -2584,6 +2638,11 @@ fn dispatch_control_line(
                 }
                 *n += 1;
             }
+            #[cfg(test)]
+            shared
+                .status
+                .rpc_workers_active
+                .fetch_add(1, Ordering::AcqRel);
             let shared_cl = Arc::clone(shared);
             let peer_cl = Arc::clone(peer_caller);
             let ctx_cl = conn_ctx.clone();
@@ -2596,9 +2655,13 @@ fn dispatch_control_line(
                     struct RpcWorkerGuard {
                         workers: Arc<(Mutex<usize>, Condvar)>,
                         wake_wr: Arc<OwnedFd>,
+                        #[cfg(test)]
+                        global_active: Arc<AtomicUsize>,
                     }
                     impl Drop for RpcWorkerGuard {
                         fn drop(&mut self) {
+                            #[cfg(test)]
+                            self.global_active.fetch_sub(1, Ordering::AcqRel);
                             let (lock, cv) = &*self.workers;
                             let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
                             *n = n.saturating_sub(1);
@@ -2612,6 +2675,8 @@ fn dispatch_control_line(
                     let _guard = RpcWorkerGuard {
                         workers: workers_cl,
                         wake_wr: Arc::clone(&inbox_cl.wake_wr),
+                        #[cfg(test)]
+                        global_active: Arc::clone(&shared_cl.status.rpc_workers_active),
                     };
                     let resp = execute_control_rpc(
                         req_id,
@@ -2626,6 +2691,11 @@ fn dispatch_control_line(
                 })
                 .is_err()
             {
+                #[cfg(test)]
+                shared
+                    .status
+                    .rpc_workers_active
+                    .fetch_sub(1, Ordering::AcqRel);
                 let (lock, cv) = &**rpc_workers;
                 let mut n = lock.lock().unwrap_or_else(|e| e.into_inner());
                 *n = n.saturating_sub(1);
@@ -2891,12 +2961,17 @@ fn dispatch_control_line(
     }
 }
 
-/// Off-slot handler for `control.sock` `OP_SPAWN`: runs synchronous pre-checks
-/// (target guard, person-only check FIRST before decode/validate, decode +
-/// `validate_spawn`, canonical target resolution, and atomic `SpawnTracker`
-/// reservation), then hands execution to a dedicated `bus-control-spawn` thread
-/// that holds neither a connection `rpc_workers` slot nor an `RpcServer`
-/// `LocalSlotGuard` and runs under `shared.stop_ctx` (not `conn_ctx`).
+/// Off-slot handler for `control.sock` `OP_SPAWN`.
+///
+/// The connection poll thread performs only a pure in-memory worker-budget
+/// check (zero I/O, zero termd/store/file reads) and never takes a connection
+/// `rpc_workers` slot or an `RpcServer` `LocalSlotGuard`. The dedicated
+/// `bus-control-spawn` worker runs under `shared.stop_ctx` (not `conn_ctx`),
+/// enforces the person-only gate FIRST (before envelope `all`/`tasks` guards,
+/// decode, validation, `canonical_host`, and `SpawnTracker` reservation), sets
+/// a fallback reply before encoding, leaves remote-target envelope stamps empty,
+/// and drops its tracker worker guard strictly LAST after releasing
+/// `Arc<ControlShared>`.
 fn dispatch_control_spawn(
     req_id: u64,
     target: &str,
@@ -2906,7 +2981,96 @@ fn dispatch_control_spawn(
     inbox: &Arc<ConnInbox>,
     out: &mut Vec<(Vec<u8>, bool)>,
 ) {
-    let push_err = |out: &mut Vec<(Vec<u8>, bool)>, msg: String| {
+    let worker_guard = match shared.spawn_tracker.try_enter_worker() {
+        Ok(g) => g,
+        Err(SpawnWorkerEnterError::Stopping) => {
+            let (bus_instance, host_ver) = shared.host_ver.snapshot();
+            out.push((
+                encode_response_line(&ControlResponse {
+                    id: req_id,
+                    ok: false,
+                    bus_instance,
+                    host_ver,
+                    error: "control server is shutting down".to_string(),
+                    data: None,
+                }),
+                false,
+            ));
+            return;
+        }
+        Err(SpawnWorkerEnterError::Busy) => {
+            let (bus_instance, host_ver) = shared.host_ver.snapshot();
+            out.push((
+                encode_response_line(&ControlResponse {
+                    id: req_id,
+                    ok: false,
+                    bus_instance,
+                    host_ver,
+                    error: format!("busy: {MAX_IN_FLIGHT_SPAWNS} spawns already in flight"),
+                    data: None,
+                }),
+                false,
+            ));
+            return;
+        }
+    };
+
+    inbox.begin_spawn();
+    let shared_cl = Arc::clone(shared);
+    let peer_cl = Arc::clone(peer_caller);
+    let inbox_cl = Arc::clone(inbox);
+    let target_owned = target.to_string();
+    let payload_owned = payload.cloned();
+    // Pre-encode fallback error reply so even a panic during response encoding
+    // still answers `req_id` cleanly (F-L6).
+    let fallback_reply = encode_response_line(&ControlResponse {
+        id: req_id,
+        ok: false,
+        bus_instance: String::new(),
+        host_ver: 0,
+        error: "internal error during spawn".to_string(),
+        data: None,
+    });
+
+    let spawn_res = std::thread::Builder::new()
+        .name("bus-control-spawn".into())
+        .spawn(move || {
+            // Declared FIRST so it drops VERY LAST — strictly after `shared_cl`,
+            // `peer_cl`, `inbox_cl`, and any `SpawnSlotGuard` have been dropped
+            // (F-L7: when `stop()` returns, no worker still holds `ControlShared`).
+            let _worker_guard = worker_guard;
+            {
+                struct SpawnReplyGuard {
+                    inbox: Arc<ConnInbox>,
+                    reply: Option<Vec<u8>>,
+                }
+                impl Drop for SpawnReplyGuard {
+                    fn drop(&mut self) {
+                        self.inbox.finish_spawn(self.reply.take());
+                    }
+                }
+                let shared_cl = shared_cl;
+                let peer_cl = peer_cl;
+                let mut reply_guard = SpawnReplyGuard {
+                    inbox: inbox_cl,
+                    reply: Some(fallback_reply),
+                };
+                if let Ok(encoded) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_control_spawn_pipeline(
+                        req_id,
+                        &shared_cl,
+                        &peer_cl,
+                        &target_owned,
+                        payload_owned.as_ref(),
+                    )
+                })) {
+                    reply_guard.reply = Some(encoded);
+                }
+            }
+        });
+
+    if spawn_res.is_err() {
+        inbox.finish_spawn(None);
         let (bus_instance, host_ver) = shared.host_ver.snapshot();
         out.push((
             encode_response_line(&ControlResponse {
@@ -2914,83 +3078,95 @@ fn dispatch_control_spawn(
                 ok: false,
                 bus_instance,
                 host_ver,
-                error: sanitize_terminal(&msg),
+                error: "failed to spawn control spawn worker".to_string(),
                 data: None,
             }),
             false,
         ));
+    }
+}
+
+fn run_control_spawn_pipeline(
+    req_id: u64,
+    shared: &ControlShared,
+    peer_caller: &ConnPeerCaller,
+    target: &str,
+    payload: Option<&serde_json::Value>,
+) -> Vec<u8> {
+    let err_line = |is_local: bool, msg: String| {
+        let (bus_instance, host_ver) = if is_local {
+            shared.host_ver.snapshot()
+        } else {
+            (String::new(), 0)
+        };
+        encode_response_line(&ControlResponse {
+            id: req_id,
+            ok: false,
+            bus_instance,
+            host_ver,
+            error: sanitize_terminal(&msg),
+            data: None,
+        })
     };
 
-    // Envelope routing guards (before touching payload).
-    if target.eq_ignore_ascii_case("all") {
-        push_err(
-            out,
-            format!("target \"all\" only allows read ops; \"{OP_SPAWN}\" is not allowed"),
-        );
-        return;
-    }
-    if target.eq_ignore_ascii_case("tasks") {
-        push_err(
-            out,
-            format!("target \"tasks\" only allows RPC op \"{OP_TASKS}\""),
-        );
-        return;
-    }
-
-    // Person-only gate FIRST, before decoding or validating request details.
+    // 1. Person-only gate FIRST (off the connection thread), before envelope
+    //    `all`/`tasks` guards, payload decode, validation, or `canonical_host`.
     match peer_caller.resolve(shared) {
         super::practice::PeerCaller::Person => {}
         super::practice::PeerCaller::Agent(name) => {
-            push_err(
-                out,
+            return err_line(
+                true,
                 format!("spawn over control.sock is person-only (caller is agent {name:?})"),
             );
-            return;
         }
         super::practice::PeerCaller::AiSession(label) => {
-            push_err(
-                out,
+            return err_line(
+                true,
                 format!("spawn over control.sock is person-only (caller is {label})"),
             );
-            return;
         }
         super::practice::PeerCaller::Unknown(why) => {
-            push_err(
-                out,
+            return err_line(
+                true,
                 format!(
                     "spawn over control.sock is person-only (caller identity unverified: {why})"
                 ),
             );
-            return;
         }
     }
 
-    // Decode & validate `SpawnRequest` using the single canonical validator.
+    // 2. Envelope routing guards.
+    if target.eq_ignore_ascii_case("all") {
+        return err_line(
+            true,
+            format!("target \"all\" only allows read ops; \"{OP_SPAWN}\" is not allowed"),
+        );
+    }
+    if target.eq_ignore_ascii_case("tasks") {
+        return err_line(
+            true,
+            format!("target \"tasks\" only allows RPC op \"{OP_TASKS}\""),
+        );
+    }
+
+    // 3. Decode & validate `SpawnRequest` using the single canonical validator.
     let spawn_req: SpawnRequest = match payload {
         Some(v) => match serde_json::from_value(v.clone()) {
             Ok(r) => r,
-            Err(e) => {
-                push_err(out, format!("malformed {OP_SPAWN} request: {e}"));
-                return;
-            }
+            Err(e) => return err_line(true, format!("malformed {OP_SPAWN} request: {e}")),
         },
-        None => {
-            push_err(out, format!("missing {OP_SPAWN} payload"));
-            return;
-        }
+        None => return err_line(true, format!("missing {OP_SPAWN} payload")),
     };
     if let Err(e) = agent_wire::validate_spawn(&spawn_req) {
-        push_err(out, e);
-        return;
+        return err_line(true, e);
     }
 
-    // Resolve canonical target host from envelope `target` and `spawn_req.host`.
+    // 4. Resolve canonical target host off the connection thread.
     let env_host = if target.is_empty() {
         None
     } else {
         if let Err(e) = validate_host(target) {
-            push_err(out, format!("{e:#}"));
-            return;
+            return err_line(true, format!("{e:#}"));
         }
         Some(canonical_host(&shared.bus_dir, &shared.own_host, target))
     };
@@ -3002,119 +3178,88 @@ fn dispatch_control_spawn(
     if let (Some(eh), Some(rh)) = (&env_host, &req_host)
         && !eh.eq_ignore_ascii_case(rh)
     {
-        push_err(
-            out,
+        return err_line(
+            true,
             format!("spawn target host mismatch: envelope says {eh:?} but payload says {rh:?}"),
         );
-        return;
     }
     let target_host = req_host
         .or(env_host)
         .unwrap_or_else(|| shared.own_host.clone());
+    let is_local = target_host.eq_ignore_ascii_case(&shared.own_host);
 
-    // Reserve `(target_host, name)` and a bus-wide spawn slot (immediate error on full/dup).
+    // 5. Reserve `(target_host, name)` and a bus-wide spawn slot (immediate error).
     let slot_guard = match shared
         .spawn_tracker
         .try_reserve(&target_host, &spawn_req.name)
     {
         Ok(g) => g,
         Err(SpawnReserveError::Stopping) => {
-            push_err(out, "control server is shutting down".to_string());
-            return;
+            return err_line(is_local, "control server is shutting down".to_string());
         }
-        Err(SpawnReserveError::Duplicate) => {
-            push_err(
-                out,
+        Err(SpawnReserveError::Duplicate(existing)) => {
+            let msg = if existing == spawn_req.name {
                 format!(
                     "spawn already in progress for {} on {target_host}",
                     spawn_req.name
-                ),
-            );
-            return;
+                )
+            } else {
+                format!(
+                    "spawn already in progress for {existing} on {target_host} (name {:?} differs only by case)",
+                    spawn_req.name
+                )
+            };
+            return err_line(is_local, msg);
         }
         Err(SpawnReserveError::Busy) => {
-            push_err(
-                out,
+            return err_line(
+                is_local,
                 format!("busy: {MAX_IN_FLIGHT_SPAWNS} spawns already in flight"),
             );
-            return;
         }
     };
 
-    inbox.begin_spawn();
-    let shared_cl = Arc::clone(shared);
-    let inbox_cl = Arc::clone(inbox);
-    let target_host_cl = target_host.clone();
-    let spawn_res = std::thread::Builder::new()
-        .name("bus-control-spawn".into())
-        .spawn(move || {
-            // Release the `SpawnSlotGuard` BEFORE delivering the reply to the
-            // connection inbox (and always decrement `pending_spawns` even on
-            // panic so neither tracker nor connection state can ever leak).
-            struct SpawnWorkerFinish {
-                slot_guard: Option<SpawnSlotGuard>,
-                inbox: Arc<ConnInbox>,
-                reply: Option<Vec<u8>>,
-            }
-            impl Drop for SpawnWorkerFinish {
-                fn drop(&mut self) {
-                    // Drop tracker reservation before waking client.
-                    self.slot_guard.take();
-                    self.inbox.finish_spawn(self.reply.take());
-                }
-            }
-            let mut finish = SpawnWorkerFinish {
-                slot_guard: Some(slot_guard),
-                inbox: inbox_cl,
-                reply: None,
-            };
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                execute_control_spawn_worker(&shared_cl, &target_host_cl, &spawn_req)
-            }));
-            let (bus_instance, host_ver) = shared_cl.host_ver.snapshot();
-            let resp = match outcome {
-                Ok(Ok(data)) => match serde_json::value::to_raw_value(&data) {
-                    Ok(raw) => ControlResponse {
-                        id: req_id,
-                        ok: true,
-                        bus_instance,
-                        host_ver,
-                        error: String::new(),
-                        data: Some(raw),
-                    },
-                    Err(e) => ControlResponse {
-                        id: req_id,
-                        ok: false,
-                        bus_instance,
-                        host_ver,
-                        error: sanitize_terminal(&format!("encoding {OP_SPAWN} reply: {e}")),
-                        data: None,
-                    },
-                },
-                Ok(Err(err)) => ControlResponse {
-                    id: req_id,
-                    ok: false,
-                    bus_instance,
-                    host_ver,
-                    error: sanitize_terminal(&err),
-                    data: None,
-                },
-                Err(_) => ControlResponse {
-                    id: req_id,
-                    ok: false,
-                    bus_instance,
-                    host_ver,
-                    error: "internal error during spawn".to_string(),
-                    data: None,
-                },
-            };
-            finish.reply = Some(encode_response_line(&resp));
-        });
+    // 6. Execute spawn, then drop `slot_guard` BEFORE returning the reply so the
+    //    `(host, name)` key and slot are already free when the client receives it.
+    let outcome = execute_control_spawn_worker(shared, &target_host, &spawn_req);
+    drop(slot_guard);
 
-    if spawn_res.is_err() {
-        inbox.finish_spawn(None);
-        push_err(out, "failed to spawn control spawn worker".to_string());
-    }
+    // Remote-target replies leave `(bus_instance, host_ver)` empty, matching
+    // `dispatch_remote_response` so local and remote versions are never conflated.
+    let (bus_instance, host_ver) = if is_local {
+        shared.host_ver.snapshot()
+    } else {
+        (String::new(), 0)
+    };
+    let resp = match outcome {
+        Ok(data) => match serde_json::value::to_raw_value(&data) {
+            Ok(raw) => ControlResponse {
+                id: req_id,
+                ok: true,
+                bus_instance,
+                host_ver,
+                error: String::new(),
+                data: Some(raw),
+            },
+            Err(e) => ControlResponse {
+                id: req_id,
+                ok: false,
+                bus_instance,
+                host_ver,
+                error: sanitize_terminal(&format!("encoding {OP_SPAWN} reply: {e}")),
+                data: None,
+            },
+        },
+        Err(err) => ControlResponse {
+            id: req_id,
+            ok: false,
+            bus_instance,
+            host_ver,
+            error: sanitize_terminal(&err),
+            data: None,
+        },
+    };
+    encode_response_line(&resp)
 }
 
 fn execute_control_spawn_worker(
@@ -3139,6 +3284,7 @@ fn execute_control_spawn_worker(
         &shared.stop_ctx,
         &shared.nc,
         &shared.own_host,
+        shared.serves_tasks,
         target_host,
         req,
     )
@@ -4590,10 +4736,14 @@ mod tests {
         let (hub, leaf) = start_two_node_pair(busd);
         let sock_path = control_socket_path(&hub.bus_dir);
         let lock_path = control_lock_path(&hub.bus_dir);
-        let mut srv = ControlServer::start_with_lock(
+        let mut srv = ControlServer::start_with_test_hooks(
             &sock_path,
             Some(&lock_path),
             hub.control_cfg(DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES),
+            ControlTestHooks {
+                peer_caller: Some(super::super::practice::PeerCaller::Person),
+                spawn_hook: None,
+            },
         )
         .unwrap();
 

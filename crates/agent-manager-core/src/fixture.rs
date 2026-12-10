@@ -10,7 +10,7 @@ use agent_manage::llm_usage::{ClaudeLimits, ExtraUsage, Limit, MoneyUsage, Quota
 use agent_manage::{
     AgentRow, Backup, DataReport, DecisionOptionRow, DecisionRow, Footprint, FrictionRow,
     HistoryRow, HostView, LlmUsage, MessageLine, RosterPickDefault, RosterView, RosterViewEntry,
-    SessionRow, SessionState, SpawnDefault, TaskRow, Time, Tokens, Usage, View,
+    SessionRow, SessionState, Slice, SpawnDefault, TaskRow, Time, Tokens, Usage, View,
 };
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 
@@ -684,7 +684,7 @@ pub fn view(now: DateTime<Utc>) -> View {
         build: "agent 0.2.0 (b50c70e)".to_string(),
         reachable: true,
         error: String::new(),
-        slices: Vec::new(),
+        slices: fixture_host_slices_with_roster(),
         agents: m_agents,
         departed_omitted: 0,
         messages: hub_messages,
@@ -755,7 +755,7 @@ pub fn view(now: DateTime<Utc>) -> View {
         build: "agent 0.2.0 (b50c70e)".to_string(),
         reachable: true,
         error: String::new(),
-        slices: Vec::new(),
+        slices: fixture_host_slices_with_roster(),
         agents: t_agents,
         departed_omitted: 0,
         messages: phone_messages,
@@ -948,6 +948,12 @@ pub fn view(now: DateTime<Utc>) -> View {
     }
 }
 
+fn fixture_host_slices_with_roster() -> Vec<Slice> {
+    let mut s = Slice::HOST_ALL.to_vec();
+    s.push(Slice::Roster);
+    s
+}
+
 fn hub_roster() -> RosterView {
     RosterView {
         harnesses: vec![
@@ -1063,9 +1069,9 @@ mod tests {
         assert!(all.iter().any(|r| !r.parent_session.is_empty()));
         assert!(all.iter().any(|r| r.usage_with_subagents.is_some()));
         assert!(v.hosts[0].llm_usage.is_some() && v.hosts[2].llm_usage.is_none());
-        assert!(v.hosts[0].roster.is_some());
-        assert!(v.hosts[1].roster.is_none());
-        assert!(v.hosts[2].roster.is_some());
+        assert!(v.hosts[0].roster.is_some() && v.hosts[0].has_slice(Slice::Roster));
+        assert!(v.hosts[1].roster.is_none() && !v.hosts[1].has_slice(Slice::Roster));
+        assert!(v.hosts[2].roster.is_some() && v.hosts[2].has_slice(Slice::Roster));
         assert_eq!(
             v.hosts[2]
                 .sessions

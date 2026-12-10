@@ -144,13 +144,17 @@ pub fn validate_new_agent_name(name: &str) -> Result<(), WireError> {
     Ok(())
 }
 
-/// Validates a backend name for spawn: non-empty, no control characters, at
-/// most 128 bytes (accepts built-in backends and custom `--backend-config` names).
+/// Validates a backend name for spawn: non-empty, no leading/trailing
+/// whitespace, no control characters, and at most 128 raw bytes (accepts
+/// built-in backends and custom `--backend-config` names).
 pub fn validate_backend_name(backend: &str) -> Result<(), WireError> {
-    let trimmed = backend.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 || trimmed.chars().any(|c| c.is_control()) {
+    if backend.is_empty()
+        || backend.len() > 128
+        || backend != backend.trim()
+        || backend.chars().any(|c| c.is_control())
+    {
         return Err(WireError(format!(
-            "invalid backend name {}: must be non-empty without control characters",
+            "invalid backend name {}: must be non-empty, at most 128 bytes, without control characters or leading/trailing whitespace",
             quote_wire(backend)
         )));
     }
@@ -308,7 +312,16 @@ mod tests {
         for ok in ["claude", "agy", "aider", "shell", "my-custom_backend.v2"] {
             assert!(validate_backend_name(ok).is_ok(), "{ok}");
         }
-        for bad in ["", "   ", "bad\nname", "bad\0name", &"x".repeat(129)] {
+        for bad in [
+            "",
+            "   ",
+            " claude",
+            "claude ",
+            &format!("{}a", " ".repeat(200)),
+            "bad\nname",
+            "bad\0name",
+            &"x".repeat(129),
+        ] {
             assert!(validate_backend_name(bad).is_err(), "{bad:?}");
         }
     }

@@ -63,6 +63,9 @@ pub const EVENT_STATUS: &str = trim_eol(include_str!("../testdata/control/event_
 pub const EVENT_AGENT: &str = trim_eol(include_str!("../testdata/control/event_agent.json"));
 pub const EVENT_SESSION: &str = trim_eol(include_str!("../testdata/control/event_session.json"));
 pub const EVENT_CHANGED: &str = trim_eol(include_str!("../testdata/control/event_changed.json"));
+pub const EVENT_CHANGED_ROSTER: &str = trim_eol(include_str!(
+    "../testdata/control/event_changed_roster.json"
+));
 pub const EVENT_MESSAGE: &str = trim_eol(include_str!("../testdata/control/event_message.json"));
 pub const EVENT_ALIVE: &str = trim_eol(include_str!("../testdata/control/event_alive.json"));
 pub const EVENT_FOCUS: &str = trim_eol(include_str!("../testdata/control/event_focus.json"));
@@ -115,6 +118,11 @@ const CONTROL_EVENTS: &[GoldenControlLine] = &[
         name: "event_changed",
         kind: GoldenLineKind::Event,
         json: EVENT_CHANGED,
+    },
+    GoldenControlLine {
+        name: "event_changed_roster",
+        kind: GoldenLineKind::Event,
+        json: EVENT_CHANGED_ROSTER,
     },
     GoldenControlLine {
         name: "event_message",
@@ -185,6 +193,7 @@ const CONTROL_LINES: &[GoldenControlLine] = &[
     CONTROL_EVENTS[7],
     CONTROL_EVENTS[8],
     CONTROL_EVENTS[9],
+    CONTROL_EVENTS[10],
     CONTROL_CLOSINGS[0],
     CONTROL_CLOSINGS[1],
     CONTROL_REPLIES[0],
@@ -222,7 +231,7 @@ mod tests {
 
     use crate::{
         AGENT_CHANGE_REASON_CLEANUP, AGENT_CHANGE_REMOVED, AgentChangeEvent, CAP_PRACTICE,
-        CAP_ROSTER, CHANGED_TASKS, CONNECTED_START, CONTROL_CLOSE_SLOW_SUBSCRIBER,
+        CAP_ROSTER, CHANGED_ROSTER, CHANGED_TASKS, CONNECTED_START, CONTROL_CLOSE_SLOW_SUBSCRIBER,
         CONTROL_CLOSE_TOO_MANY_CONNECTIONS, CONTROL_EV_BUS, CONTROL_EV_CLOSING, ChangedEvent,
         ClientFocus, ControlClosingEvent, ControlEvent, ControlHelloData, ControlLine,
         ControlResponse, FocusEvent, KindedEvent, LINE_MESSAGE, LineKind, MESSAGE_DELIVERED,
@@ -326,6 +335,18 @@ mod tests {
                         host: "h1".to_string(),
                         what: CHANGED_TASKS.to_string(),
                         id: "h1-t213".to_string(),
+                        at,
+                    }),
+                ),
+            ),
+            (
+                "event_changed_roster",
+                wrap(
+                    11,
+                    KindedEvent::Changed(ChangedEvent {
+                        host: "h1".to_string(),
+                        what: CHANGED_ROSTER.to_string(),
+                        id: "config".to_string(),
                         at,
                     }),
                 ),

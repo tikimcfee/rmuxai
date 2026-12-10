@@ -7,7 +7,7 @@ use agent_discovery::{HARNESS_AGY, HARNESS_CLAUDE, STATUS_ENDED, Session};
 use agent_service::{
     AGENT_STATUS_ENDED, AGENT_STATUS_IDLE, AGENT_STATUS_PROCESSING, AGENT_STATUS_WAITING,
     AgentStatus, SpawnOptions, dialog_title, one_line, sign_in_prompt_detail, trust_backend_name,
-    trust_prompt_folder, validate_effort, validate_model,
+    trust_prompt_folder,
 };
 use agent_fleet::handoff;
 use agent_store::Agent;
@@ -155,9 +155,10 @@ through the agent bus, as status, send and wait reach it there. That host's
 bus serves spawn to linked hosts by default, which lets them start
 processes there as its user; a host whose --remote-ops leaves spawn out
 refuses it.
-Paths are that host's: --cwd must be absolute there, and without it the
-agent starts in the home directory of the user its bus runs as; a task file
-is a path there, relative to --cwd. --brief is read from this host's briefs
+Paths are that host's: --cwd must be an absolute path, "~", or "~/..." there
+(expanded against that host's home directory; "~user" is refused), and without
+it the agent starts in the home directory of the user its bus runs as; a task
+file is a path there, relative to --cwd. --brief is read from this host's briefs
 and sent as the first message. --resume, --attach, --skip-permissions,
 --trust-workspace, --handoff and --backend-config only work on the agent's
 own host: run spawn there for those (so --cwd must be a directory the CLI
@@ -227,7 +228,7 @@ pub struct Args {
         alias = "dir",
         value_name = "string",
         default_value = "",
-        help = "Directory the agent starts in (on another host: an absolute path there)",
+        help = "Directory the agent starts in (on another host: an absolute path, \"~\", or \"~/...\" there)",
     )]
     pub cwd: String,
     #[arg(
@@ -652,15 +653,20 @@ fn spawn_as(
 ///
 /// Shares the same service launch, live `config.json` `spawn.*` resolution,
 /// tilde `cwd` expansion (on the target host only), `task_id` briefing/artifact
-/// registration, and `task_content` initial message delivery as `agent spawn`.
+/// registration (bound to `bus_ctx` and attributed to `person@<own_host>`), and
+/// `task_content` initial message delivery as `agent spawn`.
 pub(crate) fn exec_control_spawn(
     ctx: &Ctx,
     bus_ctx: &Context,
     nc: &agent_bus::Conn,
     own_host: &str,
+    serves_tasks: bool,
     target_host: &str,
     req: &agent_wire::SpawnRequest,
 ) -> anyhow::Result<agent_wire::SpawnResponse> {
+    if let Some(err) = bus_ctx.err() {
+        return Err(anyhow::anyhow!(err));
+    }
     if !target_host.eq_ignore_ascii_case(own_host) {
         let bus_req = SpawnRequest {
             agent: req.name.clone(),
@@ -704,13 +710,34 @@ pub(crate) fn exec_control_spawn(
         .backends()
         .create_provider(&req.backend, Default::default())
         .is_ok_and(|p| p.as_instructions_provider().is_some());
-    let (local_host, task_brief) = if !task_id.is_empty() || backend_has_instructions {
-        let host = local_verified_host(ctx);
-        let brief = build_spawn_assigned_work(ctx, &req.name, &host, &task_id)?;
-        (host, brief)
-    } else {
-        (String::new(), Default::default())
+    let task_bus = super::task_route::TaskBusContext {
+        nc,
+        bus_ctx,
+        own_host,
+        serves_tasks,
     };
+    // Explicit person actor so a bus started from an agent's terminal never
+    // attributes person-initiated spawns to the daemon's ancestry (F-L3).
+    let person_actor = format!("person@{own_host}");
+    let task_brief = if !task_id.is_empty() || backend_has_instructions {
+        if let Some(err) = bus_ctx.err() {
+            return Err(anyhow::anyhow!(err));
+        }
+        super::task_brief::build_spawn_assigned_work_live(
+            ctx,
+            &req.name,
+            own_host,
+            &task_id,
+            &person_actor,
+            task_bus,
+        )?
+    } else {
+        Default::default()
+    };
+
+    if let Some(err) = bus_ctx.err() {
+        return Err(anyhow::anyhow!(err));
+    }
 
     let req_model = req.model.as_deref().unwrap_or("");
     let req_effort = req.effort.as_deref().unwrap_or("");
@@ -737,8 +764,16 @@ pub(crate) fn exec_control_spawn(
         ..Default::default()
     };
     let agent = svc.spawn(bus_ctx, opts)?;
-    if !task_id.is_empty() && !task_brief.store_unreachable {
-        let _ = register_spawn_artifacts(ctx, &agent, &local_host, &task_id, None, None);
+    if !task_id.is_empty() && !task_brief.store_unreachable && bus_ctx.err().is_none() {
+        let _ = super::task_brief::register_spawn_artifacts_live(
+            ctx,
+            &agent,
+            own_host,
+            &task_id,
+            &person_actor,
+            &person_actor,
+            task_bus,
+        );
     }
     let status = svc
         .status_info(&agent.name)
@@ -916,13 +951,6 @@ fn run_remote_spawn(
             args.cwd,
             r.host
         );
-    }
-    if !args.model.is_empty() {
-        // Checked here too, so a bad name fails before it crosses the bus.
-        validate_model(&args.model)?;
-    }
-    if !args.effort.is_empty() {
-        validate_effort(&args.effort)?;
     }
     let wire_check = agent_wire::SpawnRequest {
         name: r.name.clone(),

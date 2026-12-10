@@ -210,6 +210,11 @@ pub enum Action {
     },
     /// Local `control.sock` `spawn` op (`OP_SPAWN`, person-only; targets this
     /// host when `request.host` is `None`, or forwards to `request.host`).
+    ///
+    /// Note: inline `request.message` has no equivalent CLI flag on `agent spawn`
+    /// (`--brief` names a stored brief in SQLite, not literal prompt text), so
+    /// [`Action::to_args`] intentionally omits `message`; callers sending an
+    /// initial message must execute this action through [`Action::to_rpc`].
     Spawn { request: Box<SpawnRequest> },
 }
 
@@ -457,10 +462,9 @@ impl Action {
                     args.push("--task-id".to_string());
                     args.push(t.to_string());
                 }
-                if let Some(msg) = request.message.as_deref().filter(|s| !s.is_empty()) {
-                    args.push("--brief".to_string());
-                    args.push(msg.to_string());
-                }
+                // Intentionally omit `request.message`: `agent spawn` has no
+                // inline-message CLI flag (`--brief` looks up a stored brief by
+                // name). Inline messages are delivered only via `OP_SPAWN` RPC.
                 args
             }
         }
@@ -3371,9 +3375,11 @@ mod tests {
                             "~/dev".to_string(),
                             "--task-id".to_string(),
                             "h1-t42".to_string(),
-                            "--brief".to_string(),
-                            "please review".to_string(),
                         ]
+                    );
+                    assert!(
+                        !action.to_args().iter().any(|a| a == "--brief"),
+                        "inline message must never be mapped to --brief"
                     );
                 }
             }

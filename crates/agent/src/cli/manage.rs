@@ -1091,13 +1091,23 @@ pub(crate) fn local_host_with_version_and_caller(
 /// runnable built-in harnesses on `$PATH`, local roster entries, live
 /// `config.json` `spawn.*` defaults, and `agent_roster::pick` for `"edit"`.
 pub(crate) fn build_local_roster_view(ctx: &Ctx) -> anyhow::Result<agent_wire::RosterView> {
+    build_local_roster_view_with(ctx, agent_roster::on_path)
+}
+
+/// Like [`build_local_roster_view`], accepting a custom harness-availability
+/// probe so tests can assert `defaults` unconditionally without depending on
+/// ambient `$PATH`.
+pub(crate) fn build_local_roster_view_with(
+    ctx: &Ctx,
+    probe_on_path: impl Fn(&str) -> bool,
+) -> anyhow::Result<agent_wire::RosterView> {
     let svc = ctx.service()?;
     let live_cfg = svc.live_config();
     let host_roster = super::roster::local_roster(ctx)?;
 
     let mut harnesses = Vec::new();
     for h in ["claude", "agy", "aider", "shell"] {
-        if h == "shell" || agent_roster::on_path(h) {
+        if h == "shell" || probe_on_path(h) {
             harnesses.push(h.to_string());
         }
     }
