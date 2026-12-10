@@ -142,6 +142,58 @@ pub struct RosterView {
     pub recommended: Option<RosterPickDefault>,
 }
 
+/// Validates a [`SpawnRequest`] before sending or executing it.
+///
+/// Single canonical validation entry point shared by `agent-manager-core`,
+/// `agent spawn`, `control.sock` `OP_SPAWN`, and UI clients:
+/// - `name`: [`crate::validate_new_agent_name`] (valid agent name, not `"send"`).
+/// - `host` (when present and non-empty): [`crate::validate_host`], refusing
+///   reserved `control.sock` routing targets (`"all"`, `"tasks"`).
+/// - `backend`: [`crate::validate_backend_name`] (non-empty, `<= 128` bytes, no
+///   control chars; accepts custom `--backend-config` names).
+/// - `model` (when present and non-empty): [`crate::validate_model`].
+/// - `effort` (when present and non-empty): [`crate::validate_effort`].
+/// - `cwd` (when present and non-empty): [`crate::validate_spawn_cwd`]
+///   (absolute path, `"~"`, or `"~/..."`; refuses `"~user/..."` and relative paths).
+/// - `task_id` (when present and non-empty): [`crate::validate_task_id`].
+/// - `message` (when present and non-empty): refused when `backend == "shell"`.
+pub fn validate_spawn(req: &SpawnRequest) -> Result<(), String> {
+    crate::validate_new_agent_name(&req.name).map_err(|e| e.to_string())?;
+
+    if let Some(host) = req.host.as_deref().filter(|h| !h.is_empty()) {
+        crate::validate_host(host).map_err(|e| e.to_string())?;
+        if host.eq_ignore_ascii_case("all") || host.eq_ignore_ascii_case("tasks") {
+            return Err(format!(
+                "invalid host name {host:?}: reserved control target"
+            ));
+        }
+    }
+
+    crate::validate_backend_name(&req.backend).map_err(|e| e.to_string())?;
+
+    if let Some(model) = req.model.as_deref().filter(|m| !m.is_empty()) {
+        crate::validate_model(model).map_err(|e| e.to_string())?;
+    }
+
+    if let Some(effort) = req.effort.as_deref().filter(|e| !e.is_empty()) {
+        crate::validate_effort(effort).map_err(|e| e.to_string())?;
+    }
+
+    if let Some(cwd) = req.cwd.as_deref().filter(|c| !c.is_empty()) {
+        crate::validate_spawn_cwd(cwd).map_err(|e| e.to_string())?;
+    }
+
+    if let Some(task_id) = req.task_id.as_deref().filter(|t| !t.is_empty()) {
+        crate::validate_task_id(task_id).map_err(|e| e.to_string())?;
+    }
+
+    if req.message.as_deref().is_some_and(|m| !m.is_empty()) && req.backend == "shell" {
+        return Err("initial message is not supported with the shell backend".to_string());
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

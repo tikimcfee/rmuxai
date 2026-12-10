@@ -19,8 +19,8 @@ pub use agent_wire::{
     FleetFinding, FleetFriction, FleetHandoff, FleetHost, FleetJob, FleetLongSession, FleetReport,
     FleetRequest, FleetView, FocusEvent, LINE_MESSAGE, MAX_TRANSCRIPT_SESSION_ID,
     MAX_TRANSCRIPT_SESSION_TOKEN, MESSAGE_DELIVERED, MESSAGE_HELD, MESSAGE_LINES_KEPT,
-    MESSAGE_PREVIEW_CHARS, MESSAGE_TYPED, MESSAGE_UNSENT, MessageLine, RPCResponse, SessionEvent,
-    StatusEvent, TRANSCRIPT_OFFSET_NONE, TRANSCRIPT_OMITTED_REASON,
+    MESSAGE_PREVIEW_CHARS, MESSAGE_TYPED, MESSAGE_UNSENT, MessageLine, OP_SPAWN, RPCResponse,
+    SessionEvent, StatusEvent, TRANSCRIPT_OFFSET_NONE, TRANSCRIPT_OMITTED_REASON,
     TRANSCRIPT_SESSION_SERVICE_PREFIX, TranscriptParentSession, TranscriptRequest,
     TranscriptResponse, TranscriptSession, TranscriptStreamEnd, TranscriptStreamError,
     TranscriptStreamFrame, TranscriptStreamSession, TranscriptStreamSessionChanged,
@@ -43,7 +43,6 @@ pub const OP_STATUS: &str = "status";
 pub const OP_CAPTURE: &str = "capture";
 pub const OP_SEND: &str = "send";
 pub const OP_KEYS: &str = "keys";
-pub const OP_SPAWN: &str = "spawn";
 pub const OP_TEMPLATE: &str = "template";
 /// A host's roster (`agent roster`): read-only.
 pub const OP_ROSTER: &str = "roster";
@@ -64,6 +63,9 @@ pub const OP_PRACTICE: &str = "practice";
 /// Liveliness capability suffix (`rmux/<host>/serves/practice-view`) declared
 /// by a practice store host that supports `Slice::Practice` on `OP_MANAGE`.
 pub const SERVES_PRACTICE_VIEW: &str = "practice-view";
+/// Liveliness capability suffix (`rmux/<host>/serves/roster-view`) declared
+/// by a host whose bus supports `Slice::Roster` on `OP_MANAGE`.
+pub const SERVES_ROSTER_VIEW: &str = "roster-view";
 /// Event-driven turn-boundary restart of a running or ended agent
 /// (`agent restart`): waits for turn end, optional handoff, graceful exit,
 /// optional practice apply, and revive with preserved launch spec.
@@ -978,26 +980,7 @@ impl SpawnTaskStatus {
 /// `-t` so hyphenated hostnames work), refusing control characters, leading
 /// zeros, and invalid host prefixes.
 pub fn validate_task_id(id: &str) -> anyhow::Result<(&str, i64)> {
-    if id.is_empty() || id.chars().any(|c| c.is_control()) {
-        anyhow::bail!("invalid task id {id:?}: expected <host>-t<n>");
-    }
-    let Some((prefix, num_str)) = id.rsplit_once("-t") else {
-        anyhow::bail!("invalid task id {id:?}: expected <host>-t<n>");
-    };
-    if prefix.is_empty() || num_str.is_empty() {
-        anyhow::bail!("invalid task id {id:?}: expected <host>-t<n>");
-    }
-    validate_host(prefix)?;
-    if num_str.starts_with('0') || !num_str.bytes().all(|b| b.is_ascii_digit()) {
-        anyhow::bail!("invalid task id {id:?}: sequence must be a positive integer");
-    }
-    let seq: i64 = num_str
-        .parse()
-        .map_err(|_| anyhow::anyhow!("invalid task id {id:?}: sequence out of range"))?;
-    if seq <= 0 {
-        anyhow::bail!("invalid task id {id:?}: sequence must be positive");
-    }
-    Ok((prefix, seq))
+    agent_wire::validate_task_id(id).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

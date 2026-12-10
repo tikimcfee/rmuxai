@@ -80,7 +80,7 @@ pub use practice_view::{
 };
 pub use roster_view::{
     OP_SPAWN, RosterPickDefault, RosterView, RosterViewEntry, SpawnDefault, SpawnRequest,
-    SpawnResponse,
+    SpawnResponse, validate_spawn,
 };
 pub use rpc::RPCResponse;
 pub use tasks::{

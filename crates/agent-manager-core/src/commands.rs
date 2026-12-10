@@ -210,7 +210,7 @@ pub enum Action {
     },
     /// Local `control.sock` `spawn` op (`OP_SPAWN`, person-only; targets this
     /// host when `request.host` is `None`, or forwards to `request.host`).
-    Spawn { request: SpawnRequest },
+    Spawn { request: Box<SpawnRequest> },
 }
 
 impl Action {
@@ -1593,7 +1593,7 @@ pub fn manager_spawn(request: &SpawnRequest) -> Offer {
         return Offer::Off(err);
     }
     Offer::Ready(Command::from_action(Action::Spawn {
-        request: request.clone(),
+        request: Box::new(request.clone()),
     }))
 }
 
@@ -2938,7 +2938,7 @@ mod tests {
                 text: "Ship it".into(),
             },
             Action::Spawn {
-                request: SpawnRequest {
+                request: Box::new(SpawnRequest {
                     name: "claude-1".into(),
                     host: Some("h2".into()),
                     backend: "claude".into(),
@@ -2947,7 +2947,7 @@ mod tests {
                     cwd: Some("~/dev".into()),
                     task_id: Some("h1-t42".into()),
                     message: Some("please review".into()),
-                },
+                }),
             },
         ];
 
@@ -3355,7 +3355,7 @@ mod tests {
                             .map_or(RpcTarget::Local, |h| RpcTarget::Host(h.clone()))
                     );
                     let decoded: SpawnRequest = serde_json::from_value(rpc.payload).unwrap();
-                    assert_eq!(decoded, *request);
+                    assert_eq!(decoded, **request);
                     assert_eq!(
                         action.to_args(),
                         vec![
@@ -3404,7 +3404,10 @@ mod tests {
         invalid.name = "send".into();
         assert!(manager_spawn(&invalid).why_off().is_some());
         assert!(matches!(
-            Action::Spawn { request: invalid }.to_rpc(),
+            Action::Spawn {
+                request: Box::new(invalid),
+            }
+            .to_rpc(),
             Err(ActionRpcError::InvalidField(_))
         ));
 

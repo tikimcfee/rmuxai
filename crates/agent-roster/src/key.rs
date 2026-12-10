@@ -29,7 +29,7 @@ pub const SPEEDS: &[&str] = &["fast", "medium", "slow"];
 pub const COSTS: &[&str] = &["low", "medium", "high"];
 
 /// The efforts a harness can take, lowest first.
-pub const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+pub const EFFORTS: &[&str] = agent_wire::SPAWN_EFFORTS;
 
 /// What pick --prefer takes.
 pub const PREFERS: &[&str] = &["fast", "cheap", "strong"];

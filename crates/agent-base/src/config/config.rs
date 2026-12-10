@@ -97,8 +97,8 @@ pub struct Config {
 pub const DEFAULT_MANAGE_STALE_DAYS: i64 = 14;
 /// Built-in default for `manage.history` (`200` commands).
 pub const DEFAULT_MANAGE_HISTORY: i64 = 200;
-/// Valid reasoning efforts accepted by `spawn.effort` (mirrors `agent_roster::EFFORTS`).
-pub const VALID_SPAWN_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+/// Valid reasoning efforts accepted by `spawn.effort` (canonical list in `agent_wire`).
+pub const VALID_SPAWN_EFFORTS: &[&str] = agent_wire::SPAWN_EFFORTS;
 
 /// Maximum concurrency count allowed for one configured `run.slots` entry.
 pub const MAX_RUN_SLOT_COUNT: usize = 64;
@@ -398,18 +398,8 @@ pub fn validate_config_effort(effort: &str) -> anyhow::Result<()> {
     if effort.is_empty() {
         return Ok(());
     }
-    if !VALID_SPAWN_EFFORTS.contains(&effort) {
-        anyhow::bail!(
-            "spawn.effort: invalid effort {}: use {}",
-            crate::gostd::strconv::quote(effort),
-            VALID_SPAWN_EFFORTS.join(", ")
-        );
-    }
-    Ok(())
+    agent_wire::validate_effort(effort).map_err(|e| anyhow::anyhow!("spawn.effort: {e}"))
 }
-
-static CONFIG_MODEL_PATTERN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._:/@\[\]+-]{0,127}$").unwrap());
 
 /// Validates a backend key in `spawn.models`.
 pub fn validate_config_backend_key(backend: &str) -> anyhow::Result<()> {
@@ -427,15 +417,9 @@ pub fn validate_config_backend_key(backend: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Validates a model string in `spawn.models.<backend>` (mirrors `agent_service::validate_model`).
+/// Validates a model string in `spawn.models.<backend>` via `agent_wire::validate_model`.
 pub fn validate_config_model(key: &str, model: &str) -> anyhow::Result<()> {
-    if !CONFIG_MODEL_PATTERN.is_match(model) {
-        anyhow::bail!(
-            "{key}: invalid model {}: a model name is letters, digits and . _ : / @ [ ] + -, starting with a letter or digit",
-            crate::gostd::strconv::quote(model)
-        );
-    }
-    Ok(())
+    agent_wire::validate_model(model).map_err(|e| anyhow::anyhow!("{key}: {e}"))
 }
 
 /// Validates `focus.for_bot` (empty = unset; mirrors `agent_wire::validate_bot`:
@@ -1688,9 +1672,11 @@ impl Config {
         (next, restart_required)
     }
 
-    /// Reports whether any config field affecting `OP_MANAGE` replies changed.
+    /// Reports whether any config field affecting `OP_MANAGE` replies changed
+    /// (including `spawn.*` defaults surfaced in `Slice::Roster`).
     pub fn manage_cache_affected(&self, other: &Config) -> bool {
         self.manage != other.manage
+            || self.spawn != other.spawn
             || self.claude_projects_dir != other.claude_projects_dir
             || self.agy_brain_dir != other.agy_brain_dir
             || self.kimi_sessions_dir != other.kimi_sessions_dir
@@ -2171,6 +2157,10 @@ mod stage_text_tests {
 
         let mut spawn_only = merged.clone();
         spawn_only.spawn.effort = "low".into();
-        assert!(!merged.manage_cache_affected(&spawn_only));
+        assert!(merged.manage_cache_affected(&spawn_only));
+
+        let mut quiet_only = merged.clone();
+        quiet_only.quiet = !merged.quiet;
+        assert!(!merged.manage_cache_affected(&quiet_only));
     }
 }

@@ -2,57 +2,10 @@
 //!
 //! Shared between the CLI (`agent spawn`), `control.sock` (`OP_SPAWN`), and UI
 //! clients (such as the wall) so every surface enforces the exact same rules
-//! defined in [`agent_wire::validate`].
+//! defined in [`agent_wire::validate`] and [`agent_wire::validate_spawn`].
 
-use agent_wire::{
-    HANDOVER_SENDER, SpawnRequest, validate_backend_name, validate_effort, validate_host,
-    validate_model, validate_new_agent_name, validate_spawn_cwd, validate_task_id,
-};
-
-/// Validates a [`SpawnRequest`] before sending or executing it.
-///
-/// Composes the single canonical validators in [`agent_wire::validate`] and
-/// enforces cross-field rules:
-/// - `host`, when present and non-empty, must be a valid host name and not a
-///   reserved `control.sock` routing target (`"all"`, `"tasks"`).
-/// - `message`, when present and non-empty, is refused for the `"shell"`
-///   backend.
-pub fn validate_spawn(req: &SpawnRequest) -> Result<(), String> {
-    validate_new_agent_name(&req.name).map_err(|e| e.to_string())?;
-
-    if let Some(host) = req.host.as_deref().filter(|h| !h.is_empty()) {
-        validate_host(host).map_err(|e| e.to_string())?;
-        if host.eq_ignore_ascii_case("all") || host.eq_ignore_ascii_case("tasks") {
-            return Err(format!(
-                "invalid host name {host:?}: reserved control target"
-            ));
-        }
-    }
-
-    validate_backend_name(&req.backend).map_err(|e| e.to_string())?;
-
-    if let Some(model) = req.model.as_deref().filter(|m| !m.is_empty()) {
-        validate_model(model).map_err(|e| e.to_string())?;
-    }
-
-    if let Some(effort) = req.effort.as_deref().filter(|e| !e.is_empty()) {
-        validate_effort(effort).map_err(|e| e.to_string())?;
-    }
-
-    if let Some(cwd) = req.cwd.as_deref().filter(|c| !c.is_empty()) {
-        validate_spawn_cwd(cwd).map_err(|e| e.to_string())?;
-    }
-
-    if let Some(task_id) = req.task_id.as_deref().filter(|t| !t.is_empty()) {
-        validate_task_id(task_id).map_err(|e| e.to_string())?;
-    }
-
-    if req.message.as_deref().is_some_and(|m| !m.is_empty()) && req.backend == "shell" {
-        return Err("initial message is not supported with the shell backend".to_string());
-    }
-
-    Ok(())
-}
+pub use agent_wire::validate_spawn;
+use agent_wire::{HANDOVER_SENDER, SpawnRequest};
 
 /// Parameters accepted by [`build_spawn_request`].
 #[derive(Debug, Clone, Default)]

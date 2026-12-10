@@ -184,7 +184,7 @@ pub struct ViewArgs {
         long = "only",
         value_name = "string",
         default_value = "",
-        help = "Only include these comma-separated slices (agents, sessions, friction, history, data, usage, practice, tasks, decisions)"
+        help = "Only include these comma-separated slices (agents, sessions, friction, history, data, usage, practice, roster, tasks, decisions)"
     )]
     pub only: String,
     #[arg(long = "sessions", value_name = "int", default_value = "0", value_parser = super::flags::parse_int,
@@ -463,11 +463,11 @@ pub(crate) fn assemble_view(
             if is_remote(&host) {
                 let maybe_hv = if let Some(lb) = live_bus {
                     let rpc = RpcClient::new(lb.nc.clone(), Duration::ZERO);
-                    query_one_peer(lb.nc, &rpc, lb.bus_ctx, &host, &peer_req, None)?
+                    query_one_peer(lb.nc, &rpc, lb.bus_ctx, &host, &peer_req, None, None)?
                 } else {
                     call_remote(ctx, &host, |c| {
                         let nc = c.conn();
-                        query_one_peer(nc, c, &Context::background(), &host, &peer_req, None)
+                        query_one_peer(nc, c, &Context::background(), &host, &peer_req, None, None)
                     })?
                 };
                 if let Some(mut hv) = maybe_hv {
@@ -827,11 +827,16 @@ fn query_peers(
         .map(|lb| lb.bus_ctx)
         .unwrap_or_else(|| bg_ctx.as_ref().unwrap());
     let rpc = RpcClient::new(nc_ref.clone(), Duration::ZERO);
-    // Fable M5: query `serves/practice-view` once before fanning out so
-    // `Slice::Practice` is only sent to hosts that advertise support for it
-    // (an older peer with a strict `Slice` enum would reject the whole request).
+    // Query opt-in slice capabilities (`serves/practice-view`, `serves/roster-view`)
+    // once before fanning out so an older peer with a strict `Slice` enum never
+    // receives an unknown slice variant and rejects the whole request.
     let practice_capable: Option<Vec<String>> = if req.only.contains(&Slice::Practice) {
         Some(agent_bus::practice_view_hosts(nc_ref).unwrap_or_default())
+    } else {
+        None
+    };
+    let roster_capable: Option<Vec<String>> = if req.only.contains(&Slice::Roster) {
+        Some(agent_bus::roster_view_hosts(nc_ref).unwrap_or_default())
     } else {
         None
     };
@@ -846,6 +851,7 @@ fn query_peers(
             let next_idx = &next_idx;
             let slots = &slots;
             let practice_capable = practice_capable.as_deref();
+            let roster_capable = roster_capable.as_deref();
             s.spawn(move || {
                 loop {
                     let i = next_idx.fetch_add(1, Ordering::Relaxed);
@@ -853,7 +859,15 @@ fn query_peers(
                         break;
                     };
                     let hv = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        query_one_peer(nc_ref, rpc, bctx, p, req, practice_capable)
+                        query_one_peer(
+                            nc_ref,
+                            rpc,
+                            bctx,
+                            p,
+                            req,
+                            practice_capable,
+                            roster_capable,
+                        )
                     })) {
                         Ok(Ok(v)) => v,
                         Ok(Err(e)) => Some(unreachable(p, format!("{e:#}"))),
@@ -878,11 +892,12 @@ fn query_peers(
         .collect()
 }
 
-/// Dispatches one remote `OP_MANAGE` call to `host`, stripping `Slice::Practice`
-/// unless `host` advertises `serves/practice-view` (so older peers never fail
+/// Dispatches one remote `OP_MANAGE` call to `host`, stripping opt-in slices
+/// (`Slice::Practice`, `Slice::Roster`) unless `host` advertises their
+/// corresponding `serves/*-view` capability (so older peers never fail
 /// deserialization on an unknown slice variant). Returns `Ok(None)` to skip the
-/// host when stripping `Slice::Practice` leaves no slices to query (never
-/// fabricating a zeroed reachable `HostView`).
+/// host when stripping leaves no slices to query (never fabricating a zeroed
+/// reachable `HostView`).
 fn query_one_peer(
     nc: &Conn,
     rpc: &RpcClient,
@@ -890,7 +905,9 @@ fn query_one_peer(
     host: &str,
     req: &Request,
     practice_capable: Option<&[String]>,
+    roster_capable: Option<&[String]>,
 ) -> anyhow::Result<Option<HostView>> {
+    let mut stripped_slices: Vec<Slice> = Vec::new();
     if req.only.contains(&Slice::Practice) {
         let owned_capable;
         let capable = match practice_capable {
@@ -901,17 +918,37 @@ fn query_one_peer(
             }
         };
         if !capable.iter().any(|h| h.eq_ignore_ascii_case(host)) {
-            let mut stripped = req.clone();
-            stripped.only.retain(|s| *s != Slice::Practice);
-            if stripped.only.is_empty() {
-                return Ok(None);
-            }
-            let mut hv = rpc.manage(bctx, host, &stripped)?;
-            if hv.reachable && !hv.slices.is_empty() && !hv.slices.contains(&Slice::Practice) {
-                hv.slices.push(Slice::Practice);
-            }
-            return Ok(Some(hv));
+            stripped_slices.push(Slice::Practice);
         }
+    }
+    if req.only.contains(&Slice::Roster) {
+        let owned_capable;
+        let capable = match roster_capable {
+            Some(list) => list,
+            None => {
+                owned_capable = agent_bus::roster_view_hosts(nc).unwrap_or_default();
+                owned_capable.as_slice()
+            }
+        };
+        if !capable.iter().any(|h| h.eq_ignore_ascii_case(host)) {
+            stripped_slices.push(Slice::Roster);
+        }
+    }
+    if !stripped_slices.is_empty() {
+        let mut stripped = req.clone();
+        stripped.only.retain(|s| !stripped_slices.contains(s));
+        if stripped.only.is_empty() {
+            return Ok(None);
+        }
+        let mut hv = rpc.manage(bctx, host, &stripped)?;
+        if hv.reachable && !hv.slices.is_empty() {
+            for s in stripped_slices {
+                if !hv.slices.contains(&s) {
+                    hv.slices.push(s);
+                }
+            }
+        }
+        return Ok(Some(hv));
     }
     rpc.manage(bctx, host, req).map(Some)
 }
@@ -952,6 +989,7 @@ pub(crate) fn local_host_with_version_and_caller(
     let wants_data = req.wants(Slice::Data);
     let wants_usage = req.wants(Slice::Usage);
     let wants_practice = req.wants(Slice::Practice);
+    let wants_roster = req.wants(Slice::Roster);
 
     let cap = if req.departed_limit > 0 {
         (req.departed_limit as usize).min(DEPARTED_LIMIT)
@@ -1037,7 +1075,109 @@ pub(crate) fn local_host_with_version_and_caller(
             }
         };
     }
+    if wants_roster {
+        hv.roster = match build_local_roster_view(ctx) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                eprintln!("agent: roster view unavailable: {e:#}");
+                None
+            }
+        };
+    }
     Ok(hv)
+}
+
+/// Builds `HostView.roster` for this host (`Slice::Roster`), combining
+/// runnable built-in harnesses on `$PATH`, local roster entries, live
+/// `config.json` `spawn.*` defaults, and `agent_roster::pick` for `"edit"`.
+pub(crate) fn build_local_roster_view(ctx: &Ctx) -> anyhow::Result<agent_wire::RosterView> {
+    let svc = ctx.service()?;
+    let live_cfg = svc.live_config();
+    let host_roster = super::roster::local_roster(ctx)?;
+
+    let mut harnesses = Vec::new();
+    for h in ["claude", "agy", "aider", "shell"] {
+        if h == "shell" || agent_roster::on_path(h) {
+            harnesses.push(h.to_string());
+        }
+    }
+
+    let opt_str = |s: &str| (!s.is_empty()).then(|| s.to_string());
+    let entries: Vec<agent_wire::RosterViewEntry> = host_roster
+        .entries
+        .iter()
+        .map(|ev| agent_wire::RosterViewEntry {
+            key: ev.key.clone(),
+            harness: ev.entry.harness.clone(),
+            model: ev.entry.model.clone(),
+            effort: opt_str(&ev.entry.effort),
+            available: ev.available,
+            unavailable: opt_str(&ev.unavailable),
+            speed: opt_str(&ev.entry.speed),
+            cost: opt_str(&ev.entry.cost),
+            tasks: ev.entry.tasks.clone(),
+        })
+        .collect();
+
+    let mut defaults = BTreeMap::new();
+    for h in &harnesses {
+        let resolved = agent_service::resolve_spawn_model_and_effort(
+            svc.backends(),
+            &live_cfg,
+            h,
+            "",
+            "",
+            true,
+            true,
+        );
+        if !resolved.model.is_empty() || !resolved.effort.is_empty() {
+            defaults.insert(
+                h.clone(),
+                agent_wire::SpawnDefault {
+                    model: opt_str(&resolved.model),
+                    effort: opt_str(&resolved.effort),
+                },
+            );
+        }
+    }
+
+    let pick_opts = agent_roster::PickOptions {
+        task: "edit".to_string(),
+        prefer: String::new(),
+    };
+    let recommended = match agent_roster::pick(
+        std::slice::from_ref(&host_roster),
+        &live_cfg.host,
+        &pick_opts,
+    ) {
+        Ok(picks) if !picks.is_empty() => {
+            let p = &picks[0];
+            Some(agent_wire::RosterPickDefault {
+                key: p.key.clone(),
+                harness: p.harness.clone(),
+                model: opt_str(&p.model),
+                effort: opt_str(&p.effort),
+                why: opt_str(&p.why),
+            })
+        }
+        _ => entries
+            .iter()
+            .find(|e| e.available)
+            .map(|e| agent_wire::RosterPickDefault {
+                key: e.key.clone(),
+                harness: e.harness.clone(),
+                model: opt_str(&e.model),
+                effort: e.effort.clone(),
+                why: None,
+            }),
+    };
+
+    Ok(agent_wire::RosterView {
+        harnesses,
+        entries,
+        defaults,
+        recommended,
+    })
 }
 
 /// Pre-call cacheability & file-watch probe for `OP_MANAGE`'s event-invalidated
@@ -1054,6 +1194,8 @@ pub(crate) fn local_host_with_version_and_caller(
 /// - `History`: untriggered `command_log`.
 /// - `Practice`: live git checkout (`HEAD`, blobs, `CHANGELOG.md`) and
 ///   caller-dependent `editable`/scrubbing state.
+/// - `Roster`: live `$PATH` harness probes, `usage-snapshot.json` limit
+///   status, and live `config.json` `spawn.*` defaults.
 ///
 /// Only subsets of `{Friction, Usage}` are cached: `Friction` is fully covered
 /// by `store_slice_seq` + `changed(friction)` events, `Usage` attaches a
@@ -1067,6 +1209,7 @@ pub(crate) fn manage_cache_pre(data_dir: &str, req: &Request) -> Option<Vec<agen
         || req.wants(Slice::Data)
         || req.wants(Slice::History)
         || req.wants(Slice::Practice)
+        || req.wants(Slice::Roster)
     {
         return None;
     }

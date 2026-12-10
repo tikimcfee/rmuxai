@@ -278,6 +278,7 @@ fn bus_run_serves_until_stopped() {
                     "transcript_tail",
                     "transcript_session",
                     "practice",
+                    "roster",
                 ]
             );
         }

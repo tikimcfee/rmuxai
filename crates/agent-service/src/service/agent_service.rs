@@ -258,19 +258,9 @@ pub fn validate_agent_name(name: &str) -> Result<()> {
 }
 
 /// Reports whether name can be used for a new agent (spawn, adopt):
-/// validate_agent_name, and not a name the message log uses for something
-/// else. A long message's handover copy is stored as sent by "send"
-/// (HANDOVER_SENDER), and a relay takes a message from "send" for one, so
-/// no agent's message may look like that.
+/// delegates to the canonical check in `agent_wire::validate_new_agent_name`.
 pub fn validate_new_agent_name(name: &str) -> Result<()> {
-    validate_agent_name(name)?;
-    if name == agent_store::HANDOVER_SENDER {
-        bail!(
-            "agent name {} is reserved: the message log stores a long message's handover copy as sent by it",
-            strconv::quote(name)
-        );
-    }
-    Ok(())
+    agent_wire::validate_new_agent_name(name).map_err(|e| anyhow!("{e}"))
 }
 
 /// hookedWait bounds how long a new agent's first message waits for its
