@@ -37,7 +37,7 @@ use crate::wire::{
     wrap_err,
 };
 
-const STAGE_CLIENT: HelloClient = HelloClient::from_clean_static("rmuxai-auto/stage");
+const STAGE_CLIENT: HelloClient = HelloClient::from_static_ascii("rmuxai-auto/stage");
 
 /// Request-env marker proving `agent stage` created a terminal.
 pub const STAGED_ENV_KEY: &str = "RMUXAI_STAGED";

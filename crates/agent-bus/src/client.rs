@@ -2206,20 +2206,26 @@ fn clean_json_map(o: &mut serde_json::Map<String, serde_json::Value>, clean_tool
     }
 }
 
-/// Sanitizes `tool_input` in place both as raw text and — when it is JSON —
-/// inside every decoded string value/key, so JSON-escaped control sequences
-/// (`\u001b]52;...`) cannot survive into `formatToolInput` when the CLI decodes
-/// `tool_input`.
+/// Sanitizes `tool_input` in place by stripping raw terminal controls, parsing
+/// strictly as JSON, cleaning every decoded string/key, and re-encoding. Fails
+/// closed (clears `s`) whenever strict JSON parsing or re-encoding fails (e.g.
+/// lone surrogates, out-of-range numbers, >128 nesting depth, or non-JSON) so a
+/// more permissive downstream decoder (`gojson`) cannot accept escaped control
+/// sequences (`\u001b]52;...`) that `serde_json` rejected.
 fn clean_tool_input_in_place(s: &mut String) {
     sanitize_terminal_in_place(s);
     if s.is_empty() {
         return;
     }
-    if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(s) {
-        clean_json(&mut val);
-        if let Ok(reencoded) = serde_json::to_string(&val) {
-            *s = reencoded;
+    match serde_json::from_str::<serde_json::Value>(s) {
+        Ok(mut val) => {
+            clean_json(&mut val);
+            match serde_json::to_string(&val) {
+                Ok(reencoded) => *s = reencoded,
+                Err(_) => s.clear(),
+            }
         }
+        Err(_) => s.clear(),
     }
 }
 
@@ -2576,7 +2582,8 @@ mod tests {
         assert_eq!(smuggled_ti["command"], "run ]52;c;evil");
 
         assert_eq!(doc["structured"]["tool_input"]["cmd"], "ls[2J");
-        assert_eq!(doc["plain"]["tool_input"], "rawtext\n\tok");
+        // Non-JSON plain text in `tool_input` fails closed to "".
+        assert_eq!(doc["plain"]["tool_input"], "");
         assert_eq!(doc["empty"]["tool_input"], "");
         assert!(doc["null_case"]["tool_input"].is_null());
 
@@ -2585,5 +2592,42 @@ mod tests {
             clean_single_line("flag\n\t\x1b\u{034F}\u{202E}ok"),
             "flagok"
         );
+    }
+
+    #[test]
+    fn clean_tool_input_fails_closed_on_serde_vs_gojson_differentials() {
+        let deep_150 = format!(
+            r#"{{"command":"\u001b]52;c;cHdu\u0007","z":{}{}}}"#,
+            "[".repeat(150),
+            "]".repeat(150),
+        );
+        let deep_505 = format!(
+            r#"{{"command":"\u001b]52;c;cHdu\u0007","z":{}{}}}"#,
+            "[".repeat(505),
+            "]".repeat(505),
+        );
+        let attacks = [
+            // 1. Lone surrogate paired with OSC 52 escape
+            r#"{"command":"\u001b]52;c;cHdu\u0007 \ud800"}"#.to_string(),
+            // 2. Out-of-range float literal rejected by serde_json, accepted by gojson
+            r#"{"command":"\u001b[2J","n":1e999}"#.to_string(),
+            // 3. Nesting > serde_json recursion limit (128) and > gojson decode limit (500)
+            deep_150,
+            deep_505,
+            // 4. C1 CSI in key + value paired with lone low surrogate
+            r#"{"k\u009b":"\u009b31m\udfff"}"#.to_string(),
+        ];
+        for raw in attacks {
+            let mut direct = raw.clone();
+            clean_tool_input_in_place(&mut direct);
+            assert_eq!(direct, "", "expected fail-closed clear for {raw:?}");
+
+            let mut doc = serde_json::json!({ "tool_input": raw });
+            clean_json_with_tool_inputs(&mut doc);
+            assert_eq!(
+                doc["tool_input"], "",
+                "clean_json_with_tool_inputs must fail closed"
+            );
+        }
     }
 }

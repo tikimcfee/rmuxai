@@ -69,6 +69,36 @@ fn format_tool_input_as_go() {
     assert_eq!(format_tool_input("[1]"), "");
 }
 
+#[test]
+fn format_tool_input_sanitizes_terminal_controls_on_gojson_edge_cases() {
+    // 1. Lone surrogate with JSON-escaped OSC 52 + BEL
+    let out1 = format_tool_input(r#"{"command":"\u001b]52;c;cHdu\u0007 \ud800"}"#);
+    assert_eq!(out1, "command: ]52;c;cHdu \u{fffd}");
+
+    // 2. Out-of-range float literal accepted by gojson
+    let out2 = format_tool_input(r#"{"command":"\u001b[2J","n":1e999}"#);
+    assert_eq!(out2, "command: [2J\n          n: 1e999");
+
+    // 3. Deep nesting (>128 and >500) with escaped OSC 52 in sibling field
+    for depth in [150usize, 505usize] {
+        let deep = format!(
+            r#"{{"command":"\u001b]52;c;cHdu\u0007","z":{}{}}}"#,
+            "[".repeat(depth),
+            "]".repeat(depth),
+        );
+        let out = format_tool_input(&deep);
+        assert!(
+            !out.contains('\x1b') && !out.contains('\x07'),
+            "depth={depth} leaked control char: {out:?}"
+        );
+        assert!(out.contains("command: ]52;c;cHdu"), "depth={depth}: {out:?}");
+    }
+
+    // 4. C1 control in both key and value with lone low surrogate
+    let out4 = format_tool_input(r#"{"k\u009b":"\u009b31m\udfff"}"#);
+    assert_eq!(out4, "k: 31m\u{fffd}");
+}
+
 // A report with no time (a peer that sent none, or one that didn't parse):
 // Go's time.Since saturates, and Round keeps the largest Duration; status
 // -v panicked on the overflow here.

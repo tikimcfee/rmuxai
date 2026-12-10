@@ -1807,3 +1807,192 @@ fn test_logs_scrub_json_grep_no_secret_oracle_and_single_stream_redaction() {
         "non-parts --json --scrub must not touch s.events"
     );
 }
+
+#[test]
+fn test_logs_terminal_fallback_redacts_when_scrub_enabled() {
+    crate::require_termd!();
+    let env = setup_logs();
+    write_test_file(
+        &env.cfg.log_path("worker"),
+        "$ curl -H 'Authorization: Bearer supersecret123456' https://example.com\r\nok\r\n",
+    );
+
+    // 1. Direct build_logs(..., scrub: true) hitting terminal-log fallback must redact secrets.
+    let (chunks, why) = build_logs(
+        &env.ctx,
+        "worker",
+        &LogsOptions {
+            lines: 50,
+            scrub: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let local_out: String = chunks.iter().map(|c| c.text.as_str()).collect();
+    assert!(
+        why.contains("terminal log"),
+        "expected terminal-log fallback hint, got {why:?}"
+    );
+    assert!(
+        !local_out.contains("supersecret123456"),
+        "build_logs(scrub: true) terminal fallback leaked secret:\n{local_out}"
+    );
+    assert!(
+        local_out.contains("Authorization: Bearer [redacted: token]"),
+        "build_logs(scrub: true) missing redaction marker:\n{local_out}"
+    );
+
+    // 2. serve_logs(..., terminal: false) hitting terminal-log fallback must also redact secrets.
+    let resp = serve_logs(
+        &env.ctx,
+        &agent_bus::Context::background(),
+        LogsRequest {
+            agent: "worker".into(),
+            lines: 50,
+            terminal: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        resp.hint.contains("terminal log"),
+        "expected serve_logs terminal-log fallback hint, got {:?}",
+        resp.hint
+    );
+    assert!(
+        !resp.output.contains("supersecret123456"),
+        "serve_logs(terminal: false) terminal fallback leaked secret:\n{}",
+        resp.output
+    );
+    assert!(
+        resp.output.contains("Authorization: Bearer [redacted: token]"),
+        "serve_logs(terminal: false) missing redaction marker:\n{}",
+        resp.output
+    );
+}
+
+#[test]
+fn test_logs_json_scrub_redacts_both_add_and_overriding_update_secrets() {
+    // An `op: add` event carrying secret #1, overridden by an `op: update`
+    // event with the same `id` carrying secret #2 (and replacing the earlier
+    // text in `s.events`). Both emitted JSON lines from `file.events` must be
+    // redacted, and neither secret may leak in `--json --scrub` or via `--grep`.
+    let add_ev = Event {
+        id: "t-override".into(),
+        op: agent_transcript::OP_ADD.into(),
+        kind: KIND_TOOL.into(),
+        ts: "2026-08-01T12:00:00Z".into(),
+        tool: Some(ToolEvent {
+            name: "Bash".into(),
+            tool_summary: ToolSummary {
+                target: "Authorization: Bearer addsecret111111".into(),
+                ..Default::default()
+            },
+            input: Some(
+                RawJson::from_json_str(r#"{"command":"Authorization: Bearer addsecret111111"}"#)
+                    .unwrap(),
+            ),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let update_ev = Event {
+        id: "t-override".into(),
+        op: OP_UPDATE.into(),
+        kind: KIND_TOOL.into(),
+        ts: "2026-08-01T12:00:01Z".into(),
+        tool: Some(ToolEvent {
+            name: "Bash".into(),
+            tool_summary: ToolSummary {
+                target: "echo done".into(),
+                ..Default::default()
+            },
+            result: Some(ToolResult {
+                status: agent_transcript::STATUS_OK.into(),
+                output: "Authorization: Bearer updsecret222222".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let make_session = || {
+        let file = agent_transcript::File {
+            session: agent_transcript::Session {
+                session_id: "sess-upd".into(),
+                harness: "claude".into(),
+                title: "Authorization: Bearer titlesecret333333".into(),
+                ..Default::default()
+            },
+            events: vec![add_ev.clone(), update_ev.clone()],
+            partial: false,
+            lines: 2,
+            skipped: 0,
+        };
+        let events = agent_transcript::latest(&file.events);
+        LogsSession { file, events }
+    };
+
+    // 1. Plain --json --scrub (non-parts): both add and update lines emitted & redacted.
+    let mut sessions = vec![make_session()];
+    let (chunks, _) = json_chunks(
+        &mut sessions,
+        &LogsOptions {
+            lines: 50,
+            json: true,
+            scrub: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let out: String = chunks.iter().map(|c| c.text.as_str()).collect();
+    let event_lines: Vec<&str> = out
+        .lines()
+        .filter(|l| l.contains(r#""type":"event""#))
+        .collect();
+    assert_eq!(
+        event_lines.len(),
+        2,
+        "expected both add and update event lines:\n{out}"
+    );
+    assert!(event_lines[0].contains(r#""op":"add""#), "{}", event_lines[0]);
+    assert!(event_lines[1].contains(r#""op":"update""#), "{}", event_lines[1]);
+    for secret in ["addsecret111111", "updsecret222222", "titlesecret333333"] {
+        assert!(!out.contains(secret), "leaked {secret} in --json --scrub:\n{out}");
+    }
+    assert!(
+        event_lines[0].contains("[redacted: token]"),
+        "add line missing redaction marker: {}",
+        event_lines[0]
+    );
+    assert!(
+        event_lines[1].contains("[redacted: token]"),
+        "update line missing redaction marker: {}",
+        event_lines[1]
+    );
+
+    // 2. --json --scrub --grep matching non-secret text in the update still emits
+    //    both add and update lines with both secrets redacted.
+    let mut grep_sessions = vec![make_session()];
+    let (grep_chunks, _) = json_chunks(
+        &mut grep_sessions,
+        &LogsOptions {
+            lines: 50,
+            json: true,
+            scrub: true,
+            grep: "echo done".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let grep_out: String = grep_chunks.iter().map(|c| c.text.as_str()).collect();
+    let grep_event_lines: Vec<&str> = grep_out
+        .lines()
+        .filter(|l| l.contains(r#""type":"event""#))
+        .collect();
+    assert_eq!(grep_event_lines.len(), 2, "expected both add+update:\n{grep_out}");
+    for secret in ["addsecret111111", "updsecret222222", "titlesecret333333"] {
+        assert!(!grep_out.contains(secret), "leaked {secret} in grep json:\n{grep_out}");
+    }
+}

@@ -351,7 +351,12 @@ pub fn build_logs(ctx: &Ctx, name: &str, o: &LogsOptions) -> anyhow::Result<(Vec
         if !log_exists(svc, name) && svc.agent(name).is_err() {
             return Err(no_log(svc, name));
         }
-        let chunks = terminal_log_chunks(svc, name, o.lines)?;
+        let mut chunks = terminal_log_chunks(svc, name, o.lines)?;
+        if o.scrub {
+            for c in &mut chunks {
+                c.text = agent_dream::scrub::redact(&c.text);
+            }
+        }
         return Ok((chunks, format!("printing {name}'s terminal log: {why}")));
     }
     if o.json {
@@ -424,11 +429,11 @@ fn is_path(arg: &str) -> bool {
     arg.contains('/') || arg.ends_with(".jsonl")
 }
 
-/// Redacts each session's title and collapsed `events` for text output,
-/// leaving `s.file.events` untouched (text output never reads `s.file.events`).
+/// Redacts each session's collapsed `events` for text output, leaving
+/// `s.file.events` and `s.file.session.title` untouched (text output never
+/// reads either).
 fn redact_text_sessions(sessions: &mut [LogsSession]) {
     for s in sessions {
-        s.file.session.title = redact_line(&s.file.session.title);
         s.events.iter_mut().for_each(redact_event);
     }
 }

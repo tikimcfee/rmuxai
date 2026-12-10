@@ -3,10 +3,11 @@ use crate::ops::{AttachMode, AttachPlan, AttachProbe, Ops, PaneInfo, Session, Se
 use crate::paths::{attach_binary, check_test_server, validate_namespace, validate_terminal_id};
 use crate::wire::{
     HelloClient, WireError, dial_namespace_as, ensure_daemon_as, is_not_running, is_wire_code,
-    needs_client_sanitize, request, request_raw, sanitize_client, with_read_conn_as, wrap_err,
+    request, request_raw, sanitize_client, with_read_conn_as, wrap_err,
 };
 use agent_base::gostd::strconv::quote;
 use anyhow::{Result, bail};
+use g3d_wire::needs_client_sanitize;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};

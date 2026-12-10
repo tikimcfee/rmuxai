@@ -468,8 +468,10 @@ fn format_tool_input(input: &str) -> String {
     let lines: Vec<String> = fields
         .iter()
         .map(|(k, raw)| {
-            let value = gojson::from_str::<String>(raw.get())
-                .unwrap_or_else(|_| raw.get().to_string());
+            let k = agent_base::util::sanitize_terminal(k);
+            let raw_val =
+                gojson::from_str::<String>(raw.get()).unwrap_or_else(|_| raw.get().to_string());
+            let value = agent_base::util::sanitize_terminal(&raw_val);
             format!(
                 "{k}: {}",
                 wrap_indented(&value, STATUS_WRAP_WIDTH, &format!("{STATUS_INDENT}  "))
