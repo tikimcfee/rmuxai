@@ -2911,6 +2911,67 @@ fn clean_agent_row(a: &mut agent_wire::AgentRow) {
     assert_clean_scalar(practice_stale);
 }
 
+fn clean_spawn_default(d: &mut agent_wire::SpawnDefault) {
+    let agent_wire::SpawnDefault { model, effort } = d;
+    clean_opt_string(model);
+    clean_opt_string(effort);
+}
+
+fn clean_roster_pick_default(p: &mut agent_wire::RosterPickDefault) {
+    let agent_wire::RosterPickDefault {
+        key,
+        harness,
+        model,
+        effort,
+        why,
+    } = p;
+    sanitize_terminal_in_place(key);
+    sanitize_terminal_in_place(harness);
+    clean_opt_string(model);
+    clean_opt_string(effort);
+    clean_opt_string(why);
+}
+
+fn clean_roster_view_entry(e: &mut agent_wire::RosterViewEntry) {
+    let agent_wire::RosterViewEntry {
+        key,
+        harness,
+        model,
+        effort,
+        available,
+        unavailable,
+        speed,
+        cost,
+        tasks,
+    } = e;
+    sanitize_terminal_in_place(key);
+    sanitize_terminal_in_place(harness);
+    sanitize_terminal_in_place(model);
+    clean_opt_string(effort);
+    assert_clean_scalar(available);
+    clean_opt_string(unavailable);
+    clean_opt_string(speed);
+    clean_opt_string(cost);
+    clean_vec_string(tasks);
+}
+
+fn clean_roster_view(r: &mut agent_wire::RosterView) {
+    let agent_wire::RosterView {
+        harnesses,
+        entries,
+        defaults,
+        recommended,
+    } = r;
+    clean_vec_string(harnesses);
+    for e in entries {
+        clean_roster_view_entry(e);
+    }
+    clean_btree_keys(defaults, clean_spawn_default);
+    if let Some(rec) = recommended {
+        clean_roster_pick_default(rec);
+    }
+}
+
 /// Sanitizes every string, map key, and nested JSON `tool_input` field of a
 /// typed [`agent_wire::HostView`] in place without a `serde_json::Value` DOM
 /// round-trip. Uses compile-time-exhaustive destructuring (zero `..` wildcards).
@@ -2939,6 +3000,7 @@ pub(crate) fn clean_host_view(v: &mut agent_wire::HostView) {
         practice_applied_ver,
         practice_drift,
         practice,
+        roster,
     } = v;
     sanitize_terminal_in_place(host);
     sanitize_terminal_in_place(bus_instance);
@@ -2976,6 +3038,9 @@ pub(crate) fn clean_host_view(v: &mut agent_wire::HostView) {
     assert_clean_scalar(practice_drift);
     if let Some(p) = practice {
         clean_practice_view(p);
+    }
+    if let Some(r) = roster {
+        clean_roster_view(r);
     }
 }
 
@@ -4049,6 +4114,34 @@ mod tests {
                     }],
                 }],
             }),
+            roster: Some(agent_wire::RosterView {
+                harnesses: vec![dirty("claude"), dirty("agy")],
+                entries: vec![agent_wire::RosterViewEntry {
+                    key: dirty("claude/opus@high"),
+                    harness: dirty("claude"),
+                    model: dirty("opus"),
+                    effort: Some(dirty("high")),
+                    available: false,
+                    unavailable: Some(dirty("quota exhausted")),
+                    speed: Some(dirty("medium")),
+                    cost: Some(dirty("high")),
+                    tasks: vec![dirty("edit"), dirty("review")],
+                }],
+                defaults: std::collections::BTreeMap::from([(
+                    dirty("claude"),
+                    agent_wire::SpawnDefault {
+                        model: Some(dirty("opus")),
+                        effort: Some(dirty("high")),
+                    },
+                )]),
+                recommended: Some(agent_wire::RosterPickDefault {
+                    key: dirty("claude/opus@high"),
+                    harness: dirty("claude"),
+                    model: Some(dirty("opus")),
+                    effort: Some(dirty("high")),
+                    why: Some(dirty("tasks include edit")),
+                }),
+            }),
         };
 
         let hv_json = serde_json::to_string(&hostile_hv).unwrap();
@@ -4079,6 +4172,14 @@ mod tests {
             );
         }
         assert!(typed_hv.data.tables.contains_key("agents_tbl[31m\n\tok"));
+        assert!(
+            typed_hv
+                .roster
+                .as_ref()
+                .unwrap()
+                .defaults
+                .contains_key("claude[31m\n\tok")
+        );
         assert!(!serde_json::to_string(&typed_hv).unwrap().contains('\x1b'));
 
         // 2. Hostile FleetHost with 3-level nested children, FleetReport maps, jobs, handoffs, findings.
@@ -4673,6 +4774,7 @@ mod tests {
             practice_applied_ver: 8,
             practice_drift: false,
             practice: None,
+            roster: None,
         }
     }
 
