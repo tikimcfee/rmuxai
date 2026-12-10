@@ -380,23 +380,41 @@ fn has_nkey_candidate(bytes: &[u8]) -> bool {
     false
 }
 
-/// Exact pre-check for [`CURL_USER_RE`]: requires `"curl"`, a whitespace-framed
-/// `-u` flag (conservatively allowing non-ASCII bytes for Unicode `\s`), and a
-/// `:` somewhere after `-u`.
+#[inline]
+fn is_ascii_regex_ws(b: u8) -> bool {
+    // Matches `regex` ASCII `\s` (`\t`, `\n`, `\x0B`, `\x0C`, `\r`, `' '`).
+    // Unlike `u8::is_ascii_whitespace`, this includes `\x0B` (vertical tab).
+    matches!(b, b'\t'..=b'\r' | b' ')
+}
+
+/// Exact linear-time pre-check for [`CURL_USER_RE`]: requires `"curl"`, a
+/// whitespace-framed `-u` flag (conservatively allowing non-ASCII bytes for
+/// Unicode `\s`), and a `:` somewhere after `-u`.
 fn has_curl_u_candidate(bytes: &[u8]) -> bool {
-    if CURL_FINDER.find(bytes).is_none() {
+    let Some(curl_pos) = CURL_FINDER.find(bytes) else {
+        return false;
+    };
+    let Some(last_colon) = memchr::memrchr(b':', bytes) else {
+        return false;
+    };
+    // `CURL_USER_PATTERN` requires `curl`, then `\s-u\s+`, then `:` later on the
+    // line, so `u_pos > curl_pos + 4` and `u_pos + 2 < last_colon` are necessary.
+    if curl_pos + 4 >= last_colon {
         return false;
     }
-    for u_pos in DASH_U_FINDER.find_iter(bytes) {
-        let before_ok = u_pos > 0 && {
+    for u_pos in DASH_U_FINDER.find_iter(&bytes[..last_colon]) {
+        if u_pos <= curl_pos + 4 || u_pos + 2 >= last_colon {
+            continue;
+        }
+        let before_ok = {
             let b = bytes[u_pos - 1];
-            b.is_ascii_whitespace() || !b.is_ascii()
+            is_ascii_regex_ws(b) || !b.is_ascii()
         };
-        let after_ok = u_pos + 2 < bytes.len() && {
+        let after_ok = {
             let b = bytes[u_pos + 2];
-            b.is_ascii_whitespace() || !b.is_ascii()
+            is_ascii_regex_ws(b) || !b.is_ascii()
         };
-        if before_ok && after_ok && memchr::memchr(b':', &bytes[u_pos + 2..]).is_some() {
+        if before_ok && after_ok {
             return true;
         }
     }
@@ -437,16 +455,20 @@ fn is_ci_extra_char(c: char) -> bool {
 
 /// Runs [`KEYED_RE`] only over tiny windows around [`KEYED_HINT_RE`] hits
 /// (instead of scanning full multi-KiB lines byte-by-byte), preserving exact
-/// leftmost-first match boundaries, Unicode `\b` look-behind, and zero-alloc
-/// no-op behavior.
+/// leftmost-first match boundaries, Unicode `\b` look-behind, linear-time
+/// worst-case behavior, and zero-alloc no-op behavior.
 fn replace_keyed_if_changed(src: &str) -> Option<String> {
     let bytes = src.as_bytes();
     let mut out: Option<String> = None;
     let mut last_end = 0usize;
     let mut scan_floor = 0usize;
+    // Watermark for non-matching hints so overlapping ident/value runs never
+    // re-scan quadratically. Separate from `scan_floor` so `w` still walks left
+    // across an ident run when `m.start() > hm.start()`.
+    let mut skip_until = 0usize;
 
     for hm in KEYED_HINT_RE.find_iter(src) {
-        if hm.start() < scan_floor {
+        if hm.start() < scan_floor.max(skip_until) {
             continue;
         }
 
@@ -489,6 +511,7 @@ fn replace_keyed_if_changed(src: &str) -> Option<String> {
                 }
             }
         }
+        let ident_end = r;
         // Optional `(?:\\?["'])?` before `[:=]`.
         if bytes.get(r) == Some(&b'\\') && matches!(bytes.get(r + 1), Some(b'"' | b'\'')) {
             r += 2;
@@ -499,7 +522,7 @@ fn replace_keyed_if_changed(src: &str) -> Option<String> {
         while r < bytes.len() {
             let b = bytes[r];
             if b < 0x80 {
-                if b.is_ascii_whitespace() {
+                if is_ascii_regex_ws(b) {
                     r += 1;
                 } else {
                     break;
@@ -514,6 +537,7 @@ fn replace_keyed_if_changed(src: &str) -> Option<String> {
             }
         }
         if !matches!(bytes.get(r), Some(b':' | b'=')) {
+            skip_until = skip_until.max(ident_end);
             continue;
         }
         r += 1;
@@ -521,7 +545,7 @@ fn replace_keyed_if_changed(src: &str) -> Option<String> {
         while r < bytes.len() {
             let b = bytes[r];
             if b < 0x80 {
-                if b.is_ascii_whitespace() {
+                if is_ascii_regex_ws(b) {
                     r += 1;
                 } else {
                     break;
@@ -541,6 +565,7 @@ fn replace_keyed_if_changed(src: &str) -> Option<String> {
         } else if matches!(bytes.get(r), Some(b'"' | b'\'')) {
             r += 1;
         }
+        let val_start = r;
         // Scan greedy value `[A-Za-z0-9_\-./+=!@#$%^*~]{6,}` (plus `ſ`/`K`).
         let mut val_chars = 0usize;
         while r < bytes.len() {
@@ -563,6 +588,7 @@ fn replace_keyed_if_changed(src: &str) -> Option<String> {
             }
         }
         if val_chars < 6 {
+            skip_until = skip_until.max(ident_end);
             continue;
         }
 
@@ -571,10 +597,42 @@ fn replace_keyed_if_changed(src: &str) -> Option<String> {
         // with `m.start() <= hm.start()` guarantees `hm` is inside `c[1]` and
         // `r` cannot truncate a later unrelated match.
         let Some(c) = KEYED_RE.captures_at(&src[..r], w) else {
+            if r == bytes.len() {
+                // Searched to EOF from `w` with no match anywhere in `src[w..]`.
+                break;
+            }
+            // No match ends at or before `r`. Any match starting in `[w..r)` that
+            // extends past `r` must have its ident ending at `r` (before `Q/W/:`)
+            // or immediately before a trailing `=` at `r - 1` (before `W/Q` at `r`,
+            // e.g. `my_key=token="123456"`). Everything before that tail ident is
+            // dead and can be skipped in O(1).
+            let mut tail = r;
+            if tail > val_start && bytes[tail - 1] == b'=' {
+                tail -= 1;
+            }
+            while tail > val_start {
+                let prev_b = bytes[tail - 1];
+                if prev_b < 0x80 {
+                    if is_key_ident_byte(prev_b) {
+                        tail -= 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    let ch = src[val_start..tail].chars().next_back().unwrap();
+                    if is_ci_extra_char(ch) {
+                        tail -= ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            skip_until = skip_until.max(tail).max(ident_end);
             continue;
         };
         let m = c.get(0).unwrap();
         if m.start() > hm.start() {
+            skip_until = skip_until.max(m.start());
             continue;
         }
         scan_floor = m.end();
@@ -1080,8 +1138,9 @@ mod tests {
     }
 
     /// Original unconditional 11-pass chain kept as a test-only oracle to prove
-    /// byte-for-byte parity of [`redact`]'s `RegexSet` pre-filter and
-    /// conditional-replace fast paths across every stage interaction.
+    /// byte-for-byte parity of [`redact`]'s SIMD literal pre-filters, localized
+    /// `KEYED_RE` window matching, and conditional-replace fast paths across
+    /// every stage interaction.
     fn redact_unfiltered_reference(text: &str) -> String {
         let t = KEY_BLOCK_RE.replace_all(text, "[redacted: private key]");
         let t = URL_RE.replace_all(&t, |c: &regex::Captures<'_>| {
@@ -1192,18 +1251,32 @@ mod tests {
     fn unicode_ascii_case_fold_extras_are_exhaustive() {
         // Prove against the installed `regex` crate over all Unicode scalar
         // values that `is_ci_extra_char` covers every non-ASCII code point
-        // matched by `(?i)[A-Za-z]`.
+        // matched by `(?i)[A-Za-z]`, and that `is_ascii_regex_ws` +
+        // `char::is_whitespace` match `regex` `\s` with zero discrepancies.
         let ascii_alpha_ci = Regex::new(r"^(?i)[A-Za-z]$").unwrap();
+        let regex_ws = Regex::new(r"^\s$").unwrap();
         let mut buf = [0u8; 4];
-        for cp in 0x80u32..=0x10FFFF {
+        for cp in 0u32..=0x10FFFF {
             let Some(ch) = char::from_u32(cp) else {
                 continue;
             };
             let s = ch.encode_utf8(&mut buf);
+            if cp >= 0x80 {
+                assert_eq!(
+                    ascii_alpha_ci.is_match(s),
+                    is_ci_extra_char(ch),
+                    "Unicode (?i)[A-Za-z] mismatch at U+{cp:04X}"
+                );
+            }
+            let expected_ws = if cp < 0x80 {
+                is_ascii_regex_ws(cp as u8)
+            } else {
+                ch.is_whitespace()
+            };
             assert_eq!(
-                ascii_alpha_ci.is_match(s),
-                is_ci_extra_char(ch),
-                "Unicode (?i)[A-Za-z] mismatch at U+{cp:04X}"
+                regex_ws.is_match(s),
+                expected_ws,
+                "regex \\s whitespace mismatch at U+{cp:04X}"
             );
         }
     }
@@ -1262,6 +1335,38 @@ mod tests {
             format!("S{}!{nkey}", "A".repeat(20)),
             "curl -u\u{00A0}admin:pass9 https://x.test".into(),
             "curl\u{00A0}-u admin:pass9 https://x.test".into(),
+            // ASCII vertical tab `\x0B` (matched by regex `\s`, omitted by `u8::is_ascii_whitespace`):
+            "password\x0b=hunter2x9".into(),
+            "password=\x0bhunter2x9".into(),
+            "token\x0b: abc123def".into(),
+            "token:\x0babc123def".into(),
+            "curl\x0b-u admin:hunter2 https://x.test".into(),
+            "curl -u\x0badmin:hunter2 https://x.test".into(),
+            "curl\x0b-u\x0balice:s3cret1 http://x.test".into(),
+            // Keyed window skip_until edge cases (tail ident + trailing `=` + `\b` after Unicode `\w`):
+            "my_key=foo_token:123456".into(),
+            "my_key=foo_token\":123456".into(),
+            "my_key=foo_token\\\":123456".into(),
+            "my_key=foo_token : 123456".into(),
+            "my_key=token=\"123456\"".into(),
+            "my_key=token= 123456".into(),
+            "my_key=token=\x0b123456".into(),
+            "my_key=\"token=\"123456\"".into(),
+            "my_key=a_token\u{212A}=\"123456\"".into(),
+            "my_key=12345=token=\"123456\"".into(),
+            "my_key=my_key=token=123456".into(),
+            "my_key=foo_token=bar_token:123456".into(),
+            "my_key=foo_token==\"123456\"".into(),
+            "ékey-token=123456".into(),
+            format!("é{}-token=123456", "key_".repeat(128)),
+            // Linear-time regression cases (previously O(N^2) without skip_until / memrchr):
+            "key_".repeat(10_000),
+            format!("{}123456", "my_key=".repeat(10_000)),
+            format!("{}token=123456", "my_key=".repeat(10_000)),
+            format!("{}token=\"123456\"", "my_key=".repeat(10_000)),
+            format!("my_key={}=\"123456\"", "key_".repeat(10_000)),
+            format!("curl{}", " -u ".repeat(10_000)),
+            format!("curl{}:", " -u ".repeat(10_000)),
             sk_ant.clone(),
             sk_plain,
             stripe,
@@ -1346,7 +1451,7 @@ mod tests {
             "git@github.com:org/repo.git".into(),
         ];
 
-        for sep in ["", " ", "\n"] {
+        for sep in ["", " ", "\x0b", "\n"] {
             for a in &fragments {
                 for b in &fragments {
                     let s = format!("{a}{sep}{b}");
@@ -1380,7 +1485,63 @@ mod tests {
             );
             checked += 1;
         }
-        assert!(checked >= 2_400, "checked={checked}");
+
+        // Deterministic adversarial fuzz over tricky `replace_keyed_if_changed`
+        // and `has_curl_u_candidate` atoms (including `\x0B`, `=`, `:`, quotes,
+        // escapes, `my_key`, Unicode `\w`, and `ſ`/`K`).
+        let atoms = [
+            "my_key",
+            "key_",
+            "key",
+            "token",
+            "tokens",
+            "password",
+            "api_key",
+            "curl",
+            "-u",
+            "=",
+            ":",
+            "\"",
+            "'",
+            "\\",
+            " ",
+            "\x0b",
+            "\t",
+            "\n",
+            "\u{00A0}",
+            "\u{212A}",
+            "\u{017F}",
+            "é",
+            "-",
+            "_",
+            "123456",
+            "abc123",
+            "ab",
+            "x:y",
+            "user:pass9",
+        ];
+        let mut rng = 0x5EED_CAFE_1234_5678u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut s = String::new();
+        for _ in 0..3_000 {
+            s.clear();
+            let parts = (next_u64() as usize % 10) + 1;
+            for _ in 0..parts {
+                s.push_str(atoms[next_u64() as usize % atoms.len()]);
+            }
+            assert_eq!(
+                redact(&s),
+                redact_unfiltered_reference(&s),
+                "fuzz parity mismatch for {s:?}"
+            );
+            checked += 1;
+        }
+        assert!(checked >= 5_400, "checked={checked}");
     }
 
     #[test]
