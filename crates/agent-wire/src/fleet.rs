@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::events::{ClientFocus, FocusEvent, MessageLine};
 use crate::practice_view::PracticeView;
+use crate::roster_view::RosterView;
 use crate::serde_helpers::{
     default_task_priority, default_task_version, default_true, is_false, is_true, is_zero_i64,
     is_zero_u64, null_default,
@@ -70,13 +71,14 @@ pub enum Slice {
     Data,
     Usage,
     Practice,
+    Roster,
     Tasks,
     Decisions,
 }
 
 impl Slice {
     /// All default slices (`HOST_ALL` + `FLEET_ALL`), excluding opt-in
-    /// [`Slice::Practice`].
+    /// [`Slice::Practice`] and [`Slice::Roster`].
     pub const ALL: [Slice; 8] = [
         Slice::Agents,
         Slice::Sessions,
@@ -89,7 +91,8 @@ impl Slice {
     ];
 
     /// Default host slices included when `only` is empty (`OP_MANAGE`).
-    /// [`Slice::Practice`] is intentionally opt-in (requested explicitly via `only`).
+    /// [`Slice::Practice`] and [`Slice::Roster`] are intentionally opt-in
+    /// (requested explicitly via `only`).
     pub const HOST_ALL: [Slice; 6] = [
         Slice::Agents,
         Slice::Sessions,
@@ -110,6 +113,10 @@ impl Slice {
         matches!(self, Slice::Tasks | Slice::Decisions)
     }
 
+    pub fn is_opt_in(self) -> bool {
+        matches!(self, Slice::Practice | Slice::Roster)
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Slice::Agents => "agents",
@@ -119,6 +126,7 @@ impl Slice {
             Slice::Data => "data",
             Slice::Usage => "usage",
             Slice::Practice => "practice",
+            Slice::Roster => "roster",
             Slice::Tasks => "tasks",
             Slice::Decisions => "decisions",
         }
@@ -133,6 +141,7 @@ impl Slice {
             "data" => Slice::Data,
             "usage" => Slice::Usage,
             "practice" => Slice::Practice,
+            "roster" => Slice::Roster,
             "tasks" => Slice::Tasks,
             "decisions" => Slice::Decisions,
             _ => return None,
@@ -149,22 +158,22 @@ pub fn canonical_slices(slices: impl IntoIterator<Item = Slice>) -> Vec<Slice> {
 }
 
 /// Whether `slices` covers every default slice (empty means all default slices).
-/// Returns `false` when opt-in [`Slice::Practice`] is present so callers do not
-/// collapse an explicit practice request to `only: []`.
+/// Returns `false` when an opt-in slice ([`Slice::Practice`] or [`Slice::Roster`])
+/// is present so callers do not collapse an explicit opt-in request to `only: []`.
 pub fn is_all_slices(slices: &[Slice]) -> bool {
     slices.is_empty()
         || (Slice::HOST_ALL.iter().all(|s| slices.contains(s))
             && Slice::FLEET_ALL.iter().all(|s| slices.contains(s))
-            && !slices.contains(&Slice::Practice))
+            && !slices.iter().any(|s| s.is_opt_in()))
 }
 
 /// Whether `slices` covers every default host-level slice (`Slice::HOST_ALL`, or empty).
-/// Returns `false` when opt-in [`Slice::Practice`] is present so explicit
-/// practice requests never collapse to `only: []`.
+/// Returns `false` when an opt-in slice ([`Slice::Practice`] or [`Slice::Roster`])
+/// is present so explicit opt-in requests never collapse to `only: []`.
 pub fn is_all_host_slices(slices: &[Slice]) -> bool {
     slices.is_empty()
         || (Slice::HOST_ALL.iter().all(|s| slices.contains(s))
-            && !slices.contains(&Slice::Practice))
+            && !slices.iter().any(|s| s.is_opt_in()))
 }
 
 /// Filters `slices` down to host-level slices in canonical order.
@@ -183,14 +192,14 @@ pub fn parse_slices(s: &str) -> Result<Vec<Slice>, String> {
         }
         let Some(slice) = Slice::parse(p) else {
             return Err(format!(
-                "unknown slice {p:?} (want agents, sessions, friction, history, data, usage, practice, tasks, decisions)"
+                "unknown slice {p:?} (want agents, sessions, friction, history, data, usage, practice, roster, tasks, decisions)"
             ));
         };
         out.push(slice);
     }
     if out.is_empty() {
         return Err(
-            "expected at least one slice (agents, sessions, friction, history, data, usage, practice, tasks, decisions)"
+            "expected at least one slice (agents, sessions, friction, history, data, usage, practice, roster, tasks, decisions)"
                 .to_string(),
         );
     }
@@ -1084,8 +1093,8 @@ pub struct ManageRequest {
 impl ManageRequest {
     /// Whether this request asks for `slice`.
     pub fn wants(&self, slice: Slice) -> bool {
-        if slice == Slice::Practice {
-            self.only.contains(&Slice::Practice)
+        if slice.is_opt_in() {
+            self.only.contains(&slice)
         } else {
             self.only.is_empty() || self.only.contains(&slice)
         }
@@ -1257,6 +1266,10 @@ pub struct HostView {
     /// and only when `only` explicitly asks for `practice`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub practice: Option<PracticeView>,
+    /// Host roster and spawn defaults (`Slice::Roster`), filled only when
+    /// `only` explicitly asks for `roster`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roster: Option<RosterView>,
 }
 
 impl HostView {
@@ -1272,8 +1285,8 @@ impl HostView {
 
     /// Whether this host view includes `slice` (empty [`Self::slices`] means a full default view).
     pub fn has_slice(&self, slice: Slice) -> bool {
-        if slice == Slice::Practice {
-            self.slices.contains(&Slice::Practice)
+        if slice.is_opt_in() {
+            self.slices.contains(&slice)
         } else {
             self.slices.is_empty() || self.slices.contains(&slice)
         }
@@ -1312,6 +1325,9 @@ impl HostView {
         }
         if !kept.contains(&Slice::Practice) {
             self.practice = None;
+        }
+        if !kept.contains(&Slice::Roster) {
+            self.roster = None;
         }
         self.slices = if is_all_host_slices(&kept) && !kept.is_empty() {
             Vec::new()

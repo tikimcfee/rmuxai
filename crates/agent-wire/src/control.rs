@@ -174,6 +174,10 @@ pub const CONTROL_EV_BUS: &str = "bus";
 /// supports `Slice::Practice` reads and the local practice write ops.
 pub const CAP_PRACTICE: &str = "practice";
 
+/// Capability advertised in [`ControlHelloData::capabilities`] when this host
+/// supports opt-in `Slice::Roster` reads and the person-only `OP_SPAWN` op.
+pub const CAP_ROSTER: &str = "roster";
+
 /// Event marker for a terminal [`ControlClosingEvent`] frame pushed right
 /// before `control.sock` closes a connection.
 pub const CONTROL_EV_CLOSING: &str = "closing";

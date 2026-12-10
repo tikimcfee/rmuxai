@@ -319,6 +319,7 @@ fn merge_host_slices(
             Slice::Data => slot.data = hv.data.clone(),
             Slice::Usage => slot.llm_usage = hv.llm_usage.clone(),
             Slice::Practice => slot.practice = hv.practice.clone(),
+            Slice::Roster => slot.roster = hv.roster.clone(),
             Slice::Tasks | Slice::Decisions => {}
         }
     }
@@ -2181,7 +2182,7 @@ impl Model {
                     }) {
                         let wanted: Vec<Slice> = host_slices(&self.wanted_slices_vec())
                             .into_iter()
-                            .filter(|s| *s != Slice::Practice)
+                            .filter(|s| !s.is_opt_in())
                             .collect();
                         return self.read_host(&e.host, &wanted);
                     }
@@ -2257,7 +2258,8 @@ impl Model {
                 // Outranks any read already running: its answer predates the drop.
                 let seq = self.reads.next();
                 self.reads.mark_slices_shown(host, &Slice::HOST_ALL, seq);
-                self.reads.mark_slices_shown(host, &[Slice::Practice], seq);
+                self.reads
+                    .mark_slices_shown(host, &[Slice::Practice, Slice::Roster], seq);
                 self.reads.stale.remove(host);
                 self.reads.stale_departed.remove(host);
                 self.reads.came_up.remove(host);
@@ -2403,6 +2405,9 @@ impl Model {
                     } else {
                         self.read_host_versioned(host, &[Slice::Practice], bus_instance, host_ver)
                     }
+                }
+                "roster" => {
+                    self.read_host_versioned(host, &[Slice::Roster], bus_instance, host_ver)
                 }
                 "history" => self.read_host(host, &[Slice::History]),
                 // llm-exp's usage widget rewrote that host's snapshot (`agent bus announce
@@ -3866,10 +3871,64 @@ mod tests {
             }
         );
 
-        // roster and unknown kinds trigger no manage view read.
+        // roster is opt-in (ignored until wanted), and unknown kinds trigger no read.
         for what in ["roster", "future_kind"] {
             assert_eq!(m.on_bus(&changed("hub", what)), Effect::None, "{what}");
         }
+        // Once Slice::Roster is wanted, changed(roster) triggers a host read for Roster.
+        assert_eq!(
+            m.want_slice(Slice::Roster),
+            Effect::Refresh {
+                slices: vec![Slice::Roster],
+                fresh: false,
+            }
+        );
+        let roster_read = one_read(m.on_bus(&changed("hub", "roster")));
+        assert_eq!(roster_read.host, "hub");
+        assert_eq!(roster_read.slices, vec![Slice::Roster]);
+        // Merging a Roster read updates hv.roster without dropping existing agents.
+        let before_agents = m.view.hosts[0].agents.len();
+        m.host_read_done(
+            &roster_read,
+            Ok(View {
+                host: "hub".to_string(),
+                hosts: vec![HostView {
+                    host: "hub".to_string(),
+                    reachable: true,
+                    slices: vec![Slice::Roster],
+                    roster: Some(agent_manage::RosterView {
+                        harnesses: vec!["claude".to_string(), "shell".to_string()],
+                        ..Default::default()
+                    }),
+                    bus_instance: "bus-r1".to_string(),
+                    host_ver: 50,
+                    ..HostView::default()
+                }],
+                ..View::default()
+            }),
+            now(),
+        );
+        assert_eq!(m.view.hosts[0].agents.len(), before_agents);
+        assert_eq!(
+            m.view.hosts[0]
+                .roster
+                .as_ref()
+                .map(|r| r.harnesses.as_slice()),
+            Some(&["claude".to_string(), "shell".to_string()][..])
+        );
+        // Versioned changed(roster) at <= 50 is skipped; at 51 triggers a Roster read.
+        let ev_stale = agent_wire::KindedEvent::Changed(agent_wire::ChangedEvent {
+            host: "hub".to_string(),
+            what: "roster".to_string(),
+            id: "config".to_string(),
+            at: agent_wire::Time::default(),
+        });
+        assert_eq!(m.on_event_at(&ev_stale, "bus-r1", 50), Effect::None);
+        let r_next = one_read(m.on_event_at(&ev_stale, "bus-r1", 51));
+        assert_eq!(r_next.host, "hub");
+        assert_eq!(r_next.slices, vec![Slice::Roster]);
+        // Clear pending read before subsequent checks.
+        m.host_read_done(&r_next, Err("cancelled".to_string()), now());
 
         // When only Agents is wanted (wall default), friction, history, tasks, and decisions
         // changes do nothing.

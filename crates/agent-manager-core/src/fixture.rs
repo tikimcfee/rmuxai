@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 use agent_manage::llm_usage::{ClaudeLimits, ExtraUsage, Limit, MoneyUsage, QuotaBar, QuotaBars};
 use agent_manage::{
     AgentRow, Backup, DataReport, DecisionOptionRow, DecisionRow, Footprint, FrictionRow,
-    HistoryRow, HostView, LlmUsage, MessageLine, SessionRow, SessionState, TaskRow, Time, Tokens,
-    Usage, View,
+    HistoryRow, HostView, LlmUsage, MessageLine, RosterPickDefault, RosterView, RosterViewEntry,
+    SessionRow, SessionState, SpawnDefault, TaskRow, Time, Tokens, Usage, View,
 };
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 
@@ -695,6 +695,7 @@ pub fn view(now: DateTime<Utc>) -> View {
         friction: friction(now),
         history: history(&mut rng, now, &m_names, 80),
         llm_usage: Some(llm_usage(now)),
+        roster: Some(hub_roster()),
         ..HostView::default()
     };
 
@@ -775,6 +776,7 @@ pub fn view(now: DateTime<Utc>) -> View {
         }],
         history: history(&mut rng, now, &["phone-shell", "phone-shell-ui"], 40),
         llm_usage: None,
+        roster: Some(phone_roster()),
         ..HostView::default()
     };
 
@@ -946,6 +948,99 @@ pub fn view(now: DateTime<Utc>) -> View {
     }
 }
 
+fn hub_roster() -> RosterView {
+    RosterView {
+        harnesses: vec![
+            "claude".to_string(),
+            "agy".to_string(),
+            "aider".to_string(),
+            "shell".to_string(),
+        ],
+        entries: vec![
+            RosterViewEntry {
+                key: "claude/opus".to_string(),
+                harness: "claude".to_string(),
+                model: "opus".to_string(),
+                effort: Some("high".to_string()),
+                available: true,
+                unavailable: None,
+                speed: Some("medium".to_string()),
+                cost: Some("high".to_string()),
+                tasks: vec![
+                    "edit".to_string(),
+                    "review".to_string(),
+                    "design".to_string(),
+                ],
+            },
+            RosterViewEntry {
+                key: "agy/pro".to_string(),
+                harness: "agy".to_string(),
+                model: "pro".to_string(),
+                effort: None,
+                available: true,
+                unavailable: None,
+                speed: Some("fast".to_string()),
+                cost: Some("medium".to_string()),
+                tasks: vec!["edit".to_string(), "feature".to_string()],
+            },
+        ],
+        defaults: BTreeMap::from([
+            (
+                "claude".to_string(),
+                SpawnDefault {
+                    model: Some("opus".to_string()),
+                    effort: Some("high".to_string()),
+                },
+            ),
+            (
+                "agy".to_string(),
+                SpawnDefault {
+                    model: Some("pro".to_string()),
+                    effort: None,
+                },
+            ),
+        ]),
+        recommended: Some(RosterPickDefault {
+            key: "claude/opus".to_string(),
+            harness: "claude".to_string(),
+            model: Some("opus".to_string()),
+            effort: Some("high".to_string()),
+            why: Some("strong for edit".to_string()),
+        }),
+    }
+}
+
+fn phone_roster() -> RosterView {
+    RosterView {
+        harnesses: vec!["claude".to_string(), "shell".to_string()],
+        entries: vec![RosterViewEntry {
+            key: "claude/sonnet".to_string(),
+            harness: "claude".to_string(),
+            model: "sonnet".to_string(),
+            effort: Some("medium".to_string()),
+            available: true,
+            unavailable: None,
+            speed: Some("fast".to_string()),
+            cost: Some("low".to_string()),
+            tasks: vec!["edit".to_string(), "chat".to_string()],
+        }],
+        defaults: BTreeMap::from([(
+            "claude".to_string(),
+            SpawnDefault {
+                model: Some("sonnet".to_string()),
+                effort: Some("medium".to_string()),
+            },
+        )]),
+        recommended: Some(RosterPickDefault {
+            key: "claude/sonnet".to_string(),
+            harness: "claude".to_string(),
+            model: Some("sonnet".to_string()),
+            effort: Some("medium".to_string()),
+            why: Some("fast for edit".to_string()),
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -968,6 +1063,9 @@ mod tests {
         assert!(all.iter().any(|r| !r.parent_session.is_empty()));
         assert!(all.iter().any(|r| r.usage_with_subagents.is_some()));
         assert!(v.hosts[0].llm_usage.is_some() && v.hosts[2].llm_usage.is_none());
+        assert!(v.hosts[0].roster.is_some());
+        assert!(v.hosts[1].roster.is_none());
+        assert!(v.hosts[2].roster.is_some());
         assert_eq!(
             v.hosts[2]
                 .sessions

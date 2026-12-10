@@ -83,6 +83,7 @@ pub const CLOSING_TOO_MANY_CONNECTIONS: &str = trim_eol(include_str!(
 pub const REPLY_HELLO: &str = trim_eol(include_str!("../testdata/control/reply_hello.json"));
 pub const REPLY_OK: &str = trim_eol(include_str!("../testdata/control/reply_ok.json"));
 pub const REPLY_ERROR: &str = trim_eol(include_str!("../testdata/control/reply_error.json"));
+pub const REPLY_SPAWN_OK: &str = trim_eol(include_str!("../testdata/control/reply_spawn_ok.json"));
 
 const CONTROL_EVENTS: &[GoldenControlLine] = &[
     GoldenControlLine {
@@ -166,6 +167,11 @@ const CONTROL_REPLIES: &[GoldenControlLine] = &[
         kind: GoldenLineKind::Reply,
         json: REPLY_ERROR,
     },
+    GoldenControlLine {
+        name: "reply_spawn_ok",
+        kind: GoldenLineKind::Reply,
+        json: REPLY_SPAWN_OK,
+    },
 ];
 
 const CONTROL_LINES: &[GoldenControlLine] = &[
@@ -184,6 +190,7 @@ const CONTROL_LINES: &[GoldenControlLine] = &[
     CONTROL_REPLIES[0],
     CONTROL_REPLIES[1],
     CONTROL_REPLIES[2],
+    CONTROL_REPLIES[3],
 ];
 
 /// All golden `control.sock` pushed bus events (`ev: "bus"`), one per
@@ -215,12 +222,12 @@ mod tests {
 
     use crate::{
         AGENT_CHANGE_REASON_CLEANUP, AGENT_CHANGE_REMOVED, AgentChangeEvent, CAP_PRACTICE,
-        CHANGED_TASKS, CONNECTED_START, CONTROL_CLOSE_SLOW_SUBSCRIBER,
+        CAP_ROSTER, CHANGED_TASKS, CONNECTED_START, CONTROL_CLOSE_SLOW_SUBSCRIBER,
         CONTROL_CLOSE_TOO_MANY_CONNECTIONS, CONTROL_EV_BUS, CONTROL_EV_CLOSING, ChangedEvent,
         ClientFocus, ControlClosingEvent, ControlEvent, ControlHelloData, ControlLine,
         ControlResponse, FocusEvent, KindedEvent, LINE_MESSAGE, LineKind, MESSAGE_DELIVERED,
-        MessageLine, SessionEvent, StatusEvent, Time, VIA_BUS, classify_line, classify_line_bytes,
-        parse_control_line, parse_control_line_bytes,
+        MessageLine, SessionEvent, SpawnResponse, StatusEvent, Time, VIA_BUS, classify_line,
+        classify_line_bytes, parse_control_line, parse_control_line_bytes,
     };
 
     use super::*;
@@ -426,10 +433,17 @@ mod tests {
                 "transcript_tail".to_string(),
                 "transcript_session".to_string(),
                 CAP_PRACTICE.to_string(),
+                CAP_ROSTER.to_string(),
             ],
         };
         let hello_raw = serde_json::value::to_raw_value(&hello).unwrap();
         let ok_raw = serde_json::value::to_raw_value(&serde_json::json!({"host": "h1"})).unwrap();
+        let spawn_raw = serde_json::value::to_raw_value(&SpawnResponse {
+            name: "claude-1".to_string(),
+            host: "h1".to_string(),
+            status: Some("idle".to_string()),
+        })
+        .unwrap();
         vec![
             (
                 "reply_hello",
@@ -462,6 +476,17 @@ mod tests {
                     host_ver: 0,
                     error: "unknown op".to_string(),
                     data: None,
+                },
+            ),
+            (
+                "reply_spawn_ok",
+                ControlResponse {
+                    id: 3,
+                    ok: true,
+                    bus_instance: BUS_INSTANCE.to_string(),
+                    host_ver: 12,
+                    error: String::new(),
+                    data: Some(spawn_raw),
                 },
             ),
         ]

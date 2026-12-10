@@ -18,10 +18,10 @@ pub use agent_wire::{
     DecisionOptionRow, DecisionRow, Footprint, FrictionCite, FrictionRow, HistoryRow, HostView,
     LlmUsage, MESSAGE_LINES_KEPT, ManageRequest as Request, ManageView as View, ManageViewRequest,
     MessageLine, OP_VIEW, PracticeBaseline, PracticeItem, PracticeProposal, PracticeRubbing,
-    PracticeView, ProposalNote, RenderedSet, SessionRow, SessionState, Slice, StoreCommit,
-    TaskArtifactRow, TaskDepRow, TaskDetail, TaskInstallRow, TaskNoteRow, TaskRefRow,
-    TaskRegisteredCheckRow, TaskRow, Time, Tokens, Usage, canonical_slices, host_slices,
-    is_all_host_slices, is_all_slices, parse_slices,
+    PracticeView, ProposalNote, RenderedSet, RosterPickDefault, RosterView, RosterViewEntry,
+    SessionRow, SessionState, Slice, SpawnDefault, StoreCommit, TaskArtifactRow, TaskDepRow,
+    TaskDetail, TaskInstallRow, TaskNoteRow, TaskRefRow, TaskRegisteredCheckRow, TaskRow, Time,
+    Tokens, Usage, canonical_slices, host_slices, is_all_host_slices, is_all_slices, parse_slices,
 };
 
 pub mod llm_usage;

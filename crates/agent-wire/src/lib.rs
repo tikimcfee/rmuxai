@@ -11,6 +11,7 @@ pub mod fleet;
 pub mod golden;
 pub mod local_ops;
 pub mod practice_view;
+pub mod roster_view;
 pub mod rpc;
 mod serde_helpers;
 pub mod tasks;
@@ -33,7 +34,7 @@ pub use actions::{
     StagedTerminalInfo,
 };
 pub use control::{
-    CAP_PRACTICE, CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_CLOSE_TOO_MANY_CONNECTIONS,
+    CAP_PRACTICE, CAP_ROSTER, CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_CLOSE_TOO_MANY_CONNECTIONS,
     CONTROL_EV_BUS, CONTROL_EV_CLOSING, ControlClosingEvent, ControlEvent, ControlHelloData,
     ControlHostResult, ControlLine, ControlOp, ControlRequest, ControlResponse, LineKind,
     classify_line, classify_line_bytes, parse_control_line, parse_control_line_bytes,
@@ -77,6 +78,10 @@ pub use practice_view::{
     PracticeProposeRequest, PracticeProposeResponse, PracticeRubbing, PracticeView, ProposalNote,
     RenderedSet, StoreCommit,
 };
+pub use roster_view::{
+    OP_SPAWN, RosterPickDefault, RosterView, RosterViewEntry, SpawnDefault, SpawnRequest,
+    SpawnResponse,
+};
 pub use rpc::RPCResponse;
 pub use tasks::{
     AnswerKind, AnswerProof, Decision, DecisionAnswerReply, DecisionAnswerRequest,
@@ -108,7 +113,9 @@ pub use transcript::{
     TranscriptStreamSessionChanged, TranscriptStreamStart,
 };
 pub use validate::{
-    WireError, is_valid_name, validate_agent, validate_bot, validate_client, validate_host,
+    HANDOVER_SENDER, SPAWN_EFFORTS, WireError, is_valid_name, validate_agent,
+    validate_backend_name, validate_bot, validate_client, validate_effort, validate_host,
+    validate_model, validate_new_agent_name, validate_spawn_cwd, validate_task_id,
     validate_terminal, validate_transcript_session_id,
 };
 
