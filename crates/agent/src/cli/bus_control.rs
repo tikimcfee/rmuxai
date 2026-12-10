@@ -3006,7 +3006,7 @@ fn dispatch_control_spawn(
                     ok: false,
                     bus_instance,
                     host_ver,
-                    error: format!("busy: {MAX_IN_FLIGHT_SPAWNS} spawns already in flight"),
+                    error: format!("busy: {MAX_SPAWN_WORKERS} spawn workers already active"),
                     data: None,
                 }),
                 false,

@@ -839,6 +839,17 @@ impl Model {
             // refresh (such as `[Slice::Roster]` or `[Slice::Practice]`), where
             // peers lacking that capability are legitimately omitted from the
             // reply.
+            //
+            // Assumptions for opt-in-only refreshes (not authoritative for host
+            // membership):
+            // 1. Callers also want at least one non-opt-in host slice (such as
+            //    `Slice::Agents`); a client wanting *only* opt-in slices never
+            //    drops removed hosts.
+            // 2. A host that later stops advertising an opt-in capability (or
+            //    goes unreachable before a link-drop event) is omitted from
+            //    opt-in-only replies and retains its previously loaded opt-in
+            //    slice until a subsequent reply naming that slice, a non-opt-in
+            //    refresh, or a link-drop event updates it.
             let opt_in_only = host_req.iter().all(|s| s.is_opt_in());
             for h in &self.view.hosts {
                 if self.allows_host(&h.host)

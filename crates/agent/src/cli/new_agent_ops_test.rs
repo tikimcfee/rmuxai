@@ -1139,18 +1139,22 @@ fn op_spawn_local_tilde_remote_tilde_empty_stamp_refused_remote_and_remote_stop(
     )
     .unwrap();
 
-    // `slowh` signals entry and waits until canceled (or timeout) to test stop() during remote forward.
+    // `slowh` signals entry and blocks strictly on `recv()` (no timeout escape)
+    // until the test explicitly releases it AFTER `control.stop()` returns.
     let (remote_entered_tx, remote_entered_rx) = mpsc::channel::<String>();
     let remote_entered_tx = Mutex::new(remote_entered_tx);
     let (remote_release_tx, remote_release_rx) = mpsc::channel::<()>();
     let remote_release_rx = Mutex::new(remote_release_rx);
+    let remote_unblocked = Arc::new(AtomicBool::new(false));
+    let remote_unblocked_cb = Arc::clone(&remote_unblocked);
     let _slowh_rpc = serve_rpc(
         &bus.conn,
         "slowh",
         Arc::new(StubHandler {
             on_spawn: Some(Box::new(move |_ctx, req| {
                 let _ = remote_entered_tx.lock().unwrap().send(req.agent.clone());
-                let _ = remote_release_rx.lock().unwrap().recv_timeout(WAIT);
+                let _ = remote_release_rx.lock().unwrap().recv();
+                remote_unblocked_cb.store(true, Ordering::Release);
                 Ok(BusSpawnResponse {
                     name: req.agent,
                     backend: req.backend,
@@ -1162,6 +1166,16 @@ fn op_spawn_local_tilde_remote_tilde_empty_stamp_refused_remote_and_remote_stop(
         &[BUS_OP_SPAWN],
     )
     .unwrap();
+    // Ensure the stalled handler is always released even if an assertion panics.
+    struct ReleaseOnDrop(Option<mpsc::Sender<()>>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+    let mut remote_release_guard = ReleaseOnDrop(Some(remote_release_tx));
     bus.conn.flush().unwrap();
 
     let (control_path, _hv, _funnel, _rpc, mut control) = start_scratch_control(
@@ -1270,11 +1284,24 @@ fn op_spawn_local_tilde_remote_tilde_empty_stamp_refused_remote_and_remote_stop(
         ),
     });
     assert_eq!(remote_entered_rx.recv_timeout(WAIT).unwrap(), "rem-stop");
-    // `control.stop()` must return while `slowh`'s handler is still blocked
-    // (proving the hub's `RpcClient::spawn(&stop_ctx, ...)` aborted on cancel).
-    control.stop();
+    // `control.stop()` must cancel `RpcClient::spawn(&stop_ctx, ...)` and return
+    // while `slowh`'s handler is still blocked on `recv()` (never waiting for
+    // `SPAWN_TIMEOUT` = 120s).
+    let (stop_tx, stop_rx) = mpsc::channel();
+    let stop_join = std::thread::spawn(move || {
+        control.stop();
+        let _ = stop_tx.send(());
+    });
+    stop_rx
+        .recv_timeout(WAIT)
+        .expect("control.stop() must cancel remote-forward spawn promptly instead of waiting for SPAWN_TIMEOUT");
+    stop_join.join().unwrap();
+    assert!(
+        !remote_unblocked.load(Ordering::Acquire),
+        "control.stop() must return BEFORE the stalled remote spawn handler is released"
+    );
     // Unblock `slowh`'s handler now that `control.stop()` has already returned.
-    let _ = remote_release_tx.send(());
+    drop(remote_release_guard.0.take());
 }
 
 #[test]
@@ -1397,6 +1424,8 @@ fn op_spawn_stop_cancels_brief_fetch_leg_and_uses_person_actor() {
     let brief_entered_tx = Mutex::new(brief_entered_tx);
     let (brief_release_tx, brief_release_rx) = mpsc::channel::<()>();
     let brief_release_rx = Mutex::new(brief_release_rx);
+    let brief_unblocked = Arc::new(AtomicBool::new(false));
+    let brief_unblocked_cb = Arc::clone(&brief_unblocked);
     let _tstore_rpc = serve_rpc(
         &bus.conn,
         "tstore",
@@ -1404,7 +1433,8 @@ fn op_spawn_stop_cancels_brief_fetch_leg_and_uses_person_actor() {
             on_spawn: None,
             on_tasks: Some(Box::new(move |_ctx, req| {
                 // `ensure_v2_store_for_action` may probe `Info` first; answer Info
-                // immediately and block on the actual brief-fetch `Show`/`List`.
+                // immediately and block strictly on `recv()` (no timeout escape)
+                // on the actual brief-fetch `Show`/`List`.
                 match req.action {
                     agent_bus::TaskAction::Info => Ok(TaskReply::Info(agent_bus::TaskStoreInfo {
                         store_host: "tstore".into(),
@@ -1421,7 +1451,8 @@ fn op_spawn_stop_cancels_brief_fetch_leg_and_uses_person_actor() {
                     }
                     _ => {
                         let _ = brief_entered_tx.lock().unwrap().send(req.from.clone());
-                        let _ = brief_release_rx.lock().unwrap().recv_timeout(WAIT);
+                        let _ = brief_release_rx.lock().unwrap().recv();
+                        brief_unblocked_cb.store(true, Ordering::Release);
                         anyhow::bail!("simulated stalled task store")
                     }
                 }
@@ -1430,6 +1461,15 @@ fn op_spawn_stop_cancels_brief_fetch_leg_and_uses_person_actor() {
         &[OP_TASKS],
     )
     .unwrap();
+    struct ReleaseBriefOnDrop(Option<mpsc::Sender<()>>);
+    impl Drop for ReleaseBriefOnDrop {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+    let mut brief_release_guard = ReleaseBriefOnDrop(Some(brief_release_tx));
     let _tstore_serves = bus
         .conn
         .declare_alive(&subject_serves("tstore", OP_TASKS))
@@ -1471,10 +1511,23 @@ fn op_spawn_stop_cancels_brief_fetch_leg_and_uses_person_actor() {
         "local control.sock spawn task ops must attribute to explicit person@<host> (F-L3)"
     );
 
-    // Call `control.stop()` while `tstore` is STILL blocked — must cancel `stop_ctx`
-    // and return BEFORE we release `brief_release_tx` (zero sleeps!).
-    control.stop();
-    let _ = brief_release_tx.send(());
+    // `control.stop()` must cancel `stop_ctx` in the brief-fetch leg and return
+    // while `tstore` is STILL blocked on `recv()` (never waiting for
+    // `BRIEF_FETCH_BUDGET` = 10s).
+    let (stop_tx, stop_rx) = mpsc::channel();
+    let stop_join = std::thread::spawn(move || {
+        control.stop();
+        let _ = stop_tx.send(());
+    });
+    stop_rx
+        .recv_timeout(WAIT)
+        .expect("control.stop() must cancel brief-fetch leg promptly instead of waiting for BRIEF_FETCH_BUDGET");
+    stop_join.join().unwrap();
+    assert!(
+        !brief_unblocked.load(Ordering::Acquire),
+        "control.stop() must return BEFORE the stalled task-store handler is released"
+    );
+    drop(brief_release_guard.0.take());
 
     // Canceled brief fetch must NEVER proceed to start an agent or write a store row (F-M3).
     assert!(
