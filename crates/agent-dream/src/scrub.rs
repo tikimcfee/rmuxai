@@ -6,7 +6,8 @@
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
-use regex::{Regex, RegexSet};
+use memchr::memmem;
+use regex::Regex;
 
 /// Lowercased markers of a line that may hold a credential or personal contact.
 const CREDENTIAL_MARKERS: &[&str] = &[
@@ -170,35 +171,41 @@ const FLAG_PATTERN: &str = r#"(?i)(--[a-z-]*(?:password|passwd|token|secret|api-
 const CURL_USER_PATTERN: &str = r#"(?m)^(.*\bcurl\b.*\s-u\s+[^\s:"'\\]+:)([^\s"'\\]+)"#;
 const SAID_PATTERN: &str = r#"(?i)\b((?:password|passwd|passphrase|api[_ -]?key|token|secret)\s+(?:is|was)\s+)([^\s,;"'{}\\\[\]]{4,})"#;
 
-const STAGE_KEY_BLOCK: usize = 0;
-const STAGE_URL: usize = 1;
-const STAGE_TOKEN: usize = 2;
-const STAGE_AUTH_HEADER: usize = 3;
-const STAGE_COOKIE: usize = 4;
-const STAGE_ENV: usize = 5;
-const STAGE_KEYED: usize = 6;
-const STAGE_FLAG: usize = 7;
-const STAGE_CURL_USER: usize = 8;
-const STAGE_SAID: usize = 9;
-const STAGE_EMAIL: usize = 10;
-
-/// Single-pass DFA pre-filter built from the exact 11 top-level pattern
-/// constants used by [`redact`] so the set and individual regexes cannot drift.
-static SCRUB_SET: LazyLock<RegexSet> = LazyLock::new(|| {
-    RegexSet::new([
-        KEY_BLOCK_PATTERN,
-        URL_PATTERN,
-        TOKEN_PATTERN,
-        AUTH_HEADER_PATTERN,
-        COOKIE_PATTERN,
-        ENV_PATTERN,
-        KEYED_PATTERN,
-        FLAG_PATTERN,
-        CURL_USER_PATTERN,
-        SAID_PATTERN,
-        EMAIL_PATTERN,
-    ])
+// Exact SIMD literal pre-checks for the 11 top-level `redact` stages.
+// Case-sensitive checks use `memchr::memmem::Finder` / `memchr::memchr`;
+// case-insensitive checks use pure-literal `Regex` alternations so Rust's
+// `regex` crate compiles them to SIMD Teddy while preserving exact Unicode
+// `(?i)` case-folding (including U+017F `ſ` and U+212A `K`).
+static KEY_BLOCK_FINDER: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b"-----BEGIN "));
+static URL_FINDER: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b"://"));
+static FLAG_FINDER: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b"--"));
+static CURL_FINDER: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b"curl"));
+static DASH_U_FINDER: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(b"-u"));
+static TOKEN_PREFIX_HINT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        "sk-|k_live_|k_test_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-|hf_|tskey-|xox|AKIA|AIza|eyJ",
+    )
     .unwrap()
+});
+static AUTH_HINT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)bearer|authorization").unwrap());
+static COOKIE_HINT_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)cookie").unwrap());
+static ENV_HINT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new("PASSWORD|PASSWD|PASSPHRASE|SECRET|TOKEN|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY")
+        .unwrap()
+});
+// Compact 6-literal superset of `KEYED_PATTERN` / `FLAG_PATTERN` keywords so
+// Rust `regex` compiles a fast AVX2 Teddy prefilter while keeping exact Unicode
+// `(?i)` case-folding (`U+017F` `ſ` and `U+212A` `K`).
+static KEYED_HINT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)passw|passphrase|secret|token|key|cookie").unwrap());
+static SAID_HINT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)passw|passphrase|apikey|api_key|api-key|api key|token|secret").unwrap()
 });
 
 /// Token shapes redacted wherever they appear.
@@ -347,12 +354,266 @@ fn replace_if_changed<'t>(
     }
 }
 
+/// Exact linear-time pre-check for the `S[A-Z2-7]{57}` NATS nkey branch of
+/// [`TOKEN_RE`]. Skipping past the first non-base32 byte in the 57-byte tail is
+/// exact because any `'S'` before that byte also spans it.
+fn has_nkey_candidate(bytes: &[u8]) -> bool {
+    if bytes.len() < 58 {
+        return false;
+    }
+    let mut pos = 0;
+    while pos + 58 <= bytes.len() {
+        let Some(rel) = memchr::memchr(b'S', &bytes[pos..bytes.len() - 57]) else {
+            return false;
+        };
+        let start = pos + rel;
+        let tail = &bytes[start + 1..start + 58];
+        if let Some(bad) = tail
+            .iter()
+            .position(|&b| !(b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b)))
+        {
+            pos = start + 1 + bad + 1;
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
+/// Exact pre-check for [`CURL_USER_RE`]: requires `"curl"`, a whitespace-framed
+/// `-u` flag (conservatively allowing non-ASCII bytes for Unicode `\s`), and a
+/// `:` somewhere after `-u`.
+fn has_curl_u_candidate(bytes: &[u8]) -> bool {
+    if CURL_FINDER.find(bytes).is_none() {
+        return false;
+    }
+    for u_pos in DASH_U_FINDER.find_iter(bytes) {
+        let before_ok = u_pos > 0 && {
+            let b = bytes[u_pos - 1];
+            b.is_ascii_whitespace() || !b.is_ascii()
+        };
+        let after_ok = u_pos + 2 < bytes.len() && {
+            let b = bytes[u_pos + 2];
+            b.is_ascii_whitespace() || !b.is_ascii()
+        };
+        if before_ok && after_ok && memchr::memchr(b':', &bytes[u_pos + 2..]).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
 #[inline]
-fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
-    haystack
-        .as_bytes()
-        .windows(needle.len())
-        .any(|w| w.eq_ignore_ascii_case(needle))
+fn is_key_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+#[inline]
+fn is_key_val_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'_' | b'-'
+                | b'.'
+                | b'/'
+                | b'+'
+                | b'='
+                | b'!'
+                | b'@'
+                | b'#'
+                | b'$'
+                | b'%'
+                | b'^'
+                | b'*'
+                | b'~'
+        )
+}
+
+#[inline]
+fn is_ci_extra_char(c: char) -> bool {
+    // Only Unicode code points that fold into ASCII `[A-Za-z]` under `(?i)`.
+    matches!(c, '\u{017F}' | '\u{212A}')
+}
+
+/// Runs [`KEYED_RE`] only over tiny windows around [`KEYED_HINT_RE`] hits
+/// (instead of scanning full multi-KiB lines byte-by-byte), preserving exact
+/// leftmost-first match boundaries, Unicode `\b` look-behind, and zero-alloc
+/// no-op behavior.
+fn replace_keyed_if_changed(src: &str) -> Option<String> {
+    let bytes = src.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last_end = 0usize;
+    let mut scan_floor = 0usize;
+
+    for hm in KEYED_HINT_RE.find_iter(src) {
+        if hm.start() < scan_floor {
+            continue;
+        }
+
+        // Walk left from the keyword over `[A-Za-z0-9_-]` (and `ſ`/`K` under `(?i)`).
+        let mut w = hm.start();
+        while w > scan_floor {
+            let prev_b = bytes[w - 1];
+            if prev_b < 0x80 {
+                if is_key_ident_byte(prev_b) {
+                    w -= 1;
+                } else {
+                    break;
+                }
+            } else {
+                let ch = src[scan_floor..w].chars().next_back().unwrap();
+                if is_ci_extra_char(ch) {
+                    w -= ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // Walk right from the keyword to verify `[:=]` and bound the match window.
+        let mut r = hm.end();
+        while r < bytes.len() {
+            let b = bytes[r];
+            if b < 0x80 {
+                if is_key_ident_byte(b) {
+                    r += 1;
+                } else {
+                    break;
+                }
+            } else {
+                let ch = src[r..].chars().next().unwrap();
+                if is_ci_extra_char(ch) {
+                    r += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        }
+        // Optional `(?:\\?["'])?` before `[:=]`.
+        if bytes.get(r) == Some(&b'\\') && matches!(bytes.get(r + 1), Some(b'"' | b'\'')) {
+            r += 2;
+        } else if matches!(bytes.get(r), Some(b'"' | b'\'')) {
+            r += 1;
+        }
+        // `\s*` before `[:=]`.
+        while r < bytes.len() {
+            let b = bytes[r];
+            if b < 0x80 {
+                if b.is_ascii_whitespace() {
+                    r += 1;
+                } else {
+                    break;
+                }
+            } else {
+                let ch = src[r..].chars().next().unwrap();
+                if ch.is_whitespace() {
+                    r += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        }
+        if !matches!(bytes.get(r), Some(b':' | b'=')) {
+            continue;
+        }
+        r += 1;
+        // `\s*` after `[:=]`.
+        while r < bytes.len() {
+            let b = bytes[r];
+            if b < 0x80 {
+                if b.is_ascii_whitespace() {
+                    r += 1;
+                } else {
+                    break;
+                }
+            } else {
+                let ch = src[r..].chars().next().unwrap();
+                if ch.is_whitespace() {
+                    r += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+        }
+        // Optional `(?:\\?["'])?` after `[:=]`.
+        if bytes.get(r) == Some(&b'\\') && matches!(bytes.get(r + 1), Some(b'"' | b'\'')) {
+            r += 2;
+        } else if matches!(bytes.get(r), Some(b'"' | b'\'')) {
+            r += 1;
+        }
+        // Scan greedy value `[A-Za-z0-9_\-./+=!@#$%^*~]{6,}` (plus `ſ`/`K`).
+        let mut val_chars = 0usize;
+        while r < bytes.len() {
+            let b = bytes[r];
+            if b < 0x80 {
+                if is_key_val_byte(b) {
+                    r += 1;
+                    val_chars += 1;
+                } else {
+                    break;
+                }
+            } else {
+                let ch = src[r..].chars().next().unwrap();
+                if is_ci_extra_char(ch) {
+                    r += ch.len_utf8();
+                    val_chars += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        if val_chars < 6 {
+            continue;
+        }
+
+        // `captures_at(&src[..r], w)` keeps exact full-string `\b` look-behind
+        // before `w` while capping look-ahead at `r`. Accepting only matches
+        // with `m.start() <= hm.start()` guarantees `hm` is inside `c[1]` and
+        // `r` cannot truncate a later unrelated match.
+        let Some(c) = KEYED_RE.captures_at(&src[..r], w) else {
+            continue;
+        };
+        let m = c.get(0).unwrap();
+        if m.start() > hm.start() {
+            continue;
+        }
+        scan_floor = m.end();
+
+        let v = c.get(2).unwrap();
+        let next = src[v.end()..].chars().next();
+        // input_tokens, max-tokens: counts of tokens, not a token.
+        let plural = contains_tokens_ci(&c[1]);
+        if !plural && secretish(v.as_str(), next) {
+            let buf = out.get_or_insert_with(|| String::with_capacity(src.len()));
+            buf.push_str(&src[last_end..m.start()]);
+            buf.push_str(&c[1]);
+            buf.push_str("[redacted: secret]");
+            last_end = m.end();
+        }
+    }
+
+    if let Some(mut buf) = out {
+        buf.push_str(&src[last_end..]);
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+/// Exact equivalent of `haystack.to_lowercase().contains("tokens")` with a
+/// zero-allocation fast path when `haystack` is pure ASCII (falling back to
+/// `to_lowercase()` for non-ASCII so Unicode case-folding like Kelvin sign
+/// `U+212A` matches `k` identically).
+#[inline]
+fn contains_tokens_ci(haystack: &str) -> bool {
+    if haystack.is_ascii() {
+        haystack
+            .as_bytes()
+            .windows(6)
+            .any(|w| w.eq_ignore_ascii_case(b"tokens"))
+    } else {
+        haystack.to_lowercase().contains("tokens")
+    }
 }
 
 /// `text` with every secret replaced in place by a marker saying what it
@@ -364,21 +625,15 @@ fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
 /// code and JSON as much as prose: a marker holds no quote or backslash, so
 /// JSON stays JSON.
 pub fn redact(text: &str) -> String {
-    let mut matches = SCRUB_SET.matches(text);
-    if !matches.matched_any() {
-        return text.to_owned();
-    }
-
     let mut cur: Cow<'_, str> = Cow::Borrowed(text);
 
-    if matches.matched(STAGE_KEY_BLOCK)
+    if KEY_BLOCK_FINDER.find(cur.as_bytes()).is_some()
         && let Cow::Owned(next) = KEY_BLOCK_RE.replace_all(&cur, "[redacted: private key]")
     {
         cur = Cow::Owned(next);
-        matches = SCRUB_SET.matches(&cur);
     }
 
-    if matches.matched(STAGE_URL)
+    if URL_FINDER.find(cur.as_bytes()).is_some()
         && let Some(next) = replace_if_changed(&URL_RE, &cur, |c| {
             let (scheme, host, rest) = (&c[1], &c[4], &c[5]);
             let user_redacted = match (c.get(2), c.get(3)) {
@@ -417,34 +672,32 @@ pub fn redact(text: &str) -> String {
         })
     {
         cur = Cow::Owned(next);
-        matches = SCRUB_SET.matches(&cur);
     }
 
-    if matches.matched(STAGE_TOKEN)
+    if (TOKEN_PREFIX_HINT_RE.is_match(&cur) || has_nkey_candidate(cur.as_bytes()))
         && let Cow::Owned(next) = TOKEN_RE.replace_all(&cur, "[redacted: token]")
     {
         cur = Cow::Owned(next);
-        matches = SCRUB_SET.matches(&cur);
     }
 
-    if matches.matched(STAGE_AUTH_HEADER)
+    if AUTH_HINT_RE.is_match(&cur)
         && let Some(next) = replace_if_changed(&AUTH_HEADER_RE, &cur, |c| {
             (c[2].chars().any(|ch| ch.is_ascii_digit()) && !c[2].starts_with("[redacted"))
                 .then(|| format!("{}[redacted: token]", &c[1]))
         })
     {
         cur = Cow::Owned(next);
-        matches = SCRUB_SET.matches(&cur);
     }
 
-    if matches.matched(STAGE_COOKIE)
+    if memchr::memchr(b':', cur.as_bytes()).is_some()
+        && COOKIE_HINT_RE.is_match(&cur)
         && let Cow::Owned(next) = COOKIE_RE.replace_all(&cur, "${1}[redacted: cookie]")
     {
         cur = Cow::Owned(next);
-        matches = SCRUB_SET.matches(&cur);
     }
 
-    if matches.matched(STAGE_ENV)
+    if memchr::memchr(b'=', cur.as_bytes()).is_some()
+        && ENV_HINT_RE.is_match(&cur)
         && let Some(next) = replace_if_changed(&ENV_RE, &cur, |c| {
             let (name, v) = (c[1].trim_end_matches('='), &c[2]);
             // MAX_TOKENS=4096, PATH_TOKEN_FILE=/var/lib/x, SECRET_NAME=prod:
@@ -466,54 +719,41 @@ pub fn redact(text: &str) -> String {
         })
     {
         cur = Cow::Owned(next);
-        matches = SCRUB_SET.matches(&cur);
     }
 
-    if matches.matched(STAGE_KEYED)
-        && let Some(next) = {
-            let src = cur.as_ref();
-            replace_if_changed(&KEYED_RE, src, |c| {
-                let v = c.get(2).unwrap();
-                let next = src[v.end()..].chars().next();
-                // input_tokens, max-tokens: counts of tokens, not a token.
-                let plural = contains_ascii_ci(&c[1], b"tokens");
-                (!plural && secretish(v.as_str(), next))
-                    .then(|| format!("{}[redacted: secret]", &c[1]))
-            })
-        }
+    if (memchr::memchr(b':', cur.as_bytes()).is_some()
+        || memchr::memchr(b'=', cur.as_bytes()).is_some())
+        && let Some(next) = replace_keyed_if_changed(&cur)
     {
         cur = Cow::Owned(next);
-        matches = SCRUB_SET.matches(&cur);
     }
 
-    if matches.matched(STAGE_FLAG)
+    if FLAG_FINDER.find(cur.as_bytes()).is_some()
+        && KEYED_HINT_RE.is_match(&cur)
         && let Some(next) = replace_if_changed(&FLAG_RE, &cur, |c| {
-            (!contains_ascii_ci(&c[1], b"tokens") && secretish(&c[2], None))
+            (!contains_tokens_ci(&c[1]) && secretish(&c[2], None))
                 .then(|| format!("{}[redacted: secret]", &c[1]))
         })
     {
         cur = Cow::Owned(next);
-        matches = SCRUB_SET.matches(&cur);
     }
 
-    if matches.matched(STAGE_CURL_USER)
+    if has_curl_u_candidate(cur.as_bytes())
         && let Cow::Owned(next) = CURL_USER_RE.replace_all(&cur, "${1}[redacted: secret]")
     {
         cur = Cow::Owned(next);
-        matches = SCRUB_SET.matches(&cur);
     }
 
-    if matches.matched(STAGE_SAID)
+    if SAID_HINT_RE.is_match(&cur)
         && let Some(next) = replace_if_changed(&SAID_RE, &cur, |c| {
             // "the token is expired" stays: a secret has a digit or symbol.
             secretish(&c[2], None).then(|| format!("{}[redacted: secret]", &c[1]))
         })
     {
         cur = Cow::Owned(next);
-        matches = SCRUB_SET.matches(&cur);
     }
 
-    if matches.matched(STAGE_EMAIL)
+    if memchr::memchr(b'@', cur.as_bytes()).is_some()
         && let Some(next) = {
             let src = cur.as_ref();
             replace_if_changed(&EMAIL_RE, src, |c| {
@@ -949,6 +1189,26 @@ mod tests {
     }
 
     #[test]
+    fn unicode_ascii_case_fold_extras_are_exhaustive() {
+        // Prove against the installed `regex` crate over all Unicode scalar
+        // values that `is_ci_extra_char` covers every non-ASCII code point
+        // matched by `(?i)[A-Za-z]`.
+        let ascii_alpha_ci = Regex::new(r"^(?i)[A-Za-z]$").unwrap();
+        let mut buf = [0u8; 4];
+        for cp in 0x80u32..=0x10FFFF {
+            let Some(ch) = char::from_u32(cp) else {
+                continue;
+            };
+            let s = ch.encode_utf8(&mut buf);
+            assert_eq!(
+                ascii_alpha_ci.is_match(s),
+                is_ci_extra_char(ch),
+                "Unicode (?i)[A-Za-z] mismatch at U+{cp:04X}"
+            );
+        }
+    }
+
+    #[test]
     fn scrub_redact_matches_unfiltered_reference_adversarial() {
         // Dynamic secret construction so static scanners do not flag test fixtures.
         let tok = |parts: &[&str], body: &str| format!("{}{body}", parts.concat());
@@ -973,15 +1233,35 @@ mod tests {
         let key_closed = format!("{priv_hdr}\nAAAA\n{priv_ftr}");
         let key_unclosed = format!("{priv_hdr}\nAAAA\npassword=hunter2x9");
 
-        // Verify SCRUB_SET has exact 1:1 count with all 11 stages.
-        assert_eq!(SCRUB_SET.len(), 11);
-
         let targeted: Vec<String> = vec![
             String::new(),
             " ".into(),
             "plain ascii with zero triggers".into(),
             "héllo wörld 日本語 ⟦pasted content⟧ 🚀".into(),
             "[redacted: token] [redacted: secret] [redacted: email]".into(),
+            // Unicode case-folding edge cases: Kelvin sign U+212A (`K` -> `k`) and long s U+017F (`ſ` -> `s`).
+            "to\u{212A}ens=abc123def".into(),
+            "--max-to\u{212A}ens abc123def".into(),
+            "to\u{212A}en=abc123def".into(),
+            "--to\u{212A}en abc123def".into(),
+            "coo\u{212A}ie: sid=abc123def".into(),
+            "pa\u{017F}sword=hunter2x9".into(),
+            "\u{017F}ecret=hunter2x9".into(),
+            "the \u{017F}ecret is hunter2x9".into(),
+            "the to\u{212A}en is hunter2x9".into(),
+            "api_\u{212A}ey=abc123def".into(),
+            "\u{017F}_token=abc123def".into(),
+            "token_\u{212A}=abc123def".into(),
+            "token=abc\u{212A}123".into(),
+            "api_key=ab\u{017F}1234".into(),
+            "日本語token=abc123def".into(),
+            "foo-token=abc123def -token=abc123def a--token=abc123def".into(),
+            "my_key: secret=1234567 a_key: b_token: 12345678".into(),
+            r#"a_key: "b_token": "12345678" a_key: b_token="123456" my_token="x" secret=1234567"#.into(),
+            format!("sk-1234567890123456-{nkey} {nkey}-sk-1234567890123456"),
+            format!("S{}!{nkey}", "A".repeat(20)),
+            "curl -u\u{00A0}admin:pass9 https://x.test".into(),
+            "curl\u{00A0}-u admin:pass9 https://x.test".into(),
             sk_ant.clone(),
             sk_plain,
             stripe,
@@ -1273,6 +1553,156 @@ mod tests {
                     None,
                 );
                 time_lines("real-full", &real_lines, raw.len(), None);
+                if std::env::var("BENCH_VERIFY_PARITY").is_ok() {
+                    let mut diffs = 0usize;
+                    for &line in &real_lines {
+                        if redact(line) != redact_unfiltered_reference(line) {
+                            diffs += 1;
+                        }
+                    }
+                    assert_eq!(
+                        diffs, 0,
+                        "real transcript parity mismatch across {diffs} lines"
+                    );
+                    println!(
+                        "[b3a] real-parity: verified {} lines byte-for-byte identical to unfiltered reference",
+                        real_lines.len()
+                    );
+                }
+                if std::env::var("BENCH_PROFILE_STAGES").is_ok() {
+                    let measure = |name: &str, mut f: Box<dyn FnMut(&str) -> usize>| {
+                        let t0 = Instant::now();
+                        let mut hits = 0usize;
+                        for &line in &real_lines {
+                            hits += f(black_box(line));
+                        }
+                        println!(
+                            "[b3a-stage] {name:<14}: {:>7.2} ms  hits={hits}",
+                            t0.elapsed().as_secs_f64() * 1000.0
+                        );
+                    };
+                    measure(
+                        "0-key_block",
+                        Box::new(|s| {
+                            usize::from(
+                                KEY_BLOCK_FINDER.find(s.as_bytes()).is_some()
+                                    && KEY_BLOCK_RE.is_match(s),
+                            )
+                        }),
+                    );
+                    measure(
+                        "1-url",
+                        Box::new(|s| {
+                            usize::from(
+                                URL_FINDER.find(s.as_bytes()).is_some() && URL_RE.is_match(s),
+                            )
+                        }),
+                    );
+                    measure(
+                        "2-token",
+                        Box::new(|s| {
+                            usize::from(
+                                (TOKEN_PREFIX_HINT_RE.is_match(s)
+                                    || has_nkey_candidate(s.as_bytes()))
+                                    && TOKEN_RE.is_match(s),
+                            )
+                        }),
+                    );
+                    measure(
+                        "3-auth_hint",
+                        Box::new(|s| usize::from(AUTH_HINT_RE.is_match(s))),
+                    );
+                    measure(
+                        "3-auth_full",
+                        Box::new(|s| {
+                            usize::from(AUTH_HINT_RE.is_match(s) && AUTH_HEADER_RE.is_match(s))
+                        }),
+                    );
+                    measure(
+                        "4-cookie",
+                        Box::new(|s| {
+                            usize::from(
+                                memchr::memchr(b':', s.as_bytes()).is_some()
+                                    && COOKIE_HINT_RE.is_match(s)
+                                    && COOKIE_RE.is_match(s),
+                            )
+                        }),
+                    );
+                    measure(
+                        "5-env_hint",
+                        Box::new(|s| {
+                            usize::from(
+                                memchr::memchr(b'=', s.as_bytes()).is_some()
+                                    && ENV_HINT_RE.is_match(s),
+                            )
+                        }),
+                    );
+                    measure(
+                        "5-env_full",
+                        Box::new(|s| {
+                            usize::from(
+                                memchr::memchr(b'=', s.as_bytes()).is_some()
+                                    && ENV_HINT_RE.is_match(s)
+                                    && ENV_RE.is_match(s),
+                            )
+                        }),
+                    );
+                    measure(
+                        "6-keyed_hint",
+                        Box::new(|s| {
+                            usize::from(
+                                (memchr::memchr(b':', s.as_bytes()).is_some()
+                                    || memchr::memchr(b'=', s.as_bytes()).is_some())
+                                    && KEYED_HINT_RE.is_match(s),
+                            )
+                        }),
+                    );
+                    measure(
+                        "6-keyed_full",
+                        Box::new(|s| {
+                            usize::from(
+                                (memchr::memchr(b':', s.as_bytes()).is_some()
+                                    || memchr::memchr(b'=', s.as_bytes()).is_some())
+                                    && replace_keyed_if_changed(s).is_some(),
+                            )
+                        }),
+                    );
+                    measure(
+                        "7-flag",
+                        Box::new(|s| {
+                            usize::from(
+                                FLAG_FINDER.find(s.as_bytes()).is_some()
+                                    && KEYED_HINT_RE.is_match(s)
+                                    && FLAG_RE.is_match(s),
+                            )
+                        }),
+                    );
+                    measure(
+                        "8-curl",
+                        Box::new(|s| {
+                            usize::from(
+                                has_curl_u_candidate(s.as_bytes()) && CURL_USER_RE.is_match(s),
+                            )
+                        }),
+                    );
+                    measure(
+                        "9-said_hint",
+                        Box::new(|s| usize::from(SAID_HINT_RE.is_match(s))),
+                    );
+                    measure(
+                        "9-said_full",
+                        Box::new(|s| usize::from(SAID_HINT_RE.is_match(s) && SAID_RE.is_match(s))),
+                    );
+                    measure(
+                        "10-email",
+                        Box::new(|s| {
+                            usize::from(
+                                memchr::memchr(b'@', s.as_bytes()).is_some()
+                                    && EMAIL_RE.is_match(s),
+                            )
+                        }),
+                    );
+                }
             }
             _ => {
                 println!("[b3a] BENCH_TRANSCRIPT_PATH unset; skipping real transcript bench");

@@ -1198,7 +1198,7 @@ impl Conn {
             serde_json::to_vec(req).map_err(|e| anyhow::anyhow!("encoding probe request: {e}"))?;
         match self.get(ctx, &key, payload, timeout) {
             Ok(msg) => serde_json::from_slice(&msg.data)
-                .map_err(|e| anyhow::anyhow!("decoding probe reply: {e}")),
+                .map_err(|e| anyhow::anyhow!("decoding probe reply: {}", clean(&e.to_string()))),
             Err(GetError::Unanswered) => anyhow::bail!(
                 "bus: this host's agent-busd doesn't answer probes on {key} (it is older than this agent: restart the bus with a current agent-busd)"
             ),
@@ -1819,7 +1819,7 @@ impl RpcClient {
         host: &str,
         req: &agent_wire::ManageRequest,
     ) -> anyhow::Result<agent_wire::HostView> {
-        let mut view: agent_wire::HostView = self.call(ctx, host, OP_MANAGE, req)?;
+        let mut view: agent_wire::HostView = self.call_strict(ctx, host, OP_MANAGE, req)?;
         clean_host_view(&mut view);
         // The host is the one asked, whatever it calls itself.
         view.host = host.to_string();
@@ -1973,18 +1973,18 @@ impl RpcClient {
         req: &Req,
     ) -> anyhow::Result<Out> {
         let resp = self.send_rpc(ctx, host, op, req)?;
-        let Some(raw) = resp.data else {
-            anyhow::bail!("empty {op} reply from host {}", quote(host));
-        };
-        let s = raw.get().trim();
-        if s.is_empty() {
-            anyhow::bail!("empty {op} reply from host {}", quote(host));
-        }
-        if s == "null" {
-            return Ok(Out::default());
-        }
-        serde_json::from_str(s)
-            .map_err(|e| anyhow::anyhow!("malformed {op} reply from host {}: {e}", quote(host)))
+        decode_rpc_data_allow_null(host, op, resp.data.as_deref())
+    }
+
+    fn call_strict<Req: Serialize, Out: DeserializeOwned>(
+        &self,
+        ctx: &Context,
+        host: &str,
+        op: &str,
+        req: &Req,
+    ) -> anyhow::Result<Out> {
+        let resp = self.send_rpc(ctx, host, op, req)?;
+        decode_rpc_data_strict(host, op, resp.data.as_deref())
     }
 
     fn call_optional<Req: Serialize, Out: DeserializeOwned>(
@@ -2002,8 +2002,7 @@ impl RpcClient {
         if s.is_empty() || s == "null" {
             return Ok(None);
         }
-        let out = serde_json::from_str(s)
-            .map_err(|e| anyhow::anyhow!("malformed {op} reply from host {}: {e}", quote(host)))?;
+        let out = decode_json_reply(host, op, s)?;
         Ok(Some(out))
     }
 
@@ -2044,11 +2043,14 @@ impl RpcClient {
         if s.is_empty() || s == "null" {
             return Ok(None);
         }
-        let mut val: serde_json::Value = serde_json::from_str(s)
-            .map_err(|e| anyhow::anyhow!("malformed {op} reply from host {}: {e}", quote(host)))?;
+        let mut val: serde_json::Value = decode_json_reply(host, op, s)?;
         clean_json_with_tool_inputs(&mut val);
         let cleaned = serde_json::value::to_raw_value(&val).map_err(|e| {
-            anyhow::anyhow!("re-encoding {op} reply from host {}: {e}", quote(host))
+            anyhow::anyhow!(
+                "re-encoding {op} reply from host {}: {}",
+                quote(host),
+                clean(&e.to_string())
+            )
         })?;
         Ok(Some(cleaned))
     }
@@ -2121,8 +2123,7 @@ impl RpcClient {
         let msg =
             res.map_err(|e| e.into_error(host, op, self.timeout, &self.nc.host, &self.nc.caller))?;
 
-        let resp: RPCResponse = serde_json::from_slice(&msg.data)
-            .map_err(|e| anyhow::anyhow!("malformed {op} reply from host {}: {e}", quote(host)))?;
+        let resp = decode_rpc_envelope(host, op, &msg.data)?;
         if !resp.error.is_empty() {
             return Err(RemoteError {
                 host: host.to_string(),
@@ -2133,6 +2134,59 @@ impl RpcClient {
         }
         Ok(resp)
     }
+}
+
+fn decode_json_reply<Out: DeserializeOwned>(host: &str, op: &str, s: &str) -> anyhow::Result<Out> {
+    serde_json::from_str(s).map_err(|e| {
+        anyhow::anyhow!(
+            "malformed {op} reply from host {}: {}",
+            quote(host),
+            clean(&e.to_string())
+        )
+    })
+}
+
+fn decode_rpc_data_allow_null<Out: Default + DeserializeOwned>(
+    host: &str,
+    op: &str,
+    raw: Option<&serde_json::value::RawValue>,
+) -> anyhow::Result<Out> {
+    let Some(raw) = raw else {
+        anyhow::bail!("empty {op} reply from host {}", quote(host));
+    };
+    let s = raw.get().trim();
+    if s.is_empty() {
+        anyhow::bail!("empty {op} reply from host {}", quote(host));
+    }
+    if s == "null" {
+        return Ok(Out::default());
+    }
+    decode_json_reply(host, op, s)
+}
+
+fn decode_rpc_data_strict<Out: DeserializeOwned>(
+    host: &str,
+    op: &str,
+    raw: Option<&serde_json::value::RawValue>,
+) -> anyhow::Result<Out> {
+    let Some(raw) = raw else {
+        anyhow::bail!("empty {op} reply from host {}", quote(host));
+    };
+    let s = raw.get().trim();
+    if s.is_empty() {
+        anyhow::bail!("empty {op} reply from host {}", quote(host));
+    }
+    decode_json_reply(host, op, s)
+}
+
+fn decode_rpc_envelope(host: &str, op: &str, data: &[u8]) -> anyhow::Result<RPCResponse> {
+    serde_json::from_slice(data).map_err(|e| {
+        anyhow::anyhow!(
+            "malformed {op} reply from host {}: {}",
+            quote(host),
+            clean(&e.to_string())
+        )
+    })
 }
 
 fn clean(s: &str) -> String {
@@ -2246,6 +2300,13 @@ impl CleanScalar for agent_wire::Slice {}
 impl CleanScalar for agent_wire::SessionState {}
 impl<T: CleanScalar> CleanScalar for Option<T> {}
 impl<T: CleanScalar> CleanScalar for Vec<T> {}
+
+const _: fn() = || {
+    fn assert_copy<T: Copy>() {}
+    assert_copy::<agent_wire::Time>();
+    assert_copy::<agent_wire::Slice>();
+    assert_copy::<agent_wire::SessionState>();
+};
 
 #[inline]
 fn assert_clean_scalar<T: CleanScalar>(_: &T) {}
@@ -4199,6 +4260,66 @@ mod tests {
         clean_host_view(&mut clean_hv);
         assert_eq!(clean_hv.host.as_ptr(), host_ptr);
         assert_eq!(clean_hv.agents[1].detail.as_ptr(), agent_ptr);
+    }
+
+    #[test]
+    fn rpc_decode_errors_sanitize_terminal_escapes_and_manage_rejects_null() {
+        let hostile_slices = r#"{"slices":["\u001b]52;c;cHdu\u0007"]}"#;
+        let hostile_state = r#"{"sessions":[{"state":"\u001b[2J\u009b31m"}]}"#;
+
+        for (label, payload) in [
+            ("HostView slices OSC 52", hostile_slices),
+            ("HostView session state CSI/C1", hostile_state),
+        ] {
+            let err_hv =
+                decode_json_reply::<agent_wire::HostView>("peer", OP_MANAGE, payload).unwrap_err();
+            let msg_hv = format!("{err_hv:#}");
+            assert!(
+                !msg_hv.contains('\x1b')
+                    && !msg_hv.contains('\x07')
+                    && !msg_hv.contains('\u{009b}')
+                    && !needs_terminal_sanitize(&msg_hv),
+                "{label}: HostView decode error leaked terminal control bytes: {msg_hv:?}"
+            );
+
+            let err_fh = decode_json_reply::<FleetHost>("peer", OP_FLEET, payload).unwrap_err();
+            let msg_fh = format!("{err_fh:#}");
+            assert!(
+                !msg_fh.contains('\x1b')
+                    && !msg_fh.contains('\x07')
+                    && !msg_fh.contains('\u{009b}')
+                    && !needs_terminal_sanitize(&msg_fh),
+                "{label}: FleetHost decode error leaked terminal control bytes: {msg_fh:?}"
+            );
+        }
+
+        // Malformed outer envelope carrying raw control bytes must also sanitize.
+        let err_env = decode_rpc_envelope("peer", OP_MANAGE, b"{\"ok\":\x1b]52;c;pwn\x07\xc2\x9b}")
+            .unwrap_err();
+        let msg_env = format!("{err_env:#}");
+        assert!(
+            !msg_env.contains('\x1b')
+                && !msg_env.contains('\x07')
+                && !msg_env.contains('\u{009b}')
+                && !needs_terminal_sanitize(&msg_env),
+            "envelope decode error leaked terminal control bytes: {msg_env:?}"
+        );
+
+        // L3: `manage()` (`decode_rpc_data_strict`) rejects literal JSON `null`,
+        // matching pre-Batch-B `from_value::<HostView>(Value::Null)` semantics,
+        // while `fleet()` (`decode_rpc_data_allow_null`) returns `FleetHost::default()`.
+        let null_raw = serde_json::value::RawValue::from_string("null".to_string()).unwrap();
+        let manage_err =
+            decode_rpc_data_strict::<agent_wire::HostView>("peer", OP_MANAGE, Some(&null_raw))
+                .unwrap_err();
+        assert!(
+            manage_err.to_string().contains("malformed manage reply"),
+            "unexpected manage null error: {manage_err:#}"
+        );
+
+        let fleet_default =
+            decode_rpc_data_allow_null::<FleetHost>("peer", OP_FLEET, Some(&null_raw)).unwrap();
+        assert_eq!(fleet_default, FleetHost::default());
     }
 
     fn bench_sample_tool_input(i: usize) -> String {

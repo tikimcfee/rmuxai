@@ -197,6 +197,7 @@ dependencies = [
  "agent-source",
  "anyhow",
  "chrono",
+ "memchr",
  "regex",
  "serde",
  "serde_json",
