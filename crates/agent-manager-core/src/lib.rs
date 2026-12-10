@@ -24,6 +24,7 @@ pub mod layout;
 pub mod messages;
 pub mod sessions;
 pub mod sort;
+pub mod spawn;
 pub mod state;
 pub mod tasks;
 pub mod text;
@@ -31,11 +32,14 @@ pub mod usage;
 
 pub use agent_manage::{
     AgentRow, DataReport, DecisionDetail, DecisionOptionRow, DecisionRow, FrictionRow, HistoryRow,
-    HostView, MessageLine, SessionRow, SessionState, Slice, TaskDetail, TaskRow, View, human_age,
-    human_bytes, human_tokens,
+    HostView, MessageLine, RosterPickDefault, RosterView, RosterViewEntry, SessionRow,
+    SessionState, Slice, SpawnDefault, TaskDetail, TaskRow, View, human_age, human_bytes,
+    human_tokens,
 };
-pub use agent_wire::{KindedEvent, TaskReply};
+pub use agent_wire::{KindedEvent, SpawnRequest, SpawnResponse, TaskReply};
+pub use commands::manager_spawn;
 pub use messages::MessageLog;
+pub use spawn::{SpawnRequestDraft, build_spawn_request, suggest_agent_name, validate_spawn};
 pub use state::Model;
 
 /// The index of the host `agent manage` ran on: the one `View::host` names, else the first

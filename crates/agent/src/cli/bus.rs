@@ -1127,6 +1127,16 @@ pub fn serve_bus(
     } else {
         None
     };
+    // Advertises `Slice::Roster` capability on `OP_MANAGE` so peers only send
+    // `only: ["roster"]` to hosts that know the slice.
+    let mut serves_roster_view = if args.remote_ops.iter().any(|o| o == agent_bus::OP_MANAGE) {
+        Some(nc.declare_alive(&agent_bus::subject_serves(
+            &host,
+            agent_bus::SERVES_ROSTER_VIEW,
+        ))?)
+    } else {
+        None
+    };
     // Agents whose terminal closes are recorded gone, one watcher per active
     // termd namespace. Followed from now for namespaces already running, and on
     // the first lifecycle or status event naming any namespace not yet followed
@@ -1260,6 +1270,14 @@ pub fn serve_bus(
         let inv_post = Arc::clone(&invalidate_cfg);
         let status_post = status.clone();
         let log_post = super::bus_gone::stderr_log();
+        // Publish `changed{roster}` onto `nc` when `spawn.*` defaults change so
+        // it flows through `HostVersionFunnel` (bumping `host_ver`, invalidating
+        // manage cache, and pushing a stamped event to `control.sock` subscribers
+        // and remote peers).
+        let nc_spawn_cb = nc.clone();
+        let host_spawn_cb = host.clone();
+        let nc_spawn_post = nc.clone();
+        let host_spawn_post = host.clone();
         match super::store_watch::ConfigFileWatcher::start(
             &data_dir,
             status.clone(),
@@ -1269,6 +1287,14 @@ pub fn serve_bus(
                     &svc_cfg,
                     &reload_state_cb,
                     invalidate_cfg.as_ref(),
+                    Some(&|| {
+                        super::root::publish_changed_on(
+                            &nc_spawn_cb,
+                            &host_spawn_cb,
+                            agent_bus::CHANGED_ROSTER,
+                            "config",
+                        );
+                    }),
                     &status_cb,
                     log_cb.as_ref(),
                 );
@@ -1282,6 +1308,14 @@ pub fn serve_bus(
                     &svc_post,
                     &reload_state,
                     inv_post.as_ref(),
+                    Some(&|| {
+                        super::root::publish_changed_on(
+                            &nc_spawn_post,
+                            &host_spawn_post,
+                            agent_bus::CHANGED_ROSTER,
+                            "config",
+                        );
+                    }),
                     &status_post,
                     log_post.as_ref(),
                 );
@@ -1417,6 +1451,9 @@ pub fn serve_bus(
             if let Some(t) = serves_practice_view.as_mut() {
                 let _ = t.undeclare();
             }
+            if let Some(t) = serves_roster_view.as_mut() {
+                let _ = t.undeclare();
+            }
             let _ = client_focus_sub.unsubscribe();
             rpc.stop();
             if let Some(watcher) = store_watcher {
@@ -1513,6 +1550,9 @@ pub fn serve_bus(
         let _ = t.undeclare();
     }
     if let Some(t) = serves_practice_view.as_mut() {
+        let _ = t.undeclare();
+    }
+    if let Some(t) = serves_roster_view.as_mut() {
         let _ = t.undeclare();
     }
     let _ = status_sub.unsubscribe();

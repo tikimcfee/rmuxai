@@ -1733,6 +1733,7 @@ pub(crate) fn reload_bus_config(
     svc: &agent_service::AgentService,
     state: &Mutex<BusConfigReloadState>,
     invalidate_manage: &(dyn Fn() + Send + Sync),
+    on_spawn_changed: Option<&(dyn Fn() + Send + Sync)>,
     status: &ConfigWatcherStatus,
     log: &(dyn Fn(&str) + Send + Sync),
 ) {
@@ -1771,6 +1772,11 @@ pub(crate) fn reload_bus_config(
             }
             if prev.manage_cache_affected(&loaded.config) {
                 invalidate_manage();
+            }
+            if prev.spawn != loaded.config.spawn
+                && let Some(cb) = on_spawn_changed
+            {
+                cb();
             }
             status.clear_error();
         }
@@ -2950,6 +2956,7 @@ mod tests {
 
         let status = super::ConfigWatcherStatus::new_running();
         let invalidations = Arc::new(AtomicUsize::new(0));
+        let spawn_changes = Arc::new(AtomicUsize::new(0));
         let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let (tx, rx) = mpsc::channel::<()>();
 
@@ -2958,6 +2965,7 @@ mod tests {
             let svc_cb = Arc::clone(&svc);
             let state_cb = Arc::clone(&reload_state);
             let inv_cb = Arc::clone(&invalidations);
+            let spawn_cb = Arc::clone(&spawn_changes);
             let logs_cb = Arc::clone(&logs);
             let status_cb = status.clone();
             super::ConfigFileWatcher::start(
@@ -2971,6 +2979,9 @@ mod tests {
                         &|| {
                             inv_cb.fetch_add(1, Ordering::AcqRel);
                         },
+                        Some(&|| {
+                            spawn_cb.fetch_add(1, Ordering::AcqRel);
+                        }),
                         &status_cb,
                         &|msg| {
                             logs_cb.lock().unwrap().push(msg.to_string());
@@ -3004,12 +3015,34 @@ mod tests {
         assert_eq!(svc.live_config().spawn.effort, "xhigh");
         assert_eq!(
             invalidations.load(Ordering::Acquire),
-            1,
-            "spawn-only edit must not invalidate manage cache"
+            2,
+            "spawn.* edit invalidates manage cache (Slice::Roster)"
+        );
+        assert_eq!(
+            spawn_changes.load(Ordering::Acquire),
+            2,
+            "spawn.* edit fires on_spawn_changed"
         );
         assert!(
             logs.lock().unwrap().iter().any(|l| l.contains("bogus_key")),
             "expected unknown-key log"
+        );
+
+        // 2b. Non-manage/non-spawn edit (default_scrollback) must not invalidate manage cache or fire on_spawn_changed.
+        atomic_write(
+            r#"{"spawn":{"effort":"xhigh"},"manage":{"stale_days":7},"default_scrollback":500}"#,
+        );
+        rx.recv_timeout(WAIT)
+            .expect("watcher must fire on default_scrollback edit");
+        assert_eq!(
+            invalidations.load(Ordering::Acquire),
+            2,
+            "non-manage edit must not invalidate manage cache"
+        );
+        assert_eq!(
+            spawn_changes.load(Ordering::Acquire),
+            2,
+            "non-spawn edit must not fire on_spawn_changed"
         );
 
         // 3. Invalid JSON -> keeps previous valid config, status shows error.

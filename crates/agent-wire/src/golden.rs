@@ -63,6 +63,9 @@ pub const EVENT_STATUS: &str = trim_eol(include_str!("../testdata/control/event_
 pub const EVENT_AGENT: &str = trim_eol(include_str!("../testdata/control/event_agent.json"));
 pub const EVENT_SESSION: &str = trim_eol(include_str!("../testdata/control/event_session.json"));
 pub const EVENT_CHANGED: &str = trim_eol(include_str!("../testdata/control/event_changed.json"));
+pub const EVENT_CHANGED_ROSTER: &str = trim_eol(include_str!(
+    "../testdata/control/event_changed_roster.json"
+));
 pub const EVENT_MESSAGE: &str = trim_eol(include_str!("../testdata/control/event_message.json"));
 pub const EVENT_ALIVE: &str = trim_eol(include_str!("../testdata/control/event_alive.json"));
 pub const EVENT_FOCUS: &str = trim_eol(include_str!("../testdata/control/event_focus.json"));
@@ -83,6 +86,7 @@ pub const CLOSING_TOO_MANY_CONNECTIONS: &str = trim_eol(include_str!(
 pub const REPLY_HELLO: &str = trim_eol(include_str!("../testdata/control/reply_hello.json"));
 pub const REPLY_OK: &str = trim_eol(include_str!("../testdata/control/reply_ok.json"));
 pub const REPLY_ERROR: &str = trim_eol(include_str!("../testdata/control/reply_error.json"));
+pub const REPLY_SPAWN_OK: &str = trim_eol(include_str!("../testdata/control/reply_spawn_ok.json"));
 
 const CONTROL_EVENTS: &[GoldenControlLine] = &[
     GoldenControlLine {
@@ -114,6 +118,11 @@ const CONTROL_EVENTS: &[GoldenControlLine] = &[
         name: "event_changed",
         kind: GoldenLineKind::Event,
         json: EVENT_CHANGED,
+    },
+    GoldenControlLine {
+        name: "event_changed_roster",
+        kind: GoldenLineKind::Event,
+        json: EVENT_CHANGED_ROSTER,
     },
     GoldenControlLine {
         name: "event_message",
@@ -166,6 +175,11 @@ const CONTROL_REPLIES: &[GoldenControlLine] = &[
         kind: GoldenLineKind::Reply,
         json: REPLY_ERROR,
     },
+    GoldenControlLine {
+        name: "reply_spawn_ok",
+        kind: GoldenLineKind::Reply,
+        json: REPLY_SPAWN_OK,
+    },
 ];
 
 const CONTROL_LINES: &[GoldenControlLine] = &[
@@ -179,11 +193,13 @@ const CONTROL_LINES: &[GoldenControlLine] = &[
     CONTROL_EVENTS[7],
     CONTROL_EVENTS[8],
     CONTROL_EVENTS[9],
+    CONTROL_EVENTS[10],
     CONTROL_CLOSINGS[0],
     CONTROL_CLOSINGS[1],
     CONTROL_REPLIES[0],
     CONTROL_REPLIES[1],
     CONTROL_REPLIES[2],
+    CONTROL_REPLIES[3],
 ];
 
 /// All golden `control.sock` pushed bus events (`ev: "bus"`), one per
@@ -215,12 +231,12 @@ mod tests {
 
     use crate::{
         AGENT_CHANGE_REASON_CLEANUP, AGENT_CHANGE_REMOVED, AgentChangeEvent, CAP_PRACTICE,
-        CHANGED_TASKS, CONNECTED_START, CONTROL_CLOSE_SLOW_SUBSCRIBER,
+        CAP_ROSTER, CHANGED_ROSTER, CHANGED_TASKS, CONNECTED_START, CONTROL_CLOSE_SLOW_SUBSCRIBER,
         CONTROL_CLOSE_TOO_MANY_CONNECTIONS, CONTROL_EV_BUS, CONTROL_EV_CLOSING, ChangedEvent,
         ClientFocus, ControlClosingEvent, ControlEvent, ControlHelloData, ControlLine,
         ControlResponse, FocusEvent, KindedEvent, LINE_MESSAGE, LineKind, MESSAGE_DELIVERED,
-        MessageLine, SessionEvent, StatusEvent, Time, VIA_BUS, classify_line, classify_line_bytes,
-        parse_control_line, parse_control_line_bytes,
+        MessageLine, SessionEvent, SpawnResponse, StatusEvent, Time, VIA_BUS, classify_line,
+        classify_line_bytes, parse_control_line, parse_control_line_bytes,
     };
 
     use super::*;
@@ -319,6 +335,18 @@ mod tests {
                         host: "h1".to_string(),
                         what: CHANGED_TASKS.to_string(),
                         id: "h1-t213".to_string(),
+                        at,
+                    }),
+                ),
+            ),
+            (
+                "event_changed_roster",
+                wrap(
+                    11,
+                    KindedEvent::Changed(ChangedEvent {
+                        host: "h1".to_string(),
+                        what: CHANGED_ROSTER.to_string(),
+                        id: "config".to_string(),
                         at,
                     }),
                 ),
@@ -426,10 +454,17 @@ mod tests {
                 "transcript_tail".to_string(),
                 "transcript_session".to_string(),
                 CAP_PRACTICE.to_string(),
+                CAP_ROSTER.to_string(),
             ],
         };
         let hello_raw = serde_json::value::to_raw_value(&hello).unwrap();
         let ok_raw = serde_json::value::to_raw_value(&serde_json::json!({"host": "h1"})).unwrap();
+        let spawn_raw = serde_json::value::to_raw_value(&SpawnResponse {
+            name: "claude-1".to_string(),
+            host: "h1".to_string(),
+            status: Some("idle".to_string()),
+        })
+        .unwrap();
         vec![
             (
                 "reply_hello",
@@ -462,6 +497,17 @@ mod tests {
                     host_ver: 0,
                     error: "unknown op".to_string(),
                     data: None,
+                },
+            ),
+            (
+                "reply_spawn_ok",
+                ControlResponse {
+                    id: 3,
+                    ok: true,
+                    bus_instance: BUS_INSTANCE.to_string(),
+                    host_ver: 12,
+                    error: String::new(),
+                    data: Some(spawn_raw),
                 },
             ),
         ]

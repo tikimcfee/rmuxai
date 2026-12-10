@@ -319,6 +319,7 @@ fn merge_host_slices(
             Slice::Data => slot.data = hv.data.clone(),
             Slice::Usage => slot.llm_usage = hv.llm_usage.clone(),
             Slice::Practice => slot.practice = hv.practice.clone(),
+            Slice::Roster => slot.roster = hv.roster.clone(),
             Slice::Tasks | Slice::Decisions => {}
         }
     }
@@ -833,11 +834,27 @@ impl Model {
                     hosts.push(hv);
                 }
             }
-            // A host this read didn't name but a newer answer did stays (if still allowed).
+            // A host this read didn't name stays (if still allowed) when either
+            // a newer answer already recorded it or this was an opt-in-only
+            // refresh (such as `[Slice::Roster]` or `[Slice::Practice]`), where
+            // peers lacking that capability are legitimately omitted from the
+            // reply.
+            //
+            // Assumptions for opt-in-only refreshes (not authoritative for host
+            // membership):
+            // 1. Callers also want at least one non-opt-in host slice (such as
+            //    `Slice::Agents`); a client wanting *only* opt-in slices never
+            //    drops removed hosts.
+            // 2. A host that later stops advertising an opt-in capability (or
+            //    goes unreachable before a link-drop event) is omitted from
+            //    opt-in-only replies and retains its previously loaded opt-in
+            //    slice until a subsequent reply naming that slice, a non-opt-in
+            //    refresh, or a link-drop event updates it.
+            let opt_in_only = host_req.iter().all(|s| s.is_opt_in());
             for h in &self.view.hosts {
                 if self.allows_host(&h.host)
                     && !hosts.iter().any(|k| k.host == h.host)
-                    && !self.reads.fresh_all(&h.host, read.seq)
+                    && (opt_in_only || !self.reads.fresh_all(&h.host, read.seq))
                 {
                     hosts.push(h.clone());
                 }
@@ -2181,7 +2198,7 @@ impl Model {
                     }) {
                         let wanted: Vec<Slice> = host_slices(&self.wanted_slices_vec())
                             .into_iter()
-                            .filter(|s| *s != Slice::Practice)
+                            .filter(|s| !s.is_opt_in())
                             .collect();
                         return self.read_host(&e.host, &wanted);
                     }
@@ -2257,7 +2274,8 @@ impl Model {
                 // Outranks any read already running: its answer predates the drop.
                 let seq = self.reads.next();
                 self.reads.mark_slices_shown(host, &Slice::HOST_ALL, seq);
-                self.reads.mark_slices_shown(host, &[Slice::Practice], seq);
+                self.reads
+                    .mark_slices_shown(host, &[Slice::Practice, Slice::Roster], seq);
                 self.reads.stale.remove(host);
                 self.reads.stale_departed.remove(host);
                 self.reads.came_up.remove(host);
@@ -2403,6 +2421,9 @@ impl Model {
                     } else {
                         self.read_host_versioned(host, &[Slice::Practice], bus_instance, host_ver)
                     }
+                }
+                "roster" => {
+                    self.read_host_versioned(host, &[Slice::Roster], bus_instance, host_ver)
                 }
                 "history" => self.read_host(host, &[Slice::History]),
                 // llm-exp's usage widget rewrote that host's snapshot (`agent bus announce
@@ -3866,10 +3887,64 @@ mod tests {
             }
         );
 
-        // roster and unknown kinds trigger no manage view read.
+        // roster is opt-in (ignored until wanted), and unknown kinds trigger no read.
         for what in ["roster", "future_kind"] {
             assert_eq!(m.on_bus(&changed("hub", what)), Effect::None, "{what}");
         }
+        // Once Slice::Roster is wanted, changed(roster) triggers a host read for Roster.
+        assert_eq!(
+            m.want_slice(Slice::Roster),
+            Effect::Refresh {
+                slices: vec![Slice::Roster],
+                fresh: false,
+            }
+        );
+        let roster_read = one_read(m.on_bus(&changed("hub", "roster")));
+        assert_eq!(roster_read.host, "hub");
+        assert_eq!(roster_read.slices, vec![Slice::Roster]);
+        // Merging a Roster read updates hv.roster without dropping existing agents.
+        let before_agents = m.view.hosts[0].agents.len();
+        m.host_read_done(
+            &roster_read,
+            Ok(View {
+                host: "hub".to_string(),
+                hosts: vec![HostView {
+                    host: "hub".to_string(),
+                    reachable: true,
+                    slices: vec![Slice::Roster],
+                    roster: Some(agent_manage::RosterView {
+                        harnesses: vec!["claude".to_string(), "shell".to_string()],
+                        ..Default::default()
+                    }),
+                    bus_instance: "bus-r1".to_string(),
+                    host_ver: 50,
+                    ..HostView::default()
+                }],
+                ..View::default()
+            }),
+            now(),
+        );
+        assert_eq!(m.view.hosts[0].agents.len(), before_agents);
+        assert_eq!(
+            m.view.hosts[0]
+                .roster
+                .as_ref()
+                .map(|r| r.harnesses.as_slice()),
+            Some(&["claude".to_string(), "shell".to_string()][..])
+        );
+        // Versioned changed(roster) at <= 50 is skipped; at 51 triggers a Roster read.
+        let ev_stale = agent_wire::KindedEvent::Changed(agent_wire::ChangedEvent {
+            host: "hub".to_string(),
+            what: "roster".to_string(),
+            id: "config".to_string(),
+            at: agent_wire::Time::default(),
+        });
+        assert_eq!(m.on_event_at(&ev_stale, "bus-r1", 50), Effect::None);
+        let r_next = one_read(m.on_event_at(&ev_stale, "bus-r1", 51));
+        assert_eq!(r_next.host, "hub");
+        assert_eq!(r_next.slices, vec![Slice::Roster]);
+        // Clear pending read before subsequent checks.
+        m.host_read_done(&r_next, Err("cancelled".to_string()), now());
 
         // When only Agents is wanted (wall default), friction, history, tasks, and decisions
         // changes do nothing.
@@ -7149,6 +7224,124 @@ mod tests {
         assert_eq!(
             rubbing2[0].items[0].id, 9,
             "highest-voted leaf cite should sort first"
+        );
+    }
+
+    #[test]
+    fn opt_in_only_refresh_preserves_omitted_existing_peers() {
+        // N-B1 regression: initial Agents refresh loads hub + oldpeer; then
+        // `want_slice(Slice::Roster)` triggers a Roster-only fleet refresh
+        // whose reply omits `oldpeer` (because `oldpeer` lacks `serves/roster-view`).
+        // `oldpeer` and its agents must remain in `Model.view.hosts` with `roster: None`.
+        let mut m = Model::new();
+        m.set_wanted_slices([Slice::Agents]);
+        let r1 = m.begin_refresh(&[Slice::Agents]).unwrap();
+        let initial = View {
+            at: "2026-12-09T10:00:00Z".into(),
+            host: "hub".into(),
+            hosts: vec![
+                HostView {
+                    host: "hub".into(),
+                    bus_instance: "inst-h".into(),
+                    host_ver: 1,
+                    reachable: true,
+                    slices: vec![Slice::Agents],
+                    agents: vec![agent_manage::AgentRow {
+                        name: "lead".into(),
+                        live: true,
+                        status: "idle".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                HostView {
+                    host: "oldpeer".into(),
+                    bus_instance: "inst-o".into(),
+                    host_ver: 1,
+                    reachable: true,
+                    slices: vec![Slice::Agents],
+                    agents: vec![agent_manage::AgentRow {
+                        name: "phone-worker".into(),
+                        live: true,
+                        status: "idle".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(m.full_read_done(&r1, Ok(initial), now()), Effect::None);
+        assert_eq!(m.view.hosts.len(), 2);
+
+        // Request opt-in Slice::Roster; reply includes only `hub` (oldpeer stripped).
+        assert_eq!(
+            m.want_slice(Slice::Roster),
+            Effect::Refresh {
+                slices: vec![Slice::Roster],
+                fresh: false,
+            }
+        );
+        let r2 = m.begin_refresh(&[Slice::Roster]).unwrap();
+        let roster_reply = View {
+            at: "2026-12-09T10:00:01Z".into(),
+            host: "hub".into(),
+            hosts: vec![HostView {
+                host: "hub".into(),
+                bus_instance: "inst-h".into(),
+                host_ver: 2,
+                reachable: true,
+                slices: vec![Slice::Roster],
+                roster: Some(agent_manage::RosterView {
+                    harnesses: vec!["claude".into(), "shell".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(m.full_read_done(&r2, Ok(roster_reply), now()), Effect::None);
+
+        let hub = m.view.hosts.iter().find(|h| h.host == "hub").expect("hub");
+        assert!(hub.roster.is_some());
+        assert_eq!(hub.agents.len(), 1);
+        let old = m
+            .view
+            .hosts
+            .iter()
+            .find(|h| h.host == "oldpeer")
+            .expect("oldpeer must NOT be dropped by opt-in-only Roster refresh");
+        assert!(old.roster.is_none());
+        assert_eq!(old.agents.len(), 1);
+        assert_eq!(old.agents[0].name, "phone-worker");
+
+        // Same for opt-in Slice::Practice when non-store peers are omitted.
+        assert_eq!(
+            m.want_slice(Slice::Practice),
+            Effect::Refresh {
+                slices: vec![Slice::Practice],
+                fresh: false,
+            }
+        );
+        let r3 = m.begin_refresh(&[Slice::Practice]).unwrap();
+        let prac_reply = View {
+            at: "2026-12-09T10:00:02Z".into(),
+            host: "hub".into(),
+            hosts: vec![HostView {
+                host: "hub".into(),
+                bus_instance: "inst-h".into(),
+                host_ver: 3,
+                reachable: true,
+                slices: vec![Slice::Practice],
+                practice: Some(agent_manage::PracticeView::default()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(m.full_read_done(&r3, Ok(prac_reply), now()), Effect::None);
+        assert!(
+            m.view.hosts.iter().any(|h| h.host == "oldpeer"),
+            "oldpeer must NOT be dropped by opt-in-only Practice refresh"
         );
     }
 }

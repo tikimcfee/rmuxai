@@ -219,6 +219,7 @@ impl CanonicalHost {
             practice_applied_ver: self.practice_applied_ver,
             practice_drift: self.practice_drift,
             practice: None,
+            roster: None,
         }
     }
 }

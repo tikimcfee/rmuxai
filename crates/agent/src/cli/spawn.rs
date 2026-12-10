@@ -7,7 +7,7 @@ use agent_discovery::{HARNESS_AGY, HARNESS_CLAUDE, STATUS_ENDED, Session};
 use agent_service::{
     AGENT_STATUS_ENDED, AGENT_STATUS_IDLE, AGENT_STATUS_PROCESSING, AGENT_STATUS_WAITING,
     AgentStatus, SpawnOptions, dialog_title, one_line, sign_in_prompt_detail, trust_backend_name,
-    trust_prompt_folder, validate_effort, validate_model,
+    trust_prompt_folder,
 };
 use agent_fleet::handoff;
 use agent_store::Agent;
@@ -155,9 +155,10 @@ through the agent bus, as status, send and wait reach it there. That host's
 bus serves spawn to linked hosts by default, which lets them start
 processes there as its user; a host whose --remote-ops leaves spawn out
 refuses it.
-Paths are that host's: --cwd must be absolute there, and without it the
-agent starts in the home directory of the user its bus runs as; a task file
-is a path there, relative to --cwd. --brief is read from this host's briefs
+Paths are that host's: --cwd must be an absolute path, "~", or "~/..." there
+(expanded against that host's home directory; "~user" is refused), and without
+it the agent starts in the home directory of the user its bus runs as; a task
+file is a path there, relative to --cwd. --brief is read from this host's briefs
 and sent as the first message. --resume, --attach, --skip-permissions,
 --trust-workspace, --handoff and --backend-config only work on the agent's
 own host: run spawn there for those (so --cwd must be a directory the CLI
@@ -227,7 +228,7 @@ pub struct Args {
         alias = "dir",
         value_name = "string",
         default_value = "",
-        help = "Directory the agent starts in (on another host: an absolute path there)",
+        help = "Directory the agent starts in (on another host: an absolute path, \"~\", or \"~/...\" there)",
     )]
     pub cwd: String,
     #[arg(
@@ -415,11 +416,26 @@ fn spawn_as(
                 "--cwd and --resume don't go together: a resumed agent starts where its session ran"
             );
         }
-        cwd = abs_path(&args.cwd);
+        let expanded = agent_service::expand_tilde_cwd(&args.cwd)?;
+        cwd = abs_path(&expanded);
         if !task_file.is_empty() {
             task_file = abs_path(&task_file); // the agent reads it from cwd
         }
     }
+    // Share canonical field validation with `OP_SPAWN` (after resolving local
+    // relative `--cwd` to absolute, and after `check_task_args` preserves CLI
+    // error wording).
+    let wire_check = agent_wire::SpawnRequest {
+        name: name.clone(),
+        host: None,
+        backend: backend.clone(),
+        model: (!args.model.is_empty()).then(|| args.model.clone()),
+        effort: (!args.effort.is_empty()).then(|| args.effort.clone()),
+        cwd: (!cwd.is_empty()).then(|| cwd.clone()),
+        task_id: (!task_id.is_empty()).then(|| task_id.clone()),
+        message: (!task_content.is_empty()).then(|| task_content.clone()),
+    };
+    agent_wire::validate_spawn(&wire_check).map_err(|e| anyhow::anyhow!("{e}"))?;
 
     let mut from: Option<Session> = None;
     if args.continue_ {
@@ -632,6 +648,145 @@ fn spawn_as(
     Ok(())
 }
 
+/// Executes a person-initiated `control.sock` `OP_SPAWN` request locally or by
+/// forwarding to `target_host` over the bus.
+///
+/// Shares the same service launch, live `config.json` `spawn.*` resolution,
+/// tilde `cwd` expansion (on the target host only), `task_id` briefing/artifact
+/// registration (bound to `bus_ctx` and attributed to `person@<own_host>`), and
+/// `task_content` initial message delivery as `agent spawn`.
+pub(crate) fn exec_control_spawn(
+    ctx: &Ctx,
+    bus_ctx: &Context,
+    nc: &agent_bus::Conn,
+    own_host: &str,
+    serves_tasks: bool,
+    target_host: &str,
+    req: &agent_wire::SpawnRequest,
+) -> anyhow::Result<agent_wire::SpawnResponse> {
+    if let Some(err) = bus_ctx.err() {
+        return Err(anyhow::anyhow!(err));
+    }
+    if !target_host.eq_ignore_ascii_case(own_host) {
+        let bus_req = SpawnRequest {
+            agent: req.name.clone(),
+            backend: req.backend.clone(),
+            // Pass "~" / "~/..." untouched so the target host expands against
+            // its own home directory (never the hub's).
+            cwd: req.cwd.clone().unwrap_or_default(),
+            task_content: req.message.clone().unwrap_or_default(),
+            model: req.model.clone().unwrap_or_default(),
+            effort: req.effort.clone().unwrap_or_default(),
+            task_item: req.task_id.clone().unwrap_or_default(),
+            ..Default::default()
+        };
+        let target_ref = AgentRef {
+            name: req.name.clone(),
+            host: target_host.to_string(),
+        };
+        let resp = agent_bus::RpcClient::new(nc.clone(), std::time::Duration::ZERO)
+            .spawn(bus_ctx, &target_ref, bus_req)?;
+        return Ok(agent_wire::SpawnResponse {
+            name: if resp.name.is_empty() {
+                req.name.clone()
+            } else {
+                resp.name
+            },
+            host: target_host.to_string(),
+            status: (!resp.status.is_empty()).then_some(resp.status),
+        });
+    }
+
+    let svc = ctx.service()?;
+    let live_cfg = svc.live_config();
+    let cwd = match req.cwd.as_deref().filter(|s| !s.is_empty()) {
+        Some(raw) => agent_service::expand_tilde_cwd(raw)?,
+        None => agent_service::expand_tilde_cwd("~").map_err(|e| {
+            anyhow::anyhow!("no working directory given, and no home directory to start in: {e:#}")
+        })?,
+    };
+    let task_id = req.task_id.as_deref().unwrap_or("").trim().to_string();
+    let backend_has_instructions = svc
+        .backends()
+        .create_provider(&req.backend, Default::default())
+        .is_ok_and(|p| p.as_instructions_provider().is_some());
+    let task_bus = super::task_route::TaskBusContext {
+        nc,
+        bus_ctx,
+        own_host,
+        serves_tasks,
+    };
+    // Explicit person actor so a bus started from an agent's terminal never
+    // attributes person-initiated spawns to the daemon's ancestry (F-L3).
+    let person_actor = format!("person@{own_host}");
+    let task_brief = if !task_id.is_empty() || backend_has_instructions {
+        if let Some(err) = bus_ctx.err() {
+            return Err(anyhow::anyhow!(err));
+        }
+        super::task_brief::build_spawn_assigned_work_live(
+            ctx,
+            &req.name,
+            own_host,
+            &task_id,
+            &person_actor,
+            task_bus,
+        )?
+    } else {
+        Default::default()
+    };
+
+    if let Some(err) = bus_ctx.err() {
+        return Err(anyhow::anyhow!(err));
+    }
+
+    let req_model = req.model.as_deref().unwrap_or("");
+    let req_effort = req.effort.as_deref().unwrap_or("");
+    let resolved = agent_service::resolve_spawn_model_and_effort(
+        svc.backends(),
+        &live_cfg,
+        &req.backend,
+        req_model,
+        req_effort,
+        req_model.is_empty(),
+        req_effort.is_empty(),
+    );
+
+    let opts = SpawnOptions {
+        name: req.name.clone(),
+        backend: req.backend.clone(),
+        task_content: req.message.clone().unwrap_or_default(),
+        spawned_by: String::new(),
+        cwd,
+        model: resolved.model,
+        model_from_config: resolved.model_source == "config",
+        effort: resolved.effort,
+        assigned_work: task_brief.markdown,
+        ..Default::default()
+    };
+    let agent = svc.spawn(bus_ctx, opts)?;
+    if !task_id.is_empty() && !task_brief.store_unreachable && bus_ctx.err().is_none() {
+        let _ = super::task_brief::register_spawn_artifacts_live(
+            ctx,
+            &agent,
+            own_host,
+            &task_id,
+            &person_actor,
+            &person_actor,
+            task_bus,
+        );
+    }
+    let status = svc
+        .status_info(&agent.name)
+        .ok()
+        .map(|info| info.status.to_string())
+        .filter(|s| !s.is_empty());
+    Ok(agent_wire::SpawnResponse {
+        name: agent.name,
+        host: own_host.to_string(),
+        status,
+    })
+}
+
 /// Resolves `--brief` and its hidden one-release alias `--task`.
 fn resolve_brief_flag(args: &Args) -> anyhow::Result<&str> {
     if !args.brief.is_empty() && !args.task.is_empty() && args.brief != args.task {
@@ -786,20 +941,28 @@ fn run_remote_spawn(
             );
         }
     }
-    if !args.cwd.is_empty() && !args.cwd.starts_with('/') {
+    if !args.cwd.is_empty()
+        && !args.cwd.starts_with('/')
+        && args.cwd != "~"
+        && !args.cwd.starts_with("~/")
+    {
         anyhow::bail!(
-            "--cwd {}: give an absolute path on {} (a relative one would be relative to wherever its bus runs)",
+            "--cwd {}: give an absolute path on {} (or \"~/...\"; a relative one would be relative to wherever its bus runs)",
             args.cwd,
             r.host
         );
     }
-    if !args.model.is_empty() {
-        // Checked here too, so a bad name fails before it crosses the bus.
-        validate_model(&args.model)?;
-    }
-    if !args.effort.is_empty() {
-        validate_effort(&args.effort)?;
-    }
+    let wire_check = agent_wire::SpawnRequest {
+        name: r.name.clone(),
+        host: Some(r.host.clone()),
+        backend: backend.to_string(),
+        model: (!args.model.is_empty()).then(|| args.model.clone()),
+        effort: (!args.effort.is_empty()).then(|| args.effort.clone()),
+        cwd: (!args.cwd.is_empty()).then(|| args.cwd.clone()),
+        task_id: (!task_id.is_empty()).then(|| task_id.clone()),
+        message: (!brief_name.is_empty()).then(|| brief_name.to_string()),
+    };
+    agent_wire::validate_spawn(&wire_check).map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut req = SpawnRequest {
         backend: backend.to_string(),
         cwd: args.cwd.clone(),
@@ -1271,3 +1434,7 @@ pub fn spawn_summary(agent: &Agent, where_: &str, task: &str, task_file: &str, r
     }
     b
 }
+
+#[cfg(test)]
+#[path = "new_agent_ops_test.rs"]
+mod new_agent_ops_test;

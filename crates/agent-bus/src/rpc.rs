@@ -1273,6 +1273,18 @@ impl RpcServer {
         Ok(LocalSlotGuard { state: &self.state })
     }
 
+    /// Test-only seam returning the current count of active `local_in_flight`
+    /// slots held on this [`RpcServer`].
+    #[cfg(feature = "test-seams")]
+    #[doc(hidden)]
+    pub fn local_in_flight_count(&self) -> usize {
+        self.state
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .local_in_flight
+    }
+
     /// Dispatches an RPC request directly in-process against this server's
     /// [`Handler`] with zero `bus.sock` reconnects, reusing the `OP_MANAGE`
     /// reply cache, panic guard, and `vouch` rules as

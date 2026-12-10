@@ -3,11 +3,10 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
-use regex::Regex;
 
 use agent_backend::{Backend, Provider, ProviderConfig, Registry, TrustPrompter};
 use agent_base::config::{self, Config};
@@ -241,14 +240,10 @@ pub(crate) struct SpawnInternal {
     pub(crate) session_cwd: String,
 }
 
-/// agentNamePattern keeps names safe as tmux session names and as path
-/// components: cleanup removes .rmuxai/agents/<name>, so "../.." must not pass.
-static AGENT_NAME_PATTERN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_-]*$").unwrap());
-
-/// Reports whether name can be used for a new agent.
+/// Reports whether name can be used as an agent name (delegates to the single
+/// canonical ASCII check in `agent_wire::is_valid_name`).
 pub fn validate_agent_name(name: &str) -> Result<()> {
-    if !AGENT_NAME_PATTERN.is_match(name) {
+    if !agent_wire::is_valid_name(name) {
         bail!(
             "invalid agent name {}: use letters, digits, '-' and '_', starting with a letter or digit",
             strconv::quote(name)
@@ -258,19 +253,9 @@ pub fn validate_agent_name(name: &str) -> Result<()> {
 }
 
 /// Reports whether name can be used for a new agent (spawn, adopt):
-/// validate_agent_name, and not a name the message log uses for something
-/// else. A long message's handover copy is stored as sent by "send"
-/// (HANDOVER_SENDER), and a relay takes a message from "send" for one, so
-/// no agent's message may look like that.
+/// delegates to the canonical check in `agent_wire::validate_new_agent_name`.
 pub fn validate_new_agent_name(name: &str) -> Result<()> {
-    validate_agent_name(name)?;
-    if name == agent_store::HANDOVER_SENDER {
-        bail!(
-            "agent name {} is reserved: the message log stores a long message's handover copy as sent by it",
-            strconv::quote(name)
-        );
-    }
-    Ok(())
+    agent_wire::validate_new_agent_name(name).map_err(|e| anyhow!("{e}"))
 }
 
 /// hookedWait bounds how long a new agent's first message waits for its
@@ -554,6 +539,9 @@ impl AgentService {
         opts: SpawnOptions,
         internal: SpawnInternal,
     ) -> Result<Agent> {
+        if let Some(err) = ctx.err() {
+            return Err(anyhow!(err));
+        }
         validate_new_agent_name(&opts.name)?;
         if !opts.resume.is_empty() && opts.backend != "claude" && opts.backend != "agy" {
             bail!(

@@ -32,6 +32,32 @@ use super::held::{ErrNothingHeld, SendOptions};
 use super::status::PermissionOptions;
 use super::user_home_dir;
 
+/// Expands `"~"` or `"~/..."` against this host's home directory. Refuses
+/// `"~user..."` (never expanded across users); passes other paths through
+/// unchanged so [`check_cwd`] can validate them.
+pub fn expand_tilde_cwd(cwd: &str) -> Result<String> {
+    if cwd == "~" {
+        return user_home_dir()
+            .map_err(|e| anyhow!("cannot expand \"~\" in cwd: no home directory found: {e:#}"));
+    }
+    if let Some(rest) = cwd.strip_prefix("~/") {
+        let home = user_home_dir().map_err(|e| {
+            anyhow!("cannot expand \"~/...\" in cwd: no home directory found: {e:#}")
+        })?;
+        if rest.is_empty() {
+            return Ok(home);
+        }
+        return Ok(filepath::join(&[home.as_str(), rest]));
+    }
+    if cwd.starts_with('~') {
+        bail!(
+            "invalid cwd {}: \"~user\" paths are not supported; use \"~\", \"~/...\", or an absolute path",
+            strconv::quote(cwd)
+        );
+    }
+    Ok(cwd.to_string())
+}
+
 /// The logs op's logic, which lives in the CLI.
 pub type LogsFn = Box<dyn Fn(&Context, LogsRequest) -> Result<LogsResponse> + Send + Sync>;
 /// The bounded transcript RPC's logic, which lives in the CLI.
@@ -506,6 +532,8 @@ impl Handler for RpcHandler {
             cwd = user_home_dir().map_err(|e| {
                 anyhow!("no working directory given, and no home directory to start in: {e:#}")
             })?;
+        } else {
+            cwd = expand_tilde_cwd(&cwd)?;
         }
         check_cwd(&cwd)?;
         let mut task_file = req.task_file.clone();

@@ -121,9 +121,10 @@ through the agent bus, as status, send and wait reach it there. That host's
 bus serves spawn to linked hosts by default, which lets them start
 processes there as its user; a host whose --remote-ops leaves spawn out
 refuses it.
-Paths are that host's: --cwd must be absolute there, and without it the
-agent starts in the home directory of the user its bus runs as; a task file
-is a path there, relative to --cwd. --brief is read from this host's briefs
+Paths are that host's: --cwd must be an absolute path, "~", or "~/..." there
+(expanded against that host's home directory; "~user" is refused), and without
+it the agent starts in the home directory of the user its bus runs as; a task
+file is a path there, relative to --cwd. --brief is read from this host's briefs
 and sent as the first message. --resume, --attach, --skip-permissions,
 --trust-workspace, --handoff and --backend-config only work on the agent's
 own host: run spawn there for those (so --cwd must be a directory the CLI
@@ -173,7 +174,7 @@ Flags:
       --attach             Open the agent's session in this terminal once it starts (durable size ownership)
       --brief string       Reference a brief from the repository by name
   -c, --continue           Continue the session the CLI's own --continue would pick here (claude, agy): its most recent one in this directory, or --cwd's
-      --cwd string         Directory the agent starts in (on another host: an absolute path there)
+      --cwd string         Directory the agent starts in (on another host: an absolute path, "~", or "~/..." there)
       --effort string      Reasoning effort the CLI runs at, passed as its --effort (claude, agy): low, medium, high, xhigh or max; resume keeps it (config: spawn.effort; remote spawns use the target host's config when omitted)
       --handoff string     The agent's handoff doc, stored as its state key handoff (agent revive re-briefs it from there)
   -h, --help               help for spawn

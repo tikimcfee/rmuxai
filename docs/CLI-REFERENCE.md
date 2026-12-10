@@ -367,7 +367,14 @@ as verified local host `Caller::verified(own_host)` — `target: "tasks"` allows
 only `tasks`, and `target: "all"` allows only read ops `manage`, `fleet`,
 `list`, `status`, `roster`, `state`, `logs`, `capture`, `index` — post-bump
 `events_subscribe`, and `focus_set`/`focus_clear` with control-owned auto-clear
-on EOF and stale-record cleanup on start).
+on EOF and stale-record cleanup on start). Local `spawn` over `control.sock`
+(capability `"roster"`, alongside opt-in `Slice::Roster` on `view`/`manage`) is
+person-only (checked before payload decode, fail-closed on agents and unverified
+callers), runs off-slot under a bus-wide concurrency cap (`8`, immediate error
+when full or for a duplicate `(host, name)` already spawning), expands `"~"` /
+`"~/..."` `cwd` on the target host only (refusing `"~user"`), and forwards
+remote spawns over the bus using the target host's `--remote-ops` and `spawn.*`
+defaults.
 
 ### 5. Answer permission prompts
 
@@ -753,7 +760,7 @@ comes from. This host only. `claude_projects_dir`, `agy_brain_dir` and
 ```bash
 agent manage view                     # per host: agents, sessions by state, tokens, friction, data on disk
 agent manage view --json              # the whole view (agent-manage's View): what the wall and scripts consume
-agent manage view --only agents       # only the listed slices (agents, sessions, friction, history, data, usage, tasks, decisions)
+agent manage view --only agents       # only the listed slices (agents, sessions, friction, history, data, usage, practice, roster, tasks, decisions)
 agent manage view --only agents --departed --hosts hub,laptop   # include departed agents; ask only those hosts
 agent manage view --only friction --fresh   # bypass peers' event-invalidated reply cache (used by event-triggered refreshes)
 agent manage view --local --usage-budget 2s   # this host only; count tokens for at most 2s
@@ -1109,7 +1116,7 @@ CLI flags always override `config.json` for a single run:
 
 **Validation & warnings:** Unknown keys in `<data dir>/config.json` are ignored and emit a warning on stderr naming the file and key (even when `quiet: true`), and are also listed in `agent config [--json]` (`warnings` is always present in JSON). Unknown-key warnings are suppressed (and cleared from `agent config`) for `--backend-config <file>`, which may be a custom backend definition. Invalid values (wrong type, out of range, bad syntax) fail fast with an error naming both the key and file.
 
-**Live reload in `agent bus run`:** Unless started with `--backend-config` (which disables watching and shows `config watcher: disabled (--backend-config)`), the bus watches `<data dir>/config.json` using OS file notifications (`inotify` `IN_CLOSE_WRITE`/rename/delete on Linux, `kqueue` on macOS; zero polling). Edits apply live to `spawn.*`, `manage.*`, `run.*`, `focus.*`, `quiet` (preserving a startup `-q`/`--quiet=false` override), `display_namespace` (validated on reload), `default_scrollback`, `startup_delay`, `submit_wait`, and transcript directories, invalidating the manage view cache when manage-affecting keys change. Save edits atomically via write-to-temp + rename: a delete-then-create save briefly reloads built-in defaults between unlink and recreate. Invalid edits preserve the previous valid config and surface in `agent bus status` (`config watcher: error: ...`). Startup-fixed keys (`host`, `database_path`, `log_dir`, `state_dir`, `termd_namespace`, `termd_binary`, `g3d_binary`, `agent_binary`, `backend`, `session_prefix`, `tasks`) stay unchanged until the bus restarts and log a restart-required notice on stderr when changed in the file.
+**Live reload in `agent bus run`:** Unless started with `--backend-config` (which disables watching and shows `config watcher: disabled (--backend-config)`), the bus watches `<data dir>/config.json` using OS file notifications (`inotify` `IN_CLOSE_WRITE`/rename/delete on Linux, `kqueue` on macOS; zero polling). Edits apply live to `spawn.*`, `manage.*`, `run.*`, `focus.*`, `quiet` (preserving a startup `-q`/`--quiet=false` override), `display_namespace` (validated on reload), `default_scrollback`, `startup_delay`, `submit_wait`, and transcript directories, invalidating the manage view cache when manage-affecting keys change and publishing `changed:roster` through the host version funnel whenever `spawn.*` changes. Save edits atomically via write-to-temp + rename: a delete-then-create save briefly reloads built-in defaults between unlink and recreate. Invalid edits preserve the previous valid config and surface in `agent bus status` (`config watcher: error: ...`). Startup-fixed keys (`host`, `database_path`, `log_dir`, `state_dir`, `termd_namespace`, `termd_binary`, `g3d_binary`, `agent_binary`, `backend`, `session_prefix`, `tasks`) stay unchanged until the bus restarts and log a restart-required notice on stderr when changed in the file.
 
 ## Data
 
