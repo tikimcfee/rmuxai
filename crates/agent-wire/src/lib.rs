@@ -14,6 +14,7 @@ pub mod practice_view;
 pub mod rpc;
 mod serde_helpers;
 pub mod tasks;
+pub mod text;
 pub mod time;
 pub mod transcript;
 pub mod validate;
@@ -93,6 +94,10 @@ pub use tasks::{
     TaskNote, TaskNoteKind, TaskReadyRequest, TaskRecordCheckRequest, TaskRecordInstallRequest,
     TaskRef, TaskRefInput, TaskRegisteredCheck, TaskReply, TaskRequest, TaskState, TaskStoreInfo,
     TaskUpdateRequest, TaskWhereReply,
+};
+pub use text::{
+    is_disallowed_identity_char, is_terminal_control, is_unsafe_display_char,
+    needs_terminal_sanitize, sanitize_single_line, sanitize_terminal, sanitize_terminal_in_place,
 };
 pub use time::Time;
 pub use transcript::{

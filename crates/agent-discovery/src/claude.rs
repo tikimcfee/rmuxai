@@ -240,33 +240,39 @@ fn read_claude_inner<R: ReaderAt + ?Sized>(
     let mut first = agent_transcript::Session::default();
     let mut want: i64 = 16 << 10;
     let head_limit = CLAUDE_HEAD.min(size);
+    let mut scanned_at = 0usize;
     while first.cwd.is_empty() && (head.len() as i64) < head_limit {
         let target = want.min(head_limit) as usize;
         let more_len = target.saturating_sub(head.len());
         if more_len == 0 {
             break;
         }
-        let mut more = vec![0u8; more_len];
-        let n = f.read_at_some(&mut more, head.len() as u64).unwrap_or(0);
-        if n == 0 {
-            break;
-        }
-        head.extend_from_slice(&more[..n]);
-        let mut at = 0usize;
-        while at < head.len() {
-            let rest = &head[at..];
-            let line = match rest.iter().position(|&b| b == b'\n') {
-                Some(nl) => &rest[..nl],
-                None => rest,
+        let old_len = head.len();
+        head.resize(old_len + more_len, 0);
+        let n = f
+            .read_at_some(&mut head[old_len..], old_len as u64)
+            .unwrap_or(0);
+        head.truncate(old_len + n);
+        let at_end = n < more_len || (head.len() as i64) >= head_limit;
+
+        while scanned_at < head.len() {
+            let rest = &head[scanned_at..];
+            let (line, next_at) = match rest.iter().position(|&b| b == b'\n') {
+                Some(nl) => (&rest[..nl], scanned_at + nl + 1),
+                None if at_end => (rest, head.len()),
+                None => break, // incomplete line at chunk boundary; resume after next read
             };
             if line.windows(br#""cwd""#.len()).any(|w| w == br#""cwd""#) {
-                harvest_claude(&mut first, line, at as i64);
+                harvest_claude(&mut first, line, scanned_at as i64);
                 if !first.cwd.is_empty() {
-                    harvest_claude(&mut m, line, at as i64);
+                    harvest_claude(&mut m, line, scanned_at as i64);
                     break;
                 }
             }
-            at += line.len() + 1;
+            scanned_at = next_at;
+        }
+        if at_end {
+            break;
         }
         want *= 2;
     }

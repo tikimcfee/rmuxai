@@ -91,6 +91,7 @@ dependencies = [
 name = "agent-base"
 version = "0.2.0"
 dependencies = [
+ "agent-wire",
  "anyhow",
  "libc",
  "regex",

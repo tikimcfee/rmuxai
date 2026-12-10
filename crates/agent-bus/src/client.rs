@@ -18,7 +18,9 @@ use std::time::{Duration, Instant};
 
 use agent_base::gostd::strconv::quote;
 use agent_base::gostd::time::format_duration;
-use agent_base::util::sanitize_terminal;
+use agent_wire::text::{
+    needs_terminal_sanitize, sanitize_single_line, sanitize_terminal, sanitize_terminal_in_place,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use zenoh::Wait;
@@ -1425,7 +1427,7 @@ impl RpcClient {
         resp.event = clean(&resp.event);
         resp.detail = clean(&resp.detail);
         resp.tool = clean(&resp.tool);
-        resp.tool_input = clean_tool_input(&resp.tool_input);
+        clean_tool_input_in_place(&mut resp.tool_input);
         resp.reported_status = clean(&resp.reported_status);
         resp.model = clean(&resp.model);
         resp.effort = clean(&resp.effort);
@@ -1818,7 +1820,7 @@ impl RpcClient {
         req: &agent_wire::ManageRequest,
     ) -> anyhow::Result<agent_wire::HostView> {
         let mut raw: serde_json::Value = self.call(ctx, host, OP_MANAGE, req)?;
-        clean_json(&mut raw);
+        clean_json_with_tool_inputs(&mut raw);
         let mut view: agent_wire::HostView = serde_json::from_value(raw)?;
         // The host is the one asked, whatever it calls itself.
         view.host = host.to_string();
@@ -1888,11 +1890,8 @@ impl RpcClient {
         if raw.is_null() {
             return Ok(FleetHost::default());
         }
-        clean_json(&mut raw);
-        let mut resp: FleetHost = serde_json::from_value(raw)?;
-        for a in &mut resp.agents {
-            clean_fleet_agent_tool_input(a);
-        }
+        clean_json_with_tool_inputs(&mut raw);
+        let resp: FleetHost = serde_json::from_value(raw)?;
         Ok(resp)
     }
 
@@ -2052,8 +2051,7 @@ impl RpcClient {
         }
         let mut val: serde_json::Value = serde_json::from_str(s)
             .map_err(|e| anyhow::anyhow!("malformed {op} reply from host {}: {e}", quote(host)))?;
-        clean_json(&mut val);
-        clean_nested_tool_inputs(&mut val);
+        clean_json_with_tool_inputs(&mut val);
         let cleaned = serde_json::value::to_raw_value(&val).map_err(|e| {
             anyhow::anyhow!("re-encoding {op} reply from host {}: {e}", quote(host))
         })?;
@@ -2149,93 +2147,79 @@ fn clean(s: &str) -> String {
 const MAX_SINGLE_LINE_BYTES: usize = 128;
 
 fn clean_single_line(s: &str) -> String {
-    let mut out = String::with_capacity(s.len().min(MAX_SINGLE_LINE_BYTES));
-    for c in s.chars() {
-        if agent_base::util::is_disallowed_identity_char(c) {
-            continue;
-        }
-        if out.len() + c.len_utf8() > MAX_SINGLE_LINE_BYTES {
-            break;
-        }
-        out.push(c);
-    }
-    out
+    sanitize_single_line(s, MAX_SINGLE_LINE_BYTES)
 }
 
-/// Sanitizes every string in a JSON document, keys included.
+/// Sanitizes every string in a JSON document in place, keys included. Clean
+/// strings and objects whose keys are all clean incur zero allocations.
 pub(crate) fn clean_json(v: &mut serde_json::Value) {
+    clean_json_inner(v, false);
+}
+
+/// Single-pass variant of [`clean_json`] that also sanitizes nested
+/// JSON-encoded `"tool_input"` string fields in place (for `fleet`, `manage`,
+/// and `call_raw` replies).
+pub(crate) fn clean_json_with_tool_inputs(v: &mut serde_json::Value) {
+    clean_json_inner(v, true);
+}
+
+fn clean_json_inner(v: &mut serde_json::Value, clean_tool_inputs: bool) {
     match v {
-        serde_json::Value::String(s) => *s = clean(s),
-        serde_json::Value::Array(a) => a.iter_mut().for_each(clean_json),
-        serde_json::Value::Object(o) => {
-            let old = std::mem::take(o);
-            for (k, mut val) in old {
-                clean_json(&mut val);
-                o.insert(clean(&k), val);
+        serde_json::Value::String(s) => sanitize_terminal_in_place(s),
+        serde_json::Value::Array(a) => {
+            for item in a {
+                clean_json_inner(item, clean_tool_inputs);
             }
         }
+        serde_json::Value::Object(o) => clean_json_map(o, clean_tool_inputs),
         _ => {}
     }
 }
 
-/// Sanitizes nested JSON-encoded `tool_input` string fields anywhere in a
-/// decoded JSON document (e.g. `status`, `fleet`, or `manage` replies).
-fn clean_nested_tool_inputs(v: &mut serde_json::Value) {
-    match v {
-        serde_json::Value::Array(a) => a.iter_mut().for_each(clean_nested_tool_inputs),
-        serde_json::Value::Object(o) => {
-            for (k, val) in o.iter_mut() {
-                if k == "tool_input"
-                    && let serde_json::Value::String(s) = val
-                {
-                    *s = clean_tool_input(s);
+fn clean_json_map(o: &mut serde_json::Map<String, serde_json::Value>, clean_tool_inputs: bool) {
+    if o.keys().any(|k| needs_terminal_sanitize(k)) {
+        let old = std::mem::take(o);
+        for (mut k, mut val) in old {
+            sanitize_terminal_in_place(&mut k);
+            if clean_tool_inputs && k == "tool_input" {
+                if let serde_json::Value::String(s) = &mut val {
+                    clean_tool_input_in_place(s);
                 } else {
-                    clean_nested_tool_inputs(val);
+                    clean_json_inner(&mut val, clean_tool_inputs);
                 }
+            } else {
+                clean_json_inner(&mut val, clean_tool_inputs);
             }
+            o.insert(k, val);
         }
-        _ => {}
+    } else {
+        for (k, val) in o.iter_mut() {
+            if clean_tool_inputs
+                && k == "tool_input"
+                && let serde_json::Value::String(s) = val
+            {
+                clean_tool_input_in_place(s);
+                continue;
+            }
+            clean_json_inner(val, clean_tool_inputs);
+        }
     }
 }
 
-/// Sanitizes `tool_input` both as raw text and — when it is JSON — inside every
-/// decoded string value/key, so JSON-escaped control sequences (`\u001b]52;...`)
-/// cannot survive into `formatToolInput` when the CLI decodes `tool_input`.
-fn clean_tool_input(s: &str) -> String {
-    let cleaned = clean(s);
-    if cleaned.is_empty() {
-        return cleaned;
+/// Sanitizes `tool_input` in place both as raw text and — when it is JSON —
+/// inside every decoded string value/key, so JSON-escaped control sequences
+/// (`\u001b]52;...`) cannot survive into `formatToolInput` when the CLI decodes
+/// `tool_input`.
+fn clean_tool_input_in_place(s: &mut String) {
+    sanitize_terminal_in_place(s);
+    if s.is_empty() {
+        return;
     }
-    if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&cleaned) {
-        clean_json_value(&mut val);
+    if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(s) {
+        clean_json(&mut val);
         if let Ok(reencoded) = serde_json::to_string(&val) {
-            return reencoded;
+            *s = reencoded;
         }
-    }
-    cleaned
-}
-
-fn clean_json_value(v: &mut serde_json::Value) {
-    match v {
-        serde_json::Value::String(s) => *s = clean(s),
-        serde_json::Value::Array(arr) => {
-            for item in arr {
-                clean_json_value(item);
-            }
-        }
-        serde_json::Value::Object(map) => {
-            let entries: Vec<(String, serde_json::Value)> = std::mem::take(map)
-                .into_iter()
-                .map(|(k, mut val)| {
-                    clean_json_value(&mut val);
-                    (clean(&k), val)
-                })
-                .collect();
-            for (k, val) in entries {
-                map.insert(k, val);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -2252,15 +2236,6 @@ fn clean_agent_info(a: &mut AgentInfo) {
     a.session_id = clean(&a.session_id);
     a.cwd = clean(&a.cwd);
     a.cli_version = clean(&a.cli_version);
-}
-
-fn clean_fleet_agent_tool_input(a: &mut agent_wire::FleetAgent) {
-    if !a.tool_input.is_empty() {
-        a.tool_input = clean_tool_input(&a.tool_input);
-    }
-    for c in &mut a.children {
-        clean_fleet_agent_tool_input(c);
-    }
 }
 
 fn clean_transcript_session(s: &mut TranscriptSession) {
@@ -2299,18 +2274,7 @@ pub fn clean_transcript_stream_frame(frame: &mut TranscriptStreamFrame) {
             clean_transcript_session(&mut s.session);
             s.session_token = clean(&s.session_token);
         }
-        TranscriptStreamFrame::Event(map) => {
-            let entries: Vec<(String, serde_json::Value)> = std::mem::take(map)
-                .into_iter()
-                .map(|(k, mut val)| {
-                    clean_json_value(&mut val);
-                    (clean(&k), val)
-                })
-                .collect();
-            for (k, val) in entries {
-                map.insert(k, val);
-            }
-        }
+        TranscriptStreamFrame::Event(map) => clean_json_map(map, false),
         TranscriptStreamFrame::SessionChanged(sc) => {
             clean_transcript_session(&mut sc.session);
             sc.session_token = clean(&sc.session_token);
@@ -2526,6 +2490,100 @@ mod tests {
                 + RESTART_PID_REAP_TIMEOUT
                 + SPAWN_TIMEOUT
                 + Duration::from_secs(15)
+        );
+    }
+
+    #[test]
+    fn clean_json_mutates_in_place_and_preserves_clean_allocations() {
+        let mut clean_doc = serde_json::json!({
+            "host": "workstation",
+            "lines": ["hello\n\tworld", "unicode • → …"],
+            "nested": {"ok": "plain"}
+        });
+        let host_ptr = clean_doc["host"].as_str().unwrap().as_ptr();
+        let line0_ptr = clean_doc["lines"][0].as_str().unwrap().as_ptr();
+        let nested_ptr = clean_doc["nested"]["ok"].as_str().unwrap().as_ptr();
+
+        clean_json(&mut clean_doc);
+
+        assert_eq!(clean_doc["host"].as_str().unwrap().as_ptr(), host_ptr);
+        assert_eq!(clean_doc["lines"][0].as_str().unwrap().as_ptr(), line0_ptr);
+        assert_eq!(
+            clean_doc["nested"]["ok"].as_str().unwrap().as_ptr(),
+            nested_ptr
+        );
+        assert_eq!(clean_doc["lines"][0], "hello\n\tworld");
+
+        // Dirty keys and values (C0 except \n/\t, DEL, C1) are stripped cleanly.
+        let mut dirty_doc = serde_json::json!({
+            "k\x1b[31m": "v\x07\r\x7f\u{0085}\n\tok",
+            "arr": [{"sub\u{009b}key": "a\x00b"}]
+        });
+        clean_json(&mut dirty_doc);
+        assert_eq!(dirty_doc["k[31m"], "v\n\tok");
+        assert!(dirty_doc.get("k\x1b[31m").is_none());
+        assert_eq!(dirty_doc["arr"][0]["subkey"], "ab");
+    }
+
+    #[test]
+    fn clean_json_with_tool_inputs_single_pass_handles_adversarial_inputs() {
+        let mut doc = serde_json::json!({
+            "agents": [{
+                "name": "worker\x07",
+                "tool_input": r#"{"command":"echo \u001b]52;c;pwn\u0007ok","k\u001b":"v\u009b"}"#,
+                "children": [{
+                    "name": "child",
+                    "tool_input": r#"{"path":"/tmp/\u001b[31mfile"}"#
+                }]
+            }],
+            // Dirty key that normalizes to "tool_input" must still run JSON tool_input cleaning.
+            "smuggled": {
+                "tool_input\x1b": r#"{"command":"run \u001b]52;c;evil\u0007"}"#
+            },
+            // Non-string tool_input (object/null) and non-JSON string tool_input.
+            "structured": {
+                "tool_input": {"cmd": "ls\x1b[2J"}
+            },
+            "plain": {
+                "tool_input": "raw\x07text\n\tok"
+            },
+            "empty": {
+                "tool_input": ""
+            },
+            "null_case": {
+                "tool_input": null
+            }
+        });
+
+        clean_json_with_tool_inputs(&mut doc);
+
+        assert_eq!(doc["agents"][0]["name"], "worker");
+        let ti: serde_json::Value =
+            serde_json::from_str(doc["agents"][0]["tool_input"].as_str().unwrap()).unwrap();
+        assert_eq!(ti["command"], "echo ]52;c;pwnok");
+        assert_eq!(ti["k"], "v");
+
+        let child_ti: serde_json::Value = serde_json::from_str(
+            doc["agents"][0]["children"][0]["tool_input"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(child_ti["path"], "/tmp/[31mfile");
+
+        let smuggled_ti: serde_json::Value =
+            serde_json::from_str(doc["smuggled"]["tool_input"].as_str().unwrap()).unwrap();
+        assert_eq!(smuggled_ti["command"], "run ]52;c;evil");
+
+        assert_eq!(doc["structured"]["tool_input"]["cmd"], "ls[2J");
+        assert_eq!(doc["plain"]["tool_input"], "rawtext\n\tok");
+        assert_eq!(doc["empty"]["tool_input"], "");
+        assert!(doc["null_case"]["tool_input"].is_null());
+
+        // Single-line sanitization delegates to agent-wire::text.
+        assert_eq!(
+            clean_single_line("flag\n\t\x1b\u{034F}\u{202E}ok"),
+            "flagok"
         );
     }
 }

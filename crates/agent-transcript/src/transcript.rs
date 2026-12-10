@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::os::unix::fs::FileExt;
 
 use agent_base::gostd::filepath;
@@ -192,7 +192,7 @@ struct Tail {
     n: usize,
     stream: Vec<Event>,
     /// Lists the kept ids, oldest first; `kept` holds them.
-    added: Vec<String>,
+    added: VecDeque<String>,
     kept: HashSet<String>,
     /// Set once an id was dropped.
     cut: bool,
@@ -203,7 +203,7 @@ impl Tail {
         Self {
             n,
             stream: Vec::new(),
-            added: Vec::new(),
+            added: VecDeque::new(),
             kept: HashSet::new(),
             cut: false,
         }
@@ -215,11 +215,12 @@ impl Tail {
                 return; // an update of a dropped event
             }
             self.kept.insert(e.id.clone());
-            self.added.push(e.id.clone());
+            self.added.push_back(e.id.clone());
         }
         self.stream.push(e);
-        if self.added.len() > self.n {
-            let dropped = self.added.remove(0);
+        if self.added.len() > self.n
+            && let Some(dropped) = self.added.pop_front()
+        {
             self.kept.remove(&dropped);
             self.cut = true;
         }

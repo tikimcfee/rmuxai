@@ -440,6 +440,83 @@ fn test_read_claude_bounded() {
 }
 
 #[test]
+fn test_read_claude_head_scan_boundary_and_doubling() {
+    let tail_meta = r#"{"type":"assistant","sessionId":"s","cwd":"/home/user/later","version":"2.1.310","message":{"role":"assistant","model":"m","content":[]}}"#;
+
+    // 1. A `"cwd"` line split right across the 16 KiB head-read boundary,
+    //    inside a file > 2*CLAUDE_TAIL_CHUNK so read_claude uses the streaming path.
+    let mut prefix = String::new();
+    let filler = filler_line();
+    while prefix.len() + filler.len() + 1 < (16 << 10) - 40 {
+        prefix.push_str(&filler);
+        prefix.push('\n');
+    }
+    let pad_needed = (16 << 10) - 32 - prefix.len();
+    let pad_line = format!(
+        r#"{{"type":"attachment","pad":"{}"}}"#,
+        "p".repeat(pad_needed.saturating_sub(34))
+    );
+    prefix.push_str(&pad_line);
+    prefix.push('\n');
+    let split_start = prefix.len();
+    let split_line = r#"{"type":"user","sessionId":"s","pad":"012345678901234567890123456789","cwd":"/home/user/split-16k","message":{"role":"user","content":"go"}}"#;
+    assert!(
+        split_start < (16 << 10) && split_start + split_line.len() > (16 << 10),
+        "expected split_line ({split_start}..{}) to straddle 16 KiB",
+        split_start + split_line.len()
+    );
+    let mut split_doc = prefix;
+    split_doc.push_str(split_line);
+    split_doc.push('\n');
+    for f in fillers(40) {
+        split_doc.push_str(&f);
+        split_doc.push('\n');
+    }
+    split_doc.push_str(tail_meta);
+    split_doc.push('\n');
+    assert!(split_doc.len() as i64 > 2 * CLAUDE_TAIL_CHUNK);
+    let (s, _) = read_counted(&split_doc, false);
+    assert_eq!(s.cwd, "/home/user/split-16k");
+
+    // 2. A `"cwd"` line beyond 64 KiB (requiring 16 -> 32 -> 64 -> 128 KiB doublings).
+    let mut deep_doc = String::new();
+    for f in fillers(20) {
+        deep_doc.push_str(&f);
+        deep_doc.push('\n');
+    }
+    assert!(
+        deep_doc.len() > (64 << 10) && deep_doc.len() < (128 << 10),
+        "expected deep cwd between 64 KiB and 128 KiB, got {}",
+        deep_doc.len()
+    );
+    deep_doc.push_str(
+        r#"{"type":"user","sessionId":"s","cwd":"/home/user/deep-80k","message":{"role":"user","content":"go"}}"#,
+    );
+    deep_doc.push('\n');
+    for f in fillers(40) {
+        deep_doc.push_str(&f);
+        deep_doc.push('\n');
+    }
+    deep_doc.push_str(tail_meta);
+    deep_doc.push('\n');
+    let (s2, _) = read_counted(&deep_doc, false);
+    assert_eq!(s2.cwd, "/home/user/deep-80k");
+
+    // 3. A trailing newline-less `"cwd"` line past the 16 KiB chunk boundary at EOF.
+    let mut no_nl = String::new();
+    for f in fillers(5) {
+        no_nl.push_str(&f);
+        no_nl.push('\n');
+    }
+    assert!(no_nl.len() > (16 << 10));
+    no_nl.push_str(
+        r#"{"type":"user","sessionId":"s","cwd":"/home/user/no-trailing-nl","message":{"role":"user","content":"go"}}"#,
+    );
+    let (s3, _) = read_counted(&no_nl, false);
+    assert_eq!(s3.cwd, "/home/user/no-trailing-nl");
+}
+
+#[test]
 fn test_read_claude_title_window() {
     let user = r#"{"type":"user","sessionId":"s","cwd":"/home/user/big","message":{"role":"user","content":"go"}}"#;
     let mut ls = vec![

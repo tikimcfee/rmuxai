@@ -196,11 +196,17 @@ pub fn gone_attach_error(r: &str, session: &str, reason: &str, resumable: bool) 
 /// Formats the owned-terminal error message for the 1.9 pre-check refusal.
 pub fn format_owned_error(agent_name: &str, owner: Option<&g3d_wire::OwnerInfo>) -> String {
     if let Some(o) = owner {
-        let clean = agent_termd::sanitize_client(&o.client);
+        let clean: std::borrow::Cow<'_, str> = if o.client.len() > agent_termd::MAX_CLIENT_BYTES
+            || o.client.chars().any(g3d_wire::is_disallowed_client_char)
+        {
+            std::borrow::Cow::Owned(agent_termd::sanitize_client(&o.client))
+        } else {
+            std::borrow::Cow::Borrowed(o.client.as_str())
+        };
         let who = if clean.is_empty() {
             "<unnamed>"
         } else {
-            clean.as_str()
+            clean.as_ref()
         };
         let kind = if o.transient { "transient" } else { "durable" };
         format!("{agent_name} is owned by {who} ({kind})")

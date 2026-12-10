@@ -1,5 +1,7 @@
 use std::sync::LazyLock;
 
+use agent_wire::text::is_terminal_control;
+pub use agent_wire::text::{is_disallowed_identity_char, sanitize_terminal};
 use regex::Regex;
 
 // ansi_pattern matches ANSI escape sequences.
@@ -14,53 +16,6 @@ pub fn strip_ansi(s: &str) -> String {
 /// Removes CSI, OSC, DCS/SOS/PM/APC, and short ESC sequences from `s`.
 pub fn strip_terminal_escapes(s: &str) -> String {
     TERMINAL_ESCAPE_PATTERN.replace_all(s, "").into_owned()
-}
-
-/// Characters disallowed in identity and single-line store/display fields: all Unicode
-/// control characters plus invisible, zero-width, bidi-reordering, line/paragraph
-/// separator, and tag format characters that could forge or disguise displayed text.
-pub fn is_disallowed_identity_char(c: char) -> bool {
-    if c.is_control() {
-        return true;
-    }
-    matches!(
-        c,
-        '\u{00AD}'
-            | '\u{034F}'
-            | '\u{0600}'..='\u{0605}'
-            | '\u{061C}'
-            | '\u{06DD}'
-            | '\u{070F}'
-            | '\u{0890}'..='\u{0891}'
-            | '\u{08E2}'
-            | '\u{180E}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'..='\u{206F}'
-            | '\u{FEFF}'
-            | '\u{FFF9}'..='\u{FFFB}'
-            | '\u{110BD}'
-            | '\u{110CD}'
-            | '\u{13430}'..='\u{1343F}'
-            | '\u{1BCA0}'..='\u{1BCA3}'
-            | '\u{1D173}'..='\u{1D17A}'
-            | '\u{E0000}'..='\u{E007F}'
-    )
-}
-
-fn is_terminal_control(r: char) -> bool {
-    let u = r as u32;
-    u < 0x20 || u == 0x7f || (0x80..=0x9f).contains(&u)
-}
-
-/// Removes everything that could act on a terminal rather than print: ESC
-/// (and so every escape sequence), other C0 controls except newline and tab,
-/// carriage return, DEL, and C1 controls. For text from another host, which
-/// may be hostile.
-pub fn sanitize_terminal(s: &str) -> String {
-    s.chars()
-        .filter(|&r| r == '\n' || r == '\t' || !is_terminal_control(r))
-        .collect()
 }
 
 // terminal_escape_pattern matches the escape sequences in a raw terminal

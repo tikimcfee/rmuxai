@@ -2,8 +2,8 @@ use crate::chord::{caller_env, caller_env_os, parse_special_key, sanitize_reques
 use crate::ops::{AttachMode, AttachPlan, AttachProbe, Ops, PaneInfo, Session, SessionRespawnSpec};
 use crate::paths::{attach_binary, check_test_server, validate_namespace, validate_terminal_id};
 use crate::wire::{
-    WireError, dial_namespace_as, ensure_daemon_as, is_not_running, is_wire_code, request,
-    request_raw, sanitize_client, with_read_conn_as, wrap_err,
+    HelloClient, WireError, dial_namespace_as, ensure_daemon_as, is_not_running, is_wire_code,
+    needs_client_sanitize, request, request_raw, sanitize_client, with_read_conn_as, wrap_err,
 };
 use agent_base::gostd::strconv::quote;
 use anyhow::{Result, bail};
@@ -131,8 +131,8 @@ pub struct Client {
     /// Made by [`Client::for_input`]: its namespace may be a reserved one,
     /// which only its status and writers dial; everything else refuses it.
     input_only: bool,
-    /// Explicit `HELLO.client` name (empty uses `"rmuxai"`).
-    client: String,
+    /// Sanitized, non-empty `HELLO.client` name (defaults to `"rmuxai"`).
+    client: HelloClient,
 }
 
 /// Constructs a termd [`Client`] after validating its namespace.
@@ -852,7 +852,9 @@ fn probe_client_attach(
         .find(|t| t.id == session)
         .and_then(|t| {
             if let Some(mut o) = t.owner {
-                o.client = sanitize_client(&o.client);
+                if needs_client_sanitize(&o.client) {
+                    o.client = sanitize_client(&o.client);
+                }
                 Some(Some(o))
             } else if t.subscribers.own > 0 {
                 Some(None)
@@ -937,7 +939,7 @@ impl Client {
             cols,
             rows,
             input_only: !reserve,
-            client: sanitize_client(&opts.client),
+            client: HelloClient::new(&opts.client),
         })
     }
 
@@ -945,7 +947,7 @@ impl Client {
     /// `HELLO.client` (sanitized; empty uses `"rmuxai"`).
     pub fn with_client(&self, client: &str) -> Self {
         let mut copy = self.clone();
-        copy.client = sanitize_client(client);
+        copy.client = HelloClient::new(client);
         copy
     }
 

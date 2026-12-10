@@ -342,9 +342,6 @@ pub fn build_logs(ctx: &Ctx, name: &str, o: &LogsOptions) -> anyhow::Result<(Vec
 
     let read = if o.parts() || o.caps() { ALL_EVENTS as i64 } else { o.lines };
     let (mut sessions, why) = read_transcripts(svc, name, read);
-    if o.scrub {
-        redact_sessions(&mut sessions);
-    }
     if !why.is_empty() {
         if o.json {
             anyhow::bail!(
@@ -358,7 +355,10 @@ pub fn build_logs(ctx: &Ctx, name: &str, o: &LogsOptions) -> anyhow::Result<(Vec
         return Ok((chunks, format!("printing {name}'s terminal log: {why}")));
     }
     if o.json {
-        return json_chunks(&sessions, o);
+        return json_chunks(&mut sessions, o);
+    }
+    if o.scrub {
+        redact_text_sessions(&mut sessions);
     }
     if sessions.len() == 1 && sessions[0].events.is_empty() {
         return Ok((
@@ -424,12 +424,11 @@ fn is_path(arg: &str) -> bool {
     arg.contains('/') || arg.ends_with(".jsonl")
 }
 
-/// Redacts every event a read holds: the stream --json prints, and the
-/// events the lines print.
-fn redact_sessions(sessions: &mut [LogsSession]) {
+/// Redacts each session's title and collapsed `events` for text output,
+/// leaving `s.file.events` untouched (text output never reads `s.file.events`).
+fn redact_text_sessions(sessions: &mut [LogsSession]) {
     for s in sessions {
         s.file.session.title = redact_line(&s.file.session.title);
-        s.file.events.iter_mut().for_each(redact_event);
         s.events.iter_mut().for_each(redact_event);
     }
 }
@@ -1079,11 +1078,11 @@ fn session_logs(ctx: &Ctx, arg: &str, o: &LogsOptions) -> anyhow::Result<(Vec<Lo
         events.drain(..events.len() - o.lines as usize);
     }
     let mut sessions = vec![LogsSession { file: f, events }];
-    if o.scrub {
-        redact_sessions(&mut sessions);
-    }
     if o.json {
-        return json_chunks(&sessions, o);
+        return json_chunks(&mut sessions, o);
+    }
+    if o.scrub {
+        redact_text_sessions(&mut sessions);
     }
     if sessions[0].events.is_empty() {
         return Ok((
@@ -1195,29 +1194,46 @@ fn part_chunks(sessions: &[LogsSession], o: &LogsOptions) -> (Vec<LogsChunk>, St
 }
 
 /// What --json prints of the sessions read: their events, or with --grep,
-/// --since or --start the part those pick.
-fn json_chunks(sessions: &[LogsSession], o: &LogsOptions) -> anyhow::Result<(Vec<LogsChunk>, String)> {
+/// --since or --start the part those pick. When `o.scrub` is set, only emitted
+/// sessions and kept entries of `s.file.events` are redacted; `s.events` is
+/// redacted first only when `--grep` is active so `--grep` cannot act as an
+/// unredacted secret-existence oracle.
+fn json_chunks(
+    sessions: &mut [LogsSession],
+    o: &LogsOptions,
+) -> anyhow::Result<(Vec<LogsChunk>, String)> {
     if o.parts() {
         return part_json_chunks(sessions, o);
     }
-    Ok((event_line_chunks(sessions)?, String::new()))
+    Ok((event_line_chunks(sessions, o.scrub)?, String::new()))
 }
 
 /// A transcript read in parts (--grep, --since, --start), as --json's event
 /// stream: each session that holds an event of the part, then those events.
-fn part_json_chunks(sessions: &[LogsSession], o: &LogsOptions) -> anyhow::Result<(Vec<LogsChunk>, String)> {
-    let p = part_of(sessions, o);
-    let mut ids: Vec<HashMap<&str, usize>> = vec![HashMap::new(); sessions.len()];
-    for (n, (i, _, e)) in p.kept[p.first..p.last].iter().enumerate() {
-        ids[*i].insert(e.id.as_str(), p.first + n + 1);
-    }
-    let mut chunks = Vec::new();
-    for (s, kept) in sessions.iter().zip(&ids) {
-        if !kept.is_empty() {
-            chunks.extend(session_json_chunks(s, kept)?);
+fn part_json_chunks(
+    sessions: &mut [LogsSession],
+    o: &LogsOptions,
+) -> anyhow::Result<(Vec<LogsChunk>, String)> {
+    if o.scrub && !o.grep.is_empty() {
+        for s in sessions.iter_mut() {
+            s.events.iter_mut().for_each(redact_event);
         }
     }
-    Ok((chunks, p.hint))
+    let (ids, hint) = {
+        let p = part_of(sessions, o);
+        let mut ids: Vec<HashMap<String, usize>> = vec![HashMap::new(); sessions.len()];
+        for (n, (i, _, e)) in p.kept[p.first..p.last].iter().enumerate() {
+            ids[*i].insert(e.id.clone(), p.first + n + 1);
+        }
+        (ids, p.hint)
+    };
+    let mut chunks = Vec::new();
+    for (s, kept) in sessions.iter_mut().zip(&ids) {
+        if !kept.is_empty() {
+            chunks.extend(session_json_chunks(&mut s.file, kept, o.scrub)?);
+        }
+    }
+    Ok((chunks, hint))
 }
 
 /// Whether --talk keeps an event: what was said, and the calls made.
@@ -1334,25 +1350,35 @@ pub(crate) fn read_error_text(path: &str, e: &anyhow::Error) -> String {
 /// Renders each session as docs/EVENTS.md frames it: a session line, then its
 /// events, updates included, for the events logs would print (Go:
 /// eventLineChunks).
-fn event_line_chunks(sessions: &[LogsSession]) -> anyhow::Result<Vec<LogsChunk>> {
+fn event_line_chunks(sessions: &mut [LogsSession], scrub: bool) -> anyhow::Result<Vec<LogsChunk>> {
     let mut chunks = Vec::new();
     for s in sessions {
         let kept: HashMap<&str, usize> = s.events.iter().map(|e| (e.id.as_str(), 0)).collect();
-        chunks.extend(session_json_chunks(s, &kept)?);
+        chunks.extend(session_json_chunks(&mut s.file, &kept, scrub)?);
     }
     Ok(chunks)
 }
 
 /// One session's session line, then its events whose ids are in kept,
 /// updates included, each chunk numbered as kept says (0 for none).
-fn session_json_chunks(s: &LogsSession, kept: &HashMap<&str, usize>) -> anyhow::Result<Vec<LogsChunk>> {
+fn session_json_chunks<K: std::borrow::Borrow<str> + Eq + std::hash::Hash>(
+    file: &mut transcript::File,
+    kept: &HashMap<K, usize>,
+    scrub: bool,
+) -> anyhow::Result<Vec<LogsChunk>> {
+    if scrub {
+        file.session.title = redact_line(&file.session.title);
+    }
     let mut chunks = vec![LogsChunk {
-        text: typed_json_line("session", &s.file.session)?,
+        text: typed_json_line("session", &file.session)?,
         session: true,
         n: 0,
     }];
-    for e in &s.file.events {
+    for e in &mut file.events {
         if let Some(&n) = kept.get(e.id.as_str()) {
+            if scrub {
+                redact_event(e);
+            }
             chunks.push(LogsChunk {
                 n,
                 ..text_chunk(typed_json_line("event", e)?)
@@ -1366,14 +1392,22 @@ fn session_json_chunks(s: &LogsSession, kept: &HashMap<&str, usize>) -> anyhow::
 /// Go encodes a struct embedding v after a Type field, then a newline (Go:
 /// sessionLine, eventLine, and their json.Encoder with SetEscapeHTML(false)).
 pub(crate) fn typed_json_line<T: Serialize + ?Sized>(typ: &str, v: &T) -> anyhow::Result<String> {
-    let body = go_json(v)?;
-    let rest = body
-        .strip_prefix('{')
-        .ok_or_else(|| anyhow::anyhow!("a {typ} line that isn't a JSON object"))?;
-    if rest == "}" {
-        return Ok(format!("{{\"type\":{}}}\n", go_json(typ)?));
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(b"{\"type\":");
+    agent_base::gostd::json::to_writer(&mut out, typ, false)?;
+    let body_start = out.len();
+    agent_base::gostd::json::to_writer(&mut out, v, false)?;
+    if out.get(body_start) != Some(&b'{') {
+        anyhow::bail!("a {typ} line that isn't a JSON object");
     }
-    Ok(format!("{{\"type\":{},{rest}\n", go_json(typ)?))
+    if &out[body_start..] == b"{}" {
+        out[body_start] = b'}';
+        out.pop();
+    } else {
+        out[body_start] = b',';
+    }
+    out.push(b'\n');
+    Ok(String::from_utf8(out)?)
 }
 
 /// v as Go's json.Encoder with SetEscapeHTML(false) writes it, without the

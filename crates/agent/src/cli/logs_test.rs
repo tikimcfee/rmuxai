@@ -616,6 +616,13 @@ fn test_typed_json_line() {
         typed_json_line("event", &e).unwrap(),
         "{\"type\":\"event\",\"id\":\"a\",\"op\":\"add\",\"seq\":0,\"at\":0,\"line\":0,\"kind\":\"say\",\"say\":{\"text\":\"a && <b>\\u2028\"}}\n"
     );
+    let empty = serde_json::json!({});
+    assert_eq!(typed_json_line("empty", &empty).unwrap(), "{\"type\":\"empty\"}\n");
+    let err = typed_json_line("bad", &[1, 2, 3]).unwrap_err();
+    assert!(
+        err.to_string().contains("isn't a JSON object"),
+        "unexpected error: {err}"
+    );
 }
 
 /// A transcript with a secret in a prompt, a second tool call, and a reply:
@@ -1661,5 +1668,142 @@ fn test_logs_does_not_collapse_custom_backend_distinct_paths_with_same_basename(
     assert_eq!(
         session_headers, 2,
         "expected both custom backend sessions to remain distinct in --json:\n{json_out}"
+    );
+}
+
+#[test]
+fn test_logs_scrub_json_grep_no_secret_oracle_and_single_stream_redaction() {
+    let mut env = setup_logs();
+    let dir = temp_dir("agent-logs-scrub-single-");
+    let path = temp_path(&dir, "sess-p.jsonl");
+    write_test_file(&path, PARTS_TRANSCRIPT);
+
+    // (a) Security guard: --json --scrub --grep <secret> must match 0 events
+    //     (no unredacted secret-existence oracle leak).
+    for secret in ["abc123", "zzzz9999yyyy"] {
+        let (res, out, hint) = run_words(
+            &mut env,
+            &["logs", &path, "--json", "--scrub", "--grep", secret],
+        );
+        res.unwrap();
+        assert!(
+            out.is_empty(),
+            "--json --scrub --grep {secret:?} leaked matching events:\n{out}"
+        );
+        assert!(
+            hint.contains("no events matching"),
+            "expected no-match hint for {secret:?}, got {hint:?}"
+        );
+    }
+
+    // Non-secret grep still matches and redacts the secret in emitted JSON.
+    let (res, json_grep_out, _) = run_words(
+        &mut env,
+        &["logs", &path, "--json", "--scrub", "--grep", "deploy"],
+    );
+    res.unwrap();
+    assert!(!json_grep_out.is_empty(), "expected matching deploy events");
+    assert!(!json_grep_out.contains("abc123"), "leaked api_key:\n{json_grep_out}");
+    assert!(
+        !json_grep_out.contains("zzzz9999yyyy"),
+        "leaked bearer token:\n{json_grep_out}"
+    );
+    assert!(json_grep_out.contains("[redacted:"), "missing redaction marker:\n{json_grep_out}");
+
+    // (b) Text --scrub and --json --scrub redact the exact same secrets identically.
+    let (res, text_out, _) = run_words(&mut env, &["logs", &path, "--scrub", "--full"]);
+    res.unwrap();
+    let (res, json_out, _) = run_words(&mut env, &["logs", &path, "--json", "--scrub"]);
+    res.unwrap();
+    for secret in ["abc123", "zzzz9999yyyy"] {
+        assert!(!text_out.contains(secret), "text leaked {secret}:\n{text_out}");
+        assert!(!json_out.contains(secret), "json leaked {secret}:\n{json_out}");
+    }
+    assert!(text_out.contains("[redacted: secret]"), "text missing secret marker:\n{text_out}");
+    assert!(json_out.contains("[redacted: secret]"), "json missing secret marker:\n{json_out}");
+    assert!(
+        text_out.contains("Authorization: Bearer [redacted: token]"),
+        "text missing bearer marker:\n{text_out}"
+    );
+    assert!(
+        json_out.contains("Authorization: Bearer [redacted: token]"),
+        "json missing bearer marker:\n{json_out}"
+    );
+
+    // (c) Direct verification: text redaction never touches s.file.events, and
+    //     --json --scrub (without --grep) never touches s.events or dropped file.events.
+    let make_session = || {
+        let f = agent_transcript::read_file(&path, None, ALL_EVENTS).unwrap();
+        let events = agent_transcript::latest(&f.events);
+        LogsSession { file: f, events }
+    };
+
+    // Text mode (!o.json): s.events redacted, s.file.events untouched.
+    let mut text_sessions = vec![make_session()];
+    redact_text_sessions(&mut text_sessions);
+    assert!(
+        text_sessions[0]
+            .events
+            .iter()
+            .all(|e| !format!("{e:?}").contains("zzzz9999yyyy")),
+        "text mode must redact s.events"
+    );
+    assert!(
+        text_sessions[0]
+            .file
+            .events
+            .iter()
+            .any(|e| format!("{e:?}").contains("zzzz9999yyyy")),
+        "text mode must not touch s.file.events"
+    );
+
+    // JSON mode without --grep (both default tail and --start/--lines window):
+    // emitted file.events redacted, s.events untouched, dropped file.events untouched.
+    let mut json_sessions = vec![make_session()];
+    let json_opts = LogsOptions {
+        lines: 1,
+        start: 1, // keeps only the 1st event (prompt with abc123), drops the tool event with zzzz9999yyyy
+        json: true,
+        scrub: true,
+        ..Default::default()
+    };
+    let (chunks, _) = json_chunks(&mut json_sessions, &json_opts).unwrap();
+    let rendered: String = chunks.iter().map(|c| c.text.as_str()).collect();
+    assert!(!rendered.contains("abc123"), "emitted JSON leaked prompt secret:\n{rendered}");
+    assert!(rendered.contains("[redacted: secret]"), "missing marker in emitted JSON:\n{rendered}");
+    assert!(
+        json_sessions[0]
+            .events
+            .iter()
+            .any(|e| format!("{e:?}").contains("abc123")),
+        "--json --scrub without --grep must not touch s.events"
+    );
+    assert!(
+        json_sessions[0]
+            .file
+            .events
+            .iter()
+            .any(|e| format!("{e:?}").contains("zzzz9999yyyy")),
+        "--json --scrub must not scrub dropped events in s.file.events"
+    );
+
+    // Non-parts --json --scrub (o.parts() == false): s.events also untouched.
+    let mut json_tail_sessions = vec![make_session()];
+    let json_tail_opts = LogsOptions {
+        lines: 50,
+        json: true,
+        scrub: true,
+        ..Default::default()
+    };
+    let (tail_chunks_out, _) = json_chunks(&mut json_tail_sessions, &json_tail_opts).unwrap();
+    let tail_rendered: String = tail_chunks_out.iter().map(|c| c.text.as_str()).collect();
+    assert!(!tail_rendered.contains("abc123"));
+    assert!(!tail_rendered.contains("zzzz9999yyyy"));
+    assert!(
+        json_tail_sessions[0]
+            .events
+            .iter()
+            .any(|e| format!("{e:?}").contains("zzzz9999yyyy")),
+        "non-parts --json --scrub must not touch s.events"
     );
 }

@@ -32,11 +32,12 @@ use crate::client::{
 };
 use crate::paths::{check_test_server, check_test_socket, socket_dir, validate_terminal_id};
 use crate::wire::{
-    WireError, check_socket_dir, connect_unix, dial_namespace_as, ensure_daemon_as, is_not_running,
-    is_wire_code, request, request_raw, verify_peer_creds, with_read_conn_as, wrap_err,
+    HelloClient, WireError, check_socket_dir, connect_unix, dial_namespace_as, ensure_daemon_as,
+    is_not_running, is_wire_code, request, request_raw, verify_peer_creds, with_read_conn_as,
+    wrap_err,
 };
 
-const STAGE_CLIENT: &str = "rmuxai-auto/stage";
+const STAGE_CLIENT: HelloClient = HelloClient::from_clean_static("rmuxai-auto/stage");
 
 /// Request-env marker proving `agent stage` created a terminal.
 pub const STAGED_ENV_KEY: &str = "RMUXAI_STAGED";
@@ -913,7 +914,7 @@ fn status_of_ns(ns: &str) -> Result<Option<StatusDoc>> {
         terminals: Vec<TerminalStatus>,
     }
 
-    let res = with_read_conn_as(ns, true, STAGE_CLIENT, |c| {
+    let res = with_read_conn_as(ns, true, &STAGE_CLIENT, |c| {
         if c.welcome.features.iter().any(|f| f == "status") {
             let reply: StatusReplyBody =
                 request(c, g3d_wire::Op::Status).map_err(|e| wrap_err("termd status", e))?;
@@ -961,7 +962,7 @@ fn staged_map_for_ns(ns: &str, ids: &[String]) -> BTreeMap<String, String> {
     if ids.is_empty() {
         return BTreeMap::new();
     }
-    let res = with_read_conn_as(ns, true, STAGE_CLIENT, |c| {
+    let res = with_read_conn_as(ns, true, &STAGE_CLIENT, |c| {
         if !c.welcome.features.iter().any(|f| f == "env") {
             return Ok(BTreeMap::new());
         }
@@ -1058,7 +1059,7 @@ fn create_clean_terminal(
         cwd: String,
     }
 
-    let mut c = ensure_daemon_as(ns, &cfg.daemon_bin, true, STAGE_CLIENT)?;
+    let mut c = ensure_daemon_as(ns, &cfg.daemon_bin, true, &STAGE_CLIENT)?;
     let mut env = BTreeMap::new();
     env.insert(STAGED_ENV_KEY.to_owned(), Some(STAGED_ENV_VAL.to_owned()));
     if !by.is_empty() && !by.contains('\0') {
@@ -1133,7 +1134,7 @@ fn with_attach_writer(
     feature: &str,
     f: impl FnOnce(&mut g3d::Client, u32) -> Result<()>,
 ) -> Result<Option<StageRefusal>> {
-    let mut c = match dial_namespace_as(ns, true, STAGE_CLIENT) {
+    let mut c = match dial_namespace_as(ns, true, &STAGE_CLIENT) {
         Ok(c) => c,
         Err(err) if is_not_running(&err) => {
             return Ok(Some(StageRefusal::NoTerminal {
@@ -1274,7 +1275,7 @@ fn capture_plain(ns: &str, id: &str) -> Result<String> {
         text: String,
     }
 
-    let mut text = with_read_conn_as(ns, true, STAGE_CLIENT, |c| {
+    let mut text = with_read_conn_as(ns, true, &STAGE_CLIENT, |c| {
         let reply: CaptureBody = request(
             c,
             g3d_wire::Op::Capture(g3d_wire::Capture {
@@ -1349,7 +1350,7 @@ fn trim_screen(raw: &str, max_lines: usize) -> String {
 }
 
 fn kill_terminal_any(ns: &str, id: &str) -> Result<()> {
-    let mut c = match dial_namespace_as(ns, true, STAGE_CLIENT) {
+    let mut c = match dial_namespace_as(ns, true, &STAGE_CLIENT) {
         Ok(c) => c,
         Err(err) if is_not_running(&err) => return Ok(()),
         Err(err) => return Err(err),

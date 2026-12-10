@@ -3,7 +3,8 @@ use crate::paths::{
 };
 use agent_base::gostd::strconv::quote;
 use anyhow::{Result, anyhow, bail};
-pub use g3d_wire::WireError;
+pub use g3d_wire::{MAX_CLIENT_BYTES, WireError, sanitize_client};
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::net::UnixStream;
@@ -13,33 +14,92 @@ use std::time::{Duration, Instant};
 
 const CLIENT_NAME: &str = "rmuxai";
 
-/// Maximum UTF-8 byte length of a sanitized `HELLO.client` / owner / writer
-/// client name (matches `g3d-termd` 1.9).
-pub const MAX_CLIENT_BYTES: usize = 128;
-
-/// Strips C0/DEL/C1 control characters and Unicode format/bidi/line-separator
-/// characters, then clips to at most [`MAX_CLIENT_BYTES`] UTF-8 bytes on a
-/// character boundary.
-pub fn sanitize_client(s: &str) -> String {
-    let mut out = String::with_capacity(s.len().min(MAX_CLIENT_BYTES));
-    for c in s.chars() {
-        if agent_base::util::is_disallowed_identity_char(c) {
-            continue;
-        }
-        if out.len() + c.len_utf8() > MAX_CLIENT_BYTES {
-            break;
-        }
-        out.push(c);
-    }
-    out
+/// Reports whether `s` would be changed by [`sanitize_client`] (exceeds
+/// [`MAX_CLIENT_BYTES`] or contains any disallowed client character).
+pub(crate) fn needs_client_sanitize(s: &str) -> bool {
+    s.len() > MAX_CLIENT_BYTES || s.chars().any(g3d_wire::is_disallowed_client_char)
 }
 
-fn client_or_default(client: &str) -> String {
+/// A sanitized, non-empty `HELLO.client` name (defaults empty inputs to
+/// `"rmuxai"`). Stored on [`crate::Client`] so repeated dials reuse the
+/// boundary-sanitized value without re-sanitizing.
+#[derive(Clone, Debug)]
+pub(crate) struct HelloClient(Cow<'static, str>);
+
+impl HelloClient {
+    pub(crate) fn new(raw: &str) -> Self {
+        if raw.is_empty() {
+            return Self(Cow::Borrowed(CLIENT_NAME));
+        }
+        if !needs_client_sanitize(raw) {
+            return Self(Cow::Owned(raw.to_owned()));
+        }
+        let clean = sanitize_client(raw);
+        if clean.is_empty() {
+            Self(Cow::Borrowed(CLIENT_NAME))
+        } else {
+            Self(Cow::Owned(clean))
+        }
+    }
+
+    pub(crate) const fn from_clean_static(s: &'static str) -> Self {
+        Self(Cow::Borrowed(s))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Input to `wire` dial helpers: either already sanitized (`Clean`) or raw
+/// caller text (`Raw`) sanitized once at the `HELLO` boundary.
+pub(crate) enum ClientName<'a> {
+    Clean(&'a str),
+    Raw(&'a str),
+}
+
+impl<'a> ClientName<'a> {
+    fn resolve(self) -> Cow<'a, str> {
+        match self {
+            Self::Clean(s) => {
+                debug_assert!(!s.is_empty() && !needs_client_sanitize(s));
+                Cow::Borrowed(s)
+            }
+            Self::Raw(raw) => client_or_default(raw),
+        }
+    }
+}
+
+impl<'a> From<&'a HelloClient> for ClientName<'a> {
+    fn from(c: &'a HelloClient) -> Self {
+        Self::Clean(c.as_str())
+    }
+}
+
+impl<'a> From<&'a str> for ClientName<'a> {
+    fn from(s: &'a str) -> Self {
+        Self::Raw(s)
+    }
+}
+
+impl<'a> From<&'a String> for ClientName<'a> {
+    fn from(s: &'a String) -> Self {
+        Self::Raw(s.as_str())
+    }
+}
+
+fn client_or_default(client: &str) -> Cow<'_, str> {
+    if client.is_empty() {
+        return Cow::Borrowed(CLIENT_NAME);
+    }
+    if !needs_client_sanitize(client) {
+        return Cow::Borrowed(client);
+    }
     let clean = sanitize_client(client);
     if clean.is_empty() {
-        CLIENT_NAME.to_owned()
+        Cow::Borrowed(CLIENT_NAME)
     } else {
-        clean
+        Cow::Owned(clean)
     }
 }
 
@@ -481,7 +541,7 @@ pub fn read_owned_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>>
 }
 
 pub(crate) fn dial_socket(path: &Path) -> Result<g3d::Client> {
-    dial_socket_as(path, CLIENT_NAME)
+    dial_socket_clean(path, CLIENT_NAME)
 }
 
 /// Connects to a `g3d-termd` Unix socket at `path` and returns the raw
@@ -543,14 +603,21 @@ pub fn dial_raw_socket(path: &Path) -> Result<UnixStream> {
     Ok(sock)
 }
 
-pub(crate) fn dial_socket_as(path: &Path, client_name: &str) -> Result<g3d::Client> {
+pub(crate) fn dial_socket_as<'a>(
+    path: &Path,
+    client_name: impl Into<ClientName<'a>>,
+) -> Result<g3d::Client> {
+    let hello_client = client_name.into().resolve();
+    dial_socket_clean(path, &hello_client)
+}
+
+fn dial_socket_clean(path: &Path, hello_client: &str) -> Result<g3d::Client> {
     let sock = dial_raw_socket(path)?;
 
     let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = sock.set_write_timeout(Some(Duration::from_secs(5)));
 
-    let hello_client = client_or_default(client_name);
-    let client = match g3d::Client::handshake(sock, &hello_client) {
+    let client = match g3d::Client::handshake(sock, hello_client) {
         Ok(c) => c,
         Err(g3d::ClientError::Wire(we)) => {
             return Err(wrap_err(
@@ -573,11 +640,15 @@ pub(crate) fn dial_socket_as(path: &Path, client_name: &str) -> Result<g3d::Clie
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn dial_namespace(ns: &str) -> Result<g3d::Client> {
-    dial_namespace_as(ns, false, CLIENT_NAME)
+    dial_namespace_as(ns, false, ClientName::Clean(CLIENT_NAME))
 }
 
 /// Dials `ns` with an explicit `HELLO.client` name.
-pub(crate) fn dial_namespace_as(ns: &str, any: bool, client_name: &str) -> Result<g3d::Client> {
+pub(crate) fn dial_namespace_as<'a>(
+    ns: &str,
+    any: bool,
+    client_name: impl Into<ClientName<'a>>,
+) -> Result<g3d::Client> {
     check_test_server()?;
     if any {
         agent_base::config::validate_termd_name("termd namespace", ns)?;
@@ -615,7 +686,7 @@ pub(crate) fn with_read_conn<T>(
     ns: &str,
     f: impl FnMut(&mut g3d::Client) -> Result<T>,
 ) -> Result<T> {
-    with_read_conn_as(ns, false, CLIENT_NAME, f)
+    with_read_conn_as(ns, false, ClientName::Clean(CLIENT_NAME), f)
 }
 
 /// with_read_conn, dialing as [`dial_namespace_as`] does.
@@ -625,19 +696,20 @@ pub(crate) fn with_read_conn_for<T>(
     any: bool,
     f: impl FnMut(&mut g3d::Client) -> Result<T>,
 ) -> Result<T> {
-    with_read_conn_as(ns, any, CLIENT_NAME, f)
+    with_read_conn_as(ns, any, ClientName::Clean(CLIENT_NAME), f)
 }
 
 /// with_read_conn, dialing with an explicit `HELLO.client` name.
-pub(crate) fn with_read_conn_as<T>(
+pub(crate) fn with_read_conn_as<'a, T>(
     ns: &str,
     any: bool,
-    client_name: &str,
+    client_name: impl Into<ClientName<'a>>,
     mut f: impl FnMut(&mut g3d::Client) -> Result<T>,
 ) -> Result<T> {
+    let hello = client_name.into().resolve();
     let mut attempt = 0;
     loop {
-        let res = dial_namespace_as(ns, any, client_name).and_then(|mut c| f(&mut c));
+        let res = dial_namespace_as(ns, any, ClientName::Clean(&hello)).and_then(|mut c| f(&mut c));
         match res {
             Ok(v) => return Ok(v),
             Err(err) => {
@@ -653,7 +725,7 @@ pub(crate) fn with_read_conn_as<T>(
 
 #[allow(dead_code)]
 pub(crate) fn ensure_daemon(ns: &str, daemon_bin: &str) -> Result<g3d::Client> {
-    ensure_daemon_as(ns, daemon_bin, false, CLIENT_NAME)
+    ensure_daemon_as(ns, daemon_bin, false, ClientName::Clean(CLIENT_NAME))
 }
 
 /// [`ensure_daemon`], allowing reserved display namespaces (`"default"`,
@@ -661,23 +733,24 @@ pub(crate) fn ensure_daemon(ns: &str, daemon_bin: &str) -> Result<g3d::Client> {
 /// target namespace is a display or agent namespace).
 #[allow(dead_code)]
 pub(crate) fn ensure_daemon_for(ns: &str, daemon_bin: &str, any: bool) -> Result<g3d::Client> {
-    ensure_daemon_as(ns, daemon_bin, any, CLIENT_NAME)
+    ensure_daemon_as(ns, daemon_bin, any, ClientName::Clean(CLIENT_NAME))
 }
 
 /// [`ensure_daemon_for`] with an explicit `HELLO.client` name.
-pub(crate) fn ensure_daemon_as(
+pub(crate) fn ensure_daemon_as<'a>(
     ns: &str,
     daemon_bin: &str,
     any: bool,
-    client_name: &str,
+    client_name: impl Into<ClientName<'a>>,
 ) -> Result<g3d::Client> {
-    match dial_namespace_as(ns, any, client_name) {
+    let hello = client_name.into().resolve();
+    match dial_namespace_as(ns, any, ClientName::Clean(&hello)) {
         Ok(c) => return Ok(c),
         Err(err) if !is_not_running(&err) => return Err(err),
         Err(_) => {}
     }
     let bin = daemon_binary(daemon_bin)?;
-    ensure_daemon_with_bin_as(ns, &bin, client_name)
+    ensure_daemon_with_bin_as(ns, &bin, ClientName::Clean(&hello))
 }
 
 /// A test's daemon (one started while `RMUXAI_TEST_TERMD_DIR` names a private dir) runs
@@ -712,15 +785,16 @@ fn test_daemon_args() -> Vec<OsString> {
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn ensure_daemon_with_bin(ns: &str, bin: &Path) -> Result<g3d::Client> {
-    ensure_daemon_with_bin_as(ns, bin, CLIENT_NAME)
+    ensure_daemon_with_bin_as(ns, bin, ClientName::Clean(CLIENT_NAME))
 }
 
-pub(crate) fn ensure_daemon_with_bin_as(
+pub(crate) fn ensure_daemon_with_bin_as<'a>(
     ns: &str,
     bin: &Path,
-    client_name: &str,
+    client_name: impl Into<ClientName<'a>>,
 ) -> Result<g3d::Client> {
-    match dial_socket_as(&socket_path(ns), client_name) {
+    let hello = client_name.into().resolve();
+    match dial_socket_clean(&socket_path(ns), &hello) {
         Ok(c) => return Ok(c),
         Err(err) if !is_not_running(&err) => return Err(err),
         Err(_) => {}
@@ -739,7 +813,7 @@ pub(crate) fn ensure_daemon_with_bin_as(
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut wait = Duration::from_millis(20);
     let last_err = loop {
-        match dial_socket_as(&socket_path(ns), client_name) {
+        match dial_socket_clean(&socket_path(ns), &hello) {
             Ok(c) => return Ok(c),
             Err(err) if is_unsafe_socket(&err) => return Err(err),
             Err(err) if !is_not_running(&err) || Instant::now() > deadline => break err,
