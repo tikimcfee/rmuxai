@@ -3,9 +3,10 @@
 //! and lines that look like they hold a credential are dropped, and what is left is
 //! clipped.
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
-use regex::Regex;
+use regex::{Regex, RegexSet};
 
 /// Lowercased markers of a line that may hold a credential or personal contact.
 const CREDENTIAL_MARKERS: &[&str] = &[
@@ -41,11 +42,11 @@ const AUTH_URL_MARKERS: &[&str] = &[
     "/login?",
 ];
 
+const EMAIL_PATTERN: &str = r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}";
+
 static OPEN_TAG_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"<([A-Za-z_][A-Za-z0-9_.:-]*)(?:\s[^<>]*)?>").unwrap());
-static EMAIL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}").unwrap()
-});
+static EMAIL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(EMAIL_PATTERN).unwrap());
 
 /// What is safe to show of `text`, at most `max_chars` characters: tagged blocks
 /// (`<pasted_content ...>...</pasted_content>`, `<system-reminder>`, ...), code
@@ -138,92 +139,102 @@ fn drop_tagged_blocks(text: &str) -> String {
 // paths and host names are kept out at the write boundary (memory put,
 // commit, the push scan), not here.
 
-/// Token shapes redacted wherever they appear.
-static TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"\b(?:",
-        r"sk-(?:ant-)?[A-Za-z0-9_-]{16,}",
-        r"|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}",
-        r"|gh[pousr]_[A-Za-z0-9]{20,}",
-        r"|github_pat_[A-Za-z0-9_]{20,}",
-        r"|glpat-[A-Za-z0-9_-]{20,}",
-        r"|hf_[A-Za-z0-9]{30,}",
-        r"|tskey-[A-Za-z0-9-]{20,}",
-        r"|xox[abprs]-[A-Za-z0-9-]{10,}",
-        r"|AKIA[0-9A-Z]{16}",
-        r"|AIza[0-9A-Za-z_-]{35}",
-        // A NATS nkey seed (the bus's own key format): S, then 57 base32.
-        r"|S[A-Z2-7]{57}",
-        r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
-        r")\b"
-    ))
+const KEY_BLOCK_PATTERN: &str =
+    r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)";
+const URL_PATTERN: &str = r#"([A-Za-z][A-Za-z0-9+.-]*://)(?:([^\s/:@"'<>\\]+):([^\s/@"'<>\\]+)@)?([^\s/"'<>\\?#]+)([^\s"'<>\\]*)"#;
+const TOKEN_PATTERN: &str = concat!(
+    r"\b(?:",
+    r"sk-(?:ant-)?[A-Za-z0-9_-]{16,}",
+    r"|[sr]k_(?:live|test)_[A-Za-z0-9]{16,}",
+    r"|gh[pousr]_[A-Za-z0-9]{20,}",
+    r"|github_pat_[A-Za-z0-9_]{20,}",
+    r"|glpat-[A-Za-z0-9_-]{20,}",
+    r"|hf_[A-Za-z0-9]{30,}",
+    r"|tskey-[A-Za-z0-9-]{20,}",
+    r"|xox[abprs]-[A-Za-z0-9-]{10,}",
+    r"|AKIA[0-9A-Z]{16}",
+    r"|AIza[0-9A-Za-z_-]{35}",
+    // A NATS nkey seed (the bus's own key format): S, then 57 base32.
+    r"|S[A-Z2-7]{57}",
+    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
+    r")\b"
+);
+const AUTH_HEADER_PATTERN: &str = r"(?i)(\bbearer\s+|\bauthorization\s*[:=]\s*(?:basic\s+|bearer\s+|token\s+)?)([A-Za-z0-9._~+/=-]{8,})";
+const COOKIE_PATTERN: &str = r#"(?i)(\b(?:set-)?cookie\s*:\s*)([A-Za-z0-9_.-]+=[^\s;"\\]+(?:;\s*[A-Za-z0-9_.-]+=[^\s;"\\]*)*)"#;
+const ENV_PATTERN: &str = r#"\b([A-Z0-9_]*(?:PASSWORD|PASSWD|PASSPHRASE|SECRET|TOKEN|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY)[A-Z0-9_]*=)([^\s"'$\\\[;][^\s"'\\;]*)"#;
+const KEYED_PATTERN: &str = concat!(
+    r#"(?i)\b([A-Za-z0-9_-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|cookie)[A-Za-z0-9_-]*"#,
+    r#"(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?)([A-Za-z0-9_\-./+=!@#$%^*~]{6,})"#
+);
+const FLAG_PATTERN: &str = r#"(?i)(--[a-z-]*(?:password|passwd|token|secret|api-key|apikey)[a-z-]*(?:\s+|=))([^\s"'\\]{4,})"#;
+const CURL_USER_PATTERN: &str = r#"(?m)^(.*\bcurl\b.*\s-u\s+[^\s:"'\\]+:)([^\s"'\\]+)"#;
+const SAID_PATTERN: &str = r#"(?i)\b((?:password|passwd|passphrase|api[_ -]?key|token|secret)\s+(?:is|was)\s+)([^\s,;"'{}\\\[\]]{4,})"#;
+
+const STAGE_KEY_BLOCK: usize = 0;
+const STAGE_URL: usize = 1;
+const STAGE_TOKEN: usize = 2;
+const STAGE_AUTH_HEADER: usize = 3;
+const STAGE_COOKIE: usize = 4;
+const STAGE_ENV: usize = 5;
+const STAGE_KEYED: usize = 6;
+const STAGE_FLAG: usize = 7;
+const STAGE_CURL_USER: usize = 8;
+const STAGE_SAID: usize = 9;
+const STAGE_EMAIL: usize = 10;
+
+/// Single-pass DFA pre-filter built from the exact 11 top-level pattern
+/// constants used by [`redact`] so the set and individual regexes cannot drift.
+static SCRUB_SET: LazyLock<RegexSet> = LazyLock::new(|| {
+    RegexSet::new([
+        KEY_BLOCK_PATTERN,
+        URL_PATTERN,
+        TOKEN_PATTERN,
+        AUTH_HEADER_PATTERN,
+        COOKIE_PATTERN,
+        ENV_PATTERN,
+        KEYED_PATTERN,
+        FLAG_PATTERN,
+        CURL_USER_PATTERN,
+        SAID_PATTERN,
+        EMAIL_PATTERN,
+    ])
     .unwrap()
 });
+
+/// Token shapes redacted wherever they appear.
+static TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(TOKEN_PATTERN).unwrap());
 /// `Bearer <value>` and `Authorization: [scheme] <value>`: the value (one
 /// with a digit in it: "the bearer authentication scheme" stays).
-static AUTH_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(\bbearer\s+|\bauthorization\s*[:=]\s*(?:basic\s+|bearer\s+|token\s+)?)([A-Za-z0-9._~+/=-]{8,})",
-    )
-    .unwrap()
-});
+static AUTH_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(AUTH_HEADER_PATTERN).unwrap());
 /// `Cookie:` and `Set-Cookie:` headers: their value.
-static COOKIE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(\b(?:set-)?cookie\s*:\s*)([A-Za-z0-9_.-]+=[^\s;"\\]+(?:;\s*[A-Za-z0-9_.-]+=[^\s;"\\]*)*)"#).unwrap()
-});
+static COOKIE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(COOKIE_PATTERN).unwrap());
 /// A name holding a secret word (`password`, `AWS_SECRET_ACCESS_KEY`,
 /// `api_key`), then `=` or `:` (quotes, JSON-escaped or not, around either),
 /// then its value.
-static KEYED_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r#"(?i)\b([A-Za-z0-9_-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|cookie)[A-Za-z0-9_-]*"#,
-        r#"(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?)([A-Za-z0-9_\-./+=!@#$%^*~]{6,})"#
-    ))
-    .unwrap()
-});
+static KEYED_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(KEYED_PATTERN).unwrap());
 /// A secret given as a flag's next word: `--password x`, `--token x`,
 /// `--api-key x`.
-static FLAG_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(--[a-z-]*(?:password|passwd|token|secret|api-key|apikey)[a-z-]*(?:\s+|=))([^\s"'\\]{4,})"#)
-        .unwrap()
-});
+static FLAG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(FLAG_PATTERN).unwrap());
 /// `curl -u user:secret`: the part after the colon (on a line with curl).
-static CURL_USER_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?m)^(.*\bcurl\b.*\s-u\s+[^\s:"'\\]+:)([^\s"'\\]+)"#).unwrap());
+static CURL_USER_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(CURL_USER_PATTERN).unwrap());
 /// An environment-style assignment of a secret (`DB_PASSWORD=swordfish`):
 /// an upper-case name, `=`, a value with no space; whatever the value is
 /// (but a `$VARIABLE`).
-static ENV_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"\b([A-Z0-9_]*(?:PASSWORD|PASSWD|PASSPHRASE|SECRET|TOKEN|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY)[A-Z0-9_]*=)([^\s"'$\\\[;][^\s"'\\;]*)"#)
-        .unwrap()
-});
+static ENV_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(ENV_PATTERN).unwrap());
 /// A secret in a URL's path: a long hex or base64 segment after a reset,
 /// verify, magic-link, invite or confirm step.
 static PATH_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(/(?:[a-z-]*reset[a-z-]*|verify|verification|magic|magic-link|invite|invitation|confirm|confirmation)/)([A-Za-z0-9_-]{16,})").unwrap()
 });
 /// "the password is hunter2": the word after.
-static SAID_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)\b((?:password|passwd|passphrase|api[_ -]?key|token|secret)\s+(?:is|was)\s+)([^\s,;"'{}\\\[\]]{4,})"#,
-    )
-    .unwrap()
-});
+static SAID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(SAID_PATTERN).unwrap());
 /// A URL: scheme, `user:password@` if any, host, then the rest up to a
 /// space or quote.
-static URL_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"([A-Za-z][A-Za-z0-9+.-]*://)(?:([^\s/:@"'<>\\]+):([^\s/@"'<>\\]+)@)?([^\s/"'<>\\?#]+)([^\s"'<>\\]*)"#)
-        .unwrap()
-});
+static URL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(URL_PATTERN).unwrap());
 /// A URL query's `name=value`.
 static PARAM_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"([?&])([A-Za-z0-9_.-]+)=([^&#\s]*)").unwrap());
-static KEY_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\z)",
-    )
-    .unwrap()
-});
+static KEY_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(KEY_BLOCK_PATTERN).unwrap());
 
 /// A query parameter that carries a secret, whatever the URL.
 const SECRET_PARAMS: &[&str] = &[
@@ -308,6 +319,42 @@ fn secretish(v: &str, next: Option<char>) -> bool {
     true
 }
 
+/// Like `Regex::replace_all`, but allocates an output `String` only when at
+/// least one match produces a replacement (`Some`). When every match is kept
+/// unchanged (`None`), returns `None` with zero heap allocations and zero
+/// string copies.
+fn replace_if_changed<'t>(
+    re: &Regex,
+    src: &'t str,
+    mut decide: impl FnMut(&regex::Captures<'t>) -> Option<String>,
+) -> Option<String> {
+    let mut out: Option<String> = None;
+    let mut last_end = 0;
+    for caps in re.captures_iter(src) {
+        let m = caps.get(0).unwrap();
+        if let Some(rep) = decide(&caps) {
+            let buf = out.get_or_insert_with(|| String::with_capacity(src.len()));
+            buf.push_str(&src[last_end..m.start()]);
+            buf.push_str(&rep);
+            last_end = m.end();
+        }
+    }
+    if let Some(mut buf) = out {
+        buf.push_str(&src[last_end..]);
+        Some(buf)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
 /// `text` with every secret replaced in place by a marker saying what it
 /// was: private key blocks; token shapes; Authorization, Bearer and Cookie
 /// values; keyed secrets (`password=...`, `"api_key": "..."`, JSON-escaped
@@ -317,116 +364,186 @@ fn secretish(v: &str, next: Option<char>) -> bool {
 /// code and JSON as much as prose: a marker holds no quote or backslash, so
 /// JSON stays JSON.
 pub fn redact(text: &str) -> String {
-    let t = KEY_BLOCK_RE.replace_all(text, "[redacted: private key]");
-    let t = URL_RE.replace_all(&t, |c: &regex::Captures<'_>| {
-        let (scheme, host, rest) = (&c[1], &c[4], &c[5]);
-        let user = match (c.get(2), c.get(3)) {
-            (Some(u), Some(_)) => format!("{}:[redacted: secret]@", u.as_str()),
-            _ => String::new(),
-        };
-        let lower = rest.to_lowercase();
-        let sign_in = SIGN_IN_MARKS.iter().any(|m| lower.contains(m));
-        // A real reset or invite token has a digit; a docs page doesn't.
-        let rest = PATH_SECRET_RE.replace_all(rest, |p: &regex::Captures<'_>| {
-            if p[2].chars().any(|ch| ch.is_ascii_digit()) {
-                format!("{}[redacted]", &p[1])
+    let mut matches = SCRUB_SET.matches(text);
+    if !matches.matched_any() {
+        return text.to_owned();
+    }
+
+    let mut cur: Cow<'_, str> = Cow::Borrowed(text);
+
+    if matches.matched(STAGE_KEY_BLOCK)
+        && let Cow::Owned(next) = KEY_BLOCK_RE.replace_all(&cur, "[redacted: private key]")
+    {
+        cur = Cow::Owned(next);
+        matches = SCRUB_SET.matches(&cur);
+    }
+
+    if matches.matched(STAGE_URL)
+        && let Some(next) = replace_if_changed(&URL_RE, &cur, |c| {
+            let (scheme, host, rest) = (&c[1], &c[4], &c[5]);
+            let user_redacted = match (c.get(2), c.get(3)) {
+                (Some(u), Some(_)) => Some(format!("{}:[redacted: secret]@", u.as_str())),
+                _ => None,
+            };
+            // A real reset or invite token has a digit; a docs page doesn't.
+            let rest_after_path = replace_if_changed(&PATH_SECRET_RE, rest, |p| {
+                p[2].chars()
+                    .any(|ch| ch.is_ascii_digit())
+                    .then(|| format!("{}[redacted]", &p[1]))
+            });
+            let rest_mid = rest_after_path.as_deref().unwrap_or(rest);
+            let rest_after_param = if rest_mid.contains(['?', '&']) {
+                let lower = rest.to_lowercase();
+                let sign_in = SIGN_IN_MARKS.iter().any(|m| lower.contains(m));
+                replace_if_changed(&PARAM_RE, rest_mid, |p| {
+                    let name = p[2].to_lowercase();
+                    let secret = SECRET_PARAMS.contains(&name.as_str())
+                        || (sign_in && SIGN_IN_PARAMS.contains(&name.as_str()));
+                    (secret && !p[3].is_empty()).then(|| format!("{}{}=[redacted]", &p[1], &p[2]))
+                })
             } else {
-                p[0].to_string()
-            }
-        });
-        let rest = PARAM_RE.replace_all(&rest, |p: &regex::Captures<'_>| {
-            let name = p[2].to_lowercase();
-            let secret = SECRET_PARAMS.contains(&name.as_str())
-                || (sign_in && SIGN_IN_PARAMS.contains(&name.as_str()));
-            if secret && !p[3].is_empty() {
-                format!("{}{}=[redacted]", &p[1], &p[2])
+                None
+            };
+            if user_redacted.is_none() && rest_after_path.is_none() && rest_after_param.is_none() {
+                None
             } else {
-                p[0].to_string()
-            }
-        });
-        format!("{scheme}{user}{host}{rest}")
-    });
-    let t = TOKEN_RE.replace_all(&t, "[redacted: token]");
-    let t = AUTH_HEADER_RE.replace_all(&t, |c: &regex::Captures<'_>| {
-        if c[2].chars().any(|ch| ch.is_ascii_digit()) && !c[2].starts_with("[redacted") {
-            format!("{}[redacted: token]", &c[1])
-        } else {
-            c[0].to_string()
-        }
-    });
-    let t = COOKIE_RE.replace_all(&t, "${1}[redacted: cookie]");
-    let t = ENV_RE.replace_all(&t, |c: &regex::Captures<'_>| {
-        let (name, v) = (c[1].trim_end_matches('='), &c[2]);
-        // MAX_TOKENS=4096, PATH_TOKEN_FILE=/var/lib/x, SECRET_NAME=prod:
-        // a count, a path, or a name about a secret, not one.
-        let about = [
-            "_NAME", "_FILE", "_PATH", "_DIR", "_LEN", "_COUNT", "_SIZE", "_TYPE", "_ID",
-        ]
-        .iter()
-        .any(|s| name.ends_with(s));
-        if about
-            || name.contains("TOKENS")
-            || v.chars().all(|ch| ch.is_ascii_digit())
-            || v.starts_with('/')
-        {
-            c[0].to_string()
-        } else {
-            format!("{}[redacted: secret]", &c[1])
-        }
-    });
-    let src = t.clone();
-    let t = KEYED_RE.replace_all(&src, |c: &regex::Captures<'_>| {
-        let v = c.get(2).unwrap();
-        let next = src[v.end()..].chars().next();
-        // input_tokens, max-tokens: counts of tokens, not a token.
-        let plural = c[1].to_lowercase().contains("tokens");
-        if !plural && secretish(v.as_str(), next) {
-            format!("{}[redacted: secret]", &c[1])
-        } else {
-            c[0].to_string()
-        }
-    });
-    let t = FLAG_RE.replace_all(&t, |c: &regex::Captures<'_>| {
-        if !c[1].to_lowercase().contains("tokens") && secretish(&c[2], None) {
-            format!("{}[redacted: secret]", &c[1])
-        } else {
-            c[0].to_string()
-        }
-    });
-    let t = CURL_USER_RE.replace_all(&t, "${1}[redacted: secret]");
-    let t = SAID_RE.replace_all(&t, |c: &regex::Captures<'_>| {
-        // "the token is expired" stays: a secret has a digit or symbol.
-        if secretish(&c[2], None) {
-            format!("{}[redacted: secret]", &c[1])
-        } else {
-            c[0].to_string()
-        }
-    });
-    let src = t.into_owned();
-    EMAIL_RE
-        .replace_all(&src, |c: &regex::Captures<'_>| {
-            let m = c.get(0).unwrap();
-            let (local, domain) = m.as_str().split_once('@').unwrap_or(("", ""));
-            // git@github.com:org/repo.git, this@MainActivity.finish(): not
-            // addresses.
-            let after = &src[m.end()..];
-            let next = after.chars().next();
-            let remote = next == Some(':')
-                && after[1..]
-                    .chars()
-                    .next()
-                    .is_some_and(|ch| !ch.is_whitespace());
-            if local == "git"
-                || remote
-                || next == Some('(')
-                || domain.chars().any(|ch| ch.is_ascii_uppercase())
-            {
-                m.as_str().to_string()
-            } else {
-                "[redacted: email]".to_string()
+                let user = user_redacted.as_deref().unwrap_or("");
+                let final_rest = rest_after_param
+                    .as_deref()
+                    .or(rest_after_path.as_deref())
+                    .unwrap_or(rest);
+                Some(format!("{scheme}{user}{host}{final_rest}"))
             }
         })
-        .into_owned()
+    {
+        cur = Cow::Owned(next);
+        matches = SCRUB_SET.matches(&cur);
+    }
+
+    if matches.matched(STAGE_TOKEN)
+        && let Cow::Owned(next) = TOKEN_RE.replace_all(&cur, "[redacted: token]")
+    {
+        cur = Cow::Owned(next);
+        matches = SCRUB_SET.matches(&cur);
+    }
+
+    if matches.matched(STAGE_AUTH_HEADER)
+        && let Some(next) = replace_if_changed(&AUTH_HEADER_RE, &cur, |c| {
+            (c[2].chars().any(|ch| ch.is_ascii_digit()) && !c[2].starts_with("[redacted"))
+                .then(|| format!("{}[redacted: token]", &c[1]))
+        })
+    {
+        cur = Cow::Owned(next);
+        matches = SCRUB_SET.matches(&cur);
+    }
+
+    if matches.matched(STAGE_COOKIE)
+        && let Cow::Owned(next) = COOKIE_RE.replace_all(&cur, "${1}[redacted: cookie]")
+    {
+        cur = Cow::Owned(next);
+        matches = SCRUB_SET.matches(&cur);
+    }
+
+    if matches.matched(STAGE_ENV)
+        && let Some(next) = replace_if_changed(&ENV_RE, &cur, |c| {
+            let (name, v) = (c[1].trim_end_matches('='), &c[2]);
+            // MAX_TOKENS=4096, PATH_TOKEN_FILE=/var/lib/x, SECRET_NAME=prod:
+            // a count, a path, or a name about a secret, not one.
+            let about = [
+                "_NAME", "_FILE", "_PATH", "_DIR", "_LEN", "_COUNT", "_SIZE", "_TYPE", "_ID",
+            ]
+            .iter()
+            .any(|s| name.ends_with(s));
+            if about
+                || name.contains("TOKENS")
+                || v.chars().all(|ch| ch.is_ascii_digit())
+                || v.starts_with('/')
+            {
+                None
+            } else {
+                Some(format!("{}[redacted: secret]", &c[1]))
+            }
+        })
+    {
+        cur = Cow::Owned(next);
+        matches = SCRUB_SET.matches(&cur);
+    }
+
+    if matches.matched(STAGE_KEYED)
+        && let Some(next) = {
+            let src = cur.as_ref();
+            replace_if_changed(&KEYED_RE, src, |c| {
+                let v = c.get(2).unwrap();
+                let next = src[v.end()..].chars().next();
+                // input_tokens, max-tokens: counts of tokens, not a token.
+                let plural = contains_ascii_ci(&c[1], b"tokens");
+                (!plural && secretish(v.as_str(), next))
+                    .then(|| format!("{}[redacted: secret]", &c[1]))
+            })
+        }
+    {
+        cur = Cow::Owned(next);
+        matches = SCRUB_SET.matches(&cur);
+    }
+
+    if matches.matched(STAGE_FLAG)
+        && let Some(next) = replace_if_changed(&FLAG_RE, &cur, |c| {
+            (!contains_ascii_ci(&c[1], b"tokens") && secretish(&c[2], None))
+                .then(|| format!("{}[redacted: secret]", &c[1]))
+        })
+    {
+        cur = Cow::Owned(next);
+        matches = SCRUB_SET.matches(&cur);
+    }
+
+    if matches.matched(STAGE_CURL_USER)
+        && let Cow::Owned(next) = CURL_USER_RE.replace_all(&cur, "${1}[redacted: secret]")
+    {
+        cur = Cow::Owned(next);
+        matches = SCRUB_SET.matches(&cur);
+    }
+
+    if matches.matched(STAGE_SAID)
+        && let Some(next) = replace_if_changed(&SAID_RE, &cur, |c| {
+            // "the token is expired" stays: a secret has a digit or symbol.
+            secretish(&c[2], None).then(|| format!("{}[redacted: secret]", &c[1]))
+        })
+    {
+        cur = Cow::Owned(next);
+        matches = SCRUB_SET.matches(&cur);
+    }
+
+    if matches.matched(STAGE_EMAIL)
+        && let Some(next) = {
+            let src = cur.as_ref();
+            replace_if_changed(&EMAIL_RE, src, |c| {
+                let m = c.get(0).unwrap();
+                let (local, domain) = m.as_str().split_once('@').unwrap_or(("", ""));
+                // git@github.com:org/repo.git, this@MainActivity.finish(): not
+                // addresses.
+                let after = &src[m.end()..];
+                let next = after.chars().next();
+                let remote = next == Some(':')
+                    && after[1..]
+                        .chars()
+                        .next()
+                        .is_some_and(|ch| !ch.is_whitespace());
+                if local == "git"
+                    || remote
+                    || next == Some('(')
+                    || domain.chars().any(|ch| ch.is_ascii_uppercase())
+                {
+                    None
+                } else {
+                    Some("[redacted: email]".to_string())
+                }
+            })
+        }
+    {
+        return next;
+    }
+
+    cur.into_owned()
 }
 
 /// What a dream reads of `text`: redacted, every block kept, a pasted or
@@ -720,5 +837,446 @@ mod tests {
         assert_eq!(excerpt("ééé", 3), "ééé");
         assert_eq!(excerpt("abc", 0), "");
         assert_eq!(clip("日本語テキスト", 4), "日本語…");
+    }
+
+    /// Original unconditional 11-pass chain kept as a test-only oracle to prove
+    /// byte-for-byte parity of [`redact`]'s `RegexSet` pre-filter and
+    /// conditional-replace fast paths across every stage interaction.
+    fn redact_unfiltered_reference(text: &str) -> String {
+        let t = KEY_BLOCK_RE.replace_all(text, "[redacted: private key]");
+        let t = URL_RE.replace_all(&t, |c: &regex::Captures<'_>| {
+            let (scheme, host, rest) = (&c[1], &c[4], &c[5]);
+            let user = match (c.get(2), c.get(3)) {
+                (Some(u), Some(_)) => format!("{}:[redacted: secret]@", u.as_str()),
+                _ => String::new(),
+            };
+            let lower = rest.to_lowercase();
+            let sign_in = SIGN_IN_MARKS.iter().any(|m| lower.contains(m));
+            let rest = PATH_SECRET_RE.replace_all(rest, |p: &regex::Captures<'_>| {
+                if p[2].chars().any(|ch| ch.is_ascii_digit()) {
+                    format!("{}[redacted]", &p[1])
+                } else {
+                    p[0].to_string()
+                }
+            });
+            let rest = PARAM_RE.replace_all(&rest, |p: &regex::Captures<'_>| {
+                let name = p[2].to_lowercase();
+                let secret = SECRET_PARAMS.contains(&name.as_str())
+                    || (sign_in && SIGN_IN_PARAMS.contains(&name.as_str()));
+                if secret && !p[3].is_empty() {
+                    format!("{}{}=[redacted]", &p[1], &p[2])
+                } else {
+                    p[0].to_string()
+                }
+            });
+            format!("{scheme}{user}{host}{rest}")
+        });
+        let t = TOKEN_RE.replace_all(&t, "[redacted: token]");
+        let t = AUTH_HEADER_RE.replace_all(&t, |c: &regex::Captures<'_>| {
+            if c[2].chars().any(|ch| ch.is_ascii_digit()) && !c[2].starts_with("[redacted") {
+                format!("{}[redacted: token]", &c[1])
+            } else {
+                c[0].to_string()
+            }
+        });
+        let t = COOKIE_RE.replace_all(&t, "${1}[redacted: cookie]");
+        let t = ENV_RE.replace_all(&t, |c: &regex::Captures<'_>| {
+            let (name, v) = (c[1].trim_end_matches('='), &c[2]);
+            let about = [
+                "_NAME", "_FILE", "_PATH", "_DIR", "_LEN", "_COUNT", "_SIZE", "_TYPE", "_ID",
+            ]
+            .iter()
+            .any(|s| name.ends_with(s));
+            if about
+                || name.contains("TOKENS")
+                || v.chars().all(|ch| ch.is_ascii_digit())
+                || v.starts_with('/')
+            {
+                c[0].to_string()
+            } else {
+                format!("{}[redacted: secret]", &c[1])
+            }
+        });
+        let src = t.clone();
+        let t = KEYED_RE.replace_all(&src, |c: &regex::Captures<'_>| {
+            let v = c.get(2).unwrap();
+            let next = src[v.end()..].chars().next();
+            let plural = c[1].to_lowercase().contains("tokens");
+            if !plural && secretish(v.as_str(), next) {
+                format!("{}[redacted: secret]", &c[1])
+            } else {
+                c[0].to_string()
+            }
+        });
+        let t = FLAG_RE.replace_all(&t, |c: &regex::Captures<'_>| {
+            if !c[1].to_lowercase().contains("tokens") && secretish(&c[2], None) {
+                format!("{}[redacted: secret]", &c[1])
+            } else {
+                c[0].to_string()
+            }
+        });
+        let t = CURL_USER_RE.replace_all(&t, "${1}[redacted: secret]");
+        let t = SAID_RE.replace_all(&t, |c: &regex::Captures<'_>| {
+            if secretish(&c[2], None) {
+                format!("{}[redacted: secret]", &c[1])
+            } else {
+                c[0].to_string()
+            }
+        });
+        let src = t.into_owned();
+        EMAIL_RE
+            .replace_all(&src, |c: &regex::Captures<'_>| {
+                let m = c.get(0).unwrap();
+                let (local, domain) = m.as_str().split_once('@').unwrap_or(("", ""));
+                let after = &src[m.end()..];
+                let next = after.chars().next();
+                let remote = next == Some(':')
+                    && after[1..]
+                        .chars()
+                        .next()
+                        .is_some_and(|ch| !ch.is_whitespace());
+                if local == "git"
+                    || remote
+                    || next == Some('(')
+                    || domain.chars().any(|ch| ch.is_ascii_uppercase())
+                {
+                    m.as_str().to_string()
+                } else {
+                    "[redacted: email]".to_string()
+                }
+            })
+            .into_owned()
+    }
+
+    #[test]
+    fn scrub_redact_matches_unfiltered_reference_adversarial() {
+        // Dynamic secret construction so static scanners do not flag test fixtures.
+        let tok = |parts: &[&str], body: &str| format!("{}{body}", parts.concat());
+        let sk_ant = tok(&["sk-", "ant-"], "api03AbCdEf0123456789GhIjKl");
+        let sk_plain = tok(&["sk", "-"], "0123456789abcdefABCD");
+        let stripe = tok(&["sk_", "live_"], "abcdefghijklmnop1234");
+        let ghp = tok(&["gh", "p_"], "AbCdEf0123456789GhIjKlMnOpQr");
+        let gh_pat = tok(&["github_", "pat_"], "11ABCDEF0123456789_xyz");
+        let glpat = tok(&["gl", "pat-"], "AbCdEf0123456789GhIjKl");
+        let hf = tok(&["h", "f_"], "abcdefghijklmnopqrstuvwxyzABCDEF01");
+        let tskey = tok(&["ts", "key-"], "auth-k0123456789ABCDEFGH");
+        let xoxb = tok(&["xo", "xb-"], "1234567890-abcdefgh");
+        let akia = tok(&["AK", "IA"], "IOSFODNN7EXAMPLE");
+        let aiza = tok(&["AI", "za"], "SyAbCdEf0123456789_abcdefghijklmnoPQ");
+        let nkey = format!("S{}", "A".repeat(57));
+        let jwt = format!(
+            "{}hbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            ["ey", "J"].concat()
+        );
+        let priv_hdr = format!("-----BEGIN OPENSSH {k} KEY-----", k = "PRIVATE");
+        let priv_ftr = format!("-----END OPENSSH {k} KEY-----", k = "PRIVATE");
+        let key_closed = format!("{priv_hdr}\nAAAA\n{priv_ftr}");
+        let key_unclosed = format!("{priv_hdr}\nAAAA\npassword=hunter2x9");
+
+        // Verify SCRUB_SET has exact 1:1 count with all 11 stages.
+        assert_eq!(SCRUB_SET.len(), 11);
+
+        let targeted: Vec<String> = vec![
+            String::new(),
+            " ".into(),
+            "plain ascii with zero triggers".into(),
+            "héllo wörld 日本語 ⟦pasted content⟧ 🚀".into(),
+            "[redacted: token] [redacted: secret] [redacted: email]".into(),
+            sk_ant.clone(),
+            sk_plain,
+            stripe,
+            ghp.clone(),
+            gh_pat,
+            glpat,
+            hf,
+            tskey,
+            xoxb,
+            akia.clone(),
+            aiza,
+            nkey,
+            jwt.clone(),
+            key_closed.clone(),
+            key_unclosed,
+            // Overlapping / stage-interaction & stage-chaining cases:
+            format!("export GITHUB_TOKEN={ghp} API_KEY={sk_ant}"),
+            format!("Authorization: Bearer {jwt} and Bearer {sk_ant}"),
+            format!("Authorization: Basic dXNlcjpwYXNzMTIzNA== Cookie: sid=abc123; tok={ghp}"),
+            r#"{"url_secret":"https://user:pass9@host.test/oauth/callback?code=abc123&state=xyz9&token=t999&safe=ok"}"#.into(),
+            r#"{"password":"https://user:pass9@host.test/reset-password/3f9a8c1e0b2d4f6a8c?api_key=k999"}"#.into(),
+            format!("prefix {key_closed} password=hunter2x9 user@example.com"),
+            format!("password={key_closed}"),
+            format!("the password is {key_closed}"),
+            format!("--password {key_closed} --token {ghp}"),
+            format!("export SECRET={key_closed}"),
+            "curl -u admin:pass9 -H 'Authorization: Bearer tok12345678' https://u:p9@host.test/cb?code=1&client_id=2".into(),
+            r#"{"headers":{"Cookie":"sessionid=abc123def456","Authorization":"Bearer tok12345678"}}"#.into(),
+            // Safe URL + secret URL on same line, safe email + real email on same line:
+            "https://github.com/org/repo/issues?state=open&page=2 and https://s3.test/f?X-Amz-Signature=deadbeef99&x=1".into(),
+            "git@github.com:org/repo.git and this@MainActivity.finish() and alice@example.com and bob@Example.com".into(),
+            // Near-misses paired with real secrets:
+            r#"{"input_tokens":152340,"cache_read_input_tokens":1803322,"api_key":"abc123def"}"#.into(),
+            "MAX_TOKENS=4096 PATH_TOKEN_FILE=/var/lib/app/token SECRET_NAME=prod DB_PASSWORD=swordfish42".into(),
+            "run --max-tokens 100000 --token-budget=20000 --api-key=secret999".into(),
+            "the bearer authentication scheme; the token is expired; the token is base64-encoded; the secret was abc123!".into(),
+            "secret_key = cfg.s3_secret; let token = self.next_token()?; PASSWORD=$DB_PASSWORD; docker run -u 1000:1000 img".into(),
+            // Multi-byte UTF-8 immediately adjacent to secrets:
+            format!("日本語{ghp}日本語"),
+            "メール: user.name+tag@sub.example.org。パスワードは password=p@ss99 です".into(),
+            "https://example.test/verify/0123456789abcdef01?state=ok&token=abc999#frag".into(),
+            "https://example.test/docs/verify/not-a-token-at-all?state=open".into(),
+        ];
+
+        let mut checked = 0usize;
+        for case in &targeted {
+            assert_eq!(
+                redact(case),
+                redact_unfiltered_reference(case),
+                "targeted parity mismatch for {case:?}"
+            );
+            checked += 1;
+        }
+
+        // Combinatorial parity sweep across 25 diverse fragments covering all 11
+        // stages, near-misses, prefixes, and UTF-8 (~2,400 distinct strings).
+        let fragments: Vec<String> = vec![
+            String::new(),
+            "plain text".into(),
+            "héllo 日本語".into(),
+            key_closed,
+            "https://github.com/org/repo/issues?state=open".into(),
+            "https://accounts.example.com/oauth/cb?code=abc1&state=xyz2".into(),
+            "postgres://admin:p4ss@db.test:5432/app".into(),
+            "https://x.test/reset-password/3f9a8c1e0b2d4f6a8c".into(),
+            ghp,
+            akia,
+            jwt,
+            "Bearer abcdef1234".into(),
+            "the bearer authentication scheme".into(),
+            "Cookie: sid=abc123; x=1".into(),
+            "export DB_PASSWORD=swordfish42".into(),
+            "MAX_TOKENS=4096".into(),
+            r#""password":"hunter2x9""#.into(),
+            r#""input_tokens":152340"#.into(),
+            "--token abc123def".into(),
+            "--max-tokens 100000".into(),
+            "curl -u bob:secret9 https://x.test".into(),
+            "the secret is hunter2x9".into(),
+            "the token is expired".into(),
+            "alice@example.com".into(),
+            "git@github.com:org/repo.git".into(),
+        ];
+
+        for sep in ["", " ", "\n"] {
+            for a in &fragments {
+                for b in &fragments {
+                    let s = format!("{a}{sep}{b}");
+                    assert_eq!(
+                        redact(&s),
+                        redact_unfiltered_reference(&s),
+                        "pair parity mismatch for {s:?}"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+
+        // Deterministic 3-fragment combinations (500 triples) for multi-mutation chains.
+        let n = fragments.len();
+        for step in 0..500usize {
+            let i = (step * 7 + 3) % n;
+            let j = (step * 13 + 5) % n;
+            let k = (step * 19 + 11) % n;
+            let sep = match step % 4 {
+                0 => " ",
+                1 => "",
+                2 => "; ",
+                _ => "\n",
+            };
+            let s = format!("{}{sep}{}{sep}{}", fragments[i], fragments[j], fragments[k]);
+            assert_eq!(
+                redact(&s),
+                redact_unfiltered_reference(&s),
+                "triple parity mismatch for {s:?}"
+            );
+            checked += 1;
+        }
+        assert!(checked >= 2_400, "checked={checked}");
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_b3a_scrub_redact() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const FIVE_MIB: usize = 5 * 1024 * 1024;
+        const FIFTY_MIB: usize = 50 * 1024 * 1024;
+
+        // Build secret shapes dynamically so static scanners never flag this file.
+        let tok = |parts: &[&str], body: &str| format!("{}{body}", parts.concat());
+        let gh = tok(&["gh", "p_"], "AbCdEf0123456789GhIjKlMnOpQr");
+        let ant = tok(&["sk-", "ant-"], "api03AbCdEf0123456789GhIjKl");
+        let aws = tok(&["AK", "IA"], "IOSFODNN7EXAMPLE");
+        let jwt = format!(
+            "{}hbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            ["ey", "J"].concat()
+        );
+        let priv_hdr = format!("-----BEGIN OPENSSH {k} KEY-----", k = "PRIVATE");
+        let priv_ftr = format!("-----END OPENSSH {k} KEY-----", k = "PRIVATE");
+
+        let secret_templates: [String; 6] = [
+            // 0: private key block
+            format!(
+                r#"{{"type":"user","uuid":"sec-key","message":{{"role":"user","content":"key dump:\n{priv_hdr}\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\nQyNTUxOQAAACBExampleKeyMaterial0123456789abcdef\n{priv_ftr}\ndone"}}}}"#
+            ),
+            // 1: Bearer + provider token shapes
+            format!(
+                r#"{{"type":"assistant","uuid":"sec-tok","message":{{"role":"assistant","content":[{{"type":"tool_use","name":"Bash","input":{{"command":"curl -H 'Authorization: Bearer abc.def.ghi123456' https://api.example.test && echo {ant} {gh} {aws} {jwt}"}}}}]}}}}"#
+            ),
+            // 2: URLs with secret query params, user:pass, and reset path
+            r#"{"type":"user","uuid":"sec-url","message":{"role":"user","content":"open https://accounts.example.com/o/oauth2/auth?client_id=123&state=xyz987&code=abc456def and https://s3.example.test/obj?X-Amz-Signature=deadbeef01234567&x=1 and postgres://admin:s3cr3tPass9@db.example.test:5432/app and https://app.example.test/reset-password/3f9a8c1e0b2d4f6a8c"}}"#.to_string(),
+            // 3: env vars, flags, curl -u
+            format!(
+                r#"{{"type":"assistant","uuid":"sec-env","message":{{"role":"assistant","content":[{{"type":"tool_use","name":"Bash","input":{{"command":"export DB_PASSWORD=swordfish42; export AWS_SECRET_ACCESS_KEY=abcdEFGH1234/xyz9; export GITHUB_TOKEN={gh}; app --password hunter2x9 --token tok987654321; curl -u admin:hunter2x9 https://api.example.test"}}}}]}}}}"#
+            ),
+            // 4: keyed JSON secrets, Cookie header, natural-language password
+            r#"{"type":"user","uuid":"sec-json","message":{"role":"user","content":"{\"command\":\"curl -d '{\\\"password\\\":\\\"hunter2x9\\\",\\\"api_key\\\":\\\"key_99aabbccdd\\\"}' -H 'Cookie: sessionid=abc123def456; csrftoken=xyz789' https://api.example.test\"} client_secret: s3cr3t-val99 and the password is hunter2x9"}}"#.to_string(),
+            // 5: emails
+            r#"{"type":"assistant","uuid":"sec-mail","message":{"role":"assistant","content":[{"type":"text","text":"Please notify alice.smith@example.com and ops-oncall@corp.example.org once the migration finishes."}]}}"#.to_string(),
+        ];
+
+        // Warm up LazyLock regexes and verify every secret template actually redacts.
+        black_box(redact("warmup line for regex initialization"));
+        for (i, tmpl) in secret_templates.iter().enumerate() {
+            assert_ne!(
+                redact(tmpl),
+                *tmpl,
+                "synthetic secret template {i} did not trigger redaction"
+            );
+        }
+
+        let code_pad = "pub fn parse_record(buf: &[u8], off: usize) -> Option<(usize, usize)> { let mut i = off; while i < buf.len() && buf[i] != b'\\n' { i += 1; } if i < buf.len() { Some((off, i + 1)) } else { None } } // keeps clean throughput realistic across long code blocks\n";
+        let build_pad = "   Compiling agent-wire v0.2.0 (/workspace/project/crates/agent-wire)\n   Compiling agent-bus v0.2.0 (/workspace/project/crates/agent-bus)\n   Compiling agent-dream v0.2.0 (/workspace/project/crates/agent-dream)\n    Finished `release` profile [optimized] target(s) in 4.12s\n";
+
+        // Generate one deterministic 50 MiB corpus (97% clean / 3% secret) and
+        // slice the 5 MiB prefix from it so both sizes share the exact mix.
+        let mut corpus: Vec<String> = Vec::with_capacity(90_000);
+        let mut total_bytes: usize = 0;
+        let mut total_secret_lines: usize = 0;
+        let mut five_mib_count: Option<usize> = None;
+        let mut five_mib_bytes: usize = 0;
+        let mut five_mib_secrets: usize = 0;
+
+        let mut idx: usize = 0;
+        while total_bytes < FIFTY_MIB {
+            let is_secret = (idx % 100) < 3;
+            let line = if is_secret {
+                let tmpl = &secret_templates[total_secret_lines % secret_templates.len()];
+                format!(r#"{{"seq":{idx},"payload":{tmpl}}}"#)
+            } else {
+                match idx % 6 {
+                    0 => format!(
+                        r#"{{"type":"assistant","uuid":"u-{idx:08}","timestamp":"2026-12-01T12:00:00Z","message":{{"role":"assistant","content":[{{"type":"text","text":"Checked parser state: let token = self.next_token()?; secret_key = cfg.s3_secret; the token is base64-encoded and user-supplied; fn f(token: usize, password: String) {{}}"}}]}}}}"#
+                    ),
+                    1 => format!(
+                        r#"{{"type":"assistant","uuid":"u-{idx:08}","timestamp":"2026-12-01T12:00:01Z","message":{{"role":"assistant","usage":{{"input_tokens":152340,"cache_read_input_tokens":1803322,"output_tokens":4096}},"content":[{{"type":"text","text":"MAX_TOKENS=4096 PATH_TOKEN_FILE=/var/lib/app/token SECRET_NAME=prod-db total_tokens=123456 run --max-tokens 100000 --token-budget=20000"}}]}}}}"#
+                    ),
+                    2 => format!(
+                        r#"{{"type":"user","uuid":"u-{idx:08}","timestamp":"2026-12-01T12:00:02Z","message":{{"role":"user","content":"Review https://github.com/org/repo/issues?state=open&page=2 and https://docs.example.test/guide/verify/installation-steps-for-linux from git@github.com:org/repo.git (see this@MainActivity.finish() and https://example.com/oauth/overview)"}}}}"#
+                    ),
+                    3 => format!(
+                        r#"{{"type":"assistant","uuid":"u-{idx:08}","timestamp":"2026-12-01T12:00:03Z","message":{{"role":"assistant","content":[{{"type":"thinking","thinking":"Inspecting frame parser and buffer reuse across sequential reads. {code_pad}{code_pad}{code_pad}"}}]}}}}"#
+                    ),
+                    4 => format!(
+                        r#"{{"type":"user","uuid":"u-{idx:08}","timestamp":"2026-12-01T12:00:04Z","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"toolu_{idx:08}","content":"{build_pad}{build_pad}{build_pad}{build_pad}"}}]}}}}"#
+                    ),
+                    _ => format!(
+                        r#"{{"type":"user","uuid":"u-{idx:08}","timestamp":"2026-12-01T12:00:05Z","message":{{"role":"user","content":"the bearer authentication scheme uses authorization = request.headers.get(x) and cookie: Cookie::new(name, value); docker run -u 1000:1000 img; PASSWORD=$DB_PASSWORD; a Vec<String> b"}}}}"#
+                    ),
+                }
+            };
+            total_bytes += line.len() + 1;
+            if is_secret {
+                total_secret_lines += 1;
+            }
+            corpus.push(line);
+            if five_mib_count.is_none() && total_bytes >= FIVE_MIB {
+                five_mib_count = Some(corpus.len());
+                five_mib_bytes = total_bytes;
+                five_mib_secrets = total_secret_lines;
+            }
+            idx += 1;
+        }
+
+        let time_lines = |label: &str, lines: &[&str], bytes: usize, secret_note: Option<usize>| {
+            let mut out_bytes: usize = 0;
+            let start = Instant::now();
+            for &line in lines {
+                let out = redact(black_box(line));
+                out_bytes += black_box(out.len());
+            }
+            let elapsed = start.elapsed();
+            black_box(out_bytes);
+            let secs = elapsed.as_secs_f64();
+            let mib = bytes as f64 / (1024.0 * 1024.0);
+            let mib_s = if secs > 0.0 { mib / secs } else { 0.0 };
+            if let Some(sec_n) = secret_note {
+                println!(
+                    "[b3a] {label}: lines={} (secret={sec_n}, {:.2}%) bytes={bytes} ({mib:.2} MiB) elapsed_ms={:.2} throughput={mib_s:.2} MB/s (MiB/s) out_bytes={out_bytes}",
+                    lines.len(),
+                    (sec_n as f64 / lines.len().max(1) as f64) * 100.0,
+                    secs * 1000.0,
+                );
+            } else {
+                println!(
+                    "[b3a] {label}: lines={} bytes={bytes} ({mib:.2} MiB) elapsed_ms={:.2} throughput={mib_s:.2} MB/s (MiB/s) out_bytes={out_bytes}",
+                    lines.len(),
+                    secs * 1000.0,
+                );
+            }
+        };
+
+        let all_refs: Vec<&str> = corpus.iter().map(String::as_str).collect();
+        let n5 = five_mib_count.unwrap_or(all_refs.len());
+        time_lines(
+            "synth-5MB",
+            &all_refs[..n5],
+            five_mib_bytes,
+            Some(five_mib_secrets),
+        );
+        time_lines(
+            "synth-50MB",
+            &all_refs,
+            total_bytes,
+            Some(total_secret_lines),
+        );
+
+        match std::env::var("BENCH_TRANSCRIPT_PATH") {
+            Ok(path) if !path.trim().is_empty() => {
+                // Never print `path` or any raw transcript content.
+                let raw = std::fs::read(&path).expect("read BENCH_TRANSCRIPT_PATH");
+                let text = String::from_utf8_lossy(&raw);
+                let real_lines: Vec<&str> = text.lines().collect();
+                let mut prefix_n = 0usize;
+                let mut prefix_bytes = 0usize;
+                for &line in &real_lines {
+                    prefix_n += 1;
+                    prefix_bytes += line.len() + 1;
+                    if prefix_bytes >= FIVE_MIB {
+                        break;
+                    }
+                }
+                time_lines(
+                    "real-5MB-prefix",
+                    &real_lines[..prefix_n],
+                    prefix_bytes,
+                    None,
+                );
+                time_lines("real-full", &real_lines, raw.len(), None);
+            }
+            _ => {
+                println!("[b3a] BENCH_TRANSCRIPT_PATH unset; skipping real transcript bench");
+            }
+        }
     }
 }

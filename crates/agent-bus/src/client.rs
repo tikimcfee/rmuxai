@@ -1819,9 +1819,8 @@ impl RpcClient {
         host: &str,
         req: &agent_wire::ManageRequest,
     ) -> anyhow::Result<agent_wire::HostView> {
-        let mut raw: serde_json::Value = self.call(ctx, host, OP_MANAGE, req)?;
-        clean_json_with_tool_inputs(&mut raw);
-        let mut view: agent_wire::HostView = serde_json::from_value(raw)?;
+        let mut view: agent_wire::HostView = self.call(ctx, host, OP_MANAGE, req)?;
+        clean_host_view(&mut view);
         // The host is the one asked, whatever it calls itself.
         view.host = host.to_string();
         view.reachable = true;
@@ -1886,12 +1885,8 @@ impl RpcClient {
     /// [`NoRespondersError`] or [`TimeoutError`] (see [`is_unanswered`]).
     pub fn fleet(&self, ctx: &Context, host: &str, req: FleetRequest) -> anyhow::Result<FleetHost> {
         let client = self.with_fleet_timeout();
-        let mut raw: serde_json::Value = client.call(ctx, host, OP_FLEET, &req)?;
-        if raw.is_null() {
-            return Ok(FleetHost::default());
-        }
-        clean_json_with_tool_inputs(&mut raw);
-        let resp: FleetHost = serde_json::from_value(raw)?;
+        let mut resp: FleetHost = client.call(ctx, host, OP_FLEET, &req)?;
+        clean_fleet_host(&mut resp);
         Ok(resp)
     }
 
@@ -2228,6 +2223,1006 @@ fn clean_tool_input_in_place(s: &mut String) {
         }
         Err(_) if agent_base::gostd::json::valid(s.as_bytes()) => s.clear(),
         Err(_) => {}
+    }
+}
+
+/// Compile-time witness that a wire field type cannot carry unsanitized strings.
+///
+/// Exhaustive struct destructuring in [`clean_host_view`] and [`clean_fleet_host`]
+/// (zero `..` wildcards) paired with [`assert_clean_scalar`] ensures adding a
+/// new field or changing a scalar field's type to `String`/map fails to compile
+/// until explicitly sanitized.
+trait CleanScalar {}
+
+impl CleanScalar for bool {}
+impl CleanScalar for i32 {}
+impl CleanScalar for i64 {}
+impl CleanScalar for u32 {}
+impl CleanScalar for u64 {}
+impl CleanScalar for usize {}
+impl CleanScalar for f64 {}
+impl CleanScalar for agent_wire::Time {}
+impl CleanScalar for agent_wire::Slice {}
+impl CleanScalar for agent_wire::SessionState {}
+impl<T: CleanScalar> CleanScalar for Option<T> {}
+impl<T: CleanScalar> CleanScalar for Vec<T> {}
+
+#[inline]
+fn assert_clean_scalar<T: CleanScalar>(_: &T) {}
+
+#[inline]
+fn clean_opt_string(s: &mut Option<String>) {
+    if let Some(inner) = s {
+        sanitize_terminal_in_place(inner);
+    }
+}
+
+#[inline]
+fn clean_vec_string(v: &mut [String]) {
+    for s in v {
+        sanitize_terminal_in_place(s);
+    }
+}
+
+/// Sanitizes every key and value in a `BTreeMap<String, V>` in place.
+/// Rebuilds the map only when at least one key needs sanitization (zero map
+/// allocations on the clean fast path).
+fn clean_btree_keys<V>(
+    map: &mut std::collections::BTreeMap<String, V>,
+    mut clean_val: impl FnMut(&mut V),
+) {
+    if map.keys().any(|k| needs_terminal_sanitize(k)) {
+        let old = std::mem::take(map);
+        for (mut k, mut v) in old {
+            sanitize_terminal_in_place(&mut k);
+            clean_val(&mut v);
+            map.insert(k, v);
+        }
+    } else {
+        for v in map.values_mut() {
+            clean_val(v);
+        }
+    }
+}
+
+fn clean_tokens(t: &mut agent_wire::Tokens) {
+    let agent_wire::Tokens {
+        input,
+        output,
+        cache_read,
+        cache_creation,
+        calls,
+    } = t;
+    assert_clean_scalar(input);
+    assert_clean_scalar(output);
+    assert_clean_scalar(cache_read);
+    assert_clean_scalar(cache_creation);
+    assert_clean_scalar(calls);
+}
+
+fn clean_footprint(f: &mut agent_wire::Footprint) {
+    let agent_wire::Footprint { count, bytes } = f;
+    assert_clean_scalar(count);
+    assert_clean_scalar(bytes);
+}
+
+fn clean_usage(u: &mut agent_wire::Usage) {
+    let agent_wire::Usage {
+        tokens,
+        context_tokens,
+        compactions,
+        by_model,
+    } = u;
+    clean_tokens(tokens);
+    assert_clean_scalar(context_tokens);
+    assert_clean_scalar(compactions);
+    clean_btree_keys(by_model, clean_tokens);
+}
+
+fn clean_limit(l: &mut agent_wire::Limit) {
+    let agent_wire::Limit { pct, reset_at } = l;
+    assert_clean_scalar(pct);
+    sanitize_terminal_in_place(reset_at);
+}
+
+fn clean_extra_usage(e: &mut agent_wire::ExtraUsage) {
+    let agent_wire::ExtraUsage {
+        enabled,
+        disabled_reason,
+        used_dollars,
+        limit_dollars,
+        pct,
+    } = e;
+    assert_clean_scalar(enabled);
+    sanitize_terminal_in_place(disabled_reason);
+    assert_clean_scalar(used_dollars);
+    assert_clean_scalar(limit_dollars);
+    assert_clean_scalar(pct);
+}
+
+fn clean_claude_limits(c: &mut agent_wire::ClaudeLimits) {
+    let agent_wire::ClaudeLimits {
+        plan,
+        session,
+        week_all,
+        week_model,
+        model_name,
+        extra_usage,
+    } = c;
+    sanitize_terminal_in_place(plan);
+    clean_limit(session);
+    clean_limit(week_all);
+    clean_limit(week_model);
+    sanitize_terminal_in_place(model_name);
+    if let Some(ex) = extra_usage {
+        clean_extra_usage(ex);
+    }
+}
+
+fn clean_quota_bar(b: &mut agent_wire::QuotaBar) {
+    let agent_wire::QuotaBar {
+        label,
+        pct,
+        reset_at,
+        used,
+        limit,
+    } = b;
+    sanitize_terminal_in_place(label);
+    assert_clean_scalar(pct);
+    sanitize_terminal_in_place(reset_at);
+    assert_clean_scalar(used);
+    assert_clean_scalar(limit);
+}
+
+fn clean_quota_bars(q: &mut agent_wire::QuotaBars) {
+    let agent_wire::QuotaBars { plan, bars } = q;
+    sanitize_terminal_in_place(plan);
+    for b in bars {
+        clean_quota_bar(b);
+    }
+}
+
+fn clean_money_usage(m: &mut agent_wire::MoneyUsage) {
+    let agent_wire::MoneyUsage {
+        label,
+        used,
+        limit,
+        remaining,
+        currency,
+    } = m;
+    sanitize_terminal_in_place(label);
+    assert_clean_scalar(used);
+    assert_clean_scalar(limit);
+    assert_clean_scalar(remaining);
+    sanitize_terminal_in_place(currency);
+}
+
+fn clean_llm_usage(u: &mut agent_wire::LlmUsage) {
+    let agent_wire::LlmUsage {
+        path,
+        error,
+        captured_at,
+        claude,
+        glm,
+        kimi,
+        agy,
+        openrouter,
+        errors,
+    } = u;
+    sanitize_terminal_in_place(path);
+    sanitize_terminal_in_place(error);
+    sanitize_terminal_in_place(captured_at);
+    if let Some(c) = claude {
+        clean_claude_limits(c);
+    }
+    if let Some(q) = glm {
+        clean_quota_bars(q);
+    }
+    if let Some(q) = kimi {
+        clean_quota_bars(q);
+    }
+    if let Some(q) = agy {
+        clean_quota_bars(q);
+    }
+    if let Some(o) = openrouter {
+        clean_money_usage(o);
+    }
+    clean_btree_keys(errors, sanitize_terminal_in_place);
+}
+
+fn clean_message_line(m: &mut agent_wire::MessageLine) {
+    let agent_wire::MessageLine {
+        r#type,
+        id,
+        msg,
+        origin,
+        from,
+        to,
+        at,
+        state,
+        via,
+        preview,
+    } = m;
+    sanitize_terminal_in_place(r#type);
+    assert_clean_scalar(id);
+    sanitize_terminal_in_place(msg);
+    sanitize_terminal_in_place(origin);
+    sanitize_terminal_in_place(from);
+    sanitize_terminal_in_place(to);
+    assert_clean_scalar(at);
+    sanitize_terminal_in_place(state);
+    sanitize_terminal_in_place(via);
+    sanitize_terminal_in_place(preview);
+}
+
+fn clean_session_row(s: &mut agent_wire::SessionRow) {
+    let agent_wire::SessionRow {
+        session_id,
+        harness,
+        path,
+        size,
+        mtime,
+        cwd,
+        project,
+        title,
+        model,
+        git_branch,
+        agent,
+        parent_session,
+        status,
+        end_reason,
+        state,
+        stale,
+        untracked,
+        usage,
+        usage_with_subagents,
+    } = s;
+    sanitize_terminal_in_place(session_id);
+    sanitize_terminal_in_place(harness);
+    sanitize_terminal_in_place(path);
+    assert_clean_scalar(size);
+    sanitize_terminal_in_place(mtime);
+    sanitize_terminal_in_place(cwd);
+    sanitize_terminal_in_place(project);
+    sanitize_terminal_in_place(title);
+    sanitize_terminal_in_place(model);
+    sanitize_terminal_in_place(git_branch);
+    sanitize_terminal_in_place(agent);
+    sanitize_terminal_in_place(parent_session);
+    sanitize_terminal_in_place(status);
+    sanitize_terminal_in_place(end_reason);
+    assert_clean_scalar(state);
+    assert_clean_scalar(stale);
+    assert_clean_scalar(untracked);
+    if let Some(u) = usage {
+        clean_usage(u);
+    }
+    if let Some(t) = usage_with_subagents {
+        clean_tokens(t);
+    }
+}
+
+fn clean_friction_row(f: &mut agent_wire::FrictionRow) {
+    let agent_wire::FrictionRow {
+        id,
+        kind,
+        status,
+        summary,
+        detail,
+        filed_by,
+        created_at,
+        votes,
+        links,
+        resolution,
+        practice_path,
+    } = f;
+    assert_clean_scalar(id);
+    sanitize_terminal_in_place(kind);
+    sanitize_terminal_in_place(status);
+    sanitize_terminal_in_place(summary);
+    sanitize_terminal_in_place(detail);
+    sanitize_terminal_in_place(filed_by);
+    sanitize_terminal_in_place(created_at);
+    assert_clean_scalar(votes);
+    clean_vec_string(links);
+    sanitize_terminal_in_place(resolution);
+    sanitize_terminal_in_place(practice_path);
+}
+
+fn clean_history_row(h: &mut agent_wire::HistoryRow) {
+    let agent_wire::HistoryRow {
+        at,
+        agent,
+        args,
+        exit_code,
+        duration_ms,
+        error,
+    } = h;
+    sanitize_terminal_in_place(at);
+    sanitize_terminal_in_place(agent);
+    clean_vec_string(args);
+    assert_clean_scalar(exit_code);
+    assert_clean_scalar(duration_ms);
+    sanitize_terminal_in_place(error);
+}
+
+fn clean_backup(b: &mut agent_wire::Backup) {
+    let agent_wire::Backup { path, bytes, at } = b;
+    sanitize_terminal_in_place(path);
+    assert_clean_scalar(bytes);
+    sanitize_terminal_in_place(at);
+}
+
+fn clean_data_report(d: &mut agent_wire::DataReport) {
+    let agent_wire::DataReport {
+        dir,
+        db_bytes,
+        logs_bytes,
+        departed_logs_bytes,
+        departed_logs,
+        tables,
+        transcripts,
+        backups,
+        untracked,
+    } = d;
+    sanitize_terminal_in_place(dir);
+    assert_clean_scalar(db_bytes);
+    assert_clean_scalar(logs_bytes);
+    assert_clean_scalar(departed_logs_bytes);
+    assert_clean_scalar(departed_logs);
+    clean_btree_keys(tables, |v| assert_clean_scalar(v));
+    clean_btree_keys(transcripts, clean_footprint);
+    for b in backups {
+        clean_backup(b);
+    }
+    assert_clean_scalar(untracked);
+}
+
+fn clean_store_commit(c: &mut agent_wire::StoreCommit) {
+    let agent_wire::StoreCommit {
+        sha,
+        by,
+        at,
+        subject,
+    } = c;
+    sanitize_terminal_in_place(sha);
+    sanitize_terminal_in_place(by);
+    sanitize_terminal_in_place(at);
+    sanitize_terminal_in_place(subject);
+}
+
+fn clean_rendered_set(r: &mut agent_wire::RenderedSet) {
+    let agent_wire::RenderedSet {
+        set,
+        harness,
+        bytes,
+    } = r;
+    sanitize_terminal_in_place(set);
+    sanitize_terminal_in_place(harness);
+    assert_clean_scalar(bytes);
+}
+
+fn clean_practice_item(item: &mut agent_wire::PracticeItem) {
+    let agent_wire::PracticeItem {
+        path,
+        kind,
+        title,
+        scopes,
+        harnesses,
+        priority,
+        summary,
+        bytes,
+        rendered_bytes,
+        content,
+        blob,
+        boundary,
+        changed_since_baseline,
+        editable,
+    } = item;
+    sanitize_terminal_in_place(path);
+    sanitize_terminal_in_place(kind);
+    sanitize_terminal_in_place(title);
+    clean_vec_string(scopes);
+    clean_vec_string(harnesses);
+    assert_clean_scalar(priority);
+    sanitize_terminal_in_place(summary);
+    assert_clean_scalar(bytes);
+    assert_clean_scalar(rendered_bytes);
+    sanitize_terminal_in_place(content);
+    sanitize_terminal_in_place(blob);
+    assert_clean_scalar(boundary);
+    assert_clean_scalar(changed_since_baseline);
+    assert_clean_scalar(editable);
+}
+
+fn clean_changelog_entry(e: &mut agent_wire::ChangelogEntry) {
+    let agent_wire::ChangelogEntry {
+        heading,
+        version,
+        date,
+        what,
+        why,
+        hypothesis,
+        measure,
+        result,
+        measure_open,
+        body,
+    } = e;
+    sanitize_terminal_in_place(heading);
+    sanitize_terminal_in_place(version);
+    sanitize_terminal_in_place(date);
+    sanitize_terminal_in_place(what);
+    sanitize_terminal_in_place(why);
+    sanitize_terminal_in_place(hypothesis);
+    sanitize_terminal_in_place(measure);
+    sanitize_terminal_in_place(result);
+    assert_clean_scalar(measure_open);
+    sanitize_terminal_in_place(body);
+}
+
+fn clean_practice_baseline(b: &mut agent_wire::PracticeBaseline) {
+    let agent_wire::PracticeBaseline {
+        tag,
+        rev,
+        changed_boundary_paths,
+    } = b;
+    sanitize_terminal_in_place(tag);
+    sanitize_terminal_in_place(rev);
+    clean_vec_string(changed_boundary_paths);
+}
+
+fn clean_proposal_note(n: &mut agent_wire::ProposalNote) {
+    let agent_wire::ProposalNote { by, at, kind, text } = n;
+    sanitize_terminal_in_place(by);
+    sanitize_terminal_in_place(at);
+    sanitize_terminal_in_place(kind);
+    sanitize_terminal_in_place(text);
+}
+
+fn clean_practice_proposal(p: &mut agent_wire::PracticeProposal) {
+    let agent_wire::PracticeProposal {
+        id,
+        status,
+        path,
+        what,
+        why,
+        patch,
+        base_blob,
+        proposed_by,
+        created_at,
+        loosens_boundary_candidate,
+        notes,
+        commit,
+    } = p;
+    assert_clean_scalar(id);
+    sanitize_terminal_in_place(status);
+    sanitize_terminal_in_place(path);
+    sanitize_terminal_in_place(what);
+    sanitize_terminal_in_place(why);
+    sanitize_terminal_in_place(patch);
+    sanitize_terminal_in_place(base_blob);
+    sanitize_terminal_in_place(proposed_by);
+    sanitize_terminal_in_place(created_at);
+    assert_clean_scalar(loosens_boundary_candidate);
+    for n in notes {
+        clean_proposal_note(n);
+    }
+    sanitize_terminal_in_place(commit);
+}
+
+fn clean_friction_cite(c: &mut agent_wire::FrictionCite) {
+    let agent_wire::FrictionCite {
+        id,
+        host,
+        summary,
+        status,
+        votes,
+    } = c;
+    assert_clean_scalar(id);
+    sanitize_terminal_in_place(host);
+    sanitize_terminal_in_place(summary);
+    sanitize_terminal_in_place(status);
+    assert_clean_scalar(votes);
+}
+
+fn clean_practice_rubbing(r: &mut agent_wire::PracticeRubbing) {
+    let agent_wire::PracticeRubbing { path, open, items } = r;
+    sanitize_terminal_in_place(path);
+    assert_clean_scalar(open);
+    for item in items {
+        clean_friction_cite(item);
+    }
+}
+
+fn clean_practice_view(p: &mut agent_wire::PracticeView) {
+    let agent_wire::PracticeView {
+        store_id,
+        head,
+        proposals_seq,
+        published_ver,
+        published_rev,
+        unpublished,
+        editable,
+        budget_bytes,
+        rendered,
+        items,
+        changelog,
+        baseline,
+        proposals,
+        rubbing,
+    } = p;
+    sanitize_terminal_in_place(store_id);
+    sanitize_terminal_in_place(head);
+    assert_clean_scalar(proposals_seq);
+    assert_clean_scalar(published_ver);
+    sanitize_terminal_in_place(published_rev);
+    for c in unpublished {
+        clean_store_commit(c);
+    }
+    assert_clean_scalar(editable);
+    assert_clean_scalar(budget_bytes);
+    for r in rendered {
+        clean_rendered_set(r);
+    }
+    for item in items {
+        clean_practice_item(item);
+    }
+    for e in changelog {
+        clean_changelog_entry(e);
+    }
+    clean_practice_baseline(baseline);
+    for prop in proposals {
+        clean_practice_proposal(prop);
+    }
+    for rub in rubbing {
+        clean_practice_rubbing(rub);
+    }
+}
+
+fn clean_agent_row(a: &mut agent_wire::AgentRow) {
+    let agent_wire::AgentRow {
+        name,
+        parent,
+        backend,
+        model,
+        session,
+        namespace,
+        status,
+        end_reason,
+        detail,
+        event,
+        tool,
+        tool_input,
+        since,
+        status_at,
+        created_at,
+        ended_at,
+        held,
+        session_id,
+        transcript,
+        harness,
+        transcript_size,
+        transcript_mtime,
+        cwd,
+        flags,
+        live,
+        attached,
+        resumable,
+        adopted,
+        restart_state,
+        restart_gen,
+        restart_error,
+        practice_ver,
+        practice_stale,
+    } = a;
+    sanitize_terminal_in_place(name);
+    sanitize_terminal_in_place(parent);
+    sanitize_terminal_in_place(backend);
+    sanitize_terminal_in_place(model);
+    sanitize_terminal_in_place(session);
+    sanitize_terminal_in_place(namespace);
+    sanitize_terminal_in_place(status);
+    sanitize_terminal_in_place(end_reason);
+    sanitize_terminal_in_place(detail);
+    sanitize_terminal_in_place(event);
+    sanitize_terminal_in_place(tool);
+    clean_tool_input_in_place(tool_input);
+    sanitize_terminal_in_place(since);
+    sanitize_terminal_in_place(status_at);
+    sanitize_terminal_in_place(created_at);
+    sanitize_terminal_in_place(ended_at);
+    assert_clean_scalar(held);
+    sanitize_terminal_in_place(session_id);
+    sanitize_terminal_in_place(transcript);
+    sanitize_terminal_in_place(harness);
+    assert_clean_scalar(transcript_size);
+    sanitize_terminal_in_place(transcript_mtime);
+    sanitize_terminal_in_place(cwd);
+    clean_vec_string(flags);
+    assert_clean_scalar(live);
+    assert_clean_scalar(attached);
+    assert_clean_scalar(resumable);
+    assert_clean_scalar(adopted);
+    sanitize_terminal_in_place(restart_state);
+    assert_clean_scalar(restart_gen);
+    sanitize_terminal_in_place(restart_error);
+    assert_clean_scalar(practice_ver);
+    assert_clean_scalar(practice_stale);
+}
+
+/// Sanitizes every string, map key, and nested JSON `tool_input` field of a
+/// typed [`agent_wire::HostView`] in place without a `serde_json::Value` DOM
+/// round-trip. Uses compile-time-exhaustive destructuring (zero `..` wildcards).
+pub(crate) fn clean_host_view(v: &mut agent_wire::HostView) {
+    let agent_wire::HostView {
+        host,
+        bus_instance,
+        host_ver,
+        build,
+        build_revision,
+        local_changes,
+        reachable,
+        error,
+        slices,
+        agents,
+        departed_omitted,
+        messages,
+        sessions,
+        sessions_omitted,
+        usage_pending,
+        friction,
+        history,
+        data,
+        llm_usage,
+        practice_ver,
+        practice_applied_ver,
+        practice_drift,
+        practice,
+    } = v;
+    sanitize_terminal_in_place(host);
+    sanitize_terminal_in_place(bus_instance);
+    assert_clean_scalar(host_ver);
+    sanitize_terminal_in_place(build);
+    sanitize_terminal_in_place(build_revision);
+    assert_clean_scalar(local_changes);
+    assert_clean_scalar(reachable);
+    sanitize_terminal_in_place(error);
+    assert_clean_scalar(slices);
+    for a in agents {
+        clean_agent_row(a);
+    }
+    assert_clean_scalar(departed_omitted);
+    for m in messages {
+        clean_message_line(m);
+    }
+    for s in sessions {
+        clean_session_row(s);
+    }
+    assert_clean_scalar(sessions_omitted);
+    assert_clean_scalar(usage_pending);
+    for f in friction {
+        clean_friction_row(f);
+    }
+    for h in history {
+        clean_history_row(h);
+    }
+    clean_data_report(data);
+    if let Some(u) = llm_usage {
+        clean_llm_usage(u);
+    }
+    assert_clean_scalar(practice_ver);
+    assert_clean_scalar(practice_applied_ver);
+    assert_clean_scalar(practice_drift);
+    if let Some(p) = practice {
+        clean_practice_view(p);
+    }
+}
+
+fn clean_fleet_agent(a: &mut agent_wire::FleetAgent) {
+    let agent_wire::FleetAgent {
+        name,
+        session,
+        namespace,
+        spawned_by,
+        backend,
+        model,
+        effort,
+        status,
+        end_reason,
+        detail,
+        event,
+        tool,
+        tool_input,
+        since,
+        status_at,
+        created_at,
+        ended_at,
+        held,
+        oldest_held,
+        session_id,
+        session_name,
+        transcript,
+        harness,
+        transcript_size,
+        transcript_mtime,
+        cwd,
+        flags,
+        children,
+        live,
+        attached,
+        resumable,
+        practice_ver,
+        practice_stale,
+        cli_version,
+        cli_stale,
+        adopted,
+        restart_state,
+        restart_gen,
+        restart_error,
+    } = a;
+    sanitize_terminal_in_place(name);
+    sanitize_terminal_in_place(session);
+    sanitize_terminal_in_place(namespace);
+    sanitize_terminal_in_place(spawned_by);
+    sanitize_terminal_in_place(backend);
+    sanitize_terminal_in_place(model);
+    sanitize_terminal_in_place(effort);
+    sanitize_terminal_in_place(status);
+    sanitize_terminal_in_place(end_reason);
+    sanitize_terminal_in_place(detail);
+    sanitize_terminal_in_place(event);
+    sanitize_terminal_in_place(tool);
+    clean_tool_input_in_place(tool_input);
+    assert_clean_scalar(since);
+    assert_clean_scalar(status_at);
+    assert_clean_scalar(created_at);
+    assert_clean_scalar(ended_at);
+    assert_clean_scalar(held);
+    assert_clean_scalar(oldest_held);
+    sanitize_terminal_in_place(session_id);
+    sanitize_terminal_in_place(session_name);
+    sanitize_terminal_in_place(transcript);
+    sanitize_terminal_in_place(harness);
+    assert_clean_scalar(transcript_size);
+    assert_clean_scalar(transcript_mtime);
+    sanitize_terminal_in_place(cwd);
+    clean_vec_string(flags);
+    for c in children {
+        clean_fleet_agent(c);
+    }
+    assert_clean_scalar(live);
+    assert_clean_scalar(attached);
+    assert_clean_scalar(resumable);
+    assert_clean_scalar(practice_ver);
+    assert_clean_scalar(practice_stale);
+    sanitize_terminal_in_place(cli_version);
+    assert_clean_scalar(cli_stale);
+    assert_clean_scalar(adopted);
+    sanitize_terminal_in_place(restart_state);
+    assert_clean_scalar(restart_gen);
+    sanitize_terminal_in_place(restart_error);
+}
+
+fn clean_focus_event(f: &mut agent_wire::FocusEvent) {
+    let agent_wire::FocusEvent {
+        host,
+        agent,
+        session,
+        at,
+        by,
+    } = f;
+    sanitize_terminal_in_place(host);
+    sanitize_terminal_in_place(agent);
+    sanitize_terminal_in_place(session);
+    assert_clean_scalar(at);
+    sanitize_terminal_in_place(by);
+}
+
+fn clean_client_focus(cf: &mut agent_wire::ClientFocus) {
+    let agent_wire::ClientFocus {
+        host,
+        target_host,
+        client,
+        ns,
+        terminal,
+        session,
+        agent,
+        for_bot,
+        at,
+        cleared,
+    } = cf;
+    sanitize_terminal_in_place(host);
+    sanitize_terminal_in_place(target_host);
+    sanitize_terminal_in_place(client);
+    sanitize_terminal_in_place(ns);
+    sanitize_terminal_in_place(terminal);
+    sanitize_terminal_in_place(session);
+    clean_opt_string(agent);
+    clean_opt_string(for_bot);
+    assert_clean_scalar(at);
+    assert_clean_scalar(cleared);
+}
+
+fn clean_fleet_job(j: &mut agent_wire::FleetJob) {
+    let agent_wire::FleetJob {
+        id,
+        script,
+        by,
+        started_at,
+        unit,
+        memory_max,
+    } = j;
+    assert_clean_scalar(id);
+    sanitize_terminal_in_place(script);
+    sanitize_terminal_in_place(by);
+    assert_clean_scalar(started_at);
+    sanitize_terminal_in_place(unit);
+    sanitize_terminal_in_place(memory_max);
+}
+
+fn clean_fleet_handoff(h: &mut agent_wire::FleetHandoff) {
+    let agent_wire::FleetHandoff {
+        agent,
+        path,
+        doc_at,
+        commit_at,
+        error,
+    } = h;
+    sanitize_terminal_in_place(agent);
+    sanitize_terminal_in_place(path);
+    assert_clean_scalar(doc_at);
+    assert_clean_scalar(commit_at);
+    sanitize_terminal_in_place(error);
+}
+
+fn clean_fleet_friction(f: &mut agent_wire::FleetFriction) {
+    let agent_wire::FleetFriction { open, by_kind } = f;
+    assert_clean_scalar(open);
+    clean_btree_keys(by_kind, |v| assert_clean_scalar(v));
+}
+
+fn clean_fleet_finding(f: &mut agent_wire::FleetFinding) {
+    let agent_wire::FleetFinding {
+        id,
+        project,
+        kind,
+        summary,
+        owner,
+    } = f;
+    assert_clean_scalar(id);
+    sanitize_terminal_in_place(project);
+    sanitize_terminal_in_place(kind);
+    sanitize_terminal_in_place(summary);
+    sanitize_terminal_in_place(owner);
+}
+
+fn clean_fleet_long_session(ls: &mut agent_wire::FleetLongSession) {
+    let agent_wire::FleetLongSession {
+        agent,
+        session_id,
+        backend,
+        started_at,
+        compactions,
+    } = ls;
+    sanitize_terminal_in_place(agent);
+    sanitize_terminal_in_place(session_id);
+    sanitize_terminal_in_place(backend);
+    assert_clean_scalar(started_at);
+    assert_clean_scalar(compactions);
+}
+
+fn clean_fleet_report(r: &mut agent_wire::FleetReport) {
+    let agent_wire::FleetReport {
+        agents_by_status,
+        agents_by_backend,
+        sessions_7d_by_harness,
+        messages_per_day_7d,
+        friction_open_by_kind,
+        friction_resolved_by_kind,
+        long_sessions,
+    } = r;
+    clean_btree_keys(agents_by_status, |v| assert_clean_scalar(v));
+    clean_btree_keys(agents_by_backend, |v| assert_clean_scalar(v));
+    clean_btree_keys(sessions_7d_by_harness, |v| assert_clean_scalar(v));
+    clean_btree_keys(messages_per_day_7d, |v| assert_clean_scalar(v));
+    clean_btree_keys(friction_open_by_kind, |v| assert_clean_scalar(v));
+    clean_btree_keys(friction_resolved_by_kind, |v| assert_clean_scalar(v));
+    for ls in long_sessions {
+        clean_fleet_long_session(ls);
+    }
+}
+
+/// Sanitizes every string, map key, nested child agent, and JSON `tool_input`
+/// field of a typed [`FleetHost`] in place without a `serde_json::Value` DOM
+/// round-trip. Uses compile-time-exhaustive destructuring (zero `..` wildcards).
+pub(crate) fn clean_fleet_host(h: &mut FleetHost) {
+    let FleetHost {
+        host,
+        bus_instance,
+        host_ver,
+        build,
+        build_revision,
+        local_changes,
+        reachable,
+        error,
+        slices,
+        agents,
+        departed_omitted,
+        focus,
+        client_focus,
+        jobs,
+        handoffs,
+        friction,
+        friction_rows,
+        report,
+        findings,
+        practice_ver,
+        practice_applied_ver,
+        practice_drift,
+        messages,
+        sessions,
+        sessions_omitted,
+        usage_pending,
+        history,
+        data,
+        llm_usage,
+    } = h;
+    sanitize_terminal_in_place(host);
+    sanitize_terminal_in_place(bus_instance);
+    assert_clean_scalar(host_ver);
+    sanitize_terminal_in_place(build);
+    sanitize_terminal_in_place(build_revision);
+    assert_clean_scalar(local_changes);
+    assert_clean_scalar(reachable);
+    sanitize_terminal_in_place(error);
+    assert_clean_scalar(slices);
+    for a in agents {
+        clean_fleet_agent(a);
+    }
+    assert_clean_scalar(departed_omitted);
+    if let Some(f) = focus {
+        clean_focus_event(f);
+    }
+    for cf in client_focus {
+        clean_client_focus(cf);
+    }
+    for j in jobs {
+        clean_fleet_job(j);
+    }
+    for ho in handoffs {
+        clean_fleet_handoff(ho);
+    }
+    if let Some(fr) = friction {
+        clean_fleet_friction(fr);
+    }
+    for fr in friction_rows {
+        clean_friction_row(fr);
+    }
+    if let Some(r) = report {
+        clean_fleet_report(r);
+    }
+    for fi in findings {
+        clean_fleet_finding(fi);
+    }
+    assert_clean_scalar(practice_ver);
+    assert_clean_scalar(practice_applied_ver);
+    assert_clean_scalar(practice_drift);
+    for m in messages {
+        clean_message_line(m);
+    }
+    for s in sessions {
+        clean_session_row(s);
+    }
+    assert_clean_scalar(sessions_omitted);
+    assert_clean_scalar(usage_pending);
+    for row in history {
+        clean_history_row(row);
+    }
+    if let Some(d) = data {
+        clean_data_report(d);
+    }
+    if let Some(u) = llm_usage {
+        clean_llm_usage(u);
     }
 }
 
@@ -2638,5 +3633,1185 @@ mod tests {
                 "clean_json_with_tool_inputs must fail closed"
             );
         }
+    }
+
+    #[test]
+    fn clean_host_view_and_fleet_host_match_dom_on_hostile_payloads() {
+        let dirty = |label: &str| format!("{label}\x00\x07\x1b[31m\r\x7f\u{0085}\u{009b}\n\tok");
+        let osc52_tool =
+            r#"{"command":"echo \u001b]52;c;cHdu\u0007ok","k\u001b":"v\u009b"}"#.to_string();
+        let truncated_tool = "{\"command\":\"echo hi\x1b[31m… [truncated]".to_string();
+        let h1_attacks = [
+            // 1. Lone surrogate paired with OSC 52 escape
+            r#"{"command":"\u001b]52;c;cHdu\u0007 \ud800"}"#.to_string(),
+            // 2. Out-of-range float literal rejected by serde_json, accepted by gojson
+            r#"{"command":"\u001b[2J","n":1e999}"#.to_string(),
+            // 3. Nesting > serde_json recursion limit (128)
+            format!(
+                r#"{{"command":"\u001b]52;c;cHdu\u0007","z":{}{}}}"#,
+                "[".repeat(150),
+                "]".repeat(150),
+            ),
+            // 4. C1 CSI in key + value paired with lone low surrogate
+            r#"{"k\u009b":"\u009b31m\udfff"}"#.to_string(),
+        ];
+
+        let mut by_model = std::collections::BTreeMap::new();
+        by_model.insert(
+            dirty("claude-opus"),
+            agent_wire::Tokens {
+                input: 100,
+                output: 50,
+                cache_read: 200,
+                cache_creation: 10,
+                calls: 3,
+            },
+        );
+        let mut tables = std::collections::BTreeMap::new();
+        tables.insert(dirty("agents_tbl"), 42);
+        let mut transcripts = std::collections::BTreeMap::new();
+        transcripts.insert(
+            dirty("claude_tx"),
+            agent_wire::Footprint {
+                count: 5,
+                bytes: 9999,
+            },
+        );
+        let mut llm_errors = std::collections::BTreeMap::new();
+        llm_errors.insert(dirty("provider_k"), dirty("err_val"));
+
+        let dirty_data = agent_wire::DataReport {
+            dir: dirty("/dir"),
+            db_bytes: 1024,
+            logs_bytes: 2048,
+            departed_logs_bytes: 512,
+            departed_logs: 2,
+            tables,
+            transcripts,
+            backups: vec![agent_wire::Backup {
+                path: dirty("/bak.db"),
+                bytes: 512,
+                at: dirty("2026-12-01T00:00:00Z"),
+            }],
+            untracked: 1,
+        };
+        let dirty_llm = agent_wire::LlmUsage {
+            path: dirty("/snap.json"),
+            error: dirty("partial"),
+            captured_at: dirty("2026-12-01T12:00:00Z"),
+            claude: Some(agent_wire::ClaudeLimits {
+                plan: dirty("max"),
+                session: agent_wire::Limit {
+                    pct: 40,
+                    reset_at: dirty("2026-12-01T15:00:00Z"),
+                },
+                week_all: agent_wire::Limit {
+                    pct: 50,
+                    reset_at: dirty("2026-12-07T00:00:00Z"),
+                },
+                week_model: agent_wire::Limit {
+                    pct: 30,
+                    reset_at: dirty("2026-12-07T00:00:00Z"),
+                },
+                model_name: dirty("opus"),
+                extra_usage: Some(agent_wire::ExtraUsage {
+                    enabled: true,
+                    disabled_reason: dirty("none"),
+                    used_dollars: 1.5,
+                    limit_dollars: 50.0,
+                    pct: 3,
+                }),
+            }),
+            glm: Some(agent_wire::QuotaBars {
+                plan: dirty("glm-pro"),
+                bars: vec![agent_wire::QuotaBar {
+                    label: dirty("5h"),
+                    pct: 10,
+                    reset_at: dirty("2026-12-01T16:00:00Z"),
+                    used: 10,
+                    limit: 100,
+                }],
+            }),
+            kimi: Some(agent_wire::QuotaBars {
+                plan: dirty("kimi-plan"),
+                bars: vec![agent_wire::QuotaBar {
+                    label: dirty("day"),
+                    pct: 20,
+                    reset_at: dirty("2026-12-02T00:00:00Z"),
+                    used: 20,
+                    limit: 100,
+                }],
+            }),
+            agy: Some(agent_wire::QuotaBars {
+                plan: dirty("agy-pro"),
+                bars: vec![agent_wire::QuotaBar {
+                    label: dirty("quota"),
+                    pct: 30,
+                    reset_at: dirty("2026-12-02T00:00:00Z"),
+                    used: 30,
+                    limit: 100,
+                }],
+            }),
+            openrouter: Some(agent_wire::MoneyUsage {
+                label: dirty("or-key"),
+                used: 2.25,
+                limit: 25.0,
+                remaining: 22.75,
+                currency: dirty("USD"),
+            }),
+            errors: llm_errors,
+        };
+        let dirty_messages = vec![agent_wire::MessageLine {
+            r#type: dirty("message"),
+            id: 7,
+            msg: dirty("host:1"),
+            origin: dirty("host"),
+            from: dirty("lead@host"),
+            to: dirty("worker@host"),
+            at: agent_wire::Time::date_utc(2026, 12, 1, 12, 0, 0, 0),
+            state: dirty("delivered"),
+            via: dirty("local"),
+            preview: dirty("hello preview"),
+        }];
+        let dirty_sessions = vec![agent_wire::SessionRow {
+            session_id: dirty("sess-1"),
+            harness: dirty("claude"),
+            path: dirty("/tx.jsonl"),
+            size: 1234,
+            mtime: dirty("2026-12-01T12:00:00Z"),
+            cwd: dirty("/proj"),
+            project: dirty("proj"),
+            title: dirty("title"),
+            model: dirty("opus"),
+            git_branch: dirty("main"),
+            agent: dirty("worker"),
+            parent_session: dirty("parent-sess"),
+            status: dirty("idle"),
+            end_reason: dirty("done"),
+            state: agent_wire::SessionState::Running,
+            stale: false,
+            untracked: false,
+            usage: Some(agent_wire::Usage {
+                tokens: agent_wire::Tokens {
+                    input: 10,
+                    output: 20,
+                    cache_read: 30,
+                    cache_creation: 40,
+                    calls: 2,
+                },
+                context_tokens: 500,
+                compactions: 1,
+                by_model,
+            }),
+            usage_with_subagents: Some(agent_wire::Tokens {
+                input: 15,
+                output: 25,
+                cache_read: 35,
+                cache_creation: 45,
+                calls: 3,
+            }),
+        }];
+        let dirty_friction = vec![agent_wire::FrictionRow {
+            id: 9,
+            kind: dirty("bug"),
+            status: dirty("open"),
+            summary: dirty("sum"),
+            detail: dirty("det"),
+            filed_by: dirty("worker@host"),
+            created_at: dirty("2026-12-01T12:00:00Z"),
+            votes: 2,
+            links: vec![dirty("1@peer")],
+            resolution: dirty("fixed"),
+            practice_path: dirty("rules/AGENTS.md"),
+        }];
+        let dirty_history = vec![agent_wire::HistoryRow {
+            at: dirty("2026-12-01T12:00:00Z"),
+            agent: dirty("worker"),
+            args: vec![dirty("agent"), dirty("status")],
+            exit_code: 0,
+            duration_ms: 15,
+            error: dirty("warn"),
+        }];
+
+        // 1. Hostile HostView covering every field including PracticeView + all tool_input cases.
+        let mut hv_agents = Vec::new();
+        for (idx, ti) in [
+            osc52_tool.clone(),
+            truncated_tool.clone(),
+            h1_attacks[0].clone(),
+            h1_attacks[1].clone(),
+            h1_attacks[2].clone(),
+            h1_attacks[3].clone(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            hv_agents.push(agent_wire::AgentRow {
+                name: dirty(&format!("w{idx}")),
+                parent: dirty("lead"),
+                backend: dirty("claude"),
+                model: dirty("opus"),
+                session: dirty("agent-w"),
+                namespace: dirty("agents"),
+                status: dirty("waiting"),
+                end_reason: dirty("none"),
+                detail: dirty("prompt"),
+                event: dirty("PermissionRequest"),
+                tool: dirty("Bash"),
+                tool_input: ti,
+                since: dirty("2026-12-01T12:00:00Z"),
+                status_at: dirty("2026-12-01T12:00:01Z"),
+                created_at: dirty("2026-12-01T11:00:00Z"),
+                ended_at: dirty("2026-12-01T13:00:00Z"),
+                held: 1,
+                session_id: dirty("sid"),
+                transcript: dirty("/t.jsonl"),
+                harness: dirty("claude"),
+                transcript_size: 4096,
+                transcript_mtime: dirty("2026-12-01T12:00:02Z"),
+                cwd: dirty("/cwd"),
+                flags: vec![dirty("flag-a"), dirty("flag-b")],
+                live: true,
+                attached: Some(true),
+                resumable: true,
+                adopted: false,
+                restart_state: dirty("restarted"),
+                restart_gen: 1,
+                restart_error: dirty("err"),
+                practice_ver: 8,
+                practice_stale: false,
+            });
+        }
+        let hostile_hv = agent_wire::HostView {
+            host: dirty("peer"),
+            bus_instance: dirty("inst-1"),
+            host_ver: 99,
+            build: dirty("v0.2"),
+            build_revision: dirty("deadbeef"),
+            local_changes: false,
+            reachable: true,
+            error: dirty("none"),
+            slices: agent_wire::Slice::HOST_ALL.to_vec(),
+            agents: hv_agents,
+            departed_omitted: 0,
+            messages: dirty_messages.clone(),
+            sessions: dirty_sessions.clone(),
+            sessions_omitted: 0,
+            usage_pending: 0,
+            friction: dirty_friction.clone(),
+            history: dirty_history.clone(),
+            data: dirty_data.clone(),
+            llm_usage: Some(dirty_llm.clone()),
+            practice_ver: 8,
+            practice_applied_ver: 8,
+            practice_drift: false,
+            practice: Some(agent_wire::PracticeView {
+                store_id: dirty("store"),
+                head: dirty("abc123"),
+                proposals_seq: 3,
+                published_ver: 8,
+                published_rev: dirty("def456"),
+                unpublished: vec![agent_wire::StoreCommit {
+                    sha: dirty("sha1"),
+                    by: dirty("dev"),
+                    at: dirty("2026-12-01T00:00:00Z"),
+                    subject: dirty("subj"),
+                }],
+                editable: true,
+                budget_bytes: 16384,
+                rendered: vec![agent_wire::RenderedSet {
+                    set: dirty("global"),
+                    harness: dirty("claude"),
+                    bytes: 4096,
+                }],
+                items: vec![agent_wire::PracticeItem {
+                    path: dirty("rules/a.md"),
+                    kind: dirty("rule"),
+                    title: dirty("Rule A"),
+                    scopes: vec![dirty("global")],
+                    harnesses: vec![dirty("claude")],
+                    priority: 10,
+                    summary: dirty("sum"),
+                    bytes: 100,
+                    rendered_bytes: 100,
+                    content: dirty("# body"),
+                    blob: dirty("blob1"),
+                    boundary: false,
+                    changed_since_baseline: false,
+                    editable: true,
+                }],
+                changelog: vec![agent_wire::ChangelogEntry {
+                    heading: dirty("v8"),
+                    version: dirty("v8"),
+                    date: dirty("2026-12-09"),
+                    what: dirty("what"),
+                    why: dirty("why"),
+                    hypothesis: dirty("hyp"),
+                    measure: dirty("meas"),
+                    result: dirty("res"),
+                    measure_open: false,
+                    body: dirty("body"),
+                }],
+                baseline: agent_wire::PracticeBaseline {
+                    tag: dirty("baseline"),
+                    rev: dirty("rev0"),
+                    changed_boundary_paths: vec![dirty("rules/30.md")],
+                },
+                proposals: vec![agent_wire::PracticeProposal {
+                    id: 1,
+                    status: dirty("open"),
+                    path: dirty("rules/a.md"),
+                    what: dirty("what"),
+                    why: dirty("why"),
+                    patch: dirty("+line"),
+                    base_blob: dirty("b0"),
+                    proposed_by: dirty("agent@host"),
+                    created_at: dirty("2026-12-01T00:00:00Z"),
+                    loosens_boundary_candidate: false,
+                    notes: vec![agent_wire::ProposalNote {
+                        by: dirty("lead"),
+                        at: dirty("2026-12-01T01:00:00Z"),
+                        kind: dirty("comment"),
+                        text: dirty("looks good"),
+                    }],
+                    commit: dirty("c1"),
+                }],
+                rubbing: vec![agent_wire::PracticeRubbing {
+                    path: dirty("rules/a.md"),
+                    open: 1,
+                    items: vec![agent_wire::FrictionCite {
+                        id: 4,
+                        host: dirty("peer"),
+                        summary: dirty("cite"),
+                        status: dirty("open"),
+                        votes: 2,
+                    }],
+                }],
+            }),
+        };
+
+        let hv_json = serde_json::to_string(&hostile_hv).unwrap();
+        let dom_hv: agent_wire::HostView = {
+            let mut raw: serde_json::Value = serde_json::from_str(&hv_json).unwrap();
+            clean_json_with_tool_inputs(&mut raw);
+            serde_json::from_value(raw).unwrap()
+        };
+        let mut typed_hv: agent_wire::HostView = serde_json::from_str(&hv_json).unwrap();
+        clean_host_view(&mut typed_hv);
+
+        assert_eq!(
+            typed_hv, dom_hv,
+            "clean_host_view must match DOM clean_json_with_tool_inputs byte-for-byte"
+        );
+        // Spot-check OSC 52 stripping, truncated preview retention, H1 fail-closed, and dirty map keys.
+        let ti0: serde_json::Value = serde_json::from_str(&typed_hv.agents[0].tool_input).unwrap();
+        assert_eq!(ti0["command"], "echo ]52;c;cHduok");
+        assert_eq!(ti0["k"], "v");
+        assert_eq!(
+            typed_hv.agents[1].tool_input,
+            "{\"command\":\"echo hi[31m… [truncated]"
+        );
+        for idx in 2..6 {
+            assert_eq!(
+                typed_hv.agents[idx].tool_input, "",
+                "H1 attack #{idx} must fail closed in HostView"
+            );
+        }
+        assert!(typed_hv.data.tables.contains_key("agents_tbl[31m\n\tok"));
+        assert!(!serde_json::to_string(&typed_hv).unwrap().contains('\x1b'));
+
+        // 2. Hostile FleetHost with 3-level nested children, FleetReport maps, jobs, handoffs, findings.
+        let now = agent_wire::Time::date_utc(2026, 12, 1, 12, 0, 0, 0);
+        let mk_fa = |label: &str, ti: String, children: Vec<agent_wire::FleetAgent>| {
+            agent_wire::FleetAgent {
+                name: dirty(label),
+                session: dirty("s"),
+                namespace: dirty("ns"),
+                spawned_by: dirty("parent"),
+                backend: dirty("claude"),
+                model: dirty("opus"),
+                effort: dirty("high"),
+                status: dirty("waiting"),
+                end_reason: dirty("none"),
+                detail: dirty("det"),
+                event: dirty("PermissionRequest"),
+                tool: dirty("Bash"),
+                tool_input: ti,
+                since: now,
+                status_at: now,
+                created_at: now,
+                ended_at: now,
+                held: 1,
+                oldest_held: now,
+                session_id: dirty("sid"),
+                session_name: dirty("sname"),
+                transcript: dirty("/t.jsonl"),
+                harness: dirty("claude"),
+                transcript_size: 100,
+                transcript_mtime: now,
+                cwd: dirty("/cwd"),
+                flags: vec![dirty("f1")],
+                children,
+                live: true,
+                attached: Some(true),
+                resumable: Some(true),
+                practice_ver: 8,
+                practice_stale: false,
+                cli_version: dirty("2.0"),
+                cli_stale: false,
+                adopted: false,
+                restart_state: dirty("ok"),
+                restart_gen: 1,
+                restart_error: dirty("err"),
+            }
+        };
+        let leaf_children: Vec<agent_wire::FleetAgent> = h1_attacks
+            .iter()
+            .enumerate()
+            .map(|(i, atk)| mk_fa(&format!("leaf-{i}"), atk.clone(), Vec::new()))
+            .collect();
+        let mid_child = mk_fa("mid", truncated_tool, leaf_children);
+        let root_agent = mk_fa("root", osc52_tool, vec![mid_child]);
+
+        let dirty_map = |k: &str| {
+            let mut m = std::collections::BTreeMap::new();
+            m.insert(dirty(k), 3i64);
+            m
+        };
+        let hostile_fh = FleetHost {
+            host: dirty("peer"),
+            bus_instance: dirty("inst-2"),
+            host_ver: 101,
+            build: dirty("v0.2"),
+            build_revision: dirty("cafebabe"),
+            local_changes: true,
+            reachable: true,
+            error: dirty("err"),
+            slices: agent_wire::Slice::HOST_ALL.to_vec(),
+            agents: vec![root_agent],
+            departed_omitted: 1,
+            focus: Some(agent_wire::FocusEvent {
+                host: dirty("peer"),
+                agent: dirty("root"),
+                session: dirty("s"),
+                at: now,
+                by: dirty("op"),
+            }),
+            client_focus: vec![agent_wire::ClientFocus {
+                host: dirty("peer"),
+                target_host: dirty("peer"),
+                client: dirty("wall"),
+                ns: dirty("agents"),
+                terminal: dirty("t1"),
+                session: dirty("s1"),
+                agent: Some(dirty("root")),
+                for_bot: Some(dirty("bot")),
+                at: now,
+                cleared: false,
+            }],
+            jobs: vec![agent_wire::FleetJob {
+                id: 11,
+                script: dirty("/run.sh"),
+                by: dirty("root"),
+                started_at: now,
+                unit: dirty("scope"),
+                memory_max: dirty("32G"),
+            }],
+            handoffs: vec![agent_wire::FleetHandoff {
+                agent: dirty("root"),
+                path: dirty("/handoff.md"),
+                doc_at: now,
+                commit_at: now,
+                error: dirty("git err"),
+            }],
+            friction: Some(agent_wire::FleetFriction {
+                open: 3,
+                by_kind: dirty_map("bug"),
+            }),
+            friction_rows: dirty_friction,
+            report: Some(agent_wire::FleetReport {
+                agents_by_status: dirty_map("idle"),
+                agents_by_backend: dirty_map("claude"),
+                sessions_7d_by_harness: dirty_map("claude"),
+                messages_per_day_7d: dirty_map("2026-12-01"),
+                friction_open_by_kind: dirty_map("bug"),
+                friction_resolved_by_kind: dirty_map("docs"),
+                long_sessions: vec![agent_wire::FleetLongSession {
+                    agent: dirty("root"),
+                    session_id: dirty("sid"),
+                    backend: dirty("claude"),
+                    started_at: now,
+                    compactions: 4,
+                }],
+            }),
+            findings: vec![agent_wire::FleetFinding {
+                id: 5,
+                project: dirty("proj"),
+                kind: dirty("warn"),
+                summary: dirty("sum"),
+                owner: dirty("root"),
+            }],
+            practice_ver: 8,
+            practice_applied_ver: 8,
+            practice_drift: false,
+            messages: dirty_messages,
+            sessions: dirty_sessions,
+            sessions_omitted: 0,
+            usage_pending: 0,
+            history: dirty_history,
+            data: Some(dirty_data),
+            llm_usage: Some(dirty_llm),
+        };
+
+        let fh_json = serde_json::to_string(&hostile_fh).unwrap();
+        let dom_fh: FleetHost = {
+            let mut raw: serde_json::Value = serde_json::from_str(&fh_json).unwrap();
+            clean_json_with_tool_inputs(&mut raw);
+            serde_json::from_value(raw).unwrap()
+        };
+        let mut typed_fh: FleetHost = serde_json::from_str(&fh_json).unwrap();
+        clean_fleet_host(&mut typed_fh);
+
+        assert_eq!(
+            typed_fh, dom_fh,
+            "clean_fleet_host must match DOM clean_json_with_tool_inputs byte-for-byte"
+        );
+        for (i, leaf) in typed_fh.agents[0].children[0].children.iter().enumerate() {
+            assert_eq!(
+                leaf.tool_input, "",
+                "nested H1 attack #{i} must fail closed in FleetHost"
+            );
+        }
+        assert!(
+            typed_fh
+                .report
+                .as_ref()
+                .unwrap()
+                .agents_by_status
+                .contains_key("idle[31m\n\tok")
+        );
+        assert!(!serde_json::to_string(&typed_fh).unwrap().contains('\x1b'));
+
+        // 3. Clean HostView strings preserve allocations (zero-copy fast path).
+        let mut clean_hv = bench_build_host_view(4);
+        let host_ptr = clean_hv.host.as_ptr();
+        let agent_ptr = clean_hv.agents[1].detail.as_ptr();
+        clean_host_view(&mut clean_hv);
+        assert_eq!(clean_hv.host.as_ptr(), host_ptr);
+        assert_eq!(clean_hv.agents[1].detail.as_ptr(), agent_ptr);
+    }
+
+    fn bench_sample_tool_input(i: usize) -> String {
+        match i % 3 {
+            0 => format!(
+                r#"{{"command":"cargo test --workspace --lib -p agent-bus -- test_case_{i}","description":"Run unit tests for worker {i}","timeout":120000}}"#
+            ),
+            1 => format!(
+                r#"{{"file_path":"/workspace/project/crates/agent-bus/src/client_{i}.rs","old_string":"let mut raw = parse_payload(buf);","new_string":"let mut view = decode_typed_payload(buf);"}}"#
+            ),
+            _ => format!(
+                r#"{{"pattern":"clean_json_with_tool_inputs","path":"/workspace/project/crates","glob":"*.rs","head_limit":{}}}"#,
+                50 + (i % 50)
+            ),
+        }
+    }
+
+    fn bench_build_shared_slices(
+        num_agents: usize,
+    ) -> (
+        Vec<agent_wire::MessageLine>,
+        Vec<agent_wire::SessionRow>,
+        Vec<agent_wire::FrictionRow>,
+        Vec<agent_wire::HistoryRow>,
+        agent_wire::DataReport,
+        agent_wire::LlmUsage,
+    ) {
+        let messages: Vec<agent_wire::MessageLine> = (0..agent_wire::MESSAGE_LINES_KEPT)
+            .map(|i| agent_wire::MessageLine {
+                r#type: agent_wire::LINE_MESSAGE.to_string(),
+                id: 1000 + i as i64,
+                msg: format!("bench-host:{}", 500 + i),
+                origin: "bench-host".to_string(),
+                from: format!("lead-{}@bench-host", i % 4),
+                to: format!("worker-{}@bench-host", i % num_agents.max(1)),
+                at: agent_wire::Time::date_utc(2026, 12, 1, 12, (i % 60) as u32, 15, 0),
+                state: agent_wire::MESSAGE_DELIVERED.to_string(),
+                via: agent_wire::VIA_LOCAL.to_string(),
+                preview: format!(
+                    "Task batch update #{i}: benchmark harness ready, verify release build and report timings."
+                ),
+            })
+            .collect();
+
+        let sessions: Vec<agent_wire::SessionRow> = (0..num_agents)
+            .map(|i| {
+                let mut by_model = std::collections::BTreeMap::new();
+                by_model.insert(
+                    "claude-opus-4-6".to_string(),
+                    agent_wire::Tokens {
+                        input: 12_000 + (i as i64 * 100),
+                        output: 4_500 + (i as i64 * 40),
+                        cache_read: 420_000 + (i as i64 * 1000),
+                        cache_creation: 35_000,
+                        calls: 28,
+                    },
+                );
+                by_model.insert(
+                    "claude-haiku-4-5".to_string(),
+                    agent_wire::Tokens {
+                        input: 2_100,
+                        output: 640,
+                        cache_read: 18_000,
+                        cache_creation: 1_200,
+                        calls: 6,
+                    },
+                );
+                agent_wire::SessionRow {
+                    session_id: format!("01950000-0000-7000-8000-{i:012}"),
+                    harness: if i.is_multiple_of(4) { "agy" } else { "claude" }.to_string(),
+                    path: format!("/workspace/sessions/proj/sess-{i:04}.jsonl"),
+                    size: 1_250_000 + (i as i64 * 65_536),
+                    mtime: "2026-12-01T12:34:56Z".to_string(),
+                    cwd: "/workspace/project".to_string(),
+                    project: "project".to_string(),
+                    title: format!("Implement batch slice #{i} and verify performance metrics"),
+                    model: if i.is_multiple_of(4) {
+                        "gemini-2.5-pro"
+                    } else {
+                        "claude-opus-4-6"
+                    }
+                    .to_string(),
+                    git_branch: "dedup-perf".to_string(),
+                    agent: format!("worker-{i}"),
+                    parent_session: if i % 5 == 4 {
+                        format!("01950000-0000-7000-8000-{:012}", i - 1)
+                    } else {
+                        String::new()
+                    },
+                    status: if i.is_multiple_of(4) {
+                        "waiting"
+                    } else {
+                        "processing"
+                    }
+                    .to_string(),
+                    end_reason: String::new(),
+                    state: agent_wire::SessionState::Running,
+                    stale: false,
+                    untracked: false,
+                    usage: Some(agent_wire::Usage {
+                        tokens: agent_wire::Tokens {
+                            input: 14_100 + (i as i64 * 100),
+                            output: 5_140 + (i as i64 * 40),
+                            cache_read: 438_000 + (i as i64 * 1000),
+                            cache_creation: 36_200,
+                            calls: 34,
+                        },
+                        context_tokens: 96_000 + (i as i64 * 512),
+                        compactions: (i % 3) as i64,
+                        by_model,
+                    }),
+                    usage_with_subagents: None,
+                }
+            })
+            .collect();
+
+        let friction_count: usize = if num_agents <= 20 { 15 } else { 40 };
+        let friction: Vec<agent_wire::FrictionRow> = (0..friction_count)
+            .map(|i| agent_wire::FrictionRow {
+                id: 100 + i as i64,
+                kind: if i.is_multiple_of(3) { "bug" } else { "docs" }.to_string(),
+                status: "open".to_string(),
+                summary: format!("Friction item #{i}: stream cursor edge case on reconnect"),
+                detail: format!(
+                    "Observed during stress run #{i} when paging backward across multi-event lines."
+                ),
+                filed_by: format!("worker-{}@bench-host", i % num_agents.max(1)),
+                created_at: "2026-12-01T10:00:00Z".to_string(),
+                votes: 1 + (i % 4) as i64,
+                links: if i.is_multiple_of(4) {
+                    vec![format!("{}@peer-host", 200 + i)]
+                } else {
+                    Vec::new()
+                },
+                resolution: String::new(),
+                practice_path: if i.is_multiple_of(5) {
+                    "rules/AGENTS.md".to_string()
+                } else {
+                    String::new()
+                },
+            })
+            .collect();
+
+        let history_count: usize = if num_agents <= 20 { 50 } else { 150 };
+        let history: Vec<agent_wire::HistoryRow> = (0..history_count)
+            .map(|i| agent_wire::HistoryRow {
+                at: "2026-12-01T12:30:00Z".to_string(),
+                agent: format!("worker-{}", i % num_agents.max(1)),
+                args: vec![
+                    "agent".to_string(),
+                    if i.is_multiple_of(2) {
+                        "send"
+                    } else {
+                        "status"
+                    }
+                    .to_string(),
+                    format!("worker-{}", (i + 1) % num_agents.max(1)),
+                    "check progress".to_string(),
+                ],
+                exit_code: 0,
+                duration_ms: 18 + (i % 75) as i64,
+                error: String::new(),
+            })
+            .collect();
+
+        let mut tables = std::collections::BTreeMap::new();
+        tables.insert("agents".to_string(), num_agents as i64);
+        tables.insert("agent_events".to_string(), 14_200);
+        tables.insert("messages".to_string(), 820);
+        tables.insert("friction".to_string(), friction_count as i64);
+        tables.insert("history".to_string(), history_count as i64);
+
+        let mut transcripts = std::collections::BTreeMap::new();
+        transcripts.insert(
+            "claude".to_string(),
+            agent_wire::Footprint {
+                count: num_agents as i64,
+                bytes: 256_000_000,
+            },
+        );
+        transcripts.insert(
+            "agy".to_string(),
+            agent_wire::Footprint {
+                count: 12,
+                bytes: 48_000_000,
+            },
+        );
+
+        let data = agent_wire::DataReport {
+            dir: "/workspace/state/.rmuxai".to_string(),
+            db_bytes: 18_432_000,
+            logs_bytes: 64_120_000,
+            departed_logs_bytes: 4_200_000,
+            departed_logs: 14,
+            tables,
+            transcripts,
+            backups: vec![agent_wire::Backup {
+                path: "/workspace/state/.rmuxai/backups/store-2026-12-01.db".to_string(),
+                bytes: 16_000_000,
+                at: "2026-12-01T00:00:00Z".to_string(),
+            }],
+            untracked: 3,
+        };
+
+        let llm_usage = agent_wire::LlmUsage {
+            path: "/workspace/state/.cache/llm-exp/usage-snapshot.json".to_string(),
+            error: String::new(),
+            captured_at: "2026-12-01T12:30:00Z".to_string(),
+            claude: Some(agent_wire::ClaudeLimits {
+                plan: "max".to_string(),
+                session: agent_wire::Limit {
+                    pct: 38,
+                    reset_at: "2026-12-01T15:00:00Z".to_string(),
+                },
+                week_all: agent_wire::Limit {
+                    pct: 42,
+                    reset_at: "2026-12-07T00:00:00Z".to_string(),
+                },
+                week_model: agent_wire::Limit {
+                    pct: 29,
+                    reset_at: "2026-12-07T00:00:00Z".to_string(),
+                },
+                model_name: "opus".to_string(),
+                extra_usage: Some(agent_wire::ExtraUsage {
+                    enabled: true,
+                    disabled_reason: String::new(),
+                    used_dollars: 12.5,
+                    limit_dollars: 100.0,
+                    pct: 12,
+                }),
+            }),
+            glm: None,
+            kimi: None,
+            agy: Some(agent_wire::QuotaBars {
+                plan: "pro".to_string(),
+                bars: vec![agent_wire::QuotaBar {
+                    label: "daily".to_string(),
+                    pct: 22,
+                    reset_at: "2026-12-02T00:00:00Z".to_string(),
+                    used: 220,
+                    limit: 1000,
+                }],
+            }),
+            openrouter: None,
+            errors: std::collections::BTreeMap::new(),
+        };
+
+        (messages, sessions, friction, history, data, llm_usage)
+    }
+
+    fn bench_build_host_view(num_agents: usize) -> agent_wire::HostView {
+        let (messages, sessions, friction, history, data, llm_usage) =
+            bench_build_shared_slices(num_agents);
+        let lead_count = (num_agents / 5).max(1);
+        let agents: Vec<agent_wire::AgentRow> = (0..num_agents)
+            .map(|i| {
+                let waiting = i.is_multiple_of(4);
+                let parent = if i < lead_count {
+                    String::new()
+                } else {
+                    format!("worker-{}", i % lead_count)
+                };
+                agent_wire::AgentRow {
+                    name: format!("worker-{i}"),
+                    parent,
+                    backend: if waiting { "agy" } else { "claude" }.to_string(),
+                    model: if waiting {
+                        "gemini-2.5-pro"
+                    } else {
+                        "claude-opus-4-6"
+                    }
+                    .to_string(),
+                    session: format!("agent-worker-{i}"),
+                    namespace: "agents".to_string(),
+                    status: if waiting {
+                        "waiting"
+                    } else if i.is_multiple_of(3) {
+                        "idle"
+                    } else {
+                        "processing"
+                    }
+                    .to_string(),
+                    end_reason: String::new(),
+                    detail: if waiting {
+                        "waiting on Bash permission prompt".to_string()
+                    } else {
+                        "running cargo check across workspace crates".to_string()
+                    },
+                    event: if waiting {
+                        "PermissionRequest"
+                    } else {
+                        "PreToolUse"
+                    }
+                    .to_string(),
+                    tool: if waiting { "Bash" } else { "Read" }.to_string(),
+                    tool_input: if waiting {
+                        bench_sample_tool_input(i)
+                    } else {
+                        String::new()
+                    },
+                    since: "2026-12-01T12:15:00Z".to_string(),
+                    status_at: "2026-12-01T12:34:50Z".to_string(),
+                    created_at: "2026-12-01T09:00:00Z".to_string(),
+                    ended_at: String::new(),
+                    held: if i.is_multiple_of(7) { 2 } else { 0 },
+                    session_id: format!("01950000-0000-7000-8000-{i:012}"),
+                    transcript: format!("/workspace/sessions/proj/sess-{i:04}.jsonl"),
+                    harness: if waiting { "agy" } else { "claude" }.to_string(),
+                    transcript_size: 1_250_000 + (i as i64 * 65_536),
+                    transcript_mtime: "2026-12-01T12:34:56Z".to_string(),
+                    cwd: "/workspace/project".to_string(),
+                    flags: if waiting {
+                        vec!["waiting_prompt".to_string()]
+                    } else {
+                        Vec::new()
+                    },
+                    live: true,
+                    attached: Some(true),
+                    resumable: true,
+                    adopted: false,
+                    restart_state: String::new(),
+                    restart_gen: 0,
+                    restart_error: String::new(),
+                    practice_ver: 8,
+                    practice_stale: false,
+                }
+            })
+            .collect();
+
+        agent_wire::HostView {
+            host: "bench-host".to_string(),
+            bus_instance: "01950000-0000-7000-8000-000000000001".to_string(),
+            host_ver: 4219,
+            build: "v0.2.0-bench".to_string(),
+            build_revision: "a".repeat(40),
+            local_changes: false,
+            reachable: true,
+            error: String::new(),
+            slices: agent_wire::Slice::HOST_ALL.to_vec(),
+            agents,
+            departed_omitted: 0,
+            messages,
+            sessions,
+            sessions_omitted: 0,
+            usage_pending: 0,
+            friction,
+            history,
+            data,
+            llm_usage: Some(llm_usage),
+            practice_ver: 8,
+            practice_applied_ver: 8,
+            practice_drift: false,
+            practice: None,
+        }
+    }
+
+    fn bench_build_fleet_host(num_agents: usize) -> FleetHost {
+        let (messages, sessions, friction_rows, history, data, llm_usage) =
+            bench_build_shared_slices(num_agents);
+        let now = agent_wire::Time::date_utc(2026, 12, 1, 12, 34, 50, 0);
+        let make_agent = |i: usize, spawned_by: String, children: Vec<agent_wire::FleetAgent>| {
+            let waiting = i.is_multiple_of(4);
+            agent_wire::FleetAgent {
+                name: format!("worker-{i}"),
+                session: format!("agent-worker-{i}"),
+                namespace: "agents".to_string(),
+                spawned_by,
+                backend: if waiting { "agy" } else { "claude" }.to_string(),
+                model: if waiting {
+                    "gemini-2.5-pro"
+                } else {
+                    "claude-opus-4-6"
+                }
+                .to_string(),
+                effort: "high".to_string(),
+                status: if waiting { "waiting" } else { "processing" }.to_string(),
+                end_reason: String::new(),
+                detail: if waiting {
+                    "waiting on Bash permission prompt".to_string()
+                } else {
+                    "running cargo check across workspace crates".to_string()
+                },
+                event: if waiting {
+                    "PermissionRequest"
+                } else {
+                    "PreToolUse"
+                }
+                .to_string(),
+                tool: if waiting { "Bash" } else { "Read" }.to_string(),
+                tool_input: if waiting {
+                    bench_sample_tool_input(i)
+                } else {
+                    String::new()
+                },
+                since: now,
+                status_at: now,
+                created_at: now,
+                ended_at: agent_wire::Time::zero(),
+                held: if i.is_multiple_of(7) { 2 } else { 0 },
+                oldest_held: agent_wire::Time::zero(),
+                session_id: format!("01950000-0000-7000-8000-{i:012}"),
+                session_name: format!("worker-{i}-session"),
+                transcript: format!("/workspace/sessions/proj/sess-{i:04}.jsonl"),
+                harness: if waiting { "agy" } else { "claude" }.to_string(),
+                transcript_size: 1_250_000 + (i as i64 * 65_536),
+                transcript_mtime: now,
+                cwd: "/workspace/project".to_string(),
+                flags: if waiting {
+                    vec!["waiting_prompt".to_string()]
+                } else {
+                    Vec::new()
+                },
+                children,
+                live: true,
+                attached: Some(true),
+                resumable: Some(true),
+                practice_ver: 8,
+                practice_stale: false,
+                cli_version: "2.1.0".to_string(),
+                cli_stale: false,
+                adopted: false,
+                restart_state: String::new(),
+                restart_gen: 0,
+                restart_error: String::new(),
+            }
+        };
+
+        // Group agents into realistic lead -> worker -> sub-helper trees.
+        let lead_count = (num_agents / 5).max(1);
+        let mut leads = Vec::with_capacity(lead_count);
+        let mut next_idx = lead_count;
+        for lead_i in 0..lead_count {
+            let lead_name = format!("worker-{lead_i}");
+            let mut children = Vec::new();
+            let target_children = if lead_i + 1 == lead_count {
+                num_agents.saturating_sub(next_idx)
+            } else {
+                (num_agents / lead_count).saturating_sub(1)
+            };
+            let mut added = 0;
+            while added < target_children && next_idx < num_agents {
+                let child_i = next_idx;
+                next_idx += 1;
+                added += 1;
+                let mut grand = Vec::new();
+                if added < target_children && next_idx < num_agents {
+                    let sub_i = next_idx;
+                    next_idx += 1;
+                    added += 1;
+                    grand.push(make_agent(sub_i, format!("worker-{child_i}"), Vec::new()));
+                }
+                children.push(make_agent(child_i, lead_name.clone(), grand));
+            }
+            leads.push(make_agent(lead_i, String::new(), children));
+        }
+
+        let mut by_kind = std::collections::BTreeMap::new();
+        by_kind.insert("bug".to_string(), 5);
+        by_kind.insert("docs".to_string(), 10);
+
+        FleetHost {
+            host: "bench-host".to_string(),
+            bus_instance: "01950000-0000-7000-8000-000000000001".to_string(),
+            host_ver: 4219,
+            build: "v0.2.0-bench".to_string(),
+            build_revision: "a".repeat(40),
+            local_changes: false,
+            reachable: true,
+            error: String::new(),
+            slices: agent_wire::Slice::HOST_ALL.to_vec(),
+            agents: leads,
+            departed_omitted: 0,
+            focus: Some(agent_wire::FocusEvent {
+                host: "bench-host".to_string(),
+                agent: "worker-0".to_string(),
+                session: "agent-worker-0".to_string(),
+                at: now,
+                by: "operator".to_string(),
+            }),
+            client_focus: Vec::new(),
+            jobs: Vec::new(),
+            handoffs: Vec::new(),
+            friction: Some(agent_wire::FleetFriction {
+                open: friction_rows.len() as i64,
+                by_kind,
+            }),
+            friction_rows,
+            report: None,
+            findings: Vec::new(),
+            practice_ver: 8,
+            practice_applied_ver: 8,
+            practice_drift: false,
+            messages,
+            sessions,
+            sessions_omitted: 0,
+            usage_pending: 0,
+            history,
+            data: Some(data),
+            llm_usage: Some(llm_usage),
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_b3b_manage_decode_clean() {
+        use std::hint::black_box;
+
+        fn summarize_us(samples_ns: &mut [u64]) -> (f64, f64) {
+            samples_ns.sort_unstable();
+            let n = samples_ns.len();
+            let p50_idx = ((n * 50).div_ceil(100)).saturating_sub(1).min(n - 1);
+            let p50_us = samples_ns[p50_idx] as f64 / 1_000.0;
+            let mean_us = (samples_ns.iter().map(|&x| x as f64).sum::<f64>() / n as f64) / 1_000.0;
+            (p50_us, mean_us)
+        }
+
+        fn run_case<T>(label: &str, json: &str, iters: usize, sanitize_typed: fn(&mut T))
+        where
+            T: serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+        {
+            // Verify typed+in-place path matches Value-DOM round-trip exactly.
+            let dom_once: T = {
+                let mut raw: serde_json::Value = serde_json::from_str(json).unwrap();
+                clean_json_with_tool_inputs(&mut raw);
+                serde_json::from_value(raw).unwrap()
+            };
+            let typed_once: T = {
+                let mut v: T = serde_json::from_str(json).unwrap();
+                sanitize_typed(&mut v);
+                v
+            };
+            assert_eq!(
+                dom_once, typed_once,
+                "{label}: typed+clean reference diverged from Value-DOM round-trip"
+            );
+
+            // Warmup all three paths.
+            for _ in 0..10 {
+                let mut raw: serde_json::Value = serde_json::from_str(black_box(json)).unwrap();
+                clean_json_with_tool_inputs(&mut raw);
+                let v: T = serde_json::from_value(raw).unwrap();
+                black_box(v);
+
+                let mut v2: T = serde_json::from_str(black_box(json)).unwrap();
+                sanitize_typed(&mut v2);
+                black_box(v2);
+            }
+
+            let mut cur_ns = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = Instant::now();
+                let mut raw: serde_json::Value = serde_json::from_str(black_box(json)).unwrap();
+                clean_json_with_tool_inputs(&mut raw);
+                let v: T = serde_json::from_value(raw).unwrap();
+                black_box(v);
+                cur_ns.push(t0.elapsed().as_nanos() as u64);
+            }
+
+            let mut typed_clean_ns = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = Instant::now();
+                let mut v: T = serde_json::from_str(black_box(json)).unwrap();
+                sanitize_typed(&mut v);
+                black_box(v);
+                typed_clean_ns.push(t0.elapsed().as_nanos() as u64);
+            }
+
+            let mut typed_only_ns = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = Instant::now();
+                let v: T = serde_json::from_str(black_box(json)).unwrap();
+                black_box(v);
+                typed_only_ns.push(t0.elapsed().as_nanos() as u64);
+            }
+
+            let (cur_p50, cur_mean) = summarize_us(&mut cur_ns);
+            let (tc_p50, tc_mean) = summarize_us(&mut typed_clean_ns);
+            let (to_p50, to_mean) = summarize_us(&mut typed_only_ns);
+
+            println!("[b3b] {label}: payload_bytes={} iters={iters}", json.len());
+            println!(
+                "      current (Value DOM + clean + from_value): p50={cur_p50:.1} us  mean={cur_mean:.1} us"
+            );
+            println!(
+                "      direct typed + in-place sanitize:         p50={tc_p50:.1} us  mean={tc_mean:.1} us  speedup={:.2}x (p50) / {:.2}x (mean)",
+                cur_p50 / tc_p50,
+                cur_mean / tc_mean,
+            );
+            println!(
+                "      direct typed from_str ceiling:            p50={to_p50:.1} us  mean={to_mean:.1} us  ceiling={:.2}x (p50) / {:.2}x (mean)",
+                cur_p50 / to_p50,
+                cur_mean / to_mean,
+            );
+        }
+
+        let hv_20 = serde_json::to_string(&bench_build_host_view(20)).unwrap();
+        let hv_100 = serde_json::to_string(&bench_build_host_view(100)).unwrap();
+        run_case::<agent_wire::HostView>("HostView-20-agents", &hv_20, 1_000, clean_host_view);
+        run_case::<agent_wire::HostView>("HostView-100-agents", &hv_100, 200, clean_host_view);
+
+        let fh_20 = serde_json::to_string(&bench_build_fleet_host(20)).unwrap();
+        let fh_100 = serde_json::to_string(&bench_build_fleet_host(100)).unwrap();
+        run_case::<FleetHost>(
+            "FleetHost-20-agents-nested",
+            &fh_20,
+            1_000,
+            clean_fleet_host,
+        );
+        run_case::<FleetHost>(
+            "FleetHost-100-agents-nested",
+            &fh_100,
+            200,
+            clean_fleet_host,
+        );
     }
 }
