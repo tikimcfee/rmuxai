@@ -1953,18 +1953,25 @@ fn open_if_present_distinguishes_plain_dir_from_broken_git_repo() {
     }
 }
 
-/// behind_upstream counts what the upstream ref has that HEAD lacks, as the
+/// upstream() reads where HEAD's line stands against its upstream, as the
 /// repository's refs know it: a push from a worktree moves the upstream, so
 /// the main checkout reads behind with no fetch.
 #[test]
-fn behind_upstream_counts_what_a_worktree_pushed() {
+fn upstream_reads_behind_ahead_and_gone() {
+    use crate::Upstream;
     let (tmp, _bare, work) = init_scratch_repo();
     let src = GitSource::open(&work).unwrap();
-    assert_eq!(
-        src.behind_upstream().unwrap(),
-        Some(("origin/main".to_string(), 0))
-    );
+    let up = |ahead, behind, gone| {
+        Some(Upstream {
+            name: "origin/main".into(),
+            ahead,
+            behind,
+            gone,
+        })
+    };
+    assert_eq!(src.upstream().unwrap(), up(0, 0, false));
 
+    // A worktree's push moves origin/main: the checkout is behind.
     let wt = tmp.path().join("wt");
     run_git(
         &work,
@@ -1974,14 +1981,35 @@ fn behind_upstream_counts_what_a_worktree_pushed() {
     run_git(&wt, &["add", "lane.txt"]);
     run_git(&wt, &["commit", "-m", "lane work"]);
     run_git(&wt, &["push", "origin", "lane:main"]);
+    assert_eq!(src.upstream().unwrap(), up(0, 1, false));
+
+    // A local commit too: diverged.
+    std::fs::write(work.join("local.txt"), "local\n").unwrap();
+    run_git(&work, &["add", "local.txt"]);
+    run_git(&work, &["commit", "-m", "local work"]);
+    assert_eq!(src.upstream().unwrap(), up(1, 1, false));
+
+    // The upstream's ref gone.
+    run_git(&work, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    assert_eq!(src.upstream().unwrap(), up(0, 0, true));
+
+    // A local line as the upstream.
+    run_git(&work, &["switch", "-c", "follower", "--track", "lane"]);
     assert_eq!(
-        src.behind_upstream().unwrap(),
-        Some(("origin/main".to_string(), 1))
+        src.upstream().unwrap(),
+        Some(Upstream {
+            name: "lane".into(),
+            ahead: 0,
+            behind: 0,
+            gone: false,
+        })
     );
 
-    // No upstream on the line HEAD names, or a detached HEAD: nothing to say.
+    // No upstream, a detached HEAD, an unborn line: nothing to say.
     run_git(&work, &["switch", "-c", "solo"]);
-    assert_eq!(src.behind_upstream().unwrap(), None);
+    assert_eq!(src.upstream().unwrap(), None);
     run_git(&work, &["switch", "--detach", "HEAD"]);
-    assert_eq!(src.behind_upstream().unwrap(), None);
+    assert_eq!(src.upstream().unwrap(), None);
+    run_git(&work, &["switch", "--orphan", "fresh"]);
+    assert_eq!(src.upstream().unwrap(), None);
 }

@@ -915,6 +915,19 @@ pub struct CommitDetail {
     pub subject: String,
 }
 
+/// Where a line stands against its upstream ([`GitSource::upstream`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Upstream {
+    /// As git names it: `origin/main`, or `main` for a local line.
+    pub name: String,
+    /// Revisions the line has that the upstream lacks.
+    pub ahead: usize,
+    /// Revisions the upstream has that the line lacks.
+    pub behind: usize,
+    /// The upstream's ref is missing (deleted, or never fetched).
+    pub gone: bool,
+}
+
 /// Git-backed implementation of [`Source`].
 #[derive(Debug, Clone)]
 pub struct GitSource {
@@ -1807,39 +1820,49 @@ impl GitSource {
             .with_context(|| format!("counting revisions in {range}: {:?}", s.trim()))
     }
 
-    /// The upstream of the line `HEAD` names (`origin/main`) and how many
-    /// revisions `HEAD` is behind it, as this repository's refs know it (no
-    /// fetch: a push from any of its worktrees moves the upstream ref).
-    /// `None` when `HEAD` is detached or unborn, its line has no upstream, or
-    /// the upstream's ref is missing (never fetched).
-    pub fn behind_upstream(&self) -> Result<Option<(String, usize)>> {
-        if self.head()?.is_none() {
-            return Ok(None);
-        }
+    /// The upstream of the line `HEAD` names, and where `HEAD` stands against
+    /// it, as this repository's refs know it (no fetch: a push from any of
+    /// its worktrees moves the upstream ref). `None` when `HEAD` is detached,
+    /// or its line has no upstream (an unborn line has no ref to ask).
+    pub fn upstream(&self) -> Result<Option<Upstream>> {
         let Some(line) = self.readonly_maybe(&["symbolic-ref", "-q", "HEAD"])? else {
             return Ok(None);
         };
-        let line = line.trim();
-        let up = self.readonly(&[
+        // git counts both sides in one read: "behind 3", "ahead 1, behind 3",
+        // "gone" (the upstream's ref is missing), or nothing when level.
+        let out = self.readonly(&[
             "for-each-ref",
-            "--format=%(upstream)",
+            "--format=%(upstream)%09%(upstream:track,nobracket)",
             "--end-of-options",
-            line,
+            line.trim(),
         ])?;
-        let up = up.trim();
-        if up.is_empty()
-            || self
-                .readonly_maybe(&["show-ref", "--verify", "-q", "--end-of-options", up])?
-                .is_none()
-        {
+        let out = out.trim_end_matches('\n');
+        let (up, track) = out.split_once('\t').unwrap_or((out, ""));
+        if up.is_empty() {
             return Ok(None);
         }
-        let behind = self.count_between("HEAD", up)?;
-        let short = up
+        let name = up
             .strip_prefix("refs/remotes/")
             .or_else(|| up.strip_prefix("refs/heads/"))
-            .unwrap_or(up);
-        Ok(Some((short.to_string(), behind)))
+            .unwrap_or(up)
+            .to_string();
+        let mut u = Upstream {
+            name,
+            ..Default::default()
+        };
+        for part in track.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            let count = |n: &str| {
+                n.parse::<usize>()
+                    .with_context(|| format!("reading git's upstream track {track:?}"))
+            };
+            match part.split_once(' ') {
+                Some(("ahead", n)) => u.ahead = count(n)?,
+                Some(("behind", n)) => u.behind = count(n)?,
+                _ if part == "gone" => u.gone = true,
+                _ => bail!("reading git's upstream track {track:?}: {part:?} is new to this agent"),
+            }
+        }
+        Ok(Some(u))
     }
 
     /// How many revisions `to` is ahead of `from`, or why that can't be told

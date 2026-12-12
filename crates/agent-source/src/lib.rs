@@ -85,7 +85,7 @@ use anyhow::{Result, bail};
 
 pub use git::{
     BlobEntry, CommitDetail, GitSource, GitWriter, LISTING_CAP, LOCAL_OP_TIMEOUT,
-    MIN_GIT_NO_LAZY_FETCH, PlumbingCommitOutcome, PlumbingFileUpdate, REFRESH_TIMEOUT,
+    MIN_GIT_NO_LAZY_FETCH, PlumbingCommitOutcome, PlumbingFileUpdate, REFRESH_TIMEOUT, Upstream,
     WRITE_OP_TIMEOUT, check_revision_id, claimed_main_checkout, is_missing_object_err,
     is_timeout_err, normalize_remote,
 };

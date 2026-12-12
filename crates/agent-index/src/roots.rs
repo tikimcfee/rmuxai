@@ -29,7 +29,7 @@ pub struct Root {
     pub projects: i64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Project {
     pub name: String,
     pub path: String,
@@ -459,13 +459,30 @@ impl std::fmt::Display for Skip {
 }
 
 impl Sync {
+    /// Records a skip; a path already skipped keeps its first reason (a
+    /// broken repo fails both the worktree and the repo question).
     fn skip(&mut self, path: &str, kind: &str, why: String) {
+        if self.skipped.iter().any(|k| k.path == path) {
+            return;
+        }
         self.skipped.push(Skip {
             path: path.into(),
             kind: kind.into(),
             why,
         });
     }
+}
+
+/// The ledger's projects, read without writing it: opened read-only, with
+/// no schema step (for a search's notes, which mustn't wait on a crawl's
+/// write or change an older agent's file).
+pub fn read_projects(ledger: &Path) -> Result<Vec<Project>> {
+    let conn = Connection::open_with_flags(
+        ledger,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("opening {} to read", ledger.display()))?;
+    list_projects(&conn).with_context(|| format!("reading the projects in {}", ledger.display()))
 }
 
 /// The directories the last root sync skipped (see [`Skip`]), by path.

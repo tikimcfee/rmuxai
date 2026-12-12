@@ -2,6 +2,14 @@ List prints each root, its default depth and how many projects it has,
 then every project: its depth, whether it is a git repo, and when it was
 last crawled.
 
+Then what the index can't see: a project whose checkout is behind its
+upstream branch (the index reads the checkout, so what landed upstream
+isn't indexed; a push from any worktree moves the upstream, no fetch
+needed), a project git couldn't answer that for, and each directory the
+last root sync skipped, and why (a name another project holds, git
+failing). Git worktrees are counted: their main checkouts are the
+projects.
+
 Usage:
   agent index root list [flags]
 
@@ -11,7 +19,7 @@ Examples:
 
 Flags:
   -h, --help   help for list
-      --json   Print {"roots": [...], "projects": [...]}
+      --json   Print {"roots", "projects", "behind", "behind_unknown", "skipped"}
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)

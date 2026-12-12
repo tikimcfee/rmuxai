@@ -186,8 +186,17 @@ pub(crate) fn run_remote_search(ctx: &Ctx, a: &SearchArgs, cfg: &Config) -> anyh
     for ans in &mut answers {
         mark_here(cfg, ans, &home);
     }
+    // The exact-name note is the query's and the hits', so it is said here;
+    // the checkout notes need the answering host's checkouts, so they aren't.
+    let notes = |ctx: &Ctx| {
+        for r in answers.iter().filter_map(|ans| ans.result.as_ref()) {
+            super::index::search_notes(ctx, &[], r, agent_index::remote::miss(r).as_deref());
+        }
+    };
     if a.json {
-        return ctx.print_json(&serde_json::json!({ "answers": answers }));
+        ctx.print_json(&serde_json::json!({ "answers": answers }))?;
+        notes(ctx);
+        return Ok(());
     }
     let mut out = String::new();
     for (i, ans) in answers.iter().enumerate() {
@@ -199,7 +208,9 @@ pub(crate) fn run_remote_search(ctx: &Ctx, a: &SearchArgs, cfg: &Config) -> anyh
             out.push_str(&answer_text(r, ans.limit, a)?);
         }
     }
-    ctx.write_out(&out)
+    ctx.write_out(&out)?;
+    notes(ctx);
+    Ok(())
 }
 
 /// What to run to index this host, said when no index answers.
