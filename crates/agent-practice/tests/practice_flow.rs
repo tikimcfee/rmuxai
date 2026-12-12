@@ -487,7 +487,8 @@ fn repo_check_and_skill_bridge_with_git_exclude() {
         "---\nname: my-skill\ndescription: Repo skill\n---\n# My Skill\n",
     );
 
-    let repo_issues = check_repo(&repo, 20_000);
+    let manifest = PracticeStore::load(&src).unwrap().manifest;
+    let repo_issues = check_repo(&repo, &manifest).issues;
     assert!(
         repo_issues
             .iter()
@@ -797,7 +798,7 @@ repos = ["alpha-core", "beta-ui"]
     );
 
     // C2: check_repo recognizes agy's repo plugin skills alongside .claude/skills (zero false warnings).
-    let repo_issues = check_repo(&wt, 20_000);
+    let repo_issues = check_repo(&wt, &PracticeStore::load(&src).unwrap().manifest).issues;
     assert!(
         !repo_issues
             .iter()

@@ -19,7 +19,7 @@ use agent_practice::snapshot::{
     HostPracticeConfig, load_active, load_host_config, load_snapshot_version, publish,
     save_host_config,
 };
-use agent_practice::store::{CheckIssue, IssueSeverity, PracticeStore, check_repo};
+use agent_practice::store::{CheckIssue, CheckNote, IssueSeverity, PracticeStore, check_repo};
 use agent_practice::view::{
     EditCommitInput, apply_unified_diff, build_store_view, edit_and_commit, is_editable_store_path,
     read_head_file,
@@ -333,6 +333,9 @@ struct CheckReportJson {
     errors: usize,
     warnings: usize,
     issues: Vec<CheckIssue>,
+    /// Budget overrides `--repo` applied (`[budgets.repo_agents_md]`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<CheckNote>,
 }
 
 fn run_check(ctx: &Ctx, args: &CheckArgs) -> anyhow::Result<()> {
@@ -348,12 +351,12 @@ fn run_check(ctx: &Ctx, args: &CheckArgs) -> anyhow::Result<()> {
     };
     let store = PracticeStore::load(&store_root)?;
     let mut issues = store.validate();
+    let mut notes = Vec::new();
     if !args.repo.is_empty() {
         let repo = expand_tilde(&args.repo);
-        issues.extend(check_repo(
-            &repo,
-            store.manifest.budgets.max_repo_agents_md_bytes,
-        ));
+        let found = check_repo(&repo, &store.manifest);
+        issues.extend(found.issues);
+        notes = found.notes;
     }
 
     let errors = issues
@@ -371,15 +374,20 @@ fn run_check(ctx: &Ctx, args: &CheckArgs) -> anyhow::Result<()> {
             errors,
             warnings,
             issues,
+            notes,
         })?;
     } else if issues.is_empty() {
-        ctx.write_out(&format!(
+        let mut out = format!(
             "Practice store {} is valid ({} rules, {} skills, {} roles, 0 issues).\n",
             store_root.display(),
             store.rules.len(),
             store.skills.len(),
             store.roles.len(),
-        ))?;
+        );
+        for note in &notes {
+            out += &format!("  [note] {}: {}\n", note.path, note.message);
+        }
+        ctx.write_out(&out)?;
     } else {
         let mut out = format!(
             "Practice check for {}: {} error(s), {} warning(s):\n",
@@ -393,6 +401,9 @@ fn run_check(ctx: &Ctx, args: &CheckArgs) -> anyhow::Result<()> {
                 IssueSeverity::Warning => "WARN ",
             };
             out += &format!("  [{sev}] {}: {}\n", issue.path, issue.message);
+        }
+        for note in &notes {
+            out += &format!("  [note] {}: {}\n", note.path, note.message);
         }
         ctx.write_out(&out)?;
     }
