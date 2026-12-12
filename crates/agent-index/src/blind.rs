@@ -13,6 +13,7 @@ use anyhow::Result;
 use serde::Serialize;
 
 use crate::query::{Hit, SearchResult};
+use crate::remote::all_hits;
 use crate::roots::Project;
 
 /// A project whose checkout is behind its upstream, or whose upstream is
@@ -157,13 +158,6 @@ fn looks_like_a_name(w: &str) -> bool {
             && cs[i].is_uppercase()
             && cs[i + 1..].iter().any(|c| c.is_lowercase())
     })
-}
-
-/// Every hit of an answer, the flat list's and each group's.
-fn all_hits(r: &SearchResult) -> impl Iterator<Item = &Hit> {
-    r.hits
-        .iter()
-        .chain(r.groups.iter().flatten().flat_map(|g| g.hits.iter()))
 }
 
 /// Whether any hit of the answer belongs to a project: only then is there

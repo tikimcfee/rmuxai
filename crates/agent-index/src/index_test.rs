@@ -1009,6 +1009,48 @@ fn a_skipped_dir_is_kept_until_a_sync_no_longer_skips_it() {
     );
 }
 
+/// read_projects reads a ledger without writing it: the projects of a
+/// current one, and of one an older agent wrote (no columns newer than
+/// name, path and is_git), with no schema step.
+#[test]
+fn read_projects_reads_without_writing() {
+    let mut f = fixture();
+    crawl_all(&mut f);
+    let want: Vec<String> = roots::list_projects(&f.ix.conn)
+        .unwrap()
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    let got = roots::read_projects(&f.ix.path).unwrap();
+    assert_eq!(got.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), want);
+    assert!(got.iter().any(|p| p.name == "alpha" && p.is_git));
+
+    let old = f.root.parent().unwrap().join("old-ledger.db");
+    {
+        let c = rusqlite::Connection::open(&old).unwrap();
+        c.execute_batch(
+            "CREATE TABLE projects (name TEXT PRIMARY KEY, path TEXT NOT NULL, is_git INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO projects VALUES ('p', '/x/p', 1);",
+        )
+        .unwrap();
+    }
+    let got = roots::read_projects(&old).unwrap();
+    assert_eq!(
+        (got[0].name.as_str(), got[0].path.as_str(), got[0].is_git),
+        ("p", "/x/p", true)
+    );
+    let c = rusqlite::Connection::open(&old).unwrap();
+    let tables: i64 = c
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(tables, 1, "no schema step: nothing was created");
+    assert!(roots::read_projects(&f.root.join("no-such.db")).is_err());
+}
+
 #[test]
 fn shallow_depth_keeps_top_dirs_only() {
     let dir = temp();

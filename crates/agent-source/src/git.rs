@@ -1870,13 +1870,16 @@ impl GitSource {
             // corrupt HEAD line): gone only when the upstream ref truly isn't
             // there and HEAD reads.
             self.head()?;
-            if self
-                .readonly_maybe(&["show-ref", "--verify", "-q", "--end-of-options", up])?
-                .is_some()
-            {
-                bail!(
+            // show-ref --exists (git 2.43): 0 there, 2 missing, else broken
+            // (a ref file git can't parse reads 1 to --verify, as missing).
+            let (label, out) =
+                self.run_capped(&["show-ref", "--exists", "--end-of-options", up])?;
+            match out.status.code() {
+                Some(2) => {}
+                Some(0) => bail!(
                     "git says {up} is gone, yet the ref is there: it names a revision git can't read"
-                );
+                ),
+                _ => return Err(read_failed(&label, &self.root, &out)),
             }
         }
         Ok(Some(u))

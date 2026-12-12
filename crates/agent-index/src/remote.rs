@@ -178,7 +178,7 @@ pub struct Provenance {
 }
 
 /// Every hit of an answer, the flat list's and each group's.
-fn all_hits(r: &SearchResult) -> impl Iterator<Item = &Hit> {
+pub(crate) fn all_hits(r: &SearchResult) -> impl Iterator<Item = &Hit> {
     r.hits
         .iter()
         .chain(r.groups.iter().flatten().flat_map(|g| g.hits.iter()))

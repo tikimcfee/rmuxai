@@ -1996,6 +1996,12 @@ fn upstream_reads_behind_ahead_and_gone() {
     std::fs::create_dir_all(loose.parent().unwrap()).unwrap();
     std::fs::write(&loose, "1111111111111111111111111111111111111111\n").unwrap();
     assert!(src.upstream().is_err(), "{:?}", src.upstream());
+    // A ref file git can't parse, and a ref naming a blob: errors too.
+    std::fs::write(&loose, "not-a-sha\n").unwrap();
+    assert!(src.upstream().is_err(), "{:?}", src.upstream());
+    let blob = run_git(&work, &["rev-parse", "HEAD:README.md"]);
+    std::fs::write(&loose, format!("{blob}\n")).unwrap();
+    assert!(src.upstream().is_err(), "{:?}", src.upstream());
     run_git(&work, &["update-ref", "refs/remotes/origin/main", &good]);
 
     // The upstream's ref gone.
