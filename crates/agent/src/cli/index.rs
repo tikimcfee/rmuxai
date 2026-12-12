@@ -1402,9 +1402,15 @@ pub const PROJECT_ADD: Doc = Doc {
     long: r#"Add makes DIR a project (named after it, or --name), or sets the depth
 of the project DIR already is: full (dirs, files, symbols, sections),
 files (no symbols) or shallow (the project and its top directories). A
-project inside another is left out of the outer one's crawl."#,
+project inside another is left out of the outer one's crawl.
+
+Given a --name other than its own, add renames the project DIR already
+is (to free its name for another directory, say): its ids move to the new
+name at its next crawl, summaries carry over, and a person's labels
+follow. A name another project holds is refused."#,
     example: r#"  agent index project add ~/dev/alpha/vendor/lib --depth files
-  agent index project add ~/notes --name notes"#,
+  agent index project add ~/notes --name notes
+  agent index project add ~/dev/shelf/alpha --name shelf-alpha --depth shallow"#,
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT
 };
@@ -1440,6 +1446,12 @@ fn run_project_add(ctx: &Ctx, a: &ProjectAddArgs) -> anyhow::Result<()> {
     let r = agent_index::roots::add_project(&ix, &abs_dir(&a.args[0])?, &a.depth, &a.name)?;
     if a.json {
         return ctx.print_json(&r);
+    }
+    if let Some(old) = r.outcome.strip_prefix("renamed from ") {
+        return ctx.write_out(&format!(
+            "Renamed project {old} to {} ({}), depth {}.\nNext: agent index crawl --project {} reads it under the new name; agent index sync drops {old} from the pg store.\n",
+            r.name, r.path, r.depth, r.name
+        ));
     }
     let what = match r.outcome.as_str() {
         "added" => "Added project",

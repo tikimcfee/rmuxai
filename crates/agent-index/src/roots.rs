@@ -258,12 +258,64 @@ pub struct ProjectAdded {
     pub name: String,
     pub path: String,
     pub depth: String,
-    /// "added", "updated" (depth changed), "unchanged".
+    /// "added", "updated" (depth changed), "unchanged", "renamed from OLD".
     pub outcome: String,
 }
 
-/// Adds a directory as a project of its own, or changes an existing project's
-/// depth. `name` defaults to the directory's name; a clash is refused.
+/// Renames project `p` to `name` (and sets its depth): its crawl rows go, as
+/// [`delete_project`] drops them, and the next crawl makes them again under the
+/// new name; summaries are keyed by content and carry over. What a person or a
+/// model added by id (labels, edges) moves to the new ids. A name another
+/// project holds is refused.
+fn rename_project(ix: &Index, p: &Project, name: &str, depth: &str) -> Result<ProjectAdded> {
+    check_project_name(name)?;
+    if let Some(other) = get_project(&ix.conn, name)? {
+        bail!(
+            "project name {name} is taken by {}: rename that one first, or pick another",
+            other.path
+        );
+    }
+    let tx = ix.conn.unchecked_transaction()?;
+    delete_project(&tx, &p.name)?;
+    // An id of the old project: the project itself, or one starting "old:";
+    // it becomes the same id under the new name.
+    let (old, old_prefix) = (p.name.as_str(), format!("{}:", p.name));
+    let of = |col: &str| format!("({col} = ?1 OR substr({col}, 1, length(?2)) = ?2)");
+    let moved = |col: &str| format!("?3 || substr({col}, length(?1) + 1)");
+    tx.execute(
+        &format!(
+            "UPDATE OR REPLACE labels SET entity = {} WHERE {}",
+            moved("entity"),
+            of("entity")
+        ),
+        params![old, old_prefix, name],
+    )?;
+    for col in ["source", "target"] {
+        tx.execute(
+            &format!(
+                "UPDATE OR REPLACE edges SET {col} = {} WHERE {}",
+                moved(col),
+                of(col)
+            ),
+            params![old, old_prefix, name],
+        )?;
+    }
+    tx.execute(
+        "INSERT INTO projects (name, path, root, explicit, depth) VALUES (?, ?, ?, 1, ?)",
+        params![name, p.path, p.root, depth],
+    )?;
+    tx.commit()?;
+    Ok(ProjectAdded {
+        name: name.into(),
+        path: p.path.clone(),
+        depth: depth.into(),
+        outcome: format!("renamed from {}", p.name),
+    })
+}
+
+/// Adds a directory as a project of its own, changes an existing project's
+/// depth, or (given a new `name`) renames it. `name` defaults to the
+/// directory's name; a name another project holds is refused.
 pub fn add_project(ix: &Index, dir: &Path, depth: &str, name: &str) -> Result<ProjectAdded> {
     check_depth(depth)?;
     let p = canonical_dir(dir)?;
@@ -281,10 +333,7 @@ pub fn add_project(ix: &Index, dir: &Path, depth: &str, name: &str) -> Result<Pr
         .find(|x| x.path == path)
     {
         if !name.is_empty() && name != existing.name {
-            bail!(
-                "{path} is already project {}: remove its root or keep the name",
-                existing.name
-            );
+            return rename_project(ix, &existing, name, depth);
         }
         let outcome = if existing.depth == depth && existing.explicit {
             "unchanged"

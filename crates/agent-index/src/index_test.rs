@@ -885,6 +885,54 @@ fn project_add_and_root_remove() {
 }
 
 #[test]
+fn project_add_with_a_new_name_renames() {
+    let mut f = fixture();
+    crawl_all(&mut f);
+    assert!(exists(&f, "beta:notes.md"));
+    crate::crawl::add_label(
+        &f.ix.conn,
+        "beta:notes.md",
+        "the beta notes",
+        "alias",
+        "person",
+        1.0,
+        "",
+    )
+    .unwrap();
+    // A name another project holds is refused, and nothing changes.
+    let taken = roots::add_project(&f.ix, &f.root.join("beta"), "full", "gamma").unwrap_err();
+    assert!(taken.to_string().contains("taken by"), "{taken:#}");
+    assert!(exists(&f, "beta:notes.md"));
+
+    let r = roots::add_project(&f.ix, &f.root.join("beta"), "full", "beta-renamed").unwrap();
+    assert_eq!(r.outcome, "renamed from beta");
+    assert!(roots::get_project(&f.ix.conn, "beta").unwrap().is_none());
+    assert!(
+        !exists(&f, "beta:notes.md"),
+        "the old name's rows go at once"
+    );
+    crawl_all(&mut f);
+    assert!(exists(&f, "beta-renamed:notes.md"));
+    assert!(!exists(&f, "beta:notes.md"));
+    let moved: Vec<String> =
+        f.ix.conn
+            .prepare("SELECT entity FROM labels WHERE label = 'the beta notes'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+    assert_eq!(
+        moved,
+        vec!["beta-renamed:notes.md"],
+        "a person's label follows"
+    );
+    // The name it gave up is free again.
+    let again = roots::add_project(&f.ix, &f.root.join("beta"), "full", "beta").unwrap();
+    assert_eq!(again.outcome, "renamed from beta-renamed");
+}
+
+#[test]
 fn shallow_depth_keeps_top_dirs_only() {
     let dir = temp();
     let root = std::fs::canonicalize(dir.path()).unwrap();

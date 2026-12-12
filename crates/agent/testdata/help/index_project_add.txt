@@ -3,12 +3,18 @@ of the project DIR already is: full (dirs, files, symbols, sections),
 files (no symbols) or shallow (the project and its top directories). A
 project inside another is left out of the outer one's crawl.
 
+Given a --name other than its own, add renames the project DIR already
+is (to free its name for another directory, say): its ids move to the new
+name at its next crawl, summaries carry over, and a person's labels
+follow. A name another project holds is refused.
+
 Usage:
   agent index project add DIR [flags]
 
 Examples:
   agent index project add ~/dev/alpha/vendor/lib --depth files
   agent index project add ~/notes --name notes
+  agent index project add ~/dev/shelf/alpha --name shelf-alpha --depth shallow
 
 Flags:
       --depth string   full, files or shallow (default "full")
