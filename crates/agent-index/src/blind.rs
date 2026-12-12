@@ -215,24 +215,44 @@ pub fn search_notes(
 /// it shows: its id, path, title, summary, why or matched terms. A whole
 /// word: `a1` isn't named by `a12`, nor `2` by `v2.rs`.
 fn names_any(h: &Hit, names: &[String]) -> bool {
-    let shown: Vec<String> = [&h.id, &h.path, &h.title, &h.summary, &h.why]
+    let shown: Vec<&String> = [&h.id, &h.path, &h.title, &h.summary, &h.why]
         .into_iter()
         .chain(h.matched.iter())
-        .map(|s| s.to_lowercase())
         .collect();
+    // As typed first (a camelCase edge needs the case), then case aside.
     names.iter().any(|n| {
-        let n = n.to_lowercase();
-        shown.iter().any(|s| has_word(s, &n))
+        let lower = n.to_lowercase();
+        shown
+            .iter()
+            .any(|s| has_word(s, n) || has_word(&s.to_lowercase(), &lower))
     })
 }
 
-/// Whether `word` occurs in `s` with no letter, digit or `_` on either side.
+/// Whether `word` occurs in `s` as a whole word, or as the head or tail of
+/// an identifier: the next or last character on each side is none, or not a
+/// letter, digit or `_`, or is an `_` edge (`parse_config` in
+/// `parse_config_file`), or a camelCase edge (`ModelFeed` in `ModelFeedView`).
+/// Not inside a longer token: `a1` isn't named by `a12`, nor `muxt13` by
+/// `muxt137`.
 fn has_word(s: &str, word: &str) -> bool {
     let inner = |c: char| c.is_alphanumeric() || c == '_';
+    let (first, last) = (word.chars().next(), word.chars().next_back());
     s.match_indices(word).any(|(i, _)| {
         let before = s[..i].chars().next_back();
         let after = s[i + word.len()..].chars().next();
-        !before.is_some_and(inner) && !after.is_some_and(inner)
+        let left = match before {
+            None => true,
+            Some(c) => !inner(c) || c == '_' || first == Some('_'),
+        };
+        let right = match after {
+            None => true,
+            Some(c) => {
+                !inner(c)
+                    || c == '_'
+                    || (c.is_uppercase() && last.is_some_and(|l| l.is_lowercase()))
+            }
+        };
+        left && right
     })
 }
 
@@ -324,6 +344,17 @@ mod tests {
         // A whole word only: muxt13 isn't named by muxt137.rs.
         let r = result("muxt13 muxt14", &["g3d-termd:tests/muxt137.rs"]);
         assert_eq!(search_notes(&[], true, &r, None).len(), 1);
+        // An identifier's head names it: parse_config in parse_config_file,
+        // ModelFeed in ModelFeedView.
+        assert!(has_word("src/parse_config_file.rs", "parse_config"));
+        assert!(has_word("modelfeedview", "modelfeed") == false);
+        assert!(has_word("struct ModelFeedView", "ModelFeed"));
+        assert!(!has_word("muxt137", "muxt13"));
+        let r = result(
+            "ModelFeed t259",
+            &["glyph3d-rs:crates/fleet-client/src/ModelFeedView.rs"],
+        );
+        assert!(search_notes(&[], true, &r, None).is_empty());
         // A question in words: never.
         let r = result("how the wall draws its menus", &[]);
         assert!(search_notes(&[], true, &r, Some("no hits")).is_empty());

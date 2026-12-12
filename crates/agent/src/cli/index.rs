@@ -3190,7 +3190,16 @@ fn run_search_sqlite(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<(Vec<String>, 
         None => agent_index::search(&ix.conn, &o, &NoSemantic)?,
     };
     let top = (top_paths(&r), agent_index::remote::miss(&r));
-    let projects = agent_index::roots::list_projects(&ix.conn)?;
+    // For the blind-spot notes: none under --quiet, and a failed read says
+    // so instead of failing the search.
+    let projects = if ctx.quiet() {
+        Vec::new()
+    } else {
+        agent_index::roots::list_projects(&ix.conn).unwrap_or_else(|e| {
+            ctx.notice(format!("No checkout notes: {e:#}."));
+            Vec::new()
+        })
+    };
     if a.json {
         ctx.print_json(&r)?;
         search_notes(ctx, &projects, &r, top.1.as_deref());
