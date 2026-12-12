@@ -970,6 +970,45 @@ fn project_add_with_a_new_name_renames() {
     assert_eq!(again.outcome, "renamed from beta-renamed");
 }
 
+/// A directory the root sync skips is kept with why (`skipped_dirs`), and
+/// each sync's list replaces the last: root list says what isn't indexed.
+#[test]
+fn a_skipped_dir_is_kept_until_a_sync_no_longer_skips_it() {
+    let mut f = fixture();
+    let elsewhere = f.root.parent().unwrap().join("elsewhere/delta");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    roots::add_project(&f.ix, &elsewhere, "", "delta").unwrap();
+    let clash = f.root.join("delta");
+    std::fs::create_dir_all(&clash).unwrap();
+    let r = crawl_all(&mut f);
+    let want = clash.to_string_lossy().into_owned();
+    assert!(
+        r.sync.skipped.iter().any(|k| k.path == want),
+        "{:?}",
+        r.sync.skipped
+    );
+    let kept = roots::skipped_dirs(&f.ix.conn).unwrap();
+    let k = kept.iter().find(|k| k.path == want).expect("kept");
+    assert_eq!(k.kind, "name");
+    assert!(k.why.contains("taken by"), "{}", k.why);
+
+    // Freed, the name goes to the root's directory, and the skip is gone.
+    roots::add_project(&f.ix, &elsewhere, "", "delta-elsewhere").unwrap();
+    crawl_all(&mut f);
+    assert!(
+        roots::skipped_dirs(&f.ix.conn)
+            .unwrap()
+            .iter()
+            .all(|k| k.path != want)
+    );
+    assert_eq!(
+        roots::get_project(&f.ix.conn, "delta")
+            .unwrap()
+            .map(|p| p.path),
+        Some(want)
+    );
+}
+
 #[test]
 fn shallow_depth_keeps_top_dirs_only() {
     let dir = temp();

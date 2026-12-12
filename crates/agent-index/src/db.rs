@@ -65,6 +65,14 @@ CREATE INDEX IF NOT EXISTS entities_project ON entities(project);
 CREATE INDEX IF NOT EXISTS entities_path ON entities(path);
 CREATE INDEX IF NOT EXISTS entities_name ON entities(name);
 CREATE INDEX IF NOT EXISTS entities_importance ON entities(importance);
+-- What the last root sync didn't make a project, and why (roots::Skip):
+-- replaced by every sync. A new table, so no schema version: an older agent
+-- leaves it alone.
+CREATE TABLE IF NOT EXISTS skipped_dirs (
+    path TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    why TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS aliases (
     old_id TEXT PRIMARY KEY,
     new_id TEXT NOT NULL,

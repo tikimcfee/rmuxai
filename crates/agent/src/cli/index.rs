@@ -1333,17 +1333,27 @@ fn run_root_list(ctx: &Ctx, a: &RootListArgs) -> anyhow::Result<()> {
     let ix = open(ctx)?;
     let roots = agent_index::roots::list_roots(&ix.conn)?;
     let projects = agent_index::roots::list_projects(&ix.conn)?;
+    let blind = Blind::read(&ix, &projects)?;
     if a.json {
         #[derive(Serialize)]
         struct Out<'a> {
             index: String,
             roots: &'a [agent_index::roots::Root],
             projects: &'a [agent_index::roots::Project],
+            /// Checkouts behind their upstream: what landed there isn't indexed.
+            behind: &'a [agent_index::blind::Behind],
+            /// Projects git couldn't say that of, and why.
+            behind_unknown: &'a [(String, String)],
+            /// What the last root sync didn't make a project, and why.
+            skipped: &'a [agent_index::roots::Skip],
         }
         return ctx.print_json(&Out {
             index: ix.path.display().to_string(),
             roots: &roots,
             projects: &projects,
+            behind: &blind.behind,
+            behind_unknown: &blind.unknown,
+            skipped: &blind.skipped,
         });
     }
     let mut o = String::new();
@@ -1383,7 +1393,60 @@ fn run_root_list(ctx: &Ctx, a: &RootListArgs) -> anyhow::Result<()> {
             p.name, p.path, kind, p.depth
         );
     }
+    blind.write(&mut o);
     ctx.write_out(&o)
+}
+
+/// What root list says the index can't see.
+struct Blind {
+    behind: Vec<agent_index::blind::Behind>,
+    unknown: Vec<(String, String)>,
+    skipped: Vec<agent_index::roots::Skip>,
+}
+
+impl Blind {
+    fn read(
+        ix: &Index,
+        projects: &[agent_index::roots::Project],
+    ) -> anyhow::Result<Blind> {
+        let mut b = Blind {
+            behind: Vec::new(),
+            unknown: Vec::new(),
+            skipped: agent_index::roots::skipped_dirs(&ix.conn)?,
+        };
+        for p in projects {
+            match agent_index::blind::behind(p) {
+                Ok(Some(x)) => b.behind.push(x),
+                Ok(None) => {}
+                Err(e) => b.unknown.push((p.name.clone(), format!("{e:#}"))),
+            }
+        }
+        Ok(b)
+    }
+
+    fn write(&self, o: &mut String) {
+        let worktrees = self.skipped.iter().filter(|k| k.kind == "worktree").count();
+        let others: Vec<_> = self.skipped.iter().filter(|k| k.kind != "worktree").collect();
+        if self.behind.is_empty() && self.unknown.is_empty() && others.is_empty() && worktrees == 0 {
+            return;
+        }
+        let _ = writeln!(o, "Not seen by the index:");
+        for b in &self.behind {
+            let _ = writeln!(o, "  {}", b.line());
+        }
+        for (name, e) in &self.unknown {
+            let _ = writeln!(o, "  {name}: git couldn't say whether its checkout is behind its upstream ({e})");
+        }
+        for k in others {
+            let _ = writeln!(o, "  {k}");
+        }
+        if worktrees > 0 {
+            let _ = writeln!(
+                o,
+                "  {worktrees} git worktrees, which aren't projects of their own: their main checkouts are (agent index root list --json lists them)"
+            );
+        }
+    }
 }
 
 // `agent index project`
@@ -3122,6 +3185,8 @@ fn run_search_sqlite(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<(Vec<String>, 
         );
     }
     ctx.write_out(&out)?;
+    let projects = agent_index::roots::list_projects(&ix.conn).unwrap_or_default();
+    search_notes(ctx, &projects, &r, top.1.as_deref());
     // The project searched, else the one you are in.
     let project = if a.project.is_empty() {
         &caller
@@ -3189,10 +3254,38 @@ fn run_search_pg(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<PgSearched> {
         ctx.notice(format!("Query embedded on the CPU: {}.", e.note));
     }
     ctx.write_out(&answer_text(&r, resp.limit, a)?)?;
+    // The ledger names the projects, for the blind-spot notes. Read only
+    // when there is one (opening would make an empty one): without it there
+    // are none to tell.
+    let ledger = loaded
+        .config
+        .ledger_path(agent_index::path_beside(&ctx.cfg().database_path));
+    let projects = if ledger.exists() {
+        Index::open(&ledger)
+            .and_then(|ix| agent_index::roots::list_projects(&ix.conn))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    search_notes(ctx, &projects, &r, top.2.as_deref());
     if let Some(h) = resp.hint {
         ctx.hint(h);
     }
     Ok(top)
+}
+
+/// Says, on stderr, what the answer can't show: a hit's project whose
+/// checkout is behind its upstream, and, for a query of exact names that
+/// found nothing good, that rg finds exact text (`agent_index::blind`).
+fn search_notes(
+    ctx: &Ctx,
+    projects: &[agent_index::roots::Project],
+    r: &agent_index::query::SearchResult,
+    miss: Option<&str>,
+) {
+    for n in agent_index::blind::search_notes(projects, r, miss) {
+        ctx.notice(n);
+    }
 }
 
 /// A pg search, by the warm process when it is up (and runs this build

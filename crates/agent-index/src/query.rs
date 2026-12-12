@@ -78,7 +78,7 @@ pub struct Mapping {
 }
 
 /// One result.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Hit {
     pub rank: usize,
     pub id: String,

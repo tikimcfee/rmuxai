@@ -1807,6 +1807,41 @@ impl GitSource {
             .with_context(|| format!("counting revisions in {range}: {:?}", s.trim()))
     }
 
+    /// The upstream of the line `HEAD` names (`origin/main`) and how many
+    /// revisions `HEAD` is behind it, as this repository's refs know it (no
+    /// fetch: a push from any of its worktrees moves the upstream ref).
+    /// `None` when `HEAD` is detached or unborn, its line has no upstream, or
+    /// the upstream's ref is missing (never fetched).
+    pub fn behind_upstream(&self) -> Result<Option<(String, usize)>> {
+        if self.head()?.is_none() {
+            return Ok(None);
+        }
+        let Some(line) = self.readonly_maybe(&["symbolic-ref", "-q", "HEAD"])? else {
+            return Ok(None);
+        };
+        let line = line.trim();
+        let up = self.readonly(&[
+            "for-each-ref",
+            "--format=%(upstream)",
+            "--end-of-options",
+            line,
+        ])?;
+        let up = up.trim();
+        if up.is_empty()
+            || self
+                .readonly_maybe(&["show-ref", "--verify", "-q", "--end-of-options", up])?
+                .is_none()
+        {
+            return Ok(None);
+        }
+        let behind = self.count_between("HEAD", up)?;
+        let short = up
+            .strip_prefix("refs/remotes/")
+            .or_else(|| up.strip_prefix("refs/heads/"))
+            .unwrap_or(up);
+        Ok(Some((short.to_string(), behind)))
+    }
+
     /// How many revisions `to` is ahead of `from`, or why that can't be told
     /// (a bad name, git failing, a timeout).
     pub fn count_between(&self, from: &str, to: &str) -> Result<usize> {

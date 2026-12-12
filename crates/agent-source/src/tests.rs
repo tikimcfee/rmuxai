@@ -1952,3 +1952,36 @@ fn open_if_present_distinguishes_plain_dir_from_broken_git_repo() {
         }
     }
 }
+
+/// behind_upstream counts what the upstream ref has that HEAD lacks, as the
+/// repository's refs know it: a push from a worktree moves the upstream, so
+/// the main checkout reads behind with no fetch.
+#[test]
+fn behind_upstream_counts_what_a_worktree_pushed() {
+    let (tmp, _bare, work) = init_scratch_repo();
+    let src = GitSource::open(&work).unwrap();
+    assert_eq!(
+        src.behind_upstream().unwrap(),
+        Some(("origin/main".to_string(), 0))
+    );
+
+    let wt = tmp.path().join("wt");
+    run_git(
+        &work,
+        &["worktree", "add", "-b", "lane", wt.to_str().unwrap()],
+    );
+    std::fs::write(wt.join("lane.txt"), "lane\n").unwrap();
+    run_git(&wt, &["add", "lane.txt"]);
+    run_git(&wt, &["commit", "-m", "lane work"]);
+    run_git(&wt, &["push", "origin", "lane:main"]);
+    assert_eq!(
+        src.behind_upstream().unwrap(),
+        Some(("origin/main".to_string(), 1))
+    );
+
+    // No upstream on the line HEAD names, or a detached HEAD: nothing to say.
+    run_git(&work, &["switch", "-c", "solo"]);
+    assert_eq!(src.behind_upstream().unwrap(), None);
+    run_git(&work, &["switch", "--detach", "HEAD"]);
+    assert_eq!(src.behind_upstream().unwrap(), None);
+}

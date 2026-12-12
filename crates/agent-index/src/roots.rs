@@ -436,7 +436,49 @@ pub struct Sync {
     pub added: Vec<String>,
     pub removed: Vec<String>,
     /// Directories not made projects, and why.
-    pub skipped: Vec<String>,
+    pub skipped: Vec<Skip>,
+}
+
+/// A directory a root's sync didn't make a project, and why. The last
+/// sync's are kept (table `skipped_dirs`), so `agent index root list` can
+/// say what the index can't see.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Skip {
+    pub path: String,
+    /// `worktree` (its main repo is the project), `name` (no usable name:
+    /// taken, or not a name), `unreadable` or `git` (git couldn't say; the
+    /// next sync asks again).
+    pub kind: String,
+    pub why: String,
+}
+
+impl std::fmt::Display for Skip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path, self.why)
+    }
+}
+
+impl Sync {
+    fn skip(&mut self, path: &str, kind: &str, why: String) {
+        self.skipped.push(Skip {
+            path: path.into(),
+            kind: kind.into(),
+            why,
+        });
+    }
+}
+
+/// The directories the last root sync skipped (see [`Skip`]), by path.
+pub fn skipped_dirs(conn: &Connection) -> Result<Vec<Skip>> {
+    let mut st = conn.prepare("SELECT path, kind, why FROM skipped_dirs ORDER BY path")?;
+    let rows = st.query_map([], |r| {
+        Ok(Skip {
+            path: r.get(0)?,
+            kind: r.get(1)?,
+            why: r.get(2)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 fn dir_name(p: &Path) -> String {
@@ -466,17 +508,23 @@ fn add_found(
     match agent_source::worktree_of(dir) {
         Ok(None) => {}
         Ok(Some(wt)) => {
-            out.skipped.push(format!(
-                "{path}: a git worktree of {}, not a project of its own",
-                wt.display()
-            ));
+            out.skip(
+                &path,
+                "worktree",
+                format!(
+                    "a git worktree of {}, not a project of its own",
+                    wt.display()
+                ),
+            );
             return Ok(());
         }
         // Not added this time: the next sync asks again.
         Err(e) => {
-            out.skipped.push(format!(
-                "{path}: git couldn't say whether it is a worktree ({e:#}); tried again next sync"
-            ));
+            out.skip(
+                &path,
+                "git",
+                format!("git couldn't say whether it is a worktree ({e:#}); tried again next sync"),
+            );
             return Ok(());
         }
     }
@@ -485,15 +533,18 @@ fn add_found(
         name = format!("{container}-{name}");
     }
     if check_project_name(&name).is_err() {
-        out.skipped
-            .push(format!("{path}: {name:?} can't name a project"));
+        out.skip(&path, "name", format!("{name:?} can't name a project"));
         return Ok(());
     }
     if let Some(other) = get_project(conn, &name)? {
-        out.skipped.push(format!(
-            "{path}: the name {name} is taken by {} (agent index project add {path} --name OTHER)",
-            other.path
-        ));
+        out.skip(
+            &path,
+            "name",
+            format!(
+                "the name {name} is taken by {} (agent index project add {path} --name OTHER, or rename that one)",
+                other.path
+            ),
+        );
         return Ok(());
     }
     conn.execute(
@@ -524,7 +575,7 @@ pub fn sync_roots(conn: &Connection) -> Result<Sync> {
     let projects = list_projects(conn)?;
     for r in &roots {
         let Ok(rd) = std::fs::read_dir(&r.path) else {
-            out.skipped.push(format!("{}: can't read it", r.path));
+            out.skip(&r.path, "unreadable", "can't read it".into());
             continue;
         };
         let mut children: Vec<PathBuf> = rd
@@ -556,10 +607,11 @@ pub fn sync_roots(conn: &Connection) -> Result<Sync> {
                 Ok(true) => continue,
                 // Not looked into this time: the next sync asks again.
                 Err(e) => {
-                    out.skipped.push(format!(
-                        "{}: git couldn't say whether it is a repo ({e:#}); the repos inside it are looked for next sync",
-                        s(&c)
-                    ));
+                    out.skip(
+                        &s(&c),
+                        "git",
+                        format!("git couldn't say whether it is a repo ({e:#}); the repos inside it are looked for next sync"),
+                    );
                     continue;
                 }
             }
@@ -586,10 +638,11 @@ pub fn sync_roots(conn: &Connection) -> Result<Sync> {
                     Ok(true) => {}
                     Ok(false) => continue,
                     Err(e) => {
-                        out.skipped.push(format!(
-                            "{}: git couldn't say whether it is a repo ({e:#}); tried again next sync",
-                            s(&n)
-                        ));
+                        out.skip(
+                            &s(&n),
+                            "git",
+                            format!("git couldn't say whether it is a repo ({e:#}); tried again next sync"),
+                        );
                         continue;
                     }
                 }
@@ -611,6 +664,14 @@ pub fn sync_roots(conn: &Connection) -> Result<Sync> {
             delete_project(conn, &p.name)?;
             out.removed.push(p.name);
         }
+    }
+    // What this sync skipped replaces the last one's.
+    conn.execute("DELETE FROM skipped_dirs", [])?;
+    for k in &out.skipped {
+        conn.execute(
+            "INSERT OR REPLACE INTO skipped_dirs (path, kind, why) VALUES (?, ?, ?)",
+            params![k.path, k.kind, k.why],
+        )?;
     }
     Ok(out)
 }
