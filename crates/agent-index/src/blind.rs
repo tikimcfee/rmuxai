@@ -361,6 +361,7 @@ mod tests {
         // An identifier's head names it: parse_config in parse_config_file,
         // ModelFeed in ModelFeedView.
         assert!(has_word("src/parse_config_file.rs", "parse_config"));
+        assert!(has_word("src/parse_config_file.rs", "config_file"));
         assert!(!has_word("modelfeedview", "modelfeed"));
         assert!(has_word("struct ModelFeedView", "ModelFeed"));
         assert!(!has_word("muxt137", "muxt13"));
