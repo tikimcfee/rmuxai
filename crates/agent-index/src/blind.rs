@@ -94,8 +94,12 @@ pub fn exact_names(query: &str) -> Vec<String> {
     let words: Vec<&str> = query
         .split_whitespace()
         .map(|w| {
-            w.trim_matches(|c: char| "\"'`,;()[]{}".contains(c))
+            // Brackets and quotes, then sentence ends, then brackets again:
+            // "(t259)." is t259.
+            let brackets = |c: char| "\"'`,;()[]{}".contains(c);
+            w.trim_matches(brackets)
                 .trim_end_matches(['?', '!', '.', ':'])
+                .trim_matches(brackets)
         })
         .filter(|w| !w.is_empty() && !matches!(*w, "OR" | "AND"))
         .collect();
@@ -155,6 +159,19 @@ fn looks_like_a_name(w: &str) -> bool {
     })
 }
 
+/// Every hit of an answer, the flat list's and each group's.
+fn all_hits(r: &SearchResult) -> impl Iterator<Item = &Hit> {
+    r.hits
+        .iter()
+        .chain(r.groups.iter().flatten().flat_map(|g| g.hits.iter()))
+}
+
+/// Whether any hit of the answer belongs to a project: only then is there
+/// a checkout to ask about.
+pub fn has_hit_projects(r: &SearchResult) -> bool {
+    all_hits(r).any(|h| !h.project.is_empty())
+}
+
 /// The notes a search's answer needs, besides its hits: each project among
 /// the hits whose checkout is behind its upstream (`projects`: the ledger's;
 /// `behind_checks` false skips the git reads), and, when the query is mostly
@@ -169,11 +186,7 @@ pub fn search_notes(
     miss: Option<&str>,
 ) -> Vec<String> {
     let mut notes = Vec::new();
-    let hits: Vec<&Hit> = r
-        .hits
-        .iter()
-        .chain(r.groups.iter().flatten().flat_map(|g| g.hits.iter()))
-        .collect();
+    let hits: Vec<&Hit> = all_hits(r).collect();
     if behind_checks {
         let hit_projects: BTreeSet<&str> = hits
             .iter()
@@ -307,6 +320,7 @@ mod tests {
             ("/home/someone/dev/x/src/lib.rs", vec![]),
             // Each would make the query "mostly names" if it counted.
             ("Stage 2 cutover", vec![]),
+            ("see (t259).", vec!["t259"]),
             ("macOS iOS build", vec![]),
         ] {
             assert_eq!(exact_names(q), want, "{q}");
@@ -347,7 +361,7 @@ mod tests {
         // An identifier's head names it: parse_config in parse_config_file,
         // ModelFeed in ModelFeedView.
         assert!(has_word("src/parse_config_file.rs", "parse_config"));
-        assert!(has_word("modelfeedview", "modelfeed") == false);
+        assert!(!has_word("modelfeedview", "modelfeed"));
         assert!(has_word("struct ModelFeedView", "ModelFeed"));
         assert!(!has_word("muxt137", "muxt13"));
         let r = result(

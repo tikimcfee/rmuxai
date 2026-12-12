@@ -1989,6 +1989,15 @@ fn upstream_reads_behind_ahead_and_gone() {
     run_git(&work, &["commit", "-m", "local work"]);
     assert_eq!(src.upstream().unwrap(), up(1, 1, false));
 
+    // An upstream ref naming a revision git doesn't have is an error, not
+    // gone (git's own track says "gone" for it).
+    let good = run_git(&work, &["rev-parse", "refs/remotes/origin/main"]);
+    let loose = work.join(".git/refs/remotes/origin/main");
+    std::fs::create_dir_all(loose.parent().unwrap()).unwrap();
+    std::fs::write(&loose, "1111111111111111111111111111111111111111\n").unwrap();
+    assert!(src.upstream().is_err(), "{:?}", src.upstream());
+    run_git(&work, &["update-ref", "refs/remotes/origin/main", &good]);
+
     // The upstream's ref gone.
     run_git(&work, &["update-ref", "-d", "refs/remotes/origin/main"]);
     assert_eq!(src.upstream().unwrap(), up(0, 0, true));
@@ -2010,6 +2019,15 @@ fn upstream_reads_behind_ahead_and_gone() {
     assert_eq!(src.upstream().unwrap(), None);
     run_git(&work, &["switch", "--detach", "HEAD"]);
     assert_eq!(src.upstream().unwrap(), None);
+    // A detached HEAD naming a revision git doesn't have: an error.
+    let head = run_git(&work, &["rev-parse", "HEAD"]);
+    std::fs::write(
+        work.join(".git/HEAD"),
+        "2222222222222222222222222222222222222222\n",
+    )
+    .unwrap();
+    assert!(src.upstream().is_err());
+    std::fs::write(work.join(".git/HEAD"), format!("{head}\n")).unwrap();
     run_git(&work, &["switch", "--orphan", "fresh"]);
     assert_eq!(src.upstream().unwrap(), None);
 }

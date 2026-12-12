@@ -1826,6 +1826,9 @@ impl GitSource {
     /// or its line has no upstream (an unborn line has no ref to ask).
     pub fn upstream(&self) -> Result<Option<Upstream>> {
         let Some(line) = self.readonly_maybe(&["symbolic-ref", "-q", "HEAD"])? else {
+            // Detached: no line, so no upstream; but a HEAD git can't read is
+            // an error, not a no.
+            self.head()?;
             return Ok(None);
         };
         // git counts both sides in one read: "behind 3", "ahead 1, behind 3",
@@ -1860,6 +1863,20 @@ impl GitSource {
                 Some(("behind", n)) => u.behind = count(n)?,
                 _ if part == "gone" => u.gone = true,
                 _ => bail!("reading git's upstream track {track:?}: {part:?} is new to this agent"),
+            }
+        }
+        if u.gone {
+            // git says "gone" for a ref it can't read too (a missing object, a
+            // corrupt HEAD line): gone only when the upstream ref truly isn't
+            // there and HEAD reads.
+            self.head()?;
+            if self
+                .readonly_maybe(&["show-ref", "--verify", "-q", "--end-of-options", up])?
+                .is_some()
+            {
+                bail!(
+                    "git says {up} is gone, yet the ref is there: it names a revision git can't read"
+                );
             }
         }
         Ok(Some(u))

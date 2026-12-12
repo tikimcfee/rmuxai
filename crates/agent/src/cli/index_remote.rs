@@ -188,9 +188,18 @@ pub(crate) fn run_remote_search(ctx: &Ctx, a: &SearchArgs, cfg: &Config) -> anyh
     }
     // The exact-name note is the query's and the hits', so it is said here;
     // the checkout notes need the answering host's checkouts, so they aren't.
+    // One note per text: hosts that all miss the same names say it once.
     let notes = |ctx: &Ctx| {
-        for r in answers.iter().filter_map(|ans| ans.result.as_ref()) {
-            super::index::search_notes(ctx, &[], r, agent_index::remote::miss(r).as_deref());
+        let mut said = std::collections::BTreeSet::new();
+        for ans in &answers {
+            let Some(r) = ans.result.as_ref() else {
+                continue;
+            };
+            for n in agent_index::blind::search_notes(&[], false, r, ans.miss.as_deref()) {
+                if !ctx.quiet() && said.insert(n.clone()) {
+                    ctx.notice(n);
+                }
+            }
         }
     };
     if a.json {

@@ -3285,17 +3285,20 @@ fn run_search_pg(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<PgSearched> {
     let ledger = loaded
         .config
         .ledger_path(agent_index::path_beside(&ctx.cfg().database_path));
-    let projects = if ledger.exists() && !ctx.quiet() {
+    // Read when the notes are said (after the answer), and only when a hit
+    // has a project to check.
+    let projects = || {
+        if !ledger.exists() || ctx.quiet() || !agent_index::blind::has_hit_projects(&r) {
+            return Vec::new();
+        }
         agent_index::roots::read_projects(&ledger).unwrap_or_else(|e| {
             ctx.notice(format!("No checkout notes: {e:#}."));
             Vec::new()
         })
-    } else {
-        Vec::new()
     };
     if a.json {
         ctx.print_json(&r)?;
-        search_notes(ctx, &projects, &r, top.2.as_deref());
+        search_notes(ctx, &projects(), &r, top.2.as_deref());
         return Ok(top);
     }
     // The query embedded on the CPU because the server didn't answer: one
@@ -3304,7 +3307,7 @@ fn run_search_pg(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<PgSearched> {
         ctx.notice(format!("Query embedded on the CPU: {}.", e.note));
     }
     ctx.write_out(&answer_text(&r, resp.limit, a)?)?;
-    search_notes(ctx, &projects, &r, top.2.as_deref());
+    search_notes(ctx, &projects(), &r, top.2.as_deref());
     if let Some(h) = resp.hint {
         ctx.hint(h);
     }

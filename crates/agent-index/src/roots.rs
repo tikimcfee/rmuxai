@@ -473,16 +473,28 @@ impl Sync {
     }
 }
 
-/// The ledger's projects, read without writing it: opened read-only, with
-/// no schema step (for a search's notes, which mustn't wait on a crawl's
-/// write or change an older agent's file).
+/// The ledger's projects (their name, path and whether each is git: what a
+/// search's notes need), read without writing it: opened read-only, with no
+/// schema step, so it waits on no crawl's write and changes no older agent's
+/// file (every schema has these columns). A busy ledger is waited on briefly.
 pub fn read_projects(ledger: &Path) -> Result<Vec<Project>> {
     let conn = Connection::open_with_flags(
         ledger,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .with_context(|| format!("opening {} to read", ledger.display()))?;
-    list_projects(&conn).with_context(|| format!("reading the projects in {}", ledger.display()))
+    conn.busy_timeout(std::time::Duration::from_millis(500))?;
+    let mut st = conn.prepare("SELECT name, path, is_git FROM projects ORDER BY name")?;
+    let rows = st.query_map([], |r| {
+        Ok(Project {
+            name: r.get(0)?,
+            path: r.get(1)?,
+            is_git: r.get::<_, i64>(2)? != 0,
+            ..Default::default()
+        })
+    })?;
+    rows.collect::<rusqlite::Result<_>>()
+        .with_context(|| format!("reading the projects in {}", ledger.display()))
 }
 
 /// The directories the last root sync skipped (see [`Skip`]), by path.
