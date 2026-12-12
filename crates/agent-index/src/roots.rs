@@ -282,7 +282,18 @@ const KEPT_IDS: [(&str, &str); 6] = [
 /// means this directory now. A name another project holds is refused.
 fn rename_project(ix: &Index, p: &Project, name: &str, depth: &str) -> Result<ProjectAdded> {
     check_project_name(name)?;
-    let tx = ix.conn.unchecked_transaction()?;
+    // IMMEDIATE: the write lock first (waiting out the watcher's busy
+    // timeout), so the checks below hold until the commit.
+    let tx =
+        rusqlite::Transaction::new_unchecked(&ix.conn, rusqlite::TransactionBehavior::Immediate)?;
+    match get_project_by_path(&tx, &p.path)? {
+        Some(now) if now.name == p.name => {}
+        _ => bail!(
+            "{} is no longer project {}: something changed it meanwhile; try again",
+            p.path,
+            p.name
+        ),
+    }
     if let Some(other) = get_project(&tx, name)? {
         bail!(
             "project name {name} is taken by {}: rename that one first, or pick another",

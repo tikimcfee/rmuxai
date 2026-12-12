@@ -1086,6 +1086,21 @@ fn run_root_add(ctx: &Ctx, a: &RootAddArgs) -> anyhow::Result<()> {
 /// root went unwatched and unembedded until the watcher was restarted).
 /// Says what came of it.
 fn tell_watcher(ctx: &Ctx) -> anyhow::Result<()> {
+    if reload_watcher(ctx)? {
+        ctx.write_out(
+            "Told the index watcher: it reads the roots and the skip list again, crawls, and watches what is new.\n",
+        )
+    } else {
+        ctx.hint(
+            "no index watcher is running; it reads the roots and the skip list when it starts",
+        );
+        Ok(())
+    }
+}
+
+/// Asks a running index watcher to reload, printing nothing; whether one
+/// answered.
+fn reload_watcher(ctx: &Ctx) -> anyhow::Result<bool> {
     #[cfg(target_os = "linux")]
     {
         let cfg = load_config("")?.config;
@@ -1095,20 +1110,12 @@ fn tell_watcher(ctx: &Ctx) -> anyhow::Result<()> {
             reload: true,
             ..Default::default()
         };
-        match agent_index::watch::ask(&socket, &req, std::time::Duration::from_secs(2)) {
-            Ok(_) => ctx.write_out(
-                "Told the index watcher: it reads the roots and the skip list again, crawls, and watches what is new.\n",
-            ),
-            Err(_) => {
-                ctx.hint("no index watcher is running; it reads the roots and the skip list when it starts");
-                Ok(())
-            }
-        }
+        Ok(agent_index::watch::ask(&socket, &req, std::time::Duration::from_secs(2)).is_ok())
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = ctx;
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -1448,6 +1455,9 @@ fn run_project_add(ctx: &Ctx, a: &ProjectAddArgs) -> anyhow::Result<()> {
     let ix = open(ctx)?;
     let r = agent_index::roots::add_project(&ix, &abs_dir(&a.args[0])?, &a.depth, &a.name)?;
     if a.json {
+        if r.outcome != "unchanged" {
+            reload_watcher(ctx)?;
+        }
         return ctx.print_json(&r);
     }
     if let Some(old) = r.outcome.strip_prefix("renamed from ") {
