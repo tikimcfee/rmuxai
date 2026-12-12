@@ -889,8 +889,9 @@ fn project_add_with_a_new_name_renames() {
     let mut f = fixture();
     crawl_all(&mut f);
     assert!(exists(&f, "beta:notes.md"));
+    let c = &f.ix.conn;
     crate::crawl::add_label(
-        &f.ix.conn,
+        c,
         "beta:notes.md",
         "the beta notes",
         "alias",
@@ -899,13 +900,25 @@ fn project_add_with_a_new_name_renames() {
         "",
     )
     .unwrap();
+    c.execute_batch(
+        "INSERT INTO summaries (entity, content_key, text, writer, status, written_at)
+           VALUES ('beta:notes.md', 'k', 'The beta notes.', 'person', 'live', 'now'),
+                  ('beta-renamed:gone.md', 'k2', 'Left by a gone project.', 'person', 'live', 'now');
+         INSERT INTO aliases (old_id, new_id, at) VALUES ('beta:old-notes.md', 'beta:notes.md', 'now');",
+    )
+    .unwrap();
+    roots::add_project(&f.ix, &f.root.join("beta"), "files", "").unwrap();
     // A name another project holds is refused, and nothing changes.
-    let taken = roots::add_project(&f.ix, &f.root.join("beta"), "full", "gamma").unwrap_err();
+    let taken = roots::add_project(&f.ix, &f.root.join("beta"), "", "gamma").unwrap_err();
     assert!(taken.to_string().contains("taken by"), "{taken:#}");
     assert!(exists(&f, "beta:notes.md"));
 
-    let r = roots::add_project(&f.ix, &f.root.join("beta"), "full", "beta-renamed").unwrap();
-    assert_eq!(r.outcome, "renamed from beta");
+    // No depth given: the project keeps its own.
+    let r = roots::add_project(&f.ix, &f.root.join("beta"), "", "beta-renamed").unwrap();
+    assert_eq!(
+        (r.outcome.as_str(), r.depth.as_str()),
+        ("renamed from beta", "files")
+    );
     assert!(roots::get_project(&f.ix.conn, "beta").unwrap().is_none());
     assert!(
         !exists(&f, "beta:notes.md"),
@@ -914,21 +927,46 @@ fn project_add_with_a_new_name_renames() {
     crawl_all(&mut f);
     assert!(exists(&f, "beta-renamed:notes.md"));
     assert!(!exists(&f, "beta:notes.md"));
-    let moved: Vec<String> =
-        f.ix.conn
-            .prepare("SELECT entity FROM labels WHERE label = 'the beta notes'")
+    let c = &f.ix.conn;
+    let col = |sql: &str| -> Vec<String> {
+        c.prepare(sql)
             .unwrap()
             .query_map([], |r| r.get(0))
             .unwrap()
             .collect::<rusqlite::Result<_>>()
-            .unwrap();
+            .unwrap()
+    };
     assert_eq!(
-        moved,
+        col("SELECT entity FROM labels WHERE label = 'the beta notes'"),
         vec!["beta-renamed:notes.md"],
         "a person's label follows"
     );
+    assert_eq!(
+        col(
+            "SELECT entity FROM summaries WHERE writer = 'person' AND entity LIKE 'beta%' ORDER BY entity"
+        ),
+        vec!["beta-renamed:notes.md"],
+        "the summary follows; one a gone project left under the new name is dropped"
+    );
+    assert_eq!(
+        col("SELECT old_id || ' ' || new_id FROM aliases WHERE old_id LIKE 'beta%'"),
+        vec!["beta-renamed:old-notes.md beta-renamed:notes.md"]
+    );
+    for (table, column) in [
+        ("labels", "entity"),
+        ("summaries", "entity"),
+        ("aliases", "new_id"),
+    ] {
+        assert!(
+            col(&format!(
+                "SELECT {column} FROM {table} WHERE {column} LIKE 'beta:%'"
+            ))
+            .is_empty(),
+            "nothing is left under the old name in {table}"
+        );
+    }
     // The name it gave up is free again.
-    let again = roots::add_project(&f.ix, &f.root.join("beta"), "full", "beta").unwrap();
+    let again = roots::add_project(&f.ix, &f.root.join("beta"), "", "beta").unwrap();
     assert_eq!(again.outcome, "renamed from beta-renamed");
 }
 

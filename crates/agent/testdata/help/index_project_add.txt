@@ -5,8 +5,11 @@ project inside another is left out of the outer one's crawl.
 
 Given a --name other than its own, add renames the project DIR already
 is (to free its name for another directory, say): its ids move to the new
-name at its next crawl, summaries carry over, and a person's labels
+name at its next crawl, and its summaries, aliases and a person's labels
 follow. A name another project holds is refused.
+
+A running index watcher is told: it crawls, mirrors the change into the
+pg store, and watches the project under its new name.
 
 Usage:
   agent index project add DIR [flags]
@@ -17,7 +20,7 @@ Examples:
   agent index project add ~/dev/shelf/alpha --name shelf-alpha --depth shallow
 
 Flags:
-      --depth string   full, files or shallow (default "full")
+      --depth string   full, files or shallow (default: full, or the project's own depth when DIR is one)
   -h, --help           help for add
       --json           Print what was done as JSON
       --name string    The project's name (default: the directory's)

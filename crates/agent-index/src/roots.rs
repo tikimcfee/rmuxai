@@ -262,44 +262,60 @@ pub struct ProjectAdded {
     pub outcome: String,
 }
 
+/// The tables (and columns) holding entity ids that outlive a project's crawl
+/// rows: what [`delete_project`] keeps, and a rename moves.
+const KEPT_IDS: [(&str, &str); 6] = [
+    ("labels", "entity"),
+    ("edges", "source"),
+    ("edges", "target"),
+    ("summaries", "entity"),
+    ("aliases", "old_id"),
+    ("aliases", "new_id"),
+];
+
 /// Renames project `p` to `name` (and sets its depth): its crawl rows go, as
 /// [`delete_project`] drops them, and the next crawl makes them again under the
-/// new name; summaries are keyed by content and carry over. What a person or a
-/// model added by id (labels, edges) moves to the new ids. A name another
-/// project holds is refused.
+/// new name. What outlives the crawl rows (summaries, labels, edges, aliases)
+/// moves to the new ids, so the summaries and a person's labels follow, and
+/// the old name is left with nothing a project taking it later would inherit.
+/// Rows a gone project left under the new name are dropped first: the name
+/// means this directory now. A name another project holds is refused.
 fn rename_project(ix: &Index, p: &Project, name: &str, depth: &str) -> Result<ProjectAdded> {
     check_project_name(name)?;
-    if let Some(other) = get_project(&ix.conn, name)? {
+    let tx = ix.conn.unchecked_transaction()?;
+    if let Some(other) = get_project(&tx, name)? {
         bail!(
             "project name {name} is taken by {}: rename that one first, or pick another",
             other.path
         );
     }
-    let tx = ix.conn.unchecked_transaction()?;
     delete_project(&tx, &p.name)?;
-    // An id of the old project: the project itself, or one starting "old:";
-    // it becomes the same id under the new name.
-    let (old, old_prefix) = (p.name.as_str(), format!("{}:", p.name));
+    // An id of a project: the project itself, or one starting "name:" (not
+    // LIKE: `_` in a name would match any character).
     let of = |col: &str| format!("({col} = ?1 OR substr({col}, 1, length(?2)) = ?2)");
-    let moved = |col: &str| format!("?3 || substr({col}, length(?1) + 1)");
-    tx.execute(
-        &format!(
-            "UPDATE OR REPLACE labels SET entity = {} WHERE {}",
-            moved("entity"),
-            of("entity")
-        ),
-        params![old, old_prefix, name],
-    )?;
-    for col in ["source", "target"] {
+    let (new, new_prefix) = (name, format!("{name}:"));
+    for (table, col) in KEPT_IDS {
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE {}", of(col)),
+            params![new, new_prefix],
+        )?;
+    }
+    // Each old id becomes the same id under the new name.
+    let (old, old_prefix) = (p.name.as_str(), format!("{}:", p.name));
+    for (table, col) in KEPT_IDS {
         tx.execute(
             &format!(
-                "UPDATE OR REPLACE edges SET {col} = {} WHERE {}",
-                moved(col),
+                "UPDATE OR REPLACE {table} SET {col} = ?3 || substr({col}, length(?1) + 1) WHERE {}",
                 of(col)
             ),
             params![old, old_prefix, name],
         )?;
     }
+    let depth = if depth.is_empty() {
+        p.depth.as_str()
+    } else {
+        depth
+    };
     tx.execute(
         "INSERT INTO projects (name, path, root, explicit, depth) VALUES (?, ?, ?, 1, ?)",
         params![name, p.path, p.root, depth],
@@ -315,9 +331,12 @@ fn rename_project(ix: &Index, p: &Project, name: &str, depth: &str) -> Result<Pr
 
 /// Adds a directory as a project of its own, changes an existing project's
 /// depth, or (given a new `name`) renames it. `name` defaults to the
-/// directory's name; a name another project holds is refused.
+/// directory's name; a name another project holds is refused. An empty
+/// `depth` keeps an existing project's own, and is full for a new one.
 pub fn add_project(ix: &Index, dir: &Path, depth: &str, name: &str) -> Result<ProjectAdded> {
-    check_depth(depth)?;
+    if !depth.is_empty() {
+        check_depth(depth)?;
+    }
     let p = canonical_dir(dir)?;
     let path = s(&p);
     if let Some(wt) = agent_source::worktree_of(&p)
@@ -335,6 +354,11 @@ pub fn add_project(ix: &Index, dir: &Path, depth: &str, name: &str) -> Result<Pr
         if !name.is_empty() && name != existing.name {
             return rename_project(ix, &existing, name, depth);
         }
+        let depth = if depth.is_empty() {
+            existing.depth.as_str()
+        } else {
+            depth
+        };
         let outcome = if existing.depth == depth && existing.explicit {
             "unchanged"
         } else {
@@ -359,6 +383,7 @@ pub fn add_project(ix: &Index, dir: &Path, depth: &str, name: &str) -> Result<Pr
         name.to_string()
     };
     check_project_name(&name)?;
+    let depth = if depth.is_empty() { "full" } else { depth };
     if let Some(other) = get_project(&ix.conn, &name)? {
         bail!(
             "project name {name} is taken by {}: give this one another with --name",
@@ -527,8 +552,8 @@ pub fn sync_roots(conn: &Connection) -> Result<Sync> {
                     continue;
                 }
             }
-            let container_depth = get_project(conn, &name)?
-                .filter(|p| p.path == s(&c))
+            // By path: a container renamed by project add keeps its depth.
+            let container_depth = get_project_by_path(conn, &s(&c))?
                 .map(|p| p.depth)
                 .unwrap_or_else(|| depth.to_string());
             let Ok(rd) = std::fs::read_dir(&c) else {

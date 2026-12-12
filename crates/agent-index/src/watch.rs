@@ -239,6 +239,15 @@ impl Watches {
         }
     }
 
+    /// Whether `dir` is watched for `project` (a directory watched under a
+    /// project's old name, before a rename, isn't: add gives it the new one).
+    fn watches(&self, dir: &Path, project: &str) -> bool {
+        self.by_dir
+            .get(dir)
+            .and_then(|wd| self.by_wd.get(wd))
+            .is_some_and(|(_, p)| p == project)
+    }
+
     /// Watches a new directory and what is under it (a checkout can make a
     /// tree at once), skipping what the crawl skips; returns what it added.
     fn add_tree(&mut self, dir: &Path, project: &str, git_root: Option<&Path>) -> usize {
@@ -315,7 +324,7 @@ impl Watches {
         }
         let mut added = 0;
         for (d, name) in want {
-            if !self.by_dir.contains_key(d) {
+            if !self.watches(d, name) {
                 self.add(d, name);
                 added += 1;
             }
@@ -755,7 +764,7 @@ pub fn run(
                 for p in &projects {
                     if names.contains(&p.name) {
                         for d in &p.dirs {
-                            if !w.by_dir.contains_key(d) {
+                            if !w.watches(d, &p.name) {
                                 w.add(d, &p.name);
                             }
                         }
@@ -792,7 +801,7 @@ pub fn run(
             if let Ok(ps) = keeper.projects() {
                 for p in &ps {
                     for d in &p.dirs {
-                        if !w.by_dir.contains_key(d) {
+                        if !w.watches(d, &p.name) {
                             w.add(d, &p.name);
                         }
                     }
@@ -1014,6 +1023,34 @@ mod tests {
         fn tidy(&mut self) -> Result<String> {
             *self.tidies.lock().unwrap() += 1;
             Ok("tidy".into())
+        }
+    }
+
+    /// A project renamed in place (project add --name) keeps its watches,
+    /// under the new name: an edit there flushes the new name, not the old.
+    #[test]
+    fn a_renamed_project_is_watched_under_its_new_name() {
+        let t = tempfile::Builder::new().prefix("aiw-").tempdir().unwrap();
+        let p = t.path().join("shelf");
+        std::fs::create_dir_all(p.join("src")).unwrap();
+        let proj = |name: &str| Project {
+            name: name.into(),
+            path: p.clone(),
+            git: false,
+            dirs: vec![p.clone(), p.join("src")],
+        };
+        let mut w = Watches::new().unwrap();
+        assert_eq!(w.reconcile(&[proj("old")]), (2, 0));
+        assert!(w.watches(&p.join("src"), "old"));
+        let (_, dropped) = w.reconcile(&[proj("new")]);
+        assert_eq!(dropped, 0);
+        assert_eq!(w.by_wd.len(), 2);
+        for d in [p.clone(), p.join("src")] {
+            assert!(
+                w.watches(&d, "new") && !w.watches(&d, "old"),
+                "{}",
+                d.display()
+            );
         }
     }
 
