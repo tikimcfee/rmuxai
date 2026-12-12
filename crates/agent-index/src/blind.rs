@@ -285,6 +285,9 @@ mod tests {
             ("rmux-bus restart friction 143 macOS", vec![]),
             ("the wall cutover in Stage 2, e.g. on iOS", vec![]),
             ("/home/someone/dev/x/src/lib.rs", vec![]),
+            // Each would make the query "mostly names" if it counted.
+            ("Stage 2 cutover", vec![]),
+            ("macOS iOS build", vec![]),
         ] {
             assert_eq!(exact_names(q), want, "{q}");
         }
