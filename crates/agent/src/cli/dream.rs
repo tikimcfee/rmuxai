@@ -123,7 +123,7 @@ pub fn def() -> Def {
             abandon_def(),
             friction_def(),
             limitation_def(),
-            super::findings::dream_finding_def(),
+            dream_finding_def(),
             super::dream_read::read_def(),
             super::dream_config::config_def(),
             super::dream_steps::idea_def(),
@@ -1734,10 +1734,6 @@ fn start_dream(ctx: &Ctx, d: &Dream, g: &Gathered) -> anyhow::Result<String> {
         text.push_str(&format_machine(&machine_memory_dir(ctx).to_string_lossy()));
     }
     text.push_str(&format_memory_checks(g, &projects));
-    // The open findings: every one for the global dream, the project's own
-    // for a project dream.
-    let findings_of = (d.kind != DREAM_KIND_GLOBAL && !d.project.is_empty()).then_some(projects.as_slice());
-    text.push_str(&super::findings::format_digest(ctx, findings_of));
     std::fs::write(&digest, text).map_err(|e| anyhow::anyhow!("writing {digest_s}: {e}"))?;
 
     // Each memory dir as the dream found it: commit guards against it.
@@ -2336,10 +2332,6 @@ pub fn run_commit(ctx: &Ctx, _args: &CommitArgs) -> anyhow::Result<()> {
         d.items,
         if d.items == 1 { "" } else { "s" }
     ))?;
-    // Its findings opened with it: each goes to its project's owner.
-    for line in super::findings::route_dream(ctx, d.id)? {
-        ctx.write_out(&format!("{line}\n"))?;
-    }
     Ok(())
 }
 
@@ -3024,6 +3016,225 @@ pub fn run_limitation(ctx: &Ctx, args: &LimitationArgs) -> anyhow::Result<()> {
     )?;
     let id = store.last_friction_id()?;
     record_friction(ctx, &d, &[id])
+}
+
+// `agent dream finding` — files a hub report (`kind = report`, `source = <project>`).
+
+const FINDING_MACHINE: &str = "machine";
+const FINDING_KINDS: &[&str] = &[
+    "stale-doc",
+    "doc-kind",
+    "uncommitted",
+    "unpushed",
+    "stray",
+    "install",
+    "rename",
+    "bug",
+    "other",
+];
+const MAX_FINDING_SUMMARY: usize = 200;
+const MAX_FINDING_WORD: usize = 40;
+const MAX_FINDING_CITE: usize = 200;
+const MAX_FINDING_DETAIL: usize = 4000;
+
+pub const DREAM_FINDING: Doc = Doc {
+    use_line: "finding <summary>",
+    short: "File a report: something wrong with the system as it is now (a dream's agent)",
+    long: r#"Finding files what you found wrong with the system as it is now as a
+report in the hub task store (kind=report, source=<project>): a doc that
+says what is no longer so (stale-doc) or holds what belongs in another
+kind of doc (doc-kind), work left uncommitted or unpushed, a stray
+worktree or scratch dir, an install behind its repo, a rename left half
+done, a bug.
+
+<summary> says what is wrong, in one line; --detail the rest (where,
+what shows it, what would fix it); --kind what sort; --cite each source
+that shows it (commit:<hash>, claude:<session>, friction:<uid>, a path),
+at least one. --project is the directory it is about (a project dream's
+own by default; machine for the machine as a whole). A dreamer, sweeper
+or synthesizer files; a critic doesn't."#,
+    example: r#"  agent dream finding "docs/HANDOFF.md names agents that no longer run" --kind stale-doc --cite commit:ec04227 --detail "agent list shows app-builder; HANDOFF names app-m2-agy""#,
+    args: ArgRule::Exact(1),
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct DreamFindingArgs {
+    #[arg(
+        long = "project",
+        value_name = "string",
+        default_value = "",
+        help = "The project directory it is about (machine: the machine as a whole)"
+    )]
+    pub project: String,
+    #[arg(
+        long = "kind",
+        value_name = "string",
+        default_value = "other",
+        help = "stale-doc, doc-kind, uncommitted, unpushed, stray, install, rename, bug or other"
+    )]
+    pub kind: String,
+    #[arg(
+        long = "detail",
+        value_name = "string",
+        default_value = "",
+        help = "The rest: what you saw, where, and what would fix it"
+    )]
+    pub detail: String,
+    #[arg(
+        long = "cite",
+        value_name = "stringArray",
+        help = "What shows it (commit:<hash>, claude:<session>, a path); repeatable"
+    )]
+    pub cite: Vec<String>,
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+fn dream_finding_def() -> Def {
+    leaf!(DREAM_FINDING, DreamFindingArgs, run_dream_finding)
+}
+
+fn finding_project_arg(ctx: &Ctx, arg: &str) -> anyhow::Result<String> {
+    if arg == FINDING_MACHINE {
+        return Ok(String::new());
+    }
+    let home = std::env::var("HOME").unwrap_or_default();
+    let expanded = match arg.strip_prefix("~/") {
+        Some(rest) => format!("{home}/{rest}"),
+        None if arg == "~" => home,
+        None => arg.to_string(),
+    };
+    let abs = agent_base::gostd::filepath::clean(&std::path::absolute(&expanded)?.to_string_lossy());
+    let resolved = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
+    let want = resolved(&abs);
+    let mut dirs = read_scope(ctx)?;
+    dirs.extend(read_roots(ctx)?);
+    if let Some(d) = dirs.into_iter().find(|d| resolved(d) == want) {
+        return Ok(d);
+    }
+    anyhow::bail!(
+        "{abs} isn't a project in the dream scope (agent dream scope list); --project machine files one about the machine as a whole"
+    )
+}
+
+fn finding_project_source(project: &str) -> String {
+    if project.is_empty() {
+        return FINDING_MACHINE.to_string();
+    }
+    Path::new(project)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| project.to_string())
+}
+
+pub fn run_dream_finding(ctx: &Ctx, args: &DreamFindingArgs) -> anyhow::Result<()> {
+    let (d, w) = own_worker(
+        ctx,
+        "finding",
+        &[ROLE_DREAMER, ROLE_SWEEPER, ROLE_GENERATOR],
+    )?;
+    if args.cite.is_empty() {
+        anyhow::bail!("--cite each source that shows it, at least one: a report is cited work");
+    }
+    let project = if args.project.is_empty() {
+        if d.project.is_empty() {
+            anyhow::bail!(
+                "--project names the directory it is about (machine for the machine as a whole)"
+            );
+        }
+        d.project.clone()
+    } else {
+        finding_project_arg(ctx, &args.project)?
+    };
+    let summary = args.args[0]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if summary.is_empty() {
+        anyhow::bail!("a report needs a summary: what is wrong, in one line");
+    }
+    if summary.chars().count() > MAX_FINDING_SUMMARY {
+        anyhow::bail!(
+            "the summary is {} characters: keep it to one line of {MAX_FINDING_SUMMARY} at most, and put the rest in --detail",
+            summary.chars().count()
+        );
+    }
+    if summary.chars().any(char::is_control) {
+        anyhow::bail!("the summary has control characters: write it as plain text");
+    }
+    if summary.to_lowercase().contains("[from ") {
+        anyhow::bail!("a summary says what is wrong; it doesn't start a message (\"[from ...\")");
+    }
+    let kind = args.kind.trim();
+    if kind.is_empty()
+        || kind.chars().count() > MAX_FINDING_WORD
+        || kind.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        anyhow::bail!("--kind is one word ({})", FINDING_KINDS.join(", "));
+    }
+    for c in &args.cite {
+        if c.trim().is_empty()
+            || c.chars().count() > MAX_FINDING_CITE
+            || c.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            anyhow::bail!(
+                "--cite {c:?}: one source per --cite, with no spaces, at most {MAX_FINDING_CITE} characters (commit:<hash>, claude:<session>, a path)"
+            );
+        }
+    }
+    let detail = args.detail.trim();
+    if detail.chars().count() > MAX_FINDING_DETAIL {
+        anyhow::bail!(
+            "--detail is {} characters: keep it under {MAX_FINDING_DETAIL}, and cite where the rest is",
+            detail.chars().count()
+        );
+    }
+    if detail
+        .chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        anyhow::bail!("--detail has control characters: write it as plain text");
+    }
+    if detail.to_lowercase().contains("[from ") {
+        anyhow::bail!("--detail says what is wrong; it doesn't quote a message (\"[from ...\")");
+    }
+    let source = finding_project_source(&project);
+    let mut body = String::new();
+    if !detail.is_empty() {
+        body.push_str(detail);
+        body.push_str("\n\n");
+    }
+    let _ = writeln!(body, "kind: {kind}");
+    let _ = writeln!(body, "cites: {}", args.cite.join(", "));
+    let _ = writeln!(body, "filed_by: dream #{} ({})", d.id, w.agent);
+
+    let reply = super::task_route::call_task_op(
+        ctx,
+        "",
+        None,
+        agent_bus::TaskAction::Create(agent_bus::TaskCreateRequest {
+            title: summary.clone(),
+            body: body.trim_end().to_string(),
+            source: source.clone(),
+            kind: agent_bus::TaskKind::Report,
+            origin_host: ctx.cfg().host.clone(),
+            ..Default::default()
+        }),
+        None,
+    )?;
+    let item_id = match reply {
+        agent_bus::TaskReply::Item(item) => item.id,
+        other => anyhow::bail!("unexpected task store reply for dream finding: {other:?}"),
+    };
+    ctx.store()?.append_dream_diary(
+        d.id,
+        &format!(
+            "{} filed report {item_id} about {source}: {summary}",
+            stamp_now()
+        ),
+    )?;
+    ctx.write_out(&format!("Filed report {item_id} (source {source}).\n"))
 }
 
 #[cfg(test)]

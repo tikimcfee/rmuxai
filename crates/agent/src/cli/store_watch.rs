@@ -2502,25 +2502,28 @@ mod tests {
         )
         .unwrap();
 
-        // Run concurrent `Store::add_finding` (SELECT-then-INSERT inside `Store::in_tx`,
+        // Run concurrent `Store::add_proposal` (SELECT-then-INSERT inside `Store::in_tx`,
         // now `BEGIN IMMEDIATE`), `Store::update_friction` (`BEGIN IMMEDIATE`),
         // `Store::log_command`, and `Store::add_friction` across two threads
         // while the live OS watcher + conditional barrier are active.
+        let dream = store
+            .open_dream("local", &[], |_| "dream-conc".into())
+            .unwrap();
+        let dream_id = dream.id;
         let db_t1 = db_path.clone();
         let t1 = std::thread::spawn(move || {
             let s = Store::open(&db_t1).unwrap();
             for i in 0..25 {
                 let (id, created) = s
-                    .add_finding(&agent_store::Finding {
-                        uid: format!("conc-f-{i}"),
-                        host: "local".into(),
-                        filed_by: "worker".into(),
-                        project: "proj".into(),
-                        kind: "bug".into(),
-                        summary: format!("concurrent finding {i}"),
-                        ..Default::default()
-                    })
-                    .unwrap_or_else(|e| panic!("add_finding {i} failed under watcher: {e:#}"));
+                    .add_proposal(
+                        dream_id,
+                        "worker",
+                        "rule",
+                        &format!("concurrent proposal {i}"),
+                        "test contention",
+                        &[],
+                    )
+                    .unwrap_or_else(|e| panic!("add_proposal {i} failed under watcher: {e:#}"));
                 assert!(id > 0 && created);
             }
         });
@@ -2567,7 +2570,7 @@ mod tests {
         deferred.busy_timeout(Duration::from_secs(5)).unwrap();
         deferred.execute_batch("BEGIN DEFERRED;").unwrap();
         let count: i64 = deferred
-            .query_row("SELECT COUNT(*) FROM findings", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM dream_proposals", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 25);
         deferred
@@ -2581,13 +2584,7 @@ mod tests {
             host_ver.wait_ver(before_ver + 1, WAIT) > before_ver,
             "backstop must observe deferred-upgrade commit"
         );
-        assert_eq!(
-            store
-                .list_findings(&agent_store::FindingFilter::default())
-                .unwrap()
-                .len(),
-            25
-        );
+        assert_eq!(store.proposals(true).unwrap().len(), 25);
         assert_eq!(watcher.status_handle().label(), "running");
 
         watcher.stop();

@@ -1,4 +1,4 @@
-Act gives one agent one cited item, a friction entry, a finding, or what a
+Act gives one agent one cited item, a friction report or what a
 committed dream noticed, with its sources and a scope: the ceiling of
 what it may change.
 
@@ -25,13 +25,12 @@ Usage:
 
 Examples:
   agent dream act start friction:host-ab12cd34ef56 --scope commit --repo ~/dev/app --check "make test"
-  agent dream act start finding:7 --scope ask
   agent dream act start dream:14 --scope ask --summary "the index lists build output" --source dream:14
   agent dream act list
   agent dream act stop 3 --note "not now"
 
 Available Commands:
-  start           Start a run on a friction entry or a dream's finding (a person)
+  start           Start a run on a friction report or a dream note (a person)
   list            List the act runs (--all: finished ones too)
   show            Show an act run: its item, scope, worktree, log and how it ended
   stop            Stop an open act run and clean up its agent (a person)

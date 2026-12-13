@@ -177,12 +177,6 @@ pub const AGENT_SAFE_COMMANDS: &[&str] = &[
     "friction show",
     "friction link",
     "friction links",
-    // Findings: an owner reads and closes what was routed to it, and any
-    // agent files what it finds (owner set stays a person's).
-    "findings list",
-    "findings show",
-    "findings add",
-    "findings resolve",
     // Not bare "roster": safe commands match as a prefix, so it would allow
     // roster set, disable and remove too. "roster list" is the same read.
     "roster list",
@@ -238,9 +232,6 @@ pub const DREAM_READ_COMMANDS: &[&str] = &[
     "history",
     "friction list",
     "friction show",
-    // What is already found and open (it files through dream finding).
-    "findings list",
-    "findings show",
     "roster list",
     "roster show",
     // The index, read only: what a dream checks a claim against (no crawl,
@@ -1696,15 +1687,11 @@ mod tests {
             );
         }
         for p in &prefixes {
-            // A finding is closed by the agent it was routed to, and agents may
-            // claim friction with `friction accept`, while closing friction
-            // (`friction resolve`) and naming owners stay prompted.
+            // Closing friction (`friction resolve`) stays prompted until its
+            // dedicated pre-allow commit.
             assert!(
-                !((p.contains("resolve") && !p.contains("findings resolve"))
-                    || p == "agent friction"
-                    || p == "agent findings"
-                    || p.contains("findings owner")),
-                "pre-allowed {p:?}: resolving friction and naming owners is for people"
+                !(p.contains("resolve") || p == "agent friction"),
+                "pre-allowed {p:?}: resolving friction stays prompted"
             );
             assert!(
                 !p.contains("unlink"),

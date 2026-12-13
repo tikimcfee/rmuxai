@@ -34,9 +34,9 @@ use uuid::Uuid;
 
 use crate::client::{Conn, Msg, SubscribeKey, Subscription};
 use crate::contract::{
-    CHANGED_AGENTS, CHANGED_DECISIONS, CHANGED_FINDINGS, CHANGED_FLEET, CHANGED_FRICTION,
-    CHANGED_JOBS, CHANGED_PRACTICE, CHANGED_RESTART, CHANGED_SESSIONS, CHANGED_STATE,
-    CHANGED_STORE, CHANGED_TASKS, ChangedEvent, subject_all_status, subject_changed,
+    CHANGED_AGENTS, CHANGED_DECISIONS, CHANGED_FLEET, CHANGED_FRICTION, CHANGED_JOBS,
+    CHANGED_PRACTICE, CHANGED_RESTART, CHANGED_SESSIONS, CHANGED_STATE, CHANGED_STORE,
+    CHANGED_TASKS, ChangedEvent, subject_all_status, subject_changed,
     subject_client_focus, subject_focus, subject_lifecycle, subject_message, subject_session,
     validate_host,
 };
@@ -661,7 +661,7 @@ impl Drop for HostVersionFunnel {
 /// `db_bytes`), so `agent/*/status`, `agent/*/lifecycle`, `message`, `session`,
 /// `focus`, `focus/*`, and every `changed` kind that writes a counted table or
 /// `HostView` slice (`friction`, `roster`, `history`, `tasks`, `decisions`,
-/// `usage`, `practice`, `sessions`, `data`, `jobs`, `findings`, `state`)
+/// `usage`, `practice`, `sessions`, `data`, `jobs`, `state`)
 /// invalidate the reply cache. Only `changed(restart)` (a pure in-memory
 /// turn-boundary phase broadcast) bumps `host_ver` without invalidating the
 /// manage reply cache. Malformed `changed` payloads fail safe by returning
@@ -712,7 +712,6 @@ pub(crate) fn event_absorbed_slices(prefix: &str, msg: &Msg) -> AbsorbedSlices {
             CHANGED_TASKS => AbsorbedSlices::One(CHANGED_TASKS),
             CHANGED_DECISIONS => AbsorbedSlices::One(CHANGED_DECISIONS),
             CHANGED_JOBS => AbsorbedSlices::One(CHANGED_JOBS),
-            CHANGED_FINDINGS => AbsorbedSlices::One(CHANGED_FINDINGS),
             CHANGED_FLEET => AbsorbedSlices::One(CHANGED_FLEET),
             CHANGED_PRACTICE => AbsorbedSlices::One(CHANGED_PRACTICE),
             CHANGED_STORE => AbsorbedSlices::All,
@@ -1063,10 +1062,10 @@ mod tests {
     use crate::client::{Msg, SubscribeKey, Subscription};
     use crate::client_focus::ClientFocus;
     use crate::contract::{
-        CHANGED_AGENTS, CHANGED_DATA, CHANGED_DECISIONS, CHANGED_FINDINGS, CHANGED_FLEET,
-        CHANGED_FRICTION, CHANGED_HISTORY, CHANGED_JOBS, CHANGED_RESTART, CHANGED_ROSTER,
-        CHANGED_SESSIONS, CHANGED_STORE, CHANGED_TASKS, CHANGED_USAGE, ChangedEvent, FocusEvent,
-        StatusEvent, subject_changed, subject_client_focus, subject_focus, subject_status,
+        CHANGED_AGENTS, CHANGED_DATA, CHANGED_DECISIONS, CHANGED_FLEET, CHANGED_FRICTION,
+        CHANGED_HISTORY, CHANGED_JOBS, CHANGED_RESTART, CHANGED_ROSTER, CHANGED_SESSIONS,
+        CHANGED_STORE, CHANGED_TASKS, CHANGED_USAGE, ChangedEvent, FocusEvent, StatusEvent,
+        subject_changed, subject_client_focus, subject_focus, subject_status,
     };
 
     const TIMEOUT: Duration = Duration::from_secs(5);
@@ -1104,7 +1103,6 @@ mod tests {
             (CHANGED_TASKS.to_string(), 0),
             (CHANGED_DECISIONS.to_string(), 0),
             (CHANGED_JOBS.to_string(), 0),
-            (CHANGED_FINDINGS.to_string(), 0),
             (CHANGED_FLEET.to_string(), 0),
         ]);
         for &(k, v) in entries {
@@ -1798,7 +1796,7 @@ mod tests {
     }
 
     #[test]
-    fn healthy_jobs_findings_and_focus_events_do_not_hide_killed_agents_write() {
+    fn healthy_jobs_and_focus_events_do_not_hide_killed_agents_write() {
         let (msg_tx, sub) = Subscription::from_test_channel(16);
         let state = Arc::new(HostVersionState::new());
         let snap = Arc::new(Mutex::new(slice_snap(&[])));
@@ -1823,19 +1821,15 @@ mod tests {
         .unwrap();
 
         // Killed writer commits to `agents` (0 -> 1); concurrently healthy jobs,
-        // findings, focus, and client_focus writers commit and deliver their
+        // focus, and client_focus writers commit and deliver their
         // Zenoh events BEFORE the store wake. None of them may absorb `agents`!
         *snap.lock().unwrap() = slice_snap(&[
             (CHANGED_AGENTS, 1),
             (CHANGED_JOBS, 1),
-            (CHANGED_FINDINGS, 1),
             (CHANGED_FLEET, 2),
         ]);
         msg_tx
             .try_send(changed_msg("workstation", CHANGED_JOBS))
-            .unwrap();
-        msg_tx
-            .try_send(changed_msg("workstation", CHANGED_FINDINGS))
             .unwrap();
         msg_tx
             .try_send(Msg::new(
@@ -1863,17 +1857,17 @@ mod tests {
                 .unwrap(),
             ))
             .unwrap();
-        for _ in 0..4 {
+        for _ in 0..3 {
             let _ = ev_rx.recv_timeout(TIMEOUT).unwrap();
         }
-        assert_eq!(state.host_ver(), 5);
+        assert_eq!(state.host_ver(), 4);
 
-        // Now the store wake arrives: `jobs`, `findings`, and `fleet` were
+        // Now the store wake arrives: `jobs` and `fleet` were
         // absorbed by their own healthy events, while `agents` was NOT absorbed
         // and MUST emit exact `Changed("agents")`!
         wake.notify();
         let ev = ev_rx.recv_timeout(TIMEOUT).unwrap();
-        assert_eq!(ev.host_ver, 6);
+        assert_eq!(ev.host_ver, 5);
         assert!(matches!(
             ev.event,
             agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_AGENTS && c.id.is_empty()

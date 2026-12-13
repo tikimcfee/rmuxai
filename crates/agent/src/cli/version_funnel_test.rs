@@ -9,9 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use agent_bus::{
-    AGENT_CHANGE_SPAWNED, CHANGED_AGENTS, CHANGED_DECISIONS, CHANGED_FINDINGS, CHANGED_FLEET,
-    CHANGED_FRICTION, CHANGED_HISTORY, CHANGED_JOBS, CHANGED_SESSIONS, CHANGED_STATE,
-    CHANGED_TASKS, ChangedEvent, Context, DEFAULT_RPC_TIMEOUT, DecisionKind, DecisionNeeds,
+    AGENT_CHANGE_SPAWNED, CHANGED_AGENTS, CHANGED_DECISIONS, CHANGED_FLEET, CHANGED_FRICTION,
+    CHANGED_HISTORY, CHANGED_JOBS, CHANGED_SESSIONS, CHANGED_STATE, CHANGED_TASKS, ChangedEvent, Context, DEFAULT_RPC_TIMEOUT, DecisionKind, DecisionNeeds,
     FleetHost, FleetRequest, HostVersionFunnel, HostVersionState, OP_FLEET, OP_MANAGE, RPCResponse,
     RpcClient, StoreBackstop, TEMPLATE_START, TaskAction, TaskConfigSetCheckRequest,
     TaskConfigSetFloorRequest, TaskRequest, TemplateRequest, decode_agent_change,
@@ -283,79 +282,7 @@ fn test_audited_write_paths_bump_host_ver_and_invalidate_manage_cache() {
     must_run(&mut env, &["brief", "clear", "wire-notes"]);
     flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "brief clear");
 
-    // 8. Findings write sites (`CHANGED_FINDINGS`), including `findings route`.
-    // `create_live_agent` already created `rpc-cli-worker`; report it idle so
-    // findings routing can deliver to it.
-    env.service()
-        .report(
-            "worker",
-            StatusReport {
-                status: agent_service::AGENT_STATUS_IDLE,
-                event: "Stop".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "worker idle report");
-
-    must_run(&mut env, &["findings", "owner", "set", "machine", "worker"]);
-    flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "findings owner set");
-    must_run(&mut env, &["findings", "owner", "clear", "machine"]);
-    flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "findings owner clear");
-    must_run(
-        &mut env,
-        &[
-            "findings",
-            "add",
-            "funnel finding",
-            "--project",
-            "machine",
-            "--kind",
-            "bug",
-        ],
-    );
-    flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "findings add");
-
-    // Setting the owner with an open waiting finding triggers `route_finding`:
-    // owner set (`CHANGED_FINDINGS`) + send to worker (`message`) + route (`CHANGED_FINDINGS`) = +3.
-    let mut findings_sub = bus.conn.subscribe(&subject_changed("local")).unwrap();
-    bus.conn.flush().unwrap();
-    must_run(&mut env, &["findings", "owner", "set", "machine", "worker"]);
-    flush_and_expect_ver(
-        &env,
-        &host_ver,
-        &mut expected,
-        3,
-        "findings owner set + route",
-    );
-    let mut routed_ids = Vec::new();
-    for _ in 0..2 {
-        let (c, _) = Context::with_timeout(&Context::background(), WAIT);
-        let msg = findings_sub
-            .next_msg_ctx(&c)
-            .expect("findings changed event");
-        let ev = decode_changed_event(&msg).unwrap();
-        assert_eq!(ev.what, CHANGED_FINDINGS);
-        routed_ids.push(ev.id);
-    }
-    assert!(
-        routed_ids.iter().any(|id| id == "1"),
-        "findings route must publish CHANGED_FINDINGS for finding #1: {routed_ids:?}"
-    );
-    let _ = findings_sub.unsubscribe();
-
-    must_run(&mut env, &["findings", "owner", "clear", "machine"]);
-    flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "findings owner clear 2");
-    must_run(&mut env, &["findings", "resolve", "1", "--note", "done"]);
-    flush_and_expect_ver(
-        &env,
-        &host_ver,
-        &mut expected,
-        2,
-        "findings resolve + tell owner",
-    );
-
-    // 9. Manage untrack/track (`CHANGED_SESSIONS`), backup (`CHANGED_DATA`), and prune (`CHANGED_DATA`).
+    // 8. Manage untrack/track (`CHANGED_SESSIONS`), backup (`CHANGED_DATA`), and prune (`CHANGED_DATA`).
     must_run(
         &mut env,
         &[
@@ -1753,31 +1680,12 @@ fn test_store_backstop_emits_exact_slice_names_across_all_eight_slices() {
         agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_JOBS && c.id.is_empty()
     ));
 
-    // 7. Findings slice (`findings`), separate from `agents` and `jobs`.
-    external
-        .add_finding(&agent_store::Finding {
-            uid: "silent-finding".into(),
-            host: "local".into(),
-            filed_by: "silent-agent".into(),
-            project: "proj".into(),
-            kind: "bug".into(),
-            summary: "silent finding".into(),
-            ..Default::default()
-        })
-        .unwrap();
+    // 7. Fleet metadata slice (`host_state`), separate from `agents`.
+    external.set_host_state("focus", "silent-agent").unwrap();
     let e7 = ev_rx.recv_timeout(WAIT).unwrap();
     assert_eq!(e7.host_ver, 8);
     assert!(matches!(
         e7.event,
-        agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_FINDINGS && c.id.is_empty()
-    ));
-
-    // 8. Fleet metadata slice (`host_state`), separate from `agents`.
-    external.set_host_state("focus", "silent-agent").unwrap();
-    let e8 = ev_rx.recv_timeout(WAIT).unwrap();
-    assert_eq!(e8.host_ver, 9);
-    assert!(matches!(
-        e8.event,
         agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_FLEET && c.id.is_empty()
     ));
 

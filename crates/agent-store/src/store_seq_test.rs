@@ -5,15 +5,14 @@ use std::time::Duration;
 use rusqlite::Connection;
 use tempfile::tempdir;
 
-use crate::findings::Finding;
 use crate::gotime::Time;
 use crate::manage::UsageRow;
 use crate::models::{Agent, CommandRecord, Friction, StateEntry};
 use crate::session_reports::{PUBLISHED_SESSION_EVENTS, SessionReport};
 use crate::sqlite::Store;
 use crate::store_seq::{
-    SEQ_SLICE_AGENTS, SEQ_SLICE_DECISIONS, SEQ_SLICE_FINDINGS, SEQ_SLICE_FLEET, SEQ_SLICE_FRICTION,
-    SEQ_SLICE_JOBS, SEQ_SLICE_PRACTICE, SEQ_SLICE_SESSIONS, SEQ_SLICE_TASKS, STORE_META_TABLE,
+    SEQ_SLICE_AGENTS, SEQ_SLICE_DECISIONS, SEQ_SLICE_FLEET, SEQ_SLICE_FRICTION, SEQ_SLICE_JOBS,
+    SEQ_SLICE_PRACTICE, SEQ_SLICE_SESSIONS, SEQ_SLICE_TASKS, STORE_META_TABLE,
     STORE_SLICE_SEQ_TABLE, StoreSeqReader, StoreWriteBarrier, TRACKED_SEQ_SLICES,
     TRACKED_SEQ_TABLES, TRACKED_TABLE_SLICES, TRIGGER_SCHEMA_VERSION, canonicalize_db_path,
 };
@@ -572,7 +571,6 @@ fn per_slice_counters_track_all_five_slices_independently() {
         BTreeMap::from([
             (SEQ_SLICE_AGENTS.to_string(), 0),
             (SEQ_SLICE_DECISIONS.to_string(), 0),
-            (SEQ_SLICE_FINDINGS.to_string(), 0),
             (SEQ_SLICE_FLEET.to_string(), 0),
             (SEQ_SLICE_FRICTION.to_string(), 0),
             (SEQ_SLICE_JOBS.to_string(), 0),
@@ -663,7 +661,6 @@ fn per_slice_counters_track_all_five_slices_independently() {
     assert_eq!(s5.slices[SEQ_SLICE_TASKS], s4.slices[SEQ_SLICE_TASKS]);
     assert!(s5.slices[SEQ_SLICE_DECISIONS] > 0);
     assert_eq!(s5.slices[SEQ_SLICE_JOBS], 0);
-    assert_eq!(s5.slices[SEQ_SLICE_FINDINGS], 0);
     assert_eq!(s5.slices[SEQ_SLICE_FLEET], 0);
 
     // 6. Jobs slice (`jobs`) moves independently of `agents`.
@@ -678,36 +675,17 @@ fn per_slice_counters_track_all_five_slices_independently() {
     let s6 = reader.read_snapshot().unwrap().unwrap();
     assert_eq!(s6.slices[SEQ_SLICE_AGENTS], s5.slices[SEQ_SLICE_AGENTS]);
     assert!(s6.slices[SEQ_SLICE_JOBS] > 0);
-    assert_eq!(s6.slices[SEQ_SLICE_FINDINGS], 0);
     assert_eq!(s6.slices[SEQ_SLICE_FLEET], 0);
 
-    // 7. Findings slice (`findings`) moves independently of `agents` and `jobs`.
-    store
-        .add_finding(&Finding {
-            uid: "f-slice".into(),
-            host: "workstation".into(),
-            filed_by: "alpha".into(),
-            project: "proj".into(),
-            kind: "bug".into(),
-            summary: "slice finding".into(),
-            ..Default::default()
-        })
-        .unwrap();
+    // 7. Fleet slice (`host_state`) moves independently of `agents`/`jobs`.
+    store.set_host_state("focus", "alpha").unwrap();
     let s7 = reader.read_snapshot().unwrap().unwrap();
     assert_eq!(s7.slices[SEQ_SLICE_AGENTS], s6.slices[SEQ_SLICE_AGENTS]);
     assert_eq!(s7.slices[SEQ_SLICE_JOBS], s6.slices[SEQ_SLICE_JOBS]);
-    assert!(s7.slices[SEQ_SLICE_FINDINGS] > 0);
-    assert_eq!(s7.slices[SEQ_SLICE_FLEET], 0);
-
-    // 8. Fleet slice (`host_state`) moves independently of `agents`/`jobs`/`findings`.
-    store.set_host_state("focus", "alpha").unwrap();
-    let s8 = reader.read_snapshot().unwrap().unwrap();
-    assert_eq!(s8.slices[SEQ_SLICE_AGENTS], s7.slices[SEQ_SLICE_AGENTS]);
-    assert_eq!(s8.slices[SEQ_SLICE_FINDINGS], s7.slices[SEQ_SLICE_FINDINGS]);
-    assert!(s8.slices[SEQ_SLICE_FLEET] > 0);
+    assert!(s7.slices[SEQ_SLICE_FLEET] > 0);
     assert_eq!(
-        s8.total,
-        s8.slices.values().sum::<i64>(),
+        s7.total,
+        s7.slices.values().sum::<i64>(),
         "total seq must equal sum of all per-slice counters on a fresh v3 store"
     );
 }
@@ -721,6 +699,11 @@ fn store_in_tx_immediate_waits_under_wal_contention_without_immediate_sqlite_bus
     let dry = ro.prune(&Time::now(), true).unwrap();
     assert!(dry.rows.is_empty());
     drop(ro);
+
+    let dream = store
+        .open_dream("workstation", &[], |_| "dream-1".into())
+        .unwrap();
+    let dream_id = dream.id;
 
     // Hold WAL_WRITE_LOCK on an external connection (simulating a concurrent
     // writer or WAL write barrier).
@@ -752,7 +735,7 @@ fn store_in_tx_immediate_waits_under_wal_contention_without_immediate_sqlite_bus
         deferred.busy_timeout(Duration::from_secs(5)).unwrap();
         deferred.execute_batch("BEGIN DEFERRED;").unwrap();
         let _: i64 = deferred
-            .query_row("SELECT COUNT(*) FROM findings", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM dream_proposals", [], |r| r.get(0))
             .unwrap();
         let upgrade_err = deferred
             .execute(
@@ -767,7 +750,7 @@ fn store_in_tx_immediate_waits_under_wal_contention_without_immediate_sqlite_bus
         let _ = deferred.execute_batch("ROLLBACK;");
     }
 
-    // Now exercise `Store::add_finding`, which executes SELECT then INSERT
+    // Now exercise `Store::add_proposal`, which executes SELECT then INSERT
     // inside `Store::in_tx`. Because `in_tx` uses `BEGIN IMMEDIATE`, SQLite
     // invokes the connection's busy handler / busy_timeout and waits cleanly
     // instead of failing immediately with SQLITE_BUSY!
@@ -793,18 +776,17 @@ fn store_in_tx_immediate_waits_under_wal_contention_without_immediate_sqlite_bus
     }
 
     let writer_thread = std::thread::spawn(move || {
-        store.add_finding(&Finding {
-            uid: "f-contention".into(),
-            host: "workstation".into(),
-            filed_by: "alpha".into(),
-            project: "proj".into(),
-            kind: "bug".into(),
-            summary: "concurrent immediate tx survives contention".into(),
-            ..Default::default()
-        })
+        store.add_proposal(
+            dream_id,
+            "alpha",
+            "rule",
+            "concurrent immediate tx survives contention",
+            "test contention",
+            &[],
+        )
     });
 
-    // Wait until `Store::add_finding` actually hits WAL_WRITE_LOCK contention.
+    // Wait until `Store::add_proposal` actually hits WAL_WRITE_LOCK contention.
     contended_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("Store::in_tx must wait via busy handler on BEGIN IMMEDIATE");
