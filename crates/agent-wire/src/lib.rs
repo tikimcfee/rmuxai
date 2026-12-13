@@ -1511,7 +1511,10 @@ mod tests {
         assert_eq!(report_compat_status("cancelled", ""), "wontfix");
 
         let body = encode_report_body_headers("bug", "rules/10-work.md", "breaks on retry");
-        assert_eq!(body, "Kind: bug\nPractice: rules/10-work.md\n\nbreaks on retry");
+        assert_eq!(
+            body,
+            "Kind: bug\nPractice: rules/10-work.md\n\nbreaks on retry"
+        );
         assert_eq!(
             parse_report_body_headers(&body),
             (Some("bug"), Some("rules/10-work.md"), "breaks on retry")
@@ -1520,7 +1523,10 @@ mod tests {
         // Default kind `"other"` is omitted; dream finding kinds like `stale-doc` parse.
         let other = encode_report_body_headers("other", "", "plain detail");
         assert_eq!(other, "plain detail");
-        assert_eq!(parse_report_body_headers(&other), (None, None, "plain detail"));
+        assert_eq!(
+            parse_report_body_headers(&other),
+            (None, None, "plain detail")
+        );
 
         let dream = encode_report_body_headers("stale-doc", "", "line 1\nline 2");
         assert_eq!(

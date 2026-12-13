@@ -1,0 +1,24 @@
+Requeue appends a new waiting entry to this host's local task outbox with the
+same action as the refused entry <seq> (accepting N or #N) and a fresh
+idempotency key, then wakes the local OutboxWatcher to deliver it.
+
+Both task_outbox and task_outbox_acks stay append-only; once requeued, the
+original refused entry is no longer counted in `agent fleet` or listed by
+`agent task outbox`.
+
+Usage:
+  agent task outbox requeue <seq> [flags]
+
+Examples:
+  agent task outbox requeue 2
+  agent task outbox requeue 2 --json
+
+Flags:
+  -h, --help   help for requeue
+      --json   Print the requeued entry receipt as JSON
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

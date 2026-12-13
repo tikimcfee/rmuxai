@@ -57,7 +57,11 @@ pub(crate) const TASK_OUTBOX_SCHEMA: &str = r#"
 /// (O1) in place.
 pub(crate) const TASK_OUTBOX_ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("task_outbox", "requeue_of", "INTEGER NOT NULL DEFAULT 0"),
-    ("task_applied", "applied_by_host", "TEXT NOT NULL DEFAULT ''"),
+    (
+        "task_applied",
+        "applied_by_host",
+        "TEXT NOT NULL DEFAULT ''",
+    ),
 ];
 
 /// One row of `task_outbox`.
@@ -1581,7 +1585,10 @@ impl Store {
                 &input.applied_by_host,
                 &applied_at,
             )?;
-            Ok((OutboxApplyStoreOutcome::Applied { item_id: id }, linked_target))
+            Ok((
+                OutboxApplyStoreOutcome::Applied { item_id: id },
+                linked_target,
+            ))
         })
     }
 

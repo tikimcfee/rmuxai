@@ -2,8 +2,8 @@
 
 use anyhow::{Result, bail};
 
-use agent_bus::{FrictionRequest, FrictionResponse};
 pub use agent_bus::FRICTION_MOVED_REFUSAL;
+use agent_bus::{FrictionRequest, FrictionResponse};
 
 use super::agent_service::AgentService;
 

@@ -663,7 +663,12 @@ fn service_outbox_import_legacy_maps_all_statuses_preserves_timestamps_and_links
     else {
         panic!("expected OutboxApplied");
     };
-    assert_eq!(hist_res[0].outcome, OutboxOutcome::Applied, "{:?}", hist_res[0]);
+    assert_eq!(
+        hist_res[0].outcome,
+        OutboxOutcome::Applied,
+        "{:?}",
+        hist_res[0]
+    );
     let hist = by_ref("friction:old-laptop#99");
     assert_eq!(hist.item.origin_host, "old-laptop");
     assert_eq!(hist.item.legacy_ref, "friction:old-laptop#99");
@@ -783,7 +788,10 @@ fn service_outbox_enforces_o1_host_scoped_replay_o2_transient_errors_o6_dups_and
     assert_eq!(links.len(), 1);
     assert_eq!(links[0].report_id, *orig_id);
     // S3: both ends bumped version via `bump_item_tx` and both announced via `CHANGED_TASKS`.
-    assert_eq!(hub_store.get_task_item(orig_id).unwrap().unwrap().version, 2);
+    assert_eq!(
+        hub_store.get_task_item(orig_id).unwrap().unwrap().version,
+        2
+    );
     assert_eq!(hub_store.get_task_item(dup_id).unwrap().unwrap().version, 2);
     let announced: Vec<String> = events
         .changed
