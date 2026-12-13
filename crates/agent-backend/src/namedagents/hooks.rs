@@ -282,7 +282,7 @@ pub(crate) fn unfaint_from(line: &str, mut dim: bool, mut grey: bool) -> String 
         let Some(ch) = line[i..].chars().next() else {
             break;
         };
-        if !dim && !grey {
+        if !dim && !grey && ch != '\x1b' {
             out.push(ch);
         }
         i += ch.len_utf8();

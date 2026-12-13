@@ -80,6 +80,11 @@ fn test_claude_dialog() {
             CLAUDE_BASH_DIALOG.to_string(),
             Some(("Bash command", "1. Yes")),
         ),
+        (
+            "unterminated OSC above dialog leaves lines below intact",
+            format!("  prior line \x1b]8;;file:///work/a.md\n{CLAUDE_BASH_DIALOG}"),
+            Some(("Bash command", "1. Yes")),
+        ),
         ("busy", read_screen("claude-busy.txt"), None),
         ("idle", read_screen("claude-idle.txt"), None),
         ("running turn", CLAUDE_RUNNING.to_string(), None),

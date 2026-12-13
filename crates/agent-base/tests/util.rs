@@ -43,6 +43,16 @@ fn test_terminal_escape_len() {
         ("osc bel", "\x1b]0;title\x07text", Some(10)),
         ("dcs st", "\x1bP1$r\x1b\\text", Some(7)),
         ("short esc", "\x1b(Btext", Some(3)),
+        (
+            "unmatched esc newline before later csi",
+            "\x1b\n\x1b[31m",
+            None,
+        ),
+        (
+            "unmatched esc non-ascii before later csi",
+            "\x1bé\x1b[31m",
+            None,
+        ),
     ];
     for (name, input, want) in cases {
         assert_eq!(

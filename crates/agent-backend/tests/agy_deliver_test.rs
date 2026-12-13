@@ -675,4 +675,58 @@ fn test_agy_input_text_osc8_on_prompt_line() {
         Some("real input"),
         "typed text after OSC 8 close must still be read"
     );
+    assert_eq!(
+        b.input_text(&screen("\x1b[94m>\x1b[0m \x1bétext"))
+            .as_deref(),
+        Some("étext"),
+        "lone unmatched ESC must be dropped by unfaint_from"
+    );
+}
+
+/// An unterminated OSC sequence on an earlier line must not swallow the
+/// sign-in menu below it (per-line escape stripping).
+#[test]
+fn test_agy_sign_in_prompt_survives_unterminated_osc_above() {
+    let b = namedagents::new_agy_backend();
+    let screen = [
+        "  prior line \x1b]8;;file:///work/a.md",
+        "Select login method:",
+        "  > 1. Google OAuth",
+        "    2. API key",
+        "  ↑↓ Navigate · Enter Select",
+    ]
+    .join("\n");
+    assert!(
+        b.sign_in_prompt(&screen).is_some(),
+        "sign_in_prompt must still match lines below an unterminated OSC"
+    );
+}
+
+/// Trailing escape-only lines below the footer and escape-only blank lines
+/// above the input box must be stripped before blank-line popping and the
+/// Interrupted scan.
+#[test]
+fn test_agy_at_prompt_and_footer_ignore_trailing_escape_only_line() {
+    let b = namedagents::new_agy_backend();
+    let rule = format!("\x1b[0;90m{AGY_RULE}\x1b[0m");
+    let screen = [
+        "\x1b[33mInterrupted · What should Antigravity CLI do instead?\x1b[0m",
+        "\x1b[0m\x1b]8;;\x1b\\",
+        &rule,
+        "\x1b[94m>\x1b[0m",
+        &rule,
+        "? for shortcuts · 2 task(s) · /tasks",
+        "\x1b]8;;\x1b\\\x1b[0m",
+    ]
+    .join("\n");
+    assert_eq!(
+        b.at_prompt(&screen).as_deref(),
+        Some("interrupted"),
+        "at_prompt must strip trailing escape-only lines and scan stripped Interrupted lines"
+    );
+    assert_eq!(
+        namedagents::agy_footer_running_tasks(&screen),
+        Some(2),
+        "agy_footer_running_tasks must ignore trailing escape-only lines"
+    );
 }
