@@ -4162,6 +4162,19 @@ impl Store {
         }))
     }
 
+    /// Whether the store holds any work item (false on a pre-task store).
+    pub fn has_task_items(&self) -> Result<bool> {
+        let conn = self.conn();
+        if !has_table(self, &conn, "task_items")? {
+            return Ok(false);
+        }
+        Ok(
+            query_one(&conn, "SELECT 1 FROM task_items LIMIT 1", [], |r| int(r, 0))
+                .context("reading task_items")?
+                .is_some(),
+        )
+    }
+
     /// The notes of one kind (`note`: the ones people and agents wrote), by
     /// item, oldest first: of the items `ids` names, or every item's when it
     /// is empty (empty on a pre-task read-only store).

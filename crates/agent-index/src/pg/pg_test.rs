@@ -1166,8 +1166,9 @@ fn work_corpus_partial_upsert_and_migration() {
     report2.state = "done".into();
     report2.outcome = "commit".into();
     report2.resolution = "fixed by hub-t2".into();
+    let t1 = ["work:hub-t1".to_string()];
     let n = super::side::work_note(&report2, &projects);
-    let rep = super::sync::sync_side_ids(pg, "work", &[n], &["work:hub-t1".to_string()]).unwrap();
+    let rep = super::sync::sync_side_ids(pg, "work", &[n], Some(&t1)).unwrap();
     assert_eq!((rep.written, rep.deleted), (1, 0), "{rep:?}");
     assert!(row(pg, "work:hub-t1").0.ends_with("Fix: fixed by hub-t2"));
     assert_eq!(
@@ -1176,19 +1177,53 @@ fn work_corpus_partial_upsert_and_migration() {
         "the other row is untouched"
     );
     assert_eq!(edges(pg), both, "its edges came back from its own note");
-    // The same note again writes nothing.
+    // The same note again writes nothing; given twice (two ids that name
+    // one item), it is written once.
     let n = super::side::work_note(&report2, &projects);
-    let rep = super::sync::sync_side_ids(pg, "work", &[n], &["work:hub-t1".to_string()]).unwrap();
+    let rep = super::sync::sync_side_ids(pg, "work", &[n], Some(&t1)).unwrap();
     assert_eq!((rep.written, rep.deleted), (0, 0), "{rep:?}");
+    report2.resolution = "fixed by hub-t2, again".into();
+    let n = super::side::work_note(&report2, &projects);
+    let rep = super::sync::sync_side_ids(pg, "work", &[n.clone(), n], Some(&t1)).unwrap();
+    assert_eq!((rep.written, rep.deleted), (1, 0), "{rep:?}");
     // The task reopened (out of the corpus): its row and edge go.
-    let rep = super::sync::sync_side_ids(pg, "work", &[], &["work:hub-t2".to_string()]).unwrap();
+    let t2 = ["work:hub-t2".to_string()];
+    let rep = super::sync::sync_side_ids(pg, "work", &[], Some(&t2)).unwrap();
     assert_eq!(rep.deleted, 1);
     assert_eq!(ids(pg), ["work:hub-t1"]);
     assert_eq!(edges(pg), both[..1]);
     // A note the ids don't name is refused.
     let n = super::side::work_note(&report2, &projects);
-    assert!(super::sync::sync_side_ids(pg, "work", &[n], &["work:hub-t2".to_string()]).is_err());
-    assert_eq!(super::sync::side_ids(pg, "work").unwrap(), ["work:hub-t1"]);
+    assert!(super::sync::sync_side_ids(pg, "work", &[n], Some(&t2)).is_err());
+    assert_eq!(ids(pg), ["work:hub-t1"]);
+    // The whole corpus (None): it becomes exactly the notes given, and a
+    // friction row left from before S2 goes with its edge.
+    let old = super::sync::SideNote {
+        id: "friction:u8".into(),
+        corpus: "friction".into(),
+        kind: "friction".into(),
+        name: "u8".into(),
+        body: "Something in `src/deliver.rs` broke.".into(),
+        refs: vec!["src/deliver.rs".into()],
+        ..Default::default()
+    };
+    let keep_t1 = super::sync::SideNote {
+        id: "work:hub-t1".into(),
+        keep: true,
+        ..Default::default()
+    };
+    super::sync::sync_with(&ix.conn, pg, false, Some(&[old, keep_t1])).unwrap();
+    assert_eq!(ids(pg), ["friction:u8", "work:hub-t1"]);
+    let (_, task) = work_pair(1);
+    let notes = vec![super::side::work_note(&task, &projects)];
+    let rep = super::sync::sync_side_ids(pg, "work", &notes, None).unwrap();
+    assert_eq!((rep.written, rep.deleted), (1, 2), "{rep:?}");
+    assert_eq!(ids(pg), ["work:hub-t2"]);
+    let friction_edges: i64 = pg
+        .query("SELECT count(*) FROM edges WHERE origin = 'friction'", &[])
+        .unwrap()[0]
+        .get(0);
+    assert_eq!(friction_edges, 0);
 }
 
 /// Memory notes and work items: written by the sync from what the

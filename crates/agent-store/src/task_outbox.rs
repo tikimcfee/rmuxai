@@ -1845,18 +1845,29 @@ impl Store {
     /// report item, for compat views and index corpus metadata (legacy `kind`,
     /// `practice_path`, `cwd`, `legacy_uid`).
     pub fn list_report_import_meta(&self) -> Result<HashMap<String, BTreeMap<String, Value>>> {
+        self.list_report_import_meta_of(&[])
+    }
+
+    /// [`Self::list_report_import_meta`] of the reports `ids` names (every
+    /// report's when it is empty).
+    pub fn list_report_import_meta_of(
+        &self,
+        ids: &[String],
+    ) -> Result<HashMap<String, BTreeMap<String, Value>>> {
         let conn = self.conn();
         if !has_table(self, &conn, "task_notes")? || !has_table(self, &conn, "task_items")? {
             return Ok(HashMap::new());
         }
+        let ids_json = serde_json::to_string(ids)?;
         let rows = query_all(
             &conn,
             "SELECT n.item_id, n.meta
              FROM task_notes n
              JOIN task_items i ON i.id = n.item_id
              WHERE i.kind = 'report' AND n.kind = 'import'
+               AND (?1 = '[]' OR n.item_id IN (SELECT value FROM json_each(?1)))
              ORDER BY n.id ASC",
-            [],
+            [ids_json],
             |r| Ok((text(r, 0)?, text(r, 1)?)),
         )
         .context("reading report import note metadata")?;

@@ -338,7 +338,7 @@ fn friction_add_prints_seen_before_from_the_index() {
     assert_eq!(out, "Filed report local-t1 (bug).\n");
     assert!(
         h.stderr()
-            .contains("Seen before: not searched (no index on this host)."),
+            .contains("Seen before: not searched (no index server on this host)."),
         "{}",
         h.stderr()
     );

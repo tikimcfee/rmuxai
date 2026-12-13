@@ -633,7 +633,9 @@ fn spawn_as(
         out.push('\n');
     }
     ctx.write_out(&out)?;
-    if !task_id.is_empty() {
+    // (Not when the task store didn't answer just now: asking it again
+    // would only wait again.)
+    if !task_id.is_empty() && !matches!(reg_out.status, SpawnTaskStatus::StoreUnreachable) {
         super::index::print_seen_before_task(ctx, &task_id);
     }
     if args.attach {

@@ -422,7 +422,10 @@ fn follow_until(
 ) {
     let (tx, rx) = mpsc::channel();
     let handle = std::thread::spawn(move || {
-        follow_task_changes(&control_sock, &connect, &mut |c| {
+        // A stop signal never given (both ends live while it runs).
+        let (stop_rd, _stop_wr) = std::os::unix::net::UnixStream::pair().unwrap();
+        let stop = std::os::fd::AsRawFd::as_raw_fd(&stop_rd);
+        follow_task_changes(&control_sock, &connect, stop, &mut |c| {
             let done = c == TaskChange::Id(stop_at.clone());
             let _ = tx.send(c);
             !done

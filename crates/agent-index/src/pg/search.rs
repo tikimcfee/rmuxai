@@ -971,7 +971,16 @@ pub fn search_grouped(
         .filter(|c| !CRAWLED.contains(&c.as_str()))
         .cloned()
         .collect();
-    let group_limit = |cs: &[String]| cs.iter().map(|c| cfg.corpus_group(c).0).sum::<usize>();
+    // One corpus asked for with a limit (intake's `--corpus work`): the
+    // limit is that group's, not the corpus's default share.
+    let group_len = |c: &str| {
+        if asked.len() == 1 && o.limit > 0 {
+            o.limit
+        } else {
+            cfg.corpus_group(c).0
+        }
+    };
+    let group_limit = |cs: &[String]| cs.iter().map(|c| group_len(c)).sum::<usize>();
     let mut out: Option<SearchResult> = None;
     let mut by_corpus: BTreeMap<String, (Vec<Hit>, usize)> = BTreeMap::new();
     if !crawled.is_empty() {
@@ -1043,9 +1052,9 @@ pub fn search_grouped(
     }
     let mut groups = Vec::new();
     for c in &asked {
-        let (lim, budget) = cfg.corpus_group(c);
+        let budget = cfg.corpus_group(c).1;
         let (mut hits, n) = by_corpus.remove(c).unwrap_or_default();
-        hits.truncate(lim);
+        hits.truncate(group_len(c));
         for (i, h) in hits.iter_mut().enumerate() {
             h.rank = i + 1;
         }

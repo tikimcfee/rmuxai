@@ -1385,31 +1385,56 @@ fn sync_inner(
     Ok(rep)
 }
 
+/// The corpus a side corpus was called before, whose rows are its own (the
+/// work corpus's friction rows, before S2).
+fn legacy_corpus(corpus: &str) -> Option<&'static str> {
+    (corpus == "work").then_some("friction")
+}
+
 /// One side corpus's notes, brought up to date by id: each of `ids` (note
 /// ids, `work:<item id>`) is written from the note in `notes` that has it,
-/// or removed when none does; every other row stays as it is. The
-/// watcher's upsert for a work item that changed (docs/INDEX-V2.md, "The
-/// work corpus"); the full side sync ([`sync_with`]) is the catch-up.
+/// or removed when none does; every other row stays as it is. With `ids`
+/// None, the corpus becomes exactly `notes` (its rows read inside the
+/// sync's lock; the rows of its old name, `friction` for `work`, go too).
+/// Notes sharing an id are written once (the last). The watcher's upsert
+/// for a work item that changed (docs/INDEX-V2.md, "work"); the full side
+/// sync ([`sync_with`]) is the catch-up.
 pub fn sync_side_ids(
     pg: &Pg,
     corpus: &str,
     notes: &[SideNote],
-    ids: &[String],
+    ids: Option<&[String]>,
 ) -> Result<SyncReport> {
     let start = Instant::now();
     let mut rep = SyncReport::default();
-    let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
-    if let Some(n) = notes
-        .iter()
-        .find(|n| n.corpus != corpus || n.keep || !wanted.contains(n.id.as_str()))
-    {
+    let wanted: Option<HashSet<&str>> = ids.map(|ids| ids.iter().map(String::as_str).collect());
+    if let Some(n) = notes.iter().find(|n| {
+        n.corpus != corpus || n.keep || wanted.as_ref().is_some_and(|w| !w.contains(n.id.as_str()))
+    }) {
         bail!(
             "sync_side_ids: note {} isn't a {corpus} note named in the ids (or is a kept one)",
             n.id
         );
     }
-    if ids.is_empty() {
+    if ids.is_some_and(|ids| ids.is_empty()) {
         return Ok(rep);
+    }
+    // One note per id, the last given.
+    let mut by_id: HashMap<&str, usize> = HashMap::new();
+    for (i, n) in notes.iter().enumerate() {
+        by_id.insert(n.id.as_str(), i);
+    }
+    let notes: Vec<SideNote> = notes
+        .iter()
+        .enumerate()
+        .filter(|(i, n)| by_id.get(n.id.as_str()) == Some(i))
+        .map(|(_, n)| n.clone())
+        .collect();
+    let mut corpora = vec![corpus.to_string()];
+    if ids.is_none()
+        && let Some(old) = legacy_corpus(corpus)
+    {
+        corpora.push(old.to_string());
     }
     let cfg = &pg.cfg;
     let mut c = pg.client();
@@ -1447,17 +1472,24 @@ pub fn sync_side_ids(
         .into_iter()
         .map(|r| (r.get(0), r.get(1)))
         .collect();
-    let (rows, edges) = side_rows(notes, &files, &projects, cfg);
+    let (rows, edges) = side_rows(&notes, &files, &projects, cfg);
     rep.side = rows.len();
     rep.entities = rows.len();
-    let have: HashMap<String, String> = tx
-        .query(
+    // The rows this upsert owns: those the ids name, or (None) the whole
+    // corpus's, read here under the lock.
+    let have: HashMap<String, String> = match ids {
+        Some(ids) => tx.query(
             "SELECT id, sync_key FROM entities WHERE id = ANY($1) AND corpus = $2",
             &[&ids, &corpus],
-        )?
-        .into_iter()
-        .map(|r| (r.get(0), r.get(1)))
-        .collect();
+        )?,
+        None => tx.query(
+            "SELECT id, sync_key FROM entities WHERE corpus = ANY($1)",
+            &[&corpora],
+        )?,
+    }
+    .into_iter()
+    .map(|r| (r.get(0), r.get(1)))
+    .collect();
     let given: HashSet<&str> = rows.iter().map(|o| o.e.id.as_str()).collect();
     let gone: Vec<String> = have
         .keys()
@@ -1474,24 +1506,19 @@ pub fn sync_side_ids(
     write_chunks(&mut tx, &rows, &rechunk, &projects, cfg, &mut rep)?;
     // The notes' edges, made again: theirs from either end (an edge between
     // two notes goes when either is rewritten, and comes back from both).
-    tx.execute(
-        "DELETE FROM edges WHERE origin = $1 AND (src = ANY($2) OR dst = ANY($2))",
-        &[&corpus, &ids],
-    )?;
+    // (The whole corpus: every edge of its origins.)
+    match ids {
+        Some(ids) => tx.execute(
+            "DELETE FROM edges WHERE origin = $1 AND (src = ANY($2) OR dst = ANY($2))",
+            &[&corpus, &ids],
+        )?,
+        None => tx.execute("DELETE FROM edges WHERE origin = ANY($1)", &[&corpora])?,
+    };
     insert_side_edges(&mut tx, &edges)?;
     rep.side_edges = edges.len();
     tx.commit()?;
     rep.ms = start.elapsed().as_millis();
     Ok(rep)
-}
-
-/// The ids a side corpus holds now.
-pub fn side_ids(pg: &Pg, corpus: &str) -> Result<Vec<String>> {
-    Ok(pg
-        .query("SELECT id FROM entities WHERE corpus = $1", &[&corpus])?
-        .into_iter()
-        .map(|r| r.get(0))
-        .collect())
 }
 
 /// Removes these entities and what hangs on them (labels, the embed queue,

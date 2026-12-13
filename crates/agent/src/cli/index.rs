@@ -287,18 +287,18 @@ impl agent_index::watch::Keeper for Keep<'_> {
             .into_iter()
             .map(|p| (p.name, p.path))
             .collect();
-        let (notes, note_ids) = if ids.iter().any(|i| i == agent_index::watch::ALL_WORK) {
+        // Every item: the corpus becomes exactly these (its rows, and the
+        // friction rows before it, read under the sync's lock).
+        let (notes, r) = if ids.iter().any(|i| i == agent_index::watch::ALL_WORK) {
             let notes = work_notes(self.ctx, &source, &projects, None)?;
-            let mut note_ids = sync::side_ids(&self.pg, side::WORK)?;
-            note_ids.extend(notes.iter().map(|n| n.id.clone()));
-            note_ids.sort();
-            note_ids.dedup();
-            (notes, note_ids)
+            let r = sync::sync_side_ids(&self.pg, side::WORK, &notes, None)?;
+            (notes, r)
         } else {
             let notes = work_notes(self.ctx, &source, &projects, Some(ids))?;
-            (notes, ids.iter().map(|i| side::work_id(i)).collect())
+            let (notes, note_ids) = work_upsert_ids(notes, ids);
+            let r = sync::sync_side_ids(&self.pg, side::WORK, &notes, Some(&note_ids))?;
+            (notes, r)
         };
-        let r = sync::sync_side_ids(&self.pg, side::WORK, &notes, &note_ids)?;
         let (e, _) = self.embed(false, &r.rechunked)?;
         Ok(format!(
             "{} rows written, {} removed, {} unchanged; {} chunks; {e} embedded",
@@ -492,17 +492,28 @@ fn run_watch(ctx: &Ctx, a: &WatchArgs) -> anyhow::Result<()> {
     };
     // The task events (control.sock's subscription, else bus.sock's) feed
     // the work items that change into the same queue.
-    let feed: Option<watch::Feed> = match work_source(ctx, &cfg)? {
+    // It starts again when the bus makes its sockets (a restart, or a bus
+    // that starts after the watcher).
+    let feed: Option<watch::FeedSpec> = match work_source(ctx, &cfg)? {
         None => None,
         Some(_) => {
-            let sock = super::bus_control::control_socket_path(Path::new(&ctx.cfg().bus_dir()));
+            let bus_dir = PathBuf::from(ctx.cfg().bus_dir());
+            let sock = super::bus_control::control_socket_path(&bus_dir);
             let connector = ctx.bus_connector();
-            Some(std::sync::Arc::new(move |wf: &watch::WorkFeed| {
-                super::task_watch::follow_task_changes(&sock, &connector, &mut |c| match c {
+            let run: watch::Feed = std::sync::Arc::new(move |wf: &watch::WorkFeed, stop| {
+                super::task_watch::follow_task_changes(&sock, &connector, stop, &mut |c| match c {
                     super::task_watch::TaskChange::Id(id) => wf.ids(vec![id]),
                     super::task_watch::TaskChange::All => wf.all(),
                 })
-            }))
+            });
+            Some(watch::FeedSpec {
+                run,
+                wake_dir: bus_dir,
+                wake_names: vec![
+                    super::bus_control::BUS_CONTROL_SOCKET_FILE.to_string(),
+                    agent_bus::BUS_SOCKET_FILE.to_string(),
+                ],
+            })
         }
     };
     watch::run_with_feed(&mut keep, &cfg.watch, &socket, feed, |line| {
@@ -1031,16 +1042,28 @@ pub(crate) fn work_source<'a>(
         let store = agent_store::Store::open_read_only(&cfg.friction.store)?;
         return Ok(Some(WorkSource::Opened(store)));
     }
-    let local = ctx.store()?;
-    if super::task_route::local_holds_task_store(ctx)
-        || !local
-            .list_task_items(&agent_store::task_items::TaskItemFilter {
-                all: true,
-                ..Default::default()
-            })?
-            .is_empty()
-    {
-        return Ok(Some(WorkSource::Own(local.as_ref())));
+    // Never opened read-write here (that migrates a live hub's store, or
+    // makes one on a leaf): the store this run already has (a test's), else
+    // the agent's own file read only.
+    let holds = super::task_route::local_holds_task_store(ctx);
+    if let Some(local) = ctx.opened_store() {
+        if holds || local.has_task_items()? {
+            return Ok(Some(WorkSource::Own(local.as_ref())));
+        }
+        return Ok(Some(WorkSource::Hub));
+    }
+    let path = &ctx.cfg().database_path;
+    if !Path::new(path).exists() {
+        return Ok(Some(WorkSource::Hub));
+    }
+    let store = match agent_store::Store::open_read_only(path) {
+        Ok(s) => s,
+        // Not a store yet (nothing was ever written to it): nothing here.
+        Err(_) if !holds => return Ok(Some(WorkSource::Hub)),
+        Err(e) => return Err(e),
+    };
+    if holds || store.has_task_items()? {
+        return Ok(Some(WorkSource::Opened(store)));
     }
     Ok(Some(WorkSource::Hub))
 }
@@ -1186,7 +1209,9 @@ pub(crate) fn work_notes_from_store(
         Some(_) => rows.iter().map(|r| r.id.clone()).collect(),
     };
     let notes = store.list_task_notes_of_kind(agent_bus::TaskNoteKind::Note.as_str(), &wanted)?;
-    let import_meta = store.list_report_import_meta().unwrap_or_default();
+    let import_meta = store
+        .list_report_import_meta_of(&wanted)
+        .unwrap_or_default();
     Ok(rows
         .into_iter()
         .map(|r| {
@@ -1281,6 +1306,33 @@ pub(crate) fn collect_leaf_work_notes(
             Ok(keep_side_notes(existing_ids()?))
         }
     }
+}
+
+/// The notes and note ids of an upsert by item id: the ids as asked (an
+/// item gone, or out of the corpus, has its row removed by them) and every
+/// note's own (a short id, `t42`, or a legacy ref reads as the item's full
+/// id), each once; notes for one item (two ids naming it) once.
+pub(crate) fn work_upsert_ids(
+    notes: Vec<agent_index::pg::sync::SideNote>,
+    asked: &[String],
+) -> (Vec<agent_index::pg::sync::SideNote>, Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+    let notes: Vec<_> = notes
+        .into_iter()
+        .rev()
+        .filter(|n| seen.insert(n.id.clone()))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let mut ids: Vec<String> = asked
+        .iter()
+        .map(|i| agent_index::pg::side::work_id(i))
+        .chain(notes.iter().map(|n| n.id.clone()))
+        .collect();
+    ids.sort();
+    ids.dedup();
+    (notes, ids)
 }
 
 /// The work corpus's notes from `source` (every one, or `ids`'s).
@@ -3682,6 +3734,10 @@ pub(crate) fn search_notes(
 /// How many work items intake shows under "Seen before:".
 pub(crate) const SEEN_BEFORE: usize = 3;
 
+/// How long intake waits for the index server's answer (a bound on a
+/// command a person is waiting for, not a liveness wait).
+const SEEN_BEFORE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// A work item intake found like the one being filed: its id, its state
 /// label (`DONE:commit`) and its seed (problem and fix).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3693,9 +3749,8 @@ pub(crate) struct SeenBefore {
 
 /// Up to [`SEEN_BEFORE`] work items like `title` (and `error`, a failed
 /// command's error), `exclude` (the item just filed) left out, from this
-/// host's index: its server when it answers, else a lexical search of the
-/// pg store here (no embedder, no reranker: quick). An error when this host
-/// has no index, or the search fails.
+/// host's index server (`agent index serve`), given [`SEEN_BEFORE_WAIT`]
+/// to answer. An error when no server runs here, or it fails or is slow.
 pub(crate) fn seen_before(
     ctx: &Ctx,
     title: &str,
@@ -3718,16 +3773,13 @@ pub(crate) fn seen_before(
         build: serve::build_id(),
         ..Default::default()
     };
+    // The index server only, briefly: intake never waits on Postgres, the
+    // embedder or the reranker itself.
     let socket = serve_socket(ctx, &cfg);
-    let r = if socket.exists() {
-        serve::ask(&socket, &req, std::time::Duration::from_secs(10))?
-    } else if cfg.wants_pg("")? {
-        let (url, schema) = pg_target(&cfg)?;
-        let pg = Pg::connect_with(&url, &schema, cfg.clone())?;
-        serve::answer(&pg, &req, None, None)?
-    } else {
-        anyhow::bail!("no index on this host");
-    };
+    if !socket.exists() {
+        anyhow::bail!("no index server on this host");
+    }
+    let r = serve::ask(&socket, &req, SEEN_BEFORE_WAIT)?;
     let Some(result) = r.result else {
         anyhow::bail!("the search gave no result");
     };

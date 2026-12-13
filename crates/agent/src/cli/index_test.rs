@@ -577,3 +577,95 @@ fn leaf_index_sync_keeps_work_corpus_on_hub_error_and_matches_hub_doc_ids() {
     assert_eq!(by_id(&one).keys().collect::<Vec<_>>(), ["work:hub-t2"]);
     assert_eq!(by_id(&one)["work:hub-t2"], h_map["work:hub-t2"]);
 }
+
+/// The work corpus's source is read without opening the agent's store for
+/// writing: a leaf with no store file reads the hub's (and makes no file);
+/// a store file holding items is opened read only; one holding none (and
+/// not the task store) means the hub's.
+#[test]
+fn work_source_never_opens_the_store_for_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = crate::cli::testenv::test_config(dir.path());
+    let fresh_ctx = || {
+        let ctx = super::Ctx::new(Box::new(Vec::<u8>::new()), Box::new(Vec::<u8>::new()));
+        ctx.set_cfg(cfg.clone());
+        ctx
+    };
+    let index_cfg = agent_index::config::Config::default();
+    let db = std::path::PathBuf::from(&cfg.database_path);
+
+    // No store file: the hub's, and still no file.
+    let ctx = fresh_ctx();
+    let src = super::work_source(&ctx, &index_cfg).unwrap();
+    assert!(matches!(src, Some(super::WorkSource::Hub)));
+    assert!(!db.exists(), "work_source made a store file");
+    assert!(ctx.opened_store().is_none());
+
+    // A store with no items: the hub's.
+    drop(agent_store::Store::open(&cfg.database_path).unwrap());
+    let ctx = fresh_ctx();
+    assert!(matches!(
+        super::work_source(&ctx, &index_cfg).unwrap(),
+        Some(super::WorkSource::Hub)
+    ));
+
+    // A store holding an item: opened read only, not through ctx.store().
+    let store = agent_store::Store::open(&cfg.database_path).unwrap();
+    store
+        .create_task_item(
+            "hub",
+            &agent_store::task_items::NewTaskItem {
+                title: "a report".into(),
+                kind: "report".into(),
+                created_by: "lead@hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    drop(store);
+    let ctx = fresh_ctx();
+    let src = super::work_source(&ctx, &index_cfg).unwrap();
+    assert!(matches!(src, Some(super::WorkSource::Opened(_))));
+    assert!(ctx.opened_store().is_none(), "the agent's store wasn't opened");
+}
+
+/// An upsert by id: the ids as asked plus each note's own id (a short id
+/// or a legacy ref reads as the full one), each once; two notes for one
+/// item written once.
+#[test]
+fn work_upsert_ids_add_note_ids_and_drop_duplicates() {
+    let note = |id: &str, title: &str| agent_index::pg::sync::SideNote {
+        id: id.into(),
+        corpus: "work".into(),
+        title: title.into(),
+        ..Default::default()
+    };
+    let asked = vec![
+        "t42".to_string(),
+        "friction:hub#12".to_string(),
+        "hub-t12".to_string(),
+    ];
+    let notes = vec![
+        note("work:hub-t42", "first"),
+        note("work:hub-t12", "by its legacy ref"),
+        note("work:hub-t12", "by its id"),
+    ];
+    let (notes, ids) = super::work_upsert_ids(notes, &asked);
+    let titles: Vec<(&str, &str)> = notes
+        .iter()
+        .map(|n| (n.id.as_str(), n.title.as_str()))
+        .collect();
+    assert_eq!(
+        titles,
+        [("work:hub-t42", "first"), ("work:hub-t12", "by its id")]
+    );
+    assert_eq!(
+        ids,
+        [
+            "work:friction:hub#12",
+            "work:hub-t12",
+            "work:hub-t42",
+            "work:t42"
+        ]
+    );
+}

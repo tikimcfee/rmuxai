@@ -242,6 +242,9 @@ pub(crate) struct Interrupts {
     prev_wake_fd: libc::c_int,
     /// Whether it installed handlers (and puts the old ones back on drop).
     installed: bool,
+    /// An inert one's wake: a descriptor its owner makes readable to stop
+    /// the loop (borrowed: the owner keeps it open while the loop runs).
+    borrowed_wake: Option<libc::c_int>,
 }
 
 impl Interrupts {
@@ -249,10 +252,12 @@ impl Interrupts {
         Self::install(None)
     }
 
-    /// One that installs nothing and has no wake pipe: for a loop on a
-    /// background thread (the index watcher's task events) that must leave
-    /// the process's signal dispositions alone, so Ctrl-C still ends it.
-    pub(crate) fn inert() -> Interrupts {
+    /// One that installs nothing and never fires on a signal: for a loop on
+    /// a background thread (the index watcher's task events) that must
+    /// leave the process's signal dispositions alone, so Ctrl-C still ends
+    /// it. `wake`, when given, is what stops the loop instead: a descriptor
+    /// the caller makes readable (and keeps open while the loop runs).
+    pub(crate) fn inert(wake: Option<libc::c_int>) -> Interrupts {
         Interrupts {
             int: libc::SIG_DFL,
             term: libc::SIG_DFL,
@@ -260,6 +265,7 @@ impl Interrupts {
             wake: None,
             prev_wake_fd: -1,
             installed: false,
+            borrowed_wake: wake,
         }
     }
 
@@ -291,13 +297,17 @@ impl Interrupts {
                 wake,
                 prev_wake_fd,
                 installed: true,
+                borrowed_wake: None,
             }
         }
     }
 
     /// Read-end FD of the self-pipe created by [`Self::with_wake`].
     pub(crate) fn wake_fd(&self) -> Option<libc::c_int> {
-        self.wake.as_ref().map(|(rd, _)| rd.as_raw_fd())
+        self.wake
+            .as_ref()
+            .map(|(rd, _)| rd.as_raw_fd())
+            .or(self.borrowed_wake)
     }
 
     /// Write-end FD of the self-pipe created by [`Self::with_wake`], for
@@ -306,9 +316,10 @@ impl Interrupts {
         self.wake.as_ref().map(|(_, wr)| wr.as_raw_fd())
     }
 
-    /// Whether a signal has come.
+    /// Whether a signal has come (never for an inert one: the flag is the
+    /// process's, set for whoever installed handlers).
     pub(crate) fn fired(&self) -> bool {
-        INTERRUPTED.load(Ordering::SeqCst)
+        self.installed && INTERRUPTED.load(Ordering::SeqCst)
     }
 
     /// Blocks until a signal comes.

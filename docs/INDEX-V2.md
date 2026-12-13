@@ -186,14 +186,19 @@ answer.
   (`sync_side_ids`: the full sync's write steps, under its lock, for
   those ids; other rows untouched). The socket line `{"work": ["id",
   ...]}` is the same queue; `*` reads every item (on subscribing, a
-  reconnect, dropped events, a host back). A feed whose transport ended
-  starts again after the next tidy, which catches up meanwhile.
+  reconnect, dropped events, a host back), and the corpus becomes exactly
+  what it read (under the sync's lock; leftover `friction:*` rows go). A
+  feed whose transport ended (a bus restart, or no bus yet) subscribes
+  again when the bus makes its socket (inotify on the bus's directory),
+  or after the next tidy; a watcher that stops tells its feed to stop and
+  joins it.
 - **Search on intake**: `friction add`, `task create` and `spawn
   --task-id` list up to three `work` items like the new one (by its
   title and error) under `Seen before:`, one line each (id, state, seed),
-  from this host's index (its server, else a lexical search here). With
-  no index, or an error, one line on stderr and the command goes on;
-  `-q` and `--json` leave it out.
+  from this host's index server (`agent index serve`, given 2 s; never
+  Postgres directly). With no server, an error or no answer in time, one
+  line on stderr and the command goes on; `-q` and `--json` leave it out,
+  and `spawn` skips it when the task store just didn't answer.
 - **Grouped answers**: `search` with no `--kind` answers by corpus
   (code, prose, memory, work, session, and pasted when it matched),
   each group with its own limit and

@@ -27,6 +27,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Write};
 use std::mem::MaybeUninit;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -430,6 +431,8 @@ enum Msg {
     Work(Vec<String>),
     /// The task events' feed returned (why).
     FeedEnded(String),
+    /// inotify's reader stopped (its descriptor failed).
+    FsEnded,
 }
 
 /// The id that stands for every work item in a [`Msg::Work`] (a resync).
@@ -456,26 +459,133 @@ impl WorkFeed {
 }
 
 /// The task events' subscriber (the CLI's: control.sock's event
-/// subscription, else bus.sock): run on its own thread from the start, it
-/// sends what changed until its transport ends, and is started again after
-/// the next tidy (which catches up on what it missed meanwhile).
-pub type Feed = Arc<dyn Fn(&WorkFeed) -> Result<()> + Send + Sync>;
+/// subscription, else bus.sock): run on its own thread, it sends what
+/// changed until its transport ends, or the descriptor it is given becomes
+/// readable (the watcher is stopping: it must return then).
+pub type Feed = Arc<dyn Fn(&WorkFeed, RawFd) -> Result<()> + Send + Sync>;
 
-/// Starts the feed on its thread; whether there is one.
-fn start_feed(feed: &Option<Feed>, tx: &mpsc::Sender<Msg>, status: &Arc<Mutex<Status>>) -> bool {
-    let Some(feed) = feed.clone() else {
-        return false;
-    };
-    let wf = WorkFeed { tx: tx.clone() };
-    status.lock().unwrap().task_events = "following".into();
-    std::thread::spawn(move || {
-        let why = match feed(&wf) {
-            Ok(()) => "its transport ended".to_string(),
-            Err(e) => format!("{e:#}"),
+/// A [`Feed`], and what wakes it again once it ended: a file named in
+/// `wake_names` appearing in `wake_dir` (the bus's sockets, made again by a
+/// bus that restarted or started after the watcher). A tidy starts it again
+/// too.
+#[derive(Clone)]
+pub struct FeedSpec {
+    pub run: Feed,
+    pub wake_dir: PathBuf,
+    pub wake_names: Vec<String>,
+}
+
+/// The feed's thread while the watcher runs: started, ended, started again;
+/// dropped, it tells the feed to stop and joins it.
+struct FeedRunner {
+    spec: FeedSpec,
+    tx: mpsc::Sender<Msg>,
+    /// The feed's stop signal: dropping the writer makes the reader readable.
+    stop_rd: UnixStream,
+    stop_wr: Option<UnixStream>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    on: bool,
+    /// A wake file appeared while the feed was on: when it ends, it starts
+    /// again at once (the bus came back before its old link broke).
+    woken: bool,
+}
+
+impl FeedRunner {
+    fn new(spec: FeedSpec, tx: mpsc::Sender<Msg>) -> Result<FeedRunner> {
+        let (stop_rd, stop_wr) = UnixStream::pair().context("making the feed's stop signal")?;
+        Ok(FeedRunner {
+            spec,
+            tx,
+            stop_rd,
+            stop_wr: Some(stop_wr),
+            handle: None,
+            on: false,
+            woken: false,
+        })
+    }
+
+    /// Starts the feed on its thread, when it isn't running.
+    fn start(&mut self, status: &Arc<Mutex<Status>>) {
+        if self.on {
+            return;
+        }
+        // The last run has sent its end; its thread is done or about to be.
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        self.on = true;
+        self.woken = false;
+        status.lock().unwrap().task_events = "following".into();
+        let run = Arc::clone(&self.spec.run);
+        let wf = WorkFeed {
+            tx: self.tx.clone(),
         };
-        let _ = wf.tx.send(Msg::FeedEnded(why));
-    });
-    true
+        let stop = self.stop_rd.as_raw_fd();
+        self.handle = Some(std::thread::spawn(move || {
+            let why = match run(&wf, stop) {
+                Ok(()) => "its transport ended".to_string(),
+                Err(e) => format!("{e:#}"),
+            };
+            let _ = wf.tx.send(Msg::FeedEnded(why));
+        }));
+    }
+
+    /// The feed returned: started again at once if the bus was made again
+    /// meanwhile, else at the next wake file or tidy.
+    fn ended(&mut self, why: &str, status: &Arc<Mutex<Status>>, log: &mut impl FnMut(&str)) {
+        self.on = false;
+        status.lock().unwrap().task_events = format!("stopped: {why}");
+        if self.woken {
+            log(&format!(
+                "task events stopped ({why}); the bus was made again: subscribing again"
+            ));
+            self.start(status);
+        } else {
+            log(&format!(
+                "task events stopped ({why}); subscribing again when the bus's socket appears, or at the next tidy"
+            ));
+        }
+    }
+
+    /// A file appeared in the wake directory.
+    fn wake(&mut self, name: &str, status: &Arc<Mutex<Status>>) {
+        if !self.spec.wake_names.iter().any(|n| n == name) {
+            return;
+        }
+        if self.on {
+            self.woken = true;
+        } else {
+            self.start(status);
+        }
+    }
+}
+
+impl Drop for FeedRunner {
+    fn drop(&mut self) {
+        // The reader reads EOF from now on: the feed's poll (or its cancel
+        // thread) wakes and it returns.
+        self.stop_wr.take();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Handles the feed's ends already queued (taken off the channel behind
+/// another message), keeping the rest, in order, for later.
+fn take_feed_ends(
+    rx: &mpsc::Receiver<Msg>,
+    backlog: &mut std::collections::VecDeque<Msg>,
+    feed: &mut Option<FeedRunner>,
+    status: &Arc<Mutex<Status>>,
+    log: &mut impl FnMut(&str),
+) {
+    while let Ok(m) = rx.try_recv() {
+        match (m, feed.as_mut()) {
+            (Msg::FeedEnded(why), Some(f)) => f.ended(&why, status, log),
+            (m, _) => backlog.push_back(m),
+        }
+    }
 }
 
 fn now_rfc3339() -> String {
@@ -500,7 +610,7 @@ pub fn run_with_feed(
     keeper: &mut dyn Keeper,
     s: &Settings,
     socket: &Path,
-    feed: Option<Feed>,
+    feed: Option<FeedSpec>,
     mut log: impl FnMut(&str),
 ) -> Result<()> {
     // The socket first, so a second watcher is refused before any work.
@@ -558,10 +668,36 @@ pub fn run_with_feed(
         });
     }
 
+    let mut w = Watches::new()?;
+    // The bus's directory, for its sockets appearing (a bus that restarted,
+    // or started after the watcher): what starts an ended feed again.
+    let wake_wd = feed.as_ref().and_then(|f| {
+        match inotify::add_watch(
+            &w.fd,
+            &f.wake_dir,
+            WatchFlags::CREATE | WatchFlags::MOVED_TO | WatchFlags::MASK_ADD,
+        ) {
+            Ok(wd) => Some(wd),
+            Err(e) => {
+                log(&format!(
+                    "not watching {} for the bus's sockets ({e}): an ended task feed waits for a tidy",
+                    f.wake_dir.display()
+                ));
+                None
+            }
+        }
+    });
     // The task events, subscribed before the catch-up reads the store, so
     // nothing that changes meanwhile is missed (it queues behind the tidy).
-    let feed_tx = tx.clone();
-    let mut feed_on = start_feed(&feed, &feed_tx, &status);
+    // Dropped (the watcher returning, an error below), it stops the feed
+    // and joins it.
+    let mut feed = match feed {
+        Some(spec) => Some(FeedRunner::new(spec, tx.clone())?),
+        None => None,
+    };
+    if let Some(f) = feed.as_mut() {
+        f.start(&status);
+    }
 
     // Catch up on what changed while nothing watched.
     let caught = keeper.tidy();
@@ -578,10 +714,16 @@ pub fn run_with_feed(
         }
     }
     let mut last_tidy = Instant::now();
-    // A feed that ended while the catch-up ran starts again at the next
-    // tidy (its end is still queued).
+    // Messages taken off the channel while draining (reloads, the feed's
+    // ends), handled next.
+    let mut backlog: std::collections::VecDeque<Msg> = std::collections::VecDeque::new();
+    // A feed that ended while the catch-up ran: started again now that the
+    // tidy has caught up.
+    take_feed_ends(&rx, &mut backlog, &mut feed, &status, &mut log);
+    if let Some(f) = feed.as_mut() {
+        f.start(&status);
+    }
 
-    let mut w = Watches::new()?;
     let mut projects: Vec<Project> = keeper.projects()?;
     for p in &projects {
         for d in &p.dirs {
@@ -624,7 +766,10 @@ pub fn run_with_feed(
                         e.file_name().map(|n| n.to_string_lossy().into_owned()),
                     )),
                     Err(rustix::io::Errno::INTR) => continue,
-                    Err(_) => return,
+                    Err(_) => {
+                        let _ = tx.send(Msg::FsEnded);
+                        return;
+                    }
                 }
                 while !r.is_buffer_empty() {
                     match r.next() {
@@ -645,8 +790,6 @@ pub fn run_with_feed(
     drop(tx);
 
     let mut q = Debounce::default();
-    // Messages taken off the channel while draining reloads, handled next.
-    let mut backlog: std::collections::VecDeque<Msg> = std::collections::VecDeque::new();
     let mut activity = false;
     let mut last_activity = Instant::now();
     let tidy_quiet = Duration::from_secs(s.tidy_quiet_s);
@@ -686,6 +829,21 @@ pub fn run_with_feed(
         match next {
             Ok(Msg::Fs(batch)) => {
                 let now = Instant::now();
+                // The bus's directory: a socket appearing wakes the feed (and
+                // is no project's activity).
+                let (wakes, batch): (Vec<_>, Vec<_>) = batch
+                    .into_iter()
+                    .partition(|(wd, _, _)| wake_wd.is_some_and(|w| w == *wd));
+                if let Some(f) = feed.as_mut() {
+                    for (_, _, name) in &wakes {
+                        if let Some(name) = name {
+                            f.wake(name, &status);
+                        }
+                    }
+                }
+                if batch.is_empty() {
+                    continue;
+                }
                 let mut st = status.lock().unwrap();
                 st.events += batch.len();
                 drop(st);
@@ -753,8 +911,10 @@ pub fn run_with_feed(
                 // Two edits in a row cost one tidy: what else is queued is
                 // kept, and further reloads go with this one.
                 while let Ok(m) = rx.try_recv() {
-                    if !matches!(m, Msg::Reload) {
-                        backlog.push_back(m);
+                    match (m, feed.as_mut()) {
+                        (Msg::Reload, _) => {}
+                        (Msg::FeedEnded(why), Some(f)) => f.ended(&why, &status, &mut log),
+                        (m, _) => backlog.push_back(m),
                     }
                 }
                 status.lock().unwrap().reloading = true;
@@ -794,8 +954,11 @@ pub fn run_with_feed(
                 st.over_limit = w.over_limit;
                 st.texts_waiting = keeper.texts_waiting();
                 drop(st);
-                if !feed_on {
-                    feed_on = start_feed(&feed, &feed_tx, &status);
+                // The tidy caught up: a feed that ended (before it, or while
+                // it ran) starts again.
+                take_feed_ends(&rx, &mut backlog, &mut feed, &status, &mut log);
+                if let Some(f) = feed.as_mut() {
+                    f.start(&status);
                 }
             }
             Ok(Msg::Work(ids)) => {
@@ -836,12 +999,11 @@ pub fn run_with_feed(
                 }
             }
             Ok(Msg::FeedEnded(why)) => {
-                feed_on = false;
-                status.lock().unwrap().task_events = format!("stopped: {why}");
-                log(&format!(
-                    "task events stopped ({why}); the next tidy catches the work items up and subscribes again"
-                ));
+                if let Some(f) = feed.as_mut() {
+                    f.ended(&why, &status, &mut log);
+                }
             }
+            Ok(Msg::FsEnded) => bail!("inotify's reader stopped"),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => bail!("the watcher's readers stopped"),
         }
@@ -938,8 +1100,9 @@ pub fn run_with_feed(
             }
             last_tidy = Instant::now();
             activity = false;
-            if !feed_on {
-                feed_on = start_feed(&feed, &feed_tx, &status);
+            take_feed_ends(&rx, &mut backlog, &mut feed, &status, &mut log);
+            if let Some(f) = feed.as_mut() {
+                f.start(&status);
             }
             if let Ok(ps) = keeper.projects() {
                 for p in &ps {
@@ -1325,44 +1488,83 @@ mod tests {
         }
     }
 
-    /// The work feed: a `{"work":[...]}` line on the socket makes the keeper
-    /// upsert those ids; the task events' feed is the same queue; a feed that
-    /// ended starts again after the next tidy (a reload's). Every wait is on
-    /// the keeper's own reports (channels), never a sleep.
-    #[test]
-    fn work_lines_and_the_task_feed_reach_the_keeper() {
+    /// Runs the watcher with a fake keeper and `feed` (waking on `wake_dir`'s
+    /// `control.sock`) on a thread; its socket, tidies, work asked, and log.
+    fn run_fed(
+        feed: Feed,
+        wake_dir: &Path,
+    ) -> (
+        tempfile::TempDir,
+        PathBuf,
+        mpsc::Receiver<()>,
+        mpsc::Receiver<Vec<String>>,
+        mpsc::Receiver<String>,
+    ) {
         let t = tempfile::Builder::new().prefix("aiw-").tempdir().unwrap();
         let socket = t.path().join("w.sock");
         let (tidied_tx, tidied) = mpsc::channel();
         let (works_tx, works) = mpsc::channel();
-        // The feed: one item each time it runs, then its transport "ends".
+        let (log_tx, logs) = mpsc::channel();
+        let spec = FeedSpec {
+            run: feed,
+            wake_dir: wake_dir.to_path_buf(),
+            wake_names: vec!["control.sock".into()],
+        };
+        let sock = socket.clone();
+        std::thread::spawn(move || {
+            let s = Settings {
+                tidy_quiet_s: 3600,
+                ..Default::default()
+            };
+            let mut k = WorkFake {
+                tidied: tidied_tx,
+                works: works_tx,
+            };
+            let _ = run_with_feed(&mut k, &s, &sock, Some(spec), |line| {
+                let _ = log_tx.send(line.to_string());
+            });
+        });
+        (t, socket, tidied, works, logs)
+    }
+
+    /// Waits for a log line containing `what` (the watcher's own report).
+    fn wait_log(logs: &mpsc::Receiver<String>, what: &str) {
+        loop {
+            let line = logs
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap_or_else(|_| panic!("no log line with {what:?}"));
+            if line.contains(what) {
+                return;
+            }
+        }
+    }
+
+    /// The work feed: a `{"work":[...]}` line on the socket makes the keeper
+    /// upsert those ids; the task events' feed is the same queue; a feed that
+    /// ended starts again after the next tidy (a reload's). Every wait is on
+    /// the watcher's own reports (channels, its log), never a sleep.
+    #[test]
+    fn work_lines_and_the_task_feed_reach_the_keeper() {
+        let bus = tempfile::Builder::new().prefix("aib-").tempdir().unwrap();
+        // The feed: one item each time it runs, then its transport "ends"
+        // when the test says.
         let runs = Arc::new(Mutex::new(0usize));
+        let (end_tx, end_rx) = mpsc::channel::<()>();
+        let end_rx = Arc::new(Mutex::new(end_rx));
         let feed: Feed = {
             let runs = Arc::clone(&runs);
-            Arc::new(move |wf: &WorkFeed| {
+            Arc::new(move |wf: &WorkFeed, _stop: RawFd| {
                 let n = {
                     let mut r = runs.lock().unwrap();
                     *r += 1;
                     *r
                 };
                 wf.ids(vec![format!("hub-t{n}")]);
+                let _ = end_rx.lock().unwrap().recv();
                 Ok(())
             })
         };
-        {
-            let socket = socket.clone();
-            std::thread::spawn(move || {
-                let s = Settings {
-                    tidy_quiet_s: 3600,
-                    ..Default::default()
-                };
-                let mut k = WorkFake {
-                    tidied: tidied_tx,
-                    works: works_tx,
-                };
-                let _ = run_with_feed(&mut k, &s, &socket, Some(feed), |_| {});
-            });
-        }
+        let (_t, socket, tidied, works, logs) = run_fed(feed, bus.path());
         let bound = Duration::from_secs(20);
         // The catch-up tidy: the socket is bound and the feed started first.
         tidied.recv_timeout(bound).expect("the catch-up tidy");
@@ -1387,7 +1589,9 @@ mod tests {
         assert_eq!(works.recv_timeout(bound).unwrap(), ["hub-t9"]);
         ask_work(&[ALL_WORK]);
         assert_eq!(works.recv_timeout(bound).unwrap(), [ALL_WORK]);
-        // The feed ended after its first run; a reload's tidy starts it again.
+        // The feed ends; a reload's tidy starts it again.
+        end_tx.send(()).unwrap();
+        wait_log(&logs, "task events stopped");
         let st = ask(
             &socket,
             &Request {
@@ -1401,6 +1605,42 @@ mod tests {
         tidied.recv_timeout(bound).expect("the reload's tidy");
         assert_eq!(works.recv_timeout(bound).unwrap(), ["hub-t2"], "fed again");
         assert_eq!(*runs.lock().unwrap(), 2);
+    }
+
+    /// A feed that ended because the bus wasn't there (a watcher started
+    /// first, a bus restarted) subscribes again when the bus's socket
+    /// appears in its directory: no tidy, no file activity, no timer.
+    #[test]
+    fn an_ended_feed_starts_again_when_the_bus_socket_appears() {
+        let bus = tempfile::Builder::new().prefix("aib-").tempdir().unwrap();
+        let sock = bus.path().join("control.sock");
+        let feed: Feed = {
+            let sock = sock.clone();
+            Arc::new(move |wf: &WorkFeed, stop: RawFd| {
+                if !sock.exists() {
+                    anyhow::bail!("no bus here yet");
+                }
+                wf.ids(vec!["hub-t5".into()]);
+                // Subscribed until the watcher stops: reads EOF then.
+                // SAFETY: the watcher keeps `stop` open while the feed runs.
+                let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(stop) };
+                let _ = rustix::io::read(fd, &mut [0u8; 1]);
+                Ok(())
+            })
+        };
+        let (_t, _socket, tidied, works, logs) = run_fed(feed, bus.path());
+        tidied
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the catch-up tidy");
+        wait_log(&logs, "when the bus's socket appears");
+        assert!(works.try_recv().is_err(), "nothing fed without a bus");
+        // The bus makes its socket.
+        std::fs::write(&sock, "").unwrap();
+        assert_eq!(
+            works.recv_timeout(Duration::from_secs(20)).unwrap(),
+            ["hub-t5"],
+            "subscribed again"
+        );
     }
 
     #[test]

@@ -1272,24 +1272,27 @@ pub(crate) enum TaskChange {
 /// watch` (control.sock's `events_subscribe`, else bus.sock's subscription;
 /// no polling, no timers), handing each to `on`: [`TaskChange::All`] first,
 /// once subscribed. Returns when the transport ends or `on` says to stop
-/// (false); an error when it can't subscribe or the link breaks. It never
+/// (false), or `cancel` (a descriptor the caller keeps open) becomes
+/// readable; an error when it can't subscribe or the link breaks. It never
 /// installs signal handlers: Ctrl-C still ends the process that runs it.
 pub(crate) fn follow_task_changes(
     control_sock: &std::path::Path,
     connect: &super::root::BusConnector,
+    cancel: libc::c_int,
     on: &mut dyn FnMut(TaskChange) -> bool,
 ) -> anyhow::Result<()> {
     if let Ok(stream) = UnixStream::connect(control_sock) {
-        return follow_over_control_sock(stream, on);
+        return follow_over_control_sock(stream, cancel, on);
     }
-    follow_over_bus_sock(connect, on)
+    follow_over_bus_sock(connect, cancel, on)
 }
 
 fn follow_over_control_sock(
     stream: UnixStream,
+    cancel: libc::c_int,
     on: &mut dyn FnMut(TaskChange) -> bool,
 ) -> anyhow::Result<()> {
-    let interrupts = Interrupts::inert();
+    let interrupts = Interrupts::inert(Some(cancel));
     let mut client = ControlClient::new(stream)?;
     let hello = client.send_op(
         ControlOp::Hello {
@@ -1342,8 +1345,48 @@ fn follow_over_control_sock(
     }
 }
 
+/// Cancels `cancel_fn` once `cancel` is readable, on a thread that ends then
+/// or when the returned descriptor is dropped (its pipe closes); join it
+/// after dropping that.
+fn cancel_when_readable(
+    cancel: libc::c_int,
+    cancel_fn: agent_bus::CancelFn,
+) -> anyhow::Result<(std::os::fd::OwnedFd, std::thread::JoinHandle<()>)> {
+    let (done_rd, done_wr) =
+        super::watch::nonblocking_pipe().context("making the feed's cancel pipe")?;
+    let handle = std::thread::spawn(move || {
+        let mut fds = [
+            libc::pollfd {
+                fd: cancel,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: done_rd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        loop {
+            fds[0].revents = 0;
+            fds[1].revents = 0;
+            // SAFETY: two valid pollfd entries; both descriptors outlive the call.
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+            if rc < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if fds[0].revents != 0 {
+            cancel_fn.cancel();
+        }
+    });
+    Ok((done_wr, handle))
+}
+
 fn follow_over_bus_sock(
     connect: &super::root::BusConnector,
+    cancel: libc::c_int,
     on: &mut dyn FnMut(TaskChange) -> bool,
 ) -> anyhow::Result<()> {
     let nc = connect().context("connecting to the agent bus for task events")?;
@@ -1359,15 +1402,26 @@ fn follow_over_bus_sock(
         }
     };
     let _ = nc.flush_timeout(SUBSCRIBE_FLUSH_TIMEOUT);
-    let watch_ctx = Context::background();
+    let (watch_ctx, cancel_fn) = Context::with_cancel(&Context::background());
+    let (done, canceller) = match cancel_when_readable(cancel, cancel_fn) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = sub.unsubscribe();
+            nc.close();
+            return Err(e);
+        }
+    };
     let res = (|| -> anyhow::Result<()> {
         if !on(TaskChange::All) {
             return Ok(());
         }
         loop {
-            let msg = sub
-                .next_msg_ctx(&watch_ctx)
-                .context("the bus's task event subscription closed")?;
+            let msg = match sub.next_msg_ctx(&watch_ctx) {
+                Ok(m) => m,
+                // Cancelled: the watcher is stopping.
+                Err(e) if is_canceled(&e) => return Ok(()),
+                Err(e) => return Err(e.context("the bus's task event subscription closed")),
+            };
             if sub.take_dropped() && !on(TaskChange::All) {
                 return Ok(());
             }
@@ -1396,6 +1450,8 @@ fn follow_over_bus_sock(
             }
         }
     })();
+    drop(done);
+    let _ = canceller.join();
     let _ = sub.unsubscribe();
     nc.close();
     res
