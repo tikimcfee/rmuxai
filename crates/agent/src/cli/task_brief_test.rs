@@ -28,13 +28,12 @@ use agent_store::task_items::{NewTaskArtifact, NewTaskItem};
 use agent_store::{Agent, Time};
 
 use super::bus_identity::{BusSettings, save_bus_settings};
-use super::friction_links::friction_links_test::NoTerm;
 use super::remote_ops::bus_handler;
 use super::resume_all_test::gone_agent;
 use super::revive;
 use super::root::{Ctx, SharedBuf, execute_ctx};
 use super::spawn_continue_test::{claude_transcript, setup_continue};
-use super::testenv::{TestEnv, busd_binary, temp_dir, test_config};
+use super::testenv::{NoTerm, TestEnv, busd_binary, temp_dir, test_config};
 
 const HOUR: Duration = Duration::from_secs(3600);
 
