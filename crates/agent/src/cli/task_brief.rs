@@ -23,7 +23,7 @@ use agent_store::Agent;
 use super::root::Ctx;
 use super::task_route::{
     TaskBusContext, call_task_list_timeout, call_task_list_with_stores_live_as,
-    call_task_op_as_live, call_task_op_timeout, is_store_unreachable, is_task_not_found,
+    call_task_op_as_live, call_task_op_timeout, is_store_unavailable, is_task_not_found,
     local_verified_host,
 };
 use super::task_source;
@@ -158,7 +158,7 @@ pub(crate) fn build_spawn_assigned_work_live(
                 return Err(err);
             }
             Err(err) if is_task_not_found(&err, task_id) => return Err(err),
-            Err(err) if is_store_unreachable(&err) => {
+            Err(err) if is_store_unavailable(&err) => {
                 let brief = AssignedWorkBrief {
                     owner,
                     store_unreachable: true,
@@ -216,7 +216,7 @@ pub(crate) fn build_spawn_assigned_work_live(
             Err(err) if agent_bus::is_canceled(&err) || live_bus.bus_ctx.err().is_some() => {
                 return Err(err);
             }
-            Err(err) if is_store_unreachable(&err) => {
+            Err(err) if is_store_unavailable(&err) => {
                 if details.is_empty() {
                     return Ok(SpawnBriefOutput {
                         markdown: String::new(),
@@ -262,7 +262,7 @@ pub(crate) fn build_spawn_assigned_work_live(
             Err(err) if agent_bus::is_canceled(&err) || live_bus.bus_ctx.err().is_some() => {
                 return Err(err);
             }
-            Err(err) if is_store_unreachable(&err) => {
+            Err(err) if is_store_unavailable(&err) => {
                 omitted_tasks += to_fetch.len() - idx;
                 break;
             }
@@ -307,7 +307,7 @@ pub(crate) fn build_spawn_assigned_work_with_budget(
                 details.push(detail);
             }
             Err(err) if is_task_not_found(&err, task_id) => return Err(err),
-            Err(err) if is_store_unreachable(&err) => {
+            Err(err) if is_store_unavailable(&err) => {
                 let brief = AssignedWorkBrief {
                     owner,
                     store_unreachable: true,
@@ -357,7 +357,7 @@ pub(crate) fn build_spawn_assigned_work_with_budget(
             list_rem,
         ) {
             Ok(items) => items,
-            Err(err) if is_store_unreachable(&err) => {
+            Err(err) if is_store_unavailable(&err) => {
                 if details.is_empty() {
                     // Without --task-id, an unreachable store adds nothing.
                     return Ok(SpawnBriefOutput {
@@ -398,7 +398,7 @@ pub(crate) fn build_spawn_assigned_work_with_budget(
                     details.push(detail);
                 }
             }
-            Err(err) if is_store_unreachable(&err) => {
+            Err(err) if is_store_unavailable(&err) => {
                 omitted_tasks += to_fetch.len() - idx;
                 break;
             }
@@ -555,7 +555,7 @@ fn register_spawn_artifacts_inner(
             error: String::new(),
             warning,
         },
-        Err(err) if is_store_unreachable(&err) => SpawnRegisterOutput {
+        Err(err) if is_store_unavailable(&err) => SpawnRegisterOutput {
             status: SpawnTaskStatus::StoreUnreachable,
             artifacts: Vec::new(),
             error: String::new(),
@@ -600,7 +600,7 @@ pub(crate) fn build_revive_assigned_work_with_budget(
         list_rem,
     ) {
         Ok(items) => items,
-        Err(err) if is_store_unreachable(&err) => {
+        Err(err) if is_store_unavailable(&err) => {
             let brief = AssignedWorkBrief {
                 owner,
                 store_unreachable: true,
@@ -645,7 +645,7 @@ pub(crate) fn build_revive_assigned_work_with_budget(
             Ok(detail) => {
                 details.push(detail);
             }
-            Err(err) if is_store_unreachable(&err) => {
+            Err(err) if is_store_unavailable(&err) => {
                 omitted_tasks += to_fetch.len() - idx;
                 break;
             }
@@ -683,7 +683,7 @@ pub(crate) fn mark_agent_artifact_cleaned(ctx: &Ctx, agent_name: &str) -> Cleanu
         CLEANUP_ARTIFACT_TIMEOUT,
     ) {
         Ok(TaskReply::Artifacts(arts)) => CleanupMarkResult::Marked(arts.len()),
-        Err(err) if is_store_unreachable(&err) => CleanupMarkResult::StoreUnreachable,
+        Err(err) if is_store_unavailable(&err) => CleanupMarkResult::StoreUnreachable,
         _ => CleanupMarkResult::Failed,
     }
 }

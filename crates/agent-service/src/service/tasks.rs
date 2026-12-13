@@ -23,10 +23,11 @@ use agent_bus::{
     TaskConfigReply, TaskConfigSetCheckRequest, TaskConfigSetSourceRequest, TaskCreateRequest,
     TaskDep, TaskDetail, TaskDoneRequest, TaskExportMeta, TaskExportRecord, TaskExportReply,
     TaskImportReply, TaskImportRequest, TaskInstall, TaskInstallSource, TaskItem, TaskKind,
-    TaskLandCheck, TaskLink, TaskLinkKind, TaskListRequest, TaskMarkArtifactsCleanedRequest,
-    TaskNote, TaskNoteKind, TaskOutcome, TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRef,
-    TaskRegisteredCheck, TaskReply, TaskRequest, TaskState, TaskStoreInfo, TaskUpdateRequest,
-    TaskWhereReply, Time as BusTime, pre_v3_client_refusal, validate_agent, validate_host,
+    TaskLandCheck, TaskLandScanRequest, TaskLink, TaskLinkKind, TaskListRequest,
+    TaskMarkArtifactsCleanedRequest, TaskNote, TaskNoteKind, TaskOutcome, TaskRecordCheckRequest,
+    TaskRecordInstallRequest, TaskRef, TaskRegisteredCheck, TaskReply, TaskRequest, TaskState,
+    TaskStoreInfo, TaskUpdateRequest, TaskWhereReply, Time as BusTime, pre_v3_client_refusal,
+    validate_agent, validate_host,
 };
 use agent_source::Source as _;
 use agent_store::Time as StoreTime;
@@ -535,6 +536,7 @@ impl AgentService {
             } => self.practice_proposal_answer(caller, id, &answer_action, &note, &commit),
             TaskAction::Vote(v) => self.tasks_vote(caller, v),
             TaskAction::OutboxApply(a) => self.tasks_outbox_apply(caller, a),
+            TaskAction::LandScan(req) => self.tasks_land_scan(caller, req),
         }
     }
 
@@ -1600,22 +1602,16 @@ impl AgentService {
             .get_task_detail(id)?
             .ok_or_else(|| TaskNotFoundError { id: id.to_string() })?;
         let item_source = detail.item.source.trim().to_string();
-        // A source land-check has scanned is pinned to the remote it scanned:
-        // a landing for it, or a scan of it, from another remote is refused.
-        let land_urls = self.storage.get_land_urls()?;
-        for source in [item_source.as_str(), scan_source.as_str()] {
-            if source.is_empty() {
-                continue;
-            }
-            if let Some((_, pinned)) = land_urls
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(source))
-                && !pinned.eq_ignore_ascii_case(&source_url)
-            {
-                bail!(
-                    "landing {id} refused: checkout source URL {source_url:?} is not {pinned:?}, the URL source {source:?} is landed from"
-                );
-            }
+        if !scan_source.is_empty() && !scan_source.eq_ignore_ascii_case(&item_source) {
+            bail!(
+                "landing {id} refused: it records the scan of source {scan_source:?}, but {id} is for {item_source:?}"
+            );
+        }
+        // A wrong-checkout guard: a source land-check has scanned is pinned to
+        // the remote it scanned, and a landing for it from another remote is
+        // refused (the URL is the caller's word, as every landing is).
+        if !item_source.is_empty() {
+            self.check_land_url(&format!("landing {id}"), &item_source, &source_url)?;
         }
         let head = if item_source.is_empty() {
             detail.refs.iter().find(|r| r.is_head)
@@ -2880,6 +2876,40 @@ fn note_landed_target_change(
 /// A revision shortened for messages (12 characters).
 fn short_rev(rev: &str) -> String {
     rev.chars().take(12).collect()
+}
+
+impl AgentService {
+    /// Refuses `what` when `source` is pinned to another source URL.
+    fn check_land_url(&self, what: &str, source: &str, source_url: &str) -> Result<()> {
+        let land_urls = self.storage.get_land_urls()?;
+        if let Some((_, pinned)) = land_urls
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(source))
+            && !pinned.eq_ignore_ascii_case(source_url)
+        {
+            bail!(
+                "{what} refused: checkout source URL {source_url:?} is not {pinned:?}, the URL source {source:?} is landed from"
+            );
+        }
+        Ok(())
+    }
+
+    /// Records land-check's scanned tip for a run that had nothing to land.
+    fn tasks_land_scan(&self, caller: &TaskCaller, req: TaskLandScanRequest) -> Result<TaskReply> {
+        let store_host = self.store_host()?;
+        let _ = self.caller_owner(&store_host, caller)?;
+        let source = req.source.trim();
+        let url = req.source_url.trim();
+        validate_single_line_text("source", source)?;
+        validate_single_line_text("source_url", url)?;
+        if source.is_empty() || url.is_empty() {
+            bail!("recording a land scan needs a source and a source URL");
+        }
+        let tip = validate_revision(&req.published_tip)?;
+        self.check_land_url(&format!("recording the scan of {source}"), source, url)?;
+        self.storage.record_land_scan(source, &tip, url)?;
+        self.tasks_config_show()
+    }
 }
 
 fn head_ref_for_source<'a>(refs: &'a [TaskRefRow], source: &str) -> Option<&'a TaskRefRow> {

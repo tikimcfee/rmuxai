@@ -33,6 +33,14 @@ const V3_MIGRATION_ERROR_KEY: &str = "v3_migration_error";
 /// source (`land_scan:<source>`, design S0 §9).
 const LAND_SCAN_KEY_PREFIX: &str = "land_scan:";
 
+/// Writes `land_scan:<source>` and `land_url:<source>`, the source name
+/// lowercased so every spelling of it reads and writes one key.
+fn set_land_scan_tx(tx: &Connection, source: &str, tip: &str, url: &str) -> Result<()> {
+    let source = source.trim().to_ascii_lowercase();
+    set_meta_key(tx, &format!("{LAND_SCAN_KEY_PREFIX}{source}"), tip)?;
+    set_meta_key(tx, &format!("{LAND_URL_KEY_PREFIX}{source}"), url)
+}
+
 /// `task_meta` key prefix for the source URL land-check scanned a source
 /// from (`land_url:<source>`): later runs from another remote refuse.
 const LAND_URL_KEY_PREFIX: &str = "land_url:";
@@ -1356,8 +1364,7 @@ impl TaskMutateContext<'_> {
     /// scanned from (`task_meta.land_url:<source>`), in this mutation's
     /// transaction.
     pub fn set_land_scan(&self, source: &str, tip: &str, url: &str) -> Result<()> {
-        set_meta_key(self.tx, &format!("{LAND_SCAN_KEY_PREFIX}{source}"), tip)?;
-        set_meta_key(self.tx, &format!("{LAND_URL_KEY_PREFIX}{source}"), url)
+        set_land_scan_tx(self.tx, source, tip, url)
     }
 
     /// Reads the current `is_head = 1` revision refs for this task inside the active
@@ -2574,6 +2581,15 @@ impl Store {
 
     /// Registers (or replaces) the store host's local checkout directory for
     /// `source` in `task_meta.sources`.
+    /// Records land-check's scanned tip and source URL for `source` when the
+    /// run wrote nothing else (`task land-check` with nothing to land).
+    pub fn record_land_scan(&self, source: &str, tip: &str, url: &str) -> Result<()> {
+        self.in_write_tx(|tx| {
+            check_schema_version_tx(tx)?;
+            set_land_scan_tx(tx, source, tip, url)
+        })
+    }
+
     pub fn set_task_source(
         &self,
         store_host: &str,

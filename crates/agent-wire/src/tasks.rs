@@ -1131,6 +1131,21 @@ pub struct TaskUpdateRequest {
     pub rm_resolves: Vec<String>,
 }
 
+/// Request payload for recording land-check's scanned tip when a run had
+/// nothing to land (schema v3).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskLandScanRequest {
+    /// The source scanned.
+    #[serde(default, deserialize_with = "null_default")]
+    pub source: String,
+    /// The published tip scanned to.
+    #[serde(default, deserialize_with = "null_default")]
+    pub published_tip: String,
+    /// The checkout's source URL.
+    #[serde(default, deserialize_with = "null_default")]
+    pub source_url: String,
+}
+
 /// Request payload for `task block`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskBlockRequest {
@@ -1898,6 +1913,8 @@ pub enum TaskAction {
     /// A host's queued outbox entries (schema v3); the store applies each in
     /// its own transaction, once per `idem_key`.
     OutboxApply(OutboxApplyRequest),
+    /// Land-check's scanned tip, for a run with nothing to land (schema v3).
+    LandScan(TaskLandScanRequest),
 }
 
 impl TaskAction {

@@ -22,7 +22,7 @@ use super::exit::ExitError;
 use super::flags;
 use super::root::{Ctx, command, positionals};
 use super::task_source;
-use super::task_route::{call_task_op, clean_line, is_store_unreachable, local_verified_host};
+use super::task_route::{call_task_op, clean_line, is_store_unavailable, local_verified_host};
 
 // `agent run`
 
@@ -456,8 +456,8 @@ fn resolve_task_source_dir(
     ) {
         Ok(TaskReply::Detail(d)) => Some(d),
         Ok(other) => anyhow::bail!("unexpected task show reply for {task_id}: {other:?}"),
-        Err(e) if !dir_raw.is_empty() && is_store_unreachable(&e) => None,
-        Err(e) if dir_raw.is_empty() && is_store_unreachable(&e) => {
+        Err(e) if !dir_raw.is_empty() && is_store_unavailable(&e) => None,
+        Err(e) if dir_raw.is_empty() && is_store_unavailable(&e) => {
             anyhow::bail!(
                 "cannot verify default source directory for task {task_id} while the task store is unreachable ({e:#}): pass --dir DIR to run locally and record later with `agent task check`"
             );
@@ -722,7 +722,7 @@ fn run_job(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
             Ok(()) => {}
             // With --dir the check still runs while the store is unreachable;
             // `agent task check <id> --job <n>` records it later.
-            Err(e) if !args.dir.trim().is_empty() && is_store_unreachable(&e) => {}
+            Err(e) if !args.dir.trim().is_empty() && is_store_unavailable(&e) => {}
             Err(e) => return Err(e),
         }
         let ts = resolve_task_source_dir(ctx, task_id, &args.dir, &args.store, &cwd)?;
@@ -1274,7 +1274,7 @@ fn run_unpromote(ctx: &Ctx, name: &str, force: bool) -> anyhow::Result<()> {
                 .map(|(source, _)| source)
                 .collect(),
             Ok(reply) => anyhow::bail!("unexpected task config reply: {reply:?}"),
-            Err(e) if is_store_unreachable(&e) && force => {
+            Err(e) if is_store_unavailable(&e) && force => {
                 ctx.hint(format!(
                     "the task store can't be reached ({}), so whether {} is a registered check is unknown: --force unpromotes it anyway",
                     format!("{e:#}").lines().next().unwrap_or_default(),
@@ -1282,7 +1282,7 @@ fn run_unpromote(ctx: &Ctx, name: &str, force: bool) -> anyhow::Result<()> {
                 ));
                 Vec::new()
             }
-            Err(e) if is_store_unreachable(&e) => {
+            Err(e) if is_store_unavailable(&e) => {
                 return Err(e.context(format!(
                     "the task store can't be reached to check that {} isn't a source's registered check; agent run --unpromote {} --force removes it anyway",
                     clean_line(name),

@@ -207,14 +207,144 @@ impl std::fmt::Display for StoreUnreachableError {
 
 impl std::error::Error for StoreUnreachableError {}
 
-/// Reports whether `err` means the task store could not be reached (as opposed
-/// to a domain error such as "task not found" returned by a live store).
+/// Reports whether `err` means no task store answered at all (no bus, no
+/// responder): the write was never delivered, so it may queue in the outbox.
+/// A timeout is not this: the hub may have applied the write
+/// ([`TASK_TIMEOUT_MAY_HAVE_APPLIED`]).
 pub(crate) fn is_store_unreachable(err: &anyhow::Error) -> bool {
     is_no_bus(err)
-        || is_unanswered(err)
+        || agent_bus::is_no_responders(err)
         || err
             .chain()
             .any(|e| e.downcast_ref::<StoreUnreachableError>().is_some())
+}
+
+/// Reports whether `err` means the store gave no usable answer: unreachable,
+/// or it did not answer in time. For reads and best-effort paths (the spawn
+/// briefing, `run --task`), never to decide whether a write may be queued.
+pub(crate) fn is_store_unavailable(err: &anyhow::Error) -> bool {
+    is_store_unreachable(err) || is_unanswered(err)
+}
+
+/// The error a write gets when the hub did not answer in time (design S0
+/// decision 2): it may have been applied, so it is never queued.
+pub(crate) const TASK_TIMEOUT_MAY_HAVE_APPLIED: &str = "the hub didn't answer in time; it may have applied this: check agent friction list / agent task show before retrying";
+
+/// Whether `action` changes the store (a timeout on it may have applied).
+fn action_writes(action: &TaskAction) -> bool {
+    !matches!(
+        action,
+        TaskAction::Info
+            | TaskAction::Where { .. }
+            | TaskAction::List(_)
+            | TaskAction::Show { .. }
+            | TaskAction::Artifacts(_)
+            | TaskAction::Export
+            | TaskAction::ConfigShow
+            | TaskAction::ConfigCheckScript { .. }
+            | TaskAction::PracticeProposalList { .. }
+            | TaskAction::PracticeProposalShow { .. }
+    )
+}
+
+/// Adds [`TASK_TIMEOUT_MAY_HAVE_APPLIED`] to a write's timeout.
+fn note_write_timeout<T>(writes: bool, res: anyhow::Result<T>) -> anyhow::Result<T> {
+    match res {
+        Err(e) if writes && agent_bus::is_timeout(&e) => {
+            Err(e.context(TASK_TIMEOUT_MAY_HAVE_APPLIED))
+        }
+        other => other,
+    }
+}
+
+/// Whether `s` is a short item id (`t12`): the store host's own items,
+/// typed without the `<host>-` prefix.
+pub(crate) fn is_short_task_id(s: &str) -> bool {
+    let Some(seq) = s.strip_prefix('t') else {
+        return false;
+    };
+    !seq.is_empty()
+        && seq.bytes().all(|b| b.is_ascii_digit())
+        && !seq.starts_with('0')
+        && seq.len() <= 18
+}
+
+/// The ids in `action` a person or agent types (the item, and the items an
+/// update or create names), for short-id expansion.
+fn action_ids_mut(action: &mut TaskAction) -> Vec<&mut String> {
+    match action {
+        TaskAction::Where { id } | TaskAction::Show { id } => vec![id],
+        TaskAction::Claim(r) => vec![&mut r.id],
+        TaskAction::Block(r) => vec![&mut r.id],
+        TaskAction::Done(r) => vec![&mut r.id],
+        TaskAction::Vote(r) => vec![&mut r.id],
+        TaskAction::Artifacts(r) => vec![&mut r.item_id],
+        TaskAction::RecordCheck(r) => vec![&mut r.item_id],
+        TaskAction::RecordInstall(r) => vec![&mut r.item_id],
+        TaskAction::Update(r) => {
+            let r = &mut **r;
+            let mut ids = vec![&mut r.id];
+            ids.extend(r.parent_id.as_mut());
+            ids.extend(r.add_deps.iter_mut());
+            ids.extend(r.rm_deps.iter_mut());
+            ids.extend(r.add_resolves.iter_mut());
+            ids.extend(r.rm_resolves.iter_mut());
+            ids
+        }
+        TaskAction::Create(r) => {
+            let mut ids = vec![&mut r.parent_id];
+            ids.extend(r.depends_on.iter_mut());
+            ids.extend(r.resolves.iter_mut());
+            ids
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Expands short ids (`t12`) in `target_id` and `action` to `<store>-t12`
+/// (design S0 decision 4): against `store` when one is named, else against
+/// the one store serving tasks. More than one store refuses; none leaves the
+/// ids as typed (the call then fails as unreachable).
+fn expand_short_ids(
+    target_id: Option<&str>,
+    action: &mut TaskAction,
+    stores: impl FnOnce() -> Vec<String>,
+) -> anyhow::Result<Option<String>> {
+    let mut ids = action_ids_mut(action);
+    let short: Vec<String> = target_id
+        .into_iter()
+        .map(str::to_string)
+        .chain(ids.iter().map(|s| s.trim().to_string()))
+        .filter(|s| is_short_task_id(s))
+        .collect();
+    if short.is_empty() {
+        return Ok(target_id.map(str::to_string));
+    }
+    let mut hosts: Vec<String> = Vec::new();
+    for h in stores() {
+        if !h.is_empty() && !hosts.iter().any(|x| x.eq_ignore_ascii_case(&h)) {
+            hosts.push(h);
+        }
+    }
+    let host = match hosts.as_slice() {
+        [] => return Ok(target_id.map(str::to_string)),
+        [only] => only.clone(),
+        _ => anyhow::bail!(
+            "{} is ambiguous with more than one task store: use the full id",
+            short[0]
+        ),
+    };
+    let expand = |s: &str| {
+        if is_short_task_id(s.trim()) {
+            format!("{host}-{}", s.trim())
+        } else {
+            s.to_string()
+        }
+    };
+    for id in ids.iter_mut() {
+        **id = expand(id);
+    }
+    Ok(target_id.map(expand))
 }
 
 /// Reports whether `err` is a positive "task not found" reply from a live store
@@ -473,6 +603,49 @@ pub(crate) fn call_task_op_as_live(
         return Err(anyhow::anyhow!(err));
     }
     let store_arg = store_flag.trim();
+    let mut action = action;
+    let target_id = expand_short_ids(target_id, &mut action, || {
+        if !store_arg.is_empty() {
+            return vec![canonical_host(ctx, store_arg)];
+        }
+        let mut hosts = Vec::new();
+        if bus.serves_tasks {
+            hosts.push(bus.own_host.to_string());
+        }
+        if let Ok(stores) = agent_bus::task_store_hosts_ctx(bus.nc, bus.bus_ctx) {
+            hosts.extend(stores);
+        }
+        hosts
+    })?;
+    let target_id = target_id.as_deref();
+    let writes = action_writes(&action);
+    note_write_timeout(
+        writes,
+        call_task_op_live_routed(
+            ctx,
+            store_arg,
+            target_id,
+            caller_agent,
+            action,
+            proof,
+            timeout,
+            bus,
+        ),
+    )
+}
+
+/// [`call_task_op_as_live`] after short-id expansion.
+#[allow(clippy::too_many_arguments)]
+fn call_task_op_live_routed(
+    ctx: &Ctx,
+    store_arg: &str,
+    target_id: Option<&str>,
+    caller_agent: &str,
+    action: TaskAction,
+    proof: Option<AnswerProof>,
+    timeout: Duration,
+    bus: TaskBusContext<'_>,
+) -> anyhow::Result<TaskReply> {
     if !store_arg.is_empty() {
         if store_arg.eq_ignore_ascii_case(bus.own_host) && bus.serves_tasks {
             return call_local_with_host(
@@ -609,10 +782,56 @@ pub(crate) fn call_task_op_as_timeout(
     let local_host = local_verified_host(ctx);
     let store_arg = store_flag.trim();
     let local_store = local_holds_task_store(ctx);
+    let mut action = action;
+    let target_id = expand_short_ids(target_id, &mut action, || {
+        if !store_arg.is_empty() {
+            return vec![canonical_host(ctx, store_arg)];
+        }
+        let mut hosts = Vec::new();
+        if local_store {
+            hosts.push(local_host.clone());
+        }
+        if let Ok(nc) = ctx.bus_connect()
+            && let Ok(stores) = agent_bus::task_store_hosts(&nc)
+        {
+            hosts.extend(stores);
+        }
+        hosts
+    })?;
+    let target_id = target_id.as_deref();
+    let writes = action_writes(&action);
+    note_write_timeout(
+        writes,
+        call_task_op_routed(
+            ctx,
+            store_arg,
+            target_id,
+            caller_agent,
+            action,
+            proof,
+            timeout,
+            &local_host,
+            local_store,
+        ),
+    )
+}
 
+/// [`call_task_op_as_timeout`] after short-id expansion.
+#[allow(clippy::too_many_arguments)]
+fn call_task_op_routed(
+    ctx: &Ctx,
+    store_arg: &str,
+    target_id: Option<&str>,
+    caller_agent: &str,
+    action: TaskAction,
+    proof: Option<AnswerProof>,
+    timeout: Duration,
+    local_host: &str,
+    local_store: bool,
+) -> anyhow::Result<TaskReply> {
     // Explicit `--store HOST`
     if !store_arg.is_empty() {
-        if store_arg.eq_ignore_ascii_case(&local_host) && local_store {
+        if store_arg.eq_ignore_ascii_case(local_host) && local_store {
             return call_local(ctx, caller_agent, proof, action);
         }
         let client = connect_bus_for_tasks_timeout(ctx, timeout)?;
@@ -642,12 +861,12 @@ pub(crate) fn call_task_op_as_timeout(
                 && !timeout.is_zero()
                 && let Ok(nc) = ctx.bus_connect()
                 && let Ok(stores) = agent_bus::task_store_hosts(&nc)
-                && stores.iter().any(|h| !h.eq_ignore_ascii_case(&local_host))
+                && stores.iter().any(|h| !h.eq_ignore_ascii_case(local_host))
             {
                 let client = RpcClient::new(nc, timeout);
                 let bctx = Context::background();
                 if let Ok(remote_store) = client.resolve_task_store_for_id(&bctx, id, Some(&stores))
-                    && !remote_store.eq_ignore_ascii_case(&local_host)
+                    && !remote_store.eq_ignore_ascii_case(local_host)
                 {
                     ensure_v2_store_for_action(
                         ctx,

@@ -2138,4 +2138,21 @@ fn commit_messages_split_subject_body_and_trailers_and_fail_loudly() {
         src.commit_messages(None, "not-a-revision", None, 10)
             .is_err()
     );
+
+    // Bytes 0x1E and 0x1F in a message are text, not separators; the newest
+    // commit has no trailers (its last field is empty).
+    let c4 = commit(
+        "e.txt",
+        "odd \u{1e} bytes \u{1f} here\n\nbody \u{1f}\u{1e} too",
+        "2026-12-05T00:00:00Z",
+    );
+    let odd = src.commit_messages(Some(&c3), &c4, None, 10).unwrap();
+    assert_eq!(odd.commits.len(), 1);
+    assert_eq!(odd.commits[0].id, c4);
+    assert_eq!(odd.commits[0].subject, "odd \u{1e} bytes \u{1f} here");
+    assert_eq!(odd.commits[0].body, "body \u{1f}\u{1e} too");
+    assert!(odd.commits[0].trailers.is_empty());
+    let both = src.commit_messages(Some(&c2), &c4, None, 10).unwrap();
+    assert_eq!(both.commits.len(), 2);
+    assert_eq!(both.commits[1].trailers.len(), 1);
 }
