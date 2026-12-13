@@ -255,30 +255,6 @@ fn build_report(ctx: &Ctx) -> ConfigReport {
     );
 
     // tasks.*
-    push(
-        "tasks.floors.design",
-        json!(cfg.tasks.floors.design),
-        json!(defaults.tasks.floors.design),
-        false,
-    );
-    push(
-        "tasks.floors.install",
-        json!(cfg.tasks.floors.install),
-        json!(defaults.tasks.floors.install),
-        false,
-    );
-    push(
-        "tasks.floors.push",
-        json!(cfg.tasks.floors.push),
-        json!(defaults.tasks.floors.push),
-        false,
-    );
-    push(
-        "tasks.floors.delete",
-        json!(cfg.tasks.floors.delete),
-        json!(defaults.tasks.floors.delete),
-        false,
-    );
     for (src, chk) in &cfg.tasks.checks {
         let key = format!("tasks.checks.{src}");
         push(

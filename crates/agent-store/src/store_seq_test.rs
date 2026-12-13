@@ -11,10 +11,10 @@ use crate::models::{Agent, CommandRecord, StateEntry};
 use crate::session_reports::{PUBLISHED_SESSION_EVENTS, SessionReport};
 use crate::sqlite::Store;
 use crate::store_seq::{
-    SEQ_SLICE_AGENTS, SEQ_SLICE_DECISIONS, SEQ_SLICE_FLEET, SEQ_SLICE_FRICTION, SEQ_SLICE_JOBS,
-    SEQ_SLICE_PRACTICE, SEQ_SLICE_SESSIONS, SEQ_SLICE_TASKS, STORE_META_TABLE,
-    STORE_SLICE_SEQ_TABLE, StoreSeqReader, StoreWriteBarrier, TRACKED_SEQ_SLICES,
-    TRACKED_SEQ_TABLES, TRACKED_TABLE_SLICES, TRIGGER_SCHEMA_VERSION, canonicalize_db_path,
+    SEQ_SLICE_AGENTS, SEQ_SLICE_FLEET, SEQ_SLICE_FRICTION, SEQ_SLICE_JOBS, SEQ_SLICE_PRACTICE,
+    SEQ_SLICE_SESSIONS, SEQ_SLICE_TASKS, STORE_META_TABLE, STORE_SLICE_SEQ_TABLE, StoreSeqReader,
+    StoreWriteBarrier, TRACKED_SEQ_SLICES, TRACKED_SEQ_TABLES, TRACKED_TABLE_SLICES,
+    TRIGGER_SCHEMA_VERSION, canonicalize_db_path,
 };
 use crate::task_items::NewTaskItem;
 use crate::tree::open_read_only;
@@ -571,7 +571,6 @@ fn per_slice_counters_track_all_five_slices_independently() {
         s0.slices,
         BTreeMap::from([
             (SEQ_SLICE_AGENTS.to_string(), 0),
-            (SEQ_SLICE_DECISIONS.to_string(), 0),
             (SEQ_SLICE_FLEET.to_string(), 0),
             (SEQ_SLICE_FRICTION.to_string(), 0),
             (SEQ_SLICE_JOBS.to_string(), 0),
@@ -596,7 +595,6 @@ fn per_slice_counters_track_all_five_slices_independently() {
     assert_eq!(s1.slices[SEQ_SLICE_SESSIONS], 0);
     assert_eq!(s1.slices[SEQ_SLICE_FRICTION], 0);
     assert_eq!(s1.slices[SEQ_SLICE_TASKS], 0);
-    assert_eq!(s1.slices[SEQ_SLICE_DECISIONS], 0);
 
     // 2. Sessions slice (`session_reports` published event).
     store
@@ -628,16 +626,10 @@ fn per_slice_counters_track_all_five_slices_independently() {
     assert_eq!(s4.slices[SEQ_SLICE_SESSIONS], s2.slices[SEQ_SLICE_SESSIONS]);
     assert_eq!(s4.slices[SEQ_SLICE_FRICTION], 0);
     assert!(s4.slices[SEQ_SLICE_TASKS] > 0);
-    assert_eq!(s4.slices[SEQ_SLICE_DECISIONS], 0);
+    assert_eq!(s4.slices[SEQ_SLICE_JOBS], 0);
+    assert_eq!(s4.slices[SEQ_SLICE_FLEET], 0);
 
-    // 5. The decisions slice stays at 0: schema v3 has no decisions table.
-    let s5 = reader.read_snapshot().unwrap().unwrap();
-    assert_eq!(s5.slices[SEQ_SLICE_TASKS], s4.slices[SEQ_SLICE_TASKS]);
-    assert_eq!(s5.slices[SEQ_SLICE_DECISIONS], 0);
-    assert_eq!(s5.slices[SEQ_SLICE_JOBS], 0);
-    assert_eq!(s5.slices[SEQ_SLICE_FLEET], 0);
-
-    // 6. Jobs slice (`jobs`) moves independently of `agents`.
+    // 4. Jobs slice (`jobs`) moves independently of `agents`.
     let mut job = crate::jobs::Job {
         script: "/tmp/check.sh".into(),
         by: "alpha".into(),
@@ -647,7 +639,7 @@ fn per_slice_counters_track_all_five_slices_independently() {
     };
     store.create_job(&mut job).unwrap();
     let s6 = reader.read_snapshot().unwrap().unwrap();
-    assert_eq!(s6.slices[SEQ_SLICE_AGENTS], s5.slices[SEQ_SLICE_AGENTS]);
+    assert_eq!(s6.slices[SEQ_SLICE_AGENTS], s4.slices[SEQ_SLICE_AGENTS]);
     assert!(s6.slices[SEQ_SLICE_JOBS] > 0);
     assert_eq!(s6.slices[SEQ_SLICE_FLEET], 0);
 

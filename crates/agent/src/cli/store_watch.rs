@@ -3082,16 +3082,16 @@ mod tests {
             "status must report validate_termd error"
         );
 
-        // 5. Valid JSON editing restart-required `host` & `tasks.floors` + live `spawn.effort` ->
+        // 5. Valid JSON editing restart-required `host` & `tasks.checks` + live `spawn.effort` ->
         //    preserves startup host and tasks, applies live field, logs restart notice once, clears error.
         logs.lock().unwrap().clear();
         atomic_write(
-            r#"{"host":"renamed-host","tasks":{"floors":{"design":"person"}},"spawn":{"effort":"medium"}}"#,
+            r#"{"host":"renamed-host","tasks":{"checks":{"rmuxai":"rmuxai-check"}},"spawn":{"effort":"medium"}}"#,
         );
         rx.recv_timeout(WAIT)
             .expect("watcher must fire on recovery edit");
         assert_eq!(svc.live_config().host, "hub-start");
-        assert_eq!(svc.live_config().tasks.floors.design, "relay");
+        assert!(svc.live_config().tasks.checks.is_empty());
         assert_eq!(svc.live_config().spawn.effort, "medium");
         assert_eq!(status.wait_label(|l| l == "running", WAIT), "running");
         assert!(
@@ -3105,7 +3105,7 @@ mod tests {
         // 6. Another live-only edit keeping the same `host`/`tasks` must NOT re-log restart notice.
         logs.lock().unwrap().clear();
         atomic_write(
-            r#"{"host":"renamed-host","tasks":{"floors":{"design":"person"}},"spawn":{"effort":"low"}}"#,
+            r#"{"host":"renamed-host","tasks":{"checks":{"rmuxai":"rmuxai-check"}},"spawn":{"effort":"low"}}"#,
         );
         rx.recv_timeout(WAIT)
             .expect("watcher must fire on second live edit");

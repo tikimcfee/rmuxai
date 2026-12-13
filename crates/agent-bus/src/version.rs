@@ -34,10 +34,10 @@ use uuid::Uuid;
 
 use crate::client::{Conn, Msg, SubscribeKey, Subscription};
 use crate::contract::{
-    CHANGED_AGENTS, CHANGED_DECISIONS, CHANGED_FLEET, CHANGED_FRICTION, CHANGED_JOBS,
-    CHANGED_PRACTICE, CHANGED_RESTART, CHANGED_SESSIONS, CHANGED_STATE, CHANGED_STORE,
-    CHANGED_TASKS, ChangedEvent, subject_all_status, subject_changed, subject_client_focus,
-    subject_focus, subject_lifecycle, subject_message, subject_session, validate_host,
+    CHANGED_AGENTS, CHANGED_FLEET, CHANGED_FRICTION, CHANGED_JOBS, CHANGED_PRACTICE,
+    CHANGED_RESTART, CHANGED_SESSIONS, CHANGED_STATE, CHANGED_STORE, CHANGED_TASKS, ChangedEvent,
+    subject_all_status, subject_changed, subject_client_focus, subject_focus, subject_lifecycle,
+    subject_message, subject_session, validate_host,
 };
 use crate::events::decode_changed_event;
 use crate::runtime::{CancelFn, Context, block_on};
@@ -659,7 +659,7 @@ impl Drop for HostVersionFunnel {
 /// `HostView`'s `Slice::Data` counts every SQLite table (`table_counts()` and
 /// `db_bytes`), so `agent/*/status`, `agent/*/lifecycle`, `message`, `session`,
 /// `focus`, `focus/*`, and every `changed` kind that writes a counted table or
-/// `HostView` slice (`friction`, `roster`, `history`, `tasks`, `decisions`,
+/// `HostView` slice (`friction`, `roster`, `history`, `tasks`,
 /// `usage`, `practice`, `sessions`, `data`, `jobs`, `state`)
 /// invalidate the reply cache. Only `changed(restart)` (a pure in-memory
 /// turn-boundary phase broadcast) bumps `host_ver` without invalidating the
@@ -709,7 +709,6 @@ pub(crate) fn event_absorbed_slices(prefix: &str, msg: &Msg) -> AbsorbedSlices {
             CHANGED_SESSIONS => AbsorbedSlices::One(CHANGED_SESSIONS),
             CHANGED_FRICTION => AbsorbedSlices::One(CHANGED_FRICTION),
             CHANGED_TASKS => AbsorbedSlices::One(CHANGED_TASKS),
-            CHANGED_DECISIONS => AbsorbedSlices::One(CHANGED_DECISIONS),
             CHANGED_JOBS => AbsorbedSlices::One(CHANGED_JOBS),
             CHANGED_FLEET => AbsorbedSlices::One(CHANGED_FLEET),
             CHANGED_PRACTICE => AbsorbedSlices::One(CHANGED_PRACTICE),
@@ -1061,10 +1060,10 @@ mod tests {
     use crate::client::{Msg, SubscribeKey, Subscription};
     use crate::client_focus::ClientFocus;
     use crate::contract::{
-        CHANGED_AGENTS, CHANGED_DATA, CHANGED_DECISIONS, CHANGED_FLEET, CHANGED_FRICTION,
-        CHANGED_HISTORY, CHANGED_JOBS, CHANGED_RESTART, CHANGED_ROSTER, CHANGED_SESSIONS,
-        CHANGED_STORE, CHANGED_TASKS, CHANGED_USAGE, ChangedEvent, FocusEvent, StatusEvent,
-        subject_changed, subject_client_focus, subject_focus, subject_status,
+        CHANGED_AGENTS, CHANGED_DATA, CHANGED_FLEET, CHANGED_FRICTION, CHANGED_HISTORY,
+        CHANGED_JOBS, CHANGED_RESTART, CHANGED_ROSTER, CHANGED_SESSIONS, CHANGED_STORE,
+        CHANGED_TASKS, CHANGED_USAGE, ChangedEvent, FocusEvent, StatusEvent, subject_changed,
+        subject_client_focus, subject_focus, subject_status,
     };
 
     const TIMEOUT: Duration = Duration::from_secs(5);
@@ -1100,7 +1099,6 @@ mod tests {
             (CHANGED_SESSIONS.to_string(), 0),
             (CHANGED_FRICTION.to_string(), 0),
             (CHANGED_TASKS.to_string(), 0),
-            (CHANGED_DECISIONS.to_string(), 0),
             (CHANGED_JOBS.to_string(), 0),
             (CHANGED_FLEET.to_string(), 0),
         ]);
@@ -1732,13 +1730,13 @@ mod tests {
             agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_FRICTION && c.id.is_empty()
         ));
 
-        // 2. A multi-slice silent write (`tasks` + `decisions`) emits both exact slices
-        //    in deterministic BTreeMap order (`decisions`, then `tasks`), never `store`.
+        // 2. A multi-slice silent write (`tasks` + `jobs`) emits both exact slices
+        //    in deterministic BTreeMap order (`jobs`, then `tasks`), never `store`.
         *snap.lock().unwrap() = slice_snap(&[
             (CHANGED_FRICTION, 1),
             (CHANGED_AGENTS, 1),
             (CHANGED_TASKS, 1),
-            (CHANGED_DECISIONS, 2),
+            (CHANGED_JOBS, 2),
         ]);
         wake.notify();
         let e3 = ev_rx.recv_timeout(TIMEOUT).unwrap();
@@ -1746,7 +1744,7 @@ mod tests {
         assert_eq!((e3.host_ver, e4.host_ver), (4, 5));
         assert!(matches!(
             e3.event,
-            agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_DECISIONS
+            agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_JOBS
         ));
         assert!(matches!(
             e4.event,
@@ -1758,7 +1756,7 @@ mod tests {
             (CHANGED_FRICTION, 1),
             (CHANGED_AGENTS, 1),
             (CHANGED_TASKS, 1),
-            (CHANGED_DECISIONS, 2),
+            (CHANGED_JOBS, 2),
             (CHANGED_SESSIONS, 1),
         ]);
         msg_tx
