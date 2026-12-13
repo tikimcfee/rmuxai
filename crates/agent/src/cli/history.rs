@@ -184,7 +184,7 @@ pub fn record_command(ctx: &Ctx, args: &[String], start: SystemTime, run_err: Op
 /// Announces on the bus (`rmux/<host>/changed`) when this run wrote a
 /// command-log row for a command that changes something (not a read:
 /// `run_reads`). Store mutations for friction, roster, sessions, data, jobs,
-/// findings, state, practice, and tasks publish directly at their
+/// state, practice, and tasks publish directly at their
 /// write sites so each write emits once regardless of how it was invoked.
 fn publish_store_changes(ctx: &Ctx, host: &str, logged: bool) {
     let path = ctx.path.as_str();
@@ -251,8 +251,6 @@ pub const READS: &[&str] = &[
     "friction show",
     "friction export",
     "friction links",
-    "findings list",
-    "findings show",
     "roster",
     "roster list",
     "roster show",
@@ -365,8 +363,6 @@ pub const WRITES: &[&str] = &[
     "friction resolve",
     "friction link",
     "friction unlink",
-    "findings add",
-    "findings resolve",
     "roster note",
     "roster set",
     "roster enable",
@@ -437,7 +433,6 @@ pub const DEPENDS: &[&str] = &[
     "hooks",
     "bus service",
     "bus ssh",
-    "findings owner",
     "task artifacts",
     "dream schedule",
     "dream config",
@@ -492,7 +487,6 @@ pub fn run_reads(ctx: &Ctx, path: &str) -> bool {
                 "hooks" | "bus service" | "dream schedule" => first == Some("status"),
                 // A host alone shows where ssh goes; a destination sets it.
                 "bus ssh" => args.len() < 2,
-                "findings owner" => args.is_empty(),
                 "task artifacts" => !ctx.changed("mark-cleaned"),
                 "dream config" => args.is_empty() || first == Some("get"),
                 "practice apply" => !ctx.bool_flag("apply"),

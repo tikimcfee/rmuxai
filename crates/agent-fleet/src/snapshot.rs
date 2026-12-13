@@ -28,13 +28,12 @@ use agent_service::{
     transcript_harness,
 };
 use agent_store::{
-    AGENT_STATUS, Agent, AgentEvent, CommandFilter, FindingFilter, FrictionFilter, Store,
-    Time as StoreTime,
+    AGENT_STATUS, Agent, AgentEvent, CommandFilter, FrictionFilter, Store, Time as StoreTime,
 };
 use agent_wire::{
-    AgentRow, ClientFocus, DEPARTED_LIMIT, DataReport, FleetAgent, FleetFinding, FleetFriction,
-    FleetHandoff, FleetHost, FleetJob, FleetReport, FocusEvent, FrictionRow, HistoryRow, HostView,
-    LlmUsage, MESSAGE_LINES_KEPT, MessageLine, SessionRow, Slice,
+    AgentRow, ClientFocus, DEPARTED_LIMIT, DataReport, FleetAgent, FleetFriction, FleetHandoff,
+    FleetHost, FleetJob, FleetReport, FocusEvent, FrictionRow, HistoryRow, HostView, LlmUsage,
+    MESSAGE_LINES_KEPT, MessageLine, SessionRow, Slice,
 };
 use anyhow::Result;
 
@@ -87,7 +86,7 @@ pub struct HostReadOptions {
     /// Populate newest [`MESSAGE_LINES_KEPT`] message lines.
     pub include_messages: bool,
     /// Populate host ops metadata (`focus`, `client_focus`, `jobs`, `handoffs`,
-    /// `findings`, `friction` summary).
+    /// `friction` summary).
     pub include_fleet_meta: bool,
     /// Populate 7-day baseline [`FleetReport`] (requires `include_agents` &
     /// `include_fleet_meta`).
@@ -130,7 +129,6 @@ pub struct CanonicalHost {
     pub friction_rows: Vec<FrictionRow>,
     pub history: Vec<HistoryRow>,
     pub report: Option<FleetReport>,
-    pub findings: Vec<FleetFinding>,
     pub practice_ver: u64,
     pub practice_applied_ver: u64,
     pub practice_drift: bool,
@@ -165,7 +163,7 @@ impl CanonicalHost {
             friction: self.friction_summary,
             friction_rows: self.friction_rows,
             report: self.report,
-            findings: self.findings,
+            findings: Vec::new(),
             practice_ver: self.practice_ver,
             practice_applied_ver: self.practice_applied_ver,
             practice_drift: self.practice_drift,
@@ -296,7 +294,6 @@ pub fn build_host_snapshot(
     let mut jobs = Vec::new();
     let mut friction_summary = None;
     let mut report = None;
-    let mut findings = Vec::new();
 
     if opts.include_fleet_meta {
         let mut transcripts_by_agent: HashMap<String, String> = HashMap::new();
@@ -352,18 +349,6 @@ pub fn build_host_snapshot(
                 fr.resolved_by_kind,
             ));
         }
-
-        findings = store
-            .list_findings(&FindingFilter::default())?
-            .into_iter()
-            .map(|f| FleetFinding {
-                id: f.id,
-                project: f.project,
-                kind: f.kind,
-                summary: f.summary,
-                owner: f.owner,
-            })
-            .collect();
     }
 
     let friction_rows = if opts.include_friction_rows {
@@ -405,7 +390,6 @@ pub fn build_host_snapshot(
         friction_rows,
         history,
         report,
-        findings,
         practice_ver,
         practice_applied_ver,
         practice_drift,

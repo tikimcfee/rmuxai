@@ -42,8 +42,6 @@ pub mod root;
 mod attach_stream;
 // bus run's watch on the agents namespace: an agent's terminal closing records it gone.
 pub mod bus_gone;
-// bus run's event-driven claim liveness watcher (runs only while serving tasks).
-pub mod bus_claims;
 // bus run's event-driven install watcher (runs only while serving tasks).
 pub mod bus_control;
 mod bus_dir_watch;
@@ -198,7 +196,7 @@ macro_rules! commands {
 commands! {
     // revive and restart are new in the Rust build, like run below.
     agents "Agents:" { spawn adopt resume revive restart handoff compact snapshot attach list cleanup sessions }
-    fleet "Fleet:" { fleet focus stage template manage dream findings roster index practice }
+    fleet "Fleet:" { fleet focus stage template manage dream roster index practice }
     messages "Messages:" { send queue deliver watch }
     status "Status and waiting:" {
         status statuses wait approve [approve::deny_def] capture logs transcript events

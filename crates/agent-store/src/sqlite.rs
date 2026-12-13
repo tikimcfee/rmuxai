@@ -13,7 +13,6 @@ use crate::commands::COMMAND_LOG_SCHEMA;
 use crate::dream_proposals::DREAM_PROPOSALS_SCHEMA;
 use crate::dream_workers::{DREAM_WORKERS_MIGRATE, DREAM_WORKERS_SCHEMA};
 use crate::dreams::{DREAMS_ADDED_COLUMNS, DREAMS_SCHEMA};
-use crate::findings::FINDINGS_SCHEMA;
 use crate::friction::FRICTION_SCHEMA;
 use crate::friction_links::FRICTION_LINKS_SCHEMA;
 use crate::gotime::Time;
@@ -189,7 +188,6 @@ impl Store {
             + DREAM_PROPOSALS_SCHEMA
             + ACT_SCHEMA
             + ROSTER_SCHEMA
-            + FINDINGS_SCHEMA
             + TASK_ITEMS_SCHEMA
             + TASK_OUTBOX_SCHEMA
             + PRACTICE_PROPOSALS_SCHEMA;

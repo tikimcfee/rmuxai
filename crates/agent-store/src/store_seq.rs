@@ -54,7 +54,6 @@ pub const SEQ_SLICE_FRICTION: &str = "friction";
 pub const SEQ_SLICE_TASKS: &str = "tasks";
 pub const SEQ_SLICE_DECISIONS: &str = "decisions";
 pub const SEQ_SLICE_JOBS: &str = "jobs";
-pub const SEQ_SLICE_FINDINGS: &str = "findings";
 pub const SEQ_SLICE_FLEET: &str = "fleet";
 pub const SEQ_SLICE_PRACTICE: &str = "practice";
 
@@ -66,7 +65,6 @@ pub const TRACKED_SEQ_SLICES: &[&str] = &[
     SEQ_SLICE_TASKS,
     SEQ_SLICE_DECISIONS,
     SEQ_SLICE_JOBS,
-    SEQ_SLICE_FINDINGS,
     SEQ_SLICE_FLEET,
     SEQ_SLICE_PRACTICE,
 ];
@@ -81,8 +79,8 @@ pub const TRACKED_SEQ_SLICES: &[&str] = &[
 /// `manage view`), and internal bookkeeping (`store_meta`, `store_slice_seq`)
 /// are deliberately excluded so read commands never bump `host_ver`.
 ///
-/// `OP_FLEET`-only tables (`host_state`, `jobs`, `findings`) live in dedicated
-/// slices separate from `agents` so healthy `focus` / `jobs` / `findings`
+/// `OP_FLEET`-only tables (`host_state`, `jobs`) live in dedicated
+/// slices separate from `agents` so healthy `focus` / `jobs`
 /// events can never absorb the `agents` slice counter.
 pub const TRACKED_TABLE_SLICES: &[(&str, &str)] = &[
     // Agents, runs, events, state, messages (`OP_MANAGE` `Slice::Agents`).
@@ -93,9 +91,8 @@ pub const TRACKED_TABLE_SLICES: &[(&str, &str)] = &[
     ("messages", SEQ_SLICE_AGENTS),
     // Host-level fleet metadata (`focus`, `client_focus`, `OP_FLEET`).
     ("host_state", SEQ_SLICE_FLEET),
-    // Fleet jobs and findings (`OP_FLEET`).
+    // Fleet jobs (`OP_FLEET`).
     ("jobs", SEQ_SLICE_JOBS),
-    ("findings", SEQ_SLICE_FINDINGS),
     // Sessions (session_reports INSERT/UPDATE filtered to PUBLISHED_SESSION_EVENTS).
     ("session_reports", SEQ_SLICE_SESSIONS),
     ("untracked_sessions", SEQ_SLICE_SESSIONS),
@@ -133,7 +130,6 @@ pub const TRACKED_SEQ_TABLES: &[&str] = &[
     "messages",
     "host_state",
     "jobs",
-    "findings",
     "session_reports",
     "untracked_sessions",
     "friction",

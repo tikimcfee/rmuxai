@@ -1171,18 +1171,6 @@ pub fn serve_bus(
             },
         )?);
     }
-    // Event-driven claim liveness watcher: runs only while this host serves
-    // the fleet task store (`serve_tasks`), releasing confirmed-gone claims.
-    // A startup failure is logged and does not abort `serve_bus`.
-    let claims = if serve_tasks {
-        super::bus_claims::ClaimWatcher::start_or_log(
-            nc.clone(),
-            Arc::clone(ctx.service()?),
-            super::bus_gone::stderr_log(),
-        )
-    } else {
-        None
-    };
     // Event-driven install watcher: runs only while this host serves the fleet
     // task store (`serve_tasks`), verifying landed `rmuxai` tasks against each
     // host's running build on `Alive(up)`, task/source changes, and own host at start.
@@ -1435,9 +1423,6 @@ pub fn serve_bus(
             if let Some(installs) = installs {
                 installs.stop();
             }
-            if let Some(claims) = claims {
-                claims.stop();
-            }
             gone.stop();
             if let Some(t) = serves_index.as_mut() {
                 let _ = t.undeclare();
@@ -1523,9 +1508,6 @@ pub fn serve_bus(
         let _ = t.unsubscribe();
     }
     gone.stop();
-    if let Some(claims) = claims {
-        claims.stop();
-    }
     if let Some(installs) = installs {
         installs.stop();
     }

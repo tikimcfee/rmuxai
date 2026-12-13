@@ -123,12 +123,6 @@ manage untrack
 manage track
 manage backup
 manage prune
-findings
-findings list
-findings show
-findings add
-findings resolve
-findings owner
 dream
 dream scope
 dream scope add

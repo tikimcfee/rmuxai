@@ -360,7 +360,7 @@ fn start_global_seeded(files: &[(&str, &str)]) -> Global {
     be(&mut env, &sweep);
     let out = run(&mut env, &["dream", "done"]);
     assert!(
-        out.starts_with(&format!("{sweep} is done (swept, 0 findings filed).")),
+        out.starts_with(&format!("{sweep} is done (swept, 0 reports filed).")),
         "{out}"
     );
     assert!(

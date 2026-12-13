@@ -84,7 +84,7 @@ fn short_head_of(dir: &str) -> anyhow::Result<String> {
 pub const ACT: Doc = Doc {
     use_line: "act",
     short: "Run one agent on one cited item, within a scope (a person starts it)",
-    long: r#"Act gives one agent one cited item, a friction entry, a finding, or what a
+    long: r#"Act gives one agent one cited item, a friction report or what a
 committed dream noticed, with its sources and a scope: the ceiling of
 what it may change.
 
@@ -105,7 +105,6 @@ an install or the bus. One run at a time on this host; a person starts
 Claude in don't-ask mode, which reads the scope, edits only its worktree,
 and runs only its reading commands, its verbs and git that reads."#,
     example: r#"  agent dream act start friction:host-ab12cd34ef56 --scope commit --repo ~/dev/app --check "make test"
-  agent dream act start finding:7 --scope ask
   agent dream act start dream:14 --scope ask --summary "the index lists build output" --source dream:14
   agent dream act list
   agent dream act stop 3 --note "not now""#,
@@ -141,10 +140,9 @@ pub fn act_def() -> Def {
 
 pub const START: Doc = Doc {
     use_line: "start <item>",
-    short: "Start a run on a friction entry or a dream's finding (a person)",
-    long: r#"Start opens a run on <item>: a friction entry (its number, or
-friction:<uid>), open or accepted; finding:<number>, an open finding
-(agent findings list), whose citations come with it; or dream:<dream id>,
+    short: "Start a run on a friction report or a dream note (a person)",
+    long: r#"Start opens a run on <item>: a friction report (its number or
+friction:<uid>), or dream:<dream id>,
 something a committed dream noticed in its diary, with --summary saying
 what it is. Its sources are the item itself and each --source. --scope is the ceiling (ask, fix, commit,
 branch). From fix up, --repo names the scoped repo it works in: a worktree
@@ -154,7 +152,6 @@ runs there (make test, cargo test). The agent is Claude, --model and
 --effort as given (claude-opus-5-5 at high by default). An agent's run of
 it prompts its person."#,
     example: r#"  agent dream act start 61 --scope fix --repo ~/dev/rmuxai --check "make lint test"
-  agent dream act start finding:7 --scope fix --repo ~/dev/app --check "make test"
   agent dream act start dream:14 --scope ask --summary "..." --source claude:3f3a9c"#,
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT
@@ -278,25 +275,7 @@ pub fn run_start(ctx: &Ctx, args: &StartArgs) -> anyhow::Result<()> {
         );
     }
     let item_arg = &args.args[0];
-    let (item, summary, detail, mut sources) = if let Some(n) = item_arg.strip_prefix("finding:") {
-        let id: i64 = n.trim_start_matches('#').parse().map_err(|_| {
-            anyhow::anyhow!("finding:<number> (agent findings list), not {item_arg:?}")
-        })?;
-        let f = store
-            .get_finding(id)?
-            .ok_or_else(|| anyhow::anyhow!("no finding #{id} (agent findings list shows them)"))?;
-        if !f.is_open() {
-            anyhow::bail!("finding #{id} is {}: act takes an open one", f.status);
-        }
-        let summary = if args.summary.trim().is_empty() {
-            f.summary.clone()
-        } else {
-            args.summary.trim().to_string()
-        };
-        let mut sources = vec![format!("finding:{id}")];
-        sources.extend(f.citations.iter().cloned());
-        (item_arg.clone(), summary, f.detail.clone(), sources)
-    } else if let Some(d) = item_arg.strip_prefix("dream:") {
+    let (item, summary, detail, mut sources) = if let Some(d) = item_arg.strip_prefix("dream:") {
         let id: i64 = d
             .parse()
             .map_err(|_| anyhow::anyhow!("dream:<dream id>, not {item_arg:?}"))?;
@@ -305,12 +284,12 @@ pub fn run_start(ctx: &Ctx, args: &StartArgs) -> anyhow::Result<()> {
             .ok_or_else(|| anyhow::anyhow!("no dream #{id}"))?;
         if dream.status != agent_store::DREAM_COMMITTED {
             anyhow::bail!(
-                "dream #{id} is {}: a finding comes from a committed dream",
+                "dream #{id} is {}: a dream item comes from a committed dream",
                 dream.status
             );
         }
         if args.summary.trim().is_empty() {
-            anyhow::bail!("--summary says what the finding is");
+            anyhow::bail!("--summary says what the item is");
         }
         (
             item_arg.clone(),
@@ -424,12 +403,6 @@ pub fn run_start(ctx: &Ctx, args: &StartArgs) -> anyhow::Result<()> {
     } else {
         format!(" in {worktree} (branch {})", run.branch)
     };
-    if let Some(n) = item.strip_prefix("finding:") {
-        // The run doesn't close it: whoever lands its work does.
-        ctx.hint(format!(
-            "finding #{n} stays open: when the run's work is in, agent findings resolve {n} --note \"...\""
-        ));
-    }
     ctx.write_out(&format!(
         "Started act run #{} (scope {scope}) on {item}: agent {}{place}.\n",
         run.id, run.agent

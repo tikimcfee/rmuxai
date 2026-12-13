@@ -28,11 +28,6 @@ const KEYS: &[(&str, &str, &str)] = &[
         r#"["/abs/path/to/repo", ...]"#,
         "repos with no remote on purpose: the survey doesn't raise their commits as unpushed",
     ),
-    (
-        super::findings::HOST_KEY_ROUTING,
-        r#""send" or "hold""#,
-        "whether findings go to their owners when a dream commits (default send); hold files them and sends none",
-    ),
 ];
 
 pub const CONFIG: Doc = Doc {
@@ -111,12 +106,6 @@ fn check(key: &str, value: &str) -> anyhow::Result<()> {
         }
         k if k == super::dream_claims::HOST_KEY_REMOTE_CUES => {
             serde_json::from_str::<Cues>(value).map_err(bad)?;
-        }
-        k if k == super::findings::HOST_KEY_ROUTING => {
-            let v: String = serde_json::from_str(value).map_err(bad)?;
-            if v != "send" && v != "hold" {
-                anyhow::bail!("{key} takes {}, not {v:?}", shape(key));
-            }
         }
         _ => {
             let paths: Vec<String> = serde_json::from_str(value).map_err(bad)?;

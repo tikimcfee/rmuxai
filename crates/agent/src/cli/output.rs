@@ -1099,4 +1099,20 @@ mod tests {
             "permission: Bash:\n  echo one two three\n  second line"
         );
     }
+
+    #[test]
+    fn removed_v3_commands_decide_and_findings_return_exact_hints() {
+        let (_, _, decide_err) = run_agent(&["decide", "list"]);
+        assert_eq!(
+            decide_err.as_deref(),
+            Some(
+                "agent decide was removed: record the call in your task note or handoff, citing the person's message number"
+            )
+        );
+        let (_, _, findings_err) = run_agent(&["findings", "list"]);
+        assert_eq!(
+            findings_err.as_deref(),
+            Some("findings are reports now: agent friction list")
+        );
+    }
 }

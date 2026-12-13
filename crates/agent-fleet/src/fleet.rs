@@ -126,7 +126,7 @@ pub fn rpc_handler_with_version(
 
 /// Collects every recorded local agent's resolved status, flags, and metadata
 /// via the canonical host-read pipeline without touching handoff git repos,
-/// jobs, focus, friction, or findings.
+/// jobs, focus, or friction.
 pub fn local_agents(
     service: &AgentService,
     store: &Store,
@@ -177,9 +177,6 @@ pub fn local_with_version(
     )?;
     Ok(snap.into_fleet_host())
 }
-
-/// The most open findings `agent fleet` lists per host (it counts them all).
-const FINDINGS_SHOWN: usize = 10;
 
 /// Computes the diagnostic flags for a single [`FleetAgent`] at instant `now`.
 pub fn agent_flags(agent: &FleetAgent, now: Time) -> Vec<String> {
@@ -511,36 +508,6 @@ pub fn render(view: &FleetView) -> String {
                     fr.open,
                     format_counts(&fr.by_kind)
                 );
-            }
-        }
-
-        if !host.findings.is_empty() {
-            let _ = writeln!(
-                out,
-                "  findings: {} open (agent findings list)",
-                host.findings.len()
-            );
-            for f in host.findings.iter().take(FINDINGS_SHOWN) {
-                let project = if f.project.is_empty() {
-                    "machine"
-                } else {
-                    f.project.rsplit('/').next().unwrap_or(&f.project)
-                };
-                let owner = if f.owner.is_empty() {
-                    "no owner yet".to_string()
-                } else {
-                    format!("owner {}", f.owner)
-                };
-                let _ = writeln!(
-                    out,
-                    "    #{} {project} [{}] {} ({owner})",
-                    f.id,
-                    one_line(&f.kind),
-                    one_line(&f.summary)
-                );
-            }
-            if host.findings.len() > FINDINGS_SHOWN {
-                let _ = writeln!(out, "    ({} more)", host.findings.len() - FINDINGS_SHOWN);
             }
         }
     }

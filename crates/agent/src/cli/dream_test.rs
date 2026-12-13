@@ -1,7 +1,9 @@
 //! Tests of `agent dream` (docs/DREAMING.md; no Go file).
 use std::time::Duration;
 
-use agent_store::{DREAM_ABANDONED, DREAM_COMMITTED, DreamItem, FRICTION_OPEN, Friction, StateEntry, Time};
+use agent_store::{
+    DREAM_ABANDONED, DREAM_COMMITTED, DreamItem, FRICTION_OPEN, Friction, StateEntry, Time,
+};
 
 use crate::cli::logs::logs_test::write_test_file;
 use crate::cli::sessions::sessions_test::{claude_transcript, setup_sessions};
@@ -44,10 +46,31 @@ fn dream_gather_run_list_and_show() {
     let shop = env.dir.path().join("shop");
     std::fs::create_dir_all(&shop).unwrap();
     let shop = shop.to_string_lossy().into_owned();
-    let old = claude_transcript(&home, "old", &shop, "Old work", Duration::from_secs(2 * 86400));
-    claude_transcript(&home, "elsewhere", "/srv/personal", "Mine", Duration::from_secs(86400));
-    claude_transcript(&home, "ancient", &format!("{shop}/sub"), "Long ago", Duration::from_secs(30 * 86400));
-    let memory = format!("{}/memory", std::path::Path::new(&old).parent().unwrap().display());
+    let old = claude_transcript(
+        &home,
+        "old",
+        &shop,
+        "Old work",
+        Duration::from_secs(2 * 86400),
+    );
+    claude_transcript(
+        &home,
+        "elsewhere",
+        "/srv/personal",
+        "Mine",
+        Duration::from_secs(86400),
+    );
+    claude_transcript(
+        &home,
+        "ancient",
+        &format!("{shop}/sub"),
+        "Long ago",
+        Duration::from_secs(30 * 86400),
+    );
+    let memory = format!(
+        "{}/memory",
+        std::path::Path::new(&old).parent().unwrap().display()
+    );
     std::fs::create_dir_all(&memory).unwrap();
     write_test_file(&format!("{memory}/MEMORY.md"), "- [a](a.md) — a\n");
     file_friction(&env, "local-1", "wait misses a turn");
@@ -55,7 +78,10 @@ fn dream_gather_run_list_and_show() {
     // Nothing is in scope yet: gather finds nothing, run starts nothing.
     let none = "Nothing is in scope for dreaming. agent dream scope add <dir> adds a project directory: sessions run in it or below it are reviewed, with their memory and commits.\n";
     assert_eq!(run(&mut env, &["dream", "gather"]), none);
-    assert_eq!(run(&mut env, &["dream", "run"]), format!("{none}No dream started.\n"));
+    assert_eq!(
+        run(&mut env, &["dream", "run"]),
+        format!("{none}No dream started.\n")
+    );
     assert_eq!(run(&mut env, &["dream", "scope", "list"]), none);
     assert!(env.store().list_dreams(0).unwrap().is_empty());
     assert!(env.store().get_host_state("dream.floor").unwrap().is_none());
@@ -70,29 +96,53 @@ fn dream_gather_run_list_and_show() {
     );
     let err = run_err(&mut env, &["dream", "scope", "add", "/no/such/dir"]);
     assert!(err.contains("/no/such/dir isn't a directory"), "{err}");
-    assert_eq!(run(&mut env, &["dream", "scope", "list"]), format!("{shop}\n"));
-    assert_eq!(run(&mut env, &["dream", "scope", "list", "--json"]), format!("[\"{shop}\"]\n"));
+    assert_eq!(
+        run(&mut env, &["dream", "scope", "list"]),
+        format!("{shop}\n")
+    );
+    assert_eq!(
+        run(&mut env, &["dream", "scope", "list", "--json"]),
+        format!("[\"{shop}\"]\n")
+    );
 
     let out = run(&mut env, &["dream", "gather"]);
-    assert!(!out.contains("elsewhere") && !out.contains("ancient"), "out of scope, before the floor: {out}");
+    assert!(
+        !out.contains("elsewhere") && !out.contains("ancient"),
+        "out of scope, before the floor: {out}"
+    );
     assert!(
         out.starts_with(&format!(
             "The next dream over {shop} would review 1 session, 1 memory directory (2 new).\n"
         )),
         "{out}"
     );
-    assert!(out.contains("  claude:old  claude session in shop: Old work\n"), "{out}");
-    assert!(!out.contains("sess-l") && !out.contains("sess-w"), "sessions out of scope: {out}");
+    assert!(
+        out.contains("  claude:old  claude session in shop: Old work\n"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("sess-l") && !out.contains("sess-w"),
+        "sessions out of scope: {out}"
+    );
     // A memory dir is named for the directory it is the memory of.
-    assert!(out.contains(&format!("  {memory}  memory of {shop} (1 file)\n")), "{out}");
-    assert!(!out.contains("wait misses a turn"), "friction is the global dream's: {out}");
+    assert!(
+        out.contains(&format!("  {memory}  memory of {shop} (1 file)\n")),
+        "{out}"
+    );
+    assert!(
+        !out.contains("wait misses a turn"),
+        "friction is the global dream's: {out}"
+    );
     let global = run(&mut env, &["dream", "gather", "--global"]);
     assert!(global.contains("#1 bug +0: wait misses a turn"), "{global}");
 
     let out = run(&mut env, &["dream", "gather", "--json"]);
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["quiet"], false);
-    assert_eq!((v["kind"].as_str(), v["project"].as_str()), (Some("project"), Some(shop.as_str())));
+    assert_eq!(
+        (v["kind"].as_str(), v["project"].as_str()),
+        (Some("project"), Some(shop.as_str()))
+    );
     let items: Vec<DreamItem> = v["items"]
         .as_array()
         .unwrap()
@@ -102,29 +152,57 @@ fn dream_gather_run_list_and_show() {
     assert_eq!(items.len(), 2);
 
     let out = run(&mut env, &["dream", "run", "--dry-run"]);
-    assert!(out.starts_with(&format!("Would start a dream: The next dream over {shop} would review")), "{out}");
-    assert!(env.store().list_dreams(0).unwrap().is_empty(), "dry run recorded a dream");
+    assert!(
+        out.starts_with(&format!(
+            "Would start a dream: The next dream over {shop} would review"
+        )),
+        "{out}"
+    );
+    assert!(
+        env.store().list_dreams(0).unwrap().is_empty(),
+        "dry run recorded a dream"
+    );
 
     // As if a dream from before project dreams reviewed them and committed:
     // it counts as the project's last.
-    let d = env.store().open_dream("local", &items, |id| format!("dream-{id}")).unwrap();
+    let d = env
+        .store()
+        .open_dream("local", &items, |id| format!("dream-{id}"))
+        .unwrap();
     env.store().commit_dream(d.id).unwrap();
     let out = run(&mut env, &["dream", "gather"]);
     assert_eq!(
         out,
-        format!("Nothing for a dream: no project has anything new.\n  {shop}: nothing new since the last committed dream\n")
+        format!(
+            "Nothing for a dream: no project has anything new.\n  {shop}: nothing new since the last committed dream\n"
+        )
     );
     let out = run(&mut env, &["dream", "gather", "--project", &shop]);
-    assert_eq!(out, format!("Nothing for a dream over {shop}: nothing new since the last committed dream.\n"));
+    assert_eq!(
+        out,
+        format!("Nothing for a dream over {shop}: nothing new since the last committed dream.\n")
+    );
     let err = run_err(&mut env, &["dream", "gather", "--project", "/srv/personal"]);
-    assert!(err.contains("/srv/personal isn't in the dream scope"), "{err}");
+    assert!(
+        err.contains("/srv/personal isn't in the dream scope"),
+        "{err}"
+    );
     let err = run_err(&mut env, &["dream", "run", "--project", &shop, "--global"]);
-    assert!(err.contains("--project and --global can't go together"), "{err}");
+    assert!(
+        err.contains("--project and --global can't go together"),
+        "{err}"
+    );
 
     // An open dream whose agent is gone is abandoned; then nothing is new.
-    let gone = env.store().open_dream("local", &[], |id| format!("dream-{id}")).unwrap();
+    let gone = env
+        .store()
+        .open_dream("local", &[], |id| format!("dream-{id}"))
+        .unwrap();
     let out = run(&mut env, &["dream", "run", "--dry-run"]);
-    assert!(out.starts_with(&format!("Would close dream #{} as abandoned", gone.id)), "{out}");
+    assert!(
+        out.starts_with(&format!("Would close dream #{} as abandoned", gone.id)),
+        "{out}"
+    );
     let out = run(&mut env, &["dream", "run"]);
     assert_eq!(
         out,
@@ -133,12 +211,22 @@ fn dream_gather_run_list_and_show() {
             gone.id, gone.agent
         )
     );
-    assert_eq!(env.store().get_dream(gone.id).unwrap().unwrap().status, DREAM_ABANDONED);
+    assert_eq!(
+        env.store().get_dream(gone.id).unwrap().unwrap().status,
+        DREAM_ABANDONED
+    );
     // That first run fixed the floor, 7 days back.
-    let floor = env.store().get_host_state("dream.floor").unwrap().expect("the floor");
+    let floor = env
+        .store()
+        .get_host_state("dream.floor")
+        .unwrap()
+        .expect("the floor");
     let floor = chrono::DateTime::parse_from_rfc3339(&floor).unwrap();
     let back = chrono::Utc::now().signed_duration_since(floor).num_hours();
-    assert!((7 * 24 - 1..=7 * 24).contains(&back), "floor {floor}, {back}h back");
+    assert!(
+        (7 * 24 - 1..=7 * 24).contains(&back),
+        "floor {floor}, {back}h back"
+    );
 
     let out = run(&mut env, &["dream", "list"]);
     let lines: Vec<&str> = out.lines().collect();
@@ -151,7 +239,9 @@ fn dream_gather_run_list_and_show() {
 
     let out = run(&mut env, &["dream", "show", "1"]);
     assert!(
-        out.starts_with("Dream #1 (committed) on local\nOver:     every project in scope\nAgent:    dream-1\n"),
+        out.starts_with(
+            "Dream #1 (committed) on local\nOver:     every project in scope\nAgent:    dream-1\n"
+        ),
         "{out}"
     );
     assert!(out.contains("  session  claude:old  claude session in shop: Old work\n           read: agent logs claude:old --talk\n"), "{out}");
@@ -167,13 +257,24 @@ fn dream_gather_run_list_and_show() {
         out.starts_with("The next dream over the machine (global) would review 1 project dream, 1 friction entry, "),
         "{out}"
     );
-    assert!(out.contains("  1  dream #1 over the whole scope (2 items)\n"), "{out}");
-    let v: serde_json::Value = serde_json::from_str(&run(&mut env, &["dream", "gather", "--global", "--json"])).unwrap();
+    assert!(
+        out.contains("  1  dream #1 over the whole scope (2 items)\n"),
+        "{out}"
+    );
+    let v: serde_json::Value =
+        serde_json::from_str(&run(&mut env, &["dream", "gather", "--global", "--json"])).unwrap();
     assert_eq!(v["kind"], "global");
-    let items: Vec<DreamItem> = v["items"].as_array().unwrap().iter().map(|i| serde_json::from_value(i.clone()).unwrap()).collect();
+    let items: Vec<DreamItem> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| serde_json::from_value(i.clone()).unwrap())
+        .collect();
     let g = env
         .store()
-        .open_dream_of_kind("local", &agent_store::DreamOf::global(), &items, |id| format!("dream-{id}"))
+        .open_dream_of_kind("local", &agent_store::DreamOf::global(), &items, |id| {
+            format!("dream-{id}")
+        })
         .unwrap();
     env.store().commit_dream(g.id).unwrap();
     let out = run(&mut env, &["dream", "gather", "--global"]);
@@ -194,7 +295,11 @@ fn dream_gather_run_list_and_show() {
     );
     let err = run_err(&mut env, &["dream", "scope", "remove", &shop]);
     assert!(err.contains("isn't in the dream scope"), "{err}");
-    assert_eq!(run(&mut env, &["dream", "gather"]), none, "friction alone starts nothing");
+    assert_eq!(
+        run(&mut env, &["dream", "gather"]),
+        none,
+        "friction alone starts nothing"
+    );
 }
 
 #[test]
@@ -204,11 +309,23 @@ fn dream_verbs_act_on_the_callers_open_dream() {
     env.ctx.set_caller_chain(|| Ok(Vec::new()));
 
     let err = run_err(&mut env, &["dream", "note", "hello"]);
-    assert!(err.contains("agent dream note is for a dream's own agent, on its open dream: you aren't an agent"), "{err}");
+    assert!(
+        err.contains(
+            "agent dream note is for a dream's own agent, on its open dream: you aren't an agent"
+        ),
+        "{err}"
+    );
 
-    let a = file_friction(&env, "local-1", "wait --next misses a turn that ended before it began");
+    let a = file_friction(
+        &env,
+        "local-1",
+        "wait --next misses a turn that ended before it began",
+    );
     let b = file_friction(&env, "local-2", "the next wait misses an early turn");
-    let d = env.store().open_dream("local", &[], |id| format!("dream-{id}")).unwrap();
+    let d = env
+        .store()
+        .open_dream("local", &[], |id| format!("dream-{id}"))
+        .unwrap();
     env.store()
         .create_agent(&agent_store::Agent {
             name: d.agent.clone(),
@@ -234,21 +351,70 @@ fn dream_verbs_act_on_the_callers_open_dream() {
 
     env.set_env("AGENT_NAME", &d.agent);
     env.ctx.set_caller_chain(|| Ok(Vec::new()));
-    assert_eq!(run(&mut env, &["dream", "note", "read 3 sessions"]), "Noted in dream #1's diary.\n");
+    assert_eq!(
+        run(&mut env, &["dream", "note", "read 3 sessions"]),
+        "Noted in dream #1's diary.\n"
+    );
 
-    let out = run(&mut env, &["dream", "friction", "accept", &a.id.to_string(), "--note", "real"]);
+    let out = run(
+        &mut env,
+        &[
+            "dream",
+            "friction",
+            "accept",
+            &a.id.to_string(),
+            "--note",
+            "real",
+        ],
+    );
     assert!(out.starts_with("Accepted friction #1"), "{out}");
-    assert_eq!(env.store().get_friction(a.id).unwrap().unwrap().accepted_by, "dream-1");
-    let out = run(&mut env, &["dream", "friction", "dup", &b.id.to_string(), &a.id.to_string()]);
-    assert!(out.starts_with("Closed friction #2 as a duplicate of #1"), "{out}");
+    assert_eq!(
+        env.store().get_friction(a.id).unwrap().unwrap().accepted_by,
+        "dream-1"
+    );
+    let out = run(
+        &mut env,
+        &[
+            "dream",
+            "friction",
+            "dup",
+            &b.id.to_string(),
+            &a.id.to_string(),
+        ],
+    );
+    assert!(
+        out.starts_with("Closed friction #2 as a duplicate of #1"),
+        "{out}"
+    );
 
-    let out = run(&mut env, &["dream", "limitation", "wait --next misses a turn that ended before it began"]);
+    let out = run(
+        &mut env,
+        &[
+            "dream",
+            "limitation",
+            "wait --next misses a turn that ended before it began",
+        ],
+    );
     assert!(out.starts_with("Not filed: it looks like #1"), "{out}");
-    let out = run(&mut env, &["dream", "limitation", "the digest can't show subagent transcripts"]);
+    let out = run(
+        &mut env,
+        &[
+            "dream",
+            "limitation",
+            "the digest can't show subagent transcripts",
+        ],
+    );
     assert_eq!(out, "Filed friction #3 (other).\n");
     let filed = env.store().get_friction(3).unwrap().unwrap();
-    assert_eq!((filed.kind.as_str(), filed.filed_by.as_str()), ("other", "dream-1"));
-    assert!(filed.detail.contains("Filed by dream #1 (dream-1)."), "{}", filed.detail);
+    assert_eq!(
+        (filed.kind.as_str(), filed.filed_by.as_str()),
+        ("other", "dream-1")
+    );
+    assert!(
+        filed.detail.contains("Filed by dream #1 (dream-1)."),
+        "{}",
+        filed.detail
+    );
 
     // What the dream triaged is recorded as it left it.
     let items = env.store().dream_items(d.id).unwrap();
@@ -268,7 +434,15 @@ fn dream_verbs_act_on_the_callers_open_dream() {
     let a_now = env.store().get_friction(a.id).unwrap().unwrap();
     assert!(
         env.store()
-            .is_reviewed("friction", &a_now.uid, &format!("{}+{}", a_now.updated_at.utc().format_rfc3339_nano(), a_now.votes))
+            .is_reviewed(
+                "friction",
+                &a_now.uid,
+                &format!(
+                    "{}+{}",
+                    a_now.updated_at.utc().format_rfc3339_nano(),
+                    a_now.votes
+                )
+            )
             .unwrap(),
         "the accepted entry is reviewed as the dream left it"
     );
@@ -282,10 +456,14 @@ fn dream_verbs_act_on_the_callers_open_dream() {
 /// Opens a dream with items as `dream run` would (snapshots included), as
 /// agent dream-<id>, and makes the env's caller that agent.
 fn open_dream_as_agent(env: &mut TestEnv, items: &[DreamItem]) -> agent_store::Dream {
-    let d = env.store().open_dream("local", items, |id| format!("dream-{id}")).unwrap();
+    let d = env
+        .store()
+        .open_dream("local", items, |id| format!("dream-{id}"))
+        .unwrap();
     for i in items.iter().filter(|i| i.kind == "memory") {
         let dir = std::path::Path::new(&i.key);
-        let snap = crate::cli::dream_memory::snapshot_dir_for(&env.ctx.data_dir(), &d.id.to_string(), dir);
+        let snap =
+            crate::cli::dream_memory::snapshot_dir_for(&env.ctx.data_dir(), &d.id.to_string(), dir);
         agent_dream::memory::take_snapshot(dir, &snap).unwrap();
     }
     env.store()
@@ -318,13 +496,18 @@ fn dream_commit_guards_memory_and_its_citations() {
         fingerprint: "f".into(),
         ..Default::default()
     };
-    let d = open_dream_as_agent(&mut env, &[item("session", "claude:s1"), item("memory", &mem_s)]);
+    let d = open_dream_as_agent(
+        &mut env,
+        &[item("session", "claude:s1"), item("memory", &mem_s)],
+    );
 
     let draft = env.dir.path().join("draft.md");
     let put = |env: &mut TestEnv, file: &str, cites: &str, expect: &str| {
         std::fs::write(&draft, FACT.replace("CITES", cites)).unwrap();
         let draft = draft.to_string_lossy().into_owned();
-        env.run(&["dream", "memory", "put", file, "--dir", &mem_s, "--expect", expect, "--from", &draft])
+        env.run(&[
+            "dream", "memory", "put", file, "--dir", &mem_s, "--expect", expect, "--from", &draft,
+        ])
     };
     let (out, res) = put(&mut env, "new.md", "claude:s1, claude:s9", "new");
     res.unwrap();
@@ -332,7 +515,12 @@ fn dream_commit_guards_memory_and_its_citations() {
     // Its own write is recorded at the fingerprint gather sees.
     let fp = agent_dream::gather::memory_fingerprint(&mem).unwrap().1;
     let items = env.store().dream_items(d.id).unwrap();
-    assert!(items.iter().any(|i| i.kind == "memory" && i.key == mem_s && i.fingerprint == fp), "{items:?}");
+    assert!(
+        items
+            .iter()
+            .any(|i| i.kind == "memory" && i.key == mem_s && i.fingerprint == fp),
+        "{items:?}"
+    );
 
     // claude:s9 is nothing the store knows.
     let (out, res) = env.run(&["dream", "commit"]);
@@ -346,7 +534,10 @@ fn dream_commit_guards_memory_and_its_citations() {
     // Losing old.md's citation breaks the guard too.
     std::fs::remove_file(mem.join("old.md")).unwrap();
     let (out, _) = env.run(&["dream", "commit"]);
-    assert!(out.contains("source citation claude:s0 (was in old.md) is gone"), "{out}");
+    assert!(
+        out.contains("source citation claude:s0 (was in old.md) is gone"),
+        "{out}"
+    );
     std::fs::write(mem.join("old.md"), FACT.replace("CITES", "claude:s0")).unwrap();
 
     let v = agent_dream::memory::version(FACT.replace("CITES", "claude:s1, claude:s9").as_bytes());
@@ -356,7 +547,10 @@ fn dream_commit_guards_memory_and_its_citations() {
         run(&mut env, &["dream", "commit"]),
         "Committed dream #1: its 2 items count as reviewed.\n"
     );
-    assert_eq!(env.store().get_dream(d.id).unwrap().unwrap().status, DREAM_COMMITTED);
+    assert_eq!(
+        env.store().get_dream(d.id).unwrap().unwrap().status,
+        DREAM_COMMITTED
+    );
 }
 
 #[test]
@@ -368,7 +562,8 @@ fn dream_gather_carries_evidence() {
     let shop = shop.to_string_lossy().into_owned();
     // A finished session that failed a shell call twice and was corrected.
     let path = claude_transcript(&home, "work", &shop, "Work", Duration::from_secs(3600));
-    let ts = (chrono::Utc::now() - chrono::TimeDelta::hours(2)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let ts = (chrono::Utc::now() - chrono::TimeDelta::hours(2))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let mut body = std::fs::read_to_string(&path).unwrap();
     for (n, cmd) in ["pkill -f srv", "grep -q x f"].iter().enumerate() {
         body += &format!(
@@ -402,7 +597,8 @@ fn dream_gather_carries_evidence() {
         out.contains("\nEvidence: 1 failed agent command (1 group), 1 failed tool call in 1 session (1 group), 1 correction.\n"),
         "{out}"
     );
-    let v: serde_json::Value = serde_json::from_str(&run(&mut env, &["dream", "gather", "--json"])).unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(&run(&mut env, &["dream", "gather", "--json"])).unwrap();
     let e = &v["evidence"];
     assert_eq!(e["commands"][0]["what"], "agent history --limit");
     assert_eq!(e["commands"][0]["sources"], serde_json::json!(["helper"]));
@@ -410,10 +606,14 @@ fn dream_gather_carries_evidence() {
     assert_eq!(e["tools"][0]["error"], "exit 144");
     assert_eq!(e["tools"][0]["sources"], serde_json::json!(["claude:work"]));
     assert_eq!(e["corrections"][0]["excerpt"], "no, don't kill the server");
-    assert!(e["tools"][0].get("projects").is_none(), "one project's evidence names none");
+    assert!(
+        e["tools"][0].get("projects").is_none(),
+        "one project's evidence names none"
+    );
 
     // The global dream pools the evidence, each group with its projects.
-    let v: serde_json::Value = serde_json::from_str(&run(&mut env, &["dream", "gather", "--global", "--json"])).unwrap();
+    let v: serde_json::Value =
+        serde_json::from_str(&run(&mut env, &["dream", "gather", "--global", "--json"])).unwrap();
     let e = &v["evidence"];
     assert_eq!(e["tools"][0]["projects"], serde_json::json!([shop]));
     assert_eq!(e["commands"][0]["projects"], serde_json::json!([shop]));
@@ -422,7 +622,12 @@ fn dream_gather_carries_evidence() {
 /// Sets a transcript's mtime an hour back, so it reads as finished.
 fn sessions_set_mtime(path: &str) {
     let t = std::time::SystemTime::now() - Duration::from_secs(3600);
-    std::fs::File::options().write(true).open(path).unwrap().set_modified(t).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(t)
+        .unwrap();
 }
 
 #[test]
@@ -448,12 +653,17 @@ fn dream_abandon_puts_memory_back() {
         fingerprint: "f".into(),
         ..Default::default()
     };
-    open_dream_as_agent(&mut env, &[item("session", "claude:s1"), item("memory", &mem_s)]);
+    open_dream_as_agent(
+        &mut env,
+        &[item("session", "claude:s1"), item("memory", &mem_s)],
+    );
     let draft = env.dir.path().join("draft.md");
     std::fs::write(&draft, FACT.replace("CITES", "claude:s0, claude:s1")).unwrap();
     let v = agent_dream::memory::version(old.as_bytes());
     let draft_s = draft.to_string_lossy().into_owned();
-    let (_, res) = env.run(&["dream", "memory", "put", "old.md", "--dir", &mem_s, "--expect", &v, "--from", &draft_s]);
+    let (_, res) = env.run(&[
+        "dream", "memory", "put", "old.md", "--dir", &mem_s, "--expect", &v, "--from", &draft_s,
+    ]);
     res.unwrap();
     assert_ne!(std::fs::read_to_string(mem.join("old.md")).unwrap(), old);
 
@@ -468,7 +678,14 @@ fn a_commit_in_a_scoped_repo_counts() {
     let repo = tmp.path().to_string_lossy().into_owned();
     let git = |args: &[&str]| {
         let ok = std::process::Command::new("git")
-            .args(["-C", &repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args([
+                "-C",
+                &repo,
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.invalid",
+            ])
             .args(args)
             .output()
             .unwrap();
@@ -496,7 +713,16 @@ fn dream_roster_note_cites_only_the_dreams_sessions() {
     };
     open_dream_as_agent(&mut env, &[item("session", "claude:s1")]);
     let note = |env: &mut TestEnv, extra: &[&str]| {
-        let mut words = vec!["dream", "roster", "note", "claude/m", "--task", "edit", "--verdict", "good"];
+        let mut words = vec![
+            "dream",
+            "roster",
+            "note",
+            "claude/m",
+            "--task",
+            "edit",
+            "--verdict",
+            "good",
+        ];
         words.extend_from_slice(extra);
         words.push("did it");
         run_err(env, &words)
@@ -515,14 +741,40 @@ fn dream_scope_maps_removed_worktrees_to_their_repo() {
     std::fs::create_dir_all(&shop).unwrap();
     let shop = shop.to_string_lossy().into_owned();
     // A helper's session in a worktree that has since been removed.
-    claude_transcript(&home, "helper", "/scratch/shop-wt-fix", "Fix it", Duration::from_secs(86400));
+    claude_transcript(
+        &home,
+        "helper",
+        "/scratch/shop-wt-fix",
+        "Fix it",
+        Duration::from_secs(86400),
+    );
     run(&mut env, &["dream", "scope", "add", &shop]);
     assert!(!run(&mut env, &["dream", "gather"]).contains("claude:helper"));
 
-    let err = run_err(&mut env, &["dream", "scope", "add", &shop, "--worktrees", "relative-wt-"]);
+    let err = run_err(
+        &mut env,
+        &[
+            "dream",
+            "scope",
+            "add",
+            &shop,
+            "--worktrees",
+            "relative-wt-",
+        ],
+    );
     assert!(err.contains("absolute path prefix"), "{err}");
     assert_eq!(
-        run(&mut env, &["dream", "scope", "add", &shop, "--worktrees", "/scratch/shop-wt-"]),
+        run(
+            &mut env,
+            &[
+                "dream",
+                "scope",
+                "add",
+                &shop,
+                "--worktrees",
+                "/scratch/shop-wt-"
+            ]
+        ),
         format!("{shop} is in the dream scope; its worktrees are under /scratch/shop-wt-.\n")
     );
     assert_eq!(
@@ -532,7 +784,13 @@ fn dream_scope_maps_removed_worktrees_to_their_repo() {
     assert!(run(&mut env, &["dream", "gather"]).contains("claude:helper"));
 
     run(&mut env, &["dream", "scope", "remove", &shop]);
-    assert!(env.store().get_host_state("dream.worktrees").unwrap().as_deref() == Some("{}"));
+    assert!(
+        env.store()
+            .get_host_state("dream.worktrees")
+            .unwrap()
+            .as_deref()
+            == Some("{}")
+    );
 }
 
 #[test]
@@ -544,7 +802,13 @@ fn a_run_picks_the_project_whose_last_dream_is_oldest() {
         let d = env.dir.path().join(name);
         std::fs::create_dir_all(&d).unwrap();
         let d = d.to_string_lossy().into_owned();
-        claude_transcript(&home, &format!("{name}-1"), &d, name, Duration::from_secs(2 * 86400));
+        claude_transcript(
+            &home,
+            &format!("{name}-1"),
+            &d,
+            name,
+            Duration::from_secs(2 * 86400),
+        );
         run(&mut env, &["dream", "scope", "add", &d]);
         dirs.push(d);
     }
@@ -555,12 +819,19 @@ fn a_run_picks_the_project_whose_last_dream_is_oldest() {
         serde_json::from_str(&run(env, &words)).unwrap()
     };
     let items_of = |v: &serde_json::Value| -> Vec<DreamItem> {
-        v["items"].as_array().unwrap().iter().map(|i| serde_json::from_value(i.clone()).unwrap()).collect()
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| serde_json::from_value(i.clone()).unwrap())
+            .collect()
     };
     let commit = |env: &mut TestEnv, dir: &str, items: &[DreamItem]| {
         let d = env
             .store()
-            .open_dream_of_kind("local", &agent_store::DreamOf::project(dir), items, |id| format!("dream-{id}"))
+            .open_dream_of_kind("local", &agent_store::DreamOf::project(dir), items, |id| {
+                format!("dream-{id}")
+            })
             .unwrap();
         env.store().commit_dream(d.id).unwrap();
     };
@@ -569,7 +840,11 @@ fn a_run_picks_the_project_whose_last_dream_is_oldest() {
     let v = gather_json(&mut env, &[]);
     assert_eq!(v["project"], alpha.as_str());
     let keys: Vec<String> = items_of(&v).iter().map(|i| i.key.clone()).collect();
-    assert!(keys.contains(&"claude:alpha-1".to_string()) && !keys.contains(&"claude:beta-1".to_string()), "{keys:?}");
+    assert!(
+        keys.contains(&"claude:alpha-1".to_string())
+            && !keys.contains(&"claude:beta-1".to_string()),
+        "{keys:?}"
+    );
     commit(&mut env, &alpha, &items_of(&v));
 
     // alpha has dreamt; beta, never, is next.
@@ -577,8 +852,14 @@ fn a_run_picks_the_project_whose_last_dream_is_oldest() {
     assert_eq!(v["project"], beta.as_str());
     commit(&mut env, &beta, &items_of(&v));
     let out = run(&mut env, &["dream", "gather"]);
-    assert!(out.starts_with("Nothing for a dream: no project has anything new.\n"), "{out}");
-    assert!(out.contains(&format!("  {alpha}: ")) && out.contains(&format!("  {beta}: ")), "{out}");
+    assert!(
+        out.starts_with("Nothing for a dream: no project has anything new.\n"),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!("  {alpha}: ")) && out.contains(&format!("  {beta}: ")),
+        "{out}"
+    );
 
     // Both have something new: alpha, whose last dream is older, goes first;
     // --project picks the other.
@@ -588,14 +869,26 @@ fn a_run_picks_the_project_whose_last_dream_is_oldest() {
     let v = gather_json(&mut env, &["--project", &beta]);
     assert_eq!(v["project"], beta.as_str());
     let keys: Vec<String> = items_of(&v).iter().map(|i| i.key.clone()).collect();
-    assert!(keys.contains(&"claude:beta-2".to_string()) && !keys.iter().any(|k| k.starts_with("claude:alpha")), "{keys:?}");
+    assert!(
+        keys.contains(&"claude:beta-2".to_string())
+            && !keys.iter().any(|k| k.starts_with("claude:alpha")),
+        "{keys:?}"
+    );
 
     // A quiet run over one project records it as that project's.
     commit(&mut env, &beta, &items_of(&v));
     let out = run(&mut env, &["dream", "run", "--project", &beta]);
-    assert!(out.contains(&format!("is quiet over {beta}: nothing new since the last committed dream.")), "{out}");
+    assert!(
+        out.contains(&format!(
+            "is quiet over {beta}: nothing new since the last committed dream."
+        )),
+        "{out}"
+    );
     let quiet = env.store().list_dreams(1).unwrap().remove(0);
-    assert_eq!((quiet.kind.as_str(), quiet.project.as_str()), ("project", beta.as_str()));
+    assert_eq!(
+        (quiet.kind.as_str(), quiet.project.as_str()),
+        ("project", beta.as_str())
+    );
 }
 
 #[test]
@@ -608,12 +901,21 @@ fn the_machine_memory_is_made_once_and_guarded_like_any() {
     assert_eq!(std::fs::read_to_string(dir.join("MEMORY.md")).unwrap(), "");
     std::fs::write(dir.join("MEMORY.md"), "- [x](x.md) — x\n").unwrap();
     super::ensure_machine_memory(&env.ctx).unwrap();
-    assert_eq!(std::fs::read_to_string(dir.join("MEMORY.md")).unwrap(), "- [x](x.md) — x\n", "left as it is");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("MEMORY.md")).unwrap(),
+        "- [x](x.md) — x\n",
+        "left as it is"
+    );
 
     // A committed project dream a global dream may cite.
     let p = env
         .store()
-        .open_dream_of_kind("local", &agent_store::DreamOf::project("/srv/app"), &[], |id| format!("dream-{id}"))
+        .open_dream_of_kind(
+            "local",
+            &agent_store::DreamOf::project("/srv/app"),
+            &[],
+            |id| format!("dream-{id}"),
+        )
         .unwrap();
     env.store().commit_dream(p.id).unwrap();
     let dir_s = dir.to_string_lossy().into_owned();
@@ -628,13 +930,26 @@ fn the_machine_memory_is_made_once_and_guarded_like_any() {
     let put = |env: &mut TestEnv, cites: &str, expect: &str| {
         std::fs::write(&draft, FACT.replace("CITES", cites)).unwrap();
         let draft = draft.to_string_lossy().into_owned();
-        env.run(&["dream", "memory", "put", "build.md", "--dir", &dir_s, "--expect", expect, "--from", &draft])
+        env.run(&[
+            "dream", "memory", "put", "build.md", "--dir", &dir_s, "--expect", expect, "--from",
+            &draft,
+        ])
     };
-    put(&mut env, &format!("dream:{}, dream:99", p.id), "new").1.unwrap();
+    put(&mut env, &format!("dream:{}, dream:99", p.id), "new")
+        .1
+        .unwrap();
     let (out, res) = env.run(&["dream", "commit"]);
     assert!(res.is_err());
-    assert!(out.contains(&format!("{dir_s}/build.md: cites dream:99, which is no item")), "{out}");
-    let v = agent_dream::memory::version(FACT.replace("CITES", &format!("dream:{}, dream:99", p.id)).as_bytes());
+    assert!(
+        out.contains(&format!(
+            "{dir_s}/build.md: cites dream:99, which is no item"
+        )),
+        "{out}"
+    );
+    let v = agent_dream::memory::version(
+        FACT.replace("CITES", &format!("dream:{}, dream:99", p.id))
+            .as_bytes(),
+    );
     put(&mut env, &format!("dream:{}", p.id), &v).1.unwrap();
     // Abandoning puts the machine memory back as the dream found it.
     let out = run(&mut env, &["dream", "abandon", "testing"]);
@@ -666,7 +981,10 @@ fn digest_runs_the_memory_check_first() {
     };
     let s = super::format_memory_checks(&g, &[repo.to_string_lossy().into_owned()]);
     assert!(s.contains("## memory check"), "{s}");
-    assert!(s.contains("src/gone.rs") && !s.contains("src/main.rs"), "{s}");
+    assert!(
+        s.contains("src/gone.rs") && !s.contains("src/main.rs"),
+        "{s}"
+    );
     assert!(s.contains("nowhere"), "{s}");
     assert_eq!(super::format_memory_checks(&Default::default(), &[]), "");
 }
@@ -716,11 +1034,23 @@ fn a_dreams_agent_reads_transcripts_scrubbed() {
         })
         .unwrap();
     let out = run(&mut env, &["logs", &path, "--full"]);
-    assert!(!out.contains("hunter2") && out.contains("thanks"), "logs, as a dream's agent:\n{out}");
-    assert!(out.contains("my password is [redacted: secret]"), "in place:\n{out}");
+    assert!(
+        !out.contains("hunter2") && out.contains("thanks"),
+        "logs, as a dream's agent:\n{out}"
+    );
+    assert!(
+        out.contains("my password is [redacted: secret]"),
+        "in place:\n{out}"
+    );
     let out = run(&mut env, &["transcript", &path]);
-    assert!(!out.contains("hunter2") && out.contains(r#""input""#), "transcript, as a dream's agent:\n{out}");
-    assert!(out.contains("[redacted: secret]") && out.contains("thanks"), "redacted in place:\n{out}");
+    assert!(
+        !out.contains("hunter2") && out.contains(r#""input""#),
+        "transcript, as a dream's agent:\n{out}"
+    );
+    assert!(
+        out.contains("[redacted: secret]") && out.contains("thanks"),
+        "redacted in place:\n{out}"
+    );
 
     // A recorded command's words, too.
     env.store()
@@ -733,7 +1063,10 @@ fn a_dreams_agent_reads_transcripts_scrubbed() {
         })
         .unwrap();
     let out = run(&mut env, &["history", "--agent", "someone"]);
-    assert!(!out.contains("hunter2") && out.contains("[redacted: secret]"), "history, as a dream's agent:\n{out}");
+    assert!(
+        !out.contains("hunter2") && out.contains("[redacted: secret]"),
+        "history, as a dream's agent:\n{out}"
+    );
 
     // A worker whose dream has closed still reads scrubbed (it fails closed).
     env.store().commit_dream(d.id).unwrap();
@@ -755,7 +1088,10 @@ fn a_scope_root_holds_each_folder_under_it() {
     std::fs::write(root.join("wt/.git"), "gitdir: /elsewhere\n").unwrap();
     let solo = tmp.path().join("solo");
     std::fs::create_dir_all(&solo).unwrap();
-    let (root_s, solo_s) = (root.to_string_lossy().into_owned(), solo.to_string_lossy().into_owned());
+    let (root_s, solo_s) = (
+        root.to_string_lossy().into_owned(),
+        solo.to_string_lossy().into_owned(),
+    );
 
     run(&mut env, &["dream", "scope", "add", &solo_s]);
     let out = run(&mut env, &["dream", "scope", "add", &root_s, "--root"]);
@@ -769,21 +1105,38 @@ fn a_scope_root_holds_each_folder_under_it() {
     // A folder made later is in scope at the next refresh (run, gather, list).
     std::fs::create_dir_all(root.join("c")).unwrap();
     let out = run(&mut env, &["dream", "scope", "list"]);
-    assert!(out.contains(&format!("{root_s}/c  (under the root {root_s})")), "{out}");
+    assert!(
+        out.contains(&format!("{root_s}/c  (under the root {root_s})")),
+        "{out}"
+    );
     // A root's folder taken out (an archived project) stays out, until it is
     // added back.
     let a = format!("{root_s}/a");
     let out = run(&mut env, &["dream", "scope", "remove", &a]);
-    assert!(out.contains("it stays out until agent dream scope add"), "{out}");
+    assert!(
+        out.contains("it stays out until agent dream scope add"),
+        "{out}"
+    );
     let out = run(&mut env, &["dream", "scope", "list"]);
-    assert!(out.contains(&format!("{a}  (taken out of its root")), "{out}");
-    assert!(!crate::cli::dream::read_scope(&env.ctx).unwrap().contains(&a));
+    assert!(
+        out.contains(&format!("{a}  (taken out of its root")),
+        "{out}"
+    );
+    assert!(
+        !crate::cli::dream::read_scope(&env.ctx)
+            .unwrap()
+            .contains(&a)
+    );
     // Taken out twice: the second says it isn't in scope.
     let err = run_err(&mut env, &["dream", "scope", "remove", &a]);
     assert!(err.contains("taken out already"), "{err}");
     let out = run(&mut env, &["dream", "scope", "add", &a]);
     assert!(out.contains("back to the dream scope"), "{out}");
-    assert!(crate::cli::dream::read_scope(&env.ctx).unwrap().contains(&a));
+    assert!(
+        crate::cli::dream::read_scope(&env.ctx)
+            .unwrap()
+            .contains(&a)
+    );
     // Taken out, then its root removed: adding it again adds it on its own.
     run(&mut env, &["dream", "scope", "remove", &a]);
     run(&mut env, &["dream", "scope", "remove", &root_s]);
@@ -793,8 +1146,15 @@ fn a_scope_root_holds_each_folder_under_it() {
         "the added dir stays"
     );
     let out = run(&mut env, &["dream", "scope", "add", &a]);
-    assert!(out.starts_with(&format!("Added {a} to the dream scope")), "{out}");
-    assert!(crate::cli::dream::read_scope(&env.ctx).unwrap().contains(&a));
+    assert!(
+        out.starts_with(&format!("Added {a} to the dream scope")),
+        "{out}"
+    );
+    assert!(
+        crate::cli::dream::read_scope(&env.ctx)
+            .unwrap()
+            .contains(&a)
+    );
 }
 
 /// A dream proposes a skip-list change; it waits until a person accepts it
@@ -808,40 +1168,124 @@ fn a_skip_proposal_waits_for_a_person() {
     env.set_env("XDG_CONFIG_HOME", cfg.path());
     let file = cfg.path().join("rmuxai").join(agent_dream::skip::FILE_NAME);
     let d = open_dream_as_agent(&mut env, &[]);
-    let err = run_err(&mut env, &["dream", "propose", "skip", "add", "zz-gen", "--why", "x"]);
+    let err = run_err(
+        &mut env,
+        &["dream", "propose", "skip", "add", "zz-gen", "--why", "x"],
+    );
     assert!(err.contains("--source"), "{err}");
-    let err = run_err(&mut env, &["dream", "propose", "skip", "add", "target", "--why", "x", "--source", "dream:1"]);
+    let err = run_err(
+        &mut env,
+        &[
+            "dream", "propose", "skip", "add", "target", "--why", "x", "--source", "dream:1",
+        ],
+    );
     assert!(err.contains("has target already"), "{err}");
     let out = run(
         &mut env,
-        &["dream", "propose", "skip", "add", "zz-gen", "--why", "generated code indexed", "--source", "claude:s1"],
+        &[
+            "dream",
+            "propose",
+            "skip",
+            "add",
+            "zz-gen",
+            "--why",
+            "generated code indexed",
+            "--source",
+            "claude:s1",
+        ],
     );
     assert!(out.starts_with("Proposed #1: skip add zz-gen."), "{out}");
-    let out = run(&mut env, &["dream", "propose", "skip", "add", "zz-gen", "--why", "again", "--source", "claude:s2"]);
+    let out = run(
+        &mut env,
+        &[
+            "dream",
+            "propose",
+            "skip",
+            "add",
+            "zz-gen",
+            "--why",
+            "again",
+            "--source",
+            "claude:s2",
+        ],
+    );
     assert!(out.contains("pending already"), "{out}");
-    run(&mut env, &["dream", "propose", "skip", "remove", "dist", "--why", "dist holds sources", "--source", "claude:s3"]);
+    run(
+        &mut env,
+        &[
+            "dream",
+            "propose",
+            "skip",
+            "remove",
+            "dist",
+            "--why",
+            "dist holds sources",
+            "--source",
+            "claude:s3",
+        ],
+    );
     let err = run_err(&mut env, &["dream", "proposals", "accept", "1"]);
     assert!(err.contains("refused to a dream's agent"), "{err}");
-    assert!(env.store().get_dream(d.id).unwrap().unwrap().diary.contains("proposed #1: skip add zz-gen"));
+    assert!(
+        env.store()
+            .get_dream(d.id)
+            .unwrap()
+            .unwrap()
+            .diary
+            .contains("proposed #1: skip add zz-gen")
+    );
 
     // A person decides.
     env.set_env("AGENT_NAME", "");
     let out = run(&mut env, &["dream", "proposals", "list"]);
-    assert!(out.contains("#1  skip add zz-gen  pending") && out.contains("sources: claude:s1"), "{out}");
+    assert!(
+        out.contains("#1  skip add zz-gen  pending") && out.contains("sources: claude:s1"),
+        "{out}"
+    );
     let out = run(&mut env, &["dream", "proposals", "accept", "1"]);
-    assert!(out.contains("Added zz-gen to the skip list") && out.contains("Accepted #1"), "{out}");
-    assert!(agent_dream::skip::read(Some(&file)).unwrap().contains(&"zz-gen".to_string()));
+    assert!(
+        out.contains("Added zz-gen to the skip list") && out.contains("Accepted #1"),
+        "{out}"
+    );
+    assert!(
+        agent_dream::skip::read(Some(&file))
+            .unwrap()
+            .contains(&"zz-gen".to_string())
+    );
     let err = run_err(&mut env, &["dream", "proposals", "reject", "2"]);
     assert!(err.contains("--note"), "{err}");
-    run(&mut env, &["dream", "proposals", "reject", "2", "--note", "dist is build output here"]);
-    assert!(agent_dream::skip::read(Some(&file)).unwrap().contains(&"dist".to_string()), "a reject changes nothing");
+    run(
+        &mut env,
+        &[
+            "dream",
+            "proposals",
+            "reject",
+            "2",
+            "--note",
+            "dist is build output here",
+        ],
+    );
+    assert!(
+        agent_dream::skip::read(Some(&file))
+            .unwrap()
+            .contains(&"dist".to_string()),
+        "a reject changes nothing"
+    );
     let out = run(&mut env, &["dream", "proposals", "list"]);
     assert!(out.starts_with("Nothing waits"), "{out}");
     let out = run(&mut env, &["dream", "proposals", "list", "--all"]);
-    assert!(out.contains("rejected by a person: dist is build output here"), "{out}");
+    assert!(
+        out.contains("rejected by a person: dist is build output here"),
+        "{out}"
+    );
     let err = run_err(&mut env, &["dream", "proposals", "accept", "1"]);
     assert!(err.contains("accepted already"), "{err}");
-    agent_dream::skip::set(agent_dream::skip::DEFAULT_DIRS.iter().map(|s| s.to_string()).collect());
+    agent_dream::skip::set(
+        agent_dream::skip::DEFAULT_DIRS
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+    );
 }
 
 /// A root's project owns the sessions of its removed worktrees by name
@@ -854,14 +1298,51 @@ fn a_roots_project_owns_its_removed_worktrees_by_name() {
     std::fs::create_dir_all(root.join("shop")).unwrap();
     std::fs::create_dir_all(root.join("shopping")).unwrap();
     let root_s = root.to_string_lossy().into_owned();
-    claude_transcript(&home, "helper", "/scratch/shop-wt-fix", "Fix it", Duration::from_secs(86400));
-    claude_transcript(&home, "other", "/scratch/shopping-wt-x", "Other", Duration::from_secs(86400));
-    claude_transcript(&home, "nope", "/scratch/shopwt", "Not one", Duration::from_secs(86400));
+    claude_transcript(
+        &home,
+        "helper",
+        "/scratch/shop-wt-fix",
+        "Fix it",
+        Duration::from_secs(86400),
+    );
+    claude_transcript(
+        &home,
+        "other",
+        "/scratch/shopping-wt-x",
+        "Other",
+        Duration::from_secs(86400),
+    );
+    claude_transcript(
+        &home,
+        "nope",
+        "/scratch/shopwt",
+        "Not one",
+        Duration::from_secs(86400),
+    );
     run(&mut env, &["dream", "scope", "add", &root_s, "--root"]);
-    let shop = run(&mut env, &["dream", "gather", "--project", &format!("{root_s}/shop")]);
-    assert!(shop.contains("claude:helper") && !shop.contains("claude:other") && !shop.contains("claude:nope"), "{shop}");
-    let shopping = run(&mut env, &["dream", "gather", "--project", &format!("{root_s}/shopping")]);
-    assert!(shopping.contains("claude:other") && !shopping.contains("claude:helper"), "the longest name: {shopping}");
+    let shop = run(
+        &mut env,
+        &["dream", "gather", "--project", &format!("{root_s}/shop")],
+    );
+    assert!(
+        shop.contains("claude:helper")
+            && !shop.contains("claude:other")
+            && !shop.contains("claude:nope"),
+        "{shop}"
+    );
+    let shopping = run(
+        &mut env,
+        &[
+            "dream",
+            "gather",
+            "--project",
+            &format!("{root_s}/shopping"),
+        ],
+    );
+    assert!(
+        shopping.contains("claude:other") && !shopping.contains("claude:helper"),
+        "the longest name: {shopping}"
+    );
 }
 
 // A short CLAUDE.md sends agents to reference docs: the dream reads those
@@ -871,7 +1352,13 @@ fn docs_of_reads_the_reference_a_short_claude_md_points_at() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     std::fs::create_dir_all(dir.join("docs")).unwrap();
-    for f in ["CLAUDE.md", "docs/CLI-REFERENCE.md", "docs/HOSTS.md", "docs/ARCHITECTURE.md", "docs/hosts.txt"] {
+    for f in [
+        "CLAUDE.md",
+        "docs/CLI-REFERENCE.md",
+        "docs/HOSTS.md",
+        "docs/ARCHITECTURE.md",
+        "docs/hosts.txt",
+    ] {
         std::fs::write(dir.join(f), "x\n").unwrap();
     }
     let got: Vec<String> = super::docs_of(dir)
