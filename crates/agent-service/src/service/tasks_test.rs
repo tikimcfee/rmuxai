@@ -7664,6 +7664,7 @@ fn batch_land_match_verifies_child_ancestry_and_record_check_rejects_unknown_sha
                     revision: unknown_sha.clone(),
                     source_url: "github.com/example/rmuxai".into(),
                 }],
+                ..Default::default()
             }),
         )
         .unwrap()

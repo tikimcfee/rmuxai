@@ -26,6 +26,7 @@ pub mod sqlite;
 pub mod storage;
 pub mod store_seq;
 pub mod task_items;
+pub mod task_outbox;
 pub mod tree;
 
 #[cfg(test)]

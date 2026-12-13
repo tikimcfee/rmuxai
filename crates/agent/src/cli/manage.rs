@@ -313,6 +313,7 @@ pub fn run_view(ctx: &Ctx, args: &ViewArgs) -> anyhow::Result<()> {
             } else {
                 0
             },
+            ..Default::default()
         },
         hosts,
         local: args.local,
@@ -416,6 +417,7 @@ pub(crate) fn assemble_view(
         } else {
             0
         },
+        ..Default::default()
     };
     let peer_req = peer_request(&req);
 

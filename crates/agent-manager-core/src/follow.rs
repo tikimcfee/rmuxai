@@ -482,6 +482,7 @@ fn task_reply_kind(reply: &TaskReply) -> &'static str {
         TaskReply::DecisionNote(_) => "decision_note",
         TaskReply::PracticeProposal(_) => "practice_proposal",
         TaskReply::PracticeProposals(_) => "practice_proposals",
+        TaskReply::OutboxApplied(_) => "outbox_applied",
     }
 }
 

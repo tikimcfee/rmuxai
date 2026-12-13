@@ -1088,6 +1088,11 @@ pub struct ManageRequest {
     /// An older peer ignores this field.
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub departed_limit: i64,
+    /// Task-store schema the requester speaks ([`crate::tasks::TASK_CLIENT_SCHEMA`]);
+    /// absent (0) from viewers that predate schema v3, which get
+    /// `tasks_error` in place of task rows they would misread (design S0 §3.2).
+    #[serde(default)]
+    pub schema: u32,
 }
 
 impl ManageRequest {
@@ -1113,6 +1118,7 @@ impl Default for ManageRequest {
             fresh: false,
             departed: false,
             departed_limit: 0,
+            schema: crate::tasks::TASK_CLIENT_SCHEMA,
         }
     }
 }

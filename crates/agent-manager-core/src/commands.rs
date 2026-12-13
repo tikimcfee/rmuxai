@@ -618,6 +618,7 @@ impl Action {
                         id: id.clone(),
                         note: note.clone().unwrap_or_default(),
                         force_reason: String::new(),
+                        ..Default::default()
                     })),
                 )?,
             }),
@@ -3110,6 +3111,7 @@ mod tests {
                             id: id.clone(),
                             note: note.clone().unwrap_or_default(),
                             force_reason: String::new(),
+                            ..Default::default()
                         }))
                     );
                 }

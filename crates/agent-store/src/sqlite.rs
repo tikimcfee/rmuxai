@@ -25,7 +25,11 @@ use crate::practice_proposals::PRACTICE_PROPOSALS_SCHEMA;
 use crate::roster::ROSTER_SCHEMA;
 use crate::session_reports::SESSION_REPORTS_SCHEMA;
 use crate::store_seq::install_write_seq;
-use crate::task_items::{TASK_ITEMS_ADDED_COLUMNS, TASK_ITEMS_SCHEMA, migrate_task_items_v1_to_v2};
+use crate::task_items::{
+    TASK_ITEMS_ADDED_COLUMNS, TASK_ITEMS_SCHEMA, migrate_task_items_v1_to_v2,
+    migrate_task_items_v2_to_v3,
+};
+use crate::task_outbox::TASK_OUTBOX_SCHEMA;
 use crate::tree::{
     AgentEvent, MESSAGE_EVENT_COLUMNS, Schema, TREE_SCHEMA, create_agent_tx, delete_agent_tx,
     insert_agent_event, replace_agent_tx,
@@ -187,6 +191,7 @@ impl Store {
             + ROSTER_SCHEMA
             + FINDINGS_SCHEMA
             + TASK_ITEMS_SCHEMA
+            + TASK_OUTBOX_SCHEMA
             + PRACTICE_PROPOSALS_SCHEMA;
 
         let conn = self.conn();
@@ -216,6 +221,7 @@ impl Store {
             add_column(&conn, table, column, def)?;
         }
         migrate_task_items_v1_to_v2(&conn)?;
+        migrate_task_items_v2_to_v3(&conn)?;
         // Every dream's agent is a worker: those from before workers become
         // their dream's dreamer.
         conn.execute_batch(DREAM_WORKERS_MIGRATE)?;

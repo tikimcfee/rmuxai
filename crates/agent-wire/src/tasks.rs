@@ -32,12 +32,20 @@ pub const TASK_FEATURE_PRACTICE_PROPOSALS: &str = "practice_proposals";
 /// Default priority for newly created task items (`0=urgent, 1=high, 2=normal, 3=low`).
 pub const TASK_DEFAULT_PRIORITY: i32 = 2;
 
+/// Task-store schema a client speaks, carried in [`TaskRequest::schema`].
+/// A v3 store answers a request with a lower (or absent) schema only for the
+/// actions whose shape did not change in v3, and refuses the rest with one
+/// clear message (design S0 §3.1).
+pub const TASK_CLIENT_SCHEMA: u32 = 3;
+
 /// Lifecycle state of a [`TaskItem`] (`task_items.state`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskState {
     #[default]
     Open,
+    /// Claimed and being worked (schema v3).
+    Active,
     InProgress,
     Review,
     Green,
@@ -51,6 +59,7 @@ pub enum TaskState {
 impl TaskState {
     pub const ALL: &[TaskState] = &[
         TaskState::Open,
+        TaskState::Active,
         TaskState::InProgress,
         TaskState::Review,
         TaskState::Green,
@@ -64,6 +73,7 @@ impl TaskState {
     pub const fn as_str(self) -> &'static str {
         match self {
             TaskState::Open => "open",
+            TaskState::Active => "active",
             TaskState::InProgress => "in_progress",
             TaskState::Review => "review",
             TaskState::Green => "green",
@@ -83,6 +93,7 @@ impl TaskState {
         matches!(
             self,
             TaskState::Open
+                | TaskState::Active
                 | TaskState::InProgress
                 | TaskState::Review
                 | TaskState::Green
@@ -104,6 +115,7 @@ impl std::str::FromStr for TaskState {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "open" => Ok(TaskState::Open),
+            "active" => Ok(TaskState::Active),
             "in_progress" => Ok(TaskState::InProgress),
             "review" => Ok(TaskState::Review),
             "green" => Ok(TaskState::Green),
@@ -113,7 +125,7 @@ impl std::str::FromStr for TaskState {
             "done" => Ok(TaskState::Done),
             "cancelled" => Ok(TaskState::Cancelled),
             _ => Err(WireError(format!(
-                "invalid task state {}: expected open, in_progress, review, green, landed, installed, blocked, done or cancelled",
+                "invalid task state {}: expected open, active, in_progress, review, green, landed, installed, blocked, done or cancelled",
                 quote_wire(s)
             ))),
         }
@@ -132,6 +144,10 @@ pub enum TaskNoteKind {
     Ref,
     Check,
     Decision,
+    /// A `friction +1` on a report (schema v3).
+    Vote,
+    /// What a migration or a legacy import did to the item (schema v3).
+    Import,
 }
 
 impl TaskNoteKind {
@@ -144,6 +160,8 @@ impl TaskNoteKind {
             TaskNoteKind::Ref => "ref",
             TaskNoteKind::Check => "check",
             TaskNoteKind::Decision => "decision",
+            TaskNoteKind::Vote => "vote",
+            TaskNoteKind::Import => "import",
         }
     }
 }
@@ -166,12 +184,112 @@ impl std::str::FromStr for TaskNoteKind {
             "ref" => Ok(TaskNoteKind::Ref),
             "check" => Ok(TaskNoteKind::Check),
             "decision" => Ok(TaskNoteKind::Decision),
+            "vote" => Ok(TaskNoteKind::Vote),
+            "import" => Ok(TaskNoteKind::Import),
             _ => Err(WireError(format!(
-                "invalid task note kind {}: expected note, transition, claim, release, ref, check or decision",
+                "invalid task note kind {}: expected note, transition, claim, release, ref, check, decision, vote or import",
                 quote_wire(s)
             ))),
         }
     }
+}
+
+/// Declares a snake_case wire enum with `as_str`, `Display`, `FromStr` and an
+/// `ALL` list, failing `FromStr` with the full list of accepted names.
+macro_rules! wire_str_enum {
+    ($(#[$m:meta])* $name:ident, $what:literal, { $($(#[$vm:meta])* $var:ident => $s:literal),+ $(,)? }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name { $($(#[$vm])* $var),+ }
+
+        impl $name {
+            pub const ALL: &[$name] = &[$($name::$var),+];
+
+            pub const fn as_str(self) -> &'static str {
+                match self { $($name::$var => $s),+ }
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = WireError;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                match s {
+                    $($s => Ok($name::$var),)+
+                    _ => Err(WireError(format!(
+                        concat!("invalid ", $what, " {}: expected {}"),
+                        quote_wire(s),
+                        [$($s),+].join(", ")
+                    ))),
+                }
+            }
+        }
+    };
+}
+
+wire_str_enum!(
+    /// What a work item is (`task_items.kind`, schema v3): a `report` of a
+    /// problem (friction, a dream's finding) or a `task` that does work.
+    #[derive(Default)]
+    TaskKind, "task kind", {
+        /// Work to do (the default).
+        #[default]
+        Task => "task",
+        /// A filed problem; closes when every task that `--resolves` it is done.
+        Report => "report",
+    }
+);
+
+impl TaskKind {
+    pub fn is_task(&self) -> bool {
+        *self == TaskKind::Task
+    }
+}
+
+wire_str_enum!(
+    /// How a closed item was closed (`task_items.outcome`, schema v3).
+    TaskOutcome, "task outcome", {
+        /// Landed code (`landed_rev` is set).
+        Commit => "commit",
+        /// Closed with a written resolution and no commit.
+        Note => "note",
+        /// Closed by an operational action (an install, a config change).
+        Action => "action",
+        /// Will not be fixed.
+        Wontfix => "wontfix",
+        /// Duplicates another report (linked with [`TaskLinkKind::Duplicate`]).
+        Duplicate => "duplicate",
+    }
+);
+
+wire_str_enum!(
+    /// Kind of a [`TaskLink`] (`task_links.kind`, schema v3).
+    TaskLinkKind, "task link kind", {
+        /// `task_id` resolves the report `report_id` (`--resolves`).
+        Resolves => "resolves",
+        /// Report `task_id` duplicates report `report_id`.
+        Duplicate => "duplicate",
+    }
+);
+
+/// One link between items (`task_links`, schema v3). `report_id` is always a
+/// [`TaskKind::Report`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskLink {
+    #[serde(default, deserialize_with = "null_default")]
+    pub task_id: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub report_id: String,
+    pub kind: TaskLinkKind,
+    #[serde(default)]
+    pub created_at: Time,
 }
 
 /// Kind of a [`TaskArtifact`] (`task_artifacts.kind`).
@@ -698,6 +816,67 @@ pub struct TaskItem {
     pub closed_at: Time,
     #[serde(default = "default_task_version")]
     pub version: i64,
+    /// Report or task (schema v3).
+    #[serde(default, skip_serializing_if = "TaskKind::is_task")]
+    pub kind: TaskKind,
+    /// Why and how it was closed; required to enter done or cancelled (schema v3).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub resolution: String,
+    /// How it was closed (schema v3; `None` while open).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<TaskOutcome>,
+    /// Verbatim error, command and exit code; for an attached failed command,
+    /// its JSON (schema v3).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub error_signature: String,
+    /// Host the item was filed from (reports; schema v3).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub origin_host: String,
+    /// The pre-v3 record this item was imported from: `friction:<host>#<n>`
+    /// or `finding:<host>#<n>` (schema v3).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub legacy_ref: String,
+    /// Badge: the head revision a registered check last passed at (schema v3).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub check_rev: String,
+    /// Badge: the published revision that landed this item (schema v3).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub landed_rev: String,
+    /// Links to reports (`--resolves`, duplicates), both directions (schema v3).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub links: Vec<TaskLink>,
+    /// On a reply to a transition into done of an item with a parent: how many
+    /// of the parent's children are still open (the S1 router's seam).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_open_children: Option<u32>,
 }
 
 impl Default for TaskItem {
@@ -729,6 +908,16 @@ impl Default for TaskItem {
             updated_at: Time::zero(),
             closed_at: Time::zero(),
             version: 1,
+            kind: TaskKind::Task,
+            resolution: String::new(),
+            outcome: None,
+            error_signature: String::new(),
+            origin_host: String::new(),
+            legacy_ref: String::new(),
+            check_rev: String::new(),
+            landed_rev: String::new(),
+            links: Vec::new(),
+            parent_open_children: None,
         }
     }
 }
@@ -1227,6 +1416,33 @@ pub struct TaskCreateRequest {
     pub target_hosts: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<i32>,
+    /// `report` for `friction add` and a dream's report (schema v3).
+    #[serde(default, skip_serializing_if = "TaskKind::is_task")]
+    pub kind: TaskKind,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub error_signature: String,
+    /// Host the report was filed from; the store checks it against the
+    /// verified caller host (schema v3).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub origin_host: String,
+    /// Reports this task resolves (`--resolves`, schema v3).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub resolves: Vec<String>,
+    /// Create it `active`, owned by the caller (`--claim`, schema v3).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub claim: bool,
 }
 
 /// Request payload for `task claim`.
@@ -1312,6 +1528,26 @@ pub struct TaskUpdateRequest {
     pub note: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_version: Option<i64>,
+    /// Resolution recorded with the update; required when `state` is done or
+    /// cancelled (schema v3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<TaskOutcome>,
+    /// Reports to link with `resolves` (`--resolves`, schema v3).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub add_resolves: Vec<String>,
+    /// Reports to unlink (`--unresolve`, schema v3).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub rm_resolves: Vec<String>,
 }
 
 /// Request payload for `task block`.
@@ -1333,6 +1569,8 @@ pub struct TaskBlockRequest {
     pub decision_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ask: Option<DecisionAskRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<i64>,
 }
 
 /// Request payload for `task done`.
@@ -1353,6 +1591,25 @@ pub struct TaskDoneRequest {
         skip_serializing_if = "String::is_empty"
     )]
     pub force_reason: String,
+    /// Required to close (schema v3).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub resolution: String,
+    /// Defaults to `commit` when `landed_rev` is set, else `note` (schema v3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<TaskOutcome>,
+    /// Report this report duplicates (outcome `duplicate`, schema v3).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub duplicate_of: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<i64>,
 }
 
 /// Request payload for `task list`.
@@ -1382,6 +1639,16 @@ pub struct TaskListRequest {
     pub parent_id: String,
     #[serde(default, skip_serializing_if = "is_false")]
     pub all: bool,
+    /// Only reports or only tasks (schema v3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<TaskKind>,
+    /// Only items filed from this host (`friction list --host`, schema v3).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub origin_host: String,
 }
 
 /// Request payload for `task ready`.
@@ -1516,6 +1783,8 @@ pub struct TaskRecordCheckRequest {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub batch_children: Vec<BatchChildProof>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<i64>,
 }
 
 impl Default for TaskRecordCheckRequest {
@@ -1534,6 +1803,7 @@ impl Default for TaskRecordCheckRequest {
             exit_code: None,
             not_run: false,
             batch_children: Vec::new(),
+            expected_version: None,
         }
     }
 }
@@ -1908,6 +2178,218 @@ pub struct TaskConfigReply {
     pub install_watcher_status: String,
 }
 
+/// Request payload for `friction +1` (a vote on a report, schema v3).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskVoteRequest {
+    #[serde(default, deserialize_with = "null_default")]
+    pub id: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub note: String,
+    /// The voter's failed command, as an `error_signature` JSON, if attached.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub error_signature: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<i64>,
+}
+
+/// One write queued in a host's outbox while the hub was unreachable
+/// (schema v3, design S0 §5). Only appends that need no fresh read queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum OutboxAction {
+    /// A report (`friction add`, a dream's report).
+    Create(TaskCreateRequest),
+    /// A vote (`friction +1`).
+    Vote(TaskVoteRequest),
+    /// A note append (`task update ID --note` and nothing else).
+    Note {
+        #[serde(default, deserialize_with = "null_default")]
+        id: String,
+        #[serde(default, deserialize_with = "null_default")]
+        note: String,
+    },
+    /// A pre-v3 friction or findings row carried by the v3 migration.
+    ImportLegacy(Box<LegacyRecord>),
+}
+
+/// One outbox entry as sent in [`OutboxApplyRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxEntry {
+    /// Globally unique: `<host>-<16 hex>` for new writes, `friction:<uid>` or
+    /// `finding:<uid>` for legacy rows. The store applies a key once.
+    #[serde(default, deserialize_with = "null_default")]
+    pub idem_key: String,
+    /// Vouched `agent@host` that queued it; its host must be the verified
+    /// caller host.
+    #[serde(default, deserialize_with = "null_default")]
+    pub created_by: String,
+    #[serde(default)]
+    pub created_at: Time,
+    pub action: OutboxAction,
+}
+
+/// Request payload for [`TaskAction::OutboxApply`]: a host's pending entries,
+/// in its outbox order.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxApplyRequest {
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub entries: Vec<OutboxEntry>,
+}
+
+wire_str_enum!(
+    /// What the store did with one [`OutboxEntry`].
+    OutboxOutcome, "outbox outcome", {
+        /// Applied now.
+        Applied => "applied",
+        /// The key was applied before; `item_id` is the original result.
+        AlreadyApplied => "already_applied",
+        /// Refused (validation); `detail` says why. Never retried.
+        Refused => "refused",
+    }
+);
+
+/// The store's answer for one [`OutboxEntry`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxEntryResult {
+    #[serde(default, deserialize_with = "null_default")]
+    pub idem_key: String,
+    pub outcome: OutboxOutcome,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub item_id: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub detail: String,
+}
+
+wire_str_enum!(
+    /// Which pre-v3 table a [`LegacyRecord`] came from.
+    LegacySource, "legacy source", {
+        Friction => "friction",
+        Finding => "finding",
+    }
+);
+
+/// A pre-v3 `friction` or `findings` row, carried to the hub store by the
+/// outbox (schema v3, design S0 §4). Field names follow the legacy columns;
+/// `meta` holds what has no item column (cwd, build, parent, practice_path,
+/// project, citations, dream_id, accept_note, the friction kind).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyRecord {
+    pub source: LegacySource,
+    /// The legacy row's globally unique uid (`<host>-<hex>`).
+    #[serde(default, deserialize_with = "null_default")]
+    pub uid: String,
+    /// Host whose table held it.
+    #[serde(default, deserialize_with = "null_default")]
+    pub host: String,
+    /// Its id in that table (`friction #<n>`, `finding #<n>`).
+    #[serde(default)]
+    pub number: i64,
+    #[serde(default, deserialize_with = "null_default")]
+    pub filed_by: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub summary: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub detail: String,
+    /// The attached failed command (AttachedCommand JSON), verbatim.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub command: String,
+    /// Legacy status: friction open|accepted|resolved|wontfix|duplicate;
+    /// finding pending|open|fixed|wontfix|duplicate|dropped.
+    #[serde(default, deserialize_with = "null_default")]
+    pub status: String,
+    /// `accepted_by` (friction) or the routed `owner` (finding).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub owner: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub resolved_by: String,
+    #[serde(default, skip_serializing_if = "Time::is_zero")]
+    pub resolved_at: Time,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub resolution: String,
+    /// The uid of the row it duplicates, if any.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub duplicate_of: String,
+    #[serde(default)]
+    pub created_at: Time,
+    #[serde(default)]
+    pub updated_at: Time,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub meta: BTreeMap<String, String>,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub votes: Vec<LegacyVote>,
+}
+
+/// One `friction_votes` row of a [`LegacyRecord`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyVote {
+    #[serde(default, deserialize_with = "null_default")]
+    pub uid: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub voter: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub note: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub command: String,
+    #[serde(default)]
+    pub created_at: Time,
+}
+
 /// One action dispatched through `AgentService::tasks` and `OP_TASKS`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -2004,6 +2486,11 @@ pub enum TaskAction {
         )]
         commit: String,
     },
+    /// A vote on a report (`friction +1`, schema v3).
+    Vote(TaskVoteRequest),
+    /// A host's queued outbox entries (schema v3); the store applies each in
+    /// its own transaction, once per `idem_key`.
+    OutboxApply(OutboxApplyRequest),
 }
 
 impl TaskAction {
@@ -2045,6 +2532,10 @@ pub struct TaskRequest {
     pub from: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof: Option<AnswerProof>,
+    /// Task-store schema the client speaks ([`TASK_CLIENT_SCHEMA`]); absent
+    /// (0) from clients that predate schema v3.
+    #[serde(default)]
+    pub schema: u32,
     #[serde(flatten)]
     pub action: TaskAction,
 }
@@ -2054,6 +2545,7 @@ impl TaskRequest {
         Self {
             from: String::new(),
             proof: None,
+            schema: TASK_CLIENT_SCHEMA,
             action,
         }
     }
@@ -2294,6 +2786,7 @@ pub struct TaskExportMeta {
 /// One JSONL record written by `task export` and read by `task import`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "record", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum TaskExportRecord {
     Meta(TaskExportMeta),
     Item(TaskItem),
@@ -2394,4 +2887,6 @@ pub enum TaskReply {
     DecisionNote(DecisionNote),
     PracticeProposal(Box<PracticeProposal>),
     PracticeProposals(PracticeProposalsReply),
+    /// One result per [`OutboxEntry`], in request order (schema v3).
+    OutboxApplied(Vec<OutboxEntryResult>),
 }

@@ -197,6 +197,7 @@ pub fn run_create(ctx: &Ctx, args: &CreateArgs) -> anyhow::Result<()> {
         owner: args.owner.clone(),
         target_hosts: non_empty(&args.targets),
         priority,
+        ..Default::default()
     };
     let reply = call_task_op(ctx, &args.store, None, TaskAction::Create(req), None)?;
     let TaskReply::Item(item) = reply else {
@@ -866,6 +867,7 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
         land_check,
         note: args.note.clone(),
         expected_version: (ctx.changed("version") || args.version > 0).then_some(args.version),
+        ..Default::default()
     };
 
     let targets_edited = ctx.changed("targets") || !args.targets.is_empty();
@@ -1110,6 +1112,7 @@ pub fn run_check(ctx: &Ctx, args: &CheckArgs) -> anyhow::Result<()> {
         exit_code: j.exit_code,
         not_run: j.not_run,
         batch_children,
+        ..Default::default()
     };
     let reply = call_task_op(
         ctx,
@@ -2382,6 +2385,7 @@ pub fn run_block(ctx: &Ctx, args: &BlockArgs) -> anyhow::Result<()> {
         reason: args.reason.clone(),
         decision_id: args.decision.trim().to_string(),
         ask,
+        ..Default::default()
     };
     let reply = call_task_op(ctx, &args.store, Some(id), TaskAction::Block(req), None)?;
     let TaskReply::Blocked(b) = reply else {
@@ -2461,6 +2465,7 @@ pub fn run_done(ctx: &Ctx, args: &DoneArgs) -> anyhow::Result<()> {
         id: id.to_string(),
         note: args.note.clone(),
         force_reason: args.force_reason.clone(),
+        ..Default::default()
     };
     let reply = call_task_op(ctx, &args.store, Some(id), TaskAction::Done(req), None)?;
     let TaskReply::Item(item) = reply else {
@@ -2552,6 +2557,7 @@ pub fn run_list(ctx: &Ctx, args: &ListArgs) -> anyhow::Result<()> {
         source: args.source.clone(),
         parent_id: args.parent.clone(),
         all: args.all,
+        ..Default::default()
     };
     let items = call_task_list(ctx, &args.store, req)?;
     if args.json {

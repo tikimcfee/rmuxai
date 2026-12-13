@@ -100,6 +100,11 @@ pub use tasks::{
     TaskRef, TaskRefInput, TaskRegisteredCheck, TaskReply, TaskRequest, TaskState, TaskStoreInfo,
     TaskUpdateRequest, TaskWhereReply,
 };
+pub use tasks::{
+    LegacyRecord, LegacySource, LegacyVote, OutboxAction, OutboxApplyRequest, OutboxEntry,
+    OutboxEntryResult, OutboxOutcome, TASK_CLIENT_SCHEMA, TaskKind, TaskLink, TaskLinkKind,
+    TaskOutcome, TaskVoteRequest,
+};
 pub use text::{
     is_disallowed_identity_char, is_terminal_control, is_unsafe_display_char,
     needs_terminal_sanitize, sanitize_single_line, sanitize_terminal, sanitize_terminal_in_place,
@@ -1083,15 +1088,24 @@ mod tests {
         assert_eq!(def.manage.stale_days, DEFAULT_STALE_DAYS);
         assert!(def.hosts.is_empty());
         assert!(!def.local);
-        // Empty JSON `{}` decodes identically to `Default` (M1).
+        // Empty JSON `{}` decodes identically to `Default` (M1), except for
+        // `schema`: a request without it comes from a viewer that predates
+        // schema v3 (0), while this build's `Default` speaks v3.
+        assert_eq!(def.manage.schema, TASK_CLIENT_SCHEMA);
+        let empty = serde_json::from_str::<ManageRequest>("{}").unwrap();
+        assert_eq!(empty.schema, 0);
         assert_eq!(
-            serde_json::from_str::<ManageRequest>("{}").unwrap(),
-            ManageRequest::default()
+            empty,
+            ManageRequest {
+                schema: 0,
+                ..ManageRequest::default()
+            }
         );
-        assert_eq!(
-            serde_json::from_str::<ManageViewRequest>("{}").unwrap(),
-            ManageViewRequest::default()
-        );
+        let empty_view = serde_json::from_str::<ManageViewRequest>("{}").unwrap();
+        assert_eq!(empty_view.manage.schema, 0);
+        let mut def_pre_v3 = ManageViewRequest::default();
+        def_pre_v3.manage.schema = 0;
+        assert_eq!(empty_view, def_pre_v3);
         // Explicit zeros still override defaults.
         let explicit_zero: ManageViewRequest =
             serde_json::from_str(r#"{"history":0,"stale_days":0}"#).unwrap();
@@ -1109,6 +1123,7 @@ mod tests {
                 fresh: true,
                 departed: true,
                 departed_limit: 25,
+                ..Default::default()
             },
             hosts: vec!["laptop-2".into(), "workstation".into()],
             local: false,
@@ -1365,6 +1380,7 @@ mod tests {
             updated_at: now,
             closed_at: Time::zero(),
             version: 5,
+            ..Default::default()
         };
         let dec = Decision {
             id: "hub-d4".into(),

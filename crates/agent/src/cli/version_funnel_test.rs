@@ -528,6 +528,7 @@ fn test_audited_write_paths_bump_host_ver_and_invalidate_manage_cache() {
             TaskRequest {
                 from: String::new(),
                 proof: None,
+                schema: agent_wire::TASK_CLIENT_SCHEMA,
                 action: TaskAction::ConfigSetCheck(TaskConfigSetCheckRequest {
                     source: "rmuxai".into(),
                     script: "noop".into(),
@@ -543,6 +544,7 @@ fn test_audited_write_paths_bump_host_ver_and_invalidate_manage_cache() {
             TaskRequest {
                 from: String::new(),
                 proof: None,
+                schema: agent_wire::TASK_CLIENT_SCHEMA,
                 action: TaskAction::ConfigRmCheck {
                     source: "rmuxai".into(),
                 },
@@ -556,6 +558,7 @@ fn test_audited_write_paths_bump_host_ver_and_invalidate_manage_cache() {
             TaskRequest {
                 from: String::new(),
                 proof: None,
+                schema: agent_wire::TASK_CLIENT_SCHEMA,
                 action: TaskAction::ConfigSetFloor(TaskConfigSetFloorRequest {
                     kind: DecisionKind::Design,
                     floor: DecisionNeeds::Person,

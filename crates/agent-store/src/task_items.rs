@@ -69,6 +69,15 @@ pub(crate) const TASK_ITEMS_ADDED_COLUMNS: &[(&str, &str, &str)] = &[
         "INTEGER NOT NULL DEFAULT 0",
     ),
     ("decisions", "relayed_msg_at", "TEXT NOT NULL DEFAULT ''"),
+    // Schema v3 (S0, design §2.1): filled by the v2 -> v3 migration.
+    ("task_items", "kind", "TEXT NOT NULL DEFAULT 'task'"),
+    ("task_items", "resolution", "TEXT NOT NULL DEFAULT ''"),
+    ("task_items", "outcome", "TEXT NOT NULL DEFAULT ''"),
+    ("task_items", "error_signature", "TEXT NOT NULL DEFAULT ''"),
+    ("task_items", "origin_host", "TEXT NOT NULL DEFAULT ''"),
+    ("task_items", "legacy_ref", "TEXT NOT NULL DEFAULT ''"),
+    ("task_items", "check_rev", "TEXT NOT NULL DEFAULT ''"),
+    ("task_items", "landed_rev", "TEXT NOT NULL DEFAULT ''"),
 ];
 
 /// Additive SQLite schema (v2 neutral column names) for the fleet task & decision layer.
@@ -210,6 +219,25 @@ pub(crate) const TASK_ITEMS_SCHEMA: &str = r#"
 	);
 	CREATE INDEX IF NOT EXISTS idx_decision_notes_dec ON decision_notes(decision_id, id);
 
+	-- Schema v3 (S0): links between items (report_id is always kind = 'report')
+	-- and the hub's record of applied outbox keys (one reply per idem_key).
+	CREATE TABLE IF NOT EXISTS task_links (
+		task_id    TEXT NOT NULL REFERENCES task_items(id) ON DELETE CASCADE,
+		report_id  TEXT NOT NULL REFERENCES task_items(id) ON DELETE CASCADE,
+		kind       TEXT NOT NULL,
+		created_at TEXT NOT NULL,
+		PRIMARY KEY (task_id, report_id, kind),
+		CHECK (task_id <> report_id)
+	);
+	CREATE INDEX IF NOT EXISTS idx_task_links_report ON task_links(report_id, kind);
+
+	CREATE TABLE IF NOT EXISTS task_applied (
+		idem_key   TEXT PRIMARY KEY,
+		item_id    TEXT NOT NULL DEFAULT '',
+		reply      TEXT NOT NULL DEFAULT '{}',
+		applied_at TEXT NOT NULL
+	);
+
 	INSERT OR IGNORE INTO task_meta (key, value) VALUES ('schema_version', '2');
 "#;
 
@@ -348,6 +376,19 @@ pub(crate) fn migrate_task_items_v1_to_v2(conn: &Connection) -> Result<()> {
             Err(e)
         }
     }
+}
+
+/// Migrates a v2 task store to schema v3 (design S0 §2): `VACUUM INTO
+/// '<db>.pre-v3'` first (once), then inside one `BEGIN IMMEDIATE`: map every
+/// item to the four states plus badges, fill resolutions for closed rows, turn
+/// decisions into notes, append the legacy friction and findings rows to this
+/// host's outbox (`task_outbox::enqueue_legacy_rows_tx`), drop the legacy
+/// tables and columns, and set `schema_version = '3'`. Leaves stores above v3
+/// or with an unparsable version untouched.
+///
+/// Lane A (S0) implements it; until then it leaves the store at v2.
+pub(crate) fn migrate_task_items_v2_to_v3(_conn: &Connection) -> Result<()> {
+    Ok(())
 }
 
 /// Matches `agent_bus::validate_host` (`^[A-Za-z0-9][A-Za-z0-9_-]*$`).

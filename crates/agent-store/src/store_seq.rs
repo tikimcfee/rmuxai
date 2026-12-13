@@ -38,7 +38,7 @@ pub const STORE_SLICE_SEQ_TABLE: &str = "store_slice_seq";
 ///
 /// Bump this whenever [`TRACKED_TABLE_SLICES`] or [`PUBLISHED_SESSION_EVENTS`]
 /// changes.
-pub const TRIGGER_SCHEMA_VERSION: i64 = 4;
+pub const TRIGGER_SCHEMA_VERSION: i64 = 5;
 
 /// Busy timeout used by [`StoreSeqReader`] and [`StoreWriteBarrier`] so a slow
 /// writer or checkpoint cannot stall the version funnel or watcher thread for
@@ -111,6 +111,11 @@ pub const TRACKED_TABLE_SLICES: &[(&str, &str)] = &[
     ("task_installs", SEQ_SLICE_TASKS),
     ("task_notes", SEQ_SLICE_TASKS),
     ("task_artifacts", SEQ_SLICE_TASKS),
+    // Schema v3 (S0): item links and this host's outbox. `task_applied` is
+    // left out: it is only ever written beside an item write.
+    ("task_links", SEQ_SLICE_TASKS),
+    ("task_outbox", SEQ_SLICE_TASKS),
+    ("task_outbox_acks", SEQ_SLICE_TASKS),
     // Fleet decisions.
     ("decisions", SEQ_SLICE_DECISIONS),
     ("decision_notes", SEQ_SLICE_DECISIONS),
@@ -141,6 +146,9 @@ pub const TRACKED_SEQ_TABLES: &[&str] = &[
     "task_installs",
     "task_notes",
     "task_artifacts",
+    "task_links",
+    "task_outbox",
+    "task_outbox_acks",
     "decisions",
     "decision_notes",
     "practice_proposals",

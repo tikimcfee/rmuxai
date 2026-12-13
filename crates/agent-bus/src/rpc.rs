@@ -1976,8 +1976,10 @@ mod tests {
         //    fresh:true requests all map to one canonical ReplyCache key.
         let (fresh_a, key_a) = manage_cache_key(br#"{"only":["friction"],"fresh":true}"#);
         let (fresh_b, key_b) = manage_cache_key(br#"{"only":["friction"]}"#);
+        // `schema: 0` is what a minimal (pre-v3 viewer) request decodes to.
         let full = serde_json::to_vec(&agent_wire::ManageRequest {
             only: vec![agent_wire::Slice::Friction],
+            schema: 0,
             ..Default::default()
         })
         .unwrap();
@@ -1987,6 +1989,15 @@ mod tests {
         assert!(!fresh_c);
         assert_eq!(key_a, key_b);
         assert_eq!(key_b, key_c);
+        // A v3 viewer gets a different reply (task rows, not `tasks_error`), so
+        // its request must never share a cache key with a pre-v3 viewer's.
+        let v3 = serde_json::to_vec(&agent_wire::ManageRequest {
+            only: vec![agent_wire::Slice::Friction],
+            ..Default::default()
+        })
+        .unwrap();
+        let (_, key_v3) = manage_cache_key(&v3);
+        assert_ne!(key_v3, key_c);
     }
 
     #[test]

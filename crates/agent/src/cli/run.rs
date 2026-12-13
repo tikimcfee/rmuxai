@@ -807,6 +807,7 @@ fn report_task_check(ctx: &Ctx, task_id: &str, store_flag: &str, j: &Job) {
         exit_code: j.exit_code,
         not_run: j.not_run,
         batch_children,
+        ..Default::default()
     };
     match call_task_op(
         ctx,

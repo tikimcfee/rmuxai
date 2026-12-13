@@ -881,6 +881,7 @@ fn test_task_and_decision_wire_parity() {
         updated_at: now,
         closed_at: agent_bus::Time::zero(),
         version: 4,
+        ..Default::default()
     };
     let dec = agent_bus::Decision {
         id: "hub-d4".into(),

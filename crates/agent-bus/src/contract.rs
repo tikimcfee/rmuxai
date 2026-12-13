@@ -1676,6 +1676,7 @@ mod task_contract_tests {
                     owner: "worker@laptop".into(),
                     target_hosts: vec!["laptop".into()],
                     priority: Some(1),
+                    ..Default::default()
                 }))
                 .with_from("lead"),
             ),
@@ -1720,6 +1721,7 @@ mod task_contract_tests {
                     id: "hub-t12".into(),
                     reason: "awaiting scope".into(),
                     decision_id: String::new(),
+                    expected_version: None,
                     ask: Some(DecisionAskRequest {
                         kind: DecisionKind::Design,
                         needs: Some(DecisionNeeds::Relay),
@@ -1741,6 +1743,7 @@ mod task_contract_tests {
                     id: "hub-t14".into(),
                     note: "cleanup complete".into(),
                     force_reason: String::new(),
+                    ..Default::default()
                 })),
             ),
             (
@@ -1793,6 +1796,7 @@ mod task_contract_tests {
                     exit_code: Some(0),
                     not_run: false,
                     batch_children: Vec::new(),
+                    ..Default::default()
                 })),
             ),
             (
@@ -1960,13 +1964,22 @@ mod task_contract_tests {
             assert_eq!(back, req, "round-trip for {expected_action}");
         }
 
-        // Minimal wire JSON with omitted optional fields decodes cleanly.
+        // Minimal wire JSON with omitted optional fields decodes cleanly. A
+        // request without `schema` is from a client that predates schema v3.
+        let pre_v3 = |action| TaskRequest {
+            schema: 0,
+            ..TaskRequest::new(action)
+        };
         let min_info: TaskRequest = serde_json::from_str(r#"{"action":"info"}"#).unwrap();
-        assert_eq!(min_info, TaskRequest::new(TaskAction::Info));
+        assert_eq!(min_info, pre_v3(TaskAction::Info));
         let min_list: TaskRequest = serde_json::from_str(r#"{"action":"list"}"#).unwrap();
         assert_eq!(
             min_list,
-            TaskRequest::new(TaskAction::List(TaskListRequest::default()))
+            pre_v3(TaskAction::List(TaskListRequest::default()))
+        );
+        assert_eq!(
+            TaskRequest::new(TaskAction::Info).schema,
+            TASK_CLIENT_SCHEMA
         );
     }
 
