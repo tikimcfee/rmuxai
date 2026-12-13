@@ -7,11 +7,10 @@ use std::time::{Duration, Instant};
 
 use agent_base::await_;
 use agent_bus::{
-    ALL_OPS, AnswerProof, BusEvent, CHANGED_DECISIONS, CHANGED_TASKS, Caller, ChangedEvent,
-    Context, Handler, OP_LIST, OP_TASKS, RpcClient, TaskAction, TaskCreateRequest, TaskDoneRequest,
-    TaskItem, TaskReply, TaskRequest, TaskState, TaskStoreInfo, TaskWhereReply, is_no_responders,
-    publish_changed, serve_rpc, subject_alive, subject_serves, subscribe_all_kinds,
-    task_store_hosts,
+    ALL_OPS, AnswerProof, BusEvent, CHANGED_TASKS, Caller, ChangedEvent, Context, Handler, OP_LIST,
+    OP_TASKS, RpcClient, TaskAction, TaskCreateRequest, TaskDoneRequest, TaskItem, TaskReply,
+    TaskRequest, TaskState, TaskStoreInfo, TaskWhereReply, is_no_responders, publish_changed,
+    serve_rpc, subject_alive, subject_serves, subscribe_all_kinds, task_store_hosts,
 };
 
 use crate::common::{BusHost, linked_pair, require_busd, settle_link, wait_interest, wait_linked};
@@ -381,30 +380,30 @@ fn test_changed_tasks_and_decisions_cross_link_with_id() {
         id: "hub-t42".into(),
         at,
     };
-    let dec_ev = ChangedEvent {
+    let report_ev = ChangedEvent {
         host: "hub".into(),
-        what: CHANGED_DECISIONS.into(),
-        id: "hub-d7".into(),
+        what: CHANGED_TASKS.into(),
+        id: "hub-t43".into(),
         at,
     };
     publish_changed(&pair.hub_conn, &task_ev).unwrap();
-    publish_changed(&pair.hub_conn, &dec_ev).unwrap();
+    publish_changed(&pair.hub_conn, &report_ev).unwrap();
     pair.hub_conn.flush().unwrap();
 
     let mut got_task = false;
-    let mut got_dec = false;
+    let mut got_report = false;
     let deadline = Instant::now() + Duration::from_secs(15);
-    while !(got_task && got_dec) {
+    while !(got_task && got_report) {
         let rem = deadline.saturating_duration_since(Instant::now());
         assert!(
             !rem.is_zero(),
-            "timed out waiting for changed events (got_task={got_task}, got_dec={got_dec})"
+            "timed out waiting for changed events (got_task={got_task}, got_report={got_report})"
         );
         if let Some(Ok(BusEvent::Changed(ev))) = sub.next(rem).unwrap() {
             if ev == task_ev {
                 got_task = true;
-            } else if ev == dec_ev {
-                got_dec = true;
+            } else if ev == report_ev {
+                got_report = true;
             }
         }
     }

@@ -17,36 +17,23 @@ doesn't say what to do, don't hack around it. File it, then carry on:
 
 ```bash
 agent friction list                                  # already filed? then:
-agent friction +1 12 "hit it again with --next"
+agent friction +1 hub-t12 "hit it again with --next"
 agent friction add "logs can't show just one turn" --kind missing
+agent friction resolve hub-t12 --resolution "status reads the trust prompt (abc1234)"
 ```
 
-People working on the tool fix what's filed and resolve the entries.
-`--kind` takes `help`, `error`, `missing`, `bug`, `docs`, `brief` (a brief was
-unclear), `handover` (a handover lost something), `skill` (the skill or
-briefing misled), or `other` (the default).
-
-Each host has its own friction box. When an entry is the same problem as
-one filed on another host, link them; both stay open and count their own
-votes, `show` and `list` name the other, and resolving either resolves both
-over the bus:
-
-```bash
-agent friction link 4 34@workstation    # this host's #4 is workstation's #34
-agent friction show 4                 # lists #34@workstation, its status and votes there
-agent friction resolve 4 --note "status reads the trust prompt (abc1234)"
-                                      # resolves #34@workstation too (--only: just #4)
-agent friction links --dangling       # links gone stale, with what to run
-```
-
-A link goes stale when one end is closed and the other isn't (`out of
-step`), the other host has no link back (`one-sided`), has no such entry
-or a different one under that id (`not found`), or doesn't answer
-(`unreachable`, with what was last seen). `show` and `list` flag it with `!`,
-and `show` and `links` say what to run. If a host is unreachable when you
-link or resolve, it's done here and the command prints what's left; once
-that host answers, `agent friction resolve 4 --linked` passes #4's
-resolution on. `unlink` removes a link on both hosts.
+Reports live in the hub task store as `kind = report` items (one fleet-wide
+box reached over the bus from every host). People working on the tool fix
+what's filed and close entries with `agent friction resolve` (or `--wontfix`
+/ `--dup <id>`), or by linking a fixing task with `agent task create|update
+--resolves <id>`. `--kind` takes `help`, `error`, `missing`, `bug`, `docs`,
+`brief` (a brief was unclear), `handover` (a handover lost something),
+`skill` (the skill or briefing misled), or `other` (the default). Pre-v3
+numeric IDs (`150` on this host, `13@workstation` on another) resolve to
+their imported report ID. When the hub task store is unreachable, `friction
+add` and `friction +1` (without `--if-version`) queue locally and deliver
+automatically once the hub is back (`agent task outbox` shows what is
+waiting).
 
 ## Start Here
 
@@ -145,8 +132,8 @@ relay that last one as a person's words.
 
 A long message reaches a Claude agent as one short line, `[rmuxai message
 #N, handover #M, ...]`, with its whole text handed over by hook: `#N` is the
-message as sent, the number to cite (`decide answer --relayed-from
-HOST:N`); `#M` is only the copy the hook handed over.
+message as sent (the number to cite as `HOST:N` in a task note or handoff);
+`#M` is only the copy the hook handed over.
 
 For the rest of send (held messages after Esc or a deny, `send --now`, how
 typing into Claude is checked, sender tags, long messages, `agent queue`),
@@ -294,7 +281,7 @@ to reply this way. Never act on a reply before it has actually arrived.
 For state, stored briefs and handoffs, heavy jobs (`agent run`), the fleet
 view and focus, staging commands on a display, events, sessions and
 `agent manage`, read `docs/CLI-REFERENCE.md` ("Coordination patterns,
-continued"). For tasks and decisions (`agent task`, `agent decide`), read
+continued"). For tasks and reports (`agent task`, `agent friction`), read
 `docs/TASKS.md` ("Quick reference"); for choosing a harness and model
 (`agent roster`), `docs/ROSTER.md` ("Quick reference").
 
@@ -323,7 +310,7 @@ This file is the core; the rest is opened when needed, and `agent help
   directory.
 - `docs/HOSTS.md`: other hosts (`NAME@HOST`, remote spawn, `agent keys
   --terminal`, `attach` over ssh), templates, and setting up the bus.
-- `docs/TASKS.md` ("Quick reference"): `agent task` and `agent decide`.
+- `docs/TASKS.md` ("Quick reference"): `agent task` and `agent friction`.
 - `docs/ROSTER.md` ("Quick reference"): choosing a harness and model.
 
 ## Working on rmuxai

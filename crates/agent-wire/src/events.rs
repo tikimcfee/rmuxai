@@ -160,8 +160,6 @@ pub const CHANGED_ROSTER: &str = "roster";
 pub const CHANGED_HISTORY: &str = "history";
 /// A [`ChangedEvent`]'s `what`: task items, refs, deps, notes, installs or artifacts.
 pub const CHANGED_TASKS: &str = "tasks";
-/// A [`ChangedEvent`]'s `what`: decisions or decision notes.
-pub const CHANGED_DECISIONS: &str = "decisions";
 /// A [`ChangedEvent`]'s `what`: the host's LLM plan limits (`llm_usage`: the snapshot
 /// llm-exp's usage widget caches), published by `agent bus announce usage`
 /// after the widget rewrites it.

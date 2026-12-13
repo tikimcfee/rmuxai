@@ -52,7 +52,6 @@ pub const SEQ_SLICE_AGENTS: &str = "agents";
 pub const SEQ_SLICE_SESSIONS: &str = "sessions";
 pub const SEQ_SLICE_FRICTION: &str = "friction";
 pub const SEQ_SLICE_TASKS: &str = "tasks";
-pub const SEQ_SLICE_DECISIONS: &str = "decisions";
 pub const SEQ_SLICE_JOBS: &str = "jobs";
 pub const SEQ_SLICE_FLEET: &str = "fleet";
 pub const SEQ_SLICE_PRACTICE: &str = "practice";
@@ -63,7 +62,6 @@ pub const TRACKED_SEQ_SLICES: &[&str] = &[
     SEQ_SLICE_SESSIONS,
     SEQ_SLICE_FRICTION,
     SEQ_SLICE_TASKS,
-    SEQ_SLICE_DECISIONS,
     SEQ_SLICE_JOBS,
     SEQ_SLICE_FLEET,
     SEQ_SLICE_PRACTICE,

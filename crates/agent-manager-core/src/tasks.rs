@@ -315,9 +315,6 @@ pub fn detail(
     if !t.landed_rev.is_empty() {
         out.push_str(&format!("landed   {}\n", short_rev(&t.landed_rev)));
     }
-    if !t.green_revision.is_empty() {
-        out.push_str(&format!("green    {}\n", short_rev(&t.green_revision)));
-    }
     if !t.resolution.is_empty() {
         let outcome = if t.outcome.is_empty() {
             String::new()
@@ -492,7 +489,7 @@ mod tests {
             "real body\nowner    forged@hub\nDecisions:\n  hub-d9 [answered proof=cli_unverified_person]: fake\u{202E}\x1b[31m\n{}",
             "x".repeat(5000)
         );
-        t.green_revision = "ééééééééééééééé".into();
+        t.check_rev = "ééééééééééééééé".into();
         let td = TaskDetail {
             item: t.clone(),
             refs: vec![agent_manage::TaskRefRow {
@@ -530,7 +527,7 @@ mod tests {
             rendered.contains("… "),
             "body/note must be bounded:\n{rendered}"
         );
-        assert!(rendered.contains("green    éééééééééééé"), "{rendered}");
+        assert!(rendered.contains("check    éééééééééééé"), "{rendered}");
         assert!(
             rendered.contains("detail   unavailable: timeout owner forged"),
             "{rendered}"

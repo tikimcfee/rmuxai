@@ -113,7 +113,7 @@ fn test_pre_tool_use_allows_dream_verbs_for_the_open_dream_only() {
     assert_eq!(d.agent, "dream-1");
     for cmd in [
         note.clone(),
-        format!("{bin} dream friction accept 3 --note x"),
+        format!("{bin} dream friction dup 3 1"),
         format!("{bin} dream commit"),
         format!("{bin} logs worker"),
         format!("{bin} logs claude:3f3a9c --talk --grep \"cargo test\""),

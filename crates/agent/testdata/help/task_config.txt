@@ -1,11 +1,10 @@
 Config manages the task store's registered promoted checks (`checks set` /
-`checks rm`), store-host source checkouts (`sources set` / `sources rm`), and
-per-kind decision floors (`floors set`), persisted in `task_meta` on the store
-host (falling back to app config values for checks and floors only when
-`task_meta` has none).
+`checks rm`) and store-host source checkouts (`sources set` / `sources rm`),
+persisted in `task_meta` on the store host (falling back to app config values
+for checks only when `task_meta` has none).
 
-Mutations (`checks set`, `checks rm`, `sources set`, `sources rm`, `floors set`)
-are local to the store host only and refused over the bus from remote callers.
+Mutations (`checks set`, `checks rm`, `sources set`, `sources rm`) are local to
+the store host only and refused over the bus from remote callers.
 
 Usage:
   agent task config [flags]
@@ -17,13 +16,11 @@ Examples:
   agent task config checks rm rmuxai
   agent task config sources set rmuxai /srv/rmuxai
   agent task config sources rm rmuxai
-  agent task config floors set install person
 
 Available Commands:
   show        Show registered checks, source checkouts, and decision floors on the task store
   checks      Register or remove promoted check scripts per source
   sources     Register, remove, or show store-host source checkout directories
-  floors      Set per-kind decision trust floors on the store host
 
 Flags:
   -h, --help   help for config

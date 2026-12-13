@@ -3,13 +3,14 @@ check evidence (the same `record_check` call `agent run --task` makes at job
 end). Use this to report a job whose store call failed while the store was
 unreachable.
 
-The store moves `review -> green` (recording `green_revision`) only when the
-job ran the source's registered promoted check script by name with no arguments,
-exited 0, had no local changes (`local_changes == 0`), matched the task's head
-revision, and the task is in `review`; otherwise it records a `check` note and
-leaves the state unchanged. When a parent batch task moves `review -> green`,
-every direct `review` child for the same source whose head revision is an
-ancestor of the checked revision moves `review -> green` with it.
+The check passes, and the store stamps the task's check badge (`check_rev` =
+the head revision), only when the job ran the source's registered promoted check
+script by name with no arguments, exited 0, had no local changes
+(`local_changes == 0`), matched the task's head revision, and the task is open,
+active or blocked. Either way it records a `check` note; a check never moves a
+state. When a parent batch task's check passes, every direct open, active or
+blocked child for the same source whose head revision is an ancestor of the
+checked revision gets its check badge stamped too.
 
 Usage:
   agent task check <id> --job <n> [flags]
@@ -19,10 +20,11 @@ Examples:
   agent task check hub-t1 --job 17 --json
 
 Flags:
-  -h, --help           help for check
-      --job int        Local `agent run` job ID to report to the task store
-      --json           Print the check reply as JSON
-      --store string   Target task store host (default: local store or resolved by ID)
+  -h, --help             help for check
+      --if-version int   Record only while the task is at this version (from agent task show)
+      --job int          Local `agent run` job ID to report to the task store
+      --json             Print the check reply as JSON
+      --store string     Target task store host (default: local store or resolved by ID)
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)

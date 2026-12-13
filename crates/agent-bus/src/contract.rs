@@ -13,16 +13,16 @@ pub use agent_wire::tasks::*;
 pub use agent_wire::{
     AGENT_CHANGE_REASON_CLEANUP, AGENT_CHANGE_REASON_FAILED_SPAWN, AGENT_CHANGE_REASON_REPLACED,
     AGENT_CHANGE_REMOVED, AGENT_CHANGE_SPAWNED, AgentChangeEvent, CHANGED_AGENTS, CHANGED_DATA,
-    CHANGED_DECISIONS, CHANGED_FLEET, CHANGED_FRICTION, CHANGED_HISTORY, CHANGED_JOBS,
-    CHANGED_PRACTICE, CHANGED_RESTART, CHANGED_ROSTER, CHANGED_SESSIONS, CHANGED_STATE,
-    CHANGED_STORE, CHANGED_TASKS, CHANGED_USAGE, ChangedEvent, FleetAgent, FleetFinding,
-    FleetFriction, FleetHandoff, FleetHost, FleetJob, FleetLongSession, FleetReport, FleetRequest,
-    FleetView, FocusEvent, LINE_MESSAGE, MAX_TRANSCRIPT_SESSION_ID, MAX_TRANSCRIPT_SESSION_TOKEN,
-    MESSAGE_DELIVERED, MESSAGE_HELD, MESSAGE_LINES_KEPT, MESSAGE_PREVIEW_CHARS, MESSAGE_TYPED,
-    MESSAGE_UNSENT, MessageLine, OP_SPAWN, RPCResponse, SessionEvent, StatusEvent,
-    TRANSCRIPT_OFFSET_NONE, TRANSCRIPT_OMITTED_REASON, TRANSCRIPT_SESSION_SERVICE_PREFIX,
-    TranscriptParentSession, TranscriptRequest, TranscriptResponse, TranscriptSession,
-    TranscriptStreamEnd, TranscriptStreamError, TranscriptStreamFrame, TranscriptStreamSession,
+    CHANGED_FLEET, CHANGED_FRICTION, CHANGED_HISTORY, CHANGED_JOBS, CHANGED_PRACTICE,
+    CHANGED_RESTART, CHANGED_ROSTER, CHANGED_SESSIONS, CHANGED_STATE, CHANGED_STORE, CHANGED_TASKS,
+    CHANGED_USAGE, ChangedEvent, FleetAgent, FleetFinding, FleetFriction, FleetHandoff, FleetHost,
+    FleetJob, FleetLongSession, FleetReport, FleetRequest, FleetView, FocusEvent, LINE_MESSAGE,
+    MAX_TRANSCRIPT_SESSION_ID, MAX_TRANSCRIPT_SESSION_TOKEN, MESSAGE_DELIVERED, MESSAGE_HELD,
+    MESSAGE_LINES_KEPT, MESSAGE_PREVIEW_CHARS, MESSAGE_TYPED, MESSAGE_UNSENT, MessageLine,
+    OP_SPAWN, RPCResponse, SessionEvent, StatusEvent, TRANSCRIPT_OFFSET_NONE,
+    TRANSCRIPT_OMITTED_REASON, TRANSCRIPT_SESSION_SERVICE_PREFIX, TranscriptParentSession,
+    TranscriptRequest, TranscriptResponse, TranscriptSession, TranscriptStreamEnd,
+    TranscriptStreamError, TranscriptStreamFrame, TranscriptStreamSession,
     TranscriptStreamSessionChanged, TranscriptStreamStart, VIA_BUS, VIA_LOCAL,
     validate_transcript_session_id,
 };
@@ -1623,12 +1623,12 @@ mod task_contract_tests {
 
         let with_id = ChangedEvent {
             host: "hub".into(),
-            what: CHANGED_DECISIONS.into(),
-            id: "hub-d4".into(),
+            what: CHANGED_TASKS.into(),
+            id: "hub-t4".into(),
             at: sample_time(),
         };
         let encoded = serde_json::to_string(&with_id).unwrap();
-        assert!(encoded.contains(r#""id":"hub-d4""#));
+        assert!(encoded.contains(r#""id":"hub-t4""#));
         assert_eq!(
             serde_json::from_str::<ChangedEvent>(&encoded).unwrap(),
             with_id

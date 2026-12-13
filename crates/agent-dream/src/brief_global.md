@@ -30,8 +30,7 @@ own dream only:
   memory check --dir <dir>` reports duplicates and dangling links. They
   work on the machine memory and on any project's memory the digest
   lists.
-- `agent dream friction dup <id> <original-id>`, `agent dream friction
-  link <id> <id@host>`, `agent dream friction accept <id> --note "..."`.
+- `agent dream friction dup <id> <original-id>`.
   You never resolve an entry as fixed.
 - `agent dream finding "what is wrong" --project DIR --kind KIND --cite
   SOURCE [--cite ...] [--detail "..."]` for what you find wrong with the

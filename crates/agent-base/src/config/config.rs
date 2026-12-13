@@ -507,21 +507,17 @@ impl TaskCheckConfig {
     }
 }
 
-/// Fleet task & decision store configuration (`Config.tasks`).
+/// Fleet task store configuration (`Config.tasks`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TasksConfig {
-    /// Store-configured minimum `needs` floor per decision kind.
-    /// Defaults to `"relay"` for every kind (`design`, `install`, `push`, `delete`).
-    pub floors: TaskFloorsConfig,
     /// Registered promoted check script per source (`source -> name or {name, sha256}`).
-    /// Defaults to empty; a source with no entry cannot move `review -> green` from a check.
+    /// Defaults to empty; a source with no entry cannot stamp `check_rev` from `agent run --task`.
     pub checks: std::collections::BTreeMap<String, TaskCheckConfig>,
 }
 
 impl TasksConfig {
-    /// Validates both `floors` and `checks`.
+    /// Validates `checks`.
     pub fn validate(&self) -> anyhow::Result<()> {
-        self.floors.validate()?;
         for (source, check) in &self.checks {
             validate_task_check_entry(source, check)?;
         }
@@ -574,56 +570,6 @@ pub fn validate_task_check_entry(source: &str, check: &TaskCheckConfig) -> anyho
         }
     }
     Ok(())
-}
-
-/// Minimum `needs` floor for each decision kind (`design`, `install`, `push`, `delete`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TaskFloorsConfig {
-    pub design: String,
-    pub install: String,
-    pub push: String,
-    pub delete: String,
-}
-
-impl Default for TaskFloorsConfig {
-    fn default() -> Self {
-        Self {
-            design: "relay".to_string(),
-            install: "relay".to_string(),
-            push: "relay".to_string(),
-            delete: "relay".to_string(),
-        }
-    }
-}
-
-impl TaskFloorsConfig {
-    /// Validates every configured floor. Accepts `"relay"` and `"person"`;
-    /// refuses `"signed"` while no signing is configured.
-    pub fn validate(&self) -> anyhow::Result<()> {
-        for (kind, value) in [
-            ("design", self.design.as_str()),
-            ("install", self.install.as_str()),
-            ("push", self.push.as_str()),
-            ("delete", self.delete.as_str()),
-        ] {
-            validate_task_floor(kind, value)?;
-        }
-        Ok(())
-    }
-}
-
-/// Checks one configured decision floor value (`"relay"` or `"person"`).
-pub fn validate_task_floor(kind: &str, value: &str) -> anyhow::Result<()> {
-    match value {
-        "relay" | "person" => Ok(()),
-        "signed" => anyhow::bail!(
-            "tasks.floors.{kind}: \"signed\" cannot be used because no signing is configured"
-        ),
-        other => anyhow::bail!(
-            "tasks.floors.{kind}: invalid floor {}: expected \"relay\" or \"person\"",
-            crate::gostd::strconv::quote(other)
-        ),
-    }
 }
 
 /// Maximum length, in Unicode scalar values, of text staged by `agent stage`.
@@ -1216,50 +1162,8 @@ impl Config {
                 }
                 continue;
             }
-            if !equal_fold(k, "floors") {
-                if let Some(m) = meta.as_deref_mut() {
-                    m.unknown_keys.push(format!("tasks.{k}"));
-                }
-                continue;
-            }
-            let floors = match v {
-                Value::Null => continue,
-                Value::Object(f) => f,
-                _ => anyhow::bail!(
-                    "json: cannot unmarshal {} into Go struct field TasksConfig.floors of type config.TaskFloorsConfig",
-                    json_kind(v)
-                ),
-            };
-            for (fk, fv) in floors {
-                let Some(kind) = ["design", "install", "push", "delete"]
-                    .into_iter()
-                    .find(|c| equal_fold(c, fk))
-                else {
-                    if let Some(m) = meta.as_deref_mut() {
-                        m.unknown_keys.push(format!("tasks.floors.{fk}"));
-                    }
-                    continue;
-                };
-                match fv {
-                    Value::Null => continue,
-                    Value::String(s) => {
-                        validate_task_floor(kind, s)?;
-                        match kind {
-                            "design" => self.tasks.floors.design = s.clone(),
-                            "install" => self.tasks.floors.install = s.clone(),
-                            "push" => self.tasks.floors.push = s.clone(),
-                            "delete" => self.tasks.floors.delete = s.clone(),
-                            _ => {}
-                        }
-                        if let Some(m) = meta.as_deref_mut() {
-                            m.set_keys.insert(format!("tasks.floors.{kind}"));
-                        }
-                    }
-                    _ => anyhow::bail!(
-                        "json: cannot unmarshal {} into Go struct field TaskFloorsConfig.{kind} of type string",
-                        json_kind(fv)
-                    ),
-                }
+            if let Some(m) = meta.as_deref_mut() {
+                m.unknown_keys.push(format!("tasks.{k}"));
             }
         }
         Ok(())
@@ -1821,37 +1725,8 @@ mod stage_text_tests {
     }
 
     #[test]
-    fn tasks_config_defaults_and_floors() {
+    fn tasks_config_defaults_and_checks() {
         let mut cfg = super::Config::default();
-        assert_eq!(cfg.tasks.floors.design, "relay");
-        assert_eq!(cfg.tasks.floors.install, "relay");
-        assert_eq!(cfg.tasks.floors.push, "relay");
-        assert_eq!(cfg.tasks.floors.delete, "relay");
-        cfg.tasks.floors.validate().unwrap();
-
-        cfg.unmarshal_json(br#"{"tasks":{"floors":{"install":"person","push":"person"}}}"#)
-            .unwrap();
-        assert_eq!(cfg.tasks.floors.design, "relay");
-        assert_eq!(cfg.tasks.floors.install, "person");
-        assert_eq!(cfg.tasks.floors.push, "person");
-        assert_eq!(cfg.tasks.floors.delete, "relay");
-        cfg.tasks.floors.validate().unwrap();
-
-        let mut bad = super::Config::default();
-        let err = bad
-            .unmarshal_json(br#"{"tasks":{"floors":{"install":"signed"}}}"#)
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("no signing is configured"),
-            "unexpected error: {err:#}"
-        );
-
-        let mut bogus = super::Config::default();
-        assert!(
-            bogus
-                .unmarshal_json(br#"{"tasks":{"floors":{"delete":"magic"}}}"#)
-                .is_err()
-        );
 
         // `tasks.checks`: defaults to empty, parses string OR `{name, sha256}`,
         // and rejects path/invalid script names, bad sha256s, and unknown fields.
@@ -2001,7 +1876,7 @@ mod stage_text_tests {
                     "unknown_focus": 2
                 },
                 "tasks": {
-                    "floors": {"design": "person", "unknown_floor": "x"},
+                    "checks": {"rmuxai": "rmuxai-check"},
                     "unknown_tasks": 3
                 }
             }"#,
@@ -2040,7 +1915,7 @@ mod stage_text_tests {
             "spawn.effort",
             "spawn.models.claude",
             "focus.for_bot",
-            "tasks.floors.design",
+            "tasks.checks.rmuxai",
         ] {
             assert!(
                 meta.set_keys.contains(expected_key),
@@ -2058,7 +1933,6 @@ mod stage_text_tests {
             "spawn.unknown_spawn",
             "focus.unknown_focus",
             "tasks.unknown_tasks",
-            "tasks.floors.unknown_floor",
         ] {
             assert!(
                 meta.unknown_keys.iter().any(|k| k == unknown),
@@ -2130,7 +2004,10 @@ mod stage_text_tests {
         next.termd_namespace = "other-ns".into();
         next.backend = "agy".into();
         next.session_prefix = "custom-".into();
-        next.tasks.floors.design = "person".into();
+        next.tasks.checks.insert(
+            "rmuxai".into(),
+            super::TaskCheckConfig::by_name("rmuxai-check"),
+        );
         next.spawn.effort = "xhigh".into();
         next.manage.stale_days = 30;
         let (merged, restart_req) = startup.merge_live_reload(next.clone());
@@ -2138,7 +2015,7 @@ mod stage_text_tests {
         assert_eq!(merged.termd_namespace, "agents");
         assert_eq!(merged.backend, "claude");
         assert_eq!(merged.session_prefix, "agent-");
-        assert_eq!(merged.tasks.floors.design, "relay");
+        assert!(merged.tasks.checks.is_empty());
         assert_eq!(merged.spawn.effort, "xhigh");
         assert_eq!(merged.manage.stale_days, 30);
         for key in [

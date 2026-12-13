@@ -1801,12 +1801,6 @@ pub struct TaskRow {
         skip_serializing_if = "String::is_empty"
     )]
     pub claimed_at: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub green_revision: String,
     #[serde(default = "default_task_priority")]
     pub priority: i32,
     #[serde(
@@ -1892,7 +1886,6 @@ impl Default for TaskRow {
             claim_agent: String::new(),
             assigned_by: String::new(),
             claimed_at: String::new(),
-            green_revision: String::new(),
             priority: default_task_priority(),
             created_by: String::new(),
             created_at: String::new(),
@@ -2122,7 +2115,6 @@ impl From<crate::tasks::TaskItem> for TaskRow {
             claim_agent: t.claim_agent,
             assigned_by: t.assigned_by,
             claimed_at: t.claimed_at.format_or_empty(),
-            green_revision: String::new(),
             priority: t.priority,
             created_by: t.created_by,
             created_at: t.created_at.format_or_empty(),

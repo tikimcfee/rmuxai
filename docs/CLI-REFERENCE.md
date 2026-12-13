@@ -63,9 +63,13 @@ Wrong"). Other hosts and the bus are in `docs/HOSTS.md`, tasks and decisions in
 
 Spawn pre-allows these for the agent's session: `send`, `deliver`, `list`,
 `status`, `statuses`, `wait`, `events`, `capture`, `logs`, `stage`, `sessions`,
-`transcript`, `state get`, `state list`, `history`, `friction add`, `friction
-+1`, `friction accept`, `friction list`, `friction show`, `friction link`, `friction links`, `roster list`,
-`roster show`, `roster pick`, `roster picks`, `roster note`, `practice status`, `practice proposals`, and the index's
+`transcript`, `state get`, `state list`, `brief get`, `brief list`, `history`,
+`friction add`, `friction +1`, `friction list`, `friction show`, `task list`,
+`task show`, `task get`, `task watch`, `task create`, `task add`, `task claim`,
+`task update`, `task note`, `task outbox`, `task check`, `task land-check`,
+`task install-check`, `task block`, `task done`, `task artifacts`, `roster list`,
+`roster show`, `roster pick`, `roster picks`, `roster note`, `practice status`,
+`practice proposals`, and the index's
 reads: `index search`, `index show`, `index tree`, `index related`, `index
 stale`, `index config`, `index usage`, `index misses` (search, show, tree and
 related read another host's index over the bus too, read-only: `ID@HOST` or
@@ -74,8 +78,8 @@ related read another host's index over the bus too, read-only: `ID@HOST` or
 Everything else prompts the person, on purpose: `spawn`, `resume`, `revive`,
 `template`, and `cleanup` start and stop agents; `run` runs a script; `approve`,
 `deny`, `keys`, and `send --force` would let one agent answer another's
-prompts; `state set` isn't on the list either, nor are `friction resolve`
-and `unlink` (which erases a link on both hosts).
+prompts; `state set`, `task export`, `task import`, `task config`, and
+`friction resolve` stay prompted too.
 
 Two things allow them. Spawn adds rules for `agent <cmd>` and the
 binary's full path (except `send`, which is judged per call by the hook so
@@ -211,7 +215,7 @@ agent record, so the recipient answers in its reply. When the processes
 can't be read to say whether an agent sent it (termd's socket there but not
 answering, the process's ancestors unreadable), and `AGENT_NAME` isn't set,
 the tag is `[from an unverified caller on host]`: it may be an agent, and
-`decide answer --relayed-from` never takes it as a person's words.
+should never be treated as a person's words.
 
 Who runs a command is the processes' call. The walk reads termd's agent
 panes in the user's own socket directory and the default `agents`
@@ -220,7 +224,7 @@ too), once, without retrying. On Linux under a systemd user manager it
 first matches the process's cgroup against each pane's: termd keeps each
 terminal's processes in a cgroup of their own, which `setsid`, double forks
 and `nohup` don't leave. Elsewhere it follows the process's ancestors. The
-person checks (`send --force`, answering a decision directly, `--refresh`)
+person checks (`send --force`, `--refresh`)
 need a terminal, a walk that finished and found no agent, and no
 `AGENT_NAME`, `AI_AGENT` or `CLAUDECODE`. This keeps agents from being
 taken for a person by accident; it is no sandbox. Known gaps, each of
@@ -255,9 +259,8 @@ reaches it as one short line (its first line and `[rmuxai message #N,
 handover #M, ...]`), and the hook that prompt runs (`UserPromptSubmit`)
 hands the model the whole message with it, headed `rmuxai message #N,
 whole:`: up to 10,000 characters inline, beyond that as a file Claude
-saves, with a preview. `#N` is the message as sent, the number a relay
-cites (`decide answer --relayed-from HOST:N`); `#M` is the copy the hook
-hands over, which a relay citing it follows to `#N`. Several held messages
+saves, with a preview. `#N` is the message as sent (the number to cite as
+`HOST:N`); `#M` is the copy the hook hands over. Several held messages
 typed together are one copy, `[rmuxai handover #M, ...]`, whose text heads
 each message `--- #N`. It works mid-turn (`--now`), over the bus, and for
 spawn's first message; `wait --next` and `_result` cover the reply as usual.
@@ -486,9 +489,8 @@ or `state set`), else `docs/lanes/<name>.md` in the agent's directory when
 that file exists (with none, it notes the revive without a handoff doc). In
 every case the re-brief tells the agent that no reply is needed unless it was
 mid-task or has something to report, and appends the compact `## Assigned work`
-block for the agent's non-terminal tasks
-(including `in_progress` items held across `ended (gone)`) plus any decisions
-answered while it was stopped (`--no-brief` skips the re-brief).
+block for the agent's non-terminal tasks (including `active` items held across
+`ended (gone)`) (`--no-brief` skips the re-brief).
 Any caller may revive any agent, itself included (to take over a CLI
 started again by hand in its own pane). When an agent's
 record says ended but its CLI runs in its pane again, `send` says so and
@@ -618,7 +620,11 @@ acquires one of `N` host-wide `O_CLOEXEC` `flock` slots configured under
 slot (the oldest holder) with no polling (it may wait while another slot frees,
 acceptable for small `N`). Held slot names are exported in `AGENT_RUN_SLOTS`,
 and nested re-acquisition of an already-held slot is refused immediately to
-prevent self-deadlock. Works with `--task` checks too. On macOS (or if
+prevent self-deadlock. Works with `--task` checks too: `agent run --task <id>`
+runs from `open` or `active` (claiming an `open` task for the caller and noting
+it on stderr; `blocked`/`done`/`cancelled` refuse), and on pass stamps the
+task's `check_rev` badge (and its open/active/blocked children's check badges)
+without changing state. On macOS (or if
 `systemd-run` can't start a user scope) the script runs without memory limits,
 and its record says so.
 
@@ -644,7 +650,9 @@ running here, this host only, said in a stderr hint) and flags what needs a
 look strictly from state: `stuck: waiting ...` (> 10m), `stuck: N held, oldest
 ...` (3+ held messages, or oldest > 10m), `ended (...), still recorded`, `name
 mismatch: session is "..."`, running `agent run` jobs, handoff docs older than
-their repo's last commit, and open friction. A peer that doesn't answer `fleet`
+their repo's last commit, open friction (from the task-store host), and any
+waiting or refused entries in each host's local task outbox (`outbox: N
+refused, M waiting`). A peer that doesn't answer `fleet`
 is shown as `unreachable`, with why. `focus` keeps one focused agent per host in
 this host's store (set or cleared only on its own host), carried in `fleet`;
 `--follow` announces what it follows on stderr (`-q` drops it), streams changes
@@ -698,13 +706,13 @@ agent events --all-kinds --hosts hub,laptop --json  # only those hosts' exact ke
 `--all-kinds` (it takes `--host`, `--hosts`, `--all-hosts` and a name too;
 `--hosts h1,h2` subscribes only to those hosts' exact keys plus this host's
 alive token and refuses `--host`/`--all-hosts`; a fleet consumer watching
-`tasks`/`decisions` must include the task store host in `--hosts`) it prints
+`tasks` must include the task store host in `--hosts`) it prints
 every kind, each `--json` line with a `kind`: `status`; `agent` (spawned,
 removed); `session` (a Claude session's SessionStart, UserPromptSubmit,
 Stop, SessionEnd or Notification; a session no agent owns only while this
 host's bus serves `manage` to its peers); `changed` (`friction`, `roster`,
-`history`, `tasks`, `decisions`, `usage`, `practice`, `restart`, `sessions`,
-`data`, `jobs`, `findings`, or `state`, emitted directly at each write site and
+`history`, `tasks`, `usage`, `practice`, `restart`, `sessions`,
+`data`, `jobs`, or `state`, emitted directly at each write site and
 `history` at exit for mutating commands); `message` (a message step recorded on
 its destination host, in `MessageLine` shape); `alive` (a
 host's bus up or down, one `up` line per host already up at the start); and
@@ -760,7 +768,7 @@ comes from. This host only. `claude_projects_dir`, `agy_brain_dir` and
 ```bash
 agent manage view                     # per host: agents, sessions by state, tokens, friction, data on disk
 agent manage view --json              # the whole view (agent-manage's View): what the wall and scripts consume
-agent manage view --only agents       # only the listed slices (agents, sessions, friction, history, data, usage, practice, roster, tasks, decisions)
+agent manage view --only agents       # only the listed slices (agents, sessions, friction, history, data, usage, practice, roster, tasks)
 agent manage view --only agents --departed --hosts hub,laptop   # include departed agents; ask only those hosts
 agent manage view --only friction --fresh   # bypass peers' event-invalidated reply cache (used by event-triggered refreshes)
 agent manage view --local --usage-budget 2s   # this host only; count tokens for at most 2s
@@ -816,7 +824,7 @@ excluding names that are live again), capped at the newest 200 by `ended_at`
 with `departed_omitted` counting any left out. Departed rows are keyed by
 `name@host`; legacy rows from pre-runs stores have an empty
 `ended_at` and still `live: false`. `--hosts h1,h2` asks only those hosts
-(this host only if named; fleet tasks/decisions stay included as before). `untrack` makes `manage view` leave a
+(this host only if named; fleet tasks stay included as before). `untrack` makes `manage view` leave a
 session out (`--untracked` shows them); the transcript stays, the harness can
 still resume it, and `agent sessions` still lists it. It never takes a running
 session unless named with `--force`. `agent cleanup` is what removes an ended
@@ -827,13 +835,11 @@ database up first, and never recorded agents, state, held messages, friction
 or transcripts. These commands prompt the person when an agent runs them.
 
 The wall (`glyph3d-rs`) draws `agent manage view --json` (and `--only <slices>`
-on incremental bus updates, fetching fleet-level `tasks` and `decisions` through
+on incremental bus updates, fetching fleet-level `tasks` through
 the `tasks` op routing and selectively refreshing individual items via
-`agent task/decide show --json -- <id>` on `Changed` events) through the shared
+`agent task show --json -- <id>` on `Changed` events) through the shared
 UI-free model crate (`crates/agent-manager-core`), and runs `agent` commands for
-actions (staging `agent decide answer` in a clean display terminal via `agent
-stage` without pressing Enter so the person confirms on the CLI's person path,
-never `ui_direct`). Scripts can read the same JSON.
+actions. Scripts can read the same JSON.
 
 ```bash
 agent transcript helper                   # one session's events as JSON lines: a session line, then events
@@ -1107,7 +1113,6 @@ CLI flags always override `config.json` for a single run:
 | `spawn.effort` | string | `""` | `agent spawn --effort` (`low`, `medium`, `high`, `xhigh`, `max`) |
 | `spawn.models.<backend>` | string | `""` | `agent spawn --model` per backend (`claude`, `agy`, `aider`, ...) |
 | `focus.for_bot` | string | `""` | `agent focus --client <c> <target> --for-bot` (target sets only) |
-| `tasks.floors.*` | string | `"relay"` | `agent task config floors` (`"relay"` or `"person"`; restart-required) |
 | `tasks.checks.<source>` | string / object | none | `agent task config checks` (script name or `{ name, sha256 }`; restart-required) |
 
 **Job memory limits & flag-only options:** `--no-protect` and `--no-limit-ok` are strictly per-call CLI flags (not config keys), and `"infinity"` is accepted only via `--memory-*` flags, never `config.json`. Where systemd user scopes are unavailable (for example on macOS or containers without a systemd user manager), any configured `run.memory_*` limit fails the run naming the config key(s) unless overridden with `--memory-* ""` or `--no-limit-ok`.

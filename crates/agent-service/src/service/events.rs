@@ -149,8 +149,8 @@ impl AgentService {
         self.publish_changed_id(what, "");
     }
 
-    /// Announces that record `id` in `what` (agent_bus::CHANGED_TASKS,
-    /// agent_bus::CHANGED_DECISIONS, ...) changed in this host's store.
+    /// Announces that record `id` in `what` (agent_bus::CHANGED_TASKS, ...)
+    /// changed in this host's store.
     /// Best-effort, like publish_status.
     pub fn publish_changed_id(&self, what: &str, id: &str) {
         let Some(events) = &self.events else {

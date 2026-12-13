@@ -70,15 +70,16 @@ registered check (agent task config checks rm first). If the store can't be
 reached it refuses too, unless --force.
 
 --task <id> [--dir DIR] <check-script> is the normal way to verify a fleet task
-and move it from `review` to `green`: the registered promoted check script runs
+and stamp its check badge: an open task is claimed for you and becomes active
+first (a blocked or closed one refuses); the registered promoted check script runs
 with no arguments in DIR (defaulting to the current directory only when it is
 inside a source directory whose source URL matches the task's head revision
 source URL), sampling its revision and local changes before and after. On exit 0
 with no local changes matching the head revision for the task's source from the
 registered promoted check (configured with `agent task config checks set` on the
-store host, optionally pinned by `sha256`), the store moves the task
-`review -> green` and records `green_revision`; otherwise it records a `check` note and leaves the
-state unchanged. If the store is unreachable when the job ends, the job row
+store host, optionally pinned by `sha256`), the store stamps the task's check
+badge (`check_rev` = the head revision); either way it records a `check` note,
+and a check never moves the task's state. If the store is unreachable when the job ends, the job row
 stays local and `agent task check <id> --job <n>` records it later.
 
 --list shows the running jobs (--all: finished ones too), and --show <id>

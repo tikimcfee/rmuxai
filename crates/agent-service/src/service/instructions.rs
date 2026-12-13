@@ -263,8 +263,6 @@ pub const DREAM_AGENT_COMMANDS: &[&str] = &[
     "dream commit",
     "dream abandon",
     "dream friction dup",
-    "dream friction link",
-    "dream friction accept",
     "dream limitation",
     "dream finding",
     // Anything on the machine, its secrets redacted, secret stores refused.

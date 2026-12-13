@@ -1,20 +1,27 @@
-Done closes a task with no revision refs or target hosts (from `in_progress`,
-`review`, or `green`), a landed task with no target hosts, or an installed task
-after artifact cleanup. Refuses if open blocking decisions or unlanded revision
-refs exist unless `--force-reason` is provided.
+Done closes an open, active or blocked task. It needs `--resolution "..."`:
+what changed, and the rev or file. `--outcome` (commit, note, action, wontfix,
+duplicate) defaults to `commit` when the task landed and `note` otherwise.
+A report the task resolves (`--resolves`) closes when its last such task is
+done.
+
+Landed work does not need this: `agent task land-check` moves it to done.
+
+`--if-version N` applies only while the task is at version N.
 
 Usage:
   agent task done <id> [flags]
 
 Examples:
-  agent task done hub-t4 --note "Pruned merged checkouts and cleaned up helpers"
+  agent task done hub-t4 --resolution "pruned merged checkouts (scripts/wt.sh prune)"
+  agent task done hub-t9 --resolution "not needed after hub-t7" --outcome wontfix
 
 Flags:
-      --force-reason string   Override open blocking decisions or unlanded refs with an explicit reason
-  -h, --help                  help for done
-      --json                  Print the closed task as JSON
-      --note string           Closing note
-      --store string          Target task store host (default: local store or resolved by ID)
+  -h, --help                help for done
+      --if-version int      Apply only while the task is at this version (from agent task show)
+      --json                Print the closed task as JSON
+      --outcome string      How it closed: commit, note, action, wontfix, duplicate (default: commit when landed, else note)
+      --resolution string   What changed, and the rev or file (required)
+      --store string        Target task store host (default: local store or resolved by ID)
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
