@@ -863,10 +863,13 @@ pub fn serve_bus(
     let serve_tasks =
         task_store_wanted && args.remote_ops.iter().any(|o| o == agent_bus::OP_TASKS);
     let data_dir = std::path::PathBuf::from(agent_base::gostd::filepath::dir(&cfg.database_path));
-    // Single gate for the practice store role: both `OP_PRACTICE` and
-    // `rmux/<host>/serves/practice` are declared together iff this host has a
-    // configured local practice source and `practice` is in `--remote-ops`.
-    // Fail closed on a corrupt `practice/config.json`: neither serve nor watch.
+    // The `practice` queryable is declared whenever `practice` is in
+    // `--remote-ops`: every host answers `status` (the handler refuses
+    // snapshot reads on a host without a source). The store role's
+    // `rmux/<host>/serves/practice` token, which discovery, pull and auto-sync
+    // follow, is held iff this host also has a configured local practice
+    // source. Fail closed on a corrupt `practice/config.json`: no token, no
+    // watcher (status answers with the config error).
     let (practice_source_configured, practice_config_corrupt) =
         match agent_practice::snapshot::load_host_config(&data_dir) {
             Ok(c) => (!c.source.trim().is_empty(), false),
@@ -878,8 +881,8 @@ pub fn serve_bus(
                 (false, true)
             }
         };
-    let serve_practice = practice_source_configured
-        && args.remote_ops.iter().any(|o| o == agent_bus::OP_PRACTICE);
+    let practice_allowed = args.remote_ops.iter().any(|o| o == agent_bus::OP_PRACTICE);
+    let serve_practice = practice_source_configured && practice_allowed;
     // Check all bus Unix socket path lengths up front (`bus.sock`,
     // `stream.sock`, `control.sock`) so an overlong data dir fails immediately
     // with a clear error instead of Zenoh's bare SUN_LEN (frictions #80, #101).
@@ -990,7 +993,7 @@ pub fn serve_bus(
         .copied()
         .filter(|&op| {
             (op != agent_bus::OP_TASKS || serve_tasks)
-                && (op != agent_bus::OP_PRACTICE || serve_practice)
+                && (op != agent_bus::OP_PRACTICE || practice_allowed)
         })
         .collect();
     let rpc_handler: Arc<dyn agent_bus::Handler> = Arc::clone(&handler) as _;
@@ -1106,8 +1109,8 @@ pub fn serve_bus(
     } else {
         None
     };
-    // Says this host serves the centralized practice store (`OP_PRACTICE`):
-    // held while it runs iff `serve_practice` declared the `practice` queryable.
+    // Says this host is a practice store (`OP_PRACTICE` serves its snapshot):
+    // held while it runs iff it has a source and `practice` is allowed.
     let mut serves_practice = if serve_practice {
         Some(nc.declare_alive(&agent_bus::subject_serves(&host, agent_bus::OP_PRACTICE))?)
     } else {

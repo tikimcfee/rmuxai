@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use anyhow::{Result, anyhow, bail};
 
 use agent_backend::PermissionResponse;
@@ -441,6 +442,21 @@ impl Handler for RpcHandler {
         if dir.is_empty() {
             anyhow::bail!("this host has no practice data directory");
         }
+        // Every host with `practice` in --remote-ops answers `status`; only a
+        // store host (a configured source) hands out its snapshot, so a leaf
+        // never re-serves the copy it synced.
+        if !matches!(req.action, agent_bus::PracticeAction::Status) {
+            let source = agent_practice::snapshot::load_host_config(&dir)
+                .context(
+                    "this host's practice/config.json is unreadable, so it serves no snapshot",
+                )?
+                .source;
+            if source.trim().is_empty() {
+                anyhow::bail!(
+                    "this host has no practice store source configured: it answers practice status only; pull snapshots from the store host"
+                );
+            }
+        }
         match req.action {
             agent_bus::PracticeAction::Meta => {
                 let meta = agent_practice::snapshot::load_active_meta(&dir)
@@ -459,6 +475,9 @@ impl Handler for RpcHandler {
                 }
                 let wire = super::practice_wire::practice_bundle_from_snapshot(&bundle)?;
                 Ok(agent_bus::PracticeReply::Bundle(wire))
+            }
+            agent_bus::PracticeAction::Status => {
+                Ok(agent_bus::PracticeReply::Status(self.s.practice_status()?))
             }
         }
     }

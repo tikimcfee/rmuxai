@@ -11,8 +11,7 @@ use agent_bus::{
     CHANGED_PRACTICE, DEFAULT_RPC_TIMEOUT, RpcClient, TaskAction, TaskReply, TaskRequest,
 };
 use agent_practice::materialize::{
-    ApplyOptions, OverlayVerSource, PlanAction, RepoOverlayStatus, execute_apply,
-    load_applied_manifest, load_applied_manifest_checked, plan_apply, repo_overlay_statuses,
+    ApplyOptions, PlanAction, execute_apply, load_applied_manifest_checked, plan_apply,
 };
 use agent_practice::render::{RenderOptions, render_bundle};
 use agent_practice::snapshot::{
@@ -37,6 +36,7 @@ use serde::Serialize;
 
 use super::bus_practice::publish_practice_changed_id;
 use super::command::{ArgRule, Def, Doc};
+use super::remote;
 use super::root::Ctx;
 use super::task_route::{
     TaskBusContext, call_task_op_as, caller_actor, clean_inline_multiline, clean_line,
@@ -126,8 +126,16 @@ pub const STATUS_DOC: Doc = Doc {
     short: "Show active practice revision, applied harness state, and stale agents",
     long: r#"Status reports the configured practice store source, active published or
 cached revision, materialized harness versions, and any live local agents
-running an older practice revision or CLI version."#,
-    example: "  agent practice status\n  agent practice status --json",
+running an older practice revision or CLI version. It lists the repo overlays
+`apply --repo` materialized, with the version each was applied at, and flags
+stale ones and ones whose directory is gone.
+
+--host HOST asks another host's bus for its status, store host or leaf (the
+`practice` op, which that host's --remote-ops must allow; a host that allows
+it shares its store source directory, applied versions, repo overlay paths
+and stale agent names). A host that doesn't allow `practice`, or isn't
+linked, doesn't answer."#,
+    example: "  agent practice status\n  agent practice status --json\n  agent practice status --host laptop-2",
     args: ArgRule::None,
     ..Doc::DEFAULT
 };
@@ -136,6 +144,13 @@ running an older practice revision or CLI version."#,
 pub struct StatusArgs {
     #[arg(long = "json", help = "Print status as JSON")]
     pub json: bool,
+    #[arg(
+        long = "host",
+        value_name = "string",
+        default_value = "",
+        help = "Show another host's practice status over the bus"
+    )]
+    pub host: String,
     #[arg(hide = true)]
     pub args: Vec<String>,
 }
@@ -144,92 +159,53 @@ pub fn status_def() -> Def {
     leaf!(STATUS_DOC, StatusArgs, run_status)
 }
 
-#[derive(Serialize)]
-struct StaleAgentOut {
-    name: String,
-    backend: String,
-    practice_ver: u64,
-    practice_stale: bool,
-    cli_version: String,
-    cli_stale: bool,
-}
-
-#[derive(Serialize)]
-struct PracticeStatusJson {
-    host: String,
-    source: String,
-    store_id: String,
-    active_ver: u64,
-    active_sha: String,
-    git_rev: String,
-    applied_ver: u64,
-    drift: bool,
-    harnesses: std::collections::BTreeMap<String, u64>,
-    stale_agents: Vec<StaleAgentOut>,
-    repo_overlays: Vec<RepoOverlayStatus>,
-}
-
 fn run_status(ctx: &Ctx, args: &StatusArgs) -> anyhow::Result<()> {
-    let ddir = data_dir_of(ctx);
-    let hcfg = load_host_config(&ddir)?;
-    let active = load_active(&ddir)?;
-    let applied = load_applied_manifest(&ddir);
-
-    let active_ver = active.as_ref().map_or(0, |a| a.meta.practice_ver);
-    let applied_ver = applied.as_ref().map_or(0, |m| m.practice_ver);
-    let drift = active_ver > 0 && applied_ver != active_ver;
-
-    let mut stale_agents = Vec::new();
-    if let Ok(svc) = ctx.service()
-        && let Ok(store) = ctx.store()
-        && let Ok(agents) = store.list_agents()
-    {
-        for a in agents {
-            let is_ended = svc
-                .status_info(&a.name)
-                .ok()
-                .is_some_and(|i| i.status == agent_service::AGENT_STATUS_ENDED);
-            let st = svc.agent_staleness(&a, is_ended);
-            if st.practice_stale || st.cli_stale {
-                stale_agents.push(StaleAgentOut {
-                    name: a.name,
-                    backend: a.backend,
-                    practice_ver: st.practice_ver,
-                    practice_stale: st.practice_stale,
-                    cli_version: st.cli_version,
-                    cli_stale: st.cli_stale,
-                });
-            }
-        }
+    if !args.host.is_empty() {
+        agent_bus::validate_host(&args.host)?;
     }
-
-    let report = PracticeStatusJson {
-        host: ctx.cfg().host.clone(),
-        source: hcfg.source,
-        store_id: active
-            .as_ref()
-            .map_or_else(String::new, |a| a.meta.store_id.clone()),
-        active_ver,
-        active_sha: active
-            .as_ref()
-            .map_or_else(String::new, |a| a.meta.short_sha().to_string()),
-        git_rev: active
-            .as_ref()
-            .map_or_else(String::new, |a| a.meta.git_rev.clone()),
-        applied_ver,
-        drift,
-        repo_overlays: applied
-            .as_ref()
-            .map(|m| repo_overlay_statuses(m, active_ver))
-            .unwrap_or_default(),
-        harnesses: applied.map(|m| m.harnesses).unwrap_or_default(),
-        stale_agents,
+    let report = if remote::is_remote_host(ctx, &args.host) {
+        remote_practice_status(ctx, &remote::canonical_host(ctx, &args.host))?
+    } else {
+        let stale_agents = ctx
+            .service()
+            .map(|svc| svc.practice_stale_agents())
+            .unwrap_or_default();
+        agent_service::practice_status_report(
+            &data_dir_of(ctx),
+            &ctx.cfg().host,
+            stale_agents,
+        )?
     };
-
     if args.json {
         return ctx.print_json(&report);
     }
+    ctx.write_out(&format_practice_status(&report))
+}
 
+/// Asks `host` for its practice status over the bus. A host that doesn't
+/// answer is reported as the bus error says; a host that answers with an
+/// error gets a hint for the case that it predates the action, worded as a
+/// possibility since the error itself isn't inspected.
+fn remote_practice_status(ctx: &Ctx, host: &str) -> anyhow::Result<agent_bus::PracticeStatus> {
+    remote::call_remote(ctx, host, |c| {
+        c.practice_status(&agent_bus::Context::background(), host)
+    })
+    .map_err(|e| {
+        let refused = e
+            .chain()
+            .any(|c| c.downcast_ref::<agent_bus::RemoteError>().is_some());
+        if refused {
+            e.context(format!(
+                "host {host} refused practice status (if host {host}'s agent predates `practice status --host`, update it)"
+            ))
+        } else {
+            e.context(format!("asking host {host} for its practice status"))
+        }
+    })
+}
+
+/// The text `agent practice status` prints for `report`.
+pub(crate) fn format_practice_status(report: &agent_bus::PracticeStatus) -> String {
     let mut out = format!("Practice on {}:\n", report.host);
     if report.source.is_empty() {
         out += "  source:   (not configured)\n";
@@ -299,10 +275,10 @@ fn run_status(ctx: &Ctx, args: &StatusArgs) -> anyhow::Result<()> {
         }
         out += &format!("  repo overlays ({counts}):\n");
         for o in &report.repo_overlays {
-            let ver = match o.ver_source {
-                OverlayVerSource::Applied => format!("v{}", o.practice_ver),
-                OverlayVerSource::Header => format!("v{} (from its header)", o.practice_ver),
-                OverlayVerSource::Unknown => "version unknown".to_string(),
+            let ver = match (o.ver_source.as_str(), o.practice_ver) {
+                (_, 0) => "version unknown".to_string(),
+                ("header", v) => format!("v{v} (from its header)"),
+                (_, v) => format!("v{v}"),
             };
             let mut tags = String::new();
             if o.missing {
@@ -313,7 +289,7 @@ fn run_status(ctx: &Ctx, args: &StatusArgs) -> anyhow::Result<()> {
             out += &format!("    {} {ver}{tags}\n", o.root);
         }
     }
-    ctx.write_out(&out)
+    out
 }
 
 // `agent practice check`

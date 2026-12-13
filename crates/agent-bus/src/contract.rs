@@ -55,9 +55,9 @@ pub const OP_STATE: &str = "state";
 /// (`agent_index::remote::{Ask, Answer}`, or `{ViewAsk, ViewAnswer}`, which
 /// names its `ask`); a host with no index answers `{"indexed": false}`.
 pub const OP_INDEX: &str = "index";
-/// Centralized practice store snapshot sync: served only by hosts with a
-/// configured practice store source (which also advertise
-/// `rmux/<host>/serves/practice`).
+/// Practice over the bus: every host that allows it answers `status`; only
+/// hosts with a configured practice store source (which also advertise
+/// `rmux/<host>/serves/practice`) serve snapshot sync (`meta`, `bundle`).
 pub const OP_PRACTICE: &str = "practice";
 
 /// Liveliness capability suffix (`rmux/<host>/serves/practice-view`) declared
@@ -1292,6 +1292,11 @@ pub enum PracticeAction {
         #[serde(default, skip_serializing_if = "is_zero_u64")]
         expected_ver: u64,
     },
+    /// Return the host's practice status (`agent practice status --host`):
+    /// active and applied versions, harnesses, repo overlays, stale agents.
+    /// Read-only. A host whose `agent` predates it fails to decode the request
+    /// and answers with that error.
+    Status,
 }
 
 /// Request sent to `OP_PRACTICE`.
@@ -1313,6 +1318,12 @@ impl PracticeRequest {
             action: PracticeAction::Bundle { expected_ver },
         }
     }
+
+    pub fn status() -> Self {
+        Self {
+            action: PracticeAction::Status,
+        }
+    }
 }
 
 /// Wire reply returned by `OP_PRACTICE`.
@@ -1322,6 +1333,57 @@ impl PracticeRequest {
 pub enum PracticeReply {
     Meta(Option<PracticeMeta>),
     Bundle(PracticeBundle),
+    Status(PracticeStatus),
+}
+
+/// A host's practice status, as `agent practice status` prints it (and its
+/// `--json`), and as `OP_PRACTICE`'s `status` action answers it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PracticeStatus {
+    pub host: String,
+    /// The host's configured practice store directory (empty on a leaf).
+    pub source: String,
+    pub store_id: String,
+    pub active_ver: u64,
+    pub active_sha: String,
+    pub git_rev: String,
+    /// Version the host last applied globally (0: never).
+    pub applied_ver: u64,
+    /// `active_ver > 0` and `applied_ver != active_ver`.
+    pub drift: bool,
+    /// Per-harness applied version.
+    pub harnesses: BTreeMap<String, u64>,
+    pub stale_agents: Vec<PracticeStaleAgent>,
+    /// Repo roots `apply --repo` materialized overlays in (absolute paths on
+    /// that host).
+    pub repo_overlays: Vec<PracticeRepoOverlay>,
+}
+
+/// A live agent on an older practice revision or CLI, in a [`PracticeStatus`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PracticeStaleAgent {
+    pub name: String,
+    pub backend: String,
+    pub practice_ver: u64,
+    pub practice_stale: bool,
+    pub cli_version: String,
+    pub cli_stale: bool,
+}
+
+/// One recorded repo overlay root, in a [`PracticeStatus`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PracticeRepoOverlay {
+    pub root: String,
+    pub practice_ver: u64,
+    /// Where `practice_ver` came from: `applied` (applied.json), `header`
+    /// (the overlay file's managed header) or `unknown` (`practice_ver` 0).
+    pub ver_source: String,
+    pub stale: bool,
+    /// The root's directory is gone; the host's next apply forgets it.
+    pub missing: bool,
 }
 
 // `ReviveRequest` and `ReviveResponse` live in `agent_wire::actions` and are
