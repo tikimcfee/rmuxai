@@ -36,9 +36,8 @@ use crate::client::{Conn, Msg, SubscribeKey, Subscription};
 use crate::contract::{
     CHANGED_AGENTS, CHANGED_DECISIONS, CHANGED_FLEET, CHANGED_FRICTION, CHANGED_JOBS,
     CHANGED_PRACTICE, CHANGED_RESTART, CHANGED_SESSIONS, CHANGED_STATE, CHANGED_STORE,
-    CHANGED_TASKS, ChangedEvent, subject_all_status, subject_changed,
-    subject_client_focus, subject_focus, subject_lifecycle, subject_message, subject_session,
-    validate_host,
+    CHANGED_TASKS, ChangedEvent, subject_all_status, subject_changed, subject_client_focus,
+    subject_focus, subject_lifecycle, subject_message, subject_session, validate_host,
 };
 use crate::events::decode_changed_event;
 use crate::runtime::{CancelFn, Context, block_on};
@@ -1823,11 +1822,8 @@ mod tests {
         // Killed writer commits to `agents` (0 -> 1); concurrently healthy jobs,
         // focus, and client_focus writers commit and deliver their
         // Zenoh events BEFORE the store wake. None of them may absorb `agents`!
-        *snap.lock().unwrap() = slice_snap(&[
-            (CHANGED_AGENTS, 1),
-            (CHANGED_JOBS, 1),
-            (CHANGED_FLEET, 2),
-        ]);
+        *snap.lock().unwrap() =
+            slice_snap(&[(CHANGED_AGENTS, 1), (CHANGED_JOBS, 1), (CHANGED_FLEET, 2)]);
         msg_tx
             .try_send(changed_msg("workstation", CHANGED_JOBS))
             .unwrap();

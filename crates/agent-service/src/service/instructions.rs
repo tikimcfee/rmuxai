@@ -2129,7 +2129,8 @@ mod tests {
         // A full assigned-work block: many big tasks with non-ASCII text.
         let tasks: Vec<TaskDetail> = (1..=15)
             .map(|i| {
-                let mut t = sample_detail(&format!("hub-t{i}"), &"Ü".repeat(120), TaskState::Blocked);
+                let mut t =
+                    sample_detail(&format!("hub-t{i}"), &"Ü".repeat(120), TaskState::Blocked);
                 t.item.blocked_reason = "→".repeat(100);
                 t
             })

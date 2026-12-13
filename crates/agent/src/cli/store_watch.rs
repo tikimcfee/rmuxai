@@ -2927,8 +2927,7 @@ mod tests {
         startup.quiet = true; // simulate `-q` passed at bus startup
 
         let store = Arc::new(Store::open(&startup.database_path).unwrap());
-        let termd: Arc<dyn agent_termd::Ops> =
-            Arc::new(crate::cli::testenv::NoTerm);
+        let termd: Arc<dyn agent_termd::Ops> = Arc::new(crate::cli::testenv::NoTerm);
         let svc = Arc::new(agent_service::AgentService::new(
             startup,
             store,

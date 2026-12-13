@@ -120,17 +120,19 @@ fn make_service(
     dir: &tempfile::TempDir,
     agent_binary: Option<&str>,
 ) -> (AgentService, Arc<Store>, Arc<FakeTerm>, RecordingEvents) {
-    let mut cfg = Config::default();
-    cfg.host = "hub".into();
-    cfg.backend = "shell".into();
-    cfg.session_prefix = "agent-".into();
-    cfg.database_path = dir.path().join("rmuxai.db").to_string_lossy().into_owned();
-    cfg.log_dir = dir.path().join("logs").to_string_lossy().into_owned();
-    cfg.state_dir = dir.path().join("state").to_string_lossy().into_owned();
+    let mut cfg = Config {
+        host: "hub".into(),
+        backend: "shell".into(),
+        session_prefix: "agent-".into(),
+        database_path: dir.path().join("rmuxai.db").to_string_lossy().into_owned(),
+        log_dir: dir.path().join("logs").to_string_lossy().into_owned(),
+        state_dir: dir.path().join("state").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
     if let Some(bin) = agent_binary {
         cfg.agent_binary = bin.into();
     }
-    let store = Arc::new(Store::open(&dir.path().join("rmuxai.db")).unwrap());
+    let store = Arc::new(Store::open(dir.path().join("rmuxai.db")).unwrap());
     let term = FakeTerm::new();
     let reg = Registry::new();
     reg.register(Arc::new(new_claude_backend()));

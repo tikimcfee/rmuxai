@@ -1370,13 +1370,11 @@ pub fn friction_resolve(view: &View, host: usize, index: usize, resolution: &str
             f.id
         ));
     }
-    let resolution = match validate_resolution(
-        resolution,
-        "write a resolution saying how it was resolved",
-    ) {
-        Ok(r) => r,
-        Err(e) => return Offer::Off(e.to_string()),
-    };
+    let resolution =
+        match validate_resolution(resolution, "write a resolution saying how it was resolved") {
+            Ok(r) => r,
+            Err(e) => return Offer::Off(e.to_string()),
+        };
     Offer::Ready(Command::from_action(Action::FrictionResolve {
         id: item_id.to_string(),
         resolution: resolution.to_string(),
@@ -3171,7 +3169,14 @@ mod tests {
         ));
 
         // Validation errors and CLI arg parity for Task / Respond actions.
-        for bad_state in ["bogus", "in_progress", "review", "green", "landed", "installed"] {
+        for bad_state in [
+            "bogus",
+            "in_progress",
+            "review",
+            "green",
+            "landed",
+            "installed",
+        ] {
             assert!(
                 matches!(
                     Action::TaskUpdateState {

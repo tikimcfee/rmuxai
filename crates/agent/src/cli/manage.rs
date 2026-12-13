@@ -72,7 +72,13 @@ each transcript's token count (rebuilt from the transcript when missing).
 pub fn def() -> Def {
     Def::group(
         &DOC,
-        vec![view_def(), untrack_def(), track_def(), backup_def(), prune_def()],
+        vec![
+            view_def(),
+            untrack_def(),
+            track_def(),
+            backup_def(),
+            prune_def(),
+        ],
     )
 }
 
@@ -192,7 +198,10 @@ pub struct ViewArgs {
     #[arg(long = "stale-days", value_name = "int", default_value = "14", value_parser = super::flags::parse_int,
         help = "Flag a session that isn't running and wasn't written for this many days as stale (0: never; config: manage.stale_days)")]
     pub stale_days: i64,
-    #[arg(long = "untracked", help = "Include the sessions a person stopped tracking")]
+    #[arg(
+        long = "untracked",
+        help = "Include the sessions a person stopped tracking"
+    )]
     pub untracked: bool,
     #[arg(
         long = "usage-budget",
@@ -250,7 +259,9 @@ pub fn run_view(ctx: &Ctx, args: &ViewArgs) -> anyhow::Result<()> {
     let manage_cfg = &ctx.cfg().manage;
     let explicit_hosts = ctx.changed("hosts") || !args.hosts.is_empty();
     if args.local && !args.host.is_empty() {
-        anyhow::bail!("--local and --host don't go together: --local is this host, --host names one");
+        anyhow::bail!(
+            "--local and --host don't go together: --local is this host, --host names one"
+        );
     }
     if args.local && explicit_hosts {
         anyhow::bail!(
@@ -341,7 +352,9 @@ pub(crate) fn assemble_view(
     // `validate_host` identically to pre-refactor `run_view`.
     let single = single_host.filter(|s| !s.is_empty());
     if view_req.local && single.is_some() {
-        anyhow::bail!("--local and --host don't go together: --local is this host, --host names one");
+        anyhow::bail!(
+            "--local and --host don't go together: --local is this host, --host names one"
+        );
     }
     if view_req.local && !view_req.hosts.is_empty() {
         anyhow::bail!(
@@ -592,9 +605,8 @@ fn fetch_fleet_tasks(
         let host_name = live_bus
             .map(|lb| lb.own_host)
             .unwrap_or(ctx.cfg().host.as_str());
-        let no_local = || {
-            format!("host {host_name} does not hold the task store (--local asks no peer)")
-        };
+        let no_local =
+            || format!("host {host_name} does not hold the task store (--local asks no peer)");
         match task_route::call_local_if_store_live(
             ctx,
             agent_bus::TaskAction::List(TaskListRequest {
@@ -807,15 +819,7 @@ fn query_peers(
                         break;
                     };
                     let hv = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        query_one_peer(
-                            nc_ref,
-                            rpc,
-                            bctx,
-                            p,
-                            req,
-                            practice_capable,
-                            roster_capable,
-                        )
+                        query_one_peer(nc_ref, rpc, bctx, p, req, practice_capable, roster_capable)
                     })) {
                         Ok(Ok(v)) => v,
                         Ok(Err(e)) => Some(unreachable(p, format!("{e:#}"))),
@@ -983,7 +987,13 @@ pub(crate) fn local_host_with_version_and_caller(
         }
         let usage_pending = count_usage(ctx, &mut sessions, req.usage_budget_ms)?;
         sum_subagents(&mut sessions);
-        (sessions, omitted as i64, usage_pending, Some(footprint), Some(untracked.len() as i64))
+        (
+            sessions,
+            omitted as i64,
+            usage_pending,
+            Some(footprint),
+            Some(untracked.len() as i64),
+        )
     } else {
         (Vec::new(), 0, 0, None, None)
     };
@@ -1010,7 +1020,11 @@ pub(crate) fn local_host_with_version_and_caller(
         host_only
     };
 
-    let llm = if wants_usage { llm_usage::read_snapshot() } else { None };
+    let llm = if wants_usage {
+        llm_usage::read_snapshot()
+    } else {
+        None
+    };
     let mut hv = snap.into_host_view(slices, sessions, omitted, usage_pending, data, llm);
     if wants_practice {
         hv.practice = match super::practice::build_local_practice_view(ctx, store, is_local_caller)
@@ -1231,7 +1245,10 @@ fn local_sessions(
     };
     let (picked, left) = index.select(&q);
     let resolved = index.resolve(&picked, &live);
-    let rows = resolved.iter().map(|s| session_row(s, now, req.stale_days)).collect();
+    let rows = resolved
+        .iter()
+        .map(|s| session_row(s, now, req.stale_days))
+        .collect();
     Ok((rows, left, footprint))
 }
 
@@ -1248,7 +1265,11 @@ fn session_row(s: &Session, now: DateTime<Utc>, stale_days: i64) -> SessionRow {
     SessionRow {
         session_id: s.session_id.clone(),
         harness: s.harness.clone(),
-        path: if transcript { s.path.clone() } else { String::new() },
+        path: if transcript {
+            s.path.clone()
+        } else {
+            String::new()
+        },
         size: s.size,
         mtime: rfc3339(s.mtime),
         cwd: s.cwd.clone(),
@@ -1256,7 +1277,11 @@ fn session_row(s: &Session, now: DateTime<Utc>, stale_days: i64) -> SessionRow {
         title: s.title.clone(),
         model: s.model.clone(),
         git_branch: s.git_branch.clone(),
-        agent: s.workgroup.as_ref().map(|w| w.name.clone()).unwrap_or_default(),
+        agent: s
+            .workgroup
+            .as_ref()
+            .map(|w| w.name.clone())
+            .unwrap_or_default(),
         parent_session: s
             .parent_session
             .as_ref()
@@ -1278,7 +1303,8 @@ fn session_row(s: &Session, now: DateTime<Utc>, stale_days: i64) -> SessionRow {
 fn count_usage(ctx: &Ctx, rows: &mut [SessionRow], budget_ms: i64) -> anyhow::Result<i64> {
     let store = ctx.store()?;
     let cache = store.session_usage()?;
-    let deadline = (budget_ms > 0).then(|| Instant::now() + Duration::from_millis(budget_ms as u64));
+    let deadline =
+        (budget_ms > 0).then(|| Instant::now() + Duration::from_millis(budget_ms as u64));
     let mut updates = Vec::new();
     let mut pending = 0;
     for row in rows.iter_mut() {
@@ -1287,7 +1313,11 @@ fn count_usage(ctx: &Ctx, rows: &mut [SessionRow], budget_ms: i64) -> anyhow::Re
         }
         let cached = cache
             .get(&row.path)
-            .and_then(|c| serde_json::from_str::<UsageScan>(&c.scan).ok().map(|s| (c.size, s)))
+            .and_then(|c| {
+                serde_json::from_str::<UsageScan>(&c.scan)
+                    .ok()
+                    .map(|s| (c.size, s))
+            })
             .filter(|(_, s)| s.harness == row.harness);
         if let Some((size, scan)) = &cached
             && *size == row.size
@@ -1321,7 +1351,8 @@ fn count_usage(ctx: &Ctx, rows: &mut [SessionRow], budget_ms: i64) -> anyhow::Re
 /// Gives each session that started subagents the sum of its own tokens and
 /// theirs (a subagent of a subagent counts toward both above it).
 fn sum_subagents(rows: &mut [SessionRow]) {
-    let index: HashMap<String, usize> = rows.iter().enumerate().map(|(i, r)| (r.key(), i)).collect();
+    let index: HashMap<String, usize> =
+        rows.iter().enumerate().map(|(i, r)| (r.key(), i)).collect();
     let mut sums: HashMap<usize, Tokens> = HashMap::new();
     for r in rows.iter() {
         let Some(u) = &r.usage else { continue };
@@ -1359,7 +1390,10 @@ fn departed_logs(logs_dir: &str, recorded: &HashSet<String>) -> Vec<(std::path::
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let Some(agent) = name.strip_suffix(".log").or_else(|| name.strip_suffix(".transcripts")) else {
+        let Some(agent) = name
+            .strip_suffix(".log")
+            .or_else(|| name.strip_suffix(".transcripts"))
+        else {
             continue;
         };
         // hook-errors.log is the hook's own log, not an agent's.
@@ -1456,7 +1490,12 @@ pub(crate) fn render(view: &View) -> String {
         }
         let _ = writeln!(out, "{} (build {})", h.host, h.build);
         if h.has_slice(Slice::Agents) {
-            let live = counted(h.agents.iter().filter(|a| a.live).map(|a| a.status.as_str()));
+            let live = counted(
+                h.agents
+                    .iter()
+                    .filter(|a| a.live)
+                    .map(|a| a.status.as_str()),
+            );
             let departed = h.agents.iter().filter(|a| !a.live).count();
             if h.departed_omitted > 0 {
                 let _ = writeln!(
@@ -1499,12 +1538,20 @@ pub(crate) fn render(view: &View) -> String {
                 human_tokens(t.cache_creation)
             );
             if h.usage_pending > 0 {
-                let _ = write!(tokens, "; {} not counted yet", plural(h.usage_pending as usize, "session"));
+                let _ = write!(
+                    tokens,
+                    "; {} not counted yet",
+                    plural(h.usage_pending as usize, "session")
+                );
             }
             let _ = writeln!(out, "  tokens:   {tokens}");
         }
         if h.has_slice(Slice::Friction) {
-            let open = h.friction.iter().filter(|f| matches!(f.status.as_str(), "open" | "accepted")).count();
+            let open = h
+                .friction
+                .iter()
+                .filter(|f| matches!(f.status.as_str(), "open" | "accepted"))
+                .count();
             let _ = writeln!(out, "  friction: {open} open");
         }
         if !h.slices.is_empty() && h.has_slice(Slice::History) {
@@ -1512,7 +1559,11 @@ pub(crate) fn render(view: &View) -> String {
         }
         if h.has_slice(Slice::Data) {
             let d = &h.data;
-            let mut data = format!("store {}, logs {}", human_bytes(d.db_bytes), human_bytes(d.logs_bytes));
+            let mut data = format!(
+                "store {}, logs {}",
+                human_bytes(d.db_bytes),
+                human_bytes(d.logs_bytes)
+            );
             if d.departed_logs > 0 {
                 let _ = write!(
                     data,
@@ -1522,12 +1573,23 @@ pub(crate) fn render(view: &View) -> String {
                 );
             }
             for (harness, f) in &d.transcripts {
-                let _ = write!(data, ", {harness} transcripts {} in {}", human_bytes(f.bytes), f.count);
+                let _ = write!(
+                    data,
+                    ", {harness} transcripts {} in {}",
+                    human_bytes(f.bytes),
+                    f.count
+                );
             }
             let _ = writeln!(out, "  data:     {data}");
             match d.backups.first() {
                 Some(b) => {
-                    let _ = writeln!(out, "  backups:  {}, newest {} ({})", d.backups.len(), b.path, b.at);
+                    let _ = writeln!(
+                        out,
+                        "  backups:  {}, newest {} ({})",
+                        d.backups.len(),
+                        b.path,
+                        b.at
+                    );
                 }
                 None => {
                     let _ = writeln!(out, "  backups:  none (agent manage backup)");
@@ -1643,9 +1705,15 @@ an ended agent. Untracking its sessions doesn't."#,
 /// The flags and arguments of `agent manage untrack`.
 #[derive(clap::Args, Debug, Clone)]
 pub struct UntrackArgs {
-    #[arg(long = "dry-run", help = "List what would be untracked; change nothing")]
+    #[arg(
+        long = "dry-run",
+        help = "List what would be untracked; change nothing"
+    )]
     pub dry_run: bool,
-    #[arg(long = "force", help = "Untrack a named session even though it is running")]
+    #[arg(
+        long = "force",
+        help = "Untrack a named session even though it is running"
+    )]
     pub force: bool,
     #[arg(
         long = "harness",
@@ -1661,7 +1729,10 @@ pub struct UntrackArgs {
         help = "Only sessions not written since then: a duration back from now (30d, 2w) or a local date"
     )]
     pub older_than: String,
-    #[arg(long = "stale", help = "Only sessions flagged stale (not running, not written for 14 days)")]
+    #[arg(
+        long = "stale",
+        help = "Only sessions flagged stale (not running, not written for 14 days)"
+    )]
     pub stale: bool,
     #[arg(
         long = "state",
@@ -1705,7 +1776,9 @@ fn find_row<'a>(rows: &'a [SessionRow], word: &str) -> anyhow::Result<&'a Sessio
     let harness = word.split_once(':').map(|(h, _)| h);
     let found: Vec<&SessionRow> = rows
         .iter()
-        .filter(|r| harness.is_none_or(|h| r.harness == h) && r.session_id.starts_with(id) && !id.is_empty())
+        .filter(|r| {
+            harness.is_none_or(|h| r.harness == h) && r.session_id.starts_with(id) && !id.is_empty()
+        })
         .collect();
     match found.as_slice() {
         [one] => Ok(one),
@@ -1713,7 +1786,11 @@ fn find_row<'a>(rows: &'a [SessionRow], word: &str) -> anyhow::Result<&'a Sessio
         many => anyhow::bail!(
             "{word} is the start of {} sessions: {}; name one as HARNESS:ID",
             many.len(),
-            many.iter().take(5).map(|r| r.key()).collect::<Vec<_>>().join(", ")
+            many.iter()
+                .take(5)
+                .map(|r| r.key())
+                .collect::<Vec<_>>()
+                .join(", ")
         ),
     }
 }
@@ -1724,8 +1801,9 @@ fn parse_states(v: &str) -> anyhow::Result<Vec<SessionState>> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| {
-            SessionState::parse(s)
-                .ok_or_else(|| anyhow::anyhow!("--state {s}: use running, dormant, ended, missing or unknown"))
+            SessionState::parse(s).ok_or_else(|| {
+                anyhow::anyhow!("--state {s}: use running, dormant, ended, missing or unknown")
+            })
         })
         .collect()
 }
@@ -1796,7 +1874,9 @@ fn exec_untrack_with_sink(
     };
     let filtered = !states.is_empty() || before.is_some() || req.stale || !req.harness.is_empty();
     if req.keys.is_empty() && !filtered {
-        anyhow::bail!("name the sessions to untrack, or pick them with --state, --older-than, --stale or --harness");
+        anyhow::bail!(
+            "name the sessions to untrack, or pick them with --state, --older-than, --stale or --harness"
+        );
     }
     if !req.keys.is_empty() && filtered {
         anyhow::bail!("name sessions or pick them with flags, not both");
@@ -1846,9 +1926,7 @@ fn exec_untrack_with_sink(
             picked.push(r);
             // Its subagents go with it.
             for sub in &rows {
-                if !sub.parent_session.is_empty()
-                    && top_of(&rows, sub) == r.key()
-                    && !sub.untracked
+                if !sub.parent_session.is_empty() && top_of(&rows, sub) == r.key() && !sub.untracked
                 {
                     picked.push(sub);
                 }
@@ -1858,7 +1936,11 @@ fn exec_untrack_with_sink(
         picked.retain(|r| seen.insert(r.key()));
     }
 
-    let verb = if req.dry_run { "Would untrack" } else { "Untracked" };
+    let verb = if req.dry_run {
+        "Would untrack"
+    } else {
+        "Untracked"
+    };
     let bytes: i64 = picked.iter().map(|r| r.size).sum();
     if picked.is_empty() {
         emit("No sessions to untrack.\n")?;
@@ -2030,7 +2112,10 @@ fn exec_track_with_sink(
     if !picked.is_empty() {
         emit_changed(ctx, live_nc, host_override, agent_bus::CHANGED_SESSIONS, "");
     }
-    emit(&format!("Tracking {} again.\n", plural(picked.len(), "session")))?;
+    emit(&format!(
+        "Tracking {} again.\n",
+        plural(picked.len(), "session")
+    ))?;
     Ok(ManageTrackResponse {
         tracked: picked.len(),
         output: String::new(),
@@ -2156,11 +2241,16 @@ fn backup_now_on(ctx: &Ctx, store: &agent_store::Store) -> anyhow::Result<Backup
 /// tool under another name is never deleted.
 fn made_by_backup(path: &str) -> bool {
     let name = filepath::base(path);
-    let Some(stamp) = name.strip_prefix(BACKUP_PREFIX).and_then(|s| s.strip_suffix(".db")) else {
+    let Some(stamp) = name
+        .strip_prefix(BACKUP_PREFIX)
+        .and_then(|s| s.strip_suffix(".db"))
+    else {
         return false;
     };
     let mut parts = stamp.split('-');
-    let ok = |p: Option<&str>, len: usize| p.is_some_and(|p| p.len() == len && p.bytes().all(|b| b.is_ascii_digit()));
+    let ok = |p: Option<&str>, len: usize| {
+        p.is_some_and(|p| p.len() == len && p.bytes().all(|b| b.is_ascii_digit()))
+    };
     ok(parts.next(), 8)
         && ok(parts.next(), 6)
         && parts.all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
@@ -2277,7 +2367,10 @@ afterwards returns the freed space to the filesystem."#,
 pub struct PruneArgs {
     #[arg(long = "dry-run", help = "Print what would be deleted; change nothing")]
     pub dry_run: bool,
-    #[arg(long = "logs", help = "Also delete the logs of agents no longer recorded")]
+    #[arg(
+        long = "logs",
+        help = "Also delete the logs of agents no longer recorded"
+    )]
     pub logs: bool,
     #[arg(long = "no-backup", help = "Don't back the database up first")]
     pub no_backup: bool,
@@ -2390,13 +2483,20 @@ fn exec_prune_with_sink(
     } else {
         store.prune(&cutoff, false)?
     };
-    let verb = if req.dry_run { "Would delete" } else { "Deleted" };
+    let verb = if req.dry_run {
+        "Would delete"
+    } else {
+        "Deleted"
+    };
     for (table, n) in &pruned.rows {
         emit(&format!("  {table:<16} {n}\n"))?;
     }
     let total_rows = pruned.total();
     if total_rows > 0 {
-        emit(&format!("{verb} {}.\n", plural(total_rows as usize, "record")))?;
+        emit(&format!(
+            "{verb} {}.\n",
+            plural(total_rows as usize, "record")
+        ))?;
     }
     let mut removed_logs = 0;
     if !old_logs.is_empty() {

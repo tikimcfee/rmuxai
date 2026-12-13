@@ -26,13 +26,13 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use super::command::{ArgRule, Def, Doc};
+use super::dream_memory::snapshot_dir_for;
 use super::friction::friction_similar::similar_friction;
 use super::friction::{
     FrictionAcceptArgs, FrictionAddArgs, FrictionResolveArgs, get_friction, run_friction_accept,
     run_friction_add, run_friction_resolve, stamp,
 };
 use super::friction_links::{FrictionLinkArgs, run_friction_link};
-use super::dream_memory::snapshot_dir_for;
 use super::history::clip;
 use super::root::Ctx;
 use agent_dream::{evidence, memory, review};
@@ -220,7 +220,9 @@ impl<'a> HostSources<'a> {
                     .map(|(_, dir)| dir.clone())
             })
         });
-        self.roots.borrow_mut().insert(cwd.to_string(), root.clone());
+        self.roots
+            .borrow_mut()
+            .insert(cwd.to_string(), root.clone());
         root
     }
 
@@ -278,8 +280,19 @@ fn file_fingerprint(path: &str) -> String {
 /// docs a lead keeps of what runs and what is next (HANDOFF, LEAD, STATUS,
 /// ...).
 const DOC_NAMES: &[&str] = &[
-    "AGENTS", "CLAUDE", "CLI-REFERENCE", "HOSTS", "README", "HANDOFF", "HANDOVER", "LEAD",
-    "STATUS", "NOTES", "TODO", "PLAN", "BRIEF",
+    "AGENTS",
+    "CLAUDE",
+    "CLI-REFERENCE",
+    "HOSTS",
+    "README",
+    "HANDOFF",
+    "HANDOVER",
+    "LEAD",
+    "STATUS",
+    "NOTES",
+    "TODO",
+    "PLAN",
+    "BRIEF",
 ];
 
 /// The most docs one project lists.
@@ -294,12 +307,18 @@ pub(crate) fn docs_of(dir: &Path) -> Vec<PathBuf> {
         let upper = name.to_ascii_uppercase();
         let stem = upper.split('.').next().unwrap_or_default();
         upper.ends_with(".MD")
-            && DOC_NAMES
-                .iter()
-                .any(|d| stem == *d || stem.starts_with(&format!("{d}-")) || stem.starts_with(&format!("{d}_")))
+            && DOC_NAMES.iter().any(|d| {
+                stem == *d
+                    || stem.starts_with(&format!("{d}-"))
+                    || stem.starts_with(&format!("{d}_"))
+            })
     };
     let mut out = Vec::new();
-    for (sub, all) in [(dir.to_path_buf(), false), (dir.join("docs"), false), (dir.join("docs/lanes"), true)] {
+    for (sub, all) in [
+        (dir.to_path_buf(), false),
+        (dir.join("docs"), false),
+        (dir.join("docs/lanes"), true),
+    ] {
         let Ok(rd) = std::fs::read_dir(&sub) else {
             continue;
         };
@@ -718,7 +737,8 @@ fn read_list(ctx: &Ctx, key: &str) -> anyhow::Result<Option<Vec<String>>> {
 }
 
 fn write_list(ctx: &Ctx, key: &str, list: &[String]) -> anyhow::Result<()> {
-    ctx.store()?.set_host_state(key, &serde_json::to_string(list)?)
+    ctx.store()?
+        .set_host_state(key, &serde_json::to_string(list)?)
 }
 
 pub(crate) fn read_roots(ctx: &Ctx) -> anyhow::Result<Vec<String>> {
@@ -745,7 +765,9 @@ pub(crate) fn root_projects(root: &str) -> Vec<String> {
         .filter(|e| e.path().is_dir())
         .filter(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            !name.starts_with('.') && !agent_dream::skip::contains(&name) && !e.path().join(".git").is_file()
+            !name.starts_with('.')
+                && !agent_dream::skip::contains(&name)
+                && !e.path().join(".git").is_file()
         })
         .map(|e| agent_base::gostd::filepath::clean(&e.path().to_string_lossy()))
         .collect();
@@ -768,7 +790,11 @@ pub(crate) fn refresh_scope(ctx: &Ctx) -> anyhow::Result<Vec<String>> {
         .into_iter()
         .collect();
     for r in &roots {
-        scope.extend(root_projects(r).into_iter().filter(|p| !excluded.contains(p)));
+        scope.extend(
+            root_projects(r)
+                .into_iter()
+                .filter(|p| !excluded.contains(p)),
+        );
     }
     let scope: Vec<String> = scope.into_iter().collect();
     if scope != read_scope(ctx)? {
@@ -1095,7 +1121,12 @@ fn describe_plan(plan: &Plan) -> String {
     }
     if g.quiet {
         if plan.quiet.is_empty() {
-            let _ = writeln!(out, "Nothing for a dream {}: {}.", plan.target.over(), g.reason);
+            let _ = writeln!(
+                out,
+                "Nothing for a dream {}: {}.",
+                plan.target.over(),
+                g.reason
+            );
         } else {
             let _ = writeln!(out, "Nothing for a dream: {}.", g.reason);
             for (dir, why) in &plan.quiet {
@@ -1153,7 +1184,10 @@ The scope is kept in this host's store (host state dream.scope)."#,
 };
 
 pub fn scope_def() -> Def {
-    Def::group(&SCOPE, vec![scope_add_def(), scope_remove_def(), scope_list_def()])
+    Def::group(
+        &SCOPE,
+        vec![scope_add_def(), scope_remove_def(), scope_list_def()],
+    )
 }
 
 /// dir made absolute (from the current directory) and cleaned, as sessions
@@ -1227,7 +1261,9 @@ pub fn run_scope_add(ctx: &Ctx, args: &ScopeAddArgs) -> anyhow::Result<()> {
     if excluded.contains(&dir) {
         excluded.retain(|d| *d != dir);
         write_list(ctx, HOST_KEY_EXCLUDED, &excluded)?;
-        let held = read_roots(ctx)?.iter().any(|r| root_projects(r).contains(&dir));
+        let held = read_roots(ctx)?
+            .iter()
+            .any(|r| root_projects(r).contains(&dir));
         if held && !args.root && args.worktrees.is_empty() {
             refresh_scope(ctx)?;
             return ctx.write_out(&format!("Added {dir} back to the dream scope.\n"));
@@ -1235,7 +1271,9 @@ pub fn run_scope_add(ctx: &Ctx, args: &ScopeAddArgs) -> anyhow::Result<()> {
     }
     if args.root {
         if !args.worktrees.is_empty() {
-            anyhow::bail!("--worktrees is a repo's, and --root adds a tree of them: add the repo on its own for --worktrees");
+            anyhow::bail!(
+                "--worktrees is a repo's, and --root adds a tree of them: add the repo on its own for --worktrees"
+            );
         }
         // Keep what was added one by one, now that a root joins it.
         let added = read_added(ctx)?;
@@ -1405,7 +1443,10 @@ pub fn run_scope_list(ctx: &Ctx, args: &ScopeListArgs) -> anyhow::Result<()> {
     }
     for d in &scope {
         out += d;
-        if let Some(r) = roots.iter().find(|r| Path::new(d).parent() == Some(Path::new(r.as_str()))) {
+        if let Some(r) = roots
+            .iter()
+            .find(|r| Path::new(d).parent() == Some(Path::new(r.as_str())))
+        {
             out += &format!("  (under the root {r})");
         }
         for (prefix, _) in wt.iter().filter(|(_, root)| *root == d) {
@@ -1423,7 +1464,9 @@ pub fn run_scope_list(ctx: &Ctx, args: &ScopeListArgs) -> anyhow::Result<()> {
 /// its worktrees belong to (agent dream scope add --worktrees).
 pub const HOST_KEY_WORKTREES: &str = "dream.worktrees";
 
-pub(crate) fn read_worktrees(ctx: &Ctx) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+pub(crate) fn read_worktrees(
+    ctx: &Ctx,
+) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
     match ctx.store()?.get_host_state(HOST_KEY_WORKTREES)? {
         None => Ok(Default::default()),
         Some(v) if v.is_empty() => Ok(Default::default()),
@@ -1432,7 +1475,10 @@ pub(crate) fn read_worktrees(ctx: &Ctx) -> anyhow::Result<std::collections::BTre
     }
 }
 
-fn write_worktrees(ctx: &Ctx, wt: &std::collections::BTreeMap<String, String>) -> anyhow::Result<()> {
+fn write_worktrees(
+    ctx: &Ctx,
+    wt: &std::collections::BTreeMap<String, String>,
+) -> anyhow::Result<()> {
     ctx.store()?
         .set_host_state(HOST_KEY_WORKTREES, &serde_json::to_string(wt)?)
 }
@@ -1536,7 +1582,11 @@ pub fn run_run(ctx: &Ctx, args: &RunArgs) -> anyhow::Result<()> {
         return ctx.write_out("No dream started.\n");
     }
     let want = target_arg(ctx, &args.project, args.global)?;
-    let would = if args.dry_run { "Would close" } else { "Closed" };
+    let would = if args.dry_run {
+        "Would close"
+    } else {
+        "Closed"
+    };
     // The first run fixes the floor: nothing last written before it is ever
     // evidence, for this dream or a later one.
     if !args.dry_run && read_floor(ctx)?.is_none() {
@@ -1838,8 +1888,10 @@ pub(crate) fn spawn_worker(
         }
     }
     if w.role != ROLE_DREAMER {
-        ctx.store()?
-            .append_dream_diary(d.id, &format!("{} started {}", stamp_now(), describe_worker(w)))?;
+        ctx.store()?.append_dream_diary(
+            d.id,
+            &format!("{} started {}", stamp_now(), describe_worker(w)),
+        )?;
     }
     Ok(())
 }
@@ -1925,7 +1977,9 @@ pub(crate) fn rule_paths(rules: &[String]) -> Vec<String> {
     let mut out: Vec<String> = rules
         .iter()
         .filter_map(|r| {
-            let inner = r.strip_prefix("Read(").or_else(|| r.strip_prefix("Edit("))?;
+            let inner = r
+                .strip_prefix("Read(")
+                .or_else(|| r.strip_prefix("Edit("))?;
             let inner = inner.strip_suffix(')')?;
             let inner = inner.strip_suffix("/**").unwrap_or(inner);
             // read_rule writes an absolute path as //path.
@@ -2157,7 +2211,11 @@ pub fn format_digest(d: &Dream, g: &Gathered) -> String {
         }
         let _ = writeln!(b, "\n## {kind}\n");
         for i in of {
-            let unchanged = if i.new { "" } else { " (unchanged since reviewed)" };
+            let unchanged = if i.new {
+                ""
+            } else {
+                " (unchanged since reviewed)"
+            };
             let _ = writeln!(b, "- `{}`{unchanged}: {}", i.key, i.summary);
             let _ = writeln!(b, "  read: `{}`", i.read);
         }
@@ -2191,9 +2249,7 @@ pub(crate) fn own_worker(
 ) -> anyhow::Result<(Dream, DreamWorker)> {
     let caller = ctx.caller_agent();
     let refuse = |why: String| {
-        anyhow::anyhow!(
-            "agent dream {verb} is for a dream's own agent, on its open dream: {why}"
-        )
+        anyhow::anyhow!("agent dream {verb} is for a dream's own agent, on its open dream: {why}")
     };
     if caller.is_empty() {
         return Err(refuse("you aren't an agent".to_string()));
@@ -2273,8 +2329,10 @@ pub fn run_note(ctx: &Ctx, args: &NoteArgs) -> anyhow::Result<()> {
     if text.is_empty() {
         anyhow::bail!("the note is empty");
     }
-    ctx.store()?
-        .append_dream_diary(d.id, &format!("{} {text}", Time::now().utc().format_rfc3339()))?;
+    ctx.store()?.append_dream_diary(
+        d.id,
+        &format!("{} {text}", Time::now().utc().format_rfc3339()),
+    )?;
     ctx.write_out(&format!("Noted in dream #{}'s diary.\n", d.id))
 }
 
@@ -2445,7 +2503,10 @@ pub(crate) fn restore_memory(ctx: &Ctx, d: &Dream) -> anyhow::Result<Vec<String>
         let r = memory::restore_own(dir, &snap)
             .with_context(|| format!("restoring {} from dream #{}'s snapshot", i.key, d.id))?;
         for f in r.put_back {
-            out.push(format!("Put back {}/{f} as dream #{} found it.", i.key, d.id));
+            out.push(format!(
+                "Put back {}/{f} as dream #{} found it.",
+                i.key, d.id
+            ));
         }
         for f in r.kept {
             out.push(format!(
@@ -2653,10 +2714,12 @@ pub fn run_show(ctx: &Ctx, args: &ShowArgs) -> anyhow::Result<()> {
                 .strip_prefix('#')
                 .unwrap_or(a)
                 .parse::<i64>()
-                .map_err(|_| anyhow::anyhow!("{a:?} isn't a dream id (agent dream list shows them)"))?;
-            store
-                .get_dream(id)?
-                .ok_or_else(|| anyhow::anyhow!("there is no dream #{id} (agent dream list shows them)"))?
+                .map_err(|_| {
+                    anyhow::anyhow!("{a:?} isn't a dream id (agent dream list shows them)")
+                })?;
+            store.get_dream(id)?.ok_or_else(|| {
+                anyhow::anyhow!("there is no dream #{id} (agent dream list shows them)")
+            })?
         }
         None => store
             .list_dreams(1)?
@@ -2806,7 +2869,10 @@ pub fn run_roster_note(ctx: &Ctx, args: &super::roster::RosterNoteArgs) -> anyho
             d.id
         ),
         1 => {}
-        _ => anyhow::bail!("{session} names {} sessions of the dream: give more of the id", given.len()),
+        _ => anyhow::bail!(
+            "{session} names {} sessions of the dream: give more of the id",
+            given.len()
+        ),
     }
     super::roster::roster_note_by(ctx, args, d.agent.clone())
 }
@@ -2814,7 +2880,11 @@ pub fn run_roster_note(ctx: &Ctx, args: &super::roster::RosterNoteArgs) -> anyho
 pub fn friction_def() -> Def {
     Def::group(
         &FRICTION,
-        vec![friction_dup_def(), friction_link_def(), friction_accept_def()],
+        vec![
+            friction_dup_def(),
+            friction_link_def(),
+            friction_accept_def(),
+        ],
     )
 }
 
@@ -2852,7 +2922,12 @@ this host, whose votes then include its own (agent friction resolve --dup)."#,
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct FrictionDupArgs {
-    #[arg(long = "note", value_name = "string", default_value = "", help = "Why they're the same")]
+    #[arg(
+        long = "note",
+        value_name = "string",
+        default_value = "",
+        help = "Why they're the same"
+    )]
     pub note: String,
     #[arg(hide = true)]
     pub args: Vec<String>,
@@ -2890,7 +2965,11 @@ pub(crate) fn triage_dup(
         },
     )?;
     // The original may be a duplicate itself: resolve points at its original.
-    let target = ctx.store()?.get_friction(f.id)?.map(|f| f.duplicate_of).unwrap_or(o.id);
+    let target = ctx
+        .store()?
+        .get_friction(f.id)?
+        .map(|f| f.duplicate_of)
+        .unwrap_or(o.id);
     record_friction(ctx, d, &[f.id, o.id, target])
 }
 
@@ -2918,7 +2997,11 @@ pub fn run_dream_friction_link(ctx: &Ctx, args: &FrictionLinkArgs) -> anyhow::Re
 pub(crate) fn triage_link(ctx: &Ctx, d: &Dream, args: &FrictionLinkArgs) -> anyhow::Result<()> {
     let f = get_friction(ctx, &args.args[0])?;
     run_friction_link(ctx, args)?;
-    let id = if f.duplicate_of != 0 { f.duplicate_of } else { f.id };
+    let id = if f.duplicate_of != 0 {
+        f.duplicate_of
+    } else {
+        f.id
+    };
     record_friction(ctx, d, &[id])
 }
 
@@ -2933,7 +3016,11 @@ pub const FRICTION_ACCEPT: Doc = Doc {
 };
 
 pub fn friction_accept_def() -> Def {
-    leaf!(FRICTION_ACCEPT, FrictionAcceptArgs, run_dream_friction_accept)
+    leaf!(
+        FRICTION_ACCEPT,
+        FrictionAcceptArgs,
+        run_dream_friction_accept
+    )
 }
 
 pub fn run_dream_friction_accept(ctx: &Ctx, args: &FrictionAcceptArgs) -> anyhow::Result<()> {
@@ -2943,11 +3030,7 @@ pub fn run_dream_friction_accept(ctx: &Ctx, args: &FrictionAcceptArgs) -> anyhow
 
 /// Accepts an open entry for dream d (the accept verb, and an approved
 /// idea).
-pub(crate) fn triage_accept(
-    ctx: &Ctx,
-    d: &Dream,
-    args: &FrictionAcceptArgs,
-) -> anyhow::Result<()> {
+pub(crate) fn triage_accept(ctx: &Ctx, d: &Dream, args: &FrictionAcceptArgs) -> anyhow::Result<()> {
     let f = get_friction(ctx, &args.args[0])?;
     run_friction_accept(ctx, args)?;
     record_friction(ctx, d, &[f.id])
@@ -2969,7 +3052,12 @@ names that entry. Only a dream's own agent runs it."#,
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct LimitationArgs {
-    #[arg(long = "detail", value_name = "string", default_value = "", help = "More detail")]
+    #[arg(
+        long = "detail",
+        value_name = "string",
+        default_value = "",
+        help = "More detail"
+    )]
     pub detail: String,
     #[arg(hide = true)]
     pub args: Vec<String>,
@@ -3105,7 +3193,8 @@ fn finding_project_arg(ctx: &Ctx, arg: &str) -> anyhow::Result<String> {
         None if arg == "~" => home,
         None => arg.to_string(),
     };
-    let abs = agent_base::gostd::filepath::clean(&std::path::absolute(&expanded)?.to_string_lossy());
+    let abs =
+        agent_base::gostd::filepath::clean(&std::path::absolute(&expanded)?.to_string_lossy());
     let resolved = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
     let want = resolved(&abs);
     let mut dirs = read_scope(ctx)?;
