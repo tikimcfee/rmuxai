@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use agent_bus::{
     ALL_OPS, AgentRef, Caller, CaptureRequest, CaptureResponse, Context, DEFAULT_REMOTE_OPS,
     FRICTION_GET, FRICTION_LINK, FRICTION_LIST, FRICTION_RESOLVE, FRICTION_UNLINK, FrictionEntry,
-    FrictionRef, FrictionRequest, KeysRequest, KeysResponse, LogsRequest, MAX_TRANSCRIPT_IN_FLIGHT,
+    FrictionRequest, KeysRequest, KeysResponse, LogsRequest, MAX_TRANSCRIPT_IN_FLIGHT,
     MAX_TRANSCRIPT_REPLY, OP_CAPTURE, OP_FRICTION, OP_KEYS, OP_LIST, OP_RESPOND, OP_SEND, OP_SPAWN,
     OP_STATE, OP_STATUS, OP_TRANSCRIPT, RESPONSE_DENY, RPCResponse, RemoteError, RespondRequest,
     ResumeRequest, ResumeResponse, RpcClient, RpcServer, SendRequest, SpawnRequest, SpawnResponse,
@@ -305,7 +305,8 @@ fn test_rpc_all_ops_round_trip() {
         }))
     );
 
-    let fr = client
+    // Schema v3: legacy OP_FRICTION is refused at the RPC layer before reaching Handler::friction.
+    let err = client
         .friction(
             &ctx,
             "h1",
@@ -321,27 +322,14 @@ fn test_rpc_all_ops_round_trip() {
                 ..Default::default()
             },
         )
-        .unwrap();
-    assert!(fr.resolved);
-    assert_eq!(fr.entries.len(), 1);
-    assert_eq!(
-        fr.entries[0].links[0],
-        FrictionRef {
-            host: "laptop".to_string(),
-            id: 4,
-            uid: "laptop-4".to_string(),
-        }
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains(
+            "friction moved to the hub task store; upgrade agent here, then run agent friction list"
+        ),
+        "got: {err:#}"
     );
-    assert_eq!(fr.missing, vec![35]);
-    assert!(!fr.entries[0].summary.contains('\x1b'));
-    assert!(!fr.entries[0].filed_by.contains('\x1b'));
-    assert_eq!(
-        fake.last(),
-        Some(RecordedReq::Friction(FRICTION_RESOLVE.to_string()))
-    );
-
-    // A list (friction #93) is a read: no entry it comes from, no vouched by.
-    let fr = client
+    let err = client
         .friction(
             &ctx,
             "h1",
@@ -352,11 +340,12 @@ fn test_rpc_all_ops_round_trip() {
                 ..Default::default()
             },
         )
-        .unwrap();
-    assert_eq!(fr.entries[0].filed_by, "le]0;evilad");
-    assert_eq!(
-        fake.last(),
-        Some(RecordedReq::Friction(agent_bus::FRICTION_LIST.to_string()))
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains(
+            "friction moved to the hub task store; upgrade agent here, then run agent friction list"
+        ),
+        "got: {err:#}"
     );
 }
 
@@ -888,10 +877,11 @@ fn test_rpc_manage_reply_reused_until_a_change() {
     assert_eq!(
         runs(&agent_wire::ManageRequest {
             only: vec![agent_wire::Slice::Friction],
+            schema: 0,
             ..Default::default()
         }),
         7,
-        "default-populated ManageRequest must share the same canonical cache key"
+        "default-populated ManageRequest (schema 0) must share the same canonical cache key"
     );
 }
 
