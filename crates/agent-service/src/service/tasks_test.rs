@@ -5444,7 +5444,6 @@ fn v3_create_claimed_and_if_version_fences_every_write() {
             id: claimed.id.clone(),
             reason: "x".into(),
             expected_version: Some(stale),
-            ..Default::default()
         }),
         TaskAction::Done(TaskDoneRequest {
             id: claimed.id.clone(),

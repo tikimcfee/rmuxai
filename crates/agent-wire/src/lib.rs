@@ -1432,7 +1432,6 @@ mod tests {
             }),
             registered_source_dir: "/srv/rmuxai".into(),
             install_skips: BTreeMap::from([("laptop-2".into(), "dirty".into())]),
-            ..Default::default()
         };
 
         // Direct From conversions must match JSON wire deserialization identically.
