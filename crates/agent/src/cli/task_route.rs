@@ -285,7 +285,7 @@ fn call_local_with_host(
 }
 
 /// Dispatches a single-target `TaskAction` (create, show, claim, update, block,
-/// done, export, import, decide ask/show/answer/note/set-needs, etc.).
+/// done, vote, export, import, etc.).
 pub(crate) fn call_task_op(
     ctx: &Ctx,
     store_flag: &str,
@@ -293,8 +293,8 @@ pub(crate) fn call_task_op(
     action: TaskAction,
     proof: Option<AnswerProof>,
 ) -> anyhow::Result<TaskReply> {
-    // For proof-bearing calls (decide answer / set-needs), bind the caller
-    // directly to the process chain / env without TTY shortcuts:
+    // For proof-bearing calls, bind the caller directly to the process chain /
+    // env without TTY shortcuts:
     // - Person proof always has empty caller (verified by Ctx::is_person).
     // - Relayed proof always carries the real agent name from ctx.caller_agent().
     let caller_agent = match &proof {
@@ -739,8 +739,7 @@ pub(crate) fn call_task_list_with_stores_timeout(
     call_task_list_with_stores_live(ctx, store_flag, req, timeout, None)
 }
 
-/// Shared live-bus task-store fan-out used by both
-/// [`call_task_list_with_stores_live`] and [`call_decide_list_with_stores_live`]
+/// Shared live-bus task-store fan-out used by [`call_task_list_with_stores_live`]
 /// (zero `bus.sock` reconnects; borrowed `nc` is never closed; respects
 /// `bus.bus_ctx` cancellation).
 fn call_live_task_stores<T, F>(

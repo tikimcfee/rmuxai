@@ -480,7 +480,6 @@ mod tests {
             tasks_host: "hub".into(),
             tasks_error: String::new(),
             decisions_error: "decisions were removed in schema v3".into(),
-            stage_display: Some(true),
             tasks: vec![task],
         };
         let v_back: View = serde_json::from_str(&serde_json::to_string(&view).unwrap()).unwrap();
@@ -492,6 +491,5 @@ mod tests {
         assert!(old_view.tasks.is_empty());
         assert_eq!(old_view.tasks_host, "");
         assert_eq!(old_view.decisions_error, "");
-        assert_eq!(old_view.stage_display, None);
     }
 }

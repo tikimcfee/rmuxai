@@ -870,7 +870,6 @@ pub fn view(now: DateTime<Utc>) -> View {
         tasks_host: "hub".to_string(),
         tasks_error: String::new(),
         decisions_error: String::new(),
-        stage_display: Some(true),
         tasks,
     }
 }

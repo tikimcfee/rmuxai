@@ -886,7 +886,6 @@ impl Model {
                 self.loaded_slices.insert(s);
             }
         }
-        let stage_display = view.stage_display.or(self.view.stage_display);
         self.view = View {
             at: view.at,
             host: if view.host.is_empty() {
@@ -898,7 +897,6 @@ impl Model {
             tasks_host,
             tasks_error,
             decisions_error,
-            stage_display,
             tasks,
         };
         self.has_view = true;
@@ -2949,13 +2947,6 @@ impl Model {
             Purpose::Action => {
                 self.running = None;
                 self.last_action = Some(out.summary());
-                if job.command.args.first().map(String::as_str) == Some("stage") {
-                    if out.ok() {
-                        self.view.stage_display = Some(true);
-                    } else if out.text().contains("no_display") {
-                        self.view.stage_display = Some(false);
-                    }
-                }
                 let ran = out.error.is_empty();
                 self.dialog = Some(Dialog::Result(out));
                 if ran {

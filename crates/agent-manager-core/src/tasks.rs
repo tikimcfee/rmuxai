@@ -309,11 +309,46 @@ pub fn detail(
         };
         out.push_str(&format!("blocked  {reason}{prev}\n"));
     }
-    if !t.check_rev.is_empty() {
-        out.push_str(&format!("check    {}\n", short_rev(&t.check_rev)));
-    }
+    let item_source = t.source.trim();
+    let head = full.and_then(|d| {
+        d.refs.iter().find(|r| {
+            r.is_head && (item_source.is_empty() || r.source.eq_ignore_ascii_case(item_source))
+        })
+    });
+    let check_badge = match (t.check_rev.is_empty(), head) {
+        (true, _) => "none".to_string(),
+        (false, Some(h)) if !h.revision.eq_ignore_ascii_case(&t.check_rev) => format!(
+            "stale (passed at {}, head {})",
+            short_rev(&t.check_rev),
+            short_rev(&h.revision)
+        ),
+        (false, _) => format!("passed at {}", short_rev(&t.check_rev)),
+    };
+    out.push_str(&format!("check    {check_badge}\n"));
     if !t.landed_rev.is_empty() {
         out.push_str(&format!("landed   {}\n", short_rev(&t.landed_rev)));
+        if !t.target_hosts.is_empty() {
+            let waiting: Vec<String> = t
+                .target_hosts
+                .iter()
+                .filter(|target| {
+                    !t.installed_hosts
+                        .iter()
+                        .any(|h| h.eq_ignore_ascii_case(target))
+                })
+                .map(|h| clean_line(h))
+                .collect();
+            let done = t.target_hosts.len() - waiting.len();
+            if waiting.is_empty() {
+                out.push_str(&format!("installs {done}/{}\n", t.target_hosts.len()));
+            } else {
+                out.push_str(&format!(
+                    "installs {done}/{} (waiting: {})\n",
+                    t.target_hosts.len(),
+                    waiting.join(", ")
+                ));
+            }
+        }
     }
     if !t.resolution.is_empty() {
         let outcome = if t.outcome.is_empty() {
@@ -527,10 +562,91 @@ mod tests {
             rendered.contains("… "),
             "body/note must be bounded:\n{rendered}"
         );
-        assert!(rendered.contains("check    éééééééééééé"), "{rendered}");
+        assert!(
+            rendered.contains("check    passed at éééééééééééé"),
+            "{rendered}"
+        );
         assert!(
             rendered.contains("detail   unavailable: timeout owner forged"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn detail_renders_check_and_installs_badges() {
+        let now = fixture::default_now();
+        let base_item = TaskRow {
+            id: "hub-t9".into(),
+            title: "Ship badges".into(),
+            state: "active".into(),
+            source: "rmuxai".into(),
+            version: 2,
+            ..Default::default()
+        };
+
+        // No check recorded -> check: none.
+        let v_none = View {
+            tasks: vec![base_item.clone()],
+            ..Default::default()
+        };
+        let rendered_none = detail(&v_none, 0, None, None, now);
+        assert!(rendered_none.contains("check    none\n"), "{rendered_none}");
+
+        // Check passed at an older rev than head -> check: stale (passed at ..., head ...).
+        let mut stale_item = base_item.clone();
+        stale_item.check_rev = "111111111111aaaa".into();
+        let stale_detail = TaskDetail {
+            item: stale_item.clone(),
+            refs: vec![agent_manage::TaskRefRow {
+                source: "rmuxai".into(),
+                revision: "222222222222bbbb".into(),
+                is_head: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let v_stale = View {
+            tasks: vec![stale_item],
+            ..Default::default()
+        };
+        let rendered_stale = detail(&v_stale, 0, Some(&stale_detail), None, now);
+        assert!(
+            rendered_stale.contains("check    stale (passed at 111111111111, head 222222222222)\n"),
+            "{rendered_stale}"
+        );
+
+        // Landed with partial installs -> installs: 2/3 (waiting: phone).
+        let mut landed_item = base_item;
+        landed_item.state = "done".into();
+        landed_item.check_rev = "333333333333cccc".into();
+        landed_item.landed_rev = "444444444444dddd".into();
+        landed_item.target_hosts = vec!["hub".into(), "laptop".into(), "phone".into()];
+        landed_item.installed_hosts = vec!["hub".into(), "LAPTOP".into()];
+        let v_partial = View {
+            tasks: vec![landed_item.clone()],
+            ..Default::default()
+        };
+        let rendered_partial = detail(&v_partial, 0, None, None, now);
+        assert!(
+            rendered_partial.contains("check    passed at 333333333333\n"),
+            "{rendered_partial}"
+        );
+        assert!(
+            rendered_partial.contains("landed   444444444444\n"),
+            "{rendered_partial}"
+        );
+        assert!(
+            rendered_partial.contains("installs 2/3 (waiting: phone)\n"),
+            "{rendered_partial}"
+        );
+
+        // Landed with all targets installed -> installs: 3/3 (no waiting suffix).
+        landed_item.installed_hosts.push("phone".into());
+        let v_full = View {
+            tasks: vec![landed_item],
+            ..Default::default()
+        };
+        let rendered_full = detail(&v_full, 0, None, None, now);
+        assert!(rendered_full.contains("installs 3/3\n"), "{rendered_full}");
     }
 }

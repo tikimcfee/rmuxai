@@ -538,9 +538,10 @@ pub(crate) fn assemble_view(
     } else if pre_v3_client {
         // View gate (§3.2): pre-v3 callers cannot decode v3 task states cleanly
         // (e.g. "active" would be silently hidden), so return empty tasks with
-        // the schema refusal error, and report decisions removed.
+        // the schema refusal error naming the store host, and report decisions removed.
+        let store_host = resolve_gate_store_host(ctx, own_host, view_req.local, live_bus);
         let tasks_error = if wants_tasks {
-            pre_v3_view_refusal(own_host)
+            pre_v3_view_refusal(&store_host)
         } else {
             String::new()
         };
@@ -571,7 +572,6 @@ pub(crate) fn assemble_view(
         tasks_host,
         tasks_error,
         decisions_error,
-        stage_display: None,
         tasks,
     })
 }
@@ -581,6 +581,48 @@ pub(crate) const VIEW_DECISIONS_REMOVED_ERROR: &str = "decisions were removed in
 /// The view gate's refusal: the task store's one pre-v3 client refusal.
 pub(crate) fn pre_v3_view_refusal(hub: &str) -> String {
     agent_bus::pre_v3_client_refusal(hub)
+}
+
+/// Resolves the task store host name to cite in the pre-v3 view gate refusal
+/// (local host when it serves tasks, else discovered `serves/tasks` host(s),
+/// falling back to `own_host` when no store host can be discovered).
+fn resolve_gate_store_host(
+    ctx: &Ctx,
+    own_host: &str,
+    local_only: bool,
+    live_bus: Option<LiveViewBus<'_>>,
+) -> String {
+    let format_stores = |mut stores: Vec<String>| -> Option<String> {
+        stores.sort();
+        stores.dedup();
+        if stores.is_empty() {
+            None
+        } else {
+            Some(stores.join(", "))
+        }
+    };
+    if let Some(lb) = live_bus {
+        if lb.serves_tasks || local_only {
+            return lb.own_host.to_string();
+        }
+        if let Ok(stores) = agent_bus::task_store_hosts_ctx(lb.nc, lb.bus_ctx)
+            && let Some(named) = format_stores(stores)
+        {
+            return named;
+        }
+        return lb.own_host.to_string();
+    }
+    if local_only || task_route::local_holds_task_store(ctx) {
+        return own_host.to_string();
+    }
+    if let Ok(nc) = ctx.bus_connect() {
+        let stores = agent_bus::task_store_hosts_ctx(&nc, &agent_bus::Context::background()).ok();
+        nc.close();
+        if let Some(named) = stores.and_then(format_stores) {
+            return named;
+        }
+    }
+    own_host.to_string()
 }
 
 /// Fetches fleet tasks through the `task_route` client (local store or

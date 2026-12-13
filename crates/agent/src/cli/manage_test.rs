@@ -987,6 +987,38 @@ fn test_manage_view_gate_refuses_pre_v3_requester() {
 }
 
 #[test]
+fn test_manage_view_gate_on_leaf_names_discovered_store_host() {
+    crate::require_termd!();
+    let bus = crate::require_bus!(crate::cli::testenv::TestBus::start());
+    let mut leaf = TestEnv::with_termd();
+    leaf.change_cfg(|c| c.host = "laptop".into());
+    leaf.ctx.set_caller_chain(|| Ok(Vec::new()));
+    let _serves = bus
+        .conn
+        .declare_alive(&agent_bus::subject_serves("hub", agent_bus::OP_TASKS))
+        .unwrap();
+    let bus_ctx = agent_bus::Context::background();
+    let live = super::LiveViewBus {
+        nc: &bus.conn,
+        bus_ctx: &bus_ctx,
+        own_host: "laptop",
+        serves_tasks: false,
+        version_stamp: None,
+        rpc: None,
+    };
+    let mut req = agent_manage::ManageViewRequest::default();
+    req.manage.schema = 0;
+    req.manage.only = vec![agent_manage::Slice::Tasks];
+    let v = super::assemble_view(&leaf.ctx, &req, None, Some(live)).unwrap();
+    assert!(v.tasks.is_empty());
+    assert_eq!(
+        v.tasks_error,
+        agent_bus::pre_v3_client_refusal("hub"),
+        "leaf view gate must name discovered store host (hub), not producing leaf"
+    );
+}
+
+#[test]
 fn test_task_wire_parity() {
     let now = agent_bus::Time::date_utc(2026, 12, 4, 15, 0, 0, 0);
     let task_item = agent_bus::TaskItem {
