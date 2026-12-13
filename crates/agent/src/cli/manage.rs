@@ -12,16 +12,15 @@ use std::time::{Duration, Instant};
 
 use agent_base::gostd::filepath;
 use agent_bus::{
-    Conn, Context, DecisionListRequest, LocalSlotGuard, OP_MANAGE, RpcClient, RpcServer,
+    Conn, Context, LocalSlotGuard, OP_MANAGE, RpcClient, RpcServer, TASK_CLIENT_SCHEMA,
     TaskListRequest,
 };
 use agent_discovery::{self as discovery, Query, Session, sessions::Liveness};
 use agent_fleet::snapshot::{HostReadOptions, build_host_snapshot};
 use agent_manage::{
-    Backup, DEPARTED_LIMIT, DataReport, DecisionRow, Facts, Footprint, HostView,
-    ManageViewRequest, Request, SessionRow, SessionState, Slice, TaskRow, Tokens, View,
-    canonical_slices, classify, host_slices, human_bytes, human_tokens, is_all_host_slices,
-    is_stale, llm_usage, parse_slices,
+    Backup, DEPARTED_LIMIT, DataReport, Facts, Footprint, HostView, ManageViewRequest, Request,
+    SessionRow, SessionState, Slice, TaskRow, Tokens, View, canonical_slices, classify,
+    host_slices, human_bytes, human_tokens, is_all_host_slices, is_stale, llm_usage, parse_slices,
 };
 use agent_store::{Time, Untracked, UsageRow};
 use agent_transcript::UsageScan;
@@ -127,9 +126,9 @@ capped at the newest 200 by ended_at (departed_omitted counts any left out).
 Departed rows are keyed by name (newest ended run per name); legacy rows from
 stores without a runs table have an empty ended_at and still live: false. An
 older peer ignores --departed. --only selects specific slices (agents,
-sessions, friction, history, data, usage, tasks, decisions) so callers can
+sessions, friction, history, data, usage, tasks) so callers can
 refresh one part without scanning the rest; an older peer ignores it and this
-host trims its reply. Fleet tasks and decisions are fetched from the task store
+host trims its reply. Fleet tasks are fetched from the task store
 host through the tasks op (refused with --host). --fresh bypasses peers' manage
 reply cache (for event-triggered reads).
 --host shows one host; --hosts asks only the listed comma-separated hosts
@@ -184,7 +183,7 @@ pub struct ViewArgs {
         long = "only",
         value_name = "string",
         default_value = "",
-        help = "Only include these comma-separated slices (agents, sessions, friction, history, data, usage, practice, roster, tasks, decisions)"
+        help = "Only include these comma-separated slices (agents, sessions, friction, history, data, usage, practice, roster, tasks)"
     )]
     pub only: String,
     #[arg(long = "sessions", value_name = "int", default_value = "0", value_parser = super::flags::parse_int,
@@ -381,7 +380,7 @@ pub(crate) fn assemble_view(
 
     let only = canonical_slices(view_req.manage.only.iter().copied());
     if single.is_some() && !only.is_empty() && only.iter().any(|s| s.is_fleet()) {
-        anyhow::bail!("fleet slices (tasks, decisions) don't take --host");
+        anyhow::bail!("fleet slices (tasks) don't take --host");
     }
     let host_only = if only.is_empty() {
         Vec::new()
@@ -515,32 +514,41 @@ pub(crate) fn assemble_view(
         }
     }
 
-    // Fleet slices (`tasks`, `decisions`) are skipped on `--host <peer>` and on `--local`
+    // Fleet slice (`tasks`) is skipped on `--host <peer>` and on `--local`
     // unless explicitly requested in `--only`, so `--local` host views never dial the bus.
     let fetch_fleet = single.is_none()
         && (wants_tasks || wants_decisions)
         && (!view_req.local || !only.is_empty());
-    let (tasks_host, tasks_error, decisions_error, tasks, decisions) = if fetch_fleet {
-        fetch_fleet_tasks_and_decisions(
-            ctx,
-            view_req.local,
-            wants_tasks,
-            wants_decisions,
-            live_bus,
-        )
+    let pre_v3_client = view_req.manage.schema < TASK_CLIENT_SCHEMA;
+    let (tasks_host, tasks_error, decisions_error, tasks) = if !fetch_fleet {
+        (String::new(), String::new(), String::new(), Vec::new())
+    } else if pre_v3_client {
+        // View gate (§3.2): pre-v3 callers cannot decode v3 task states cleanly
+        // (e.g. "active" would be silently hidden), so return empty tasks with
+        // the schema refusal error, and report decisions removed.
+        let tasks_error = if wants_tasks {
+            pre_v3_view_refusal(own_host)
+        } else {
+            String::new()
+        };
+        let decisions_error = if wants_decisions {
+            VIEW_DECISIONS_REMOVED_ERROR.to_string()
+        } else {
+            String::new()
+        };
+        (String::new(), tasks_error, decisions_error, Vec::new())
     } else {
-        (
-            String::new(),
-            String::new(),
-            String::new(),
-            Vec::new(),
-            Vec::new(),
-        )
-    };
-    let stage_display = if fetch_fleet && wants_decisions {
-        probe_local_stage_display(ctx)
-    } else {
-        None
+        let (tasks_host, tasks_error, tasks) = if wants_tasks {
+            fetch_fleet_tasks(ctx, view_req.local, live_bus)
+        } else {
+            (String::new(), String::new(), Vec::new())
+        };
+        let decisions_error = if only.contains(&Slice::Decisions) {
+            VIEW_DECISIONS_REMOVED_ERROR.to_string()
+        } else {
+            String::new()
+        };
+        (tasks_host, tasks_error, decisions_error, tasks)
     };
 
     Ok(View {
@@ -550,34 +558,27 @@ pub(crate) fn assemble_view(
         tasks_host,
         tasks_error,
         decisions_error,
-        stage_display,
+        stage_display: None,
         tasks,
-        decisions,
     })
 }
 
-fn probe_local_stage_display(ctx: &Ctx) -> Option<bool> {
-    let req = agent_bus::StageRequest {
-        action: agent_bus::STAGE_LIST.to_string(),
-        ..Default::default()
-    };
-    match ctx.service().and_then(|s| s.stage_local(&req, "")) {
-        Ok(resp) if resp.reason.is_empty() => Some(!resp.active_ns.is_empty()),
-        Ok(resp) if resp.reason == agent_bus::STAGE_NO_DISPLAY => Some(false),
-        _ => None,
-    }
+pub(crate) const VIEW_DECISIONS_REMOVED_ERROR: &str = "decisions were removed in schema v3";
+
+pub(crate) fn pre_v3_view_refusal(hub: &str) -> String {
+    format!(
+        "the task store on {hub} is at schema v3 and this client is older (v2): upgrade agent on this host (the wall and the phone bundle need a newer rmuxai pin)"
+    )
 }
 
-/// Fetches fleet tasks and/or decisions through the 1c `task_route` client (local store or
+/// Fetches fleet tasks through the `task_route` client (local store or
 /// `serves/tasks` discovery + `OP_TASKS`), returning
-/// `(tasks_host, tasks_error, decisions_error, tasks, decisions)`.
-fn fetch_fleet_tasks_and_decisions(
+/// `(tasks_host, tasks_error, tasks)`.
+fn fetch_fleet_tasks(
     ctx: &Ctx,
     local_only: bool,
-    wants_tasks: bool,
-    wants_decisions: bool,
     live_bus: Option<LiveViewBus<'_>>,
-) -> (String, String, String, Vec<TaskRow>, Vec<DecisionRow>) {
+) -> (String, String, Vec<TaskRow>) {
     let task_bus = live_bus.map(|lb| task_route::TaskBusContext {
         nc: lb.nc,
         bus_ctx: lb.bus_ctx,
@@ -587,115 +588,60 @@ fn fetch_fleet_tasks_and_decisions(
     if local_only {
         let mut store_host = String::new();
         let mut tasks_error = String::new();
-        let mut decisions_error = String::new();
         let mut tasks = Vec::new();
-        let mut decisions = Vec::new();
         let host_name = live_bus
             .map(|lb| lb.own_host)
             .unwrap_or(ctx.cfg().host.as_str());
         let no_local = || {
             format!("host {host_name} does not hold the task store (--local asks no peer)")
         };
-        if wants_tasks {
-            match task_route::call_local_if_store_live(
-                ctx,
-                agent_bus::TaskAction::List(TaskListRequest {
-                    all: true,
-                    ..Default::default()
-                }),
-                task_bus,
-            ) {
-                Ok(Some((h, agent_bus::TaskReply::Items(items)))) => {
-                    store_host = h;
-                    tasks = items.into_iter().map(TaskRow::from).collect();
-                }
-                Ok(Some((_, other))) => {
-                    tasks_error = format!("unexpected task list reply: {other:?}");
-                }
-                Ok(None) => tasks_error = no_local(),
-                Err(e) => tasks_error = format!("{e:#}"),
+        match task_route::call_local_if_store_live(
+            ctx,
+            agent_bus::TaskAction::List(TaskListRequest {
+                all: true,
+                ..Default::default()
+            }),
+            task_bus,
+        ) {
+            Ok(Some((h, agent_bus::TaskReply::Items(items)))) => {
+                store_host = h;
+                tasks = items.into_iter().map(TaskRow::from).collect();
             }
-        }
-        if wants_decisions {
-            match task_route::call_local_if_store_live(
-                ctx,
-                agent_bus::TaskAction::DecideList(DecisionListRequest {
-                    all: true,
-                    ..Default::default()
-                }),
-                task_bus,
-            ) {
-                Ok(Some((h, agent_bus::TaskReply::Decisions(ds)))) => {
-                    store_host = h;
-                    decisions = ds.into_iter().map(DecisionRow::from).collect();
-                }
-                Ok(Some((_, other))) => {
-                    decisions_error = format!("unexpected decide list reply: {other:?}");
-                }
-                Ok(None) => decisions_error = no_local(),
-                Err(e) => decisions_error = format!("{e:#}"),
+            Ok(Some((_, other))) => {
+                tasks_error = format!("unexpected task list reply: {other:?}");
             }
+            Ok(None) => tasks_error = no_local(),
+            Err(e) => tasks_error = format!("{e:#}"),
         }
-        return (store_host, tasks_error, decisions_error, tasks, decisions);
+        return (store_host, tasks_error, tasks);
     }
     let mut stores: Vec<String> = Vec::new();
     let mut tasks_error = String::new();
-    let mut decisions_error = String::new();
     let mut tasks = Vec::new();
-    let mut decisions = Vec::new();
-    let mut unreachable = false;
 
-    if wants_tasks {
-        match task_route::call_task_list_with_stores_live(
-            ctx,
-            "",
-            TaskListRequest {
-                all: true,
-                ..Default::default()
-            },
-            MANAGE_TASKS_TIMEOUT,
-            task_bus,
-        ) {
-            Ok((hs, items)) => {
-                stores.extend(hs);
-                tasks = items.into_iter().map(TaskRow::from).collect();
-            }
-            Err(e) => {
-                unreachable = task_route::is_store_unreachable(&e);
-                tasks_error = format!("{e:#}");
-            }
+    match task_route::call_task_list_with_stores_live(
+        ctx,
+        "",
+        TaskListRequest {
+            all: true,
+            ..Default::default()
+        },
+        MANAGE_TASKS_TIMEOUT,
+        task_bus,
+    ) {
+        Ok((hs, items)) => {
+            stores.extend(hs);
+            tasks = items.into_iter().map(TaskRow::from).collect();
         }
-    }
-
-    if wants_decisions {
-        if unreachable {
-            decisions_error = tasks_error.clone();
-        } else {
-            match task_route::call_decide_list_with_stores_live(
-                ctx,
-                "",
-                DecisionListRequest {
-                    all: true,
-                    ..Default::default()
-                },
-                MANAGE_TASKS_TIMEOUT,
-                task_bus,
-            ) {
-                Ok((hs, ds)) => {
-                    stores.extend(hs);
-                    decisions = ds.into_iter().map(DecisionRow::from).collect();
-                }
-                Err(e) => {
-                    decisions_error = format!("{e:#}");
-                }
-            }
+        Err(e) => {
+            tasks_error = format!("{e:#}");
         }
     }
 
     stores.sort();
     stores.dedup();
     let tasks_host = stores.join(", ");
-    (tasks_host, tasks_error, decisions_error, tasks, decisions)
+    (tasks_host, tasks_error, tasks)
 }
 
 /// What a peer is asked for, given what this host was: less, so the answer
@@ -1606,14 +1552,12 @@ pub(crate) fn render(view: &View) -> String {
         || !view.tasks_error.is_empty()
         || !view.decisions_error.is_empty()
         || !view.tasks.is_empty()
-        || !view.decisions.is_empty()
     {
         if !out.is_empty() {
             out.push('\n');
         }
         if view.tasks_host.is_empty()
             && view.tasks.is_empty()
-            && view.decisions.is_empty()
             && (!view.tasks_error.is_empty() || !view.decisions_error.is_empty())
         {
             if !view.tasks_error.is_empty() {
@@ -1638,11 +1582,6 @@ pub(crate) fn render(view: &View) -> String {
             }
             if !view.tasks_error.is_empty() {
                 let _ = writeln!(out, "  tasks err: {}", view.tasks_error);
-            }
-            if !view.decisions.is_empty() || view.decisions_error.is_empty() {
-                let open = view.decisions.iter().filter(|d| d.status == "open").count();
-                let total = view.decisions.len();
-                let _ = writeln!(out, "  decisions: {open} open ({total} total)");
             }
             if !view.decisions_error.is_empty() {
                 let _ = writeln!(out, "  dec err:   {}", view.decisions_error);

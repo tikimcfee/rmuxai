@@ -3,21 +3,20 @@
 
 use std::fmt;
 
-use agent_manage::{AgentRow, SessionState, View, validate_stage_text};
+use agent_manage::{AgentRow, SessionState, View};
 use agent_wire::{
     CleanupRequest, ControlOp, FrictionResolveRequest, LogsRequest, ManageBackupRequest,
     ManagePruneRequest, ManageTrackRequest, ManageUntrackRequest, OP_CLEANUP, OP_FRICTION_RESOLVE,
     OP_LOGS, OP_MANAGE_BACKUP, OP_MANAGE_PRUNE, OP_MANAGE_TRACK, OP_MANAGE_UNTRACK,
     OP_PRACTICE_EDIT, OP_PRACTICE_PROPOSAL_ANSWER, OP_PRACTICE_PROPOSE, OP_RESPOND, OP_RESUME,
-    OP_REVIVE, OP_SPAWN, OP_STAGE, OP_TASKS, PROPOSAL_ACTION_ACCEPT, PROPOSAL_ACTION_COMMENT,
+    OP_REVIVE, OP_SPAWN, OP_TASKS, PROPOSAL_ACTION_ACCEPT, PROPOSAL_ACTION_COMMENT,
     PROPOSAL_ACTION_DECLINE, PROPOSAL_ACTION_WITHDRAW, PracticeEditRequest,
     PracticeProposalAnswerRequest, PracticeProposeRequest, RESPONSE_APPROVE,
     RESPONSE_APPROVE_ALWAYS, RESPONSE_DELIVER, RESPONSE_DENY, RespondRequest, ResumeRequest,
-    ReviveRequest, STAGE_STAGE, SpawnRequest, StageRequest, TaskAction, TaskBlockRequest,
-    TaskClaimRequest, TaskDoneRequest, TaskRequest, TaskState, TaskUpdateRequest, validate_host,
+    ReviveRequest, SpawnRequest, TaskAction, TaskBlockRequest, TaskClaimRequest, TaskDoneRequest,
+    TaskRequest, TaskState, TaskUpdateRequest, validate_host,
 };
 
-use crate::decisions;
 use crate::history::command_line;
 use crate::is_local;
 use crate::sessions::SessionLine;
@@ -174,18 +173,6 @@ pub enum Action {
     TaskNote { id: String, note: String },
     /// `agent task block --reason=<reason> -- <id>`.
     TaskBlock { id: String, reason: String },
-    /// Inner `agent decide answer [--option=<opt>] -- <id> <text>` run by a person in a terminal.
-    DecideAnswer {
-        id: String,
-        option: Option<String>,
-        text: String,
-    },
-    /// `agent stage -- '<agent decide answer ...>'` staging a decision answer in a display terminal.
-    StageDecideAnswer {
-        id: String,
-        option: Option<String>,
-        text: String,
-    },
     /// Local `practice_edit` op on the practice store host (person-only).
     PracticeEdit {
         path: String,
@@ -371,27 +358,6 @@ impl Action {
                 "--".to_string(),
                 id.clone(),
             ],
-            Action::DecideAnswer { id, option, text } => {
-                let mut args = vec!["decide".to_string(), "answer".to_string()];
-                if let Some(opt) = option.as_deref().filter(|o| !o.is_empty()) {
-                    args.push(format!("--option={opt}"));
-                }
-                args.push("--".to_string());
-                args.push(id.clone());
-                args.push(text.clone());
-                args
-            }
-            Action::StageDecideAnswer { id, option, text } => {
-                let inner_line = command_line(
-                    &Action::DecideAnswer {
-                        id: id.clone(),
-                        option: option.clone(),
-                        text: text.clone(),
-                    }
-                    .to_args(),
-                );
-                vec!["stage".to_string(), "--".to_string(), inner_line]
-            }
             Action::PracticeEdit {
                 path,
                 why,
@@ -477,10 +443,6 @@ impl Action {
 
     /// Maps this action to its typed bus RPC call `(op, target, payload)` so callers
     /// on `control.sock` never hand-build JSON payloads.
-    ///
-    /// [`Action::DecideAnswer`] returns [`ActionRpcError::UnsupportedOp`] directing
-    /// callers to [`Action::StageDecideAnswer`] because direct decision answers
-    /// require a person proof that `control.sock` cannot supply.
     pub fn to_rpc(&self) -> Result<ActionRpc, ActionRpcError> {
         match self {
             Action::Resume { host, agent } => Ok(ActionRpc {
@@ -671,34 +633,6 @@ impl Action {
                     })),
                 )?,
             }),
-            Action::DecideAnswer { .. } => Err(ActionRpcError::UnsupportedOp {
-                action: "decide_answer",
-                reason: "direct decision answers require a person proof that control.sock cannot supply; use Action::StageDecideAnswer".to_string(),
-            }),
-            Action::StageDecideAnswer { id, option, text } => {
-                let inner_line = command_line(
-                    &Action::DecideAnswer {
-                        id: id.clone(),
-                        option: option.clone(),
-                        text: text.clone(),
-                    }
-                    .to_args(),
-                );
-                validate_stage_text(&inner_line)
-                    .map_err(|e| ActionRpcError::InvalidField(format!("{e:#}")))?;
-                Ok(ActionRpc {
-                    op: OP_STAGE,
-                    target: RpcTarget::Local,
-                    payload: encode_payload(
-                        OP_STAGE,
-                        &StageRequest {
-                            action: STAGE_STAGE.to_string(),
-                            text: inner_line,
-                            ..Default::default()
-                        },
-                    )?,
-                })
-            }
             Action::FrictionResolve { id, note } => {
                 if *id < 1 {
                     return Err(ActionRpcError::InvalidField(format!(
@@ -1602,13 +1536,7 @@ pub fn manager_spawn(request: &SpawnRequest) -> Offer {
     }))
 }
 
-// --- tasks & decisions ---------------------------------------------------------------
-
-/// Honest provenance label for decision answers triggered from a UI: stages
-/// `agent decide answer` in a clean display terminal (`agent stage`) without pressing Enter,
-/// so a person presses Enter in a real terminal and the CLI decides person proof (never
-/// `ui_direct` until UI proof exists).
-pub const DECIDE_ANSWER_CLI_PERSON_NOTE: &str = "Stages the exact `agent decide answer` command in a clean terminal on this host's display without pressing Enter. Press Enter there to record with direct person proof (not ui_direct).";
+// --- tasks ---------------------------------------------------------------------------
 
 /// Standard button offers for a selected task row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1638,7 +1566,7 @@ pub fn task_offers(view: &View, index: usize) -> TaskOffers {
     }
 }
 
-/// `agent task claim [--as=<owner>] -- <id>`: only for open tasks without open blocking decisions.
+/// `agent task claim [--as=<owner>] -- <id>`: only for open tasks.
 pub fn task_claim(view: &View, index: usize, as_owner: &str) -> Offer {
     let t = &view.tasks[index];
     if t.state != "open" {
@@ -1646,11 +1574,6 @@ pub fn task_claim(view: &View, index: usize, as_owner: &str) -> Offer {
             "{} is {}: only open tasks can be claimed",
             t.id, t.state
         ));
-    }
-    let blocking = tasks::open_blocking_decisions(view, &t.id);
-    if !blocking.is_empty() {
-        let ids: Vec<&str> = blocking.iter().map(|d| d.id.as_str()).collect();
-        return Offer::Off(format!("blocked by open decision(s): {}", ids.join(", ")));
     }
     let owner = as_owner.trim();
     Offer::Ready(Command::from_action(Action::TaskClaim {
@@ -1696,7 +1619,7 @@ pub fn task_update_state(view: &View, index: usize, target: &str, note: &str) ->
     let note = (!note.is_empty()).then(|| note.to_string());
     let action = match (t.state.as_str(), target) {
         (_, "blocked") => {
-            return Offer::Off("use block with a reason or decision to block a task".to_string());
+            return Offer::Off("use block with a reason to block a task".to_string());
         }
         (_, "green") => {
             return Offer::Off(format!(
@@ -1715,20 +1638,10 @@ pub fn task_update_state(view: &View, index: usize, target: &str, note: &str) ->
                 "installed is recorded by host build containment checks".to_string(),
             );
         }
-        ("blocked", dst) if dst == "unblock" || dst == prev => {
-            let blocking = tasks::open_blocking_decisions(view, &t.id);
-            if !blocking.is_empty() {
-                let ids: Vec<&str> = blocking.iter().map(|d| d.id.as_str()).collect();
-                return Offer::Off(format!(
-                    "still blocked by open decision(s): {}",
-                    ids.join(", ")
-                ));
-            }
-            Action::TaskUnblock {
-                id: t.id.clone(),
-                note,
-            }
-        }
+        ("blocked", dst) if dst == "unblock" || dst == prev => Action::TaskUnblock {
+            id: t.id.clone(),
+            note,
+        },
         ("blocked", "cancelled") => Action::TaskUpdateState {
             id: t.id.clone(),
             state: "cancelled".to_string(),
@@ -1800,125 +1713,6 @@ pub fn task_cancel_confirm(view: &View, index: usize, note: &str) -> Option<Conf
             clean_line(&t.title)
         ),
         yes: "Cancel task".to_string(),
-        command,
-    })
-}
-
-/// Builds the inner `agent decide answer [--option=<key>] -- <id> <text>` command that a
-/// person runs in a real terminal (so proof is decided on the CLI's person path, never
-/// `ui_direct`).
-pub fn decide_answer_command(
-    view: &View,
-    index: usize,
-    option: &str,
-    text: &str,
-) -> Result<Command, String> {
-    let d = &view.decisions[index];
-    if !decisions::is_open(d) {
-        return Err(format!("{} is already {}", d.id, d.status));
-    }
-    let text = text.trim();
-    if text.is_empty() {
-        return Err("enter the operator's verbatim answer text".to_string());
-    }
-    let opt = option.trim();
-    if !opt.is_empty() && !d.options.is_empty() && !d.options.iter().any(|o| o.key == opt) {
-        let keys: Vec<&str> = d.options.iter().map(|o| o.key.as_str()).collect();
-        return Err(format!(
-            "unknown option {opt:?} (options: {})",
-            keys.join(", ")
-        ));
-    }
-    Ok(Command::from_action(Action::DecideAnswer {
-        id: d.id.clone(),
-        option: (!opt.is_empty()).then(|| opt.to_string()),
-        text: text.to_string(),
-    }))
-}
-
-/// `agent stage -- '<agent decide answer ...>'`: stages the exact CLI answer command in a
-/// clean display terminal without pressing Enter, so the person presses Enter in a real
-/// terminal and records with direct person proof.
-///
-/// Refuses (showing the reason and the manual command to type/copy) when the text cannot be
-/// staged (`validate_stage_text`: multi-line, control/bidi chars, or over 4096 chars) or
-/// when this host has no active display (`View::stage_display == Some(false)`).
-pub fn decide_answer(view: &View, index: usize, option: &str, text: &str) -> Offer {
-    let inner = match decide_answer_command(view, index, option, text) {
-        Ok(c) => c,
-        Err(why) => return Offer::Off(why),
-    };
-    let inner_line = inner.line();
-    let d = &view.decisions[index];
-    if let Err(err) = agent_manage::validate_stage_text(&inner_line) {
-        let manual = if text.contains('\n') || text.contains('\r') {
-            let opt = option.trim();
-            let mut stdin_args = vec!["decide".to_string(), "answer".to_string()];
-            if !opt.is_empty() {
-                stdin_args.push(format!("--option={opt}"));
-            }
-            stdin_args.push("--stdin".to_string());
-            stdin_args.push("--".to_string());
-            stdin_args.push(d.id.clone());
-            command_line(&stdin_args)
-        } else {
-            inner_line
-        };
-        return Offer::Off(format!(
-            "cannot stage in a terminal ({err}); run in a terminal:\n{manual}"
-        ));
-    }
-    if view.stage_display == Some(false) {
-        return Offer::Off(format!(
-            "no active display (no_display); copy and run in a terminal:\n{inner_line}"
-        ));
-    }
-    let opt = option.trim();
-    Offer::Ready(Command::from_action(Action::StageDecideAnswer {
-        id: d.id.clone(),
-        option: (!opt.is_empty()).then(|| opt.to_string()),
-        text: text.trim().to_string(),
-    }))
-}
-
-/// Confirmation before staging a decision answer in a display terminal.
-pub fn decide_answer_confirm(
-    view: &View,
-    index: usize,
-    option: &str,
-    text: &str,
-) -> Option<Confirm> {
-    let command = decide_answer(view, index, option, text).command()?.clone();
-    let inner_line = decide_answer_command(view, index, option, text)
-        .ok()?
-        .line();
-    let d = &view.decisions[index];
-    let mut body = format!(
-        "Decision {} (kind={}, needs={}):\n{}\n\n",
-        clean_line(&d.id),
-        clean_line(&d.kind),
-        clean_line(&d.needs),
-        clean_line(&d.question)
-    );
-    let opt = option.trim();
-    if !opt.is_empty() {
-        body.push_str(&format!("Option: {}\n", clean_line(opt)));
-    }
-    body.push_str(&format!("Answer: {}\n", clean_line(text.trim())));
-    body.push_str(&format!(
-        "\nCommand staged in terminal (not entered):\n  {inner_line}\n"
-    ));
-    if !d.item_id.is_empty() && d.blocking {
-        body.push_str(&format!(
-            "\nLinked blocking task: {} (auto-unblocks when its last blocking decision closes).\n",
-            clean_line(&d.item_id)
-        ));
-    }
-    body.push_str(&format!("\n{DECIDE_ANSWER_CLI_PERSON_NOTE}\n"));
-    Some(Confirm {
-        title: format!("Stage answer for {} in a terminal?", clean_line(&d.id)),
-        body,
-        yes: "Stage in terminal".to_string(),
         command,
     })
 }
@@ -2201,19 +1995,10 @@ mod tests {
                 .contains("containment")
         );
 
-        // Blocked task with open blocking decision refuses unblock until decision closes.
+        // Blocked task allows --unblock.
         let blk_i = find_t("hub-t4");
-        assert!(
-            task_update_state(&v, blk_i, "unblock", "")
-                .why_off()
-                .unwrap()
-                .contains("hub-d1")
-        );
-        // Removing the open blocking decision allows --unblock.
-        let mut v_unblocked = v.clone();
-        v_unblocked.decisions.retain(|d| d.id != "hub-d1");
         assert_eq!(
-            task_update_state(&v_unblocked, blk_i, "unblock", "")
+            task_update_state(&v, blk_i, "unblock", "")
                 .command()
                 .unwrap()
                 .line(),
@@ -2257,117 +2042,6 @@ mod tests {
                 "--",
                 "hub-t2"
             ]
-        );
-    }
-
-    #[test]
-    fn decide_answer_stages_in_terminal_and_refuses_unstageable_or_no_display() {
-        let mut v = v();
-        let d1 = v.decisions.iter().position(|d| d.id == "hub-d1").unwrap();
-        assert!(decide_answer(&v, d1, "A", " ").why_off().is_some());
-        assert!(
-            decide_answer(&v, d1, "Z", "pick Z")
-                .why_off()
-                .unwrap()
-                .contains("unknown option")
-        );
-
-        // Ready offer stages `agent decide answer --option=A -- hub-d1 'Ship edges first.'`
-        // via `agent stage -- <line>`.
-        let Offer::Ready(cmd) = decide_answer(&v, d1, "A", "Ship edges first.") else {
-            panic!("expected ready stage offer");
-        };
-        assert_eq!(cmd.args[0], "stage");
-        assert_eq!(cmd.args[1], "--");
-        assert_eq!(
-            cmd.args[2],
-            "agent decide answer --option=A -- hub-d1 'Ship edges first.'"
-        );
-        // Never smuggles a fake ui_direct or relay flag.
-        assert!(
-            !cmd.args
-                .iter()
-                .any(|a| a.contains("ui_direct") || a.contains("relayed"))
-        );
-
-        // Answer text that looks like a flag (`--relayed-from=hub:42`) stays strictly after `--`.
-        let inner = decide_answer_command(&v, d1, "A", "--relayed-from=hub:42").unwrap();
-        assert_eq!(
-            inner.args,
-            vec![
-                "decide",
-                "answer",
-                "--option=A",
-                "--",
-                "hub-d1",
-                "--relayed-from=hub:42"
-            ]
-        );
-        let Offer::Ready(staged_dash) = decide_answer(&v, d1, "A", "--relayed-from=hub:42") else {
-            panic!("expected ready stage offer for dash text");
-        };
-        assert_eq!(
-            staged_dash.args[2],
-            "agent decide answer --option=A -- hub-d1 --relayed-from=hub:42"
-        );
-
-        // Shell metacharacters and single quotes in the answer are POSIX-quoted inside the
-        // staged command line so pressing Enter in a shell cannot execute them.
-        let Offer::Ready(staged_shell) = decide_answer(&v, d1, "A", "it's $(rm -rf /); `id`")
-        else {
-            panic!("expected ready stage offer for shell metacharacters");
-        };
-        assert_eq!(
-            staged_shell.args[2],
-            "agent decide answer --option=A -- hub-d1 'it'\\''s $(rm -rf /); `id`'"
-        );
-
-        let c = decide_answer_confirm(&v, d1, "A", "Ship edges first.").unwrap();
-        assert!(c.title.contains("Stage answer"), "{}", c.title);
-        assert_eq!(c.yes, "Stage in terminal");
-        assert!(c.body.contains("not ui_direct"), "{}", c.body);
-        assert!(c.body.contains("not entered"), "{}", c.body);
-        assert!(c.body.contains("hub-t4"), "{}", c.body);
-
-        // Multi-line text cannot be staged: off with reason + manual --stdin command.
-        let ml = decide_answer(&v, d1, "A", "line 1\nline 2");
-        let why = ml.why_off().expect("multi-line must not stage");
-        assert!(why.contains("single line"), "{why}");
-        assert!(
-            why.contains("agent decide answer --option=A --stdin -- hub-d1"),
-            "{why}"
-        );
-
-        // Text exceeding agent stage's 4096-char limit cannot be staged: off with reason + cmd.
-        let long_text = "x".repeat(4100);
-        let over = decide_answer(&v, d1, "A", &long_text);
-        let why = over.why_off().expect("over-4096 must not stage");
-        assert!(why.contains("4096"), "{why}");
-        assert!(
-            why.contains("agent decide answer --option=A -- hub-d1"),
-            "{why}"
-        );
-
-        // Bidi/control chars cannot be staged.
-        let bidi = decide_answer(&v, d1, "A", "ok\u{202E}bad");
-        assert!(bidi.why_off().unwrap().contains("U+202E"));
-
-        // No active display (`stage_display == Some(false)`): off, showing the command to copy.
-        v.stage_display = Some(false);
-        let nd = decide_answer(&v, d1, "A", "Ship edges first.");
-        let why = nd.why_off().expect("no_display must disable staging");
-        assert!(why.contains("no_display"), "{why}");
-        assert!(
-            why.contains("agent decide answer --option=A -- hub-d1 'Ship edges first.'"),
-            "{why}"
-        );
-
-        let d3 = v.decisions.iter().position(|d| d.id == "hub-d3").unwrap();
-        assert!(
-            decide_answer(&v, d3, "", "again")
-                .why_off()
-                .unwrap()
-                .contains("already answered")
         );
     }
 
@@ -2705,9 +2379,7 @@ mod tests {
                 note: Some("dropped".into()),
             },
         );
-        let mut v_unblk = v.clone();
-        v_unblk.decisions.retain(|d| d.id != "hub-d1");
-        let unblk_offers = task_offers(&v_unblk, blk_i);
+        let unblk_offers = task_offers(&v, blk_i);
         assert_action(
             unblk_offers.unblock.command().unwrap(),
             Action::TaskUnblock {
@@ -2715,7 +2387,7 @@ mod tests {
                 note: None,
             },
         );
-        let tu = task_update_state(&v_unblk, blk_i, "unblock", "ready");
+        let tu = task_update_state(&v, blk_i, "unblock", "ready");
         assert_action(
             tu.command().unwrap(),
             Action::TaskUnblock {
@@ -2726,36 +2398,6 @@ mod tests {
         assert_eq!(
             tu.action().unwrap().to_command().line(),
             "agent task update --unblock --note=ready -- hub-t4"
-        );
-
-        // 6. Decisions: decide_answer_command, decide_answer, decide_answer_confirm.
-        let d1 = v.decisions.iter().position(|d| d.id == "hub-d1").unwrap();
-        let dac = decide_answer_command(&v, d1, "A", "Ship edges first.").unwrap();
-        assert_action(
-            &dac,
-            Action::DecideAnswer {
-                id: "hub-d1".into(),
-                option: Some("A".into()),
-                text: "Ship edges first.".into(),
-            },
-        );
-        let da = decide_answer(&v, d1, "A", "it's $(rm -rf /); `id`");
-        assert_action(
-            da.command().unwrap(),
-            Action::StageDecideAnswer {
-                id: "hub-d1".into(),
-                option: Some("A".into()),
-                text: "it's $(rm -rf /); `id`".into(),
-            },
-        );
-        let daconf = decide_answer_confirm(&v, d1, "", "Ship it").unwrap();
-        assert_action(
-            &daconf.command,
-            Action::StageDecideAnswer {
-                id: "hub-d1".into(),
-                option: None,
-                text: "Ship it".into(),
-            },
         );
     }
 
@@ -2835,10 +2477,9 @@ mod tests {
             CleanupRequest, ControlRequest, FrictionResolveRequest, LogsRequest,
             ManageBackupRequest, ManagePruneRequest, ManageTrackRequest, ManageUntrackRequest,
             OP_CLEANUP, OP_FRICTION_RESOLVE, OP_LOGS, OP_MANAGE_BACKUP, OP_MANAGE_PRUNE,
-            OP_MANAGE_TRACK, OP_MANAGE_UNTRACK, OP_RESPOND, OP_RESUME, OP_REVIVE, OP_STAGE,
-            OP_TASKS, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS, RESPONSE_DELIVER, RESPONSE_DENY,
-            RespondRequest, ResumeRequest, ReviveRequest, STAGE_STAGE, StageRequest, TaskAction,
-            TaskBlockRequest, TaskClaimRequest, TaskDoneRequest, TaskRequest, TaskState,
+            OP_MANAGE_TRACK, OP_MANAGE_UNTRACK, OP_RESPOND, OP_RESUME, OP_REVIVE, OP_TASKS,
+            RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS, RESPONSE_DELIVER, RESPONSE_DENY,
+            RespondRequest, ResumeRequest, ReviveRequest, TaskAction, TaskBlockRequest, TaskClaimRequest, TaskDoneRequest, TaskRequest, TaskState,
             TaskUpdateRequest,
         };
 
@@ -2931,16 +2572,6 @@ mod tests {
             Action::TaskBlock {
                 id: "hub-t1".into(),
                 reason: "waiting on spec".into(),
-            },
-            Action::DecideAnswer {
-                id: "hub-d1".into(),
-                option: Some("A".into()),
-                text: "Ship it".into(),
-            },
-            Action::StageDecideAnswer {
-                id: "hub-d1".into(),
-                option: Some("A".into()),
-                text: "Ship it".into(),
             },
             Action::Spawn {
                 request: Box::new(SpawnRequest {
@@ -3158,37 +2789,6 @@ mod tests {
                             reason: reason.clone(),
                             ..Default::default()
                         }))
-                    );
-                }
-                Action::DecideAnswer { .. } => match action.to_rpc() {
-                    Err(ActionRpcError::UnsupportedOp {
-                        action: op_name,
-                        reason,
-                    }) => {
-                        assert_eq!(op_name, "decide_answer");
-                        assert!(
-                            reason.contains("StageDecideAnswer"),
-                            "expected StageDecideAnswer pointer in reason: {reason}"
-                        );
-                    }
-                    other => panic!("expected UnsupportedOp for DecideAnswer, got {other:?}"),
-                },
-                Action::StageDecideAnswer { id, option, text } => {
-                    let rpc = action.to_rpc().unwrap();
-                    assert_eq!(rpc.op, OP_STAGE);
-                    assert_eq!(rpc.target, RpcTarget::Local);
-                    let decoded: StageRequest = serde_json::from_value(rpc.payload).unwrap();
-                    assert_eq!(decoded.action, STAGE_STAGE);
-                    assert_eq!(
-                        decoded.text,
-                        command_line(
-                            &Action::DecideAnswer {
-                                id: id.clone(),
-                                option: option.clone(),
-                                text: text.clone(),
-                            }
-                            .to_args()
-                        )
                     );
                 }
                 Action::Untrack { keys, force } => {
@@ -3550,26 +3150,6 @@ mod tests {
         assert_eq!(deliver_req.response, RESPONSE_DELIVER);
         assert!(deliver_req.expect_tool.is_empty());
 
-        // StageDecideAnswer omits empty option and fails fast on invalid stage text.
-        let empty_opt_stage = Action::StageDecideAnswer {
-            id: "hub-d1".into(),
-            option: Some(String::new()),
-            text: "Ship it".into(),
-        }
-        .to_rpc()
-        .unwrap();
-        let stage_req: StageRequest = serde_json::from_value(empty_opt_stage.payload).unwrap();
-        assert!(!stage_req.text.contains("--option"), "{}", stage_req.text);
-        assert!(matches!(
-            Action::StageDecideAnswer {
-                id: "hub-d1".into(),
-                option: None,
-                text: "line1\nline2".into(),
-            }
-            .to_rpc(),
-            Err(ActionRpcError::InvalidField(_))
-        ));
-
         // Local-only manage/friction validation errors.
         assert!(matches!(
             Action::Prune {
@@ -3618,7 +3198,7 @@ mod tests {
     }
 
     #[test]
-    fn item_read_to_rpc_round_trips_task_and_decision_show() {
+    fn item_read_to_rpc_round_trips_task_show() {
         use crate::follow::{ItemKind, ItemRead};
         use agent_wire::{OP_TASKS, TaskAction, TaskRequest};
 
@@ -3634,21 +3214,6 @@ mod tests {
             serde_json::from_value::<TaskRequest>(rpc.payload).unwrap(),
             TaskRequest::new(TaskAction::Show {
                 id: "hub-t42".into()
-            })
-        );
-
-        let dr = ItemRead {
-            seq: 2,
-            kind: ItemKind::Decision,
-            id: "hub-d7".into(),
-        };
-        let rpc = dr.to_rpc();
-        assert_eq!(rpc.op, OP_TASKS);
-        assert_eq!(rpc.target, RpcTarget::Tasks);
-        assert_eq!(
-            serde_json::from_value::<TaskRequest>(rpc.payload).unwrap(),
-            TaskRequest::new(TaskAction::DecideShow {
-                id: "hub-d7".into()
             })
         );
     }

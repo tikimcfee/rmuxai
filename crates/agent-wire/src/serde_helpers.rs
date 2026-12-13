@@ -51,6 +51,23 @@ pub(crate) fn default_task_version() -> i64 {
     1
 }
 
+pub(crate) fn default_task_kind() -> String {
+    "task".to_string()
+}
+
+pub(crate) fn null_task_kind<'de, D>(d: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(d)?
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(default_task_kind))
+}
+
+pub(crate) fn is_default_task_kind(s: &str) -> bool {
+    s.is_empty() || s == "task"
+}
+
 pub(crate) fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,

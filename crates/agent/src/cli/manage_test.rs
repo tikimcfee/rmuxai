@@ -621,7 +621,7 @@ fn test_manage_view_redacts_and_caps_tool_input() {
 }
 
 #[test]
-fn test_manage_view_fetches_tasks_and_decisions_via_tasks_op() {
+fn test_manage_view_fetches_tasks_via_tasks_op() {
     crate::require_termd!();
     // 1. Local task-store host (hub): settings grant local store role even without a bus.
     let mut hub = TestEnv::with_termd();
@@ -655,23 +655,6 @@ fn test_manage_view_fetches_tasks_and_decisions_via_tasks_op() {
             "1",
         ],
     );
-    run(
-        &mut hub,
-        &[
-            "decide",
-            "ask",
-            "Ship both pages together?",
-            "--task",
-            "hub-t1",
-            "--block",
-            "--opt",
-            "A:Both",
-            "--opt",
-            "B:Tasks only",
-            "--rec",
-            "A",
-        ],
-    );
 
     // --only tasks fetches only tasks and skips per-host scans.
     let raw = run(&mut hub, &["manage", "view", "--only", "tasks", "--json"]);
@@ -679,26 +662,21 @@ fn test_manage_view_fetches_tasks_and_decisions_via_tasks_op() {
     assert!(v.hosts.is_empty(), "fleet-only slice should skip host scan");
     assert_eq!(v.tasks_host, "hub");
     assert!(v.tasks_error.is_empty(), "{}", v.tasks_error);
+    assert!(v.decisions_error.is_empty(), "{}", v.decisions_error);
     assert_eq!(v.tasks.len(), 1);
     assert_eq!(v.tasks[0].id, "hub-t1");
     assert_eq!(v.tasks[0].source, "rmuxai");
     assert_eq!(v.tasks[0].priority, 1);
-    assert!(v.decisions.is_empty(), "decisions slice not requested");
 
-    // --only decisions fetches only decisions and skips per-host scans.
+    // --only decisions reports decisions removed in schema v3.
     let raw = run(
         &mut hub,
         &["manage", "view", "--only", "decisions", "--json"],
     );
     let v: agent_manage::View = serde_json::from_str(&raw).unwrap();
     assert!(v.hosts.is_empty());
-    assert_eq!(v.tasks_host, "hub");
     assert!(v.tasks.is_empty());
-    assert_eq!(v.decisions.len(), 1);
-    assert_eq!(v.decisions[0].id, "hub-d1");
-    assert_eq!(v.decisions[0].item_id, "hub-t1");
-    assert!(v.decisions[0].blocking);
-    assert_eq!(v.decisions[0].options.len(), 2);
+    assert_eq!(v.decisions_error, "decisions were removed in schema v3");
 
     // --only agents skips the task store completely.
     let raw = run(
@@ -707,13 +685,12 @@ fn test_manage_view_fetches_tasks_and_decisions_via_tasks_op() {
     );
     let v: agent_manage::View = serde_json::from_str(&raw).unwrap();
     assert_eq!(v.hosts.len(), 1);
-    assert!(v.tasks_host.is_empty() && v.tasks.is_empty() && v.decisions.is_empty());
+    assert!(v.tasks_host.is_empty() && v.tasks.is_empty());
 
-    // Plain-text render includes fleet tasks/decisions summary.
-    let text = run(&mut hub, &["manage", "view", "--only", "tasks,decisions"]);
+    // Plain-text render includes fleet tasks summary.
+    let text = run(&mut hub, &["manage", "view", "--only", "tasks"]);
     assert!(text.contains("fleet tasks (store hub)"), "{text}");
     assert!(text.contains("tasks:"), "{text}");
-    assert!(text.contains("decisions: 1 open (1 total)"), "{text}");
 
     // 2. Remote leaf host over TestBus via 1c serves/tasks discovery + OP_TASKS.
     let bus = crate::require_bus!(crate::cli::testenv::TestBus::start());
@@ -744,7 +721,7 @@ fn test_manage_view_fetches_tasks_and_decisions_via_tasks_op() {
 
     let raw = run(
         &mut leaf,
-        &["manage", "view", "--only", "tasks,decisions", "--json"],
+        &["manage", "view", "--only", "tasks", "--json"],
     );
     let v: agent_manage::View = serde_json::from_str(&raw).unwrap();
     assert!(v.hosts.is_empty());
@@ -752,10 +729,8 @@ fn test_manage_view_fetches_tasks_and_decisions_via_tasks_op() {
     assert!(v.tasks_error.is_empty(), "{}", v.tasks_error);
     assert_eq!(v.tasks.len(), 1);
     assert_eq!(v.tasks[0].id, "hub-t1");
-    assert_eq!(v.decisions.len(), 1);
-    assert_eq!(v.decisions[0].id, "hub-d1");
 
-    // 3. Leaf with no bus sets tasks_error / decisions_error per slice without failing manage view.
+    // 3. Leaf with no bus sets tasks_error without failing manage view.
     leaf.no_bus();
     let raw = run(&mut leaf, &["manage", "view", "--only", "tasks", "--json"]);
     let v: agent_manage::View = serde_json::from_str(&raw).unwrap();
@@ -767,22 +742,6 @@ fn test_manage_view_fetches_tasks_and_decisions_via_tasks_op() {
     assert!(
         v.decisions_error.is_empty(),
         "decisions slice was not requested"
-    );
-
-    let raw = run(
-        &mut leaf,
-        &["manage", "view", "--only", "decisions", "--json"],
-    );
-    let v: agent_manage::View = serde_json::from_str(&raw).unwrap();
-    assert!(
-        !v.decisions_error.is_empty(),
-        "expected decisions_error when no task store is reachable"
-    );
-    assert!(v.tasks_error.is_empty(), "tasks slice was not requested");
-    assert_eq!(
-        v.stage_display,
-        Some(false),
-        "private test socket dir has no active display"
     );
 
     // 4. --host with fleet slices is refused loudly rather than returning an empty view.
@@ -852,16 +811,66 @@ fn test_manage_view_fetches_tasks_and_decisions_via_tasks_op() {
 }
 
 #[test]
-fn test_task_and_decision_wire_parity() {
+fn test_manage_view_gate_refuses_pre_v3_requester() {
+    crate::require_termd!();
+    let mut hub = TestEnv::with_termd();
+    hub.change_cfg(|c| c.host = "hub".into());
+    hub.ctx.set_caller_chain(|| Ok(Vec::new()));
+    hub.no_bus();
+    std::fs::create_dir_all(hub.ctx.cfg().bus_dir()).unwrap();
+    crate::cli::bus_identity::save_bus_settings(
+        &hub.ctx,
+        &crate::cli::bus_identity::BusSettings {
+            listen: "127.0.0.1:7422".into(),
+            remote_ops: agent_bus::DEFAULT_REMOTE_OPS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            task_store: Some(true),
+            non_agent_namespaces: None,
+        },
+    )
+    .unwrap();
+    run(&mut hub, &["task", "create", "Active work"]);
+
+    // Pre-v3 client (schema 0 or 2): gets empty tasks, exact §3.1 refusal text,
+    // and decisions_error = "decisions were removed in schema v3".
+    for old_schema in [0u32, 2u32] {
+        let mut req = agent_manage::ManageViewRequest::default();
+        req.manage.schema = old_schema;
+        req.manage.only = vec![agent_manage::Slice::Tasks, agent_manage::Slice::Decisions];
+        let v = super::assemble_view(&hub.ctx, &req, None, None).unwrap();
+        assert!(v.tasks.is_empty(), "pre-v3 schema {old_schema} must not receive task rows");
+        assert_eq!(
+            v.tasks_error,
+            "the task store on hub is at schema v3 and this client is older (v2): upgrade agent on this host (the wall and the phone bundle need a newer rmuxai pin)",
+            "schema {old_schema}"
+        );
+        assert_eq!(
+            v.decisions_error, "decisions were removed in schema v3",
+            "schema {old_schema}"
+        );
+    }
+
+    // v3 client (schema 3, default): gets tasks and empty decisions_error when only is empty.
+    let mut v3_req = agent_manage::ManageViewRequest::default();
+    v3_req.manage.only = vec![agent_manage::Slice::Tasks];
+    let v = super::assemble_view(&hub.ctx, &v3_req, None, None).unwrap();
+    assert_eq!(v.tasks.len(), 1);
+    assert!(v.tasks_error.is_empty(), "{}", v.tasks_error);
+    assert!(v.decisions_error.is_empty(), "{}", v.decisions_error);
+}
+
+#[test]
+fn test_task_wire_parity() {
     let now = agent_bus::Time::date_utc(2026, 12, 4, 15, 0, 0, 0);
     let task_item = agent_bus::TaskItem {
         id: "hub-t17".into(),
         title: "Shared model tasks".into(),
         body: "Wire View and Model".into(),
         state: agent_bus::TaskState::Blocked,
-        prev_state: Some(agent_bus::TaskState::InProgress),
-        blocked_reason: "waiting on hub-d4".into(),
-        blocked_by_decision: true,
+        prev_state: Some(agent_bus::TaskState::Active),
+        blocked_reason: "waiting on review".into(),
         parent_id: "hub-t1".into(),
         source: "rmuxai".into(),
         target_hosts: vec!["hub".into(), "laptop".into()],
@@ -881,37 +890,12 @@ fn test_task_and_decision_wire_parity() {
         updated_at: now,
         closed_at: agent_bus::Time::zero(),
         version: 4,
-        ..Default::default()
-    };
-    let dec = agent_bus::Decision {
-        id: "hub-d4".into(),
-        item_id: "hub-t17".into(),
-        kind: agent_bus::DecisionKind::Install,
-        blocking: true,
-        question: "Install on laptop now?".into(),
-        question_sha256: "deadbeef".into(),
-        options: vec![agent_bus::DecisionOption {
-            key: "A".into(),
-            label: "Yes".into(),
-            detail: "after tests".into(),
-        }],
-        recommendation: "A".into(),
-        needs: agent_bus::DecisionNeeds::Person,
-        asked_by: "worker@hub".into(),
-        asked_at: now,
-        status: agent_bus::DecisionStatus::Answered,
-        answer_verbatim: "Yes, install now.".into(),
-        answer_kind: agent_bus::AnswerKind::Verbatim,
-        chosen_option: "A".into(),
-        answered_by: "person@hub".into(),
-        answered_host: "hub".into(),
-        answered_at: now,
-        proof_kind: Some(agent_bus::ProofKind::Relayed),
-        relayed_from_host: "phone".into(),
-        relayed_msg_ref: "hub:42".into(),
-        recorded_after_fact: true,
-        relayed_msg_at: now,
-        note_count: 2,
+        kind: agent_bus::TaskKind::Report,
+        resolution: "fixed in abcdef1".into(),
+        outcome: Some(agent_bus::TaskOutcome::Commit),
+        check_rev: "abcdef1234567890".into(),
+        landed_rev: "1234567890abcdef".into(),
+        origin_host: "laptop".into(),
         ..Default::default()
     };
     let td = agent_bus::TaskDetail {
@@ -935,7 +919,6 @@ fn test_task_and_decision_wire_parity() {
             created_at: now,
         }],
         children: vec![],
-        decisions: vec![dec.clone()],
         notes: vec![agent_bus::TaskNote {
             id: 9,
             item_id: "hub-t17".into(),
@@ -971,35 +954,28 @@ fn test_task_and_decision_wire_parity() {
             "laptop".into(),
             "local changes on running build".into(),
         )]),
-    };
-    let dd = agent_bus::DecisionDetail {
-        decision: dec.clone(),
-        notes: vec![agent_bus::DecisionNote {
-            id: 1,
-            decision_id: "hub-d4".into(),
-            author: "lead@hub".into(),
-            host: "hub".into(),
-            body: "operator confirmed".into(),
-            created_at: now,
-        }],
-        shared_msg_decisions: vec!["hub-d5".into()],
+        ..Default::default()
     };
 
     let m_td: agent_manage::TaskDetail =
         serde_json::from_str(&serde_json::to_string(&td).unwrap()).unwrap();
     assert_eq!(m_td.item.id, "hub-t17");
     assert_eq!(m_td.item.state, "blocked");
-    assert_eq!(m_td.item.prev_state, "in_progress");
-    assert!(m_td.item.blocked_by_decision);
+    assert_eq!(m_td.item.prev_state, "active");
     assert_eq!(m_td.item.source, "rmuxai");
     assert_eq!(m_td.item.installed_hosts, vec!["hub"]);
     assert_eq!(m_td.item.owner, "worker@hub");
     assert_eq!(m_td.item.version, 4);
+    assert_eq!(m_td.item.kind, "report");
+    assert_eq!(m_td.item.resolution, "fixed in abcdef1");
+    assert_eq!(m_td.item.outcome, "commit");
+    assert_eq!(m_td.item.check_rev, "abcdef1234567890");
+    assert_eq!(m_td.item.landed_rev, "1234567890abcdef");
+    assert_eq!(m_td.item.origin_host, "laptop");
     assert_eq!(m_td.refs.len(), 1);
     assert_eq!(m_td.refs[0].line, "task-model2");
     assert_eq!(m_td.deps.len(), 1);
     assert_eq!(m_td.deps[0].depends_on, "hub-t6");
-    assert_eq!(m_td.decisions.len(), 1);
     assert_eq!(m_td.notes.len(), 1);
     assert_eq!(m_td.installs.len(), 1);
     assert_eq!(m_td.artifacts.len(), 1);
@@ -1012,21 +988,6 @@ fn test_task_and_decision_wire_parity() {
         m_td.install_skips.get("laptop").map(String::as_str),
         Some("local changes on running build")
     );
-
-    let m_dd: agent_manage::DecisionDetail =
-        serde_json::from_str(&serde_json::to_string(&dd).unwrap()).unwrap();
-    assert_eq!(m_dd.decision.id, "hub-d4");
-    assert_eq!(m_dd.decision.kind, "install");
-    assert_eq!(m_dd.decision.needs, "person");
-    assert_eq!(m_dd.decision.status, "answered");
-    assert_eq!(m_dd.decision.proof_kind, "relayed");
-    assert_eq!(m_dd.decision.answer_kind, "verbatim");
-    assert_eq!(m_dd.decision.relayed_from_host, "phone");
-    assert_eq!(m_dd.decision.relayed_msg_ref, "hub:42");
-    assert!(m_dd.decision.recorded_after_fact);
-    assert!(!m_dd.decision.relayed_msg_at.is_empty());
-    assert_eq!(m_dd.notes.len(), 1);
-    assert_eq!(m_dd.shared_msg_decisions, vec!["hub-d5"]);
 }
 
 #[test]
@@ -1396,7 +1357,7 @@ fn test_manage_view_hosts_filter_contacts_only_named_hosts() {
         (3, 2, 1)
     );
 
-    // Fleet slices (tasks, decisions) are included as before when --hosts is given.
+    // Fleet slice (tasks) is included as before when --hosts is given.
     crate::cli::bus_identity::save_bus_settings(
         &env.ctx,
         &crate::cli::bus_identity::BusSettings {
@@ -1411,10 +1372,6 @@ fn test_manage_view_hosts_filter_contacts_only_named_hosts() {
     )
     .unwrap();
     run(&mut env, &["task", "create", "Wall host filter task"]);
-    run(
-        &mut env,
-        &["decide", "ask", "Keep fleet slices?", "--task", "local-t1"],
-    );
     let raw = run(
         &mut env,
         &[
@@ -1423,7 +1380,7 @@ fn test_manage_view_hosts_filter_contacts_only_named_hosts() {
             "--hosts",
             "h1",
             "--only",
-            "agents,tasks,decisions",
+            "agents,tasks",
             "--fresh",
             "--json",
         ],
@@ -1432,7 +1389,6 @@ fn test_manage_view_hosts_filter_contacts_only_named_hosts() {
     let names: Vec<&str> = v.hosts.iter().map(|h| h.host.as_str()).collect();
     assert_eq!(names, vec!["h1"]);
     assert_eq!(v.tasks.len(), 1);
-    assert_eq!(v.decisions.len(), 1);
     assert_eq!(
         (
             c1.load(Ordering::SeqCst),

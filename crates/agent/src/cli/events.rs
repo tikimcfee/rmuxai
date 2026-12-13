@@ -32,7 +32,7 @@ status; agent (spawned, removed: spawn, cleanup, a resume or revive);
 session (a Claude session's SessionStart, UserPromptSubmit, Stop,
 SessionEnd or Notification, with its agent when one owns it; one no agent
 owns only while the host's bus serves manage to its peers); changed
-(friction, roster, history, tasks, or decisions after a command that
+(friction, roster, history, or tasks after a command that
 changes something, with optional id; usage after agent bus announce
 usage); message (each step of a message to an
 agent: held, typed, delivered, or unsent, as MessageLine); alive (a host's bus up or down: one up line per host already up at
@@ -49,7 +49,7 @@ published: agy and Kimi sessions no agent owns.
 What it is watching is said once on stderr (-q drops it), so stdout holds
 only events. --hosts h1,h2 subscribes only to those hosts' exact keys (plus
 this host's alive token for connected/waiting) and refuses --host and
---all-hosts. Because fleet tasks and decisions publish on the task store
+--all-hosts. Because fleet tasks publish on the task store
 host, a fleet consumer using --hosts must include the store host."#,
     example: r#"  agent events                 # every agent on this host
   agent events helper
@@ -751,19 +751,6 @@ mod events_test {
         assert_eq!(task_json["what"], "tasks");
         assert_eq!(task_json["id"], "hub-t12");
         assert!(format_bus_event(&task_ev).ends_with(" changed hub tasks id=hub-t12"));
-
-        let dec_ev = BusEvent::Changed(agent_bus::ChangedEvent {
-            host: "hub".into(),
-            what: agent_bus::CHANGED_DECISIONS.into(),
-            id: "hub-d4".into(),
-            at,
-        });
-        let dec_json: serde_json::Value =
-            serde_json::from_str(&kind_json(&dec_ev).unwrap()).unwrap();
-        assert_eq!(dec_json["kind"], "changed");
-        assert_eq!(dec_json["what"], "decisions");
-        assert_eq!(dec_json["id"], "hub-d4");
-        assert!(format_bus_event(&dec_ev).ends_with(" changed hub decisions id=hub-d4"));
 
         // Empty id is omitted from JSON and plain text.
         let plain_ev = BusEvent::Changed(agent_bus::ChangedEvent {

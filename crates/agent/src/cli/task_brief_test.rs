@@ -24,8 +24,8 @@ use agent_service::{
     AGENT_STATUS_ENDED, BRIEF_DATA_CLOSE, BRIEF_DATA_OPEN, RpcExtras, SpawnRegisterOutput,
     StatusReport, new_rpc_handler, new_rpc_handler_with,
 };
-use agent_store::task_items::{DecisionAnswerUpdate, NewDecision, NewTaskArtifact, NewTaskItem};
-use agent_store::{Agent, StateEntry, Time};
+use agent_store::task_items::{NewTaskArtifact, NewTaskItem};
+use agent_store::{Agent, Time};
 
 use super::bus_identity::{BusSettings, save_bus_settings};
 use super::friction_links::friction_links_test::NoTerm;
@@ -235,52 +235,6 @@ fn spawn_with_task_id_registers_artifacts_and_writes_assigned_work_briefing() {
             Ok(())
         })
         .unwrap();
-    let d_ans = env
-        .store()
-        .create_decision(
-            "hub",
-            &NewDecision {
-                item_id: primary.id.clone(),
-                kind: "design".into(),
-                blocking: false,
-                question: "Keep wording neutral?".into(),
-                question_sha256: "aa".into(),
-                needs: "relay".into(),
-                asked_by: "lead@hub".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    env.store()
-        .answer_decision(
-            &d_ans.id,
-            &DecisionAnswerUpdate {
-                answer_verbatim: "Yes, always say revision and line.".into(),
-                chosen_option: "A".into(),
-                answered_by: "person@hub".into(),
-                answered_host: "hub".into(),
-                proof_kind: "cli_unverified_person".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let d_open = env
-        .store()
-        .create_decision(
-            "hub",
-            &NewDecision {
-                item_id: primary.id.clone(),
-                kind: "design".into(),
-                blocking: true,
-                question: "Emit event on cleanup?".into(),
-                question_sha256: "bb".into(),
-                needs: "relay".into(),
-                asked_by: "lead@hub".into(),
-                recommendation: "Yes".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
 
     // Owned blocked task (should appear in brief-worker's spawn briefing).
     let owned_blocked = env
@@ -356,10 +310,6 @@ fn spawn_with_task_id_registers_artifacts_and_writes_assigned_work_briefing() {
         &format!("**{}** [open]: \"Wire spawn briefing\"", primary.id),
         &format!("parent: {}", parent.id),
         &format!("source: \"demo\", line: \"feat-brief\", revision: {short_rev}"),
-        &d_ans.id,
-        "Yes, always say revision and line.",
-        &d_open.id,
-        "Emit event on cleanup?",
         &format!("**{}** [blocked]: \"Follow-up task\"", owned_blocked.id),
         "blocked: \"waiting on choice\"",
     ] {
@@ -697,33 +647,6 @@ fn remote_spawn_with_task_id_carries_task_item_briefs_and_registers_over_bus() {
             Ok(())
         })
         .unwrap();
-    let d1 = hub_store
-        .create_decision(
-            "hub",
-            &NewDecision {
-                item_id: t_primary.id.clone(),
-                kind: "design".into(),
-                blocking: false,
-                question: "Run on laptop?".into(),
-                question_sha256: "cc".into(),
-                needs: "relay".into(),
-                asked_by: "lead@hub".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    hub_store
-        .answer_decision(
-            &d1.id,
-            &DecisionAnswerUpdate {
-                answer_verbatim: "Yes, build on laptop.".into(),
-                answered_by: "person@hub".into(),
-                answered_host: "hub".into(),
-                proof_kind: "cli_unverified_person".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
     let t_owned = hub_store
         .create_task_item(
             "hub",
@@ -777,7 +700,6 @@ fn remote_spawn_with_task_id_carries_task_item_briefs_and_registers_over_bus() {
         BRIEF_DATA_CLOSE,
         &format!("**{}** [open]: \"Remote build work\"", t_primary.id),
         &format!("line: \"laptop-line\", revision: {}", &wt_sha[..12]),
-        "Yes, build on laptop.",
         &format!("**{}** [open]: \"Pre-assigned laptop item\"", t_owned.id),
     ] {
         assert!(
@@ -1070,7 +992,7 @@ fn store_down_spawn_succeeds_and_briefing_notes_unreachable_store() {
 }
 
 #[test]
-fn revive_rebrief_includes_in_progress_held_across_gone_and_decisions_answered_while_stopped() {
+fn revive_rebrief_includes_active_held_across_gone() {
     crate::require_termd!();
     let mut c = setup_continue(None);
     c.env.change_cfg(|cfg| cfg.host = "hub".into());
@@ -1097,8 +1019,7 @@ fn revive_rebrief_includes_in_progress_held_across_gone_and_decisions_answered_w
     std::fs::create_dir_all(format!("{dir}/docs/lanes")).unwrap();
     std::fs::write(&lane, "# lead\nCurrent lane.\n").unwrap();
 
-    // 1. In-progress task held across `ended (gone)`, with head ref, one older answered
-    // decision (answered at/before the agent went gone), and one decision answered AFTER.
+    // 1. Active task held across `ended (gone)`, with head ref.
     let held_task = env
         .store()
         .create_task_item(
@@ -1114,7 +1035,7 @@ fn revive_rebrief_includes_in_progress_held_across_gone_and_decisions_answered_w
         .unwrap();
     env.store()
         .mutate_task_item(&held_task.id, None, |m| {
-            m.item.state = "in_progress".into();
+            m.item.state = "active".into();
             m.attach_ref(&agent_store::task_items::NewTaskRef {
                 source: "demo".into(),
                 line: "feat-revive".into(),
@@ -1128,114 +1049,7 @@ fn revive_rebrief_includes_in_progress_held_across_gone_and_decisions_answered_w
         })
         .unwrap();
 
-    let d_old = env
-        .store()
-        .create_decision(
-            "hub",
-            &NewDecision {
-                item_id: held_task.id.clone(),
-                kind: "design".into(),
-                blocking: false,
-                question: "Older choice?".into(),
-                question_sha256: "11".into(),
-                needs: "relay".into(),
-                asked_by: "lead@hub".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let (d_old_ans, _) = env
-        .store()
-        .answer_decision(
-            &d_old.id,
-            &DecisionAnswerUpdate {
-                answer_verbatim: "Use option old.".into(),
-                answered_by: "person@hub".into(),
-                answered_host: "hub".into(),
-                proof_kind: "cli_unverified_person".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-    // Record the agent's ended(gone) timestamp at d_old's answer time, so d_old is NOT
-    // "answered while stopped" while subsequent answers are strictly after t_stopped.
-    let t_stopped = d_old_ans.answered_at;
-    for name in ["lead", "lead2"] {
-        env.store()
-            .set_state(&StateEntry {
-                agent_name: name.into(),
-                key: "_status".into(),
-                value: AGENT_STATUS_ENDED.as_str().into(),
-                updated_at: t_stopped,
-            })
-            .unwrap();
-    }
-
-    let d_new = env
-        .store()
-        .create_decision(
-            "hub",
-            &NewDecision {
-                item_id: held_task.id.clone(),
-                kind: "design".into(),
-                blocking: false,
-                question: "Answered while lead was down?".into(),
-                question_sha256: "22".into(),
-                needs: "relay".into(),
-                asked_by: "lead@hub".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let (d_new_ans, _) = env
-        .store()
-        .answer_decision(
-            &d_new.id,
-            &DecisionAnswerUpdate {
-                answer_verbatim: "Proceed with option B.".into(),
-                answered_by: "person@hub".into(),
-                answered_host: "hub".into(),
-                proof_kind: "cli_unverified_person".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert!(d_new_ans.answered_at.0 > t_stopped.0);
-
-    // 2. Standalone decision asked by lead@hub and answered while stopped.
-    let d_extra = env
-        .store()
-        .create_decision(
-            "hub",
-            &NewDecision {
-                item_id: String::new(),
-                kind: "install".into(),
-                blocking: false,
-                question: "Restart hub bus tonight?".into(),
-                question_sha256: "33".into(),
-                needs: "person".into(),
-                asked_by: "lead@hub".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let (d_extra_ans, _) = env
-        .store()
-        .answer_decision(
-            &d_extra.id,
-            &DecisionAnswerUpdate {
-                answer_verbatim: "Wait until morning.".into(),
-                answered_by: "person@hub".into(),
-                answered_host: "hub".into(),
-                proof_kind: "cli_unverified_person".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert!(d_extra_ans.answered_at.0 > t_stopped.0);
-
-    // 3. Terminal `done` task owned by lead@hub (must be excluded).
+    // 2. Terminal `done` task owned by lead@hub (must be excluded).
     let done_task = env
         .store()
         .create_task_item(
@@ -1255,7 +1069,7 @@ fn revive_rebrief_includes_in_progress_held_across_gone_and_decisions_answered_w
         })
         .unwrap();
 
-    // Also give lead2 an in_progress task so --no-brief proves it suppresses the entire re-brief.
+    // Also give lead2 an active task so --no-brief proves it suppresses the entire re-brief.
     let lead2_task = env
         .store()
         .create_task_item(
@@ -1270,7 +1084,7 @@ fn revive_rebrief_includes_in_progress_held_across_gone_and_decisions_answered_w
         .unwrap();
     env.store()
         .mutate_task_item(&lead2_task.id, None, |m| {
-            m.item.state = "in_progress".into();
+            m.item.state = "active".into();
             Ok(())
         })
         .unwrap();
@@ -1288,39 +1102,23 @@ fn revive_rebrief_includes_in_progress_held_across_gone_and_decisions_answered_w
         BRIEF_DATA_OPEN,
         BRIEF_DATA_CLOSE,
         &format!(
-            "**{}** [in_progress]: \"Keep working across reboot\"",
+            "**{}** [active]: \"Keep working across reboot\"",
             held_task.id
         ),
         "source: \"demo\", line: \"feat-revive\", revision: abcdef012345",
-        &format!("Decision {} [answered, design", d_old.id),
-        "Use option old.",
-        &format!("Decision {} [answered, answered while stopped", d_new.id),
-        "Proceed with option B.",
-        "Decisions answered while stopped:",
-        &format!("Decision {} [answered, answered while stopped", d_extra.id),
-        "Wait until morning.",
     ] {
         assert!(
             body.contains(want),
             "revive re-brief lacks {want:?}:\n{body}"
         );
     }
-    // Older decision must NOT be tagged as answered while stopped.
-    let old_line = body
-        .lines()
-        .find(|l| l.contains(&d_old.id))
-        .expect("old decision line");
-    assert!(
-        !old_line.contains("answered while stopped"),
-        "older decision mis-tagged: {old_line}"
-    );
     assert!(
         !body.contains(&done_task.id),
         "terminal done task leaked into revive re-brief:\n{body}"
     );
     assert_neutral_assigned_work(body);
 
-    // --no-brief skips the re-brief completely even when lead2 owns an in_progress task.
+    // --no-brief skips the re-brief completely even when lead2 owns an active task.
     let (out2, res2) = env.run(&["revive", "lead2", "--no-brief"]);
     res2.unwrap_or_else(|e| panic!("revive lead2 --no-brief failed: {e:#}\n{out2}"));
     let held2 = env.store().get_pending_messages("lead2", 10).unwrap();
@@ -2277,182 +2075,6 @@ fn slow_store_budget_short_circuits_brief_and_cleanup_stops_after_unreachable() 
     for name in ["c1", "c2", "c3"] {
         assert!(out.contains(&format!("cleaned up \"{name}\"")), "{out}");
     }
-}
-
-#[test]
-fn revive_rebrief_notes_decision_query_failure_instead_of_dropping() {
-    let Some(busd) = busd_binary() else {
-        eprintln!("skipping revive decision-error bus test: no agent-busd binary");
-        return;
-    };
-    let _vars = lock_caller_env("");
-
-    let hub_root = super::testenv::socket_temp_dir("thd-", "data/bus/bus.sock");
-    let leaf_root = super::testenv::socket_temp_dir("tld-", "data/bus/bus.sock");
-    let mut hub_cfg = test_config(&hub_root.path().join("data"));
-    hub_cfg.host = "hub".into();
-    hub_cfg.ensure_dirs().unwrap();
-    let mut leaf_cfg = test_config(&leaf_root.path().join("data"));
-    leaf_cfg.host = "laptop".into();
-    leaf_cfg.ensure_dirs().unwrap();
-
-    let hub_id = agent_bus::init_identity(hub_cfg.bus_dir(), "hub").unwrap();
-    let leaf_id = agent_bus::init_identity(leaf_cfg.bus_dir(), "laptop").unwrap();
-    agent_bus::trust_peer(hub_cfg.bus_dir(), leaf_id.public_bundle("")).unwrap();
-    let hub_d = start_daemon(DaemonConfig {
-        dir: hub_cfg.bus_dir().into(),
-        host: "hub".into(),
-        leaf_listen: "127.0.0.1:-1".into(),
-        remote_ops: Some(vec![OP_TASKS.into()]),
-        busd_path: Some(busd.clone()),
-    })
-    .expect("hub daemon");
-    let hub_url = format!("tls://{}", hub_d.leaf_addr());
-    agent_bus::trust_peer(leaf_cfg.bus_dir(), hub_id.public_bundle(&hub_url)).unwrap();
-    let _leaf_d = start_daemon(DaemonConfig {
-        dir: leaf_cfg.bus_dir().into(),
-        host: "laptop".into(),
-        leaf_listen: String::new(),
-        remote_ops: Some(vec![OP_TASKS.into()]),
-        busd_path: Some(busd),
-    })
-    .expect("leaf daemon");
-    agent_base::await_::until("laptop linked to hub", || {
-        let n = hub_d.linked_peers();
-        (format!("{n} peers"), n == 1)
-    });
-
-    struct FailingDecideListHandler;
-    impl Handler for FailingDecideListHandler {
-        fn list(
-            &self,
-            _: &agent_bus::Context,
-            _: agent_bus::ListRequest,
-        ) -> anyhow::Result<agent_bus::ListResponse> {
-            unreachable!()
-        }
-        fn status(
-            &self,
-            _: &agent_bus::Context,
-            _: agent_bus::StatusRequest,
-        ) -> anyhow::Result<agent_bus::StatusResponse> {
-            unreachable!()
-        }
-        fn capture(
-            &self,
-            _: &agent_bus::Context,
-            _: agent_bus::CaptureRequest,
-        ) -> anyhow::Result<agent_bus::CaptureResponse> {
-            unreachable!()
-        }
-        fn send(
-            &self,
-            _: &agent_bus::Context,
-            _: agent_bus::SendRequest,
-        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
-            unreachable!()
-        }
-        fn respond(
-            &self,
-            _: &agent_bus::Context,
-            _: agent_bus::RespondRequest,
-        ) -> anyhow::Result<()> {
-            unreachable!()
-        }
-        fn deliver(
-            &self,
-            _: &agent_bus::Context,
-            _: agent_bus::RespondRequest,
-        ) -> anyhow::Result<agent_bus::DeliverResponse> {
-            unreachable!()
-        }
-        fn keys(&self, _: &agent_bus::Context, _: agent_bus::KeysRequest) -> anyhow::Result<()> {
-            unreachable!()
-        }
-        fn spawn(
-            &self,
-            _: &agent_bus::Context,
-            _: agent_bus::SpawnRequest,
-        ) -> anyhow::Result<agent_bus::SpawnResponse> {
-            unreachable!()
-        }
-        fn friction(
-            &self,
-            _: &agent_bus::Context,
-            _: agent_bus::FrictionRequest,
-        ) -> anyhow::Result<agent_bus::FrictionResponse> {
-            unreachable!()
-        }
-        fn logs(
-            &self,
-            _: &agent_bus::Context,
-            _: agent_bus::LogsRequest,
-        ) -> anyhow::Result<agent_bus::LogsResponse> {
-            unreachable!()
-        }
-        fn resume(
-            &self,
-            _: &agent_bus::Context,
-            _: agent_bus::ResumeRequest,
-        ) -> anyhow::Result<agent_bus::ResumeResponse> {
-            unreachable!()
-        }
-        fn tasks(&self, _ctx: &agent_bus::Context, req: TaskRequest) -> anyhow::Result<TaskReply> {
-            match req.action {
-                TaskAction::List(_) => Ok(TaskReply::Items(Vec::new())),
-                TaskAction::DecideList(dl) => {
-                    assert_eq!(dl.asked_by, "lead@laptop");
-                    assert!(!dl.answered_after.is_zero());
-                    anyhow::bail!("decisions query unavailable")
-                }
-                other => anyhow::bail!("unexpected action: {other:?}"),
-            }
-        }
-    }
-
-    let hub_conn = agent_bus::connect_local(hub_cfg.bus_dir(), "hub").unwrap();
-    let leaf_conn = agent_bus::connect_local(leaf_cfg.bus_dir(), "laptop").unwrap();
-    let _rpc = agent_bus::serve_rpc(
-        &hub_conn,
-        "hub",
-        Arc::new(FailingDecideListHandler),
-        &[OP_TASKS],
-    )
-    .unwrap();
-    let mut live_sub = leaf_conn
-        .follow_alive(&subject_serves("*", OP_TASKS))
-        .unwrap();
-    let _serves = hub_conn
-        .declare_alive(&subject_serves("hub", OP_TASKS))
-        .unwrap();
-    hub_conn.flush().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        assert!(!rem.is_zero(), "serves/tasks did not cross link");
-        let msg = live_sub.next_msg(rem).unwrap();
-        if !msg.is_delete() && msg.subject == subject_serves("hub", OP_TASKS) {
-            break;
-        }
-    }
-
-    let (out, err) = (SharedBuf::default(), SharedBuf::default());
-    let mut ctx = Ctx::new(out.writer(), err.writer());
-    ctx.base_cfg = Some(leaf_cfg.clone());
-    ctx.set_cfg(leaf_cfg.clone());
-    ctx.set_termd(Arc::new(NoTerm));
-    let dir = leaf_cfg.bus_dir().to_string();
-    ctx.set_bus_connect(move || agent_bus::connect_local(&dir, "laptop"));
-
-    let stopped = agent_bus::Time(Time::now().0);
-    let rendered =
-        super::task_brief::build_revive_assigned_work(&ctx, "lead", "laptop", Some(stopped));
-    assert!(
-        rendered.contains("Note: could not check decisions answered while stopped")
-            && rendered.contains("decisions query unavailable")
-            && rendered.contains("agent decide list --all"),
-        "expected failure note when decide list fails:\n{rendered}"
-    );
 }
 
 #[test]

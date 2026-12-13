@@ -1,7 +1,7 @@
 //! The tasks page: fleet work items from the task store (`View::tasks`), filterable and
 //! sortable, with rich detail when `agent task show <id> --json` has loaded.
 
-use agent_manage::{DecisionRow, TaskDetail, TaskRow, View, human_age};
+use agent_manage::{TaskDetail, TaskRow, View, human_age};
 use chrono::{DateTime, Utc};
 
 use crate::sort::{self, Natural, SortOrder, Value};
@@ -36,14 +36,6 @@ pub fn is_open(t: &TaskRow) -> bool {
 /// Number of non-terminal tasks in `view`.
 pub fn open_count(view: &View) -> usize {
     view.tasks.iter().filter(|t| is_open(t)).count()
-}
-
-/// Open blocking decisions linked to `task_id` in `view.decisions`.
-pub fn open_blocking_decisions<'a>(view: &'a View, task_id: &str) -> Vec<&'a DecisionRow> {
-    view.decisions
-        .iter()
-        .filter(|d| d.item_id == task_id && d.blocking && d.status == "open")
-        .collect()
 }
 
 /// The tasks list's sortable columns.
@@ -100,15 +92,11 @@ pub type Order = SortOrder<Column>;
 pub fn state_rank(state: &str) -> u32 {
     match state {
         "blocked" => 0,
-        "review" => 1,
-        "green" => 2,
-        "in_progress" => 3,
-        "open" => 4,
-        "landed" => 5,
-        "installed" => 6,
-        "done" => 7,
-        "cancelled" => 8,
-        _ => 9,
+        "active" => 1,
+        "open" => 2,
+        "done" => 3,
+        "cancelled" => 4,
+        _ => 5,
     }
 }
 
@@ -237,17 +225,10 @@ pub struct TaskCells {
 
 pub fn cells(view: &View, index: usize) -> TaskCells {
     let t = &view.tasks[index];
-    let blocking = open_blocking_decisions(view, &t.id).len();
-    let state_clean = clean_line(&t.state);
-    let state = if blocking > 0 {
-        format!("{state_clean} ({blocking}d)")
-    } else {
-        state_clean
-    };
     TaskCells {
         id: clean_line(&t.id),
         priority: format!("p{}", t.priority),
-        state,
+        state: clean_line(&t.state),
         source: clean_line(&t.source),
         owner: clean_line(&t.owner),
         title: clean_line(&t.title),
@@ -328,8 +309,25 @@ pub fn detail(
         };
         out.push_str(&format!("blocked  {reason}{prev}\n"));
     }
+    if !t.check_rev.is_empty() {
+        out.push_str(&format!("check    {}\n", short_rev(&t.check_rev)));
+    }
+    if !t.landed_rev.is_empty() {
+        out.push_str(&format!("landed   {}\n", short_rev(&t.landed_rev)));
+    }
     if !t.green_revision.is_empty() {
         out.push_str(&format!("green    {}\n", short_rev(&t.green_revision)));
+    }
+    if !t.resolution.is_empty() {
+        let outcome = if t.outcome.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", clean_line(&t.outcome))
+        };
+        out.push_str(&format!(
+            "resolved {}{outcome}\n",
+            clean_line(&t.resolution)
+        ));
     }
     let created_age = human_age(&t.created_at, now);
     if !t.created_by.is_empty() || !created_age.is_empty() {
@@ -348,33 +346,6 @@ pub fn detail(
     let updated_age = human_age(&t.updated_at, now);
     if !updated_age.is_empty() {
         out.push_str(&format!("updated  {updated_age} ago\n"));
-    }
-
-    // Linked decisions from View::decisions (available immediately even before task show).
-    let linked: Vec<&DecisionRow> = view
-        .decisions
-        .iter()
-        .filter(|d| d.item_id == t.id)
-        .collect();
-    if !linked.is_empty() {
-        out.push_str("\nDecisions:\n");
-        for d in linked {
-            let block = if d.blocking { " blocking" } else { "" };
-            let proof = if d.proof_kind.is_empty() {
-                "-".to_string()
-            } else {
-                clean_line(&d.proof_kind)
-            };
-            out.push_str(&format!(
-                "  {} [{} kind={} needs={} proof={}{block}]: {}\n",
-                clean_line(&d.id),
-                clean_line(&d.status),
-                clean_line(&d.kind),
-                clean_line(&d.needs),
-                proof,
-                clean_line(&d.question)
-            ));
-        }
     }
 
     if let Some(d) = full {
