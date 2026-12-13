@@ -10,8 +10,6 @@ pub mod dream_proposals;
 pub mod dream_workers;
 pub mod dreams;
 pub mod findings;
-pub mod friction;
-pub mod friction_links;
 pub mod gojson;
 pub mod gotime;
 pub mod host_rename;
@@ -37,10 +35,6 @@ mod dream_workers_test;
 mod dreams_test;
 #[cfg(test)]
 mod findings_test;
-#[cfg(test)]
-mod friction_links_test;
-#[cfg(test)]
-mod friction_test;
 #[cfg(test)]
 mod host_rename_test;
 #[cfg(test)]

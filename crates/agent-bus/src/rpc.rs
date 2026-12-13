@@ -1810,13 +1810,6 @@ mod tests {
         }
         assert!(vouch(&ctx, "send", "from", "a@b@victim").is_err());
         assert!(vouch(&ctx, "send", "from", "le ad").is_err());
-        for (claimed, seen) in [
-            ("", "person@mallory"),
-            ("user@victim", "user@mallory"),
-            ("lead", "lead@mallory"),
-        ] {
-            assert_eq!(vouch_shown(&ctx, "friction", "by", claimed).unwrap(), seen);
-        }
     }
 
     // Read-only ops keep the cached manage replies; send, which holds messages,

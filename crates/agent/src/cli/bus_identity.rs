@@ -1018,10 +1018,6 @@ fn trust_renamed(ctx: &Ctx, renames: &str, no_restart: bool, b: PeerBundle) -> a
             plural(n.agents as usize, "agent")
         ));
     }
-    if n.friction_links > 0 {
-        ctx.publish_changed(agent_bus::CHANGED_FRICTION, "");
-        updated.push(plural(n.friction_links as usize, "friction link"));
-    }
     if !moved.is_empty() {
         updated.push(format!("its ssh destination ({moved})"));
     }

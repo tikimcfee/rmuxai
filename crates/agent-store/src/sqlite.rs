@@ -14,8 +14,6 @@ use crate::dream_proposals::DREAM_PROPOSALS_SCHEMA;
 use crate::dream_workers::{DREAM_WORKERS_MIGRATE, DREAM_WORKERS_SCHEMA};
 use crate::dreams::{DREAMS_ADDED_COLUMNS, DREAMS_SCHEMA};
 use crate::findings::FINDINGS_SCHEMA;
-use crate::friction::FRICTION_SCHEMA;
-use crate::friction_links::FRICTION_LINKS_SCHEMA;
 use crate::gotime::Time;
 use crate::host_state::HOST_STATE_SCHEMA;
 use crate::jobs::{JOBS_ADDED_COLUMNS, JOBS_SCHEMA, SCRIPTS_SCHEMA};
@@ -174,8 +172,6 @@ impl Store {
 	);
 	"#,
         ) + COMMAND_LOG_SCHEMA
-            + FRICTION_SCHEMA
-            + FRICTION_LINKS_SCHEMA
             + TREE_SCHEMA
             + SESSION_REPORTS_SCHEMA
             // The Rust build's own tables, which the Go never reads: adding
@@ -210,7 +206,6 @@ impl Store {
             ("messages", "delivery_batch", "INTEGER NOT NULL DEFAULT 0"),
             ("messages", "origin", "TEXT NOT NULL DEFAULT ''"),
             ("messages", "handover_of", "INTEGER NOT NULL DEFAULT 0"),
-            ("friction", "practice_path", "TEXT NOT NULL DEFAULT ''"),
         ]
         .iter()
         .chain(MESSAGE_EVENT_COLUMNS)

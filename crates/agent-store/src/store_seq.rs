@@ -99,11 +99,7 @@ pub const TRACKED_TABLE_SLICES: &[(&str, &str)] = &[
     // Sessions (session_reports INSERT/UPDATE filtered to PUBLISHED_SESSION_EVENTS).
     ("session_reports", SEQ_SLICE_SESSIONS),
     ("untracked_sessions", SEQ_SLICE_SESSIONS),
-    // Friction.
-    ("friction", SEQ_SLICE_FRICTION),
-    ("friction_votes", SEQ_SLICE_FRICTION),
-    ("friction_links", SEQ_SLICE_FRICTION),
-    // Fleet task store.
+    // Fleet task store (includes friction reports in schema v3).
     ("task_meta", SEQ_SLICE_TASKS),
     ("task_items", SEQ_SLICE_TASKS),
     ("task_deps", SEQ_SLICE_TASKS),
@@ -136,9 +132,6 @@ pub const TRACKED_SEQ_TABLES: &[&str] = &[
     "findings",
     "session_reports",
     "untracked_sessions",
-    "friction",
-    "friction_votes",
-    "friction_links",
     "task_meta",
     "task_items",
     "task_deps",
