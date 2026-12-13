@@ -2258,9 +2258,9 @@ fn init_service_git_repo() -> (
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_AUTHOR_EMAIL", "noreply@example.invalid")
             .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_EMAIL", "noreply@example.invalid")
             .args(args)
             .output()
             .expect("git");

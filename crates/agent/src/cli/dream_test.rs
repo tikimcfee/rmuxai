@@ -702,7 +702,7 @@ fn a_commit_in_a_scoped_repo_counts() {
                 "-c",
                 "user.name=t",
                 "-c",
-                "user.email=t@example.invalid",
+                "user.email=noreply@example.invalid",
             ])
             .args(args)
             .output()
