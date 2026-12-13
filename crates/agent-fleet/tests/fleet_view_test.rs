@@ -39,10 +39,10 @@ use agent_service::{
     RpcExtras, STATE_KEY_EFFORT, STATE_KEY_MODEL, STATE_KEY_SESSION_ID, new_rpc_handler,
     new_rpc_handler_with,
 };
+use agent_store::task_items::NewTaskItem;
 use agent_store::{
-    AGENT_STATUS, Agent, FRICTION_ACCEPTED, FRICTION_OPEN, FRICTION_RESOLVED, Friction, Job,
-    MESSAGE_STATUS_DELIVERED, MESSAGE_STATUS_PENDING, Message, StateEntry, Store,
-    Time as StoreTime,
+    AGENT_STATUS, Agent, Job, LegacyImportInput, MESSAGE_STATUS_DELIVERED, MESSAGE_STATUS_PENDING,
+    Message, OutboxVoteInput, StateEntry, Store, Time as StoreTime,
 };
 use agent_termd::{Ops, PaneInfo, Session as MuxSession};
 use anyhow::bail;
@@ -982,25 +982,47 @@ fn local_tree_sections_render_and_baseline_report() {
             job.memory_max = "24G".into();
             th.store.update_job_launch(&job).unwrap();
 
-            for (idx, (status, kind, summary)) in [
-                (FRICTION_OPEN, "bug", "flag edge case"),
-                (FRICTION_ACCEPTED, "docs", "clarify template start"),
-                (FRICTION_RESOLVED, "bug", "fixed earlier"),
+            for (idx, (state, outcome, kind, summary)) in [
+                ("open", "", "bug", "flag edge case"),
+                ("active", "", "docs", "clarify template start"),
+                ("done", "note", "bug", "fixed earlier"),
             ]
             .into_iter()
             .enumerate()
             {
-                let mut f = Friction {
-                    uid: format!("fr-uid-{idx}"),
-                    status: status.into(),
-                    kind: kind.into(),
-                    summary: summary.into(),
-                    host: "hub-main".into(),
-                    created_at: store_time(now),
-                    updated_at: store_time(now),
-                    ..Default::default()
-                };
-                th.store.add_friction(&mut f).unwrap();
+                let mut meta = std::collections::BTreeMap::new();
+                meta.insert("friction_kind".into(), serde_json::json!(kind));
+                th.store
+                    .apply_outbox_import_legacy(&LegacyImportInput {
+                        store_host: "hub-main".into(),
+                        idem_key: format!("friction:fr-uid-{idx}"),
+                        legacy_ref: format!("friction:hub-main#{}", idx + 1),
+                        title: summary.into(),
+                        body: String::new(),
+                        state: state.into(),
+                        outcome: outcome.into(),
+                        resolution: if state == "done" {
+                            "fixed".into()
+                        } else {
+                            String::new()
+                        },
+                        source: "rmuxai".into(),
+                        owner: String::new(),
+                        claim_host: String::new(),
+                        claim_agent: String::new(),
+                        claimed_at: None,
+                        error_signature: String::new(),
+                        origin_host: "hub-main".into(),
+                        created_by: "person@hub-main".into(),
+                        created_at: store_time(now),
+                        updated_at: store_time(now),
+                        closed_at: (state == "done").then(|| store_time(now)),
+                        import_note_author: "person@hub-main".into(),
+                        import_note_body: "imported".into(),
+                        import_note_meta: meta,
+                        votes: Vec::new(),
+                    })
+                    .unwrap();
             }
 
             for (ts, status) in [
@@ -2425,4 +2447,121 @@ fn fleet_handoff_staleness_error_flags_unknown_with_reason() {
             && text.contains("detached"),
         "expected 'unknown (<reason>)' in fleet text:\n{text}"
     );
+}
+
+#[test]
+fn friction_slice_compat_read_projects_hub_reports_and_stays_empty_on_leaf() {
+    let hub = TestHost::new("hub-main");
+    let leaf = TestHost::new("laptop-2");
+    let now = fixed_time(2026, 12, 12, 18, 0, 0);
+
+    // Hub: one open report with Kind/Practice headers + 1 vote, one plain task
+    // (excluded), and one imported wontfix report.
+    let open = hub
+        .store
+        .create_task_item(
+            "hub-main",
+            &NewTaskItem {
+                title: "open report".into(),
+                body: "Kind: bug\nPractice: rules/30.md\n\ndetails here".into(),
+                source: "rmuxai".into(),
+                created_by: "lead@hub-main".into(),
+                kind: "report".into(),
+                origin_host: "laptop-2".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    hub.store
+        .record_report_vote(&OutboxVoteInput {
+            target_id: open.id.clone(),
+            voter: "worker@laptop-2".into(),
+            note: "me too".into(),
+            error_signature: String::new(),
+            expected_version: None,
+            idem_key: None,
+            created_at: None,
+        })
+        .unwrap();
+    hub.store
+        .create_task_item(
+            "hub-main",
+            &NewTaskItem {
+                title: "regular task".into(),
+                source: "rmuxai".into(),
+                created_by: "lead@hub-main".into(),
+                kind: "task".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    hub.store
+        .apply_outbox_import_legacy(&LegacyImportInput {
+            store_host: "hub-main".into(),
+            idem_key: "friction:hub-w1".into(),
+            legacy_ref: "friction:hub-main#9".into(),
+            title: "wontfix report".into(),
+            body: String::new(),
+            state: "done".into(),
+            outcome: "wontfix".into(),
+            resolution: "by design".into(),
+            source: "rmuxai".into(),
+            owner: String::new(),
+            claim_host: String::new(),
+            claim_agent: String::new(),
+            claimed_at: None,
+            error_signature: String::new(),
+            origin_host: "hub-main".into(),
+            created_by: "person@hub-main".into(),
+            created_at: store_time(now),
+            updated_at: store_time(now),
+            closed_at: Some(store_time(now)),
+            import_note_author: "person@hub-main".into(),
+            import_note_body: "imported".into(),
+            import_note_meta: BTreeMap::from([("friction_kind".into(), serde_json::json!("docs"))]),
+            votes: Vec::new(),
+        })
+        .unwrap();
+
+    let hub_snap = agent_fleet::snapshot::build_host_snapshot(
+        &hub.service,
+        &hub.store,
+        &hub.cfg,
+        &fleet::HostBuild::default(),
+        &agent_fleet::snapshot::HostReadOptions {
+            include_friction_rows: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(hub_snap.friction_rows.len(), 2);
+    let r0 = &hub_snap.friction_rows[0];
+    assert_eq!(r0.id, 1);
+    assert_eq!(r0.item_id, "hub-main-t1");
+    assert_eq!(r0.status, "open");
+    assert_eq!(r0.kind, "bug");
+    assert_eq!(r0.practice_path, "rules/30.md");
+    assert_eq!(r0.detail, "details here");
+    assert_eq!(r0.votes, 1);
+    assert!(r0.links.is_empty());
+
+    let r1 = &hub_snap.friction_rows[1];
+    assert_eq!(r1.id, 3);
+    assert_eq!(r1.item_id, "hub-main-t3");
+    assert_eq!(r1.status, "wontfix");
+    assert_eq!(r1.kind, "docs");
+    assert_eq!(r1.resolution, "by design");
+
+    let leaf_snap = agent_fleet::snapshot::build_host_snapshot(
+        &leaf.service,
+        &leaf.store,
+        &leaf.cfg,
+        &fleet::HostBuild::default(),
+        &agent_fleet::snapshot::HostReadOptions {
+            include_friction_rows: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(leaf_snap.friction_rows.is_empty());
 }

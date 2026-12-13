@@ -177,3 +177,103 @@ fn index_root_crawl_search_show_tree() {
     let out = must(&mut env, &["index", "root", "remove", "@dev"]);
     assert!(out.starts_with("Removed root @dev ") && out.contains("2 projects found under it: alpha, beta."), "{out}");
 }
+
+#[test]
+fn index_friction_corpus_reads_hub_reports_and_preserves_doc_ids() {
+    let env = TestEnv::new();
+    let store = env.store();
+
+    // 1. Legacy imported friction keeps its legacy uid in friction:<uid>.
+    let mut meta = std::collections::BTreeMap::new();
+    meta.insert("legacy_uid".into(), serde_json::json!("hub-ab12cd34ef56"));
+    meta.insert("friction_kind".into(), serde_json::json!("error"));
+    meta.insert("cwd".into(), serde_json::json!("/work/alpha"));
+    let cmd_json = serde_json::to_string(&agent_store::AttachedCommand {
+        args: vec!["wait".into(), "x".into()],
+        exit_code: 1,
+        error: "timeout waiting for idle".into(),
+        at: agent_store::Time::now(),
+    })
+    .unwrap();
+    store
+        .apply_outbox_import_legacy(&agent_store::LegacyImportInput {
+            store_host: "hub".into(),
+            idem_key: "friction:hub-ab12cd34ef56".into(),
+            legacy_ref: "friction:hub#12".into(),
+            title: "legacy wait timeout".into(),
+            body: "detail text".into(),
+            state: "done".into(),
+            outcome: "note".into(),
+            resolution: "fixed in abc1234".into(),
+            source: "rmuxai".into(),
+            owner: String::new(),
+            claim_host: String::new(),
+            claim_agent: String::new(),
+            claimed_at: None,
+            error_signature: cmd_json,
+            origin_host: "hub".into(),
+            created_by: "lead@hub".into(),
+            created_at: agent_store::Time::now(),
+            updated_at: agent_store::Time::now(),
+            closed_at: Some(agent_store::Time::now()),
+            import_note_author: "lead@hub".into(),
+            import_note_body: "imported".into(),
+            import_note_meta: meta,
+            votes: Vec::new(),
+        })
+        .unwrap();
+
+    // 2. New v3 report uses friction:<item_id>.
+    store
+        .create_task_item(
+            "hub",
+            &agent_store::task_items::NewTaskItem {
+                title: "new v3 report".into(),
+                body: "Kind: bug\n\nrepro steps".into(),
+                source: "rmuxai".into(),
+                created_by: "worker@laptop-2".into(),
+                kind: "report".into(),
+                origin_host: "laptop-2".into(),
+                error_signature: "raw error text".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // 3. Regular task is excluded from the friction corpus.
+    store
+        .create_task_item(
+            "hub",
+            &agent_store::task_items::NewTaskItem {
+                title: "ordinary task".into(),
+                source: "rmuxai".into(),
+                created_by: "lead@hub".into(),
+                kind: "task".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let projects = vec![("alpha".to_string(), "/work/alpha".to_string())];
+    let notes = super::report_friction_notes_from_store(store, &projects).unwrap();
+    assert_eq!(notes.len(), 2);
+
+    let legacy = notes
+        .iter()
+        .find(|n| n.id == "friction:hub-ab12cd34ef56")
+        .expect("legacy doc id preserved");
+    assert_eq!(legacy.corpus, "friction");
+    assert_eq!(legacy.project, "alpha");
+    assert!(legacy.body.contains("timeout waiting for idle"), "{}", legacy.body);
+    assert!(legacy.body.contains("fixed in abc1234"), "{}", legacy.body);
+    assert!(legacy.status.starts_with("resolved, error,"), "{}", legacy.status);
+
+    let fresh = notes
+        .iter()
+        .find(|n| n.id == "friction:hub-t2")
+        .expect("new v3 report doc id");
+    assert_eq!(fresh.corpus, "friction");
+    assert!(fresh.body.contains("repro steps"), "{}", fresh.body);
+    assert!(fresh.body.contains("raw error text"), "{}", fresh.body);
+    assert!(fresh.status.starts_with("open, bug,"), "{}", fresh.status);
+}

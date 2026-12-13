@@ -16,20 +16,19 @@ use serde_json::value::RawValue;
 use crate::client::{CallbackSubscription, Conn, Msg};
 use crate::contract::{Caller, is_valid_name, rpc_caller_of, subject_rpc_any_caller};
 use crate::contract::{
-    CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse, DeliverResponse,
-    FRICTION_ACTIONS, FRICTION_GET, FRICTION_LIST, FRICTION_LIST_STATUSES, FRICTION_RESOLVE,
-    FleetHost, FleetRequest, FrictionRequest, FrictionResponse, KeysRequest, KeysResponse,
-    ListRequest, ListResponse, LogsRequest, LogsResponse, MAX_TRANSCRIPT_REPLY,
-    MAX_TRANSCRIPT_SESSION_TOKEN, OP_CAPTURE, OP_CLEANUP, OP_FLEET, OP_FRICTION, OP_INDEX, OP_KEYS,
-    OP_LIST, OP_LOGS, OP_MANAGE, OP_PRACTICE, OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE,
-    OP_ROSTER, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_STREAM, OP_TASKS, OP_TEMPLATE,
-    OP_TRANSCRIPT, PracticeReply, PracticeRequest, RESPONSE_DELIVER, RPCResponse, RespondRequest,
-    RestartRequest, RestartResponse, ResumeRequest, ResumeResponse, ReviveRequest, ReviveResponse,
-    STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, SendRequest, SendResponse, SpawnRequest,
-    SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest,
-    StatusResponse, TEMPLATE_ACTIONS, TEMPLATE_LIST, TaskReply, TaskRequest, TemplateRequest,
-    TemplateResponse, TranscriptRequest, TranscriptResponse, parse_agent_ref, validate_agent,
-    validate_host, validate_transcript_session_id,
+    CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse, DeliverResponse, FleetHost,
+    FleetRequest, FrictionRequest, FrictionResponse, KeysRequest, KeysResponse, ListRequest,
+    ListResponse, LogsRequest, LogsResponse, MAX_TRANSCRIPT_REPLY, MAX_TRANSCRIPT_SESSION_TOKEN,
+    OP_CAPTURE, OP_CLEANUP, OP_FLEET, OP_FRICTION, OP_INDEX, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE,
+    OP_PRACTICE, OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE, OP_ROSTER, OP_SEND, OP_SPAWN,
+    OP_STAGE, OP_STATE, OP_STATUS, OP_STREAM, OP_TASKS, OP_TEMPLATE, OP_TRANSCRIPT, PracticeReply,
+    PracticeRequest, RESPONSE_DELIVER, RPCResponse, RespondRequest, RestartRequest,
+    RestartResponse, ResumeRequest, ResumeResponse, ReviveRequest, ReviveResponse, STAGE_ACTIONS,
+    STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, SendRequest, SendResponse, SpawnRequest, SpawnResponse,
+    StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest, StatusResponse,
+    TEMPLATE_ACTIONS, TEMPLATE_LIST, TaskReply, TaskRequest, TemplateRequest, TemplateResponse,
+    TranscriptRequest, TranscriptResponse, parse_agent_ref, validate_agent, validate_host,
+    validate_transcript_session_id,
 };
 use crate::runtime::{CancelFn, Context};
 
@@ -258,11 +257,6 @@ fn encode_opt<T: Serialize>(op: &str, v: T) -> anyhow::Result<Option<Box<RawValu
     Ok(Some(raw))
 }
 
-/// The caller's verified host, when called over the bus.
-fn verified_host(ctx: &Context) -> Option<&str> {
-    ctx.caller().map(|c| c.host.as_str())
-}
-
 /// Says on the serving host's bus (`agent bus run`'s stderr) that a request
 /// claimed another host for its caller than the one the bus verified.
 fn log_mismatch(op: &str, what: &str, verified: &str, claimed: &str) {
@@ -303,16 +297,6 @@ fn vouch(ctx: &Context, op: &str, what: &str, claimed: &str) -> anyhow::Result<S
         log_mismatch(op, what, verified, h);
     }
     Ok(format!("{name}@{verified}"))
-}
-
-/// [`vouch`] for a field that is only shown or logged: an empty one becomes
-/// `person@<verified host>`.
-fn vouch_shown(ctx: &Context, op: &str, what: &str, claimed: &str) -> anyhow::Result<String> {
-    match ctx.caller() {
-        None => Ok(claimed.to_string()),
-        Some(caller) if claimed.is_empty() => Ok(format!("person@{}", caller.host)),
-        Some(_) => vouch(ctx, op, what, claimed),
-    }
 }
 
 /// Who a `[from ...]` tag names, as `send` writes it: an agent
@@ -727,34 +711,13 @@ fn run_restart(
 }
 
 fn run_friction(
-    ctx: &Context,
-    h: &dyn Handler,
-    data: &[u8],
+    _ctx: &Context,
+    _h: &dyn Handler,
+    _data: &[u8],
 ) -> anyhow::Result<Option<Box<RawValue>>> {
-    let mut req: FrictionRequest = decode(OP_FRICTION, data)?;
-    check_friction_request(&req)?;
-    // Get and list only read.
-    let reads = req.action == FRICTION_GET || req.action == FRICTION_LIST;
-    // Who links, unlinks or resolves (the entry's `linked_by`, `resolved_by`).
-    if !reads {
-        req.by = vouch_shown(ctx, OP_FRICTION, "by", &req.by)?;
-    }
-    // The entry a link or unlink comes from is the caller's own. A resolve's
-    // may be another host's: it follows links, and the serving host closes
-    // only an entry its own links tie to that one.
-    if !reads
-        && req.action != FRICTION_RESOLVE
-        && let Some(verified) = verified_host(ctx)
-        && let Some(from) = &req.from
-        && !from.host.eq_ignore_ascii_case(verified)
-    {
-        anyhow::bail!(
-            "a friction {} request from {verified} names an entry on {} as its own: a host links and unlinks only its own entries",
-            req.action,
-            quote(&from.host)
-        );
-    }
-    encode_opt(OP_FRICTION, h.friction(ctx, req)?)
+    anyhow::bail!(
+        "friction moved to the hub task store; upgrade agent here, then run agent friction list"
+    )
 }
 
 fn run_manage(
@@ -903,60 +866,6 @@ fn check_template_request(req: &TemplateRequest) -> anyhow::Result<()> {
             }
         }
     }
-    Ok(())
-}
-
-fn check_friction_request(req: &FrictionRequest) -> anyhow::Result<()> {
-    if !FRICTION_ACTIONS.contains(&req.action.as_str()) {
-        anyhow::bail!(
-            "unknown friction action {} (want {})",
-            quote(&req.action),
-            FRICTION_ACTIONS.join(", ")
-        );
-    }
-    if req.action == FRICTION_GET {
-        if req.ids.is_empty() {
-            anyhow::bail!("friction get request names no ids");
-        }
-        return Ok(());
-    }
-    if req.action == FRICTION_LIST {
-        // Kind and filer are left unchecked: a newer caller may ask for a
-        // kind this host hasn't heard of, and simply gets none.
-        for s in req.status.split(',').map(str::trim) {
-            if !s.is_empty() && !FRICTION_LIST_STATUSES.contains(&s) {
-                anyhow::bail!(
-                    "friction list request's status {} isn't one of {}",
-                    quote(s),
-                    FRICTION_LIST_STATUSES.join(", ")
-                );
-            }
-        }
-        return Ok(());
-    }
-    if req.id < 1 {
-        anyhow::bail!("friction {} request names no entry", req.action);
-    }
-    if req.action == FRICTION_RESOLVE && req.status != "resolved" && req.status != "wontfix" {
-        anyhow::bail!(
-            "friction resolve request's status {} isn't resolved or wontfix",
-            quote(&req.status)
-        );
-    }
-    let Some(from) = &req.from else {
-        anyhow::bail!(
-            "friction {} request names no entry it comes from",
-            req.action
-        );
-    };
-    if from.id < 1 {
-        anyhow::bail!(
-            "friction {} request names no entry it comes from",
-            req.action
-        );
-    }
-    validate_host(&from.host)
-        .map_err(|e| anyhow::anyhow!("friction {} request's from: {e}", req.action))?;
     Ok(())
 }
 

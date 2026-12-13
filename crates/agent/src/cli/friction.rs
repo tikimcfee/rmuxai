@@ -317,7 +317,11 @@ pub(crate) fn report_kind(item: &TaskItem, notes: Option<&[agent_bus::TaskNote]>
     if let Some(notes) = notes {
         for n in notes {
             if n.kind == TaskNoteKind::Import
-                && let Some(k) = n.meta.get("friction_kind").and_then(|v| v.as_str())
+                && let Some(k) = n
+                    .meta
+                    .get("kind")
+                    .or_else(|| n.meta.get("friction_kind"))
+                    .and_then(|v| v.as_str())
                 && !k.trim().is_empty()
             {
                 return k.trim().to_string();

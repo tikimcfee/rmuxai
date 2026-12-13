@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use agent_bus::{
     ALL_OPS, AgentRef, Caller, CaptureRequest, CaptureResponse, Context, DEFAULT_REMOTE_OPS,
-    FRICTION_LINK, FRICTION_RESOLVE, FRICTION_UNLINK, FrictionEntry, FrictionRef, FrictionRequest,
+    FRICTION_GET, FRICTION_LINK, FRICTION_LIST, FRICTION_RESOLVE, FRICTION_UNLINK, FrictionEntry,
+    FrictionRef, FrictionRequest,
     KeysRequest, KeysResponse, LogsRequest, MAX_TRANSCRIPT_IN_FLIGHT, MAX_TRANSCRIPT_REPLY,
     OP_CAPTURE, OP_FRICTION, OP_KEYS, OP_LIST, OP_RESPOND, OP_SEND, OP_SPAWN, OP_STATE, OP_STATUS,
     OP_TRANSCRIPT, RESPONSE_DENY, RPCResponse, RemoteError, RespondRequest, ResumeRequest,
@@ -671,49 +672,13 @@ fn test_rpc_malformed_requests() {
         (OP_SPAWN, "", "invalid agent name"),
         (
             OP_FRICTION,
-            r#"{"action":"delete","id":3}"#,
-            "unknown friction action",
-        ),
-        (OP_FRICTION, r#"{"action":"get"}"#, "names no ids"),
-        (
-            OP_FRICTION,
-            r#"{"action":"list","status":"open,opne"}"#,
-            "status \"opne\" isn't one of",
+            r#"{"action":"list"}"#,
+            "friction moved to the hub task store; upgrade agent here, then run agent friction list",
         ),
         (
             OP_FRICTION,
-            r#"{"action":"resolve","status":"resolved"}"#,
-            "names no entry",
-        ),
-        (
-            OP_FRICTION,
-            r#"{"action":"link","id":3}"#,
-            "names no entry it comes from",
-        ),
-        (
-            OP_FRICTION,
-            r#"{"action":"resolve","id":3,"status":"resolved"}"#,
-            "names no entry it comes from",
-        ),
-        (
-            OP_FRICTION,
-            r#"{"action":"resolve","id":3,"status":"resolved","from":{"host":"h2"}}"#,
-            "names no entry it comes from",
-        ),
-        (
-            OP_FRICTION,
-            r#"{"action":"link","id":3,"from":{"host":"bad host","id":4}}"#,
-            "invalid host name",
-        ),
-        (
-            OP_FRICTION,
-            r#"{"action":"resolve","id":3,"status":"duplicate"}"#,
-            "isn't resolved or wontfix",
-        ),
-        (
-            OP_FRICTION,
-            r#"{"action":"get","ids":"x"}"#,
-            "malformed friction request",
+            r#"{"action":"get","ids":[1]}"#,
+            "friction moved to the hub task store; upgrade agent here, then run agent friction list",
         ),
     ];
 
@@ -1083,43 +1048,41 @@ fn test_rpc_a_bad_identity_name_falls_back_to_the_configs() {
     assert!(is_no_responders(&err), "host file Other: {err:#}");
 }
 
-// A link or unlink comes from the caller's own entry: naming another host's
-// is refused. A resolve follows links, so it may name a third host's entry.
+// Legacy OP_FRICTION calls from pre-v3 peers are refused with the exact
+// "friction moved to the hub task store" guidance without invoking the handler.
 #[test]
-fn test_rpc_friction_links_come_from_the_callers_entries() {
+fn test_rpc_friction_is_refused_with_moved_message() {
     let Some((_bus, fake, client, _srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
         return;
     };
     let ctx = Context::background();
-    let req = |action: &str, host: &str| FrictionRequest {
-        action: action.to_string(),
-        id: 34,
-        status: "resolved".to_string(),
-        from: Some(FrictionEntry {
-            host: host.to_string(),
-            id: 4,
+    let want = "friction moved to the hub task store; upgrade agent here, then run agent friction list";
+    for action in [
+        FRICTION_GET,
+        FRICTION_LIST,
+        FRICTION_LINK,
+        FRICTION_UNLINK,
+        FRICTION_RESOLVE,
+    ] {
+        let req = FrictionRequest {
+            action: action.to_string(),
+            id: 34,
+            ids: vec![34],
+            status: "resolved".to_string(),
+            from: Some(FrictionEntry {
+                host: "laptop".to_string(),
+                id: 4,
+                ..Default::default()
+            }),
             ..Default::default()
-        }),
-        ..Default::default()
-    };
-    for action in [FRICTION_LINK, FRICTION_UNLINK] {
-        let err = client
-            .friction(&ctx, "h1", req(action, "laptop"))
-            .unwrap_err();
+        };
+        let err = client.friction(&ctx, "h1", req).unwrap_err();
         assert!(
-            format!("{err:#}").contains("only its own entries"),
+            format!("{err:#}").contains(want),
             "{action}: {err:#}"
         );
-        client.friction(&ctx, "h1", req(action, "TEST")).unwrap();
-        assert_eq!(fake.last(), Some(RecordedReq::Friction(action.to_string())));
     }
-    client
-        .friction(&ctx, "h1", req(FRICTION_RESOLVE, "laptop"))
-        .unwrap();
-    assert_eq!(
-        fake.last(),
-        Some(RecordedReq::Friction(FRICTION_RESOLVE.to_string()))
-    );
+    assert_eq!(fake.last(), None);
 }
 
 // The retired 4-segment legacy key `rmux/<host>/rpc/<op>` is neither allowed
