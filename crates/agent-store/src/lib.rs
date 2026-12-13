@@ -50,6 +50,8 @@ mod store_seq_test;
 #[cfg(test)]
 mod task_items_test;
 #[cfg(test)]
+mod task_outbox_test;
+#[cfg(test)]
 mod tree_test;
 
 pub use act::{
@@ -97,6 +99,12 @@ pub use store_seq::{
 pub use task_items::{
     MAX_TASK_SEQ, TASK_STORE_SCHEMA_VERSION, TaskUpdateConflictError, is_valid_host_prefix,
     parse_decision_id, parse_task_id,
+};
+pub use task_outbox::{
+    LegacyImportInput, LegacyVoteInsert, OUTBOX_ACK_APPLIED, OUTBOX_ACK_REFUSED,
+    OutboxApplyStoreOutcome, OutboxCreateReportInput, OutboxNoteInput, OutboxVoteInput,
+    TaskAppliedRow, TaskLinkRow, TaskOutboxAckRow, TaskOutboxCounts, TaskOutboxEntryView,
+    TaskOutboxNotFoundError, TaskOutboxRow,
 };
 pub use tree::{
     AGENT_MESSAGE, AGENT_REMOVED, AGENT_SPAWNED, AGENT_STATUS, AgentEvent, Run, Tree,
