@@ -2577,7 +2577,7 @@ impl Source for GitSource {
         if fields.len() % 5 == 1 && fields.last() == Some(&"") {
             fields.pop();
         }
-        if fields.len() % 5 != 0 {
+        if !fields.len().is_multiple_of(5) {
             bail!(
                 "git log in {} printed {} NUL-separated fields, not 5 per commit",
                 self.root.display(),

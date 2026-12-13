@@ -1166,6 +1166,87 @@ mod tests {
     use agent_bus::TaskStoreInfo;
 
     #[test]
+    fn a_timeout_is_never_unreachable_and_a_write_says_it_may_have_applied() {
+        let timeout = || {
+            anyhow::Error::new(agent_bus::TimeoutError {
+                host: "hub".into(),
+                op: OP_TASKS.into(),
+                timeout: Duration::from_secs(5),
+            })
+        };
+        let no_responder = anyhow::Error::new(agent_bus::NoRespondersError {
+            host: "hub".into(),
+            op: OP_TASKS.into(),
+            hint: None,
+        });
+        // Only an undelivered write may queue in the outbox (decision 2).
+        assert!(!is_store_unreachable(&timeout()));
+        assert!(is_store_unavailable(&timeout()));
+        assert!(is_store_unreachable(&no_responder));
+        let done = TaskAction::Done(agent_bus::TaskDoneRequest {
+            id: "hub-t1".into(),
+            ..Default::default()
+        });
+        let err = note_write_timeout::<()>(action_writes(&done), Err(timeout())).unwrap_err();
+        assert!(
+            format!("{err:#}").starts_with(TASK_TIMEOUT_MAY_HAVE_APPLIED),
+            "{err:#}"
+        );
+        assert_eq!(
+            TASK_TIMEOUT_MAY_HAVE_APPLIED,
+            "the hub didn't answer in time; it may have applied this: check agent friction list / agent task show before retrying"
+        );
+        let show = TaskAction::Show {
+            id: "hub-t1".into(),
+        };
+        let err = note_write_timeout::<()>(action_writes(&show), Err(timeout())).unwrap_err();
+        assert!(!format!("{err:#}").contains("may have applied"), "{err:#}");
+    }
+
+    #[test]
+    fn short_ids_expand_against_the_one_store_and_refuse_with_two() {
+        let mut action = TaskAction::Update(Box::new(agent_bus::TaskUpdateRequest {
+            id: "t12".into(),
+            add_resolves: vec!["t7".into(), "laptop-t3".into()],
+            parent_id: Some("t2".into()),
+            ..Default::default()
+        }));
+        let target = expand_short_ids(Some("t12"), &mut action, || vec!["hub".into()]).unwrap();
+        assert_eq!(target.as_deref(), Some("hub-t12"));
+        let TaskAction::Update(req) = &action else {
+            unreachable!()
+        };
+        assert_eq!(req.id, "hub-t12");
+        assert_eq!(req.add_resolves, ["hub-t7", "laptop-t3"]);
+        assert_eq!(req.parent_id.as_deref(), Some("hub-t2"));
+
+        // Full ids never ask for the stores.
+        let mut show = TaskAction::Show {
+            id: "hub-t1".into(),
+        };
+        let t = expand_short_ids(Some("hub-t1"), &mut show, || panic!("not asked")).unwrap();
+        assert_eq!(t.as_deref(), Some("hub-t1"));
+
+        let mut action = TaskAction::Show { id: "t12".into() };
+        let err = expand_short_ids(Some("t12"), &mut action, || {
+            vec!["hub".into(), "laptop".into()]
+        })
+        .unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "t12 is ambiguous with more than one task store: use the full id"
+        );
+        // One store under two spellings is one store.
+        let mut action = TaskAction::Show { id: "t1".into() };
+        let t =
+            expand_short_ids(Some("t1"), &mut action, || vec!["hub".into(), "HUB".into()]).unwrap();
+        assert_eq!(t.as_deref(), Some("hub-t1"));
+        for not_short in ["t", "t0", "t01", "tx", "12", "hub-t1"] {
+            assert!(!is_short_task_id(not_short), "{not_short}");
+        }
+    }
+
+    #[test]
     fn practice_proposal_gating_uses_feature_not_schema_bump() {
         assert_eq!(TASK_SCHEMA_VERSION, 3);
         let v3_without_feature = TaskStoreInfo {

@@ -123,7 +123,7 @@ Flags:
       --show int                 Print one job's record, with the script as it ran and saved output tail
       --slot string              Acquire one of the host-wide flock slots configured under run.slots.<name> before running
       --store string             With --task or --promote --from-store: target task store host (default: local store or discovered hub)
-      --task string              Fleet task ID to record this check against (moves review -> green on exit 0 with no local changes)
+      --task string              Fleet task ID to record this check against (on exit 0 with no local changes, stamps its check badge; an open task is claimed first)
       --unpromote string         Remove the script promoted under this name (its file and record; past jobs keep theirs)
 
 Global Flags:

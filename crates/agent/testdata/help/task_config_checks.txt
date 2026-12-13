@@ -1,4 +1,4 @@
-Checks manages the source -> promoted-script registry in `task_meta` on the store host. Registering a check lets `agent run --task` move `review -> green` for that source.
+Checks manages the source -> promoted-script registry in `task_meta` on the store host. Registering a check lets `agent run --task` stamp a task's check badge for that source.
 
 Usage:
   agent task config checks [flags]

@@ -17,10 +17,10 @@ Usage:
   agent task watch [id...] [flags]
 
 Examples:
-  agent task watch --source rmuxai --state green
-  agent task watch --source rmuxai --state landed,installed --follow
-  agent task watch hub-t1 --state green --timeout 30m
-  agent task watch --parent hub-t10 --state review --json
+  agent task watch --source rmuxai --state done
+  agent task watch --source rmuxai --state done,cancelled --follow
+  agent task watch t1 --state done --timeout 30m
+  agent task watch --parent t10 --state blocked --json
 
 Flags:
       --follow             Keep printing matching transitions until Ctrl-C or --timeout
