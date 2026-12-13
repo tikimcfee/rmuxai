@@ -292,12 +292,17 @@ Notes on each:
 
   Each hook has a 10s timeout.
 - **Claude's launch command** carries `--settings
-  '{"skillOverrides":{"auto-mode-setup":"off"}}'` (`CLAUDE_SPAWN_SETTINGS`),
-  layered over the person's settings for that session only (hooks and the
-  rest still come from theirs). It turns off `/auto-mode-setup` in the
-  agent's session, and with it the offer Claude Code (v2.1.319) shows when
-  a turn ends in auto mode once a person has had 5 classifier denials and
-  5 startups ("Teach auto mode about your environment?", default "Yes").
+  '{"env":{"CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY":"1"},"skillOverrides":{"auto-mode-setup":"off"}}'`
+  (`CLAUDE_SPAWN_SETTINGS`), layered over the person's settings for that
+  session only (hooks and the rest still come from theirs, and `--settings`
+  rides `/restart`). `env.CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY` disables
+  Claude Code's inline feedback surveys (session quality, long-context,
+  post-compact, memory, plugin, auto-mode, and org), which fire no hook and
+  leave the input line covered (friction #151). `skillOverrides["auto-mode-setup"]`
+  turns off `/auto-mode-setup` in the agent's session, and with it the offer
+  Claude Code (v2.1.319) shows when a turn ends in auto mode once a person
+  has had 5 classifier denials and 5 startups ("Teach auto mode about your
+  environment?", default "Yes").
   The offer fires no hook and the registry says `idle`, so a message
   typed then went into it, and its Enter started the setup wizard, which
   scans shell history and other repos (friction #29). Claude skips the

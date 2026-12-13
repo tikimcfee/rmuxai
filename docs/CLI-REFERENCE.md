@@ -116,10 +116,10 @@ prompt: `agent approve <name>` trusts the folder (a Claude agent's first
 message waits for that, then goes in), or respawn with `--trust-workspace`,
 which answers it at launch (trusting a folder enables its own hooks and
 settings, so only for folders you trust). A Claude agent is launched
-with `--settings '{"skillOverrides":{"auto-mode-setup":"off"}}'` (its
-session only): that turns off `/auto-mode-setup` there, and with it the
-"Teach auto mode about your environment?" offer, which comes up when a
-turn ends and would take the next message's keys. The agent
+with `--settings '{"env":{"CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY":"1"},"skillOverrides":{"auto-mode-setup":"off"}}'`
+(its session only, carried across `/restart`): that disables Claude's inline
+feedback surveys and `/auto-mode-setup` there, both of which come up when a
+turn ends and would cover the input line or take the next message's keys. The agent
 starts in the directory you run spawn from (`--cwd DIR` picks another),
 with that project's permission settings; `--skip-permissions` bypasses
 them (use with caution). `--model <model>` runs the CLI on that model
