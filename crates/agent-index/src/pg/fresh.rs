@@ -53,7 +53,7 @@ fn file_of(h: &Hit) -> Option<&str> {
     }
     if matches!(
         h.corpus.as_str(),
-        "memory" | "friction" | "session" | "pasted"
+        "memory" | "work" | "friction" | "session" | "pasted"
     ) {
         return None;
     }

@@ -970,7 +970,207 @@ fn serve_answers_as_cold() {
     assert!(super::serve::ask(&sock, &req, std::time::Duration::from_secs(30)).is_err());
 }
 
-/// Memory notes and friction entries: written by the sync from what the
+/// A done task and the report it resolves, as the work corpus reads them.
+fn work_pair(report_version: i64) -> (super::side::WorkItem, super::side::WorkItem) {
+    use super::side::{WorkItem, WorkLink};
+    let link = WorkLink {
+        task_id: "hub-t2".into(),
+        report_id: "hub-t1".into(),
+        kind: "resolves".into(),
+    };
+    let report = WorkItem {
+        id: "hub-t1".into(),
+        kind: "report".into(),
+        state: "open".into(),
+        source: "alpha".into(),
+        title: "wombat flag ignored".into(),
+        body: "Passing the wombat flag in `src/deliver.rs` does nothing.".into(),
+        version: report_version,
+        links: vec![link.clone()],
+        ..Default::default()
+    };
+    let task = WorkItem {
+        id: "hub-t2".into(),
+        kind: "task".into(),
+        state: "done".into(),
+        outcome: "commit".into(),
+        source: "alpha".into(),
+        title: "read the wombat flag".into(),
+        resolution: "deliver reads the flag now".into(),
+        landed_rev: "0123456789abcdef".into(),
+        version: 3,
+        links: vec![link],
+        ..Default::default()
+    };
+    (report, task)
+}
+
+/// A work item's note: its title's label, the seed as problem and fix, its
+/// text with the legacy record and human notes, its links as note edges,
+/// and a content key that moves with the item's version.
+#[test]
+fn work_note_shape() {
+    use super::side::{WorkItem, WorkNote, in_work_corpus, work_note};
+    let (report, task) = work_pair(1);
+    let r = work_note(&report, &[]);
+    assert_eq!(r.id, "work:hub-t1");
+    assert_eq!((r.corpus.as_str(), r.kind.as_str()), ("work", "report"));
+    assert_eq!(r.title, "[OPEN:report] hub-t1 (alpha): wombat flag ignored");
+    assert_eq!(
+        r.seed,
+        "Problem: wombat flag ignored. Passing the wombat flag in `src/deliver.rs` does nothing."
+    );
+    assert_eq!(r.refs, ["src/deliver.rs"]);
+    let t = work_note(&task, &[]);
+    assert_eq!(t.title, "[DONE:commit] hub-t2 (alpha): read the wombat flag");
+    assert_eq!(
+        t.seed,
+        "Problem: read the wombat flag. Fix: deliver reads the flag now (0123456789ab)"
+    );
+    assert!(t.status.starts_with("done, task, commit, by "), "{}", t.status);
+    let edge = (
+        "work:hub-t2".to_string(),
+        "work:hub-t1".to_string(),
+        "resolves".to_string(),
+    );
+    assert_eq!(r.note_edges, [edge.clone()]);
+    assert_eq!(t.note_edges, [edge]);
+    // A cancelled item without an outcome, and the legacy record and notes.
+    let old = WorkItem {
+        id: "hub-t7".into(),
+        kind: "report".into(),
+        state: "cancelled".into(),
+        title: "old box entry".into(),
+        legacy_ref: "friction:hub#12".into(),
+        legacy_uid: "hub-ab12".into(),
+        notes: vec![WorkNote {
+            author: "lead@hub".into(),
+            at: "2026-12-01".into(),
+            body: "seen again with --next".into(),
+        }],
+        ..Default::default()
+    };
+    let o = work_note(&old, &[]);
+    assert!(o.title.starts_with("[CANCELLED] hub-t7: "), "{}", o.title);
+    assert!(o.body.contains("friction:hub#12") && o.body.contains("hub-ab12"), "{}", o.body);
+    assert!(o.body.contains("Note by lead@hub 2026-12-01: seen again with --next"));
+    // The version is part of the key; the text alone isn't all of it.
+    let (report2, _) = work_pair(2);
+    assert_ne!(work_note(&report2, &[]).key, r.key);
+    assert_eq!(work_note(&report, &[]).key, r.key);
+    // Which items are in the corpus: every report, closed tasks.
+    assert!(in_work_corpus("report", "open"));
+    assert!(in_work_corpus("task", "done") && in_work_corpus("task", "cancelled"));
+    assert!(!in_work_corpus("task", "open") && !in_work_corpus("task", "active"));
+}
+
+/// The work corpus replaces the friction one at the first sync; the
+/// watcher's upsert by id writes one item's row (and its edges) and leaves
+/// the others' untouched; an id with no note is removed.
+#[test]
+fn work_corpus_partial_upsert_and_migration() {
+    let Some(t) = throwaway("work") else { return };
+    let pg = &t.0;
+    let (_dir, ix) = fixture();
+    let projects: Vec<(String, String)> = crate::roots::list_projects(&ix.conn)
+        .unwrap()
+        .into_iter()
+        .map(|p| (p.name, p.path))
+        .collect();
+    // A pre-S2 friction row, with its edge.
+    let old = super::sync::SideNote {
+        id: "friction:u9".into(),
+        corpus: "friction".into(),
+        kind: "friction".into(),
+        name: "u9".into(),
+        title: "old entry".into(),
+        seed: "old entry".into(),
+        body: "Something in `src/lib.rs` broke.".into(),
+        refs: vec!["src/lib.rs".into()],
+        ..Default::default()
+    };
+    super::sync::sync_with(&ix.conn, pg, false, Some(&[old])).unwrap();
+    let ids = |pg: &Pg| -> Vec<String> {
+        pg.query(
+            "SELECT id FROM entities WHERE corpus IN ('work', 'friction') ORDER BY id",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect()
+    };
+    assert_eq!(ids(pg), ["friction:u9"]);
+    // The first sync with work notes: friction rows and edges go.
+    let (report, task) = work_pair(1);
+    let notes = vec![
+        super::side::work_note(&report, &projects),
+        super::side::work_note(&task, &projects),
+    ];
+    super::sync::sync_with(&ix.conn, pg, false, Some(&notes)).unwrap();
+    assert_eq!(ids(pg), ["work:hub-t1", "work:hub-t2"]);
+    let edges = |pg: &Pg| -> Vec<(String, String, String)> {
+        pg.query(
+            "SELECT src, dst, kind FROM edges WHERE origin IN ('work', 'friction') ORDER BY 1, 2",
+            &[],
+        )
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .collect()
+    };
+    let both = vec![
+        (
+            "alpha:src/deliver.rs".to_string(),
+            "work:hub-t1".to_string(),
+            "reported-in".to_string(),
+        ),
+        (
+            "work:hub-t2".to_string(),
+            "work:hub-t1".to_string(),
+            "resolves".to_string(),
+        ),
+    ];
+    assert_eq!(edges(pg), both);
+    let row = |pg: &Pg, id: &str| -> (String, String, String) {
+        let r = &pg
+            .query(
+                "SELECT seed, sync_key, updated_at::text FROM entities WHERE id = $1",
+                &[&id],
+            )
+            .unwrap()[0];
+        (r.get(0), r.get(1), r.get(2))
+    };
+    let t2_before = row(pg, "work:hub-t2");
+    // The report gets a resolution: its row alone is written again.
+    let (mut report2, _) = work_pair(2);
+    report2.state = "done".into();
+    report2.outcome = "commit".into();
+    report2.resolution = "fixed by hub-t2".into();
+    let n = super::side::work_note(&report2, &projects);
+    let rep =
+        super::sync::sync_side_ids(pg, "work", &[n], &["work:hub-t1".to_string()]).unwrap();
+    assert_eq!((rep.written, rep.deleted), (1, 0), "{rep:?}");
+    assert!(row(pg, "work:hub-t1").0.ends_with("Fix: fixed by hub-t2"));
+    assert_eq!(row(pg, "work:hub-t2"), t2_before, "the other row is untouched");
+    assert_eq!(edges(pg), both, "its edges came back from its own note");
+    // The same note again writes nothing.
+    let n = super::side::work_note(&report2, &projects);
+    let rep =
+        super::sync::sync_side_ids(pg, "work", &[n], &["work:hub-t1".to_string()]).unwrap();
+    assert_eq!((rep.written, rep.deleted), (0, 0), "{rep:?}");
+    // The task reopened (out of the corpus): its row and edge go.
+    let rep = super::sync::sync_side_ids(pg, "work", &[], &["work:hub-t2".to_string()]).unwrap();
+    assert_eq!(rep.deleted, 1);
+    assert_eq!(ids(pg), ["work:hub-t1"]);
+    assert_eq!(edges(pg), both[..1]);
+    // A note the ids don't name is refused.
+    let n = super::side::work_note(&report2, &projects);
+    assert!(super::sync::sync_side_ids(pg, "work", &[n], &["work:hub-t2".to_string()]).is_err());
+    assert_eq!(super::sync::side_ids(pg, "work").unwrap(), ["work:hub-t1"]);
+}
+
+/// Memory notes and work items: written by the sync from what the
 /// caller read, tied to the files they name, searched in their own groups,
 /// and never in a flat search's list.
 #[test]
@@ -978,7 +1178,7 @@ fn side_corpora_and_groups() {
     let Some(t) = throwaway("side") else { return };
     let pg = &t.0;
     let (dir, ix) = fixture();
-    // A Claude Code-style memory dir for the alpha project, and a friction entry.
+    // A Claude Code-style memory dir for the alpha project, and a report.
     let alpha = dir.path().join("dev/alpha").to_string_lossy().into_owned();
     let enc: String = alpha
         .chars()
@@ -1005,13 +1205,13 @@ fn side_corpora_and_groups() {
     assert_eq!(side.len(), 1, "MEMORY.md is an index, left out");
     assert_eq!(side[0].id, "memory:alpha/feedback_quokka.md");
     assert_eq!(side[0].project, "alpha");
-    side.push(super::side::friction_note(
-        &super::side::FrictionEntry {
-            uid: "u1".into(),
-            kind: "bug".into(),
-            status: "open".into(),
-            summary: "wombat flag ignored".into(),
-            detail: "Passing the wombat flag in `src/deliver.rs` does nothing.".into(),
+    side.push(super::side::work_note(
+        &super::side::WorkItem {
+            id: "u1".into(),
+            kind: "report".into(),
+            state: "open".into(),
+            title: "wombat flag ignored".into(),
+            body: "Passing the wombat flag in `src/deliver.rs` does nothing.".into(),
             cwd: alpha.clone(),
             ..Default::default()
         },
@@ -1022,7 +1222,7 @@ fn side_corpora_and_groups() {
     // Tied to the files they name.
     let edges: Vec<(String, String, String)> = pg
         .query(
-            "SELECT src, dst, kind FROM edges WHERE origin IN ('memory', 'friction') ORDER BY 1",
+            "SELECT src, dst, kind FROM edges WHERE origin IN ('memory', 'work') ORDER BY 1",
             &[],
         )
         .unwrap()
@@ -1034,7 +1234,7 @@ fn side_corpora_and_groups() {
         vec![
             (
                 "alpha:src/deliver.rs".into(),
-                "friction:u1".into(),
+                "work:u1".into(),
                 "reported-in".into()
             ),
             (
@@ -1073,7 +1273,7 @@ fn side_corpora_and_groups() {
     let names: Vec<&str> = groups.iter().map(|g| g.corpus.as_str()).collect();
     assert_eq!(
         names,
-        vec!["code", "prose", "memory", "friction", "session"]
+        vec!["code", "prose", "memory", "work", "session"]
     );
     assert_eq!(groups[2].hits[0].id, "memory:alpha/feedback_quokka.md");
     assert!(groups[3].hits.is_empty() && groups[3].note.is_some());
@@ -1088,7 +1288,16 @@ fn side_corpora_and_groups() {
     );
     let w =
         super::search::search_grouped(pg, &opts("wombat"), None, Default::default(), None).unwrap();
-    assert_eq!(w.groups.unwrap()[3].hits[0].id, "friction:u1");
+    assert_eq!(w.groups.unwrap()[3].hits[0].id, "work:u1");
+    // `--corpus friction` is the work corpus, by its old name.
+    let o = SearchOptions {
+        corpora: vec!["friction".into()],
+        ..opts("wombat")
+    };
+    let f = super::search::search_grouped(pg, &o, None, Default::default(), None).unwrap();
+    let fg = f.groups.as_ref().unwrap();
+    assert_eq!((fg.len(), fg[0].corpus.as_str()), (1, "work"));
+    assert_eq!(fg[0].hits[0].id, "work:u1");
     // --corpus restricts.
     let o = SearchOptions {
         corpora: vec!["memory".into()],
@@ -1115,7 +1324,7 @@ fn side_corpora_and_groups() {
         super::embed_pg::drain(pg, &Unit, 0, |_, _| {}).unwrap();
         let left: i64 = pg
             .query(
-                "SELECT count(*) FROM entities WHERE embed AND vec_key <> text_key AND corpus IN ('memory', 'friction')",
+                "SELECT count(*) FROM entities WHERE embed AND vec_key <> text_key AND corpus IN ('memory', 'work')",
                 &[],
             )
             .unwrap()[0]
@@ -1124,11 +1333,11 @@ fn side_corpora_and_groups() {
     }
     // A sync without side notes leaves them; with none, they go.
     super::sync::sync(&ix.conn, pg, false).unwrap();
-    assert_eq!(corpus("friction:u1"), "friction");
+    assert_eq!(corpus("work:u1"), "work");
     super::sync::sync_with(&ix.conn, pg, false, Some(&[])).unwrap();
     let n: i64 = pg
         .query(
-            "SELECT count(*) FROM entities WHERE corpus IN ('memory', 'friction')",
+            "SELECT count(*) FROM entities WHERE corpus IN ('memory', 'work')",
             &[],
         )
         .unwrap()[0]
@@ -1317,7 +1526,7 @@ fn sessions_corpus() {
     let p = groups.iter().find(|g| g.corpus == "pasted").unwrap();
     assert_eq!(p.hits[0].id, "session:claude:s1#pasted");
     let mut without = opts("secret paste");
-    without.corpora = ["code", "prose", "memory", "friction", "session"]
+    without.corpora = ["code", "prose", "memory", "work", "session"]
         .map(String::from)
         .to_vec();
     let g = super::search::search_grouped(pg, &without, None, Default::default(), None).unwrap();

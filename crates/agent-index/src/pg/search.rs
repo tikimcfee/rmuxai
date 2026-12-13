@@ -930,7 +930,7 @@ pub fn search(
 /// Two fused statements: the crawled corpora (code and prose) as one flat
 /// search, whose first `o.limit` are `hits` exactly as a flat search gives
 /// them and whose order the code and prose groups take; and the side
-/// corpora (memory, friction) as another, each reranked on its own.
+/// corpora (memory, work) as another, each reranked on its own.
 pub fn search_grouped(
     pg: &Pg,
     o: &SearchOptions,
@@ -942,7 +942,14 @@ pub fn search_grouped(
     let asked: Vec<String> = if o.corpora.is_empty() {
         CORPORA.iter().map(|s| s.to_string()).collect()
     } else {
-        o.corpora.clone()
+        let mut cs: Vec<String> = Vec::new();
+        for c in &o.corpora {
+            let c = crate::config::corpus_name(c).to_string();
+            if !cs.contains(&c) {
+                cs.push(c);
+            }
+        }
+        cs
     };
     for c in &asked {
         if !CORPORA.contains(&c.as_str()) {
@@ -1005,7 +1012,7 @@ pub fn search_grouped(
                 for (k, v) in r.ms {
                     *main
                         .ms
-                        .entry(format!("{k} (memory, friction)"))
+                        .entry(format!("{k} (memory, work)"))
                         .or_insert(0.0) += v;
                 }
                 main.absent.retain(|t| r.absent.contains(t));

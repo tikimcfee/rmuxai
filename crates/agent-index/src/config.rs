@@ -33,7 +33,8 @@ pub struct Config {
     /// weigh 1.
     pub lists: BTreeMap<String, f64>,
     pub priors: Priors,
-    /// Per corpus (`code`, `prose`, `session`, `memory`, `friction`).
+    /// Per corpus (`code`, `prose`, `session`, `memory`, `work`; a
+    /// `friction` table is read as `work`'s).
     pub corpora: BTreeMap<String, Corpus>,
     pub chunks: Chunks,
     pub cards: Cards,
@@ -548,10 +549,10 @@ pub struct Corpus {
     /// A positive score in this corpus is multiplied by this.
     pub boost: f64,
     /// Results its group shows (default: code 8, prose 5, memory 3,
-    /// friction 3).
+    /// work 3).
     pub limit: Option<usize>,
     /// Its group's share of `--budget`, in tokens (default: code 700,
-    /// prose 450, memory 200, friction 150).
+    /// prose 450, memory 200, work 150).
     pub budget: Option<usize>,
 }
 
@@ -568,7 +569,21 @@ impl Default for Corpus {
 /// The corpora a grouped search answers from, in the order shown. `pasted`
 /// is what people pasted into sessions, kept apart from the sessions' own
 /// text (`pg::sessions`), so a search can leave it out.
-pub const CORPORA: &[&str] = &["code", "prose", "memory", "friction", "session", "pasted"];
+pub const CORPORA: &[&str] = &["code", "prose", "memory", "work", "session", "pasted"];
+
+/// A corpus's name as the index keeps it: `friction`, the work corpus's
+/// name before it held tasks too, is `work`.
+pub fn corpus_name(name: &str) -> &str {
+    if name == "friction" { "work" } else { name }
+}
+
+/// Moves a per-corpus table's `friction` entry to `work` (when `work` has
+/// none of its own).
+fn alias_friction<V>(map: &mut BTreeMap<String, V>) {
+    if let Some(v) = map.remove("friction") {
+        map.entry("work".into()).or_insert(v);
+    }
+}
 
 /// What memory notes the sync reads.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -588,13 +603,15 @@ impl Default for Memory {
     }
 }
 
-/// Where the friction box is read from.
+/// Where the work corpus (reports and closed tasks) is read from. The table
+/// keeps its name from when the corpus held friction reports alone.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct Friction {
-    /// Another agent's rmuxai.db, opened read only; "" is this agent's.
+    /// Another agent's rmuxai.db, opened read only; "" is this agent's (on
+    /// a host without the task store, the hub's, over the bus).
     pub store: String,
-    /// Leave the friction corpus out.
+    /// Leave the work corpus out.
     pub off: bool,
 }
 
@@ -720,7 +737,7 @@ pub struct Embedder {
     /// Vectors on chunks too (`[embedder.chunks]`).
     #[serde(skip_serializing_if = "ChunkVecs::is_default")]
     pub chunks: ChunkVecs,
-    /// A model for a corpus (code, prose, session, memory, friction), over
+    /// A model for a corpus (code, prose, session, memory, work), over
     /// `model`: `[embedder.corpus] code = "coderankembed"`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub corpus: BTreeMap<String, String>,
@@ -869,7 +886,7 @@ impl Default for Reranker {
                 ("prose", 20),
                 ("session", 20),
                 ("memory", 10),
-                ("friction", 10),
+                ("work", 10),
             ]
             .map(|(k, v)| (k.to_string(), v))
             .into(),
@@ -1009,7 +1026,10 @@ pub fn default_path() -> Option<PathBuf> {
 impl Config {
     /// Parses a file's text; an empty text is the defaults.
     pub fn parse(text: &str) -> Result<Config> {
-        let c: Config = toml::from_str(text)?;
+        let mut c: Config = toml::from_str(text)?;
+        alias_friction(&mut c.corpora);
+        alias_friction(&mut c.embedder.corpus);
+        alias_friction(&mut c.reranker.depth);
         c.check()?;
         Ok(c)
     }

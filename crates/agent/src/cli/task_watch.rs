@@ -1256,6 +1256,151 @@ fn run_over_bus_sock(
     res
 }
 
+/// What a task event says changed, for a subscriber that reads the items
+/// again itself (the index watcher's work feed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TaskChange {
+    /// This item changed.
+    Id(String),
+    /// Any item may have changed: the subscription just started, the bus
+    /// reconnected or dropped events, a host came back, or an event named
+    /// no item.
+    All,
+}
+
+/// Follows task-store change events on the same transport as `agent task
+/// watch` (control.sock's `events_subscribe`, else bus.sock's subscription;
+/// no polling, no timers), handing each to `on`: [`TaskChange::All`] first,
+/// once subscribed. Returns when the transport ends or `on` says to stop
+/// (false); an error when it can't subscribe or the link breaks. It never
+/// installs signal handlers: Ctrl-C still ends the process that runs it.
+pub(crate) fn follow_task_changes(
+    control_sock: &std::path::Path,
+    connect: &super::root::BusConnector,
+    on: &mut dyn FnMut(TaskChange) -> bool,
+) -> anyhow::Result<()> {
+    if let Ok(stream) = UnixStream::connect(control_sock) {
+        return follow_over_control_sock(stream, on);
+    }
+    follow_over_bus_sock(connect, on)
+}
+
+fn follow_over_control_sock(
+    stream: UnixStream,
+    on: &mut dyn FnMut(TaskChange) -> bool,
+) -> anyhow::Result<()> {
+    let interrupts = Interrupts::inert();
+    let mut client = ControlClient::new(stream)?;
+    let hello = client.send_op(
+        ControlOp::Hello {
+            client: "agent-index-watch".to_string(),
+        },
+        None,
+        &interrupts,
+    )?;
+    if !hello.ok {
+        anyhow::bail!("control.sock hello failed: {}", clean_line(&hello.error));
+    }
+    let sub = client.send_op(
+        ControlOp::EventsSubscribe { hosts: Vec::new() },
+        None,
+        &interrupts,
+    )?;
+    if !sub.ok {
+        anyhow::bail!(
+            "control.sock events_subscribe failed: {}",
+            clean_line(&sub.error)
+        );
+    }
+    if !on(TaskChange::All) {
+        return Ok(());
+    }
+    loop {
+        let ev = match client.next_event(None, &interrupts)? {
+            EventOutcome::Event(ev) => ev,
+            EventOutcome::Interrupted | EventOutcome::TimedOut => return Ok(()),
+        };
+        let change = match *ev {
+            KindedEvent::Changed(c) if c.what == CHANGED_TASKS => {
+                if c.id.is_empty() {
+                    TaskChange::All
+                } else {
+                    TaskChange::Id(c.id)
+                }
+            }
+            KindedEvent::Connected { reason, .. }
+                if matches!(reason.as_str(), "reconnected" | "dropped") =>
+            {
+                TaskChange::All
+            }
+            KindedEvent::Alive { up: true, .. } => TaskChange::All,
+            _ => continue,
+        };
+        if !on(change) {
+            return Ok(());
+        }
+    }
+}
+
+fn follow_over_bus_sock(
+    connect: &super::root::BusConnector,
+    on: &mut dyn FnMut(TaskChange) -> bool,
+) -> anyhow::Result<()> {
+    let nc = connect().context("connecting to the agent bus for task events")?;
+    let keys = [
+        SubscribeKey::Put(subject_changed("*")),
+        SubscribeKey::Alive(subject_alive("*")),
+    ];
+    let mut sub = match nc.subscribe_keys(&keys) {
+        Ok(s) => s,
+        Err(e) => {
+            nc.close();
+            return Err(e.context("subscribing to task change events on the bus"));
+        }
+    };
+    let _ = nc.flush_timeout(SUBSCRIBE_FLUSH_TIMEOUT);
+    let watch_ctx = Context::background();
+    let res = (|| -> anyhow::Result<()> {
+        if !on(TaskChange::All) {
+            return Ok(());
+        }
+        loop {
+            let msg = sub
+                .next_msg_ctx(&watch_ctx)
+                .context("the bus's task event subscription closed")?;
+            if sub.take_dropped() && !on(TaskChange::All) {
+                return Ok(());
+            }
+            if !host_of_key(&msg.subject, "alive").is_empty() {
+                if !msg.is_delete() && !on(TaskChange::All) {
+                    return Ok(());
+                }
+                continue;
+            }
+            if msg.is_delete() || host_of_key(&msg.subject, "changed").is_empty() {
+                continue;
+            }
+            let Ok(ev) = decode_changed_event(&msg) else {
+                continue;
+            };
+            if ev.what != CHANGED_TASKS {
+                continue;
+            }
+            let change = if ev.id.is_empty() {
+                TaskChange::All
+            } else {
+                TaskChange::Id(ev.id)
+            };
+            if !on(change) {
+                return Ok(());
+            }
+        }
+    })();
+    let _ = sub.unsubscribe();
+    nc.close();
+    res
+}
+
 #[cfg(test)]
 #[path = "task_watch_test.rs"]
 mod task_watch_test;

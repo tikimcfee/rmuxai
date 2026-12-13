@@ -36,7 +36,7 @@ use crate::names;
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SyncReport {
     pub entities: usize,
-    /// Of them, memory notes, friction entries and sessions.
+    /// Of them, memory notes, work items and sessions.
     pub side: usize,
     pub side_edges: usize,
     /// What reading the sessions did (set by the caller that read them).
@@ -274,7 +274,7 @@ pub fn chunk_text(text: &str, markdown: bool, c: &ChunkCfg) -> Vec<Chunk> {
 /// One entity as the sync writes it.
 struct Out {
     e: Entity,
-    /// code, prose, memory, friction (see [`corpus_of`]).
+    /// code, prose, or a side corpus (see [`corpus_of`]).
     corpus: String,
     /// A note's text to cut into chunks (memory); None for a file, whose
     /// chunks are cut from the file on disk.
@@ -684,9 +684,14 @@ fn read_ledger(
 
 /// The corpora that come from outside the crawl: their entities are written
 /// by the sync from what the caller read (memory notes from their
-/// directories, friction entries from the agent store, sessions and what was
-/// pasted into them from their transcripts).
-pub const SIDE_CORPORA: &[&str] = &["memory", "friction", "session", "pasted"];
+/// directories, work items from the hub task store, sessions and what was
+/// pasted into them from their transcripts). `friction` is the work
+/// corpus's name before it (S2): its rows and edges are still the side's,
+/// so the first sync with side notes removes them.
+pub const SIDE_CORPORA: &[&str] = &["memory", "work", "friction", "session", "pasted"];
+
+/// The side corpora's edges' origins, as SQL (`origin IN (...)`).
+const SIDE_ORIGINS: &str = "('memory', 'work', 'friction', 'session')";
 
 /// A chunk a side note brings cut already (a session's turns), with its meta
 /// (the corpus is added).
@@ -702,11 +707,11 @@ pub struct SideChunk {
 /// One note of a side corpus, as the caller read it.
 #[derive(Debug, Clone, Default)]
 pub struct SideNote {
-    /// `memory:<project>/<file>`, `friction:<uid>`, `session:<harness>:<id>`.
+    /// `memory:<project>/<file>`, `work:<item id>`, `session:<harness>:<id>`.
     pub id: String,
-    /// memory, friction, session.
+    /// memory, work, session.
     pub corpus: String,
-    /// note, friction, session.
+    /// note, report, task, session.
     pub kind: String,
     /// Unchanged since the last sync (its key matches): the row, chunks and
     /// edges it has stay, and nothing else here is read.
@@ -731,14 +736,19 @@ pub struct SideNote {
     pub body: String,
     /// Paths it names (backticked), to tie it to the files they are.
     pub refs: Vec<String>,
-    /// Its status or kind, a short line (friction: `open, bug`).
+    /// Edges between notes of its corpus, (source note, target note, kind):
+    /// a work item's `resolves` and `duplicates` links. Either end may give
+    /// one; an edge is written once, and only while both ends are notes.
+    pub note_edges: Vec<(String, String, String)>,
+    /// Its status or kind, a short line (work: `open, report, by ...`).
     pub status: String,
 }
 
 /// Side notes as the sync writes them, and the edges from the files they
 /// name: (file, note) rows, `noted-in` for memory and `reported-in` for
-/// friction, resolved against the crawled files by path (a path relative
-/// to the note's project first, else one file's path ending with it).
+/// work items, resolved against the crawled files by path (a path relative
+/// to the note's project first, else one file's path ending with it); and
+/// the edges between notes they give ([`SideNote::note_edges`]), each once.
 fn side_rows(
     side: &[SideNote],
     files: &[(String, String, String)],
@@ -771,6 +781,7 @@ fn side_rows(
     };
     let mut outs = Vec::new();
     let mut edges = Vec::new();
+    let mut note_edges: HashSet<(&str, &str, &str)> = HashSet::new();
     for n in side.iter().filter(|n| !n.keep) {
         let e = Entity {
             id: n.id.clone(),
@@ -865,6 +876,22 @@ fn side_rows(
                 String::new(),
                 String::new(),
             ]);
+        }
+        // Note → note (a task resolving a report): written once, whichever
+        // end gave it.
+        for (src, dst, kind) in &n.note_edges {
+            if note_edges.insert((src.as_str(), dst.as_str(), kind.as_str())) {
+                edges.push(vec![
+                    src.clone(),
+                    dst.clone(),
+                    kind.clone(),
+                    "1".into(),
+                    n.corpus.clone(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                ]);
+            }
         }
         let kind = if n.corpus == "memory" {
             "noted-in"
@@ -990,12 +1017,12 @@ fn copy_in(tx: &mut postgres::Transaction, table: &str, cols: &str, rows: &str) 
 }
 
 /// Mirrors the ledger into Postgres (see the module's doc), leaving the side
-/// corpora (memory, friction) as they are.
+/// corpora (memory, work, sessions) as they are.
 pub fn sync(sq: &Connection, pg: &Pg, rebuild: bool) -> Result<SyncReport> {
     sync_with(sq, pg, rebuild, None)
 }
 
-/// [`sync`], and with `side` the memory and friction corpora too: their
+/// [`sync`], and with `side` the side corpora too (memory, work, sessions): their
 /// notes become exactly these (a note not given is removed). A rebuild
 /// without `side` leaves them out until the next sync with it.
 pub fn sync_with(
@@ -1195,29 +1222,7 @@ fn sync_inner(
         .filter(|id| !ledger_ids.contains(id.as_str()) && !kept_ids.contains(id.as_str()))
         .cloned()
         .collect();
-    if !gone.is_empty() {
-        tx.execute("DELETE FROM entities WHERE id = ANY($1)", &[&gone])?;
-        tx.execute("DELETE FROM labels WHERE entity_id = ANY($1)", &[&gone])?;
-        tx.execute(
-            "DELETE FROM embed_queue WHERE entity_id = ANY($1)",
-            &[&gone],
-        )?;
-        // Other models' vectors (pg::vecs), which hold no key to entities.
-        let tables: Vec<String> = tx
-            .query(
-                "SELECT tablename FROM pg_tables WHERE schemaname = $1 AND tablename LIKE 'vec\\_%'",
-                &[&pg.schema],
-            )?
-            .into_iter()
-            .map(|r| r.get(0))
-            .collect();
-        for t in tables {
-            tx.execute(
-                &format!("DELETE FROM {t} WHERE entity_id = ANY($1)"),
-                &[&gone],
-            )?;
-        }
-    }
+    delete_entities(&mut tx, &pg.schema, &gone)?;
     rep.deleted = gone.len();
 
     // Entities new or changed.
@@ -1225,6 +1230,310 @@ fn sync_inner(
         .iter()
         .filter(|o| have.get(&o.e.id) != Some(&o.sync_key))
         .collect();
+    let rechunk = upsert_entities(&mut tx, &changed, &labels, &mtimes, &mut rep)?;
+    // Files' mtimes, for the search's stale check (fresh::check): a written
+    // row took its own; the rest (a file touched, not changed: its sync key
+    // holds) are set apart, only where they moved.
+    {
+        let mut buf = String::new();
+        for (id, m) in &mtimes {
+            copy_row(&mut buf, &[id, &m.to_string()]);
+        }
+        tx.batch_execute(
+            "CREATE TEMP TABLE stage_mtime (id text PRIMARY KEY, mtime bigint) ON COMMIT DROP",
+        )?;
+        copy_in(&mut tx, "stage_mtime", "id, mtime", &buf)?;
+        rep.mtimes = tx.execute(
+            "UPDATE entities e SET mtime = s.mtime FROM stage_mtime s
+             WHERE e.id = s.id AND e.mtime IS DISTINCT FROM s.mtime",
+            &[],
+        )? as usize;
+    }
+    phase(&mut rep, "entities");
+
+    // Chunks of the files whose content changed, cut from the file on disk.
+    write_chunks(&mut tx, &rows, &rechunk, &projects, cfg, &mut rep)?;
+    // Document frequencies of the crawled chunks (a memory note's words
+    // don't make a code word common), when the chunks changed, or were never
+    // counted this way at this floor.
+    let floor = cfg.chunks.lexeme_floor;
+    let how = format!("{floor} crawled");
+    let counted: bool = tx
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM lexemes)
+                AND coalesce((SELECT value FROM meta WHERE key = 'lexeme_floor'), '') = $1",
+            &[&how],
+        )?
+        .get(0);
+    if scope.is_some() {
+        // The watcher's flush leaves the count (a scan of every chunk) to
+        // the next full sync: a few files' words barely move it.
+        if !rechunk.is_empty() {
+            tx.execute("DELETE FROM meta WHERE key = 'lexeme_floor'", &[])?;
+        }
+    } else if !rechunk.is_empty() || rebuild || !counted {
+        let crawled = "WHERE coalesce(meta->>''corpus'', ''code'') IN (''code'', ''prose'')";
+        tx.batch_execute(&format!(
+            "DELETE FROM lexemes;
+             INSERT INTO lexemes (config, word, ndoc)
+             SELECT 'simple', word, ndoc FROM ts_stat('SELECT tsv_simple FROM chunks {crawled}') WHERE ndoc >= {floor}
+             UNION ALL
+             SELECT 'english', word, ndoc FROM ts_stat('SELECT tsv_en FROM chunks {crawled}') WHERE ndoc >= {floor};
+             INSERT INTO meta (key, value) VALUES ('lexeme_floor', '{how}')
+                 ON CONFLICT (key) DO UPDATE SET value = excluded.value;"
+        ))?;
+    }
+    phase(&mut rep, "chunks");
+
+    // Edges, by a digest of the whole table.
+    let meta_get = |tx: &mut postgres::Transaction, k: &str| -> Result<String> {
+        Ok(tx
+            .query_opt("SELECT value FROM meta WHERE key = $1", &[&k])?
+            .map(|r| r.get(0))
+            .unwrap_or_default())
+    };
+    let (d, erows) = digest(sq, EDGES_SQL)?;
+    rep.edges = erows.len();
+    if meta_get(&mut tx, "edges")? != d {
+        rep.edges_replaced = true;
+        tx.batch_execute(&format!(
+            "CREATE TEMP TABLE stage_edges ON COMMIT DROP AS SELECT {EDGE_COLS} FROM edges WITH NO DATA"
+        ))?;
+        let mut buf = String::new();
+        for r in &erows {
+            copy_row(&mut buf, &r.iter().map(String::as_str).collect::<Vec<_>>());
+        }
+        copy_in(&mut tx, "stage_edges", EDGE_COLS, &buf)?;
+        // The side corpora's edges (origin memory, work, session) are theirs.
+        tx.batch_execute(&format!(
+            "DELETE FROM edges e WHERE e.origin NOT IN {SIDE_ORIGINS} AND NOT EXISTS (
+                 SELECT 1 FROM stage_edges s WHERE s.src = e.src AND s.dst = e.dst AND s.kind = e.kind);
+             INSERT INTO edges ({EDGE_COLS}) SELECT {EDGE_COLS} FROM stage_edges
+             ON CONFLICT (src, dst, kind) DO UPDATE SET weight = excluded.weight, origin = excluded.origin,
+                 evidence = excluded.evidence, src_key = excluded.src_key, dst_key = excluded.dst_key
+             WHERE (edges.weight, edges.origin, edges.evidence, edges.src_key, edges.dst_key)
+                 IS DISTINCT FROM (excluded.weight, excluded.origin, excluded.evidence, excluded.src_key, excluded.dst_key);"
+        ))?;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('edges', $1) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            &[&d],
+        )?;
+    }
+    // The side corpora's edges, made again from their notes.
+    if side.is_some() {
+        // A kept note's edges stay (they are what its last read made).
+        tx.execute(
+            &format!(
+                "DELETE FROM edges WHERE origin IN {SIDE_ORIGINS}
+                 AND NOT (src = ANY($1) OR dst = ANY($1))"
+            ),
+            &[&kept],
+        )?;
+        insert_side_edges(&mut tx, &side_edges)?;
+        rep.side_edges = side_edges.len();
+    }
+    for (table, sql, cols) in SMALL {
+        let (d, trows) = digest(sq, sql)?;
+        if meta_get(&mut tx, table)? == d {
+            continue;
+        }
+        rep.tables_replaced.push(table.to_string());
+        tx.batch_execute(&format!("DELETE FROM {table}"))?;
+        let mut buf = String::new();
+        for r in &trows {
+            copy_row(&mut buf, &r.iter().map(String::as_str).collect::<Vec<_>>());
+        }
+        copy_in(&mut tx, table, cols, &buf)?;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            &[table, &d],
+        )?;
+    }
+    phase(&mut rep, "edges and tables");
+
+    if rebuild {
+        // Vectors whose card text is unchanged come back.
+        tx.batch_execute(
+            "UPDATE entities e SET card_vec = k.card_vec, vec_key = k.vec_key
+             FROM keep_vec k WHERE k.id = e.id AND k.vec_key = e.text_key;
+             DELETE FROM embed_queue q USING entities e
+             WHERE e.id = q.entity_id AND e.vec_key = e.text_key AND e.card_vec IS NOT NULL;",
+        )?;
+    }
+    // Statistics, when much was written (a cold sync's plans depend on them).
+    if rebuild || rep.written > 1000 || rep.chunks > 1000 {
+        tx.batch_execute("ANALYZE entities; ANALYZE chunks; ANALYZE labels; ANALYZE edges;")?;
+    }
+    rep.ms = start.elapsed().as_millis();
+    tx.execute(
+        "UPDATE runs SET finished = now(), coverage = $2 WHERE id = $1",
+        &[&run_id, &serde_json::to_value(&rep)?],
+    )?;
+    tx.commit()?;
+    drop(c);
+    phase(&mut rep, "commit");
+    // After much was written, the visibility map (which pg_search's heap
+    // checks and index-only scans read) and the statistics; VACUUM can't run
+    // inside the transaction.
+    if rebuild || rep.written > 1000 || rep.chunks > 1000 {
+        // One statement each: several in one batch are one transaction.
+        pg.batch("VACUUM (ANALYZE) entities")?;
+        pg.batch("VACUUM (ANALYZE) chunks")?;
+        phase(&mut rep, "vacuum");
+    }
+    rep.ms = start.elapsed().as_millis();
+    Ok(rep)
+}
+
+/// One side corpus's notes, brought up to date by id: each of `ids` (note
+/// ids, `work:<item id>`) is written from the note in `notes` that has it,
+/// or removed when none does; every other row stays as it is. The
+/// watcher's upsert for a work item that changed (docs/INDEX-V2.md, "The
+/// work corpus"); the full side sync ([`sync_with`]) is the catch-up.
+pub fn sync_side_ids(
+    pg: &Pg,
+    corpus: &str,
+    notes: &[SideNote],
+    ids: &[String],
+) -> Result<SyncReport> {
+    let start = Instant::now();
+    let mut rep = SyncReport::default();
+    let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    if let Some(n) = notes
+        .iter()
+        .find(|n| n.corpus != corpus || n.keep || !wanted.contains(n.id.as_str()))
+    {
+        bail!(
+            "sync_side_ids: note {} isn't a {corpus} note named in the ids (or is a kept one)",
+            n.id
+        );
+    }
+    if ids.is_empty() {
+        return Ok(rep);
+    }
+    let cfg = &pg.cfg;
+    let mut c = pg.client();
+    let mut tx = c.transaction()?;
+    // The full sync's lock: a partial upsert waits for a sync's commit.
+    tx.execute(
+        "SELECT pg_advisory_xact_lock(hashtext('agent-index sync ' || $1))",
+        &[&pg.schema],
+    )?;
+    // The files the notes name, by path or base name, and the projects.
+    let refs: Vec<String> = notes
+        .iter()
+        .flat_map(|n| n.refs.iter())
+        .map(|r| r.trim_start_matches("./").trim_end_matches('/').to_string())
+        .filter(|r| !r.is_empty())
+        .collect();
+    let bases: Vec<String> = refs
+        .iter()
+        .map(|r| r.rsplit('/').next().unwrap_or(r).to_string())
+        .collect();
+    let files: Vec<(String, String, String)> = if refs.is_empty() {
+        Vec::new()
+    } else {
+        tx.query(
+            "SELECT id, project, rel FROM entities WHERE kind = 'file'
+             AND (rel = ANY($1) OR regexp_replace(rel, '^.*/', '') = ANY($2))",
+            &[&refs, &bases],
+        )?
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .collect()
+    };
+    let projects: HashMap<String, String> = tx
+        .query("SELECT name, path FROM projects", &[])?
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    let (rows, edges) = side_rows(notes, &files, &projects, cfg);
+    rep.side = rows.len();
+    rep.entities = rows.len();
+    let have: HashMap<String, String> = tx
+        .query(
+            "SELECT id, sync_key FROM entities WHERE id = ANY($1) AND corpus = $2",
+            &[&ids, &corpus],
+        )?
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    let given: HashSet<&str> = rows.iter().map(|o| o.e.id.as_str()).collect();
+    let gone: Vec<String> = have
+        .keys()
+        .filter(|id| !given.contains(id.as_str()))
+        .cloned()
+        .collect();
+    delete_entities(&mut tx, &pg.schema, &gone)?;
+    rep.deleted = gone.len();
+    let changed: Vec<&Out> = rows
+        .iter()
+        .filter(|o| have.get(&o.e.id) != Some(&o.sync_key))
+        .collect();
+    let rechunk = upsert_entities(&mut tx, &changed, &Labels::new(), &HashMap::new(), &mut rep)?;
+    write_chunks(&mut tx, &rows, &rechunk, &projects, cfg, &mut rep)?;
+    // The notes' edges, made again: theirs from either end (an edge between
+    // two notes goes when either is rewritten, and comes back from both).
+    tx.execute(
+        "DELETE FROM edges WHERE origin = $1 AND (src = ANY($2) OR dst = ANY($2))",
+        &[&corpus, &ids],
+    )?;
+    insert_side_edges(&mut tx, &edges)?;
+    rep.side_edges = edges.len();
+    tx.commit()?;
+    rep.ms = start.elapsed().as_millis();
+    Ok(rep)
+}
+
+/// The ids a side corpus holds now.
+pub fn side_ids(pg: &Pg, corpus: &str) -> Result<Vec<String>> {
+    Ok(pg
+        .query("SELECT id FROM entities WHERE corpus = $1", &[&corpus])?
+        .into_iter()
+        .map(|r| r.get(0))
+        .collect())
+}
+
+/// Removes these entities and what hangs on them (labels, the embed queue,
+/// other models' vectors; chunks go with the row).
+fn delete_entities(tx: &mut postgres::Transaction, schema: &str, gone: &[String]) -> Result<()> {
+    if gone.is_empty() {
+        return Ok(());
+    }
+    tx.execute("DELETE FROM entities WHERE id = ANY($1)", &[&gone])?;
+    tx.execute("DELETE FROM labels WHERE entity_id = ANY($1)", &[&gone])?;
+    tx.execute(
+        "DELETE FROM embed_queue WHERE entity_id = ANY($1)",
+        &[&gone],
+    )?;
+    // Other models' vectors (pg::vecs), which hold no key to entities.
+    let tables: Vec<String> = tx
+        .query(
+            "SELECT tablename FROM pg_tables WHERE schemaname = $1 AND tablename LIKE 'vec\\_%'",
+            &[&schema],
+        )?
+        .into_iter()
+        .map(|r| r.get(0))
+        .collect();
+    for t in tables {
+        tx.execute(
+            &format!("DELETE FROM {t} WHERE entity_id = ANY($1)"),
+            &[&gone],
+        )?;
+    }
+    Ok(())
+}
+
+/// Writes the new or changed rows (and their labels) in one upsert, queues
+/// the ones whose card text changed for embedding, and says which need
+/// cutting into chunks again: (id, new chunk key).
+fn upsert_entities(
+    tx: &mut postgres::Transaction,
+    changed: &[&Out],
+    labels: &Labels,
+    mtimes: &HashMap<String, i64>,
+    rep: &mut SyncReport,
+) -> Result<Vec<(String, String)>> {
     rep.written = changed.len();
     let mut rechunk: Vec<(String, String)> = Vec::new();
     if !changed.is_empty() {
@@ -1237,7 +1546,7 @@ fn sync_inner(
                 let m = mtimes.get(&o.e.id).copied().unwrap_or(0).to_string();
                 o.copy_with(&mut buf, Some(&m));
             }
-            copy_in(&mut tx, "stage_entities", STAGE_COLS, &buf)?;
+            copy_in(tx, "stage_entities", STAGE_COLS, &buf)?;
         }
         let sets = STAGE_COLS
             .split(", ")
@@ -1286,7 +1595,7 @@ fn sync_inner(
         let ids: Vec<String> = changed.iter().map(|o| o.e.id.clone()).collect();
         tx.execute("DELETE FROM labels WHERE entity_id = ANY($1)", &[&ids])?;
         let mut buf = String::new();
-        for o in &changed {
+        for o in changed {
             for l in labels.get(&o.e.id).into_iter().flatten() {
                 let w = l.5.to_string();
                 copy_row(&mut buf, &[&o.e.id, &l.0, &l.1, &l.2, &l.3, &l.4, &w, &l.6]);
@@ -1294,7 +1603,7 @@ fn sync_inner(
             }
             if buf.len() > 8 << 20 {
                 copy_in(
-                    &mut tx,
+                    tx,
                     "labels",
                     "entity_id, label, norm, compact, kind, origin, weight, evidence",
                     &buf,
@@ -1303,40 +1612,32 @@ fn sync_inner(
             }
         }
         copy_in(
-            &mut tx,
+            tx,
             "labels",
             "entity_id, label, norm, compact, kind, origin, weight, evidence",
             &buf,
         )?;
     }
-    // Files' mtimes, for the search's stale check (fresh::check): a written
-    // row took its own; the rest (a file touched, not changed: its sync key
-    // holds) are set apart, only where they moved.
-    {
-        let mut buf = String::new();
-        for (id, m) in &mtimes {
-            copy_row(&mut buf, &[id, &m.to_string()]);
-        }
-        tx.batch_execute(
-            "CREATE TEMP TABLE stage_mtime (id text PRIMARY KEY, mtime bigint) ON COMMIT DROP",
-        )?;
-        copy_in(&mut tx, "stage_mtime", "id, mtime", &buf)?;
-        rep.mtimes = tx.execute(
-            "UPDATE entities e SET mtime = s.mtime FROM stage_mtime s
-             WHERE e.id = s.id AND e.mtime IS DISTINCT FROM s.mtime",
-            &[],
-        )? as usize;
-    }
-    phase(&mut rep, "entities");
+    Ok(rechunk)
+}
 
-    // Chunks of the files whose content changed, cut from the file on disk.
+/// Cuts the rows `rechunk` names into chunks again: a side note's text (or
+/// the chunks it brought cut), a file's from the disk.
+fn write_chunks(
+    tx: &mut postgres::Transaction,
+    rows: &[Out],
+    rechunk: &[(String, String)],
+    projects: &HashMap<String, String>,
+    cfg: &Config,
+    rep: &mut SyncReport,
+) -> Result<()> {
     if !rechunk.is_empty() {
         let ids: Vec<String> = rechunk.iter().map(|(i, _)| i.clone()).collect();
         tx.execute("DELETE FROM chunks WHERE entity_id = ANY($1)", &[&ids])?;
         rep.rechunked = ids.clone();
         let by_id: HashMap<&str, &Out> = rows.iter().map(|o| (o.e.id.as_str(), o)).collect();
         let mut buf = String::new();
-        for (id, ck) in &rechunk {
+        for (id, ck) in rechunk {
             if ck.is_empty() {
                 continue;
             }
@@ -1404,142 +1705,36 @@ fn sync_inner(
                 rep.chunks += 1;
             }
             if buf.len() > 16 << 20 {
-                copy_in(&mut tx, "chunks", CHUNK_COLS, &buf)?;
+                copy_in(tx, "chunks", CHUNK_COLS, &buf)?;
                 buf.clear();
             }
         }
-        copy_in(&mut tx, "chunks", CHUNK_COLS, &buf)?;
+        copy_in(tx, "chunks", CHUNK_COLS, &buf)?;
     }
-    // Document frequencies of the crawled chunks (a memory note's words
-    // don't make a code word common), when the chunks changed, or were never
-    // counted this way at this floor.
-    let floor = cfg.chunks.lexeme_floor;
-    let how = format!("{floor} crawled");
-    let counted: bool = tx
-        .query_one(
-            "SELECT EXISTS (SELECT 1 FROM lexemes)
-                AND coalesce((SELECT value FROM meta WHERE key = 'lexeme_floor'), '') = $1",
-            &[&how],
-        )?
-        .get(0);
-    if scope.is_some() {
-        // The watcher's flush leaves the count (a scan of every chunk) to
-        // the next full sync: a few files' words barely move it.
-        if !rechunk.is_empty() {
-            tx.execute("DELETE FROM meta WHERE key = 'lexeme_floor'", &[])?;
-        }
-    } else if !rechunk.is_empty() || rebuild || !counted {
-        let crawled = "WHERE coalesce(meta->>''corpus'', ''code'') IN (''code'', ''prose'')";
-        tx.batch_execute(&format!(
-            "DELETE FROM lexemes;
-             INSERT INTO lexemes (config, word, ndoc)
-             SELECT 'simple', word, ndoc FROM ts_stat('SELECT tsv_simple FROM chunks {crawled}') WHERE ndoc >= {floor}
-             UNION ALL
-             SELECT 'english', word, ndoc FROM ts_stat('SELECT tsv_en FROM chunks {crawled}') WHERE ndoc >= {floor};
-             INSERT INTO meta (key, value) VALUES ('lexeme_floor', '{how}')
-                 ON CONFLICT (key) DO UPDATE SET value = excluded.value;"
-        ))?;
-    }
-    phase(&mut rep, "chunks");
+    Ok(())
+}
 
-    // Edges, by a digest of the whole table.
-    let meta_get = |tx: &mut postgres::Transaction, k: &str| -> Result<String> {
-        Ok(tx
-            .query_opt("SELECT value FROM meta WHERE key = $1", &[&k])?
-            .map(|r| r.get(0))
-            .unwrap_or_default())
-    };
-    let (d, erows) = digest(sq, EDGES_SQL)?;
-    rep.edges = erows.len();
-    if meta_get(&mut tx, "edges")? != d {
-        rep.edges_replaced = true;
-        tx.batch_execute(&format!(
-            "CREATE TEMP TABLE stage_edges ON COMMIT DROP AS SELECT {EDGE_COLS} FROM edges WITH NO DATA"
-        ))?;
-        let mut buf = String::new();
-        for r in &erows {
-            copy_row(&mut buf, &r.iter().map(String::as_str).collect::<Vec<_>>());
-        }
-        copy_in(&mut tx, "stage_edges", EDGE_COLS, &buf)?;
-        // The side corpora's edges (origin memory, friction) are theirs.
-        tx.batch_execute(&format!(
-            "DELETE FROM edges e WHERE e.origin NOT IN ('memory', 'friction', 'session') AND NOT EXISTS (
-                 SELECT 1 FROM stage_edges s WHERE s.src = e.src AND s.dst = e.dst AND s.kind = e.kind);
-             INSERT INTO edges ({EDGE_COLS}) SELECT {EDGE_COLS} FROM stage_edges
-             ON CONFLICT (src, dst, kind) DO UPDATE SET weight = excluded.weight, origin = excluded.origin,
-                 evidence = excluded.evidence, src_key = excluded.src_key, dst_key = excluded.dst_key
-             WHERE (edges.weight, edges.origin, edges.evidence, edges.src_key, edges.dst_key)
-                 IS DISTINCT FROM (excluded.weight, excluded.origin, excluded.evidence, excluded.src_key, excluded.dst_key);"
-        ))?;
-        tx.execute(
-            "INSERT INTO meta (key, value) VALUES ('edges', $1) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-            &[&d],
-        )?;
+/// Writes side edges: a note's edges to files, and between notes while both
+/// ends are entities (a task out of the corpus resolving a report gives
+/// none); an edge already there stays as it is.
+fn insert_side_edges(tx: &mut postgres::Transaction, edges: &[Vec<String>]) -> Result<()> {
+    if edges.is_empty() {
+        return Ok(());
     }
-    // The side corpora's edges, made again from their notes.
-    if side.is_some() {
-        // A kept note's edges stay (they are what its last read made).
-        tx.execute(
-            "DELETE FROM edges WHERE origin IN ('memory', 'friction', 'session')
-             AND NOT (src = ANY($1) OR dst = ANY($1))",
-            &[&kept],
-        )?;
-        let mut buf = String::new();
-        for r in &side_edges {
-            copy_row(&mut buf, &r.iter().map(String::as_str).collect::<Vec<_>>());
-        }
-        copy_in(&mut tx, "edges", EDGE_COLS, &buf)?;
-        rep.side_edges = side_edges.len();
+    tx.batch_execute(&format!(
+        "CREATE TEMP TABLE IF NOT EXISTS stage_side_edges ON COMMIT DROP AS SELECT {EDGE_COLS} FROM edges WITH NO DATA;
+         TRUNCATE stage_side_edges;"
+    ))?;
+    let mut buf = String::new();
+    for r in edges {
+        copy_row(&mut buf, &r.iter().map(String::as_str).collect::<Vec<_>>());
     }
-    for (table, sql, cols) in SMALL {
-        let (d, trows) = digest(sq, sql)?;
-        if meta_get(&mut tx, table)? == d {
-            continue;
-        }
-        rep.tables_replaced.push(table.to_string());
-        tx.batch_execute(&format!("DELETE FROM {table}"))?;
-        let mut buf = String::new();
-        for r in &trows {
-            copy_row(&mut buf, &r.iter().map(String::as_str).collect::<Vec<_>>());
-        }
-        copy_in(&mut tx, table, cols, &buf)?;
-        tx.execute(
-            "INSERT INTO meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-            &[table, &d],
-        )?;
-    }
-    phase(&mut rep, "edges and tables");
-
-    if rebuild {
-        // Vectors whose card text is unchanged come back.
-        tx.batch_execute(
-            "UPDATE entities e SET card_vec = k.card_vec, vec_key = k.vec_key
-             FROM keep_vec k WHERE k.id = e.id AND k.vec_key = e.text_key;
-             DELETE FROM embed_queue q USING entities e
-             WHERE e.id = q.entity_id AND e.vec_key = e.text_key AND e.card_vec IS NOT NULL;",
-        )?;
-    }
-    // Statistics, when much was written (a cold sync's plans depend on them).
-    if rebuild || rep.written > 1000 || rep.chunks > 1000 {
-        tx.batch_execute("ANALYZE entities; ANALYZE chunks; ANALYZE labels; ANALYZE edges;")?;
-    }
-    rep.ms = start.elapsed().as_millis();
-    tx.execute(
-        "UPDATE runs SET finished = now(), coverage = $2 WHERE id = $1",
-        &[&run_id, &serde_json::to_value(&rep)?],
-    )?;
-    tx.commit()?;
-    drop(c);
-    phase(&mut rep, "commit");
-    // After much was written, the visibility map (which pg_search's heap
-    // checks and index-only scans read) and the statistics; VACUUM can't run
-    // inside the transaction.
-    if rebuild || rep.written > 1000 || rep.chunks > 1000 {
-        // One statement each: several in one batch are one transaction.
-        pg.batch("VACUUM (ANALYZE) entities")?;
-        pg.batch("VACUUM (ANALYZE) chunks")?;
-        phase(&mut rep, "vacuum");
-    }
-    rep.ms = start.elapsed().as_millis();
-    Ok(rep)
+    copy_in(tx, "stage_side_edges", EDGE_COLS, &buf)?;
+    tx.batch_execute(&format!(
+        "INSERT INTO edges ({EDGE_COLS}) SELECT {EDGE_COLS} FROM stage_side_edges s
+         WHERE EXISTS (SELECT 1 FROM entities WHERE id = s.src)
+           AND EXISTS (SELECT 1 FROM entities WHERE id = s.dst)
+         ON CONFLICT (src, dst, kind) DO NOTHING"
+    ))?;
+    Ok(())
 }

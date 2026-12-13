@@ -53,7 +53,7 @@ pub struct SearchOptions {
     /// Only these projects (a JSON array of names; "" for all). Search sets
     /// it to fetch each list again near the caller.
     pub scope: String,
-    /// The pg store's corpora to search (code, prose, memory, friction);
+    /// The pg store's corpora to search (code, prose, memory, work, ...);
     /// empty: code and prose, what the crawl found. The sqlite store has
     /// code only and ignores it.
     pub corpora: Vec<String>,
@@ -82,7 +82,7 @@ pub struct Mapping {
 pub struct Hit {
     pub rank: usize,
     pub id: String,
-    /// The pg store's corpus (code, prose, memory, friction); absent from
+    /// The pg store's corpus (code, prose, memory, work, ...); absent from
     /// the sqlite store's hits.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub corpus: String,

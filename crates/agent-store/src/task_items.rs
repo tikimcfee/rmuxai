@@ -4162,6 +4162,48 @@ impl Store {
         }))
     }
 
+    /// The notes of one kind (`note`: the ones people and agents wrote), by
+    /// item, oldest first: of the items `ids` names, or every item's when it
+    /// is empty (empty on a pre-task read-only store).
+    pub fn list_task_notes_of_kind(
+        &self,
+        kind: &str,
+        ids: &[String],
+    ) -> Result<HashMap<String, Vec<TaskNoteRow>>> {
+        let conn = self.conn();
+        if !has_table(self, &conn, "task_notes")? {
+            return Ok(HashMap::new());
+        }
+        let rows = if ids.is_empty() {
+            query_all(
+                &conn,
+                &format!(
+                    "SELECT {TASK_NOTE_COLUMNS} FROM task_notes WHERE kind = ? ORDER BY id ASC"
+                ),
+                [kind],
+                scan_task_note,
+            )
+        } else {
+            let ids_json = serde_json::to_string(ids)?;
+            query_all(
+                &conn,
+                &format!(
+                    "SELECT {TASK_NOTE_COLUMNS} FROM task_notes
+                     WHERE kind = ?1 AND item_id IN (SELECT value FROM json_each(?2))
+                     ORDER BY id ASC"
+                ),
+                params![kind, ids_json],
+                scan_task_note,
+            )
+        }
+        .with_context(|| format!("reading {kind} notes"))?;
+        let mut out: HashMap<String, Vec<TaskNoteRow>> = HashMap::new();
+        for n in rows {
+            out.entry(n.item_id.clone()).or_default().push(n);
+        }
+        Ok(out)
+    }
+
     /// Queries task artifacts matching `filter`.
     pub fn list_task_artifacts(&self, filter: &TaskArtifactFilter) -> Result<Vec<TaskArtifactRow>> {
         let conn = self.conn();

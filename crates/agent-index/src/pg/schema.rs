@@ -446,7 +446,7 @@ fn ensure_support_columns(pg: &Pg) -> Result<()> {
 /// reads the schema. (Checked first: CREATE INDEX IF NOT EXISTS would take
 /// the table's lock on every connect.)
 const SUPPORT_INDEXES: &[(&str, &str)] = &[
-    // The small corpora (memory, friction) searched alone start from their
+    // The small corpora (memory, work) searched alone start from their
     // few rows, not from every match of a big index.
     (
         "entities_corpus",

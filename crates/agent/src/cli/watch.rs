@@ -240,11 +240,27 @@ pub(crate) struct Interrupts {
     hup: libc::sighandler_t,
     wake: Option<(OwnedFd, OwnedFd)>,
     prev_wake_fd: libc::c_int,
+    /// Whether it installed handlers (and puts the old ones back on drop).
+    installed: bool,
 }
 
 impl Interrupts {
     pub(crate) fn new() -> Interrupts {
         Self::install(None)
+    }
+
+    /// One that installs nothing and has no wake pipe: for a loop on a
+    /// background thread (the index watcher's task events) that must leave
+    /// the process's signal dispositions alone, so Ctrl-C still ends it.
+    pub(crate) fn inert() -> Interrupts {
+        Interrupts {
+            int: libc::SIG_DFL,
+            term: libc::SIG_DFL,
+            hup: libc::SIG_DFL,
+            wake: None,
+            prev_wake_fd: -1,
+            installed: false,
+        }
     }
 
     /// Like [`Self::new`], plus a non-blocking self-pipe whose read end
@@ -274,6 +290,7 @@ impl Interrupts {
                 hup,
                 wake,
                 prev_wake_fd,
+                installed: true,
             }
         }
     }
@@ -307,6 +324,9 @@ pub(crate) const INTERRUPT_POLL: Duration = Duration::from_millis(50);
 
 impl Drop for Interrupts {
     fn drop(&mut self) {
+        if !self.installed {
+            return;
+        }
         // Restore signal dispositions and clear the global wake FD BEFORE
         // dropping `self.wake` so `on_interrupt` can never touch a closed FD.
         // SAFETY: puts back the dispositions new() replaced.

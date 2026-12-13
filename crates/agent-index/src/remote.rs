@@ -25,7 +25,7 @@ use crate::query::{Hit, SearchResult};
 pub const LEFT_OUT: &[&str] = &["pasted"];
 
 /// The corpora a file on a project's tree answers from: a hit in these has
-/// a copy to look for here. The others (sessions, memory, friction) are the
+/// a copy to look for here. The others (sessions, memory, work) are the
 /// answering host's own.
 pub const ON_A_TREE: &[&str] = &["code", "prose"];
 

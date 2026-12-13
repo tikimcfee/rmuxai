@@ -180,13 +180,17 @@ pub fn answer(
         limit,
         caller_project: caller.clone(),
         scope: String::new(),
-        corpora: req
-            .corpus
-            .split(',')
-            .map(str::trim)
-            .filter(|c| !c.is_empty())
-            .map(str::to_string)
-            .collect(),
+        corpora: {
+            // `friction` is the work corpus's old name.
+            let mut cs: Vec<String> = Vec::new();
+            for c in req.corpus.split(',').map(str::trim).filter(|c| !c.is_empty()) {
+                let c = crate::config::corpus_name(c).to_string();
+                if !cs.contains(&c) {
+                    cs.push(c);
+                }
+            }
+            cs
+        },
     };
     for c in &o.corpora {
         if !crate::config::CORPORA.contains(&c.as_str()) {

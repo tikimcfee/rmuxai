@@ -275,6 +275,40 @@ impl agent_index::watch::Keeper for Keep<'_> {
         ))
     }
 
+    /// These work items read again from where this host reads them (the
+    /// store here, or the hub's), and their `work` rows alone written or
+    /// removed; `*` reads every one, and removes the rows of items gone.
+    fn work(&mut self, ids: &[String]) -> anyhow::Result<String> {
+        use agent_index::pg::{side, sync};
+        let Some(source) = work_source(self.ctx, &self.pg.cfg)? else {
+            return Ok("the work corpus is off ([friction].off)".into());
+        };
+        let projects: Vec<(String, String)> = agent_index::roots::list_projects(&self.ix.conn)?
+            .into_iter()
+            .map(|p| (p.name, p.path))
+            .collect();
+        let (notes, note_ids) = if ids.iter().any(|i| i == agent_index::watch::ALL_WORK) {
+            let notes = work_notes(self.ctx, &source, &projects, None)?;
+            let mut note_ids = sync::side_ids(&self.pg, side::WORK)?;
+            note_ids.extend(notes.iter().map(|n| n.id.clone()));
+            note_ids.sort();
+            note_ids.dedup();
+            (notes, note_ids)
+        } else {
+            let notes = work_notes(self.ctx, &source, &projects, Some(ids))?;
+            (notes, ids.iter().map(|i| side::work_id(i)).collect())
+        };
+        let r = sync::sync_side_ids(&self.pg, side::WORK, &notes, &note_ids)?;
+        let (e, _) = self.embed(false, &r.rechunked)?;
+        Ok(format!(
+            "{} rows written, {} removed, {} unchanged; {} chunks; {e} embedded",
+            r.written,
+            r.deleted,
+            notes.len().saturating_sub(r.written),
+            r.chunks
+        ))
+    }
+
     fn texts_waiting(&self) -> usize {
         #[cfg(feature = "embed")]
         return self.waiting.texts();
@@ -353,7 +387,7 @@ fn run_watch(ctx: &Ctx, a: &WatchArgs) -> anyhow::Result<()> {
             ));
         }
         return ctx.write_out(&format!(
-            "Watching {} directories of {} projects since {}{}; {} events, {} paths named on the socket ({} outside every project), {} flushes, {} tidies, {} projects waiting.\nLast flush ({}): {}\nLast tidy: {}\n{}{}",
+            "Watching {} directories of {} projects since {}{}; {} events, {} paths named on the socket ({} outside every project), {} flushes, {} tidies, {} projects waiting.\nLast flush ({}): {}\nLast tidy: {}\n{}{}{}",
             st.watched_dirs,
             st.projects,
             st.started,
@@ -371,6 +405,20 @@ fn run_watch(ctx: &Ctx, a: &WatchArgs) -> anyhow::Result<()> {
             if st.last_flush_at.is_empty() { "none" } else { &st.last_flush_at },
             st.last_flush,
             if st.last_tidy.is_empty() { "none" } else { &st.last_tidy },
+            if st.task_events.is_empty() && st.work_syncs == 0 {
+                String::new()
+            } else {
+                format!(
+                    "Work items: task events {}; {} upserts{}.\n",
+                    if st.task_events.is_empty() { "not followed" } else { &st.task_events },
+                    st.work_syncs,
+                    if st.last_work.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", the last {}", st.last_work)
+                    }
+                )
+            },
             if st.texts_waiting > 0 {
                 format!(
                     "{} cards and chunk windows wait for the embedder's server (the CPU takes [watch].cpu_texts a flush).\n",
@@ -442,7 +490,22 @@ fn run_watch(ctx: &Ctx, a: &WatchArgs) -> anyhow::Result<()> {
         #[cfg(feature = "embed")]
         waiting: Default::default(),
     };
-    watch::run(&mut keep, &cfg.watch, &socket, |line| {
+    // The task events (control.sock's subscription, else bus.sock's) feed
+    // the work items that change into the same queue.
+    let feed: Option<watch::Feed> = match work_source(ctx, &cfg)? {
+        None => None,
+        Some(_) => {
+            let sock = super::bus_control::control_socket_path(Path::new(&ctx.cfg().bus_dir()));
+            let connector = ctx.bus_connector();
+            Some(std::sync::Arc::new(move |wf: &watch::WorkFeed| {
+                super::task_watch::follow_task_changes(&sock, &connector, &mut |c| match c {
+                    super::task_watch::TaskChange::Id(id) => wf.ids(vec![id]),
+                    super::task_watch::TaskChange::All => wf.all(),
+                })
+            }))
+        }
+    };
+    watch::run_with_feed(&mut keep, &cfg.watch, &socket, feed, |line| {
         eprintln!(
             "{} {line}",
             chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f")
@@ -881,8 +944,9 @@ fn sync_pg(
     Ok(r)
 }
 
-/// The memory notes ([memory].dirs), this host's friction entries (the
-/// agent store, or [friction].store opened read only) and its Claude and
+/// The memory notes ([memory].dirs), the work items (reports and closed
+/// tasks: the task store here, [friction].store opened read only, or the
+/// hub's over the bus; [`work_source`]) and this host's Claude and
 /// agy sessions (the directories agent sessions scans), as the sync's side
 /// notes; a session unchanged since the last sync is kept, not read.
 fn side_notes(
@@ -905,24 +969,21 @@ fn side_notes(
         .unwrap_or_default();
     let dirs = side::expand_dirs(&cfg.memory.dirs, &data);
     let mut notes = side::memory_notes(&dirs, &data, &projects);
-    if !cfg.friction.off {
-        if !cfg.friction.store.is_empty() {
-            let store = agent_store::Store::open_read_only(&cfg.friction.store)?;
-            notes.extend(report_friction_notes_from_store(&store, &projects)?);
-        } else {
-            let local_notes = report_friction_notes_from_store(ctx.store()?, &projects)?;
-            if !local_notes.is_empty() || super::task_route::local_holds_task_store(ctx) {
-                notes.extend(local_notes);
-            } else {
-                notes.extend(collect_leaf_friction_notes(ctx, &projects, || {
-                    Ok(pg
-                        .query("SELECT id FROM entities WHERE corpus = 'friction'", &[])?
-                        .into_iter()
-                        .map(|r| r.get(0))
-                        .collect())
-                })?);
-            }
+    match work_source(ctx, cfg)? {
+        None => {}
+        Some(WorkSource::Hub) => {
+            notes.extend(collect_leaf_work_notes(ctx, &projects, || {
+                Ok(pg
+                    .query(
+                        "SELECT id FROM entities WHERE corpus IN ('work', 'friction')",
+                        &[],
+                    )?
+                    .into_iter()
+                    .map(|r| r.get(0))
+                    .collect())
+            })?);
         }
+        Some(source) => notes.extend(work_notes(ctx, &source, &projects, None)?),
     }
     let mut report = None;
     if !cfg.sessions.off {
@@ -949,188 +1010,290 @@ fn side_notes(
     Ok((notes, report))
 }
 
-/// Fetches friction corpus [`agent_index::pg::sync::SideNote`]s on a leaf host
-/// over `OP_TASKS`. For legacy-imported reports (`!item.legacy_ref.is_empty()`),
-/// reads the item's `import` note via `TaskAction::Show` so doc ids
-/// (`friction:<legacy_uid or item_id>`) and metadata match the hub identically
-/// on every host (V5).
-pub(crate) fn remote_friction_notes(
-    ctx: &Ctx,
-    projects: &[(String, String)],
-) -> anyhow::Result<Vec<agent_index::pg::sync::SideNote>> {
-    use agent_index::pg::side;
-    let items = match super::task_route::call_task_op(
-        ctx,
-        "",
-        None,
-        agent_bus::TaskAction::List(agent_bus::TaskListRequest {
-            kind: Some(agent_bus::TaskKind::Report),
-            all: true,
-            ..Default::default()
-        }),
-        None,
-    )? {
-        agent_bus::TaskReply::Items(items) => items,
-        other => anyhow::bail!("unexpected task list reply for index friction sync: {other:?}"),
-    };
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let import_meta = if !item.legacy_ref.is_empty() {
-            match super::task_route::call_task_op(
-                ctx,
-                "",
-                Some(&item.id),
-                agent_bus::TaskAction::Show {
-                    id: item.id.clone(),
-                },
-                None,
-            )? {
-                agent_bus::TaskReply::Detail(d) => d
-                    .notes
-                    .into_iter()
-                    .find(|n| n.kind == agent_bus::TaskNoteKind::Import)
-                    .map(|n| n.meta),
-                other => {
-                    anyhow::bail!("unexpected task show reply for index friction sync: {other:?}")
-                }
-            }
-        } else {
-            None
-        };
-        let meta_str = |k: &str| {
-            import_meta
-                .as_ref()
-                .and_then(|m| m.get(k))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        };
-        let (body_kind, _, detail) = super::friction::parse_report_body(&item.body);
-        let uid = meta_str("legacy_uid")
-            .map(str::to_string)
-            .unwrap_or_else(|| item.id.clone());
-        let kind = meta_str("kind")
-            .or_else(|| meta_str("friction_kind"))
-            .or(body_kind)
-            .unwrap_or("other")
-            .to_string();
-        let cwd = meta_str("cwd").unwrap_or("").to_string();
-        let accept_note = meta_str("accept_note").unwrap_or("").to_string();
-        let error = super::friction::parse_attached_command(&item.error_signature)
-            .map(|c| c.error)
-            .unwrap_or_else(|| item.error_signature.clone());
-        let e = side::FrictionEntry {
-            uid,
-            kind,
-            status: super::friction::report_compat_status(item.state, item.outcome).to_string(),
-            summary: item.title,
-            detail: detail.to_string(),
-            resolution: item.resolution,
-            accept_note,
-            cwd,
-            filed_by: item.created_by,
-            created_at: agent_store::Time(item.created_at.0).to_string(),
-            error,
-        };
-        out.push(side::friction_note(&e, projects));
-    }
-    Ok(out)
+/// Where this host reads the work corpus from: a store (`[friction].store`
+/// opened read only, or this agent's own when it holds the task store), or
+/// the hub's over the bus (`OP_TASKS`).
+pub(crate) enum WorkSource<'a> {
+    Opened(agent_store::Store),
+    Own(&'a agent_store::Store),
+    Hub,
 }
 
-/// Builds `keep: true` [`agent_index::pg::sync::SideNote`] placeholders so a
-/// transient hub error leaves existing `friction` corpus rows untouched (V5).
-pub(crate) fn keep_friction_notes(
+/// This host's [`WorkSource`] under `cfg` (None: `[friction].off`).
+pub(crate) fn work_source<'a>(
+    ctx: &'a Ctx,
+    cfg: &agent_index::config::Config,
+) -> anyhow::Result<Option<WorkSource<'a>>> {
+    if cfg.friction.off {
+        return Ok(None);
+    }
+    if !cfg.friction.store.is_empty() {
+        let store = agent_store::Store::open_read_only(&cfg.friction.store)?;
+        return Ok(Some(WorkSource::Opened(store)));
+    }
+    let local = ctx.store()?;
+    let holds_items = !local
+        .list_task_items(&agent_store::task_items::TaskItemFilter {
+            all: true,
+            ..Default::default()
+        })?
+        .is_empty();
+    if holds_items || super::task_route::local_holds_task_store(ctx) {
+        return Ok(Some(WorkSource::Own(local.as_ref())));
+    }
+    Ok(Some(WorkSource::Hub))
+}
+
+/// A stored item as the work corpus reads it, with its human notes and its
+/// import note's fields (`legacy_uid`, `cwd`).
+fn work_item_from_row(
+    r: agent_store::task_items::TaskItemRow,
+    notes: &[agent_store::task_items::TaskNoteRow],
+    meta: Option<&std::collections::BTreeMap<String, serde_json::Value>>,
+) -> agent_index::pg::side::WorkItem {
+    use agent_index::pg::side::{WorkItem, WorkLink, WorkNote};
+    let meta_str = |k: &str| {
+        meta.and_then(|m| m.get(k))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string()
+    };
+    let kind = if r.kind.is_empty() {
+        "task".to_string()
+    } else {
+        r.kind.clone()
+    };
+    let body = if kind == "report" {
+        super::friction::parse_report_body(&r.body).2.to_string()
+    } else {
+        r.body.clone()
+    };
+    WorkItem {
+        error: super::friction::parse_attached_command(&r.error_signature)
+            .map(|c| c.error)
+            .unwrap_or_else(|| r.error_signature.clone()),
+        legacy_uid: meta_str("legacy_uid"),
+        cwd: meta_str("cwd"),
+        notes: notes
+            .iter()
+            .map(|n| WorkNote {
+                author: n.author.clone(),
+                at: n.created_at.to_string(),
+                body: n.body.clone(),
+            })
+            .collect(),
+        links: r
+            .links
+            .iter()
+            .map(|l| WorkLink {
+                task_id: l.task_id.clone(),
+                report_id: l.report_id.clone(),
+                kind: l.kind.clone(),
+            })
+            .collect(),
+        id: r.id,
+        kind,
+        state: r.state,
+        outcome: r.outcome,
+        source: r.source,
+        title: r.title,
+        body,
+        resolution: r.resolution,
+        landed_rev: r.landed_rev,
+        legacy_ref: r.legacy_ref,
+        created_by: r.created_by,
+        created_at: r.created_at.to_string(),
+        version: r.version,
+    }
+}
+
+/// An item from the hub over the bus as the work corpus reads it: no notes
+/// (a list carries none, and the corpus reads no item alone), so the same
+/// item reads the same from a list and from a show.
+fn work_item_from_wire(item: agent_bus::TaskItem) -> agent_index::pg::side::WorkItem {
+    use agent_index::pg::side::{WorkItem, WorkLink};
+    let kind = item.kind.as_str().to_string();
+    let body = if kind == "report" {
+        super::friction::parse_report_body(&item.body).2.to_string()
+    } else {
+        item.body.clone()
+    };
+    WorkItem {
+        error: super::friction::parse_attached_command(&item.error_signature)
+            .map(|c| c.error)
+            .unwrap_or_else(|| item.error_signature.clone()),
+        links: item
+            .links
+            .iter()
+            .map(|l| WorkLink {
+                task_id: l.task_id.clone(),
+                report_id: l.report_id.clone(),
+                kind: l.kind.as_str().to_string(),
+            })
+            .collect(),
+        state: item.state.as_str().to_string(),
+        outcome: item.outcome.map(|o| o.as_str().to_string()).unwrap_or_default(),
+        created_at: agent_store::Time(item.created_at.0).to_string(),
+        id: item.id,
+        kind,
+        source: item.source,
+        title: item.title,
+        body,
+        resolution: item.resolution,
+        landed_rev: item.landed_rev,
+        legacy_ref: item.legacy_ref,
+        created_by: item.created_by,
+        version: item.version,
+        ..Default::default()
+    }
+}
+
+/// The work corpus's notes from a store: every report and closed task, or
+/// with `ids` those of these items (an item gone, or out of the corpus,
+/// gives none).
+pub(crate) fn work_notes_from_store(
+    store: &agent_store::Store,
+    projects: &[(String, String)],
+    ids: Option<&[String]>,
+) -> anyhow::Result<Vec<agent_index::pg::sync::SideNote>> {
+    use agent_index::pg::side;
+    let rows = match ids {
+        None => store.list_task_items(&agent_store::task_items::TaskItemFilter {
+            all: true,
+            ..Default::default()
+        })?,
+        Some(ids) => {
+            let mut rows = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Some(r) = store.get_task_item(id)? {
+                    rows.push(r);
+                }
+            }
+            rows
+        }
+    };
+    let rows: Vec<_> = rows
+        .into_iter()
+        .filter(|r| side::in_work_corpus(&r.kind, &r.state))
+        .collect();
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let wanted: Vec<String> = match ids {
+        None => Vec::new(),
+        Some(_) => rows.iter().map(|r| r.id.clone()).collect(),
+    };
+    let notes = store.list_task_notes_of_kind(agent_bus::TaskNoteKind::Note.as_str(), &wanted)?;
+    let import_meta = store.list_report_import_meta().unwrap_or_default();
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let n = notes.get(&r.id).map(Vec::as_slice).unwrap_or(&[]);
+            let meta = import_meta.get(&r.id);
+            side::work_note(&work_item_from_row(r, n, meta), projects)
+        })
+        .collect())
+}
+
+/// The work corpus's notes from the hub over `OP_TASKS`: every report and
+/// closed task (one list, all kinds), or with `ids` those of these items
+/// (one show each; an item the hub doesn't have gives none).
+pub(crate) fn remote_work_notes(
+    ctx: &Ctx,
+    projects: &[(String, String)],
+    ids: Option<&[String]>,
+) -> anyhow::Result<Vec<agent_index::pg::sync::SideNote>> {
+    use agent_index::pg::side;
+    let items = match ids {
+        None => match super::task_route::call_task_op(
+            ctx,
+            "",
+            None,
+            agent_bus::TaskAction::List(agent_bus::TaskListRequest {
+                all: true,
+                ..Default::default()
+            }),
+            None,
+        )? {
+            agent_bus::TaskReply::Items(items) => items,
+            other => anyhow::bail!("unexpected task list reply for the index's work corpus: {other:?}"),
+        },
+        Some(ids) => {
+            let mut items = Vec::with_capacity(ids.len());
+            for id in ids {
+                match super::task_route::call_task_op(
+                    ctx,
+                    "",
+                    Some(id),
+                    agent_bus::TaskAction::Show { id: id.clone() },
+                    None,
+                ) {
+                    Ok(agent_bus::TaskReply::Detail(d)) => items.push(d.item),
+                    Ok(other) => anyhow::bail!(
+                        "unexpected task show reply for the index's work corpus: {other:?}"
+                    ),
+                    Err(e) if super::task_route::is_task_not_found(&e, id) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            items
+        }
+    };
+    Ok(items
+        .into_iter()
+        .filter(|i| side::in_work_corpus(i.kind.as_str(), i.state.as_str()))
+        .map(|i| side::work_note(&work_item_from_wire(i), projects))
+        .collect())
+}
+
+/// `keep: true` placeholders for these rows: a sync leaves them as they are.
+pub(crate) fn keep_side_notes(
     existing_ids: impl IntoIterator<Item = String>,
 ) -> Vec<agent_index::pg::sync::SideNote> {
     existing_ids
         .into_iter()
         .map(|id| agent_index::pg::sync::SideNote {
             id,
-            corpus: "friction".into(),
-            kind: "friction".into(),
             keep: true,
             ..Default::default()
         })
         .collect()
 }
 
-/// Fetches leaf friction notes from the hub, falling back to `keep: true`
-/// placeholders (and logging the error to stderr) on any hub failure so the
-/// existing friction corpus is never dropped during an outage (V5).
-pub(crate) fn collect_leaf_friction_notes(
+/// The work corpus's notes on a host that reads them from the hub; when the
+/// hub doesn't answer, says so on stderr and keeps the rows the corpus has
+/// (`existing_ids`: its `work` rows, and `friction` ones a sync before S2
+/// left), so an outage never empties it.
+pub(crate) fn collect_leaf_work_notes(
     ctx: &Ctx,
     projects: &[(String, String)],
     existing_ids: impl FnOnce() -> anyhow::Result<Vec<String>>,
 ) -> anyhow::Result<Vec<agent_index::pg::sync::SideNote>> {
-    match remote_friction_notes(ctx, projects) {
+    match remote_work_notes(ctx, projects, None) {
         Ok(fetched) => Ok(fetched),
         Err(err) => {
             let _ = writeln!(
                 ctx.err(),
-                "index sync: friction fetch from hub task store failed (keeping existing friction corpus): {err:#}"
+                "index sync: reading work items from the hub task store failed (keeping the work corpus as it is): {err:#}"
             );
-            Ok(keep_friction_notes(existing_ids()?))
+            Ok(keep_side_notes(existing_ids()?))
         }
     }
 }
 
-/// Projects schema-v3 `kind = 'report'` task rows from `store` into index
-/// `friction` corpus [`agent_index::pg::side::SideNote`]s, keeping doc ids as
-/// `friction:<legacy uid or item id>`.
-pub(crate) fn report_friction_notes_from_store(
-    store: &agent_store::Store,
+/// The work corpus's notes from `source` (every one, or `ids`'s).
+pub(crate) fn work_notes(
+    ctx: &Ctx,
+    source: &WorkSource<'_>,
     projects: &[(String, String)],
+    ids: Option<&[String]>,
 ) -> anyhow::Result<Vec<agent_index::pg::sync::SideNote>> {
-    use agent_index::pg::side;
-    let rows = store.list_task_items(&agent_store::task_items::TaskItemFilter {
-        kind: "report".to_string(),
-        all: true,
-        ..Default::default()
-    })?;
-    if rows.is_empty() {
-        return Ok(Vec::new());
+    match source {
+        WorkSource::Opened(store) => work_notes_from_store(store, projects, ids),
+        WorkSource::Own(store) => work_notes_from_store(store, projects, ids),
+        WorkSource::Hub => remote_work_notes(ctx, projects, ids),
     }
-    let import_meta = store.list_report_import_meta().unwrap_or_default();
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        let meta = import_meta.get(&r.id);
-        let meta_str = |k: &str| {
-            meta.and_then(|m| m.get(k))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        };
-        let (body_kind, _, detail) = super::friction::parse_report_body(&r.body);
-        let uid = meta_str("legacy_uid")
-            .map(str::to_string)
-            .unwrap_or_else(|| r.id.clone());
-        let kind = meta_str("kind")
-            .or_else(|| meta_str("friction_kind"))
-            .or(body_kind)
-            .unwrap_or("other")
-            .to_string();
-        let cwd = meta_str("cwd").unwrap_or("").to_string();
-        let accept_note = meta_str("accept_note").unwrap_or("").to_string();
-        let status = agent_bus::report_compat_status(&r.state, &r.outcome);
-        let error = super::friction::parse_attached_command(&r.error_signature)
-            .map(|c| c.error)
-            .unwrap_or_else(|| r.error_signature.clone());
-        let e = side::FrictionEntry {
-            uid,
-            kind,
-            status: status.to_string(),
-            summary: r.title,
-            detail: detail.to_string(),
-            resolution: r.resolution,
-            accept_note,
-            cwd,
-            filed_by: r.created_by,
-            created_at: r.created_at.to_string(),
-            error,
-        };
-        out.push(side::friction_note(&e, projects));
-    }
-    Ok(out)
 }
 
 fn cwd() -> anyhow::Result<PathBuf> {

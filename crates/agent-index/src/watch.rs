@@ -60,6 +60,13 @@ pub trait Keeper {
     fn flush(&mut self, projects: &[String]) -> Result<String>;
     /// The full crawl and sync; one line saying what it did.
     fn tidy(&mut self) -> Result<String>;
+    /// Brings these work items' rows up to date (their ids in the task
+    /// store; [`ALL_WORK`] is every one), leaving every other row as it is;
+    /// one line saying what it did.
+    fn work(&mut self, ids: &[String]) -> Result<String> {
+        let _ = ids;
+        Ok("no work corpus here".into())
+    }
     /// Cards and chunk windows waiting for the embedder's server (a flush
     /// with it down embeds only a few on the CPU).
     fn texts_waiting(&self) -> usize {
@@ -343,6 +350,10 @@ pub struct Request {
     /// The roots or the skip list changed: read them again.
     #[serde(default)]
     pub reload: bool,
+    /// Work items that changed in the task store (their ids; `*` is every
+    /// one): their `work` rows are written again ([`Keeper::work`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub work: Vec<String>,
 }
 
 /// What the watcher says back.
@@ -385,6 +396,15 @@ pub struct Status {
     pub reloading: bool,
     #[serde(default)]
     pub last_reload: String,
+    /// Work-item upserts done (task events and `work` lines), and what the
+    /// last one did.
+    #[serde(default)]
+    pub work_syncs: usize,
+    #[serde(default)]
+    pub last_work: String,
+    /// The task events' feed: `subscribed`, `stopped: <why>`, or "" (none).
+    #[serde(default)]
+    pub task_events: String,
 }
 
 /// Names changed paths to the watcher at `socket` (or asks its status);
@@ -406,6 +426,56 @@ enum Msg {
     Fs(Vec<(i32, ReadFlags, Option<String>)>),
     Touch(Vec<PathBuf>),
     Reload,
+    /// Work items that changed (`*`: every one).
+    Work(Vec<String>),
+    /// The task events' feed returned (why).
+    FeedEnded(String),
+}
+
+/// The id that stands for every work item in a [`Msg::Work`] (a resync).
+pub const ALL_WORK: &str = "*";
+
+/// The task events' side of the watcher's queue: what a [`Feed`] sends.
+#[derive(Clone)]
+pub struct WorkFeed {
+    tx: mpsc::Sender<Msg>,
+}
+
+impl WorkFeed {
+    /// These work items changed; false once the watcher is gone (the feed
+    /// should return).
+    pub fn ids(&self, ids: Vec<String>) -> bool {
+        ids.is_empty() || self.tx.send(Msg::Work(ids)).is_ok()
+    }
+
+    /// Any of them may have changed (a feed that just subscribed, or
+    /// reconnected, or an event naming none): every one is read again.
+    pub fn all(&self) -> bool {
+        self.ids(vec![ALL_WORK.to_string()])
+    }
+}
+
+/// The task events' subscriber (the CLI's: control.sock's event
+/// subscription, else bus.sock): run on its own thread from the start, it
+/// sends what changed until its transport ends, and is started again after
+/// the next tidy (which catches up on what it missed meanwhile).
+pub type Feed = Arc<dyn Fn(&WorkFeed) -> Result<()> + Send + Sync>;
+
+/// Starts the feed on its thread; whether there is one.
+fn start_feed(feed: &Option<Feed>, tx: &mpsc::Sender<Msg>, status: &Arc<Mutex<Status>>) -> bool {
+    let Some(feed) = feed.clone() else {
+        return false;
+    };
+    let wf = WorkFeed { tx: tx.clone() };
+    status.lock().unwrap().task_events = "subscribed".into();
+    std::thread::spawn(move || {
+        let why = match feed(&wf) {
+            Ok(()) => "its transport ended".to_string(),
+            Err(e) => format!("{e:#}"),
+        };
+        let _ = wf.tx.send(Msg::FeedEnded(why));
+    });
+    true
 }
 
 fn now_rfc3339() -> String {
@@ -419,6 +489,18 @@ pub fn run(
     keeper: &mut dyn Keeper,
     s: &Settings,
     socket: &Path,
+    log: impl FnMut(&str),
+) -> Result<()> {
+    run_with_feed(keeper, s, socket, None, log)
+}
+
+/// [`run`], with the task events' [`Feed`] sending changed work items into
+/// the same queue as the socket's `work` lines.
+pub fn run_with_feed(
+    keeper: &mut dyn Keeper,
+    s: &Settings,
+    socket: &Path,
+    feed: Option<Feed>,
     mut log: impl FnMut(&str),
 ) -> Result<()> {
     // The socket first, so a second watcher is refused before any work.
@@ -463,6 +545,9 @@ pub fn run(
                 if req.reload && tx.send(Msg::Reload).is_err() {
                     return;
                 }
+                if !req.work.is_empty() && tx.send(Msg::Work(req.work.clone())).is_err() {
+                    return;
+                }
                 let mut st = status.lock().map(|s| s.clone()).unwrap_or_default();
                 st.queued = queued;
                 let mut out = serde_json::to_vec(&st).unwrap_or_default();
@@ -472,6 +557,11 @@ pub fn run(
             }
         });
     }
+
+    // The task events, subscribed before the catch-up reads the store, so
+    // nothing that changes meanwhile is missed (it queues behind the tidy).
+    let feed_tx = tx.clone();
+    let mut feed_on = start_feed(&feed, &feed_tx, &status);
 
     // Catch up on what changed while nothing watched.
     let caught = keeper.tidy();
@@ -488,6 +578,8 @@ pub fn run(
         }
     }
     let mut last_tidy = Instant::now();
+    // A feed that ended while the catch-up ran starts again at the next
+    // tidy (its end is still queued).
 
     let mut w = Watches::new()?;
     let mut projects: Vec<Project> = keeper.projects()?;
@@ -701,6 +793,54 @@ pub fn run(
                 st.watched_dirs = w.by_wd.len();
                 st.over_limit = w.over_limit;
                 st.texts_waiting = keeper.texts_waiting();
+                drop(st);
+                if !feed_on {
+                    feed_on = start_feed(&feed, &feed_tx, &status);
+                }
+            }
+            Ok(Msg::Work(ids)) => {
+                // What else is queued for the same rows goes with these; the
+                // rest is kept, in order.
+                let mut set: BTreeSet<String> = ids.into_iter().collect();
+                while let Ok(m) = rx.try_recv() {
+                    match m {
+                        Msg::Work(more) => set.extend(more),
+                        other => backlog.push_back(other),
+                    }
+                }
+                let ids: Vec<String> = if set.contains(ALL_WORK) {
+                    vec![ALL_WORK.to_string()]
+                } else {
+                    set.into_iter().collect()
+                };
+                let t = Instant::now();
+                let res = keeper.work(&ids);
+                let ms = t.elapsed().as_millis();
+                let what = if ids.len() > 5 {
+                    format!("{} work items", ids.len())
+                } else {
+                    ids.join(", ")
+                };
+                let mut st = status.lock().unwrap();
+                match res {
+                    Ok(line) => {
+                        st.work_syncs += 1;
+                        st.last_work = format!("{} ({what}): {line}", now_rfc3339());
+                        st.texts_waiting = keeper.texts_waiting();
+                        log(&format!("work ({what}) in {ms} ms: {line}"));
+                    }
+                    Err(e) => {
+                        st.last_error = format!("{e:#}");
+                        log(&format!("work ({what}) failed: {e:#}"));
+                    }
+                }
+            }
+            Ok(Msg::FeedEnded(why)) => {
+                feed_on = false;
+                status.lock().unwrap().task_events = format!("stopped: {why}");
+                log(&format!(
+                    "task events stopped ({why}); the next tidy catches the work items up and subscribes again"
+                ));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => bail!("the watcher's readers stopped"),
@@ -798,6 +938,9 @@ pub fn run(
             }
             last_tidy = Instant::now();
             activity = false;
+            if !feed_on {
+                feed_on = start_feed(&feed, &feed_tx, &status);
+            }
             if let Ok(ps) = keeper.projects() {
                 for p in &ps {
                     for d in &p.dirs {
@@ -1157,6 +1300,103 @@ mod tests {
             3,
             "the new directory is still watched"
         );
+    }
+
+    /// A keeper that says when each tidy ends and what work it is asked.
+    struct WorkFake {
+        tidied: mpsc::Sender<()>,
+        works: mpsc::Sender<Vec<String>>,
+    }
+
+    impl Keeper for WorkFake {
+        fn projects(&mut self) -> Result<Vec<Project>> {
+            Ok(Vec::new())
+        }
+        fn flush(&mut self, _: &[String]) -> Result<String> {
+            Ok("ok".into())
+        }
+        fn tidy(&mut self) -> Result<String> {
+            let _ = self.tidied.send(());
+            Ok("tidy".into())
+        }
+        fn work(&mut self, ids: &[String]) -> Result<String> {
+            let _ = self.works.send(ids.to_vec());
+            Ok(format!("{} rows", ids.len()))
+        }
+    }
+
+    /// The work feed: a `{"work":[...]}` line on the socket makes the keeper
+    /// upsert those ids; the task events' feed is the same queue; a feed that
+    /// ended starts again after the next tidy (a reload's). Every wait is on
+    /// the keeper's own reports (channels), never a sleep.
+    #[test]
+    fn work_lines_and_the_task_feed_reach_the_keeper() {
+        let t = tempfile::Builder::new().prefix("aiw-").tempdir().unwrap();
+        let socket = t.path().join("w.sock");
+        let (tidied_tx, tidied) = mpsc::channel();
+        let (works_tx, works) = mpsc::channel();
+        // The feed: one item each time it runs, then its transport "ends".
+        let runs = Arc::new(Mutex::new(0usize));
+        let feed: Feed = {
+            let runs = Arc::clone(&runs);
+            Arc::new(move |wf: &WorkFeed| {
+                let n = {
+                    let mut r = runs.lock().unwrap();
+                    *r += 1;
+                    *r
+                };
+                wf.ids(vec![format!("hub-t{n}")]);
+                Ok(())
+            })
+        };
+        {
+            let socket = socket.clone();
+            std::thread::spawn(move || {
+                let s = Settings {
+                    tidy_quiet_s: 3600,
+                    ..Default::default()
+                };
+                let mut k = WorkFake {
+                    tidied: tidied_tx,
+                    works: works_tx,
+                };
+                let _ = run_with_feed(&mut k, &s, &socket, Some(feed), |_| {});
+            });
+        }
+        let bound = Duration::from_secs(20);
+        // The catch-up tidy: the socket is bound and the feed started first.
+        tidied.recv_timeout(bound).expect("the catch-up tidy");
+        assert_eq!(works.recv_timeout(bound).unwrap(), ["hub-t1"], "the feed's item");
+        // A line on the socket.
+        let ask_work = |ids: &[&str]| {
+            ask(
+                &socket,
+                &Request {
+                    work: ids.iter().map(|s| s.to_string()).collect(),
+                    ..Default::default()
+                },
+                Duration::from_secs(5),
+            )
+            .unwrap()
+        };
+        ask_work(&["hub-t9"]);
+        assert_eq!(works.recv_timeout(bound).unwrap(), ["hub-t9"]);
+        ask_work(&[ALL_WORK]);
+        assert_eq!(works.recv_timeout(bound).unwrap(), [ALL_WORK]);
+        // The feed ended after its first run; a reload's tidy starts it again.
+        let st = ask(
+            &socket,
+            &Request {
+                reload: true,
+                ..Default::default()
+            },
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(st.task_events.starts_with("stopped"), "{st:?}");
+        tidied.recv_timeout(bound).expect("the reload's tidy");
+        assert_eq!(works.recv_timeout(bound).unwrap(), ["hub-t2"], "fed again");
+        assert_eq!(*runs.lock().unwrap(), 2);
     }
 
     #[test]
