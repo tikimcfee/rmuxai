@@ -629,16 +629,49 @@ fn legacy_requeue_target_resolution_and_import_only_owner_check() {
     assert_eq!(links.len(), 1);
     assert_eq!(links[0].report_id, orig_id);
 
-    // C14: A vote from ANOTHER host whose idem_key sorts BEFORE the import keys
+    // C14: A vote from ANOTHER host on a migrated/pre-applied_by_host legacy
+    // item (where the original import row has empty `applied_by_host = ''`)
     // must NOT hijack the import owner check when the original host re-imports
     // the same `legacy_ref` under a new key.
+    let (pre_o1_out, _) = s
+        .apply_outbox_import_legacy(&LegacyImportInput {
+            store_host: "hub".into(),
+            idem_key: "friction:pre-o1-orig".into(),
+            applied_by_host: String::new(),
+            legacy_ref: "friction:laptop-2#12".into(),
+            duplicate_of_idem_key: None,
+            title: "pre-o1 imported orig".into(),
+            body: String::new(),
+            state: "open".into(),
+            outcome: String::new(),
+            resolution: String::new(),
+            source: "rmuxai".into(),
+            owner: String::new(),
+            claim_host: String::new(),
+            claim_agent: String::new(),
+            claimed_at: None,
+            error_signature: String::new(),
+            origin_host: "laptop-2".into(),
+            created_by: "lead@laptop-2".into(),
+            created_at: t1,
+            updated_at: t1,
+            closed_at: None,
+            import_note_author: "lead@laptop-2".into(),
+            import_note_body: "imported".into(),
+            import_note_meta: BTreeMap::new(),
+            votes: vec![],
+        })
+        .unwrap();
+    let OutboxApplyStoreOutcome::Applied { item_id: pre_o1_id } = pre_o1_out else {
+        panic!("expected Applied, got {pre_o1_out:?}");
+    };
     s.record_report_vote(&OutboxVoteInput {
-        target_id: orig_id.clone(),
+        target_id: pre_o1_id.clone(),
         voter: "dev@workstation".into(),
         note: "me too".into(),
         error_signature: String::new(),
         expected_version: None,
-        idem_key: Some("000-vote-before-import".into()),
+        idem_key: Some("workstation-vote-c14".into()),
         applied_by_host: "workstation".into(),
         created_at: Some(t1),
     })
@@ -648,9 +681,9 @@ fn legacy_requeue_target_resolution_and_import_only_owner_check() {
             store_host: "hub".into(),
             idem_key: "laptop-2-requeue00000003".into(),
             applied_by_host: "laptop-2".into(),
-            legacy_ref: "friction:laptop-2#10".into(),
+            legacy_ref: "friction:laptop-2#12".into(),
             duplicate_of_idem_key: None,
-            title: "requeued orig".into(),
+            title: "pre-o1 imported orig".into(),
             body: String::new(),
             state: "open".into(),
             outcome: String::new(),
@@ -673,7 +706,7 @@ fn legacy_requeue_target_resolution_and_import_only_owner_check() {
         })
         .unwrap();
     assert!(
-        matches!(re_out, OutboxApplyStoreOutcome::AlreadyApplied { ref item_id, .. } if item_id == &orig_id),
+        matches!(re_out, OutboxApplyStoreOutcome::AlreadyApplied { ref item_id, .. } if item_id == &pre_o1_id),
         "expected AlreadyApplied for original host even after another host voted, got {re_out:?}"
     );
 }
