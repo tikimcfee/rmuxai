@@ -446,13 +446,14 @@ fn dream_verbs_act_on_the_callers_open_dream() {
     let got = env.store().get_dream(d.id).unwrap().unwrap();
     assert_eq!(got.status, DREAM_COMMITTED);
     assert!(got.diary.ends_with(" read 3 sessions"), "{}", got.diary);
+    // `dream friction dup b a` linked b as a duplicate of a (+1 effective vote).
     let a_now = env.store().get_task_item(&a.id).unwrap().unwrap();
     assert!(
         env.store()
             .is_reviewed(
                 "friction",
                 &a_now.id,
-                &format!("{}+0", a_now.updated_at.utc().format_rfc3339_nano())
+                &format!("{}+1", a_now.updated_at.utc().format_rfc3339_nano())
             )
             .unwrap(),
         "the triaged report is reviewed as the dream left it"

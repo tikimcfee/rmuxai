@@ -17,10 +17,10 @@ Examples:
   agent friction +1 13@laptop-2 --if-version 2
 
 Flags:
-  -h, --help           help for +1
-      --if-version N   Apply only if the report is at version N (never queued when hub is unreachable)
-      --json           Print the updated report (or queued outbox receipt) as JSON
-      --no-command     Don't attach your last failed command
+  -h, --help             help for +1
+      --if-version int   Apply only if the report is at version N (never queued when hub is unreachable)
+      --json             Print the updated report (or queued outbox receipt) as JSON
+      --no-command       Don't attach your last failed command
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)

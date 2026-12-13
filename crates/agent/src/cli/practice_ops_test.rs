@@ -228,6 +228,19 @@ fn practice_view_slice_control_ops_remote_scrub_and_cli_round_trip() {
     });
     let cfg = env.ctx.cfg().clone();
     std::fs::create_dir_all(cfg.bus_dir()).unwrap();
+    super::super::bus_identity::save_bus_settings(
+        &env.ctx,
+        &super::super::bus_identity::BusSettings {
+            listen: "127.0.0.1:0".into(),
+            remote_ops: agent_bus::DEFAULT_REMOTE_OPS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            task_store: Some(true),
+            non_agent_namespaces: None,
+        },
+    )
+    .unwrap();
     let bus_dir = bus.dir.path().to_string_lossy().into_owned();
     env.ctx
         .set_bus_connect(move || agent_bus::connect_local(&bus_dir, "hub"));

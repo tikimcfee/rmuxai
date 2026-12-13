@@ -671,7 +671,8 @@ pub struct FrictionVoteArgs {
     #[arg(
         long = "if-version",
         alias = "version",
-        value_name = "N",
+        value_name = "int",
+        value_parser = super::flags::parse_int,
         help = "Apply only if the report is at version N (never queued when hub is unreachable)"
     )]
     pub if_version: Option<i64>,
@@ -1413,7 +1414,7 @@ pub const FRICTION_RESOLVE: Doc = Doc {
 pub struct FrictionResolveArgs {
     #[arg(
         long = "dup",
-        value_name = "ID",
+        value_name = "string",
         default_value = "",
         help = "Close it as a duplicate of this report",
     )]
@@ -1431,7 +1432,8 @@ pub struct FrictionResolveArgs {
     #[arg(
         long = "if-version",
         alias = "version",
-        value_name = "N",
+        value_name = "int",
+        value_parser = super::flags::parse_int,
         help = "Apply only if the report is at version N"
     )]
     pub if_version: Option<i64>,
