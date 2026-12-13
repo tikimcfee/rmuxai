@@ -4537,7 +4537,19 @@ fn task_land_check_lands_contained_checked_tasks_leaves_others_and_landed_via_wo
     run_git(&forged_work, &["remote", "set-head", "origin", "main"]);
     let forged_str = forged_work.to_str().unwrap();
 
-    let forged_land_out = run_cli(
+    // The source is pinned to the remote its last scan came from: a checkout
+    // of another remote is refused before it scans, so it can neither land a
+    // task, record a batch, nor move the recorded scan tip.
+    let scans_before = env.store().get_land_scans().unwrap();
+    let items_before = env
+        .store()
+        .list_task_items(&agent_store::task_items::TaskItemFilter {
+            all: true,
+            ..Default::default()
+        })
+        .unwrap()
+        .len();
+    let forged_land_err = run_cli(
         &env,
         &[
             "task",
@@ -4550,14 +4562,23 @@ fn task_land_check_lands_contained_checked_tasks_leaves_others_and_landed_via_wo
         Some(false),
         None,
     )
-    .unwrap();
+    .unwrap_err();
     assert!(
-        forged_land_out.contains(&format!("left   {t_unlanded}"))
-            && forged_land_out.contains("does not match task head ref source URL")
-            && !forged_land_out.contains(&format!("landed {t_unlanded}")),
-        "forged-origin checkout must not land unpublished task:\n{forged_land_out}"
+        format!("{forged_land_err:#}").contains("the URL \"rmuxai\" is landed from"),
+        "forged-origin land-check must be refused: {forged_land_err:#}"
     );
     assert_eq!(show_detail(&env, &t_unlanded).item.state, TaskState::Active);
+    assert_eq!(env.store().get_land_scans().unwrap(), scans_before);
+    assert_eq!(
+        env.store()
+            .list_task_items(&agent_store::task_items::TaskItemFilter {
+                all: true,
+                ..Default::default()
+            })
+            .unwrap()
+            .len(),
+        items_before
+    );
     let landed_via = |dir: &str| {
         run_cli(
             &env,
@@ -4647,6 +4668,8 @@ fn task_land_check_lands_contained_checked_tasks_leaves_others_and_landed_via_wo
     assert_eq!(v["landed"].as_array().unwrap().len(), 0, "{json_out}");
     assert_eq!(v["left"].as_array().unwrap().len(), 1, "{json_out}");
     assert_eq!(v["left"][0]["id"], t_other.as_str());
+    // The commit landed by hand on t_unlanded is that task's, not untracked.
+    assert!(v["untracked"].is_null(), "{json_out}");
 }
 
 #[test]

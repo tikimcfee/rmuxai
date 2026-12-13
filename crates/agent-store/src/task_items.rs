@@ -33,6 +33,10 @@ const V3_MIGRATION_ERROR_KEY: &str = "v3_migration_error";
 /// source (`land_scan:<source>`, design S0 §9).
 const LAND_SCAN_KEY_PREFIX: &str = "land_scan:";
 
+/// `task_meta` key prefix for the source URL land-check scanned a source
+/// from (`land_url:<source>`): later runs from another remote refuse.
+const LAND_URL_KEY_PREFIX: &str = "land_url:";
+
 /// Maximum sequence number accepted in `<host>-t<seq>` / `<host>-d<seq>` IDs
 /// (`2^53 - 1`, matching JSON safe integer bounds and preventing `i64` overflow).
 pub const MAX_TASK_SEQ: i64 = (1_i64 << 53) - 1;
@@ -1348,9 +1352,12 @@ impl TaskMutateContext<'_> {
     }
 
     /// Records `tip` as land-check's last scanned tip for `source`
-    /// (`task_meta.land_scan:<source>`), in this mutation's transaction.
-    pub fn set_land_scan(&self, source: &str, tip: &str) -> Result<()> {
-        set_meta_key(self.tx, &format!("{LAND_SCAN_KEY_PREFIX}{source}"), tip)
+    /// (`task_meta.land_scan:<source>`) and `url` as the source URL it was
+    /// scanned from (`task_meta.land_url:<source>`), in this mutation's
+    /// transaction.
+    pub fn set_land_scan(&self, source: &str, tip: &str, url: &str) -> Result<()> {
+        set_meta_key(self.tx, &format!("{LAND_SCAN_KEY_PREFIX}{source}"), tip)?;
+        set_meta_key(self.tx, &format!("{LAND_URL_KEY_PREFIX}{source}"), url)
     }
 
     /// Reads the current `is_head = 1` revision refs for this task inside the active
@@ -2641,23 +2648,30 @@ impl Store {
     /// Land-check's last scanned published tip per source (empty on a store
     /// without any).
     pub fn get_land_scans(&self) -> Result<BTreeMap<String, String>> {
+        self.meta_with_prefix(LAND_SCAN_KEY_PREFIX)
+    }
+
+    /// The source URL land-check last scanned each source from.
+    pub fn get_land_urls(&self) -> Result<BTreeMap<String, String>> {
+        self.meta_with_prefix(LAND_URL_KEY_PREFIX)
+    }
+
+    /// `task_meta` entries whose key starts with `prefix`, keyed by the rest.
+    fn meta_with_prefix(&self, prefix: &str) -> Result<BTreeMap<String, String>> {
         let conn = self.conn();
         if !has_table(self, &conn, "task_meta")? {
             return Ok(BTreeMap::new());
         }
         let rows = query_all(
             &conn,
-            "SELECT key, value FROM task_meta WHERE key LIKE 'land\\_scan:%' ESCAPE '\\' ORDER BY key",
-            [],
+            "SELECT key, value FROM task_meta WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key",
+            [prefix],
             |r| Ok((text(r, 0)?, text(r, 1)?)),
         )
-        .context("reading task_meta.land_scan entries")?;
+        .with_context(|| format!("reading task_meta {prefix}* entries"))?;
         Ok(rows
             .into_iter()
-            .filter_map(|(k, v)| {
-                k.strip_prefix(LAND_SCAN_KEY_PREFIX)
-                    .map(|s| (s.to_string(), v))
-            })
+            .filter_map(|(k, v)| k.strip_prefix(prefix).map(|s| (s.to_string(), v)))
             .collect())
     }
 

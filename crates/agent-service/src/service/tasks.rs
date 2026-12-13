@@ -676,12 +676,14 @@ impl AgentService {
         let sources = self.effective_sources()?;
         let install_watcher_status = self.storage.get_install_watcher_status()?;
         let land_scans = self.storage.get_land_scans()?;
+        let land_urls = self.storage.get_land_urls()?;
         Ok(TaskConfigReply {
             store_host,
             checks,
             sources,
             install_watcher_status,
             land_scans,
+            land_urls,
         })
     }
 
@@ -1598,6 +1600,23 @@ impl AgentService {
             .get_task_detail(id)?
             .ok_or_else(|| TaskNotFoundError { id: id.to_string() })?;
         let item_source = detail.item.source.trim().to_string();
+        // A source land-check has scanned is pinned to the remote it scanned:
+        // a landing for it, or a scan of it, from another remote is refused.
+        let land_urls = self.storage.get_land_urls()?;
+        for source in [item_source.as_str(), scan_source.as_str()] {
+            if source.is_empty() {
+                continue;
+            }
+            if let Some((_, pinned)) = land_urls
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(source))
+                && !pinned.eq_ignore_ascii_case(&source_url)
+            {
+                bail!(
+                    "landing {id} refused: checkout source URL {source_url:?} is not {pinned:?}, the URL source {source:?} is landed from"
+                );
+            }
+        }
         let head = if item_source.is_empty() {
             detail.refs.iter().find(|r| r.is_head)
         } else {
@@ -2767,7 +2786,7 @@ fn apply_landing(
         serde_json::json!(if land.check_passed { "passed" } else { "none" }),
     );
     if !land.scan_source.is_empty() {
-        ctx.set_land_scan(&land.scan_source, &land.published_tip)?;
+        ctx.set_land_scan(&land.scan_source, &land.published_tip, &land.source_url)?;
     }
     Ok(())
 }
