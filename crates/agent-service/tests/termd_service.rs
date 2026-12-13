@@ -257,6 +257,57 @@ fn test_capture_styled_claude_backend_input_text() {
     );
 }
 
+/// Friction #150 end-to-end against a real `g3d-termd` (`CaptureFormat::Vt`):
+/// printing a bullet list whose last row ends in an OSC 8 hyperlink followed by
+/// blank lines and agy's ruled empty `>` prompt causes Ghostty's VT formatter
+/// to emit `\x1b]8;;\x1b\\` at column 0 of the top rule. `AgyBackend::input_text`
+/// must still read the input line as empty (`Some("")`).
+#[test]
+fn test_capture_styled_agy_input_text_after_osc8_bullet_list() {
+    require_termd!();
+    let _srv = testing::require();
+    let tc = testing::new_test_client(agent_termd::DEFAULT_NAMESPACE);
+    let sess = format!("styled-agy-osc8-{}", std::process::id());
+    tc.create_session(&sess, &Default::default()).unwrap();
+    struct Kill<'a>(&'a agent_termd::Client, &'a str);
+    impl Drop for Kill<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.kill_session(self.1);
+        }
+    }
+    let _kill = Kill(&tc, &sess);
+
+    let cmd = concat!(
+        r#"printf '  • \033]8;;file:///work/out/spec.md\033\\/work/out/spec.md\033]8;;\033\\\n\n\n"#,
+        r#"\033[90m────────────────────\033[0m\n"#,
+        r#"\033[94m>\033[0m\n"#,
+        r#"\033[90m────────────────────\033[0m\n"#,
+        r#"? for shortcuts        auto · Gemini 4 Neon · xhigh\n"#,
+        r#"OSC8-DONE-%d\n' $((40+2))"#,
+    );
+    tc.send_keys(&sess, cmd).unwrap();
+    tc.send_special_key(&sess, "Enter").unwrap();
+    let styled = await_::until("OSC8-DONE-42 on its own line", || {
+        let s = tc.capture_styled(&sess, 0).unwrap_or_default();
+        let ok = s.lines().any(|l| l.trim_end() == "OSC8-DONE-42");
+        (s, ok)
+    });
+    let idx = styled
+        .find("OSC8-DONE-42")
+        .expect("OSC8-DONE-42 in styled capture");
+    let screen = &styled[..idx];
+    assert!(
+        screen.contains("\x1b]8;;\x1b\\"),
+        "expected g3d-termd CaptureFormat::Vt to preserve OSC 8 close:\n{screen:?}"
+    );
+    let input = agent_backend::namedagents::new_agy_backend().input_text(screen);
+    assert_eq!(
+        input.as_deref(),
+        Some(""),
+        "AgyBackend input_text after OSC 8 bullet list; screen:\n{screen:?}"
+    );
+}
+
 /// Friction #72: stale caller tool-namespace vars (`GOMUXAI_*`, `RMUXAI_*`,
 /// `G3D_*`, `ANTIGRAVITY_*`, parent `AGENT_*`/harness vars) must never leak
 /// into a child across `spawn` or `resume` (and therefore `revive`/`restart`),

@@ -2,7 +2,7 @@
 //! status through hooks (claude, agy).
 
 use agent_base::types::PermissionResponse;
-use agent_base::util::strip_ansi;
+use agent_base::util::{strip_terminal_escapes, terminal_escape_len};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -138,7 +138,7 @@ pub(crate) fn input_box<S: AsRef<str>>(
         if rules.len() >= panels + 2 {
             break;
         }
-        if is_rule(&strip_ansi(lines[i].as_ref())) {
+        if is_rule(&strip_terminal_escapes(lines[i].as_ref())) {
             rules.push(i);
         }
     }
@@ -149,12 +149,29 @@ pub(crate) fn input_box<S: AsRef<str>>(
         if bottom - top < 2 {
             continue; // an empty region is no box (and no panel)
         }
-        if strip_ansi(lines[top + 1].as_ref())
+        if strip_terminal_escapes(lines[top + 1].as_ref())
             .trim_start_matches(' ')
             .starts_with(prompt)
         {
             return Some((top + 1, bottom));
         }
+    }
+    None
+}
+
+/// Finds `prompt` in `line` outside terminal escape sequences (so an OSC
+/// hyperlink URI containing `>` before the prompt cannot match).
+fn find_prompt_outside_escapes(line: &str, prompt: &str) -> Option<usize> {
+    let mut i = 0;
+    while i < line.len() {
+        if let Some(len) = terminal_escape_len(&line[i..]) {
+            i += len;
+            continue;
+        }
+        if line[i..].starts_with(prompt) {
+            return Some(i);
+        }
+        i += line[i..].chars().next()?.len_utf8();
     }
     None
 }
@@ -169,8 +186,8 @@ pub(crate) fn input_box_text(screen: &str, prompt: &str, panels: usize) -> Optio
     let mut text = Vec::new();
     for (i, line) in lines[start..end].iter().enumerate() {
         let line = if i == 0 {
-            let at = line.find(prompt)?;
-            if !strip_ansi(&line[..at]).trim().is_empty() {
+            let at = find_prompt_outside_escapes(line, prompt)?;
+            if !strip_terminal_escapes(&line[..at]).trim().is_empty() {
                 return None;
             }
             let (dim, grey) = faint_after(&line[..at + prompt.len()]);
@@ -224,31 +241,20 @@ pub(crate) fn unfaint(line: &str) -> String {
     unfaint_from(line, false, false)
 }
 
-/// The end of the CSI sequence whose parameters start at `from`: the index
-/// of its final byte (0x40-0x7e), or `s.len()`.
-fn csi_end(s: &[u8], from: usize) -> usize {
-    let mut j = from;
-    while j < s.len() && (s[j] < 0x40 || s[j] > 0x7e) {
-        j += 1;
-    }
-    j
-}
-
 /// Returns whether text after `s` is drawn dim, and in a grey.
 pub(crate) fn faint_after(s: &str) -> (bool, bool) {
-    let b = s.as_bytes();
     let (mut dim, mut grey) = (false, false);
     let mut i = 0;
-    while i < b.len() {
-        if b[i] != 0x1b || i + 1 >= b.len() || b[i + 1] != b'[' {
-            i += 1;
+    while i < s.len() {
+        if let Some(len) = terminal_escape_len(&s[i..]) {
+            let seq = &s[i..i + len];
+            if let Some(inner) = seq.strip_prefix("\x1b[").and_then(|r| r.strip_suffix('m')) {
+                (dim, grey) = sgr_faint(&params(inner.as_bytes()), dim, grey);
+            }
+            i += len;
             continue;
         }
-        let j = csi_end(b, i + 2);
-        if j < b.len() && b[j] == b'm' {
-            (dim, grey) = sgr_faint(&params(&b[i + 2..j]), dim, grey);
-        }
-        i = j + 1;
+        i += s[i..].chars().next().map_or(1, char::len_utf8);
     }
     (dim, grey)
 }
@@ -262,28 +268,26 @@ fn params(b: &[u8]) -> Vec<String> {
 
 /// [`unfaint`] for text that starts drawn dim or grey.
 pub(crate) fn unfaint_from(line: &str, mut dim: bool, mut grey: bool) -> String {
-    let b = line.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
+    let mut out = String::with_capacity(line.len());
     let mut i = 0;
-    while i < b.len() {
-        if b[i] != 0x1b {
-            if !dim && !grey {
-                out.push(b[i]);
+    while i < line.len() {
+        if let Some(len) = terminal_escape_len(&line[i..]) {
+            let seq = &line[i..i + len];
+            if let Some(inner) = seq.strip_prefix("\x1b[").and_then(|r| r.strip_suffix('m')) {
+                (dim, grey) = sgr_faint(&params(inner.as_bytes()), dim, grey);
             }
-            i += 1;
+            i += len;
             continue;
         }
-        if i + 1 >= b.len() || b[i + 1] != b'[' {
-            i += 1;
-            continue;
+        let Some(ch) = line[i..].chars().next() else {
+            break;
+        };
+        if !dim && !grey {
+            out.push(ch);
         }
-        let j = csi_end(b, i + 2);
-        if j < b.len() && b[j] == b'm' {
-            (dim, grey) = sgr_faint(&params(&b[i + 2..j]), dim, grey);
-        }
-        i = j + 1;
+        i += ch.len_utf8();
     }
-    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    out
 }
 
 /// Applies one SGR sequence's parameters to whether text is drawn dim and

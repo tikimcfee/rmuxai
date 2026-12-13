@@ -3,7 +3,7 @@
 use std::sync::{LazyLock, Mutex};
 
 use agent_base::gostd::{filepath, os};
-use agent_base::util::{shell_quote, strip_ansi};
+use agent_base::util::{shell_quote, strip_terminal_escapes};
 use anyhow::Context;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -403,7 +403,7 @@ impl SignInReader for AgyBackend {
     /// screen). Does not match the transient startup splash ("You are currently
     /// not signed in. / Signing in...") or quoted text above an active prompt.
     fn sign_in_prompt(&self, screen: &str) -> Option<String> {
-        let stripped = strip_ansi(screen);
+        let stripped = strip_terminal_escapes(screen);
         let tail: Vec<&str> = stripped
             .lines()
             .map(str::trim)
@@ -773,10 +773,10 @@ pub fn agy_footer_running_tasks(screen: &str) -> Option<usize> {
     while lines.last().is_some_and(|l| l.trim().is_empty()) {
         lines.pop();
     }
-    if lines.len() < 2 || !is_rule(&strip_ansi(lines[lines.len() - 2])) {
+    if lines.len() < 2 || !is_rule(&strip_terminal_escapes(lines[lines.len() - 2])) {
         return None;
     }
-    let footer = strip_ansi(lines[lines.len() - 1]);
+    let footer = strip_terminal_escapes(lines[lines.len() - 1]);
     for seg in footer.split(" · ") {
         let trimmed = seg.trim();
         if let Some(num) = trimmed.strip_suffix(" task(s)")
@@ -816,10 +816,10 @@ impl TurnEndReader for AgyBackend {
             lines.pop();
         }
         let (start, _) = input_box(&lines, ">", AGY_PANELS)?;
-        if lines.len() < 2 || !is_rule(&strip_ansi(lines[lines.len() - 2])) {
+        if lines.len() < 2 || !is_rule(&strip_terminal_escapes(lines[lines.len() - 2])) {
             return None;
         }
-        let footer = lines[lines.len() - 1];
+        let footer = strip_terminal_escapes(lines[lines.len() - 1]);
         let text = footer.trim_start_matches(' ');
         if !text.starts_with("? for shortcuts") && footer.len() - text.len() < AGY_FOOTER_BLANK_COLS
         {

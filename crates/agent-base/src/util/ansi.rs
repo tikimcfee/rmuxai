@@ -18,6 +18,18 @@ pub fn strip_terminal_escapes(s: &str) -> String {
     TERMINAL_ESCAPE_PATTERN.replace_all(s, "").into_owned()
 }
 
+/// If `s` starts with a terminal escape sequence (matching the exact grammar of
+/// [`strip_terminal_escapes`]), returns its byte length.
+pub fn terminal_escape_len(s: &str) -> Option<usize> {
+    if !s.starts_with('\x1b') {
+        return None;
+    }
+    TERMINAL_ESCAPE_PATTERN
+        .find_at(s, 0)
+        .filter(|m| m.start() == 0)
+        .map(|m| m.end())
+}
+
 // terminal_escape_pattern matches the escape sequences in a raw terminal
 // stream, for terminal_lines: OSC (titles, shell integration marks), ended by
 // BEL or ST; DCS, SOS, PM, and APC, ended by ST; CSI, with its parameters,

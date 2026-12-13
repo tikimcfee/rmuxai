@@ -577,3 +577,102 @@ fn test_agy_footer_running_tasks() {
     let prose_only = "Some reply mentioning · 2 task(s) · /tasks\n";
     assert_eq!(namedagents::agy_footer_running_tasks(prose_only), None);
 }
+
+/// Friction #150: when an idle agy turn ends in a bullet list of OSC 8
+/// hyperlinked paths, g3d-termd's `CaptureFormat::Vt` leaves the last
+/// hyperlink open across blank lines and emits `\x1b]8;;\x1b\\` at column 0
+/// of the input box's top rule. The input reader and prompt detector must
+/// strip OSC and non-semicolon CSI escapes so an empty `>` prompt is still
+/// read as empty, while typed text and covered prompts still hold.
+#[test]
+fn test_agy_input_text_after_osc8_bullet_list() {
+    let b = namedagents::new_agy_backend();
+    let bullet_reply = [
+        "  Summary of artifacts:",
+        "      • \x1b]8;;file:///work/out/review-a.md\x1b\\/work/out/review-a.md\x1b]8;;\x1b\\",
+        "      • \x1b]8;;file:///work/out/review-b.md\x1b\\/work/out/review-b.md\x1b]8;;\x1b\\",
+        "      • \x1b]8;;file:///work/out/bench-results.md\x1b\\/work/out/bench-results.md\x1b]8;;\x1b\\",
+        "      • \x1b]8;;file:///work/out/plan.md\x1b\\/work/out/plan.md\x1b]8;;\x1b\\",
+        "      • \x1b]8;;file:///work/out/spec.md\x1b\\/work/out/spec.md",
+        "",
+        "",
+    ];
+    let top_rule = format!("\x1b[0m\x1b[38;5;8m\x1b]8;;\x1b\\{AGY_RULE}\x1b[0m");
+    let bottom_rule = format!("\x1b[0m\x1b[38;5;8m{AGY_RULE}\x1b[0m");
+    let footer = "\x1b[0m\x1b[38;5;8m? for shortcuts\x1b[0m                                              \x1b[33mauto\x1b[0;2m · Gemini 4 Neon · xhigh\x1b[0m";
+
+    let build = |prompt_line: &str| {
+        let mut lines: Vec<&str> = bullet_reply.to_vec();
+        lines.push(&top_rule);
+        lines.push(prompt_line);
+        lines.push(&bottom_rule);
+        lines.push(footer);
+        lines.join("\n")
+    };
+
+    // Empty prompt below the bullet list: must read as empty (not covered).
+    let empty_screen = build("\x1b[0m\x1b[38;5;12m>\x1b[0m");
+    assert_eq!(
+        b.input_text(&empty_screen).as_deref(),
+        Some(""),
+        "empty prompt after OSC 8 bullet list"
+    );
+    assert_eq!(
+        b.at_prompt(&empty_screen).as_deref(),
+        Some(""),
+        "at_prompt after OSC 8 bullet list"
+    );
+
+    // Same screen with typed draft text: must report the draft (must still hold).
+    let typed_screen = build("\x1b[0m\x1b[38;5;12m>\x1b[0m draft reply");
+    assert_eq!(
+        b.input_text(&typed_screen).as_deref(),
+        Some("draft reply"),
+        "typed text after OSC 8 bullet list must still hold"
+    );
+
+    // Covered input line (feedback survey or question dialog): must still return None.
+    assert_eq!(
+        b.input_text(&read_screen("agy-feedback-survey.txt")),
+        None,
+        "survey covering input box must still hold"
+    );
+    assert_eq!(
+        b.input_text(&agy_question_screen()),
+        None,
+        "question dialog covering input box must still hold"
+    );
+}
+
+/// Non-CSI escapes (such as an OSC 8 close or hyperlink URI containing `>`)
+/// on the prompt line itself must not leak literal escape text into
+/// `input_text` or fool prompt matching.
+#[test]
+fn test_agy_input_text_osc8_on_prompt_line() {
+    let b = namedagents::new_agy_backend();
+    let rule = format!("\x1b[0;90m{AGY_RULE}\x1b[0m");
+    let footer =
+        "? for shortcuts                                              auto · Gemini 4 Neon · xhigh";
+    let screen = |prompt_line: &str| [rule.as_str(), prompt_line, rule.as_str(), footer].join("\n");
+
+    assert_eq!(
+        b.input_text(&screen("\x1b[94m>\x1b[0m\x1b]8;;\x1b\\"))
+            .as_deref(),
+        Some(""),
+        "OSC 8 close after prompt must not leak as typed text"
+    );
+    assert_eq!(
+        b.input_text(&screen(
+            "\x1b]8;;https://example.invalid/?a>b\x1b\\\x1b[94m>\x1b[0m \x1b[90mmode hint\x1b[0m"
+        ))
+        .as_deref(),
+        Some(""),
+        "OSC 8 URI containing '>' before prompt must not break prompt match"
+    );
+    assert_eq!(
+        b.input_text(&screen("\x1b[94m>\x1b[0m\x1b]8;;\x1b\\ real input"))
+            .as_deref(),
+        Some("real input"),
+        "typed text after OSC 8 close must still be read"
+    );
+}
