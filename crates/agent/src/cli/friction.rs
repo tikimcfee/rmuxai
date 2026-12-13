@@ -209,7 +209,7 @@ fn parse_positive_friction_num(s: &str) -> Option<i64> {
     s.parse::<i64>().ok().filter(|n| *n >= 1)
 }
 
-fn is_short_task_id(s: &str) -> bool {
+pub(crate) fn is_short_task_id(s: &str) -> bool {
     let Some(seq_str) = s.strip_prefix('t') else {
         return false;
     };
@@ -220,6 +220,25 @@ fn is_short_task_id(s: &str) -> bool {
         .parse::<i64>()
         .ok()
         .is_some_and(|seq| (1..=MAX_SHORT_TASK_SEQ).contains(&seq) && seq.to_string() == seq_str)
+}
+
+/// Formats a report item ID for printed hints: returns the short form `t<N>`
+/// when this host is the item's own store host (S0 decision 4), otherwise
+/// returns `full_id` unchanged. Never dials the bus.
+pub(crate) fn display_report_id(ctx: &Ctx, full_id: &str) -> String {
+    let own = agent_bus::identity_host(ctx.cfg().bus_dir())
+        .unwrap_or_else(|| ctx.cfg().host.clone());
+    display_report_id_for_host(full_id, &own)
+}
+
+pub(crate) fn display_report_id_for_host(full_id: &str, own_host: &str) -> String {
+    if let Ok((host, seq)) = agent_store::parse_task_id(full_id)
+        && !own_host.is_empty()
+        && host.eq_ignore_ascii_case(own_host)
+    {
+        return format!("t{seq}");
+    }
+    full_id.to_string()
 }
 
 /// Replaces a store "task not found" error for a legacy friction ref with the

@@ -121,10 +121,14 @@ impl SessionIn {
     }
 }
 
-/// A friction entry on this host.
+/// A friction report in the hub task store.
 #[derive(Clone, Debug, Default)]
 pub struct FrictionIn {
-    pub id: i64,
+    /// Canonical item id (e.g. `"hub-t301"`).
+    pub id: String,
+    /// Printed hint form (short `"t301"` on the store's own host, else full id).
+    pub display_id: String,
+    /// Unique dream cursor/citation key (same as `id` in schema v3).
     pub uid: String,
     pub status: String,
     pub kind: String,
@@ -135,6 +139,18 @@ pub struct FrictionIn {
 }
 
 impl FrictionIn {
+    /// Short form on the store's own host, falling back to `id` then `uid`.
+    pub fn display(&self) -> &str {
+        let d = self.display_id.trim();
+        if !d.is_empty() {
+            d
+        } else if !self.id.trim().is_empty() {
+            self.id.trim()
+        } else {
+            self.uid.trim()
+        }
+    }
+
     pub fn fingerprint(&self) -> String {
         format!("{}+{}", self.updated_at, self.votes)
     }
@@ -651,18 +667,18 @@ fn friction_items(src: &dyn Sources, cur: &Cursor) -> Result<Vec<Item>> {
         } else {
             format!(" {}", f.status)
         };
+        let display = f.display();
         items.push(Item {
             kind: KIND_FRICTION.into(),
             key: f.uid.clone(),
             fingerprint: fp,
             summary: format!(
-                "#{}{status} {} +{}: {}",
-                f.id,
+                "{display}{status} {} +{}: {}",
                 f.kind,
                 f.votes,
                 one_line(&f.summary, 100)
             ),
-            read: format!("agent friction show {}", f.id),
+            read: format!("agent friction show {display}"),
             new: true,
         });
     }

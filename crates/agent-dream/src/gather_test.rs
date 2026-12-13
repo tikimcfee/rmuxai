@@ -446,8 +446,9 @@ fn reviewed_items_stay_away_until_they_change() {
     f.sessions = vec![session("a", 2, "/a")];
     f.friction = vec![
         FrictionIn {
-            id: 1,
-            uid: "h-1".into(),
+            id: "hub-t1".into(),
+            display_id: "t1".into(),
+            uid: "hub-t1".into(),
             status: "open".into(),
             kind: "bug".into(),
             summary: "it broke".into(),
@@ -455,8 +456,9 @@ fn reviewed_items_stay_away_until_they_change() {
             votes: 0,
         },
         FrictionIn {
-            id: 2,
-            uid: "h-2".into(),
+            id: "hub-t2".into(),
+            display_id: "t2".into(),
+            uid: "hub-t2".into(),
             status: "resolved".into(),
             updated_at: "t1".into(),
             ..Default::default()
@@ -500,8 +502,9 @@ fn the_global_dream_triages_friction() {
     let mut f = Fake::default();
     f.friction = vec![
         FrictionIn {
-            id: 1,
-            uid: "h-1".into(),
+            id: "hub-t1".into(),
+            display_id: "t1".into(),
+            uid: "hub-t1".into(),
             status: "open".into(),
             kind: "bug".into(),
             summary: "it broke".into(),
@@ -509,8 +512,9 @@ fn the_global_dream_triages_friction() {
             votes: 0,
         },
         FrictionIn {
-            id: 2,
-            uid: "h-2".into(),
+            id: "hub-t2".into(),
+            display_id: "t2".into(),
+            uid: "hub-t2".into(),
             status: "resolved".into(),
             updated_at: "t1".into(),
             ..Default::default()
@@ -520,23 +524,24 @@ fn the_global_dream_triages_friction() {
     let g = gather_global(&f, &cur).unwrap();
     assert_eq!(
         keys(&g),
-        ["friction:h-1"],
+        ["friction:hub-t1"],
         "a closed entry no dream saw isn't evidence"
     );
-    assert_eq!(g.items[0].summary, "#1 bug +0: it broke");
+    assert_eq!(g.items[0].summary, "t1 bug +0: it broke");
+    assert_eq!(g.items[0].read, "agent friction show t1");
     commit(&mut cur, &g, at(10));
     // The resolved one was reviewed before (as a dream would have it).
     cur.reviewed
-        .insert(("friction".into(), "h-2".into()), "t0+0".into());
+        .insert(("friction".into(), "hub-t2".into()), "t0+0".into());
 
     let g = gather_global(&f, &cursor_after(&cur, 11)).unwrap();
     assert_eq!(
         keys(&g),
-        ["friction:h-2"],
+        ["friction:hub-t2"],
         "a closed entry that changed since comes back"
     );
     cur.reviewed
-        .insert(("friction".into(), "h-2".into()), "t1+0".into());
+        .insert(("friction".into(), "hub-t2".into()), "t1+0".into());
 
     let g = gather_global(&f, &cursor_after(&cur, 11)).unwrap();
     assert!(g.quiet, "{g:?}");
@@ -544,7 +549,7 @@ fn the_global_dream_triages_friction() {
     // A vote.
     f.friction[0].votes = 1;
     let g = gather_global(&f, &cursor_after(&cur, 11)).unwrap();
-    assert_eq!(keys(&g), ["friction:h-1"]);
+    assert_eq!(keys(&g), ["friction:hub-t1"]);
 }
 
 /// A Fake that also has project dreams, project memory and the machine's.
@@ -854,8 +859,9 @@ fn scope_picks_the_sessions_and_what_goes_with_them() {
         },
     ];
     f.friction = vec![FrictionIn {
-        id: 1,
-        uid: "h-1".into(),
+        id: "hub-t1".into(),
+        display_id: "t1".into(),
+        uid: "hub-t1".into(),
         status: "open".into(),
         updated_at: "t".into(),
         ..Default::default()

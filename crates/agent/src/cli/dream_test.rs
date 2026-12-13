@@ -153,7 +153,11 @@ fn dream_gather_run_list_and_show() {
         "friction is the global dream's: {out}"
     );
     let global = run(&mut env, &["dream", "gather", "--global"]);
-    assert!(global.contains("#1 bug +0: wait misses a turn"), "{global}");
+    assert!(global.contains("t1 bug +0: wait misses a turn"), "{global}");
+    assert!(
+        !global.contains("#1 bug +0:"),
+        "digest must not print seq-as-legacy #1: {global}"
+    );
 
     let out = run(&mut env, &["dream", "gather", "--json"]);
     let v: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -1383,4 +1387,273 @@ fn docs_of_reads_the_reference_a_short_claude_md_points_at() {
         .map(|p| p.strip_prefix(dir).unwrap().to_string_lossy().into_owned())
         .collect();
     assert_eq!(got, ["CLAUDE.md", "docs/CLI-REFERENCE.md", "docs/HOSTS.md"]);
+}
+
+/// V4: `dream finding` writes a leading `Kind:` header (parsed by list/fleet/
+/// dreams) and queues in the local outbox when the hub task store is
+/// unreachable.
+#[test]
+fn dream_finding_writes_leading_kind_header_and_queues_when_hub_unreachable() {
+    let (mut env, home) = setup_sessions();
+    enable_local_task_store(&mut env);
+    let shop = format!("{home}/shop");
+    std::fs::create_dir_all(&shop).unwrap();
+    claude_transcript(
+        &home,
+        "s1",
+        &shop,
+        "Found stale doc",
+        Duration::from_secs(7200),
+    );
+    run(&mut env, &["dream", "scope", "add", &shop]);
+    let d = env
+        .store()
+        .open_dream("local", &[], |id| format!("dream-{id}"))
+        .unwrap();
+    env.set_env("AGENT_NAME", &d.agent);
+    env.ctx.set_caller_chain(|| Ok(Vec::new()));
+
+    // 1. Online (local hub store): files report with leading `Kind: stale-doc` header.
+    let out = run(
+        &mut env,
+        &[
+            "dream",
+            "finding",
+            "stale readme flag",
+            "--project",
+            "machine",
+            "--kind",
+            "stale-doc",
+            "--cite",
+            "claude:s1",
+            "--detail",
+            "README still names --old",
+        ],
+    );
+    assert_eq!(out, "Filed report t1 (source machine).\n");
+    let row = env.store().get_task_item("local-t1").unwrap().unwrap();
+    assert!(
+        row.body.starts_with("Kind: stale-doc\n\n"),
+        "expected leading Kind: header, got:\n{}",
+        row.body
+    );
+    assert_eq!(
+        agent_bus::parse_report_body_headers(&row.body).0,
+        Some("stale-doc")
+    );
+
+    // 2. Offline leaf (disable local task store; no bus running): queues into local outbox.
+    save_bus_settings(
+        &env.ctx,
+        &BusSettings {
+            listen: String::new(),
+            remote_ops: Vec::new(),
+            task_store: Some(false),
+            non_agent_namespaces: None,
+        },
+    )
+    .unwrap();
+    let qout = run(
+        &mut env,
+        &[
+            "dream",
+            "finding",
+            "offline finding",
+            "--project",
+            "machine",
+            "--kind",
+            "bug",
+            "--cite",
+            "claude:s1",
+            "--detail",
+            "queued while hub away",
+        ],
+    );
+    assert!(
+        qout.contains("Hub task store unreachable") && qout.contains("queued as outbox #1"),
+        "{qout}"
+    );
+    let pending = env.store().list_pending_task_outbox().unwrap();
+    assert_eq!(pending.len(), 1);
+    let action: agent_bus::OutboxAction = serde_json::from_str(&pending[0].action).unwrap();
+    let agent_bus::OutboxAction::Create(c) = action else {
+        panic!("expected queued Create, got {action:?}");
+    };
+    assert_eq!(c.title, "offline finding");
+    assert!(c.body.starts_with("Kind: bug\n\n"), "{}", c.body);
+}
+
+/// V1: dream digest prints short item ids (`tN`) on the store's own host (never
+/// `#N` or `agent friction show N`), dup ideas accept report id strings (never
+/// bare seq numbers), stored idea JSON carries full canonical ids, and legacy
+/// `#N` collisions never close the wrong report.
+#[test]
+fn dream_digest_and_ideas_use_item_ids_not_seq_numbers() {
+    let (mut env, home) = setup_sessions();
+    enable_local_task_store(&mut env);
+    let shop = format!("{home}/shop");
+    std::fs::create_dir_all(&shop).unwrap();
+    claude_transcript(&home, "s1", &shop, "Work", Duration::from_secs(7200));
+    run(&mut env, &["dream", "scope", "add", &shop]);
+
+    // Seed local-t1 as an imported legacy report whose legacy_ref is `friction:local#2`
+    // (colliding with item seq 2!), then file local-t2 and local-t3.
+    env.store()
+        .apply_outbox_import_legacy(&agent_store::LegacyImportInput {
+            store_host: "local".into(),
+            idem_key: "friction:legacy-collision".into(),
+            applied_by_host: "local".into(),
+            legacy_ref: "friction:local#2".into(),
+            duplicate_of_idem_key: None,
+            title: "unrelated legacy #2".into(),
+            body: "Kind: bug\n\nold report".into(),
+            state: "open".into(),
+            outcome: String::new(),
+            resolution: String::new(),
+            source: "rmuxai".into(),
+            owner: String::new(),
+            claim_host: String::new(),
+            claim_agent: String::new(),
+            claimed_at: None,
+            error_signature: String::new(),
+            origin_host: "local".into(),
+            created_by: "lead@local".into(),
+            created_at: Time::now(),
+            updated_at: Time::now(),
+            closed_at: None,
+            import_note_author: "lead@local".into(),
+            import_note_body: "imported".into(),
+            import_note_meta: Default::default(),
+            votes: Vec::new(),
+        })
+        .unwrap();
+    let r2 = env
+        .store()
+        .create_task_item(
+            "local",
+            &NewTaskItem {
+                title: "real original".into(),
+                body: "Kind: bug".into(),
+                source: "rmuxai".into(),
+                created_by: "lead@local".into(),
+                kind: "report".into(),
+                origin_host: "local".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(r2.id, "local-t2");
+    let r3 = env
+        .store()
+        .create_task_item(
+            "local",
+            &NewTaskItem {
+                title: "real duplicate".into(),
+                body: "Kind: bug".into(),
+                source: "rmuxai".into(),
+                created_by: "lead@local".into(),
+                kind: "report".into(),
+                origin_host: "local".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(r3.id, "local-t3");
+
+    // 1. Gather digest prints short ids `t1`/`t2`/`t3` and `agent friction show t2`,
+    //    never `#2` or `agent friction show 2`.
+    let gathered = run(&mut env, &["dream", "gather", "--global", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&gathered).unwrap();
+    let items: Vec<DreamItem> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| serde_json::from_value(i.clone()).unwrap())
+        .collect();
+    let it2 = items
+        .iter()
+        .find(|i| i.kind == "friction" && i.key == "local-t2")
+        .expect("local-t2 in digest");
+    assert!(it2.summary.starts_with("t2 bug +0:"), "{it2:?}");
+    assert_eq!(it2.read, "agent friction show t2");
+    let it3 = items
+        .iter()
+        .find(|i| i.kind == "friction" && i.key == "local-t3")
+        .expect("local-t3 in digest");
+    assert_eq!(it3.read, "agent friction show t3");
+
+    // 2. Open a global dream with those items and register generator worker so `dream idea` runs.
+    let d = env
+        .store()
+        .open_dream("local", &items, |id| format!("dream-{id}"))
+        .unwrap();
+    env.store()
+        .add_dream_worker(
+            d.id,
+            &agent_store::DreamWorker {
+                dream_id: d.id,
+                agent: "dream-1-synth".into(),
+                role: agent_store::ROLE_GENERATOR.into(),
+                status: agent_store::WORKER_RUNNING.into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    env.set_env("AGENT_NAME", "dream-1-synth");
+    env.ctx.set_caller_chain(|| Ok(Vec::new()));
+
+    // 3. Bare integer dup idea is refused.
+    let dream_dir = std::path::Path::new(&env.ctx.data_dir())
+        .join("dreams")
+        .join(d.id.to_string());
+    std::fs::create_dir_all(&dream_dir).unwrap();
+    let bad_path = dream_dir.join("bad-dup.json");
+    std::fs::write(
+        &bad_path,
+        r#"{"op":"dup","id":3,"other":2,"note":"same","citations":["friction:local-t2"]}"#,
+    )
+    .unwrap();
+    let bad_err = run_err(
+        &mut env,
+        &["dream", "idea", "--from", bad_path.to_str().unwrap()],
+    );
+    assert!(bad_err.contains("not a bare number"), "{bad_err}");
+
+    // 4. Short-id dup idea (`"t3"` / `"t2"`) is accepted and stored with FULL
+    //    canonical ids (`"local-t3"` / `"local-t2"`) in idea JSON.
+    let ok_path = dream_dir.join("ok-dup.json");
+    std::fs::write(
+        &ok_path,
+        r#"{"op":"dup","id":"t3","other":"t2","note":"same issue","citations":["friction:local-t2"]}"#,
+    )
+    .unwrap();
+    let ok_out = run(
+        &mut env,
+        &["dream", "idea", "--from", ok_path.to_str().unwrap()],
+    );
+    assert!(
+        ok_out.contains("friction dup local-t3 local-t2"),
+        "{ok_out}"
+    );
+    let stored_ideas = env.store().dream_ideas(d.id).unwrap();
+    assert_eq!(stored_ideas.len(), 1);
+    let stored_json: serde_json::Value = serde_json::from_str(&stored_ideas[0].idea).unwrap();
+    assert_eq!(stored_json["id"], "local-t3");
+    assert_eq!(stored_json["other"], "local-t2");
+
+    // 5. Applying `triage_dup` with short ids `"t3"` / `"t2"` closes `local-t3`
+    //    as duplicate of `local-t2` and leaves legacy `#2` (`local-t1`) OPEN!
+    super::triage_dup(&env.ctx, &d, "t3", "t2", "same issue").unwrap();
+    assert_eq!(
+        env.store().get_task_item("local-t3").unwrap().unwrap().state,
+        "done"
+    );
+    assert_eq!(
+        env.store().get_task_item("local-t1").unwrap().unwrap().state,
+        "open",
+        "legacy #2 (local-t1) must NOT be mis-closed when triaging t2/t3"
+    );
+    let links = env.store().list_task_links("local-t3").unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].report_id, "local-t2");
 }

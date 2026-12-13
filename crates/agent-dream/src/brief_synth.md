@@ -55,9 +55,7 @@ check it before an idea rests on it, and cite what you checked.
 
   A friction triage (you never resolve an entry as fixed):
 
-      {"op": "dup", "id": 14, "other": 12, "note": "why they're the same", "citations": ["friction:<uid>"]}
-      {"op": "link", "id": 12, "other": "34@<host>", "note": "...", "citations": ["..."]}
-      {"op": "accept", "id": 12, "note": "the sessions that show it's real", "citations": ["..."]}
+      {"op": "dup", "id": "t302", "other": "t301", "note": "why they're the same", "citations": ["friction:<item-id>"]}
 
   `dir` must be one of the dream's memory directories. Citations are
   `dream:<id>`, `claude:<session-id>` (or `agy:`, `kimi:`),
@@ -238,11 +236,9 @@ lives in one place.
 
 The friction box is the global dream's alone: project dreams leave it to
 you. Propose a duplicate only when it is the same problem, not just the
-same area. Propose a link across hosts when the same problem was filed on
-both: `agent friction list --host <host>` lists another host's open
-entries and `agent friction show N@<host>` reads one (a host on an older
-agent says so; leave its entries for a later dream). Propose accepting an entry when the sessions show it is real and
-still happening, citing them.
+same area; use the report id string shown in the digest (`t301` or
+`<host>-t301`), never a bare number. `agent friction list --host <host>`
+filters reports filed from a host and `agent friction show <id>` reads one.
 
 ## The diary
 

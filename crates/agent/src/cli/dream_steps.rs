@@ -792,12 +792,12 @@ pub fn run_idea(ctx: &Ctx, args: &IdeaArgs) -> anyhow::Result<()> {
         }
         _ => None,
     };
-    let s = ideas::check_synthesis(raw, content)?;
+    let mut s = ideas::check_synthesis(raw, content)?;
     let store = ctx.store()?;
     let known = Known::of(ctx, &d)?;
     let knows = |kind: &str, key: &str| known.knows(kind, key);
     let mut bad = ideas::unresolved_citations(s.citations(), &knows);
-    match &s {
+    match &mut s {
         Synthesis::Memory {
             dir,
             file,
@@ -807,6 +807,11 @@ pub fn run_idea(ctx: &Ctx, args: &IdeaArgs) -> anyhow::Result<()> {
             citations,
             ..
         } => {
+            let dir = dir.as_str();
+            let file = file.as_str();
+            let op = op.as_str();
+            let expect_version = expect_version.as_str();
+            let content = content.as_str();
             let mem_dir = memory_item(ctx, &d, dir)?;
             let snap = snapshot_dir_for(&ctx.data_dir(), &d.id.to_string(), &mem_dir);
             // What the file cited when the dream opened stands, reviewed or
@@ -844,7 +849,7 @@ pub fn run_idea(ctx: &Ctx, args: &IdeaArgs) -> anyhow::Result<()> {
                     && matches!(
                         serde_json::from_str::<Synthesis>(&i.idea),
                         Ok(Synthesis::Memory { dir: d2, file: f2, .. })
-                            if d2.trim_end_matches('/') == dir.trim_end_matches('/') && f2 == *file
+                            if d2.trim_end_matches('/') == dir.trim_end_matches('/') && f2 == file
                     )
             });
             if let Some(i) = same {
@@ -864,11 +869,18 @@ pub fn run_idea(ctx: &Ctx, args: &IdeaArgs) -> anyhow::Result<()> {
             }
         }
         Synthesis::Friction { op, id, other, .. } => {
-            if lookup_report_for_dream(ctx, id)?.is_none() {
+            let Some(target) = lookup_report_for_dream(ctx, id)? else {
                 anyhow::bail!("there is no friction report {id}");
-            }
-            if op == OP_DUP && lookup_report_for_dream(ctx, other)?.is_none() {
-                anyhow::bail!("there is no friction report {other} to be the original");
+            };
+            *id = target.id;
+            if *op == OP_DUP {
+                let Some(orig) = lookup_report_for_dream(ctx, other)? else {
+                    anyhow::bail!("there is no friction report {other} to be the original");
+                };
+                *other = orig.id;
+                if *id == *other {
+                    anyhow::bail!("an entry isn't a duplicate of itself");
+                }
             }
         }
     }

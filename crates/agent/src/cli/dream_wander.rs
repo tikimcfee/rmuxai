@@ -253,9 +253,10 @@ pub(crate) fn format(ctx: &Ctx, d: &Dream, g: &Gathered, projects: &[String]) ->
                 .map(|f| (f.id, f.title))
                 .collect();
             for (id, summary) in rng.pick(&closed, CLOSED_FRICTION) {
+                let display = super::friction::display_report_id(ctx, &id);
                 let _ = writeln!(
                     b,
-                    "- friction {id}, resolved: {} (does it still hold?)\n  read: `agent friction show {id}`",
+                    "- friction {display}, resolved: {} (does it still hold?)\n  read: `agent friction show {display}`",
                     gather::one_line(&summary, 100)
                 );
             }

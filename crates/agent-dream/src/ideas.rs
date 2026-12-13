@@ -191,20 +191,28 @@ pub fn check_synthesis(raw: SynthesisIn, content: Option<String>) -> Result<Synt
                 ],
                 &op,
             )?;
+            let is_bare_num = |s: &str| {
+                let s = s.strip_prefix('#').unwrap_or(s);
+                !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+            };
             let id = match &raw.id {
-                Some(serde_json::Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
-                Some(serde_json::Value::Number(n)) if n.as_i64().is_some_and(|v| v > 0) => {
-                    n.to_string()
+                Some(serde_json::Value::String(s))
+                    if !s.trim().is_empty() && !is_bare_num(s.trim()) =>
+                {
+                    s.trim().to_string()
                 }
-                _ => bail!("a {op} idea needs \"id\", a friction report id"),
+                _ => bail!(
+                    "a {op} idea needs \"id\", a report id string like \"t301\" or \"hub-t301\" (not a bare number)"
+                ),
             };
             let other = match &raw.other {
                 None => String::new(),
-                Some(serde_json::Value::String(s)) => s.trim().to_string(),
-                Some(serde_json::Value::Number(n)) if n.as_i64().is_some_and(|v| v > 0) => {
-                    n.to_string()
+                Some(serde_json::Value::String(s)) if !is_bare_num(s.trim()) => {
+                    s.trim().to_string()
                 }
-                Some(v) => bail!("\"other\" is {v}: a friction report id"),
+                Some(v) => bail!(
+                    "\"other\" is {v}: pass a report id string like \"t301\" or \"hub-t301\" (not a bare number)"
+                ),
             };
             if other.is_empty() {
                 bail!("a dup idea needs \"other\", the original report's id");

@@ -23,7 +23,6 @@ use agent_store::task_items::{TaskItemFilter, TaskItemRow};
 use agent_store::{
     DREAM_COMMITTED, DREAM_KIND_GLOBAL, DREAM_OPEN, Dream, DreamItem, DreamOf, DreamWorker,
     ROLE_CRITIC, ROLE_DREAMER, ROLE_GENERATOR, ROLE_SWEEPER, StateEntry, Time, gojson,
-    parse_task_id,
 };
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -463,10 +462,21 @@ pub(crate) fn list_reports_for_dream(ctx: &Ctx, all: bool) -> anyhow::Result<Vec
 /// Looks up one report by report ID (`hub-t1`, `t1`) or legacy ref (`1`, `13@host`).
 pub(crate) fn lookup_report_for_dream(ctx: &Ctx, raw: &str) -> anyhow::Result<Option<TaskItem>> {
     let trimmed = raw.trim();
+    let local_expanded = if super::friction::is_short_task_id(trimmed)
+        && super::task_route::local_holds_task_store(ctx)
+    {
+        let local_host = agent_bus::identity_host(ctx.cfg().bus_dir())
+            .unwrap_or_else(|| ctx.cfg().host.clone());
+        Some(format!("{local_host}-{trimmed}"))
+    } else {
+        None
+    };
+    let local_lookup = local_expanded.as_deref().unwrap_or(trimmed);
+
     // Fast local path: if this host's store already holds the report (hub or
     // offline test), return it without dialing the bus.
     if let Ok(store) = ctx.store() {
-        if let Some(r) = store.get_task_item(trimmed)?
+        if let Some(r) = store.get_task_item(local_lookup)?
             && r.kind == "report"
         {
             return Ok(Some(row_to_task_item(r)));
@@ -482,25 +492,32 @@ pub(crate) fn lookup_report_for_dream(ctx: &Ctx, raw: &str) -> anyhow::Result<Op
         Ok(p) => p.wire_id,
         Err(_) => trimmed.to_string(),
     };
+    let wire_id = if super::friction::is_short_task_id(&parsed) {
+        local_expanded.as_deref().unwrap_or(&parsed).to_string()
+    } else {
+        parsed
+    };
     match call_task_op(
         ctx,
         "",
-        Some(&parsed),
-        TaskAction::Show { id: parsed.clone() },
+        Some(&wire_id),
+        TaskAction::Show {
+            id: wire_id.clone(),
+        },
         None,
     ) {
         Ok(TaskReply::Detail(d)) if d.item.kind == TaskKind::Report => Ok(Some(d.item)),
         Ok(TaskReply::Detail(_)) => Ok(None),
         Ok(other) => anyhow::bail!("unexpected task show reply: {other:?}"),
-        Err(err) if is_task_not_found(&err, &parsed) => Ok(None),
+        Err(err) if is_task_not_found(&err, &wire_id) => Ok(None),
         Err(err) if is_store_unreachable(&err) => {
             let store = ctx.store()?;
-            if let Some(r) = store.get_task_item(&parsed)?
+            if let Some(r) = store.get_task_item(&wire_id)?
                 && r.kind == "report"
             {
                 return Ok(Some(row_to_task_item(r)));
             }
-            if let Some(id) = store.find_item_id_by_legacy_ref(&parsed)?
+            if let Some(id) = store.find_item_id_by_legacy_ref(&wire_id)?
                 && let Some(r) = store.get_task_item(&id)?
                 && r.kind == "report"
             {
@@ -513,11 +530,11 @@ pub(crate) fn lookup_report_for_dream(ctx: &Ctx, raw: &str) -> anyhow::Result<Op
 }
 
 /// A report as gather sees it.
-fn report_in(f: &TaskItem, votes: i64) -> FrictionIn {
-    let seq = parse_task_id(&f.id).map(|(_, n)| n).unwrap_or(0);
+fn report_in(ctx: &Ctx, f: &TaskItem, votes: i64) -> FrictionIn {
     let updated_at = Time(f.updated_at.0).utc().format_rfc3339_nano();
     FrictionIn {
-        id: seq,
+        id: f.id.clone(),
+        display_id: super::friction::display_report_id(ctx, &f.id),
         uid: f.id.clone(),
         status: report_compat_status(f.state, f.outcome).to_string(),
         kind: report_kind(f, None),
@@ -633,7 +650,7 @@ impl Sources for HostSources<'_> {
             .unwrap_or_default();
         Ok(all
             .iter()
-            .map(|f| report_in(f, votes.get(&f.id).copied().unwrap_or(0)))
+            .map(|f| report_in(self.ctx, f, votes.get(&f.id).copied().unwrap_or(0)))
             .collect())
     }
 
@@ -3003,15 +3020,16 @@ fn record_friction_reports(ctx: &Ctx, d: &Dream, ids: &[&str]) -> anyhow::Result
         let Some(f) = lookup_report_for_dream(ctx, id)? else {
             continue;
         };
-        let fi = report_in(&f, votes.get(&f.id).copied().unwrap_or(0));
+        let fi = report_in(ctx, &f, votes.get(&f.id).copied().unwrap_or(0));
+        let display = fi.display();
         store.set_dream_item(
             d.id,
             &DreamItem {
                 kind: gather::KIND_FRICTION.to_string(),
                 key: f.id.clone(),
                 fingerprint: fi.fingerprint(),
-                summary: format!("{} {}: {}", f.id, fi.kind, clip(&f.title, 100)),
-                read: format!("agent friction show {}", f.id),
+                summary: format!("{display} {}: {}", fi.kind, clip(&f.title, 100)),
+                read: format!("agent friction show {display}"),
             },
         )?;
     }
@@ -3059,18 +3077,24 @@ pub(crate) fn triage_dup(
     original: &str,
     note: &str,
 ) -> anyhow::Result<()> {
+    let resolved_id = lookup_report_for_dream(ctx, id)?
+        .map(|it| it.id)
+        .unwrap_or_else(|| id.to_string());
+    let resolved_orig = lookup_report_for_dream(ctx, original)?
+        .map(|it| it.id)
+        .unwrap_or_else(|| original.to_string());
     run_friction_resolve(
         ctx,
         &FrictionResolveArgs {
-            dup: original.to_string(),
+            dup: resolved_orig.clone(),
             resolution: note.to_string(),
             wontfix: false,
             if_version: None,
             json: false,
-            args: vec![id.to_string()],
+            args: vec![resolved_id.clone()],
         },
     )?;
-    record_friction_reports(ctx, d, &[id, original])
+    record_friction_reports(ctx, d, &[&resolved_id, &resolved_orig])
 }
 
 // `agent dream limitation`
@@ -3324,29 +3348,48 @@ pub fn run_dream_finding(ctx: &Ctx, args: &DreamFindingArgs) -> anyhow::Result<(
         anyhow::bail!("--detail says what is wrong; it doesn't quote a message (\"[from ...\")");
     }
     let source = finding_project_source(&project);
-    let mut body = String::new();
+    let mut rest = String::new();
     if !detail.is_empty() {
-        body.push_str(detail);
-        body.push_str("\n\n");
+        rest.push_str(detail);
+        rest.push_str("\n\n");
     }
-    let _ = writeln!(body, "kind: {kind}");
-    let _ = writeln!(body, "cites: {}", args.cite.join(", "));
-    let _ = writeln!(body, "filed_by: dream #{} ({})", d.id, w.agent);
+    let _ = writeln!(rest, "cites: {}", args.cite.join(", "));
+    let _ = writeln!(rest, "filed_by: dream #{} ({})", d.id, w.agent);
+    let body = agent_bus::encode_report_body_headers(kind, "", rest.trim_end());
 
-    let reply = super::task_route::call_task_op(
+    let create_req = agent_bus::TaskCreateRequest {
+        title: summary.clone(),
+        body,
+        source: source.clone(),
+        kind: agent_bus::TaskKind::Report,
+        origin_host: ctx.cfg().host.clone(),
+        ..Default::default()
+    };
+    let reply = match super::task_route::call_task_op(
         ctx,
         "",
         None,
-        agent_bus::TaskAction::Create(agent_bus::TaskCreateRequest {
-            title: summary.clone(),
-            body: body.trim_end().to_string(),
-            source: source.clone(),
-            kind: agent_bus::TaskKind::Report,
-            origin_host: ctx.cfg().host.clone(),
-            ..Default::default()
-        }),
+        agent_bus::TaskAction::Create(create_req.clone()),
         None,
-    )?;
+    ) {
+        Ok(r) => r,
+        Err(err) => {
+            let queued = super::task_outbox::queue_if_unreachable(
+                ctx,
+                &agent_bus::OutboxAction::Create(create_req),
+                err,
+            )?;
+            ctx.store()?.append_dream_diary(
+                d.id,
+                &format!(
+                    "{} queued report (outbox #{}) about {source}: {summary}",
+                    stamp_now(),
+                    queued.outbox_seq
+                ),
+            )?;
+            return super::task_outbox::print_queued(ctx, &queued, false);
+        }
+    };
     let item_id = match reply {
         agent_bus::TaskReply::Item(item) => item.id,
         other => anyhow::bail!("unexpected task store reply for dream finding: {other:?}"),
@@ -3358,7 +3401,8 @@ pub fn run_dream_finding(ctx: &Ctx, args: &DreamFindingArgs) -> anyhow::Result<(
             stamp_now()
         ),
     )?;
-    ctx.write_out(&format!("Filed report {item_id} (source {source}).\n"))
+    let display = super::friction::display_report_id(ctx, &item_id);
+    ctx.write_out(&format!("Filed report {display} (source {source}).\n"))
 }
 
 #[cfg(test)]

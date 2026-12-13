@@ -126,27 +126,46 @@ fn shapes_are_checked() {
             "takes no \"why\"",
         ),
         (
-            r#"{"op":"dup","id":2,"note":"n","citations":["dream:1"]}"#,
+            r#"{"op":"dup","id":"hub-t2","note":"n","citations":["dream:1"]}"#,
             None,
             "the original report's id",
         ),
         (
-            r#"{"op":"dup","id":2,"other":2,"note":"n","citations":["dream:1"]}"#,
+            r#"{"op":"dup","id":"hub-t2","other":"hub-t2","note":"n","citations":["dream:1"]}"#,
             None,
             "isn't a duplicate of itself",
         ),
         (
-            r#"{"op":"dup","id":2,"other":[1],"note":"n","citations":["dream:1"]}"#,
+            r#"{"op":"dup","id":"hub-t2","other":[1],"note":"n","citations":["dream:1"]}"#,
             None,
             "\"other\" is [1]",
+        ),
+        (
+            r#"{"op":"dup","id":3,"other":2,"note":"same","citations":["friction:hub-t2"]}"#,
+            None,
+            "not a bare number",
+        ),
+        (
+            r#"{"op":"dup","id":"3","other":"2","note":"same","citations":["friction:hub-t2"]}"#,
+            None,
+            "not a bare number",
+        ),
+        (
+            r#"{"op":"dup","id":"hub-t3","other":2,"note":"same","citations":["friction:hub-t2"]}"#,
+            None,
+            "not a bare number",
+        ),
+        (
+            r#"{"op":"dup","id":"hub-t3","other":"2","note":"same","citations":["friction:hub-t2"]}"#,
+            None,
+            "not a bare number",
         ),
     ] {
         let got = err(json, content);
         assert!(got.contains(want), "{json}: {got}");
     }
     for json in [
-        r#"{"op":"dup","id":3,"other":2,"note":"same","citations":["friction:h-2"]}"#,
-        r#"{"op":"dup","id":3,"other":"2","note":"same","citations":["friction:h-2"]}"#,
+        r#"{"op":"dup","id":"t3","other":"t2","note":"same","citations":["friction:hub-t2"]}"#,
         r#"{"op":"dup","id":"hub-t3","other":"hub-t2","note":"same","citations":["friction:hub-t2"]}"#,
     ] {
         check_synthesis(parse(json).unwrap(), None).unwrap_or_else(|e| panic!("{json}: {e:#}"));
