@@ -8,7 +8,7 @@ detail here), except four headings for what was split: "How it works, in
 detail" (from "How It Works"), "The core loop, in detail" (from "The Core
 Loop"), "Coordination patterns, continued" (from "Coordination Patterns")
 and "When Things Go Wrong: the symptom table" (from "When Things Go
-Wrong"). Other hosts and the bus are in `docs/HOSTS.md`, tasks and decisions in
+Wrong"). Other hosts and the bus are in `docs/HOSTS.md`, tasks and reports in
 `docs/TASKS.md` ("Quick reference"), and the roster in `docs/ROSTER.md`
 ("Quick reference").
 
@@ -23,7 +23,7 @@ Wrong"). Other hosts and the bus are in `docs/HOSTS.md`, tasks and decisions in
   Everything run under an adopted session's pane counts as that agent's,
   even what a person types at its shell: its messages are tagged
   `[from <agent>@<host>]`, and what only a person may do (`send --force`,
-  answering a decision directly, `--refresh`) is refused there. The
+  `--refresh`) is refused there. The
   processes, not the environment or a terminal, say who runs a command (an
   agent can clear `AGENT_NAME`, and agy runs its commands on a terminal of
   their own), and from the processes a person at that shell looks like the

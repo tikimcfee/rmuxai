@@ -48,13 +48,17 @@ with `task_meta.schema_version = '3'` (fresh stores start at `'3'`).
 | `task_notes` | Append-only audit trail (`note`, `transition`, `check`, `vote`, `decision`, `import`, ...) plus JSON `meta` |
 | `task_artifacts` | Tracked cleanup references (`checkout`, `line`, `agent`, `job`, `friction`) with `cleaned_at` |
 | `task_installs` | Containment-verified per-host install records (`item_id`, `host`, `build_revision`, `installed_at`, `source`) |
-| `task_applied` | Idempotency log `(idem_key, item_id, applied_at)` for `OutboxApply` |
-| `task_outbox` / `task_outbox_acks` | Per-host local outbox queue (`seq`, `idem_key`, `action_json`, `created_by`, `created_at`) and delivery acks (`applied`\|`refused`, `item_id`, `error`) |
+| `task_applied` | Idempotency log `(idem_key, host, item_id, reply, applied_at)` for `OutboxApply` |
+| `task_outbox` / `task_outbox_acks` | Per-host local outbox queue (`seq`, `idem_key`, `action`, `created_by`, `created_at`) and delivery acks (`seq`, `outcome` (`applied`\|`refused`), `item_id`, `detail`, `at`) |
 | `task_meta` | Store metadata: `schema_version = '3'`, `next_task_seq`, registered check scripts, registered source checkouts, `land_scan:<source>` (last published tip scanned by `land-check`) |
 
-Every item read and write accepts either a canonical item ID (`hub-t12`, or
-short `t12` expanded against the store host) or a `legacy_ref`
-(`friction:<host>#<n>`, `finding:<host>#<n>`).
+Every item read and write accepts a canonical item ID (`hub-t12`), a short ID
+(`t12`, expanded to `<store host>-t12` by the CLI when exactly one task store
+serves tasks; refused with `t12 is ambiguous with more than one task store:
+use the full id` when more than one store serves tasks), or a `legacy_ref`
+(`friction:<host>#<n>`, `finding:<host>#<n>`). IDs printed by the CLI and
+dreams for a person or agent to type back use the short form on the store's own
+host.
 
 ### v2 -> v3 Migration (in `Store::open`)
 
@@ -189,9 +193,9 @@ t12 is at version 7, not 5 (--if-version 5): it changed since you read it (now a
   - `task unblock ID` -> `use agent task update ID --unblock`
   - `task attach` -> `use agent task update ID --revision R`
   - `task close` / `task resolve` -> `use agent task done ID --resolution "..."`
-  - `friction accept` -> `friction accept is gone; claim a report with agent task claim ID`
-  - `decide ...` -> `agent decide is gone; write calls in task notes or handoffs, and ask the person in chat`
-  - `findings ...` -> `agent findings is gone; use agent friction list (reports live in the hub task store)`
+  - `friction accept` -> `unknown command "accept" for "agent friction": friction accept was removed; use agent task claim ID`
+  - `decide ...` -> `agent decide was removed: record the call in your task note or handoff, citing the person's message number`
+  - `findings ...` -> `findings are reports now: agent friction list`
 
 ### Reports (`agent friction`)
 
@@ -233,7 +237,13 @@ in this host's local SQLite `task_outbox` table instead of failing:
    note ID "..."` with no other fields and **without** `--if-version`).
 
 Every other write (including any write carrying `--if-version`) fails loudly
-when the hub is unreachable.
+when the hub is unreachable. Only **unreachable** errors (bus down or no
+responder answering `serves/tasks`) queue; an RPC timeout does **not** queue
+(because the hub may already have applied the write) and returns:
+
+```text
+the hub didn't answer in time; it may have applied this: check agent friction list / agent task show before retrying
+```
 
 Each queued row gets an idempotency key `<host>-<16 lowercase hex>` and prints
 on stdout (exit 0):
@@ -258,22 +268,28 @@ run` with zero timers, waking on:
 - Entries from a host are drained strictly in ascending `seq` order, each sent
   as `TaskAction::OutboxApply` and applied in its own SQLite transaction on the
   hub.
-- Hub application records `(idem_key, item_id)` in `task_applied` so retries
-  return `already_applied` with the original `item_id`, and checks that
-  `created_by`'s host matches the bus-verified caller host.
-- **On a leaf:** a transport error stops the drain immediately with **no ack**,
-  leaving that entry and all later entries `waiting` in order until the next
-  wake. A hub domain refusal (e.g. missing target item) is recorded in
-  `task_outbox_acks` as `refused` with the error text so it does not block
-  later entries.
+- Hub application records `(idem_key, host, item_id, reply, applied_at)` in
+  `task_applied` so retries from the same host return `already_applied` with
+  the original `item_id`, and checks that `created_by`'s host matches the
+  bus-verified caller host.
+- **Refusals vs. transient errors (both remote and hub-local):** only a typed
+  validation error is recorded in `task_outbox_acks` as `refused` with its
+  `detail` text (so it does not block later entries). Any other error
+  (transport failure, `SQLITE_BUSY`, I/O, or unexpected error) leaves the entry
+  `waiting` with **no ack** and stops the drain so later entries stay in order
+  and retry on the next wake.
 - **On the hub:** local outbox entries (including legacy rows enqueued by the
   v2 -> v3 migration) drain synchronously at `agent bus run` startup **before**
-  `rmux/<hub>/serves/tasks` is declared. Any error is logged and acked
-  `refused` so a bad local row never holds `serves/tasks` back.
+  `rmux/<hub>/serves/tasks` is declared. If any entry remains `waiting` after
+  that start drain, it is logged and `serves/tasks` is still declared (never
+  held back); pending entries go out on the next wake.
 
-Inspect local queued and refused entries with `agent task outbox [--json]`.
-`agent fleet` also surfaces non-empty outboxes per host as `outbox: <R>
-refused, <W> waiting` (`FleetHost.outbox`).
+Inspect local queued and refused entries with `agent task outbox [--json]`, and
+re-queue a refused entry with `agent task outbox requeue <seq>` (which appends
+a new entry carrying the same action and a fresh idempotency key). `agent
+fleet` surfaces non-empty outboxes per host as `outbox: <R> refused, <W>
+waiting` (`FleetHost.outbox`), counting only refused entries that have not been
+requeued.
 
 ---
 
@@ -314,8 +330,19 @@ has passed.
 - **v2 binary on a v3 DB:** `Store::open` succeeds for non-task operations (it
   recreates legacy empty tables harmlessly); task writes refuse because
   `schema_version = 3`, and task reads fail on `"active"`.
-- **Real rollback of a broken v3:** stop `agent bus run` (so no WAL remains),
-  copy `rmuxai.db.pre-v3` over `rmuxai.db`, and reinstall the previous binary.
+- **Real rollback of a broken v3:**
+  1. Stop `agent bus run` and every agent process on the host (agents, hooks,
+     watchers).
+  2. Confirm nothing holds `rmuxai.db` open (`fuser` or `lsof`).
+  3. Delete `rmuxai.db-wal` and `rmuxai.db-shm`.
+  4. Copy `rmuxai.db.pre-v3` over `rmuxai.db`.
+  5. Install the old binary.
+  6. Start `agent bus run`.
+
+  Deleting `-wal` and `-shm` before copying is mandatory: `VACUUM INTO` writes
+  a self-contained database file, and SQLite checks frame checksums and salts
+  against the WAL header only (not against the main file), so a leftover `-wal`
+  would be replayed onto the restored v2 file and corrupt it.
 - **Pre-v3 exports:** `agent task import` refuses snapshots exported below
   schema 3 (`cannot import a schema v<N> task snapshot into a v3 store: import
   it with the agent that exported it, then open the store with this one so its
@@ -367,8 +394,11 @@ on `<source>`'s default line and closes landed work automatically:
 - **Scan range:** from `task_meta.land_scan:<source>` to the published tip. On
   the first run, scans commits newer than the oldest open item for `<source>`
   capped at 500 commits (stderr notes skipped commits); on rewritten history,
-  scans from the merge-base (stderr notes the rewrite). `agent task config
-  show` prints `land_scan: <source> at <rev>`.
+  scans from the merge-base (stderr notes the rewrite). If the stored tip is
+  unknown to the checkout or the checkout's tip is an ancestor of the stored
+  tip, `land-check` refuses with
+  `this checkout is behind the last scan of <source> (<tip>): fetch first`.
+  `agent task config show` prints `land_scan: <source> at <rev>`.
 - **Commit trailers:**
   - `Task: t12` closes `t12` as `done` (`landed_rev = <commit>`).
   - `Resolves: t7` closes report `t7` as `done` (`landed_rev = <commit>`).

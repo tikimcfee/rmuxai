@@ -277,11 +277,9 @@ For an approved, small run:
    checks it out). Act never touches the default branch and never pushes:
    a person reads `act/landed` and merges it into the default branch by
    hand. Each landed run rebases on `act/landed`, so they stack in order.
-4. Run `agent friction resolve <id> --commit <hash>`, a new flag on
-   `FrictionResolveArgs`. It checks the commit exists in the entry's
-   project (`git cat-file -e`) and carries the trailer, sets
-   `resolved_commit`, and passes the resolution on through
-   `friction_links`.
+4. Run `agent friction resolve <id> --resolution "..."`, verifying the commit
+   exists in the entry's project (`git cat-file -e`) and carries the trailer
+   before closing the hub report.
 5. Remove the worktree and the target dir, and keep the branch.
 
 Act writes no memory; memory keeps one writer. The next gather returns
