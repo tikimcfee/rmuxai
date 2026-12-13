@@ -246,8 +246,7 @@ made by code before the dream starts:
   per dream, and by staleness: files across the scoped repos (read with
   `agent index show` first: the index is the map), memory files at
   random and those unchanged longest, sessions from before the dream's
-  window, and for the global dream resolved friction and fixed findings
-  to check again. Leads, not tasks: a dream looks where nobody pointed it.
+  window, and for the global dream resolved reports to check again. Leads, not tasks: a dream looks where nobody pointed it.
   A picked session becomes one of the dream's items (friction #77), so
   what it shows can be cited, and it counts as read.
 - `## leads` (`agent-dream` `claims.rs`, the CLI's `dream_claims.rs`;
@@ -266,9 +265,7 @@ note as another host's; a few generic ones by default; a cue that is a
 project's own folder name never hides that project's paths),
 `dream.installed` (binaries the survey checks beside `agent`),
 `dream.local_repos` (repos with no remote on purpose: their commits are
-never raised as unpushed), and `findings.routing` (`"hold"` files
-findings and sends none, for a test run or a quiet day; the next dream
-commit after it is lifted sends what waits).
+never raised as unpushed).
 
 The briefs put live state above docs and memory: a claim about who or what
 runs (agents, builds, pins, units, hosts) is checked against `agent list`,
@@ -277,62 +274,24 @@ is written, never copied from a doc on its word; a doc that disagrees is
 a finding (below), not a source. The critic rejects an idea that states
 such a claim on a doc's word alone.
 
-### Findings
+### Findings (filed as hub reports)
 
-**built** (agent-store `findings.rs`, the CLI's `findings.rs`). A finding
-is something found wrong with the system as it is now: a doc that says
-what is no longer so (`stale-doc`), one holding what belongs in another
-kind of doc (`doc-kind`: standing rules, habits or who does what in a
-handoff, which belong in AGENTS.md), work left uncommitted or unpushed, a
-stray worktree or scratch dir, an install behind its repo, an old name
-left in some repos, a bug. Before this, what a dream noticed and couldn't
-fix in memory went in its diary as "candidates for the act layer", and
-died there: 12 of 14 limitations dreams filed as friction were fixed;
-almost none of the diary's candidates were.
+A finding is something a dream finds wrong with the system as it is now: a doc
+that says what is no longer so (`stale-doc`), one holding what belongs in
+another kind of doc (`doc-kind`: standing rules, habits or who does what in a
+handoff, which belong in AGENTS.md), work left uncommitted or unpushed, a stray
+worktree or scratch dir, an install behind its repo, an old name left in some
+repos, or a bug.
 
 - A dream's dreamer, sweeper or synthesizer files one with `agent dream
   finding "summary" --kind K --cite SRC [--cite ...] [--detail ...]
-  [--project DIR|machine]` (a project dream's own project by default). It
-  is filed as it stands, not judged: it asks for work and changes nothing
-  itself. It waits as `pending` with its dream, opens when the dream
-  commits, and is dropped if the dream is abandoned (in the store's
-  `close_dream`, whichever path closes it). The same summary about the
-  same project (without case), open already, isn't filed twice.
-- Anyone files one with `agent findings add` (open at once), lists them
-  (`list [--all] [--project] [--owner]`), reads one (`show`), and closes
-  one: `resolve N --note "what was done"` (fixed), `--wontfix "why"`, or
-  `--duplicate M`. `list`, `show`, `add` and `resolve` are pre-allowed for
-  agents: the owner closes what reaches it. Its owner, the agent that filed
-  it, or a person closes it as they like; any other agent (one that did the
-  fix: friction #94) closes it only with `--note` or `--wontfix`, is
-  recorded as its resolver (`show` and `list --all` say who), and its owner
-  gets a line: `finding #N resolved by X (status)`, then the note, one
-  line, bounded, with invisible and bidi characters stripped, marked as
-  data as a routed summary is.
-- Its text is bounded (a summary of one line, at most 200 characters,
-  never starting a message of its own; a detail under 4000; no control
-  characters): it reaches its owner, and every later digest.
-- Routing: each finding goes to the agent that owns its project: the live
-  agent `agent findings owner set DIR AGENT` names (a person's: it
-  prompts), else the live agent (as `agent status` resolves it) working
-  in the project (or a worktree of it; for the machine, in a scope root)
-  that no other candidate spawned, the longest-running first: the
-  project's standing lead. Before that: when every file a finding cites
-  (a path, relative ones the project's, a `:N` line suffix dropped, or
-  `handoff:<path>`; sessions, friction, commits, dreams and people aren't
-  files) is one agent's handoff doc (the one its `handoff` state names, or
-  `<data dir>/handoffs/<name>.md`), and that agent is live, it goes to that
-  agent (friction #94). Dream and act agents never own one. When a
-  dream commits, each of its findings is sent to its owner, typed in at
-  once to an idle one and held for a busy one, saying what it is and how
-  to close it, its summary last and marked as data. One with no owner
-  waits: the next dream's commit tries again, and `owner set` sends the
-  waiting ones.
-- Every digest lists the open findings in full (a project dream its
-  project's), so later dreams build on them instead of filing them again.
-  `agent fleet` lists each host's open findings (text from other hosts
-  cleaned of terminal escapes), and `agent dream act start finding:<n>`
-  gives one to an act run with its citations.
+  [--project DIR|machine]`. It creates a `kind = report` item in the hub task
+  store (tagged with `source` and `origin_host`, carrying citations and detail
+  in its body), visible through `agent task list --kind report` and `agent
+  friction list` and closed with `agent friction resolve <id> --resolution
+  "..."` or by linking a fixing task with `--resolves <id>`.
+- Its text is bounded (one-line summary up to 200 characters, detail under
+  4000, no control characters).
 
 ### Evidence: what keeps tripping agents
 
@@ -403,7 +362,8 @@ whatever its launch rules and the PreToolUse hook don't allow is refused,
 never left to a person's own permission mode. Of the general agent
 commands it gets only the reading ones (`DREAM_READ_COMMANDS`: list,
 fleet, status, logs, sessions, transcript, history, friction list and
-show, findings list and show, roster list and show, dream state, and the
+show, task list, show, outbox, and artifacts, roster list and show, dream
+state, and the
 index's search, show, tree, related and stale), in place of what other
 agents are pre-allowed: it
 sends no messages and files no friction or roster notes but through its

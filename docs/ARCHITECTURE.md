@@ -64,10 +64,10 @@ below them in this list:
 | Crate / dir | What it does |
 |---|---|
 | `crates/agent` | `main.rs` (`cli::execute`, `cli::exit::exit_code`) and `cli/`: one module per command (or group), cobra-compatible command lookup and pflag-compatible flag parsing (`command.rs`, `flags.rs`, `help.rs`, `root.rs`), `Ctx`, remote routing (`remote.rs`, `remote_ops.rs`), output and exit codes (`output.rs`, `exit.rs`), and the command log (`history.rs`). |
-| `crates/agent-manager-core` | Pure, zero-subprocess UI-free shared fleet model (`Model`, `Effect`, `MessageLog`, sorting/filtering, task/decision pages and offers carrying both CLI `Command` and typed `Action` via `Offer::action`/`Command::action`/`Confirm::action`, `ItemRead::to_rpc`/`ItemRead::answer`, `BusLine::from_kinded`, `Model::on_event`/`on_event_at`, text sanitization, and `follow.rs` bus-stream bookkeeping), consumed by the wall (`glyph3d-rs`). Tracks which slices visible UI wants (`agents` default), updates tool-level, `UserPromptSubmit`, and `held`-count events in place (refreshing wanted host slices with `fresh: true` on `Stop`/`SessionStart`, `usage` included as the fallback for hosts that don't announce, `agents` on `waiting`, and one host's `usage` alone on `Changed{usage}`; a failed read without `agents` leaves that host as shown rather than unreachable; `tasks`, `decisions` and `usage` wanted again read `fresh: true`), selectively re-reads validated single tasks or decisions on `Changed{tasks|decisions, id}` via `OP_TASKS` (bounded concurrency, not held by a whole-view read running meanwhile, falling back to fleet slice refresh when `id` is empty or above cap, and refreshing fleet slices when the store host comes back up), stages UI decision answers in a clean display terminal via `OP_STAGE` (without pressing Enter, so the person confirms on the CLI's person path, never `ui_direct`), and deduplicates per-host message backlogs with bounded first-sight emission. |
+| `crates/agent-manager-core` | Pure, zero-subprocess UI-free shared fleet model (`Model`, `Effect`, `MessageLog`, sorting/filtering, task pages and offers carrying both CLI `Command` and typed `Action` via `Offer::action`/`Command::action`/`Confirm::action`, `ItemRead::to_rpc`/`ItemRead::answer`, `BusLine::from_kinded`, `Model::on_event`/`on_event_at`, text sanitization, and `follow.rs` bus-stream bookkeeping), consumed by the wall (`glyph3d-rs`). Tracks which slices visible UI wants (`agents` default), updates tool-level, `UserPromptSubmit`, and `held`-count events in place (refreshing wanted host slices with `fresh: true` on `Stop`/`SessionStart`, `usage` included as the fallback for hosts that don't announce, `agents` on `waiting`, and one host's `usage` alone on `Changed{usage}`; a failed read without `agents` leaves that host as shown rather than unreachable; `tasks` and `usage` wanted again read `fresh: true`), selectively re-reads validated single tasks on `Changed{tasks, id}` via `OP_TASKS` (bounded concurrency, not held by a whole-view read running meanwhile, falling back to fleet slice refresh when `id` is empty or above cap, and refreshing fleet slices when the store host comes back up), and deduplicates per-host message backlogs with bounded first-sight emission. |
 | `crates/agent-fleet` | Fleet features ([`docs/FLEET.md`](FLEET.md)): canonical host-read builder (`snapshot.rs`: `build_host_snapshot`, `CanonicalHost::into_fleet_host`, `CanonicalHost::into_host_view`) shared by `OP_FLEET` and `OP_MANAGE`, cross-host `fleet` view and baseline `--report` (`fleet.rs`), host `focus` and `--follow` (`focus.rs`), `templates.json` management (`templates.rs`) and `template` RPC handler (`template_op.rs`), handoff lookup, staleness, and re-brief (`handoff.rs`), heavy-job runner `run` with Linux systemd scopes (`run.rs`, `run/`), and `skill` installer/viewer (`skill.rs`). |
-| `crates/agent-service` | `AgentService` (`service/`): spawn, adopt, resume, revive, send, handover, submit checks, held-message delivery, capture, cleanup, status resolution (`status_info`), canonical departed-agent resolution (`departed.rs`), message-line formatting (`message_lines.rs`), reports, hooks, permission/trust/dialog answers, shared `skill_text` and agent briefing (`instructions.rs`), friction link helpers, and `RpcHandler` (`rpc.rs`); plus `watcher` (`watcher.rs`, the `agent watch` loop). |
-| `crates/agent-manage` | Manager view rules, session classification (`SessionState`, `classify`, `is_stale`), `llm-exp` cached plan-limit reading (`llm_usage.rs`), and `human_*` formatters, re-exporting the wire types (`View`, `HostView`, `Slice`, `AgentRow`, `MessageLine`, `SessionRow`, `FrictionRow`, `HistoryRow`, `DataReport`, `LlmUsage`, `TaskRow`/`TaskDetail`, `DecisionRow`/`DecisionDetail`) from `agent-wire`. |
+| `crates/agent-service` | `AgentService` (`service/`): spawn, adopt, resume, revive, send, handover, submit checks, held-message delivery, capture, cleanup, status resolution (`status_info`), canonical departed-agent resolution (`departed.rs`), message-line formatting (`message_lines.rs`), reports, hooks, permission/trust/dialog answers, shared `skill_text` and agent briefing (`instructions.rs`), task and outbox handlers (`tasks.rs`, `task_outbox.rs`), and `RpcHandler` (`rpc.rs`); plus `watcher` (`watcher.rs`, the `agent watch` loop). |
+| `crates/agent-manage` | Manager view rules, session classification (`SessionState`, `classify`, `is_stale`), `llm-exp` cached plan-limit reading (`llm_usage.rs`), and `human_*` formatters, re-exporting the wire types (`View`, `HostView`, `Slice`, `AgentRow`, `MessageLine`, `SessionRow`, `FrictionRow`, `HistoryRow`, `DataReport`, `LlmUsage`, `TaskRow`/`TaskDetail`) from `agent-wire`. |
 | `crates/agent-bus` | Bus client and RPC server behind plain blocking functions (`zenoh`, `tokio` and `rustls` stay internal; depends on `agent-wire`, not `agent-manage`): contract (`contract.rs`: key expressions, ops, wire types), identity and trust bundles (`identity.rs`), the router and client configuration with all of the bus's security policy (`zconfig.rs`), local client and `RpcClient` (`client.rs`), `RpcServer` (`rpc.rs`), monotonic host version state and FIFO self-host event funnel (`version.rs`: `HostVersionState`, `HostVersionFunnel`), status and focus events and `wait` (`events.rs`), and `agent-busd` child management (`daemon.rs`). |
 | `crates/agent-wire` | Zero-I/O wire contract crate (`chrono`, `serde`, `serde_json` only): shared `Time`, name validation, RPC envelope/request/response types, bus event structs (`MessageLine`, `FocusEvent`, `ClientFocus`, `StatusEvent`, `ChangedEvent`, etc.), fleet/manage view projections (`FleetHost`, `FleetAgent`, `HostView`, `AgentRow`, `SessionRow`, `FrictionRow`, `HistoryRow`, `Slice`), and local control-plane types. |
 | `crates/agent-busd` | The bus server: an embedded Zenoh router built from `agent_bus::zconfig`, with the files and stdin protocol `agent bus run` expects (`busd.ready`, `busd.links`, `bus.url`), started as a child by `agent bus run`. |
@@ -77,7 +77,7 @@ below them in this list:
 | `crates/agent-claudereg` | Reads Claude Code's session registry (`~/.claude/sessions/<pid>.json`; `registry.rs`), proves each entry against running processes (`proof.rs`, `proof_*.rs`), places terminal panes (`running.rs`), and follows `continued-in` chains (`continued.rs`). |
 | `crates/agent-termd` | `Ops` and `Client` (`ops.rs`, `client.rs`, `wire.rs`, `chord.rs`, `paths.rs`, `grid.rs`) over `g3d-termd`'s Unix socket protocol (v1.5), built on the `g3d` and `g3d-wire` crates, in a dedicated namespace (`agents` by default, refusing `default` and `wall`), plus display discovery and staged display terminals (`stage.rs`); `testing.rs` isolates tests in private socket dirs. |
 | `crates/agent-allowcmd` | `Checker` (`allowcmd.rs`): strict shell lexer deciding whether a command line is one plain run of a given binary with a safe subcommand, for `PreToolUse` approval. |
-| `crates/agent-store` | `Store` over bundled SQLite (`rusqlite`): schema, column migrations, transactions, and queries (`sqlite.rs`, `tree.rs`, `models.rs`, `commands.rs`, `friction.rs`, `friction_links.rs`, `session_reports.rs`, `host_rename.rs`, `jobs.rs`, `host_state.rs`, `manage.rs`, `gotime.rs`, `gojson.rs`). |
+| `crates/agent-store` | `Store` over bundled SQLite (`rusqlite`): schema, column migrations, transactions, and queries (`sqlite.rs`, `tree.rs`, `models.rs`, `commands.rs`, `task_items.rs`, `task_outbox.rs`, `store_seq.rs`, `session_reports.rs`, `host_rename.rs`, `jobs.rs`, `host_state.rs`, `manage.rs`, `gotime.rs`, `gojson.rs`). |
 | `crates/agent-base` | Shared bottom layer: `config` (`Config`, defaults, paths, namespace rules), `types` (`Status`, `EndReason`, `STATUSES`, `END_REASONS`, `HookReport`, `PermissionResponse`, `resumable`), `macos` (`Info.plist` detection and disclaimed spawn), `await_` (condition polling), `util` (shell quoting/splitting, ANSI stripping/sanitizing, `terminal_lines`, `similar`, `read_proc_tree`, `proc_ancestors`, `proc_args`, `write_file_atomic`), and `gostd` (path cleaning, OS error wording, `%q` quoting, duration formatting). |
 | `crates/agent-buildinfo` | Leaf crate (`build.rs` + `lib.rs`) recording git revision, dirty flag, commit time, `rustc` version, and platform; depended on only by `crates/agent` so a commit or index change does not recompile the shared library crates or `agent-busd`. |
 
@@ -316,15 +316,18 @@ Notes on each:
   binary's full path, since the agent's shell may not have it on `PATH`.
 - **Pre-allowed commands** (`AGENT_SAFE_COMMANDS`): `send`, `deliver`, `list`,
   `status`, `statuses`, `wait`, `events`, `capture`, `logs`, `stage`, `sessions`,
-  `transcript`, `state get`, `state list`, `history`, `friction add`,
-  `friction +1`, `friction accept`, `friction list`, `friction show`, `friction link`, `friction links`, the
-  roster's reads and `roster note`, and the index's reads (`index search`,
-  `show`, `tree`, `related`, `stale`, `config`, `usage`). Each becomes two rules, `agent <cmd>` and
+  `transcript`, `state get`, `state list`, `brief get`, `brief list`, `history`,
+  `friction add`, `friction +1`, `friction list`, `friction show`, the task
+  work-item verbs (`task list`, `show`, `get`, `watch`, `create`, `add`,
+  `claim`, `update`, `note`, `outbox`, `check`, `land-check`, `install-check`,
+  `block`, `done`, `artifacts`), the
+  roster's reads and `roster note`, `practice status`/`proposals`, and the
+  index's reads (`index search`, `show`, `tree`, `related`, `stale`, `config`,
+  `usage`, `misses`). Each becomes two rules, `agent <cmd>` and
   `<full binary path> <cmd>`, for that Claude session only. Left out on
   purpose: `approve`, `deny`, `keys`, and `send --force` (one agent answering
-  another's prompts), `spawn` and `cleanup` (a person approves each), and
-  `friction resolve` (for the people working on the tool) and
-  `friction unlink` (it erases a link on both hosts). Rules
+  another's prompts), `spawn` and `cleanup` (a person approves each), `task
+  export`/`import`/`config`, and `friction resolve`. Rules
   match the literal command text, so `./bin/agent send` or `agent -q send`
   would still prompt; the PreToolUse hook covers those (next item).
 - **The PreToolUse approval** (`AgentService::hook_approval`,
@@ -2061,9 +2064,9 @@ publishing is best-effort (lazy connect, flushed at exit), a CLI killed between
 its SQLite commit and exit flush — or whose local bus connect fails — can fail
 to deliver its Zenoh event. SQLite maintains a single-row monotonic counter
 `store_meta.seq`, an upgrade-only trigger version `store_meta.trigger_ver`, and
-an 8-row per-slice monotonic counter table `store_slice_seq(slice, seq)`
-(`agents`, `sessions`, `friction`, `tasks`, `decisions`, `jobs`, `findings`,
-`fleet`; both internal tables live in `crates/agent-store/src/store_seq.rs` and
+a 5-row per-slice monotonic counter table `store_slice_seq(slice, seq)`
+(`agents`, `sessions`, `tasks`, `jobs`, `fleet`; both internal tables live in
+`crates/agent-store/src/store_seq.rs` and
 are excluded from `table_counts()`) via `AFTER INSERT`/`UPDATE`/`DELETE`
 triggers installed by `Store::migrate()` on an **explicit allowlist**
 (`TRACKED_TABLE_SLICES` / `TRACKED_SEQ_TABLES`) of the tables surfaced by
@@ -2072,13 +2075,13 @@ triggers installed by `Store::migrate()` on an **explicit allowlist**
 excluded, and `session_reports` inserts/updates are filtered by
 `PUBLISHED_SESSION_EVENTS`, shared canonically with
 `agent-service/src/service/hook.rs`). `OP_FLEET`-only tables (`jobs`,
-`findings`, `host_state`) live in their own slices (`jobs`, `findings`, `fleet`)
+`host_state`) live in their own slices (`jobs`, `fleet`)
 separate from `agents` (`agents`, `runs`, `agent_events`, `state`, `messages`).
 Because `trigger_ver` only upgrades and never downgrades, mixed old/new
 binaries do not rewrite triggers on open, and reopening a migrated store
 performs zero writes (`PRAGMA schema_version` and `PRAGMA data_version` stay
 unchanged). All write transactions in `agent-store` (`Store::in_tx`,
-`claim_pending_batch_recording`, `update_friction`, and `task_items`) use
+`claim_pending_batch_recording`, `task_outbox`, and `task_items`) use
 `BEGIN IMMEDIATE` so writers honor `busy_timeout` under WAL contention rather
 than failing immediately with `SQLITE_BUSY` on a deferred read-to-write upgrade.
 
@@ -2120,17 +2123,17 @@ retry succeeds or `seq` advances (zero timers).
   `(dev, ino)` replacement) **before** running `on_bump` and `bump_inner()`,
   and absorbs **only the matching slice counter(s)** (`agent/*`, `message`,
   `changed(agents|state)` absorb `agents`; `session` and `changed(sessions)`
-  absorb `sessions`; `changed(friction|tasks|decisions|jobs|findings)` absorb
+  absorb `sessions`; `changed(tasks|jobs)` absorb
   their respective slice; `focus`, `focus/*`, and `changed(fleet)` absorb
   `fleet`; `Connected(dropped)` absorbs all slices). Events that do not write a
   tracked table (`changed(restart)`, `changed(usage)`, `changed(practice)`,
-  `changed(history)`, `changed(roster)`, `changed(data)`) and malformed
+  `changed(history)`, `changed(roster)`, `changed(data)`, `changed(friction)`) and malformed
   `changed` payloads absorb nothing.
 - On `store_wake`, the funnel diffs each slice in `store_slice_seq` against its
   last observed counter. For every moved slice it invalidates `OP_MANAGE`'s
   reply cache, increments `host_ver`, and emits a local `ChangedEvent` with
-  `what` set to that exact slice name (`"agents"`, `"sessions"`, `"friction"`,
-  `"tasks"`, `"decisions"`, `"jobs"`, `"findings"`, or `"fleet"`, `id = ""`) on
+  `what` set to that exact slice name (`"agents"`, `"sessions"`,
+  `"tasks"`, `"jobs"`, or `"fleet"`, `id = ""`) on
   `FunnelFanout`. When per-slice counters are unavailable (a pre-v2 store
   lacking `store_slice_seq`, an atomic DB replacement or future `trigger_ver`
   advancing `store_meta.seq` without a slice diff, or the first `read_seq`
@@ -2144,7 +2147,7 @@ retry succeeds or `seq` advances (zero timers).
   `error: <reason>`, or `stopped: <reason>`).
 - In `agent-manager-core`, stamped backstop events refresh only their exact
   matching slice (`agents` / `state` -> `Slice::Agents`, `sessions`, `friction`,
-  `tasks`, `decisions`; `OP_FLEET`-only `jobs` / `findings` / `fleet` do not
+  `tasks`; `OP_FLEET`-only `jobs` / `fleet` do not
   trigger unnecessary `Slice::Agents` reads; fallback `store` refreshes all
   wanted host slices plus wanted fleet slices on `tasks_host`), gated **per
   `(host, slice)`** on `(bus_instance, host_ver)` with `fresh = false` so
@@ -2363,7 +2366,7 @@ The trust commands:
   It then:
   - installs the bundle in place of old's, with `aka` set to old plus old's own former names;
   - rewrites the store's references (`Store::rename_host`: agents' `spawned_by` and runs'
-    `parent` of the form `name@old`, and friction links' `peer_host`);
+    `parent` of the form `name@old`);
   - rewrites the `ssh.json` entry.
 
   A plain `trust` of a bundle carrying another trusted peer's pin is refused (`SameKeysError`,
@@ -3106,7 +3109,7 @@ fails the command), JSON, fields only grow. The keys are in `crates/agent-bus/sr
 | `rmux/<host>/agent/<name>/status` | `StatusEvent` (above; also carries sanitized, length-bounded optional `session_id` and `transcript`; never `tool_input`, which is served redacted and capped via `OP_MANAGE`) | every recorded report |
 | `rmux/<host>/agent/<name>/lifecycle` | `{host, agent, change: "spawned"\|"removed", reason?, at}` | the service, after the store commits an agent's spawned or removed event: spawn, a failed spawn's removal, cleanup; a resume or revive closes the run and opens the next, so it publishes removed then spawned |
 | `rmux/<host>/session` | `{host, harness: "claude", session_id, event, status, agent?, at}` | the global Claude hook (`handle_claude_hook`), when it records a session's report for SessionStart, UserPromptSubmit, Stop, SessionEnd or Notification; `status` as the report records it, `agent` when an agent owns the session. A session no agent owns (a person's own) is published only while this host's bus serves `manage` to linked hosts (below) |
-| `rmux/<host>/changed` | `{host, what: "friction"\|"roster"\|"history"\|"tasks"\|"decisions"\|"usage"\|"practice"\|"restart"\|"sessions"\|"data"\|"jobs"\|"findings"\|"state", id?, at}` | directly at each write site: `friction` (`cli/friction.rs`, `cli/friction_links.rs`, `cli/dream*.rs`, `service/friction.rs`, `bus trust --renames`); `roster` (`cli/roster.rs`, `cli/dream*.rs`); `tasks` / `decisions` (`service/tasks.rs`, including task config and install-watcher status); `usage` (`agent bus announce usage`); `practice` (`practice publish`, `practice sync` / `PracticeWatcher`, `practice apply --apply`, and turn-boundary restart apply); `restart` (`RestartController` phase transitions); `sessions` (`manage untrack`/`track`); `data` (`manage backup`/`prune`, `brief set`/`clear`, `run --promote`/`--unpromote`); `jobs` (`agent_fleet::run` create/end/gone, including lazy settle during `run --list`/`--show`, `task check --job`, and `OP_FLEET`); `findings` (`cli/findings.rs`, `cli/dream*.rs`); `state` (`cli/state.rs`, `cli/handoff.rs`, `spawn`/`revive`/`bus_restart` handoff state, `template_op`, `bus trust --renames`, `watcher` `fail_message`, and `held.rs` error rollbacks); and `history` from `cli/history.rs::record_command` at exit for mutating CLI commands (producing a second bump after the write-site event) plus `serve_cleanup` and `bus_stream` inside `agent bus run` |
+| `rmux/<host>/changed` | `{host, what: "friction"\|"roster"\|"history"\|"tasks"\|"usage"\|"practice"\|"restart"\|"sessions"\|"data"\|"jobs"\|"state", id?, at}` | directly at each write site: `roster` (`cli/roster.rs`, `cli/dream*.rs`); `tasks` (`service/tasks.rs`, covering tasks, reports/friction, task config, outbox apply, and install-watcher status); `usage` (`agent bus announce usage`); `practice` (`practice publish`, `practice sync` / `PracticeWatcher`, `practice apply --apply`, and turn-boundary restart apply); `restart` (`RestartController` phase transitions); `sessions` (`manage untrack`/`track`); `data` (`manage backup`/`prune`, `brief set`/`clear`, `run --promote`/`--unpromote`); `jobs` (`agent_fleet::run` create/end/gone, including lazy settle during `run --list`/`--show`, `task check --job`, and `OP_FLEET`); `state` (`cli/state.rs`, `cli/handoff.rs`, `spawn`/`revive`/`bus_restart` handoff state, `template_op`, `bus trust --renames`, `watcher` `fail_message`, and `held.rs` error rollbacks); and `history` from `cli/history.rs::record_command` at exit for mutating CLI commands (producing a second bump after the write-site event) plus `serve_cleanup` and `bus_stream` inside `agent bus run` (`friction` remains recognized as a wire constant for compat) |
 | `rmux/<host>/message` | `MessageLine` (`{type?: "message", id?, msg, origin?, from, to, at?, state?, via?, preview?}`; empty strings, zero `id`, and zero `at` are omitted on the wire) | the service, on every message step (`typed`, `held`, `delivered`, `unsent`) recorded on the destination host |
 | `rmux/<host>/alive` | a liveliness token, no payload | `agent bus run`, for as long as it runs |
 | `rmux/<host>/serves/<what>` | a liveliness token | a host advertising what it serves: `index` (when configured for pg and `index` is in `--remote-ops`) and `tasks` (when the task store role is on and `tasks` is in `--remote-ops`, declared alongside the `tasks` RPC queryable) |
@@ -3116,7 +3119,7 @@ command path is in `READS`, `WRITES` or `DEPENDS`, or is a group that only print
 read). `DEPENDS` decides by flags and arguments (`run_reads`): `focus` bare, with `--host`,
 `--follow` or `--json` reads, with a name, `--terminal` or `--clear` writes; `stage --list`,
 `run --list|--show`, `roster pick` without `--save`, `hooks|bus service|dream schedule
-status`, `bus ssh <host>`, bare `findings owner`, and `dream config` bare or `get` read. `--help`
+status`, `bus ssh <host>`, and `dream config` bare or `get` read. `--help`
 always reads. A test walks `testdata/help/paths.txt` and fails on a command that isn't
 classified, so a new one has to choose; every `DREAM_READ_COMMANDS` entry is a read. Commands
 the log leaves out (`hook`, `report --hook`, `bus run`) publish none. A read never dials the
@@ -3142,7 +3145,7 @@ its hub), and let anyone follow or query them.
 
 **`agent events --all-kinds`** (`agent_bus::subscribe_all_kinds`, `subscribe_all_kinds_hosts`) subscribes to the status,
 lifecycle, session, changed and message keys of the host asked for (`*` for every host; with `--hosts h1,h2`, only those
-hosts' exact keys plus their alive tokens and this host's own alive token for `connected`/`waiting` — so a fleet consumer watching `tasks`/`decisions` must include the task store host in `--hosts`; with an agent
+hosts' exact keys plus their alive tokens and this host's own alive token for `connected`/`waiting` — so a fleet consumer watching `tasks` must include the task store host in `--hosts`; with an agent
 named, its status, lifecycle, the sessions it owns, messages addressed to it, and the host-level kinds), and follows
 the subscribed hosts' alive tokens (every host's under `--all-hosts`). `--json` prints one object per line with a `kind`: `status` (the
 `StatusEvent` fields), `agent`, `session`, `changed`, `message` (the `MessageLine` fields), `alive` (`{host, up, at}`),
@@ -3202,14 +3205,14 @@ in the bus's terminal and dialed again only on a spawned lifecycle event (a newe
 have started), never on status events; there is no fallback to `status_follow`. `bus run`'s
 stop waits at most 2s for the follow, and never on a handshake in progress.
 
-**Claims.** Beside `GoneWatcher`, when `bus run` serves the fleet task store (`serve_tasks`),
-`ClaimWatcher` (`cli/bus_claims.rs`) follows `rmux/*/agent/*/status`,
-`rmux/*/agent/*/lifecycle`, and `rmux/*/alive` with zero timers, confirming via local
-`status_info` or remote `OP_STATUS` before releasing `in_progress` claims on `cleanup`,
-`failed_spawn`, `ended (parent)`, or event-triggered `list` reconciliation (start,
-reconnected/dropped, host `alive up`, or next event after a failed reconcile `list`), using
-recorded claim provenance (`self_claimed`, store-host `claim_run_id`) through
-`AgentService::tasks` (`docs/TASKS.md` §6). A startup failure logs and leaves `bus run` up.
+**Outbox.** Beside `GoneWatcher` and `InstallWatcher`, `OutboxWatcher`
+(`cli/bus_outbox.rs`) runs in `agent bus run` on every host with zero timers.
+It drains the local `task_outbox` table to the task-store host over `OP_TASKS`
+(`TaskAction::OutboxApply`), waking at start, on `rmux/*/serves/tasks`
+liveliness put, and on local `control.sock` `outbox_appended` kicks. On the
+task-store host, local outbox entries drain synchronously at start before
+`serves/tasks` is declared (`docs/TASKS.md` "Local task outbox"). A startup
+failure logs and leaves `bus run` up.
 
 Gaps, each refreshed by a re-read: agy and Kimi sessions no agent owns publish nothing (no
 hook of ours runs for them); with a termd before 1.8, gone is only what `agent status`
@@ -3482,62 +3485,23 @@ inserts don't pay for pruning.
 
 `agent friction` (`crates/agent/src/cli/friction.rs`) is a request box for
 the tool and fleet (`--kind`: `help`, `error`, `missing`, `bug`, `docs`,
-`brief`, `handover`, `skill`, `other`). Entries move `open` → `accepted` →
-`resolved`, `wontfix`, or `duplicate`; a duplicate's votes (and its own filing)
-count toward the original. `add` and `+1` attach the caller's last failed
-command from the command log within 15 minutes (copied, since the log is
-pruned). `add` refuses a summary similar to an open or accepted entry's (word
-overlap, `crates/agent/src/cli/friction_similar.rs`), lists the matches, and
-exits 3; `--new` files anyway. The box is per host; each entry and vote has a
-`uid` so boxes can be merged later. Resolved entries, via `friction export`,
-are the tool's changelog.
-
-**Links across hosts** (`crates/agent/src/cli/friction_links.rs`,
-`crates/agent-service/src/service/friction.rs`). The same problem filed on
-two hosts is linked with `friction link 4 34@hub`. Unlike a same-store `--dup`,
-both entries stay open and count their own votes (each may say why it happened
-on its host). Each host stores its own half in `friction_links`, so `show 34`
-on the other host knows about `#4` without asking. A half keeps the other
-entry's `uid` (a reset store's new `#34` isn't taken for the old one), whether
-the other host was seen to hold its half (`confirmed_at`), and what was last
-seen of the other entry (`peer_*`).
-
-Everything that crosses hosts goes through the bus's `friction` op, and
-the calling CLI drives it: the serving host only reads, records or removes
-its half, and resolves its own entry. It never calls out. An entry closed
-there as a duplicate stands for its original (the reply's `requested` says
-so; links move to the original with `--dup`, and the caller's half follows
-on its next check).
-
-- `link` asks the other host to record its half, then records this one.
-  If the other host doesn't answer (including a host whose bus predates
-  the op), the half is recorded here unconfirmed and link prints what to
-  run there; if it refuses (no such entry), nothing is recorded.
-- `show`, `list` and `links` check links with one `get` per host, at most
-  3s each, in parallel, and save what they see in the link. A host that
-  doesn't answer shows its last-seen state. A link's state is computed,
-  never stored: `out of step` (one end open, the other closed), `one-sided`
-  (no link back), `not found` (no such id, or a different `uid`),
-  `unreachable`, or `linked`. (Not "missing": that is a friction kind,
-  and `show` prints the other entry's kind in parentheses, `#34@hub
-  (bug) open, +2 there`, so neither reads as the other.)
-- `resolve` (fixed or won't fix) closes the entry here, then sends
-  `resolve` for each link, with the uid it knows and the same status and
-  note (`resolved_by` is `name@host`). The other host closes its entry only
-  if it is still open, the uid matches, and it (or the original it was
-  closed into) links back to the request's `from`. `from` is required, so
-  a mistyped id or a one-sided link closes nothing; the refusal says to
-  link from that side first, and the caller prints it. The reply carries
-  the entry's links, which the caller follows in turn, with a visited set,
-  so a chain A-B-C resolves and a loop ends; each request's `from` is the
-  entry whose link led to it (C is linked to B, not A). An entry here reached that way is closed locally.
-  Hosts that don't answer are listed with what to run; `resolve ID
-  --linked` later passes a closed entry's resolution on, walking the same
-  way (already-closed entries are walked through, not changed). `--only`
-  skips the walk. A resolve also updates the other host's half with this
-  entry's new state.
-- `resolve --dup` moves the duplicate's links to its original
-  (`Store::update_friction`), dropping any the original already has.
+`brief`, `handover`, `skill`, `other`). Reports live in the hub task store as
+`kind = report` work items (one fleet-wide box reached over `OP_TASKS` from
+every host), moving through the shared task states (`open`, `active`,
+`blocked`, `done`, `cancelled`) with outcomes (`commit`, `note`, `action`,
+`wontfix`, `duplicate`). A duplicate's votes (and its own filing) accrue to the
+original via a `task_links (kind = duplicate)` edge; votes are stored as
+`task_notes (kind = vote)`. `add` and `+1` attach the caller's last failed
+command from the command log within 15 minutes (`error_signature`). `add`
+refuses a summary similar to an open report's (word overlap,
+`crates/agent/src/cli/friction_similar.rs`), lists the matches, and exits 3;
+`--new` files anyway. Pre-v3 numeric IDs (`150`, `13@workstation`) resolve
+through `legacy_ref`. When the hub task store is unreachable, `friction add`
+and `friction +1` (without `--if-version`) queue in the local `task_outbox`
+table and `OutboxWatcher` delivers them once the hub is back. Resolved entries,
+via `friction export`, are the tool's changelog. Legacy `OP_FRICTION` and
+`OP_FRICTION_RESOLVE` RPCs refuse with a pointer to upgrade and run `agent
+friction list`.
 
 ## CLI conventions
 

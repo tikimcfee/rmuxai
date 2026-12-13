@@ -44,8 +44,8 @@ agent fleet --report       # the baseline numbers
 | `focus`, `client_focus[]` | the host's focus and display clients' focus records (below) |
 | `jobs[]` | running `agent run` jobs: `id`, `script`, `by`, `started_at`, `unit`, `memory_max` |
 | `handoffs[]` | handoff docs older than their repo's last commit (or unreadable, with `error`): `agent`, `path`, `doc_at`, `commit_at`, `error` |
-| `friction`, `friction_rows[]` | summary `open`, `by_kind`, plus optional detailed `FrictionRow`s |
-| `findings[]` | open findings (`agent findings`), oldest first: `id`, `project`, `kind`, `summary`, `owner` |
+| `friction`, `friction_rows[]` | summary `open`, `by_kind`, plus optional detailed `FrictionRow`s (`item_id` carries the hub report ID; projected from hub `kind = report` items on the task-store host, empty on leaves) |
+| `outbox` | local task outbox counts (`{waiting, refused}`) when non-zero; omitted when empty |
 | `practice_ver`, `practice_applied_ver`, `practice_drift` | active cached/published practice revision, last applied revision, and whether they differ |
 | `messages[]` | the host's newest 50 `MessageLine`s |
 | `report` | baseline metrics when requested with `--report` |
@@ -61,7 +61,8 @@ Flags on an agent, each decided from the fields above:
 - `restart interrupted (gen N): <reason>` — a scheduled restart was interrupted (for example by bus shutdown).
 
 The text view prints each host, its focus, the tree with flags, then jobs, stale
-handoffs and friction counts, and leaves out sections that are empty.
+handoffs, friction counts, and any non-empty local task outbox (`outbox: <R>
+refused, <W> waiting`), leaving out sections that are empty.
 
 `--report` prints a baseline per host: agents by status and backend, sessions in the
 last 7 days by harness, messages sent per day over 7 days, friction open and resolved
