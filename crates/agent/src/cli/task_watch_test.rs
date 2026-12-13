@@ -463,7 +463,11 @@ fn follow_task_changes_over_control_sock_names_each_changed_item() {
         "subscribed"
     );
     // The feed installs no signal handler: Ctrl-C still ends the watcher.
-    assert_eq!(sigint_handler(), before, "SIGINT's disposition is untouched");
+    assert_eq!(
+        sigint_handler(),
+        before,
+        "SIGINT's disposition is untouched"
+    );
     move_task(&h.svc, &t1, TaskState::Active);
     let mut seen = Vec::new();
     loop {
