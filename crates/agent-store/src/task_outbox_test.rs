@@ -541,3 +541,139 @@ fn requeue_task_outbox_clears_refused_count_and_stays_append_only() {
     );
     assert!(s.list_task_outbox_waiting_and_refused().unwrap().is_empty());
 }
+
+#[test]
+fn legacy_requeue_target_resolution_and_import_only_owner_check() {
+    let (_dir, s) = test_store();
+    let t1 = Time::date_utc(2026, 12, 11, 9, 0, 0, 0);
+
+    // C7: Original imported under a fresh requeue key (not `friction:<uid>`).
+    // Its import note records `legacy_source` and `legacy_uid`, so both
+    // natural-key recording and import-note fallback resolve its duplicates.
+    let mut orig_meta = BTreeMap::new();
+    orig_meta.insert("legacy_source".into(), serde_json::json!("friction"));
+    orig_meta.insert("legacy_uid".into(), serde_json::json!("uid-c7-orig"));
+    let (orig_out, orig_link) = s
+        .apply_outbox_import_legacy(&LegacyImportInput {
+            store_host: "hub".into(),
+            idem_key: "laptop-2-requeue00000001".into(),
+            applied_by_host: "laptop-2".into(),
+            legacy_ref: "friction:laptop-2#10".into(),
+            duplicate_of_idem_key: None,
+            title: "requeued orig".into(),
+            body: String::new(),
+            state: "open".into(),
+            outcome: String::new(),
+            resolution: String::new(),
+            source: "rmuxai".into(),
+            owner: String::new(),
+            claim_host: String::new(),
+            claim_agent: String::new(),
+            claimed_at: None,
+            error_signature: String::new(),
+            origin_host: "laptop-2".into(),
+            created_by: "lead@laptop-2".into(),
+            created_at: t1,
+            updated_at: t1,
+            closed_at: None,
+            import_note_author: "lead@laptop-2".into(),
+            import_note_body: "imported".into(),
+            import_note_meta: orig_meta,
+            votes: vec![],
+        })
+        .unwrap();
+    let OutboxApplyStoreOutcome::Applied { item_id: orig_id } = orig_out else {
+        panic!("expected Applied, got {orig_out:?}");
+    };
+    assert!(orig_link.is_none());
+
+    // Duplicate (also requeued under a fresh key) resolves `friction:uid-c7-orig`
+    // and links to `orig_id`, bumping both ends.
+    let mut dup_meta = BTreeMap::new();
+    dup_meta.insert("legacy_source".into(), serde_json::json!("friction"));
+    dup_meta.insert("legacy_uid".into(), serde_json::json!("uid-c7-dup"));
+    let (dup_out, dup_link) = s
+        .apply_outbox_import_legacy(&LegacyImportInput {
+            store_host: "hub".into(),
+            idem_key: "laptop-2-requeue00000002".into(),
+            applied_by_host: "laptop-2".into(),
+            legacy_ref: "friction:laptop-2#11".into(),
+            duplicate_of_idem_key: Some("friction:uid-c7-orig".into()),
+            title: "requeued dup".into(),
+            body: String::new(),
+            state: "done".into(),
+            outcome: "duplicate".into(),
+            resolution: "dup".into(),
+            source: "rmuxai".into(),
+            owner: String::new(),
+            claim_host: String::new(),
+            claim_agent: String::new(),
+            claimed_at: None,
+            error_signature: String::new(),
+            origin_host: "laptop-2".into(),
+            created_by: "lead@laptop-2".into(),
+            created_at: t1,
+            updated_at: t1,
+            closed_at: Some(t1),
+            import_note_author: "lead@laptop-2".into(),
+            import_note_body: "imported".into(),
+            import_note_meta: dup_meta,
+            votes: vec![],
+        })
+        .unwrap();
+    let OutboxApplyStoreOutcome::Applied { item_id: dup_id } = dup_out else {
+        panic!("expected Applied, got {dup_out:?}");
+    };
+    assert_eq!(dup_link.as_deref(), Some(orig_id.as_str()));
+    let links = s.list_task_links(&dup_id).unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].report_id, orig_id);
+
+    // C14: A vote from ANOTHER host whose idem_key sorts BEFORE the import keys
+    // must NOT hijack the import owner check when the original host re-imports
+    // the same `legacy_ref` under a new key.
+    s.record_report_vote(&OutboxVoteInput {
+        target_id: orig_id.clone(),
+        voter: "dev@workstation".into(),
+        note: "me too".into(),
+        error_signature: String::new(),
+        expected_version: None,
+        idem_key: Some("000-vote-before-import".into()),
+        applied_by_host: "workstation".into(),
+        created_at: Some(t1),
+    })
+    .unwrap();
+    let (re_out, _) = s
+        .apply_outbox_import_legacy(&LegacyImportInput {
+            store_host: "hub".into(),
+            idem_key: "laptop-2-requeue00000003".into(),
+            applied_by_host: "laptop-2".into(),
+            legacy_ref: "friction:laptop-2#10".into(),
+            duplicate_of_idem_key: None,
+            title: "requeued orig".into(),
+            body: String::new(),
+            state: "open".into(),
+            outcome: String::new(),
+            resolution: String::new(),
+            source: "rmuxai".into(),
+            owner: String::new(),
+            claim_host: String::new(),
+            claim_agent: String::new(),
+            claimed_at: None,
+            error_signature: String::new(),
+            origin_host: "laptop-2".into(),
+            created_by: "lead@laptop-2".into(),
+            created_at: t1,
+            updated_at: t1,
+            closed_at: None,
+            import_note_author: "lead@laptop-2".into(),
+            import_note_body: "imported".into(),
+            import_note_meta: BTreeMap::new(),
+            votes: vec![],
+        })
+        .unwrap();
+    assert!(
+        matches!(re_out, OutboxApplyStoreOutcome::AlreadyApplied { ref item_id, .. } if item_id == &orig_id),
+        "expected AlreadyApplied for original host even after another host voted, got {re_out:?}"
+    );
+}

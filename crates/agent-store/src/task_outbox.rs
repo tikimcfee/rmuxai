@@ -72,7 +72,7 @@ pub struct TaskOutboxRow {
     pub action: String,
     pub created_by: String,
     pub created_at: Time,
-    /// Original refused `seq` when this row was created by `task outbox requeue`
+    /// Original refused `seq` when this row was created by `task requeue`
     /// (`0` for normal entries).
     pub requeue_of: i64,
 }
@@ -824,6 +824,113 @@ fn record_applied_tx(
     Ok(())
 }
 
+/// Returns the host that imported `item_id`, reading ONLY import rows in
+/// `task_applied` (ignoring votes/notes/creates from other hosts — C14).
+fn import_owner_host_tx(tx: &Connection, item_id: &str) -> Result<Option<String>> {
+    tx.query_row(
+        "SELECT applied_by_host FROM task_applied
+         WHERE item_id = ?
+           AND applied_by_host != ''
+           AND (reply LIKE 'imported as %' OR reply LIKE 'already imported as %')
+         ORDER BY applied_at ASC, rowid ASC
+         LIMIT 1",
+        [item_id],
+        |r| text(r, 0),
+    )
+    .optional()
+    .with_context(|| format!("checking import owner host for {item_id}"))
+}
+
+/// Computes the natural `<source>:<uid>` idempotency key of a legacy import
+/// record from its import note metadata (and `legacy_ref` source prefix when
+/// `legacy_source` is absent), so requeued `ImportLegacy` entries still bind
+/// their natural key for duplicate target resolution (C7).
+fn legacy_natural_idem_key(input: &LegacyImportInput) -> Option<String> {
+    let uid = input
+        .import_note_meta
+        .get("legacy_uid")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let source = input
+        .import_note_meta
+        .get("legacy_source")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| input.legacy_ref.split_once(':').map(|(s, _)| s.trim()))
+        .filter(|s| !s.is_empty())?;
+    Some(format!("{source}:{uid}"))
+}
+
+/// Resolves a legacy duplicate's target item id, checking:
+/// 1. `task_applied(target_key)` scoped to `caller_host`;
+/// 2. `task_notes` (`kind = 'import'`) matching `legacy_uid` + source (C7,
+///    when the original was imported under a fresh requeue key);
+/// 3. `task_items.legacy_ref = target_key` directly.
+///
+/// Any fallback hit enforces O1 against [`import_owner_host_tx`] (C14).
+fn resolve_legacy_target_tx(
+    tx: &Connection,
+    target_key: &str,
+    caller_host: &str,
+) -> Result<Option<String>> {
+    if let Some((target_id, _)) = check_applied_tx(tx, target_key, caller_host)? {
+        return Ok(Some(target_id));
+    }
+    let mut candidate: Option<String> = None;
+    if let Some((source, uid)) = target_key.split_once(':')
+        && !source.is_empty()
+        && !uid.is_empty()
+    {
+        let ref_prefix = format!("{source}:%");
+        candidate = tx
+            .query_row(
+                "SELECT n.item_id
+                 FROM task_notes n
+                 JOIN task_items i ON i.id = n.item_id
+                 WHERE n.kind = 'import'
+                   AND json_extract(n.meta, '$.legacy_uid') = ?
+                   AND (
+                       json_extract(n.meta, '$.legacy_source') = ?
+                       OR (json_extract(n.meta, '$.legacy_source') IS NULL AND i.legacy_ref LIKE ?)
+                   )
+                 ORDER BY n.id ASC
+                 LIMIT 1",
+                params![uid, source, ref_prefix],
+                |r| text(r, 0),
+            )
+            .optional()
+            .with_context(|| {
+                format!("looking up legacy duplicate target {target_key:?} by import note")
+            })?;
+    }
+    if candidate.is_none() {
+        candidate = tx
+            .query_row(
+                "SELECT id FROM task_items WHERE legacy_ref = ? LIMIT 1",
+                [target_key],
+                |r| text(r, 0),
+            )
+            .optional()
+            .with_context(|| {
+                format!("looking up legacy duplicate target {target_key:?} by legacy_ref")
+            })?;
+    }
+    let Some(target_id) = candidate else {
+        return Ok(None);
+    };
+    if let Some(host) = import_owner_host_tx(tx, &target_id)?
+        && !caller_host.is_empty()
+        && !host.eq_ignore_ascii_case(caller_host)
+    {
+        return Err(outbox_validation_err(format!(
+            "outbox idem_key {target_key:?} was already applied by host {host:?}"
+        )));
+    }
+    Ok(Some(target_id))
+}
+
 impl Store {
     /// Runs [`enqueue_legacy_rows_tx`] inside a `BEGIN IMMEDIATE` transaction
     /// (called by tests and standalone migration checks; the v2 -> v3 migration
@@ -1401,10 +1508,29 @@ impl Store {
             .unwrap_or_default();
         let applied_at = Time::now();
 
+        let natural_key = legacy_natural_idem_key(input);
+
         self.in_tx(|tx| {
             if let Some((item_id, reply)) =
                 check_applied_tx(tx, &input.idem_key, &input.applied_by_host)?
             {
+                return Ok((
+                    OutboxApplyStoreOutcome::AlreadyApplied { item_id, reply },
+                    None,
+                ));
+            }
+            if let Some(nk) = natural_key.as_deref()
+                && nk != input.idem_key
+                && let Some((item_id, reply)) = check_applied_tx(tx, nk, &input.applied_by_host)?
+            {
+                record_applied_tx(
+                    tx,
+                    &input.idem_key,
+                    &item_id,
+                    &reply,
+                    &input.applied_by_host,
+                    &applied_at,
+                )?;
                 return Ok((
                     OutboxApplyStoreOutcome::AlreadyApplied { item_id, reply },
                     None,
@@ -1420,17 +1546,8 @@ impl Store {
                     .optional()
                     .with_context(|| format!("checking legacy_ref {}", input.legacy_ref))?
             {
-                // Verify the existing legacy item was not imported by another host (O1).
-                let owner_host: Option<String> = tx
-                    .query_row(
-                        "SELECT applied_by_host FROM task_applied
-                         WHERE item_id = ? AND applied_by_host != '' LIMIT 1",
-                        [&existing_id],
-                        |r| text(r, 0),
-                    )
-                    .optional()
-                    .with_context(|| format!("checking owner host for {existing_id}"))?;
-                if let Some(host) = owner_host
+                // Verify the existing legacy item was not imported by another host (O1 + C14).
+                if let Some(host) = import_owner_host_tx(tx, &existing_id)?
                     && !input.applied_by_host.is_empty()
                     && !host.eq_ignore_ascii_case(&input.applied_by_host)
                 {
@@ -1448,6 +1565,18 @@ impl Store {
                     &input.applied_by_host,
                     &applied_at,
                 )?;
+                if let Some(nk) = natural_key.as_deref()
+                    && nk != input.idem_key
+                {
+                    record_applied_tx(
+                        tx,
+                        nk,
+                        &existing_id,
+                        &reply,
+                        &input.applied_by_host,
+                        &applied_at,
+                    )?;
+                }
                 return Ok((
                     OutboxApplyStoreOutcome::AlreadyApplied {
                         item_id: existing_id,
@@ -1459,16 +1588,16 @@ impl Store {
 
             // Resolve optional duplicate target BEFORE allocating or inserting
             // anything so a missing/invalid target refuses cleanly with no
-            // unlinked orphan item (O1 + O6).
+            // unlinked orphan item (O1 + O6 + C7).
             let mut linked_target: Option<String> = None;
             if let Some(target_key) = input.duplicate_of_idem_key.as_deref() {
-                if target_key == input.idem_key {
+                if target_key == input.idem_key || Some(target_key) == natural_key.as_deref() {
                     return Err(outbox_validation_err(
                         "legacy duplicate cannot reference itself".to_string(),
                     ));
                 }
-                let Some((target_id, _)) =
-                    check_applied_tx(tx, target_key, &input.applied_by_host)?
+                let Some(target_id) =
+                    resolve_legacy_target_tx(tx, target_key, &input.applied_by_host)?
                 else {
                     return Err(outbox_validation_err(format!(
                         "legacy duplicate target {target_key:?} has not been imported yet"
@@ -1585,6 +1714,11 @@ impl Store {
                 &input.applied_by_host,
                 &applied_at,
             )?;
+            if let Some(nk) = natural_key.as_deref()
+                && nk != input.idem_key
+            {
+                record_applied_tx(tx, nk, &id, &reply, &input.applied_by_host, &applied_at)?;
+            }
             Ok((
                 OutboxApplyStoreOutcome::Applied { item_id: id },
                 linked_target,
@@ -1609,7 +1743,8 @@ impl Store {
         let link_time = if at.is_zero() { Time::now() } else { *at };
         let ts = time_key(&link_time);
         self.in_tx(|tx| {
-            let Some((target_id, _)) = check_applied_tx(tx, target_idem_key, caller_host)? else {
+            let Some(target_id) = resolve_legacy_target_tx(tx, target_idem_key, caller_host)?
+            else {
                 return Ok(None);
             };
             if target_id == dup_item_id {

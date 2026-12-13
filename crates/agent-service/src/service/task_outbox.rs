@@ -244,86 +244,74 @@ impl AgentService {
         let mut results: Vec<Option<OutboxEntryResult>> = vec![None; total];
         let mut changed_ids: BTreeSet<String> = BTreeSet::new();
 
-        // Track ImportLegacy keys still pending in this batch so an out-of-order
-        // duplicate (`[dup, orig]`) waits for its target to commit first, then
-        // links atomically in its own transaction (O1 + O6 + S3).
-        let mut pending_import_keys: BTreeSet<String> = req
-            .entries
-            .iter()
-            .filter_map(|e| {
-                if matches!(e.action, OutboxAction::ImportLegacy(_)) {
-                    let k = e.idem_key.trim();
-                    (!k.is_empty()).then(|| k.to_string())
-                } else {
-                    None
+        // Track ImportLegacy keys (both the entry's `idem_key` and its natural
+        // `<source>:<uid>` key, so requeued originals under a fresh key still
+        // match duplicates in the same batch — O1 + O6 + S3 + C7) pending in
+        // this batch so an out-of-order `[dup, orig]` waits for its target to
+        // commit first, then links atomically in its own transaction.
+        let mut pending_import_keys: BTreeSet<String> = BTreeSet::new();
+        for e in &req.entries {
+            if let OutboxAction::ImportLegacy(rec) = &e.action {
+                let k = e.idem_key.trim();
+                if !k.is_empty() {
+                    pending_import_keys.insert(k.to_string());
                 }
-            })
-            .collect();
+                let uid = rec.uid.trim();
+                if !uid.is_empty() {
+                    pending_import_keys.insert(format!("{}:{}", rec.source.as_str(), uid));
+                }
+            }
+        }
 
+        // Run the batch inside a closure so every item committed before a
+        // mid-batch untyped error STILL gets its `CHANGED_TASKS` event
+        // published before returning `Err` (C15).
         let mut pending: Vec<(usize, OutboxEntry)> = req.entries.into_iter().enumerate().collect();
-        loop {
-            let mut deferred: Vec<(usize, OutboxEntry)> = Vec::new();
-            let mut progressed = false;
+        let batch_res: Result<()> = (|| {
+            loop {
+                let mut deferred: Vec<(usize, OutboxEntry)> = Vec::new();
+                let mut progressed = false;
 
-            for (idx, entry) in pending {
-                let idem_key = entry.idem_key.trim().to_string();
-                if let OutboxAction::ImportLegacy(rec) = &entry.action {
-                    let dup_uid = rec.duplicate_of.trim();
-                    if !dup_uid.is_empty() {
-                        let target_key = format!("{}:{}", rec.source.as_str(), dup_uid);
-                        if target_key != idem_key
-                            && pending_import_keys.contains(&target_key)
-                            && self.storage.get_task_applied(&target_key)?.is_none()
-                        {
-                            deferred.push((idx, entry));
-                            continue;
+                for (idx, entry) in pending {
+                    let idem_key = entry.idem_key.trim().to_string();
+                    let natural_key = match &entry.action {
+                        OutboxAction::ImportLegacy(rec) => {
+                            let uid = rec.uid.trim();
+                            (!uid.is_empty()).then(|| format!("{}:{}", rec.source.as_str(), uid))
+                        }
+                        _ => None,
+                    };
+                    if let OutboxAction::ImportLegacy(rec) = &entry.action {
+                        let dup_uid = rec.duplicate_of.trim();
+                        if !dup_uid.is_empty() {
+                            let target_key = format!("{}:{}", rec.source.as_str(), dup_uid);
+                            if target_key != idem_key
+                                && Some(target_key.as_str()) != natural_key.as_deref()
+                                && pending_import_keys.contains(&target_key)
+                                && self.storage.get_task_applied(&target_key)?.is_none()
+                            {
+                                deferred.push((idx, entry));
+                                continue;
+                            }
                         }
                     }
-                }
 
-                let res = self.apply_one_outbox_entry(
-                    &store_host,
-                    verified_host,
-                    &canon_verified,
-                    entry,
-                    &mut changed_ids,
-                );
-                pending_import_keys.remove(&idem_key);
-                match res {
-                    Ok(r) => {
-                        results[idx] = Some(r);
-                        progressed = true;
-                    }
-                    Err(err) if is_outbox_refusal_err(&err) => {
-                        results[idx] = Some(OutboxEntryResult {
-                            idem_key,
-                            outcome: OutboxOutcome::Refused,
-                            item_id: String::new(),
-                            detail: format!("{err:#}"),
-                        });
-                        progressed = true;
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-
-            if deferred.is_empty() {
-                break;
-            }
-            if !progressed {
-                // Remaining deferred entries form a cycle or point to an entry
-                // that did not apply; run each once so the store produces a
-                // clean typed refusal (or propagates any transient store error).
-                for (idx, entry) in deferred {
-                    let idem_key = entry.idem_key.trim().to_string();
-                    match self.apply_one_outbox_entry(
+                    let res = self.apply_one_outbox_entry(
                         &store_host,
                         verified_host,
                         &canon_verified,
                         entry,
                         &mut changed_ids,
-                    ) {
-                        Ok(r) => results[idx] = Some(r),
+                    );
+                    pending_import_keys.remove(&idem_key);
+                    if let Some(nk) = &natural_key {
+                        pending_import_keys.remove(nk);
+                    }
+                    match res {
+                        Ok(r) => {
+                            results[idx] = Some(r);
+                            progressed = true;
+                        }
                         Err(err) if is_outbox_refusal_err(&err) => {
                             results[idx] = Some(OutboxEntryResult {
                                 idem_key,
@@ -331,18 +319,51 @@ impl AgentService {
                                 item_id: String::new(),
                                 detail: format!("{err:#}"),
                             });
+                            progressed = true;
                         }
                         Err(err) => return Err(err),
                     }
                 }
-                break;
+
+                if deferred.is_empty() {
+                    break;
+                }
+                if !progressed {
+                    // Remaining deferred entries form a cycle or point to an entry
+                    // that did not apply; run each once so the store produces a
+                    // clean typed refusal (or propagates any transient store error).
+                    for (idx, entry) in deferred {
+                        let idem_key = entry.idem_key.trim().to_string();
+                        match self.apply_one_outbox_entry(
+                            &store_host,
+                            verified_host,
+                            &canon_verified,
+                            entry,
+                            &mut changed_ids,
+                        ) {
+                            Ok(r) => results[idx] = Some(r),
+                            Err(err) if is_outbox_refusal_err(&err) => {
+                                results[idx] = Some(OutboxEntryResult {
+                                    idem_key,
+                                    outcome: OutboxOutcome::Refused,
+                                    item_id: String::new(),
+                                    detail: format!("{err:#}"),
+                                });
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    break;
+                }
+                pending = deferred;
             }
-            pending = deferred;
-        }
+            Ok(())
+        })();
 
         for id in changed_ids {
             self.publish_changed_id(CHANGED_TASKS, &id);
         }
+        batch_res?;
 
         Ok(TaskReply::OutboxApplied(
             results
@@ -519,9 +540,10 @@ impl AgentService {
                         "error signature exceeds {MAX_ERROR_SIGNATURE_LEN} bytes"
                     )));
                 }
-                let Some(row) = self.storage.get_task_item(target_ref)? else {
+                let lookup_id = expand_outbox_short_id(store_host, target_ref);
+                let Some(row) = self.storage.get_task_item(&lookup_id)? else {
                     return Err(anyhow::Error::new(TaskOutboxNotFoundError {
-                        id: target_ref.to_string(),
+                        id: lookup_id,
                     }));
                 };
                 let out = self.storage.record_report_vote(&OutboxVoteInput {
@@ -551,9 +573,10 @@ impl AgentService {
                 if body.is_empty() {
                     return Err(outbox_validation_err("outbox note cannot be empty"));
                 }
-                let Some(row) = self.storage.get_task_item(target_ref)? else {
+                let lookup_id = expand_outbox_short_id(store_host, target_ref);
+                let Some(row) = self.storage.get_task_item(&lookup_id)? else {
                     return Err(anyhow::Error::new(TaskOutboxNotFoundError {
-                        id: target_ref.to_string(),
+                        id: lookup_id,
                     }));
                 };
                 let out = self.storage.apply_outbox_note(&OutboxNoteInput {
@@ -879,6 +902,25 @@ impl AgentService {
             import_note_meta,
             votes,
         })
+    }
+}
+
+/// Expands a bare short task id (`t<N>`, `N >= 1`, no leading zero) against
+/// `store_host` when applying queued outbox entries on the hub (C4).
+/// Canonical ids, legacy refs, `T12`, `t0`, `t01`, and bare numbers are
+/// returned unchanged.
+fn expand_outbox_short_id(store_host: &str, raw: &str) -> String {
+    let s = raw.trim();
+    let is_short = s.strip_prefix('t').is_some_and(|seq| {
+        !seq.is_empty()
+            && seq.bytes().all(|b| b.is_ascii_digit())
+            && !seq.starts_with('0')
+            && seq.len() <= 18
+    });
+    if is_short && !store_host.is_empty() {
+        format!("{store_host}-{s}")
+    } else {
+        s.to_string()
     }
 }
 

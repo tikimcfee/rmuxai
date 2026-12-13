@@ -900,3 +900,298 @@ fn service_outbox_enforces_o1_host_scoped_replay_o2_transient_errors_o6_dups_and
     raw.execute_batch("DROP TRIGGER fail_insert_transient;")
         .unwrap();
 }
+
+/// Fix round 2 proofs:
+/// - C4: outbox `Vote` and `Note` expand short ids `t<N>` against the hub's own store host.
+/// - C7: requeued legacy original (fresh key) repairs its duplicates (same-batch out-of-order and later batch).
+/// - C14: import owner check ignores non-import `task_applied` rows (votes/notes from other hosts).
+/// - C15: mid-batch transient error still publishes `CHANGED_TASKS` for entries already committed.
+#[test]
+fn service_outbox_c4_short_ids_c7_requeued_dups_c14_owner_and_c15_partial_events() {
+    let (hub_dir, hub_store, mut svc) = new_hub();
+    let events = RecordingEvents::default();
+    svc.set_event_publisher(Some(Box::new(events.clone())));
+    let host_a = TaskCaller::local("laptop-2", "bus", None);
+    let host_b = TaskCaller::local("workstation", "bus", None);
+    let t = BusTime::date_utc(2026, 12, 12, 10, 0, 0, 0);
+
+    // Seed report `hub-t1`.
+    let TaskReply::OutboxApplied(seed) = svc
+        .tasks(
+            &host_a,
+            TaskRequest::new(TaskAction::OutboxApply(OutboxApplyRequest {
+                entries: vec![OutboxEntry {
+                    idem_key: "laptop-2-seed000000000001".into(),
+                    created_by: "lead@laptop-2".into(),
+                    created_at: t,
+                    action: OutboxAction::Create(TaskCreateRequest {
+                        title: "target for short ids".into(),
+                        kind: TaskKind::Report,
+                        ..Default::default()
+                    }),
+                }],
+            })),
+        )
+        .unwrap()
+    else {
+        panic!("expected OutboxApplied");
+    };
+    assert_eq!(seed[0].item_id, "hub-t1");
+
+    // C4: offline-queued Vote and Note with short id `t1` expand to `hub-t1`;
+    // `t0`, `t01`, and `T1` are NOT expanded and stay refused.
+    let TaskReply::OutboxApplied(c4_res) = svc
+        .tasks(
+            &host_a,
+            TaskRequest::new(TaskAction::OutboxApply(OutboxApplyRequest {
+                entries: vec![
+                    OutboxEntry {
+                        idem_key: "laptop-2-c4vote0000000001".into(),
+                        created_by: "lead@laptop-2".into(),
+                        created_at: t,
+                        action: OutboxAction::Vote(TaskVoteRequest {
+                            id: "t1".into(),
+                            note: "voted offline by short id".into(),
+                            ..Default::default()
+                        }),
+                    },
+                    OutboxEntry {
+                        idem_key: "laptop-2-c4note0000000001".into(),
+                        created_by: "lead@laptop-2".into(),
+                        created_at: t,
+                        action: OutboxAction::Note {
+                            id: "t1".into(),
+                            note: "noted offline by short id".into(),
+                        },
+                    },
+                    OutboxEntry {
+                        idem_key: "laptop-2-c4bad00000000001".into(),
+                        created_by: "lead@laptop-2".into(),
+                        created_at: t,
+                        action: OutboxAction::Vote(TaskVoteRequest {
+                            id: "t01".into(),
+                            ..Default::default()
+                        }),
+                    },
+                    OutboxEntry {
+                        idem_key: "laptop-2-c4bad00000000002".into(),
+                        created_by: "lead@laptop-2".into(),
+                        created_at: t,
+                        action: OutboxAction::Note {
+                            id: "T1".into(),
+                            note: "wrong case".into(),
+                        },
+                    },
+                ],
+            })),
+        )
+        .unwrap()
+    else {
+        panic!("expected OutboxApplied");
+    };
+    assert_eq!(c4_res[0].outcome, OutboxOutcome::Applied, "{:?}", c4_res[0]);
+    assert_eq!(c4_res[0].item_id, "hub-t1");
+    assert_eq!(c4_res[1].outcome, OutboxOutcome::Applied, "{:?}", c4_res[1]);
+    assert_eq!(c4_res[1].item_id, "hub-t1");
+    assert_eq!(c4_res[2].outcome, OutboxOutcome::Refused, "{:?}", c4_res[2]);
+    assert_eq!(c4_res[3].outcome, OutboxOutcome::Refused, "{:?}", c4_res[3]);
+    assert_eq!(
+        hub_store
+            .list_report_vote_counts()
+            .unwrap()
+            .get("hub-t1")
+            .copied(),
+        Some(1)
+    );
+    let TaskReply::Detail(detail) = svc
+        .tasks(
+            &host_a,
+            TaskRequest::new(TaskAction::Show {
+                id: "hub-t1".into(),
+            }),
+        )
+        .unwrap()
+    else {
+        panic!("expected Detail");
+    };
+    assert!(
+        detail
+            .notes
+            .iter()
+            .any(|n| n.kind == TaskNoteKind::Note && n.body == "noted offline by short id"),
+        "{:?}",
+        detail.notes
+    );
+
+    // C7: requeued legacy original & duplicate (both carrying fresh `<host>-<hex>`
+    // keys rather than `friction:<uid>`) resolve and link even when delivered
+    // out of order (`[requeued_dup, requeued_orig]`) in the same batch.
+    let make_requeued = |fresh_key: &str, uid: &str, num: i64, dup_of: &str| OutboxEntry {
+        idem_key: fresh_key.into(),
+        created_by: "lead@laptop-2".into(),
+        created_at: t,
+        action: OutboxAction::ImportLegacy(Box::new(LegacyRecord {
+            source: LegacySource::Friction,
+            uid: uid.into(),
+            host: "laptop-2".into(),
+            number: num,
+            filed_by: "lead".into(),
+            summary: format!("c7 {uid}"),
+            detail: String::new(),
+            command: String::new(),
+            status: if dup_of.is_empty() {
+                "open".into()
+            } else {
+                "duplicate".into()
+            },
+            owner: String::new(),
+            resolved_by: String::new(),
+            resolved_at: BusTime::zero(),
+            resolution: if dup_of.is_empty() {
+                String::new()
+            } else {
+                "dup".into()
+            },
+            duplicate_of: dup_of.into(),
+            created_at: t,
+            updated_at: t,
+            meta: BTreeMap::new(),
+            votes: Vec::new(),
+        })),
+    };
+    let TaskReply::OutboxApplied(c7_res) = svc
+        .tasks(
+            &host_a,
+            TaskRequest::new(TaskAction::OutboxApply(OutboxApplyRequest {
+                entries: vec![
+                    make_requeued("laptop-2-reqdup0000000001", "c7-dup", 22, "c7-orig"),
+                    make_requeued("laptop-2-reqorig000000001", "c7-orig", 21, ""),
+                ],
+            })),
+        )
+        .unwrap()
+    else {
+        panic!("expected OutboxApplied");
+    };
+    assert_eq!(c7_res[0].outcome, OutboxOutcome::Applied, "{:?}", c7_res[0]);
+    assert_eq!(c7_res[1].outcome, OutboxOutcome::Applied, "{:?}", c7_res[1]);
+    let c7_dup_id = c7_res[0].item_id.clone();
+    let c7_orig_id = c7_res[1].item_id.clone();
+    let links = hub_store.list_task_links(&c7_dup_id).unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].report_id, c7_orig_id);
+
+    // C14: host B votes on `c7_orig_id` under a lexicographically-early key;
+    // host A's re-import of `friction:laptop-2#21` under a new key still
+    // succeeds with AlreadyApplied (not refused as "imported by host workstation").
+    let TaskReply::OutboxApplied(v_res) = svc
+        .tasks(
+            &host_b,
+            TaskRequest::new(TaskAction::OutboxApply(OutboxApplyRequest {
+                entries: vec![OutboxEntry {
+                    idem_key: "000-workstation-vote-first".into(),
+                    created_by: "dev@workstation".into(),
+                    created_at: t,
+                    action: OutboxAction::Vote(TaskVoteRequest {
+                        id: c7_orig_id.clone(),
+                        note: "from host b".into(),
+                        ..Default::default()
+                    }),
+                }],
+            })),
+        )
+        .unwrap()
+    else {
+        panic!("expected OutboxApplied");
+    };
+    assert_eq!(v_res[0].outcome, OutboxOutcome::Applied);
+    let TaskReply::OutboxApplied(c14_res) = svc
+        .tasks(
+            &host_a,
+            TaskRequest::new(TaskAction::OutboxApply(OutboxApplyRequest {
+                entries: vec![make_requeued(
+                    "laptop-2-c14reimport0001",
+                    "c7-orig-rekey",
+                    21,
+                    "",
+                )],
+            })),
+        )
+        .unwrap()
+    else {
+        panic!("expected OutboxApplied");
+    };
+    assert_eq!(
+        c14_res[0].outcome,
+        OutboxOutcome::AlreadyApplied,
+        "{:?}",
+        c14_res[0]
+    );
+    assert_eq!(c14_res[0].item_id, c7_orig_id);
+
+    // C15: mid-batch transient error MUST still publish `CHANGED_TASKS` for
+    // entries that already committed before the failure.
+    events.changed.lock().unwrap().clear();
+    let raw = rusqlite::Connection::open(hub_dir.path().join("rmuxai.db")).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER fail_second_entry BEFORE INSERT ON task_items
+         WHEN NEW.title = 'boom mid-batch'
+         BEGIN
+             SELECT RAISE(ABORT, 'mid-batch transient io error');
+         END;",
+    )
+    .unwrap();
+    let err = svc
+        .tasks(
+            &host_a,
+            TaskRequest::new(TaskAction::OutboxApply(OutboxApplyRequest {
+                entries: vec![
+                    OutboxEntry {
+                        idem_key: "laptop-2-c15ok00000000001".into(),
+                        created_by: "lead@laptop-2".into(),
+                        created_at: t,
+                        action: OutboxAction::Create(TaskCreateRequest {
+                            title: "committed before boom".into(),
+                            kind: TaskKind::Report,
+                            ..Default::default()
+                        }),
+                    },
+                    OutboxEntry {
+                        idem_key: "laptop-2-c15boom000000001".into(),
+                        created_by: "lead@laptop-2".into(),
+                        created_at: t,
+                        action: OutboxAction::Create(TaskCreateRequest {
+                            title: "boom mid-batch".into(),
+                            kind: TaskKind::Report,
+                            ..Default::default()
+                        }),
+                    },
+                ],
+            })),
+        )
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("mid-batch transient io error"),
+        "{err:#}"
+    );
+    raw.execute_batch("DROP TRIGGER fail_second_entry;")
+        .unwrap();
+
+    let committed = hub_store
+        .get_task_applied("laptop-2-c15ok00000000001")
+        .unwrap()
+        .expect("entry 1 committed in its own tx");
+    let announced: Vec<String> = events
+        .changed
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|ev| ev.what == CHANGED_TASKS)
+        .map(|ev| ev.id.clone())
+        .collect();
+    assert!(
+        announced.contains(&committed.item_id),
+        "C15: expected CHANGED_TASKS for already-committed {}, got {announced:?}",
+        committed.item_id
+    );
+}
