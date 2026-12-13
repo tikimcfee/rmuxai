@@ -2554,6 +2554,7 @@ mod tests {
                     error_signature: String::new(),
                     expected_version: None,
                     idem_key: None,
+                    applied_by_host: String::new(),
                     created_at: Some(Time::now()),
                 })
                 .unwrap_or_else(|e| panic!("record_report_vote {i} failed under watcher: {e:#}"));

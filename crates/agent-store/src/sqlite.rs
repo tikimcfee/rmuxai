@@ -26,7 +26,7 @@ use crate::task_items::{
     TASK_ITEMS_ADDED_COLUMNS, TASK_ITEMS_SCHEMA, migrate_task_items_v1_to_v2,
     migrate_task_items_v2_to_v3,
 };
-use crate::task_outbox::TASK_OUTBOX_SCHEMA;
+use crate::task_outbox::{TASK_OUTBOX_ADDED_COLUMNS, TASK_OUTBOX_SCHEMA};
 use crate::tree::{
     AgentEvent, MESSAGE_EVENT_COLUMNS, Schema, TREE_SCHEMA, create_agent_tx, delete_agent_tx,
     insert_agent_event, replace_agent_tx,
@@ -210,6 +210,7 @@ impl Store {
         .chain(JOBS_ADDED_COLUMNS)
         .chain(DREAMS_ADDED_COLUMNS)
         .chain(TASK_ITEMS_ADDED_COLUMNS)
+        .chain(TASK_OUTBOX_ADDED_COLUMNS)
         {
             add_column(&conn, table, column, def)?;
         }

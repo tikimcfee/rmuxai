@@ -39,7 +39,8 @@ pub(crate) const TASK_OUTBOX_SCHEMA: &str = r#"
 		idem_key   TEXT NOT NULL UNIQUE,
 		action     TEXT NOT NULL,
 		created_by TEXT NOT NULL,
-		created_at TEXT NOT NULL
+		created_at TEXT NOT NULL,
+		requeue_of INTEGER NOT NULL DEFAULT 0
 	);
 
 	CREATE TABLE IF NOT EXISTS task_outbox_acks (
@@ -51,6 +52,14 @@ pub(crate) const TASK_OUTBOX_SCHEMA: &str = r#"
 	);
 "#;
 
+/// Additive columns on outbox/applied tables applied during `Store::migrate`
+/// so existing v3 databases gain `requeue_of` (R6/V6) and `applied_by_host`
+/// (O1) in place.
+pub(crate) const TASK_OUTBOX_ADDED_COLUMNS: &[(&str, &str, &str)] = &[
+    ("task_outbox", "requeue_of", "INTEGER NOT NULL DEFAULT 0"),
+    ("task_applied", "applied_by_host", "TEXT NOT NULL DEFAULT ''"),
+];
+
 /// One row of `task_outbox`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskOutboxRow {
@@ -59,6 +68,9 @@ pub struct TaskOutboxRow {
     pub action: String,
     pub created_by: String,
     pub created_at: Time,
+    /// Original refused `seq` when this row was created by `task outbox requeue`
+    /// (`0` for normal entries).
+    pub requeue_of: i64,
 }
 
 /// One row of `task_outbox_acks`.
@@ -101,6 +113,35 @@ pub struct TaskAppliedRow {
     pub item_id: String,
     pub reply: String,
     pub applied_at: Time,
+    pub applied_by_host: String,
+}
+
+/// Typed validation/domain error for outbox entry application.
+///
+/// Only errors carrying [`OutboxValidationError`] (plus typed not-found and
+/// version-conflict errors) are acked `refused` by the hub; any other error
+/// (SQLite busy/locked, I/O, unexpected bugs) leaves the entry pending for
+/// retry (S0 fix-round decision 1 / O2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxValidationError(pub String);
+
+impl std::fmt::Display for OutboxValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OutboxValidationError {}
+
+/// Wraps a domain/validation refusal message in [`OutboxValidationError`].
+pub fn outbox_validation_err(msg: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(OutboxValidationError(msg.into()))
+}
+
+/// Returns `true` when `err` (anywhere in its chain) is a typed
+/// [`OutboxValidationError`].
+pub fn is_outbox_validation_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<OutboxValidationError>().is_some()
 }
 
 /// Typed not-found error returned by outbox/vote store helpers so the service
@@ -135,6 +176,7 @@ pub struct OutboxVoteInput {
     pub error_signature: String,
     pub expected_version: Option<i64>,
     pub idem_key: Option<String>,
+    pub applied_by_host: String,
     pub created_at: Option<Time>,
 }
 
@@ -143,6 +185,7 @@ pub struct OutboxVoteInput {
 pub struct OutboxCreateReportInput {
     pub store_host: String,
     pub idem_key: String,
+    pub applied_by_host: String,
     pub title: String,
     pub body: String,
     pub source: String,
@@ -161,6 +204,7 @@ pub struct OutboxCreateReportInput {
 #[derive(Debug, Clone)]
 pub struct OutboxNoteInput {
     pub idem_key: String,
+    pub applied_by_host: String,
     pub target_id: String,
     pub author: String,
     pub note: String,
@@ -181,7 +225,9 @@ pub struct LegacyVoteInsert {
 pub struct LegacyImportInput {
     pub store_host: String,
     pub idem_key: String,
+    pub applied_by_host: String,
     pub legacy_ref: String,
+    pub duplicate_of_idem_key: Option<String>,
     pub title: String,
     pub body: String,
     pub state: String,
@@ -266,6 +312,7 @@ fn scan_outbox_row(row: &Row<'_>) -> rusqlite::Result<TaskOutboxRow> {
         action: text(row, 2)?,
         created_by: text(row, 3)?,
         created_at: parse_time(&text(row, 4)?),
+        requeue_of: int(row, 5)?,
     })
 }
 
@@ -729,14 +776,31 @@ pub(crate) fn enqueue_legacy_rows_tx(tx: &Connection) -> Result<usize> {
     Ok(enqueued)
 }
 
-fn check_applied_tx(tx: &Connection, idem_key: &str) -> Result<Option<(String, String)>> {
-    tx.query_row(
-        "SELECT item_id, reply FROM task_applied WHERE idem_key = ?",
-        [idem_key],
-        |r| Ok((text(r, 0)?, text(r, 1)?)),
-    )
-    .optional()
-    .with_context(|| format!("checking task_applied for {idem_key}"))
+fn check_applied_tx(
+    tx: &Connection,
+    idem_key: &str,
+    caller_host: &str,
+) -> Result<Option<(String, String)>> {
+    let row: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT item_id, reply, applied_by_host FROM task_applied WHERE idem_key = ?",
+            [idem_key],
+            |r| Ok((text(r, 0)?, text(r, 1)?, text(r, 2)?)),
+        )
+        .optional()
+        .with_context(|| format!("checking task_applied for {idem_key}"))?;
+    let Some((item_id, reply, applied_by_host)) = row else {
+        return Ok(None);
+    };
+    if !applied_by_host.is_empty()
+        && !caller_host.is_empty()
+        && !applied_by_host.eq_ignore_ascii_case(caller_host)
+    {
+        return Err(outbox_validation_err(format!(
+            "outbox idem_key {idem_key:?} was already applied by host {applied_by_host:?}"
+        )));
+    }
+    Ok(Some((item_id, reply)))
 }
 
 fn record_applied_tx(
@@ -744,12 +808,13 @@ fn record_applied_tx(
     idem_key: &str,
     item_id: &str,
     reply: &str,
+    applied_by_host: &str,
     at: &Time,
 ) -> Result<()> {
     tx.execute(
-        "INSERT OR IGNORE INTO task_applied (idem_key, item_id, reply, applied_at)
-         VALUES (?, ?, ?, ?)",
-        params![idem_key, item_id, reply, time_key(at)],
+        "INSERT OR IGNORE INTO task_applied (idem_key, item_id, reply, applied_at, applied_by_host)
+         VALUES (?, ?, ?, ?, ?)",
+        params![idem_key, item_id, reply, time_key(at), applied_by_host],
     )
     .with_context(|| format!("recording task_applied for {idem_key}"))?;
     Ok(())
@@ -798,7 +863,7 @@ impl Store {
         }
         query_all(
             &conn,
-            "SELECT o.seq, o.idem_key, o.action, o.created_by, o.created_at
+            "SELECT o.seq, o.idem_key, o.action, o.created_by, o.created_at, o.requeue_of
              FROM task_outbox o
              LEFT JOIN task_outbox_acks a ON a.seq = o.seq
              WHERE a.seq IS NULL
@@ -810,7 +875,8 @@ impl Store {
     }
 
     /// Lists every entry that is either still waiting (no ack) or was refused
-    /// (`outcome = 'refused'`), in ascending `seq` order (`agent task outbox`).
+    /// (`outcome = 'refused'`) and has not yet been requeued, in ascending
+    /// `seq` order (`agent task outbox`).
     pub fn list_task_outbox_waiting_and_refused(&self) -> Result<Vec<TaskOutboxEntryView>> {
         let conn = self.conn();
         if !has_table(self, &conn, "task_outbox")? {
@@ -818,23 +884,27 @@ impl Store {
         }
         query_all(
             &conn,
-            "SELECT o.seq, o.idem_key, o.action, o.created_by, o.created_at,
+            "SELECT o.seq, o.idem_key, o.action, o.created_by, o.created_at, o.requeue_of,
                     a.outcome, a.item_id, a.detail, a.at
              FROM task_outbox o
              LEFT JOIN task_outbox_acks a ON a.seq = o.seq
-             WHERE a.seq IS NULL OR a.outcome = ?
+             WHERE a.seq IS NULL
+                OR (
+                    a.outcome = ?
+                    AND NOT EXISTS (SELECT 1 FROM task_outbox r WHERE r.requeue_of = o.seq)
+                )
              ORDER BY o.seq ASC",
             [OUTBOX_ACK_REFUSED],
             |r| {
                 let entry = scan_outbox_row(r)?;
-                let outcome: Option<String> = r.get(5)?;
+                let outcome: Option<String> = r.get(6)?;
                 let ack = outcome.map(|outcome| -> rusqlite::Result<TaskOutboxAckRow> {
                     Ok(TaskOutboxAckRow {
                         seq: entry.seq,
                         outcome,
-                        item_id: text(r, 6)?,
-                        detail: text(r, 7)?,
-                        at: parse_time(&text(r, 8)?),
+                        item_id: text(r, 7)?,
+                        detail: text(r, 8)?,
+                        at: parse_time(&text(r, 9)?),
                     })
                 });
                 Ok(TaskOutboxEntryView {
@@ -846,7 +916,8 @@ impl Store {
         .context("listing waiting and refused task_outbox rows")
     }
 
-    /// Counts waiting and refused entries in `task_outbox` (`agent fleet`).
+    /// Counts waiting entries and unrequeued refused entries in `task_outbox`
+    /// (`agent fleet`).
     pub fn count_task_outbox(&self) -> Result<TaskOutboxCounts> {
         let conn = self.conn();
         if !has_table(self, &conn, "task_outbox")? {
@@ -856,7 +927,10 @@ impl Store {
             .query_row(
                 "SELECT
                     COALESCE(SUM(CASE WHEN a.seq IS NULL THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN a.outcome = ? THEN 1 ELSE 0 END), 0)
+                    COALESCE(SUM(CASE
+                        WHEN a.outcome = ?
+                         AND NOT EXISTS (SELECT 1 FROM task_outbox r WHERE r.requeue_of = o.seq)
+                        THEN 1 ELSE 0 END), 0)
                  FROM task_outbox o
                  LEFT JOIN task_outbox_acks a ON a.seq = o.seq",
                 [OUTBOX_ACK_REFUSED],
@@ -864,6 +938,82 @@ impl Store {
             )
             .context("counting task_outbox entries")?;
         Ok(TaskOutboxCounts { waiting, refused })
+    }
+
+    /// Requeues a previously refused outbox entry by appending a new row with
+    /// the same action and `created_by`, a fresh `new_idem_key`, and
+    /// `requeue_of = seq`. Both `task_outbox` and `task_outbox_acks` stay
+    /// append-only; once requeued, `seq` is no longer counted as refused.
+    pub fn requeue_task_outbox(
+        &self,
+        seq: i64,
+        new_idem_key: &str,
+        at: &Time,
+    ) -> Result<TaskOutboxRow> {
+        if seq < 1 {
+            bail!("outbox seq must be >= 1 (got {seq})");
+        }
+        if new_idem_key.trim().is_empty() {
+            bail!("requeue idem_key cannot be empty");
+        }
+        let fallback_ts = if at.is_zero() {
+            time_key(&Time::now())
+        } else {
+            time_key(at)
+        };
+        self.in_tx(|tx| {
+            let existing: Option<(String, String, String, Option<String>)> = tx
+                .query_row(
+                    "SELECT o.action, o.created_by, o.created_at, a.outcome
+                     FROM task_outbox o
+                     LEFT JOIN task_outbox_acks a ON a.seq = o.seq
+                     WHERE o.seq = ?",
+                    [seq],
+                    |r| Ok((text(r, 0)?, text(r, 1)?, text(r, 2)?, r.get(3)?)),
+                )
+                .optional()
+                .with_context(|| format!("reading task_outbox #{seq} for requeue"))?;
+            let Some((action, created_by, orig_created_at, outcome)) = existing else {
+                bail!("outbox entry #{seq} not found");
+            };
+            match outcome.as_deref() {
+                None => bail!("outbox entry #{seq} is still waiting (not refused)"),
+                Some(OUTBOX_ACK_APPLIED) => bail!("outbox entry #{seq} was already applied"),
+                Some(OUTBOX_ACK_REFUSED) => {}
+                Some(other) => bail!("outbox entry #{seq} has status {other:?}, not refused"),
+            }
+            if let Some(prev_requeue) = tx
+                .query_row(
+                    "SELECT seq FROM task_outbox WHERE requeue_of = ? LIMIT 1",
+                    [seq],
+                    |r| int(r, 0),
+                )
+                .optional()
+                .with_context(|| format!("checking requeue status for task_outbox #{seq}"))?
+            {
+                bail!("outbox entry #{seq} was already requeued as #{prev_requeue}");
+            }
+            let created_at_str = if orig_created_at.trim().is_empty() {
+                fallback_ts.clone()
+            } else {
+                orig_created_at
+            };
+            tx.execute(
+                "INSERT INTO task_outbox (idem_key, action, created_by, created_at, requeue_of)
+                 VALUES (?, ?, ?, ?, ?)",
+                params![new_idem_key, action, created_by, created_at_str, seq],
+            )
+            .with_context(|| format!("requeuing task_outbox #{seq}"))?;
+            let new_seq = tx.last_insert_rowid();
+            Ok(TaskOutboxRow {
+                seq: new_seq,
+                idem_key: new_idem_key.to_string(),
+                action,
+                created_by,
+                created_at: parse_time(&created_at_str),
+                requeue_of: seq,
+            })
+        })
     }
 
     /// Appends one ack row to `task_outbox_acks` (`applied` or `refused`).
@@ -933,7 +1083,8 @@ impl Store {
         }
         query_one(
             &conn,
-            "SELECT idem_key, item_id, reply, applied_at FROM task_applied WHERE idem_key = ?",
+            "SELECT idem_key, item_id, reply, applied_at, applied_by_host
+             FROM task_applied WHERE idem_key = ?",
             [idem_key],
             |r| {
                 Ok(TaskAppliedRow {
@@ -941,6 +1092,7 @@ impl Store {
                     item_id: text(r, 1)?,
                     reply: text(r, 2)?,
                     applied_at: parse_time(&text(r, 3)?),
+                    applied_by_host: text(r, 4)?,
                 })
             },
         )
@@ -957,7 +1109,7 @@ impl Store {
         let now = if now.is_zero() { Time::now() } else { now };
         self.in_tx(|tx| {
             if let Some(key) = &input.idem_key
-                && let Some((item_id, reply)) = check_applied_tx(tx, key)?
+                && let Some((item_id, reply)) = check_applied_tx(tx, key, &input.applied_by_host)?
             {
                 return Ok(OutboxApplyStoreOutcome::AlreadyApplied { item_id, reply });
             }
@@ -997,6 +1149,17 @@ impl Store {
                 }));
             };
 
+            // Check `--if-version` against the report the caller named, before
+            // following a duplicate redirect (F6).
+            if let Some(expected) = input.expected_version
+                && row.version != expected
+            {
+                let full = crate::task_items::require_item_tx(tx, &row.id)?;
+                return Err(anyhow::Error::new(crate::task_items::conflict_error(
+                    tx, &full, expected,
+                )));
+            }
+
             // Follow one-hop duplicate link so votes on a duplicate accrue to its original.
             let mut via_duplicate: Option<String> = None;
             if row.outcome == "duplicate"
@@ -1017,13 +1180,15 @@ impl Store {
             let VoteTargetRow {
                 id: item_id,
                 state,
-                version,
+                version: _,
                 kind,
                 outcome,
                 resolution,
             } = row;
             if kind != "report" {
-                bail!("{item_id} is a {kind}, not a report; votes apply only to reports");
+                return Err(outbox_validation_err(format!(
+                    "{item_id} is a {kind}, not a report; votes apply only to reports"
+                )));
             }
             if state == "done" || state == "cancelled" {
                 let how = if !outcome.is_empty() {
@@ -1040,16 +1205,8 @@ impl Store {
                 } else {
                     format!(" ({})", resolution.trim())
                 };
-                bail!(
+                return Err(outbox_validation_err(format!(
                     "report {item_id} is closed as {how}{res_part}{via}; if it still gets in your way, file a new report with agent friction add"
-                );
-            }
-            if let Some(expected) = input.expected_version
-                && version != expected
-            {
-                let row = crate::task_items::require_item_tx(tx, &item_id)?;
-                return Err(anyhow::Error::new(crate::task_items::conflict_error(
-                    tx, &row, expected,
                 )));
             }
 
@@ -1076,7 +1233,14 @@ impl Store {
             )?;
 
             if let Some(key) = &input.idem_key {
-                record_applied_tx(tx, key, &item_id, &format!("voted on {item_id}"), &now)?;
+                record_applied_tx(
+                    tx,
+                    key,
+                    &item_id,
+                    &format!("voted on {item_id}"),
+                    &input.applied_by_host,
+                    &now,
+                )?;
             }
             Ok(OutboxApplyStoreOutcome::Applied { item_id })
         })
@@ -1096,7 +1260,9 @@ impl Store {
         let ts_str = time_key(&ts);
         let applied_at = Time::now();
         self.in_tx(|tx| {
-            if let Some((item_id, reply)) = check_applied_tx(tx, &input.idem_key)? {
+            if let Some((item_id, reply)) =
+                check_applied_tx(tx, &input.idem_key, &input.applied_by_host)?
+            {
                 return Ok(OutboxApplyStoreOutcome::AlreadyApplied { item_id, reply });
             }
             let id = alloc_id_tx(tx, &input.store_host, "next_task_seq", "-t")?;
@@ -1139,6 +1305,7 @@ impl Store {
                 &input.idem_key,
                 &id,
                 &format!("created {id}"),
+                &input.applied_by_host,
                 &applied_at,
             )?;
             Ok(OutboxApplyStoreOutcome::Applied { item_id: id })
@@ -1155,7 +1322,9 @@ impl Store {
         };
         let applied_at = Time::now();
         self.in_tx(|tx| {
-            if let Some((item_id, reply)) = check_applied_tx(tx, &input.idem_key)? {
+            if let Some((item_id, reply)) =
+                check_applied_tx(tx, &input.idem_key, &input.applied_by_host)?
+            {
                 return Ok(OutboxApplyStoreOutcome::AlreadyApplied { item_id, reply });
             }
             let exists: Option<String> = tx
@@ -1187,6 +1356,7 @@ impl Store {
                 &input.idem_key,
                 &item_id,
                 &format!("noted {item_id}"),
+                &input.applied_by_host,
                 &applied_at,
             )?;
             Ok(OutboxApplyStoreOutcome::Applied { item_id })
@@ -1194,12 +1364,17 @@ impl Store {
     }
 
     /// Inserts one `ImportLegacy` report with its preserved timestamps, votes,
-    /// and `import` note in its own `BEGIN IMMEDIATE` transaction, idempotent
-    /// on both `task_applied(idem_key)` and `task_items.legacy_ref`.
+    /// `import` note, and optional `duplicate` link atomically in its own
+    /// `BEGIN IMMEDIATE` transaction, idempotent on both
+    /// `task_applied(idem_key)` (scoped to `applied_by_host`) and
+    /// `task_items.legacy_ref`.
+    ///
+    /// Returns `(outcome, linked_target_id)`. When a `duplicate` link is added,
+    /// the target report's `version` is bumped in the same transaction (S3).
     pub fn apply_outbox_import_legacy(
         &self,
         input: &LegacyImportInput,
-    ) -> Result<OutboxApplyStoreOutcome> {
+    ) -> Result<(OutboxApplyStoreOutcome, Option<String>)> {
         let created_at = if input.created_at.is_zero() {
             Time::now()
         } else {
@@ -1223,8 +1398,13 @@ impl Store {
         let applied_at = Time::now();
 
         self.in_tx(|tx| {
-            if let Some((item_id, reply)) = check_applied_tx(tx, &input.idem_key)? {
-                return Ok(OutboxApplyStoreOutcome::AlreadyApplied { item_id, reply });
+            if let Some((item_id, reply)) =
+                check_applied_tx(tx, &input.idem_key, &input.applied_by_host)?
+            {
+                return Ok((
+                    OutboxApplyStoreOutcome::AlreadyApplied { item_id, reply },
+                    None,
+                ));
             }
             if !input.legacy_ref.is_empty()
                 && let Some(existing_id) = tx
@@ -1236,12 +1416,74 @@ impl Store {
                     .optional()
                     .with_context(|| format!("checking legacy_ref {}", input.legacy_ref))?
             {
+                // Verify the existing legacy item was not imported by another host (O1).
+                let owner_host: Option<String> = tx
+                    .query_row(
+                        "SELECT applied_by_host FROM task_applied
+                         WHERE item_id = ? AND applied_by_host != '' LIMIT 1",
+                        [&existing_id],
+                        |r| text(r, 0),
+                    )
+                    .optional()
+                    .with_context(|| format!("checking owner host for {existing_id}"))?;
+                if let Some(host) = owner_host
+                    && !input.applied_by_host.is_empty()
+                    && !host.eq_ignore_ascii_case(&input.applied_by_host)
+                {
+                    return Err(outbox_validation_err(format!(
+                        "legacy record {:?} was already imported by host {host:?}",
+                        input.legacy_ref
+                    )));
+                }
                 let reply = format!("already imported as {existing_id}");
-                record_applied_tx(tx, &input.idem_key, &existing_id, &reply, &applied_at)?;
-                return Ok(OutboxApplyStoreOutcome::AlreadyApplied {
-                    item_id: existing_id,
-                    reply,
-                });
+                record_applied_tx(
+                    tx,
+                    &input.idem_key,
+                    &existing_id,
+                    &reply,
+                    &input.applied_by_host,
+                    &applied_at,
+                )?;
+                return Ok((
+                    OutboxApplyStoreOutcome::AlreadyApplied {
+                        item_id: existing_id,
+                        reply,
+                    },
+                    None,
+                ));
+            }
+
+            // Resolve optional duplicate target BEFORE allocating or inserting
+            // anything so a missing/invalid target refuses cleanly with no
+            // unlinked orphan item (O1 + O6).
+            let mut linked_target: Option<String> = None;
+            if let Some(target_key) = input.duplicate_of_idem_key.as_deref() {
+                if target_key == input.idem_key {
+                    return Err(outbox_validation_err(
+                        "legacy duplicate cannot reference itself".to_string(),
+                    ));
+                }
+                let Some((target_id, _)) =
+                    check_applied_tx(tx, target_key, &input.applied_by_host)?
+                else {
+                    return Err(outbox_validation_err(format!(
+                        "legacy duplicate target {target_key:?} has not been imported yet"
+                    )));
+                };
+                let target_kind: Option<String> = tx
+                    .query_row(
+                        "SELECT kind FROM task_items WHERE id = ?",
+                        [&target_id],
+                        |r| text(r, 0),
+                    )
+                    .optional()
+                    .with_context(|| format!("checking target {target_id} for duplicate link"))?;
+                if target_kind.as_deref() != Some("report") {
+                    return Err(outbox_validation_err(format!(
+                        "legacy duplicate target {target_id} is not a report"
+                    )));
+                }
+                linked_target = Some(target_id);
             }
 
             let id = alloc_id_tx(tx, &input.store_host, "next_task_seq", "-t")?;
@@ -1315,20 +1557,49 @@ impl Store {
                 )?;
             }
 
+            if let Some(target_id) = &linked_target {
+                let link_ts = time_key(&applied_at);
+                let inserted = tx
+                    .execute(
+                        "INSERT OR IGNORE INTO task_links (task_id, report_id, kind, created_at)
+                         VALUES (?, ?, 'duplicate', ?)",
+                        params![id, target_id, link_ts],
+                    )
+                    .with_context(|| format!("linking duplicate {id} -> {target_id}"))?;
+                if inserted > 0 {
+                    tx.execute(
+                        "UPDATE task_items SET version = version + 1, updated_at = ? WHERE id = ?",
+                        params![link_ts, target_id],
+                    )
+                    .with_context(|| format!("bumping version on duplicate target {target_id}"))?;
+                }
+            }
+
             let reply = format!("imported as {id}");
-            record_applied_tx(tx, &input.idem_key, &id, &reply, &applied_at)?;
-            Ok(OutboxApplyStoreOutcome::Applied { item_id: id })
+            record_applied_tx(
+                tx,
+                &input.idem_key,
+                &id,
+                &reply,
+                &input.applied_by_host,
+                &applied_at,
+            )?;
+            Ok((OutboxApplyStoreOutcome::Applied { item_id: id }, linked_target))
         })
     }
 
-    /// Resolves `target_idem_key` via `task_applied` and adds a `duplicate`
-    /// link from `dup_item_id` to that report in `task_links` (`INSERT OR IGNORE`).
+    /// Resolves `target_idem_key` via `task_applied` (scoped to `caller_host`)
+    /// and adds a `duplicate` link from `dup_item_id` to that report in
+    /// `task_links` (`INSERT OR IGNORE`), bumping `version` on both ends when
+    /// a new link is inserted (S3).
+    ///
     /// Returns `Ok(Some(target_id))` if linked (or already linked), `Ok(None)`
     /// if the target has not been imported yet.
     pub fn link_legacy_duplicate_by_idem_key(
         &self,
         dup_item_id: &str,
         target_idem_key: &str,
+        caller_host: &str,
         at: &Time,
     ) -> Result<Option<String>> {
         let ts = if at.is_zero() {
@@ -1337,7 +1608,7 @@ impl Store {
             time_key(at)
         };
         self.in_tx(|tx| {
-            let Some((target_id, _)) = check_applied_tx(tx, target_idem_key)? else {
+            let Some((target_id, _)) = check_applied_tx(tx, target_idem_key, caller_host)? else {
                 return Ok(None);
             };
             if target_id == dup_item_id {
@@ -1354,12 +1625,22 @@ impl Store {
             if target_kind.as_deref() != Some("report") {
                 return Ok(None);
             }
-            tx.execute(
-                "INSERT OR IGNORE INTO task_links (task_id, report_id, kind, created_at)
-                 VALUES (?, ?, 'duplicate', ?)",
-                params![dup_item_id, target_id, ts],
-            )
-            .with_context(|| format!("linking duplicate {dup_item_id} -> {target_id}"))?;
+            let inserted = tx
+                .execute(
+                    "INSERT OR IGNORE INTO task_links (task_id, report_id, kind, created_at)
+                     VALUES (?, ?, 'duplicate', ?)",
+                    params![dup_item_id, target_id, ts],
+                )
+                .with_context(|| format!("linking duplicate {dup_item_id} -> {target_id}"))?;
+            if inserted > 0 {
+                tx.execute(
+                    "UPDATE task_items SET version = version + 1, updated_at = ? WHERE id IN (?, ?)",
+                    params![ts, dup_item_id, target_id],
+                )
+                .with_context(|| {
+                    format!("bumping versions for duplicate link {dup_item_id} -> {target_id}")
+                })?;
+            }
             Ok(Some(target_id))
         })
     }

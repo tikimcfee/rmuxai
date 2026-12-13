@@ -309,6 +309,7 @@ fn dream_gather_run_list_and_show() {
             error_signature: String::new(),
             expected_version: None,
             idem_key: None,
+            applied_by_host: String::new(),
             created_at: None,
         })
         .unwrap();

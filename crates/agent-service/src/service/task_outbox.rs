@@ -15,11 +15,13 @@ use serde_json::Value;
 use agent_bus::{
     CHANGED_TASKS, LegacyRecord, LegacySource, OutboxAction, OutboxApplyRequest, OutboxEntry,
     OutboxEntryResult, OutboxOutcome, TASK_DEFAULT_PRIORITY, TaskAction, TaskKind, TaskReply,
-    TaskRequest, TaskVoteRequest, Time as BusTime, validate_agent, validate_host,
+    TaskRequest, TaskVoteRequest, Time as BusTime, encode_report_body_headers, validate_agent,
+    validate_host,
 };
 use agent_store::{
     LegacyImportInput, LegacyVoteInsert, OutboxApplyStoreOutcome, OutboxCreateReportInput,
-    OutboxNoteInput, OutboxVoteInput, TaskOutboxNotFoundError, Time as StoreTime,
+    OutboxNoteInput, OutboxVoteInput, TaskOutboxNotFoundError, TaskUpdateConflictError,
+    Time as StoreTime, is_outbox_validation_error, outbox_validation_err,
 };
 
 use super::agent_service::AgentService;
@@ -38,27 +40,43 @@ fn store_time(t: &BusTime) -> StoreTime {
     StoreTime(t.0)
 }
 
+fn is_outbox_refusal_err(err: &anyhow::Error) -> bool {
+    is_outbox_validation_error(err)
+        || err.downcast_ref::<TaskOutboxNotFoundError>().is_some()
+        || err.downcast_ref::<TaskUpdateConflictError>().is_some()
+}
+
 fn validate_identity_text(field: &str, value: &str) -> Result<()> {
     if value.chars().count() > MAX_IDENTITY_LEN {
-        bail!("invalid {field}: exceeds maximum length of {MAX_IDENTITY_LEN} characters");
+        return Err(outbox_validation_err(format!(
+            "invalid {field}: exceeds maximum length of {MAX_IDENTITY_LEN} characters"
+        )));
     }
     if let Some(bad) = value.chars().find(|&c| is_disallowed_identity_char(c)) {
-        bail!(
+        return Err(outbox_validation_err(format!(
             "invalid {field}: disallowed control or format character U+{:04X}",
             bad as u32
-        );
+        )));
     }
     Ok(())
 }
 
 fn validate_single_line(field: &str, value: &str) -> Result<()> {
     if let Some(bad) = value.chars().find(|&c| is_disallowed_identity_char(c)) {
-        bail!(
+        return Err(outbox_validation_err(format!(
             "invalid {field}: disallowed newline, control, or format character U+{:04X}",
             bad as u32
-        );
+        )));
     }
     Ok(())
+}
+
+fn validate_outbox_agent(name: &str) -> Result<()> {
+    validate_agent(name).map_err(|e| outbox_validation_err(format!("{e:#}")))
+}
+
+fn validate_outbox_host(host: &str) -> Result<()> {
+    validate_host(host).map_err(|e| outbox_validation_err(format!("{e:#}")))
 }
 
 fn vouch_vote_actor(caller: &TaskCaller) -> Result<String> {
@@ -183,6 +201,7 @@ impl AgentService {
                 error_signature: req.error_signature,
                 expected_version: req.expected_version,
                 idem_key: None,
+                applied_by_host: String::new(),
                 created_at: None,
             })
             .map_err(|e| {
@@ -201,9 +220,14 @@ impl AgentService {
     }
 
     /// Handles `TaskAction::OutboxApply`: applies each queued entry in its own
-    /// transaction, checking `created_by`'s host against the verified caller
-    /// host, recording each applied key in `task_applied(idem_key)`, and
-    /// linking imported duplicates after the batch.
+    /// transaction, checking host vouching (`Create`/`Vote`/`Note`) or verified
+    /// delivering host (`ImportLegacy`), recording each applied key in
+    /// `task_applied(idem_key, applied_by_host)`, and linking imported
+    /// duplicates atomically.
+    ///
+    /// Only typed validation/domain errors become `OutboxOutcome::Refused`; any
+    /// other error (SQLite busy/I/O, unexpected store failure) fails the RPC so
+    /// entries remain pending for the next wake (O2).
     pub(super) fn tasks_outbox_apply(
         &self,
         caller: &TaskCaller,
@@ -216,50 +240,147 @@ impl AgentService {
         let store_host = self.outbox_store_host()?;
         let canon_verified = self.outbox_canonical_host(&store_host, verified_host);
 
-        let mut results = Vec::with_capacity(req.entries.len());
-        let mut pending_dups: Vec<(String, LegacySource, String)> = Vec::new();
+        let total = req.entries.len();
+        let mut results: Vec<Option<OutboxEntryResult>> = vec![None; total];
         let mut changed_ids: BTreeSet<String> = BTreeSet::new();
 
-        for entry in req.entries {
-            let idem_key = entry.idem_key.trim().to_string();
-            let res = self.apply_one_outbox_entry(
-                &store_host,
-                verified_host,
-                &canon_verified,
-                entry,
-                &mut pending_dups,
-                &mut changed_ids,
-            );
-            match res {
-                Ok(r) => results.push(r),
-                Err(err) => results.push(OutboxEntryResult {
-                    idem_key,
-                    outcome: OutboxOutcome::Refused,
-                    item_id: String::new(),
-                    detail: format!("{err:#}"),
-                }),
-            }
-        }
+        // Track ImportLegacy keys still pending in this batch so an out-of-order
+        // duplicate (`[dup, orig]`) waits for its target to commit first, then
+        // links atomically in its own transaction (O1 + O6 + S3).
+        let mut pending_import_keys: BTreeSet<String> = req
+            .entries
+            .iter()
+            .filter_map(|e| {
+                if matches!(e.action, OutboxAction::ImportLegacy(_)) {
+                    let k = e.idem_key.trim();
+                    (!k.is_empty()).then(|| k.to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
 
-        // Resolve duplicate links for imported legacy rows after the batch so
-        // order within a batch never drops a duplicate link.
-        let link_at = StoreTime::now();
-        for (dup_item_id, source, target_uid) in pending_dups {
-            let target_key = format!("{}:{}", source.as_str(), target_uid);
-            if let Ok(Some(target_id)) =
-                self.storage
-                    .link_legacy_duplicate_by_idem_key(&dup_item_id, &target_key, &link_at)
-            {
-                changed_ids.insert(dup_item_id);
-                changed_ids.insert(target_id);
+        let mut pending: Vec<(usize, OutboxEntry)> = req.entries.into_iter().enumerate().collect();
+        loop {
+            let mut deferred: Vec<(usize, OutboxEntry)> = Vec::new();
+            let mut progressed = false;
+
+            for (idx, entry) in pending {
+                let idem_key = entry.idem_key.trim().to_string();
+                if let OutboxAction::ImportLegacy(rec) = &entry.action {
+                    let dup_uid = rec.duplicate_of.trim();
+                    if !dup_uid.is_empty() {
+                        let target_key = format!("{}:{}", rec.source.as_str(), dup_uid);
+                        if target_key != idem_key
+                            && pending_import_keys.contains(&target_key)
+                            && self.storage.get_task_applied(&target_key)?.is_none()
+                        {
+                            deferred.push((idx, entry));
+                            continue;
+                        }
+                    }
+                }
+
+                let res = self.apply_one_outbox_entry(
+                    &store_host,
+                    verified_host,
+                    &canon_verified,
+                    entry,
+                    &mut changed_ids,
+                );
+                pending_import_keys.remove(&idem_key);
+                match res {
+                    Ok(r) => {
+                        results[idx] = Some(r);
+                        progressed = true;
+                    }
+                    Err(err) if is_outbox_refusal_err(&err) => {
+                        results[idx] = Some(OutboxEntryResult {
+                            idem_key,
+                            outcome: OutboxOutcome::Refused,
+                            item_id: String::new(),
+                            detail: format!("{err:#}"),
+                        });
+                        progressed = true;
+                    }
+                    Err(err) => return Err(err),
+                }
             }
+
+            if deferred.is_empty() {
+                break;
+            }
+            if !progressed {
+                // Remaining deferred entries form a cycle or point to an entry
+                // that did not apply; run each once so the store produces a
+                // clean typed refusal (or propagates any transient store error).
+                for (idx, entry) in deferred {
+                    let idem_key = entry.idem_key.trim().to_string();
+                    match self.apply_one_outbox_entry(
+                        &store_host,
+                        verified_host,
+                        &canon_verified,
+                        entry,
+                        &mut changed_ids,
+                    ) {
+                        Ok(r) => results[idx] = Some(r),
+                        Err(err) if is_outbox_refusal_err(&err) => {
+                            results[idx] = Some(OutboxEntryResult {
+                                idem_key,
+                                outcome: OutboxOutcome::Refused,
+                                item_id: String::new(),
+                                detail: format!("{err:#}"),
+                            });
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                break;
+            }
+            pending = deferred;
         }
 
         for id in changed_ids {
             self.publish_changed_id(CHANGED_TASKS, &id);
         }
 
-        Ok(TaskReply::OutboxApplied(results))
+        Ok(TaskReply::OutboxApplied(
+            results
+                .into_iter()
+                .map(|r| r.expect("every outbox entry produces a result"))
+                .collect(),
+        ))
+    }
+
+    fn vouch_entry_created_by(
+        &self,
+        store_host: &str,
+        verified_host: &str,
+        canon_verified: &str,
+        raw: &str,
+    ) -> Result<String> {
+        validate_identity_text("created_by", raw)?;
+        let Some((actor_raw, host_raw)) = raw.trim().rsplit_once('@') else {
+            return Err(outbox_validation_err(format!(
+                "outbox entry created_by {raw:?} must be <actor>@<host>"
+            )));
+        };
+        let actor = actor_raw.trim();
+        let entry_host = host_raw.trim();
+        if actor.is_empty() || entry_host.is_empty() {
+            return Err(outbox_validation_err(format!(
+                "outbox entry created_by {raw:?} must be <actor>@<host>"
+            )));
+        }
+        validate_outbox_agent(actor)?;
+        validate_outbox_host(entry_host)?;
+        let canon_entry_host = self.outbox_canonical_host(store_host, entry_host);
+        if !canon_entry_host.eq_ignore_ascii_case(canon_verified) {
+            return Err(outbox_validation_err(format!(
+                "outbox entry created_by host {entry_host:?} does not match verified caller host {verified_host:?}"
+            )));
+        }
+        Ok(format!("{actor}@{canon_verified}"))
     }
 
     fn apply_one_outbox_entry(
@@ -268,50 +389,28 @@ impl AgentService {
         verified_host: &str,
         canon_verified: &str,
         entry: OutboxEntry,
-        pending_dups: &mut Vec<(String, LegacySource, String)>,
         changed_ids: &mut BTreeSet<String>,
     ) -> Result<OutboxEntryResult> {
         let idem_key = entry.idem_key.trim().to_string();
         if idem_key.is_empty() {
-            bail!("outbox entry idem_key cannot be empty");
+            return Err(outbox_validation_err(
+                "outbox entry idem_key cannot be empty",
+            ));
         }
         validate_single_line("idem_key", &idem_key)?;
-
-        validate_identity_text("created_by", &entry.created_by)?;
-        let Some((actor_raw, host_raw)) = entry.created_by.trim().rsplit_once('@') else {
-            bail!(
-                "outbox entry created_by {:?} must be <actor>@<host>",
-                entry.created_by
-            );
-        };
-        let actor = actor_raw.trim();
-        let entry_host = host_raw.trim();
-        if actor.is_empty() || entry_host.is_empty() {
-            bail!(
-                "outbox entry created_by {:?} must be <actor>@<host>",
-                entry.created_by
-            );
-        }
-        validate_host(entry_host)?;
-        let canon_entry_host = self.outbox_canonical_host(store_host, entry_host);
-        if !canon_entry_host.eq_ignore_ascii_case(canon_verified) {
-            bail!(
-                "outbox entry created_by host {:?} does not match verified caller host {:?}",
-                entry_host,
-                verified_host
-            );
-        }
-        let created_by = format!("{actor}@{canon_verified}");
         let entry_time = store_time(&entry.created_at);
 
         // Short-circuit replays before item lookup so a replayed vote or note
         // on a subsequently closed report still returns AlreadyApplied.
+        // Scoped to the applying host (O1); replays never attach new links.
         if let Some(prev) = self.storage.get_task_applied(&idem_key)? {
-            if let OutboxAction::ImportLegacy(rec) = &entry.action {
-                let dup_uid = rec.duplicate_of.trim();
-                if !dup_uid.is_empty() && !prev.item_id.is_empty() {
-                    pending_dups.push((prev.item_id.clone(), rec.source, dup_uid.to_string()));
-                }
+            if !prev.applied_by_host.is_empty()
+                && !prev.applied_by_host.eq_ignore_ascii_case(canon_verified)
+            {
+                return Err(outbox_validation_err(format!(
+                    "outbox idem_key {idem_key:?} was already applied by host {:?}",
+                    prev.applied_by_host
+                )));
             }
             return Ok(OutboxEntryResult {
                 idem_key,
@@ -323,47 +422,58 @@ impl AgentService {
 
         match entry.action {
             OutboxAction::Create(c) => {
+                let created_by = self.vouch_entry_created_by(
+                    store_host,
+                    verified_host,
+                    canon_verified,
+                    &entry.created_by,
+                )?;
                 if c.kind != TaskKind::Report {
-                    bail!("outbox create only accepts kind=report (got {})", c.kind);
+                    return Err(outbox_validation_err(format!(
+                        "outbox create only accepts kind=report (got {})",
+                        c.kind
+                    )));
                 }
                 let title = c.title.trim().to_string();
                 if title.is_empty() {
-                    bail!("report title cannot be empty");
+                    return Err(outbox_validation_err("report title cannot be empty"));
                 }
                 validate_single_line("title", &title)?;
                 let source = c.source.trim().to_string();
                 validate_single_line("source", &source)?;
                 if c.error_signature.len() > MAX_ERROR_SIGNATURE_LEN {
-                    bail!("error signature exceeds {MAX_ERROR_SIGNATURE_LEN} bytes");
+                    return Err(outbox_validation_err(format!(
+                        "error signature exceeds {MAX_ERROR_SIGNATURE_LEN} bytes"
+                    )));
                 }
                 let origin_host = match c.origin_host.trim() {
                     "" => canon_verified.to_string(),
                     h => {
-                        validate_host(h)?;
+                        validate_outbox_host(h)?;
                         let ch = self.outbox_canonical_host(store_host, h);
                         if !ch.eq_ignore_ascii_case(canon_verified) {
-                            bail!(
+                            return Err(outbox_validation_err(format!(
                                 "origin host {h:?} is not the verified caller host {verified_host:?}"
-                            );
+                            )));
                         }
                         canon_verified.to_string()
                     }
                 };
                 let priority = c.priority.unwrap_or(TASK_DEFAULT_PRIORITY);
                 if !(0..=3).contains(&priority) {
-                    bail!("invalid priority {priority}: expected 0..=3");
+                    return Err(outbox_validation_err(format!(
+                        "invalid priority {priority}: expected 0..=3"
+                    )));
                 }
                 let (owner, claim_host, claim_agent, assigned_by) = if c.owner.trim().is_empty() {
                     (String::new(), String::new(), String::new(), String::new())
                 } else {
-                    let (a, h) = c
-                        .owner
-                        .trim()
-                        .rsplit_once('@')
-                        .ok_or_else(|| anyhow::anyhow!("invalid owner {:?}", c.owner))?;
-                    validate_agent(a)?;
+                    let (a, h) = c.owner.trim().rsplit_once('@').ok_or_else(|| {
+                        outbox_validation_err(format!("invalid owner {:?}", c.owner))
+                    })?;
+                    validate_outbox_agent(a)?;
                     let ch = self.outbox_canonical_host(store_host, h);
-                    validate_host(&ch)?;
+                    validate_outbox_host(&ch)?;
                     (format!("{a}@{ch}"), ch, a.to_string(), created_by.clone())
                 };
 
@@ -372,6 +482,7 @@ impl AgentService {
                     .apply_outbox_create_report(&OutboxCreateReportInput {
                         store_host: store_host.to_string(),
                         idem_key: idem_key.clone(),
+                        applied_by_host: canon_verified.to_string(),
                         title,
                         body: c.body,
                         source,
@@ -388,18 +499,30 @@ impl AgentService {
                 Ok(finish_outbox_outcome(idem_key, out, changed_ids))
             }
             OutboxAction::Vote(v) => {
+                let created_by = self.vouch_entry_created_by(
+                    store_host,
+                    verified_host,
+                    canon_verified,
+                    &entry.created_by,
+                )?;
                 let target_ref = v.id.trim();
                 if target_ref.is_empty() {
-                    bail!("outbox vote requires a report id");
+                    return Err(outbox_validation_err("outbox vote requires a report id"));
                 }
                 if v.expected_version.is_some() {
-                    bail!("outbox vote does not accept expected_version");
+                    return Err(outbox_validation_err(
+                        "outbox vote does not accept expected_version",
+                    ));
                 }
                 if v.error_signature.len() > MAX_ERROR_SIGNATURE_LEN {
-                    bail!("error signature exceeds {MAX_ERROR_SIGNATURE_LEN} bytes");
+                    return Err(outbox_validation_err(format!(
+                        "error signature exceeds {MAX_ERROR_SIGNATURE_LEN} bytes"
+                    )));
                 }
                 let Some(row) = self.storage.get_task_item(target_ref)? else {
-                    bail!("task {target_ref:?} not found");
+                    return Err(anyhow::Error::new(TaskOutboxNotFoundError {
+                        id: target_ref.to_string(),
+                    }));
                 };
                 let out = self.storage.record_report_vote(&OutboxVoteInput {
                     target_id: row.id,
@@ -408,24 +531,34 @@ impl AgentService {
                     error_signature: v.error_signature,
                     expected_version: None,
                     idem_key: Some(idem_key.clone()),
+                    applied_by_host: canon_verified.to_string(),
                     created_at: Some(entry_time),
                 })?;
                 Ok(finish_outbox_outcome(idem_key, out, changed_ids))
             }
             OutboxAction::Note { id, note } => {
+                let created_by = self.vouch_entry_created_by(
+                    store_host,
+                    verified_host,
+                    canon_verified,
+                    &entry.created_by,
+                )?;
                 let target_ref = id.trim();
                 if target_ref.is_empty() {
-                    bail!("outbox note requires a task id");
+                    return Err(outbox_validation_err("outbox note requires a task id"));
                 }
                 let body = note.trim().to_string();
                 if body.is_empty() {
-                    bail!("outbox note cannot be empty");
+                    return Err(outbox_validation_err("outbox note cannot be empty"));
                 }
                 let Some(row) = self.storage.get_task_item(target_ref)? else {
-                    bail!("task {target_ref:?} not found");
+                    return Err(anyhow::Error::new(TaskOutboxNotFoundError {
+                        id: target_ref.to_string(),
+                    }));
                 };
                 let out = self.storage.apply_outbox_note(&OutboxNoteInput {
                     idem_key: idem_key.clone(),
+                    applied_by_host: canon_verified.to_string(),
                     target_id: row.id,
                     author: created_by,
                     note: body,
@@ -434,23 +567,28 @@ impl AgentService {
                 Ok(finish_outbox_outcome(idem_key, out, changed_ids))
             }
             OutboxAction::ImportLegacy(rec) => {
-                let dup_uid = rec.duplicate_of.trim().to_string();
-                let source = rec.source;
+                // O3: ImportLegacy is authorized by the verified delivering
+                // host (`canon_verified`); the row's own historical host stays
+                // in `legacy_ref` and `origin_host`.
+                validate_identity_text("created_by", &entry.created_by)?;
+                let import_author = {
+                    let trimmed = entry.created_by.trim();
+                    if trimmed.is_empty() {
+                        format!("import@{canon_verified}")
+                    } else {
+                        trimmed.to_string()
+                    }
+                };
                 let input = self.map_legacy_record(
                     store_host,
-                    verified_host,
                     canon_verified,
                     &idem_key,
-                    &created_by,
+                    &import_author,
                     *rec,
                 )?;
-                let out = self.storage.apply_outbox_import_legacy(&input)?;
-                let item_id = match &out {
-                    OutboxApplyStoreOutcome::Applied { item_id }
-                    | OutboxApplyStoreOutcome::AlreadyApplied { item_id, .. } => item_id.clone(),
-                };
-                if !dup_uid.is_empty() && !item_id.is_empty() {
-                    pending_dups.push((item_id, source, dup_uid));
+                let (out, linked_target) = self.storage.apply_outbox_import_legacy(&input)?;
+                if let Some(target_id) = linked_target {
+                    changed_ids.insert(target_id);
                 }
                 Ok(finish_outbox_outcome(idem_key, out, changed_ids))
             }
@@ -460,33 +598,39 @@ impl AgentService {
     fn map_legacy_record(
         &self,
         store_host: &str,
-        verified_host: &str,
         canon_verified: &str,
         idem_key: &str,
-        entry_created_by: &str,
+        import_note_author: &str,
         rec: LegacyRecord,
     ) -> Result<LegacyImportInput> {
         let uid = rec.uid.trim();
         if uid.is_empty() {
-            bail!("legacy record uid cannot be empty");
+            return Err(outbox_validation_err("legacy record uid cannot be empty"));
         }
         if rec.number < 1 {
-            bail!("legacy record number must be >= 1 (got {})", rec.number);
+            return Err(outbox_validation_err(format!(
+                "legacy record number must be >= 1 (got {})",
+                rec.number
+            )));
         }
         if rec.command.len() > MAX_LEGACY_ERROR_SIGNATURE_LEN {
-            bail!("legacy error signature exceeds {MAX_LEGACY_ERROR_SIGNATURE_LEN} bytes");
+            return Err(outbox_validation_err(format!(
+                "legacy error signature exceeds {MAX_LEGACY_ERROR_SIGNATURE_LEN} bytes"
+            )));
         }
+        // O3: Preserve the row's own host in `legacy_ref` and `origin_host`
+        // (mapping known aliases to canonical host while allowing historical
+        // unaliased host names delivered by the verified host).
         let origin_host = match rec.host.trim() {
             "" => canon_verified.to_string(),
             h => {
-                validate_host(h)?;
-                let ch = self.outbox_canonical_host(store_host, h);
-                if !ch.eq_ignore_ascii_case(canon_verified) {
-                    bail!(
-                        "legacy record host {h:?} does not match verified caller host {verified_host:?}"
-                    );
+                validate_identity_text("legacy host", h)?;
+                if h.chars().any(|c| c.is_whitespace() || c == '#') {
+                    return Err(outbox_validation_err(format!(
+                        "invalid legacy host {h:?}: must not contain whitespace or '#'"
+                    )));
                 }
-                canon_verified.to_string()
+                self.outbox_canonical_host(store_host, h)
             }
         };
 
@@ -552,7 +696,11 @@ impl AgentService {
                     closed_ts,
                     None,
                 ),
-                other => bail!("unknown legacy friction status {other:?}"),
+                other => {
+                    return Err(outbox_validation_err(format!(
+                        "unknown legacy friction status {other:?}"
+                    )));
+                }
             },
             LegacySource::Finding => {
                 let claimed = parse_meta_time(&rec.meta, "routed_at");
@@ -603,7 +751,11 @@ impl AgentService {
                         closed_ts,
                         claimed,
                     ),
-                    other => bail!("unknown legacy finding status {other:?}"),
+                    other => {
+                        return Err(outbox_validation_err(format!(
+                            "unknown legacy finding status {other:?}"
+                        )));
+                    }
                 }
             }
         };
@@ -636,6 +788,10 @@ impl AgentService {
         import_note_meta.insert(
             "legacy_status".into(),
             Value::String(status_raw.to_string()),
+        );
+        import_note_meta.insert(
+            "delivered_by_host".into(),
+            Value::String(canon_verified.to_string()),
         );
         if !rec.resolved_by.trim().is_empty() {
             import_note_meta.insert(
@@ -675,12 +831,35 @@ impl AgentService {
             })
             .collect();
 
+        // F2: Write leading `Kind:` / `Practice:` headers into `body` so every
+        // list-shaped reader (`friction list --kind`, export, practice rubbing,
+        // dream digest) sees imported reports the same way as newly filed ones.
+        let legacy_kind = rec
+            .meta
+            .get("kind")
+            .or_else(|| rec.meta.get("friction_kind"))
+            .map(|s| s.trim())
+            .filter(|s| !s.chars().any(char::is_whitespace))
+            .unwrap_or("");
+        let legacy_practice = rec
+            .meta
+            .get("practice_path")
+            .map(|s| collapse_single_line(s))
+            .unwrap_or_default();
+        let body = encode_report_body_headers(legacy_kind, &legacy_practice, &rec.detail);
+        let duplicate_of_idem_key = {
+            let dup = rec.duplicate_of.trim();
+            (!dup.is_empty()).then(|| format!("{}:{}", rec.source.as_str(), dup))
+        };
+
         Ok(LegacyImportInput {
             store_host: store_host.to_string(),
             idem_key: idem_key.to_string(),
+            applied_by_host: canon_verified.to_string(),
             legacy_ref: legacy_ref.clone(),
+            duplicate_of_idem_key,
             title,
-            body: rec.detail,
+            body,
             state,
             outcome,
             resolution,
@@ -695,7 +874,7 @@ impl AgentService {
             created_at,
             updated_at,
             closed_at,
-            import_note_author: entry_created_by.to_string(),
+            import_note_author: import_note_author.to_string(),
             import_note_body: format!("imported from {legacy_ref} (status: {status_raw})"),
             import_note_meta,
             votes,

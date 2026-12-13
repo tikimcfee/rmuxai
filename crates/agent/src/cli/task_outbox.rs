@@ -40,13 +40,15 @@ pub const OUTBOX: Doc = Doc {
     use_line: "outbox",
     short: "List waiting and refused entries in this host's local task outbox",
     long: r#"Outbox shows entries queued locally while the hub task store was unreachable
-(reports, votes, and note appends), together with any entry the hub refused.
-Applied entries are omitted.
+(reports, votes, and note appends), together with any entry the hub refused
+that has not been requeued. Applied entries are omitted.
 
 Entries are delivered automatically in sequence order by `agent bus run`
-whenever the hub's task store becomes reachable."#,
+whenever the hub's task store becomes reachable. Retry a refused entry under a
+fresh idempotency key with `agent task outbox requeue <seq>`."#,
     example: r#"  agent task outbox
-  agent task outbox --json"#,
+  agent task outbox --json
+  agent task outbox requeue 2"#,
     args: ArgRule::None,
     ..Doc::DEFAULT
 };
@@ -59,8 +61,47 @@ pub struct OutboxArgs {
     pub args: Vec<String>,
 }
 
+pub const OUTBOX_REQUEUE: Doc = Doc {
+    use_line: "requeue <seq>",
+    short: "Requeue a refused outbox entry under a fresh idempotency key",
+    long: r#"Requeue appends a new waiting entry to this host's local task outbox with the
+same action as the refused entry <seq> (accepting N or #N) and a fresh
+idempotency key, then wakes the local OutboxWatcher to deliver it.
+
+Both task_outbox and task_outbox_acks stay append-only; once requeued, the
+original refused entry is no longer counted in `agent fleet` or listed by
+`agent task outbox`."#,
+    example: r#"  agent task outbox requeue 2
+  agent task outbox requeue 2 --json"#,
+    args: ArgRule::Exact(1),
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct OutboxRequeueArgs {
+    #[arg(long = "json", help = "Print the requeued entry receipt as JSON")]
+    pub json: bool,
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
 pub fn outbox_def() -> Def {
-    leaf!(OUTBOX, OutboxArgs, run_outbox)
+    Def {
+        subs: vec![outbox_requeue_def()],
+        ..leaf!(OUTBOX, OutboxArgs, run_outbox)
+    }
+}
+
+fn outbox_requeue_def() -> Def {
+    leaf!(OUTBOX_REQUEUE, OutboxRequeueArgs, run_outbox_requeue)
+}
+
+/// JSON shape printed by `agent task outbox requeue --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct RequeuedOutboxReply {
+    pub requeued_from: i64,
+    pub outbox_seq: i64,
+    pub idem_key: String,
 }
 
 /// JSON shape printed when a write is queued in the local outbox (design §5).
@@ -348,5 +389,42 @@ pub fn run_outbox(ctx: &Ctx, args: &OutboxArgs) -> anyhow::Result<()> {
             let _ = writeln!(out, "  refused: {}", r.detail);
         }
     }
+    if refused > 0 {
+        let _ = writeln!(
+            out,
+            "Retry a refused entry with: agent task outbox requeue <seq>"
+        );
+    }
     ctx.write_out(&out)
+}
+
+pub fn run_outbox_requeue(ctx: &Ctx, args: &OutboxRequeueArgs) -> anyhow::Result<()> {
+    let raw = args.args[0].trim();
+    let digits = raw.strip_prefix('#').unwrap_or(raw);
+    let seq: i64 = digits
+        .parse::<i64>()
+        .ok()
+        .filter(|n| *n >= 1)
+        .ok_or_else(|| {
+            anyhow::anyhow!("invalid outbox seq {raw:?}: expected a positive integer like 2 or #2")
+        })?;
+    let host = local_verified_host(ctx);
+    let new_key = new_outbox_idem_key(&host);
+    let row = ctx
+        .store()?
+        .requeue_task_outbox(seq, &new_key, &Time::now())?;
+    kick_local_outbox(ctx);
+    let reply = RequeuedOutboxReply {
+        requeued_from: seq,
+        outbox_seq: row.seq,
+        idem_key: row.idem_key,
+    };
+    if args.json {
+        return ctx.print_json(&reply);
+    }
+    ctx.write_out(&format!(
+        "Requeued outbox #{seq} as #{} ({}).\nIt is sent when the hub is reachable: agent task outbox shows what is waiting.\n",
+        reply.outbox_seq,
+        clean_line(&reply.idem_key),
+    ))
 }

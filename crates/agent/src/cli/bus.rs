@@ -1101,8 +1101,9 @@ pub fn serve_bus(
     };
     // On the hub, drain this host's own pending outbox (including legacy
     // friction and findings queued by the v3 migration) locally BEFORE
-    // declaring `serves/tasks`. Any error is logged and acked `refused` so it
-    // never holds `serves/tasks` back.
+    // declaring `serves/tasks`. Only typed validation errors are acked
+    // `refused`; any transient error leaves entries pending, is logged, and
+    // `serves/tasks` is still declared.
     if serve_tasks {
         super::bus_outbox::OutboxWatcher::drain_local_at_start(
             &host,

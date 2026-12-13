@@ -996,7 +996,9 @@ fn local_tree_sections_render_and_baseline_report() {
                     .apply_outbox_import_legacy(&LegacyImportInput {
                         store_host: "hub-main".into(),
                         idem_key: format!("friction:fr-uid-{idx}"),
+                        applied_by_host: "hub-main".into(),
                         legacy_ref: format!("friction:hub-main#{}", idx + 1),
+                        duplicate_of_idem_key: None,
                         title: summary.into(),
                         body: String::new(),
                         state: state.into(),
@@ -2480,6 +2482,7 @@ fn friction_slice_compat_read_projects_hub_reports_and_stays_empty_on_leaf() {
             error_signature: String::new(),
             expected_version: None,
             idem_key: None,
+            applied_by_host: String::new(),
             created_at: None,
         })
         .unwrap();
@@ -2499,7 +2502,9 @@ fn friction_slice_compat_read_projects_hub_reports_and_stays_empty_on_leaf() {
         .apply_outbox_import_legacy(&LegacyImportInput {
             store_host: "hub-main".into(),
             idem_key: "friction:hub-w1".into(),
+            applied_by_host: "hub-main".into(),
             legacy_ref: "friction:hub-main#9".into(),
+            duplicate_of_idem_key: None,
             title: "wontfix report".into(),
             body: String::new(),
             state: "done".into(),

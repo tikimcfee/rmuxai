@@ -8,21 +8,23 @@
 //! - domain refusal acked `refused` without blocking later entries, shown in
 //!   `agent task outbox` and `agent fleet` (`outbox: N refused, M waiting`)
 //! - replay returning `already_applied` with the original item id
-//! - hub local drain at start acking errors `refused` without holding back
-//!   `serves/tasks`.
+//! - hub local drain at start leaving transient errors pending without holding
+//!   back `serves/tasks`, while acking typed validation errors `refused`
+//! - remote transient store errors leaving entries pending for retry (O2)
+//! - `agent task outbox requeue` clearing the fleet refused count (R6/V6).
 //!
-//! Uses real linked scratch `agent-busd` daemons with zero wall-clock sleeps.
+//! Uses real linked scratch `agent-busd` daemons with zero wall-clock sleeps
+//! and zero polling loops (every barrier is a Zenoh event or Condvar).
 
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use agent_backend::Registry;
-use agent_base::await_;
 use agent_bus::{
     ALL_OPS, Conn, Daemon, DaemonConfig, OP_TASKS, OutboxAction, OutboxApplyRequest, OutboxEntry,
     OutboxOutcome, RpcClient, TaskAction, TaskCreateRequest, TaskKind, TaskReply, TaskRequest,
     TaskVoteRequest, Time as BusTime, connect_local, init_identity, serve_rpc, start_daemon,
-    subject_serves, trust_peer,
+    subject_rpc_from, subject_serves, trust_peer,
 };
 use agent_service::{AgentService, new_rpc_handler};
 use agent_store::{OUTBOX_ACK_APPLIED, OUTBOX_ACK_REFUSED, Store, TaskOutboxCounts, Time};
@@ -41,6 +43,28 @@ use super::testenv::{NoTerm, TestEnv, busd_binary, socket_temp_dir, test_config}
 
 const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
+fn wait_for_alive(conn: &Conn, key: &str) {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let _watch = conn
+        .watch_alive_timeout(key, WAIT_TIMEOUT, move || {
+            let _ = tx.try_send(());
+        })
+        .unwrap_or_else(|e| panic!("watching liveliness {key}: {e:#}"));
+    rx.recv_timeout(WAIT_TIMEOUT)
+        .unwrap_or_else(|e| panic!("timed out waiting for liveliness {key}: {e}"));
+}
+
+fn wait_for_queryable(conn: &Conn, subject: &str) {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let _watch = conn
+        .watch_queryable(subject, move || {
+            let _ = tx.try_send(());
+        })
+        .unwrap_or_else(|e| panic!("watching queryable {subject}: {e:#}"));
+    rx.recv_timeout(WAIT_TIMEOUT)
+        .unwrap_or_else(|e| panic!("timed out waiting for queryable {subject}: {e}"));
+}
+
 struct LinkedBus {
     _hub_dir: TempDir,
     _leaf_dir: TempDir,
@@ -51,6 +75,7 @@ struct LinkedBus {
     hub_store: Arc<Store>,
     leaf_store: Arc<Store>,
     hub_service: Arc<AgentService>,
+    hub_db_path: std::path::PathBuf,
     leaf_bus_dir: std::path::PathBuf,
 }
 
@@ -86,16 +111,21 @@ fn start_linked_bus() -> Option<LinkedBus> {
     })
     .unwrap();
 
-    await_::until("leaf linked to hub", || {
-        let n = hub_daemon.linked_peers();
-        (format!("{n} peers"), n == 1)
-    });
-
     let hub_conn = connect_local(&hub_bus_dir, "hub").unwrap();
     let leaf_conn = connect_local(&leaf_bus_dir, "laptop-2").unwrap();
 
+    // Event-driven link readiness barrier (zero polling): wait for a hub
+    // liveliness token to propagate to the leaf over the TLS link.
+    let link_key = subject_serves("hub", "test-link");
+    let _link_token = hub_conn.declare_alive(&link_key).unwrap();
+    hub_conn.flush().unwrap();
+    wait_for_alive(&leaf_conn, &link_key);
+    drop(_link_token);
+    hub_conn.flush().unwrap();
+
     let mut hub_cfg = test_config(hub_dir.path());
     hub_cfg.host = "hub".into();
+    let hub_db_path = std::path::PathBuf::from(&hub_cfg.database_path);
     let hub_store = Arc::new(Store::open(&hub_cfg.database_path).unwrap());
     let hub_service = Arc::new(AgentService::new(
         hub_cfg,
@@ -119,6 +149,7 @@ fn start_linked_bus() -> Option<LinkedBus> {
         hub_store,
         leaf_store,
         hub_service,
+        hub_db_path,
         leaf_bus_dir,
     })
 }
@@ -156,6 +187,10 @@ fn outbox_drains_on_serves_tasks_liveliness_put_and_isolates_refusals() {
     )
     .unwrap();
 
+    // Wait for the start drain pass to park before kicking so `kick()` cannot
+    // coalesce with wake_gen=1 (O5).
+    assert!(watcher.wait_drain_passes(1, WAIT_TIMEOUT));
+
     // Queue three entries while hub is absent:
     // 1. valid report create
     // 2. invalid (kind=task, refused by hub)
@@ -188,8 +223,9 @@ fn outbox_drains_on_serves_tasks_liveliness_put_and_isolates_refusals() {
     assert!(seq1 < seq2 && seq2 < seq3);
 
     // Kick while hub is still unreachable -> entries remain pending.
+    let before_kick = watcher.drain_passes();
     watcher.kick();
-    assert!(watcher.wait_drain_passes(2, WAIT_TIMEOUT));
+    assert!(watcher.wait_drain_passes(before_kick + 1, WAIT_TIMEOUT));
     assert_eq!(bus.leaf_store.list_pending_task_outbox().unwrap().len(), 3);
 
     // Now start serving OP_TASKS on the hub and declare `serves/tasks` — this
@@ -287,12 +323,9 @@ fn outbox_transport_failure_leaves_pending_and_control_kick_wakes_drain() {
         .unwrap();
     bus.hub_conn.flush().unwrap();
 
-    // Wait for `serves/tasks` liveliness to reach the leaf before starting watcher
-    // so the watcher's start drain sees `hub` immediately.
-    await_::until("leaf sees hub serves/tasks", || {
-        let hosts = agent_bus::task_store_hosts(&bus.leaf_conn).unwrap_or_default();
-        (format!("{hosts:?}"), hosts.iter().any(|h| h == "hub"))
-    });
+    // Wait for `serves/tasks` liveliness to reach the leaf (event-driven, zero poll)
+    // before starting watcher so the watcher's start drain sees `hub` immediately.
+    wait_for_alive(&bus.leaf_conn, &subject_serves("hub", OP_TASKS));
 
     let k1 = new_outbox_idem_key("laptop-2");
     append_report(
@@ -372,18 +405,12 @@ fn outbox_transport_failure_leaves_pending_and_control_kick_wakes_drain() {
     let _hub_rpc = serve_rpc(&bus.hub_conn, "hub", hub_handler, ALL_OPS).unwrap();
     bus.hub_conn.flush().unwrap();
 
-    // Wait for hub's OP_TASKS queryable to propagate, then kick via control.sock.
-    let probe_client = RpcClient::new(bus.leaf_conn.clone(), Duration::from_secs(2));
-    await_::until("hub OP_TASKS queryable ready", || {
-        match probe_client.tasks(
-            &agent_bus::Context::background(),
-            "hub",
-            &TaskRequest::new(TaskAction::Info),
-        ) {
-            Ok(_) => ("ok".to_string(), true),
-            Err(e) => (format!("{e:#}"), false),
-        }
-    });
+    // Wait for hub's OP_TASKS queryable to match on the leaf (event-driven, zero poll),
+    // then kick via control.sock.
+    wait_for_queryable(
+        &bus.leaf_conn,
+        &subject_rpc_from("hub", OP_TASKS, "laptop-2"),
+    );
 
     kick_local_outbox_dir(&bus.leaf_bus_dir);
     assert!(
@@ -426,10 +453,7 @@ fn outbox_drains_at_start_when_hub_already_live() {
         .declare_alive(&subject_serves("hub", OP_TASKS))
         .unwrap();
     bus.hub_conn.flush().unwrap();
-    await_::until("leaf sees hub serves/tasks", || {
-        let hosts = agent_bus::task_store_hosts(&bus.leaf_conn).unwrap_or_default();
-        (format!("{hosts:?}"), hosts.iter().any(|h| h == "hub"))
-    });
+    wait_for_alive(&bus.leaf_conn, &subject_serves("hub", OP_TASKS));
 
     let k = new_outbox_idem_key("laptop-2");
     append_report(
@@ -527,6 +551,258 @@ fn hub_local_drain_acks_errors_refused_and_continues() {
     assert_eq!(
         store.get_task_item("hub-t1").unwrap().unwrap().title,
         "survives"
+    );
+}
+
+/// O2 (hub local drain): a non-validation store failure leaves entries pending
+/// (NEVER acked `refused`) and returns immediately so `serves/tasks` is not
+/// held back; once the store recovers, the next wake drains them cleanly.
+#[test]
+fn hub_local_drain_leaves_transient_errors_pending_and_retries_on_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = test_config(dir.path());
+    cfg.host = "hub".into();
+    let db_path = std::path::PathBuf::from(&cfg.database_path);
+    let store = Arc::new(Store::open(&cfg.database_path).unwrap());
+    let svc = Arc::new(AgentService::new(
+        cfg,
+        Arc::clone(&store),
+        Arc::new(NoTerm),
+        Arc::new(Registry::new()),
+        "test-build",
+    ));
+
+    append_report(
+        &store,
+        "hub-transient0000001",
+        "lead@hub",
+        "must survive busy store",
+        TaskKind::Report,
+    );
+
+    // Simulate a transient store failure on `INSERT INTO task_items`.
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER fail_hub_local_transient BEFORE INSERT ON task_items
+         BEGIN
+             SELECT RAISE(ABORT, 'simulated hub busy');
+         END;",
+    )
+    .unwrap();
+
+    OutboxWatcher::drain_local_at_start("hub", &svc, &stderr_log());
+
+    // Entry MUST remain pending (`waiting = 1, refused = 0`) — never refused!
+    assert_eq!(store.list_pending_task_outbox().unwrap().len(), 1);
+    assert_eq!(
+        store.count_task_outbox().unwrap(),
+        TaskOutboxCounts {
+            waiting: 1,
+            refused: 0
+        }
+    );
+
+    // Clear the transient condition and wake via `OutboxWatcher::start_hub`.
+    raw.execute_batch("DROP TRIGGER fail_hub_local_transient;")
+        .unwrap();
+    let watcher = OutboxWatcher::start_hub("hub".into(), Arc::clone(&svc), stderr_log()).unwrap();
+    assert!(watcher.wait_applied(1, WAIT_TIMEOUT));
+    assert_eq!(
+        store.count_task_outbox().unwrap(),
+        TaskOutboxCounts {
+            waiting: 0,
+            refused: 0
+        }
+    );
+    assert_eq!(
+        store.get_task_item("hub-t1").unwrap().unwrap().title,
+        "must survive busy store"
+    );
+    watcher.stop();
+}
+
+/// O2 (remote leaf drain): a transient store error on the hub fails the
+/// `OutboxApply` RPC so the leaf leaves entries pending (NOT refused); once
+/// the hub store recovers and the watcher wakes, the entry delivers cleanly.
+#[test]
+fn outbox_remote_transient_store_error_leaves_pending_and_retries_cleanly() {
+    let Some(bus) = start_linked_bus() else {
+        eprintln!("skipping: no agent-busd binary");
+        return;
+    };
+
+    let raw = rusqlite::Connection::open(&bus.hub_db_path).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER fail_remote_transient BEFORE INSERT ON task_items
+         BEGIN
+             SELECT RAISE(ABORT, 'simulated hub busy');
+         END;",
+    )
+    .unwrap();
+
+    let handler = Arc::new(new_rpc_handler(Arc::clone(&bus.hub_service)));
+    let _hub_rpc = serve_rpc(&bus.hub_conn, "hub", handler, ALL_OPS).unwrap();
+    let _serves = bus
+        .hub_conn
+        .declare_alive(&subject_serves("hub", OP_TASKS))
+        .unwrap();
+    bus.hub_conn.flush().unwrap();
+    wait_for_alive(&bus.leaf_conn, &subject_serves("hub", OP_TASKS));
+    wait_for_queryable(
+        &bus.leaf_conn,
+        &subject_rpc_from("hub", OP_TASKS, "laptop-2"),
+    );
+
+    let k = new_outbox_idem_key("laptop-2");
+    append_report(
+        &bus.leaf_store,
+        &k,
+        "lead@laptop-2",
+        "survives remote hub busy",
+        TaskKind::Report,
+    );
+
+    let watcher = OutboxWatcher::start_leaf(
+        bus.leaf_conn.clone(),
+        "laptop-2".into(),
+        Arc::clone(&bus.leaf_store),
+        stderr_log(),
+    )
+    .unwrap();
+
+    assert!(
+        watcher.wait_transport_errors(1, WAIT_TIMEOUT),
+        "transient hub store error must be treated as a retryable error, not refused"
+    );
+    assert_eq!(
+        bus.leaf_store.count_task_outbox().unwrap(),
+        TaskOutboxCounts {
+            waiting: 1,
+            refused: 0
+        }
+    );
+
+    raw.execute_batch("DROP TRIGGER fail_remote_transient;")
+        .unwrap();
+    watcher.kick();
+    assert!(watcher.wait_applied(1, WAIT_TIMEOUT));
+    assert_eq!(
+        bus.leaf_store.count_task_outbox().unwrap(),
+        TaskOutboxCounts {
+            waiting: 0,
+            refused: 0
+        }
+    );
+    assert_eq!(
+        bus.hub_store
+            .get_task_item("hub-t1")
+            .unwrap()
+            .unwrap()
+            .title,
+        "survives remote hub busy"
+    );
+    watcher.stop();
+}
+
+/// R6 / V6: `agent task outbox requeue SEQ` appends a new waiting row with a
+/// fresh key and clears `agent fleet`'s refused count; once delivered, the
+/// outbox is empty.
+#[test]
+fn task_outbox_requeue_clears_refused_count_and_delivers_on_retry() {
+    let mut env = TestEnv::new();
+    env.change_cfg(|c| c.host = "hub".into());
+    env.ctx.set_termd(Arc::new(NoTerm));
+
+    // Queue a vote for hub-t1 BEFORE hub-t1 exists -> local drain refuses it.
+    let vote_json = serde_json::to_string(&OutboxAction::Vote(TaskVoteRequest {
+        id: "hub-t1".into(),
+        note: "needs retry".into(),
+        ..Default::default()
+    }))
+    .unwrap();
+    let seq1 = env
+        .store()
+        .append_task_outbox("hub-0000000000000001", &vote_json, "lead@hub", &Time::now())
+        .unwrap();
+
+    let svc = Arc::clone(env.ctx.service().unwrap());
+    OutboxWatcher::drain_local_at_start("hub", &svc, &stderr_log());
+    assert_eq!(
+        env.store().count_task_outbox().unwrap(),
+        TaskOutboxCounts {
+            waiting: 0,
+            refused: 1
+        }
+    );
+
+    // `agent task outbox` shows #1 refused and hints `requeue`.
+    let (out, res) = env.run(&["task", "outbox"]);
+    res.unwrap();
+    assert!(out.contains("0 waiting, 1 refused"), "{out}");
+    assert!(out.contains("agent task outbox requeue <seq>"), "{out}");
+
+    // Now create hub-t1 so the retried vote can succeed.
+    env.store()
+        .apply_outbox_create_report(&agent_store::OutboxCreateReportInput {
+            store_host: "hub".into(),
+            idem_key: "hub-seed000000000001".into(),
+            applied_by_host: "hub".into(),
+            title: "target report".into(),
+            body: String::new(),
+            source: "rmuxai".into(),
+            owner: String::new(),
+            claim_host: String::new(),
+            claim_agent: String::new(),
+            assigned_by: String::new(),
+            priority: 2,
+            created_by: "lead@hub".into(),
+            created_at: Time::now(),
+            error_signature: String::new(),
+            origin_host: "hub".into(),
+        })
+        .unwrap();
+
+    // Requeue #1 via CLI (`#1` prefix accepted) -> refused count immediately drops to 0.
+    let (req_out, res) = env.run(&["task", "outbox", "requeue", &format!("#{seq1}"), "--json"]);
+    res.unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&req_out).unwrap();
+    assert_eq!(parsed["requeued_from"], seq1);
+    let seq2 = parsed["outbox_seq"].as_i64().unwrap();
+    assert!(seq2 > seq1);
+    let new_key = parsed["idem_key"].as_str().unwrap();
+    assert!(new_key.starts_with("hub-") && new_key != "hub-0000000000000001");
+
+    assert_eq!(
+        env.store().count_task_outbox().unwrap(),
+        TaskOutboxCounts {
+            waiting: 1,
+            refused: 0
+        }
+    );
+
+    // Requeuing #1 again fails clearly.
+    let (_, dup_res) = env.run(&["task", "outbox", "requeue", &seq1.to_string()]);
+    assert!(dup_res.is_err());
+
+    // Drain applies #2 cleanly; both outbox counts and `agent task outbox` are empty.
+    OutboxWatcher::drain_local_at_start("hub", &svc, &stderr_log());
+    assert_eq!(
+        env.store().count_task_outbox().unwrap(),
+        TaskOutboxCounts {
+            waiting: 0,
+            refused: 0
+        }
+    );
+    let (empty_out, res) = env.run(&["task", "outbox"]);
+    res.unwrap();
+    assert!(empty_out.contains("empty"), "{empty_out}");
+    assert_eq!(
+        env.store()
+            .list_report_vote_counts()
+            .unwrap()
+            .get("hub-t1")
+            .copied(),
+        Some(1)
     );
 }
 

@@ -9,13 +9,15 @@
 //!   2. its own start (with a liveliness get on leaves, or local drain on the
 //!      hub **before** `serves/tasks` is declared);
 //!   3. the local `control.sock` `outbox_appended` kick from the CLI.
-//! - **Ordering & failure semantics:**
+//! - **Ordering & failure semantics (design S0 §5 + fix-round decision 1):**
 //!   - Drains pending entries in ascending `seq` order via `TaskAction::OutboxApply`.
-//!   - On a leaf, a transport error stops the drain with **no acks** so entries
-//!     wait for the next event. A domain refusal (`OutboxOutcome::Refused`) is
-//!     acked `refused` with its text and never blocks later entries.
-//!   - On the hub's local drain, **any** error is logged and acked `refused`
-//!     with its text so the drain never holds `serves/tasks` back.
+//!   - Only a typed validation/domain error (`OutboxOutcome::Refused` or
+//!     locally corrupt action JSON) is acked `refused` with its text and never
+//!     blocks later entries.
+//!   - Any other error (transport failure, store busy/I/O, unexpected failure)
+//!     stops the drain with **no acks** on both leaves and the hub's local drain
+//!     so entries stay pending for the next wake. On the hub's start drain, a
+//!     pending entry is logged and `serves/tasks` is still declared.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -88,9 +90,10 @@ impl OutboxWatcher {
     /// `task_outbox` directly through `service` **before** `serves/tasks` is
     /// declared.
     ///
-    /// Per the S0 OK amendment, any error (decode, domain, or store) is logged
-    /// and acked `refused` with its text so this never holds `serves/tasks`
-    /// back.
+    /// Only typed validation errors (and corrupt JSON) are acked `refused`.
+    /// Any transient error leaves remaining entries pending, is logged, and
+    /// returns so `serves/tasks` is never held back; pending entries retry on
+    /// the next wake.
     pub fn drain_local_at_start(own_host: &str, service: &Arc<AgentService>, log: &Log) {
         let store = service.storage();
         drain_local_once(own_host, store, service, log, None);
@@ -308,6 +311,11 @@ impl OutboxWatcher {
     #[cfg(test)]
     pub fn wait_transport_errors(&self, target: usize, timeout: Duration) -> bool {
         self.wait_progress(|p| p.transport_errors >= target, timeout)
+    }
+
+    #[cfg(test)]
+    pub fn drain_passes(&self) -> usize {
+        self.inner.progress.0.lock().unwrap().drain_passes
     }
 
     #[cfg(test)]
@@ -708,8 +716,11 @@ fn build_acks_from_results(
 }
 
 /// Drains local pending outbox entries directly against `service` (hub mode).
-/// Any error is logged and acked `refused` with its text so it never blocks
-/// later entries or `serves/tasks`.
+///
+/// Only typed validation/domain errors (and locally corrupt action JSON) are
+/// acked `refused`. Any other error (store busy, I/O, unexpected reply) is
+/// logged and leaves entries pending for the next wake without holding
+/// `serves/tasks` back (S0 fix-round decision 1 / O2).
 fn drain_local_once(
     own_host: &str,
     store: &Store,
@@ -722,8 +733,11 @@ fn drain_local_once(
             Ok(rows) => rows,
             Err(e) => {
                 log(&format!(
-                    "agent bus: hub local outbox read failed (continuing): {e:#}"
+                    "agent bus: hub local outbox read failed (entries remain pending): {e:#}"
                 ));
+                if let Some(p) = progress {
+                    p.bump_progress(|st| st.transport_errors += 1);
+                }
                 return;
             }
         };
@@ -735,8 +749,11 @@ fn drain_local_once(
             let n_refused = bad_acks.len();
             if let Err(e) = store.ack_task_outbox_batch(&bad_acks) {
                 log(&format!(
-                    "agent bus: hub local outbox failed recording corrupt ack: {e:#}"
+                    "agent bus: hub local outbox failed recording corrupt ack (entries remain pending): {e:#}"
                 ));
+                if let Some(p) = progress {
+                    p.bump_progress(|st| st.transport_errors += 1);
+                }
                 return;
             }
             if let Some(p) = progress {
@@ -748,17 +765,18 @@ fn drain_local_once(
         }
 
         let caller = TaskCaller::local(own_host, "outbox-watcher", None);
-        let req = TaskRequest::new(TaskAction::OutboxApply(OutboxApplyRequest {
-            entries: entries.clone(),
-        }));
+        let req = TaskRequest::new(TaskAction::OutboxApply(OutboxApplyRequest { entries }));
         match service.tasks(&caller, req) {
             Ok(TaskReply::OutboxApplied(results)) => {
                 let (acks, n_applied, n_refused) =
                     build_acks_from_results(&valid_rows, &results, log);
                 if let Err(e) = store.ack_task_outbox_batch(&acks) {
                     log(&format!(
-                        "agent bus: hub local outbox failed recording acks: {e:#}"
+                        "agent bus: hub local outbox failed recording acks (entries remain pending): {e:#}"
                     ));
+                    if let Some(p) = progress {
+                        p.bump_progress(|st| st.transport_errors += 1);
+                    }
                     return;
                 }
                 if let Some(p) = progress
@@ -774,139 +792,25 @@ fn drain_local_once(
                 }
             }
             Ok(other) => {
-                let detail = format!("unexpected local outbox reply: {other:?}");
                 log(&format!(
-                    "agent bus: hub local outbox drain error (acking refused): {detail}"
+                    "agent bus: unexpected local outbox reply ({} entries remain pending): {other:?}",
+                    valid_rows.len()
                 ));
-                ack_all_refused(store, &valid_rows, &detail, log, progress);
+                if let Some(p) = progress {
+                    p.bump_progress(|st| st.transport_errors += 1);
+                }
                 return;
             }
             Err(e) => {
-                // Per S0 OK amendment: on the hub's local drain, any error is
-                // logged, acked `refused` with its text, and the watcher goes
-                // on (never holding `serves/tasks` back). Try entries one by
-                // one so a single failing entry never refuses healthy siblings.
                 log(&format!(
-                    "agent bus: hub local outbox batch error ({e:#}); draining entries individually"
+                    "agent bus: hub local outbox drain deferred ({} entries remain pending): {e:#}",
+                    valid_rows.len()
                 ));
-                let mut n_applied = 0usize;
-                let mut n_refused = 0usize;
-                let mut acks = Vec::with_capacity(valid_rows.len());
-                let now = Time::now();
-                for (row, entry) in valid_rows.iter().zip(entries) {
-                    let single_req =
-                        TaskRequest::new(TaskAction::OutboxApply(OutboxApplyRequest {
-                            entries: vec![entry],
-                        }));
-                    match service.tasks(&caller, single_req) {
-                        Ok(TaskReply::OutboxApplied(mut res)) if res.len() == 1 => {
-                            let r = res.remove(0);
-                            match r.outcome {
-                                OutboxOutcome::Applied | OutboxOutcome::AlreadyApplied => {
-                                    acks.push((
-                                        row.seq,
-                                        OUTBOX_ACK_APPLIED.to_string(),
-                                        r.item_id,
-                                        r.detail,
-                                        now,
-                                    ));
-                                    n_applied += 1;
-                                }
-                                OutboxOutcome::Refused => {
-                                    log(&format!(
-                                        "agent bus: hub local outbox #{} refused: {}",
-                                        row.seq, r.detail
-                                    ));
-                                    acks.push((
-                                        row.seq,
-                                        OUTBOX_ACK_REFUSED.to_string(),
-                                        String::new(),
-                                        r.detail,
-                                        now,
-                                    ));
-                                    n_refused += 1;
-                                }
-                            }
-                        }
-                        Ok(other) => {
-                            let detail = format!("unexpected local outbox reply: {other:?}");
-                            log(&format!(
-                                "agent bus: hub local outbox #{} refused: {detail}",
-                                row.seq
-                            ));
-                            acks.push((
-                                row.seq,
-                                OUTBOX_ACK_REFUSED.to_string(),
-                                String::new(),
-                                detail,
-                                now,
-                            ));
-                            n_refused += 1;
-                        }
-                        Err(err) => {
-                            let detail = format!("{err:#}");
-                            log(&format!(
-                                "agent bus: hub local outbox #{} refused: {detail}",
-                                row.seq
-                            ));
-                            acks.push((
-                                row.seq,
-                                OUTBOX_ACK_REFUSED.to_string(),
-                                String::new(),
-                                detail,
-                                now,
-                            ));
-                            n_refused += 1;
-                        }
-                    }
+                if let Some(p) = progress {
+                    p.bump_progress(|st| st.transport_errors += 1);
                 }
-                if let Err(err) = store.ack_task_outbox_batch(&acks) {
-                    log(&format!(
-                        "agent bus: hub local outbox failed recording per-entry acks: {err:#}"
-                    ));
-                    return;
-                }
-                if let Some(p) = progress
-                    && (n_applied > 0 || n_refused > 0)
-                {
-                    p.bump_progress(|st| {
-                        st.applied += n_applied;
-                        st.refused += n_refused;
-                    });
-                }
+                return;
             }
         }
-    }
-}
-
-fn ack_all_refused(
-    store: &Store,
-    rows: &[TaskOutboxRow],
-    detail: &str,
-    log: &Log,
-    progress: Option<&Inner>,
-) {
-    let now = Time::now();
-    let acks: Vec<_> = rows
-        .iter()
-        .map(|r| {
-            (
-                r.seq,
-                OUTBOX_ACK_REFUSED.to_string(),
-                String::new(),
-                detail.to_string(),
-                now,
-            )
-        })
-        .collect();
-    if let Err(e) = store.ack_task_outbox_batch(&acks) {
-        log(&format!(
-            "agent bus: hub local outbox failed recording refused acks: {e:#}"
-        ));
-        return;
-    }
-    if let Some(p) = progress {
-        let n = acks.len();
-        p.bump_progress(|st| st.refused += n);
     }
 }

@@ -199,7 +199,9 @@ fn index_friction_corpus_reads_hub_reports_and_preserves_doc_ids() {
         .apply_outbox_import_legacy(&agent_store::LegacyImportInput {
             store_host: "hub".into(),
             idem_key: "friction:hub-ab12cd34ef56".into(),
+            applied_by_host: "hub".into(),
             legacy_ref: "friction:hub#12".into(),
+            duplicate_of_idem_key: None,
             title: "legacy wait timeout".into(),
             body: "detail text".into(),
             state: "done".into(),

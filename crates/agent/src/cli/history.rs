@@ -333,7 +333,7 @@ pub const WRITES: &[&str] = &[
     "task record-install",
     "task block",
     "task done",
-    "task note",
+    "task outbox requeue",
     "task import",
     "task config checks set",
     "task config checks rm",

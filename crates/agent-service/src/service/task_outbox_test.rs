@@ -498,6 +498,8 @@ fn service_outbox_import_legacy_maps_all_statuses_preserves_timestamps_and_links
     assert_eq!(f1.item.state, TaskState::Open);
     assert_eq!(f1.item.source, "rmuxai");
     assert_eq!(f1.item.origin_host, "laptop-2");
+    // F2: imported body carries leading Kind: and Practice: headers.
+    assert_eq!(f1.item.body, "Kind: bug\nPractice: rules/30.md\n\nd1");
     assert_eq!(
         f1.item.error_signature,
         r#"{"args":["wait"],"exit_code":1}"#
@@ -558,6 +560,7 @@ fn service_outbox_import_legacy_maps_all_statuses_preserves_timestamps_and_links
     assert_eq!(d1.item.state, TaskState::Open);
     assert_eq!(d1.item.owner, "lead@laptop-2");
     assert_eq!(d1.item.source, "rmuxai");
+    assert_eq!(d1.item.body, "Kind: stale-doc\n\ndet");
 
     let d2 = by_ref("finding:laptop-2#2");
     assert_eq!(d2.item.state, TaskState::Open);
@@ -597,18 +600,20 @@ fn service_outbox_import_legacy_maps_all_statuses_preserves_timestamps_and_links
         assert_eq!(rep.item_id, orig.item_id);
     }
 
-    // Forged legacy host is refused.
-    let forged = OutboxEntry {
-        idem_key: "friction:other-1".into(),
-        created_by: "lead@laptop-2".into(),
+    // O3: ImportLegacy is authorized by the verified delivering host (`laptop-2`);
+    // a row from a historical unaliased host (`old-laptop`) is accepted and keeps
+    // its own host in `legacy_ref` and `origin_host`.
+    let historical = OutboxEntry {
+        idem_key: "friction:old-1".into(),
+        created_by: "lead@old-laptop".into(),
         created_at: BusTime::date_utc(2026, 12, 1, 0, 0, 0, 0),
         action: OutboxAction::ImportLegacy(Box::new(LegacyRecord {
             source: LegacySource::Friction,
-            uid: "other-1".into(),
-            host: "hub".into(),
+            uid: "old-1".into(),
+            host: "old-laptop".into(),
             number: 99,
             filed_by: "lead".into(),
-            summary: "spoofed".into(),
+            summary: "renamed machine report".into(),
             detail: String::new(),
             command: String::new(),
             status: "open".into(),
@@ -629,11 +634,160 @@ fn service_outbox_import_legacy_maps_all_statuses_preserves_timestamps_and_links
             }],
         })),
     };
-    let TaskReply::OutboxApplied(forged_res) = svc
+    let TaskReply::OutboxApplied(hist_res) = svc
         .tasks(
             &caller,
             TaskRequest::new(TaskAction::OutboxApply(OutboxApplyRequest {
-                entries: vec![forged],
+                entries: vec![historical],
+            })),
+        )
+        .unwrap()
+    else {
+        panic!("expected OutboxApplied");
+    };
+    assert_eq!(hist_res[0].outcome, OutboxOutcome::Applied, "{:?}", hist_res[0]);
+    let hist = by_ref("friction:old-laptop#99");
+    assert_eq!(hist.item.origin_host, "old-laptop");
+    assert_eq!(hist.item.legacy_ref, "friction:old-laptop#99");
+    assert_eq!(
+        hub_store
+            .get_task_applied("friction:old-1")
+            .unwrap()
+            .unwrap()
+            .applied_by_host,
+        "laptop-2"
+    );
+}
+
+#[test]
+fn service_outbox_enforces_o1_host_scoped_replay_o2_transient_errors_o6_dups_and_o7_actor() {
+    let (hub_dir, hub_store, svc) = new_hub();
+    let host_a = TaskCaller::local("laptop-2", "bus", None);
+    let host_b = TaskCaller::local("workstation", "bus", None);
+    let t = BusTime::date_utc(2026, 12, 11, 8, 0, 0, 0);
+
+    // O7: invalid agent name in `created_by` is refused on Create/Vote/Note.
+    let bad_actor = OutboxEntry {
+        idem_key: "laptop-2-badactor00000001".into(),
+        created_by: "bad actor!@laptop-2".into(),
+        created_at: t,
+        action: OutboxAction::Create(TaskCreateRequest {
+            title: "bad actor".into(),
+            kind: TaskKind::Report,
+            ..Default::default()
+        }),
+    };
+    let TaskReply::OutboxApplied(res) = svc
+        .tasks(
+            &host_a,
+            TaskRequest::new(TaskAction::OutboxApply(OutboxApplyRequest {
+                entries: vec![bad_actor],
+            })),
+        )
+        .unwrap()
+    else {
+        panic!("expected OutboxApplied");
+    };
+    assert_eq!(res[0].outcome, OutboxOutcome::Refused);
+    assert!(res[0].detail.contains("invalid agent name"), "{:?}", res[0]);
+
+    // O6: out-of-order `[dup, orig]` batch links atomically and bumps orig version (S3);
+    // a duplicate whose target is absent is refused with no orphan item created.
+    let make_legacy = |uid: &str, num: i64, dup_of: &str| OutboxEntry {
+        idem_key: format!("friction:{uid}"),
+        created_by: "lead@laptop-2".into(),
+        created_at: t,
+        action: OutboxAction::ImportLegacy(Box::new(LegacyRecord {
+            source: LegacySource::Friction,
+            uid: uid.into(),
+            host: "laptop-2".into(),
+            number: num,
+            filed_by: "lead".into(),
+            summary: format!("item {uid}"),
+            detail: String::new(),
+            command: String::new(),
+            status: if dup_of.is_empty() {
+                "open".into()
+            } else {
+                "duplicate".into()
+            },
+            owner: String::new(),
+            resolved_by: String::new(),
+            resolved_at: BusTime::zero(),
+            resolution: if dup_of.is_empty() {
+                String::new()
+            } else {
+                "dup".into()
+            },
+            duplicate_of: dup_of.into(),
+            created_at: t,
+            updated_at: t,
+            meta: BTreeMap::new(),
+            votes: Vec::new(),
+        })),
+    };
+
+    let TaskReply::OutboxApplied(o6_res) = svc
+        .tasks(
+            &host_a,
+            TaskRequest::new(TaskAction::OutboxApply(OutboxApplyRequest {
+                entries: vec![
+                    make_legacy("uid-dup", 2, "uid-orig"),
+                    make_legacy("uid-orig", 1, ""),
+                    make_legacy("uid-missing-target", 3, "uid-never-imported"),
+                ],
+            })),
+        )
+        .unwrap()
+    else {
+        panic!("expected OutboxApplied");
+    };
+    assert_eq!(o6_res[0].outcome, OutboxOutcome::Applied, "{:?}", o6_res[0]);
+    assert_eq!(o6_res[1].outcome, OutboxOutcome::Applied, "{:?}", o6_res[1]);
+    assert_eq!(o6_res[2].outcome, OutboxOutcome::Refused, "{:?}", o6_res[2]);
+    assert!(
+        o6_res[2].detail.contains("has not been imported yet"),
+        "{:?}",
+        o6_res[2]
+    );
+    assert!(
+        hub_store
+            .find_item_id_by_legacy_ref("friction:laptop-2#3")
+            .unwrap()
+            .is_none(),
+        "refused duplicate with missing target must not create an orphan item"
+    );
+    let orig_id = &o6_res[1].item_id;
+    let dup_id = &o6_res[0].item_id;
+    let links = hub_store.list_task_links(dup_id).unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].report_id, *orig_id);
+    // S3: target's version bumped from 1 to 2 when duplicate link attached.
+    assert_eq!(hub_store.get_task_item(orig_id).unwrap().unwrap().version, 2);
+
+    // Import a second independent report `uid-target2` for O1 forgery check.
+    let TaskReply::OutboxApplied(t2_res) = svc
+        .tasks(
+            &host_a,
+            TaskRequest::new(TaskAction::OutboxApply(OutboxApplyRequest {
+                entries: vec![make_legacy("uid-target2", 4, "")],
+            })),
+        )
+        .unwrap()
+    else {
+        panic!("expected OutboxApplied");
+    };
+    let target2_id = t2_res[0].item_id.clone();
+
+    // O1: host B tries to replay host A's `friction:uid-orig` with a forged
+    // `duplicate_of: uid-target2` -> MUST be refused and attach zero links!
+    let mut forged_replay = make_legacy("uid-orig", 1, "uid-target2");
+    forged_replay.created_by = "lead@workstation".into();
+    let TaskReply::OutboxApplied(forged_res) = svc
+        .tasks(
+            &host_b,
+            TaskRequest::new(TaskAction::OutboxApply(OutboxApplyRequest {
+                entries: vec![forged_replay],
             })),
         )
         .unwrap()
@@ -642,10 +796,66 @@ fn service_outbox_import_legacy_maps_all_statuses_preserves_timestamps_and_links
     };
     assert_eq!(forged_res[0].outcome, OutboxOutcome::Refused);
     assert!(
-        forged_res[0]
-            .detail
-            .contains("does not match verified caller host"),
+        forged_res[0].detail.contains("already applied by host"),
         "{:?}",
         forged_res[0]
     );
+    assert!(
+        hub_store.list_task_links(&target2_id).unwrap().is_empty(),
+        "cross-host replay must never attach a duplicate link"
+    );
+
+    // O1 (same-host replay): even host A replaying `friction:uid-orig` with a
+    // new `duplicate_of` returns AlreadyApplied and NEVER attaches a link.
+    let same_host_replay = make_legacy("uid-orig", 1, "uid-target2");
+    let TaskReply::OutboxApplied(rep_res) = svc
+        .tasks(
+            &host_a,
+            TaskRequest::new(TaskAction::OutboxApply(OutboxApplyRequest {
+                entries: vec![same_host_replay],
+            })),
+        )
+        .unwrap()
+    else {
+        panic!("expected OutboxApplied");
+    };
+    assert_eq!(rep_res[0].outcome, OutboxOutcome::AlreadyApplied);
+    assert!(
+        hub_store.list_task_links(&target2_id).unwrap().is_empty(),
+        "replay must never attach a new duplicate link"
+    );
+
+    // O2: a non-validation store failure (e.g. transient SQLite error) fails
+    // the OutboxApply RPC with `Err` instead of returning `OutboxOutcome::Refused`.
+    let raw = rusqlite::Connection::open(hub_dir.path().join("rmuxai.db")).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER fail_insert_transient BEFORE INSERT ON task_items
+         BEGIN
+             SELECT RAISE(ABORT, 'simulated transient io error');
+         END;",
+    )
+    .unwrap();
+    let transient_err = svc
+        .tasks(
+            &host_a,
+            TaskRequest::new(TaskAction::OutboxApply(OutboxApplyRequest {
+                entries: vec![OutboxEntry {
+                    idem_key: "laptop-2-transient0000001".into(),
+                    created_by: "lead@laptop-2".into(),
+                    created_at: t,
+                    action: OutboxAction::Create(TaskCreateRequest {
+                        title: "must stay pending".into(),
+                        kind: TaskKind::Report,
+                        ..Default::default()
+                    }),
+                }],
+            })),
+        )
+        .unwrap_err();
+    assert!(
+        format!("{transient_err:#}").contains("simulated transient io error"),
+        "{transient_err:#}"
+    );
+    raw.execute_batch("DROP TRIGGER fail_insert_transient;")
+        .unwrap();
 }

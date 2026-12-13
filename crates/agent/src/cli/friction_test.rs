@@ -371,7 +371,9 @@ fn friction_vote_redirects_duplicate_and_checks_if_version() {
         .apply_outbox_import_legacy(&LegacyImportInput {
             store_host: "local".into(),
             idem_key: "friction:dup-seed".into(),
+            applied_by_host: "local".into(),
             legacy_ref: "friction:local#99".into(),
+            duplicate_of_idem_key: None,
             title: "imported dup".into(),
             body: String::new(),
             state: "done".into(),
@@ -400,7 +402,9 @@ fn friction_vote_redirects_duplicate_and_checks_if_version() {
         .apply_outbox_import_legacy(&LegacyImportInput {
             store_host: "local".into(),
             idem_key: "friction:orig-seed".into(),
+            applied_by_host: "local".into(),
             legacy_ref: "friction:local#98".into(),
+            duplicate_of_idem_key: None,
             title: "imported orig".into(),
             body: String::new(),
             state: "open".into(),
@@ -426,7 +430,12 @@ fn friction_vote_redirects_duplicate_and_checks_if_version() {
     assert!(
         h.env
             .store()
-            .link_legacy_duplicate_by_idem_key("local-t3", "friction:orig-seed", &Time::now())
+            .link_legacy_duplicate_by_idem_key(
+                "local-t3",
+                "friction:orig-seed",
+                "local",
+                &Time::now(),
+            )
             .unwrap()
             .is_some()
     );
