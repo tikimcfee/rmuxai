@@ -880,8 +880,6 @@ fn test_task_wire_parity() {
         claim_agent: "worker".into(),
         assigned_by: "lead@hub".into(),
         claimed_at: now,
-        self_claimed: false,
-        claim_run_id: 7,
         green_revision: "abcdef1234567890".into(),
         landed_revision: String::new(),
         priority: 1,

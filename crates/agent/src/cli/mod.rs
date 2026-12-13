@@ -42,8 +42,6 @@ pub mod root;
 mod attach_stream;
 // bus run's watch on the agents namespace: an agent's terminal closing records it gone.
 pub mod bus_gone;
-// bus run's event-driven claim liveness watcher (runs only while serving tasks).
-pub mod bus_claims;
 // bus run's event-driven install watcher (runs only while serving tasks).
 pub mod bus_control;
 mod bus_dir_watch;

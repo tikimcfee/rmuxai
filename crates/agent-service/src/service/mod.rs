@@ -6,6 +6,8 @@
 //! methods that can wait take a [`Ctx`] (see ctx.rs); the rest take none.
 
 mod adopt;
+#[cfg(test)]
+mod agent_change_reasons_test;
 mod agent_service;
 mod caller;
 mod confine;
@@ -30,7 +32,6 @@ mod rpc;
 mod slash;
 mod status;
 mod submit;
-mod task_claims;
 mod tasks;
 #[cfg(test)]
 mod tasks_test;
@@ -72,7 +73,6 @@ pub use rpc::*;
 pub use slash::*;
 pub use status::*;
 pub use submit::*;
-pub use task_claims::*;
 pub use tasks::*;
 pub use transcripts::*;
 pub use trust::*;
