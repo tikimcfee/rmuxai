@@ -1,0 +1,18 @@
+Note appends one timeline note to a task: the same as `agent task update <id> --note <text>`.
+
+Usage:
+  agent task note <id> <text> [flags]
+
+Examples:
+  agent task note hub-t1 "rebased on main; check again"
+
+Flags:
+  -h, --help           help for note
+      --json           Print the updated task as JSON
+      --store string   Target task store host (default: local store or resolved by ID)
+
+Global Flags:
+      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

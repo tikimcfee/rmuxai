@@ -465,7 +465,7 @@ pub(crate) fn required_remote_url(src: &LocalSource) -> Result<String> {
 }
 
 /// Verifies locally that `build_rev_input` resolves in `src` and contains
-/// `task_rev` (the task's `green_revision`), and that `src`'s remote URL
+/// `task_rev` (the task's `landed_rev`), and that `src`'s remote URL
 /// matches `expected_source_url` (refusing when either URL is empty). Returns
 /// the canonical 40-hex build revision ID.
 pub(crate) fn verify_install_containment(
@@ -502,7 +502,7 @@ pub(crate) fn verify_install_containment(
             quote(expected_url),
         );
     }
-    let task_rev = check_revision_id(task_rev, "green_revision")?;
+    let task_rev = check_revision_id(task_rev, "landed_rev")?;
     let resolved = src.resolve_revision(raw).with_context(|| {
         format!(
             "resolving build revision {} in source checkout {}",
@@ -528,11 +528,11 @@ pub(crate) fn verify_install_containment(
     Ok(resolved.id)
 }
 
-/// Maximum non-merge commits scanned on `green_revision..published_tip` when
+/// Maximum non-merge commits scanned on `head..published_tip` when
 /// matching cherry-picked/rebased/squashed landings by `git patch-id --stable`.
 pub(crate) const MAX_LAND_SCAN_COMMITS: usize = 500;
 
-/// Maximum non-merge commits scanned on `published_tip..green_revision` (the
+/// Maximum non-merge commits scanned on `published_tip..head` (the
 /// task's own branch commits).
 pub(crate) const MAX_LAND_TASK_COMMITS: usize = 200;
 
@@ -570,7 +570,7 @@ impl PatchIdCache {
     }
 }
 
-/// Outcome of probing whether a task's `green_revision` has landed on a
+/// Outcome of probing whether a task's head revision has landed on a
 /// published default line (direct containment, per-commit patch-id, or
 /// cumulative squash patch-id).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -661,7 +661,7 @@ fn resolve_landed_anchor(
     Ok(published_tip.to_string())
 }
 
-/// Probes whether `revision` (the task's `green_revision`) has landed on
+/// Probes whether `revision` (the task's checked head revision) has landed on
 /// `published_line` in order:
 /// 1. direct ancestry containment (`Source::contains`),
 /// 2. per-commit `git patch-id --stable` (`tip..rev` vs `rev..tip`, skipped
@@ -677,7 +677,7 @@ pub(crate) fn probe_landed_on_line(
     published_line: &PublishedLine,
     cache: &mut PatchIdCache,
 ) -> Result<LandProbeOutcome> {
-    let rev = check_revision_id(revision, "green_revision")?;
+    let rev = check_revision_id(revision, "head revision")?;
     let tip = check_revision_id(&published_line.tip, "published default tip")?;
 
     if !src.has_revision(&rev).with_context(|| {

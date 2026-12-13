@@ -1,17 +1,28 @@
 Land-check inspects a local checkout of `<source>` (`--dir`, default current
-directory) and finds every `green` task for `<source>` whose `green_revision`
-has landed on the published default line — by direct ancestry containment,
-per-commit `git patch-id --stable` (cherry-pick or rebase), or cumulative
-squash patch-id (`merge-base..green_revision`), bounded by the task's base.
+directory) and records what reached the published default line:
 
-Each matched task is moved `green -> landed` with its land check (one store
-call per task). When a parent batch task lands (including via squash patch-id),
-any green direct child whose `green_revision` is an ancestor of the parent's
-`green_revision` lands with it, inheriting the parent's `landed_revision`.
-Partially matched tasks, unmatched tasks, or tasks missing a `green_revision`
-are left in `green` with the reason printed (use
-`agent task update <id> --state landed --landed-via <rev> --note "..."` when
-conflict resolution changed the diff).
+- Commits since the last scan carry trailers: `Task: t12` moves task t12 to
+  done; `Resolves: t7` closes report t7 (with a `Task:` in the same commit it
+  links the task to the report, which then closes with the task). Use the short
+  id (`t12`); a full id also works.
+- An open, active or blocked task for `<source>` whose check passed at its head
+  revision moves to done when that revision is on the line: by ancestry,
+  per-commit `git patch-id --stable` (cherry-pick or rebase), or cumulative
+  squash patch-id. A batch child whose head is an ancestor of its landed
+  parent's head lands with it.
+- Commits with no trailer that no task claimed are recorded: as a note on the
+  one parent every landed task shares, or on a new done task
+  `Landed batch <source> <old>..<new>`.
+
+Each landing stamps `landed_rev` (the published commit), outcome `commit`, and a
+resolution: the one the task already has, else the commit body without its
+trailers, else the commit subject. A task that lands without a passing check is
+still recorded; its check badge shows `none`.
+
+The scan starts at the tip the last run recorded (from the merge-base when
+history was rewritten); a first run scans commits newer than the oldest open
+item for `<source>`, at most 500, and says what it skipped. The new tip is
+recorded with the run's last landing.
 
 Read-only by default (no network traffic); `--refresh` refreshes remote tracking
 state first and requires a person at an interactive terminal.
@@ -28,7 +39,7 @@ Flags:
   -h, --help            help for land-check
       --json            Print land-check summary as JSON
       --refresh         Refresh remote tracking state before checking published default line (requires an interactive terminal; refused for agents)
-      --source string   Source name whose green tasks should be checked for landing
+      --source string   Source name whose tasks and commits should be checked for landing
       --store string    Target task store host (default: local store or all active stores)
 
 Global Flags:

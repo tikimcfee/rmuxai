@@ -1075,7 +1075,6 @@ fn test_task_wire_parity() {
             "laptop".into(),
             "local changes on running build".into(),
         )]),
-        ..Default::default()
     };
 
     let m_td: agent_manage::TaskDetail =

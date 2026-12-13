@@ -42,8 +42,8 @@ task install-check
 task record-install
 task block
 task done
+task note
 task list
-task ready
 task show
 task watch
 task artifacts
@@ -59,8 +59,6 @@ task config sources
 task config sources show
 task config sources set
 task config sources rm
-task config floors
-task config floors set
 bus
 bus init
 bus export

@@ -1,7 +1,10 @@
-Show prints a task's metadata, revision refs, dependencies, children, linked decisions (with trust provenance), installs, artifacts, and notes timeline.
+Show prints an item's metadata, badges (check against the current head, landing, installs), resolution and links, revision refs, dependencies, children, installs, artifacts, and notes timeline.
 
 Usage:
   agent task show <id> [flags]
+
+Aliases:
+  show, get
 
 Examples:
   agent task show hub-t1
