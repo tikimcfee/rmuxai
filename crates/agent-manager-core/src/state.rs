@@ -1392,9 +1392,16 @@ impl Model {
         };
 
         // For every peer host: if we already have its Friction slice loaded,
-        // replace its cites with its exact current open friction; otherwise
-        // preserve any previous cites for that peer if the incoming reply didn't
-        // include peer cites.
+        // replace its legacy (empty item_id) cites with its exact current open
+        // friction and merge any v3 cites by item_id without dropping v3 cites
+        // owned by the hub task store when a v3 leaf's Friction slice is empty (V2).
+        let cite_matches = |a: &agent_manage::FrictionCite, b: &agent_manage::FrictionCite| {
+            if !a.item_id.is_empty() && !b.item_id.is_empty() {
+                a.item_id.eq_ignore_ascii_case(&b.item_id)
+            } else {
+                a.id == b.id && a.host.eq_ignore_ascii_case(&b.host)
+            }
+        };
         let mut loaded_peers: BTreeSet<String> = BTreeSet::new();
         let mut loaded_cites: Vec<(String, agent_manage::FrictionCite)> = Vec::new();
         for h in &self.view.hosts {
@@ -1422,15 +1429,30 @@ impl Model {
         }
         if !loaded_peers.is_empty() {
             for items in by_path.values_mut() {
-                items.retain(|c| !loaded_peers.contains(&c.host.to_ascii_lowercase()));
+                items.retain(|c| {
+                    !c.item_id.is_empty() || !loaded_peers.contains(&c.host.to_ascii_lowercase())
+                });
             }
             for (path, cite) in loaded_cites {
-                by_path.entry(path).or_default().push(cite);
+                let list = by_path.entry(path).or_default();
+                if let Some(existing) = list.iter_mut().find(|x| cite_matches(x, &cite)) {
+                    if cite.votes > existing.votes {
+                        existing.votes = cite.votes;
+                    }
+                    if existing.item_id.is_empty() && !cite.item_id.is_empty() {
+                        existing.item_id = cite.item_id;
+                    }
+                } else {
+                    list.push(cite);
+                }
             }
         }
         if let Some(prev) = prev_rubbing {
             for r in prev {
                 for c in &r.items {
+                    if !c.item_id.is_empty() {
+                        continue;
+                    }
                     let h_low = c.host.to_ascii_lowercase();
                     if c.host.eq_ignore_ascii_case(&store_host)
                         || loaded_peers.contains(&h_low)
@@ -1439,10 +1461,7 @@ impl Model {
                         continue;
                     }
                     let list = by_path.entry(r.path.clone()).or_default();
-                    if !list
-                        .iter()
-                        .any(|x| x.id == c.id && x.host.eq_ignore_ascii_case(&c.host))
-                    {
+                    if !list.iter().any(|x| cite_matches(x, c)) {
                         list.push(c.clone());
                     }
                 }
@@ -1484,6 +1503,17 @@ impl Model {
         if !self.view.hosts[src_idx].has_slice(Slice::Friction) {
             return;
         }
+        let cite_matches = |a: &agent_manage::FrictionCite, b: &agent_manage::FrictionCite| {
+            if !a.item_id.is_empty() && !b.item_id.is_empty() {
+                a.item_id.eq_ignore_ascii_case(&b.item_id)
+            } else {
+                a.id == b.id && a.host.eq_ignore_ascii_case(&b.host)
+            }
+        };
+        let src_is_v3_hub = self.view.hosts[src_idx]
+            .friction
+            .iter()
+            .any(|f| !f.item_id.is_empty());
         let fresh_cites: Vec<(String, agent_manage::FrictionCite)> = self.view.hosts[src_idx]
             .friction
             .iter()
@@ -1511,18 +1541,44 @@ impl Model {
         };
         let mut by_path: std::collections::BTreeMap<String, Vec<agent_manage::FrictionCite>> =
             std::collections::BTreeMap::new();
+        let mut prev_origin_by_item: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         for r in std::mem::take(&mut p.rubbing) {
-            let kept: Vec<_> = r
-                .items
-                .into_iter()
-                .filter(|c| !c.host.eq_ignore_ascii_case(host))
-                .collect();
+            let mut kept = Vec::new();
+            for c in r.items {
+                if src_is_v3_hub && !c.item_id.is_empty() {
+                    // Remember origin_host before replacing with fresh hub rows.
+                    prev_origin_by_item.insert(c.item_id.to_ascii_lowercase(), c.host);
+                    continue;
+                }
+                // Keep v3 cites untouched when a v3 leaf's empty Friction slice arrives (V2);
+                // only replace legacy per-host cites (empty item_id) matching `host`.
+                if c.item_id.is_empty() && c.host.eq_ignore_ascii_case(host) {
+                    continue;
+                }
+                kept.push(c);
+            }
             if !kept.is_empty() {
                 by_path.insert(r.path, kept);
             }
         }
-        for (path, cite) in fresh_cites {
-            by_path.entry(path).or_default().push(cite);
+        for (path, mut cite) in fresh_cites {
+            if !cite.item_id.is_empty()
+                && let Some(orig) = prev_origin_by_item.get(&cite.item_id.to_ascii_lowercase())
+            {
+                cite.host = orig.clone();
+            }
+            let list = by_path.entry(path).or_default();
+            if let Some(existing) = list.iter_mut().find(|x| cite_matches(x, &cite)) {
+                if cite.votes > existing.votes {
+                    existing.votes = cite.votes;
+                }
+                if existing.item_id.is_empty() && !cite.item_id.is_empty() {
+                    existing.item_id = cite.item_id;
+                }
+            } else {
+                list.push(cite);
+            }
         }
         p.rubbing = by_path
             .into_iter()
@@ -6921,5 +6977,164 @@ mod tests {
             m.view.hosts.iter().any(|h| h.host == "oldpeer"),
             "oldpeer must NOT be dropped by opt-in-only Practice refresh"
         );
+    }
+
+    /// V2: a v3 leaf-filed report cite carries `item_id` (hub-owned) and
+    /// `host = origin_host` (leaf). When the leaf has `Slice::Friction` loaded
+    /// and empty (v3 leaves hold no friction rows), neither a store-host
+    /// `Slice::Practice` refresh nor a leaf `Slice::Friction` update may drop
+    /// the leaf-filed cite.
+    #[test]
+    fn v3_leaf_filed_report_cite_survives_practice_refresh() {
+        use agent_wire::events::{ChangedEvent, KindedEvent};
+
+        let mut m = Model::new();
+        let _ = m.start_follow();
+        let _ = m.want_slice(Slice::Practice);
+        let at = agent_wire::Time::parse_rfc3339("2026-12-12T10:00:05Z").unwrap();
+        m.set_view(
+            View {
+                at: "2026-12-12T10:00:00Z".into(),
+                host: "hub".into(),
+                hosts: vec![
+                    HostView {
+                        host: "hub".into(),
+                        bus_instance: "inst-h".into(),
+                        host_ver: 1,
+                        reachable: true,
+                        slices: vec![Slice::Agents, Slice::Practice, Slice::Friction],
+                        practice: Some(agent_manage::PracticeView {
+                            store_id: "test-practice".into(),
+                            head: "aaaa".into(),
+                            rubbing: vec![agent_manage::PracticeRubbing {
+                                path: "rules/10-work.md".into(),
+                                open: 1,
+                                items: vec![agent_manage::FrictionCite {
+                                    id: 301,
+                                    item_id: "hub-t301".into(),
+                                    host: "leaf".into(),
+                                    summary: "leaf-filed report".into(),
+                                    status: "open".into(),
+                                    votes: 3,
+                                }],
+                            }],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    HostView {
+                        host: "leaf".into(),
+                        bus_instance: "inst-l".into(),
+                        host_ver: 1,
+                        reachable: true,
+                        slices: vec![Slice::Agents, Slice::Friction],
+                        friction: Vec::new(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            now(),
+        );
+
+        // 1. Store-host Slice::Practice refresh triggers `refold_practice_rubbing`.
+        let eff = m.on_event_at(
+            &KindedEvent::Changed(ChangedEvent {
+                host: "hub".into(),
+                what: "practice".into(),
+                id: "1".into(),
+                at,
+            }),
+            "inst-h",
+            2,
+        );
+        let read = match eff {
+            Effect::ReadHosts(mut reads) => reads.pop().unwrap(),
+            other => panic!("expected ReadHosts on hub, got {other:?}"),
+        };
+        let reply = View {
+            at: "2026-12-12T10:00:05Z".into(),
+            host: "hub".into(),
+            hosts: vec![HostView {
+                host: "hub".into(),
+                bus_instance: "inst-h".into(),
+                host_ver: 2,
+                reachable: true,
+                slices: vec![Slice::Practice],
+                practice: Some(agent_manage::PracticeView {
+                    store_id: "test-practice".into(),
+                    head: "bbbb".into(),
+                    rubbing: vec![agent_manage::PracticeRubbing {
+                        path: "rules/10-work.md".into(),
+                        open: 1,
+                        items: vec![agent_manage::FrictionCite {
+                            id: 301,
+                            item_id: "hub-t301".into(),
+                            host: "leaf".into(),
+                            summary: "leaf-filed report".into(),
+                            status: "open".into(),
+                            votes: 3,
+                        }],
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(m.host_read_done(&read, Ok(reply), now()), Effect::None);
+        let rubbing = &m.view.hosts[0].practice.as_ref().unwrap().rubbing;
+        assert_eq!(
+            rubbing.len(),
+            1,
+            "v3 leaf-filed cite must survive practice refresh"
+        );
+        assert_eq!(rubbing[0].open, 1);
+        assert_eq!(rubbing[0].items[0].item_id, "hub-t301");
+        assert_eq!(rubbing[0].items[0].host, "leaf");
+        assert_eq!(rubbing[0].items[0].votes, 3);
+
+        // 2. Single-host empty Slice::Friction update from `leaf` triggers
+        //    `refold_host_friction_into_practice("leaf")` — cite MUST still survive!
+        let _ = m.want_slice(Slice::Friction);
+        let eff2 = m.on_event_at(
+            &KindedEvent::Changed(ChangedEvent {
+                host: "leaf".into(),
+                what: "friction".into(),
+                id: "1".into(),
+                at,
+            }),
+            "inst-l",
+            2,
+        );
+        let leaf_read = match eff2 {
+            Effect::ReadHosts(mut reads) => reads.pop().unwrap(),
+            other => panic!("expected ReadHosts on leaf, got {other:?}"),
+        };
+        let leaf_reply = View {
+            at: "2026-12-12T10:00:05Z".into(),
+            host: "leaf".into(),
+            hosts: vec![HostView {
+                host: "leaf".into(),
+                bus_instance: "inst-l".into(),
+                host_ver: 2,
+                reachable: true,
+                slices: vec![Slice::Friction],
+                friction: Vec::new(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            m.host_read_done(&leaf_read, Ok(leaf_reply), now()),
+            Effect::None
+        );
+        let rubbing = &m.view.hosts[0].practice.as_ref().unwrap().rubbing;
+        assert_eq!(
+            rubbing.len(),
+            1,
+            "v3 leaf-filed cite must survive empty leaf Friction slice update"
+        );
+        assert_eq!(rubbing[0].items[0].item_id, "hub-t301");
     }
 }

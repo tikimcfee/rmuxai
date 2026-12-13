@@ -1232,6 +1232,17 @@ impl PeerCaller {
     }
 }
 
+/// Matches two practice friction cites: v3 cites key on their canonical hub
+/// `item_id` (since `host` carries `origin_host` rather than which host serves
+/// the row); pre-v3 cites without `item_id` fall back to `(id, host)`.
+fn cite_matches(a: &FrictionCite, b: &FrictionCite) -> bool {
+    if !a.item_id.is_empty() && !b.item_id.is_empty() {
+        a.item_id.eq_ignore_ascii_case(&b.item_id)
+    } else {
+        a.id == b.id && a.host.eq_ignore_ascii_case(&b.host)
+    }
+}
+
 /// Folds open peer `FrictionRow`s with a non-empty `practice_path` into the
 /// store host's `PracticeView.rubbing` so counts are fleet-wide.
 pub(crate) fn fold_peer_rubbing(hosts: &mut [agent_manage::HostView]) {
@@ -1274,10 +1285,14 @@ pub(crate) fn fold_peer_rubbing(hosts: &mut [agent_manage::HostView]) {
     }
     for (path, cite) in extras {
         let list = by_path.entry(path).or_default();
-        if !list
-            .iter()
-            .any(|c| c.id == cite.id && c.host.eq_ignore_ascii_case(&cite.host))
-        {
+        if let Some(existing) = list.iter_mut().find(|c| cite_matches(c, &cite)) {
+            if cite.votes > existing.votes {
+                existing.votes = cite.votes;
+            }
+            if existing.item_id.is_empty() && !cite.item_id.is_empty() {
+                existing.item_id = cite.item_id;
+            }
+        } else {
             list.push(cite);
         }
     }

@@ -913,38 +913,14 @@ fn side_notes(
             let local_notes = report_friction_notes_from_store(ctx.store()?, &projects)?;
             if !local_notes.is_empty() || super::task_route::local_holds_task_store(ctx) {
                 notes.extend(local_notes);
-            } else if let Ok(agent_bus::TaskReply::Items(items)) = super::task_route::call_task_op(
-                ctx,
-                "",
-                None,
-                agent_bus::TaskAction::List(agent_bus::TaskListRequest {
-                    kind: Some(agent_bus::TaskKind::Report),
-                    all: true,
-                    ..Default::default()
-                }),
-                None,
-            ) {
-                for item in items {
-                    let (body_kind, _, detail) = super::friction::parse_report_body(&item.body);
-                    let error = super::friction::parse_attached_command(&item.error_signature)
-                        .map(|c| c.error)
-                        .unwrap_or_else(|| item.error_signature.clone());
-                    let e = side::FrictionEntry {
-                        uid: item.id,
-                        kind: body_kind.unwrap_or("other").to_string(),
-                        status: super::friction::report_compat_status(item.state, item.outcome)
-                            .to_string(),
-                        summary: item.title,
-                        detail: detail.to_string(),
-                        resolution: item.resolution,
-                        accept_note: String::new(),
-                        cwd: String::new(),
-                        filed_by: item.created_by,
-                        created_at: agent_store::Time(item.created_at.0).to_string(),
-                        error,
-                    };
-                    notes.push(side::friction_note(&e, &projects));
-                }
+            } else {
+                notes.extend(collect_leaf_friction_notes(ctx, &projects, || {
+                    Ok(pg
+                        .query("SELECT id FROM entities WHERE corpus = 'friction'", &[])?
+                        .into_iter()
+                        .map(|r| r.get(0))
+                        .collect())
+                })?);
             }
         }
     }
@@ -971,6 +947,131 @@ fn side_notes(
         report = Some(rep);
     }
     Ok((notes, report))
+}
+
+/// Fetches friction corpus [`agent_index::pg::sync::SideNote`]s on a leaf host
+/// over `OP_TASKS`. For legacy-imported reports (`!item.legacy_ref.is_empty()`),
+/// reads the item's `import` note via `TaskAction::Show` so doc ids
+/// (`friction:<legacy_uid or item_id>`) and metadata match the hub identically
+/// on every host (V5).
+pub(crate) fn remote_friction_notes(
+    ctx: &Ctx,
+    projects: &[(String, String)],
+) -> anyhow::Result<Vec<agent_index::pg::sync::SideNote>> {
+    use agent_index::pg::side;
+    let items = match super::task_route::call_task_op(
+        ctx,
+        "",
+        None,
+        agent_bus::TaskAction::List(agent_bus::TaskListRequest {
+            kind: Some(agent_bus::TaskKind::Report),
+            all: true,
+            ..Default::default()
+        }),
+        None,
+    )? {
+        agent_bus::TaskReply::Items(items) => items,
+        other => anyhow::bail!("unexpected task list reply for index friction sync: {other:?}"),
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let import_meta = if !item.legacy_ref.is_empty() {
+            match super::task_route::call_task_op(
+                ctx,
+                "",
+                Some(&item.id),
+                agent_bus::TaskAction::Show {
+                    id: item.id.clone(),
+                },
+                None,
+            )? {
+                agent_bus::TaskReply::Detail(d) => d
+                    .notes
+                    .into_iter()
+                    .find(|n| n.kind == agent_bus::TaskNoteKind::Import)
+                    .map(|n| n.meta),
+                other => {
+                    anyhow::bail!("unexpected task show reply for index friction sync: {other:?}")
+                }
+            }
+        } else {
+            None
+        };
+        let meta_str = |k: &str| {
+            import_meta
+                .as_ref()
+                .and_then(|m| m.get(k))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        let (body_kind, _, detail) = super::friction::parse_report_body(&item.body);
+        let uid = meta_str("legacy_uid")
+            .map(str::to_string)
+            .unwrap_or_else(|| item.id.clone());
+        let kind = meta_str("kind")
+            .or_else(|| meta_str("friction_kind"))
+            .or(body_kind)
+            .unwrap_or("other")
+            .to_string();
+        let cwd = meta_str("cwd").unwrap_or("").to_string();
+        let accept_note = meta_str("accept_note").unwrap_or("").to_string();
+        let error = super::friction::parse_attached_command(&item.error_signature)
+            .map(|c| c.error)
+            .unwrap_or_else(|| item.error_signature.clone());
+        let e = side::FrictionEntry {
+            uid,
+            kind,
+            status: super::friction::report_compat_status(item.state, item.outcome).to_string(),
+            summary: item.title,
+            detail: detail.to_string(),
+            resolution: item.resolution,
+            accept_note,
+            cwd,
+            filed_by: item.created_by,
+            created_at: agent_store::Time(item.created_at.0).to_string(),
+            error,
+        };
+        out.push(side::friction_note(&e, projects));
+    }
+    Ok(out)
+}
+
+/// Builds `keep: true` [`agent_index::pg::sync::SideNote`] placeholders so a
+/// transient hub error leaves existing `friction` corpus rows untouched (V5).
+pub(crate) fn keep_friction_notes(
+    existing_ids: impl IntoIterator<Item = String>,
+) -> Vec<agent_index::pg::sync::SideNote> {
+    existing_ids
+        .into_iter()
+        .map(|id| agent_index::pg::sync::SideNote {
+            id,
+            corpus: "friction".into(),
+            kind: "friction".into(),
+            keep: true,
+            ..Default::default()
+        })
+        .collect()
+}
+
+/// Fetches leaf friction notes from the hub, falling back to `keep: true`
+/// placeholders (and logging the error to stderr) on any hub failure so the
+/// existing friction corpus is never dropped during an outage (V5).
+pub(crate) fn collect_leaf_friction_notes(
+    ctx: &Ctx,
+    projects: &[(String, String)],
+    existing_ids: impl FnOnce() -> anyhow::Result<Vec<String>>,
+) -> anyhow::Result<Vec<agent_index::pg::sync::SideNote>> {
+    match remote_friction_notes(ctx, projects) {
+        Ok(fetched) => Ok(fetched),
+        Err(err) => {
+            let _ = writeln!(
+                ctx.err(),
+                "index sync: friction fetch from hub task store failed (keeping existing friction corpus): {err:#}"
+            );
+            Ok(keep_friction_notes(existing_ids()?))
+        }
+    }
 }
 
 /// Projects schema-v3 `kind = 'report'` task rows from `store` into index

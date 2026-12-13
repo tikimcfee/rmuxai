@@ -1567,11 +1567,8 @@ impl Store {
                     )
                     .with_context(|| format!("linking duplicate {id} -> {target_id}"))?;
                 if inserted > 0 {
-                    tx.execute(
-                        "UPDATE task_items SET version = version + 1, updated_at = ? WHERE id = ?",
-                        params![link_ts, target_id],
-                    )
-                    .with_context(|| format!("bumping version on duplicate target {target_id}"))?;
+                    crate::task_items::bump_item_tx(tx, &id, applied_at)?;
+                    crate::task_items::bump_item_tx(tx, target_id, applied_at)?;
                 }
             }
 
@@ -1602,11 +1599,8 @@ impl Store {
         caller_host: &str,
         at: &Time,
     ) -> Result<Option<String>> {
-        let ts = if at.is_zero() {
-            time_key(&Time::now())
-        } else {
-            time_key(at)
-        };
+        let link_time = if at.is_zero() { Time::now() } else { *at };
+        let ts = time_key(&link_time);
         self.in_tx(|tx| {
             let Some((target_id, _)) = check_applied_tx(tx, target_idem_key, caller_host)? else {
                 return Ok(None);
@@ -1633,13 +1627,8 @@ impl Store {
                 )
                 .with_context(|| format!("linking duplicate {dup_item_id} -> {target_id}"))?;
             if inserted > 0 {
-                tx.execute(
-                    "UPDATE task_items SET version = version + 1, updated_at = ? WHERE id IN (?, ?)",
-                    params![ts, dup_item_id, target_id],
-                )
-                .with_context(|| {
-                    format!("bumping versions for duplicate link {dup_item_id} -> {target_id}")
-                })?;
+                crate::task_items::bump_item_tx(tx, dup_item_id, link_time)?;
+                crate::task_items::bump_item_tx(tx, &target_id, link_time)?;
             }
             Ok(Some(target_id))
         })

@@ -411,19 +411,23 @@ fn hub_outbox_apply_vote_import_and_replay_idempotency() {
         panic!("expected Applied");
     };
     assert_eq!(linked.as_deref(), Some(orig_id.as_str()));
-    // Target version was bumped when the duplicate link was attached (S3).
+    // Both ends bumped version when the duplicate link was attached (S3).
     assert_eq!(s.get_task_item(&orig_id).unwrap().unwrap().version, 2);
-    assert_eq!(s.get_task_item(&dup_id).unwrap().unwrap().version, 1);
+    assert_eq!(s.get_task_item(&dup_id).unwrap().unwrap().version, 2);
 
-    // F6: `--if-version` on a vote against the duplicate checks the duplicate's
-    // own version (v1), NOT the original's version (v2).
+    // Bump orig once more so dup (v2) and orig (v3) have distinct versions, then
+    // prove F6: `--if-version` on a vote against the duplicate checks the
+    // duplicate's own version (v2), NOT the original's version (v3).
+    s.in_tx(|tx| crate::task_items::bump_item_tx(tx, &orig_id, t1))
+        .unwrap();
+    assert_eq!(s.get_task_item(&orig_id).unwrap().unwrap().version, 3);
     let wrong_ver = s
         .record_report_vote(&OutboxVoteInput {
             target_id: dup_id.clone(),
             voter: "c@laptop-2".into(),
             note: "wrong ver".into(),
             error_signature: String::new(),
-            expected_version: Some(2),
+            expected_version: Some(3),
             idem_key: None,
             applied_by_host: "laptop-2".into(),
             created_at: Some(t1),
@@ -431,17 +435,17 @@ fn hub_outbox_apply_vote_import_and_replay_idempotency() {
         .unwrap_err();
     let conflict = wrong_ver.downcast_ref::<TaskUpdateConflictError>().unwrap();
     assert_eq!(conflict.id, dup_id);
-    assert_eq!(conflict.expected, 2);
-    assert_eq!(conflict.actual, Some(1));
+    assert_eq!(conflict.expected, 3);
+    assert_eq!(conflict.actual, Some(2));
 
-    // Voting on the duplicate with its own version (v1) succeeds and redirects to the original.
+    // Voting on the duplicate with its own version (v2) succeeds and redirects to the original.
     let v_dup = s
         .record_report_vote(&OutboxVoteInput {
             target_id: dup_id.clone(),
             voter: "c@laptop-2".into(),
             note: "via dup".into(),
             error_signature: String::new(),
-            expected_version: Some(1),
+            expected_version: Some(2),
             idem_key: None,
             applied_by_host: "laptop-2".into(),
             created_at: Some(t1),

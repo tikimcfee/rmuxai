@@ -1,19 +1,37 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 
 use agent_base::config::Config;
 use agent_bus::{
-    LegacyRecord, LegacySource, LegacyVote, OutboxAction, OutboxApplyRequest, OutboxEntry,
-    OutboxOutcome, TaskAction, TaskCreateRequest, TaskKind, TaskNoteKind, TaskOutcome, TaskReply,
-    TaskRequest, TaskState, TaskVoteRequest, Time as BusTime,
+    CHANGED_TASKS, ChangedEvent, LegacyRecord, LegacySource, LegacyVote, OutboxAction,
+    OutboxApplyRequest, OutboxEntry, OutboxOutcome, StatusEvent, TaskAction, TaskCreateRequest,
+    TaskKind, TaskNoteKind, TaskOutcome, TaskReply, TaskRequest, TaskState, TaskVoteRequest,
+    Time as BusTime,
 };
 use agent_store::{Store, TaskUpdateConflictError};
 use agent_termd::{Ops, Session};
 
 use super::agent_service::AgentService;
+use super::events::EventPublisher;
 use super::tasks::{TaskCaller, TaskNotFoundError};
+
+#[derive(Clone, Default)]
+struct RecordingEvents {
+    changed: Arc<Mutex<Vec<ChangedEvent>>>,
+}
+
+impl EventPublisher for RecordingEvents {
+    fn publish_status(&self, _: &StatusEvent) -> Result<()> {
+        Ok(())
+    }
+
+    fn publish_changed(&self, ev: &ChangedEvent) -> Result<()> {
+        self.changed.lock().unwrap().push(ev.clone());
+        Ok(())
+    }
+}
 
 struct NoTerm;
 impl Ops for NoTerm {
@@ -661,7 +679,9 @@ fn service_outbox_import_legacy_maps_all_statuses_preserves_timestamps_and_links
 
 #[test]
 fn service_outbox_enforces_o1_host_scoped_replay_o2_transient_errors_o6_dups_and_o7_actor() {
-    let (hub_dir, hub_store, svc) = new_hub();
+    let (hub_dir, hub_store, mut svc) = new_hub();
+    let events = RecordingEvents::default();
+    svc.set_event_publisher(Some(Box::new(events.clone())));
     let host_a = TaskCaller::local("laptop-2", "bus", None);
     let host_b = TaskCaller::local("workstation", "bus", None);
     let t = BusTime::date_utc(2026, 12, 11, 8, 0, 0, 0);
@@ -762,8 +782,21 @@ fn service_outbox_enforces_o1_host_scoped_replay_o2_transient_errors_o6_dups_and
     let links = hub_store.list_task_links(dup_id).unwrap();
     assert_eq!(links.len(), 1);
     assert_eq!(links[0].report_id, *orig_id);
-    // S3: target's version bumped from 1 to 2 when duplicate link attached.
+    // S3: both ends bumped version via `bump_item_tx` and both announced via `CHANGED_TASKS`.
     assert_eq!(hub_store.get_task_item(orig_id).unwrap().unwrap().version, 2);
+    assert_eq!(hub_store.get_task_item(dup_id).unwrap().unwrap().version, 2);
+    let announced: Vec<String> = events
+        .changed
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|ev| ev.what == CHANGED_TASKS)
+        .map(|ev| ev.id.clone())
+        .collect();
+    assert!(
+        announced.contains(orig_id) && announced.contains(dup_id),
+        "expected CHANGED_TASKS for both {orig_id} and {dup_id}, got {announced:?}"
+    );
 
     // Import a second independent report `uid-target2` for O1 forgery check.
     let TaskReply::OutboxApplied(t2_res) = svc

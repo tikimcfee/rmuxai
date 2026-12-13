@@ -321,3 +321,55 @@ fn practice_apply_repo_is_repo_only_and_respects_applied_version() {
     assert_eq!(st["applied_ver"], 2);
     assert_eq!(st["drift"], false);
 }
+
+/// V2: `fold_peer_rubbing` deduplicates v3 cites by `item_id` (not `(id, host)`)
+/// and keeps the hub's non-zero vote count when the practice store host differs
+/// from the task hub.
+#[test]
+fn fold_peer_rubbing_dedups_by_item_id_and_preserves_votes() {
+    let mut hosts = vec![
+        agent_manage::HostView {
+            host: "practice-host".into(),
+            reachable: true,
+            practice: Some(agent_manage::PracticeView {
+                rubbing: vec![agent_manage::PracticeRubbing {
+                    path: "rules/10-work.md".into(),
+                    open: 1,
+                    items: vec![agent_manage::FrictionCite {
+                        id: 301,
+                        item_id: "hub-t301".into(),
+                        host: "laptop-2".into(),
+                        summary: "wait hangs".into(),
+                        status: "open".into(),
+                        votes: 0,
+                    }],
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        agent_manage::HostView {
+            host: "hub".into(),
+            reachable: true,
+            friction: vec![agent_manage::FrictionRow {
+                id: 301,
+                item_id: "hub-t301".into(),
+                kind: "bug".into(),
+                status: "open".into(),
+                summary: "wait hangs".into(),
+                votes: 4,
+                practice_path: "rules/10-work.md".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    ];
+    super::practice::fold_peer_rubbing(&mut hosts);
+    let rubbing = &hosts[0].practice.as_ref().unwrap().rubbing;
+    assert_eq!(rubbing.len(), 1);
+    assert_eq!(rubbing[0].open, 1, "same item_id must not be counted twice");
+    assert_eq!(rubbing[0].items.len(), 1);
+    assert_eq!(rubbing[0].items[0].item_id, "hub-t301");
+    assert_eq!(rubbing[0].items[0].host, "laptop-2");
+    assert_eq!(rubbing[0].items[0].votes, 4);
+}

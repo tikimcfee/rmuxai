@@ -468,8 +468,8 @@ fn friction_vote_redirects_duplicate_and_checks_if_version() {
         .unwrap_or(0);
     assert_eq!(after, before);
 
-    // Matching --if-version succeeds.
-    let out = h.must(&["friction", "+1", "local-t4", "--if-version", "1"]);
+    // Matching --if-version succeeds (v2 after linking local-t3 as its duplicate).
+    let out = h.must(&["friction", "+1", "local-t4", "--if-version", "2"]);
     assert_eq!(out, "Voted on report local-t4 (now +2).\n");
 }
 
@@ -803,4 +803,131 @@ fn ages() {
     assert_eq!(age(TimeDelta::minutes(5)), "5m");
     assert_eq!(age(TimeDelta::hours(47)), "47h");
     assert_eq!(age(TimeDelta::hours(49)), "2d");
+}
+
+/// F1 (friction side), F3 (hub resolve legacy not-found), F5 (legacy dup vote
+/// redirect suffix), and F7 (`add --json` similar exit 3).
+#[test]
+fn friction_short_ids_legacy_not_found_dup_vote_and_json_similar() {
+    let mut h = Host::new("local");
+    h.must(&["friction", "add", "wait hangs on restart", "--kind", "bug"]);
+    h.must(&[
+        "friction",
+        "add",
+        "separate issue for dup",
+        "--kind",
+        "error",
+        "--new",
+    ]);
+
+    // F1: short ids (`t1`, `t2`) work for show, +1, and resolve (including --dup t1).
+    let shown = h.must(&["friction", "show", "t1"]);
+    assert!(shown.contains("local-t1 bug, open, +0"), "{shown}");
+    let voted = h.must(&["friction", "+1", "t1", "hit via short id"]);
+    assert_eq!(voted, "Voted on report local-t1 (now +1).\n");
+    let duped = h.must(&["friction", "resolve", "t2", "--dup", "t1"]);
+    assert!(
+        duped.starts_with("Closed report local-t2 as a duplicate of "),
+        "{duped}"
+    );
+    let links = h.env.store().list_task_links("local-t2").unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].report_id, "local-t1");
+
+    // F3: missing legacy number on hub `friction resolve 150` translates to exact §4 text.
+    let err = h.err(&["friction", "resolve", "150", "--resolution", "fixed"]);
+    assert_eq!(
+        err,
+        "no friction #150 from local; reports now have ids like t301 (agent friction list)"
+    );
+
+    // F5: voting on an imported duplicate by legacy number (`99`) prints the redirect suffix.
+    h.env
+        .store()
+        .apply_outbox_import_legacy(&LegacyImportInput {
+            store_host: "local".into(),
+            idem_key: "friction:f5-orig".into(),
+            applied_by_host: "local".into(),
+            legacy_ref: "friction:local#98".into(),
+            duplicate_of_idem_key: None,
+            title: "f5 original".into(),
+            body: "Kind: bug".into(),
+            state: "open".into(),
+            outcome: String::new(),
+            resolution: String::new(),
+            source: "rmuxai".into(),
+            owner: String::new(),
+            claim_host: String::new(),
+            claim_agent: String::new(),
+            claimed_at: None,
+            error_signature: String::new(),
+            origin_host: "local".into(),
+            created_by: "lead@local".into(),
+            created_at: Time::now(),
+            updated_at: Time::now(),
+            closed_at: None,
+            import_note_author: "lead@local".into(),
+            import_note_body: "imported".into(),
+            import_note_meta: Default::default(),
+            votes: vec![],
+        })
+        .unwrap();
+    h.env
+        .store()
+        .apply_outbox_import_legacy(&LegacyImportInput {
+            store_host: "local".into(),
+            idem_key: "friction:f5-dup".into(),
+            applied_by_host: "local".into(),
+            legacy_ref: "friction:local#99".into(),
+            duplicate_of_idem_key: Some("friction:f5-orig".into()),
+            title: "f5 duplicate".into(),
+            body: "Kind: bug".into(),
+            state: "done".into(),
+            outcome: "duplicate".into(),
+            resolution: "dup of #98".into(),
+            source: "rmuxai".into(),
+            owner: String::new(),
+            claim_host: String::new(),
+            claim_agent: String::new(),
+            claimed_at: None,
+            error_signature: String::new(),
+            origin_host: "local".into(),
+            created_by: "lead@local".into(),
+            created_at: Time::now(),
+            updated_at: Time::now(),
+            closed_at: Some(Time::now()),
+            import_note_author: "lead@local".into(),
+            import_note_body: "imported".into(),
+            import_note_meta: Default::default(),
+            votes: vec![],
+        })
+        .unwrap();
+    let leg_vote = h.must(&["friction", "+1", "99", "via legacy number"]);
+    assert_eq!(
+        leg_vote,
+        "Voted on report local-t3 (now +1; local-t4 is a duplicate of it).\n"
+    );
+
+    // F7: `friction add --json` prints valid JSON on the similar -> exit 3 path.
+    let (sim_out, sim_res) = h.on(&[
+        "friction",
+        "add",
+        "wait hangs on restart",
+        "--kind",
+        "bug",
+        "--json",
+    ]);
+    let sim_err = sim_res.expect_err("expected similar exit 3");
+    assert_eq!(
+        crate::cli::exit::exit_code(&sim_err),
+        FRICTION_SIMILAR_EXIT_CODE
+    );
+    let sim_json: serde_json::Value = serde_json::from_str(&sim_out)
+        .unwrap_or_else(|e| panic!("expected JSON stdout on similar --json, got {sim_out:?}: {e}"));
+    assert_eq!(sim_json["error"], "similar");
+    assert_eq!(sim_json["similar"][0]["id"], "local-t1");
+
+    // F1: short id resolve works on t1 too.
+    let resolved = h.must(&["friction", "resolve", "t1", "--resolution", "fixed"]);
+    assert!(resolved.starts_with("Resolved report local-t1 (v"), "{resolved}");
 }

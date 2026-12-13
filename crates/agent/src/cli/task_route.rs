@@ -276,7 +276,7 @@ fn action_ids_mut(action: &mut TaskAction) -> Vec<&mut String> {
         TaskAction::Where { id } | TaskAction::Show { id } => vec![id],
         TaskAction::Claim(r) => vec![&mut r.id],
         TaskAction::Block(r) => vec![&mut r.id],
-        TaskAction::Done(r) => vec![&mut r.id],
+        TaskAction::Done(r) => vec![&mut r.id, &mut r.duplicate_of],
         TaskAction::Vote(r) => vec![&mut r.id],
         TaskAction::Artifacts(r) => vec![&mut r.item_id],
         TaskAction::RecordCheck(r) => vec![&mut r.item_id],

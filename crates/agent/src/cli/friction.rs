@@ -247,12 +247,13 @@ pub(crate) fn translate_legacy_not_found(
     parsed: &ParsedFrictionId,
     err: anyhow::Error,
 ) -> anyhow::Error {
-    if let Some((host, num)) = &parsed.legacy_friction
-        && is_task_not_found(&err, &parsed.wire_id)
-    {
-        return anyhow::anyhow!(
-            "no friction #{num} from {host}; reports now have ids like t301 (agent friction list)"
-        );
+    if let Some((host, num)) = &parsed.legacy_friction {
+        let want = format!("task {:?} not found", parsed.wire_id.trim());
+        if is_task_not_found(&err, &parsed.wire_id) || format!("{err:#}").contains(&want) {
+            return anyhow::anyhow!(
+                "no friction #{num} from {host}; reports now have ids like t301 (agent friction list)"
+            );
+        }
     }
     err
 }
@@ -534,18 +535,35 @@ pub(crate) fn add_report(
             Ok(TaskReply::Items(open)) => {
                 let similar = similar_friction(&summary, &open);
                 if !similar.is_empty() {
-                    let mut out = String::from("Similar reports:\n");
-                    for f in &similar {
-                        let k = report_kind(f, None);
-                        let _ = writeln!(
-                            out,
-                            "  {} {} {}",
-                            clean_line(&f.id),
-                            k,
-                            clip(&clean_line(&f.title), 100)
-                        );
+                    if args.json {
+                        let matches: Vec<serde_json::Value> = similar
+                            .iter()
+                            .map(|f| {
+                                serde_json::json!({
+                                    "id": f.id,
+                                    "kind": report_kind(f, None),
+                                    "summary": f.title,
+                                })
+                            })
+                            .collect();
+                        ctx.print_json(&serde_json::json!({
+                            "error": "similar",
+                            "similar": matches,
+                        }))?;
+                    } else {
+                        let mut out = String::from("Similar reports:\n");
+                        for f in &similar {
+                            let k = report_kind(f, None);
+                            let _ = writeln!(
+                                out,
+                                "  {} {} {}",
+                                clean_line(&f.id),
+                                k,
+                                clip(&clean_line(&f.title), 100)
+                            );
+                        }
+                        ctx.write_out(&out)?;
                     }
-                    ctx.write_out(&out)?;
                     let id = clean_line(&similar[0].id);
                     return Err(anyhow::Error::new(ExitError::new(
                         FRICTION_SIMILAR_EXIT_CODE,
@@ -686,23 +704,37 @@ pub fn run_friction_vote(ctx: &Ctx, args: &FrictionVoteArgs) -> anyhow::Result<(
                 .iter()
                 .filter(|n| n.kind == TaskNoteKind::Vote)
                 .count();
-            let redirected = detail
-                .item
-                .links
+            let via_dup = detail
+                .notes
                 .iter()
-                .find(|l| {
-                    l.kind == TaskLinkKind::Duplicate
-                        && l.report_id == detail.item.id
-                        && (l.task_id == parsed.wire_id
-                            || l.task_id.ends_with(&format!("-{}", parsed.wire_id)))
+                .rev()
+                .find(|n| n.kind == TaskNoteKind::Vote)
+                .and_then(|n| n.meta.get("via_duplicate"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let redirected = via_dup
+                .or_else(|| {
+                    detail
+                        .item
+                        .links
+                        .iter()
+                        .find(|l| {
+                            l.kind == TaskLinkKind::Duplicate
+                                && l.report_id == detail.item.id
+                                && (l.task_id == parsed.wire_id
+                                    || l.task_id.ends_with(&format!("-{}", parsed.wire_id)))
+                        })
+                        .map(|l| l.task_id.clone())
                 })
-                .map(|l| format!("; {} is a duplicate of it", clean_line(&l.task_id)))
                 .or_else(|| {
                     (parsed.legacy_friction.is_none()
                         && detail.item.id != parsed.wire_id
                         && !detail.item.id.ends_with(&format!("-{}", parsed.wire_id)))
-                    .then(|| format!("; {} is a duplicate of it", clean_line(&parsed.wire_id)))
+                    .then(|| parsed.wire_id.clone())
                 })
+                .map(|d| format!("; {} is a duplicate of it", clean_line(&d)))
                 .unwrap_or_default();
             ctx.write_out(&format!(
                 "Voted on report {} (now +{votes}{redirected}){}.\n",

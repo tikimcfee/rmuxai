@@ -279,3 +279,220 @@ fn index_friction_corpus_reads_hub_reports_and_preserves_doc_ids() {
     assert!(fresh.body.contains("raw error text"), "{}", fresh.body);
     assert!(fresh.status.starts_with("open, bug,"), "{}", fresh.status);
 }
+
+/// V5: on a leaf host, a hub error during index friction sync logs the failure
+/// and emits `keep: true` placeholders for every existing friction row so the
+/// corpus is never wiped; when the hub is reachable, remote doc IDs and
+/// metadata match the hub's local store read identically for both imported
+/// legacy reports (`legacy_uid`) and new v3 reports (`item_id`).
+#[test]
+fn leaf_index_sync_keeps_friction_corpus_on_hub_error_and_matches_hub_doc_ids() {
+    // 1. Unreachable hub -> `collect_leaf_friction_notes` logs error and emits `keep: true`.
+    let leaf = TestEnv::new();
+    leaf.no_bus();
+    std::fs::create_dir_all(leaf.ctx.cfg().bus_dir()).unwrap();
+    crate::cli::bus_identity::save_bus_settings(
+        &leaf.ctx,
+        &crate::cli::bus_identity::BusSettings {
+            listen: String::new(),
+            remote_ops: Vec::new(),
+            task_store: Some(false),
+            non_agent_namespaces: None,
+        },
+    )
+    .unwrap();
+    let projects = vec![("alpha".to_string(), "/work/alpha".to_string())];
+    let kept = super::collect_leaf_friction_notes(&leaf.ctx, &projects, || {
+        Ok(vec![
+            "friction:hub-ab12cd34ef56".to_string(),
+            "friction:hub-t2".to_string(),
+        ])
+    })
+    .unwrap();
+    assert_eq!(kept.len(), 2);
+    assert!(kept.iter().all(|n| n.keep && n.corpus == "friction"));
+    let kept_ids: Vec<&str> = kept.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(kept_ids, ["friction:hub-ab12cd34ef56", "friction:hub-t2"]);
+    let err_log = leaf.take_err();
+    assert!(
+        err_log.contains("keeping existing friction corpus"),
+        "expected logged notice on hub error, got: {err_log:?}"
+    );
+
+    // 2. Reachable hub -> leaf `remote_friction_notes` matches hub's local doc IDs
+    //    and metadata (legacy_uid, kind, cwd, accept_note) identically!
+    let Some(busd) = crate::cli::testenv::busd_binary() else {
+        eprintln!("skipping live bus parity half: no agent-busd binary");
+        return;
+    };
+    let hub_dir = crate::cli::testenv::socket_temp_dir("ix-h-", "bus/control.sock");
+    let leaf_dir = crate::cli::testenv::socket_temp_dir("ix-l-", "bus/control.sock");
+    let hub_bus = hub_dir.path().join("bus");
+    let leaf_bus = leaf_dir.path().join("bus");
+    std::fs::create_dir_all(&hub_bus).unwrap();
+    std::fs::create_dir_all(&leaf_bus).unwrap();
+
+    let hub_id = agent_bus::init_identity(&hub_bus, "hub").unwrap();
+    let leaf_id = agent_bus::init_identity(&leaf_bus, "laptop-2").unwrap();
+    agent_bus::trust_peer(&hub_bus, leaf_id.public_bundle("")).unwrap();
+    let hub_d = agent_bus::start_daemon(agent_bus::DaemonConfig {
+        dir: hub_bus.clone(),
+        host: "hub".into(),
+        leaf_listen: "127.0.0.1:-1".into(),
+        remote_ops: None,
+        busd_path: Some(busd.clone()),
+    })
+    .unwrap();
+    let hub_url = format!("tls://{}", hub_d.leaf_addr());
+    agent_bus::trust_peer(&leaf_bus, hub_id.public_bundle(&hub_url)).unwrap();
+    let _leaf_d = agent_bus::start_daemon(agent_bus::DaemonConfig {
+        dir: leaf_bus.clone(),
+        host: "laptop-2".into(),
+        leaf_listen: String::new(),
+        remote_ops: None,
+        busd_path: Some(busd),
+    })
+    .unwrap();
+
+    let hub_conn = agent_bus::connect_local(&hub_bus, "hub").unwrap();
+    let leaf_conn = agent_bus::connect_local(&leaf_bus, "laptop-2").unwrap();
+
+    let mut hub_cfg = crate::cli::testenv::test_config(hub_dir.path());
+    hub_cfg.host = "hub".into();
+    let hub_store = std::sync::Arc::new(agent_store::Store::open(&hub_cfg.database_path).unwrap());
+    let hub_svc = std::sync::Arc::new(agent_service::AgentService::new(
+        hub_cfg,
+        std::sync::Arc::clone(&hub_store),
+        std::sync::Arc::new(crate::cli::testenv::NoTerm),
+        std::sync::Arc::new(agent_backend::Registry::new()),
+        "test-build",
+    ));
+    let mut meta = std::collections::BTreeMap::new();
+    meta.insert("legacy_uid".into(), serde_json::json!("hub-ab12cd34ef56"));
+    meta.insert("kind".into(), serde_json::json!("error"));
+    meta.insert("cwd".into(), serde_json::json!("/work/alpha"));
+    meta.insert("accept_note".into(), serde_json::json!("investigating"));
+    hub_store
+        .apply_outbox_import_legacy(&agent_store::LegacyImportInput {
+            store_host: "hub".into(),
+            idem_key: "friction:hub-ab12cd34ef56".into(),
+            applied_by_host: "hub".into(),
+            legacy_ref: "friction:hub#12".into(),
+            duplicate_of_idem_key: None,
+            title: "legacy wait timeout".into(),
+            body: "Kind: error\n\ndetail text".into(),
+            state: "done".into(),
+            outcome: "note".into(),
+            resolution: "fixed in abc1234".into(),
+            source: "rmuxai".into(),
+            owner: String::new(),
+            claim_host: String::new(),
+            claim_agent: String::new(),
+            claimed_at: None,
+            error_signature: String::new(),
+            origin_host: "hub".into(),
+            created_by: "lead@hub".into(),
+            created_at: agent_store::Time::date_utc(2026, 12, 1, 10, 0, 0, 0),
+            updated_at: agent_store::Time::date_utc(2026, 12, 1, 10, 0, 0, 0),
+            closed_at: Some(agent_store::Time::date_utc(2026, 12, 1, 12, 0, 0, 0)),
+            import_note_author: "lead@hub".into(),
+            import_note_body: "imported".into(),
+            import_note_meta: meta,
+            votes: Vec::new(),
+        })
+        .unwrap();
+    hub_store
+        .create_task_item(
+            "hub",
+            &agent_store::task_items::NewTaskItem {
+                title: "fresh v3 report".into(),
+                body: "Kind: bug\n\nrepro steps".into(),
+                source: "rmuxai".into(),
+                created_by: "worker@laptop-2".into(),
+                kind: "report".into(),
+                origin_host: "laptop-2".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let handler = std::sync::Arc::new(agent_service::new_rpc_handler(hub_svc));
+    let _hub_rpc = agent_bus::serve_rpc(&hub_conn, "hub", handler, agent_bus::ALL_OPS).unwrap();
+    let _serves = hub_conn
+        .declare_alive(&agent_bus::subject_serves("hub", agent_bus::OP_TASKS))
+        .unwrap();
+    hub_conn.flush().unwrap();
+
+    // Event-driven readiness barriers (zero polling).
+    let timeout = std::time::Duration::from_secs(10);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let _aw = leaf_conn
+        .watch_alive_timeout(
+            &agent_bus::subject_serves("hub", agent_bus::OP_TASKS),
+            timeout,
+            move || {
+                let _ = tx.try_send(());
+            },
+        )
+        .unwrap();
+    rx.recv_timeout(timeout).unwrap();
+    let (qtx, qrx) = std::sync::mpsc::sync_channel(1);
+    let _qw = leaf_conn
+        .watch_queryable(
+            &agent_bus::subject_rpc_from("hub", agent_bus::OP_TASKS, "laptop-2"),
+            move || {
+                let _ = qtx.try_send(());
+            },
+        )
+        .unwrap();
+    qrx.recv_timeout(timeout).unwrap();
+
+    let mut leaf_env = TestEnv::new();
+    leaf_env.change_cfg(|c| {
+        c.host = "laptop-2".into();
+        c.database_path = leaf_dir
+            .path()
+            .join("agent.db")
+            .to_string_lossy()
+            .into_owned();
+    });
+    crate::cli::bus_identity::save_bus_settings(
+        &leaf_env.ctx,
+        &crate::cli::bus_identity::BusSettings {
+            listen: String::new(),
+            remote_ops: Vec::new(),
+            task_store: Some(false),
+            non_agent_namespaces: None,
+        },
+    )
+    .unwrap();
+    let leaf_bus_cl = leaf_bus.clone();
+    leaf_env
+        .ctx
+        .set_bus_connect(move || agent_bus::connect_local(&leaf_bus_cl, "laptop-2"));
+
+    let hub_notes = super::report_friction_notes_from_store(&hub_store, &projects).unwrap();
+    let leaf_notes = super::remote_friction_notes(&leaf_env.ctx, &projects).unwrap();
+
+    let by_id = |notes: &[agent_index::pg::sync::SideNote]| -> std::collections::BTreeMap<String, (String, String, String)> {
+        notes
+            .iter()
+            .map(|n| {
+                (
+                    n.id.clone(),
+                    (n.project.clone(), n.status.clone(), n.body.clone()),
+                )
+            })
+            .collect()
+    };
+    let h_map = by_id(&hub_notes);
+    let l_map = by_id(&leaf_notes);
+    assert_eq!(
+        h_map.keys().collect::<Vec<_>>(),
+        ["friction:hub-ab12cd34ef56", "friction:hub-t2"]
+    );
+    assert_eq!(
+        l_map, h_map,
+        "leaf and hub index friction notes must match identically"
+    );
+}
