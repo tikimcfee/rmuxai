@@ -4013,11 +4013,7 @@ fn resolve_tasks_target(
         many => {
             let maybe_id = payload
                 .and_then(|v| v.as_object())
-                .and_then(|obj| {
-                    obj.get("id")
-                        .or_else(|| obj.get("task_id"))
-                        .or_else(|| obj.get("decision_id"))
-                })
+                .and_then(|obj| obj.get("id").or_else(|| obj.get("task_id")))
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty());
             if let Some(item_id) = maybe_id {
@@ -4391,12 +4387,6 @@ mod tests {
                     id: self.held_task_id.clone(),
                     title: format!("task on {}", self.host),
                     state: agent_bus::TaskState::Open,
-                    ..Default::default()
-                }])),
-                TaskAction::DecideList(_) => Ok(TaskReply::Decisions(vec![agent_bus::Decision {
-                    id: format!("{}-d1", self.task_prefix),
-                    question: format!("decide on {}", self.host),
-                    status: agent_bus::DecisionStatus::Open,
                     ..Default::default()
                 }])),
                 TaskAction::Where { id } => Ok(TaskReply::Where(TaskWhereReply {
@@ -6928,7 +6918,7 @@ mod tests {
         let busd = require_busd();
         let (hub, _leaf) = start_two_node_pair(busd);
 
-        // Seed one local agent, one local task, and one local decision on hub.
+        // Seed one local agent and one local task on hub.
         hub.store
             .create_agent(&agent_store::Agent {
                 name: "hub-lead".into(),
@@ -6954,20 +6944,6 @@ mod tests {
         let task_id = match created {
             TaskReply::Item(it) => it.id,
             other => panic!("unexpected create reply: {other:?}"),
-        };
-        let asked = svc
-            .tasks(
-                &caller,
-                TaskRequest::new(TaskAction::DecideAsk(agent_bus::DecisionAskRequest {
-                    item_id: task_id.clone(),
-                    question: "use control.sock view?".into(),
-                    ..Default::default()
-                })),
-            )
-            .unwrap();
-        let decision_id = match asked {
-            TaskReply::Decision(d) => d.id,
-            other => panic!("unexpected decide ask reply: {other:?}"),
         };
 
         // Bump hub's host_ver so the stamped version is non-default.
@@ -6999,14 +6975,10 @@ mod tests {
 
         let (mut w, mut r) = connect_client(&sock_path);
 
-        // 1. Full view with sliced host + fleet slices (`agents, tasks, decisions`).
+        // 1. Full view with sliced host + fleet slices (`agents, tasks`).
         let view_req = ManageViewRequest {
             manage: agent_wire::ManageRequest {
-                only: vec![
-                    agent_wire::Slice::Agents,
-                    agent_wire::Slice::Tasks,
-                    agent_wire::Slice::Decisions,
-                ],
+                only: vec![agent_wire::Slice::Agents, agent_wire::Slice::Tasks],
                 ..Default::default()
             },
             hosts: Vec::new(),
@@ -7055,7 +7027,6 @@ mod tests {
         assert!(view.tasks_error.is_empty(), "{}", view.tasks_error);
         assert!(view.decisions_error.is_empty(), "{}", view.decisions_error);
         assert!(view.tasks.iter().any(|t| t.id == task_id));
-        assert!(view.decisions.iter().any(|d| d.id == decision_id));
 
         // 2. Per-host re-read (`hosts: ["laptop"]`, `only: [Agents]`) covers Effect::ReadHosts.
         let peer_only_req = ManageViewRequest {
@@ -7157,11 +7128,7 @@ mod tests {
             manage: agent_wire::ManageRequest {
                 sessions: DEFAULT_VIEW_SESSIONS,
                 usage_budget_ms: DEFAULT_VIEW_USAGE_BUDGET_MS,
-                only: vec![
-                    agent_wire::Slice::Agents,
-                    agent_wire::Slice::Tasks,
-                    agent_wire::Slice::Decisions,
-                ],
+                only: vec![agent_wire::Slice::Agents, agent_wire::Slice::Tasks],
                 ..Default::default()
             },
             hosts: Vec::new(),
@@ -7244,7 +7211,7 @@ mod tests {
         let (hub, leaf) = start_two_node_pair(busd);
 
         // First: no host advertises serves/tasks -> leaf view succeeds with
-        // tasks_error and decisions_error populated.
+        // tasks_error populated.
         let leaf_share = node_ctx_share(&leaf);
         let sock_path = control_socket_path(&leaf.bus_dir);
         let lock_path = control_lock_path(&leaf.bus_dir);
@@ -7261,7 +7228,10 @@ mod tests {
                 op: ControlOp::Rpc {
                     target: String::new(),
                     rpc: OP_VIEW.into(),
-                    payload: Some(serde_json::json!({"only": ["tasks", "decisions"]})),
+                    payload: Some(serde_json::json!({
+                        "only": ["tasks", "decisions"],
+                        "schema": agent_wire::TASK_CLIENT_SCHEMA,
+                    })),
                 },
             },
         );
@@ -7270,7 +7240,7 @@ mod tests {
         let view: agent_wire::ManageView = serde_json::from_str(resp.data.unwrap().get()).unwrap();
         assert!(view.tasks_host.is_empty());
         assert!(!view.tasks_error.is_empty(), "expected tasks_error");
-        assert!(!view.decisions_error.is_empty(), "expected decisions_error");
+        assert_eq!(view.decisions_error, "decisions were removed in schema v3");
 
         // Now advertise serves/tasks on hub, and wait deterministically on leaf's
         // liveliness subscription before calling view.
@@ -7303,7 +7273,10 @@ mod tests {
                 op: ControlOp::Rpc {
                     target: String::new(),
                     rpc: OP_VIEW.into(),
-                    payload: Some(serde_json::json!({"only": ["agents", "tasks", "decisions"]})),
+                    payload: Some(serde_json::json!({
+                        "only": ["agents", "tasks"],
+                        "schema": agent_wire::TASK_CLIENT_SCHEMA,
+                    })),
                 },
             },
         );
@@ -7315,7 +7288,6 @@ mod tests {
         assert!(view.tasks_error.is_empty(), "{}", view.tasks_error);
         assert!(view.decisions_error.is_empty(), "{}", view.decisions_error);
         assert!(view.tasks.iter().any(|t| t.id == "hub-t1"));
-        assert!(view.decisions.iter().any(|d| d.id == "hub-d1"));
 
         // Subsequent remote RPC over the same control server MUST still succeed,
         // proving `assemble_view` never called `Conn::close()` on borrowed `nc`.

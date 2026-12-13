@@ -11,9 +11,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use agent_bus::{
-    Decision, DecisionListRequest, DecisionStatus, SpawnTaskStatus, TaskAction, TaskArtifactInput,
-    TaskArtifactKind, TaskDetail, TaskListRequest, TaskMarkArtifactsCleanedRequest, TaskReply,
-    TaskState, TaskUpdateRequest, Time as BusTime, validate_task_id,
+    SpawnTaskStatus, TaskAction, TaskArtifactInput, TaskArtifactKind, TaskDetail, TaskListRequest,
+    TaskMarkArtifactsCleanedRequest, TaskReply, TaskState, TaskUpdateRequest, validate_task_id,
 };
 use agent_service::{
     AssignedWorkBrief, BriefContext, MAX_BRIEF_TASKS, SpawnBriefOutput, SpawnRegisterOutput,
@@ -23,9 +22,9 @@ use agent_store::Agent;
 
 use super::root::Ctx;
 use super::task_route::{
-    TaskBusContext, call_decide_list_timeout, call_task_list_timeout,
-    call_task_list_with_stores_live_as, call_task_op_as_live, call_task_op_timeout,
-    is_store_unreachable, is_task_not_found, local_verified_host,
+    TaskBusContext, call_task_list_timeout, call_task_list_with_stores_live_as,
+    call_task_op_as_live, call_task_op_timeout, is_store_unreachable, is_task_not_found,
+    local_verified_host,
 };
 use super::task_source;
 
@@ -106,8 +105,8 @@ fn fetch_task_detail_live(
 }
 
 /// Builds the "Assigned work" briefing block for a newly spawned agent (`name@host`),
-/// listing the explicit `--task-id` (when given) plus every `open`, `in_progress`,
-/// `review`, or `blocked` task owned by `name@host`, all under [`BRIEF_FETCH_BUDGET`].
+/// listing the explicit `--task-id` (when given) plus every `open`, `active`,
+/// or `blocked` task owned by `name@host`, all under [`BRIEF_FETCH_BUDGET`].
 ///
 /// - With `--task-id`: fails the spawn ONLY on a positive "task not found" reply
 ///   from a live store. Unreachable/timeout errors produce a one-line unreachable
@@ -235,7 +234,7 @@ pub(crate) fn build_spawn_assigned_work_live(
         .filter(|it| {
             matches!(
                 it.state,
-                TaskState::Open | TaskState::InProgress | TaskState::Review | TaskState::Blocked
+                TaskState::Open | TaskState::Active | TaskState::Blocked
             ) && !seen.contains(&it.id)
         })
         .map(|it| it.id)
@@ -377,7 +376,7 @@ pub(crate) fn build_spawn_assigned_work_with_budget(
         .filter(|it| {
             matches!(
                 it.state,
-                TaskState::Open | TaskState::InProgress | TaskState::Review | TaskState::Blocked
+                TaskState::Open | TaskState::Active | TaskState::Blocked
             ) && !seen.contains(&it.id)
         })
         .map(|it| it.id)
@@ -573,26 +572,17 @@ fn register_spawn_artifacts_inner(
 
 /// Builds the "Assigned work" block appended to `agent revive`'s re-brief message.
 ///
-/// Lists every non-terminal task owned by `name@host` (including `in_progress`
-/// items held across `ended (gone)`) plus decisions asked by `name@host` and
-/// answered while it was stopped (`answered_at > stopped_at`, filtered in the
-/// store). Bounded by [`BRIEF_FETCH_BUDGET`]; stops the detail loop on the
-/// first unreachable/timeout error, and adds a note line if the decision query
-/// fails rather than dropping it silently.
-pub(crate) fn build_revive_assigned_work(
-    ctx: &Ctx,
-    agent_name: &str,
-    host: &str,
-    stopped_at: Option<BusTime>,
-) -> String {
-    build_revive_assigned_work_with_budget(ctx, agent_name, host, stopped_at, BRIEF_FETCH_BUDGET)
+/// Lists every non-terminal task owned by `name@host` (including `active`
+/// items held across `ended (gone)`). Bounded by [`BRIEF_FETCH_BUDGET`]; stops
+/// the detail loop on the first unreachable/timeout error.
+pub(crate) fn build_revive_assigned_work(ctx: &Ctx, agent_name: &str, host: &str) -> String {
+    build_revive_assigned_work_with_budget(ctx, agent_name, host, BRIEF_FETCH_BUDGET)
 }
 
 pub(crate) fn build_revive_assigned_work_with_budget(
     ctx: &Ctx,
     agent_name: &str,
     host: &str,
-    stopped_at: Option<BusTime>,
     budget: Duration,
 ) -> String {
     let deadline = Instant::now() + budget;
@@ -632,33 +622,31 @@ pub(crate) fn build_revive_assigned_work_with_budget(
 
     let non_terminal: Vec<String> = owned_items
         .into_iter()
-        .filter(|it| !it.state.is_terminal())
+        .filter(|it| {
+            matches!(
+                it.state,
+                TaskState::Open | TaskState::Active | TaskState::Blocked
+            )
+        })
         .map(|it| it.id)
         .collect();
 
     let mut details: Vec<TaskDetail> = Vec::new();
-    let mut seen_decisions: HashSet<String> = HashSet::new();
     let mut omitted_tasks = non_terminal.len().saturating_sub(MAX_BRIEF_TASKS);
     let to_fetch: Vec<String> = non_terminal.into_iter().take(MAX_BRIEF_TASKS).collect();
-    let mut detail_stopped_unreachable = false;
 
     for (idx, id) in to_fetch.iter().enumerate() {
         let rem = remaining_budget(deadline);
         if rem.is_zero() {
             omitted_tasks += to_fetch.len() - idx;
-            detail_stopped_unreachable = true;
             break;
         }
         match fetch_task_detail_timeout(ctx, id, rem) {
             Ok(detail) => {
-                for d in &detail.decisions {
-                    seen_decisions.insert(d.id.clone());
-                }
                 details.push(detail);
             }
             Err(err) if is_store_unreachable(&err) => {
                 omitted_tasks += to_fetch.len() - idx;
-                detail_stopped_unreachable = true;
                 break;
             }
             Err(_) => {
@@ -667,56 +655,10 @@ pub(crate) fn build_revive_assigned_work_with_budget(
         }
     }
 
-    // Surface decisions asked by this agent that were answered while stopped
-    // and aren't already attached to one of its listed tasks, filtered in the store.
-    let mut extra_answered: Vec<Decision> = Vec::new();
-    let mut extra_decisions_note = String::new();
-    if let Some(since) = stopped_at
-        && !since.is_zero()
-    {
-        let rem = remaining_budget(deadline);
-        if detail_stopped_unreachable || rem.is_zero() {
-            extra_decisions_note = "could not check decisions answered while stopped (task store unreachable or slow); run `agent decide list --all`.".to_string();
-        } else {
-            match call_decide_list_timeout(
-                ctx,
-                "",
-                DecisionListRequest {
-                    all: true,
-                    asked_by: owner.clone(),
-                    answered_after: since,
-                    ..Default::default()
-                },
-                rem,
-            ) {
-                Ok(decisions) => {
-                    for d in decisions {
-                        if d.status == DecisionStatus::Answered
-                            && !d.answered_at.is_zero()
-                            && d.answered_at.0 > since.0
-                            && !seen_decisions.contains(&d.id)
-                        {
-                            seen_decisions.insert(d.id.clone());
-                            extra_answered.push(d);
-                        }
-                    }
-                }
-                Err(err) => {
-                    extra_decisions_note = format!(
-                        "could not check decisions answered while stopped ({err:#}); run `agent decide list --all`."
-                    );
-                }
-            }
-        }
-    }
-
     let brief = AssignedWorkBrief {
         owner,
         tasks: details,
         omitted_tasks,
-        extra_answered_while_stopped: extra_answered,
-        extra_decisions_note,
-        stopped_at,
         context: BriefContext::Revive,
         ..Default::default()
     };

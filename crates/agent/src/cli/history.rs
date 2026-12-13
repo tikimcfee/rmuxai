@@ -184,7 +184,7 @@ pub fn record_command(ctx: &Ctx, args: &[String], start: SystemTime, run_err: Op
 /// Announces on the bus (`rmux/<host>/changed`) when this run wrote a
 /// command-log row for a command that changes something (not a read:
 /// `run_reads`). Store mutations for friction, roster, sessions, data, jobs,
-/// findings, state, practice, tasks, and decisions publish directly at their
+/// findings, state, practice, and tasks publish directly at their
 /// write sites so each write emits once regardless of how it was invoked.
 fn publish_store_changes(ctx: &Ctx, host: &str, logged: bool) {
     let path = ctx.path.as_str();
@@ -242,8 +242,6 @@ pub const READS: &[&str] = &[
     "practice proposals",
     "bus ops",
     "config",
-    "decide list",
-    "decide show",
     "bus status",
     "session list",
     "template list",
@@ -336,11 +334,6 @@ pub const WRITES: &[&str] = &[
     "task config sources set",
     "task config sources rm",
     "task config floors set",
-    "decide ask",
-    "decide set-needs",
-    "decide answer",
-    "decide record",
-    "decide note",
     "bus init",
     "bus export",
     "bus trust",

@@ -15,7 +15,6 @@
 pub mod agents;
 pub mod commands;
 pub mod data;
-pub mod decisions;
 pub mod fixture;
 pub mod follow;
 pub mod friction;
@@ -31,10 +30,9 @@ pub mod text;
 pub mod usage;
 
 pub use agent_manage::{
-    AgentRow, DataReport, DecisionDetail, DecisionOptionRow, DecisionRow, FrictionRow, HistoryRow,
-    HostView, MessageLine, RosterPickDefault, RosterView, RosterViewEntry, SessionRow,
-    SessionState, Slice, SpawnDefault, TaskDetail, TaskRow, View, human_age, human_bytes,
-    human_tokens,
+    AgentRow, DataReport, FrictionRow, HistoryRow, HostView, MessageLine, RosterPickDefault,
+    RosterView, RosterViewEntry, SessionRow, SessionState, Slice, SpawnDefault, TaskDetail,
+    TaskRow, View, human_age, human_bytes, human_tokens,
 };
 pub use agent_wire::{KindedEvent, SpawnRequest, SpawnResponse, TaskReply};
 pub use commands::manager_spawn;

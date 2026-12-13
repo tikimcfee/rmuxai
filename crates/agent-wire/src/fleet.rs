@@ -17,8 +17,9 @@ use crate::events::{ClientFocus, FocusEvent, MessageLine};
 use crate::practice_view::PracticeView;
 use crate::roster_view::RosterView;
 use crate::serde_helpers::{
-    default_task_priority, default_task_version, default_true, is_false, is_true, is_zero_i64,
-    is_zero_u64, null_default,
+    default_task_kind, default_task_priority, default_task_version, default_true,
+    is_default_task_kind, is_false, is_true, is_zero_i64, is_zero_u64, null_default,
+    null_task_kind,
 };
 use crate::time::Time;
 
@@ -1192,9 +1193,6 @@ pub struct ManageView {
     /// Fleet work items from the task store (`Slice::Tasks`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<TaskRow>,
-    /// Fleet operator decisions from the task store (`Slice::Decisions`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub decisions: Vec<DecisionRow>,
 }
 
 /// One host's `OP_MANAGE` projection (flat `agents`, `parent`, `friction` array).
@@ -1619,6 +1617,13 @@ impl SessionRow {
 pub struct FrictionRow {
     #[serde(default)]
     pub id: i64,
+    /// Hub work-item id backing this report (`<hub>-t<n>`, schema v3).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub item_id: String,
     #[serde(default)]
     pub kind: String,
     #[serde(default)]
@@ -1645,14 +1650,6 @@ pub struct FrictionRow {
         skip_serializing_if = "String::is_empty"
     )]
     pub practice_path: String,
-    /// Canonical hub report item id (`<hub>-t<n>`) backing this row (schema v3
-    /// compat read). Empty from pre-v3 hosts.
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub item_id: String,
 }
 
 /// One run of the `agent` command.
@@ -1734,8 +1731,7 @@ pub struct TaskRow {
         skip_serializing_if = "String::is_empty"
     )]
     pub body: String,
-    /// `open`, `in_progress`, `review`, `green`, `landed`, `installed`, `blocked`,
-    /// `done`, or `cancelled`.
+    /// `open`, `active`, `blocked`, `done`, or `cancelled`.
     #[serde(default, deserialize_with = "null_default")]
     pub state: String,
     #[serde(
@@ -1750,8 +1746,6 @@ pub struct TaskRow {
         skip_serializing_if = "String::is_empty"
     )]
     pub blocked_reason: String,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub blocked_by_decision: bool,
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -1845,6 +1839,43 @@ pub struct TaskRow {
     pub closed_at: String,
     #[serde(default = "default_task_version")]
     pub version: i64,
+    /// `task` or `report` (schema v3).
+    #[serde(
+        default = "default_task_kind",
+        deserialize_with = "null_task_kind",
+        skip_serializing_if = "is_default_task_kind"
+    )]
+    pub kind: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub resolution: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub outcome: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub check_rev: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub landed_rev: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub origin_host: String,
 }
 
 impl Default for TaskRow {
@@ -1856,7 +1887,6 @@ impl Default for TaskRow {
             state: "open".to_string(),
             prev_state: String::new(),
             blocked_reason: String::new(),
-            blocked_by_decision: false,
             parent_id: String::new(),
             source: String::new(),
             target_hosts: Vec::new(),
@@ -1875,6 +1905,12 @@ impl Default for TaskRow {
             updated_at: String::new(),
             closed_at: String::new(),
             version: default_task_version(),
+            kind: default_task_kind(),
+            resolution: String::new(),
+            outcome: String::new(),
+            check_rev: String::new(),
+            landed_rev: String::new(),
+            origin_host: String::new(),
         }
     }
 }
@@ -2033,12 +2069,6 @@ pub struct TaskDetail {
         deserialize_with = "null_default",
         skip_serializing_if = "Vec::is_empty"
     )]
-    pub decisions: Vec<DecisionRow>,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "Vec::is_empty"
-    )]
     pub notes: Vec<TaskNoteRow>,
     #[serde(
         default,
@@ -2077,184 +2107,6 @@ impl TaskDetail {
     }
 }
 
-/// One selectable option in a [`DecisionRow`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DecisionOptionRow {
-    #[serde(default, deserialize_with = "null_default")]
-    pub key: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub label: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub detail: String,
-}
-
-/// One operator decision, matching `agent decide list --json` / `Decision`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DecisionRow {
-    #[serde(default, deserialize_with = "null_default")]
-    pub id: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub item_id: String,
-    /// `design`, `install`, `push`, or `delete`.
-    #[serde(default, deserialize_with = "null_default")]
-    pub kind: String,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub blocking: bool,
-    #[serde(default, deserialize_with = "null_default")]
-    pub question: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub question_sha256: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub options: Vec<DecisionOptionRow>,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub recommendation: String,
-    /// Required trust level: `relay`, `person`, or `signed`.
-    #[serde(default, deserialize_with = "null_default")]
-    pub needs: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub asked_by: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub asked_at: String,
-    /// `open` or `answered`.
-    #[serde(default, deserialize_with = "null_default")]
-    pub status: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub answer_verbatim: String,
-    /// `verbatim` or `summary` (meaningful when `status == "answered"`).
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub answer_kind: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub chosen_option: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub answered_by: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub answered_host: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub answered_at: String,
-    /// `cli_unverified_person`, `ui_direct`, `relayed`, `signed_presence`, or `""` when none.
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub proof_kind: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub relayed_from_host: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub relayed_msg_ref: String,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub recorded_after_fact: bool,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub relayed_msg_at: String,
-    #[serde(default, skip_serializing_if = "is_zero_i64")]
-    pub note_count: i64,
-}
-
-/// One non-closing note on a decision (`DecisionDetail::notes`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DecisionNoteRow {
-    #[serde(default)]
-    pub id: i64,
-    #[serde(default, deserialize_with = "null_default")]
-    pub decision_id: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub author: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub host: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub body: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub created_at: String,
-}
-
-/// Full detail for one decision, matching `agent decide show <id> --json`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DecisionDetail {
-    #[serde(flatten)]
-    pub decision: DecisionRow,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub notes: Vec<DecisionNoteRow>,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub shared_msg_decisions: Vec<String>,
-}
-
-impl DecisionDetail {
-    pub fn from_row(decision: DecisionRow) -> Self {
-        Self {
-            decision,
-            ..Self::default()
-        }
-    }
-}
-
 impl From<crate::tasks::TaskItem> for TaskRow {
     fn from(t: crate::tasks::TaskItem) -> Self {
         Self {
@@ -2267,7 +2119,6 @@ impl From<crate::tasks::TaskItem> for TaskRow {
                 .map(|s| s.as_str().to_string())
                 .unwrap_or_default(),
             blocked_reason: t.blocked_reason,
-            blocked_by_decision: t.blocked_by_decision,
             parent_id: t.parent_id,
             source: t.source,
             target_hosts: t.target_hosts,
@@ -2286,6 +2137,15 @@ impl From<crate::tasks::TaskItem> for TaskRow {
             updated_at: t.updated_at.format_or_empty(),
             closed_at: t.closed_at.format_or_empty(),
             version: t.version,
+            kind: t.kind.as_str().to_string(),
+            resolution: t.resolution,
+            outcome: t
+                .outcome
+                .map(|o| o.as_str().to_string())
+                .unwrap_or_default(),
+            check_rev: t.check_rev,
+            landed_rev: t.landed_rev,
+            origin_host: t.origin_host,
         }
     }
 }
@@ -2374,80 +2234,12 @@ impl From<crate::tasks::TaskDetail> for TaskDetail {
             refs: d.refs.into_iter().map(Into::into).collect(),
             deps: d.deps.into_iter().map(Into::into).collect(),
             children: d.children.into_iter().map(Into::into).collect(),
-            decisions: d.decisions.into_iter().map(Into::into).collect(),
             notes: d.notes.into_iter().map(Into::into).collect(),
             installs: d.installs.into_iter().map(Into::into).collect(),
             artifacts: d.artifacts.into_iter().map(Into::into).collect(),
             registered_check: d.registered_check.map(Into::into),
             registered_source_dir: d.registered_source_dir,
             install_skips: d.install_skips,
-        }
-    }
-}
-
-impl From<crate::tasks::DecisionOption> for DecisionOptionRow {
-    fn from(o: crate::tasks::DecisionOption) -> Self {
-        Self {
-            key: o.key,
-            label: o.label,
-            detail: o.detail,
-        }
-    }
-}
-
-impl From<crate::tasks::Decision> for DecisionRow {
-    fn from(d: crate::tasks::Decision) -> Self {
-        Self {
-            id: d.id,
-            item_id: d.item_id,
-            kind: d.kind.as_str().to_string(),
-            blocking: d.blocking,
-            question: d.question,
-            question_sha256: d.question_sha256,
-            options: d.options.into_iter().map(Into::into).collect(),
-            recommendation: d.recommendation,
-            needs: d.needs.as_str().to_string(),
-            asked_by: d.asked_by,
-            asked_at: d.asked_at.format_or_empty(),
-            status: d.status.as_str().to_string(),
-            answer_verbatim: d.answer_verbatim,
-            answer_kind: d.answer_kind.as_str().to_string(),
-            chosen_option: d.chosen_option,
-            answered_by: d.answered_by,
-            answered_host: d.answered_host,
-            answered_at: d.answered_at.format_or_empty(),
-            proof_kind: d
-                .proof_kind
-                .map(|p| p.as_str().to_string())
-                .unwrap_or_default(),
-            relayed_from_host: d.relayed_from_host,
-            relayed_msg_ref: d.relayed_msg_ref,
-            recorded_after_fact: d.recorded_after_fact,
-            relayed_msg_at: d.relayed_msg_at.format_or_empty(),
-            note_count: d.note_count,
-        }
-    }
-}
-
-impl From<crate::tasks::DecisionNote> for DecisionNoteRow {
-    fn from(n: crate::tasks::DecisionNote) -> Self {
-        Self {
-            id: n.id,
-            decision_id: n.decision_id,
-            author: n.author,
-            host: n.host,
-            body: n.body,
-            created_at: n.created_at.format_or_empty(),
-        }
-    }
-}
-
-impl From<crate::tasks::DecisionDetail> for DecisionDetail {
-    fn from(d: crate::tasks::DecisionDetail) -> Self {
-        Self {
-            decision: d.decision.into(),
-            notes: d.notes.into_iter().map(Into::into).collect(),
-            shared_msg_decisions: d.shared_msg_decisions,
         }
     }
 }

@@ -65,8 +65,8 @@ naming one that isn't there is an error, checked before anything happens.
 With none, the re-brief notes the revive and tells it not to announce itself
 unless mid-task or reporting. The re-brief names the doc's path, never its
 content, and appends an "Assigned work" block
-for the agent's non-terminal tasks (including in_progress items held across
-ended (gone)) and any decisions answered while it was stopped. It waits up to 15s for the agent to be
+for the agent's non-terminal tasks (including active items held across
+ended (gone)). It waits up to 15s for the agent to be
 at its prompt with an empty input line, then goes in as agent send sends
 (after any messages held for it); otherwise it is held, and goes in once
 it is (an agent at its workspace trust prompt gets it once the prompt is
@@ -250,7 +250,6 @@ pub fn revive_agent_local(
     }
 
     let case = svc.revive_case(name)?;
-    let stopped_at = agent_stopped_at(ctx, svc, &agent, &case);
     let mut out_resp = ReviveResponse {
         name: name.to_string(),
         ..Default::default()
@@ -326,7 +325,7 @@ pub fn revive_agent_local(
     if let Some((path, _)) = &doc {
         out_resp.handoff_path = path.to_string_lossy().into_owned();
     }
-    send_rebrief(ctx, &agent, caller, &doc, stopped_at)?;
+    send_rebrief(ctx, &agent, caller, &doc)?;
     out_resp.brief_sent = true;
     Ok(out_resp)
 }
@@ -342,7 +341,6 @@ pub(crate) fn resume_and_rebrief_after_stop(
     caller: &str,
 ) -> anyhow::Result<ReviveResponse> {
     let svc = ctx.service()?;
-    let stopped_at = Some(agent_bus::time_now());
     let resp = resume_agent(ctx, c, name, false, false)?;
     let mut out_resp = ReviveResponse {
         name: name.to_string(),
@@ -376,56 +374,9 @@ pub(crate) fn resume_and_rebrief_after_stop(
     if let Some((path, _)) = &doc {
         out_resp.handoff_path = path.to_string_lossy().into_owned();
     }
-    send_rebrief(ctx, &agent, caller, &doc, stopped_at)?;
+    send_rebrief(ctx, &agent, caller, &doc)?;
     out_resp.brief_sent = true;
     Ok(out_resp)
-}
-
-/// Captures when the agent's previous run stopped, BEFORE resume or take-over
-/// clears its `_status` state key and closes the run with `Time::now()`.
-fn agent_stopped_at(
-    ctx: &Ctx,
-    svc: &agent_service::AgentService,
-    agent: &Agent,
-    case: &ReviveCase,
-) -> Option<agent_bus::Time> {
-    let store_status_at = ctx
-        .store()
-        .ok()
-        .and_then(|s| {
-            s.get_state(&agent.name, agent_service::STATE_KEY_STATUS)
-                .ok()
-                .flatten()
-        })
-        .filter(|e| {
-            e.value == agent_service::AGENT_STATUS_ENDED.as_str() && !e.updated_at.is_zero()
-        })
-        .map(|e| agent_bus::Time(e.updated_at.0));
-    match case {
-        ReviveCase::Resume(info) => {
-            if !info.updated_at.is_zero() {
-                return Some(agent_bus::Time(info.updated_at.0));
-            }
-            if let Some(t) = store_status_at {
-                return Some(t);
-            }
-            if !info.reported_at.is_zero() {
-                return Some(agent_bus::Time(info.reported_at.0));
-            }
-        }
-        ReviveCase::TakeOver(_) => {
-            if let Some(t) = store_status_at {
-                return Some(t);
-            }
-            if let Ok(info) = svc.status_info(&agent.name)
-                && !info.reported_at.is_zero()
-            {
-                return Some(agent_bus::Time(info.reported_at.0));
-            }
-        }
-        ReviveCase::Running(_) | ReviveCase::Refuse(_) => {}
-    }
-    (!agent.created_at.is_zero()).then_some(agent_bus::Time(agent.created_at.0))
 }
 
 /// Why revive leaves an ended agent's pane alone, and what to do.
@@ -555,15 +506,13 @@ fn not_a_doc_words(e: &NotADoc) -> String {
 }
 
 /// Sends the re-brief (agent_fleet::handoff::rebrief plus the agent's assigned
-/// non-terminal tasks and decisions answered while stopped) once the agent can
-/// take it (AgentService::send_rebrief), and says what it sent and what
-/// became of it.
+/// non-terminal tasks) once the agent can take it (AgentService::send_rebrief),
+/// and says what it sent and what became of it.
 fn send_rebrief(
     ctx: &Ctx,
     agent: &Agent,
     caller: &str,
     doc: &RebriefDoc,
-    stopped_at: Option<agent_bus::Time>,
 ) -> anyhow::Result<()> {
     let svc = ctx.service()?;
     let name = &agent.name;
@@ -578,7 +527,7 @@ fn send_rebrief(
     ctx.write_out(&line)?;
     let path = doc.as_ref().map(|(p, _)| p.as_path());
     let local_host = local_verified_host(ctx);
-    let assigned = build_revive_assigned_work(ctx, name, &local_host, stopped_at);
+    let assigned = build_revive_assigned_work(ctx, name, &local_host);
     let mut body = handoff::rebrief(name, path);
     if !assigned.is_empty() {
         let trimmed = assigned.trim_end();

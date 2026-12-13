@@ -43,9 +43,9 @@ capped at the newest 200 by ended_at (departed_omitted counts any left out).
 Departed rows are keyed by name (newest ended run per name); legacy rows from
 stores without a runs table have an empty ended_at and still live: false. An
 older peer ignores --departed. --only selects specific slices (agents,
-sessions, friction, history, data, usage, tasks, decisions) so callers can
+sessions, friction, history, data, usage, tasks) so callers can
 refresh one part without scanning the rest; an older peer ignores it and this
-host trims its reply. Fleet tasks and decisions are fetched from the task store
+host trims its reply. Fleet tasks are fetched from the task store
 host through the tasks op (refused with --host). --fresh bypasses peers' manage
 reply cache (for event-triggered reads).
 --host shows one host; --hosts asks only the listed comma-separated hosts
@@ -73,7 +73,7 @@ Flags:
       --hosts string            Ask only these comma-separated hosts (this host only if named; config: manage.hosts; --hosts "" clears config)
       --json                    Print the view as one JSON document
       --local                   This host only, asking no peer
-      --only string             Only include these comma-separated slices (agents, sessions, friction, history, data, usage, practice, roster, tasks, decisions)
+      --only string             Only include these comma-separated slices (agents, sessions, friction, history, data, usage, practice, roster, tasks)
       --sessions int            Only the newest N sessions of each host, each with its subagents (0: all here, the newest 300 of a peer)
       --stale-days int          Flag a session that isn't running and wasn't written for this many days as stale (0: never; config: manage.stale_days) (default 14)
       --untracked               Include the sessions a person stopped tracking

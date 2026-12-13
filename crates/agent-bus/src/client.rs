@@ -2566,6 +2566,7 @@ fn clean_session_row(s: &mut agent_wire::SessionRow) {
 fn clean_friction_row(f: &mut agent_wire::FrictionRow) {
     let agent_wire::FrictionRow {
         id,
+        item_id,
         kind,
         status,
         summary,
@@ -2576,9 +2577,9 @@ fn clean_friction_row(f: &mut agent_wire::FrictionRow) {
         links,
         resolution,
         practice_path,
-        item_id,
     } = f;
     assert_clean_scalar(id);
+    sanitize_terminal_in_place(item_id);
     sanitize_terminal_in_place(kind);
     sanitize_terminal_in_place(status);
     sanitize_terminal_in_place(summary);
@@ -2589,7 +2590,6 @@ fn clean_friction_row(f: &mut agent_wire::FrictionRow) {
     clean_vec_string(links);
     sanitize_terminal_in_place(resolution);
     sanitize_terminal_in_place(practice_path);
-    sanitize_terminal_in_place(item_id);
 }
 
 fn clean_history_row(h: &mut agent_wire::HistoryRow) {
@@ -3946,6 +3946,7 @@ mod tests {
         }];
         let dirty_friction = vec![agent_wire::FrictionRow {
             id: 9,
+            item_id: dirty("hub-t9"),
             kind: dirty("bug"),
             status: dirty("open"),
             summary: dirty("sum"),
@@ -3956,7 +3957,6 @@ mod tests {
             links: vec![dirty("1@peer")],
             resolution: dirty("fixed"),
             practice_path: dirty("rules/AGENTS.md"),
-            item_id: dirty("hub-t9"),
         }];
         let dirty_history = vec![agent_wire::HistoryRow {
             at: dirty("2026-12-01T12:00:00Z"),
@@ -4553,6 +4553,7 @@ mod tests {
         let friction: Vec<agent_wire::FrictionRow> = (0..friction_count)
             .map(|i| agent_wire::FrictionRow {
                 id: 100 + i as i64,
+                item_id: format!("bench-host-t{}", 100 + i),
                 kind: if i.is_multiple_of(3) { "bug" } else { "docs" }.to_string(),
                 status: "open".to_string(),
                 summary: format!("Friction item #{i}: stream cursor edge case on reconnect"),
@@ -4573,7 +4574,6 @@ mod tests {
                 } else {
                     String::new()
                 },
-                item_id: format!("hub-t{}", 100 + i),
             })
             .collect();
 

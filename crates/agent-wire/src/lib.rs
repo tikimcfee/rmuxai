@@ -52,15 +52,13 @@ pub use events::{
 };
 pub use fleet::{
     AgentRow, Backup, ClaudeLimits, DEFAULT_HISTORY, DEFAULT_STALE_DAYS, DEFAULT_VIEW_SESSIONS,
-    DEFAULT_VIEW_USAGE_BUDGET_MS, DEPARTED_LIMIT, DataReport, DecisionDetail, DecisionNoteRow,
-    DecisionOptionRow, DecisionRow, ExtraUsage, FleetAgent, FleetFinding, FleetFriction,
-    FleetHandoff, FleetHost, FleetJob, FleetLongSession, FleetOutbox, FleetReport, FleetRequest,
-    FleetView,
-    Footprint, FrictionRow, HistoryRow, HostView, Limit, LlmUsage, ManageRequest, ManageView,
-    ManageViewRequest, MoneyUsage, OP_VIEW, QuotaBar, QuotaBars, SNAPSHOT_PATH, SessionRow,
-    SessionState, Slice, TaskArtifactRow, TaskDepRow, TaskDetail, TaskInstallRow, TaskNoteRow,
-    TaskRefRow, TaskRegisteredCheckRow, TaskRow, Tokens, Usage, canonical_slices, host_slices,
-    is_all_host_slices, is_all_slices, parse_slices,
+    DEFAULT_VIEW_USAGE_BUDGET_MS, DEPARTED_LIMIT, DataReport, ExtraUsage, FleetAgent, FleetFinding,
+    FleetFriction, FleetHandoff, FleetHost, FleetJob, FleetLongSession, FleetOutbox, FleetReport,
+    FleetRequest, FleetView, Footprint, FrictionRow, HistoryRow, HostView, Limit, LlmUsage,
+    ManageRequest, ManageView, ManageViewRequest, MoneyUsage, OP_VIEW, QuotaBar, QuotaBars,
+    SNAPSHOT_PATH, SessionRow, SessionState, Slice, TaskArtifactRow, TaskDepRow, TaskDetail,
+    TaskInstallRow, TaskNoteRow, TaskRefRow, TaskRegisteredCheckRow, TaskRow, Tokens, Usage,
+    canonical_slices, host_slices, is_all_host_slices, is_all_slices, parse_slices,
 };
 pub use local_ops::{
     FrictionPeerOutcome, FrictionPeerResult, FrictionResolveRequest, FrictionResolveResponse,
@@ -1014,10 +1012,9 @@ mod tests {
             task_req
         );
 
-        // Root `TaskDetail`/`DecisionDetail` remain the manage-view (`fleet`) shapes;
-        // RPC detail replies live under `agent_wire::tasks::{TaskDetail, DecisionDetail}`.
+        // Root `TaskDetail` remains the manage-view (`fleet`) shape;
+        // RPC detail replies live under `agent_wire::tasks::TaskDetail`.
         let _fleet_td: TaskDetail = fleet::TaskDetail::default();
-        let _fleet_dd: DecisionDetail = fleet::DecisionDetail::default();
         let rpc_reply = TaskReply::Detail(tasks::TaskDetail {
             item: TaskItem {
                 id: "hub-t1".into(),
@@ -1359,9 +1356,8 @@ mod tests {
             title: "add events".into(),
             body: "details".into(),
             state: TaskState::Blocked,
-            prev_state: Some(TaskState::InProgress),
-            blocked_reason: "waiting on decision".into(),
-            blocked_by_decision: true,
+            prev_state: Some(TaskState::Active),
+            blocked_reason: "waiting on review".into(),
             parent_id: "hub-t1".into(),
             source: "rmuxai".into(),
             target_hosts: vec!["hub".into(), "laptop-2".into()],
@@ -1381,39 +1377,13 @@ mod tests {
             updated_at: now,
             closed_at: Time::zero(),
             version: 5,
+            kind: TaskKind::Report,
+            resolution: "fixed in abcdef1".into(),
+            outcome: Some(TaskOutcome::Commit),
+            check_rev: "abcdef1".into(),
+            landed_rev: "fedcba9".into(),
+            origin_host: "laptop-2".into(),
             ..Default::default()
-        };
-        let dec = Decision {
-            id: "hub-d4".into(),
-            item_id: "hub-t17".into(),
-            kind: DecisionKind::Install,
-            blocking: true,
-            question: "Install now?".into(),
-            question_sha256: "deadbeef".into(),
-            options: vec![DecisionOption {
-                key: "a".into(),
-                label: "Yes".into(),
-                detail: "deploy to all".into(),
-            }],
-            recommendation: "a".into(),
-            needs: DecisionNeeds::Person,
-            asked_by: "lead@hub".into(),
-            asked_at: now,
-            status: DecisionStatus::Answered,
-            answer_verbatim: "yes".into(),
-            answer_kind: AnswerKind::Verbatim,
-            chosen_option: "a".into(),
-            answered_by: "operator".into(),
-            answered_host: "hub".into(),
-            answered_at: now,
-            proof_kind: Some(ProofKind::Relayed),
-            relayed_from_host: "phone".into(),
-            relayed_msg_ref: "hub:42".into(),
-            proof_key_id: "k1".into(),
-            proof_sig: "s1".into(),
-            recorded_after_fact: true,
-            relayed_msg_at: now,
-            note_count: 1,
         };
         let td = tasks::TaskDetail {
             item: item.clone(),
@@ -1442,7 +1412,6 @@ mod tests {
                 updated_at: now,
                 ..Default::default()
             }],
-            decisions: vec![dec.clone()],
             notes: vec![TaskNote {
                 id: 9,
                 item_id: "hub-t17".into(),
@@ -1475,18 +1444,7 @@ mod tests {
             }),
             registered_source_dir: "/srv/rmuxai".into(),
             install_skips: BTreeMap::from([("laptop-2".into(), "dirty".into())]),
-        };
-        let dd = tasks::DecisionDetail {
-            decision: dec,
-            notes: vec![DecisionNote {
-                id: 1,
-                decision_id: "hub-d4".into(),
-                author: "lead@hub".into(),
-                host: "hub".into(),
-                body: "confirmed".into(),
-                created_at: now,
-            }],
-            shared_msg_decisions: vec!["hub-d5".into()],
+            ..Default::default()
         };
 
         // Direct From conversions must match JSON wire deserialization identically.
@@ -1494,11 +1452,12 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&td).unwrap()).unwrap();
         let td_direct = fleet::TaskDetail::from(td);
         assert_eq!(td_direct, td_via_json);
-
-        let dd_via_json: fleet::DecisionDetail =
-            serde_json::from_str(&serde_json::to_string(&dd).unwrap()).unwrap();
-        let dd_direct = fleet::DecisionDetail::from(dd);
-        assert_eq!(dd_direct, dd_via_json);
+        assert_eq!(td_direct.item.kind, "report");
+        assert_eq!(td_direct.item.outcome, "commit");
+        assert_eq!(td_direct.item.resolution, "fixed in abcdef1");
+        assert_eq!(td_direct.item.check_rev, "abcdef1");
+        assert_eq!(td_direct.item.landed_rev, "fedcba9");
+        assert_eq!(td_direct.item.origin_host, "laptop-2");
 
         // Zero timestamps convert to empty strings (matching `manage.rs` rows).
         let zero_item = fleet::TaskRow::from(TaskItem::default());
@@ -1506,11 +1465,7 @@ mod tests {
         assert_eq!(zero_item.updated_at, "");
         assert_eq!(zero_item.claimed_at, "");
         assert_eq!(zero_item.closed_at, "");
-        let zero_dec = fleet::DecisionRow::from(Decision::default());
-        assert_eq!(zero_dec.asked_at, "");
-        assert_eq!(zero_dec.answered_at, "");
-        assert_eq!(zero_dec.relayed_msg_at, "");
-        assert_eq!(zero_dec.proof_kind, "");
+        assert_eq!(zero_item.kind, "task");
     }
 
     #[test]

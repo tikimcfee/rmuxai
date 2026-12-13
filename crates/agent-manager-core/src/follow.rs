@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use agent_manage::{DecisionDetail, MessageLine, Slice, TaskDetail};
+use agent_manage::{MessageLine, Slice, TaskDetail};
 pub use agent_wire::{KindedEvent, TaskReply};
 use serde::Deserialize;
 
@@ -96,7 +96,7 @@ pub enum BusLine {
         up: bool,
     },
     /// A part of a host's store changed (`what`: `friction`, `history`, `roster`, `tasks`,
-    /// `decisions`, or `""` from an older host).
+    /// or `""` from an older host).
     Changed {
         host: String,
         what: String,
@@ -345,27 +345,25 @@ pub struct HostRead {
     pub departed: bool,
 }
 
-/// Which fleet item kind a single-item refresh reads (`agent task show` or `agent decide show`).
+/// Which fleet item kind a single-item refresh reads (`agent task show`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ItemKind {
     Task,
-    Decision,
 }
 
 impl ItemKind {
     pub fn slice(self) -> Slice {
         match self {
             ItemKind::Task => Slice::Tasks,
-            ItemKind::Decision => Slice::Decisions,
         }
     }
 }
 
-/// Maximum concurrent single-item reads (`agent task/decide show --json`) in flight at
+/// Maximum concurrent single-item reads (`agent task show --json`) in flight at
 /// once. Exceeding this cap falls back to a single fleet slice refresh.
 pub const MAX_IN_FLIGHT_ITEM_READS: usize = 4;
 
-/// Validates that `id` has the exact `<host>-t<n>` (Task) or `<host>-d<n>` (Decision) shape
+/// Validates that `id` has the exact `<host>-t<n>` (Task) shape
 /// produced by the task store, rejecting empty strings, flags (`--...`), whitespace, control
 /// chars, oversized ids, or cross-kind ids.
 pub fn is_valid_item_id(kind: ItemKind, id: &str) -> bool {
@@ -374,7 +372,6 @@ pub fn is_valid_item_id(kind: ItemKind, id: &str) -> bool {
     }
     let sep = match kind {
         ItemKind::Task => "-t",
-        ItemKind::Decision => "-d",
     };
     let Some((host, num)) = id.rsplit_once(sep) else {
         return false;
@@ -405,8 +402,8 @@ pub fn is_valid_item_id(kind: ItemKind, id: &str) -> bool {
     nb.all(|b| b.is_ascii_digit())
 }
 
-/// A single-item read to start after `Changed { what: "tasks" | "decisions", id }` (or when
-/// selecting a task/decision to load its full detail).
+/// A single-item read to start after `Changed { what: "tasks", id }` (or when
+/// selecting a task to load its full detail).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ItemRead {
     pub seq: u64,
@@ -415,14 +412,11 @@ pub struct ItemRead {
 }
 
 impl ItemRead {
-    /// Maps this item detail read (`task show` / `decide show`) to its typed
+    /// Maps this item detail read (`task show`) to its typed
     /// `OP_TASKS` RPC call targeting the fleet task store (`"tasks"`).
     pub fn to_rpc(&self) -> crate::commands::ActionRpc {
         let action = match self.kind {
             ItemKind::Task => agent_wire::TaskAction::Show {
-                id: self.id.clone(),
-            },
-            ItemKind::Decision => agent_wire::TaskAction::DecideShow {
                 id: self.id.clone(),
             },
         };
@@ -431,7 +425,7 @@ impl ItemRead {
             op: agent_wire::OP_TASKS,
             target: crate::commands::RpcTarget::Tasks,
             payload: serde_json::to_value(&req)
-                .expect("TaskRequest Show/DecideShow serialization cannot fail"),
+                .expect("TaskRequest Show serialization cannot fail"),
         }
     }
 
@@ -442,16 +436,8 @@ impl ItemRead {
             (ItemKind::Task, TaskReply::Detail(detail)) => {
                 Ok(ItemAnswer::Task(Box::new(detail.into())))
             }
-            (ItemKind::Decision, TaskReply::DecisionDetail(detail)) => {
-                Ok(ItemAnswer::Decision(Box::new(detail.into())))
-            }
             (ItemKind::Task, other) => Err(format!(
                 "unexpected task show reply for {}: expected detail, got {}",
-                self.id,
-                task_reply_kind(&other)
-            )),
-            (ItemKind::Decision, other) => Err(format!(
-                "unexpected decide show reply for {}: expected decision_detail, got {}",
                 self.id,
                 task_reply_kind(&other)
             )),
@@ -474,24 +460,18 @@ fn task_reply_kind(reply: &TaskReply) -> &'static str {
         TaskReply::Import(_) => "import",
         TaskReply::Config(_) => "config",
         TaskReply::CheckScript(_) => "check_script",
-        TaskReply::Decision(_) => "decision",
-        TaskReply::Decisions(_) => "decisions",
-        TaskReply::DecisionDetail(_) => "decision_detail",
-        TaskReply::DecisionAnswered(_) => "decision_answered",
-        TaskReply::DecisionRecorded(_) => "decision_recorded",
-        TaskReply::DecisionNote(_) => "decision_note",
         TaskReply::PracticeProposal(_) => "practice_proposal",
         TaskReply::PracticeProposals(_) => "practice_proposals",
         TaskReply::OutboxApplied(_) => "outbox_applied",
+        _ => "other",
     }
 }
 
-/// What a single-item read (`agent task show <id> --json` or `agent decide show <id> --json`)
+/// What a single-item read (`agent task show <id> --json`)
 /// returns to [`crate::Model::item_read_done`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ItemAnswer {
     Task(Box<TaskDetail>),
-    Decision(Box<DecisionDetail>),
 }
 
 /// Which reads run, and which answer each `(host, slice)` or fleet item shows.
@@ -808,13 +788,11 @@ mod tests {
     }
 
     #[test]
-    fn validates_task_and_decision_item_ids() {
+    fn validates_task_item_ids() {
         assert!(is_valid_item_id(ItemKind::Task, "hub-t1"));
         assert!(is_valid_item_id(ItemKind::Task, "my-host.2_a-t42"));
-        assert!(is_valid_item_id(ItemKind::Decision, "hub-d17"));
 
         assert!(!is_valid_item_id(ItemKind::Task, "hub-d1"));
-        assert!(!is_valid_item_id(ItemKind::Decision, "hub-t1"));
         assert!(!is_valid_item_id(ItemKind::Task, "--help"));
         assert!(!is_valid_item_id(ItemKind::Task, "-host-t1"));
         assert!(!is_valid_item_id(ItemKind::Task, "hub-t0"));
@@ -1017,11 +995,8 @@ mod tests {
     }
 
     #[test]
-    fn item_read_answer_converts_task_and_decision_replies_and_rejects_mismatches() {
-        use agent_wire::{
-            Decision, DecisionKind, DecisionNeeds, DecisionStatus, ProofKind, TaskItem, TaskState,
-            TaskStoreInfo, Time, tasks as wire_tasks,
-        };
+    fn item_read_answer_converts_task_replies_and_rejects_mismatches() {
+        use agent_wire::{TaskItem, TaskState, TaskStoreInfo, Time, tasks as wire_tasks};
 
         let now = Time::date_utc(2026, 12, 9, 11, 0, 0, 0);
         let task_read = ItemRead {
@@ -1029,17 +1004,12 @@ mod tests {
             kind: ItemKind::Task,
             id: "hub-t9".into(),
         };
-        let dec_read = ItemRead {
-            seq: 2,
-            kind: ItemKind::Decision,
-            id: "hub-d3".into(),
-        };
 
         let wire_td = wire_tasks::TaskDetail {
             item: TaskItem {
                 id: "hub-t9".into(),
                 title: "wire events".into(),
-                state: TaskState::InProgress,
+                state: TaskState::Active,
                 created_at: now,
                 updated_at: now,
                 version: 2,
@@ -1048,52 +1018,13 @@ mod tests {
             registered_source_dir: "/srv/rmuxai".into(),
             ..Default::default()
         };
-        let wire_dd = wire_tasks::DecisionDetail {
-            decision: Decision {
-                id: "hub-d3".into(),
-                item_id: "hub-t9".into(),
-                kind: DecisionKind::Design,
-                question: "Ship it?".into(),
-                needs: DecisionNeeds::Relay,
-                status: DecisionStatus::Answered,
-                proof_kind: Some(ProofKind::UiDirect),
-                asked_at: now,
-                answered_at: now,
-                ..Default::default()
-            },
-            shared_msg_decisions: vec!["hub-d4".into()],
-            ..Default::default()
-        };
 
         let task_ans = task_read
             .answer(TaskReply::Detail(wire_td.clone()))
             .expect("task detail converts");
         assert_eq!(
             task_ans,
-            ItemAnswer::Task(Box::new(TaskDetail::from(wire_td.clone())))
-        );
-
-        let dec_ans = dec_read
-            .answer(TaskReply::DecisionDetail(wire_dd.clone()))
-            .expect("decision detail converts");
-        assert_eq!(
-            dec_ans,
-            ItemAnswer::Decision(Box::new(DecisionDetail::from(wire_dd.clone())))
-        );
-
-        // Cross-kind and non-detail replies return clear errors.
-        let cross_task = task_read
-            .answer(TaskReply::DecisionDetail(wire_dd))
-            .unwrap_err();
-        assert!(
-            cross_task.contains("expected detail, got decision_detail"),
-            "{cross_task}"
-        );
-
-        let cross_dec = dec_read.answer(TaskReply::Detail(wire_td)).unwrap_err();
-        assert!(
-            cross_dec.contains("expected decision_detail, got detail"),
-            "{cross_dec}"
+            ItemAnswer::Task(Box::new(TaskDetail::from(wire_td)))
         );
 
         let other = task_read
