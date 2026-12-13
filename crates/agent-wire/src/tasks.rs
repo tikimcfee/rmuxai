@@ -1004,6 +1004,14 @@ pub struct TaskLandCheck {
         skip_serializing_if = "String::is_empty"
     )]
     pub scan_source: String,
+    /// The scanned tip the run started from (empty on a first scan): the
+    /// store records `published_tip` only over this one (schema v3).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub previous_tip: String,
 }
 
 /// Verified direct child revision whose head ref is an ancestor of a parent
@@ -1220,6 +1228,21 @@ pub struct TaskUpdateRequest {
     pub rm_resolves: Vec<String>,
 }
 
+/// A task store's typed refusal: the request can never succeed as sent (a
+/// closing rule, a link to a non-report, a landing from another remote), as
+/// opposed to a failure a retry may get past. Carried across the bus as
+/// `RPCResponse::refused`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskRefused(pub String);
+
+impl std::fmt::Display for TaskRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TaskRefused {}
+
 /// Request payload for recording land-check's scanned tip when a run had
 /// nothing to land (schema v3).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1233,6 +1256,10 @@ pub struct TaskLandScanRequest {
     /// The checkout's source URL.
     #[serde(default, deserialize_with = "null_default")]
     pub source_url: String,
+    /// The scanned tip the run started from (empty on a first scan): the
+    /// store records `published_tip` only over this one.
+    #[serde(default, deserialize_with = "null_default")]
+    pub previous_tip: String,
 }
 
 /// Request payload for `task block`.

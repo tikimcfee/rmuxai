@@ -2256,7 +2256,8 @@ fn failed_v3_migration_keeps_the_store_open_refuses_tasks_and_retries() {
     // A v2 binary still writing between attempts (M1), and a v2 done row
     // with a landed revision but no landing transition (M3).
     conn.execute(
-        "UPDATE task_items SET title = 'written after the failed attempt' WHERE id = 'hub-t8'",
+        "UPDATE task_items SET title = 'written after the failed attempt', version = version + 1,
+             updated_at = '2026-12-12T00:00:00Z' WHERE id = 'hub-t8'",
         [],
     )
     .unwrap();
@@ -2460,4 +2461,38 @@ fn legacy_refs_resolve_items_and_links_round_trip() {
     let rr = listed.iter().find(|x| x.id == r.id).unwrap();
     assert_eq!(rr.links.len(), 1);
     assert_eq!(s.open_children_count(&t.id).unwrap(), 0);
+}
+
+#[test]
+fn a_failing_migration_copies_the_backup_again_only_after_a_v2_write() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = temp_dir();
+    let path = dir.path().join("rmuxai.db");
+    seed_v2_store(&path);
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE task_items SET state = 'bogus' WHERE id = 'hub-t9'",
+            [],
+        )
+        .unwrap();
+    let backup = dir.path().join("rmuxai.db.pre-v3");
+    let inode = || std::fs::metadata(&backup).unwrap().ino();
+    drop(Store::open(&path).unwrap());
+    let first = inode();
+    // Opens with no v2 write in between keep the backup.
+    drop(Store::open(&path).unwrap());
+    drop(Store::open(&path).unwrap());
+    assert_eq!(inode(), first, "no copy without a change");
+    // A v2 write since the backup: the next attempt replaces it.
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE task_items SET version = version + 1, updated_at = '2026-12-12T00:00:00Z'
+             WHERE id = 'hub-t8'",
+            [],
+        )
+        .unwrap();
+    drop(Store::open(&path).unwrap());
+    assert_ne!(inode(), first, "replaced after a v2 write");
 }

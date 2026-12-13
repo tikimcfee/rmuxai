@@ -91,8 +91,9 @@ pub use tasks::{
     TaskDoneRequest, TaskExportMeta, TaskExportRecord, TaskExportReply, TaskImportReply,
     TaskImportRequest, TaskInstall, TaskInstallSource, TaskItem, TaskLandCheck,
     TaskLandScanRequest, TaskListRequest, TaskMarkArtifactsCleanedRequest, TaskNote, TaskNoteKind,
-    TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRef, TaskRefInput, TaskRegisteredCheck,
-    TaskReply, TaskRequest, TaskState, TaskStoreInfo, TaskUpdateRequest, TaskWhereReply,
+    TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRef, TaskRefInput, TaskRefused,
+    TaskRegisteredCheck, TaskReply, TaskRequest, TaskState, TaskStoreInfo, TaskUpdateRequest,
+    TaskWhereReply,
 };
 pub use tasks::{
     FRICTION_MOVED_REFUSAL, LegacyRecord, LegacySource, LegacyVote, OutboxAction,
@@ -625,6 +626,7 @@ mod tests {
     fn rpc_response_round_trip() {
         let ok = RPCResponse {
             error: String::new(),
+            refused: false,
             data: Some(serde_json::value::to_raw_value(&42i32).unwrap()),
         };
         let raw = serde_json::to_string(&ok).unwrap();

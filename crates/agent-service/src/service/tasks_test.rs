@@ -6016,15 +6016,20 @@ fn fix_round_land_scan_keys_scan_source_and_list_stale_check() {
     let env = TaskTestEnv::new("hub");
     let c = lead("hub");
 
-    // L8 + L4: the scan action records under the lowercased source.
-    for spelling in ["RMUXAI", "rmuxai"] {
+    // L8 + L4: the scan action records under the lowercased source; each run
+    // names the tip it started from (C10).
+    for (spelling, previous, tip) in [
+        ("RMUXAI", String::new(), sha('a')),
+        ("rmuxai", sha('a'), sha('d')),
+    ] {
         let TaskReply::Config(cfg) = env
             .run(
                 &c,
                 TaskAction::LandScan(agent_bus::TaskLandScanRequest {
                     source: spelling.into(),
-                    published_tip: sha('a'),
+                    published_tip: tip.clone(),
                     source_url: "github.com/example/rmuxai".into(),
+                    previous_tip: previous,
                 }),
             )
             .unwrap()
@@ -6032,8 +6037,29 @@ fn fix_round_land_scan_keys_scan_source_and_list_stale_check() {
             panic!("config reply")
         };
         assert_eq!(cfg.land_scans.len(), 1, "one key: {:?}", cfg.land_scans);
-        assert_eq!(cfg.land_scans.get("rmuxai"), Some(&sha('a')));
+        assert_eq!(cfg.land_scans.get("rmuxai"), Some(&tip));
     }
+    // C10: a run that read an older tip cannot record over a newer one; the
+    // error is one a rerun gets past, so it is not marked refused.
+    let err = env
+        .run(
+            &c,
+            TaskAction::LandScan(agent_bus::TaskLandScanRequest {
+                source: "rmuxai".into(),
+                published_tip: sha('e'),
+                source_url: "github.com/example/rmuxai".into(),
+                previous_tip: sha('a'),
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains(
+            "the last scan of rmuxai moved to dddddddddddd since this run read aaaaaaaaaaaa"
+        ),
+        "{err:#}"
+    );
+    assert!(!agent_bus::is_refused(&err));
+    assert!(agent_store::task_items::is_retryable_store_error(&err));
     // The pin holds for the scan action too.
     let err = env
         .run(
@@ -6042,6 +6068,7 @@ fn fix_round_land_scan_keys_scan_source_and_list_stale_check() {
                 source: "rmuxai".into(),
                 published_tip: sha('b'),
                 source_url: "github.com/forged/rmuxai".into(),
+                previous_tip: sha('d'),
             }),
         )
         .unwrap_err();
@@ -6088,4 +6115,31 @@ fn fix_round_land_scan_keys_scan_source_and_list_stale_check() {
     let it = items.iter().find(|i| i.id == t.id).unwrap();
     assert_eq!(it.check_rev, sha('9'));
     assert_eq!(it.head_rev, sha('c'), "the check is stale against the head");
+}
+
+#[test]
+fn an_existing_link_added_again_changes_nothing_on_the_report() {
+    let env = TaskTestEnv::new("hub");
+    let c = lead("hub");
+    let r = report_item(&env, "a report");
+    let t = env.create(&c, "resolver");
+    let link = || {
+        item_of(env.run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                add_resolves: vec![r.clone()],
+                ..update(&t.id)
+            })),
+        ))
+    };
+    link();
+    let rv = show(&env, &c, &r).item.version;
+    let notes = show(&env, &c, &t.id).notes.len();
+    link();
+    assert_eq!(show(&env, &c, &r).item.version, rv, "no second bump");
+    assert_eq!(
+        show(&env, &c, &t.id).notes.len(),
+        notes,
+        "no second resolves note"
+    );
 }

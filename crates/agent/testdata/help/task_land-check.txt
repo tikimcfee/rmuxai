@@ -35,12 +35,13 @@ Examples:
   agent task land-check --source rmuxai --json
 
 Flags:
-      --dir string      Local checkout directory of the source (default: current directory, else the source's checkout registered on the store host)
-  -h, --help            help for land-check
-      --json            Print land-check summary as JSON
-      --refresh         Refresh remote tracking state before checking published default line (requires an interactive terminal; refused for agents)
-      --source string   Source name whose tasks and commits should be checked for landing
-      --store string    Target task store host (default: local store or all active stores)
+      --dir string           Local checkout directory of the source (default: current directory, else the source's checkout registered on the store host)
+  -h, --help                 help for land-check
+      --json                 Print land-check summary as JSON
+      --refresh              Refresh remote tracking state before checking published default line (requires an interactive terminal; refused for agents)
+      --rescan-from string   Scan from this revision on the published line instead of the last recorded tip, after the line was rewound (a person at a terminal only; refused for agents)
+      --source string        Source name whose tasks and commits should be checked for landing
+      --store string         Target task store host (default: local store or all active stores)
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)

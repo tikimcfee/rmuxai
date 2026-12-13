@@ -33,6 +33,17 @@ const V3_MIGRATION_ERROR_KEY: &str = "v3_migration_error";
 /// source (`land_scan:<source>`, design S0 §9).
 const LAND_SCAN_KEY_PREFIX: &str = "land_scan:";
 
+/// Whether `err` is a failure a retry may get past: a storage or I/O error,
+/// or a version conflict (the item changed under the caller).
+pub fn is_retryable_store_error(err: &anyhow::Error) -> bool {
+    err.chain().any(|e| {
+        e.downcast_ref::<rusqlite::Error>().is_some()
+            || e.downcast_ref::<std::io::Error>().is_some()
+            || e.downcast_ref::<TaskUpdateConflictError>().is_some()
+            || e.downcast_ref::<LandScanMovedError>().is_some()
+    })
+}
+
 /// Bumps `id`'s version and `updated_at` for a change outside its own row
 /// (a link to or from it), so version-gated views refresh.
 pub(crate) fn bump_item_tx(tx: &Connection, id: &str, now: Time) -> Result<()> {
@@ -44,11 +55,58 @@ pub(crate) fn bump_item_tx(tx: &Connection, id: &str, now: Time) -> Result<()> {
     Ok(())
 }
 
-/// Writes `land_scan:<source>` and `land_url:<source>`, the source name
-/// lowercased so every spelling of it reads and writes one key.
-fn set_land_scan_tx(tx: &Connection, source: &str, tip: &str, url: &str) -> Result<()> {
+/// The recorded scan tip moved since the run read it (another run recorded
+/// first): a rerun starts from the new one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LandScanMovedError {
+    pub source: String,
+    pub expected: String,
+    pub recorded: String,
+}
+
+impl std::fmt::Display for LandScanMovedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let short = |s: &str| -> String {
+            if s.is_empty() {
+                "none".to_string()
+            } else {
+                s.chars().take(12).collect()
+            }
+        };
+        write!(
+            f,
+            "the last scan of {} moved to {} since this run read {}: run land-check again",
+            self.source,
+            short(&self.recorded),
+            short(&self.expected)
+        )
+    }
+}
+
+impl std::error::Error for LandScanMovedError {}
+
+/// Writes `land_scan:<source>` and `land_url:<source>` over `previous` (the
+/// tip the run read, empty for none), the source name lowercased so every
+/// spelling of it reads and writes one key.
+fn set_land_scan_tx(
+    tx: &Connection,
+    source: &str,
+    tip: &str,
+    url: &str,
+    previous: &str,
+) -> Result<()> {
     let source = source.trim().to_ascii_lowercase();
-    set_meta_key(tx, &format!("{LAND_SCAN_KEY_PREFIX}{source}"), tip)?;
+    let key = format!("{LAND_SCAN_KEY_PREFIX}{source}");
+    let recorded = get_meta_key(tx, &key)?.unwrap_or_default();
+    if !recorded.trim().eq_ignore_ascii_case(previous.trim()) {
+        return Err(LandScanMovedError {
+            source,
+            expected: previous.trim().to_string(),
+            recorded,
+        }
+        .into());
+    }
+    set_meta_key(tx, &key, tip)?;
     set_meta_key(tx, &format!("{LAND_URL_KEY_PREFIX}{source}"), url)
 }
 
@@ -431,15 +489,24 @@ fn ensure_v3_indexes(conn: &Connection) -> Result<()> {
 /// `VACUUM INTO '<db>.pre-v3'`, made once: skipped when the file exists, and
 /// published with a hard link from a private temporary file so a racing opener
 /// or an interrupted copy never leaves a partial backup under the real name.
+///
+/// After a failed attempt the store stayed v2 and may have taken writes: a
+/// retry replaces the backup, but only when the v2 data changed since it was
+/// made ([`V3_BACKUP_FINGERPRINT_KEY`]), so a migration that keeps failing does
+/// not copy the whole store on every open. A copy that turns out to be past
+/// v2 (another opener migrated meanwhile) is never published.
 fn backup_pre_v3(conn: &Connection) -> Result<()> {
     let Some(path) = conn.path().filter(|p| !p.is_empty()) else {
         return Ok(());
     };
     let backup = format!("{path}{PRE_V3_BACKUP_SUFFIX}");
-    // After a failed attempt the store stayed v2 and may have taken writes
-    // since: the retry replaces the backup rather than keeping a stale one.
+    let exists = std::path::Path::new(&backup).exists();
     let retry = get_meta_key(conn, V3_MIGRATION_ERROR_KEY)?.is_some();
-    if std::path::Path::new(&backup).exists() && !retry {
+    let fingerprint = v2_data_fingerprint(conn)?;
+    if exists
+        && (!retry
+            || get_meta_key(conn, V3_BACKUP_FINGERPRINT_KEY)?.as_deref() == Some(&fingerprint))
+    {
         return Ok(());
     }
     let tmp = format!(
@@ -451,17 +518,66 @@ fn backup_pre_v3(conn: &Connection) -> Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(anyhow!(e).context(format!("backing up the v2 task store to {backup}")));
     }
-    let published = if retry {
+    let copied_version = Connection::open(&tmp)
+        .ok()
+        .and_then(|c| get_meta_key(&c, "schema_version").ok().flatten())
+        .and_then(|raw| parse_major_version(&raw).ok());
+    if copied_version != Some(TASK_STORE_SCHEMA_V2) {
+        let _ = std::fs::remove_file(&tmp);
+        return Ok(());
+    }
+    let published = if exists {
         std::fs::rename(&tmp, &backup)
     } else {
         std::fs::hard_link(&tmp, &backup)
     };
     let _ = std::fs::remove_file(&tmp);
     match published {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(anyhow!(e).context(format!("publishing the v2 task store backup {backup}"))),
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(e) => {
+            return Err(anyhow!(e).context(format!("publishing the v2 task store backup {backup}")));
+        }
     }
+    set_meta_key(conn, V3_BACKUP_FINGERPRINT_KEY, &fingerprint)
+}
+
+/// `task_meta` key: [`v2_data_fingerprint`] when `<db>.pre-v3` was made.
+const V3_BACKUP_FINGERPRINT_KEY: &str = "v3_backup_fingerprint";
+
+/// A cheap fingerprint of the v2 data a backup holds: per table its row count
+/// and largest rowid, and for items their version sum and latest update, so a
+/// v2 write since the backup changes it.
+fn v2_data_fingerprint(conn: &Connection) -> Result<String> {
+    let mut parts = Vec::new();
+    for table in [
+        "task_items",
+        "task_notes",
+        "task_refs",
+        "task_installs",
+        "task_artifacts",
+        "task_deps",
+        "decisions",
+        "decision_notes",
+        "friction",
+        "friction_votes",
+        "friction_links",
+        "findings",
+    ] {
+        if !has_table_conn(conn, table)? {
+            continue;
+        }
+        let sql = if table == "task_items" {
+            "SELECT COUNT(*) || ':' || IFNULL(MAX(rowid), 0) || ':' || IFNULL(SUM(version), 0) || ':' || IFNULL(MAX(updated_at), '') FROM task_items".to_string()
+        } else {
+            format!("SELECT COUNT(*) || ':' || IFNULL(MAX(rowid), 0) FROM {table}")
+        };
+        let v: String = conn
+            .query_row(&sql, [], |r| r.get(0))
+            .with_context(|| format!("fingerprinting {table}"))?;
+        parts.push(format!("{table}={v}"));
+    }
+    Ok(parts.join(","))
 }
 
 /// One v2 `task_items` row, as the v2 -> v3 migration reads it.
@@ -660,7 +776,7 @@ fn migrate_v2_to_v3_tx(conn: &Connection) -> Result<()> {
             }
         }
         conn.execute(
-            "DELETE FROM task_meta WHERE key IN (?, 'next_decision_seq')",
+            "DELETE FROM task_meta WHERE key IN (?, 'next_decision_seq', 'v3_backup_fingerprint')",
             [V3_MIGRATION_ERROR_KEY],
         )
         .context("clearing task_meta.v3_migration_error and next_decision_seq")?;
@@ -1369,14 +1485,18 @@ impl TaskMutateContext<'_> {
     }
 
     /// Links this item to `report_id` (`resolves` or `duplicate`); returns the
-    /// report's id. The report must be `kind = 'report'`.
-    pub fn add_link(&mut self, report_id: &str, kind: &str) -> Result<String> {
-        let rid = add_link_tx(self.tx, &self.item.id, report_id, kind, self.now)?;
+    /// report's id when the link is new, None when it already existed (then
+    /// nothing changes). The report must be `kind = 'report'`.
+    pub fn add_link(&mut self, report_id: &str, kind: &str) -> Result<Option<String>> {
+        let (rid, added) = add_link_tx(self.tx, &self.item.id, report_id, kind, self.now)?;
+        if !added {
+            return Ok(None);
+        }
         if kind == "resolves" {
             self.relinked.insert(rid.clone());
         }
         self.link_ends.insert(rid.clone());
-        Ok(rid)
+        Ok(Some(rid))
     }
 
     /// Removes this item's `kind` link to `report_id`; returns the report's id.
@@ -1398,8 +1518,8 @@ impl TaskMutateContext<'_> {
     /// (`task_meta.land_scan:<source>`) and `url` as the source URL it was
     /// scanned from (`task_meta.land_url:<source>`), in this mutation's
     /// transaction.
-    pub fn set_land_scan(&self, source: &str, tip: &str, url: &str) -> Result<()> {
-        set_land_scan_tx(self.tx, source, tip, url)
+    pub fn set_land_scan(&self, source: &str, tip: &str, url: &str, previous: &str) -> Result<()> {
+        set_land_scan_tx(self.tx, source, tip, url, previous)
     }
 
     /// Reads the current `is_head = 1` revision refs for this task inside the active
@@ -1823,13 +1943,14 @@ fn list_links_tx(tx: &Connection, id: &str) -> Result<Vec<TaskLinkRow>> {
 
 /// Adds a `resolves` (task -> report) or `duplicate` (report -> report) link.
 /// The far end must be a report (design S0 §6); an existing link is kept.
+/// Returns the report's id and whether the link is new.
 pub fn add_link_tx(
     tx: &Connection,
     task_id: &str,
     report_id: &str,
     kind: &str,
     now: Time,
-) -> Result<String> {
+) -> Result<(String, bool)> {
     let report = require_item_tx(tx, report_id)?;
     if !report.is_report() {
         bail!(
@@ -1845,12 +1966,13 @@ pub fn add_link_tx(
     if report.id == task_id {
         bail!("{task_id} cannot link to itself");
     }
-    tx.execute(
-        "INSERT OR IGNORE INTO task_links (task_id, report_id, kind, created_at) VALUES (?, ?, ?, ?)",
-        params![task_id, report.id, kind, time_nanos(&now)],
-    )
-    .with_context(|| format!("linking {task_id} {kind} {}", report.id))?;
-    Ok(report.id)
+    let n = tx
+        .execute(
+            "INSERT OR IGNORE INTO task_links (task_id, report_id, kind, created_at) VALUES (?, ?, ?, ?)",
+            params![task_id, report.id, kind, time_nanos(&now)],
+        )
+        .with_context(|| format!("linking {task_id} {kind} {}", report.id))?;
+    Ok((report.id, n == 1))
 }
 
 /// Removes a link; refuses one that does not exist.
@@ -2618,10 +2740,16 @@ impl Store {
     /// `source` in `task_meta.sources`.
     /// Records land-check's scanned tip and source URL for `source` when the
     /// run wrote nothing else (`task land-check` with nothing to land).
-    pub fn record_land_scan(&self, source: &str, tip: &str, url: &str) -> Result<()> {
+    pub fn record_land_scan(
+        &self,
+        source: &str,
+        tip: &str,
+        url: &str,
+        previous: &str,
+    ) -> Result<()> {
         self.in_write_tx(|tx| {
             check_schema_version_tx(tx)?;
-            set_land_scan_tx(tx, source, tip, url)
+            set_land_scan_tx(tx, source, tip, url, previous)
         })
     }
 
@@ -2823,8 +2951,10 @@ impl Store {
                 add_dep_tx(tx, &id, dep, now)?;
             }
             for r in &new.resolves {
-                let rid = add_link_tx(tx, &id, r, "resolves", now)?;
-                bump_item_tx(tx, &rid, now)?;
+                let (rid, added) = add_link_tx(tx, &id, r, "resolves", now)?;
+                if added {
+                    bump_item_tx(tx, &rid, now)?;
+                }
             }
             if new.claim {
                 let mut meta = BTreeMap::new();

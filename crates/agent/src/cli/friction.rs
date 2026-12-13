@@ -57,8 +57,6 @@ pub const FRICTION_SIMILAR_EXIT_CODE: i32 = 3;
 /// How far back add and +1 look for the caller's failed command.
 const FRICTION_ATTACH_WINDOW: TimeDelta = TimeDelta::minutes(15);
 
-/// Maximum short task sequence accepted in `t<N>`.
-const MAX_SHORT_TASK_SEQ: i64 = 1_000_000_000;
 
 /// Exact refusal returned by legacy `OP_FRICTION` and `OP_FRICTION_RESOLVE`
 /// handlers in schema v3.
@@ -209,18 +207,7 @@ fn parse_positive_friction_num(s: &str) -> Option<i64> {
     s.parse::<i64>().ok().filter(|n| *n >= 1)
 }
 
-pub(crate) fn is_short_task_id(s: &str) -> bool {
-    let Some(seq_str) = s.strip_prefix('t') else {
-        return false;
-    };
-    if seq_str.is_empty() || !seq_str.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
-    }
-    seq_str
-        .parse::<i64>()
-        .ok()
-        .is_some_and(|seq| (1..=MAX_SHORT_TASK_SEQ).contains(&seq) && seq.to_string() == seq_str)
-}
+pub(crate) use super::task_route::is_short_task_id;
 
 /// Formats a report item ID for printed hints: returns the short form `t<N>`
 /// when this host is the item's own store host (S0 decision 4), otherwise

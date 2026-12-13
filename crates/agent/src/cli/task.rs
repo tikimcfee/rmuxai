@@ -1283,6 +1283,13 @@ pub struct LandCheckArgs {
     )]
     pub refresh: bool,
     #[arg(
+        long = "rescan-from",
+        value_name = "string",
+        default_value = "",
+        help = "Scan from this revision on the published line instead of the last recorded tip, after the line was rewound (a person at a terminal only; refused for agents)"
+    )]
+    pub rescan_from: String,
+    #[arg(
         long = "store",
         value_name = "string",
         default_value = "",
@@ -1365,9 +1372,22 @@ fn land_scan_start(
     src: &agent_source::LocalSource,
     source: &str,
     old_tip: Option<&str>,
+    rescan_from: Option<&str>,
     tip: &str,
     items: &[TaskItem],
 ) -> anyhow::Result<(ScanStart, Option<String>)> {
+    // A person's explicit start, for a line rewound behind the last scan.
+    if let Some(from) = rescan_from {
+        if !src.contains(from, tip)? {
+            anyhow::bail!(
+                "--rescan-from {} is not on the published line at {}",
+                short_sha(from, 12),
+                short_sha(tip, 12)
+            );
+        }
+        let line = format!("rescanning from {} (--rescan-from)", short_sha(from, 12));
+        return Ok((ScanStart::From(from.to_string()), Some(line)));
+    }
     let first_run = |why: Option<String>| -> (ScanStart, Option<String>) {
         let oldest = items
             .iter()
@@ -1403,7 +1423,7 @@ fn land_scan_start(
     // would rescan old commits and move the recorded tip backwards.
     let behind = || {
         anyhow::anyhow!(
-            "this checkout is behind the last scan of {source} ({}): fetch first",
+            "this checkout is behind the last scan of {source} ({}): fetch first, or if the line was rewound, have a person run agent task land-check --source {source} --rescan-from <rev>",
             short_sha(old, 12)
         )
     };
@@ -1465,9 +1485,10 @@ pub(crate) fn trailer_task_ids(value: &str, store_host: &str) -> Result<Vec<Stri
 
 /// Whether a failed write may succeed on a rerun (the store was unavailable,
 /// or the item changed under the run) rather than being refused for good.
-fn land_write_is_transient(e: &anyhow::Error) -> bool {
-    super::task_route::is_store_unavailable(e)
-        || format!("{e:#}").contains("it changed since you read it")
+/// Anything else, unknown errors included, may succeed on a rerun: only the
+/// store's typed refusal, or `id` not existing, is permanent.
+fn land_write_is_transient(e: &anyhow::Error, id: &str) -> bool {
+    !(agent_bus::is_refused(e) || super::task_route::is_task_not_found(e, id))
 }
 
 /// Lines joined under `max` characters, ending with "… and N more" when
@@ -1518,9 +1539,15 @@ fn cap_text(s: &str, max: usize) -> String {
     out
 }
 
+/// A landed item: its id, parent and target hosts.
+type LandedItem = (String, String, Vec<String>);
+
 /// One landing write a run makes.
 struct PlannedLanding {
     id: String,
+    /// The item's own source: only a landing for `--source` carries the
+    /// scanned tip (the store refuses it on another source's item).
+    source: String,
     revision: String,
     req: TaskUpdateRequest,
     parent_id: String,
@@ -1550,6 +1577,18 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
     let checkout_url = task_source::required_remote_url(&src)?;
     let published_line = task_source::published_default_line(&src, person_refresh.as_ref())?;
     let tip = published_line.tip.clone();
+    let rescan_from = match args.rescan_from.trim() {
+        "" => None,
+        raw => {
+            if is_agent_or_ai_caller(ctx) {
+                anyhow::bail!(
+                    "--rescan-from moves land-check's recorded tip and is refused for agents: ask a person to run it"
+                );
+            }
+            PersonOnly::from_person_check(ctx.is_person())?;
+            Some(src.resolve_revision(raw)?.id)
+        }
+    };
 
     let reply = call_task_op(ctx, &args.store, None, TaskAction::ConfigShow, None)?;
     let TaskReply::Config(cfg) = reply else {
@@ -1623,7 +1662,14 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
     }
 
     // 1. The commits since the last scan.
-    let (start, range_note) = land_scan_start(&src, source, old_tip.as_deref(), &tip, &items)?;
+    let (start, range_note) = land_scan_start(
+        &src,
+        source,
+        old_tip.as_deref(),
+        rescan_from.as_deref(),
+        &tip,
+        &items,
+    )?;
     if let Some(line) = &range_note {
         let _ = writeln!(ctx.err(), "land-check: {line}");
     }
@@ -1760,7 +1806,7 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
                 reason: format!("unexpected task update reply: {other:?}"),
             }),
             Err(e) => {
-                transient_failure |= land_write_is_transient(&e);
+                transient_failure |= land_write_is_transient(&e, task_id);
                 left.push(LandCheckLeft {
                     id: task_id.clone(),
                     revision: String::new(),
@@ -1775,7 +1821,7 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
         let detail = match show(id) {
             Ok(d) => d,
             Err(e) => {
-                transient_failure |= land_write_is_transient(&e);
+                transient_failure |= land_write_is_transient(&e, id);
                 left.push(LandCheckLeft {
                     id: id.clone(),
                     revision: c.id.clone(),
@@ -1804,6 +1850,7 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
                 commit_resolution(c),
                 "",
             ),
+            source: detail.item.source.clone(),
             parent_id: detail.item.parent_id.clone(),
             target_hosts: detail.item.target_hosts.clone(),
             head: String::new(),
@@ -1814,7 +1861,7 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
         let detail = match show(id) {
             Ok(d) => d,
             Err(e) => {
-                transient_failure |= land_write_is_transient(&e);
+                transient_failure |= land_write_is_transient(&e, id);
                 left.push(LandCheckLeft {
                     id: id.clone(),
                     revision: c.id.clone(),
@@ -1850,6 +1897,7 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
                 commit_resolution(c),
                 "",
             ),
+            source: detail.item.source.clone(),
             parent_id: detail.item.parent_id.clone(),
             target_hosts: detail.item.target_hosts.clone(),
             head: String::new(),
@@ -2165,6 +2213,7 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
                 resolution,
                 &cand.batch_parent,
             ),
+            source: source.to_string(),
             parent_id: cand.parent_id,
             target_hosts: cand.target_hosts,
             head: cand.revision,
@@ -2235,15 +2284,18 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
     let mut landed_items: Vec<(String, String, Vec<String>)> = Vec::new(); // (id, parent, targets)
     let mut recorded_on = String::new();
     let mut untracked_withheld = false;
-    // Lands `p`; Err(true) is a failure a rerun could fix.
+    // Lands `p`: Ok also says whether it carried the scanned tip; Err(true)
+    // is a failure a rerun could fix.
     let land = |p: PlannedLanding,
                 record_scan: bool,
                 landed: &mut Vec<LandCheckLanded>,
                 left: &mut Vec<LandCheckLeft>|
-     -> Result<(String, String, Vec<String>), bool> {
+     -> Result<(LandedItem, bool), bool> {
         let mut req = p.req;
+        let record_scan = record_scan && p.source.trim().eq_ignore_ascii_case(source);
         if record_scan && let Some(lc) = req.land_check.as_mut() {
             lc.scan_source = source.to_string();
+            lc.previous_tip = old_tip.clone().unwrap_or_default();
         }
         let kind = req
             .land_check
@@ -2270,7 +2322,7 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
                     landed_revision: landed_rev,
                     version: it.version,
                 });
-                Ok((it.id, p.parent_id, p.target_hosts))
+                Ok(((it.id, p.parent_id, p.target_hosts), record_scan))
             }
             Ok(other) => {
                 left.push(LandCheckLeft {
@@ -2281,7 +2333,7 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
                 Err(true)
             }
             Err(e) => {
-                let transient = land_write_is_transient(&e);
+                let transient = land_write_is_transient(&e, &p.id);
                 left.push(LandCheckLeft {
                     id: p.id,
                     revision: p.revision,
@@ -2294,7 +2346,7 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
     let last = plan.pop();
     for p in plan {
         match land(p, false, &mut landed, &mut left) {
-            Ok(x) => landed_items.push(x),
+            Ok((x, _)) => landed_items.push(x),
             Err(t) => transient_failure |= t,
         }
     }
@@ -2326,13 +2378,25 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
         },
         short_sha(&tip, 12)
     );
+    // The last landing carries the tip only when no untracked commits wait
+    // to be recorded; otherwise their note or record goes in after every
+    // landing, and the tip with it (or by LandScan), so a landing that fails
+    // for now never leaves a note a rerun would write again.
+    if let Some(p) = last {
+        let record_scan = !transient_failure && untracked.is_empty();
+        match land(p, record_scan, &mut landed, &mut left) {
+            Ok((x, carried)) => {
+                landed_items.push(x);
+                scan_recorded = carried;
+            }
+            Err(t) => transient_failure |= t,
+        }
+    }
     let parent_for_note = if untracked.is_empty() {
         None
     } else {
-        shared_parent(&landed_items, last.as_ref().map(|p| &p.parent_id))
+        shared_parent(&landed_items, None)
     };
-    // Shared parent: the note goes first, and the last landing records the tip.
-    let mut note_ok = true;
     if let Some(parent) = &parent_for_note {
         if transient_failure {
             untracked_withheld = true;
@@ -2359,8 +2423,7 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
             ) {
                 Ok(_) => recorded_on = parent.clone(),
                 Err(e) => {
-                    note_ok = false;
-                    transient_failure |= land_write_is_transient(&e);
+                    transient_failure |= land_write_is_transient(&e, parent);
                     left.push(LandCheckLeft {
                         id: parent.clone(),
                         revision: String::new(),
@@ -2371,16 +2434,6 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
         }
     }
     let needs_record = !untracked.is_empty() && parent_for_note.is_none();
-    if let Some(p) = last {
-        let record_scan = !transient_failure && note_ok && !needs_record;
-        match land(p, record_scan, &mut landed, &mut left) {
-            Ok(x) => {
-                landed_items.push(x);
-                scan_recorded = record_scan;
-            }
-            Err(t) => transient_failure |= t,
-        }
-    }
     if needs_record && transient_failure {
         untracked_withheld = true;
     } else if needs_record {
@@ -2438,6 +2491,7 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
                         id: rec.id.clone(),
                         revision: tip.clone(),
                         req,
+                        source: source.to_string(),
                         parent_id: String::new(),
                         target_hosts: Vec::new(),
                         head: String::new(),
@@ -2447,15 +2501,15 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
                     &mut landed,
                     &mut left,
                 ) {
-                    Ok(_) => {
-                        scan_recorded = true;
+                    Ok((_, carried)) => {
+                        scan_recorded = carried;
                         recorded_on = rec.id;
                     }
                     Err(t) => {
                         transient_failure |= t;
                         // Cancel the record its landing left open, so no
                         // stray open batch record stays behind.
-                        let _ = call_task_op(
+                        if let Err(e) = call_task_op(
                             ctx,
                             &args.store,
                             Some(&rec.id),
@@ -2469,7 +2523,15 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
                                 ..Default::default()
                             })),
                             None,
-                        );
+                        ) {
+                            left.push(LandCheckLeft {
+                                id: rec.id.clone(),
+                                revision: tip.clone(),
+                                reason: format!(
+                                    "cancelling the batch record its landing left open: {e:#}"
+                                ),
+                            });
+                        }
                     }
                 }
             }
@@ -2502,6 +2564,7 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
                 source: source.to_string(),
                 published_tip: tip.clone(),
                 source_url: checkout_url.clone(),
+                previous_tip: old_tip.clone().unwrap_or_default(),
             }),
             None,
         ) {
