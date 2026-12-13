@@ -1283,7 +1283,7 @@ pub struct LandCheckArgs {
     pub refresh: bool,
     #[arg(
         long = "rescan-from",
-        value_name = "rev",
+        value_name = "string",
         default_value = "",
         help = "Scan from this revision on the published line instead of the last recorded tip, after the line was rewound (a person at a terminal only; refused for agents)"
     )]
