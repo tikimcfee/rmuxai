@@ -322,7 +322,9 @@ fn leaf_index_sync_keeps_friction_corpus_on_hub_error_and_matches_hub_doc_ids() 
     // 2. Reachable hub -> leaf `remote_friction_notes` matches hub's local doc IDs
     //    and metadata (legacy_uid, kind, cwd, accept_note) identically!
     let Some(busd) = crate::cli::testenv::busd_binary() else {
-        eprintln!("skipping live bus parity half: no agent-busd binary");
+        eprintln!(
+            "skipping leaf_index_sync_keeps_friction_corpus_on_hub_error_and_matches_hub_doc_ids live bus parity half: no agent-busd binary (run `cargo build -p agent-busd` or `make test`)"
+        );
         return;
     };
     let hub_dir = crate::cli::testenv::socket_temp_dir("ix-h-", "bus/control.sock");

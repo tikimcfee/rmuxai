@@ -7,11 +7,11 @@ original refused entry is no longer counted in `agent fleet` or listed by
 `agent task outbox`.
 
 Usage:
-  agent task outbox requeue <seq> [flags]
+  agent task requeue <seq> [flags]
 
 Examples:
-  agent task outbox requeue 2
-  agent task outbox requeue 2 --json
+  agent task requeue 2
+  agent task requeue 2 --json
 
 Flags:
   -h, --help   help for requeue

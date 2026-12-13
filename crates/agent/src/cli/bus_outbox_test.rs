@@ -11,7 +11,7 @@
 //! - hub local drain at start leaving transient errors pending without holding
 //!   back `serves/tasks`, while acking typed validation errors `refused`
 //! - remote transient store errors leaving entries pending for retry (O2)
-//! - `agent task outbox requeue` clearing the fleet refused count (R6/V6).
+//! - `agent task requeue` clearing the fleet refused count (R6/V6/C9).
 //!
 //! Uses real linked scratch `agent-busd` daemons with zero wall-clock sleeps
 //! and zero polling loops (every barrier is a Zenoh event or Condvar).
@@ -174,11 +174,11 @@ fn append_report(store: &Store, key: &str, created_by: &str, title: &str, kind: 
 #[test]
 fn outbox_drains_on_serves_tasks_liveliness_put_and_isolates_refusals() {
     let Some(bus) = start_linked_bus() else {
-        eprintln!("skipping: no agent-busd binary");
+        eprintln!(
+            "skipping outbox_drains_on_serves_tasks_liveliness_put_and_isolates_refusals: no agent-busd binary (run `cargo build -p agent-busd` or `make test`)"
+        );
         return;
     };
-
-    // Start leaf OutboxWatcher BEFORE hub serves OP_TASKS or declares serves/tasks.
     let watcher = OutboxWatcher::start_leaf(
         bus.leaf_conn.clone(),
         "laptop-2".into(),
@@ -312,7 +312,9 @@ fn outbox_drains_on_serves_tasks_liveliness_put_and_isolates_refusals() {
 #[test]
 fn outbox_transport_failure_leaves_pending_and_control_kick_wakes_drain() {
     let Some(bus) = start_linked_bus() else {
-        eprintln!("skipping: no agent-busd binary");
+        eprintln!(
+            "skipping outbox_transport_failure_leaves_pending_and_control_kick_wakes_drain: no agent-busd binary (run `cargo build -p agent-busd` or `make test`)"
+        );
         return;
     };
 
@@ -442,7 +444,9 @@ fn outbox_transport_failure_leaves_pending_and_control_kick_wakes_drain() {
 #[test]
 fn outbox_drains_at_start_when_hub_already_live() {
     let Some(bus) = start_linked_bus() else {
-        eprintln!("skipping: no agent-busd binary");
+        eprintln!(
+            "skipping outbox_drains_at_start_when_hub_already_live: no agent-busd binary (run `cargo build -p agent-busd` or `make test`)"
+        );
         return;
     };
 
@@ -627,7 +631,9 @@ fn hub_local_drain_leaves_transient_errors_pending_and_retries_on_wake() {
 #[test]
 fn outbox_remote_transient_store_error_leaves_pending_and_retries_cleanly() {
     let Some(bus) = start_linked_bus() else {
-        eprintln!("skipping: no agent-busd binary");
+        eprintln!(
+            "skipping outbox_remote_transient_store_error_leaves_pending_and_retries_cleanly: no agent-busd binary (run `cargo build -p agent-busd` or `make test`)"
+        );
         return;
     };
 
@@ -704,11 +710,11 @@ fn outbox_remote_transient_store_error_leaves_pending_and_retries_cleanly() {
     watcher.stop();
 }
 
-/// R6 / V6: `agent task outbox requeue SEQ` appends a new waiting row with a
+/// R6 / V6 / C9: `agent task requeue SEQ` appends a new waiting row with a
 /// fresh key and clears `agent fleet`'s refused count; once delivered, the
-/// outbox is empty.
+/// outbox is empty. `agent task outbox` stays read-only (no `requeue` child).
 #[test]
-fn task_outbox_requeue_clears_refused_count_and_delivers_on_retry() {
+fn task_requeue_clears_refused_count_and_delivers_on_retry() {
     let mut env = TestEnv::new();
     env.change_cfg(|c| c.host = "hub".into());
     env.ctx.set_termd(Arc::new(NoTerm));
@@ -735,11 +741,14 @@ fn task_outbox_requeue_clears_refused_count_and_delivers_on_retry() {
         }
     );
 
-    // `agent task outbox` shows #1 refused and hints `requeue`.
+    // `agent task outbox` shows #1 refused and hints `agent task requeue <seq>`.
     let (out, res) = env.run(&["task", "outbox"]);
     res.unwrap();
     assert!(out.contains("0 waiting, 1 refused"), "{out}");
-    assert!(out.contains("agent task outbox requeue <seq>"), "{out}");
+    assert!(out.contains("agent task requeue <seq>"), "{out}");
+    // C9: `task outbox` stays read-only; the old `task outbox requeue` path is rejected.
+    let (_, old_res) = env.run(&["task", "outbox", "requeue", &seq1.to_string()]);
+    assert!(old_res.is_err(), "task outbox must not accept requeue");
 
     // Now create hub-t1 so the retried vote can succeed.
     env.store()
@@ -763,7 +772,7 @@ fn task_outbox_requeue_clears_refused_count_and_delivers_on_retry() {
         .unwrap();
 
     // Requeue #1 via CLI (`#1` prefix accepted) -> refused count immediately drops to 0.
-    let (req_out, res) = env.run(&["task", "outbox", "requeue", &format!("#{seq1}"), "--json"]);
+    let (req_out, res) = env.run(&["task", "requeue", &format!("#{seq1}"), "--json"]);
     res.unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&req_out).unwrap();
     assert_eq!(parsed["requeued_from"], seq1);
@@ -781,7 +790,7 @@ fn task_outbox_requeue_clears_refused_count_and_delivers_on_retry() {
     );
 
     // Requeuing #1 again fails clearly.
-    let (_, dup_res) = env.run(&["task", "outbox", "requeue", &seq1.to_string()]);
+    let (_, dup_res) = env.run(&["task", "requeue", &seq1.to_string()]);
     assert!(dup_res.is_err());
 
     // Drain applies #2 cleanly; both outbox counts and `agent task outbox` are empty.

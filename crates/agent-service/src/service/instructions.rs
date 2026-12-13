@@ -1703,9 +1703,10 @@ mod tests {
                 !p.contains("friction accept")
                     && !p.contains("friction link")
                     && !p.contains("task ready")
+                    && !p.contains("task requeue")
                     && !p.contains("findings")
                     && !p.contains("decide"),
-                "pre-allowed {p:?}: removed command must not be pre-allowed"
+                "pre-allowed {p:?}: removed or prompted command must not be pre-allowed"
             );
             assert!(
                 p != "agent send" && p != "/opt/x/agent send",

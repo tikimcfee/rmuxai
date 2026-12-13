@@ -45,10 +45,9 @@ that has not been requeued. Applied entries are omitted.
 
 Entries are delivered automatically in sequence order by `agent bus run`
 whenever the hub's task store becomes reachable. Retry a refused entry under a
-fresh idempotency key with `agent task outbox requeue <seq>`."#,
+fresh idempotency key with `agent task requeue <seq>`."#,
     example: r#"  agent task outbox
-  agent task outbox --json
-  agent task outbox requeue 2"#,
+  agent task outbox --json"#,
     args: ArgRule::None,
     ..Doc::DEFAULT
 };
@@ -71,8 +70,8 @@ idempotency key, then wakes the local OutboxWatcher to deliver it.
 Both task_outbox and task_outbox_acks stay append-only; once requeued, the
 original refused entry is no longer counted in `agent fleet` or listed by
 `agent task outbox`."#,
-    example: r#"  agent task outbox requeue 2
-  agent task outbox requeue 2 --json"#,
+    example: r#"  agent task requeue 2
+  agent task requeue 2 --json"#,
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT
 };
@@ -86,17 +85,14 @@ pub struct OutboxRequeueArgs {
 }
 
 pub fn outbox_def() -> Def {
-    Def {
-        subs: vec![outbox_requeue_def()],
-        ..leaf!(OUTBOX, OutboxArgs, run_outbox)
-    }
+    leaf!(OUTBOX, OutboxArgs, run_outbox)
 }
 
-fn outbox_requeue_def() -> Def {
+pub fn requeue_def() -> Def {
     leaf!(OUTBOX_REQUEUE, OutboxRequeueArgs, run_outbox_requeue)
 }
 
-/// JSON shape printed by `agent task outbox requeue --json`.
+/// JSON shape printed by `agent task requeue --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct RequeuedOutboxReply {
     pub requeued_from: i64,
@@ -390,10 +386,7 @@ pub fn run_outbox(ctx: &Ctx, args: &OutboxArgs) -> anyhow::Result<()> {
         }
     }
     if refused > 0 {
-        let _ = writeln!(
-            out,
-            "Retry a refused entry with: agent task outbox requeue <seq>"
-        );
+        let _ = writeln!(out, "Retry a refused entry with: agent task requeue <seq>");
     }
     ctx.write_out(&out)
 }

@@ -50,7 +50,7 @@ task artifacts
 task export
 task import
 task outbox
-task outbox requeue
+task requeue
 task config
 task config show
 task config checks

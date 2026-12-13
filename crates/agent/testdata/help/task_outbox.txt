@@ -4,19 +4,14 @@ that has not been requeued. Applied entries are omitted.
 
 Entries are delivered automatically in sequence order by `agent bus run`
 whenever the hub's task store becomes reachable. Retry a refused entry under a
-fresh idempotency key with `agent task outbox requeue <seq>`.
+fresh idempotency key with `agent task requeue <seq>`.
 
 Usage:
   agent task outbox [flags]
-  agent task outbox [command]
 
 Examples:
   agent task outbox
   agent task outbox --json
-  agent task outbox requeue 2
-
-Available Commands:
-  requeue     Requeue a refused outbox entry under a fresh idempotency key
 
 Flags:
   -h, --help   help for outbox
@@ -27,5 +22,3 @@ Global Flags:
       --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
   -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
       --termd-ns string         g3d-termd namespace (default: agents; never default or wall)
-
-Use "agent task outbox [command] --help" for more information about a command.
