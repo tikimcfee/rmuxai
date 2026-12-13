@@ -1,4 +1,4 @@
-Import loads a JSONL snapshot produced by `agent task export` into this host's store (refused from remote callers; validates IDs, prefixes, hashes, and decision trust rules).
+Import loads a JSONL snapshot produced by `agent task export` into this host's store (refused from remote callers; validates IDs, prefixes, and revisions; a snapshot from an older schema is refused).
 
 Usage:
   agent task import [file] [flags]

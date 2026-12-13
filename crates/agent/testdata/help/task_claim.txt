@@ -1,7 +1,8 @@
-Claim atomically moves an open task to `in_progress` and assigns it to the
-calling agent (or `--as <agent@host>`, recording who assigned it). Fails if
-already owned by someone else, blocked by an open decision, or waiting on
-unsatisfied dependencies.
+Claim atomically moves an open task to `active` and assigns it to the calling
+agent (or `--as <agent@host>`, recording who assigned it). Fails if already
+owned by someone else, or while any dependency is not done.
+
+`--if-version N` claims only while the task is at version N.
 
 Usage:
   agent task claim <id> [flags]
@@ -11,11 +12,11 @@ Examples:
   agent task claim hub-t1 --as worker@laptop --json
 
 Flags:
-      --as string      Claim on behalf of this owner (name@host)
-  -h, --help           help for claim
-      --json           Print the claimed task as JSON
-      --store string   Target task store host (default: local store or resolved by ID)
-      --version int    Require the item to be at this version (CAS check)
+      --as string        Claim on behalf of this owner (name@host)
+  -h, --help             help for claim
+      --if-version int   Claim only while the task is at this version (from agent task show)
+      --json             Print the claimed task as JSON
+      --store string     Target task store host (default: local store or resolved by ID)
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)

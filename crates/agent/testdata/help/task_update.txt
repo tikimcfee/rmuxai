@@ -1,66 +1,70 @@
 Update mutates fields or state on a work item and appends a timeline note.
 
-Attaching a revision (`--revision REV`) verifies the revision locally in a
-source checkout (`--cwd`, default current directory): short IDs expand to their
-canonical revision ID, unknown revisions fail loudly, `--line` must contain the
-revision, and `published` is checked against local tracking state with no
-network traffic unless a person at an interactive terminal passes `--refresh`
-(requires a terminal on stdin; refused for agents and non-interactive callers).
+States are open, active, blocked, done and cancelled. Closing (`--state done`
+or `--state cancelled`) needs `--resolution "..."`: what changed, and the rev or
+file. `--outcome` (commit, note, action, wontfix, duplicate) defaults to
+`commit` for a landed task and `note` otherwise. Reopening (`--state open`)
+needs `--note` saying why. Checks, landings and installs are badges, not
+states: `agent run --task` stamps the check, `agent task land-check` the
+landing, and the install watcher the installs.
 
-Moving to `--state landed` checks locally whether the task's head revision is
-published on the default line (by ancestry containment, per-commit
-`git patch-id --stable`, or cumulative squash patch-id). When rewritten history
-cannot be matched automatically (for example conflict-resolved cherry-picks or
-batch squashes), pass `--landed-via <rev> --note "..."` (with optional
-`--job <n>` to record a check job ID in the transition note).
+`--resolves R` links the task to report R (repeatable); R closes once every
+task that resolves it is done. `--unresolve R` removes the link.
 
-The normal way to move `review -> green` is
-`agent run --task <id> [--dir DIR] <check-script>` (or
-`agent task check <id> --job <n>` to re-send a finished local job row), running
-the source's registered promoted check with no arguments. For a batch child whose
-head revision is an ancestor of its parent batch task's checked revision, pass
-`--state green --batch <parent-id>` to green it citing the parent's passing
-check job. `--state green --no-job --note` remains available only for a person
-at an interactive terminal.
+Attaching a revision (`--revision REV`, or `--rev`) verifies the revision
+locally in a source checkout (`--cwd`, default current directory): short IDs
+expand to their canonical revision ID, unknown revisions fail loudly, `--line`
+must contain the revision, and `published` is checked against local tracking
+state with no network traffic unless a person at an interactive terminal
+passes `--refresh` (requires a terminal on stdin; refused for agents and
+non-interactive callers).
+
+When rewritten history cannot be matched by land-check (for example
+conflict-resolved cherry-picks), record the landing by hand with
+`--state done --landed-via <rev> --resolution "..."` (with optional `--job <n>`
+to record a check job ID in the transition note).
+
+`--if-version N` applies the update only while the task is at version N.
 
 Usage:
   agent task update <id> [flags]
 
 Examples:
-  agent task update hub-t1 --source glyph3d-rs --line wall-ui --revision 60c8777e --state review --note "ready for review"
-  agent task update hub-t2 --state green --batch hub-t1 --cwd /srv/glyph3d-rs
-  agent task update hub-t1 --state green --no-job --note "checked manually"
-  agent task update hub-t1 --state landed --cwd /srv/glyph3d-rs
-  agent task update hub-t1 --state landed --landed-via a1b2c3d4 --note "cherry-picked with conflict resolution"
+  agent task update hub-t1 --source glyph3d-rs --line wall-ui --revision 60c8777e --note "ready for review"
+  agent task update hub-t1 --resolves hub-t7
+  agent task update hub-t1 --state done --resolution "fixed in crates/agent/src/cli/task.rs (abc1234)"
+  agent task update hub-t1 --state done --landed-via a1b2c3d4 --resolution "cherry-picked with conflict resolution"
   agent task update hub-t1 --release --note "handing off"
 
 Flags:
       --add-artifact stringArray   Attach a cleanup artifact as KIND:VALUE (checkout, line, agent, job, friction); repeatable
       --add-dep strings            Add dependency task ID(s) (comma-separated)
-      --batch string               Parent batch task ID whose recorded passing check greens this child (requires --state green)
       --body string                New task body
-      --cwd string                 Local source checkout directory for --revision or --state landed (default: current directory, else --source's checkout registered on the store host)
+      --cwd string                 Local source checkout directory for --revision or --landed-via (default: current directory, else --source's checkout registered on the store host)
   -h, --help                       help for update
+      --if-version int             Apply only while the task is at this version (from agent task show)
       --job int                    Check job ID to record in the transition note with --landed-via (requires --landed-via)
       --json                       Print the updated task as JSON
-      --landed-via string          Published default-line revision that landed a rewritten task (requires --state landed and --note)
+      --landed-via string          Published default-line revision that landed the task, recorded by hand (requires --state done)
       --line string                Line expected to contain --revision
-      --no-job                     Move review -> green without a passing check (person at a terminal only; requires --note)
       --note string                Timeline note to append
+      --outcome string             How it closed: commit, note, action, wontfix, duplicate (with --state done or cancelled)
       --owner string               Assign or reassign owner (name@host)
       --parent string              New parent task ID (empty string clears)
       --priority int               New priority (0..=3) (default 2)
-      --refresh                    Refresh remote tracking state before verifying --revision or --state landed (requires an interactive terminal; refused for agents)
-      --release                    Release ownership (moves in_progress -> open)
+      --refresh                    Refresh remote tracking state before verifying --revision or --landed-via (requires an interactive terminal; refused for agents)
+      --release                    Release ownership (moves active -> open)
+      --resolution string          What changed, and the rev or file (required with --state done or cancelled; before landing, land-check uses it)
+      --resolves strings           Report ID(s) this task resolves (comma-separated; repeatable)
       --revision string            Revision ID to verify locally and attach as head ref
       --rm-dep strings             Remove dependency task ID(s) (comma-separated)
       --source string              Source name (for the task or for --revision; with --revision, default: the primary checkout's folder name)
-      --state string               New state: open, in_progress, review, green, landed, installed, blocked, done, cancelled
+      --state string               New state: open, active, blocked, done, cancelled
       --store string               Target task store host (default: local store or resolved by ID)
       --targets strings            Replace target hosts (comma-separated); removing one from a landed task takes --note from an agent
       --title string               New task title
       --unblock                    Unblock a blocked task, restoring its previous state
-      --version int                Require the item to be at this version (CAS check)
+      --unresolve strings          Report ID(s) this task no longer resolves (comma-separated)
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)

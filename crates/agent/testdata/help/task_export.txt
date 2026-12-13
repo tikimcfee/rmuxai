@@ -1,4 +1,4 @@
-Export dumps the store's metadata, tasks, refs, deps, notes, installs, artifacts, decisions, and decision notes as JSONL (for backups, hub moves, or dream reads).
+Export dumps the store's metadata, tasks (with their links), refs, deps, notes, installs, and artifacts as JSONL (for backups, hub moves, or dream reads).
 
 Usage:
   agent task export [flags]

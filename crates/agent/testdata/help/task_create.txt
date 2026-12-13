@@ -1,26 +1,35 @@
-Create adds a new work item in state `open` on the task store host.
+Create adds a new work item in state `open` on the task store host
+(`--claim`: `active`, owned by you, in one call).
 
-Dependencies (`--depends`) must already exist and may not form a cycle.
-Priority ranges from 0 (highest) to 3 (lowest), defaulting to 2.
+`--resolves R` links it to report R (repeatable): R closes once every task that
+resolves it is done. Dependencies (`--depends`) must already exist and may not
+form a cycle. Priority ranges from 0 (highest) to 3 (lowest), defaulting to 2.
+`agent task add` is the same command.
 
 Usage:
   agent task create <title> [flags]
 
+Aliases:
+  create, add
+
 Examples:
   agent task create "Wall phase 4: edges" --source glyph3d-rs --targets laptop --json
   agent task create "Takeover fix" --parent hub-t1 --depends hub-t2 --priority 1
+  agent task add "Fix the scan cap" --resolves hub-t31 --claim
 
 Flags:
-      --body string       Longer description for the task
-      --depends strings   Comma-separated task IDs this item depends on
-  -h, --help              help for create
-      --json              Print the created task as JSON
-      --owner string      Pre-assign an owner (name@host)
-      --parent string     Parent epic or task ID
-      --priority int      Priority from 0 (highest) to 3 (lowest) (default 2)
-      --source string     Source name this item belongs to
-      --store string      Target task store host (default: local store or discovered hub)
-      --targets strings   Comma-separated target hosts that must install this item
+      --body string        Longer description for the task
+      --claim              Create it active and owned by you
+      --depends strings    Comma-separated task IDs this item depends on
+  -h, --help               help for create
+      --json               Print the created task as JSON
+      --owner string       Pre-assign an owner (name@host)
+      --parent string      Parent epic or task ID
+      --priority int       Priority from 0 (highest) to 3 (lowest) (default 2)
+      --resolves strings   Report ID(s) this task resolves (comma-separated; repeatable)
+      --source string      Source name this item belongs to
+      --store string       Target task store host (default: local store or discovered hub)
+      --targets strings    Comma-separated target hosts that must install this item
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)

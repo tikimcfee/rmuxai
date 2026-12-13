@@ -720,9 +720,7 @@ pub const IDEA: Doc = Doc {
 
 or a friction triage
 
-  {"op": "dup", "id": N, "other": ORIGINAL, "note": "...", "citations": [...]}
-  {"op": "link", "id": N, "other": "ID@HOST", "note": "...", "citations": [...]}
-  {"op": "accept", "id": N, "note": "...", "citations": [...]}
+  {"op": "dup", "id": ID, "other": ORIGINAL, "note": "...", "citations": [...]}
 
 It refuses an unknown field, a missing one, a dir that is none of the
 dream's memory directories, a draft outside the dream's directory, a second

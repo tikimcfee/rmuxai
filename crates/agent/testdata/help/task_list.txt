@@ -1,11 +1,13 @@
-List prints non-terminal fleet tasks by default (pass `--all` to include done and cancelled).
+List prints open, active and blocked items by default (pass `--all` to include
+done and cancelled), with their badges: the check (passed at a revision, stale
+against a newer head, or none), the landing, and installs still waiting.
 
 Usage:
   agent task list [flags]
 
 Examples:
   agent task list
-  agent task list --source glyph3d-rs --state review --json
+  agent task list --source glyph3d-rs --state active --json
 
 Flags:
       --all             Include terminal states (done, cancelled)
@@ -14,7 +16,7 @@ Flags:
       --owner string    Filter by owner (name@host)
       --parent string   Filter by parent task ID
       --source string   Filter by source name
-      --state string    Filter by state
+      --state string    Filter by state: open, active, blocked, done, cancelled
       --store string    Target task store host (default: local store or all active stores)
 
 Global Flags:
