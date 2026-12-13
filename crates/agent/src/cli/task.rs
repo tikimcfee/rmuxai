@@ -640,6 +640,18 @@ fn refuse_report_close(ctx: &Ctx, store: &str, id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether `req` only appends a note (no fields, state, links, refs or
+/// version fence): the one update that may queue in the outbox.
+fn is_note_only(req: &TaskUpdateRequest) -> bool {
+    !req.note.trim().is_empty()
+        && *req
+            == TaskUpdateRequest {
+                id: req.id.clone(),
+                note: req.note.clone(),
+                ..Default::default()
+            }
+}
+
 /// Parses `--outcome` (empty: none).
 fn parse_cli_outcome(raw: &str) -> anyhow::Result<Option<TaskOutcome>> {
     let raw = raw.trim();
@@ -842,13 +854,25 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
             proof,
         )?
     } else {
-        call_task_op(
+        // A note append needs no fresh read: while the hub is unreachable it
+        // queues in this host's outbox (design S0 §5).
+        let note_only = is_note_only(&req);
+        let note = req.note.clone();
+        match call_task_op(
             ctx,
             &args.store,
             Some(id),
             TaskAction::Update(Box::new(req)),
             None,
-        )?
+        ) {
+            Ok(reply) => reply,
+            Err(err) if note_only => {
+                return super::task_outbox::queue_note_if_unreachable(
+                    ctx, id, &note, err, args.json,
+                );
+            }
+            Err(err) => return Err(err),
+        }
     };
     let TaskReply::Item(item) = reply else {
         anyhow::bail!("unexpected task update reply: {reply:?}");
@@ -3083,13 +3107,19 @@ pub fn run_note(ctx: &Ctx, args: &NoteArgs) -> anyhow::Result<()> {
         note: args.args[1].clone(),
         ..Default::default()
     };
-    let reply = call_task_op(
+    let note = req.note.clone();
+    let reply = match call_task_op(
         ctx,
         &args.store,
         Some(id),
         TaskAction::Update(Box::new(req)),
         None,
-    )?;
+    ) {
+        Ok(reply) => reply,
+        Err(err) => {
+            return super::task_outbox::queue_note_if_unreachable(ctx, id, &note, err, args.json);
+        }
+    };
     let TaskReply::Item(item) = reply else {
         anyhow::bail!("unexpected task update reply: {reply:?}");
     };
@@ -4071,6 +4101,7 @@ fn waiting_target_count(it: &TaskItem) -> usize {
         .count()
 }
 
+#[cfg(test)]
 pub(crate) fn format_task_table(items: &[TaskItem]) -> String {
     let show_waiting = items.iter().any(|it| waiting_target_count(it) > 0);
     format_task_table_with(items, show_waiting)

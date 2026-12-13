@@ -365,8 +365,6 @@ fn start_global_seeded(files: &[(&str, &str)]) -> Global {
             "local",
             "dream-1",
             "",
-            false,
-            true,
             None,
             "dream-1@local",
         )

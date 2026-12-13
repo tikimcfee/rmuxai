@@ -2,9 +2,7 @@
 use std::time::Duration;
 
 use agent_store::task_items::{NewTaskItem, TaskItemRow};
-use agent_store::{
-    DREAM_ABANDONED, DREAM_COMMITTED, DreamItem, OutboxVoteInput, StateEntry, Time,
-};
+use agent_store::{DREAM_ABANDONED, DREAM_COMMITTED, DreamItem, OutboxVoteInput, StateEntry, Time};
 
 use crate::cli::bus_identity::{BusSettings, save_bus_settings};
 use crate::cli::logs::logs_test::write_test_file;
@@ -350,9 +348,20 @@ fn dream_verbs_act_on_the_callers_open_dream() {
     let b = file_report(&env, "the next wait misses an early turn");
     // In C0 before lane A enables open->done, tasks_done requires active/in_progress.
     env.store()
-        .claim_task_item(&b.id, "dream-1@local", "local", "dream-1", "", false, true, None, "dream-1@local")
+        .claim_task_item(
+            &b.id,
+            "dream-1@local",
+            "local",
+            "dream-1",
+            "",
+            None,
+            "dream-1@local",
+        )
         .unwrap();
-    let d = env.store().open_dream("local", &[], |id| format!("dream-{id}")).unwrap();
+    let d = env
+        .store()
+        .open_dream("local", &[], |id| format!("dream-{id}"))
+        .unwrap();
     env.store()
         .create_agent(&agent_store::Agent {
             name: d.agent.clone(),
@@ -384,16 +393,43 @@ fn dream_verbs_act_on_the_callers_open_dream() {
     );
 
     let out = run(&mut env, &["dream", "friction", "dup", &b.id, &a.id]);
-    assert!(out.starts_with(&format!("Closed report {} as a duplicate of {}", b.id, a.id)), "{out}");
+    assert!(
+        out.starts_with(&format!(
+            "Closed report {} as a duplicate of {}",
+            b.id, a.id
+        )),
+        "{out}"
+    );
 
-    let out = run(&mut env, &["dream", "limitation", "wait --next misses a turn that ended before it began"]);
-    assert!(out.starts_with(&format!("Not filed: it looks like {}", a.id)), "{out}");
-    let out = run(&mut env, &["dream", "limitation", "the digest can't show subagent transcripts"]);
+    let out = run(
+        &mut env,
+        &[
+            "dream",
+            "limitation",
+            "wait --next misses a turn that ended before it began",
+        ],
+    );
+    assert!(
+        out.starts_with(&format!("Not filed: it looks like {}", a.id)),
+        "{out}"
+    );
+    let out = run(
+        &mut env,
+        &[
+            "dream",
+            "limitation",
+            "the digest can't show subagent transcripts",
+        ],
+    );
     assert_eq!(out, "Filed report local-t3 (other).\n");
     let filed = env.store().get_task_item("local-t3").unwrap().unwrap();
     assert_eq!(filed.kind, "report");
     assert_eq!(filed.created_by, "dream-1@local");
-    assert!(filed.body.contains("Filed by dream #1 (dream-1)."), "{}", filed.body);
+    assert!(
+        filed.body.contains("Filed by dream #1 (dream-1)."),
+        "{}",
+        filed.body
+    );
 
     // What the dream triaged is recorded as it left it.
     let items = env.store().dream_items(d.id).unwrap();
@@ -413,7 +449,11 @@ fn dream_verbs_act_on_the_callers_open_dream() {
     let a_now = env.store().get_task_item(&a.id).unwrap().unwrap();
     assert!(
         env.store()
-            .is_reviewed("friction", &a_now.id, &format!("{}+0", a_now.updated_at.utc().format_rfc3339_nano()))
+            .is_reviewed(
+                "friction",
+                &a_now.id,
+                &format!("{}+0", a_now.updated_at.utc().format_rfc3339_nano())
+            )
             .unwrap(),
         "the triaged report is reviewed as the dream left it"
     );

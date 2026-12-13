@@ -79,11 +79,7 @@ impl Host {
     pub fn must(&mut self, args: &[&str]) -> String {
         let (out, res) = self.on(args);
         if let Err(e) = res {
-            panic!(
-                "on {}: agent {}: {e:#}",
-                self.env.cfg.host,
-                args.join(" ")
-            );
+            panic!("on {}: agent {}: {e:#}", self.env.cfg.host, args.join(" "));
         }
         out
     }
@@ -238,7 +234,10 @@ fn friction_add_over_hub_and_similarity_exit_3() {
         msg.contains("agent friction +1 local-t1") && msg.contains("--new"),
         "{msg}"
     );
-    assert!(out.contains("local-t1 error wait --timeout"), "printed {out:?}");
+    assert!(
+        out.contains("local-t1 error wait --timeout"),
+        "printed {out:?}"
+    );
 
     // --new overrides similarity refusal.
     let out = h.must(&[
@@ -260,7 +259,15 @@ fn friction_add_over_hub_and_similarity_exit_3() {
         &["friction", "add", "  "][..],
         &["friction", "add", "two\nlines"],
         &["friction", "add", "x", "--kind", "nope"],
-        &["friction", "add", "x", "--detail", "a", "--detail-file", "b"],
+        &[
+            "friction",
+            "add",
+            "x",
+            "--detail",
+            "a",
+            "--detail-file",
+            "b",
+        ],
     ] {
         h.err(args);
     }
@@ -328,7 +335,10 @@ fn friction_attaches_last_failed_command_into_error_signature() {
 
     // Show renders attached command and votes.
     let shown = h.must(&["friction", "show", "local-t1"]);
-    assert!(shown.contains("Command: agent wait helper --for idel"), "{shown}");
+    assert!(
+        shown.contains("Command: agent wait helper --for idel"),
+        "{shown}"
+    );
     assert!(shown.contains("+3 (v1)"), "{shown}");
     assert!(shown.contains("Votes:\n"), "{shown}");
     assert!(shown.contains("me too"), "{shown}");
@@ -465,8 +475,9 @@ fn friction_list_host_filters_not_found_and_export() {
         "No friction reports filed yet.\n"
     );
     assert!(
-        h.stderr()
-            .starts_with(r#"hint: if agent gets in your way, file it: agent friction add "what happened""#),
+        h.stderr().starts_with(
+            r#"hint: if agent gets in your way, file it: agent friction add "what happened""#
+        ),
         "stderr = {:?}",
         h.stderr()
     );
@@ -508,7 +519,10 @@ fn friction_list_host_filters_not_found_and_export() {
 
     // --by and --kind filters (including JSON).
     let out = h.must(&["friction", "list", "--host", "laptop-2", "--by", "nobody"]);
-    assert!(out.contains("No matching reports from host laptop-2"), "{out}");
+    assert!(
+        out.contains("No matching reports from host laptop-2"),
+        "{out}"
+    );
 
     let listed: Vec<TaskItem> =
         serde_json::from_str(&h.must(&["friction", "list", "--kind", "help", "--json"])).unwrap();
@@ -617,8 +631,6 @@ fn friction_resolve_request_building_and_execution() {
             "local",
             "lead",
             "",
-            true,
-            true,
             None,
             "lead@local",
         )
@@ -626,7 +638,12 @@ fn friction_resolve_request_building_and_execution() {
     let out = h.must(&["friction", "resolve", "local-t1", "--note", "fixed in abc"]);
     assert!(out.starts_with("Resolved report local-t1 (v"), "{out}");
     assert_eq!(
-        h.env.store().get_task_item("local-t1").unwrap().unwrap().state,
+        h.env
+            .store()
+            .get_task_item("local-t1")
+            .unwrap()
+            .unwrap()
+            .state,
         "done"
     );
 }
@@ -637,13 +654,7 @@ fn friction_queues_in_outbox_when_unreachable_and_if_version_refuses() {
     let mut leaf = Host::leaf("laptop-2");
 
     // 1. friction add queues durably with exact §5 text and exit 0.
-    let out = leaf.must(&[
-        "friction",
-        "add",
-        "offline report one",
-        "--kind",
-        "bug",
-    ]);
+    let out = leaf.must(&["friction", "add", "offline report one", "--kind", "bug"]);
     assert!(
         out.starts_with("Hub task store unreachable ("),
         "unexpected queued output: {out:?}"
@@ -668,7 +679,10 @@ fn friction_queues_in_outbox_when_unreachable_and_if_version_refuses() {
 
     // 3. friction +1 without --if-version queues in outbox.
     let vote_out = leaf.must(&["friction", "+1", "hub-t5", "hit it offline"]);
-    assert!(vote_out.contains("queued as outbox #3 (laptop-2-"), "{vote_out}");
+    assert!(
+        vote_out.contains("queued as outbox #3 (laptop-2-"),
+        "{vote_out}"
+    );
 
     // 4. friction +1 WITH --if-version MUST NOT queue (fails with unreachable).
     let err = leaf.err(&["friction", "+1", "hub-t5", "--if-version", "2"]);
@@ -749,7 +763,10 @@ fn format_report_list_columns() {
     let rendered = format_report_list(&entries, &now);
     assert!(rendered.starts_with("ID      HOST     "), "{rendered}");
     assert!(!rendered.contains("STATE"), "{rendered}");
-    assert!(rendered.contains("hub-t12 hub        2h lead@hub        a"), "{rendered}");
+    assert!(
+        rendered.contains("hub-t12 hub        2h lead@hub        a"),
+        "{rendered}"
+    );
 
     entries[1].state = TaskState::Done;
     entries[1].outcome = Some(TaskOutcome::Wontfix);

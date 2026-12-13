@@ -228,7 +228,6 @@ pub(crate) fn print_queued(ctx: &Ctx, q: &QueuedOutboxReply, json: bool) -> anyh
 /// Convenience helper for `task update ID --note` (note-only, no `--if-version`)
 /// and `task note`: queues the note append and prints the §5 queued notice when
 /// the hub is unreachable; otherwise returns `Err(err)`.
-#[allow(dead_code)] // wired into `task update` / `task note` by lane A after merge
 pub(crate) fn queue_note_if_unreachable(
     ctx: &Ctx,
     id: &str,

@@ -578,10 +578,9 @@ pub(crate) fn assemble_view(
 
 pub(crate) const VIEW_DECISIONS_REMOVED_ERROR: &str = "decisions were removed in schema v3";
 
+/// The view gate's refusal: the task store's one pre-v3 client refusal.
 pub(crate) fn pre_v3_view_refusal(hub: &str) -> String {
-    format!(
-        "the task store on {hub} is at schema v3 and this client is older (v2): upgrade agent on this host (the wall and the phone bundle need a newer rmuxai pin)"
-    )
+    agent_bus::pre_v3_client_refusal(hub)
 }
 
 /// Fetches fleet tasks through the `task_route` client (local store or
