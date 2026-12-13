@@ -1,24 +1,19 @@
 //! Central practice store: schema, validation, monotonic snapshots,
-//! multi-harness rendering, git-safe materialization, CLI version probing,
-//! and unified `PreToolUse` shell guardrails (`stop-by-pid`).
+//! multi-harness rendering, materialization, and CLI version probing.
 //!
 //! Single-authority model:
 //! - Desired practice lives in one git-backed store directory and is published
 //!   into immutable, content-addressed snapshots under `<data_dir>/practice/`.
 //! - Harness files (`~/.claude/*`, `~/.gemini/config/plugins/*`, etc.) are
 //!   deterministically rendered downstream views tracked by `applied.json`.
-//! - All `PreToolUse` shell guardrails evaluate through [`guard`] for every
-//!   hook-capable harness.
 
 pub mod cli_ver;
 pub mod frontmatter;
-pub mod guard;
 pub mod materialize;
 pub mod render;
 pub mod repo_id;
 pub mod snapshot;
 pub mod store;
-pub mod view;
 
 use std::path::{Path, PathBuf};
 
@@ -47,12 +42,12 @@ pub fn current_link(data_dir: impl AsRef<Path>) -> PathBuf {
     practice_dir(data_dir).join("current")
 }
 
-/// Host practice configuration (`{"source": "...", "auto_apply": false}`).
+/// Host practice configuration (`{"source": "..."}`).
 pub fn config_path(data_dir: impl AsRef<Path>) -> PathBuf {
     practice_dir(data_dir).join("config.json")
 }
 
-/// Manifest of files, symlinks, and git excludes currently managed on this host.
+/// Applied version stamp recorded on this host (`applied.json`).
 pub fn applied_manifest_path(data_dir: impl AsRef<Path>) -> PathBuf {
     practice_dir(data_dir).join("applied.json")
 }
@@ -62,7 +57,7 @@ pub fn rendered_dir(data_dir: impl AsRef<Path>) -> PathBuf {
     practice_dir(data_dir).join("rendered")
 }
 
-/// Directory storing pre-adoption backups created by `agent practice apply --adopt-existing`.
+/// Directory storing backups created by `agent practice apply --force`.
 pub fn backups_dir(data_dir: impl AsRef<Path>) -> PathBuf {
     practice_dir(data_dir).join("backups")
 }
@@ -85,14 +80,14 @@ pub fn is_safe_ident(s: &str) -> bool {
         && !s.contains("..")
 }
 
-/// Validates that `rel` is a safe relative path confined strictly inside a store
-/// root (no leading `/` or `~`, no `\`, no `\0`, and only `Component::Normal`).
+/// Validates that `rel` is a safe single-line relative path confined strictly
+/// inside a store root (no leading `/` or `~`, no `\`, `\0`, `\r`, or `\n`, and
+/// only `Component::Normal`).
 pub fn validate_store_rel_path(label: &str, rel: &str) -> anyhow::Result<()> {
     if rel.is_empty()
         || rel.starts_with('/')
         || rel.starts_with('~')
-        || rel.contains('\\')
-        || rel.contains('\0')
+        || rel.contains(['\\', '\0', '\r', '\n'])
     {
         anyhow::bail!("invalid {label} path {rel:?}: must be a relative path inside the store");
     }

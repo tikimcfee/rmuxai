@@ -46,10 +46,9 @@ use agent_wire::{
 
 use super::super::bus_control::{
     ControlServer, ControlServerConfig, ControlTestHooks, DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES,
-    control_socket_path,
+    PeerCaller, control_socket_path,
 };
 use super::super::manage::build_local_roster_view_with;
-use super::super::practice::PeerCaller;
 use super::super::remote_ops::bus_handler_with_restart_and_version;
 use super::super::store_watch::{BusConfigReloadState, ConfigWatcherStatus, reload_bus_config};
 use super::super::testenv::{TestBus, TestEnv};

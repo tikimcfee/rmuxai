@@ -460,8 +460,6 @@ fn task_reply_kind(reply: &TaskReply) -> &'static str {
         TaskReply::Import(_) => "import",
         TaskReply::Config(_) => "config",
         TaskReply::CheckScript(_) => "check_script",
-        TaskReply::PracticeProposal(_) => "practice_proposal",
-        TaskReply::PracticeProposals(_) => "practice_proposals",
         TaskReply::OutboxApplied(_) => "outbox_applied",
     }
 }

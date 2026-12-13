@@ -210,10 +210,8 @@ pub const AGENT_SAFE_COMMANDS: &[&str] = &[
     "task block",
     "task done",
     "task artifacts",
-    // Practice read-only views: status and proposals list (no arbitrary path reads
-    // or host mutations).
+    // Practice read-only status view (no arbitrary path reads or host mutations).
     "practice status",
-    "practice proposals",
 ];
 
 /// DREAM_READ_COMMANDS are what a dream's agent may run of the general
@@ -704,7 +702,7 @@ fn fit_inline_practice(inline: &str, budget: usize, bin: &str, harness: &str) ->
         return trimmed.to_string();
     }
     let footer = format!(
-        "\n[... practice rules truncated to fit briefing budget; run `{bin} practice apply --apply` or `{bin} practice render --harness {harness}` for the full set ...]"
+        "\n[... practice rules truncated to fit briefing budget; run `{bin} practice apply` or `{bin} practice render --harness {harness}` for the full set ...]"
     );
     if footer.len() + 1 > budget {
         return String::new();
@@ -753,14 +751,12 @@ impl AgentService {
         backend_name: &str,
     ) -> Option<ResolvedPractice> {
         let active = self.load_active_practice()?;
-        let data_dir = self.data_dir();
         let home = self.effective_home();
         let claude_config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
             .filter(|s| !s.is_empty())
             .map(std::path::PathBuf::from);
-        let applied_state = if matches!(backend_name, "claude" | "agy") && !data_dir.is_empty() {
+        let applied_state = if matches!(backend_name, "claude" | "agy") {
             agent_practice::materialize::inspect_harness_applied(
-                &data_dir,
                 backend_name,
                 &active,
                 &home,
@@ -855,7 +851,7 @@ impl AgentService {
                 let has_practice_rules = !rendered.rule_ids.is_empty();
                 let eff_ver = resolved.effective_ver;
                 let eff_sha = &resolved.effective_sha;
-                let (mut banner, mut inline) = match &resolved.applied_state {
+                let (banner, inline) = match &resolved.applied_state {
                     agent_practice::materialize::HarnessAppliedState::MatchesActive => (
                         format!(
                             "Practice snapshot: {} v{} ({}).",
@@ -865,7 +861,7 @@ impl AgentService {
                     ),
                     agent_practice::materialize::HarnessAppliedState::ManagedOlder { .. } => (
                         format!(
-                            "Practice snapshot: {} v{} ({}, applied on disk; host active is v{} — run `{bin} practice apply --apply`).",
+                            "Practice snapshot: {} v{} ({}, applied on disk; host active is v{} — run `{bin} practice apply`).",
                             active.meta.store_id, eff_ver, eff_sha, active.meta.practice_ver
                         ),
                         // Do not inline a second conflicting global rule set while an older
@@ -896,23 +892,11 @@ impl AgentService {
                                     }
                                 }
                             }
-                            let repo_id = (!cwd.is_empty())
-                                .then(|| {
-                                    agent_practice::repo_id::resolve_repo_identity(
-                                        std::path::Path::new(cwd),
-                                    )
-                                })
-                                .flatten();
                             let skills: Vec<_> = active
                                 .store
                                 .skills
                                 .iter()
-                                .filter(|sk| {
-                                    sk.matches_host(&self.cfg.host)
-                                        || repo_id.as_ref().is_some_and(|id| {
-                                            sk.matches_repo(id, &active.store.manifest)
-                                        })
-                                })
+                                .filter(|sk| sk.matches_host(&self.cfg.host))
                                 .collect();
                             if !skills.is_empty() {
                                 inline.push_str("\n## Available Skills\n");
@@ -927,96 +911,6 @@ impl AgentService {
                         (banner, inline)
                     }
                 };
-                // Always deliver matching repo- and place-scoped rules (and
-                // scoped skill pointers) for `cwd` (resolved worktree-safely
-                // via git common-dir/remote) when not materialized on disk.
-                // On `ManagedOlder`, warn in the banner rather than inlining a
-                // second conflicting copy while the harness still loads the
-                // older disk overlay.
-                if !cwd.is_empty() {
-                    let cwd_path = std::path::Path::new(cwd);
-                    let repo_id = agent_practice::repo_id::resolve_repo_identity(cwd_path);
-                    let overlay = agent_practice::render::render_repo_overlay(
-                        &active.store,
-                        &self.cfg.host,
-                        backend_name,
-                        cwd_path,
-                        Some(&active.meta),
-                    );
-                    let repo_skills: Vec<_> = repo_id
-                        .as_ref()
-                        .map(|id| {
-                            active
-                                .store
-                                .skills
-                                .iter()
-                                .filter(|sk| {
-                                    !sk.matches_host(&self.cfg.host)
-                                        && sk.matches_repo(id, &active.store.manifest)
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if !overlay.rule_ids.is_empty() || !repo_skills.is_empty() {
-                        match agent_practice::materialize::inspect_repo_overlay_applied(
-                            backend_name,
-                            active,
-                            cwd_path,
-                        ) {
-                            agent_practice::materialize::RepoOverlayAppliedState::MatchesActive => {
-                            }
-                            agent_practice::materialize::RepoOverlayAppliedState::ManagedOlder {
-                                practice_ver,
-                                ..
-                            } => {
-                                let data_dir = self.data_dir();
-                                let host_applied_matches_active = !data_dir.is_empty()
-                                    && agent_practice::materialize::load_applied_manifest(&data_dir)
-                                        .is_some_and(|m| {
-                                            m.practice_ver == active.meta.practice_ver
-                                                && (m.store_id.is_empty()
-                                                    || m.store_id == active.meta.store_id)
-                                        });
-                                if host_applied_matches_active {
-                                    banner.push_str(&format!(
-                                        " Repo overlay on disk is v{practice_ver}; run `{bin} practice apply --repo {cwd} --apply`."
-                                    ));
-                                } else {
-                                    banner.push_str(&format!(
-                                        " Repo overlay on disk is v{practice_ver} (active is v{}); run `{bin} practice apply --apply` first, or `{bin} practice apply --repo {cwd} --latest --apply`.",
-                                        active.meta.practice_ver
-                                    ));
-                                }
-                            }
-                            agent_practice::materialize::RepoOverlayAppliedState::NotApplied => {
-                                if !overlay.rule_ids.is_empty() {
-                                    if !inline.is_empty() && !inline.ends_with('\n') {
-                                        inline.push('\n');
-                                    }
-                                    if !inline.is_empty() {
-                                        inline.push('\n');
-                                    }
-                                    inline.push_str(&overlay.markdown);
-                                }
-                                if !repo_skills.is_empty() && backend_name != "aider" {
-                                    if !inline.is_empty() && !inline.ends_with('\n') {
-                                        inline.push('\n');
-                                    }
-                                    inline.push_str("\n## Repository Skills\n");
-                                    for sk in repo_skills {
-                                        let skill_path = active.snapshot_dir.join(&sk.rel_path);
-                                        inline.push_str(&format!(
-                                            "- `{}` ({}): {}\n",
-                                            sk.name,
-                                            skill_path.display(),
-                                            sk.description
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
                 let role_md =
                     agent_practice::render::render_role(&active.store, role).unwrap_or_default();
                 (
@@ -1197,9 +1091,8 @@ impl AgentService {
     }
 
     /// Active PreToolUse guard for `agent send -f/--file` and `--stdin`,
-    /// split into `(deny, ask)` so credential-store `deny` runs ahead of
-    /// practice `warn`/`ask` while dream `confined_decision` still runs first
-    /// (r16 L1). Emitting `ask`/`deny` (instead of `None`) enforces Option B
+    /// split into `(deny, ask)` while dream `confined_decision` still runs
+    /// first. Emitting `ask`/`deny` (instead of `None`) enforces Option B
     /// even when broad user allow rules (e.g. `Bash(/.../agent *)`) match.
     pub(crate) fn send_file_guard_decisions(
         &self,
@@ -1219,18 +1112,18 @@ impl AgentService {
             agent_allowcmd::SendFileGuard::Deny(why) => {
                 let reason = format!("rmuxai: blocked send -f credential read ({why})");
                 let out = if is_agy {
-                    agent_practice::guard::agy_deny_output(&reason)
+                    agy_hook_decision_json("deny", &reason)
                 } else {
-                    agent_practice::guard::claude_deny_output(&reason)
+                    claude_hook_decision_json("deny", &reason)
                 };
                 (Some(out), None)
             }
             agent_allowcmd::SendFileGuard::Ask(why) => {
                 let reason = format!("rmuxai: send -f/--stdin requires approval ({why})");
                 let out = if is_agy {
-                    agent_practice::guard::agy_ask_output(&reason)
+                    agy_hook_decision_json("ask", &reason)
                 } else {
-                    agent_practice::guard::claude_ask_output(&reason)
+                    claude_hook_decision_json("ask", &reason)
                 };
                 (None, Some(out))
             }
@@ -1381,6 +1274,23 @@ impl AgentService {
         }
         prefixes
     }
+}
+
+fn claude_hook_decision_json(decision: &str, reason: &str) -> Vec<u8> {
+    let mut inner = std::collections::BTreeMap::new();
+    inner.insert("hookEventName", "PreToolUse");
+    inner.insert("permissionDecision", decision);
+    inner.insert("permissionDecisionReason", reason);
+    let out = serde_json::json!({ "hookSpecificOutput": inner });
+    serde_json::to_vec(&out).unwrap_or_default()
+}
+
+fn agy_hook_decision_json(decision: &str, reason: &str) -> Vec<u8> {
+    let out = serde_json::json!({
+        "decision": decision,
+        "reason": reason,
+    });
+    serde_json::to_vec(&out).unwrap_or_default()
 }
 
 #[cfg(test)]

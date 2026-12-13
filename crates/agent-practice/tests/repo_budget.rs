@@ -52,9 +52,6 @@ store_id = "test-fleet"
 [budgets]
 max_repo_agents_md_bytes = 20000
 {budgets_extra}
-
-[places.display-ui]
-repos = ["makepad"]
 "#
     ))
     .unwrap()
@@ -186,26 +183,25 @@ fn older_budgets_struct_still_parses_a_store_with_overrides() {
 }
 
 #[test]
-fn validate_flags_unknown_repo_and_zero_cap() {
+fn validate_flags_invalid_repo_name_and_zero_cap() {
     let tmp = TempDir::new().unwrap();
     let src = tmp.path().join("store");
     fs::create_dir_all(&src).unwrap();
     fs::write(
         src.join("practice.toml"),
-        "schema_version = 1\nstore_id = \"s\"\n\n[budgets.repo_agents_md]\nnowhere = { max_bytes = 0 }\n",
+        "schema_version = 1\nstore_id = \"s\"\n\n[budgets.repo_agents_md]\n\"bad/repo\" = { max_bytes = 0 }\n",
     )
     .unwrap();
-    fs::write(src.join("INDEX.md"), "# Index\n").unwrap();
     let store = PracticeStore::load(&src).unwrap();
     let issues = store.validate();
     assert!(
         issues.iter().any(|i| i.severity == IssueSeverity::Error
-            && i.message.contains("nowhere: max_bytes must be above 0")),
+            && i.message.contains("bad/repo: max_bytes must be above 0")),
         "{issues:?}"
     );
     assert!(
-        issues.iter().any(|i| i.severity == IssueSeverity::Warning
-            && i.message.contains("nowhere: no repo of that name")),
+        issues.iter().any(|i| i.severity == IssueSeverity::Error
+            && i.message.contains("expected safe repository identifier")),
         "{issues:?}"
     );
 }

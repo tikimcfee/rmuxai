@@ -8,7 +8,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::is_safe_ident;
-use crate::repo_id::{RepoIdentity, resolve_repo_identity};
+use crate::repo_id::resolve_repo_identity;
 use crate::snapshot::SnapshotMeta;
 use crate::store::PracticeStore;
 
@@ -84,90 +84,6 @@ pub fn render_always_on(
     }
 }
 
-/// Renders repo- and place-scoped standing rules matching `repo_dir` (resolved
-/// worktree-safely via [`resolve_repo_identity`]) that are not already covered
-/// by [`render_always_on`] for `(host, harness)`.
-pub fn render_repo_overlay(
-    store: &PracticeStore,
-    host: &str,
-    harness: &str,
-    repo_dir: &Path,
-    meta: Option<&SnapshotMeta>,
-) -> RenderedRules {
-    let Some(repo_id) = resolve_repo_identity(repo_dir) else {
-        return RenderedRules {
-            markdown: String::new(),
-            byte_len: 0,
-            rule_ids: Vec::new(),
-            practice_ver: meta.map_or(0, |m| m.practice_ver),
-            content_sha256: meta.map_or_else(String::new, |m| m.content_sha256.clone()),
-        };
-    };
-    render_repo_overlay_for_identity(store, host, harness, &repo_id, meta)
-}
-
-/// Renders repo- and place-scoped standing rules for a pre-resolved [`RepoIdentity`].
-pub fn render_repo_overlay_for_identity(
-    store: &PracticeStore,
-    host: &str,
-    harness: &str,
-    repo_id: &RepoIdentity,
-    meta: Option<&SnapshotMeta>,
-) -> RenderedRules {
-    let ver = meta.map_or(0, |m| m.practice_ver);
-    let sha = meta.map_or("", |m| m.short_sha());
-    let host_label = if host.is_empty() { "global" } else { host };
-
-    let matching: Vec<_> = store
-        .rules
-        .iter()
-        .filter(|rule| {
-            rule.trigger == "always"
-                && !rule.matches_host(host)
-                && rule.matches_repo(repo_id, &store.manifest)
-                && rule.matches_harness(harness)
-        })
-        .collect();
-    let suppressed: BTreeSet<&str> = matching
-        .iter()
-        .flat_map(|r| r.overrides.iter().map(String::as_str))
-        .collect();
-
-    let kept: Vec<_> = matching
-        .into_iter()
-        .filter(|r| !suppressed.contains(r.id.as_str()))
-        .collect();
-    if kept.is_empty() {
-        return RenderedRules {
-            markdown: String::new(),
-            byte_len: 0,
-            rule_ids: Vec::new(),
-            practice_ver: ver,
-            content_sha256: meta.map_or_else(String::new, |m| m.content_sha256.clone()),
-        };
-    }
-
-    let mut markdown = format!(
-        "<!-- rmuxai-practice:managed store={} ver=v{ver} sha={sha} host={host_label} repo={} -->\n",
-        store.manifest.store_id, repo_id.canonical_name
-    );
-    let mut rule_ids = Vec::with_capacity(kept.len());
-    for rule in kept {
-        rule_ids.push(rule.id.clone());
-        markdown.push('\n');
-        markdown.push_str(rule.body.trim_end());
-        markdown.push('\n');
-    }
-    let byte_len = markdown.len();
-    RenderedRules {
-        markdown,
-        byte_len,
-        rule_ids,
-        practice_ver: ver,
-        content_sha256: meta.map_or_else(String::new, |m| m.content_sha256.clone()),
-    }
-}
-
 /// Renders a named role overlay (`roles/<name>.md`) if present in the store.
 pub fn render_role(store: &PracticeStore, role_name: &str) -> Option<String> {
     if role_name.trim().is_empty() {
@@ -192,15 +108,6 @@ pub fn render_bundle(
 
     let repo_id = opts.repo_dir.as_deref().and_then(resolve_repo_identity);
     if let Some(ref repo) = opts.repo_dir {
-        if let Some(ref id) = repo_id {
-            let overlay =
-                render_repo_overlay_for_identity(store, &opts.host, &opts.harness, id, meta);
-            if !overlay.rule_ids.is_empty() {
-                out.push('\n');
-                out.push_str(overlay.markdown.trim_end());
-                out.push('\n');
-            }
-        }
         let repo_root = repo_id
             .as_ref()
             .map(|id| id.repo_root.as_path())
@@ -221,12 +128,7 @@ pub fn render_bundle(
         let matching_skills: Vec<_> = store
             .skills
             .iter()
-            .filter(|sk| {
-                sk.matches_host(&opts.host)
-                    || repo_id
-                        .as_ref()
-                        .is_some_and(|id| sk.matches_repo(id, &store.manifest))
-            })
+            .filter(|sk| sk.matches_host(&opts.host))
             .collect();
         if !matching_skills.is_empty() {
             out.push_str("\n---\n\n## Available Skills\n");
@@ -274,58 +176,8 @@ pub fn render_agy_plugin_json(store: &PracticeStore, meta: Option<&SnapshotMeta>
         "name": plugin_name,
         "version": format!("0.0.{ver}"),
         "description": format!(
-            "Managed fleet standing rules, skills, and PreToolUse guardrails (store {}, v{ver})",
+            "Managed fleet standing rules and skills (store {}, v{ver})",
             store.manifest.store_id
         )
-    })
-}
-
-/// Name of the git-excluded workspace plugin materialized into
-/// `<repo>/.agents/plugins/rmuxai-practice-repo/` by `agent practice apply --repo`.
-pub const AGY_REPO_PLUGIN_NAME: &str = "rmuxai-practice-repo";
-
-/// Renders `<repo>/.agents/plugins/rmuxai-practice-repo/plugin.json` for `agy`.
-pub fn render_agy_repo_plugin_json(
-    store: &PracticeStore,
-    repo_name: &str,
-    meta: Option<&SnapshotMeta>,
-) -> Value {
-    let ver = meta.map_or(0, |m| m.practice_ver);
-    json!({
-        "name": AGY_REPO_PLUGIN_NAME,
-        "version": format!("0.0.{ver}"),
-        "description": format!(
-            "Managed repo/place practice overlay for {repo_name} (store {}, v{ver})",
-            store.manifest.store_id
-        )
-    })
-}
-
-/// Renders `~/.gemini/config/plugins/<plugin>/hooks.json` so interactive `agy`
-/// sessions also enforce `hooks/policies.toml` (`stop-by-pid`) via `agent practice hook`.
-pub fn render_agy_hooks_json(agent_binary: &str) -> Value {
-    let bin = if agent_binary.is_empty() {
-        "agent"
-    } else {
-        agent_binary
-    };
-    let quoted = agent_base::util::shell_quote(bin);
-    let cmd = format!("{quoted} practice hook --harness agy --event PreToolUse");
-    json!({
-        "rmuxai-practice-guard": {
-            "enabled": true,
-            "PreToolUse": [
-                {
-                    "matcher": "^run_command$",
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": cmd,
-                            "timeout": 10
-                        }
-                    ]
-                }
-            ]
-        }
     })
 }

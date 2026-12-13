@@ -219,7 +219,6 @@ impl CanonicalHost {
             practice_ver: self.practice_ver,
             practice_applied_ver: self.practice_applied_ver,
             practice_drift: self.practice_drift,
-            practice: None,
             roster: None,
         }
     }
@@ -786,11 +785,15 @@ fn load_practice_versions(data_dir: &str) -> (u64, u64, bool) {
     if data_dir.is_empty() {
         return (0, 0, false);
     }
-    let active_ver =
-        agent_practice::snapshot::load_active_meta(data_dir).map_or(0, |m| m.practice_ver);
-    let applied_ver =
-        agent_practice::materialize::load_applied_manifest(data_dir).map_or(0, |m| m.practice_ver);
-    let drift = active_ver > 0 && applied_ver != active_ver;
+    let active = agent_practice::snapshot::load_active_meta(data_dir);
+    let applied = agent_practice::materialize::load_applied_manifest(data_dir);
+    let active_ver = active.as_ref().map_or(0, |m| m.practice_ver);
+    let applied_ver = applied.as_ref().map_or(0, |m| m.practice_ver);
+    let drift = active.as_ref().is_some_and(|meta| {
+        applied
+            .as_ref()
+            .is_none_or(|m| !agent_practice::materialize::applied_matches_meta(m, meta))
+    });
     (active_ver, applied_ver, drift)
 }
 

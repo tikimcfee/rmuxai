@@ -814,21 +814,6 @@ impl AgentService {
         }
     }
 
-    /// Evaluates active practice `PreToolUse` shell guardrails (`stop-by-pid`,
-    /// etc.) for `harness` (`"claude"` or `"agy"`), preserving action severity
-    /// so only `Deny` may preempt confinement checks.
-    pub(crate) fn practice_guard_decision(
-        &self,
-        harness: &str,
-        payload: &[u8],
-    ) -> Option<agent_practice::guard::GuardDecision> {
-        let dir = self.data_dir();
-        if dir.is_empty() {
-            return None;
-        }
-        agent_practice::guard::evaluate_pre_tool_use_decision(&dir, harness, payload)
-    }
-
     /// Computes practice and CLI version staleness for `agent` from the single
     /// authority (active host snapshot + installed harness binary).
     pub fn agent_staleness(&self, agent: &Agent, is_ended: bool) -> AgentStaleness {

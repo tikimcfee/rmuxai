@@ -2,25 +2,26 @@
 //! under `<data_dir>/practice/`.
 //!
 //! Layout:
-//! - `<data_dir>/practice/config.json` — optional host configuration (`source`, `auto_apply`)
+//! - `<data_dir>/practice/config.json` — optional host configuration (`source`)
 //! - `<data_dir>/practice/snapshots/v<N>/` — immutable copy of store files + `meta.json`
 //! - `<data_dir>/practice/current` — atomic symlink to `snapshots/v<N>`
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::store::{HookPoliciesFile, IssueSeverity, PracticeManifest, PracticeStore};
+use crate::store::{IssueSeverity, PracticeStore};
 use crate::{
     SCHEMA_VERSION, config_path, current_link, is_safe_ident, lock_path, practice_dir,
-    snapshots_dir, validate_store_rel_path,
+    snapshots_dir,
 };
 
 /// Host-local practice configuration (`<data_dir>/practice/config.json`).
@@ -29,15 +30,6 @@ pub struct HostPracticeConfig {
     /// Path to the authoritative git-backed Practice Store on the store host (empty on leaves).
     #[serde(default)]
     pub source: String,
-    /// Optional host name that owns the authoritative practice store when the
-    /// task store and practice store live on different hosts (empty means local
-    /// when `source` is set).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub store_host: String,
-    /// Optional display name for CHANGELOG stubs and git commits on this host
-    /// (overrides store repo `git config user.name` when non-empty).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub author_name: String,
 }
 
 pub(crate) struct PracticeLock(File);
@@ -97,7 +89,7 @@ impl SnapshotMeta {
     }
 }
 
-/// Self-contained immutable snapshot bundle (used for publishing and future bus sync).
+/// Self-contained immutable snapshot bundle (used for publishing and bus sync).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotBundle {
     pub meta: SnapshotMeta,
@@ -252,34 +244,6 @@ pub fn load_active_meta(data_dir: impl AsRef<Path>) -> Option<SnapshotMeta> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// Fast path for `PreToolUse` guardrails: reads only `practice.toml` (for
-/// `defaults.hooks_policy`) and `hooks/policies.toml` without parsing the rest
-/// of the store. Returns `Ok(None)` if no snapshot is active; returns `Err`
-/// if an active snapshot exists but is corrupt.
-pub fn load_active_hooks(data_dir: impl AsRef<Path>) -> Result<Option<HookPoliciesFile>> {
-    let link = current_link(&data_dir);
-    let snap_dir = match fs::canonicalize(&link) {
-        Ok(p) => p,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("resolving {}", link.display())),
-    };
-    let manifest_path = snap_dir.join("practice.toml");
-    let manifest_text = fs::read_to_string(&manifest_path)
-        .with_context(|| format!("reading {}", manifest_path.display()))?;
-    let manifest: PracticeManifest = toml::from_str(&manifest_text)
-        .with_context(|| format!("parsing {}", manifest_path.display()))?;
-    validate_store_rel_path("defaults.hooks_policy", &manifest.defaults.hooks_policy)?;
-    let hooks_path = snap_dir.join(&manifest.defaults.hooks_policy);
-    if !hooks_path.is_file() {
-        return Ok(Some(HookPoliciesFile::default()));
-    }
-    let hooks_text = fs::read_to_string(&hooks_path)
-        .with_context(|| format!("reading {}", hooks_path.display()))?;
-    let parsed: HookPoliciesFile =
-        toml::from_str(&hooks_text).with_context(|| format!("parsing {}", hooks_path.display()))?;
-    Ok(Some(parsed))
-}
-
 /// Maximum total raw file bytes in a single practice snapshot (matches the bus
 /// wire limit `MAX_PRACTICE_BUNDLE_BYTES` so publish fails early instead of on
 /// every leaf sync).
@@ -304,6 +268,9 @@ pub fn publish(
     let source_dir = source_dir.as_ref();
     let data_dir = data_dir.as_ref();
 
+    // Collect store files first so symlinks anywhere inside the store are
+    // rejected via symlink_metadata before PracticeStore::load reads them.
+    let files = collect_store_files(source_dir)?;
     let store = PracticeStore::load(source_dir)?;
     let issues = store.validate();
     let errors: Vec<_> = issues
@@ -324,7 +291,6 @@ pub fn publish(
 
     let _lock = PracticeLock::acquire(data_dir)?;
 
-    let files = collect_store_files(source_dir)?;
     let content_sha256 = compute_bundle_sha256(&files);
     let total_bytes: usize = files.values().map(Vec::len).sum();
     if total_bytes > MAX_SNAPSHOT_BYTES {
@@ -496,7 +462,7 @@ fn install_bundle_locked(
 
     let dir_name = snapshot_dir_name(bundle.meta.practice_ver, bundle.meta.short_sha());
     let final_dir = sdir.join(&dir_name);
-    if final_dir.exists() {
+    if fs::symlink_metadata(&final_dir).is_ok() {
         let existing_bytes = fs::read(final_dir.join("meta.json"))
             .with_context(|| format!("reading existing snapshot {}", final_dir.display()))?;
         let existing: SnapshotMeta = serde_json::from_slice(&existing_bytes)
@@ -517,7 +483,7 @@ fn install_bundle_locked(
             );
         }
     } else {
-        let tmp_dir = sdir.join(format!(".{dir_name}.tmp.{}", std::process::id()));
+        let tmp_dir = sdir.join(format!(".{dir_name}.tmp.{}", next_tmp_suffix()));
         if tmp_dir.exists() {
             let _ = fs::remove_dir_all(&tmp_dir);
         }
@@ -569,13 +535,15 @@ fn install_bundle_locked(
 
     // Atomic symlink swap for `current` -> `snapshots/v<N>-<short_sha>`.
     let rel_target = PathBuf::from("snapshots").join(&dir_name);
-    let tmp_link = pdir.join(format!(".current.tmp.{}", std::process::id()));
+    let tmp_link = pdir.join(format!(".current.tmp.{}", next_tmp_suffix()));
     let _ = fs::remove_file(&tmp_link);
     symlink(&rel_target, &tmp_link)
         .with_context(|| format!("creating temp symlink {}", tmp_link.display()))?;
     let link_dst = current_link(data_dir);
-    fs::rename(&tmp_link, &link_dst)
-        .with_context(|| format!("swapping symlink {}", link_dst.display()))?;
+    if let Err(e) = fs::rename(&tmp_link, &link_dst) {
+        let _ = fs::remove_file(&tmp_link);
+        return Err(e).with_context(|| format!("swapping symlink {}", link_dst.display()));
+    }
 
     Ok(InstallOutcome {
         snapshot_dir: final_dir,
@@ -615,26 +583,20 @@ pub fn compute_bundle_sha256(files: &BTreeMap<String, Vec<u8>>) -> String {
     hex
 }
 
-fn collect_store_files(root: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
+/// Walks a practice store directory and returns all regular files relative to
+/// `root`, rejecting symlinks so `check` and `publish` enforce the same tree
+/// hygiene before loading files.
+pub fn collect_store_files(root: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
     let mut out = BTreeMap::new();
-    let mut visited_dirs = BTreeSet::new();
-    if let Ok(canon) = fs::canonicalize(root) {
-        visited_dirs.insert(canon);
-    }
-    walk_store_files(root, root, &mut visited_dirs, &mut out)?;
+    walk_store_files(root, root, &mut out)?;
     Ok(out)
 }
 
-fn walk_store_files(
-    root: &Path,
-    dir: &Path,
-    visited_dirs: &mut BTreeSet<PathBuf>,
-    out: &mut BTreeMap<String, Vec<u8>>,
-) -> Result<()> {
-    let mut entries: Vec<_> = fs::read_dir(dir)
-        .with_context(|| format!("reading {}", dir.display()))?
-        .filter_map(|e| e.ok())
-        .collect();
+fn walk_store_files(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+        entries.push(entry.with_context(|| format!("reading entry in {}", dir.display()))?);
+    }
     entries.sort_by_key(|e| e.file_name());
 
     let at_root = dir == root;
@@ -649,16 +611,16 @@ fn walk_store_files(
             continue;
         }
         let path = entry.path();
-        let Ok(meta) = fs::metadata(&path) else {
-            continue;
-        };
+        let meta = fs::symlink_metadata(&path)
+            .with_context(|| format!("inspecting {}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing symlink {} inside practice store (practice stores must contain only regular files and directories)",
+                path.display()
+            );
+        }
         if meta.is_dir() {
-            if let Ok(canon) = fs::canonicalize(&path)
-                && !visited_dirs.insert(canon)
-            {
-                continue;
-            }
-            walk_store_files(root, &path, visited_dirs, out)?;
+            walk_store_files(root, &path, out)?;
         } else if meta.is_file() {
             let rel = path
                 .strip_prefix(root)
@@ -734,14 +696,61 @@ fn git_head_short(dir: &Path) -> Result<String> {
     Ok(short)
 }
 
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Unique per-call suffix (`<pid>.<seq>`) so concurrent threads in one process
+/// never collide on sibling temporary paths.
+pub(crate) fn next_tmp_suffix() -> String {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{}.{seq}", std::process::id())
+}
+
 pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
     let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("tmp");
-    let tmp = path.with_file_name(format!(".{fname}.tmp.{}", std::process::id()));
-    fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
+    let tmp = path.with_file_name(format!(".{fname}.tmp.{}", next_tmp_suffix()));
+    if let Err(e) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("writing {}", tmp.display()));
+    }
     let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
-    fs::rename(&tmp, path)
-        .with_context(|| format!("replacing {} -> {}", tmp.display(), path.display()))
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e)
+            .with_context(|| format!("replacing {} -> {}", tmp.display(), path.display()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_file_atomic_is_safe_across_concurrent_threads() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let target = tmp.path().join("concurrent.json");
+        std::thread::scope(|s| {
+            for t in 0..8usize {
+                let p = target.clone();
+                s.spawn(move || {
+                    for i in 0..25usize {
+                        let body = format!("{{\"t\":{t},\"i\":{i}}}\n");
+                        write_file_atomic(&p, body.as_bytes(), 0o600).unwrap();
+                    }
+                });
+            }
+        });
+        let final_bytes = fs::read(&target).unwrap();
+        let _: serde_json::Value = serde_json::from_slice(&final_bytes).unwrap();
+        let leftovers: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
 }

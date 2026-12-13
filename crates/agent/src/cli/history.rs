@@ -246,7 +246,6 @@ pub const READS: &[&str] = &[
     "task config show",
     "task config sources show",
     "practice status",
-    "practice proposals",
     "bus ops",
     "config",
     "bus status",
@@ -286,10 +285,8 @@ pub const READS: &[&str] = &[
     "dream act list",
     "dream act show",
     "dream act check",
-    "practice status",
     "practice check",
     "practice render",
-    "practice hook",
     "snapshot list",
     "completion bash",
     "completion fish",
@@ -420,8 +417,6 @@ pub const WRITES: &[&str] = &[
     "dream act cleanup-agent",
     "dream act crawl",
     "practice publish",
-    "practice propose",
-    "practice answer",
     "practice sync",
     "practice set-source",
 ];
@@ -491,7 +486,7 @@ pub fn run_reads(ctx: &Ctx, path: &str) -> bool {
                 "bus ssh" => args.len() < 2,
                 "task artifacts" => !ctx.changed("mark-cleaned"),
                 "dream config" => args.is_empty() || first == Some("get"),
-                "practice apply" => !ctx.bool_flag("apply"),
+                "practice apply" => ctx.bool_flag("dry-run"),
                 _ => false,
             }
         }
@@ -554,7 +549,7 @@ pub fn clip(s: &str, n: usize) -> String {
 /// `report_hook` is report's --hook.
 pub fn recorded(path: &str, report_hook: bool) -> bool {
     match path {
-        "bus run" | "hook" | "practice hook" | "bus announce" => false,
+        "bus run" | "hook" | "bus announce" => false,
         // every hook event of every session would crowd out the commands people ran
         "report" => !report_hook,
         _ => true,

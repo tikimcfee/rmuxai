@@ -189,7 +189,7 @@ pub struct ViewArgs {
         long = "only",
         value_name = "string",
         default_value = "",
-        help = "Only include these comma-separated slices (agents, sessions, friction, history, data, usage, practice, roster, tasks)"
+        help = "Only include these comma-separated slices (agents, sessions, friction, history, data, usage, roster, tasks)"
     )]
     pub only: String,
     #[arg(long = "sessions", value_name = "int", default_value = "0", value_parser = super::flags::parse_int,
@@ -477,11 +477,11 @@ pub(crate) fn assemble_view(
             if is_remote(&host) {
                 let maybe_hv = if let Some(lb) = live_bus {
                     let rpc = RpcClient::new(lb.nc.clone(), Duration::ZERO);
-                    query_one_peer(lb.nc, &rpc, lb.bus_ctx, &host, &peer_req, None, None)?
+                    query_one_peer(lb.nc, &rpc, lb.bus_ctx, &host, &peer_req, None)?
                 } else {
                     call_remote(ctx, &host, |c| {
                         let nc = c.conn();
-                        query_one_peer(nc, c, &Context::background(), &host, &peer_req, None, None)
+                        query_one_peer(nc, c, &Context::background(), &host, &peer_req, None)
                     })?
                 };
                 if let Some(mut hv) = maybe_hv {
@@ -494,28 +494,10 @@ pub(crate) fn assemble_view(
                 hosts.push(fetch_local_host(ctx, &req, live_bus)?);
             }
         } else {
-            let wants_practice = req.wants(Slice::Practice);
-            let mut local_fetch_req = req.clone();
-            let mut peer_fetch_req = peer_req.clone();
-            if wants_practice
-                && !view_req.local
-                && !req.only.is_empty()
-                && !req.only.contains(&Slice::Friction)
-            {
-                // Fetch BOTH local and peer friction alongside `practice` so
-                // `PracticeView.rubbing` includes open friction citing practice
-                // files on the requesting leaf host AND all peers (`retain_slices`
-                // strips `friction` back out below when the caller didn't ask for it).
-                local_fetch_req.only.push(Slice::Friction);
-                peer_fetch_req.only.push(Slice::Friction);
-            }
-            hosts.push(fetch_local_host(ctx, &local_fetch_req, live_bus)?);
+            hosts.push(fetch_local_host(ctx, &req, live_bus)?);
             if !view_req.local {
-                let peers = peer_hosts(ctx, &peer_fetch_req, live_bus);
+                let peers = peer_hosts(ctx, &peer_req, live_bus);
                 hosts.extend(peers);
-                if wants_practice {
-                    super::practice::fold_peer_rubbing(&mut hosts);
-                }
                 if !manage_only.is_empty() {
                     for hv in hosts.iter_mut() {
                         if hv.reachable {
@@ -828,14 +810,9 @@ fn query_peers(
         .map(|lb| lb.bus_ctx)
         .unwrap_or_else(|| bg_ctx.as_ref().unwrap());
     let rpc = RpcClient::new(nc_ref.clone(), Duration::ZERO);
-    // Query opt-in slice capabilities (`serves/practice-view`, `serves/roster-view`)
-    // once before fanning out so an older peer with a strict `Slice` enum never
-    // receives an unknown slice variant and rejects the whole request.
-    let practice_capable: Option<Vec<String>> = if req.only.contains(&Slice::Practice) {
-        Some(agent_bus::practice_view_hosts(nc_ref).unwrap_or_default())
-    } else {
-        None
-    };
+    // Query opt-in slice capability (`serves/roster-view`) once before fanning
+    // out so an older peer with a strict `Slice` enum never receives an unknown
+    // slice variant and rejects the whole request.
     let roster_capable: Option<Vec<String>> = if req.only.contains(&Slice::Roster) {
         Some(agent_bus::roster_view_hosts(nc_ref).unwrap_or_default())
     } else {
@@ -851,7 +828,6 @@ fn query_peers(
             let rpc = &rpc;
             let next_idx = &next_idx;
             let slots = &slots;
-            let practice_capable = practice_capable.as_deref();
             let roster_capable = roster_capable.as_deref();
             s.spawn(move || {
                 loop {
@@ -860,7 +836,7 @@ fn query_peers(
                         break;
                     };
                     let hv = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        query_one_peer(nc_ref, rpc, bctx, p, req, practice_capable, roster_capable)
+                        query_one_peer(nc_ref, rpc, bctx, p, req, roster_capable)
                     })) {
                         Ok(Ok(v)) => v,
                         Ok(Err(e)) => Some(unreachable(p, format!("{e:#}"))),
@@ -885,35 +861,20 @@ fn query_peers(
         .collect()
 }
 
-/// Dispatches one remote `OP_MANAGE` call to `host`, stripping opt-in slices
-/// (`Slice::Practice`, `Slice::Roster`) unless `host` advertises their
-/// corresponding `serves/*-view` capability (so older peers never fail
-/// deserialization on an unknown slice variant). Returns `Ok(None)` to skip the
-/// host when stripping leaves no slices to query (never fabricating a zeroed
-/// reachable `HostView`).
+/// Dispatches one remote `OP_MANAGE` call to `host`, stripping opt-in
+/// `Slice::Roster` unless `host` advertises `serves/roster-view` (so older
+/// peers never fail deserialization on an unknown slice variant). Returns
+/// `Ok(None)` to skip the host when stripping leaves no slices to query (never
+/// fabricating a zeroed reachable `HostView`).
 fn query_one_peer(
     nc: &Conn,
     rpc: &RpcClient,
     bctx: &Context,
     host: &str,
     req: &Request,
-    practice_capable: Option<&[String]>,
     roster_capable: Option<&[String]>,
 ) -> anyhow::Result<Option<HostView>> {
     let mut stripped_slices: Vec<Slice> = Vec::new();
-    if req.only.contains(&Slice::Practice) {
-        let owned_capable;
-        let capable = match practice_capable {
-            Some(list) => list,
-            None => {
-                owned_capable = agent_bus::practice_view_hosts(nc).unwrap_or_default();
-                owned_capable.as_slice()
-            }
-        };
-        if !capable.iter().any(|h| h.eq_ignore_ascii_case(host)) {
-            stripped_slices.push(Slice::Practice);
-        }
-    }
     if req.only.contains(&Slice::Roster) {
         let owned_capable;
         let capable = match roster_capable {
@@ -959,18 +920,6 @@ pub(crate) fn local_host_with_version(
     req: &Request,
     version_stamp: Option<(String, u64)>,
 ) -> anyhow::Result<HostView> {
-    local_host_with_version_and_caller(ctx, req, version_stamp, true)
-}
-
-/// Same as [`local_host_with_version`], distinguishing local vs remote callers
-/// so `Slice::Practice` sets `editable = is_local_caller` and scrubs content on
-/// remote bus reads.
-pub(crate) fn local_host_with_version_and_caller(
-    ctx: &Ctx,
-    req: &Request,
-    version_stamp: Option<(String, u64)>,
-    is_local_caller: bool,
-) -> anyhow::Result<HostView> {
     let svc = ctx.service()?;
     let store = ctx.store()?;
     let now = Utc::now();
@@ -981,7 +930,6 @@ pub(crate) fn local_host_with_version_and_caller(
     let wants_history = req.wants(Slice::History);
     let wants_data = req.wants(Slice::Data);
     let wants_usage = req.wants(Slice::Usage);
-    let wants_practice = req.wants(Slice::Practice);
     let wants_roster = req.wants(Slice::Roster);
 
     let cap = if req.departed_limit > 0 {
@@ -1071,17 +1019,6 @@ pub(crate) fn local_host_with_version_and_caller(
         None
     };
     let mut hv = snap.into_host_view(slices, sessions, omitted, usage_pending, data, llm);
-    if wants_practice {
-        hv.practice = match super::practice::build_local_practice_view(ctx, store, is_local_caller)
-        {
-            Ok(p) => p,
-            Err(e) => {
-                // Fable L5: a broken practice store must not fail the whole host read.
-                eprintln!("agent: practice view unavailable: {e:#}");
-                None
-            }
-        };
-    }
     if wants_roster {
         hv.roster = match build_local_roster_view(ctx) {
             Ok(r) => Some(r),
@@ -1209,8 +1146,6 @@ pub(crate) fn build_local_roster_view_with(
 /// - `Data`: `backups/`/`logs/`/`briefs/`, transcript footprints, and
 ///   untriggered `table_counts()` (`command_log`, `roster_*`, `scripts`).
 /// - `History`: untriggered `command_log`.
-/// - `Practice`: live git checkout (`HEAD`, blobs, `CHANGELOG.md`) and
-///   caller-dependent `editable`/scrubbing state.
 /// - `Roster`: live `$PATH` harness probes, `usage-snapshot.json` limit
 ///   status, and live `config.json` `spawn.*` defaults.
 ///
@@ -1225,7 +1160,6 @@ pub(crate) fn manage_cache_pre(data_dir: &str, req: &Request) -> Option<Vec<agen
         || req.wants(Slice::Sessions)
         || req.wants(Slice::Data)
         || req.wants(Slice::History)
-        || req.wants(Slice::Practice)
         || req.wants(Slice::Roster)
     {
         return None;

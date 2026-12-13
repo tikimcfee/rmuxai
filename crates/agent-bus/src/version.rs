@@ -34,8 +34,8 @@ use uuid::Uuid;
 
 use crate::client::{Conn, Msg, SubscribeKey, Subscription};
 use crate::contract::{
-    CHANGED_AGENTS, CHANGED_FLEET, CHANGED_FRICTION, CHANGED_JOBS, CHANGED_PRACTICE,
-    CHANGED_RESTART, CHANGED_SESSIONS, CHANGED_STATE, CHANGED_STORE, CHANGED_TASKS, ChangedEvent,
+    CHANGED_AGENTS, CHANGED_FLEET, CHANGED_FRICTION, CHANGED_JOBS, CHANGED_RESTART,
+    CHANGED_SESSIONS, CHANGED_STATE, CHANGED_STORE, CHANGED_TASKS, ChangedEvent,
     subject_all_status, subject_changed, subject_client_focus, subject_focus, subject_lifecycle,
     subject_message, subject_session, validate_host,
 };
@@ -711,7 +711,6 @@ pub(crate) fn event_absorbed_slices(prefix: &str, msg: &Msg) -> AbsorbedSlices {
             CHANGED_TASKS => AbsorbedSlices::One(CHANGED_TASKS),
             CHANGED_JOBS => AbsorbedSlices::One(CHANGED_JOBS),
             CHANGED_FLEET => AbsorbedSlices::One(CHANGED_FLEET),
-            CHANGED_PRACTICE => AbsorbedSlices::One(CHANGED_PRACTICE),
             CHANGED_STORE => AbsorbedSlices::All,
             _ => AbsorbedSlices::None,
         };

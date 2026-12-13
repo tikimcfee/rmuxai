@@ -15,7 +15,7 @@ use crate::tree::time_nanos;
 
 /// Current major schema version recorded in `task_meta.schema_version`.
 /// Schema v3 (S0): four states plus badges, reports, links (design S0 §2).
-/// Additive tables (like `practice_proposals`) do not bump the major version.
+/// Additive tables do not bump the major version.
 pub const TASK_STORE_SCHEMA_VERSION: u32 = 3;
 
 /// The major version [`migrate_task_items_v1_to_v2`] brings a v1 store to.

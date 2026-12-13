@@ -171,10 +171,6 @@ pub struct ControlHostResult {
 pub const CONTROL_EV_BUS: &str = "bus";
 
 /// Capability advertised in [`ControlHelloData::capabilities`] when this host
-/// supports `Slice::Practice` reads and the local practice write ops.
-pub const CAP_PRACTICE: &str = "practice";
-
-/// Capability advertised in [`ControlHelloData::capabilities`] when this host
 /// supports opt-in `Slice::Roster` reads and the person-only `OP_SPAWN` op.
 pub const CAP_ROSTER: &str = "roster";
 

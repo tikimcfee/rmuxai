@@ -2654,209 +2654,6 @@ fn clean_data_report(d: &mut agent_wire::DataReport) {
     assert_clean_scalar(untracked);
 }
 
-fn clean_store_commit(c: &mut agent_wire::StoreCommit) {
-    let agent_wire::StoreCommit {
-        sha,
-        by,
-        at,
-        subject,
-    } = c;
-    sanitize_terminal_in_place(sha);
-    sanitize_terminal_in_place(by);
-    sanitize_terminal_in_place(at);
-    sanitize_terminal_in_place(subject);
-}
-
-fn clean_rendered_set(r: &mut agent_wire::RenderedSet) {
-    let agent_wire::RenderedSet {
-        set,
-        harness,
-        bytes,
-    } = r;
-    sanitize_terminal_in_place(set);
-    sanitize_terminal_in_place(harness);
-    assert_clean_scalar(bytes);
-}
-
-fn clean_practice_item(item: &mut agent_wire::PracticeItem) {
-    let agent_wire::PracticeItem {
-        path,
-        kind,
-        title,
-        scopes,
-        harnesses,
-        priority,
-        summary,
-        bytes,
-        rendered_bytes,
-        content,
-        blob,
-        boundary,
-        changed_since_baseline,
-        editable,
-    } = item;
-    sanitize_terminal_in_place(path);
-    sanitize_terminal_in_place(kind);
-    sanitize_terminal_in_place(title);
-    clean_vec_string(scopes);
-    clean_vec_string(harnesses);
-    assert_clean_scalar(priority);
-    sanitize_terminal_in_place(summary);
-    assert_clean_scalar(bytes);
-    assert_clean_scalar(rendered_bytes);
-    sanitize_terminal_in_place(content);
-    sanitize_terminal_in_place(blob);
-    assert_clean_scalar(boundary);
-    assert_clean_scalar(changed_since_baseline);
-    assert_clean_scalar(editable);
-}
-
-fn clean_changelog_entry(e: &mut agent_wire::ChangelogEntry) {
-    let agent_wire::ChangelogEntry {
-        heading,
-        version,
-        date,
-        what,
-        why,
-        hypothesis,
-        measure,
-        result,
-        measure_open,
-        body,
-    } = e;
-    sanitize_terminal_in_place(heading);
-    sanitize_terminal_in_place(version);
-    sanitize_terminal_in_place(date);
-    sanitize_terminal_in_place(what);
-    sanitize_terminal_in_place(why);
-    sanitize_terminal_in_place(hypothesis);
-    sanitize_terminal_in_place(measure);
-    sanitize_terminal_in_place(result);
-    assert_clean_scalar(measure_open);
-    sanitize_terminal_in_place(body);
-}
-
-fn clean_practice_baseline(b: &mut agent_wire::PracticeBaseline) {
-    let agent_wire::PracticeBaseline {
-        tag,
-        rev,
-        changed_boundary_paths,
-    } = b;
-    sanitize_terminal_in_place(tag);
-    sanitize_terminal_in_place(rev);
-    clean_vec_string(changed_boundary_paths);
-}
-
-fn clean_proposal_note(n: &mut agent_wire::ProposalNote) {
-    let agent_wire::ProposalNote { by, at, kind, text } = n;
-    sanitize_terminal_in_place(by);
-    sanitize_terminal_in_place(at);
-    sanitize_terminal_in_place(kind);
-    sanitize_terminal_in_place(text);
-}
-
-fn clean_practice_proposal(p: &mut agent_wire::PracticeProposal) {
-    let agent_wire::PracticeProposal {
-        id,
-        status,
-        path,
-        what,
-        why,
-        patch,
-        base_blob,
-        proposed_by,
-        created_at,
-        loosens_boundary_candidate,
-        notes,
-        commit,
-    } = p;
-    assert_clean_scalar(id);
-    sanitize_terminal_in_place(status);
-    sanitize_terminal_in_place(path);
-    sanitize_terminal_in_place(what);
-    sanitize_terminal_in_place(why);
-    sanitize_terminal_in_place(patch);
-    sanitize_terminal_in_place(base_blob);
-    sanitize_terminal_in_place(proposed_by);
-    sanitize_terminal_in_place(created_at);
-    assert_clean_scalar(loosens_boundary_candidate);
-    for n in notes {
-        clean_proposal_note(n);
-    }
-    sanitize_terminal_in_place(commit);
-}
-
-fn clean_friction_cite(c: &mut agent_wire::FrictionCite) {
-    let agent_wire::FrictionCite {
-        id,
-        item_id,
-        host,
-        summary,
-        status,
-        votes,
-    } = c;
-    assert_clean_scalar(id);
-    sanitize_terminal_in_place(item_id);
-    sanitize_terminal_in_place(host);
-    sanitize_terminal_in_place(summary);
-    sanitize_terminal_in_place(status);
-    assert_clean_scalar(votes);
-}
-
-fn clean_practice_rubbing(r: &mut agent_wire::PracticeRubbing) {
-    let agent_wire::PracticeRubbing { path, open, items } = r;
-    sanitize_terminal_in_place(path);
-    assert_clean_scalar(open);
-    for item in items {
-        clean_friction_cite(item);
-    }
-}
-
-fn clean_practice_view(p: &mut agent_wire::PracticeView) {
-    let agent_wire::PracticeView {
-        store_id,
-        head,
-        proposals_seq,
-        published_ver,
-        published_rev,
-        unpublished,
-        editable,
-        budget_bytes,
-        rendered,
-        items,
-        changelog,
-        baseline,
-        proposals,
-        rubbing,
-    } = p;
-    sanitize_terminal_in_place(store_id);
-    sanitize_terminal_in_place(head);
-    assert_clean_scalar(proposals_seq);
-    assert_clean_scalar(published_ver);
-    sanitize_terminal_in_place(published_rev);
-    for c in unpublished {
-        clean_store_commit(c);
-    }
-    assert_clean_scalar(editable);
-    assert_clean_scalar(budget_bytes);
-    for r in rendered {
-        clean_rendered_set(r);
-    }
-    for item in items {
-        clean_practice_item(item);
-    }
-    for e in changelog {
-        clean_changelog_entry(e);
-    }
-    clean_practice_baseline(baseline);
-    for prop in proposals {
-        clean_practice_proposal(prop);
-    }
-    for rub in rubbing {
-        clean_practice_rubbing(rub);
-    }
-}
-
 fn clean_agent_row(a: &mut agent_wire::AgentRow) {
     let agent_wire::AgentRow {
         name,
@@ -3016,7 +2813,6 @@ pub(crate) fn clean_host_view(v: &mut agent_wire::HostView) {
         practice_ver,
         practice_applied_ver,
         practice_drift,
-        practice,
         roster,
     } = v;
     sanitize_terminal_in_place(host);
@@ -3053,9 +2849,6 @@ pub(crate) fn clean_host_view(v: &mut agent_wire::HostView) {
     assert_clean_scalar(practice_ver);
     assert_clean_scalar(practice_applied_ver);
     assert_clean_scalar(practice_drift);
-    if let Some(p) = practice {
-        clean_practice_view(p);
-    }
     if let Some(r) = roster {
         clean_roster_view(r);
     }
@@ -3982,7 +3775,7 @@ mod tests {
             error: dirty("warn"),
         }];
 
-        // 1. Hostile HostView covering every field including PracticeView + all tool_input cases.
+        // 1. Hostile HostView covering every field + all tool_input cases.
         let mut hv_agents = Vec::new();
         for (idx, ti) in [
             osc52_tool.clone(),
@@ -4054,90 +3847,6 @@ mod tests {
             practice_ver: 8,
             practice_applied_ver: 8,
             practice_drift: false,
-            practice: Some(agent_wire::PracticeView {
-                store_id: dirty("store"),
-                head: dirty("abc123"),
-                proposals_seq: 3,
-                published_ver: 8,
-                published_rev: dirty("def456"),
-                unpublished: vec![agent_wire::StoreCommit {
-                    sha: dirty("sha1"),
-                    by: dirty("dev"),
-                    at: dirty("2026-12-01T00:00:00Z"),
-                    subject: dirty("subj"),
-                }],
-                editable: true,
-                budget_bytes: 16384,
-                rendered: vec![agent_wire::RenderedSet {
-                    set: dirty("global"),
-                    harness: dirty("claude"),
-                    bytes: 4096,
-                }],
-                items: vec![agent_wire::PracticeItem {
-                    path: dirty("rules/a.md"),
-                    kind: dirty("rule"),
-                    title: dirty("Rule A"),
-                    scopes: vec![dirty("global")],
-                    harnesses: vec![dirty("claude")],
-                    priority: 10,
-                    summary: dirty("sum"),
-                    bytes: 100,
-                    rendered_bytes: 100,
-                    content: dirty("# body"),
-                    blob: dirty("blob1"),
-                    boundary: false,
-                    changed_since_baseline: false,
-                    editable: true,
-                }],
-                changelog: vec![agent_wire::ChangelogEntry {
-                    heading: dirty("v8"),
-                    version: dirty("v8"),
-                    date: dirty("2026-12-09"),
-                    what: dirty("what"),
-                    why: dirty("why"),
-                    hypothesis: dirty("hyp"),
-                    measure: dirty("meas"),
-                    result: dirty("res"),
-                    measure_open: false,
-                    body: dirty("body"),
-                }],
-                baseline: agent_wire::PracticeBaseline {
-                    tag: dirty("baseline"),
-                    rev: dirty("rev0"),
-                    changed_boundary_paths: vec![dirty("rules/30.md")],
-                },
-                proposals: vec![agent_wire::PracticeProposal {
-                    id: 1,
-                    status: dirty("open"),
-                    path: dirty("rules/a.md"),
-                    what: dirty("what"),
-                    why: dirty("why"),
-                    patch: dirty("+line"),
-                    base_blob: dirty("b0"),
-                    proposed_by: dirty("agent@host"),
-                    created_at: dirty("2026-12-01T00:00:00Z"),
-                    loosens_boundary_candidate: false,
-                    notes: vec![agent_wire::ProposalNote {
-                        by: dirty("lead"),
-                        at: dirty("2026-12-01T01:00:00Z"),
-                        kind: dirty("comment"),
-                        text: dirty("looks good"),
-                    }],
-                    commit: dirty("c1"),
-                }],
-                rubbing: vec![agent_wire::PracticeRubbing {
-                    path: dirty("rules/a.md"),
-                    open: 1,
-                    items: vec![agent_wire::FrictionCite {
-                        id: 4,
-                        item_id: dirty("hub-t4"),
-                        host: dirty("peer"),
-                        summary: dirty("cite"),
-                        status: dirty("open"),
-                        votes: 2,
-                    }],
-                }],
-            }),
             roster: Some(agent_wire::RosterView {
                 harnesses: vec![dirty("claude"), dirty("agy")],
                 entries: vec![agent_wire::RosterViewEntry {
@@ -4802,7 +4511,6 @@ mod tests {
             practice_ver: 8,
             practice_applied_ver: 8,
             practice_drift: false,
-            practice: None,
             roster: None,
         }
     }

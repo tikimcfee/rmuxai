@@ -1,7 +1,7 @@
 Sync discovers the host advertising serves/practice on the bus (or uses
 --from <host>), verifies the immutable snapshot's SHA-256, monotonic version,
 and schema, and installs it into this host's local read-only practice cache.
-Does not rewrite harness configs (run `agent practice apply --apply` for that).
+Does not rewrite harness configs (run `agent practice apply` for that).
 
 Usage:
   agent practice sync [flags]

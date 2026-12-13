@@ -204,7 +204,6 @@ fn seed_practice_store(root: &Path, rule_body: &str) {
             "---\nid: 10-core\nscope: global\ntrigger: always\nharnesses: [claude, agy, aider, shell]\npriority: 10\n---\n\n# Core\n{rule_body}\n"
         ),
     );
-    write_file(root, "INDEX.md", "# Index\n- rules/10-core.md\n");
 }
 
 fn write_agy_transcript(base: &Path, conv_id: &str) -> String {

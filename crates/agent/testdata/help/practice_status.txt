@@ -1,14 +1,11 @@
 Status reports the configured practice store source, active published or
 cached revision, materialized harness versions, and any live local agents
-running an older practice revision or CLI version. It lists the repo overlays
-`apply --repo` materialized, with the version each was applied at, and flags
-stale ones and ones whose directory is gone.
+running an older practice revision or CLI version.
 
 --host HOST asks another host's bus for its status, store host or leaf (the
 `practice` op, which that host's --remote-ops must allow; a host that allows
-it shares its store source directory, applied versions, repo overlay paths
-and stale agent names). A host that doesn't allow `practice`, or isn't
-linked, doesn't answer.
+it shares its store source directory, applied versions, and stale agent
+names). A host that doesn't allow `practice`, or isn't linked, doesn't answer.
 
 Usage:
   agent practice status [flags]

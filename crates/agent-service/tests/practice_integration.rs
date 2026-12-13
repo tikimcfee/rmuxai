@@ -1,5 +1,5 @@
 //! Integration tests for Practice Store wiring inside `agent-service`:
-//! - `PreToolUse` `stop-by-pid` guardrail for interactive Claude, spawned Claude,
+//! - `PreToolUse` shell guardrails for interactive Claude, spawned Claude,
 //!   and spawned `agy` sessions.
 //! - Multi-harness launch: `aider` (`--read`), `GenericBackend` (`instructions_flag`),
 //!   and `instructions.md` deduplication vs inline fallback + `--role` injection.
@@ -13,11 +13,11 @@ use std::sync::{Arc, Mutex};
 use agent_allowcmd::Checker;
 use agent_backend::{GenericConfig, Registry, new_generic_backend};
 use agent_base::config::Config;
-use agent_practice::materialize::{ApplyOptions, execute_apply};
+use agent_practice::materialize::{ApplyOptions, apply};
 use agent_practice::snapshot::{load_active, publish};
 use agent_service::{
-    AGENT_SAFE_COMMANDS, AgentService, Context, HookSession, STATE_KEY_PRACTICE_VER,
-    STATE_KEY_ROLE, SpawnOptions,
+    AGENT_SAFE_COMMANDS, AgentService, Context, STATE_KEY_PRACTICE_VER, STATE_KEY_ROLE,
+    SpawnOptions,
 };
 use agent_store::{Agent, Store, Time};
 use agent_termd::{Ops, Session};
@@ -125,26 +125,8 @@ store_id = "svc-test"
     );
     write_file(
         root,
-        "hooks/policies.toml",
-        r#"schema_version = 1
-
-[policies.stop-by-pid]
-enabled = true
-action = "deny"
-harnesses = ["claude", "agy"]
-kind = "shell_guard"
-reason = "Stop processes by PID only."
-"#,
-    );
-    write_file(
-        root,
         "roles/reviewer.md",
         "---\nname: reviewer\ndescription: Independent reviewer\n---\n\nCheck edge cases and tests.\n",
-    );
-    write_file(
-        root,
-        "INDEX.md",
-        "# Index\n- rules/10-core.md\n- roles/reviewer.md\n- stop-by-pid\n",
     );
 }
 
@@ -173,59 +155,6 @@ fn make_service(
         "test-build",
     );
     (svc, store)
-}
-
-#[test]
-fn pre_tool_use_blocks_stop_by_pid_for_interactive_claude_and_spawned_agy() {
-    let tmp = TempDir::new().unwrap();
-    let data = tmp.path().join("data");
-    let store_src = tmp.path().join("store");
-    seed_practice_store(&store_src, "Follow repository conventions.");
-
-    let ops = Arc::new(FakeOps::default());
-    let (svc, store) = make_service(&data, Arc::clone(&ops), Registry::new());
-
-    let pkill_claude = br#"{"hook_event_name":"PreToolUse","session_id":"s1","tool_name":"Bash","tool_input":{"command":"pkill -f worker"}}"#;
-
-    // Inactive practice -> no deny.
-    let (out, res) = svc.handle_claude_hook(&HookSession::default(), pkill_claude, Time::now());
-    assert!(res.is_ok());
-    assert!(out.is_none());
-
-    // Publish practice -> interactive (unowned) Claude session is now blocked.
-    publish(&store_src, &data, false).unwrap();
-    let (out, res) = svc.handle_claude_hook(&HookSession::default(), pkill_claude, Time::now());
-    assert!(res.is_ok());
-    let out = out.expect("interactive claude deny output");
-    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
-
-    // Spawned agy agent is also blocked by handle_hook on PreToolUse — both
-    // agy's real double-encoded JSON CommandLine (H1) and plain form.
-    let agy_agent = Agent {
-        name: "helper".into(),
-        session_name: "agent-helper".into(),
-        backend: "agy".into(),
-        created_at: Time::now(),
-        ..Default::default()
-    };
-    store.create_agent(&agy_agent).unwrap();
-    let agy_double_encoded =
-        br#"{"toolCall":{"name":"run_command","args":{"CommandLine":"\"pkill -f worker\""}}}"#;
-    let (out, res) = svc.handle_hook("helper", "", "PreToolUse", agy_double_encoded);
-    assert!(res.is_ok());
-    let out = out.expect("spawned agy double-encoded deny output");
-    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(v["decision"], "deny");
-    assert!(v["reason"].as_str().unwrap().contains("pkill"));
-
-    let agy_payload = br#"{"tool_call":{"name":"run_command","args":{"CommandLine":"bash -lc 'killall worker'"}}}"#;
-    let (out, res) = svc.handle_hook("helper", "", "PreToolUse", agy_payload);
-    assert!(res.is_ok());
-    let out = out.expect("spawned agy deny output");
-    let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(v["decision"], "deny");
-    assert!(v["reason"].as_str().unwrap().contains("killall"));
 }
 
 #[test]
@@ -344,22 +273,19 @@ fn spawn_records_practice_ver_dedups_when_applied_and_detects_staleness() {
         "custom backend should receive --rules: {sent:?}"
     );
 
-    // Apply practice for agy -> spawning agy deduplicates global rules out of instructions.md.
+    // Apply practice for detected harnesses (agy) -> spawning agy deduplicates global rules.
+    fs::create_dir_all(home.join(".gemini/config")).unwrap();
     let active = load_active(&data).unwrap().unwrap();
-    execute_apply(
+    apply(
         &active,
         &data,
         &ApplyOptions {
             host: "hub".into(),
             home: home.clone(),
             claude_config_dir: None,
-            agent_binary: "/usr/local/bin/agent".into(),
             agent_skill_markdown: None,
-            harnesses: vec!["agy".into()],
-            repo_dir: None,
-            include_global: false,
-            adopt_existing: true,
-            force: false,
+            force: true,
+            dry_run: false,
         },
     )
     .unwrap();
@@ -522,7 +448,7 @@ fn safe_commands_allow_practice_status_only() {
         format!("{bin} practice check"),
         format!("{bin} practice render --harness claude"),
         format!("{bin} practice publish"),
-        format!("{bin} practice apply --apply"),
+        format!("{bin} practice apply"),
         format!("{bin} practice set-source /tmp/p"),
     ] {
         assert!(
@@ -608,380 +534,11 @@ fn no_active_practice_changes_nothing_on_spawn_hooks_or_staleness() {
     assert!(!data.join("practice").exists());
 
     // PreToolUse hooks do nothing without an active practice snapshot.
-    let pkill_agy =
-        br#"{"toolCall":{"name":"run_command","args":{"CommandLine":"\"pkill -f worker\""}}}"#;
-    let (out, res) = svc.handle_hook("plain-agy", "", "PreToolUse", pkill_agy);
+    let pip_agy =
+        br#"{"toolCall":{"name":"run_command","args":{"CommandLine":"\"pip install requests\""}}}"#;
+    let (out, res) = svc.handle_hook("plain-agy", "", "PreToolUse", pip_agy);
     assert!(res.is_ok());
     assert!(out.is_none());
-}
-
-#[test]
-fn spawn_inlines_worktree_repo_overlay_and_skips_when_already_applied() {
-    use std::process::Command;
-
-    let tmp = TempDir::new().unwrap();
-    let src = tmp.path().join("store");
-    let data = tmp.path().join("data");
-    let home = tmp.path().join("home");
-    fs::create_dir_all(home.join(".claude")).unwrap();
-
-    write_file(
-        &src,
-        "practice.toml",
-        r#"schema_version = 1
-store_id = "wt-test"
-
-[places.wire-stack]
-repos = ["demo-core"]
-"#,
-    );
-    write_file(
-        &src,
-        "rules/10-core.md",
-        "---\nid: 10-core\nscope: global\ntrigger: always\nharnesses: [claude, agy]\npriority: 10\n---\n\n# Global\nGLOBAL_INVARIANT_TOKEN\n",
-    );
-    write_file(
-        &src,
-        "places/wire-stack.md",
-        "---\nid: place-wire-stack\nscope: place:wire-stack\ntrigger: always\nharnesses: [claude, agy]\npriority: 40\n---\n\n# Wire Stack\nWORKTREE_OVERLAY_TOKEN\n",
-    );
-    write_file(
-        &src,
-        "skills/wire-check/SKILL.md",
-        "---\nname: wire-check\ndescription: Verify wire framing.\nscope: place:wire-stack\n---\n\n# Wire Check\nCheck wire framing.\n",
-    );
-    write_file(
-        &src,
-        "INDEX.md",
-        "# Index\n- rules/10-core.md\n- places/wire-stack.md\n- skills/wire-check/SKILL.md\n",
-    );
-    publish(&src, &data, false).unwrap();
-    let active = load_active(&data).unwrap().unwrap();
-
-    // Create a git repo `demo-core` + a linked worktree with an unrelated folder name.
-    let main_repo = tmp.path().join("demo-core");
-    fs::create_dir_all(&main_repo).unwrap();
-    for args in [
-        vec!["init", "-q"],
-        vec!["config", "user.email", "test"],
-        vec!["config", "user.name", "Test"],
-    ] {
-        assert!(
-            Command::new("git")
-                .args(&args)
-                .current_dir(&main_repo)
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
-    write_file(&main_repo, "README.md", "hi\n");
-    assert!(
-        Command::new("git")
-            .args(["add", "README.md"])
-            .current_dir(&main_repo)
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        Command::new("git")
-            .args(["commit", "-q", "-m", "init"])
-            .current_dir(&main_repo)
-            .status()
-            .unwrap()
-            .success()
-    );
-    let wt = tmp.path().join("temp-branch-77");
-    assert!(
-        Command::new("git")
-            .args(["worktree", "add", "-q", "-b", "b77", &wt.to_string_lossy()])
-            .current_dir(&main_repo)
-            .status()
-            .unwrap()
-            .success()
-    );
-
-    // Apply global agy rules only (NOT `--repo`), then spawn in the linked worktree.
-    let mut opts = ApplyOptions {
-        host: "testhost".into(),
-        home: home.clone(),
-        claude_config_dir: Some(home.join(".claude")),
-        agent_binary: "/usr/local/bin/agent".into(),
-        agent_skill_markdown: None,
-        harnesses: vec!["claude".into(), "agy".into()],
-        repo_dir: None,
-        include_global: false,
-        adopt_existing: true,
-        force: false,
-    };
-    execute_apply(&active, &data, &opts).unwrap();
-
-    let ops = Arc::new(FakeOps::default());
-    let (svc, _) = make_service(&data, Arc::clone(&ops), Registry::new());
-    svc.spawn(
-        &Context::background(),
-        SpawnOptions {
-            name: "wt-worker-1".into(),
-            backend: "agy".into(),
-            cwd: wt.to_string_lossy().into_owned(),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let inst1 = fs::read_to_string(data.join("agents/wt-worker-1/instructions.md")).unwrap();
-    assert!(
-        inst1.contains("WORKTREE_OVERLAY_TOKEN"),
-        "expected worktree place overlay in briefing, got:\n{inst1}"
-    );
-    assert!(
-        inst1.contains("## Repository Skills")
-            && inst1.contains("wire-check")
-            && inst1.contains("SKILL.md"),
-        "expected un-applied worktree briefing to advertise scoped repo skills (C4), got:\n{inst1}"
-    );
-
-    // Now apply `--repo` into the linked worktree -> overlay is on disk at active ver/sha
-    // for both claude and agy, so a subsequent spawn in `wt` must NOT duplicate it.
-    opts.repo_dir = Some(wt.clone());
-    execute_apply(&active, &data, &opts).unwrap();
-    assert!(agent_practice::materialize::is_repo_overlay_applied_at(
-        "claude", &active, &wt
-    ));
-    assert!(agent_practice::materialize::is_repo_overlay_applied_at(
-        "agy", &active, &wt
-    ));
-    svc.spawn(
-        &Context::background(),
-        SpawnOptions {
-            name: "wt-worker-2".into(),
-            backend: "agy".into(),
-            cwd: wt.to_string_lossy().into_owned(),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let inst2 = fs::read_to_string(data.join("agents/wt-worker-2/instructions.md")).unwrap();
-    assert!(
-        !inst2.contains("WORKTREE_OVERLAY_TOKEN"),
-        "overlay already applied on disk should not duplicate in briefing:\n{inst2}"
-    );
-    assert!(
-        !inst2.contains("## Repository Skills"),
-        "applied repo skills should not duplicate in briefing:\n{inst2}"
-    );
-
-    // C3: publish v2 without re-applying `--repo` -> `wt` still holds a managed v1 overlay
-    // on disk, so spawning in `wt` must emit a stale-overlay banner note instead of
-    // duplicating v2 inline alongside the loaded v1 overlay.
-    write_file(
-        &src,
-        "places/wire-stack.md",
-        "---\nid: place-wire-stack\nscope: place:wire-stack\ntrigger: always\nharnesses: [claude, agy]\npriority: 40\n---\n\n# Wire Stack\nWORKTREE_OVERLAY_V2_TOKEN\n",
-    );
-    publish(&src, &data, false).unwrap();
-    svc.spawn(
-        &Context::background(),
-        SpawnOptions {
-            name: "wt-worker-3".into(),
-            backend: "agy".into(),
-            cwd: wt.to_string_lossy().into_owned(),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let inst3 = fs::read_to_string(data.join("agents/wt-worker-3/instructions.md")).unwrap();
-    assert!(
-        !inst3.contains("WORKTREE_OVERLAY_V2_TOKEN"),
-        "managed older repo overlay on disk should not inline duplicate v2 overlay (C3):\n{inst3}"
-    );
-    assert!(
-        inst3.contains("Repo overlay on disk is v1")
-            && inst3.contains("practice apply --apply")
-            && inst3.contains("practice apply --repo")
-            && inst3.contains("--latest --apply"),
-        "when global is older than active, stale repo overlay note must advise global apply or --latest (D1), got:\n{inst3}"
-    );
-
-    // Once global is applied at v2 (without re-applying `--repo`), the banner
-    // advises plain `practice apply --repo <wt> --apply` (no `--latest` needed).
-    let active_v2 = load_active(&data).unwrap().unwrap();
-    opts.repo_dir = None;
-    execute_apply(&active_v2, &data, &opts).unwrap();
-    svc.spawn(
-        &Context::background(),
-        SpawnOptions {
-            name: "wt-worker-4".into(),
-            backend: "agy".into(),
-            cwd: wt.to_string_lossy().into_owned(),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let inst4 = fs::read_to_string(data.join("agents/wt-worker-4/instructions.md")).unwrap();
-    assert!(
-        inst4.contains(
-            "Repo overlay on disk is v1; run `/usr/local/bin/agent practice apply --repo"
-        ) && !inst4.contains("--latest"),
-        "when global matches active, stale repo overlay note should advise plain --repo --apply, got:\n{inst4}"
-    );
-}
-
-#[test]
-fn practice_warn_and_ask_guards_never_preempt_dream_confinement() {
-    let tmp = TempDir::new().unwrap();
-    let data = tmp.path().join("data");
-    let src = tmp.path().join("store");
-    write_file(
-        &src,
-        "practice.toml",
-        "schema_version = 1\nstore_id = \"confine-guard-test\"\n",
-    );
-    write_file(
-        &src,
-        "rules/10-core.md",
-        "---\nid: 10-core\nscope: global\ntrigger: always\nharnesses: [claude, agy]\npriority: 10\n---\n\n# Core\nRule body.\n",
-    );
-    write_file(
-        &src,
-        "hooks/policies.toml",
-        r#"schema_version = 1
-
-[policies.stop-by-pid]
-action = "deny"
-enabled = true
-harnesses = ["claude", "agy"]
-reason = "Stop processes by PID only."
-
-[policies.no-bare-pip-venv]
-action = "ask"
-enabled = true
-harnesses = ["claude", "agy"]
-reason = "Confirm bare pip/venv usage."
-"#,
-    );
-    write_file(
-        &src,
-        "INDEX.md",
-        "# Index\n- rules/10-core.md\n- stop-by-pid\n- no-bare-pip-venv\n",
-    );
-    publish(&src, &data, false).unwrap();
-
-    let ops = Arc::new(FakeOps::default());
-    let (svc, store) = make_service(&data, ops, Registry::new());
-
-    // Open a dream confining an agy agent.
-    let dream = store
-        .open_dream("hub", &[], |id| format!("dream-{id}"))
-        .unwrap();
-    let dream_agent = Agent {
-        name: dream.agent.clone(),
-        session_name: format!("agent-{}", dream.agent),
-        backend: "agy".into(),
-        created_at: Time::now(),
-        ..Default::default()
-    };
-    store.create_agent(&dream_agent).unwrap();
-
-    // `ask` policy matches `pip install foo`, but dream confinement MUST win with `deny`.
-    let ask_payload =
-        br#"{"toolCall":{"name":"run_command","args":{"CommandLine":"\"pip install foo\""}}}"#;
-    let (out, res) = svc.handle_hook(&dream.agent, "", "PreToolUse", ask_payload);
-    assert!(res.is_ok());
-    let v: serde_json::Value =
-        serde_json::from_slice(&out.expect("confined deny for ask match")).unwrap();
-    assert_eq!(
-        v["decision"], "deny",
-        "ask must not preempt confinement: {v}"
-    );
-    assert!(
-        v["reason"].as_str().unwrap_or("").contains("dream"),
-        "expected dream confinement reason, got: {v}"
-    );
-
-    // `deny` policy matches `pkill -f worker` and denies first.
-    let deny_payload =
-        br#"{"toolCall":{"name":"run_command","args":{"CommandLine":"\"pkill -f worker\""}}}"#;
-    let (out, res) = svc.handle_hook(&dream.agent, "", "PreToolUse", deny_payload);
-    assert!(res.is_ok());
-    let v: serde_json::Value = serde_json::from_slice(&out.expect("stop-by-pid deny")).unwrap();
-    assert_eq!(v["decision"], "deny");
-    assert!(
-        v["reason"]
-            .as_str()
-            .unwrap_or("")
-            .contains("Stop processes by PID")
-    );
-
-    // Now switch `no-bare-pip-venv` to `warn` and publish v2.
-    write_file(
-        &src,
-        "hooks/policies.toml",
-        r#"schema_version = 1
-
-[policies.stop-by-pid]
-action = "deny"
-enabled = true
-harnesses = ["claude", "agy"]
-reason = "Stop processes by PID only."
-
-[policies.no-bare-pip-venv]
-action = "warn"
-enabled = true
-harnesses = ["claude", "agy"]
-reason = "Prefer uv venv over python -m venv."
-"#,
-    );
-    publish(&src, &data, false).unwrap();
-
-    // `warn` policy matches `python3 -m venv .venv`, and dream confinement MUST still deny.
-    let warn_payload =
-        br#"{"toolCall":{"name":"run_command","args":{"CommandLine":"\"python3 -m venv .venv\""}}}"#;
-    let (out, res) = svc.handle_hook(&dream.agent, "", "PreToolUse", warn_payload);
-    assert!(res.is_ok());
-    let v: serde_json::Value =
-        serde_json::from_slice(&out.expect("confined deny for warn match")).unwrap();
-    assert_eq!(
-        v["decision"], "deny",
-        "warn must not preempt confinement: {v}"
-    );
-    assert!(
-        v["reason"].as_str().unwrap_or("").contains("dream"),
-        "expected dream confinement reason, got: {v}"
-    );
-
-    // Unconfined agy agent with `warn` match returns None (never emits `"decision": "allow"`).
-    let free_agent = Agent {
-        name: "free-agy".into(),
-        session_name: "agent-free-agy".into(),
-        backend: "agy".into(),
-        created_at: Time::now(),
-        ..Default::default()
-    };
-    store.create_agent(&free_agent).unwrap();
-    let (out, res) = svc.handle_hook("free-agy", "", "PreToolUse", warn_payload);
-    assert!(res.is_ok());
-    assert!(
-        out.is_none(),
-        "agy warn must not emit explicit allow decision, got: {:?}",
-        out.map(|b| String::from_utf8_lossy(&b).into_owned())
-    );
-
-    // Interactive Claude with `warn` match emits advisory message with NO permissionDecision.
-    let claude_warn = br#"{"hook_event_name":"PreToolUse","session_id":"s-warn","tool_name":"Bash","tool_input":{"command":"python3 -m venv .venv"}}"#;
-    let (out, res) = svc.handle_claude_hook(&HookSession::default(), claude_warn, Time::now());
-    assert!(res.is_ok());
-    let v: serde_json::Value = serde_json::from_slice(&out.expect("claude advisory warn")).unwrap();
-    assert!(
-        v["hookSpecificOutput"].get("permissionDecision").is_none(),
-        "claude warn must not emit permissionDecision: {v}"
-    );
-    assert!(
-        v["systemMessage"]
-            .as_str()
-            .unwrap_or("")
-            .contains("Prefer uv venv")
-    );
 }
 
 #[test]

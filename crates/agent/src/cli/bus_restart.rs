@@ -47,7 +47,7 @@ pub use agent_bus::{
     RESTART_PID_REAP_TIMEOUT as PID_REAP_TIMEOUT,
 };
 use agent_fleet::{handoff, run as fleet_run};
-use agent_practice::materialize::{ApplyOptions, execute_apply, is_harness_applied_at};
+use agent_practice::materialize::{ApplyOptions, apply, is_harness_applied_at};
 use agent_practice::snapshot::load_active;
 use agent_service::{
     AGENT_STATUS_ENDED, AGENT_STATUS_IDLE, AGENT_STATUS_WAITING, SendOptions, one_line,
@@ -1654,56 +1654,131 @@ fn mark_session_stopped_if_gone(ctx: &Ctx, nc: &Conn, host: &str, name: &str) {
     let _ = nc.flush();
 }
 
-fn apply_active_practice_if_needed(ctx: &Ctx, backend: &str) -> anyhow::Result<()> {
-    let data_dir = PathBuf::from(ctx.data_dir());
-    let Some(active) = load_active(&data_dir)? else {
-        return Ok(());
+fn non_empty_env_path(val: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    val.filter(|s| !s.is_empty()).map(PathBuf::from)
+}
+
+fn apply_active_practice_at(
+    data_dir: &Path,
+    host: &str,
+    agent_binary: &str,
+    backend: &str,
+    home: &Path,
+    claude_dir: Option<&Path>,
+) -> anyhow::Result<Option<u64>> {
+    let Some(active) = load_active(data_dir)? else {
+        return Ok(None);
     };
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| anyhow::anyhow!("$HOME is not set"))?;
-    let claude_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".claude"));
-    if is_harness_applied_at(
-        backend,
-        &ctx.cfg().host,
-        &active,
-        &home,
-        Some(Path::new(&claude_dir)),
-    ) {
-        return Ok(());
+    if !matches!(backend, "claude" | "agy" | "aider") {
+        return Ok(None);
     }
-    let harnesses = match backend {
-        "claude" | "agy" | "aider" => vec![backend.to_string()],
-        _ => return Ok(()),
-    };
-    let plan = execute_apply(
+    if is_harness_applied_at(backend, &active, home, claude_dir) {
+        return Ok(None);
+    }
+    let agent_skill_markdown =
+        (!agent_binary.is_empty()).then(|| agent_fleet::skill::skill_markdown(agent_binary));
+    let outcome = apply(
         &active,
-        &data_dir,
+        data_dir,
         &ApplyOptions {
-            host: ctx.cfg().host.clone(),
-            home,
-            claude_config_dir: Some(claude_dir),
-            agent_binary: ctx.cfg().agent_binary.clone(),
-            agent_skill_markdown: Some(agent_service::skill_text(&ctx.cfg().agent_binary)),
-            harnesses,
-            repo_dir: None,
-            include_global: false,
-            adopt_existing: false,
+            host: host.to_string(),
+            home: home.to_path_buf(),
+            claude_config_dir: claude_dir.map(Path::to_path_buf),
+            agent_skill_markdown,
             force: false,
+            dry_run: false,
         },
     )?;
-    ctx.publish_changed(
-        agent_bus::CHANGED_PRACTICE,
-        &format!("v{}", plan.practice_ver),
-    );
+    Ok(Some(outcome.practice_ver))
+}
+
+fn apply_active_practice_if_needed(ctx: &Ctx, backend: &str) -> anyhow::Result<()> {
+    let data_dir = PathBuf::from(ctx.data_dir());
+    let home = non_empty_env_path(std::env::var_os("HOME"))
+        .ok_or_else(|| anyhow::anyhow!("$HOME is not set"))?;
+    let claude_dir = non_empty_env_path(std::env::var_os("CLAUDE_CONFIG_DIR"));
+    if let Some(ver) = apply_active_practice_at(
+        &data_dir,
+        &ctx.cfg().host,
+        &ctx.cfg().agent_binary,
+        backend,
+        &home,
+        claude_dir.as_deref(),
+    )? {
+        ctx.publish_changed(agent_bus::CHANGED_PRACTICE, &format!("v{ver}"));
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    fn seed_min_practice(store_root: &Path, data_dir: &Path) {
+        std::fs::create_dir_all(store_root.join("rules")).unwrap();
+        std::fs::write(
+            store_root.join("practice.toml"),
+            "schema_version = 1\nstore_id = \"test-fleet\"\n\n[harnesses.agy]\nplugin_name = \"rmuxai-practice\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            store_root.join("rules/10-core.md"),
+            "---\nid: 10-core\ntitle: Core\nscope: global\ntrigger: always\nharnesses: [claude, agy]\npriority: 10\nsummary: Core rules.\n---\n\n# Core\nFollow conventions.\n",
+        )
+        .unwrap();
+        agent_practice::snapshot::publish(store_root, data_dir, false).unwrap();
+    }
+
+    #[test]
+    fn non_empty_env_path_filters_empty_values() {
+        assert_eq!(non_empty_env_path(None), None);
+        assert_eq!(non_empty_env_path(Some(std::ffi::OsString::new())), None);
+        assert_eq!(
+            non_empty_env_path(Some(std::ffi::OsString::from("/var/empty/cfg-dir"))),
+            Some(PathBuf::from("/var/empty/cfg-dir"))
+        );
+    }
+
+    #[test]
+    fn apply_active_practice_writes_frontmatter_skill_and_skips_when_already_applied() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store_root = tmp.path().join("store");
+        let data_dir = tmp.path().join("data");
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(home.join(".gemini/config")).unwrap();
+        seed_min_practice(&store_root, &data_dir);
+
+        let bin = "/opt/test/agent";
+        let expected_skill = agent_fleet::skill::skill_markdown(bin);
+        assert!(
+            expected_skill.starts_with("---\nname: agent\n"),
+            "expected YAML frontmatter in agent skill"
+        );
+
+        // First call applies all detected harnesses (`claude` and `agy`) and writes
+        // `agent/SKILL.md` with YAML frontmatter.
+        let first = apply_active_practice_at(&data_dir, "hub", bin, "agy", &home, None).unwrap();
+        assert_eq!(first, Some(1));
+        let agy_skill =
+            std::fs::read_to_string(home.join(".gemini/config/skills/agent/SKILL.md")).unwrap();
+        assert_eq!(agy_skill, expected_skill);
+        let claude_skill =
+            std::fs::read_to_string(home.join(".claude/skills/agent/SKILL.md")).unwrap();
+        assert_eq!(claude_skill, expected_skill);
+
+        // Subsequent calls for either harness see disk already applied and skip re-applying.
+        let second_agy =
+            apply_active_practice_at(&data_dir, "hub", "/other/bin", "agy", &home, None).unwrap();
+        assert_eq!(second_agy, None);
+        let second_claude =
+            apply_active_practice_at(&data_dir, "hub", "/other/bin", "claude", &home, None)
+                .unwrap();
+        assert_eq!(second_claude, None);
+        let agy_skill_after =
+            std::fs::read_to_string(home.join(".gemini/config/skills/agent/SKILL.md")).unwrap();
+        assert_eq!(agy_skill_after, expected_skill);
+    }
 
     #[test]
     fn wake_and_cancel_guard_unwinds_cleanly_on_panic_without_hanging() {

@@ -31,17 +31,6 @@ pub const OP_MANAGE_UNTRACK: &str = "manage_untrack";
 /// linked peer entries unless `only` is true).
 pub const OP_FRICTION_RESOLVE: &str = "friction_resolve";
 
-/// Local-only `control.sock` op: validate, commit an inline practice file edit
-/// plus CHANGELOG stub on the practice store host (person-only).
-pub const OP_PRACTICE_EDIT: &str = "practice_edit";
-
-/// Local `control.sock` op: record a practice change proposal in the hub task DB.
-pub const OP_PRACTICE_PROPOSE: &str = "practice_propose";
-
-/// Local `control.sock` op: accept (with patch on store host, person-only),
-/// decline, comment on, or withdraw a practice proposal.
-pub const OP_PRACTICE_PROPOSAL_ANSWER: &str = "practice_proposal_answer";
-
 /// Local-only `control.sock` op: fire-and-forget wake sent by the CLI after
 /// appending an entry to this host's `task_outbox` so `OutboxWatcher` drains
 /// immediately (zero timers or polling, schema v3).

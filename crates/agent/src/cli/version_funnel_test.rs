@@ -334,10 +334,9 @@ fn test_audited_write_paths_bump_host_ver_and_invalidate_manage_cache() {
     );
     flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "manage prune");
 
-    // 9b. `practice apply --apply` (`CHANGED_PRACTICE`).
+    // 9b. `practice apply` (`CHANGED_PRACTICE`).
     let practice_src = env.dir.path().join("practice-src");
     std::fs::create_dir_all(practice_src.join("rules")).unwrap();
-    std::fs::create_dir_all(practice_src.join("hooks")).unwrap();
     std::fs::write(
         practice_src.join("practice.toml"),
         "schema_version = 1\nstore_id = \"funnel-test\"\n",
@@ -346,16 +345,6 @@ fn test_audited_write_paths_bump_host_ver_and_invalidate_manage_cache() {
     std::fs::write(
         practice_src.join("rules/10-core.md"),
         "---\nid: 10-core\nscope: global\ntrigger: always\nharnesses: [claude, agy, aider, shell]\npriority: 10\n---\n\n# Core\nRule body.\n",
-    )
-    .unwrap();
-    std::fs::write(
-        practice_src.join("hooks/policies.toml"),
-        "schema_version = 1\n",
-    )
-    .unwrap();
-    std::fs::write(
-        practice_src.join("INDEX.md"),
-        "# Index\n\n- `rules/10-core.md`: core rule\n",
     )
     .unwrap();
     let practice_home = env.dir.path().join("practice-home");
@@ -368,10 +357,7 @@ fn test_audited_write_paths_bump_host_ver_and_invalidate_manage_cache() {
     );
     agent_practice::snapshot::publish(&practice_src, Path::new(&env.ctx.data_dir()), false)
         .unwrap();
-    must_run(
-        &mut env,
-        &["practice", "apply", "--harness", "claude", "--apply"],
-    );
+    must_run(&mut env, &["practice", "apply"]);
     flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "practice apply");
 
     // 9c. `bus trust --renames` (`CHANGED_STATE` when spawned_by updates).

@@ -1,5 +1,5 @@
-//! Worktree-safe repository identity resolution for repo- and place-scoped
-//! practice rules and skills.
+//! Worktree-safe repository identity resolution for per-repo `AGENTS.md`
+//! budget overrides (`agent practice check --repo`).
 //!
 //! Resolves a checkout or linked git worktree (e.g. `repo-wt-1` or
 //! `project-branch`) back to its canonical repository name using `.git`
@@ -25,18 +25,11 @@ pub struct RepoIdentity {
     pub origin_slug: Option<String>,
     /// Primary canonical repo name (`origin_slug` if present, else main worktree name).
     pub canonical_name: String,
-    /// Ordered, deduplicated names used for matching `repo:<name>` / `[places.*]`.
+    /// Ordered, deduplicated names used for matching `[budgets.repo_agents_md]`.
     pub candidates: Vec<String>,
 }
 
 impl RepoIdentity {
-    /// Returns `<git-common-dir>/info/exclude` when inside a git repository.
-    pub fn exclude_file(&self) -> Option<PathBuf> {
-        self.git_common_dir
-            .as_ref()
-            .map(|d| d.join("info").join("exclude"))
-    }
-
     /// Returns true iff this repository matches `target_repo` directly or via
     /// `[repos.<target_repo>].aliases` in `manifest`.
     pub fn matches_repo_name(&self, target_repo: &str, manifest: &PracticeManifest) -> bool {
@@ -66,17 +59,6 @@ impl RepoIdentity {
             }
         }
         false
-    }
-
-    /// Returns true iff this repository belongs to `[places.<place_name>]`.
-    pub fn matches_place(&self, place_name: &str, manifest: &PracticeManifest) -> bool {
-        let Some(place) = manifest.places.get(place_name) else {
-            return false;
-        };
-        place
-            .repos
-            .iter()
-            .any(|r| self.matches_repo_name(r, manifest))
     }
 }
 

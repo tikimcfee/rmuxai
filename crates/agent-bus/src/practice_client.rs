@@ -9,7 +9,7 @@ use agent_base::gostd::strconv::quote;
 use crate::client::{Conn, FLEET_TIMEOUT, RpcClient, clean_json, is_no_responders};
 use crate::contract::{
     OP_PRACTICE, PracticeBundle, PracticeMeta, PracticeReply, PracticeRequest, PracticeStatus,
-    SERVES_PRACTICE_VIEW, SERVES_ROSTER_VIEW, host_of_key, subject_serves,
+    SERVES_ROSTER_VIEW, host_of_key, subject_serves,
 };
 use crate::runtime::Context;
 
@@ -18,22 +18,6 @@ use crate::runtime::Context;
 pub fn practice_store_hosts(nc: &Conn) -> anyhow::Result<Vec<String>> {
     let keys = nc.alive_now(&subject_serves("*", OP_PRACTICE), FLEET_TIMEOUT)?;
     let what = format!("serves/{OP_PRACTICE}");
-    let mut hosts: Vec<String> = keys
-        .iter()
-        .map(|k| host_of_key(k, &what).to_string())
-        .filter(|h| !h.is_empty())
-        .collect();
-    hosts.sort();
-    hosts.dedup();
-    Ok(hosts)
-}
-
-/// Returns every host whose bus currently holds
-/// `rmux/<host>/serves/practice-view` (i.e., store hosts running a binary that
-/// supports `Slice::Practice` on `OP_MANAGE`), sorted and deduplicated.
-pub fn practice_view_hosts(nc: &Conn) -> anyhow::Result<Vec<String>> {
-    let keys = nc.alive_now(&subject_serves("*", SERVES_PRACTICE_VIEW), FLEET_TIMEOUT)?;
-    let what = format!("serves/{SERVES_PRACTICE_VIEW}");
     let mut hosts: Vec<String> = keys
         .iter()
         .map(|k| host_of_key(k, &what).to_string())

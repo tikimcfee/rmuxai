@@ -52,15 +52,13 @@ use agent_bus::{
 use agent_service::AgentService;
 use agent_store::Store;
 use agent_wire::{
-    CAP_PRACTICE, CAP_ROSTER, CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_CLOSE_TOO_MANY_CONNECTIONS,
-    CONTROL_EV_BUS, CONTROL_EV_CLOSING, ControlClosingEvent, ControlEvent, ControlHelloData,
-    ControlHostResult, ControlOp, ControlRequest, ControlResponse, DEFAULT_VIEW_SESSIONS,
+    CAP_ROSTER, CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_CLOSE_TOO_MANY_CONNECTIONS, CONTROL_EV_BUS,
+    CONTROL_EV_CLOSING, ControlClosingEvent, ControlEvent, ControlHelloData, ControlHostResult,
+    ControlOp, ControlRequest, ControlResponse, DEFAULT_VIEW_SESSIONS,
     DEFAULT_VIEW_USAGE_BUDGET_MS, KindedEvent, ManageBackupRequest, ManagePruneRequest,
     ManageTrackRequest, ManageUntrackRequest, ManageViewRequest, OP_FRICTION_RESOLVE,
     OP_MANAGE_BACKUP, OP_MANAGE_PRUNE, OP_MANAGE_TRACK, OP_MANAGE_UNTRACK, OP_OUTBOX_APPENDED,
-    OP_PRACTICE_EDIT, OP_PRACTICE_PROPOSAL_ANSWER, OP_PRACTICE_PROPOSE, OP_SPAWN, OP_VIEW,
-    PracticeEditRequest, PracticeProposalAnswerRequest, PracticeProposeRequest, SpawnRequest,
-    SpawnResponse,
+    OP_SPAWN, OP_VIEW, SpawnRequest, SpawnResponse,
 };
 
 #[cfg(target_os = "macos")]
@@ -135,9 +133,6 @@ pub(crate) const LOCAL_ONLY_OPS: &[&str] = &[
     OP_MANAGE_UNTRACK,
     OP_FRICTION_RESOLVE,
     OP_OUTBOX_APPENDED,
-    OP_PRACTICE_EDIT,
-    OP_PRACTICE_PROPOSE,
-    OP_PRACTICE_PROPOSAL_ANSWER,
 ];
 
 /// Bounds initial remote-event subscription flush.
@@ -157,7 +152,6 @@ const CONTROL_CAPABILITIES: &[&str] = &[
     "events_unsubscribe",
     "transcript_tail",
     "transcript_session",
-    CAP_PRACTICE,
     CAP_ROSTER,
 ];
 
@@ -176,7 +170,7 @@ pub(crate) type ControlSpawnHook =
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct ControlTestHooks {
-    pub peer_caller: Option<super::practice::PeerCaller>,
+    pub peer_caller: Option<PeerCaller>,
     pub spawn_hook: Option<ControlSpawnHook>,
 }
 
@@ -1261,7 +1255,7 @@ struct ControlShared {
     #[cfg(test)]
     max_recv_bytes_per_iter: usize,
     #[cfg(test)]
-    peer_caller_override: Option<super::practice::PeerCaller>,
+    peer_caller_override: Option<PeerCaller>,
     #[cfg(test)]
     spawn_hook: Option<ControlSpawnHook>,
 }
@@ -1769,15 +1763,29 @@ fn read_peer_agent_env(pid: i32) -> Result<PeerAgentEnv, String> {
     }
 }
 
+/// Verified caller identity for person-only `control.sock` ops (`OP_SPAWN`).
+/// Fails closed on `Unknown`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PeerCaller {
+    /// Verified local person (no agent ancestor and no agent environment markers).
+    Person,
+    /// Verified local agent name (from pane/cgroup/background walk or `AGENT_NAME`).
+    Agent(String),
+    /// Person-started AI CLI session (`CLAUDECODE` / `AI_AGENT` set with no
+    /// recorded agent).
+    AiSession(String),
+    /// Fail-closed: caller identity could not be verified (walk or environ read failed).
+    Unknown(String),
+}
+
 /// Lazy per-connection peer caller resolver for `control.sock`.
 ///
 /// Captures only `peer_pid` at accept (one `getsockopt`, zero `/proc` or termd
-/// lookups on non-practice connections), resolving and caching `PeerCaller` on
-/// the first practice write op (`OP_PRACTICE_*`) or `Slice::Practice` read
-/// (`OP_VIEW` / `OP_MANAGE`).
+/// lookups until a person-only op such as `OP_SPAWN` runs), resolving and
+/// caching [`PeerCaller`] on first use.
 struct ConnPeerCaller {
     peer_pid: Option<i32>,
-    resolved: std::sync::OnceLock<super::practice::PeerCaller>,
+    resolved: std::sync::OnceLock<PeerCaller>,
 }
 
 impl ConnPeerCaller {
@@ -1789,7 +1797,7 @@ impl ConnPeerCaller {
     }
 
     #[cfg(test)]
-    fn fixed(caller: super::practice::PeerCaller) -> Self {
+    fn fixed(caller: PeerCaller) -> Self {
         let resolved = std::sync::OnceLock::new();
         let _ = resolved.set(caller);
         Self {
@@ -1798,7 +1806,7 @@ impl ConnPeerCaller {
         }
     }
 
-    fn resolve(&self, shared: &ControlShared) -> &super::practice::PeerCaller {
+    fn resolve(&self, shared: &ControlShared) -> &PeerCaller {
         self.resolved
             .get_or_init(|| resolve_peer_caller_for_pid(self.peer_pid, shared))
     }
@@ -1852,14 +1860,8 @@ fn peer_ancestors_live(pid: i32) -> Result<Vec<i32>, String> {
 /// walk fails, `peer_pid` is absent from the process tree (macOS dead peer),
 /// `/proc/<pid>/environ` is unreadable (Linux), or the local service check
 /// fails. Person-started AI sessions (`CLAUDECODE` / `AI_AGENT` without
-/// `AGENT_NAME`) resolve to `PeerCaller::AiSession(<label>)` matching
-/// `caller_actor` so propose/comment/withdraw succeed while edit/accept/decline
-/// remain refused.
-fn resolve_peer_caller_for_pid(
-    peer_pid: Option<i32>,
-    shared: &ControlShared,
-) -> super::practice::PeerCaller {
-    use super::practice::PeerCaller;
+/// `AGENT_NAME`) resolve to `PeerCaller::AiSession(<label>)`.
+fn resolve_peer_caller_for_pid(peer_pid: Option<i32>, shared: &ControlShared) -> PeerCaller {
     let Some(pid) = peer_pid else {
         return PeerCaller::Unknown("peer pid unavailable on control.sock".into());
     };
@@ -2665,7 +2667,6 @@ fn dispatch_control_line(
                 .rpc_workers_active
                 .fetch_add(1, Ordering::AcqRel);
             let shared_cl = Arc::clone(shared);
-            let peer_cl = Arc::clone(peer_caller);
             let ctx_cl = conn_ctx.clone();
             let inbox_cl = Arc::clone(inbox);
             let workers_cl = Arc::clone(rpc_workers);
@@ -2702,7 +2703,6 @@ fn dispatch_control_line(
                     let resp = execute_control_rpc(
                         req_id,
                         &shared_cl,
-                        &peer_cl,
                         &ctx_cl,
                         &target,
                         &rpc,
@@ -3133,20 +3133,20 @@ fn run_control_spawn_pipeline(
     // 1. Person-only gate FIRST (off the connection thread), before envelope
     //    `all`/`tasks` guards, payload decode, validation, or `canonical_host`.
     match peer_caller.resolve(shared) {
-        super::practice::PeerCaller::Person => {}
-        super::practice::PeerCaller::Agent(name) => {
+        PeerCaller::Person => {}
+        PeerCaller::Agent(name) => {
             return err_line(
                 true,
                 format!("spawn over control.sock is person-only (caller is agent {name:?})"),
             );
         }
-        super::practice::PeerCaller::AiSession(label) => {
+        PeerCaller::AiSession(label) => {
             return err_line(
                 true,
                 format!("spawn over control.sock is person-only (caller is {label})"),
             );
         }
-        super::practice::PeerCaller::Unknown(why) => {
+        PeerCaller::Unknown(why) => {
             return err_line(
                 true,
                 format!(
@@ -3315,7 +3315,6 @@ fn execute_control_spawn_worker(
 fn execute_control_rpc(
     id: u64,
     shared: &ControlShared,
-    peer_caller: &ConnPeerCaller,
     ctx: &Context,
     target: &str,
     rpc: &str,
@@ -3372,11 +3371,11 @@ fn execute_control_rpc(
                 };
             }
         }
-        return dispatch_local_only_response(id, shared, peer_caller, ctx, rpc, &payload_bytes);
+        return dispatch_local_only_response(id, shared, ctx, rpc, &payload_bytes);
     }
 
     if target.is_empty() {
-        return dispatch_local_response(id, shared, peer_caller, ctx, rpc, &payload_bytes);
+        return dispatch_local_response(id, shared, ctx, rpc, &payload_bytes);
     }
 
     if target == "tasks" {
@@ -3403,7 +3402,7 @@ fn execute_control_rpc(
             }
         };
         if store_host.eq_ignore_ascii_case(&shared.own_host) {
-            return dispatch_local_response(id, shared, peer_caller, ctx, rpc, &payload_bytes);
+            return dispatch_local_response(id, shared, ctx, rpc, &payload_bytes);
         }
         return dispatch_remote_response(id, shared, ctx, &store_host, rpc, &payload_bytes);
     }
@@ -3421,7 +3420,7 @@ fn execute_control_rpc(
                 ..Default::default()
             };
         }
-        return dispatch_all_response(id, shared, peer_caller, ctx, rpc, &payload_bytes);
+        return dispatch_all_response(id, shared, ctx, rpc, &payload_bytes);
     }
 
     if let Err(e) = validate_host(target) {
@@ -3434,7 +3433,7 @@ fn execute_control_rpc(
     }
     let host = canonical_host(&shared.bus_dir, &shared.own_host, target);
     if host.eq_ignore_ascii_case(&shared.own_host) {
-        dispatch_local_response(id, shared, peer_caller, ctx, rpc, &payload_bytes)
+        dispatch_local_response(id, shared, ctx, rpc, &payload_bytes)
     } else {
         dispatch_remote_response(id, shared, ctx, &host, rpc, &payload_bytes)
     }
@@ -3456,7 +3455,6 @@ fn check_view_reply_limit(raw_len: usize, limit: usize) -> Result<(), String> {
 fn dispatch_local_only_response(
     id: u64,
     shared: &ControlShared,
-    peer_caller: &ConnPeerCaller,
     ctx: &Context,
     rpc: &str,
     payload_bytes: &[u8],
@@ -3529,7 +3527,6 @@ fn dispatch_local_only_response(
         run_local_only_op(
             shared,
             share,
-            peer_caller,
             &slot,
             ctx,
             rpc,
@@ -3630,7 +3627,6 @@ fn decode_control_view_request(payload_bytes: &[u8]) -> Result<ManageViewRequest
 fn run_local_only_op(
     shared: &ControlShared,
     share: &CtxShare,
-    peer_caller: &ConnPeerCaller,
     slot: &LocalSlotGuard<'_>,
     ctx: &Context,
     rpc: &str,
@@ -3664,21 +3660,8 @@ fn run_local_only_op(
                 version_stamp: Some(version_stamp),
                 rpc: Some((shared.rpc.as_ref(), slot)),
             };
-            let mut view = super::manage::assemble_view(&qctx, &req, None, Some(live_bus))
+            let view = super::manage::assemble_view(&qctx, &req, None, Some(live_bus))
                 .map_err(|e| format!("{e:#}"))?;
-            if req.manage.wants(agent_wire::Slice::Practice)
-                && view.hosts.iter().any(|h| h.practice.is_some())
-                && !matches!(
-                    peer_caller.resolve(shared),
-                    super::practice::PeerCaller::Person
-                )
-            {
-                for h in &mut view.hosts {
-                    if let Some(p) = h.practice.as_mut() {
-                        mark_practice_view_read_only(p);
-                    }
-                }
-            }
             let raw = serde_json::value::to_raw_value(&view)
                 .map_err(|e| format!("encoding {OP_VIEW} reply: {e}"))?;
             check_view_reply_limit(raw.get().len(), MAX_CONTROL_RESP_LINE)?;
@@ -3771,168 +3754,19 @@ fn run_local_only_op(
                 .map_err(|e| format!("encoding {OP_MANAGE_UNTRACK} reply: {e}"))?;
             Ok(Some(raw))
         }
-        OP_PRACTICE_EDIT => {
-            let slice = if payload_bytes.is_empty() {
-                b"{}".as_slice()
-            } else {
-                payload_bytes
-            };
-            let req: PracticeEditRequest = serde_json::from_slice(slice)
-                .map_err(|e| format!("malformed {OP_PRACTICE_EDIT} request: {e}"))?;
-            let task_bus = super::task_route::TaskBusContext {
-                nc: &shared.nc,
-                bus_ctx: ctx,
-                own_host: &shared.own_host,
-                serves_tasks: shared.serves_tasks,
-            };
-            let caller = peer_caller.resolve(shared);
-            let resp = super::practice::exec_practice_edit(&qctx, &req, Some(task_bus), caller)
-                .map_err(|e| format!("{e:#}"))?;
-            let raw = serde_json::value::to_raw_value(&resp)
-                .map_err(|e| format!("encoding {OP_PRACTICE_EDIT} reply: {e}"))?;
-            Ok(Some(raw))
-        }
-        OP_PRACTICE_PROPOSE => {
-            let slice = if payload_bytes.is_empty() {
-                b"{}".as_slice()
-            } else {
-                payload_bytes
-            };
-            let req: PracticeProposeRequest = serde_json::from_slice(slice)
-                .map_err(|e| format!("malformed {OP_PRACTICE_PROPOSE} request: {e}"))?;
-            let task_bus = super::task_route::TaskBusContext {
-                nc: &shared.nc,
-                bus_ctx: ctx,
-                own_host: &shared.own_host,
-                serves_tasks: shared.serves_tasks,
-            };
-            let caller = peer_caller.resolve(shared);
-            let resp =
-                super::practice::exec_practice_propose(&qctx, "", req, Some(task_bus), caller)
-                    .map_err(|e| format!("{e:#}"))?;
-            let raw = serde_json::value::to_raw_value(&resp)
-                .map_err(|e| format!("encoding {OP_PRACTICE_PROPOSE} reply: {e}"))?;
-            Ok(Some(raw))
-        }
-        OP_PRACTICE_PROPOSAL_ANSWER => {
-            let slice = if payload_bytes.is_empty() {
-                b"{}".as_slice()
-            } else {
-                payload_bytes
-            };
-            let req: PracticeProposalAnswerRequest = serde_json::from_slice(slice)
-                .map_err(|e| format!("malformed {OP_PRACTICE_PROPOSAL_ANSWER} request: {e}"))?;
-            let task_bus = super::task_route::TaskBusContext {
-                nc: &shared.nc,
-                bus_ctx: ctx,
-                own_host: &shared.own_host,
-                serves_tasks: shared.serves_tasks,
-            };
-            let caller = peer_caller.resolve(shared);
-            let resp = super::practice::exec_practice_proposal_answer(
-                &qctx,
-                "",
-                &req,
-                Some(task_bus),
-                caller,
-            )
-            .map_err(|e| format!("{e:#}"))?;
-            let raw = serde_json::value::to_raw_value(&resp)
-                .map_err(|e| format!("encoding {OP_PRACTICE_PROPOSAL_ANSWER} reply: {e}"))?;
-            Ok(Some(raw))
-        }
         other => Err(format!("unknown local-only RPC op {}", quote(other)).into()),
-    }
-}
-
-fn mark_practice_view_read_only(view: &mut agent_wire::PracticeView) {
-    view.editable = false;
-    for item in &mut view.items {
-        item.editable = false;
-    }
-}
-
-/// For direct local `OP_MANAGE` calls over `control.sock` that asked for
-/// `Slice::Practice`, reflects the per-connection caller identity in
-/// `PracticeView.editable` / `PracticeItem.editable` (keeping `editable: false`
-/// for agent, AI-session, and unknown callers without resolving `peer_caller`
-/// on non-practice reads).
-///
-/// Fails closed on decode or re-encode errors for non-person callers: strips
-/// `"practice"` from any decodable JSON object or returns `Err(...)`, never
-/// returning an unmodified payload that could carry `editable: true`.
-fn apply_peer_practice_editable_raw(
-    shared: &ControlShared,
-    peer_caller: &ConnPeerCaller,
-    rpc: &str,
-    payload_bytes: &[u8],
-    data: Option<Box<serde_json::value::RawValue>>,
-) -> Result<Option<Box<serde_json::value::RawValue>>, String> {
-    if rpc != agent_bus::OP_MANAGE {
-        return Ok(data);
-    }
-    let wants_practice = !payload_bytes.is_empty()
-        && serde_json::from_slice::<agent_wire::ManageRequest>(payload_bytes)
-            .is_ok_and(|r| r.wants(agent_wire::Slice::Practice));
-    if !wants_practice {
-        return Ok(data);
-    }
-    let Some(raw) = data else {
-        return Ok(None);
-    };
-    if matches!(
-        peer_caller.resolve(shared),
-        super::practice::PeerCaller::Person
-    ) {
-        return Ok(Some(raw));
-    }
-    match serde_json::from_str::<agent_wire::HostView>(raw.get()) {
-        Ok(mut hv) => {
-            if let Some(p) = hv.practice.as_mut() {
-                mark_practice_view_read_only(p);
-                let reencoded = serde_json::value::to_raw_value(&hv)
-                    .map_err(|e| format!("re-encoding read-only practice host view: {e}"))?;
-                Ok(Some(reencoded))
-            } else {
-                Ok(Some(raw))
-            }
-        }
-        Err(decode_err) => {
-            // Fail closed: strip `practice` from any JSON object payload or
-            // return an error — never return raw `editable: true`.
-            let Ok(mut val) = serde_json::from_str::<serde_json::Value>(raw.get()) else {
-                return Err(format!(
-                    "decoding practice host view for read-only gate: {decode_err}"
-                ));
-            };
-            let Some(obj) = val.as_object_mut() else {
-                return Err(format!(
-                    "decoding practice host view for read-only gate: {decode_err}"
-                ));
-            };
-            obj.remove("practice");
-            let reencoded = serde_json::value::to_raw_value(&val)
-                .map_err(|e| format!("re-encoding practice-stripped host view: {e}"))?;
-            Ok(Some(reencoded))
-        }
     }
 }
 
 fn dispatch_local_response(
     id: u64,
     shared: &ControlShared,
-    peer_caller: &ConnPeerCaller,
     ctx: &Context,
     rpc: &str,
     payload_bytes: &[u8],
 ) -> ControlResponse {
     let (bus_instance, host_ver) = shared.host_ver.snapshot();
-    match shared
-        .rpc
-        .dispatch_local(ctx, rpc, payload_bytes)
-        .and_then(|data| {
-            apply_peer_practice_editable_raw(shared, peer_caller, rpc, payload_bytes, data)
-        }) {
+    match shared.rpc.dispatch_local(ctx, rpc, payload_bytes) {
         Ok(data) => ControlResponse {
             id,
             ok: true,
@@ -4017,7 +3851,6 @@ fn resolve_tasks_target(
 fn dispatch_all_response(
     id: u64,
     shared: &ControlShared,
-    peer_caller: &ConnPeerCaller,
     ctx: &Context,
     rpc: &str,
     payload_bytes: &[u8],
@@ -4097,23 +3930,10 @@ fn dispatch_all_response(
         }
 
         let local_res = match local_handle.join() {
-            Ok(Ok(data)) => match apply_peer_practice_editable_raw(
-                shared,
-                peer_caller,
-                rpc,
-                payload_bytes,
+            Ok(Ok(data)) => ControlHostResult {
+                ok: true,
+                error: String::new(),
                 data,
-            ) {
-                Ok(data) => ControlHostResult {
-                    ok: true,
-                    error: String::new(),
-                    data,
-                },
-                Err(err) => ControlHostResult {
-                    ok: false,
-                    error: sanitize_terminal(&err),
-                    data: None,
-                },
             },
             Ok(Err(err)) => ControlHostResult {
                 ok: false,
@@ -4751,7 +4571,7 @@ mod tests {
             Some(&lock_path),
             hub.control_cfg(DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES),
             ControlTestHooks {
-                peer_caller: Some(super::super::practice::PeerCaller::Person),
+                peer_caller: Some(PeerCaller::Person),
                 spawn_hook: None,
             },
         )
@@ -6369,9 +6189,7 @@ mod tests {
         })
         .unwrap();
 
-        let person_caller = Arc::new(ConnPeerCaller::fixed(
-            super::super::practice::PeerCaller::Person,
-        ));
+        let person_caller = Arc::new(ConnPeerCaller::fixed(PeerCaller::Person));
         dispatch_control_line(
             1,
             &line,
@@ -8526,8 +8344,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_caller_gets_editable_false_and_dead_pid_resolves_unknown() {
-        use crate::cli::practice::PeerCaller;
+    fn dead_pid_resolves_unknown_peer_caller() {
         let busd = require_busd();
         let node = ControlTestNode::start_single("hub", busd);
 
@@ -8536,28 +8353,6 @@ mod tests {
         env.change_cfg(|c| {
             c.host = "hub".into();
         });
-        let store_tmp = tempfile::tempdir().unwrap();
-        let store_dir = store_tmp.path().join("practice-store");
-        std::fs::create_dir_all(store_dir.join("rules")).unwrap();
-        std::fs::write(
-            store_dir.join("practice.toml"),
-            "schema_version = 1\nstore_id = \"test-unknown\"\n",
-        )
-        .unwrap();
-        std::fs::write(
-            store_dir.join("INDEX.md"),
-            "# Index\n\n- `rules/10-work.md`\n",
-        )
-        .unwrap();
-        std::fs::write(
-            store_dir.join("rules/10-work.md"),
-            "---\nid: work\ntitle: Work\nscope: global\ntrigger: always\nharnesses: [claude]\npriority: 10\nsummary: Work\n---\n\n# Work\n\nBody.\n",
-        )
-        .unwrap();
-        std::fs::write(store_dir.join("CHANGELOG.md"), "# Changelog\n").unwrap();
-        let store_str = store_dir.to_string_lossy().into_owned();
-        crate::cli::root::run_words(&mut env.ctx, &["practice", "set-source", &store_str]).unwrap();
-
         let bus_dir_str = node.bus_dir.to_string_lossy().into_owned();
         env.ctx
             .set_bus_connect(move || connect_local(&bus_dir_str, "hub"));
@@ -8615,147 +8410,11 @@ mod tests {
             spawn_hook: None,
         };
 
-        let unknown =
-            ConnPeerCaller::fixed(PeerCaller::Unknown("peer identity unavailable".into()));
-        let person = ConnPeerCaller::fixed(PeerCaller::Person);
-
-        // 1. L1: PeerCaller::Unknown receives editable:false on OP_VIEW, OP_MANAGE
-        //    (local), and OP_MANAGE (target: "all"); Person receives editable:true.
-        let view_payload = serde_json::to_value(ManageViewRequest {
-            manage: agent_manage::Request {
-                only: vec![agent_wire::Slice::Practice],
-                ..Default::default()
-            },
-            local: true,
-            ..Default::default()
-        })
-        .unwrap();
-        let manage_payload = serde_json::to_value(agent_manage::Request {
-            only: vec![agent_wire::Slice::Practice],
-            ..Default::default()
-        })
-        .unwrap();
-
-        let view_unknown = execute_control_rpc(
-            1,
-            &shared,
-            &unknown,
-            &stop_ctx,
-            "hub",
-            OP_VIEW,
-            Some(&view_payload),
-        );
-        assert!(view_unknown.ok, "{}", view_unknown.error);
-        let mv: agent_manage::View =
-            serde_json::from_str(view_unknown.data.unwrap().get()).unwrap();
-        let pv = mv.hosts[0].practice.as_ref().expect("OP_VIEW practice");
-        assert!(
-            !pv.editable,
-            "Unknown caller must see editable:false on OP_VIEW"
-        );
-        assert!(pv.items.iter().all(|i| !i.editable));
-
-        let view_person = execute_control_rpc(
-            2,
-            &shared,
-            &person,
-            &stop_ctx,
-            "hub",
-            OP_VIEW,
-            Some(&view_payload),
-        );
-        assert!(view_person.ok, "{}", view_person.error);
-        let mv_p: agent_manage::View =
-            serde_json::from_str(view_person.data.unwrap().get()).unwrap();
-        let pv_p = mv_p.hosts[0].practice.as_ref().expect("OP_VIEW practice");
-        assert!(
-            pv_p.editable,
-            "Person caller must see editable:true on OP_VIEW"
-        );
-
-        let manage_unknown = execute_control_rpc(
-            3,
-            &shared,
-            &unknown,
-            &stop_ctx,
-            "hub",
-            agent_bus::OP_MANAGE,
-            Some(&manage_payload),
-        );
-        assert!(manage_unknown.ok, "{}", manage_unknown.error);
-        let hv: agent_wire::HostView =
-            serde_json::from_str(manage_unknown.data.unwrap().get()).unwrap();
-        let pv_m = hv.practice.as_ref().expect("OP_MANAGE practice");
-        assert!(
-            !pv_m.editable,
-            "Unknown caller must see editable:false on OP_MANAGE"
-        );
-        assert!(pv_m.items.iter().all(|i| !i.editable));
-
-        let all_unknown = execute_control_rpc(
-            4,
-            &shared,
-            &unknown,
-            &stop_ctx,
-            "all",
-            agent_bus::OP_MANAGE,
-            Some(&manage_payload),
-        );
-        assert!(all_unknown.ok, "{}", all_unknown.error);
-        let all_map: BTreeMap<String, ControlHostResult> =
-            serde_json::from_str(all_unknown.data.unwrap().get()).unwrap();
-        let local_hv: agent_wire::HostView =
-            serde_json::from_str(all_map["hub"].data.as_ref().expect("hub data").get()).unwrap();
-        let pv_all = local_hv.practice.as_ref().expect("all OP_MANAGE practice");
-        assert!(
-            !pv_all.editable,
-            "Unknown caller must see editable:false on target=all OP_MANAGE"
-        );
-        assert!(pv_all.items.iter().all(|i| !i.editable));
-
-        // 2. L2: apply_peer_practice_editable_raw fails closed on malformed payloads
-        //    (strips `practice` from partial JSON objects, returns Err on non-objects;
-        //    never leaks raw `editable: true`).
-        let manage_bytes = serde_json::to_vec(&manage_payload).unwrap();
-        let bad_hv_obj = serde_json::value::RawValue::from_string(
-            r#"{"host":123,"practice":{"editable":true,"items":[{"editable":true}]}}"#.to_string(),
-        )
-        .unwrap();
-        let stripped = apply_peer_practice_editable_raw(
-            &shared,
-            &unknown,
-            agent_bus::OP_MANAGE,
-            &manage_bytes,
-            Some(bad_hv_obj),
-        )
-        .expect("partial JSON object should strip practice cleanly")
-        .expect("stripped JSON object");
-        assert!(
-            !stripped.get().contains("practice") && !stripped.get().contains("editable"),
-            "malformed HostView object must have practice stripped: {}",
-            stripped.get()
-        );
-
-        let non_obj =
-            serde_json::value::RawValue::from_string(r#"["editable",true]"#.to_string()).unwrap();
-        let err = apply_peer_practice_editable_raw(
-            &shared,
-            &unknown,
-            agent_bus::OP_MANAGE,
-            &manage_bytes,
-            Some(non_obj),
-        )
-        .expect_err("non-object malformed payload must return Err (fail closed)");
-        assert!(err.contains("decoding practice host view"), "{err}");
-
-        // 3. Opus t228: resolve_peer_caller_for_pid with a genuinely exited child
-        //    process PID (and None / nonexistent PID) resolves as PeerCaller::Unknown.
+        // Opus t228: resolve_peer_caller_for_pid with a genuinely exited child
+        // process PID (and None / nonexistent PID) resolves as PeerCaller::Unknown.
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let dead_pid = child.id() as i32;
         let _ = child.wait().unwrap();
-        // The dead pid must be Unknown for the dead-pid reason (no environ on
-        // Linux, missing from the process tree on macOS), not because the test's
-        // service context is missing or the agent walk errored.
         assert!(
             shared.ctx_share.is_some(),
             "test needs a service context share"

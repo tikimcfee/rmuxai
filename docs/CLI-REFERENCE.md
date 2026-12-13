@@ -987,22 +987,19 @@ with the two patterns.
 
 ## Practice Store (`agent practice`)
 
-Manage centralized standing rules, shared skills, role overlays, and
-declarative `PreToolUse` shell guardrails across every harness (`claude`,
-`agy`, `aider`, `shell`, and custom `--backend-config` harnesses):
+Manage centralized standing rules, shared skills, and roles across every
+harness (`claude`, `agy`, `aider`, `shell`, and custom `--backend-config`
+harnesses):
 
 ```bash
 agent practice set-source ~/practice-store           # record the authoritative git-backed store
-agent practice check [--repo ~/src/myrepo]           # validate schema, INDEX.md coverage, and <20 KB budgets
+agent practice check [--repo ~/src/myrepo]           # validate schema, tree hygiene, and <20 KB budgets
 agent practice publish                               # publish an immutable monotonic snapshot (vN) and emit changed:practice
 agent practice sync [--from HOST]                    # pull the latest verified snapshot from the hub over OP_PRACTICE
-agent practice apply [--harness claude|agy|aider] [--repo DIR] [--global] [--latest] [--adopt-existing] [--apply]
-agent practice status [--host HOST] [--json]         # active revision, applied harnesses, drift, repo overlays, stale agents
+agent practice apply [--dry-run] [--force]           # unpack snapshot into detected harnesses (Claude, agy, aider)
+agent practice status [--host HOST] [--json]         # active revision, applied harnesses, drift, stale agents
 agent practice render --harness claude [--role NAME] # deterministic rendered prompt bundle
-agent practice propose <file> --why "..." [--what "..."] [--patch FILE] [--json]
-agent practice proposals [--all] [--show ID] [--json]
-agent practice answer <id> accept|decline|comment|withdraw [--note "..."] [--json]
-agent friction add "<summary>" --practice <file>     # cite a practice file for rubbing counts
+agent friction add "<summary>" --practice <file>     # optional practice file tag on a friction report
 ```
 
 - Hosts configured with `agent practice set-source <dir>` advertise
@@ -1014,22 +1011,15 @@ agent friction add "<summary>" --practice <file>     # cite a practice file for 
   liveliness and `changed:practice` events, zero timers) and emit local
   `changed:practice` so running agents are immediately flagged stale.
 
-- `apply` is dry-run by default; pass `--apply` to materialize. Unmanaged
-  files or skill directories block until `--adopt-existing` is passed, which
-  backs originals up under `.rmuxai/practice/backups/` before adoption.
-  With `--repo DIR`, `apply` materializes **only** that git repository's
-  git-excluded overlay and skill bridges from the host's currently applied
-  snapshot (touching nothing global and leaving the host's applied version
-  unchanged); pass `--global` with `--repo` to apply global + repo together, or
-  `--latest` with `--repo` to render only the repo from the latest unapplied
-  snapshot. `applied.json` records each repo's overlays and the practice
-  version they were applied at; every apply forgets the records of a repo
-  whose directory is gone (`[forget]` lines), and `practice status` lists the
-  repo overlays, flagging ones left at an older version.
+- `apply` unpacks the active snapshot into every detected harness on the host
+  (`~/.claude/`, `~/.gemini/config/plugins/rmuxai-practice/`). Unmanaged
+  existing files block until `--force` is passed (backing originals up under
+  `.rmuxai/practice/backups/` first); pass `--dry-run` to preview without
+  modifying disk.
 - `practice status --host HOST` reads another host's status over the bus,
   store host or leaf (`OP_PRACTICE`'s `status` action, read-only): a host
   whose `--remote-ops` allows `practice` shares its store source directory,
-  applied versions, repo overlay paths and stale agent names.
+  applied versions, and stale agent names.
 - `practice check --repo DIR` holds the repo's AGENTS.md to
   `[budgets] max_repo_agents_md_bytes`, or to its own cap when practice.toml
   names one for an upstream-owned file
@@ -1041,58 +1031,8 @@ agent friction add "<summary>" --practice <file>     # cite a practice file for 
 - Every spawned agent records `_practice_ver`, `_practice_sha`, and
   `_cli_version`; `agent list`, `agent fleet`, and `agent practice status`
   flag agents running an older practice snapshot or harness CLI version.
-- Enabled `hooks/policies.toml` guardrails (e.g. `stop-by-pid`) run in
-  `PreToolUse` for interactive and spawned Claude (`agent hook`), spawned
-  `agy` (`agent report --hook`), and interactive `agy` via the materialized
-  plugin (`agent practice hook`).
-- **Practice View & Proposals:** displays read the store via opt-in
-  `Slice::Practice` (`HostView.practice`) on the existing `view`/`manage` op
-  (computed fresh per request from `HEAD`, serving every editable `.md`/`.toml`
-  store file as an item; scrubbed with `editable: false` for remote peers,
-  `editable: false` for non-person `control.sock` callers, and only sent to
-  peers advertising `serves/practice-view`; direct CLI reads such as
-  `agent manage view --only practice` bypass `control.sock` and are not
-  caller-gated on `editable`) and mutate via local `control.sock`
-  ops `practice_edit`, `practice_propose`, and `practice_proposal_answer`
-  (capability `"practice"`). The daemon resolves the `control.sock` peer caller
-  lazily on the first practice read (`Slice::Practice`) or write op
-  (`SO_PEERCRED` / `LOCAL_PEERPID` → `[pid, ...proc_ancestors(pid)]` →
-  `AgentService::caller_agent` → peer environment on Linux, failing closed on
-  unreadable `/proc/<pid>/environ`; macOS checks `LOCAL_PEERPID` in the live
-  `ps` process tree — failing closed as `Unknown` if the peer pid exited — and
-  relies on `proc_ancestors` + `caller_agent` because non-root peers cannot
-  read another process's environ). Person-started AI CLI sessions (`CLAUDECODE` / `AI_AGENT`
-  without `AGENT_NAME`) may propose, comment, and withdraw under their session
-  label (`claude-session`, etc.), while `practice_edit`, `accept`, and
-  `decline` remain strictly person-only. Proposals live in the hub task DB
-  (`practice_proposals` / `practice_proposal_notes`, gated via additive
-  `TaskStoreInfo.features` `"practice_proposals"` while keeping
-  `TASK_SCHEMA_VERSION = 2` so hub rollbacks never break task writes),
-  attributed to the verified caller (`agent@host` or person). `practice_edit`
-  and `accept` are person-only on the practice store host: they require `HEAD`
-  on `main`, clean working/index state on the touched file and `CHANGELOG.md`,
-  no symlinks, and a passing `agent practice check` on a temporary tree export
-  before committing via pure git plumbing + compare-and-swap `update-ref`
-  (`agent-source`, skipping git hooks), appending a `CHANGELOG.md` stub under
-  `## Unreleased` (attributed to `author_name` in `practice/config.json` or
-  repo `user.name`, plus `Proposed-by:` trailer on accept) and publishing
-  `changed:practice`, never running `publish`. `practice_edit` requires a
-  matching `base_blob` (`conflict:` on mismatch); `accept` applies the
-  proposal's unified diff against current `HEAD` (refusing with `patch:` if
-  hunks do not apply cleanly). An event-driven OS ref watcher
-  (`inotify`/`kqueue`) on loose `refs/heads/main` and `packed-refs` (reftable
-  repos not covered) also emits `changed:practice` whenever `main` moves
-  (including direct checkout commits; harmlessly firing on our own commits as
-  well, deduplicated downstream by `host_ver`). Any edit or proposal touching
-  `rules/30*` or `hooks/` carries `loosens_boundary_candidate: true` relative
-  to `boundary-baseline-2026-12-09`. Friction entries filed with
-  `--practice <path>` feed fleet-wide `PracticeView.rubbing` counts per file.
 - **Practice host config (`<data dir>/practice/config.json`):** stores
-  `source` (set by `agent practice set-source <dir>`) plus optional manual
-  overrides `author_name` (display name for `CHANGELOG.md` stubs and git
-  commits, overriding the store repo's `git config user.name`) and
-  `store_host` (practice store host name when the task store and practice
-  store live on different hosts; defaults to the local store host).
+  `source` (set by `agent practice set-source <dir>`).
 
 ## Host Settings (`<data dir>/config.json` and `agent config`)
 

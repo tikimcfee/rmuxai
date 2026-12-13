@@ -6,9 +6,8 @@ use std::time::Duration;
 
 use agent_bus::{
     ALL_OPS, CHANGED_PRACTICE, Context, DEFAULT_RPC_TIMEOUT, Handler, OP_LIST, OP_PRACTICE,
-    PracticeAction, PracticeBundle, PracticeMeta, PracticeReply, PracticeRepoOverlay,
-    PracticeRequest, PracticeStatus, RemoteError, RpcClient, is_unanswered, practice_store_hosts,
-    serve_rpc, subject_serves,
+    PracticeAction, PracticeBundle, PracticeMeta, PracticeReply, PracticeRequest, PracticeStatus,
+    RemoteError, RpcClient, is_unanswered, practice_store_hosts, serve_rpc, subject_serves,
 };
 use serde::Deserialize;
 
@@ -239,14 +238,6 @@ fn sample_status() -> PracticeStatus {
         applied_ver: 4,
         drift: true,
         harnesses: BTreeMap::from([("claude".to_string(), 4)]),
-        repo_overlays: vec![PracticeRepoOverlay {
-            root: "/scratch/widget-app".into(),
-            practice_ver: 3,
-            ver_source: "applied".into(),
-            stale: true,
-            missing: false,
-            parent_missing: false,
-        }],
         ..Default::default()
     }
 }

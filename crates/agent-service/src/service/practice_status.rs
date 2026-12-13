@@ -3,46 +3,61 @@
 
 use std::path::Path;
 
-use agent_bus::{PracticeRepoOverlay, PracticeStaleAgent, PracticeStatus};
-use agent_practice::materialize::{OverlayVerSource, load_applied_manifest, repo_overlay_statuses};
+use agent_bus::{PracticeStaleAgent, PracticeStatus};
+use agent_practice::materialize::{
+    applied_matches_meta, inspect_detected_harnesses, load_applied_manifest,
+};
 use agent_practice::snapshot::{load_active, load_host_config};
 
 use super::agent_service::{AGENT_STATUS_ENDED, AgentService};
 
 /// Builds the practice status of the host whose data directory is `data_dir`
-/// from its host config, active snapshot and applied.json; `stale_agents`
+/// from its host config, active snapshot, and applied state; `stale_agents`
 /// comes from [`AgentService::practice_stale_agents`] (empty when there is
-/// no service to ask).
+/// no service to ask). When `disk_env` (`(home, claude_config_dir)`) is
+/// provided and an active snapshot exists, detected harnesses (`claude`, `agy`)
+/// are inspected directly on disk so deleted files or newly installed harnesses
+/// immediately surface as drift.
 pub fn practice_status_report(
     data_dir: &Path,
     host: &str,
     stale_agents: Vec<PracticeStaleAgent>,
+    disk_env: Option<(&Path, Option<&Path>)>,
 ) -> anyhow::Result<PracticeStatus> {
     let hcfg = load_host_config(data_dir)?;
     let active = load_active(data_dir)?;
     let applied = load_applied_manifest(data_dir);
 
     let active_ver = active.as_ref().map_or(0, |a| a.meta.practice_ver);
-    let applied_ver = applied.as_ref().map_or(0, |m| m.practice_ver);
-    let repo_overlays = applied
+    let mut applied_ver = applied.as_ref().map_or(0, |m| m.practice_ver);
+    let mut harnesses = applied
         .as_ref()
-        .map(|m| repo_overlay_statuses(m, active_ver))
-        .unwrap_or_default()
-        .into_iter()
-        .map(|o| PracticeRepoOverlay {
-            root: o.root,
-            practice_ver: o.practice_ver,
-            ver_source: match o.ver_source {
-                OverlayVerSource::Applied => "applied",
-                OverlayVerSource::Header => "header",
-                OverlayVerSource::Unknown => "unknown",
+        .map(|m| m.harnesses.clone())
+        .unwrap_or_default();
+    let mut drift = active.as_ref().is_some_and(|a| {
+        applied
+            .as_ref()
+            .is_none_or(|m| !applied_matches_meta(m, &a.meta))
+    });
+
+    if let (Some(active), Some((home, claude_dir))) = (active.as_ref(), disk_env) {
+        let disk = inspect_detected_harnesses(active, home, claude_dir);
+        if !disk.is_empty() {
+            let mut merged = disk.clone();
+            if let Some(aider_ver) = harnesses.get("aider").copied() {
+                merged.insert("aider".to_string(), aider_ver);
             }
-            .to_string(),
-            stale: o.stale,
-            missing: o.missing,
-            parent_missing: o.parent_missing,
-        })
-        .collect();
+            let all_match = disk.values().all(|&v| v == active_ver);
+            drift = !all_match;
+            applied_ver = if all_match {
+                active_ver
+            } else {
+                disk.values().copied().max().unwrap_or(0)
+            };
+            harnesses = merged;
+        }
+    }
+
     Ok(PracticeStatus {
         host: host.to_string(),
         source: hcfg.source,
@@ -57,10 +72,9 @@ pub fn practice_status_report(
             .as_ref()
             .map_or_else(String::new, |a| a.meta.git_rev.clone()),
         applied_ver,
-        drift: active_ver > 0 && applied_ver != active_ver,
-        harnesses: applied.map(|m| m.harnesses).unwrap_or_default(),
+        drift,
+        harnesses,
         stale_agents,
-        repo_overlays,
     })
 }
 
@@ -102,6 +116,7 @@ impl AgentService {
             Path::new(&dir),
             &self.cfg.host,
             self.practice_stale_agents(),
+            None,
         )
     }
 }

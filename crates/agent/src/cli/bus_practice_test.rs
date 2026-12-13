@@ -105,16 +105,6 @@ fn seed_store(root: &Path, rule_text: &str) {
             "---\nid: 10-core\nscope: global\ntrigger: always\nharnesses: [claude, agy, aider, shell]\npriority: 10\n---\n\n# Core\n{rule_text}\n"
         ),
     );
-    write_file(
-        root,
-        "hooks/policies.toml",
-        "schema_version = 1\n\n[policies.stop-by-pid]\nenabled = true\naction = \"deny\"\nharnesses = [\"claude\", \"agy\"]\nreason = \"Use kill <pid>.\"\n",
-    );
-    write_file(
-        root,
-        "INDEX.md",
-        "# Index\n- rules/10-core.md\n- stop-by-pid\n",
-    );
 }
 
 /// Configures `src` as the practice store source of the host whose data
@@ -125,7 +115,6 @@ fn make_store_host(data: &Path, src: &Path) {
         data,
         &HostPracticeConfig {
             source: src.display().to_string(),
-            ..Default::default()
         },
     )
     .unwrap();
@@ -534,7 +523,6 @@ fn cli_practice_sync_pulls_once_is_idempotent_and_refuses_source_host() {
         &pair.hub_data,
         &HostPracticeConfig {
             source: store_src.display().to_string(),
-            ..Default::default()
         },
     )
     .unwrap();
@@ -671,7 +659,6 @@ fn cli_publish_emits_changed_practice_and_cli_sync_json_works() {
         &pair.hub_data,
         &HostPracticeConfig {
             source: store_src.display().to_string(),
-            ..Default::default()
         },
     )
     .unwrap();
@@ -806,7 +793,6 @@ fn leaf_pins_store_id_rejects_downgrade_and_same_ver_divergence_and_allows_expli
         "rules/10-core.md",
         "---\nid: 10-core\nscope: global\ntrigger: always\nharnesses: [claude, agy]\npriority: 10\n---\n# Other\nOther store.\n",
     );
-    write_file(&other_src, "INDEX.md", "# Index\n- rules/10-core.md\n");
     let p_other = publish(&other_src, &pair.hub_data, true).unwrap();
     assert_eq!(p_other.meta.store_id, "other-store");
     publish_practice_changed(&pair.hub_conn, "hub", p_other.meta.practice_ver);
@@ -896,7 +882,6 @@ fn rejected_first_sync_leaves_no_practice_dir_and_corrupt_config_fails_closed() 
         scratch.path(),
         &HostPracticeConfig {
             source: "/tmp/store".into(),
-            ..Default::default()
         },
     )
     .unwrap();
@@ -942,24 +927,15 @@ fn practice_status_host_reads_another_hosts_applied_state_over_the_bus() {
         return;
     };
     // Hub: v1 published, applied, with one repo overlay root in a scratch dir
-    // left at v1 while v2 is active.
     let store_src = pair.hub_data.join("source-store");
     seed_store(&store_src, "Convention version 1.");
     publish(&store_src, &pair.hub_data, false).unwrap();
     seed_store(&store_src, "Convention version 2.");
     publish(&store_src, &pair.hub_data, false).unwrap();
-    let overlay_root = pair.hub_data.join("scratch-repo");
-    fs::create_dir_all(&overlay_root).unwrap();
-    let root = overlay_root.display().to_string();
     let applied = agent_practice::materialize::AppliedManifest {
         store_id: "bus-test".into(),
         practice_ver: 2,
         harnesses: BTreeMap::from([("claude".to_string(), 2)]),
-        repo_overlays: BTreeMap::from([(
-            root.clone(),
-            std::collections::BTreeSet::from([format!("{root}/.claude/rules/x.md")]),
-        )]),
-        repo_overlay_vers: BTreeMap::from([(root.clone(), 1)]),
         ..Default::default()
     };
     fs::write(
@@ -986,14 +962,12 @@ fn practice_status_host_reads_another_hosts_applied_state_over_the_bus() {
     assert_eq!(v["host"], "hub");
     assert_eq!(v["active_ver"], 2);
     assert_eq!(v["applied_ver"], 2);
-    assert_eq!(v["repo_overlays"][0]["root"], root.as_str());
-    assert_eq!(v["repo_overlays"][0]["practice_ver"], 1);
-    assert_eq!(v["repo_overlays"][0]["stale"], true);
+    assert_eq!(v["harnesses"]["claude"], 2);
 
     let (text, res) = leaf_run(&["practice", "status", "--host", "hub"]);
     res.unwrap();
     assert!(text.starts_with("Practice on hub:\n"), "{text}");
-    assert!(text.contains(&format!("    {root} v1 [stale]\n")), "{text}");
+    assert!(text.contains("applied:  v2 (claude=v2)"), "{text}");
 
     // A far side that answers with an error: the hint is worded as a
     // possibility, never as the cause.

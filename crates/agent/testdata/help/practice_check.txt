@@ -1,7 +1,7 @@
-Check validates practice.toml, frontmatter, unique rule IDs, override
-targets, INDEX.md coverage, and per-host always-on byte budgets (<20 KB).
-With --repo, also audits a repository for AGENTS.md size, CLAUDE.md bridge,
-and cross-harness skill parity. Exits 1 if any error is found.
+Check validates practice.toml, store file hygiene (no symlinks),
+frontmatter, unique rule IDs, override targets, and per-host always-on byte
+budgets (<20 KB). With --repo, also audits a repository for AGENTS.md size,
+CLAUDE.md bridge, and cross-harness skill parity. Exits 1 if any error is found.
 
 Usage:
   agent practice check [flags]

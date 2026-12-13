@@ -14,20 +14,19 @@ use sha2::{Digest, Sha256};
 use agent_base::config::{TaskCheckConfig, scripts_dir, validate_task_check_entry};
 use agent_base::gostd::filepath;
 use agent_bus::{
-    AnswerProof, BatchChildProof, BatchGreenedChild, BatchSkippedChild, CHANGED_PRACTICE,
-    CHANGED_TASKS, Caller, HOST_NOT_VERIFIED, LAND_MATCH_BATCH, LAND_MATCH_CONTAINED,
-    LAND_MATCH_EXPLICIT, LAND_MATCH_PATCH_ID, LAND_MATCH_RECORD, LAND_MATCH_SQUASH_PATCH_ID,
-    LAND_MATCH_TRAILER, MAX_CHECK_SCRIPT_BYTES, TASK_CLIENT_SCHEMA, TASK_DEFAULT_PRIORITY,
-    TASK_SCHEMA_VERSION, TaskAction, TaskArtifact, TaskArtifactKind, TaskArtifactsRequest,
-    TaskBlockReply, TaskBlockRequest, TaskCheckReply, TaskCheckScriptReply, TaskClaimRequest,
-    TaskConfigReply, TaskConfigSetCheckRequest, TaskConfigSetSourceRequest, TaskCreateRequest,
-    TaskDep, TaskDetail, TaskDoneRequest, TaskExportMeta, TaskExportRecord, TaskExportReply,
-    TaskImportReply, TaskImportRequest, TaskInstall, TaskInstallSource, TaskItem, TaskKind,
-    TaskLandCheck, TaskLandScanRequest, TaskLink, TaskLinkKind, TaskListRequest,
-    TaskMarkArtifactsCleanedRequest, TaskNote, TaskNoteKind, TaskOutcome, TaskRecordCheckRequest,
-    TaskRecordInstallRequest, TaskRef, TaskRegisteredCheck, TaskReply, TaskRequest, TaskState,
-    TaskStoreInfo, TaskUpdateRequest, TaskWhereReply, Time as BusTime, pre_v3_client_refusal,
-    validate_agent, validate_host,
+    AnswerProof, BatchChildProof, BatchGreenedChild, BatchSkippedChild, CHANGED_TASKS, Caller,
+    HOST_NOT_VERIFIED, LAND_MATCH_BATCH, LAND_MATCH_CONTAINED, LAND_MATCH_EXPLICIT,
+    LAND_MATCH_PATCH_ID, LAND_MATCH_RECORD, LAND_MATCH_SQUASH_PATCH_ID, LAND_MATCH_TRAILER,
+    MAX_CHECK_SCRIPT_BYTES, TASK_CLIENT_SCHEMA, TASK_DEFAULT_PRIORITY, TASK_SCHEMA_VERSION,
+    TaskAction, TaskArtifact, TaskArtifactKind, TaskArtifactsRequest, TaskBlockReply,
+    TaskBlockRequest, TaskCheckReply, TaskCheckScriptReply, TaskClaimRequest, TaskConfigReply,
+    TaskConfigSetCheckRequest, TaskConfigSetSourceRequest, TaskCreateRequest, TaskDep, TaskDetail,
+    TaskDoneRequest, TaskExportMeta, TaskExportRecord, TaskExportReply, TaskImportReply,
+    TaskImportRequest, TaskInstall, TaskInstallSource, TaskItem, TaskKind, TaskLandCheck,
+    TaskLandScanRequest, TaskLink, TaskLinkKind, TaskListRequest, TaskMarkArtifactsCleanedRequest,
+    TaskNote, TaskNoteKind, TaskOutcome, TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRef,
+    TaskRegisteredCheck, TaskReply, TaskRequest, TaskState, TaskStoreInfo, TaskUpdateRequest,
+    TaskWhereReply, Time as BusTime, pre_v3_client_refusal, validate_agent, validate_host,
 };
 use agent_source::Source as _;
 use agent_store::Time as StoreTime;
@@ -37,11 +36,6 @@ use agent_store::task_items::{
     TaskDepRow, TaskDetailRow, TaskInstallRow, TaskItemFilter, TaskItemRow, TaskLinkRow, TaskMeta,
     TaskNoteRow, TaskRefRow, TaskSnapshot, parse_task_id,
 };
-use agent_store::{
-    NewPracticeProposal, PRACTICE_PROPOSAL_ACTION_ACCEPT, PRACTICE_PROPOSAL_ACTION_COMMENT,
-    PRACTICE_PROPOSAL_ACTION_DECLINE, PRACTICE_PROPOSAL_ACTION_WITHDRAW, PracticeProposalRecord,
-};
-use agent_wire::{PracticeProposal, PracticeProposalsReply, PracticeProposeRequest, ProposalNote};
 
 use super::agent_service::AgentService;
 use super::events::bus_time;
@@ -522,18 +516,6 @@ impl AgentService {
             TaskAction::ConfigRmCheck { source } => self.tasks_config_rm_check(caller, &source),
             TaskAction::ConfigSetSource(ss) => self.tasks_config_set_source(caller, ss),
             TaskAction::ConfigRmSource { source } => self.tasks_config_rm_source(caller, &source),
-            TaskAction::PracticeProposalCreate(req) => self.practice_proposal_create(caller, req),
-            TaskAction::PracticeProposalList {
-                include_closed,
-                limit_closed,
-            } => self.practice_proposal_list(caller, include_closed, limit_closed),
-            TaskAction::PracticeProposalShow { id } => self.practice_proposal_show(caller, id),
-            TaskAction::PracticeProposalAnswer {
-                id,
-                answer_action,
-                note,
-                commit,
-            } => self.practice_proposal_answer(caller, id, &answer_action, &note, &commit),
             TaskAction::Vote(v) => self.tasks_vote(caller, v),
             TaskAction::OutboxApply(a) => self.tasks_outbox_apply(caller, a),
             TaskAction::LandScan(req) => self.tasks_land_scan(caller, req).map_err(refusal),
@@ -875,7 +857,7 @@ impl AgentService {
             store_host: meta.store_host,
             schema_version: meta.schema_version,
             prefixes: meta.prefixes,
-            features: vec![agent_wire::TASK_FEATURE_PRACTICE_PROPOSALS.to_string()],
+            features: vec![],
         }))
     }
 
@@ -2734,10 +2716,6 @@ pub fn answered_for_pre_v3_client(action: &TaskAction) -> bool {
         action,
         TaskAction::Info
             | TaskAction::Where { .. }
-            | TaskAction::PracticeProposalCreate(_)
-            | TaskAction::PracticeProposalList { .. }
-            | TaskAction::PracticeProposalShow { .. }
-            | TaskAction::PracticeProposalAnswer { .. }
             | TaskAction::ConfigShow
             | TaskAction::ConfigCheckScript { .. }
             | TaskAction::ConfigSetCheck(_)
@@ -3023,272 +3001,5 @@ fn head_ref_for_source<'a>(refs: &'a [TaskRefRow], source: &str) -> Option<&'a T
     } else {
         refs.iter()
             .find(|r| r.is_head && r.source.eq_ignore_ascii_case(trimmed))
-    }
-}
-
-/// Converts a stored [`PracticeProposalRecord`] to its [`PracticeProposal`] wire form.
-pub fn practice_proposal_to_wire(rec: PracticeProposalRecord) -> PracticeProposal {
-    PracticeProposal {
-        id: rec.id,
-        status: rec.status,
-        path: rec.path,
-        what: rec.what,
-        why: rec.why,
-        patch: rec.patch,
-        base_blob: rec.base_blob,
-        proposed_by: rec.proposed_by,
-        created_at: rec.created_at.format_rfc3339(),
-        loosens_boundary_candidate: rec.loosens_boundary_candidate,
-        notes: rec
-            .notes
-            .into_iter()
-            .map(|n| ProposalNote {
-                by: n.by,
-                at: n.created_at.format_rfc3339(),
-                kind: n.kind,
-                text: n.text,
-            })
-            .collect(),
-        commit: rec.commit_rev,
-    }
-}
-
-fn scrub_practice_proposal(p: &mut PracticeProposal) {
-    let scrub = |s: &mut String| {
-        if !s.is_empty() {
-            *s = agent_dream::scrub::redact(s);
-        }
-    };
-    scrub(&mut p.what);
-    scrub(&mut p.why);
-    scrub(&mut p.patch);
-    scrub(&mut p.proposed_by);
-    for note in &mut p.notes {
-        scrub(&mut note.by);
-        scrub(&mut note.text);
-    }
-}
-
-impl AgentService {
-    fn host_practice_config(&self) -> Option<agent_practice::snapshot::HostPracticeConfig> {
-        let ddir = self.data_dir();
-        if ddir.is_empty() {
-            return None;
-        }
-        agent_practice::snapshot::load_host_config(&ddir).ok()
-    }
-
-    fn configured_practice_store_root(&self) -> Option<std::path::PathBuf> {
-        let hcfg = self.host_practice_config()?;
-        if hcfg.source.trim().is_empty() {
-            return None;
-        }
-        let home = std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_default();
-        Some(agent_practice::expand_home(&hcfg.source, &home))
-    }
-
-    fn practice_store_host(&self) -> Result<String> {
-        if let Some(hcfg) = self.host_practice_config() {
-            let h = hcfg.store_host.trim();
-            if !h.is_empty() {
-                validate_host(h)?;
-                return Ok(h.to_string());
-            }
-        }
-        self.store_host()
-    }
-
-    fn is_local_task_caller(&self, caller: &TaskCaller) -> bool {
-        let Ok(local_host) = self.store_host() else {
-            return false;
-        };
-        caller
-            .verified_host
-            .as_deref()
-            .is_some_and(|h| h.eq_ignore_ascii_case(&local_host))
-    }
-
-    fn practice_proposal_create(
-        &self,
-        caller: &TaskCaller,
-        req: PracticeProposeRequest,
-    ) -> Result<TaskReply> {
-        let path = req.path.trim();
-        if !agent_practice::view::is_editable_store_path(path) {
-            bail!("path: {path:?} is not an editable practice store file");
-        }
-        let ddir = std::path::PathBuf::from(self.data_dir());
-        let store_root = self.configured_practice_store_root();
-        agent_practice::view::validate_existing_store_path(store_root.as_deref(), &ddir, path)?;
-
-        let what = req.what.trim();
-        if what.is_empty() || what.contains('\n') || what.contains('\r') {
-            bail!("practice proposal requires a non-empty single-line summary (what)");
-        }
-        let why = req.why.trim();
-        if why.is_empty() {
-            bail!("practice proposal requires a non-empty why");
-        }
-        if req.patch.len() > 512 * 1024 {
-            bail!("patch: proposal patch exceeds 512 KiB limit");
-        }
-
-        let proposed_by = vouch_actor(caller)?;
-        let proposed_host = caller.verified_host.clone().unwrap_or_default();
-        let base_blob = if !req.base_blob.trim().is_empty() {
-            req.base_blob.trim().to_string()
-        } else if let Some(ref root) = store_root {
-            agent_practice::view::current_blob_at_head(root, path).unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let loosens_boundary_candidate = agent_practice::view::is_boundary_path(path);
-
-        let rec = self.storage.add_practice_proposal(&NewPracticeProposal {
-            path: path.to_string(),
-            what: what.to_string(),
-            why: why.to_string(),
-            patch: req.patch,
-            base_blob,
-            proposed_by,
-            proposed_host,
-            loosens_boundary_candidate,
-            now: StoreTime::now(),
-        })?;
-        self.publish_changed_id(CHANGED_PRACTICE, &rec.id.to_string());
-        let mut wire = practice_proposal_to_wire(rec);
-        if !self.is_local_task_caller(caller) {
-            scrub_practice_proposal(&mut wire);
-        }
-        Ok(TaskReply::PracticeProposal(Box::new(wire)))
-    }
-
-    fn practice_proposal_list(
-        &self,
-        caller: &TaskCaller,
-        include_closed: bool,
-        limit_closed: usize,
-    ) -> Result<TaskReply> {
-        let cap = if limit_closed == 0 {
-            50
-        } else {
-            limit_closed.min(200)
-        };
-        let rows = self.storage.list_practice_proposals(include_closed, cap)?;
-        let proposals_seq = self.storage.practice_proposals_seq()?;
-        let scrub = !self.is_local_task_caller(caller);
-        let proposals = rows
-            .into_iter()
-            .map(|r| {
-                let mut w = practice_proposal_to_wire(r);
-                if scrub {
-                    scrub_practice_proposal(&mut w);
-                }
-                w
-            })
-            .collect();
-        Ok(TaskReply::PracticeProposals(PracticeProposalsReply {
-            proposals,
-            proposals_seq,
-        }))
-    }
-
-    fn practice_proposal_show(&self, caller: &TaskCaller, id: i64) -> Result<TaskReply> {
-        if id < 1 {
-            bail!("invalid practice proposal id {id}: expected >= 1");
-        }
-        let Some(rec) = self.storage.get_practice_proposal(id)? else {
-            bail!("practice proposal #{id} not found");
-        };
-        let mut wire = practice_proposal_to_wire(rec);
-        if !self.is_local_task_caller(caller) {
-            scrub_practice_proposal(&mut wire);
-        }
-        Ok(TaskReply::PracticeProposal(Box::new(wire)))
-    }
-
-    fn practice_proposal_answer(
-        &self,
-        caller: &TaskCaller,
-        id: i64,
-        action: &str,
-        note: &str,
-        commit: &str,
-    ) -> Result<TaskReply> {
-        if id < 1 {
-            bail!("invalid practice proposal id {id}: expected >= 1");
-        }
-        let action = action.trim();
-        let by = vouch_actor(caller)?;
-        let is_agent = !caller.agent.trim().is_empty();
-        let practice_host = self.practice_store_host()?;
-        let is_practice_store_host = caller
-            .verified_host
-            .as_deref()
-            .is_some_and(|h| h.eq_ignore_ascii_case(&practice_host));
-
-        let mut verified_commit = String::new();
-        match action {
-            PRACTICE_PROPOSAL_ACTION_ACCEPT => {
-                if is_agent {
-                    bail!("agent-caller: only a person may accept practice proposals");
-                }
-                if !is_practice_store_host {
-                    bail!(
-                        "not-store-host: accepting practice proposals is only allowed from the practice store host ({practice_host})"
-                    );
-                }
-                let sha = agent_source::check_revision_id(commit, "practice commit")
-                    .map_err(|e| anyhow::anyhow!("patch: accepting a practice proposal requires a valid 40-hex commit SHA ({e})"))?;
-                if let Some(root) = self.configured_practice_store_root() {
-                    let git = agent_source::GitSource::open(&root)?;
-                    if git.resolve_commit(&sha)?.is_none() {
-                        bail!("patch: commit {sha} does not exist in practice store");
-                    }
-                }
-                verified_commit = sha;
-            }
-            PRACTICE_PROPOSAL_ACTION_DECLINE => {
-                if is_agent {
-                    bail!("agent-caller: only a person may decline practice proposals");
-                }
-            }
-            PRACTICE_PROPOSAL_ACTION_WITHDRAW => {
-                let Some(existing) = self.storage.get_practice_proposal(id)? else {
-                    bail!("practice proposal #{id} not found");
-                };
-                if is_agent && !existing.proposed_by.eq_ignore_ascii_case(&by) {
-                    bail!(
-                        "agent-caller: only the proposer ({}) or a person may withdraw proposal #{id}",
-                        existing.proposed_by
-                    );
-                }
-            }
-            PRACTICE_PROPOSAL_ACTION_COMMENT => {
-                if note.trim().is_empty() {
-                    bail!("comment on practice proposal #{id} requires a non-empty note");
-                }
-            }
-            other => bail!(
-                "invalid practice proposal action {other:?}: expected accept, decline, comment, or withdraw"
-            ),
-        }
-
-        let rec = self.storage.answer_practice_proposal(
-            id,
-            action,
-            &by,
-            note.trim(),
-            &verified_commit,
-            StoreTime::now(),
-        )?;
-        self.publish_changed_id(CHANGED_PRACTICE, &rec.id.to_string());
-        let mut wire = practice_proposal_to_wire(rec);
-        if !self.is_local_task_caller(caller) {
-            scrub_practice_proposal(&mut wire);
-        }
-        Ok(TaskReply::PracticeProposal(Box::new(wire)))
     }
 }

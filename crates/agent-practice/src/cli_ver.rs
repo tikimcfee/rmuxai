@@ -18,14 +18,15 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::practice_dir;
-use crate::snapshot::write_file_atomic;
+use crate::snapshot::{PracticeLock, write_file_atomic};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_VERSION_STDOUT_BYTES: u64 = 4096;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct CachedCliVersion {
@@ -78,38 +79,52 @@ pub fn installed_version_for_binary(key: &str, bin: &Path, data_dir: &Path) -> O
         .map_or(0, |d| d.as_secs());
     let byte_len = meta.len();
 
+    let use_cache = !data_dir.as_os_str().is_empty();
     let cache_path = practice_dir(data_dir).join("cli-versions.json");
-    let mut cache: VersionCache = fs::read(&cache_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-
-    if let Some(entry) = cache.entries.get(key)
-        && entry.canonical_path == canonical_str
-        && entry.mtime_secs == mtime_secs
-        && entry.byte_len == byte_len
-        && !entry.version.is_empty()
-    {
-        return Some(entry.version.clone());
+    if use_cache {
+        let cache = read_version_cache(&cache_path);
+        if let Some(entry) = cache.entries.get(key)
+            && entry.canonical_path == canonical_str
+            && entry.mtime_secs == mtime_secs
+            && entry.byte_len == byte_len
+            && !entry.version.is_empty()
+        {
+            return Some(entry.version.clone());
+        }
     }
 
     // Only cache successful probes so transient failures retry on next read.
+    // Run the subprocess outside PracticeLock so a slow probe never blocks
+    // concurrent practice operations.
     let version = probe_version_bounded(&canonical, PROBE_TIMEOUT)?;
-    cache.entries.insert(
-        key.to_string(),
-        CachedCliVersion {
+    if use_cache {
+        let entry = CachedCliVersion {
             canonical_path: canonical_str,
             mtime_secs,
             byte_len,
             version: version.clone(),
-        },
-    );
-    if !data_dir.as_os_str().is_empty()
-        && let Ok(bytes) = serde_json::to_vec_pretty(&cache)
-    {
-        let _ = write_file_atomic(&cache_path, &bytes, 0o600);
+        };
+        record_cached_version(data_dir, &cache_path, key, entry);
     }
     Some(version)
+}
+
+fn read_version_cache(cache_path: &Path) -> VersionCache {
+    fs::read(cache_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn record_cached_version(data_dir: &Path, cache_path: &Path, key: &str, entry: CachedCliVersion) {
+    let Ok(_lock) = PracticeLock::acquire(data_dir) else {
+        return;
+    };
+    let mut cache = read_version_cache(cache_path);
+    cache.entries.insert(key.to_string(), entry);
+    if let Ok(bytes) = serde_json::to_vec_pretty(&cache) {
+        let _ = write_file_atomic(cache_path, &bytes, 0o600);
+    }
 }
 
 fn is_shell_script(path: &Path) -> bool {
@@ -148,35 +163,57 @@ fn extract_version_from_path(canonical: &Path) -> Option<String> {
 }
 
 fn probe_version_bounded(bin: &Path, timeout: Duration) -> Option<String> {
-    let child = Command::new(bin)
+    let mut child = Command::new(bin)
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let pid = child.id();
+
+    // Drain stdout on a helper thread so the child cannot deadlock on a full
+    // pipe while this thread waits on `Child` with a bounded deadline.
+    let stdout = child.stdout.take()?;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let res = child.wait_with_output();
-        let _ = tx.send(res);
+        let mut buf = Vec::new();
+        let mut limited = stdout.take(MAX_VERSION_STDOUT_BYTES);
+        let _ = limited.read_to_end(&mut buf);
+        let _ = std::io::copy(&mut limited.into_inner(), &mut std::io::sink());
+        let _ = tx.send(buf);
     });
-    match rx.recv_timeout(timeout) {
-        Ok(Ok(out)) if out.status.success() => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let line = text.lines().next()?.trim();
-            parse_version_token(line)
-        }
-        Ok(_) => None,
-        Err(_) => {
-            // Hard safety kill if the binary hung on `--version`.
-            // SAFETY: pid belongs to the child we just spawned.
-            unsafe {
-                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break None;
+                };
+                std::thread::sleep(rem.min(Duration::from_millis(5)));
             }
-            None
+            Err(_) => break None,
         }
+    };
+
+    let Some(status) = status else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    if !status.success() {
+        return None;
     }
+
+    let rem = deadline
+        .checked_duration_since(Instant::now())
+        .unwrap_or(Duration::from_millis(50))
+        .max(Duration::from_millis(50));
+    let out = rx.recv_timeout(rem).ok()?;
+    let text = String::from_utf8_lossy(&out);
+    let line = text.lines().next()?.trim();
+    parse_version_token(line)
 }
 
 /// Extracts the first version-like token from a `--version` line
@@ -197,7 +234,7 @@ pub fn parse_version_token(line: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-fn find_on_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_on_path(name: &str) -> Option<PathBuf> {
     let path_env = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_env) {
         if dir.as_os_str().is_empty() || !dir.is_absolute() {
@@ -250,5 +287,67 @@ mod tests {
             installed_version_for_binary("claude", &stub, tmp.path()),
             None
         );
+    }
+
+    #[test]
+    fn probe_version_bounded_succeeds_and_kills_on_timeout() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        let fast = tmp.path().join("fast");
+        fs::write(&fast, "#!/bin/sh\necho 'agy 1.5.28'\n").unwrap();
+        fs::set_permissions(&fast, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            probe_version_bounded(&fast, Duration::from_secs(1)),
+            Some("1.5.28".into())
+        );
+
+        let slow = tmp.path().join("slow");
+        fs::write(&slow, "#!/bin/sh\nexec sleep 10\n").unwrap();
+        fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).unwrap();
+        let start = Instant::now();
+        assert_eq!(
+            probe_version_bounded(&slow, Duration::from_millis(80)),
+            None
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "timeout probe took too long: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn record_cached_version_preserves_concurrent_keys() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cache_path = practice_dir(tmp.path()).join("cli-versions.json");
+        let keys: Vec<String> = (0..8).map(|i| format!("tool-{i}")).collect();
+        std::thread::scope(|s| {
+            for key in &keys {
+                let data_dir = tmp.path().to_path_buf();
+                let cp = cache_path.clone();
+                let k = key.clone();
+                s.spawn(move || {
+                    record_cached_version(
+                        &data_dir,
+                        &cp,
+                        &k,
+                        CachedCliVersion {
+                            canonical_path: format!("/usr/bin/{k}"),
+                            mtime_secs: 123,
+                            byte_len: 456,
+                            version: format!("1.0.{k}"),
+                        },
+                    );
+                });
+            }
+        });
+        let cache = read_version_cache(&cache_path);
+        for key in &keys {
+            assert_eq!(
+                cache.entries.get(key).map(|e| e.version.as_str()),
+                Some(format!("1.0.{key}").as_str()),
+                "missing key {key} after concurrent updates"
+            );
+        }
     }
 }

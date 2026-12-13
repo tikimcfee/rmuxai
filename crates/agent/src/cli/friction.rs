@@ -487,15 +487,7 @@ pub(crate) fn add_report(
     }
     let practice_path = args.practice.trim().to_string();
     if !practice_path.is_empty() {
-        let store_root = super::practice::configured_store_root(ctx).ok().flatten();
-        let ddir = std::path::PathBuf::from(agent_base::gostd::filepath::dir(
-            &ctx.cfg().database_path,
-        ));
-        agent_practice::view::validate_existing_store_path(
-            store_root.as_deref(),
-            &ddir,
-            &practice_path,
-        )?;
+        agent_practice::validate_store_rel_path("--practice", &practice_path)?;
     }
     let mut detail = args.detail.clone();
     if !args.detail_file.is_empty() {

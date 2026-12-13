@@ -18,7 +18,6 @@ use crate::host_state::HOST_STATE_SCHEMA;
 use crate::jobs::{JOBS_ADDED_COLUMNS, JOBS_SCHEMA, SCRIPTS_SCHEMA};
 use crate::manage::MANAGE_SCHEMA;
 use crate::models::*;
-use crate::practice_proposals::PRACTICE_PROPOSALS_SCHEMA;
 use crate::roster::ROSTER_SCHEMA;
 use crate::session_reports::SESSION_REPORTS_SCHEMA;
 use crate::store_seq::install_write_seq;
@@ -185,8 +184,7 @@ impl Store {
             + ACT_SCHEMA
             + ROSTER_SCHEMA
             + TASK_ITEMS_SCHEMA
-            + TASK_OUTBOX_SCHEMA
-            + PRACTICE_PROPOSALS_SCHEMA;
+            + TASK_OUTBOX_SCHEMA;
 
         let conn = self.conn();
         conn.execute_batch(&schema)?;

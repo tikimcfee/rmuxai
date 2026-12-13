@@ -1,7 +1,7 @@
 Publish validates the practice store, computes its deterministic SHA-256,
 writes an immutable snapshot under <data dir>/practice/snapshots/vN, and
 atomically swaps the current symlink. It does not rewrite ~/.claude or
-~/.gemini files (use `agent practice apply --apply` for that).
+~/.gemini files (use `agent practice apply` for that).
 
 Usage:
   agent practice publish [flags]

@@ -60,9 +60,6 @@ pub const OP_INDEX: &str = "index";
 /// `rmux/<host>/serves/practice`) serve snapshot sync (`meta`, `bundle`).
 pub const OP_PRACTICE: &str = "practice";
 
-/// Liveliness capability suffix (`rmux/<host>/serves/practice-view`) declared
-/// by a practice store host that supports `Slice::Practice` on `OP_MANAGE`.
-pub const SERVES_PRACTICE_VIEW: &str = "practice-view";
 /// Liveliness capability suffix (`rmux/<host>/serves/roster-view`) declared
 /// by a host whose bus supports `Slice::Roster` on `OP_MANAGE`.
 pub const SERVES_ROSTER_VIEW: &str = "roster-view";
@@ -1355,9 +1352,6 @@ pub struct PracticeStatus {
     /// Per-harness applied version.
     pub harnesses: BTreeMap<String, u64>,
     pub stale_agents: Vec<PracticeStaleAgent>,
-    /// Repo roots `apply --repo` materialized overlays in (absolute paths on
-    /// that host).
-    pub repo_overlays: Vec<PracticeRepoOverlay>,
 }
 
 /// A live agent on an older practice revision or CLI, in a [`PracticeStatus`].
@@ -1370,25 +1364,6 @@ pub struct PracticeStaleAgent {
     pub practice_stale: bool,
     pub cli_version: String,
     pub cli_stale: bool,
-}
-
-/// One recorded repo overlay root, in a [`PracticeStatus`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PracticeRepoOverlay {
-    pub root: String,
-    pub practice_ver: u64,
-    /// Where `practice_ver` came from: `applied` (applied.json), `header`
-    /// (the overlay file's managed header) or `unknown` (`practice_ver` 0).
-    pub ver_source: String,
-    pub stale: bool,
-    /// The root's directory is gone; the host's next apply forgets it, unless
-    /// `parent_missing`.
-    pub missing: bool,
-    /// The root is gone and so is the directory that held it (maybe an
-    /// unmounted volume): the host's apply keeps its records. False from an
-    /// agent that predates the field.
-    pub parent_missing: bool,
 }
 
 // `ReviveRequest` and `ReviveResponse` live in `agent_wire::actions` and are
@@ -1969,7 +1944,7 @@ mod task_contract_tests {
                 store_host: "hub".into(),
                 schema_version: TASK_SCHEMA_VERSION,
                 prefixes: vec!["hub".into()],
-                features: vec![agent_wire::TASK_FEATURE_PRACTICE_PROPOSALS.into()],
+                features: vec![],
             }),
             TaskReply::Where(TaskWhereReply {
                 id: "hub-t12".into(),

@@ -11,20 +11,15 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::practice_view::{PracticeProposal, PracticeProposalsReply, PracticeProposeRequest};
 use crate::serde_helpers::{default_task_priority, default_task_version, is_false, null_default};
 use crate::time::Time;
 use crate::validate::{WireError, quote_wire};
 
 /// Current task-store schema major version (`task_meta.schema_version`).
 /// Schema v3 (S0): four states plus badges, reports and links. Additive
-/// capabilities (such as practice change proposals) are advertised via
-/// [`TaskStoreInfo::features`] instead of a major bump.
+/// capabilities are advertised via [`TaskStoreInfo::features`] instead of a
+/// major bump.
 pub const TASK_SCHEMA_VERSION: u32 = 3;
-
-/// Feature name advertised in [`TaskStoreInfo::features`] when the task store
-/// serves [`TaskAction::PracticeProposalCreate`] / `List` / `Show` / `Answer`.
-pub const TASK_FEATURE_PRACTICE_PROPOSALS: &str = "practice_proposals";
 
 /// Default priority for newly created task items (`0=urgent, 1=high, 2=normal, 3=low`).
 pub const TASK_DEFAULT_PRIORITY: i32 = 2;
@@ -1989,41 +1984,6 @@ pub enum TaskAction {
         #[serde(default, deserialize_with = "null_default")]
         source: String,
     },
-    /// Create a practice change proposal in the hub task DB.
-    PracticeProposalCreate(PracticeProposeRequest),
-    /// List practice change proposals (open plus up to `limit_closed` newest closed).
-    PracticeProposalList {
-        #[serde(default, skip_serializing_if = "is_false")]
-        include_closed: bool,
-        #[serde(default)]
-        limit_closed: usize,
-    },
-    /// Fetch one practice change proposal by ID.
-    PracticeProposalShow {
-        #[serde(default)]
-        id: i64,
-    },
-    /// Answer (decline / comment / withdraw, or local-store-host accept with `commit`)
-    /// a practice change proposal.
-    PracticeProposalAnswer {
-        #[serde(default)]
-        id: i64,
-        #[serde(default, deserialize_with = "null_default")]
-        answer_action: String,
-        #[serde(
-            default,
-            deserialize_with = "null_default",
-            skip_serializing_if = "String::is_empty"
-        )]
-        note: String,
-        /// Populated only by the local practice store host after committing an edit.
-        #[serde(
-            default,
-            deserialize_with = "null_default",
-            skip_serializing_if = "String::is_empty"
-        )]
-        commit: String,
-    },
     /// A vote on a report (`friction +1`, schema v3).
     Vote(TaskVoteRequest),
     /// A host's queued outbox entries (schema v3); the store applies each in
@@ -2046,8 +2006,6 @@ impl TaskAction {
                 | Self::Export
                 | Self::ConfigShow
                 | Self::ConfigCheckScript { .. }
-                | Self::PracticeProposalList { .. }
-                | Self::PracticeProposalShow { .. }
         )
     }
 }
@@ -2122,8 +2080,8 @@ pub struct TaskStoreInfo {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub prefixes: Vec<String>,
-    /// Additive store capabilities supported by this binary (e.g.
-    /// [`TASK_FEATURE_PRACTICE_PROPOSALS`]). Older binaries omit this field.
+    /// Additive store capabilities supported by this binary. Older binaries
+    /// omit this field.
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -2340,8 +2298,6 @@ pub enum TaskReply {
     Import(TaskImportReply),
     Config(TaskConfigReply),
     CheckScript(TaskCheckScriptReply),
-    PracticeProposal(Box<PracticeProposal>),
-    PracticeProposals(PracticeProposalsReply),
     /// One result per [`OutboxEntry`], in request order (schema v3).
     OutboxApplied(Vec<OutboxEntryResult>),
 }

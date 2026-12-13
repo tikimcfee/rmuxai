@@ -1,6 +1,5 @@
 //! Loading and validating a Practice Store directory (`practice.toml`,
-//! `INDEX.md`, `rules/`, `hooks/policies.toml`, `skills/`, `roles/`,
-//! `profiles/`, `places/`).
+//! `rules/`, `skills/`, `roles/`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -10,13 +9,12 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::frontmatter;
-use crate::repo_id::RepoIdentity;
 use crate::{
     DEFAULT_MAX_ALWAYS_ON_BYTES, DEFAULT_MAX_REPO_AGENTS_MD_BYTES, SCHEMA_VERSION, is_safe_ident,
     validate_store_rel_path,
 };
 
-/// Known harness identifiers recognized in rule/hook/profile metadata.
+/// Known harness identifiers recognized in rule metadata.
 pub const KNOWN_HARNESSES: &[&str] = &["claude", "agy", "aider", "shell", "all"];
 
 /// Top-level `practice.toml` manifest.
@@ -32,22 +30,9 @@ pub struct PracticeManifest {
     pub defaults: DefaultsConfig,
     #[serde(default)]
     pub harnesses: BTreeMap<String, HarnessPathsConfig>,
-    /// Named repository groups referenced by `scope: place:<name>`.
-    #[serde(default)]
-    pub places: BTreeMap<String, PlaceConfig>,
-    /// Optional explicit repository aliases for worktree/remote matching.
+    /// Optional explicit repository aliases for `[budgets.repo_agents_md]` matching.
     #[serde(default)]
     pub repos: BTreeMap<String, RepoMatchConfig>,
-}
-
-/// Named group of repositories sharing domain-specific rules or skills.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PlaceConfig {
-    #[serde(default)]
-    pub repos: Vec<String>,
-    #[serde(default)]
-    pub description: String,
 }
 
 /// Optional explicit aliases for matching a canonical repository name.
@@ -115,14 +100,6 @@ pub struct DefaultsConfig {
     pub skills_dir: String,
     #[serde(default = "default_roles_dir")]
     pub roles_dir: String,
-    #[serde(default = "default_profiles_dir")]
-    pub profiles_dir: String,
-    #[serde(default = "default_places_dir")]
-    pub places_dir: String,
-    #[serde(default = "default_hooks_policy")]
-    pub hooks_policy: String,
-    #[serde(default = "default_index_file")]
-    pub index_file: String,
 }
 
 fn default_rules_dir() -> String {
@@ -134,18 +111,6 @@ fn default_skills_dir() -> String {
 fn default_roles_dir() -> String {
     "roles".into()
 }
-fn default_profiles_dir() -> String {
-    "profiles".into()
-}
-fn default_places_dir() -> String {
-    "places".into()
-}
-fn default_hooks_policy() -> String {
-    "hooks/policies.toml".into()
-}
-fn default_index_file() -> String {
-    "INDEX.md".into()
-}
 
 impl Default for DefaultsConfig {
     fn default() -> Self {
@@ -153,24 +118,15 @@ impl Default for DefaultsConfig {
             rules_dir: default_rules_dir(),
             skills_dir: default_skills_dir(),
             roles_dir: default_roles_dir(),
-            profiles_dir: default_profiles_dir(),
-            places_dir: default_places_dir(),
-            hooks_policy: default_hooks_policy(),
-            index_file: default_index_file(),
         }
     }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct HarnessPathsConfig {
     /// Plugin directory name under `~/.gemini/config/plugins/<plugin_name>` for `agy`.
     #[serde(default)]
     pub plugin_name: String,
-    /// Legacy unmanaged plugin directory names under `~/.gemini/config/plugins/`
-    /// superseded by `plugin_name` (backed up and removed on `--adopt-existing`).
-    #[serde(default)]
-    pub replaces_plugins: Vec<String>,
 }
 
 /// Scope of a standing rule or skill.
@@ -178,8 +134,6 @@ pub struct HarnessPathsConfig {
 pub enum RuleScope {
     Global,
     Host(String),
-    Repo(String),
-    Place(String),
 }
 
 impl RuleScope {
@@ -193,34 +147,13 @@ impl RuleScope {
         {
             return Ok(RuleScope::Host(h.to_string()));
         }
-        if let Some(r) = s.strip_prefix("repo:")
-            && is_safe_ident(r)
-        {
-            return Ok(RuleScope::Repo(r.to_string()));
-        }
-        if let Some(p) = s.strip_prefix("place:")
-            && is_safe_ident(p)
-        {
-            return Ok(RuleScope::Place(p.to_string()));
-        }
-        bail!(
-            "invalid scope {s:?}: expected \"global\", \"host:<name>\", \"repo:<name>\", or \"place:<name>\""
-        )
+        bail!("invalid scope {s:?}: expected \"global\" or \"host:<name>\"")
     }
 
     pub fn matches_host(&self, host: &str) -> bool {
         match self {
             RuleScope::Global => true,
             RuleScope::Host(h) => !host.is_empty() && h.eq_ignore_ascii_case(host),
-            RuleScope::Repo(_) | RuleScope::Place(_) => false,
-        }
-    }
-
-    pub fn matches_repo(&self, repo_id: &RepoIdentity, manifest: &PracticeManifest) -> bool {
-        match self {
-            RuleScope::Repo(r) => repo_id.matches_repo_name(r, manifest),
-            RuleScope::Place(p) => repo_id.matches_place(p, manifest),
-            RuleScope::Global | RuleScope::Host(_) => false,
         }
     }
 
@@ -230,23 +163,9 @@ impl RuleScope {
             _ => None,
         }
     }
-
-    pub fn repo_name(&self) -> Option<&str> {
-        match self {
-            RuleScope::Repo(r) => Some(r.as_str()),
-            _ => None,
-        }
-    }
-
-    pub fn place_name(&self) -> Option<&str> {
-        match self {
-            RuleScope::Place(p) => Some(p.as_str()),
-            _ => None,
-        }
-    }
 }
 
-/// One standing rule file under `rules/*.md` or `places/*.md`.
+/// One standing rule file under `rules/*.md`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuleDoc {
     pub rel_path: String,
@@ -267,12 +186,6 @@ impl RuleDoc {
         self.scopes.iter().any(|s| s.matches_host(host))
     }
 
-    pub fn matches_repo(&self, repo_id: &RepoIdentity, manifest: &PracticeManifest) -> bool {
-        self.scopes
-            .iter()
-            .any(|s| s.matches_repo(repo_id, manifest))
-    }
-
     pub fn matches_harness(&self, harness: &str) -> bool {
         if harness.is_empty() || harness == "all" || harness == "markdown" {
             return true;
@@ -283,42 +196,6 @@ impl RuleDoc {
                 .iter()
                 .any(|h| h == "all" || h.eq_ignore_ascii_case(harness))
     }
-}
-
-/// Declarative hook guardrail file (`hooks/policies.toml`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HookPoliciesFile {
-    #[serde(default = "default_schema_v1")]
-    pub schema_version: u32,
-    #[serde(default)]
-    pub policies: BTreeMap<String, HookPolicy>,
-}
-
-fn default_schema_v1() -> u32 {
-    SCHEMA_VERSION
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HookPolicy {
-    #[serde(default)]
-    pub enabled: bool,
-    /// `"deny"`, `"ask"`, or `"warn"`.
-    #[serde(default = "default_action_deny")]
-    pub action: String,
-    #[serde(default)]
-    pub harnesses: Vec<String>,
-    #[serde(default)]
-    pub kind: String,
-    #[serde(default)]
-    pub rule_ref: String,
-    #[serde(default)]
-    pub summary: String,
-    #[serde(default)]
-    pub reason: String,
-}
-
-fn default_action_deny() -> String {
-    "deny".into()
 }
 
 /// One on-demand skill under `skills/<name>/SKILL.md`.
@@ -336,12 +213,6 @@ impl SkillDoc {
     pub fn matches_host(&self, host: &str) -> bool {
         self.scopes.iter().any(|s| s.matches_host(host))
     }
-
-    pub fn matches_repo(&self, repo_id: &RepoIdentity, manifest: &PracticeManifest) -> bool {
-        self.scopes
-            .iter()
-            .any(|s| s.matches_repo(repo_id, manifest))
-    }
 }
 
 /// One reusable role profile under `roles/<name>.md`.
@@ -352,16 +223,6 @@ pub struct RoleDoc {
     pub description: String,
     pub body: String,
     pub raw_markdown: String,
-}
-
-/// One named settings profile under `profiles/<name>.toml`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProfileDoc {
-    pub rel_path: String,
-    pub name: String,
-    pub description: String,
-    pub harnesses: Vec<String>,
-    pub raw_toml: String,
 }
 
 /// Severity of a validation finding from [`PracticeStore::validate`] or [`check_repo`].
@@ -385,12 +246,9 @@ pub struct CheckIssue {
 pub struct PracticeStore {
     pub root: PathBuf,
     pub manifest: PracticeManifest,
-    pub index_markdown: Option<String>,
     pub rules: Vec<RuleDoc>,
-    pub hooks: HookPoliciesFile,
     pub skills: Vec<SkillDoc>,
     pub roles: Vec<RoleDoc>,
-    pub profiles: Vec<ProfileDoc>,
 }
 
 impl PracticeStore {
@@ -414,36 +272,17 @@ impl PracticeStore {
         validate_store_rel_path("defaults.rules_dir", &manifest.defaults.rules_dir)?;
         validate_store_rel_path("defaults.skills_dir", &manifest.defaults.skills_dir)?;
         validate_store_rel_path("defaults.roles_dir", &manifest.defaults.roles_dir)?;
-        validate_store_rel_path("defaults.profiles_dir", &manifest.defaults.profiles_dir)?;
-        validate_store_rel_path("defaults.places_dir", &manifest.defaults.places_dir)?;
-        validate_store_rel_path("defaults.hooks_policy", &manifest.defaults.hooks_policy)?;
-        validate_store_rel_path("defaults.index_file", &manifest.defaults.index_file)?;
 
-        let index_path = root.join(&manifest.defaults.index_file);
-        let index_markdown = match fs::read_to_string(&index_path) {
-            Ok(s) => Some(s),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e).with_context(|| format!("reading {}", index_path.display())),
-        };
-
-        let mut rules = load_rules(&root, &manifest.defaults.rules_dir, false)?;
-        let place_rules = load_rules(&root, &manifest.defaults.places_dir, true)?;
-        rules.extend(place_rules);
-        rules.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
-        let hooks = load_hooks(&root, &manifest.defaults.hooks_policy)?;
+        let rules = load_rules(&root, &manifest.defaults.rules_dir)?;
         let skills = load_skills(&root, &manifest.defaults.skills_dir)?;
         let roles = load_roles(&root, &manifest.defaults.roles_dir)?;
-        let profiles = load_profiles(&root, &manifest.defaults.profiles_dir)?;
 
         Ok(Self {
             root,
             manifest,
-            index_markdown,
             rules,
-            hooks,
             skills,
             roles,
-            profiles,
         })
     }
 
@@ -459,37 +298,8 @@ impl PracticeStore {
         hosts.into_iter().collect()
     }
 
-    /// Returns all distinct canonical repository names declared in `[places.*]`,
-    /// `[repos.*]`, or `repo:<name>` scopes.
-    pub fn declared_repos(&self) -> Vec<String> {
-        let mut repos = BTreeSet::new();
-        for place in self.manifest.places.values() {
-            for r in &place.repos {
-                if !r.is_empty() {
-                    repos.insert(r.clone());
-                }
-            }
-        }
-        for r in self.manifest.repos.keys() {
-            if !r.is_empty() {
-                repos.insert(r.clone());
-            }
-        }
-        for s in self
-            .rules
-            .iter()
-            .flat_map(|r| r.scopes.iter())
-            .chain(self.skills.iter().flat_map(|s| s.scopes.iter()))
-        {
-            if let Some(r) = s.repo_name() {
-                repos.insert(r.to_string());
-            }
-        }
-        repos.into_iter().collect()
-    }
-
     /// Validates store schema, unique IDs, harness lists, override targets,
-    /// byte budgets per host, and two-way `INDEX.md` catalog coverage.
+    /// and byte budgets per host.
     pub fn validate(&self) -> Vec<CheckIssue> {
         let mut issues = Vec::new();
         if !is_safe_ident(&self.manifest.store_id) {
@@ -504,31 +314,22 @@ impl PracticeStore {
         }
 
         // Per-repo AGENTS.md budget overrides.
-        if !self.manifest.budgets.repo_agents_md.is_empty() {
-            let known: BTreeSet<String> = self
-                .declared_repos()
-                .into_iter()
-                .map(|r| r.to_ascii_lowercase())
-                .collect();
-            for (repo, budget) in &self.manifest.budgets.repo_agents_md {
-                if budget.max_bytes == 0 {
-                    issues.push(CheckIssue {
-                        severity: IssueSeverity::Error,
-                        path: "practice.toml".into(),
-                        message: format!(
-                            "[budgets.repo_agents_md] {repo}: max_bytes must be above 0"
-                        ),
-                    });
-                }
-                if !known.contains(&repo.to_ascii_lowercase()) {
-                    issues.push(CheckIssue {
-                        severity: IssueSeverity::Warning,
-                        path: "practice.toml".into(),
-                        message: format!(
-                            "[budgets.repo_agents_md] {repo}: no repo of that name is declared in [places.*], [repos.*] or a repo: scope"
-                        ),
-                    });
-                }
+        for (repo, budget) in &self.manifest.budgets.repo_agents_md {
+            if !is_safe_ident(repo) {
+                issues.push(CheckIssue {
+                    severity: IssueSeverity::Error,
+                    path: "practice.toml".into(),
+                    message: format!(
+                        "[budgets.repo_agents_md] {repo:?}: expected safe repository identifier"
+                    ),
+                });
+            }
+            if budget.max_bytes == 0 {
+                issues.push(CheckIssue {
+                    severity: IssueSeverity::Error,
+                    path: "practice.toml".into(),
+                    message: format!("[budgets.repo_agents_md] {repo}: max_bytes must be above 0"),
+                });
             }
         }
 
@@ -551,62 +352,9 @@ impl PracticeStore {
                     ),
                 });
             }
-            let effective_plugin = if hcfg.plugin_name.is_empty() {
-                "rmuxai-practice"
-            } else {
-                hcfg.plugin_name.as_str()
-            };
-            for legacy in &hcfg.replaces_plugins {
-                if !is_safe_ident(legacy) {
-                    issues.push(CheckIssue {
-                        severity: IssueSeverity::Error,
-                        path: "practice.toml".into(),
-                        message: format!(
-                            "invalid harnesses.{hname}.replaces_plugins entry {legacy:?}: expected safe identifier"
-                        ),
-                    });
-                } else if hname == "agy" && legacy.eq_ignore_ascii_case(effective_plugin) {
-                    issues.push(CheckIssue {
-                        severity: IssueSeverity::Error,
-                        path: "practice.toml".into(),
-                        message: format!(
-                            "harnesses.agy.replaces_plugins entry {legacy:?} conflicts with managed plugin_name {effective_plugin:?}"
-                        ),
-                    });
-                }
-            }
         }
 
-        // Declared `[places.*]` and `[repos.*]` validation.
-        for (pname, place) in &self.manifest.places {
-            if !is_safe_ident(pname) {
-                issues.push(CheckIssue {
-                    severity: IssueSeverity::Error,
-                    path: "practice.toml".into(),
-                    message: format!(
-                        "invalid place name [places.{pname}]: expected safe identifier"
-                    ),
-                });
-            }
-            if place.repos.is_empty() {
-                issues.push(CheckIssue {
-                    severity: IssueSeverity::Error,
-                    path: "practice.toml".into(),
-                    message: format!("[places.{pname}] must list at least one repo"),
-                });
-            }
-            for repo in &place.repos {
-                if !is_safe_ident(repo) {
-                    issues.push(CheckIssue {
-                        severity: IssueSeverity::Error,
-                        path: "practice.toml".into(),
-                        message: format!(
-                            "[places.{pname}]: invalid repo name {repo:?}: expected safe identifier"
-                        ),
-                    });
-                }
-            }
-        }
+        // Optional `[repos.*]` alias validation.
         for (rname, rcfg) in &self.manifest.repos {
             if !is_safe_ident(rname) {
                 issues.push(CheckIssue {
@@ -653,20 +401,6 @@ impl PracticeStore {
                     ),
                 });
             }
-            for scope in &rule.scopes {
-                if let Some(p) = scope.place_name()
-                    && !self.manifest.places.contains_key(p)
-                {
-                    issues.push(CheckIssue {
-                        severity: IssueSeverity::Error,
-                        path: rule.rel_path.clone(),
-                        message: format!(
-                            "rule {:?} references unknown place {p:?} (declare [places.{p}] in practice.toml)",
-                            rule.id
-                        ),
-                    });
-                }
-            }
             for h in &rule.harnesses {
                 if !KNOWN_HARNESSES.contains(&h.as_str()) {
                     issues.push(CheckIssue {
@@ -680,10 +414,6 @@ impl PracticeStore {
         let rules_by_id: BTreeMap<&str, &RuleDoc> =
             self.rules.iter().map(|r| (r.id.as_str(), r)).collect();
         for rule in &self.rules {
-            let rule_is_repo_only = rule
-                .scopes
-                .iter()
-                .all(|s| matches!(s, RuleScope::Repo(_) | RuleScope::Place(_)));
             for target in &rule.overrides {
                 if target == &rule.id {
                     issues.push(CheckIssue {
@@ -691,59 +421,11 @@ impl PracticeStore {
                         path: rule.rel_path.clone(),
                         message: format!("rule {:?} cannot override itself", rule.id),
                     });
-                } else if let Some(target_rule) = rules_by_id.get(target.as_str()) {
-                    let target_is_global_or_host = target_rule
-                        .scopes
-                        .iter()
-                        .any(|s| matches!(s, RuleScope::Global | RuleScope::Host(_)));
-                    if rule_is_repo_only && target_is_global_or_host {
-                        issues.push(CheckIssue {
-                            severity: IssueSeverity::Warning,
-                            path: rule.rel_path.clone(),
-                            message: format!(
-                                "repo/place rule {:?} declares overrides: [{target:?}], which cannot suppress global/host rule {target:?} in global harness files",
-                                rule.id
-                            ),
-                        });
-                    }
-                } else {
+                } else if !rules_by_id.contains_key(target.as_str()) {
                     issues.push(CheckIssue {
                         severity: IssueSeverity::Error,
                         path: rule.rel_path.clone(),
                         message: format!("rule {:?} overrides unknown rule {target:?}", rule.id),
-                    });
-                }
-            }
-        }
-
-        // Hook policies.
-        for (name, policy) in &self.hooks.policies {
-            if !crate::guard::KNOWN_POLICY_IDS.contains(&name.as_str()) {
-                issues.push(CheckIssue {
-                    severity: IssueSeverity::Error,
-                    path: self.manifest.defaults.hooks_policy.clone(),
-                    message: format!(
-                        "unknown hook policy {name:?} (known policies: {})",
-                        crate::guard::KNOWN_POLICY_IDS.join(", ")
-                    ),
-                });
-            }
-            if policy.action != "deny" && policy.action != "ask" && policy.action != "warn" {
-                issues.push(CheckIssue {
-                    severity: IssueSeverity::Error,
-                    path: self.manifest.defaults.hooks_policy.clone(),
-                    message: format!(
-                        "policy {name:?}: invalid action {:?} (expected \"deny\", \"ask\", or \"warn\")",
-                        policy.action
-                    ),
-                });
-            }
-            for h in &policy.harnesses {
-                if !KNOWN_HARNESSES.contains(&h.as_str()) {
-                    issues.push(CheckIssue {
-                        severity: IssueSeverity::Error,
-                        path: self.manifest.defaults.hooks_policy.clone(),
-                        message: format!("policy {name:?}: unknown harness {h:?}"),
                     });
                 }
             }
@@ -803,20 +485,6 @@ impl PracticeStore {
                     message: "missing frontmatter `description`".into(),
                 });
             }
-            for scope in &skill.scopes {
-                if let Some(p) = scope.place_name()
-                    && !self.manifest.places.contains_key(p)
-                {
-                    issues.push(CheckIssue {
-                        severity: IssueSeverity::Error,
-                        path: skill.rel_path.clone(),
-                        message: format!(
-                            "skill {:?} references unknown place {p:?} (declare [places.{p}] in practice.toml)",
-                            skill.name
-                        ),
-                    });
-                }
-            }
         }
 
         // Roles metadata: safe identifier and uniqueness (prevents path traversal).
@@ -840,34 +508,9 @@ impl PracticeStore {
             }
         }
 
-        // Profiles metadata.
-        for profile in &self.profiles {
-            if !is_safe_ident(&profile.name) {
-                issues.push(CheckIssue {
-                    severity: IssueSeverity::Error,
-                    path: profile.rel_path.clone(),
-                    message: format!(
-                        "invalid profile name {:?}: expected safe identifier",
-                        profile.name
-                    ),
-                });
-            }
-            for h in &profile.harnesses {
-                if !KNOWN_HARNESSES.contains(&h.as_str()) {
-                    issues.push(CheckIssue {
-                        severity: IssueSeverity::Error,
-                        path: profile.rel_path.clone(),
-                        message: format!("profile {:?}: unknown harness {h:?}", profile.name),
-                    });
-                }
-            }
-        }
-
-        // Always-on rendered byte budgets for global-only, each declared host,
-        // and each declared (host, repo) combination (global + host + place + repo).
+        // Always-on rendered byte budgets for global-only and each declared host.
         let mut hosts = vec![String::new()];
         hosts.extend(self.declared_hosts());
-        let repos = self.declared_repos();
         let max_bytes = self.manifest.budgets.max_always_on_bytes;
         for host in &hosts {
             let scope = if host.is_empty() {
@@ -886,106 +529,6 @@ impl PracticeStore {
                             rendered.byte_len
                         ),
                     });
-                }
-                for repo in &repos {
-                    let fake_id = RepoIdentity {
-                        repo_root: PathBuf::from(repo),
-                        git_common_dir: None,
-                        origin_slug: Some(repo.clone()),
-                        canonical_name: repo.clone(),
-                        candidates: vec![repo.clone()],
-                    };
-                    let overlay = crate::render::render_repo_overlay_for_identity(
-                        self, host, harness, &fake_id, None,
-                    );
-                    if overlay.byte_len == 0 {
-                        continue;
-                    }
-                    let total = rendered.byte_len + overlay.byte_len;
-                    if total > max_bytes {
-                        issues.push(CheckIssue {
-                            severity: IssueSeverity::Error,
-                            path: self.manifest.defaults.places_dir.clone(),
-                            message: format!(
-                                "rendered rules for {scope}+repo:{repo}/{harness} are {total} B ({} B base + {} B overlay), exceeding max_always_on_bytes ({max_bytes} B)",
-                                rendered.byte_len, overlay.byte_len
-                            ),
-                        });
-                    }
-                }
-            }
-        }
-
-        // INDEX.md presence and two-way catalog coverage (disk -> INDEX and INDEX -> disk).
-        match &self.index_markdown {
-            None => issues.push(CheckIssue {
-                severity: IssueSeverity::Error,
-                path: self.manifest.defaults.index_file.clone(),
-                message: "missing master INDEX.md listing every rule and where it applies".into(),
-            }),
-            Some(index) => {
-                let mut known_paths = BTreeSet::new();
-                for rule in &self.rules {
-                    known_paths.insert(rule.rel_path.as_str());
-                    if !index_contains_token(index, &rule.rel_path) {
-                        issues.push(CheckIssue {
-                            severity: IssueSeverity::Error,
-                            path: self.manifest.defaults.index_file.clone(),
-                            message: format!("INDEX.md does not list rule file {}", rule.rel_path),
-                        });
-                    }
-                }
-                for skill in &self.skills {
-                    known_paths.insert(skill.rel_path.as_str());
-                    if !index_contains_token(index, &skill.rel_path) {
-                        issues.push(CheckIssue {
-                            severity: IssueSeverity::Error,
-                            path: self.manifest.defaults.index_file.clone(),
-                            message: format!("INDEX.md does not list skill {}", skill.rel_path),
-                        });
-                    }
-                }
-                for role in &self.roles {
-                    known_paths.insert(role.rel_path.as_str());
-                    if !index_contains_token(index, &role.rel_path) {
-                        issues.push(CheckIssue {
-                            severity: IssueSeverity::Error,
-                            path: self.manifest.defaults.index_file.clone(),
-                            message: format!("INDEX.md does not list role {}", role.rel_path),
-                        });
-                    }
-                }
-                for profile in &self.profiles {
-                    known_paths.insert(profile.rel_path.as_str());
-                    if !index_contains_token(index, &profile.rel_path) {
-                        issues.push(CheckIssue {
-                            severity: IssueSeverity::Error,
-                            path: self.manifest.defaults.index_file.clone(),
-                            message: format!("INDEX.md does not list profile {}", profile.rel_path),
-                        });
-                    }
-                }
-                for policy_id in self.hooks.policies.keys() {
-                    if !index_contains_token(index, policy_id) {
-                        issues.push(CheckIssue {
-                            severity: IssueSeverity::Error,
-                            path: self.manifest.defaults.index_file.clone(),
-                            message: format!("INDEX.md does not list hook policy {policy_id:?}"),
-                        });
-                    }
-                }
-
-                // Reverse coverage: flag stale catalog entries pointing to non-existent store files.
-                for referenced in extract_index_store_paths(index, &self.manifest.defaults) {
-                    if !known_paths.contains(referenced.as_str()) {
-                        issues.push(CheckIssue {
-                            severity: IssueSeverity::Error,
-                            path: self.manifest.defaults.index_file.clone(),
-                            message: format!(
-                                "INDEX.md references {referenced}, which does not exist in the store"
-                            ),
-                        });
-                    }
                 }
             }
         }
@@ -1066,12 +609,7 @@ pub fn check_repo(repo_dir: &Path, manifest: &PracticeManifest) -> RepoCheck {
         }
     }
 
-    let mut agy_skills = skill_dir_names(&repo_dir.join(".agents/skills"));
-    agy_skills.extend(skill_dir_names(
-        &repo_dir
-            .join(crate::materialize::AGY_REPO_PLUGIN_REL)
-            .join("skills"),
-    ));
+    let agy_skills = skill_dir_names(&repo_dir.join(".agents/skills"));
     let claude_skills = skill_dir_names(&repo_dir.join(".claude/skills"));
     for name in agy_skills.difference(&claude_skills) {
         issues.push(CheckIssue {
@@ -1082,7 +620,7 @@ pub fn check_repo(repo_dir: &Path, manifest: &PracticeManifest) -> RepoCheck {
                 .display()
                 .to_string(),
             message: format!(
-                "repo skill {name:?} exists in .agents/skills/ but not .claude/skills/ (run `agent practice apply --repo` to bridge)"
+                "repo skill {name:?} exists in .agents/skills/ but not .claude/skills/"
             ),
         });
     }
@@ -1095,7 +633,7 @@ pub fn check_repo(repo_dir: &Path, manifest: &PracticeManifest) -> RepoCheck {
                 .display()
                 .to_string(),
             message: format!(
-                "repo skill {name:?} exists in .claude/skills/ but not .agents/skills/ (run `agent practice apply --repo` to bridge)"
+                "repo skill {name:?} exists in .claude/skills/ but not .agents/skills/"
             ),
         });
     }
@@ -1110,9 +648,8 @@ pub struct RepoCheck {
     pub notes: Vec<CheckNote>,
 }
 
-/// An informational line from [`check_repo`]: an override it applied. Kept out
-/// of [`CheckIssue`] so [`IssueSeverity`] (also on the bus in `PracticeView`)
-/// never gains a variant older peers can't read.
+/// An informational line from [`check_repo`]: an override it applied, kept
+/// separate from [`CheckIssue`] errors and warnings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckNote {
     pub path: String,
@@ -1166,7 +703,7 @@ fn parse_scopes(
     raw_list.iter().map(|s| RuleScope::parse(s)).collect()
 }
 
-fn load_rules(root: &Path, rules_dir: &str, skip_readme: bool) -> Result<Vec<RuleDoc>> {
+fn load_rules(root: &Path, rules_dir: &str) -> Result<Vec<RuleDoc>> {
     let dir = root.join(rules_dir);
     if !dir.is_dir() {
         return Ok(Vec::new());
@@ -1174,14 +711,7 @@ fn load_rules(root: &Path, rules_dir: &str, skip_readme: bool) -> Result<Vec<Rul
     let mut paths: Vec<PathBuf> = fs::read_dir(&dir)
         .with_context(|| format!("reading {}", dir.display()))?
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.is_file()
-                && p.extension().is_some_and(|e| e == "md")
-                && !(skip_readme
-                    && p.file_name()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|n| n.eq_ignore_ascii_case("README.md")))
-        })
+        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "md"))
         .collect();
     paths.sort();
 
@@ -1204,12 +734,7 @@ fn load_rules(root: &Path, rules_dir: &str, skip_readme: bool) -> Result<Vec<Rul
             .get_str("title")
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| id.clone());
-        let default_scope = if skip_readme {
-            RuleScope::Place(fname.trim_end_matches(".md").to_string())
-        } else {
-            RuleScope::Global
-        };
-        let scopes = parse_scopes(&parsed, default_scope)
+        let scopes = parse_scopes(&parsed, RuleScope::Global)
             .with_context(|| format!("{rel_path}: invalid scope"))?;
         let trigger = parsed.get_str("trigger").unwrap_or("always").to_string();
         let harnesses = parsed
@@ -1238,17 +763,6 @@ fn load_rules(root: &Path, rules_dir: &str, skip_readme: bool) -> Result<Vec<Rul
     }
     rules.sort_by(|a, b| a.priority.cmp(&b.priority).then_with(|| a.id.cmp(&b.id)));
     Ok(rules)
-}
-
-fn load_hooks(root: &Path, rel: &str) -> Result<HookPoliciesFile> {
-    let path = root.join(rel);
-    if !path.is_file() {
-        return Ok(HookPoliciesFile::default());
-    }
-    let text = fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let parsed: HookPoliciesFile =
-        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-    Ok(parsed)
 }
 
 fn load_skills(root: &Path, skills_dir: &str) -> Result<Vec<SkillDoc>> {
@@ -1332,119 +846,4 @@ fn load_roles(root: &Path, roles_dir: &str) -> Result<Vec<RoleDoc>> {
         });
     }
     Ok(roles)
-}
-
-fn load_profiles(root: &Path, profiles_dir: &str) -> Result<Vec<ProfileDoc>> {
-    let dir = root.join(profiles_dir);
-    if !dir.is_dir() {
-        return Ok(Vec::new());
-    }
-    let mut paths: Vec<PathBuf> = fs::read_dir(&dir)
-        .with_context(|| format!("reading {}", dir.display()))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "toml"))
-        .collect();
-    paths.sort();
-
-    #[derive(Deserialize, Default)]
-    struct ProfileHead {
-        #[serde(default)]
-        name: String,
-        #[serde(default)]
-        description: String,
-        #[serde(default)]
-        harnesses: Vec<String>,
-    }
-
-    let mut profiles = Vec::new();
-    for path in paths {
-        let fname = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default();
-        let rel_path = format!("{profiles_dir}/{fname}");
-        let raw =
-            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-        let head: ProfileHead =
-            toml::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
-        let name = if head.name.is_empty() {
-            fname.trim_end_matches(".toml").to_string()
-        } else {
-            head.name
-        };
-        profiles.push(ProfileDoc {
-            rel_path,
-            name,
-            description: head.description,
-            harnesses: head.harnesses,
-            raw_toml: raw,
-        });
-    }
-    Ok(profiles)
-}
-
-fn is_token_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/')
-}
-
-/// Checks whether `needle` appears in `index` on token boundaries (so
-/// `stop-by-pid` does not match `stop-by-pids`).
-fn index_contains_token(index: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return false;
-    }
-    let bytes = index.as_bytes();
-    let mut start = 0usize;
-    while let Some(rel_pos) = index[start..].find(needle) {
-        let pos = start + rel_pos;
-        let end = pos + needle.len();
-        let before_ok = pos == 0 || !is_token_char(bytes[pos - 1]);
-        let after_ok = end == bytes.len() || !is_token_char(bytes[end]);
-        if before_ok && after_ok {
-            return true;
-        }
-        start = pos + 1;
-    }
-    false
-}
-
-/// Extracts concrete catalog file paths from `INDEX.md` under `rules/`,
-/// `places/`, `skills/`, `roles/`, and `profiles/` for reverse coverage validation.
-fn extract_index_store_paths(index: &str, defaults: &DefaultsConfig) -> BTreeSet<String> {
-    let rules_pfx = format!("{}/", defaults.rules_dir);
-    let places_pfx = format!("{}/", defaults.places_dir);
-    let skills_pfx = format!("{}/", defaults.skills_dir);
-    let roles_pfx = format!("{}/", defaults.roles_dir);
-    let profiles_pfx = format!("{}/", defaults.profiles_dir);
-
-    let mut out = BTreeSet::new();
-    for raw in index.split(|c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '`' | '(' | ')' | '[' | ']' | '"' | '\'' | ',' | ';' | '|'
-            )
-    }) {
-        let tok = raw.trim_matches(|c: char| matches!(c, ':' | '*' | '.'));
-        if tok.is_empty()
-            || tok.contains('*')
-            || tok.contains('<')
-            || tok.contains('>')
-            || tok.contains('{')
-            || tok.contains('}')
-        {
-            continue;
-        }
-        let is_rule = tok.starts_with(&rules_pfx) && tok.ends_with(".md");
-        let is_place = tok.starts_with(&places_pfx)
-            && tok.ends_with(".md")
-            && !tok.eq_ignore_ascii_case(&format!("{places_pfx}README.md"));
-        let is_skill = tok.starts_with(&skills_pfx) && tok.ends_with("/SKILL.md");
-        let is_role = tok.starts_with(&roles_pfx) && tok.ends_with(".md");
-        let is_profile = tok.starts_with(&profiles_pfx) && tok.ends_with(".toml");
-        if is_rule || is_place || is_skill || is_role || is_profile {
-            out.insert(tok.to_string());
-        }
-    }
-    out
 }

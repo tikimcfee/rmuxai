@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use agent_base::util::sanitize_terminal;
 use agent_bus::{
-    AnswerProof, Conn, Context, OP_TASKS, RpcClient, TASK_FEATURE_PRACTICE_PROPOSALS,
-    TASK_SCHEMA_VERSION, TaskAction, TaskArtifact, TaskArtifactsRequest, TaskItem, TaskListRequest,
-    TaskReply, TaskRequest, TaskStoreInfo, is_no_bus, is_unanswered, validate_host,
+    AnswerProof, Conn, Context, OP_TASKS, RpcClient, TASK_SCHEMA_VERSION, TaskAction, TaskArtifact,
+    TaskArtifactsRequest, TaskItem, TaskListRequest, TaskReply, TaskRequest, TaskStoreInfo,
+    is_no_bus, is_unanswered, validate_host,
 };
 use agent_service::TaskCaller;
 
@@ -242,8 +242,6 @@ fn action_writes(action: &TaskAction) -> bool {
             | TaskAction::Export
             | TaskAction::ConfigShow
             | TaskAction::ConfigCheckScript { .. }
-            | TaskAction::PracticeProposalList { .. }
-            | TaskAction::PracticeProposalShow { .. }
     )
 }
 
@@ -445,14 +443,8 @@ pub(crate) fn call_task_op(
 
 /// Optional additive capability required in [`TaskStoreInfo::features`] for
 /// `action` (so additive tables never require a one-way major schema bump).
-fn action_required_feature(action: &TaskAction) -> Option<&'static str> {
-    match action {
-        TaskAction::PracticeProposalCreate(_)
-        | TaskAction::PracticeProposalList { .. }
-        | TaskAction::PracticeProposalShow { .. }
-        | TaskAction::PracticeProposalAnswer { .. } => Some(TASK_FEATURE_PRACTICE_PROPOSALS),
-        _ => None,
-    }
+fn action_required_feature(_action: &TaskAction) -> Option<&'static str> {
+    None
 }
 
 fn check_store_info_for_action(
@@ -1286,44 +1278,24 @@ mod tests {
     }
 
     #[test]
-    fn practice_proposal_gating_uses_feature_not_schema_bump() {
+    fn v3_store_schema_gating_refuses_pre_v3_except_info() {
         assert_eq!(TASK_SCHEMA_VERSION, 3);
-        let v3_without_feature = TaskStoreInfo {
+        let v3 = TaskStoreInfo {
             store_host: "hub".into(),
             schema_version: 3,
             features: Vec::new(),
             ..Default::default()
         };
-        let list_proposals = TaskAction::PracticeProposalList {
-            include_closed: false,
-            limit_closed: 0,
-        };
-        let err = check_store_info_for_action(&v3_without_feature, Some("hub"), &list_proposals)
-            .expect_err(
-                "a store without the practice_proposals feature must refuse proposal actions",
-            );
-        let msg = format!("{err:#}");
-        assert!(msg.contains(TASK_FEATURE_PRACTICE_PROPOSALS), "{msg}");
-
-        // Task actions work on the same store.
         let task_action = TaskAction::ConfigRmSource {
             source: "demo".into(),
         };
-        check_store_info_for_action(&v3_without_feature, Some("hub"), &task_action)
+        check_store_info_for_action(&v3, Some("hub"), &task_action)
             .expect("a task action must succeed on a v3 store");
-
-        // Once the store advertises the feature, proposal actions pass.
-        let with_feat = TaskStoreInfo {
-            features: vec![TASK_FEATURE_PRACTICE_PROPOSALS.to_string()],
-            ..v3_without_feature.clone()
-        };
-        check_store_info_for_action(&with_feat, Some("hub"), &list_proposals)
-            .expect("a store advertising practice_proposals must allow proposal actions");
 
         // A pre-v3 store refuses every action but Info, with the one refusal text.
         let v2 = TaskStoreInfo {
             schema_version: 2,
-            ..with_feat
+            ..v3
         };
         let err = check_store_info_for_action(&v2, Some("hub"), &task_action).unwrap_err();
         assert_eq!(format!("{err:#}"), agent_bus::pre_v3_store_refusal("hub"));

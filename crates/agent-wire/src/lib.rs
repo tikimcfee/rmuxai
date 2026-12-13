@@ -10,7 +10,6 @@ pub mod events;
 pub mod fleet;
 pub mod golden;
 pub mod local_ops;
-pub mod practice_view;
 pub mod roster_view;
 pub mod rpc;
 mod serde_helpers;
@@ -34,10 +33,10 @@ pub use actions::{
     StagedTerminalInfo,
 };
 pub use control::{
-    CAP_PRACTICE, CAP_ROSTER, CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_CLOSE_TOO_MANY_CONNECTIONS,
-    CONTROL_EV_BUS, CONTROL_EV_CLOSING, ControlClosingEvent, ControlEvent, ControlHelloData,
-    ControlHostResult, ControlLine, ControlOp, ControlRequest, ControlResponse, LineKind,
-    classify_line, classify_line_bytes, parse_control_line, parse_control_line_bytes,
+    CAP_ROSTER, CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_CLOSE_TOO_MANY_CONNECTIONS, CONTROL_EV_BUS,
+    CONTROL_EV_CLOSING, ControlClosingEvent, ControlEvent, ControlHelloData, ControlHostResult,
+    ControlLine, ControlOp, ControlRequest, ControlResponse, LineKind, classify_line,
+    classify_line_bytes, parse_control_line, parse_control_line_bytes,
 };
 pub use events::{
     AGENT_CHANGE_REASON_CLEANUP, AGENT_CHANGE_REASON_FAILED_SPAWN, AGENT_CHANGE_REASON_REPLACED,
@@ -64,17 +63,7 @@ pub use local_ops::{
     ManageBackupRequest, ManageBackupResponse, ManagePruneRequest, ManagePruneResponse,
     ManageTrackRequest, ManageTrackResponse, ManageUntrackRequest, ManageUntrackResponse,
     OP_FRICTION_RESOLVE, OP_MANAGE_BACKUP, OP_MANAGE_PRUNE, OP_MANAGE_TRACK, OP_MANAGE_UNTRACK,
-    OP_OUTBOX_APPENDED, OP_PRACTICE_EDIT, OP_PRACTICE_PROPOSAL_ANSWER, OP_PRACTICE_PROPOSE,
-};
-pub use practice_view::{
-    ChangelogEntry, FrictionCite, PROPOSAL_ACTION_ACCEPT, PROPOSAL_ACTION_COMMENT,
-    PROPOSAL_ACTION_DECLINE, PROPOSAL_ACTION_WITHDRAW, PROPOSAL_NOTE_ACCEPT, PROPOSAL_NOTE_COMMENT,
-    PROPOSAL_NOTE_DECLINE, PROPOSAL_NOTE_WITHDRAW, PROPOSAL_STATUS_ACCEPTED,
-    PROPOSAL_STATUS_DECLINED, PROPOSAL_STATUS_OPEN, PROPOSAL_STATUS_WITHDRAWN, PracticeBaseline,
-    PracticeEditRequest, PracticeEditResponse, PracticeItem, PracticeProposal,
-    PracticeProposalAnswerRequest, PracticeProposalAnswerResponse, PracticeProposalsReply,
-    PracticeProposeRequest, PracticeProposeResponse, PracticeRubbing, PracticeView, ProposalNote,
-    RenderedSet, StoreCommit,
+    OP_OUTBOX_APPENDED,
 };
 pub use roster_view::{
     OP_SPAWN, RosterPickDefault, RosterView, RosterViewEntry, SpawnDefault, SpawnRequest,
@@ -84,12 +73,11 @@ pub use rpc::RPCResponse;
 pub use tasks::{
     AnswerProof, LAND_MATCH_CONTAINED, LAND_MATCH_EXPLICIT, LAND_MATCH_PATCH_ID,
     LAND_MATCH_SQUASH_PATCH_ID, MAX_CHECK_SCRIPT_BYTES, ProofKind, TASK_DEFAULT_PRIORITY,
-    TASK_FEATURE_PRACTICE_PROPOSALS, TASK_SCHEMA_VERSION, TaskAction, TaskArtifact,
-    TaskArtifactInput, TaskArtifactKind, TaskArtifactsRequest, TaskBlockReply, TaskBlockRequest,
-    TaskCheckReply, TaskCheckScriptReply, TaskClaimRequest, TaskConfigReply,
-    TaskConfigSetCheckRequest, TaskConfigSetSourceRequest, TaskCreateRequest, TaskDep,
-    TaskDoneRequest, TaskExportMeta, TaskExportRecord, TaskExportReply, TaskImportReply,
-    TaskImportRequest, TaskInstall, TaskInstallSource, TaskItem, TaskLandCheck,
+    TASK_SCHEMA_VERSION, TaskAction, TaskArtifact, TaskArtifactInput, TaskArtifactKind,
+    TaskArtifactsRequest, TaskBlockReply, TaskBlockRequest, TaskCheckReply, TaskCheckScriptReply,
+    TaskClaimRequest, TaskConfigReply, TaskConfigSetCheckRequest, TaskConfigSetSourceRequest,
+    TaskCreateRequest, TaskDep, TaskDoneRequest, TaskExportMeta, TaskExportRecord, TaskExportReply,
+    TaskImportReply, TaskImportRequest, TaskInstall, TaskInstallSource, TaskItem, TaskLandCheck,
     TaskLandScanRequest, TaskListRequest, TaskMarkArtifactsCleanedRequest, TaskNote, TaskNoteKind,
     TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRef, TaskRefInput, TaskRefused,
     TaskRegisteredCheck, TaskReply, TaskRequest, TaskState, TaskStoreInfo, TaskUpdateRequest,

@@ -230,8 +230,8 @@ mod tests {
     use std::path::Path;
 
     use crate::{
-        AGENT_CHANGE_REASON_CLEANUP, AGENT_CHANGE_REMOVED, AgentChangeEvent, CAP_PRACTICE,
-        CAP_ROSTER, CHANGED_ROSTER, CHANGED_TASKS, CONNECTED_START, CONTROL_CLOSE_SLOW_SUBSCRIBER,
+        AGENT_CHANGE_REASON_CLEANUP, AGENT_CHANGE_REMOVED, AgentChangeEvent, CAP_ROSTER,
+        CHANGED_ROSTER, CHANGED_TASKS, CONNECTED_START, CONTROL_CLOSE_SLOW_SUBSCRIBER,
         CONTROL_CLOSE_TOO_MANY_CONNECTIONS, CONTROL_EV_BUS, CONTROL_EV_CLOSING, ChangedEvent,
         ClientFocus, ControlClosingEvent, ControlEvent, ControlHelloData, ControlLine,
         ControlResponse, FocusEvent, KindedEvent, LINE_MESSAGE, LineKind, MESSAGE_DELIVERED,
@@ -453,7 +453,6 @@ mod tests {
                 "events_unsubscribe".to_string(),
                 "transcript_tail".to_string(),
                 "transcript_session".to_string(),
-                CAP_PRACTICE.to_string(),
                 CAP_ROSTER.to_string(),
             ],
         };

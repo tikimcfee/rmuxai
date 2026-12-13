@@ -618,29 +618,10 @@ impl AgentService {
             return (None, Ok(()));
         }
         // Decided first, so a failure to record the report can't cost it.
-        // Practice PreToolUse guardrails:
-        // - `Deny` always wins first (can never be auto-approved).
-        // - Dream confinement runs BEFORE any `Ask` or `Warn` so a warning or
-        //   ask policy can never bypass or weaken confinement.
-        // - `Ask` / `Warn` never emit an explicit allow decision.
-        let guard = if hr.event == "PreToolUse" {
-            self.practice_guard_decision(provider.name(), payload)
-        } else {
-            None
-        };
-        let guard_deny = guard
-            .as_ref()
-            .filter(|d| d.action == agent_practice::guard::GuardAction::Deny)
-            .and_then(|d| d.output.clone());
-        let guard_non_deny = guard
-            .as_ref()
-            .filter(|d| d.action != agent_practice::guard::GuardAction::Deny)
-            .and_then(|d| d.output.clone());
         let (send_deny, send_ask) = self.send_file_guard_decisions(provider.as_ref(), &hr);
-        let approval = guard_deny
-            .or_else(|| self.confined_decision(name, provider.as_ref(), &hr))
+        let approval = self
+            .confined_decision(name, provider.as_ref(), &hr)
             .or(send_deny)
-            .or(guard_non_deny)
             .or(send_ask)
             .or_else(|| self.hook_approval(name, provider.as_ref(), &hr));
         let is_agy = provider

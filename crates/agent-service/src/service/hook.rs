@@ -233,15 +233,6 @@ impl AgentService {
             Ok(None) => {}
         }
         if hs.owner.is_empty() {
-            // Interactive (non-spawned) Claude sessions still enforce active
-            // practice PreToolUse guardrails (e.g. stop-by-pid).
-            if p.event == "PreToolUse"
-                && let Some(out) = self
-                    .practice_guard_decision("claude", payload)
-                    .and_then(|d| d.output)
-            {
-                return (Some(out), Ok(()));
-            }
             return (None, Ok(()));
         }
         if p.agent_id.is_empty() {
