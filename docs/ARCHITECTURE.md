@@ -327,7 +327,7 @@ Notes on each:
   `<full binary path> <cmd>`, for that Claude session only. Left out on
   purpose: `approve`, `deny`, `keys`, and `send --force` (one agent answering
   another's prompts), `spawn` and `cleanup` (a person approves each), `task
-  export`/`import`/`config`, and `friction resolve`. Rules
+  requeue`/`export`/`import`/`config`, and `friction resolve`. Rules
   match the literal command text, so `./bin/agent send` or `agent -q send`
   would still prompt; the PreToolUse hook covers those (next item).
 - **The PreToolUse approval** (`AgentService::hook_approval`,

@@ -52,14 +52,16 @@ with `task_meta.schema_version = '3'` (fresh stores start at `'3'`).
 | `task_outbox` / `task_outbox_acks` | Per-host local outbox queue (`seq`, `idem_key`, `action`, `created_by`, `created_at`, `requeue_of`) and delivery acks (`seq`, `outcome` (`applied`\|`refused`), `item_id`, `detail`, `at`) |
 | `task_meta` | Store metadata: `schema_version = '3'`, `next_task_seq`, registered check scripts, registered source checkouts, `land_scan:<source>` (last published tip scanned by `land-check`), `land_url:<source>` (pinned remote URL for wrong-checkout guard) |
 
-Every item read and write accepts a canonical item ID (`hub-t12`), a short ID
+Every item read and write (including `task list --parent t12`) accepts a
+canonical item ID (`hub-t12`), a short ID
 (`t12`, expanded to `<store host>-t12` by the CLI across `task` and `friction`
 verbs when exactly one task store serves tasks; refused with `t12 is ambiguous
 with more than one task store: use the full id` when more than one store serves
 tasks), or a `legacy_ref` (`friction:<host>#<n>`, `finding:<host>#<n>`). CLI
 output prints canonical full IDs (valid input everywhere), while store
 refusal/hint messages and dream digests print the short form (`t301`) on the
-store's own host.
+store's own host. Offline-queued votes and notes carrying a short ID `t<N>` are
+expanded by the hub against its own store host when applied.
 
 ### v2 -> v3 Migration (in `Store::open`)
 
@@ -67,7 +69,11 @@ When an existing v2 store is opened by a v3 binary:
 
 1. **Pre-migration backup:** `Store::open` runs `VACUUM INTO` via a private
    temporary file and hard-links it to `<db>.pre-v3` once (skipped if
-   `<db>.pre-v3` already exists). This file is the rollback snapshot.
+   `<db>.pre-v3` already exists). On a retry after a failed migration, the
+   backup is refreshed only when the v2 store changed since the prior backup
+   (`task_meta.v3_backup_fingerprint`), and the temp file is verified to still
+   be at `schema_version = 2` before publishing. This file is the rollback
+   snapshot.
 2. **Atomic conversion transaction:** every item maps into v3 states and badges,
    receives an `import` note (`v2 state <s> → <s'>`), linked decisions are
    preserved as `decision` notes (question, verbatim answer, proof kind,
@@ -291,14 +297,16 @@ run` with zero timers, waking on:
   that start drain, it is logged and `serves/tasks` is still declared (never
   held back); pending entries retry on the next wake (`outbox_appended` kick).
 
-Inspect local queued and refused entries with `agent task outbox [--json]`, and
-re-queue a refused entry with `agent task outbox requeue <seq> [--json]`
-(accepting `N` or `#N`; appends a new waiting row with `requeue_of = <seq>`,
-the same action and `created_by`, and a fresh `<host>-<16 hex>` idempotency key,
-refusing waiting, applied, unknown, or already-requeued entries; both tables
-stay append-only). Once requeued, the original refused entry is omitted from
-`agent task outbox` and from `agent fleet`'s `outbox: <R> refused, <W> waiting`
-line (`FleetHost.outbox`).
+Inspect local queued and refused entries with `agent task outbox [--json]`
+(read-only, pre-allowed), and re-queue a refused entry with `agent task requeue
+<seq> [--json]` (prompted write command; accepts `N` or `#N`, appends a new
+waiting row with `requeue_of = <seq>`, the same action and `created_by`, and a
+fresh `<host>-<16 hex>` idempotency key, refusing waiting, applied, unknown, or
+already-requeued entries; both tables stay append-only). Requeuing a refused
+legacy original preserves its legacy duplicate resolution so requeued
+duplicates repair their link. Once requeued, the original refused entry is
+omitted from `agent task outbox` and from `agent fleet`'s `outbox: <R> refused,
+<W> waiting` line (`FleetHost.outbox`).
 
 ---
 
@@ -409,8 +417,10 @@ on `<source>`'s default line and closes landed work automatically:
   capped at 500 commits (stderr notes skipped commits); on rewritten history,
   scans from the merge-base (stderr notes the rewrite). If the stored tip is
   unknown to the checkout or the checkout's tip is an ancestor of the stored
-  tip, `land-check` refuses with
-  `this checkout is behind the last scan of <source> (<tip>): fetch first`.
+  tip, `land-check` refuses with:
+  `this checkout is behind the last scan of <source> (<tip>): fetch first, or if the line was rewound, have a person run agent task land-check --source <source> --rescan-from <rev>`.
+  `--rescan-from <rev>` requires a person at an interactive terminal (refused
+  for agents) and requires `<rev>` to lie on the published line.
   `agent task config show` prints `land_scan: <source> at <rev>`.
 - **Commit trailers:**
   - `Task: t12` closes `t12` as `done` (`landed_rev = <commit>`).
@@ -439,11 +449,13 @@ on `<source>`'s default line and closes landed work automatically:
   targets).
 - **Scan tip & remote URL pin:** `land_scan:<source>` and `land_url:<source>`
   (wrong-checkout guard refusing scans or landings from another remote URL) are
-  recorded even on a run with nothing to land (`TaskAction::LandScan`). The tip
-  is withheld only when a retryable write error (store unavailable or version
-  conflict) occurs; refused trailers go to `left` without withholding the tip.
-  `--json` prints `{scanned_from, scanned, skipped_older, landed, left, linked,
-  untracked, scan_recorded}`.
+  recorded even on a run with nothing to land (`TaskAction::LandScan`), and the
+  store fences the scan tip against concurrent runs (`previous_tip` mismatch
+  returns a retryable error to rerun `land-check`). Any transient or retryable
+  error (store unavailable, SQLite/I/O error, version conflict, scan tip moved)
+  withholds the tip and batch record; typed permanent refusals go to `left`
+  without withholding the tip. `--json` prints `{scanned_from, scanned,
+  skipped_older, landed, left, linked, untracked, scan_recorded}`.
 - **Manual rewritten landing:** `agent task update ID --state done --landed-via
   REV --resolution "..." [--cwd DIR]`.
 
@@ -517,7 +529,7 @@ agent task watch --source glyph3d-rs --state done --timeout 30m
 agent wait --task hub-t1 --for done --timeout 30m
 agent task artifacts --landed --uncleaned
 agent task outbox
-agent task outbox requeue 2
+agent task requeue 2
 
 # Reports (friction)
 agent friction list
@@ -534,4 +546,5 @@ agent task create "Fix --turn flag" --resolves hub-t12 --claim
 and `friction add|+1|list|show`.
 
 **Prompted for a person:**
-`task export`, `task import`, `task config`, and `friction resolve`.
+`task requeue`, `task export`, `task import`, `task config`, and `friction
+resolve`.

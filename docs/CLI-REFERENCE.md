@@ -23,7 +23,7 @@ Wrong"). Other hosts and the bus are in `docs/HOSTS.md`, tasks and reports in
   Everything run under an adopted session's pane counts as that agent's,
   even what a person types at its shell: its messages are tagged
   `[from <agent>@<host>]`, and what only a person may do (`send --force`,
-  `--refresh`) is refused there. The
+  `--refresh`, `--rescan-from`) is refused there. The
   processes, not the environment or a terminal, say who runs a command (an
   agent can clear `AGENT_NAME`, and agy runs its commands on a terminal of
   their own), and from the processes a person at that shell looks like the
@@ -78,8 +78,8 @@ related read another host's index over the bus too, read-only: `ID@HOST` or
 Everything else prompts the person, on purpose: `spawn`, `resume`, `revive`,
 `template`, and `cleanup` start and stop agents; `run` runs a script; `approve`,
 `deny`, `keys`, and `send --force` would let one agent answer another's
-prompts; `state set`, `task export`, `task import`, `task config`, and
-`friction resolve` stay prompted too.
+prompts; `state set`, `task requeue`, `task export`, `task import`, `task
+config`, and `friction resolve` stay prompted too.
 
 Two things allow them. Spawn adds rules for `agent <cmd>` and the
 binary's full path (except `send`, which is judged per call by the hook so
@@ -224,7 +224,7 @@ too), once, without retrying. On Linux under a systemd user manager it
 first matches the process's cgroup against each pane's: termd keeps each
 terminal's processes in a cgroup of their own, which `setsid`, double forks
 and `nohup` don't leave. Elsewhere it follows the process's ancestors. The
-person checks (`send --force`, `--refresh`)
+person checks (`send --force`, `--refresh`, `--rescan-from`)
 need a terminal, a walk that finished and found no agent, and no
 `AGENT_NAME`, `AI_AGENT` or `CLAUDECODE`. This keeps agents from being
 taken for a person by accident; it is no sandbox. Known gaps, each of
